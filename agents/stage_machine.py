@@ -1417,6 +1417,22 @@ class Machine(EngineBuildMixin):
                     self.st.tries["acquire_attempt"] = att + 1
                     return self._go("ACQUIRE", f"parallel acquire failed (attempt {att + 1}): {notes[:160]}")
                 self.st.tries.pop("acquire_attempt", None)
+                prev_prov = ACQ._load_provenance(self.run_dir)
+                prev_acq = {p for p, e in (prev_prov.get("inputs") or {}).items()
+                            if isinstance(e, dict) and e.get("origin") == "acquired"}
+                if round_n > 1 and prev_acq:
+                    self.st.acquired.update(status="promoted", rounds=round_n)
+                    self.st.tries.pop("acquire_wanted", None)
+                    self.st.tries.pop("acquire_notes", None)
+                    self.st.tries.pop("acquire_from", None)
+                    fb_cur = list(self.st.tries.get("spec_feedback") or [])
+                    fb_cur.append(
+                        f"Follow-up ACQUIRE (round {round_n}) added no new files ({notes[:120]}); "
+                        f"proceed using the {len(prev_acq)} already-acquired file(s)."
+                    )
+                    self.st.tries["spec_feedback"] = fb_cur
+                    self._write_meta()
+                    return self._go("SPEC", f"follow-up acquire (round {round_n}) failed; continuing with {len(prev_acq)} existing acquired file(s)")
                 self._write_inputs_request(wanted, note=f"parallel acquire failed: {notes}")
                 self.st.acquired.update(status=AWAITING_INPUTS, rounds=round_n,
                                         allowlist_version=int(allowlist["version"]), allowlist_sha256=al_sha)
@@ -1436,6 +1452,22 @@ class Machine(EngineBuildMixin):
                     self.st.tries["acquire_attempt"] = att + 1
                     return self._go("ACQUIRE", f"acquire task failed (attempt {att + 1}): {res.note[:160]}")
                 self.st.tries.pop("acquire_attempt", None)
+                prev_prov = ACQ._load_provenance(self.run_dir)
+                prev_acq = {p for p, e in (prev_prov.get("inputs") or {}).items()
+                            if isinstance(e, dict) and e.get("origin") == "acquired"}
+                if round_n > 1 and prev_acq:
+                    self.st.acquired.update(status="promoted", rounds=round_n)
+                    self.st.tries.pop("acquire_wanted", None)
+                    self.st.tries.pop("acquire_notes", None)
+                    self.st.tries.pop("acquire_from", None)
+                    fb_cur = list(self.st.tries.get("spec_feedback") or [])
+                    fb_cur.append(
+                        f"Follow-up ACQUIRE (round {round_n}) added no new files ({res.note[:120]}); "
+                        f"proceed using the {len(prev_acq)} already-acquired file(s)."
+                    )
+                    self.st.tries["spec_feedback"] = fb_cur
+                    self._write_meta()
+                    return self._go("SPEC", f"follow-up acquire (round {round_n}) failed; continuing with {len(prev_acq)} existing acquired file(s)")
                 self._write_inputs_request(wanted, note=f"acquire task failed: {res.note}")
                 self.st.acquired.update(status=AWAITING_INPUTS, rounds=round_n,
                                         allowlist_version=int(allowlist["version"]), allowlist_sha256=al_sha)
@@ -1471,6 +1503,25 @@ class Machine(EngineBuildMixin):
         self.st.tries.pop("acquire_attempt", None)
         # 5. Exit
         if not newly_promoted:
+            if round_n > 1 and after_acq:
+                self.st.acquired["status"] = "promoted"
+                self.st.tries.pop("acquire_wanted", None)
+                self.st.tries.pop("acquire_notes", None)
+                src_stage = self.st.tries.pop("acquire_from", None)
+                self.st.tries["spec_bonus"] = max(int(self.st.tries.get("spec_bonus") or 0), 1)
+                if src_stage == "EVIDENCE":
+                    self.st.tries["evidence_bonus"] = max(int(self.st.tries.get("evidence_bonus") or 0), 1)
+                fb_cur = list(self.st.tries.get("spec_feedback") or [])
+                fb_cur.append(
+                    f"Follow-up ACQUIRE (round {round_n}) found no additional files for {wanted}; "
+                    f"proceed using the {len(after_acq)} already-acquired file(s)."
+                )
+                self.st.tries["spec_feedback"] = fb_cur
+                self._write_meta()
+                return self._go(
+                    "SPEC",
+                    f"follow-up acquire (round {round_n}) added 0 files; continuing with {len(after_acq)} existing acquired file(s)",
+                )
             self._write_inputs_request(wanted, note="no new files promoted")
             self.st.acquired["status"] = AWAITING_INPUTS
             self.st.paused, self.st.status = AWAITING_INPUTS, None
@@ -1482,9 +1533,9 @@ class Machine(EngineBuildMixin):
         self.st.tries.pop("acquire_notes", None)
         src_stage = self.st.tries.pop("acquire_from", None)
         if round_n > 1:
-            self.st.tries["spec_bonus"] = 1
+            self.st.tries["spec_bonus"] = max(int(self.st.tries.get("spec_bonus") or 0), 1)
             if src_stage == "EVIDENCE":
-                self.st.tries["evidence_bonus"] = 1
+                self.st.tries["evidence_bonus"] = max(int(self.st.tries.get("evidence_bonus") or 0), 1)
         self._write_meta()
         return self._go("SPEC", f"acquired {len(newly_promoted)} file(s) (round {round_n})")
     def _is_provisional_amendment(self) -> bool:

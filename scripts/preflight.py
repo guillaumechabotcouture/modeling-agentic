@@ -859,7 +859,58 @@ def _case_presign_spec_review() -> tuple[str, str]:
         n_rev = sum(1 for c in T2.calls if c == "review_spec")
         if status2 not in ("completed", "completed_scope_declared") or n_rev != SM.MAX_PRE_SIGN_REVIEWS:
             return "fail", f"cap check failed: status={status2!r}, reviews={n_rev} != {SM.MAX_PRE_SIGN_REVIEWS}"
-    return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC with feedback, records JSON, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
+
+        # Follow-up ACQUIRE (round 2) promoting 0 new files must return to SPEC using Round-1 files, never pause
+        from agents import acquire as ACQ
+        d_f = os.path.join(td, "acq_r2_empty")
+        os.makedirs(d_f)
+        p3 = SCH.toy_spec(d_f, n=6)
+        raw3 = SCH.direct_toy(yaml.safe_load(open(p3, encoding="utf-8")))
+        raw3["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(d_f, "decision_spec.yaml")
+        routes_f = {"/api/csv": (200, "text/csv", b"unit,val\nu1,1\n", {})}
+        with ACQ.AcquireFixtureServer(routes_f) as srv_f:
+            al_f = {
+                "version": 1, "wanted_kinds": ["population", "price"], "accepted_licences": ["CC-BY-4.0"],
+                "sources": [{
+                    "id": "svc_tab", "holds": "tabular fixture", "status": "enabled", "requires_key": False,
+                    "rate_limit": {"rps": 50},
+                    "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l",
+                                "checked": "2026-01-01", "redistribution": "allowed"},
+                    "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/csv",
+                                         "allowed_content_types": ["text/csv"], "wanted_kinds": ["population", "price"],
+                                         "params": {}}},
+                }],
+            }
+            al_fp = os.path.join(td, "al_f.yaml")
+            SIO.write_nofollow(td, "al_f.yaml", yaml.safe_dump(al_f, sort_keys=False).encode("utf-8"), atomic=True)
+            acq_round = {"n": 0}
+
+            def _stub_acq(_q, rd, _pkt):
+                acq_round["n"] += 1
+                if acq_round["n"] == 1:
+                    f1 = ACQ.Fetcher(rd, al_fp, resolver=lambda _h, _p: ["127.0.0.1"],
+                                     _allow_test_http=True, _test_port=srv_f.port, _allow_loopback_ip=True)
+                    r1 = f1.fetch("svc_tab", "ep", {})
+                    return {"keep": [r1["fetch_id"]], "wanted_map": {r1["fetch_id"]: ["population"]}}
+                return {"keep": [], "wanted_map": {}}
+
+            st3 = SM.init_run(d_f, "Round 2 empty follow-up?", signoff="lead", derived_inputs=False, acquire="auto")
+            T3 = StubTasks({
+                "spec": raw3, "acquire": _stub_acq,
+                "review_spec": [
+                    {"verdict": "REVISE", "findings": [{"id": "SR-002", "severity": "HIGH", "check": "price",
+                                                        "claim": "missing price", "fix": "fetch price"}],
+                     "acquire_wanted": ["price"]},
+                    {"verdict": "PASS", "findings": [], "acquire_wanted": []},
+                ],
+            })
+            m3 = SM.Machine(d_f, T3, st3, backend=AB.backend("toolkit"), log=lambda *_: None, cross_engine_check=False)
+            m3.acquire_allowlist = al_fp
+            status3 = m3.run()
+            if status3 not in ("completed", "completed_scope_declared") or acq_round["n"] != 2:
+                return "fail", f"follow-up ACQUIRE 0-new-files did not fall back to SPEC: status={status3!r}, rounds={acq_round['n']}"
+    return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC/ACQUIRE, falls back on empty round-2 acquire, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
 
 
 def _case_calibration_holdout_e2e() -> tuple[str, str]:
