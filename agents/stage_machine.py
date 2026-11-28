@@ -161,6 +161,10 @@ class AwaitingBudget(Exception):
 
 MAX_SPEC_TRIES = 5
 MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC / ACQUIRE) while spec is still unsigned
+AMENDED_PROVISIONAL = "amended_provisional"
+MAX_AUTO_AMENDMENTS = 1       # bounded post-ANALYZE autonomous spec amendment depth in lead (auto) mode
+MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
+MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
 MAX_SCHEMA_REPAIRS = 2
 MAX_CALIBRATION_REFUSALS = 2  # a refused calibration goes back to SPEC at most this often, then the run ends run_failed
 CALIBRATION_REFUSED = "calibration_refused"      # its findings-ledger kind and id
@@ -593,12 +597,14 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
 # ------------------------------------------------------------------ the machine
 class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
-                 cross_engine_check: bool = True):
+                 cross_engine_check: bool = True, amend_depth: int = 0):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
         self.backend = backend or AB.backend()
         self.log = log
         self.cross = cross_engine_check
+        self.amend_depth = int(amend_depth)
+        self.amended_child: str | None = None
         st = load_state(self.run_dir)
         eff = st or state
         need_lock = eff is not None and (
@@ -1481,11 +1487,168 @@ class Machine(EngineBuildMixin):
                 self.st.tries["evidence_bonus"] = 1
         self._write_meta()
         return self._go("SPEC", f"acquired {len(newly_promoted)} file(s) (round {round_n})")
+    def _is_provisional_amendment(self) -> bool:
+        """True if this run is already a bounded provisional amendment child (depth >= MAX_AUTO_AMENDMENTS)."""
+        if self.amend_depth >= MAX_AUTO_AMENDMENTS:
+            return True
+        if os.path.lexists(os.path.join(self.run_dir, AMENDMENT_RECORD)) and self._signed_by() != "owner":
+            return True
+        return any(isinstance(h, dict) and h.get("provisional_amendment") for h in self.st.history)
+
+    def _parent_snapshot(self) -> dict:
+        """Best-effort snapshot of parent v1 headline & calibration fit metrics before amendment (never raises)."""
+        snap: dict = {}
+        try:
+            hl = self.backend.headline(self.run_dir)
+            if isinstance(hl, dict) and hl:
+                snap["headline"] = hl
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import yaml
+            cf_p = os.path.join(self.run_dir, "analysis", "calibration_fit.yaml")
+            if os.path.isfile(cf_p):
+                cf = (yaml.safe_load(open(cf_p, encoding="utf-8")) or {}).get("data") or {}
+                if isinstance(cf, dict):
+                    snap["calibration_fit"] = {
+                        k: cf.get(k) for k in ("train", "holdout") if isinstance(cf.get(k), dict)
+                    }
+        except Exception:  # noqa: BLE001
+            pass
+        return snap
+
+    def _try_auto_amend(self, *, trigger: str, finding_ids: list[str],
+                        allow_cal_downgrade: bool = False, req: dict | None = None) -> str | None:
+        """Bounded post-ANALYZE autonomous spec amendment in lead (auto) mode (depth cap MAX_AUTO_AMENDMENTS=1).
+
+        Drafts a minimal amend.py patch via `draft_amendment` (up to MAX_AMEND_DRAFT_TRIES tries), validates it
+        against deterministic anti-p-hacking rules and signability, spawns an immutable `<parent>.amend1` child
+        run carrying the remaining budget, marks this parent FINAL (`amended_provisional`, `amended_to`), and
+        returns 'FINAL' so run_v2 continues seamlessly in the child. Returns None on any refusal/failure so the
+        caller falls back cleanly to the existing owner pause.
+        """
+        if self.st.signoff != "lead":
+            return None
+        if not getattr(self.tasks, "enable_auto_amend", False) or not callable(getattr(self.tasks, "for_run_dir", None)):
+            return None
+        if self._is_provisional_amendment():
+            self.log("[machine] auto-amendment skipped: depth cap reached (already in a provisional amendment child)")
+            return None
+        if self._signed_by() is None:
+            self.log("[machine] auto-amendment skipped: parent sign-off no longer holds")
+            return None
+        if isinstance(self.st.budget_usd, (int, float)):
+            left_total = round(float(self.st.budget_usd) - float(self.st.spent_usd), 4)
+            if left_total < MIN_AMEND_CHILD_BUDGET_USD:
+                self.log(f"[machine] auto-amendment skipped: remaining budget ${left_total:.2f} < "
+                         f"${MIN_AMEND_CHILD_BUDGET_USD:.2f} floor")
+                return None
+
+        from lib.safe_io import read_nofollow, remove_nofollow, write_nofollow
+        from toolkit.spec import amend as AM
+
+        prev_paused = self.st.paused
+        led = FL.load(self.run_dir)
+        open_f = FL.open_findings(led)
+        target_set = set(map(str, finding_ids or []))
+        f_rows = [
+            {
+                "id": f.id, "severity": f.severity, "source": f.source, "kind": f.kind,
+                "claim": f.claim, "fix_requires": f.fix_requires,
+            }
+            for f in open_f
+            if (not target_set or f.id in target_set or f.blocking)
+        ]
+        snap = self._parent_snapshot()
+        packet = {
+            "trigger": trigger,
+            "round": self.st.round,
+            "finding_ids": list(finding_ids or []),
+            "open_findings": f_rows,
+            "parent_snapshot": snap,
+            "allow_cal_downgrade": bool(allow_cal_downgrade),
+            **({"rethink_request": req} if isinstance(req, dict) else {}),
+        }
+        fb: list[str] = []
+        for try_n in range(1, MAX_AMEND_DRAFT_TRIES + 1):
+            res = self._task(f"AMEND#{self._visit()}:try{try_n}", "draft_amendment",
+                             self.st.question, self.run_dir, packet, fb or None)
+            if res is None:
+                self.st.paused = prev_paused
+                save_state(self.run_dir, self.st)
+                return None
+            if not res.ok or not isinstance(res.output, dict):
+                fb.append(f"try {try_n} failed to return a JSON patch dict: {(res.note or '')[:240]}")
+                continue
+            raw_p = res.output
+            patch = {k: raw_p[k] for k in ("id", "reason", "spec", "dossier", "motivated_by") if k in raw_p}
+            patch.setdefault("id", f"auto_{trigger}_r{self.st.round}")
+            mb = patch.get("motivated_by")
+            mb_ids = ([str(x).strip() for x in (mb.get("findings") or []) if isinstance(x, str) and x.strip()]
+                      if isinstance(mb, dict) else [])
+            valid_ids = [x for x in mb_ids if x in led] or [str(x) for x in (finding_ids or []) if str(x) in led]
+            mb_reason = ((str(mb.get("reason") or "").strip() if isinstance(mb, dict) else "")
+                         or str(patch.get("reason") or "post-analysis amendment"))
+            patch["motivated_by"] = {"findings": valid_ids, "reason": mb_reason}
+            try:
+                rec = AM.amend(
+                    self.run_dir, patch=patch, signoff="lead",
+                    auto_policy=True, allow_cal_downgrade=allow_cal_downgrade,
+                    parent_snapshot=snap, log=lambda *_: None,
+                )
+            except AM.AmendError as e:
+                fb.append(f"try {try_n} refused by amend.py: {e}")
+                self.log(f"[machine] auto-amendment try {try_n}/{MAX_AMEND_DRAFT_TRIES} refused: {e}")
+                continue
+            except Exception as e:  # noqa: BLE001
+                fb.append(f"try {try_n} error ({type(e).__name__}): {e}")
+                continue
+            child = rec["child"]
+            # Refresh dossier record cleanly in child and skip redundant pre-SIGN spec review
+            remove_nofollow(child, "evidence/dossier_draft.json", missing_ok=True)
+            cst = load_state(child)
+            if cst is None:
+                fb.append(f"try {try_n}: child run_state.json missing after amend")
+                continue
+            cst.paused = None
+            cst.tries["pre_sign_reviews"] = MAX_PRE_SIGN_REVIEWS
+            if isinstance(self.st.budget_usd, (int, float)):
+                cst.budget_usd = round(max(0.0, float(self.st.budget_usd) - float(self.st.spent_usd)), 4)
+            cst.history.append({
+                "at": _now(), "provisional_amendment": rec.get("id"), "by": "lead",
+                "parent_run": self.run_dir, "trigger": trigger, "motivated_by": valid_ids,
+            })
+            save_state(child, cst)
+            try:
+                cmeta = json.loads(read_nofollow(child, "metadata.json")[0].decode("utf-8"))
+                if isinstance(cmeta, dict):
+                    cmeta["parent_spend_usd"] = round(float(self.st.spent_usd), 4)
+                    write_nofollow(child, "metadata.json", json.dumps(cmeta, indent=2).encode("utf-8"), atomic=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self.amended_child = child
+            self.st.paused = None
+            self._go(
+                "FINAL",
+                f"provisional post-analysis amendment {rec.get('id')} -> {os.path.basename(child)}",
+                AMENDED_PROVISIONAL,
+                extra={"amended_to": child},
+            )
+            self._write_meta(amended_to=child)
+            return "FINAL"
+        self.st.history.append({
+            "at": _now(), "state": self.st.state, "auto_amend_failed": True,
+            "trigger": trigger, "errors": fb[:6],
+        })
+        self.st.paused = prev_paused
+        save_state(self.run_dir, self.st)
+        return None
+
     def h_SPEC(self):
         if self.st.tries.get("spec_amendment") or spec_signed_once(self.run_dir):
             # F6 run 3 (gap 2): a rethink of a signed spec is the owner's amendment, never a redraft in this run (an
-            # amended spec cannot be re-signed in a signed run dir): the request, then a pause; the owner amends and
-            # relaunches with reuse
+            # amended spec cannot be re-signed in a signed run dir): the request, then a pause; in lead (auto) mode,
+            # attempt one bounded provisional amendment child run before pausing.
             req = rethink_request(self.run_dir, self.st.round, self.st.signoff)
             sha = _spec_signed_sha(self.run_dir)
             ev = "present" if sha not in (None, "unreadable") else ("unreadable" if sha else "missing")
@@ -1498,6 +1661,16 @@ class Machine(EngineBuildMixin):
             self.st.tries["spec_amendment"] = True     # honoured on resume, whatever a restored copy lost (#261 P1-2)
             self.st.paused, self.st.status = AWAITING_SPEC_AMENDMENT, None
             save_state(self.run_dir, self.st)
+            if self.st.signoff == "lead":
+                req_ids = [str(f["id"]) for f in (req.get("findings") or []) if isinstance(f, dict) and f.get("id")]
+                am_nxt = self._try_auto_amend(
+                    trigger="spec_rethink",
+                    finding_ids=req_ids,
+                    allow_cal_downgrade=bool(self.st.tries.get(CALIBRATION_REFUSED)),
+                    req=req,
+                )
+                if am_nxt is not None:
+                    return am_nxt
             self.log(f"[machine] SPEC rethink of a signed spec: nothing redrafted. Read {SPEC_RETHINK_REQUEST} "
                      f"({len(req['findings'])} finding(s)); amend the spec and relaunch with reuse")
             return "SPEC"
@@ -2365,6 +2538,29 @@ class Machine(EngineBuildMixin):
         # sign that waited on it finds the request closed (and refuses) instead of reporting an answer never applied
         with SS.locked(self.run_dir):
             nxt = self._owner_decision(SS)
+        # In lead (auto) mode, attempt one bounded post-ANALYZE provisional spec amendment (depth cap 1)
+        # when open critic HIGH findings blocked provisional acceptance, before falling back to pending draft.
+        if (nxt == "OWNER_DECISION"
+                and self.st.paused == "awaiting_scope_signoff"
+                and self.st.signoff == "lead"):
+            blocked_ids: list[str] = []
+            for h in reversed(self.st.history):
+                if isinstance(h, dict) and h.get("state") == "OWNER_DECISION" and h.get("lead_refused_provisional"):
+                    blocked_ids = [str(x) for x in h["lead_refused_provisional"] if x]
+                    break
+            if not blocked_ids:
+                try:
+                    req_d = json.load(open(os.path.join(self.run_dir, OWNER_REQUEST)))
+                    blocked_ids = [str(i.get("finding")) for i in (req_d.get("items") or [])
+                                   if isinstance(i, dict) and i.get("finding")]
+                except (OSError, ValueError):
+                    blocked_ids = []
+            if blocked_ids:
+                am_nxt = self._try_auto_amend(
+                    trigger="owner_decision", finding_ids=blocked_ids, allow_cal_downgrade=False
+                )
+                if am_nxt is not None:
+                    return am_nxt
         # Hand the owner a complete, claim-verified draft report stamped `pending` ("not yet decided by the
         # final gate") when --signoff lead pauses for owner review of open critic HIGH findings. Never writes
         # final_gate.json, never weakens _lead_may_accept, and never clears scope_signoff_request.json.
@@ -2902,7 +3098,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         or spec_has_engine_build(run_dir)
     )
 
-    def _run_once() -> str:
+    def _run_once() -> tuple[str, str | None]:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
                       engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
                       acquire_branches=acquire_branches)
@@ -2918,15 +3114,31 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 st.engine_build_cap_usd = new_cap
                 save_state(run_dir, st)
         _record_invocation(run_dir, budget_usd, st.budget_usd)
-        m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check)
+        m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check,
+                    amend_depth=_depth)
         m.reopen_interrupted_analysis()
-        return m.run()
+        return m.run(), m.amended_child
 
     if not need_lock:
-        return _run_once()
-    os.makedirs(run_dir, exist_ok=True)
-    with _run_lock(run_dir):
-        return _run_once()
+        status, child_dir = _run_once()
+    else:
+        os.makedirs(run_dir, exist_ok=True)
+        with _run_lock(run_dir):
+            status, child_dir = _run_once()
+
+    if (status == AMENDED_PROVISIONAL and child_dir and os.path.isdir(child_dir)
+            and _depth < MAX_AUTO_AMENDMENTS and callable(getattr(tasks, "for_run_dir", None))):
+        log(f"[machine] continuing provisional post-analysis amendment in {child_dir} "
+            f"(depth {_depth + 1}/{MAX_AUTO_AMENDMENTS})")
+        return run_v2(
+            question, child_dir, tasks.for_run_dir(child_dir),
+            max_rounds=max_rounds, signoff=signoff, budget_usd=None, log=log,
+            derive_unsandboxed=derive_unsandboxed, backend=backend,
+            cross_engine_check=cross_engine_check, _depth=_depth + 1,
+            engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
+            acquire="off", acquire_branches=acquire_branches,
+        )
+    return status
 
 
 def main(argv=None) -> int:

@@ -204,13 +204,16 @@ def load_patch(path, request) -> dict:
     import yaml
     src = (request or {}).get("patch") if request is not None else None
     if src is None:
-        if not path:
+        if isinstance(path, dict):
+            src = copy.deepcopy(path)
+        elif not path:
             raise AmendError("no patch: pass --patch (" + ("the request carries none" if request is not None
                                                           else "or --from-request") + ")")
-        try:
-            src = yaml.safe_load(open(path, encoding="utf-8"))
-        except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:
-            raise AmendError(f"{path}: {e}") from None
+        else:
+            try:
+                src = yaml.safe_load(open(path, encoding="utf-8"))
+            except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:
+                raise AmendError(f"{path}: {e}") from None
     elif path:
         raise AmendError("the request carries a patch: pass --patch or --from-request's patch, not both")
     if not isinstance(src, dict) or set(src) - {"id", "reason", "spec", "dossier", "motivated_by"}:
@@ -222,6 +225,80 @@ def load_patch(path, request) -> dict:
     if not src.get("spec") and not src.get("dossier"):
         raise AmendError("a patch needs spec or dossier operations")
     return src
+
+
+_EMPIRICAL_CAL_METHODS = ("likelihood", "posterior", "emulator_inversion")
+
+
+def check_auto_amendment_policy(spec0: dict, spec1: dict, ops: list | None,
+                                *, allow_cal_downgrade: bool = False) -> list[str]:
+    """Deterministic anti-p-hacking guardrails for autonomous post-analysis lead amendments.
+
+    Allowed: fixing critic-flagged modeling/economic bugs, adding missing costs/comparators/decision tests,
+    or reparameterizing/widening calibration priors.
+    Forbidden: changing question/decision_maker, dropping empirical calibration or holdouts, deleting existing
+    validation/trials/decision_tests, widening existing trial acceptance bands, or deleting comparators.
+    """
+    probs: list[str] = []
+    if not isinstance(spec0, dict) or not isinstance(spec1, dict):
+        return ["spec must be a mapping"]
+    for fld in ("question", "decision_maker"):
+        if spec0.get(fld) != spec1.get(fld):
+            probs.append(f"auto-amendment may not alter `{fld}`")
+    for op in ops or []:
+        if not isinstance(op, dict) or "remove" not in op:
+            continue
+        p = str(op["remove"] or "")
+        if (p == "validation" or p.startswith("validation.")
+                or p == "engine.build.trials" or p.startswith("engine.build.trials.")
+                or p.startswith("engine.build.trials[")
+                or p == "analysis.decision_tests" or p.startswith("analysis.decision_tests.")
+                or p.startswith("analysis.decision_tests[")):
+            probs.append(f"auto-amendment may not remove `{p}` (validation, trials, and decision tests are additive/corrective only)")
+    cal0 = spec0.get("calibration") if isinstance(spec0.get("calibration"), dict) else {}
+    cal1 = spec1.get("calibration") if isinstance(spec1.get("calibration"), dict) else {}
+    m0, m1 = str(cal0.get("method") or "none"), str(cal1.get("method") or "none")
+    if m0 in _EMPIRICAL_CAL_METHODS:
+        if m1 == "none" and not allow_cal_downgrade:
+            probs.append(f"auto-amendment may not downgrade empirical calibration (`{m0}` -> `none`)")
+        t0 = cal0.get("targets") if isinstance(cal0.get("targets"), dict) else {}
+        t1 = cal1.get("targets") if isinstance(cal1.get("targets"), dict) else {}
+        if m1 != "none":
+            if t0.get("csv") and not t1.get("csv"):
+                probs.append("auto-amendment may not drop `calibration.targets.csv`")
+            if t0.get("holdout_csv") and not t1.get("holdout_csv"):
+                probs.append("auto-amendment may not drop `calibration.targets.holdout_csv`")
+    eb0 = (spec0.get("engine") or {}).get("build") if isinstance(spec0.get("engine"), dict) else None
+    eb1 = (spec1.get("engine") or {}).get("build") if isinstance(spec1.get("engine"), dict) else None
+    if isinstance(eb0, dict) and isinstance(eb0.get("trials"), list):
+        tr0 = {str(t.get("id")): t for t in eb0["trials"] if isinstance(t, dict) and t.get("id") is not None}
+        tr1 = ({str(t.get("id")): t for t in (eb1.get("trials") or []) if isinstance(t, dict) and t.get("id") is not None}
+               if isinstance(eb1, dict) and isinstance(eb1.get("trials"), list) else {})
+        for tid, old_t in tr0.items():
+            if tid not in tr1:
+                probs.append(f"auto-amendment may not drop existing trial benchmark `{tid}`")
+                continue
+            b0, b1 = old_t.get("band"), tr1[tid].get("band")
+            if (isinstance(b0, list) and len(b0) == 2 and all(isinstance(x, (int, float)) for x in b0)
+                    and isinstance(b1, list) and len(b1) == 2 and all(isinstance(x, (int, float)) for x in b1)):
+                if float(b1[0]) < float(b0[0]) - 1e-12 or float(b1[1]) > float(b0[1]) + 1e-12:
+                    probs.append(f"auto-amendment may not widen trial `{tid}` acceptance band ({b0} -> {b1})")
+    opt0 = spec0.get("options") if isinstance(spec0.get("options"), dict) else {}
+    opt1 = spec1.get("options") if isinstance(spec1.get("options"), dict) else {}
+    if isinstance(opt0.get("packages"), dict):
+        p0_keys = set(opt0["packages"])
+        p1_keys = set(opt1["packages"]) if isinstance(opt1.get("packages"), dict) else set()
+        dropped = sorted(p0_keys - p1_keys)
+        if dropped:
+            probs.append(f"auto-amendment may not drop existing option package(s): {dropped}")
+    ce0 = spec0.get("cost_effectiveness") if isinstance(spec0.get("cost_effectiveness"), dict) else {}
+    ce1 = spec1.get("cost_effectiveness") if isinstance(spec1.get("cost_effectiveness"), dict) else {}
+    if isinstance(ce0.get("comparators"), list):
+        c1_set = set(ce1.get("comparators") or []) if isinstance(ce1.get("comparators"), list) else set()
+        dropped_c = [c for c in ce0["comparators"] if c not in c1_set]
+        if dropped_c:
+            probs.append(f"auto-amendment may not drop existing cost_effectiveness comparator(s): {dropped_c}")
+    return probs
 
 
 # ------------------------------------------------------------------ why: the parent's findings
@@ -505,7 +582,9 @@ def _file_sha(d: str, rel: str) -> str:
     return _sha(open(os.path.join(d, rel), "rb").read()) if os.path.isfile(os.path.join(d, rel)) else "none"
 
 
-def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=ROOT, log=print) -> dict:
+def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=ROOT, log=print,
+          *, auto_policy: bool = False, allow_cal_downgrade: bool = False,
+          parent_snapshot: dict | None = None) -> dict:
     """Make the child run (module docstring) and return its amendment record. AmendError: refused, no child."""
     import yaml
     from lib import pipeline_id
@@ -521,6 +600,11 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     _no_aliases(spec_bytes, SPEC)
     spec0 = yaml.safe_load(spec_bytes.decode("utf-8")) or {}
     spec1, changes = apply_ops(spec0, p["spec"], SPEC) if p.get("spec") else (spec0, [])
+    if auto_policy:
+        pol_errs = check_auto_amendment_policy(spec0, spec1, p.get("spec") or [],
+                                               allow_cal_downgrade=allow_cal_downgrade)
+        if pol_errs:
+            raise AmendError("auto-amendment policy refused: " + "; ".join(pol_errs))
     drel = ED.dossier_reference(spec1)
     dossier = None
     if p.get("dossier"):
@@ -569,6 +653,10 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
             errs, cands = _pre_sign(stage, st.get("derived_inputs"))
         if errs:
             raise AmendError("the amended spec does not validate: " + "; ".join(map(str, errs[:10])))
+        if auto_policy:
+            sig0 = SO.check_signable(stage, mode)
+            if not sig0.get("ok"):
+                raise AmendError(f"amended spec is not signable by {mode}: {sig0.get('error') or sig0.get('status')}")
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -627,7 +715,7 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
            "derivations_sha256": expect["expect_derivations_sha256"], "spec_critique": _critique(child, spec1),
            "signable": SO.check_signable(child, mode, **expect),
            "reuse": reuse(child, os.path.join(child, SPEC)), "code_pin": pin, "signoff": mode, "commands": commands,
-           "motivated_by": why}
+           "motivated_by": why, **({"parent_snapshot": parent_snapshot} if isinstance(parent_snapshot, dict) and parent_snapshot else {})}
     rec["run_state"] = cst
     write_nofollow(child, RECORD, json.dumps(rec, indent=1, default=str).encode(), atomic=True)
     if rec["signable"]["ok"]:      # last, and only when it would sign: otherwise nothing can resume the child
@@ -999,6 +1087,34 @@ def _self_test() -> int:
            f"AM_FINISH after resolving the condition the child gets its sign command and run state ({rec5['signable']})")
         shutil.rmtree(c4)
         shutil.rmtree(c2)
+        # AP1-AP2: deterministic anti-p-hacking policy for autonomous post-analysis lead amendments
+        sp_base = {
+            "question": "Q?", "decision_maker": "DM",
+            "calibration": {"method": "posterior", "targets": {"csv": "tr.csv", "holdout_csv": "ho.csv"}},
+            "engine": {"build": {"id": "e1", "trials": [{"id": "TR1", "band": [0.55, 0.72]}]}},
+            "options": {"packages": {"none": [], "a": ["a"]}},
+            "cost_effectiveness": {"comparators": ["none", "a"]},
+            "analysis": {"decision_tests": [{"id": "DT1", "type": "envelope", "values": [100, 200]}]},
+        }
+        sp_bad = copy.deepcopy(sp_base)
+        sp_bad["question"] = "Other?"
+        sp_bad["calibration"]["method"] = "none"
+        sp_bad["engine"]["build"]["trials"][0]["band"] = [0.40, 0.85]
+        sp_bad["options"]["packages"] = {"none": []}
+        sp_bad["cost_effectiveness"]["comparators"] = ["none"]
+        bad_pol = check_auto_amendment_policy(
+            sp_base, sp_bad, [{"remove": "analysis.decision_tests[id=DT1]"}], allow_cal_downgrade=False
+        )
+        ok(len(bad_pol) >= 5 and any("downgrade" in x for x in bad_pol) and any("widen" in x for x in bad_pol)
+           and any("decision_tests" in x for x in bad_pol) and any("package" in x for x in bad_pol),
+           f"AP1 auto-amendment policy refuses question change, cal downgrade, trial band widening, test removal, and comparator drop ({len(bad_pol)} errors)")
+        sp_ok = copy.deepcopy(sp_base)
+        sp_ok["options"]["packages"]["b"] = ["b"]
+        sp_ok["analysis"]["decision_tests"].append({"id": "DT2", "type": "envelope", "values": [50, 300]})
+        ok_pol = check_auto_amendment_policy(
+            sp_base, sp_ok, [{"add": "analysis.decision_tests", "value": {"id": "DT2"}}], allow_cal_downgrade=False
+        )
+        ok(ok_pol == [], f"AP2 auto-amendment policy allows additive comparators and decision tests ({ok_pol})")
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1
