@@ -28,6 +28,9 @@ from toolkit.spec import cea as CEASPEC  # noqa: E402
 
 PRODUCER = "toolkit/analysis/cea.py"
 THRESHOLDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "thresholds.yaml")
+EXPECTED_KINDS = ("engine", "batch", "calibration", "uncertainty", "cost_effectiveness",
+                  "decision_tests", "figures", "claims")
+EXPECTED_ROLES = ("uncertainty_report", "claims_spec", "claims_ledger", "results")
 
 
 def load_thresholds() -> dict:
@@ -1359,6 +1362,318 @@ def results_lines(cea_data: dict, spec) -> list[str]:
     return L
 
 
+def headline(run_dir: str) -> dict:
+    """Headline numbers for a standalone cost_effectiveness run (impact ledger before/after a fix)."""
+    from toolkit.analysis.artifacts import read
+    d = read(run_dir, "analysis/cost_effectiveness.yaml")["data"]
+    hl = d.get("headline") or {}
+    out = {
+        "cea_chosen": hl.get("chosen"),
+        "cea_status": hl.get("status"),
+        "cea_delta_cost": float(hl["delta_cost"]) if hl.get("delta_cost") is not None else None,
+        "cea_delta_health": float(hl["delta_health"]) if hl.get("delta_health") is not None else None,
+    }
+    if hl.get("icer") is not None:
+        out["cea_icer"] = float(hl["icer"])
+    return out
+
+
+def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir: str, S) -> list[dict]:
+    """Execute spec-declared `analysis.decision_tests` (`parameter_value`, `cost_items`) on standalone CEA
+    strategies, writing harness-produced result YAMLs under `models/decision_tests/`."""
+    from toolkit.analysis.artifacts import _safe_io, plain
+    raw_tests = ((A.spec.raw.get("analysis") or {}).get("decision_tests") or [])
+    if not raw_tests:
+        return []
+    ce = A.spec.raw["cost_effectiveness"]
+    first_p = ce["perspectives"][0]
+    ref = ce["reference"]
+    thresholds = list(ce["thresholds"])
+    units = [A.by_id[i] for i in A.ids]
+    evs0, prog0 = extract_events_and_prog_costs(A, out0)
+    base_ce = compose_perspective_totals(A.spec, units, evs0, prog0, life_table=life_table)[first_p]["strategies_ce"]
+    base_chosen = {
+        str(t["id"]): nmb_choice(base_ce, float(t["lambda"] if "lambda" in t else t["usd_per_unit"]),
+                                 reference=ref)["chosen"]
+        for t in thresholds
+    }
+
+    def _eval_choices(ce_map: Mapping[str, tuple[float, float]]) -> tuple[dict[str, str], bool]:
+        ch_map: dict[str, str] = {}
+        diff = False
+        for t in thresholds:
+            t_id = str(t["id"])
+            lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+            ch = nmb_choice(ce_map, lam, reference=ref)["chosen"]
+            ch_map[t_id] = ch
+            if ch != base_chosen[t_id]:
+                diff = True
+        return ch_map, diff
+
+    out_rows: list[dict] = []
+    for dt in raw_tests:
+        if not isinstance(dt, Mapping):
+            continue
+        tid = str(dt.get("id") or "")
+        ttype = str(dt.get("type") or "")
+        stmt = str(dt.get("text") or tid)
+        safe_id = _cid(tid) or "dt"
+        rel = f"models/decision_tests/{safe_id}.yaml"
+
+        if ttype == "parameter_value":
+            pname = str(dt.get("parameter") or "")
+            vals = list(dt.get("values") or [])
+            if not pname or not vals:
+                out_rows.append({"test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
+                                 "can_move_plan": False, "statement": f"{stmt} (missing parameter or values)",
+                                 "decision_changes": False})
+                continue
+            rows_v = []
+            changed_any = False
+            for val in vals:
+                theta_v = dict(A.theta0, **{pname: float(val)})
+                out_v, _, _ = A.evaluate(theta_v, z0)
+                evs_v, prog_v = extract_events_and_prog_costs(A, out_v)
+                ce_v = compose_perspective_totals(A.spec, units, evs_v, prog_v, life_table=life_table)[first_p]["strategies_ce"]
+                ch_map, diff = _eval_choices(ce_v)
+                changed_any = changed_any or diff
+                rows_v.append({"value": float(val), "chosen_by_threshold": ch_map, "changed": diff})
+            doc = {
+                "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "varied": {"parameter": pname, "values": [float(v) for v in vals]},
+                "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
+                "baseline_chosen": base_chosen, "decision_changes": bool(changed_any), "results": rows_v,
+            }
+            _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
+            S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
+            out_rows.append({
+                "test_id": tid, "path": rel, "status": "ok",
+                "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
+                "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+            })
+        elif ttype == "cost_items":
+            mults = {str(k): float(v) for k, v in (dt.get("multipliers") or {}).items()}
+            if not mults:
+                out_rows.append({"test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
+                                 "can_move_plan": False, "statement": f"{stmt} (missing multipliers)",
+                                 "decision_changes": False})
+                continue
+            ce_m = compose_perspective_totals(
+                A.spec, units, evs0, prog0, life_table=life_table, cost_mult=mults,
+            )[first_p]["strategies_ce"]
+            ch_map, diff = _eval_choices(ce_m)
+            doc = {
+                "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "varied": {"cost_item_multipliers": mults},
+                "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
+                "baseline_chosen": base_chosen, "decision_changes": bool(diff),
+                "results": [{"multipliers": mults, "chosen_by_threshold": ch_map, "changed": diff}],
+            }
+            _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
+            S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
+            out_rows.append({
+                "test_id": tid, "path": rel, "status": "ok",
+                "verdict": "CHANGES_PLAN" if diff else "NO_CHANGE",
+                "can_move_plan": True, "statement": stmt, "decision_changes": bool(diff),
+            })
+        else:
+            out_rows.append({
+                "test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
+                "can_move_plan": False,
+                "statement": f"{stmt} (standalone cost_effectiveness does not run allocation test type {ttype!r})",
+                "decision_changes": False,
+            })
+    return out_rows
+
+
+def run_standalone(
+    run_dir: str,
+    spec,
+    S,
+    eng,
+    arts: dict,
+    data_in: list,
+    eng_files: list,
+    A,
+    out0: Mapping,
+    cost0: Mapping,
+    z0: Mapping,
+    cal: dict,
+    events0: list,
+    *,
+    draws=None,
+    log=print,
+    t0: float | None = None,
+    anchor=None,
+) -> dict:
+    """Standalone `deliverable.kind: cost_effectiveness` path of `toolkit/analysis/run.py`:
+    evaluates CEA point & probabilistic uncertainty draws (no envelope/ILP solve), spec decision tests,
+    CEA figures, claims ledger, results.md, and finalizes the manifest."""
+    import time
+    from toolkit.analysis import claims as CL, figures as FG, uncertainty as UQ
+    from toolkit.analysis.artifacts import _safe_io
+    from toolkit.analysis.core import AnalysisBlocked, q as _q
+    from toolkit.spec import priors as PRI
+
+    t0 = time.time() if t0 is None else t0
+    ce = spec.raw["cost_effectiveness"]
+    ce_strats = list(ce["strategies"])
+    first_p = ce["perspectives"][0]
+    ref = ce["reference"]
+
+    # Guard point evaluation against model corrections bearing on any CEA strategy
+    pt_hits = [e for e in events0 if e.get("package") in ("*", *ce_strats)]
+    if pt_hits:
+        raise AnalysisBlocked("point strategies", pt_hits)
+
+    # Uncertainty draws (no allocation ILP solve)
+    ccol = Collector(A)
+    scope = spec.uncertainty_scope()
+    pre = UQ.evaluate_draws(A, draws)
+    nd, sd, D = pre["draws"], pre["seed"], pre["drawer"]
+    outs_u: list[dict] = []
+    samples: dict[str, list] = {}
+    corr_any = 0
+    clamped_draws = []
+    for d, r in enumerate(pre["rows"]):
+        if r["clamped"]:
+            clamped_draws.append({"draw": d, "units": len(r["clamped"]), "examples": r["clamped"][:5]})
+        corr_any += bool(r["events"])
+        draw_hits = [e for e in r["events"] if e.get("package") in ("*", *ce_strats)]
+        if draw_hits:
+            raise AnalysisBlocked(f"uncertainty draw {d}", draw_hits)
+        ccol.add(r["out"], r["events"], r["cost"], r["sampled"])
+        c_ref = ccol.costs[first_p][ref][-1]
+        e_ref = ccol.health[first_p][ref][-1]
+        row_u: dict[str, float] = {}
+        for s in ce_strats:
+            if s != ref:
+                row_u[f"{s}_delta_cost"] = ccol.costs[first_p][s][-1] - c_ref
+                row_u[f"{s}_delta_health"] = ccol.health[first_p][s][-1] - e_ref
+        outs_u.append(row_u)
+        for k, v in (r["sampled"] or {}).items():
+            samples.setdefault(k, []).append(v)
+
+    plan_ = PRI.plan(spec)
+    plan_["emulator_error"] = (getattr(A.model, "accuracy", {}) or {}).get("error_model") if "emulator" in D.src else None
+    unc_data = {
+        "draws": nd,
+        "seed": sd,
+        "covers": scope["covers"],
+        "excludes": scope["excludes"],
+        "label": scope["label"],
+        "interval": scope["interval"],
+        "fixed_plan": {"not_applicable": "cost_effectiveness deliverable: no allocation plan"},
+        "calibration_clamped": {"draws": len(clamped_draws), "max_units": max((c["units"] for c in clamped_draws), default=0),
+                                "per_draw": clamped_draws},
+        "model_corrections": {"draws_with_corrections": corr_any, "draws_with_corrections_on_plan": 0},
+        "draw_plan": plan_,
+        "prior_dominated": sorted(set(plan_["prior_dominated"]) | set((A.lik or {}).get("prior_dominated") or [])),
+    }
+    arts["uncertainty"] = S.write("uncertainty", unc_data, UQ.PRODUCER, [arts["calibration"]] + eng_files)
+    agg = UQ.summarise_outputs(outs_u, samples, nd, level=scope["level"], summary=_q)
+    rep = {
+        "producer": UQ.PRODUCER, "produced_by": "harness", "n_draws": nd, "n_draws_requested": nd,
+        "n_successful": nd - len(agg["errors"]), "n_failed": len(agg["errors"]), "seed": sd,
+        "interval_label": scope["label"], "interval": scope["interval"], "covers": scope["covers"],
+        "excludes": scope["excludes"], "degenerate_outputs": agg["degenerate_outputs"],
+        "sampler_varied_parameters": len(agg["varied_params"]), "scalar_outputs": agg["scalar_outputs"],
+        "categorical_outputs": agg["categorical_outputs"], "parameter_samples": agg["parameter_samples"],
+        "backend": "local",
+        "sources_drawn": [x["kind"] for x in plan_["sources"] if x["status"] == "drawn"],
+        "sources_not_drawn": [{k: x[k] for k in ("kind", "status", "reason") if k in x} for x in plan_["sources"]
+                              if x["status"] != "drawn"],
+        "parameters_drawn": [{k: x.get(k) for k in ("name", "source_kind", "dist", "range", "source")}
+                             for x in plan_["drawn"]],
+        "parameters_fixed": [{k: x.get(k) for k in ("name", "kind", "value", "reason")} for x in plan_["fixed"]
+                             if x["status"] == "fixed"],
+        "not_exposed": plan_["not_exposed"], "emulator_error": plan_["emulator_error"],
+    }
+    S.deliverable(UQ.write_report(run_dir, rep), UQ.PRODUCER, "uncertainty_report")
+    log(f"UQ (cost_effectiveness): {nd} draws ({scope['label']})")
+
+    # Point + probabilistic CEA
+    cea_res = run_cea(A, out0, cost0, collector=ccol, plan=None, uq_level=scope["level"])
+    cea_in = [arts["calibration"], arts["uncertainty"]]
+    lt_p = ((spec.raw.get("cost_effectiveness") or {}).get("health_measure") or {}).get("life_table")
+    lt_csv = lt_p.get("csv") if isinstance(lt_p, dict) else (lt_p if isinstance(lt_p, str) else None)
+    if isinstance(lt_csv, str) and lt_csv:
+        cea_in.append(spec.resolve(lt_csv))
+    arts["cost_effectiveness"] = S.write("cost_effectiveness", cea_res, PRODUCER, cea_in)
+    log(f"cost_effectiveness: perspectives={list(cea_res['perspectives'])}, headline={cea_res['headline']['chosen']}")
+
+    # Spec-declared decision tests on CEA strategies
+    dts = _run_spec_decision_tests(A, z0, out0, ccol.life_table, run_dir, S)
+    arts["decision_tests"] = S.write("decision_tests", {"tests": dts}, PRODUCER, [arts["cost_effectiveness"]] + eng_files)
+
+    # Figures
+    rend = FG.render(run_dir)
+    figs = rend["figures"]
+    arts["figures"] = S.write("figures", {"figures": figs, "not_produced": rend["not_produced"],
+                                          "tiers": rend["tiers"], "groups": rend["groups"],
+                                          "overviews": rend.get("overviews") or {}}, FG.PRODUCER,
+                              sorted({s for f in figs for s in f["sources"]}))
+    for fgd in figs:
+        S.deliverable(os.path.join(run_dir, fgd["path"]), FG.PRODUCER, "figure")
+
+    # Claims ledger + results.md
+    cl_list = [CL._c("uq.draws", "count", arts["uncertainty"], "data.draws", "draws")]
+    cl_list += claims(CL._c, arts["cost_effectiveness"], cea_res, spec, uq_interval=scope["interval"])
+    for j, drow in enumerate(dts):
+        cl_list.append(CL._c(f"dt.{_cid(drow['test_id'])}.verdict", "label", arts["decision_tests"],
+                             f"data.tests[{j}].verdict"))
+    for r_sv in CL._spec_rows(A, claimable=True):
+        n_sv, f_sv = r_sv["name"], f"data.spec_values.{r_sv['name']}"
+        cl_list.append(CL._c(f"spec_value.{n_sv}.value", "scalar", arts["engine"], f"{f_sv}.value", r_sv["units"]))
+        cl_list.append(CL._c(f"spec_value.{n_sv}.card_value", "scalar", arts["engine"], f"{f_sv}.card_value", r_sv["units"]))
+
+    _safe_io().write_nofollow(
+        run_dir, CL.SPEC_REL.replace(os.sep, "/"),
+        yaml.safe_dump({"producer": PRODUCER, "produced_by": "harness", "claims": cl_list}, sort_keys=False, width=120).encode("utf-8"),
+        atomic=True,
+    )
+    B, R = CL._scripts()
+    doc, errs = B.write(run_dir)
+    if errs or doc is None:
+        raise RuntimeError(f"claims ledger: {errs}")
+    if doc.get("unresolved"):
+        raise RuntimeError(f"claims ledger: unresolved harness claims {doc['unresolved'][:3]}")
+    loaded_claims = R.load_claims(os.path.join(run_dir, "models", "claims_ledger.yaml"))
+    md_lines = [
+        "# Results (Cost-Effectiveness Analysis)",
+        "",
+        f"Uncertainty draws: [CLAIM:uq.draws] ({scope['label']}).",
+        *results_lines(cea_res, spec),
+    ]
+    if dts:
+        md_lines += ["", "## Decision tests", "", "| Test | Verdict | Statement |", "|---|---|---|"]
+        for drow in dts:
+            md_lines.append(f"| {drow['test_id']} | [CLAIM:dt.{_cid(drow['test_id'])}.verdict] | {drow['statement']} |")
+        md_lines.append("")
+    rendered, unresolved = R.render_text("\n".join(md_lines) + "\n", loaded_claims)
+    if unresolved:
+        raise RuntimeError(f"results.md: unresolved claims {unresolved}")
+    _safe_io().write_nofollow(run_dir, "results.md", rendered.encode("utf-8"), atomic=True)
+    c_rec = {"n_claims": len(loaded_claims), "unresolved": doc.get("unresolved") or [],
+             "ledger": "models/claims_ledger.yaml", "spec": CL.SPEC_REL, "results": "results.md"}
+    arts["claims"] = S.write("claims", c_rec, PRODUCER,
+                             [arts["cost_effectiveness"], arts["uncertainty"], arts["decision_tests"], arts["calibration"]])
+    for rel_c, role_c in ((c_rec["spec"], "claims_spec"), (c_rec["ledger"], "claims_ledger"), (c_rec["results"], "results")):
+        S.deliverable(os.path.join(run_dir, rel_c), PRODUCER, role_c)
+
+    S.manifest["wall_s"] = round(time.time() - t0, 1)
+    S.manifest["deliverable_kind"] = "cost_effectiveness"
+    S.manifest["expected"] = {
+        "kinds": list(EXPECTED_KINDS) + (["emulator"] if A.model.kind == "emulator" else [])
+        + (["burden_anchor"] if anchor else []),
+        "roles": list(EXPECTED_ROLES),
+        "decision_tests": {x["test_id"]: x["path"] for x in dts if x.get("path")},
+    }
+    S.finalize("complete")
+    return {"artifacts": arts, "cost_effectiveness": cea_res, "uncertainty": unc_data,
+            "decision_tests": dts, "calibration": cal, "wall_s": S.manifest["wall_s"]}
+
+
 # --------------------------------------------------------------------------- Self-test (CE1-CE4, CE6-CE13, CE15)
 def _self_test() -> int:
     fails: list[str] = []
@@ -1629,6 +1944,40 @@ def _self_test() -> int:
            and addon14["plan_vs_reference"]["delta_health"] > 0.0
            and "budget_dual" in addon14["implied_price_note"],
            f"CE14 allocation add-on: 4 per-unit frontiers, no-envelope ILP == per-unit NMB argmax ({ne_choice}), plan vs ref delta_E={addon14['plan_vs_reference']['delta_health']:.2f}")
+
+    # CE_STANDALONE_E2E: standalone deliverable.kind: cost_effectiveness runs through api.pipeline_steps,
+    # toolkit/analysis/run.py, contract.gate_findings (0 findings), and api.headline cleanly.
+    from toolkit.analysis import api as API, contract as CT, run as ARUN
+    with tempfile.TemporaryDirectory() as d_st:
+        raw_st = CEASPEC.toy_cea_spec(d_st, standalone=True)
+        raw_st["uncertainty"] = {
+            "draws": 8, "seed": 11,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy standalone test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "toy standalone test"},
+            ],
+        }
+        raw_st["analysis"]["decision_tests"] = [
+            {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a", "values": [0.1, 0.9],
+             "text": "Does varying eff_a change the optimal strategy?"},
+        ]
+        sp_path = os.path.join(d_st, "decision_spec.yaml")
+        with open(sp_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw_st, f, sort_keys=False)
+        steps_st = API.pipeline_steps(sp_path, d_st)
+        r_st = ARUN.run(d_st, "decision_spec.yaml", draws=8, unsigned=True, log=lambda *_: None)
+        gf_st = [f for f in CT.gate_findings(d_st) if f.get("kind") != "analysis_contract_unsigned"]
+        hl_st = API.headline(d_st)
+        ok(steps_st and steps_st[0]["outputs"] == ["analysis/manifest.json", "results.md"]
+           and "cost_effectiveness" in r_st and not gf_st
+           and os.path.isfile(os.path.join(d_st, "results.md"))
+           and os.path.isfile(os.path.join(d_st, "models", "decision_tests", "dt_eff_a.yaml"))
+           and hl_st.get("cea_chosen") in ("none", "pkg_a", "pkg_b"),
+           f"CE_STANDALONE_E2E standalone CEA runs end-to-end through api/run/contract with 0 findings "
+           f"(outs={steps_st[0]['outputs']}, gf={gf_st}, hl={hl_st})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

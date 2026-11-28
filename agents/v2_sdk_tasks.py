@@ -125,6 +125,9 @@ following `toolkit/engines/built/requested.py`. Built engines implement `describ
 (or `susceptible`) in `request.outputs.per_capita` so the harness reads per-group shares from `Outcomes.per_capita`.
 Under `engine.build`, every active component value used by `options.engine_map` must be covered by a
 `request.trials` entry (or an explicit `engine_departures` entry with a decision test) for admission check A8.
+Each `request.trials` entry's published band is evaluated at your declared default parameter values in A8, so
+ensure declared defaults are numerically consistent with every declared trial band (or declare an explicit
+`engine_departures` entry with a decision test when intentionally holding a different base-case value).
 In `engine.build.mechanisms`, state unambiguously what each declared `outputs.per_capita` output equals on
 every declared `age_groups` entry and how `horizon.window` length (`stop - start`) is applied, so an
 independent A11 reference implementation agrees on every `(output, age_group)` cell. Quote ISO `decision_date` values (e.g. `"2026-01-01"`) or write an integer year. The harness has copied the question's input files into data/inputs/ (same

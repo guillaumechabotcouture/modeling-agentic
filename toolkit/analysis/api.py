@@ -97,10 +97,15 @@ def pipeline_steps(spec_path: str, run_dir: str) -> list[dict]:
     gi = ((spec.raw.get("dynamics") or {}).get("generation_interval") or {}).get("csv")
     if gi:                                  # an estimates spec's cited generation interval (Codex r1-9)
         deps.append(os.path.relpath(spec.resolve(gi), run_dir))
+    lt_p = ((spec.raw.get("cost_effectiveness") or {}).get("health_measure") or {}).get("life_table")
+    lt_csv = lt_p.get("csv") if isinstance(lt_p, dict) else (lt_p if isinstance(lt_p, str) else None)
+    if isinstance(lt_csv, str) and lt_csv:
+        deps.append(os.path.relpath(spec.resolve(lt_csv), run_dir))
     # uncertainty_report.yaml and models/claims_ledger.yaml are written too, but S1 reserves them for their
     # registered producers (agents/enforcement.py); the manifest (and the contract checks) track them instead.
-    from toolkit.spec import estimates as ES
-    outs = ["analysis/manifest.json"] + ([] if ES.is_estimates(spec.raw) else [spec["deliverable"]["allocation_file"]]) \
+    from toolkit.spec import cea as CEASPEC, estimates as ES
+    no_alloc = ES.is_estimates(spec.raw) or CEASPEC.is_cea(spec.raw)
+    outs = ["analysis/manifest.json"] + ([] if no_alloc else [spec["deliverable"]["allocation_file"]]) \
         + ["results.md"]
     step = {"id": "analyze", "cmd": f"{sys.executable} {os.path.join(ROOT, 'toolkit', 'analysis', 'run.py')} {run_dir} "
                                     f"--spec {os.path.relpath(spec_path, run_dir)}",
@@ -115,6 +120,10 @@ def headline(run_dir: str) -> dict:
             os.path.join(run_dir, "analysis", "point.yaml")):
         from toolkit.analysis import estimates as ES       # an estimates deliverable: its outputs
         return ES.headline(run_dir)
+    if os.path.exists(os.path.join(run_dir, "analysis", "cost_effectiveness.yaml")) and not os.path.exists(
+            os.path.join(run_dir, "analysis", "point.yaml")):
+        from toolkit.analysis import cea as CEA            # a standalone cost_effectiveness deliverable
+        return CEA.headline(run_dir)
     p = read(run_dir, "analysis/point.yaml")["data"]
     u = read(run_dir, "analysis/uncertainty.yaml")["data"]
     o = next(iter(p["averted"]))

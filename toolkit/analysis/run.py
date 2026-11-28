@@ -328,6 +328,13 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
         log("burden anchor: " + ", ".join(f"{r['id']} x{r['factor']:.3g}" for r in anc["rows"]))
     events0 = list(A.last_events)
     A.point_events = events0       # the point tables' corrections, which decision tests on them guard (#246)
+    from toolkit.spec import cea as CEASPEC
+    if CEASPEC.is_cea(spec.raw):   # standalone cost_effectiveness deliverable (no envelope or allocation file)
+        from toolkit.analysis import cea as CEA
+        return CEA.run_standalone(
+            run_dir, spec, S, eng, arts, data_in, eng_files, A, out0, cost0, z0, cal, events0,
+            draws=draws, log=log, t0=t0, anchor=anc,
+        )
     from toolkit.alloc import costs as acosts
     floors0 = acosts.floor_report(A.last_cost_floors, A.alloc)     # F6 S1-3: reported, never read as a real cost
     sol = A.solve(ben0, cost0)
@@ -713,6 +720,10 @@ def main(argv=None) -> int:
     R = run(a.run_dir, a.spec, a.draws, a.unsigned)
     if "estimates" in R:                  # deliverable kind estimates: its outputs (toolkit/analysis/estimates.py)
         print(json.dumps({"outputs": R["estimates"]["outputs"], "decision": R["estimates"]["decision"],
+                          "label": R["uncertainty"]["label"], "wall_s": R["wall_s"]}, indent=1, default=float))
+        return 0
+    if "cost_effectiveness" in R and "point" not in R:
+        print(json.dumps({"cost_effectiveness": R["cost_effectiveness"].get("headline") or {},
                           "label": R["uncertainty"]["label"], "wall_s": R["wall_s"]}, indent=1, default=float))
         return 0
     print(json.dumps({"point": {k: R["point"][k] for k in ("averted", "cost_allocated", "mix")},
