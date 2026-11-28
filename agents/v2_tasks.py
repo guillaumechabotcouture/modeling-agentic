@@ -47,6 +47,7 @@ class Tasks(Protocol):
     def draft_spec(self, question: str, run_dir: str, feedback: list[str] | None) -> TaskResult: ...
     def sign_spec(self, run_dir: str) -> TaskResult: ...
     def draft_evidence(self, run_dir: str, rel: str, required: dict, feedback: list) -> TaskResult: ...
+    def review_spec(self, question: str, run_dir: str, critique_findings: list[dict] | None = None) -> TaskResult: ...
     def pick_engine(self, spec: dict, eligible: list[dict], rethink: dict | None = None) -> TaskResult: ...
     def build_engine(self, run_dir: str, packet: dict, engine_id: str) -> TaskResult: ...
     def critique_engine(self, run_dir: str, round_n: int, feedback: list | None = None) -> TaskResult: ...
@@ -105,6 +106,28 @@ class StubTasks:
         self.calls: list[str] = []
         self.allowances: list = []
         self._crashes = dict(self.s.get("crash") or {})
+        self._spec_review_idx = 0
+
+    @property
+    def enable_spec_review(self) -> bool:
+        return "review_spec" in self.s
+
+    def review_spec(self, question, run_dir, critique_findings=None):
+        """script['review_spec']: dict, list[dict] (popped per call), or callable(question, run_dir, critique_findings)."""
+        sr = self.s.get("review_spec")
+        if callable(sr):
+            res = sr(question, run_dir, critique_findings)
+        elif isinstance(sr, list):
+            res = sr[self._spec_review_idx] if self._spec_review_idx < len(sr) else {"verdict": "PASS", "findings": []}
+            self._spec_review_idx += 1
+        elif isinstance(sr, dict):
+            res = sr
+        else:
+            res = {"verdict": "PASS", "findings": []}
+        if isinstance(res, TaskResult):
+            self.calls.append("review_spec")
+            return res
+        return self._r("review_spec", True, output=res, note=str((res or {}).get("verdict") or "PASS"))
 
     def set_allowance(self, usd, readback_usd=None):
         self.allowances.append(usd)

@@ -797,6 +797,71 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
     return "pass", "ACQUIRE short_id, coded _views (0 prose leak), EVIDENCE read policy, and SystemExit line preservation verified"
 
 
+def _case_presign_spec_review() -> tuple[str, str]:
+    import yaml
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.spec import schema as SCH
+
+    with tempfile.TemporaryDirectory() as td:
+        d_b = os.path.join(td, "bounce")
+        os.makedirs(d_b)
+        p = SCH.toy_spec(d_b, n=6)
+        raw = SCH.direct_toy(yaml.safe_load(open(p, encoding="utf-8")))
+        raw["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(d_b, "decision_spec.yaml")
+        seen_fb: list[list[str]] = []
+
+        class _RevTasks(StubTasks):
+            def draft_spec(self, question, run_dir, feedback):
+                seen_fb.append(list(feedback or []))
+                return super().draft_spec(question, run_dir, feedback)
+
+        rev_script = [
+            {
+                "verdict": "REVISE",
+                "findings": [{"id": "SR-001", "severity": "HIGH", "check": "calibration",
+                              "claim": "baseline is uncalibrated", "fix": "add calibration targets"}],
+                "acquire_wanted": [],
+            },
+            {"verdict": "PASS", "findings": [], "acquire_wanted": []},
+        ]
+        st = SM.init_run(d_b, "Which package?", signoff="lead", derived_inputs=False)
+        T = _RevTasks({"spec": raw, "review_spec": rev_script})
+        status = SM.Machine(d_b, T, st, backend=AB.backend("toolkit"),
+                            log=lambda *_: None, cross_engine_check=False).run()
+        if status not in ("completed", "completed_scope_declared"):
+            return "fail", f"pre-SIGN spec review bounce did not complete: {status!r}"
+        if len(seen_fb) < 2 or not any("SR-001" in x for x in seen_fb[1]):
+            return "fail", f"second draft_spec did not receive SR-001 feedback: {seen_fb}"
+        sr1_p = os.path.join(d_b, "evidence", "spec_review_r1.json")
+        if not os.path.isfile(sr1_p):
+            return "fail", "missing evidence/spec_review_r1.json record"
+        sr1_doc = json.load(open(sr1_p, encoding="utf-8"))
+        if not isinstance(sr1_doc.get("deterministic_findings"), list) or not sr1_doc["deterministic_findings"]:
+            return "fail", f"deterministic spec_critique findings missing from spec_review_r1.json: {sr1_doc}"
+
+        # Cap enforcement: persistent REVISE never loops past MAX_PRE_SIGN_REVIEWS
+        d_cap = os.path.join(td, "cap")
+        os.makedirs(d_cap)
+        p2 = SCH.toy_spec(d_cap, n=6)
+        raw2 = SCH.direct_toy(yaml.safe_load(open(p2, encoding="utf-8")))
+        raw2["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(d_cap, "decision_spec.yaml")
+        st2 = SM.init_run(d_cap, "Cap test?", signoff="lead", derived_inputs=False)
+        T2 = StubTasks({"spec": raw2, "review_spec": {
+            "verdict": "REVISE",
+            "findings": [{"id": "SR-009", "severity": "HIGH", "check": "symmetry", "claim": "c", "fix": "f"}],
+            "acquire_wanted": [],
+        }})
+        status2 = SM.Machine(d_cap, T2, st2, backend=AB.backend("toolkit"),
+                             log=lambda *_: None, cross_engine_check=False).run()
+        n_rev = sum(1 for c in T2.calls if c == "review_spec")
+        if status2 not in ("completed", "completed_scope_declared") or n_rev != SM.MAX_PRE_SIGN_REVIEWS:
+            return "fail", f"cap check failed: status={status2!r}, reviews={n_rev} != {SM.MAX_PRE_SIGN_REVIEWS}"
+    return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC with feedback, records JSON, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -807,6 +872,7 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:built_engine_a8_retry_and_departure", "matrix", _case_built_engine_a8_retry_and_departure),
         _run_check("matrix:built_engine_a6_edges", "matrix", _case_built_engine_a6_edges),
         _run_check("matrix:acquire_views_evidence_and_derivation", "matrix", _case_acquire_views_evidence_and_derivation),
+        _run_check("matrix:presign_spec_review", "matrix", _case_presign_spec_review),
     ]
 
 
@@ -846,7 +912,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 13,
+    ok(rep["ok"] and rep["counts"]["total"] == 14,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:

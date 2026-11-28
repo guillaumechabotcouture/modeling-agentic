@@ -160,6 +160,7 @@ class AwaitingBudget(Exception):
 
 
 MAX_SPEC_TRIES = 5
+MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC / ACQUIRE) while spec is still unsigned
 MAX_SCHEMA_REPAIRS = 2
 MAX_CALIBRATION_REFUSALS = 2  # a refused calibration goes back to SPEC at most this often, then the run ends run_failed
 CALIBRATION_REFUSED = "calibration_refused"      # its findings-ledger kind and id
@@ -1264,12 +1265,14 @@ class Machine(EngineBuildMixin):
             }
             for s in allowlist["sources"] if s["status"] == "enabled" and not s["requires_key"]
         ]
+        acq_notes = list(self.st.tries.get("acquire_notes") or [])
         packet = {
             "question": self.st.question,
             "round": round_n,
             "wanted_kinds": list(allowlist["wanted_kinds"]),
             "wanted": wanted,
             "sources": sources_summary,
+            **({"follow_up_notes": acq_notes} if acq_notes else {}),
         }
         att = int(self.st.tries.get("acquire_attempt") or 0)
         acap = float(ACQUIRE_CAP_USD)
@@ -1470,6 +1473,7 @@ class Machine(EngineBuildMixin):
             return "ACQUIRE"
         self.st.acquired["status"] = "promoted"
         self.st.tries.pop("acquire_wanted", None)
+        self.st.tries.pop("acquire_notes", None)
         src_stage = self.st.tries.pop("acquire_from", None)
         if round_n > 1:
             self.st.tries["spec_bonus"] = 1
@@ -1820,6 +1824,61 @@ class Machine(EngineBuildMixin):
         if rec["status"] == "incomplete":
             self.log(f"[machine] the evidence dossier still has {len(a['problems'])} problem(s) after "
                      f"{rec['tries']} draft(s): see {EDR.RECORD}")
+        # Bounded pre-SIGN spec review while decision_spec.yaml is still unsigned & mutable: catches missing
+        # calibration, comparator asymmetry, omitted consequence costs, payer-tier pricing, or missing confirmatory
+        # trials BEFORE SIGN freezes the spec and paid engine build/analysis runs.
+        rev_n = int(self.st.tries.get("pre_sign_reviews") or 0)
+        if getattr(self.tasks, "enable_spec_review", False) and rev_n < MAX_PRE_SIGN_REVIEWS:
+            det_findings: list[dict] = []
+            try:
+                from toolkit.spec import spec_critique as _SC
+                det_findings = [
+                    {k: f.get(k) for k in ("severity", "check", "principle", "text", "fix", "declared")}
+                    for f in (_SC.findings(raw, rd) or []) if isinstance(f, dict) and f.get("severity") in ("HIGH", "MEDIUM")
+                ]
+            except Exception:  # noqa: BLE001
+                det_findings = []
+            res_sr = self._task(f"SPEC_REVIEW#{self._visit()}:r{rev_n + 1}", "review_spec",
+                                self.st.question, rd, det_findings)
+            if res_sr is None:
+                return self._budget_out("EVIDENCE")
+            self.st.tries["pre_sign_reviews"] = rev_n + 1
+            out_sr = res_sr.output if (res_sr.ok and isinstance(res_sr.output, dict)) else {}
+            verdict_sr = str(out_sr.get("verdict") or "PASS").upper()
+            raw_fs = out_sr.get("findings") if isinstance(out_sr.get("findings"), list) else []
+            high_fs = [f for f in raw_fs if isinstance(f, dict) and str(f.get("severity") or "").upper() == "HIGH"]
+            _valid_w = {"population", "burden", "coverage", "trial_effect", "price", "context"}
+            acq_raw = out_sr.get("acquire_wanted") if isinstance(out_sr.get("acquire_wanted"), list) else []
+            acq_wanted = [str(w).strip() for w in acq_raw if isinstance(w, str) and str(w).strip() in _valid_w]
+            _write_json(rd, f"evidence/spec_review_r{rev_n + 1}.json", {
+                "round": rev_n + 1, "verdict": verdict_sr, "findings": raw_fs,
+                "acquire_wanted": acq_wanted, "deterministic_findings": det_findings,
+            })
+            self.st.history.append({
+                "at": _now(), "state": "EVIDENCE", "pre_sign_review": rev_n + 1,
+                "verdict": verdict_sr, "high_count": len(high_fs), "acquire_wanted": acq_wanted,
+            })
+            if high_fs and (verdict_sr == "REVISE" or high_fs):
+                sr_probs: list[str] = []
+                for idx, f in enumerate(high_fs[:10], start=1):
+                    fid = str(f.get("id") or f"SR-{idx:03d}")
+                    chk = str(f.get("check") or "spec_review")
+                    clm = str(f.get("claim") or "").strip()
+                    fix = str(f.get("fix") or "").strip()
+                    sr_probs.append(f"[pre-SIGN review {fid} HIGH {chk}] {clm}" + (f" | Fix: {fix}" if fix else ""))
+                self.st.tries["spec_bonus"] = int(self.st.tries.get("spec_bonus") or 0) + 2
+                self.st.tries["evidence_bonus"] = int(self.st.tries.get("evidence_bonus") or 0) + 1
+                self.st.tries.pop("evidence_feedback", None)
+                if (acq_wanted and self.st.acquire == "auto" and not self._acquire_closed()
+                        and int((self.st.acquired or {}).get("rounds") or 0) < MAX_ACQUIRE_ROUNDS):
+                    self.st.tries["acquire_wanted"] = acq_wanted
+                    self.st.tries["acquire_notes"] = sr_probs
+                    self.st.tries["acquire_from"] = "EVIDENCE"
+                    self.st.tries["spec_feedback"] = sr_probs
+                    return self._go("ACQUIRE",
+                                    f"pre-SIGN spec review requested additional data ({', '.join(acq_wanted[:4])})",
+                                    extra={"missing_inputs": acq_wanted, "pre_sign_findings": sr_probs})
+                return spec_back(sr_probs)
         return self._go("SIGN", f"evidence: {rec['status']} ({len(rec['required'])} input(s))")
 
     def h_ENGINE_CHOICE(self):

@@ -223,6 +223,42 @@ cannot locate. If reading the staged inputs reveals a factual discrepancy agains
 (for example a published trial CI or parameter value transcribed wrongly in the spec), report it in
 `{out}` as `"spec_discrepancies": [{{"field": "...", "spec_value": ..., "file_value": ..., "source": "..."}}]`
 so the harness bounces back to `SPEC` before sign-off. Output: {dossier} and {out} = {{"ok": true, "notes": "..."}}.""",
+    "review_spec": COMMON + """
+
+Task: pre-SIGN spec review. Read `decision_spec.yaml`, `evidence_dossier.yaml` (if present),
+`evidence/acquired_manifest.json` (if present), `data/README.md` (if present), `data/inputs/acquired/_views/`
+(if present), and the question + deterministic pre-sign `spec_critique` findings in `{out_in}`.
+You are reviewing the draft **before SIGN freezes it**, so genuine scientific or economic flaws caught now
+can be fixed cleanly before paid engine build and analysis run.
+
+Audit these 6 decision-design checks rigorously:
+1. **Empirical calibration & out-of-sample holdout**: If `calibration.method` is `none` while multi-period or
+   subnational empirical burden/surveillance data is staged, acquired, or acquirable from public sources (and no
+   valid `principle_departures` explains why calibration is impossible), raise a `HIGH` finding asking to fit
+   epidemiological burden parameters (`calibration.method: likelihood` or `posterior`) and declare an explicit
+   out-of-sample holdout slice (`calibration.targets.holdout_csv`) rather than propagating uncalibrated priors.
+2. **Comparator symmetry & funded status quo**: Every strategy arm must share symmetric background/backup care
+   (no confounded arm that retains a costly legacy backup while rival arms switch to a cheaper backup); check
+   whether the currently funded status quo is represented (or explicitly declared as a principle-2 departure).
+3. **Complete economic accounting & payer price basis**: Check that averted treatment/medical consequence costs
+   are wired into cost accounting (via `cost_drivers` or consequence cost items) rather than omitted, and that
+   commodity prices match the decision-maker's payer tier (e.g. public-sector contract vs private list price).
+4. **Question deliverables & sensitivity surfaces**: Check that every comparator, horizon, perspective, subgroup,
+   and sensitivity or multi-way price surface asked by the question is declared in `options`, `cost_effectiveness`,
+   or `analysis.decision_tests`.
+5. **Evidence currency & missing confirmatory trials/data**: Check whether major confirmatory trials or primary
+   surveillance streams needed for the decision inputs are missing from `evidence_dossier.yaml` /
+   `evidence/acquired_manifest.json` (strictly honoring every blinding/exclusion rule stated in the question!).
+   If missing and acquirable from the allowlist, list the needed kinds in `acquire_wanted` (subset of
+   `["population", "burden", "coverage", "trial_effect", "price", "context"]`).
+6. **Prior & uncertainty realism**: Flag efficacy or burden priors that exclude plausible confirmatory/null values
+   or collapse key uncertainties to arbitrary point values without decision tests.
+
+Be disciplined: raise `HIGH` ONLY for concrete, actionable, high-impact defects that `draft_spec` (and optional
+`ACQUIRE`) can genuinely fix before SIGN. If the spec is sound (or only minor/stylistic items remain), return
+`verdict: "PASS"`.
+
+Output: {out} = {{"verdict": "PASS" | "REVISE", "findings": [{{"id": "SR-001", "severity": "HIGH" | "MEDIUM", "check": "<short_name>", "claim": "<one concise factual problem>", "fix": "<concrete spec/derivation edit>"}}], "acquire_wanted": []}}.""",
     "pick_engine": COMMON + """
 
 Task: choose the engine. {out_in} lists the registered engines, which are eligible, and why the
@@ -362,7 +398,8 @@ OWNS = {"acquire": (),
         "critique": (), "critique_engine": ("critique_engine.yaml",),
         "fix": FIX_EDITABLE, "write": ("manuscript.md",),
         # v2 autonomy 1B-ii: the dossier the spec names (draft_evidence(rel=...)); this is the default name
-        "draft_evidence": ("evidence_dossier.yaml",)}
+        "draft_evidence": ("evidence_dossier.yaml",),
+        "review_spec": ()}
 
 
 ENGINE_SECRET_PARTS = ("engine_build/.hidden", "engine_build/hidden_reveal.json", "engine_build/reference")
@@ -1395,6 +1432,29 @@ class SdkTasks:
             {"by": "lead", "note": "lead mode: the harness accepts the drafted spec"}).encode(), atomic=True)
         return TaskResult(True, None, 0.0, "lead mode")
 
+    enable_spec_review = True
+
+    def review_spec(self, question, run_dir, critique_findings=None):
+        """Bounded pre-SIGN spec review: audits decision_spec.yaml + evidence_dossier.yaml before SIGN freezes them."""
+        packet = {
+            "question": question,
+            "deterministic_spec_critique": list(critique_findings or []),
+        }
+        inp = self._input(packet)
+        msg = (
+            "Review decision_spec.yaml and evidence_dossier.yaml against the question and deterministic "
+            f"spec_critique findings in `{inp}` before SIGN freezes the spec. "
+            f"Write your structured JSON verdict to `{OUT}`."
+        )
+        return self._session(
+            "review_spec",
+            PROMPTS["review_spec"].format(out_in=inp, out=OUT),
+            msg,
+            OWNS["review_spec"],
+            enforcement.MODEL_DEEP,
+            stage="SPEC_REVIEW",
+        )
+
     def pick_engine(self, spec, eligible, rethink=None):
         inp = self._input(eligible)
         msg = "Choose the engine."
@@ -1849,7 +1909,9 @@ def _self_test() -> int:
         # first, so plan_fixes' packet is the last _task_input.json written (PF4 reads it)
         calls = dict({"acquire": lambda: t.acquire("Q?", d, {"question": "Q?", "wanted": ["population"]}),
                       "draft_evidence": lambda: t.draft_evidence(d, "evidence_dossier.yaml", {"required": {}},
-                                                                 ["entry parameter:p {x}"])}, **calls)
+                                                                 ["entry parameter:p {x}"]),
+                      "review_spec": lambda: t.review_spec("Q?", d, [{"severity": "HIGH", "check": "baseline_burden", "text": "x"}])},
+                     **calls)
         for k, call in calls.items():
             try:
                 call()
