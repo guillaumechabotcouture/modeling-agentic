@@ -181,6 +181,10 @@ jobs:
       - name: Skill attachments
         run: .venv/bin/python scripts/validate_skill_attachments.py
 
+      - name: Pre-flight environment & combinatorial matrix (bwrap + $0 StubTasks)
+        timeout-minutes: 5
+        run: .venv/bin/python scripts/preflight.py --require-sandbox
+
       - name: Planted-defect regression eval (deterministic gates)
         run: .venv/bin/python scripts/regression_eval.py
 

@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Permanent $0 pre-flight checker for v2 runs (environment probe + combinatorial StubTasks matrix).
+
+    python3 scripts/preflight.py                    # Layer 1 (env) + Layer 2 (matrix)
+    python3 scripts/preflight.py --env-only         # ~2s environment, sandbox, allowlist & prompt probe
+    python3 scripts/preflight.py --matrix-only      # ~10-15s $0 combinatorial StubTasks regression matrix
+    python3 scripts/preflight.py --require-sandbox  # fail closed if bwrap sandbox is unavailable
+    python3 scripts/preflight.py --json             # machine-readable JSON summary
+    python3 scripts/preflight.py --self-test        # CI self-test
+
+Exercises the high-risk cross-stage boundaries before launching paid benchmark or production runs:
+  Layer 1 (env): runtime imports, allowlist YAML schema, derivation & engine bwrap sandboxes, prompt formatting.
+  Layer 2 (matrix, $0, zero LLM/network calls):
+    - spec validation MCP (`validate_spec_draft` returns ok=False without NameError, ok=True on valid spec,
+      and preserves `run_state.json`)
+    - deliverable kinds: `package_per_unit`, standalone `cost_effectiveness`, and `estimates`
+    - built-engine pre-sign coverage (`built:` prefix enforcement, partial multi-value coverage, valid departure)
+    - built-engine A8 Try-1 out-of-band -> Try-2 pass retry loop + `trials: []` signed departure
+    - built-engine A6 edges (compound modifier component, zero-default switch via decision_test, threshold
+      parameter on real `ref_units`, plus dead-parameter rejection)
+    - ACQUIRE -> EVIDENCE -> derivation loop (`short_id` resolution, coded `_views` without prose leaks,
+      literature JSON read policy, and `SystemExit` line preservation with prose stripping)
+
+Strictly disease-agnostic: nothing here names a disease, place, or specific intervention.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib
+import json
+import os
+import re
+import string
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+for _p in (REPO, HERE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    layer: str
+    status: str  # "pass" | "warn" | "fail"
+    elapsed_s: float
+    detail: str
+
+
+def _run_check(name: str, layer: str, fn) -> CheckResult:
+    t0 = time.monotonic()
+    try:
+        status, detail = fn()
+        if status not in ("pass", "warn", "fail"):
+            status = "fail"
+            detail = f"invalid check status {status!r}: {detail}"
+    except Exception as e:  # noqa: BLE001 -- fail closed on any unhandled preflight exception
+        status = "fail"
+        detail = f"{type(e).__name__}: {e}"
+    return CheckResult(name=name, layer=layer, status=status, elapsed_s=round(time.monotonic() - t0, 2), detail=str(detail))
+
+
+# --------------------------------------------------------------------------- Layer 1: Environment probe
+_CORE_MODULES = (
+    "numpy", "pandas", "scipy", "yaml", "pulp", "starsim",
+    "scripts.pipeline",
+    "agents.stage_machine", "agents.v2_sdk_tasks", "agents.acquire",
+    "agents.analysis_backend", "agents.engine_build_stage", "agents.report_render",
+    "toolkit.spec.schema", "toolkit.spec.cea", "toolkit.spec.estimates",
+    "toolkit.analysis.api", "toolkit.analysis.run", "toolkit.analysis.cea", "toolkit.analysis.contract",
+    "toolkit.engines.built.admission", "toolkit.engines.built.worker",
+)
+
+
+def _check_imports() -> tuple[str, str]:
+    missing = []
+    for mod in _CORE_MODULES:
+        try:
+            importlib.import_module(mod)
+        except Exception as e:  # noqa: BLE001
+            missing.append(f"{mod} ({type(e).__name__}: {e})")
+    if missing:
+        return "fail", "import errors: " + "; ".join(missing[:5])
+    return "pass", f"{len(_CORE_MODULES)} core runtime modules imported cleanly"
+
+
+def _check_allowlist() -> tuple[str, str]:
+    from agents import acquire as ACQ
+    doc, sha = ACQ.load_allowlist()
+    enabled = [s["id"] for s in doc["sources"] if s.get("status") == "enabled" and not s.get("requires_key")]
+    if not enabled:
+        return "fail", "allowlist has zero enabled keyless sources"
+    return "pass", f"allowlist v{doc['version']} valid ({len(enabled)} enabled keyless sources, sha={sha[:12]})"
+
+
+def _check_sandbox(kind_fn, label: str, require_sandbox: bool) -> tuple[str, str]:
+    sk = kind_fn()
+    if sk is not None:
+        return "pass", f"{label} sandbox active ({sk})"
+    if require_sandbox:
+        return "fail", f"{label} sandbox unavailable on {sys.platform} (--require-sandbox / MA_REQUIRE_SANDBOX=1)"
+    return "warn", f"{label} sandbox unavailable on {sys.platform} (ok for local macOS; Linux/Docker requires bwrap)"
+
+
+def _check_prompt_templates() -> tuple[str, str]:
+    from agents import v2_sdk_tasks as SDK
+    stray = {}
+    for k, tmpl in SDK.PROMPTS.items():
+        try:
+            fields = {f for _, f, _, _ in string.Formatter().parse(tmpl) if f is not None}
+        except ValueError as e:
+            fields = {f"<unparseable: {e}>"}
+        bad = sorted(f for f in fields if not re.fullmatch(r"[a-z_]+", f))
+        if bad:
+            stray[k] = bad
+    if stray:
+        return "fail", f"prompt template stray braces: {stray}"
+    ptxt = open(SDK.PRINCIPLES_FILE, encoding="utf-8").read().strip()
+    missing_p = [k for k, v in SDK.PROMPTS.items() if ptxt not in v.replace("{{", "{").replace("}}", "}")]
+    if missing_p:
+        return "fail", f"prompts missing decision_design_principles.md: {missing_p}"
+    return "pass", f"{len(SDK.PROMPTS)} prompt templates valid and carry design principles"
+
+
+def check_environment(*, require_sandbox: bool = False) -> list[CheckResult]:
+    import pipeline as P
+    from toolkit.engines.built import worker as BWORK
+    req = bool(require_sandbox or os.environ.get("MA_REQUIRE_SANDBOX") == "1")
+    return [
+        _run_check("env:imports", "env", _check_imports),
+        _run_check("env:allowlist", "env", _check_allowlist),
+        _run_check("env:derivation_sandbox", "env", lambda: _check_sandbox(P.sandbox_kind, "derivation", req)),
+        _run_check("env:engine_sandbox", "env", lambda: _check_sandbox(BWORK.engine_sandbox_kind, "engine", req)),
+        _run_check("env:prompt_templates", "env", _check_prompt_templates),
+    ]
+
+
+# --------------------------------------------------------------------------- Layer 2: Combinatorial $0 Matrix
+def _case_spec_validate_mcp() -> tuple[str, str]:
+    from agents import stage_machine as SM, v2_sdk_tasks as SDK
+    from toolkit.spec import schema as SCH
+    with tempfile.TemporaryDirectory() as td:
+        d_miss = os.path.join(td, "miss")
+        os.makedirs(d_miss)
+        st = SM.init_run(d_miss, "Test policy question?", signoff="lead", derived_inputs=True)
+        SM.save_state(d_miss, st)
+        before = open(os.path.join(d_miss, SM.STATE_FILE), "rb").read()
+        v_miss = SDK._run_spec_validate(d_miss, {"n": 0})
+        after = open(os.path.join(d_miss, SM.STATE_FILE), "rb").read()
+        if v_miss.get("ok") is not False:
+            return "fail", f"expected ok=False on missing spec, got {v_miss}"
+        if any("NameError" in str(p) or "validation error:" in str(p) for p in (v_miss.get("problems") or [])):
+            return "fail", f"validate_spec_draft raised internal error: {v_miss.get('problems')}"
+        if before != after:
+            return "fail", "validate_spec_draft mutated run_state.json"
+
+        d_ok = os.path.join(td, "ok")
+        os.makedirs(d_ok)
+        SCH.toy_spec(d_ok)
+        st_ok = SM.init_run(d_ok, "Test policy question?", signoff="lead", derived_inputs=False)
+        SM.save_state(d_ok, st_ok)
+        v_ok = SDK._run_spec_validate(d_ok, {"n": 0})
+        if v_ok.get("ok") is not True or v_ok.get("problems"):
+            return "fail", f"expected ok=True on valid toy spec, got {v_ok}"
+    return "pass", "validate_spec_draft rejects missing spec cleanly, passes valid spec, preserves run_state.json"
+
+
+def _case_deliverable_allocation_e2e() -> tuple[str, str]:
+    import yaml
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT
+    from toolkit.spec import schema as SCH
+    with tempfile.TemporaryDirectory() as td:
+        p = SCH.toy_spec(td, n=10)
+        raw = SCH.direct_toy(yaml.safe_load(open(p, encoding="utf-8")))
+        raw["uncertainty"]["draws"] = 8
+        os.remove(p)
+        st = SM.init_run(td, "Which package per unit?", signoff="lead", derived_inputs=False)
+        status = SM.Machine(td, StubTasks({"spec": raw}), st, backend=AB.backend("toolkit"),
+                            log=lambda *_: None, cross_engine_check=False).run()
+        gf = CT.gate_findings(td)
+        rep = os.path.join(td, "report.md")
+        if status not in ("completed", "completed_scope_declared") or gf or not os.path.isfile(rep):
+            return "fail", f"allocation E2E status={status!r}, contract_findings={gf}, report={os.path.isfile(rep)}"
+    return "pass", f"package_per_unit E2E reached {status!r} with 0 contract findings"
+
+
+def _case_deliverable_cea_standalone_e2e() -> tuple[str, str]:
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT
+    from toolkit.spec import cea as CEASPEC
+    with tempfile.TemporaryDirectory() as td:
+        raw = CEASPEC.toy_cea_spec(td, standalone=True)
+        raw["uncertainty"] = {
+            "draws": 8, "seed": 11,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "preflight test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "preflight test"},
+            ],
+        }
+        raw["analysis"]["decision_tests"] = [
+            {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a", "values": [0.1, 0.9],
+             "text": "Does varying eff_a change the preferred strategy?"},
+        ]
+        st = SM.init_run(td, "Which strategy is cost-effective?", signoff="lead", derived_inputs=False)
+        status = SM.Machine(td, StubTasks({"spec": raw, "manuscript": "Standalone CEA results rendered cleanly.\n"}),
+                            st, backend=AB.backend("toolkit"), log=lambda *_: None, cross_engine_check=False).run()
+        gf = CT.gate_findings(td)
+        rep = os.path.join(td, "report.md")
+        if status not in ("completed", "completed_scope_declared") or gf or not os.path.isfile(rep):
+            return "fail", f"standalone CEA E2E status={status!r}, contract_findings={gf}, report={os.path.isfile(rep)}"
+    return "pass", f"standalone cost_effectiveness E2E reached {status!r} with 0 contract findings"
+
+
+def _case_deliverable_estimates_steps() -> tuple[str, str]:
+    from agents import analysis_backend as AB
+    from toolkit.spec import estimates as ES
+    with tempfile.TemporaryDirectory() as td:
+        sp_path = ES.toy_dir(td)
+        b = AB.backend("toolkit")
+        probs = b.pre_sign_problems(td, derived=False)
+        steps = b.pipeline_steps(sp_path, td)
+        if probs:
+            return "fail", f"estimates pre_sign_problems failed: {probs[:3]}"
+        if not steps or "allocation" in " ".join(steps[0].get("outputs") or []):
+            return "fail", f"estimates pipeline_steps unexpected: {steps}"
+    return "pass", f"estimates spec validated cleanly with {len(steps)} pipeline step(s)"
+
+
+def _cf_preflight_build(*, include_second_val: bool = False, trial_band=(0.50, 0.75), trials=None) -> dict:
+    comp_vals = [0, 1, 2] if include_second_val else [0, 1]
+    tlist = [
+        {
+            "id": "TR1",
+            "dossier": "E1",
+            "component": "comp_a",
+            "arms": {"ctrl": {"comp_a": 0}, "trt": {"comp_a": 1}},
+            "setting": {"unit": {"N": 5000.0, "haz": 0.2}},
+            "window": [0.0, 1.0],
+            "estimand_type": "ratio",
+            "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.all"},
+            "published": {"lower": float(trial_band[0]), "upper": float(trial_band[1]), "level": 0.95},
+        },
+    ] if trials is None else list(trials)
+    return {
+        "id": "pf_cf",
+        "kind": "closed_form",
+        "why": "Needs custom_coupled_hazard_scaling not represented on any registered card",
+        "mechanisms": ["custom_coupled_hazard_scaling", "exponential_survival"],
+        "request": {
+            "stochastic": False,
+            "per_capita_invariant_to_N": True,
+            "components": {"comp_a": {"values": comp_vals, "absent": 0}},
+            "unit_attributes": {
+                "N": {"type": "continuous", "range": [1000.0, 10000.0]},
+                "haz": {"type": "continuous", "range": [0.1, 0.5]},
+            },
+            "outputs": {
+                "per_capita": ["cases"],
+                "windows": {"w0": ["surv"]},
+                "cost_drivers": ["units_delivered"],
+            },
+            "age_groups": ["all"],
+            "parameters": [
+                {"name": "eff_a", "value": 0.4, "kind": "fixed", "lo": 0.1, "hi": 0.8,
+                 "units": "share", "source": "dossier:E1"},
+            ],
+            "attribute_binding": {"N": "required", "haz": "required"},
+            "decision_inputs": {
+                "comp_a": [{"kind": "parameter", "name": "eff_a", "why": "effect of comp_a"}],
+            },
+            "expected_effects": {
+                "comp_a": {"cases": "-", "surv": "+", "units_delivered": "+"},
+                "eff_a": {"cases": "-", "surv": "+"},
+                "haz": {"cases": "+", "surv": "-"},
+            },
+            "inert": {"N": {"reason": "per-capita outcomes invariant to N"}},
+            "seed_test_setting": {"unit": {"N": 5000.0, "haz": 0.25}},
+            "reductions": [
+                {
+                    "id": "RED_SURV",
+                    "oracle": "constant_hazard_survival",
+                    "oracle_args": {"hazard": 0.2, "dt": 1.0},
+                    "set": {"comp_a": 0, "eff_a": 0.4},
+                    "unit": {"N": 5000.0, "haz": 0.2},
+                    "horizon": {"start": 0.0, "stop": 1.0, "window": [0.0, 1.0], "windows": {"w0": [0.0, 1.0]}},
+                    "compare": {"windows.w0.surv": {"abs": 1e-6}},
+                },
+            ],
+            "trials": tlist,
+            "reference_tolerance": {"abs": 0.02, "rel": 0.04},
+        },
+    }
+
+
+def _cf_preflight_files(*, eff_mult: float = 1.0, tag: str = "v1") -> dict[str, bytes]:
+    eng_src = (
+        "import math\n"
+        "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+        f"TAG = {tag!r}\n"
+        f"MULT = {float(eff_mult)!r}\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(\n"
+        "            name='built:pf_cf', version='0.1',\n"
+        "            mechanisms=['custom_coupled_hazard_scaling', 'exponential_survival'],\n"
+        "            components={'comp_a': [0, 1]},\n"
+        "            unit_attributes={'N': 'pop', 'haz': 'hazard'},\n"
+        "            outputs={'per_capita': ['cases'], 'windows': ['surv'], 'cost_drivers': ['units_delivered']},\n"
+        "            age_groups=['all'], valid_ranges={'N': [1000.0, 10000.0], 'haz': [0.1, 0.5]},\n"
+        "        )\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec('eff_a', 0.4, 'fixed', units='share', lo=0.1, hi=0.8, source='dossier:E1')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        dt = max(float(horizon.stop) - float(horizon.start), 1e-6)\n"
+        "        haz = float(unit.attributes['haz'])\n"
+        "        ea = float(params.get('eff_a', 0.4))\n"
+        "        ca = int(package.components.get('comp_a', 0))\n"
+        "        h_eff = haz * max(0.05, 1.0 - MULT * ea * ca)\n"
+        "        surv = math.exp(-h_eff * dt)\n"
+        "        cases = 1.0 - surv\n"
+        "        return Outcomes(per_capita={'cases': {'all': cases}},\n"
+        "                        windows={'w0': {'surv': surv}},\n"
+        "                        cost_drivers={'units_delivered': float(ca)})\n"
+    )
+    card = (
+        "name: built:pf_cf\nversion: '0.1'\nkind: closed_form\n"
+        "mechanisms:\n  - custom_coupled_hazard_scaling\n  - exponential_survival\n"
+        "components:\n  comp_a: [0, 1]\n"
+        "unit_attributes:\n  N: pop\n  haz: hazard\n"
+        "outputs:\n  per_capita: [cases]\n  windows: [surv]\n  cost_drivers: [units_delivered]\n"
+        "age_groups: [all]\n"
+        "valid_ranges:\n  N: [1000.0, 10000.0]\n  haz: [0.1, 0.5]\n"
+        "benchmarks: []\nassumptions:\n  - constant hazard\nlimitations:\n  - preflight fixture\n"
+    )
+    return {
+        "engine.py": eng_src.encode("utf-8"),
+        "card.yaml": card.encode("utf-8"),
+        "ENGINE_NOTES.md": f"# pf_cf {tag}\n\nConstant-hazard survival fixture.\n".encode("utf-8"),
+    }
+
+
+def _case_built_engine_presign_coverage() -> tuple[str, str]:
+    from agents import analysis_backend as AB
+    with tempfile.TemporaryDirectory() as td:
+        b = _cf_preflight_build(include_second_val=True)
+        base_spec = {
+            "_run_dir": td,
+            "engine": {"build": b},
+            "options": {
+                "components": {"comp_a1": {}, "comp_a2": {}},
+                "packages": {"none": [], "p1": ["comp_a1"], "p2": ["comp_a2"]},
+                "engine_map": {"comp_a1": {"comp_a": 1}, "comp_a2": {"comp_a": 2}},
+            },
+            "analysis": {
+                "decision_tests": [
+                    {"id": "DT_EFF", "type": "parameter_value", "parameter": "eff_a", "values": [0.1, 0.8],
+                     "text": "test eff_a across full declared range"},
+                ],
+            },
+        }
+        p_uncov = AB.build_coverage_problems(base_spec)
+        if not any("value(s) [2]" in p for p in p_uncov):
+            return "fail", f"partial multi-value component gap missed: {p_uncov}"
+        p_prefix = AB.build_coverage_problems(dict(base_spec, engine_departures=[
+            {"engine": "pf_cf", "component": "comp_a", "reason": "no trial for level 2", "decision_test": "DT_EFF"},
+        ]))
+        if not any("built:" in p for p in p_prefix):
+            return "fail", f"missing 'built:' prefix not caught: {p_prefix}"
+        p_good = AB.build_coverage_problems(dict(base_spec, engine_departures=[
+            {"engine": "built:pf_cf", "component": "comp_a", "reason": "no trial for level 2", "decision_test": "DT_EFF"},
+        ]))
+        if p_good:
+            return "fail", f"valid partial-value departure rejected: {p_good}"
+    return "pass", "pre-sign coverage catches partial-value gap and missing 'built:' prefix, accepts valid departure"
+
+
+def _case_built_engine_a8_retry_and_departure() -> tuple[str, str]:
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.engines.built import adapter as BADAPT, admission as BADM, worker as BWORK
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "units.csv"), "w", encoding="utf-8") as fh:
+            fh.write("id,region,grp,haz,pop\n0,r0,g0,0.20,2000\n1,r1,g1,0.35,4000\n")
+        b = _cf_preflight_build(trial_band=(0.55, 0.72))
+        sp = {
+            "schema_version": 1, "question": "Which package per unit?",
+            "decision_maker": "programme manager", "decision_date": 2026,
+            "engine": {"build": b},
+            "horizon": {"start": 0, "stop": 1},
+            "decision_units": {
+                "csv": "units.csv", "id": "id", "region": "region",
+                "populations": {"all": {"column": "pop", "age_groups": ["all"]}},
+                "engine_attributes": {"N": {"column": "pop"}, "haz": {"column": "haz"}},
+            },
+            "options": {
+                "populations": {"total": "pop"},
+                "components": {"comp_a": {}},
+                "packages": {"generate": True},
+                "engine_map": {"comp_a": {"comp_a": 1}},
+                "prices": {"base_year": "2024", "index": {"2024": 1.0}},
+                "cost_items": [{"id": "ca", "component": "comp_a", "value": 1.0, "price_year": "2024",
+                                "price_rule": "as_published", "basis": "per_person", "includes": ["x"]}],
+            },
+            "objective": {"outcome": "cases", "horizon": [0, 1], "discounting": "none"},
+            "constraints": {"envelope_usd": 9000},
+            "comparator": {"package": "none", "text": "no package"},
+            "outcomes_reported": ["cases"],
+            "calibration": {"method": "none"},
+            "evidence": {"dossier": "evidence_dossier.yaml"},
+            "uncertainty": {
+                "sources": [{"kind": "costs", "items": {"ca": [0.8, 1.2]}}],
+                "excluded": [{"kind": k, "reason": "preflight"} for k in ("engine_parameters", "calibration", "emulator")],
+            },
+            "analysis": {
+                "evaluation": "direct",
+                "stability": {"holdout_group": "grp", "covariates": ["haz"]},
+                "sensitivity": {"parameters": ["eff_a"]},
+                "decision_tests": [],
+            },
+            "deliverable": {
+                "kind": "package_per_unit", "allocation_file": "allocation_optimized.csv",
+                "columns": {"unit": "unit", "package": "package", "value": "cases_averted"},
+                "headline": {"name": "total_cases_averted", "outcome": "cases"},
+            },
+        }
+        ev_entry = {
+            "parameter:eff_a": {
+                "model_value": 0.4,
+                "model_source": "dossier:E1",
+                "observations": [{
+                    "source": "Fixture study", "where": "Table 1", "year": 2025,
+                    "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.4,
+                }],
+                "comparison": "matches fixture",
+                "chosen": {"value": 0.4, "rule": "fixture"},
+            },
+        }
+        calls = [0]
+
+        def _build_retry(_rd, _pk, _eid):
+            calls[0] += 1
+            # Try 1: eff_mult=0.25 -> ratio ~0.91 (out of [0.55, 0.72]) -> A8 fail -> must retry Try 2!
+            # Try 2: eff_mult=1.0 -> ratio ~0.62 (in [0.55, 0.72]) -> A8 pass -> ENGINE_REVIEW!
+            return _cf_preflight_files(eff_mult=0.25 if calls[0] == 1 else 1.0, tag=f"t{calls[0]}")
+
+        real_b = AB.backend("toolkit")
+
+        class _FastBackend:
+            settings_paths = getattr(real_b, "settings_paths", AB.SETTINGS_PATHS)
+            pre_sign_problems = real_b.pre_sign_problems
+            signoff_status = real_b.signoff_status
+            sign = real_b.sign
+            signed_sha = real_b.signed_sha
+            choice_spec = real_b.choice_spec
+            eligible_engines = staticmethod(lambda _s: [])
+            validate = staticmethod(lambda _p: [])
+            gate_findings = staticmethod(lambda _r: [])
+            spec_violations = staticmethod(lambda _r: [])
+            registry_violations = staticmethod(lambda _r: [])
+            headline = staticmethod(lambda _r: {"point": 1.0})
+
+            @staticmethod
+            def pipeline_steps(_sp, _rd):
+                import shlex
+                code = (
+                    "import json, os; os.makedirs('analysis', exist_ok=True); "
+                    "open('analysis/analysis.json', 'w').write(json.dumps({'headline': {'point': 1.0}})); "
+                    "open('analysis/allocation_optimized.csv', 'w').write('unit,package,cases_averted\\n0,comp_a,1.0\\n')"
+                )
+                return [{"id": "analyze", "run": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+                         "inputs": ["decision_spec.yaml", "engine_choice.json", "engine_build/admission.json"],
+                         "outputs": ["analysis/analysis.json", "analysis/allocation_optimized.csv"]}]
+
+        st = SM.init_run(td, "Which package per unit?", signoff="lead", derived_inputs=False, engine_unsandboxed=dev_un)
+        tasks = StubTasks({
+            "spec": sp,
+            "settings": {"uncertainty": {"draws": 4, "seed": 1}},
+            "evidence": ev_entry,
+            "build_engine": _build_retry,
+        })
+        status = SM.Machine(td, tasks, st, backend=_FastBackend(), log=lambda *_: None, cross_engine_check=False).run()
+        end_st = SM.load_state(td)
+        edges = [(h.get("from"), h.get("to")) for h in (end_st.history or []) if h.get("from") and h.get("to")]
+        want_seq = [
+            ("ENGINE_BUILD", "ENGINE_ADMIT"),
+            ("ENGINE_ADMIT", "ENGINE_BUILD"),
+            ("ENGINE_BUILD", "ENGINE_ADMIT"),
+            ("ENGINE_ADMIT", "ENGINE_REVIEW"),
+            ("ENGINE_REVIEW", "ENGINE_SIGN"),
+            ("ENGINE_SIGN", "ANALYZE"),
+        ]
+        seq_ok = any(edges[i:i + len(want_seq)] == want_seq for i in range(max(0, len(edges) - len(want_seq) + 1)))
+        want_calls = 3 if dev_un else 2
+        if not seq_ok or calls[0] != want_calls:
+            return "fail", f"A8 retry path mismatch: calls={calls[0]} (want {want_calls}), status={status!r}, edges={edges}"
+        if not (status == "completed" or (dev_un and status == "run_failed")):
+            return "fail", f"unexpected status after Try-2 admission: {status!r}"
+        if (end_st.engine_build or {}).get("status") != "signed":
+            return "fail", f"built engine did not reach signed status: {end_st.engine_build}"
+
+        # Also check trials=[] + signed departure passes check_a8 cleanly
+        b_notrial = _cf_preflight_build(trials=[])
+        sp_dep = copy.deepcopy(sp)
+        sp_dep["engine"] = {"build": b_notrial}
+        sp_dep["engine_departures"] = [
+            {"engine": "built:pf_cf", "component": "comp_a", "reason": "no trial", "decision_test": "DT_EFF"},
+        ]
+        sp_dep["analysis"]["decision_tests"] = [
+            {"id": "DT_EFF", "type": "parameter_value", "parameter": "eff_a", "values": [0.1, 0.8], "text": "test"},
+        ]
+        eng_nt = BADAPT.BuiltEngine.from_verified(_cf_preflight_files(), b_notrial, unsandboxed_ok=dev_un)
+        a8_dep, *_ = BADM.check_a8(eng_nt, b_notrial, sp_dep, departures_status="provisional_lead", base_dir=td)
+        if a8_dep.get("status") != "pass":
+            return "fail", f"check_a8 failed on trials=[] + signed departure: {a8_dep}"
+    return "pass", "A8 Try-1 out-of-band retries Try 2 and reaches ENGINE_SIGN; trials=[] + signed departure passes"
+
+
+def _case_built_engine_a6_edges() -> tuple[str, str]:
+    import numpy as np
+    from toolkit.engines.built import adapter as BADAPT, admission as BADM, worker as BWORK
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    b = {
+        "id": "pf_a6",
+        "kind": "closed_form",
+        "why": "Needs compound modifier, switch, and threshold logic",
+        "mechanisms": ["modifier_component", "switch_parameter", "threshold_targeting"],
+        "request": {
+            "stochastic": False,
+            "per_capita_invariant_to_N": True,
+            "components": {
+                "base_c": {"values": [0, 1], "absent": 0},
+                "mod_c": {"values": [0, 1], "absent": 0},
+            },
+            "unit_attributes": {
+                "N": {"type": "continuous", "range": [1000.0, 10000.0]},
+                "risk": {"type": "continuous", "range": [0.05, 0.95]},
+            },
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": ["units_delivered"]},
+            "age_groups": ["all"],
+            "parameters": [
+                {"name": "eff_base", "value": 0.4, "kind": "fixed", "lo": 0.1, "hi": 0.8, "units": "share", "source": "s"},
+                {"name": "switch_boost", "value": 0.0, "kind": "fixed", "lo": 0.0, "hi": 0.5, "units": "share", "source": "s"},
+                {"name": "risk_thresh", "value": 0.80, "kind": "fixed", "lo": 0.2, "hi": 0.9, "units": "share", "source": "s"},
+            ],
+            "attribute_binding": {"N": "required", "risk": "required"},
+            "decision_inputs": {"base_c": {"inputs": [], "none_reason": "test"}, "mod_c": {"inputs": [], "none_reason": "test"}},
+            "expected_effects": {},
+            "inert": {"N": {"reason": "per-capita invariant"}},
+            "seed_test_setting": {"unit": {"N": 5000.0, "risk": 0.5}},
+            "reductions": [],
+            "trials": [],
+            "reference_tolerance": {"abs": 0.02, "rel": 0.04},
+        },
+    }
+
+    def _mk_files(*, dead_switch: bool = False) -> dict[str, bytes]:
+        sw_expr = "0.0" if dead_switch else "float(params.get('switch_boost', 0.0))"
+        src = (
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(\n"
+            "            name='built:pf_a6', version='0.1',\n"
+            "            mechanisms=['modifier_component', 'switch_parameter', 'threshold_targeting'],\n"
+            "            components={'base_c': [0, 1], 'mod_c': [0, 1]},\n"
+            "            unit_attributes={'N': 'pop', 'risk': 'risk'},\n"
+            "            outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': ['units_delivered']},\n"
+            "            age_groups=['all'], valid_ranges={'N': [1000.0, 10000.0], 'risk': [0.05, 0.95]},\n"
+            "        )\n"
+            "    def parameters(self):\n"
+            "        return [\n"
+            "            ParamSpec('eff_base', 0.4, 'fixed', units='share', lo=0.1, hi=0.8, source='s'),\n"
+            "            ParamSpec('switch_boost', 0.0, 'fixed', units='share', lo=0.0, hi=0.5, source='s'),\n"
+            "            ParamSpec('risk_thresh', 0.80, 'fixed', units='share', lo=0.2, hi=0.9, source='s'),\n"
+            "        ]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        risk = float(unit.attributes['risk'])\n"
+            "        bc = int(package.components.get('base_c', 0))\n"
+            "        mc = int(package.components.get('mod_c', 0))\n"
+            "        eb = float(params.get('eff_base', 0.4))\n"
+            f"        sw = {sw_expr}\n"
+            "        rt = float(params.get('risk_thresh', 0.80))\n"
+            "        active = bc and (not mc or risk >= rt)\n"
+            "        eff = min(0.95, eb + 0.25 * sw) if active else 0.0\n"
+            "        cases = risk * (1.0 - eff)\n"
+            "        return Outcomes(per_capita={'cases': {'all': cases}}, windows={},\n"
+            "                        cost_drivers={'units_delivered': 1.0 if active else 0.0})\n"
+        )
+        return {"engine.py": src.encode("utf-8"), "card.yaml": b"name: built:pf_a6\n", "ENGINE_NOTES.md": b"# pf_a6\n"}
+
+    spec = {
+        "engine": {"build": b},
+        "objective": {"horizon": [0.0, 1.0]},
+        "options": {
+            "components": {"base_c": {}, "mod_c": {}},
+            "engine_map": {"base_c": {"base_c": 1}, "mod_c": {"mod_c": 1}},
+            "packages": {"none": [], "base_only": ["base_c"], "base_mod": ["base_c", "mod_c"]},
+        },
+        "analysis": {
+            "decision_tests": [
+                {"id": "dt_sw", "type": "parameter_value", "parameter": "switch_boost", "values": [0.0, 0.4], "text": "sw"},
+            ],
+        },
+    }
+    from toolkit.engines.contract import UnitSpec
+    ref_units = [UnitSpec("u1", {"N": 5000.0, "risk": 0.15}), UnitSpec("u2", {"N": 5000.0, "risk": 0.55}),
+                 UnitSpec("u3", {"N": 5000.0, "risk": 0.88})]
+    th = BADM.load_thresholds()
+    eng_ok = BADAPT.BuiltEngine.from_verified(_mk_files(dead_switch=False), b, unsandboxed_ok=dev_un)
+    r_ok = BADM.check_a6(eng_ok, b, spec, np.random.default_rng(7), n_bases=3, min_moving=2, th=th, ref_units=ref_units)
+    if r_ok.get("status") != "pass":
+        return "fail", f"healthy modifier/switch/threshold engine failed A6: {r_ok.get('problems')}"
+    eng_dead = BADAPT.BuiltEngine.from_verified(_mk_files(dead_switch=True), b, unsandboxed_ok=dev_un)
+    r_dead = BADM.check_a6(eng_dead, b, spec, np.random.default_rng(7), n_bases=3, min_moving=2, th=th, ref_units=ref_units)
+    if r_dead.get("status") != "fail" or not any("switch_boost" in str(p) for p in (r_dead.get("problems") or [])):
+        return "fail", f"dead switch_boost was not caught by A6: {r_dead}"
+    return "pass", "A6 passes compound modifier + zero-default switch + threshold ref_units, and rejects dead parameter"
+
+
+def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
+    import yaml
+    import pipeline as P
+    from agents import acquire as ACQ, v2_sdk_tasks as SDK
+
+    marker = "PREFLIGHT_UNTRUSTED_91827"
+    with tempfile.TemporaryDirectory() as td:
+        csv_body = f"unit,val\nu1,{marker}\n".encode("utf-8")
+        ct_body = json.dumps({
+            "studies": [{
+                "protocolSection": {
+                    "identificationModule": {"nctId": "NCT01234567", "briefTitle": f"Prose {marker}"},
+                    "armsInterventionsModule": {"armGroups": [{"label": "A"}, {"label": "B"}]},
+                },
+                "hasResults": True,
+                "resultsSection": {"outcomeMeasuresModule": {"outcomeMeasures": [{"title": marker}]}},
+            }],
+        }).encode("utf-8")
+        xml_body = (
+            f"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>12345678</PMID>"
+            f"<Article><ArticleTitle>{marker}</ArticleTitle>"
+            f"<Journal><JournalIssue><PubDate><Year>2024</Year></PubDate></JournalIssue></Journal>"
+            f"</Article></MedlineCitation><PubmedData><ArticleIdList>"
+            f"<ArticleId IdType='doi'>10.1000/pf.001</ArticleId></ArticleIdList></PubmedData>"
+            f"</PubmedArticle></PubmedArticleSet>"
+        ).encode("utf-8")
+        routes = {
+            "/api/csv": (200, "text/csv", csv_body, {}),
+            "/api/ctgov": (200, "application/json", ct_body, {}),
+            "/api/pubmed": (200, "application/xml", xml_body, {}),
+        }
+        with ACQ.AcquireFixtureServer(routes) as srv:
+            al_doc = {
+                "version": 1,
+                "wanted_kinds": ["population", "trial_effect", "context"],
+                "accepted_licences": ["CC-BY-4.0"],
+                "sources": [
+                    {
+                        "id": "svc_tab", "holds": "tabular fixture", "status": "enabled", "requires_key": False,
+                        "rate_limit": {"rps": 50},
+                        "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l", "checked": "2026-01-01",
+                                    "redistribution": "allowed"},
+                        "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/csv",
+                                             "allowed_content_types": ["text/csv"], "wanted_kinds": ["population"], "params": {}}},
+                    },
+                    {
+                        "id": "ctgov", "holds": "trial fixture", "status": "enabled", "requires_key": False,
+                        "rate_limit": {"rps": 50},
+                        "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l", "checked": "2026-01-01",
+                                    "redistribution": "allowed"},
+                        "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/ctgov",
+                                             "allowed_content_types": ["application/json"], "wanted_kinds": ["trial_effect"], "params": {}}},
+                    },
+                    {
+                        "id": "pubmed", "holds": "lit fixture", "status": "enabled", "requires_key": False,
+                        "rate_limit": {"rps": 50},
+                        "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l", "checked": "2026-01-01",
+                                    "redistribution": "allowed"},
+                        "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/pubmed",
+                                             "allowed_content_types": ["application/xml"], "wanted_kinds": ["context"], "params": {}}},
+                    },
+                ],
+            }
+            al_p = os.path.join(td, "al.yaml")
+            yaml.safe_dump(al_doc, open(al_p, "w", encoding="utf-8"), sort_keys=False)
+            run_d = os.path.join(td, "run")
+            os.makedirs(run_d)
+            F = ACQ.Fetcher(run_d, al_p, resolver=lambda _h, _p: ["127.0.0.1"],
+                            _allow_test_http=True, _test_port=srv.port, _allow_loopback_ip=True)
+            r1 = F.fetch("svc_tab", "ep", {})
+            r2 = F.fetch("ctgov", "ep", {})
+            r3 = F.fetch("pubmed", "ep", {})
+            clean, err = SDK._sanitize_acquire_output({
+                "keep": [r1["short_id"].lower(), r2["short_id"], r3["short_id"]],
+                "wanted_map": {r1["short_id"]: ["population"], r2["short_id"]: ["trial_effect"], r3["short_id"]: ["context"]},
+            }, run_d)
+            if err or not clean or len(clean["keep"]) != 3:
+                return "fail", f"short_id resolution failed: err={err}, clean={clean}"
+            promo = ACQ.promote(run_d, clean["keep"], clean["wanted_map"], allowlist_path=al_p)
+            if len(promo.get("promoted") or []) != 3:
+                return "fail", f"promote did not promote all 3 files: {promo}"
+            views_dir = os.path.join(run_d, ACQ.VIEWS_ROOT)
+            views_txt = [open(os.path.join(views_dir, fn), encoding="utf-8").read() for fn in os.listdir(views_dir)]
+            if any(marker in t for t in views_txt):
+                return "fail", "untrusted marker leaked into _views/*.schema.json"
+            if not (any("NCT01234567" in t for t in views_txt) and any("12345678" in t for t in views_txt)):
+                return "fail", "coded trial_summary or literature_index missing from _views"
+            ct_rel = next(p for p in promo["promoted"] if p.endswith(".json"))
+            xml_rel = next(p for p in promo["promoted"] if p.endswith(".xml"))
+            csv_rel = next(p for p in promo["promoted"] if p.endswith(".csv"))
+            if (SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ct_rel}, run_d, "draft_evidence") is not None
+                    or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": xml_rel}, run_d, "draft_evidence") is not None
+                    or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": csv_rel}, run_d, "draft_evidence") is None
+                    or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ct_rel}, run_d, "draft_spec") is None):
+                return "fail", "PathPolicy.acquired_read_denied mismatch on ctgov/xml/csv"
+            safe_msg = P._safe_acquired_err(
+                f'Traceback (most recent call last):\n  File "data/derive/u.py", line 42, in main\n'
+                f"SystemExit: missing code {marker}\n",
+                "data/derive/u.py", [csv_rel],
+            )
+            if "SystemExit" not in safe_msg or "u.py:42" not in safe_msg or marker in safe_msg:
+                return "fail", f"_safe_acquired_err failed SystemExit/prose rules: {safe_msg!r}"
+    return "pass", "ACQUIRE short_id, coded _views (0 prose leak), EVIDENCE read policy, and SystemExit line preservation verified"
+
+
+def check_matrix() -> list[CheckResult]:
+    return [
+        _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
+        _run_check("matrix:deliverable_allocation_e2e", "matrix", _case_deliverable_allocation_e2e),
+        _run_check("matrix:deliverable_cea_standalone_e2e", "matrix", _case_deliverable_cea_standalone_e2e),
+        _run_check("matrix:deliverable_estimates_steps", "matrix", _case_deliverable_estimates_steps),
+        _run_check("matrix:built_engine_presign_coverage", "matrix", _case_built_engine_presign_coverage),
+        _run_check("matrix:built_engine_a8_retry_and_departure", "matrix", _case_built_engine_a8_retry_and_departure),
+        _run_check("matrix:built_engine_a6_edges", "matrix", _case_built_engine_a6_edges),
+        _run_check("matrix:acquire_views_evidence_and_derivation", "matrix", _case_acquire_views_evidence_and_derivation),
+    ]
+
+
+def run_preflight(*, env: bool = True, matrix: bool = True, require_sandbox: bool = False) -> dict:
+    t0 = time.monotonic()
+    results: list[CheckResult] = []
+    if env:
+        results.extend(check_environment(require_sandbox=require_sandbox))
+    if matrix:
+        results.extend(check_matrix())
+    n_fail = sum(1 for r in results if r.status == "fail")
+    n_warn = sum(1 for r in results if r.status == "warn")
+    return {
+        "ok": n_fail == 0,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "counts": {"pass": len(results) - n_fail - n_warn, "warn": n_warn, "fail": n_fail, "total": len(results)},
+        "results": [asdict(r) for r in results],
+    }
+
+
+def _self_test() -> int:
+    fails: list[str] = []
+
+    def ok(cond: bool, msg: str) -> None:
+        print(("PASS " if cond else "FAIL ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    # PF1: require_sandbox=True fails closed when sandbox_kind returns None; False warns
+    st_req, _ = _check_sandbox(lambda: None, "probe", require_sandbox=True)
+    st_opt, _ = _check_sandbox(lambda: None, "probe", require_sandbox=False)
+    st_ok, _ = _check_sandbox(lambda: "bwrap", "probe", require_sandbox=True)
+    ok(st_req == "fail" and st_opt == "warn" and st_ok == "pass",
+       f"PF1 sandbox probe fails closed under --require-sandbox and passes with bwrap ({st_req}, {st_opt}, {st_ok})")
+
+    # PF2: full preflight passes cleanly in this environment (requiring sandbox when MA_REQUIRE_SANDBOX=1)
+    rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
+    for r in rep["results"]:
+        ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
+    ok(rep["ok"] and rep["counts"]["total"] == 13,
+       f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
+
+    if fails:
+        print(f"FAILED: {len(fails)} case(s)")
+        return 1
+    print("OK: all self-test cases passed.")
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--self-test"]:
+        return _self_test()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--env-only", action="store_true", help="run only Layer 1 environment/sandbox/allowlist checks")
+    ap.add_argument("--matrix-only", action="store_true", help="run only Layer 2 $0 combinatorial StubTasks matrix")
+    ap.add_argument("--require-sandbox", action="store_true", help="fail closed if bwrap sandbox is unavailable")
+    ap.add_argument("--json", action="store_true", help="emit JSON report on stdout")
+    a = ap.parse_args(argv)
+    if a.env_only and a.matrix_only:
+        ap.error("--env-only and --matrix-only are mutually exclusive")
+    rep = run_preflight(env=not a.matrix_only, matrix=not a.env_only, require_sandbox=a.require_sandbox)
+    if a.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        for r in rep["results"]:
+            tag = {"pass": "PASS", "warn": "WARN", "fail": "FAIL"}[r["status"]]
+            print(f"{tag:4s}  {r['name']:44s} ({r['elapsed_s']:4.2f}s)  {r['detail']}")
+        c = rep["counts"]
+        print(f"\npreflight: {c['pass']} pass, {c['warn']} warn, {c['fail']} fail ({rep['elapsed_s']:.2f}s)")
+    return 0 if rep["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
