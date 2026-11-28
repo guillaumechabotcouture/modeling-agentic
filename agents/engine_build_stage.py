@@ -538,7 +538,7 @@ class EngineBuildMixin:
         a8_amend = (
             a8.get("status") == "fail"
             and a8.get("routing") == "spec_amendment"
-            and (a8_missing_bm or not other_gating_failed or n_used >= max_tries)
+            and (a8_missing_bm or n_used >= max_tries)
         )
         if a8_amend:
             probs = list(a8.get("problems") or [])

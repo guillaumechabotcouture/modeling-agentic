@@ -267,7 +267,11 @@ Write `critique_engine.yaml` with keys: `reviewer: critique-engine`, `round: {ro
 `verdict: PASS | REVISE`, and `blockers: [...]` (ids `E-NNN`, each with `id`, `severity` in
 HIGH|MEDIUM|LOW, `category`, `target_stage: ENGINE`, `claim`, `evidence`, `fix_requires`, `resolved: bool`).
 Quote any YAML scalar containing `: ` (colon-space) or use a folded block scalar (`>-`) so the YAML parses cleanly.
-Raise HIGH only for genuine scientific, structural, or contract defects; otherwise PASS (advisory MEDIUM/LOW notes are allowed with PASS).{feedback}
+Raise HIGH only for genuine engine-implementation defects (equations contradicting the signed request, missing
+states, hack terms, or unreported mismatches); if a modeling limitation is mandated verbatim by the signed
+request (so the builder cannot alter it without violating the signed request), record it as MEDIUM (requiring
+honest disclosure in card.yaml and ENGINE_NOTES.md) rather than HIGH; otherwise PASS (advisory MEDIUM/LOW notes
+are allowed with PASS).{feedback}
 Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
@@ -2263,15 +2267,25 @@ def _self_test() -> int:
             calls_c = {"n": 0}
             val1 = _run_spec_validate(sv_d, calls_c)
             state_after = open(os.path.join(sv_d, _SM.STATE_FILE), "rb").read()
+            # Also verify validate_spec_draft succeeds (ok=True, no NameError/harness crash) on a valid toy spec
+            sv_ok_d = os.path.join(ad, "spec_val_ok_run")
+            os.makedirs(sv_ok_d, exist_ok=True)
+            from toolkit.spec import schema as _SCH
+            _SCH.toy_spec(sv_ok_d)
+            st_sv_ok = _SM.init_run(sv_ok_d, "Test question?", signoff="lead", derived_inputs=False)
+            _SM.save_state(sv_ok_d, st_sv_ok)
+            val_ok = _run_spec_validate(sv_ok_d, {"n": 0})
             calls_cap = {"n": MAX_SPEC_VALIDATE_CALLS}
             val_cap = _run_spec_validate(sv_d, calls_cap)
             ok(sv_meta.get("has_srv") and sv_meta.get("allow_spec") and sv_other.get("denied")
                and val1["ok"] is False and val1["count"] >= 1
+               and not any("NameError" in str(p) or "validation error:" in str(p) for p in (val1.get("problems") or []))
+               and val_ok["ok"] is True and val_ok["problems"] == []
                and val1["remaining_calls"] == MAX_SPEC_VALIDATE_CALLS - 1
                and state_after == state_before
                and val_cap["ok"] is False and val_cap["remaining_calls"] == 0
                and "limit" in str(val_cap["problems"][0]),
-               f"S_SPEC_VALIDATE_MCP draft_spec mounts/allows mcp__spec__validate, denies other tasks, preserves run_state.json, and enforces cap")
+               f"S_SPEC_VALIDATE_MCP draft_spec mounts/allows mcp__spec__validate, denies other tasks, validates cleanly (val1={val1['problems'][:1]}, val_ok={val_ok['ok']}), preserves run_state.json, and enforces cap")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:
