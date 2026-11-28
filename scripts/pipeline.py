@@ -1757,8 +1757,8 @@ def _bwrap_narrow_cmd(kind: str, binds: list, envargs: list, chdir: str, child: 
     ]
 
 
-def _safe_acquired_err(err: str, script: str, inputs: list) -> str:
-    """Sanitize a derivation failure on an acquired input: exception class, script line, and input path only (§3.3)."""
+def _safe_acquired_err(err: str, script: str, inputs: list, cap: str | None = None) -> str:
+    """Sanitize a derivation failure on an acquired input: exception class, script line, optional cap, and input path only (§3.3)."""
     exc_cls = "RuntimeError"
     for ln in reversed((err or "").splitlines()):
         m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit))(?:\s*:|$)", ln)
@@ -1770,7 +1770,8 @@ def _safe_acquired_err(err: str, script: str, inputs: list) -> str:
         line_no = int(m.group(1))
     acq_in = [i for i in inputs if str(i).startswith(ACQUIRED_PREFIX)]
     where = f"{script}:{line_no}" if line_no is not None else script
-    return f"{exc_cls} at {where} (inputs: {', '.join(acq_in[:3])})"
+    cap_txt = f" [cap: {cap}]" if cap else ""
+    return f"{exc_cls} at {where}{cap_txt} (inputs: {', '.join(acq_in[:3])})"
 
 
 def _bwrap_probe(kind: str) -> bool:
@@ -1815,7 +1816,15 @@ def _child(argv: list) -> int:
                 raise                    # a cap that cannot be set is a sandbox that does not hold
     sys.argv = [script] + rest
     sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.path.realpath(HERE)]
-    runpy.run_path(script, run_name="__main__")
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as e:
+        code = e.code
+        if code in (None, 0):
+            return 0
+        import traceback
+        traceback.print_exc()
+        return code if isinstance(code, int) else 1
     return 0
 
 
@@ -2021,7 +2030,7 @@ def derive(run_dir: str, unsandboxed_ok: bool = False, limits: dict | None = Non
                 if r1["rc"] != 0:
                     if uses_acq:
                         entry["code"] = "derivation_failed_on_acquired"
-                        why.append(_safe_acquired_err(r1["err"], d["script"], d["inputs"]))
+                        why.append(_safe_acquired_err(r1["err"], d["script"], d["inputs"], cap=r1["cap"]))
                     else:
                         why.append(f"the script failed (exit {r1['rc']})" + (f": the {r1['cap']} cap ({lim[r1['cap']]}) "
                                                                              "was reached" if r1["cap"] else ""))
@@ -3471,13 +3480,33 @@ def _self_test_derivations(ok) -> None:
             rep(not r_ds3["ok"] and codes(r_ds3) == ["derivation_failed_on_acquired"]
                 and "ValueError" in r_ds3["problems"][0]["claim"] and "SECRET_DATA_PROSE_99" not in blob,
                 f"DS3 acquired derivation error returns code/class/line without data prose ({codes(r_ds3)})")
+            # DS3b: SystemExit in derivation preserves SystemExit class and script:line without data prose
+            open(os.path.join(d_acq, "data", "derive", "probe.py"), "w", encoding="utf-8").write(
+                "raise SystemExit('SECRET_EXIT_PROSE_42')\n"
+            )
+            r_ds3b = derive(d_acq)
+            blob_b = json.dumps(r_ds3b) + open(os.path.join(d_acq, DERIVATIONS_RECORD), encoding="utf-8").read()
+            claim_b = r_ds3b["problems"][0]["claim"] if r_ds3b["problems"] else ""
+            rep(not r_ds3b["ok"] and codes(r_ds3b) == ["derivation_failed_on_acquired"]
+                and "SystemExit at data/derive/probe.py:1" in claim_b and "SECRET_EXIT_PROSE_42" not in blob_b,
+                f"DS3b acquired SystemExit preserves class and line without data prose ({claim_b})")
         else:
             cmd_n = _bwrap_narrow_cmd("bwrap", [], [], "/tmp", [sys.executable, "-c", "pass"])
             no_root = not any(cmd_n[i:i + 3] == ["--ro-bind", "/", "/"] for i in range(len(cmd_n) - 2))
             s_err = _safe_acquired_err('File "data/derive/probe.py", line 2\nValueError: SECRET_DATA_PROSE_99',
                                        "data/derive/probe.py", [acq_rel])
-            rep(no_root and "ValueError" in s_err and "SECRET_DATA_PROSE_99" not in s_err,
-                f"DS1/DS3 narrowed bwrap command omits --ro-bind / / and sanitizes acquired errors ({s_err})")
+            # Also verify _child preserves traceback line on SystemExit with zero prose leak
+            sysexit_script = os.path.join(d_acq, "data", "derive", "exit_probe.py")
+            open(sysexit_script, "w", encoding="utf-8").write("raise SystemExit('SECRET_EXIT_PROSE_42')\n")
+            rc_se, err_se = _run_cmd(
+                [sys.executable, "-I", os.path.abspath(__file__), "_derive_child", json.dumps(LIMITS), "lenient", sysexit_script],
+                d_acq, 30.0, _env(d_acq),
+            )
+            s_exit = _safe_acquired_err(err_se, "data/derive/exit_probe.py", [acq_rel])
+            rep(no_root and "ValueError" in s_err and "SECRET_DATA_PROSE_99" not in s_err
+                and rc_se == 1 and "SystemExit at data/derive/exit_probe.py:1" in s_exit
+                and "SECRET_EXIT_PROSE_42" not in s_exit,
+                f"DS1/DS3 narrowed bwrap omits --ro-bind / / and sanitizes ValueError & SystemExit ({s_err}; {s_exit})")
 
     # DI13: the new harness code and its messages name no disease, place or intervention (CLAUDE.md convention).
     try:
