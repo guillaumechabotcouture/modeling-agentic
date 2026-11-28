@@ -991,12 +991,13 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             reads_outcomes_all.update(pr.get("read_outcomes") or [])
         return acc
 
-    def _eval_mode(mode_outs: list[Outcomes], n_pts: int) -> tuple[int, float, set[str]]:
+    def _eval_mode(mode_outs: list[Outcomes], n_pts: int, n_u: int | None = None) -> tuple[int, float, set[str]]:
+        u_cnt = len(base_units) if n_u is None else n_u
         moved_bases = 0
         best_rel = 0.0
         moved_outs: set[str] = set()
         extracted = [{op: _extract_output(o, op) for op in out_paths} for o in mode_outs]
-        for bi in range(len(base_units)):
+        for bi in range(u_cnt):
             base_moved = False
             for op in out_paths:
                 ys_by_pt = [
@@ -1332,6 +1333,51 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                     st_rec["max_rel"] = max(st_rec["max_rel"], mrel)
                     st_rec["moved_outputs"].update(mouts)
 
+        # Pass 2b (real unit-table fallback): if any input still has < need_moving bases on synthetic random units
+        # (e.g. inequality-coupled unit attributes like target > baseline or multi-stratum threshold parameters),
+        # evaluate across up to 6 diverse actual units from ref_units.
+        still_short = [(iname, ikind, pts) for iname, ikind, pts, _ in fallback_items
+                       if input_state[(ikind, iname)]["moved_bases"] < need_moving]
+        if still_short and ref_units:
+            n_ru = len(ref_units)
+            if n_ru <= 6:
+                ref_sample = list(ref_units)
+            else:
+                idxs = sorted({int(round(i * (n_ru - 1) / 5.0)) for i in range(6)})
+                ref_sample = [ref_units[i] for i in idxs]
+            ru_cases: list[tuple[dict, UnitSpec, Package, Horizon, int]] = []
+            ru_plan: list[tuple[str, str, list, list[dict], int, int]] = []
+            for iname, ikind, pts in still_short:
+                if ikind == "component":
+                    others = [dict(p, **{iname: absent_pkg[iname]}) for p in active_pkgs_ordered]
+                    others = [p for p in others if _pkg_key(p) != _pkg_key(absent_pkg)]
+                    rpkgs = _dedup_pkgs([*others[:4], dict(absent_pkg)], limit=5)
+                else:
+                    di_comps = {oc for oc, _ in input_to_comps.get((ikind, iname), [])}
+                    matching = [p for p in spec_pkgs if di_comps and any(not _same_val(p.get(oc), absent_pkg.get(oc)) for oc in di_comps)]
+                    rpkgs = _dedup_pkgs([*matching[:2], *multi_active[:1], *spec_pkgs[:4], *all_single_active[:4], dict(absent_pkg)], limit=6)
+                st_idx = len(ru_cases)
+                for rpk in rpkgs:
+                    for bi, ru in enumerate(ref_sample):
+                        for pt in pts:
+                            prm = {iname: float(pt)} if ikind == "parameter" else {}
+                            pk_map = dict(rpk, **{iname: pt}) if ikind == "component" else dict(rpk)
+                            u_use = UnitSpec(f"a6ru_{bi}", dict(ru.attributes, **{iname: pt})) if ikind == "attribute" else ru
+                            for s in seeds:
+                                ru_cases.append((prm, u_use, Package(f"pru_{bi}", pk_map), hor, s))
+                ru_plan.append((iname, ikind, pts, rpkgs, st_idx, len(ru_cases)))
+            if ru_cases:
+                ru_outs = _run_chunked(ru_cases)
+                for iname, ikind, pts, rpkgs, st_idx, en_idx in ru_plan:
+                    in_outs = ru_outs[st_idx:en_idx]
+                    stride = len(ref_sample) * len(pts) * n_seeds
+                    st_rec = input_state[(ikind, iname)]
+                    for mi in range(len(rpkgs)):
+                        mb, mrel, mouts = _eval_mode(in_outs[mi * stride:(mi + 1) * stride], len(pts), n_u=len(ref_sample))
+                        st_rec["moved_bases"] = max(st_rec["moved_bases"], min(mb, n_bases))
+                        st_rec["max_rel"] = max(st_rec["max_rel"], mrel)
+                        st_rec["moved_outputs"].update(mouts)
+
     a6_probs: list[str] = []
     wiring_rows: list[dict] = []
     n_total, n_pass = 0, 0
@@ -1348,7 +1394,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         elif pname in reads_outcomes_all and pname not in reads_build_all and pname not in param_roles:
             a6_probs.append(f"parameter {pname!r} was read ONLY in read_outcomes() without a signed parameter_roles entry")
             p_ok = False
-        if st_rec["moved_bases"] < need_moving and len(_domain_points_param(param_specs[pname])) >= 2:
+        det_strong = (not stochastic) and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= 10.0 * rel_floor
+        if st_rec["moved_bases"] < need_moving and not det_strong and len(_domain_points_param(param_specs[pname])) >= 2:
             a6_probs.append(f"parameter {pname!r} moved no declared output above floor "
                             f"({st_rec['moved_bases']}/{n_bases} bases, max_rel={st_rec['max_rel']:.3g}, floor={rel_floor})")
             p_ok = False
@@ -1365,7 +1412,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             continue
         n_total += 1
         st_rec = input_state.get(("component", cname)) or {"moved_bases": 0, "max_rel": 0.0, "moved_outputs": set()}
-        c_ok = st_rec["moved_bases"] >= need_moving
+        det_strong_c = (not stochastic) and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= 10.0 * rel_floor
+        c_ok = st_rec["moved_bases"] >= need_moving or det_strong_c
         if c_ok:
             n_pass += 1
         else:
@@ -1739,8 +1787,17 @@ def run_public_checks(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: M
     if "A5" in want:
         out_checks["A5"] = check_a5(cand, build_decl, pub_units, pub_pkgs, hor, th=th)
     if "A6" in want:
+        pub_ref_units = None
+        if base_dir:
+            try:
+                pub_ref_units, _ = spec_units_and_packages(
+                    spec_raw, req, base_dir=base_dir, max_units=6, max_packages=4, rng=_rng_from(PUBLIC_SEED_BYTES, "a6_ru"),
+                )
+            except Exception:  # noqa: BLE001 -- best-effort real units in public try tool
+                pub_ref_units = None
         out_checks["A6"] = check_a6(cand, build_decl, spec_raw, _rng_from(PUBLIC_SEED_BYTES, "a6"),
-                                    n_bases=int(th["a6_base_points"]), min_moving=int(th["a6_min_moving_bases"]), th=th)
+                                    n_bases=int(th["a6_base_points"]), min_moving=int(th["a6_min_moving_bases"]),
+                                    th=th, ref_units=pub_ref_units)
     if "A8" in want:
         a8, *_ = check_a8(cand, build_decl, spec_raw, departures_status=departures_status, base_dir=base_dir)
         out_checks["A8"] = a8
@@ -2718,6 +2775,76 @@ def _self_test() -> int:
         ok(chk_pt_ok["status"] == "pass" and chk_pt_fail["status"] == "fail" and chk_pt_fail["routing"] == "spec_amendment",
            f"BE_A8_PARTIAL_VAL_DEPARTURE partial component-value coverage passes A8 with signed departure and fails without "
            f"(ok={chk_pt_ok['status']}, probs={chk_pt_ok['problems']}, nodep={chk_pt_fail['status']})")
+
+    # BE_A6_THRESHOLD_REF: inequality-coupled attributes (u_hi > u_lo in real units, often reversed in random draws)
+    # and continuous threshold parameters pass A6 via Pass 2b ref_units / strong deterministic signal while dead_p fails.
+    b_thr = {
+        "id": "thr_cf", "kind": "closed_form", "why": "test inequality-coupled and threshold params",
+        "mechanisms": ["active when u_hi > u_lo or x >= thresh"],
+        "request": {
+            "components": {"comp_a": {"values": [0, 1], "absent": 0}},
+            "unit_attributes": {
+                "x": {"type": "continuous", "range": [0.05, 0.95]},
+                "u_lo": {"type": "continuous", "range": [0.0, 1.0]},
+                "u_hi": {"type": "continuous", "range": [0.0, 1.0]},
+            },
+            "attribute_binding": {"x": "required", "u_lo": "required", "u_hi": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [
+                {"name": "eff_gap", "kind": "fixed", "value": 0.7, "lo": 0.4, "hi": 0.9, "source": "t"},
+                {"name": "thresh", "kind": "scenario", "value": 0.6, "lo": 0.45, "hi": 0.75, "source": "t"},
+                {"name": "dead_p", "kind": "fixed", "value": 0.3, "lo": 0.1, "hi": 0.5, "source": "t"},
+            ],
+            "decision_inputs": {
+                "comp_a": [
+                    {"kind": "parameter", "name": "eff_gap", "why": "gap effect"},
+                    {"kind": "parameter", "name": "thresh", "why": "targeting threshold"},
+                ],
+            },
+            "trials": [],
+            "stochastic": False,
+        },
+    }
+
+    class _ThrStub:
+        kind = "closed_form"
+
+        def __init__(self, include_dead: bool = False):
+            self._dead = include_dead
+
+        def run_many(self, cases):
+            outs = []
+            for prm, u, pk, hor, seed in cases:
+                x = float(u.attributes["x"])
+                ulo = float(u.attributes["u_lo"])
+                uhi = float(u.attributes["u_hi"])
+                ca = int(pk.components.get("comp_a", 0))
+                eg = float(prm.get("eff_gap", 0.7))
+                th_v = float(prm.get("thresh", 0.6))
+                _ = float(prm.get("dead_p", 0.3))
+                gap = max(0.0, uhi - ulo)
+                red = (0.3 * eg * gap + (0.25 if x >= th_v else 0.0)) if ca == 1 else 0.0
+                reads = ["eff_gap", "thresh"] + (["dead_p"] if self._dead else [])
+                outs.append(Outcomes(per_capita={"cases": {"g0": x * max(0.05, 1.0 - red)}}, windows={},
+                                     cost_drivers={}, meta={"age_shares": {"g0": 1.0}, "param_reads": {"build": reads, "read_outcomes": []}}))
+            return outs
+
+    b_thr_live = copy.deepcopy(b_thr)
+    b_thr_live["request"]["parameters"] = [p for p in b_thr_live["request"]["parameters"] if p["name"] != "dead_p"]
+    sp_thr = {"options": {"engine_map": {"a": {"comp_a": 1}}, "packages": {"none": [], "act": ["a"]}}}
+    ref_thr = [
+        UnitSpec("u0", {"x": 0.2, "u_lo": 0.2, "u_hi": 0.8}),
+        UnitSpec("u1", {"x": 0.5, "u_lo": 0.3, "u_hi": 0.9}),
+        UnitSpec("u2", {"x": 0.65, "u_lo": 0.1, "u_hi": 0.85}),
+        UnitSpec("u3", {"x": 0.85, "u_lo": 0.2, "u_hi": 0.7}),
+    ]
+    a6_thr_ok = check_a6(_ThrStub(False), b_thr_live, sp_thr, np.random.default_rng(11), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_thr)
+    a6_thr_dead = check_a6(_ThrStub(True), b_thr, sp_thr, np.random.default_rng(11), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_thr)
+    ok(a6_thr_ok["status"] == "pass" and a6_thr_dead["status"] == "fail"
+       and any("dead_p" in p for p in a6_thr_dead["problems"]),
+       f"BE_A6_THRESHOLD_REF inequality-coupled and threshold params pass A6 while dead_p fails "
+       f"(ok={a6_thr_ok['status']}, dead={a6_thr_dead['status']}, probs={a6_thr_dead['problems'][:2]})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

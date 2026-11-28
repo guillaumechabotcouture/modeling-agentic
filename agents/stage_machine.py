@@ -2269,6 +2269,7 @@ class Machine(EngineBuildMixin):
 def validate_spec_draft(run_dir: str, *, backend=None) -> list[str]:
     """Run `Machine._spec_checks` on `run_dir` without settling journals or mutating `run_state.json`
     (used by `mcp__spec__validate` while `draft_spec` is live)."""
+    from v2_tasks import StubTasks
     rd = os.path.abspath(run_dir)
     st = load_state(rd)
     if st is None:
