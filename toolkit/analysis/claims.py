@@ -290,16 +290,18 @@ def _spec_rows(A, claimable=False) -> list[dict]:
 
 
 def write(A, run_dir, arts, point, uq, stab, sens, dts, cal, emu_acc, pv=None, burden=None, anchor=None,
-          voi=None, cea=None, trial_benchmarks=None) -> dict:
+          voi=None, cea=None, trial_benchmarks=None, calibration_fit=None) -> dict:
     B, R = _scripts()
-    from toolkit.analysis import cea as CEA, value_of_information as VOI
+    from toolkit.analysis import calibration_fit as CFIT, cea as CEA, value_of_information as VOI
     spec = {"producer": PRODUCER, "produced_by": "harness",
             "claims": claim_spec(A, arts, point, uq, stab, dts, cal, burden, anchor) + variant_claims(A, arts, pv)
             + (VOI.claims(_c, arts["value_of_information"], voi) if voi is not None else [])
             + (CEA.claims(_c, arts["cost_effectiveness"], cea, A.spec, uq_interval=uq.get("interval"))
                if cea is not None else [])
             + (trial_benchmark_claims(arts["trial_benchmarks"], trial_benchmarks)
-               if trial_benchmarks is not None and "trial_benchmarks" in arts else [])}
+               if trial_benchmarks is not None and "trial_benchmarks" in arts else [])
+            + (CFIT.claims(_c, arts["calibration_fit"], calibration_fit)
+               if calibration_fit is not None and "calibration_fit" in arts else [])}
     from toolkit.analysis.artifacts import _safe_io
     _safe_io().write_nofollow(run_dir, SPEC_REL.replace(os.sep, "/"),
                               yaml.safe_dump(spec, sort_keys=False, width=120).encode(), atomic=True)
@@ -312,7 +314,8 @@ def write(A, run_dir, arts, point, uq, stab, sens, dts, cal, emu_acc, pv=None, b
     text = (results_template(A, point, uq, stab, sens, dts, cal, emu_acc, burden, anchor) + variants_markdown(A, pv)
             + ("\n" + "\n".join(CEA.results_lines(cea, A.spec)) if cea is not None else "")
             + ("\n" + "\n".join(VOI.results_lines(voi)) if voi is not None else "")
-            + ("\n" + "\n".join(trial_benchmark_markdown(trial_benchmarks)) if trial_benchmarks is not None else ""))
+            + ("\n" + "\n".join(trial_benchmark_markdown(trial_benchmarks)) if trial_benchmarks is not None else "")
+            + ("\n" + "\n".join(CFIT.results_lines(calibration_fit)) if calibration_fit is not None else ""))
     rendered, unresolved = R.render_text(text, claims)
     if unresolved:
         raise RuntimeError(f"results.md: unresolved claims {unresolved}")

@@ -1540,6 +1540,7 @@ def run_standalone(
     log=print,
     t0: float | None = None,
     anchor=None,
+    calibration_fit=None,
 ) -> dict:
     """Standalone `deliverable.kind: cost_effectiveness` path of `toolkit/analysis/run.py`:
     evaluates CEA point & probabilistic uncertainty draws (no envelope/ILP solve), spec decision tests,
@@ -1667,8 +1668,11 @@ def run_standalone(
         n_sv, f_sv = r_sv["name"], f"data.spec_values.{r_sv['name']}"
         cl_list.append(CL._c(f"spec_value.{n_sv}.value", "scalar", arts["engine"], f"{f_sv}.value", r_sv["units"]))
         cl_list.append(CL._c(f"spec_value.{n_sv}.card_value", "scalar", arts["engine"], f"{f_sv}.card_value", r_sv["units"]))
+    from toolkit.analysis import calibration_fit as CFIT
     if tb is not None:
         cl_list += CL.trial_benchmark_claims(arts["trial_benchmarks"], tb)
+    if calibration_fit is not None and "calibration_fit" in arts:
+        cl_list += CFIT.claims(CL._c, arts["calibration_fit"], calibration_fit)
 
     _safe_io().write_nofollow(
         run_dir, CL.SPEC_REL.replace(os.sep, "/"),
@@ -1695,6 +1699,8 @@ def run_standalone(
         md_lines.append("")
     if tb is not None:
         md_lines += CL.trial_benchmark_markdown(tb)
+    if calibration_fit is not None:
+        md_lines += CFIT.results_lines(calibration_fit)
     rendered, unresolved = R.render_text("\n".join(md_lines) + "\n", loaded_claims)
     if unresolved:
         raise RuntimeError(f"results.md: unresolved claims {unresolved}")
@@ -1703,7 +1709,8 @@ def run_standalone(
              "ledger": "models/claims_ledger.yaml", "spec": CL.SPEC_REL, "results": "results.md"}
     arts["claims"] = S.write("claims", c_rec, PRODUCER,
                              [arts["cost_effectiveness"], arts["uncertainty"], arts["decision_tests"], arts["calibration"]]
-                             + ([arts["trial_benchmarks"]] if tb is not None else []))
+                             + ([arts["trial_benchmarks"]] if tb is not None else [])
+                             + ([arts["calibration_fit"]] if calibration_fit is not None and "calibration_fit" in arts else []))
     for rel_c, role_c in ((c_rec["spec"], "claims_spec"), (c_rec["ledger"], "claims_ledger"), (c_rec["results"], "results")):
         S.deliverable(os.path.join(run_dir, rel_c), PRODUCER, role_c)
 

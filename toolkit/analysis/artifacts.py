@@ -55,6 +55,7 @@ KINDS = {
     "conflicts": ("policy", "declared", "needs_owner"),      # W0-F: toolkit/analysis/conflicts.py
     "cost_effectiveness": ("perspectives", "health_measure"),          # toolkit/analysis/cea.py
     "trial_benchmarks": ("engine_id", "status", "trials"),             # admitted A8 held-out trial benchmarks
+    "calibration_fit": ("method", "csv", "train"),                     # in-sample & holdout calibration fit
 }
 
 

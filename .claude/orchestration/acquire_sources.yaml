@@ -63,6 +63,63 @@ sources:
             min: 1
             max: 5000
             required: false
+          $filter:
+            type: pattern
+            pattern: "^SpatialDim eq '[A-Z]{3}'( and TimeDim ge [0-9]{4})?$"
+            required: false
+
+  - id: cdc_open_data
+    holds: "CDC Open Data Socrata API: public-domain surveillance, hospitalization, and vaccination datasets"
+    status: enabled
+    requires_key: false
+    rate_limit:
+      rps: 2.0
+    licence:
+      id: PUBLIC-DOMAIN-US-GOV
+      terms_url: "https://data.cdc.gov/stories/s/Data-Policy/29db-pb46"
+      checked: "2026-11-28"
+      redistribution: allowed
+    endpoints:
+      dataset_search:
+        host: api.us.socrata.com
+        path_template: "/api/catalog/v1"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["burden", "coverage", "population", "price", "context"]
+        catalogue_field: "id"
+        params:
+          domains:
+            type: enum
+            values: ["data.cdc.gov"]
+            required: true
+          q:
+            type: terms
+            required: true
+          limit:
+            type: int_range
+            min: 1
+            max: 20
+            required: false
+      dataset_rows:
+        host: data.cdc.gov
+        path_template: "/resource/{dataset_id}.json"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["burden", "coverage", "population", "price", "context"]
+        params:
+          dataset_id:
+            type: code
+            pattern: "^[a-z0-9]{4}-[a-z0-9]{4}$"
+            from_catalogue: "cdc_open_data:dataset_search"
+            required: true
+          $limit:
+            type: int_range
+            min: 1
+            max: 5000
+            required: false
+          $offset:
+            type: int_range
+            min: 0
+            max: 50000
+            required: false
 
   - id: worldbank
     holds: "World Bank Indicators API v2: population, demographics, income, and health expenditure"

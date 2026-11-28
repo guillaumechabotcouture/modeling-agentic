@@ -1669,6 +1669,27 @@ def _validate_calibration_method(s, card, pnames, cols, cal, m) -> list[str]:
             bad.append(f"calibration.targets: packages not in options (map them with package_map): {unk_p[:5]}")
         if t.get("outcome", s.raw["objective"]["outcome"]) not in card.outputs.get("per_capita", []):
             bad.append("calibration.targets.outcome: not an engine per-capita output")
+        if t.get("holdout_csv"):
+            try:
+                with open(s.resolve(t["holdout_csv"]), newline="", encoding="utf-8") as fh:
+                    hrows = list(csv.DictReader(fh))
+            except OSError as e:
+                bad.append(f"calibration.targets.holdout_csv: table unreadable: {e}")
+                hrows = []
+            if not hrows and not any("holdout_csv: table unreadable" in b for b in bad):
+                bad.append("calibration.targets.holdout_csv: the table is empty")
+            elif hrows:
+                hc = set(hrows[0])
+                bad += [f"calibration.targets.holdout_csv.{k}: no column {t[k]}" for k in TARGET_FIELDS[1:] if t[k] not in hc]
+                if "stop" in t and t["stop"] not in hc:
+                    bad.append(f"calibration.targets.holdout_csv.stop: no column {t['stop']}")
+                if not any("holdout_csv" in b for b in bad):
+                    h_unk_u = sorted({row[t["unit"]] for row in hrows} - ids)
+                    h_unk_p = sorted({pmap.get(row[t["package"]], row[t["package"]]) for row in hrows} - set(pk))
+                    if h_unk_u:
+                        bad.append(f"calibration.targets.holdout_csv: units not in decision_units: {h_unk_u[:5]}")
+                    if h_unk_p:
+                        bad.append(f"calibration.targets.holdout_csv: packages not in options: {h_unk_p[:5]}")
     if m == "posterior":
         bad += _validate_posterior(cal, s.raw["analysis"].get("evaluation"), s.raw["decision_units"])
     if cal.get("joint") is not None:       # joint calibration (toolkit/analysis/joint_calibration.py)
