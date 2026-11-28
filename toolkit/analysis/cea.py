@@ -1476,6 +1476,41 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "verdict": "CHANGES_PLAN" if diff else "NO_CHANGE",
                 "can_move_plan": True, "statement": stmt, "decision_changes": bool(diff),
             })
+        elif ttype == "unit_attribute":
+            from toolkit.analysis import decision_tests as _DT
+            pl = _DT.plan_test(A.spec, dt, _DT.runtime_evidence(A))
+            if pl.get("status") != "runs":
+                out_rows.append({
+                    "test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
+                    "can_move_plan": False, "statement": f"{stmt} ({pl.get('why') or 'unit_attribute not runnable'})",
+                    "decision_changes": False,
+                })
+                continue
+            rows_v = []
+            changed_any = False
+            for pt in pl.get("perturbations") or []:
+                A2 = _DT.arm_analysis(A, pt["_rows"])
+                out_v, _, _ = A2.evaluate(A2.theta0, z0)
+                evs_v, prog_v = extract_events_and_prog_costs(A2, out_v)
+                ce_v = compose_perspective_totals(
+                    A2.spec, A2.spec.units(), evs_v, prog_v, life_table=life_table,
+                )[first_p]["strategies_ce"]
+                ch_map, diff = _eval_choices(ce_v)
+                changed_any = changed_any or diff
+                rows_v.append({"value": pt.get("value"), "chosen_by_threshold": ch_map, "changed": diff})
+            doc = {
+                "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "varied": dict(pl.get("info") or {}),
+                "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
+                "baseline_chosen": base_chosen, "decision_changes": bool(changed_any), "results": rows_v,
+            }
+            _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
+            S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
+            out_rows.append({
+                "test_id": tid, "path": rel, "status": "ok",
+                "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
+                "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+            })
         else:
             out_rows.append({
                 "test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",

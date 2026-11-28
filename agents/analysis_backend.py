@@ -384,6 +384,25 @@ def build_coverage_problems(spec: dict) -> list[str]:
                 "a departure test must vary only the parameter carrying the effect"
             )
             continue
+        if (spec.get("analysis") or {}).get("evaluation") == "emulator":
+            fitted_names = {
+                str(p.get("name")) for p in (req.get("parameters") or [])
+                if isinstance(p, dict) and p.get("kind") == "fitted" and p.get("name")
+            }
+            prior_names = set(((spec.get("uncertainty") or {}).get("priors") or {}).keys())
+            try:
+                spec_tested = set(PV.tested_boxes(sp_req).keys())
+            except Exception:  # noqa: BLE001
+                spec_tested = set()
+            emu_inputs = fitted_names | prior_names | spec_tested
+            if pname not in emu_inputs:
+                bad.append(
+                    f"engine_departures ({c}): decision_test {tid!r} varies {pname!r}, which is not an emulator "
+                    "input under analysis.evaluation: emulator (A8 will refuse it after engine build); either add a "
+                    f"prior for {pname!r} in uncertainty.priors so it enters the emulator design, or switch "
+                    "analysis.evaluation to 'direct'"
+                )
+                continue
         rng = PC._declared_range(sp_req, req_eng, pname)
         if rng is None:
             bad.append(

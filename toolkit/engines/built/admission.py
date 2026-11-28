@@ -1192,19 +1192,28 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 if len(trial_ctx) >= 4:
                     break
 
-        # Collect mode/switch parameters: discrete domain values, signed parameter_value decision_tests,
-        # and zero-default [0, hi] switches (e.g. mode/indirect-effect switches held at 0 in base case).
+        # Collect mode/switch parameters: zero-default [0, hi] switches FIRST (e.g. mode/indirect/sequelae switches
+        # held at 0 in base case so gated parameters like X * switch are always probed active regardless of alphabetical
+        # order), then discrete domain values, then signed parameter_value decision_tests.
         mode_params: list[tuple[str, float]] = []
         seen_mp: set[tuple[str, float]] = set()
+        zero_default_mids: dict[str, float] = {}
 
         def _add_mp(mp_name: str, mv: float) -> None:
-            if len(mode_params) >= 10:
+            if len(mode_params) >= 16:
                 return
             key = (mp_name, round(float(mv), 9))
             if key not in seen_mp:
                 seen_mp.add(key)
                 mode_params.append((mp_name, float(mv)))
 
+        for mp_name, mp_spec in sorted(param_specs.items()):
+            if mp_name in inert or not isinstance(mp_spec, Mapping):
+                continue
+            def_v, lo_v, hi_v = mp_spec.get("value"), mp_spec.get("lo"), mp_spec.get("hi")
+            if _finite(def_v) and _finite(lo_v) and _finite(hi_v) and float(def_v) == 0.0 and float(lo_v) == 0.0 and float(hi_v) > 0.0:
+                zero_default_mids[mp_name] = 0.5 * (float(lo_v) + float(hi_v))
+                _add_mp(mp_name, float(hi_v))
         for mp_name, mp_spec in sorted(param_specs.items()):
             if mp_name in inert or not isinstance(mp_spec, Mapping):
                 continue
@@ -1227,12 +1236,6 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             non_def = [v for v in dvals if def_v is None or abs(v - float(def_v)) > 1e-12]
             if non_def:
                 _add_mp(mp_name, max(non_def, key=lambda v: abs(v - float(def_v or 0.0))))
-        for mp_name, mp_spec in sorted(param_specs.items()):
-            if mp_name in inert or not isinstance(mp_spec, Mapping):
-                continue
-            def_v, lo_v, hi_v = mp_spec.get("value"), mp_spec.get("lo"), mp_spec.get("hi")
-            if _finite(def_v) and _finite(lo_v) and _finite(hi_v) and float(def_v) == 0.0 and float(lo_v) == 0.0 and float(hi_v) > 0.0:
-                _add_mp(mp_name, float(hi_v))
 
         rep_pkg = (min(spec_pkgs, key=_n_active) if spec_pkgs
                    else (multi_active[0] if multi_active else (all_single_active[0] if all_single_active else dict(absent_pkg))))
@@ -1307,6 +1310,10 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 if ikind == "parameter" and mp_name == iname:
                     continue
                 _add_ctx({mp_name: mp_val}, {}, best_pkg)
+            if zero_default_mids:
+                all_zm = {k: v for k, v in zero_default_mids.items() if not (ikind == "parameter" and k == iname)}
+                if all_zm:
+                    _add_ctx(all_zm, {}, best_pkg)
 
             if not ctxs:
                 continue

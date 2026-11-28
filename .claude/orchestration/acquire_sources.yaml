@@ -232,6 +232,7 @@ sources:
         allowed_content_types: ["application/json"]
         wanted_kinds: ["trial_effect", "burden", "coverage"]
         catalogue_field: "pmcid"
+        redistribution: not_allowed
         params:
           query:
             type: terms

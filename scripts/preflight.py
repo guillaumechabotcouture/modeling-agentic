@@ -399,7 +399,16 @@ def _case_built_engine_presign_coverage() -> tuple[str, str]:
         ]))
         if p_good:
             return "fail", f"valid partial-value departure rejected: {p_good}"
-    return "pass", "pre-sign coverage catches partial-value gap and missing 'built:' prefix, accepts valid departure"
+        # Wave 4 guard: under analysis.evaluation: emulator, a fixed non-prior departure parameter is caught pre-sign
+        emu_spec = copy.deepcopy(base_spec)
+        emu_spec["analysis"]["evaluation"] = "emulator"
+        emu_spec["engine_departures"] = [
+            {"engine": "built:pf_cf", "component": "comp_a", "reason": "no trial for level 2", "decision_test": "DT_EFF"},
+        ]
+        p_emu = AB.build_coverage_problems(emu_spec)
+        if not any("not an emulator input" in p for p in p_emu):
+            return "fail", f"non-emulator departure parameter missed at pre-sign: {p_emu}"
+    return "pass", "pre-sign coverage catches partial-value gap, missing 'built:' prefix, and non-emulator departure; accepts valid departure"
 
 
 def _case_built_engine_a8_retry_and_departure() -> tuple[str, str]:
@@ -570,6 +579,7 @@ def _case_built_engine_a6_edges() -> tuple[str, str]:
             "parameters": [
                 {"name": "eff_base", "value": 0.4, "kind": "fixed", "lo": 0.1, "hi": 0.8, "units": "share", "source": "s"},
                 {"name": "switch_boost", "value": 0.0, "kind": "fixed", "lo": 0.0, "hi": 0.5, "units": "share", "source": "s"},
+                {"name": "z_gated", "value": 0.5, "kind": "fixed", "lo": 0.1, "hi": 1.0, "units": "share", "source": "s"},
                 {"name": "risk_thresh", "value": 0.80, "kind": "fixed", "lo": 0.2, "hi": 0.9, "units": "share", "source": "s"},
             ],
             "attribute_binding": {"N": "required", "risk": "required"},
@@ -601,6 +611,7 @@ def _case_built_engine_a6_edges() -> tuple[str, str]:
             "        return [\n"
             "            ParamSpec('eff_base', 0.4, 'fixed', units='share', lo=0.1, hi=0.8, source='s'),\n"
             "            ParamSpec('switch_boost', 0.0, 'fixed', units='share', lo=0.0, hi=0.5, source='s'),\n"
+            "            ParamSpec('z_gated', 0.5, 'fixed', units='share', lo=0.1, hi=1.0, source='s'),\n"
             "            ParamSpec('risk_thresh', 0.80, 'fixed', units='share', lo=0.2, hi=0.9, source='s'),\n"
             "        ]\n"
             "    def evaluate(self, params, unit, package, horizon):\n"
@@ -609,9 +620,10 @@ def _case_built_engine_a6_edges() -> tuple[str, str]:
             "        mc = int(package.components.get('mod_c', 0))\n"
             "        eb = float(params.get('eff_base', 0.4))\n"
             f"        sw = {sw_expr}\n"
+            "        zg = float(params.get('z_gated', 0.5))\n"
             "        rt = float(params.get('risk_thresh', 0.80))\n"
             "        active = bc and (not mc or risk >= rt)\n"
-            "        eff = min(0.95, eb + 0.25 * sw) if active else 0.0\n"
+            "        eff = min(0.95, eb + 0.25 * sw * zg) if active else 0.0\n"
             "        cases = risk * (1.0 - eff)\n"
             "        return Outcomes(per_capita={'cases': {'all': cases}}, windows={},\n"
             "                        cost_drivers={'units_delivered': 1.0 if active else 0.0})\n"
@@ -628,7 +640,8 @@ def _case_built_engine_a6_edges() -> tuple[str, str]:
         },
         "analysis": {
             "decision_tests": [
-                {"id": "dt_sw", "type": "parameter_value", "parameter": "switch_boost", "values": [0.0, 0.4], "text": "sw"},
+                {"id": f"dt_pad_{i}", "type": "parameter_value", "parameter": "eff_base", "values": [0.2 + 0.02 * i], "text": "pad"}
+                for i in range(12)
             ],
         },
     }
@@ -737,11 +750,16 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
             ct_rel = next(p for p in promo["promoted"] if p.endswith(".json"))
             xml_rel = next(p for p in promo["promoted"] if p.endswith(".xml"))
             csv_rel = next(p for p in promo["promoted"] if p.endswith(".csv"))
+            ev_rel = f"{ACQ.EVIDENCE_VIEWS_ROOT}/{r2['fetch_id']}.txt"
+            if not os.path.isfile(os.path.join(run_d, ev_rel)):
+                return "fail", f"missing _evidence_views excerpt for ctgov: {ev_rel}"
             if (SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ct_rel}, run_d, "draft_evidence") is not None
+                    or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ev_rel}, run_d, "draft_evidence") is not None
+                    or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ev_rel}, run_d, "draft_spec") is None
                     or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": xml_rel}, run_d, "draft_evidence") is not None
                     or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": csv_rel}, run_d, "draft_evidence") is None
                     or SDK.PathPolicy.acquired_read_denied("Read", {"file_path": ct_rel}, run_d, "draft_spec") is None):
-                return "fail", "PathPolicy.acquired_read_denied mismatch on ctgov/xml/csv"
+                return "fail", "PathPolicy.acquired_read_denied mismatch on ctgov/_evidence_views/xml/csv"
             safe_msg = P._safe_acquired_err(
                 f'Traceback (most recent call last):\n  File "data/derive/u.py", line 42, in main\n'
                 f"SystemExit: missing code {marker}\n",

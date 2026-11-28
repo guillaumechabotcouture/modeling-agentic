@@ -48,6 +48,8 @@ MANIFEST_REL = "evidence/acquired_manifest.json"
 PROVENANCE_REL = "data/inputs_provenance.json"
 ACQUIRED_ROOT = "data/inputs/acquired"
 VIEWS_ROOT = "data/inputs/acquired/_views"
+EVIDENCE_VIEWS_ROOT = "data/inputs/acquired/_evidence_views"
+MAX_EVIDENCE_VIEW_BYTES = 64 * 1024
 SURVEILLANCE_KINDS = frozenset({"population", "burden", "coverage", "price", "context"})
 TRIAL_LITERATURE_KINDS = frozenset({"trial_effect"})
 ACQUIRE_BRANCH_MIN_USD = 2.0
@@ -193,6 +195,14 @@ def load_allowlist(path: str = DEFAULT_ALLOWLIST) -> tuple[dict, str]:
             ewk = ep.get("wanted_kinds")
             if not isinstance(ewk, list) or not ewk or not set(ewk) <= wk_set:
                 raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: wanted_kinds must be subset of {wk}")
+            ep_redist = ep.get("redistribution")
+            if ep_redist is not None:
+                if ep_redist not in VALID_REDISTRIBUTION:
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: redistribution must be in {VALID_REDISTRIBUTION}")
+                if ep_redist == "per_record":
+                    arl_ep = ep.get("accepted_record_licences") or lic.get("accepted_record_licences")
+                    if not isinstance(arl_ep, list) or not arl_ep:
+                        raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: per_record redistribution requires accepted_record_licences")
             params = ep.get("params")
             if not isinstance(params, Mapping):
                 raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: typed params mapping required")
@@ -358,15 +368,25 @@ def _extract_record_licences(parsed: object, content_type: str) -> list[str | No
     return [None]
 
 
-def check_licence(src: Mapping, allowlist: Mapping, parsed: object, content_type: str) -> tuple[bool, list[str], str]:
-    """Step 5 (§4, AQ11): verify source licence and, for `per_record`, EVERY record's licence."""
+def check_licence(
+    src: Mapping,
+    allowlist: Mapping,
+    parsed: object,
+    content_type: str,
+    ep: Mapping | None = None,
+) -> tuple[bool, list[str], str]:
+    """Step 5 (§4, AQ11): verify source licence and, for `per_record`, EVERY record's licence.
+    An endpoint may explicitly override `redistribution` (e.g. `not_allowed` for bibliographic search
+    metadata while full-text XML endpoints retain `per_record`)."""
     accepted = {str(x).strip().lower() for x in allowlist["accepted_licences"]}
     lic = src["licence"]
     if str(lic["id"]).strip().lower() not in accepted:
         return False, [], f"source licence {lic['id']!r} not in accepted_licences"
-    if lic["redistribution"] != "per_record":
+    eff_redist = (ep.get("redistribution") if isinstance(ep, Mapping) else None) or lic["redistribution"]
+    if eff_redist != "per_record":
         return True, [], ""
-    rec_acc = {str(x).strip().lower() for x in (lic.get("accepted_record_licences") or [])}
+    ep_arl = ep.get("accepted_record_licences") if isinstance(ep, Mapping) else None
+    rec_acc = {str(x).strip().lower() for x in (ep_arl or lic.get("accepted_record_licences") or [])}
     rec_lics = _extract_record_licences(parsed, content_type)
     if not rec_lics:
         return False, [], "per-record licence response contained no records"
@@ -507,6 +527,164 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
                     "years": sorted(years)[:30],
                 }
     return view
+
+
+def build_evidence_view(raw: bytes, content_type: str, digest: str, source_id: str, endpoint: str) -> str | None:
+    """Build a compact, multi-line, verbatim-preserving text excerpt for `draft_evidence` (NEVER readable by
+    `draft_spec`). Solves minified single-line trial-registry JSON and dense literature XML/JSON payloads while
+    preserving exact verbatim substrings so `evidence_dossier.quote_findings()` matches the raw promoted file."""
+    ct = content_type.split(";")[0].strip().lower()
+    if source_id not in LITERATURE_JSON_SOURCES and ct not in TEXT_TYPES:
+        return None
+    lines: list[str] = [
+        f"# Evidence View ({source_id}.{endpoint}, id={digest})",
+        f"# Raw file: data/inputs/acquired/{source_id}/{digest}.{EXT_FOR_TYPE.get(ct, 'txt')}",
+        "",
+    ]
+
+    def _cap(out_lines: list[str]) -> str:
+        text = "\n".join(out_lines).rstrip() + "\n"
+        b = text.encode("utf-8")
+        if len(b) <= MAX_EVIDENCE_VIEW_BYTES:
+            return text
+        cut = b[:MAX_EVIDENCE_VIEW_BYTES - 64].decode("utf-8", errors="ignore")
+        return cut.rsplit("\n", 1)[0] + "\n\n[truncated to 64 KiB; inspect raw acquired file for remainder]\n"
+
+    if ct == "application/json":
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        # ClinicalTrials.gov API v2 (`studies_search` or `study_detail`)
+        if source_id == "ctgov" or (isinstance(parsed, Mapping) and ("protocolSection" in parsed or isinstance(parsed.get("studies"), list))):
+            studies = [s for s in parsed["studies"] if isinstance(s, Mapping)] if (
+                isinstance(parsed, Mapping) and isinstance(parsed.get("studies"), list)
+            ) else ([parsed] if isinstance(parsed, Mapping) else [])
+            for st in studies[:20]:
+                ps = st.get("protocolSection") if isinstance(st.get("protocolSection"), Mapping) else {}
+                ident = ps.get("identificationModule") if isinstance(ps.get("identificationModule"), Mapping) else {}
+                stat = ps.get("statusModule") if isinstance(ps.get("statusModule"), Mapping) else {}
+                des = ps.get("designModule") if isinstance(ps.get("designModule"), Mapping) else {}
+                arms_m = ps.get("armsInterventionsModule") if isinstance(ps.get("armsInterventionsModule"), Mapping) else {}
+                nid = str(ident.get("nctId") or "").strip()
+                title = str(ident.get("briefTitle") or ident.get("officialTitle") or "").strip()
+                enr = des.get("enrollmentInfo") if isinstance(des.get("enrollmentInfo"), Mapping) else {}
+                lines.append(f"## {nid or 'STUDY'}: {title}")
+                if stat.get("overallStatus") or enr.get("count") is not None:
+                    lines.append(f"Status: {stat.get('overallStatus') or '-'} | Enrollment: {enr.get('count')} ({enr.get('type') or '-'})")
+                for ag in (arms_m.get("armGroups") or [])[:12]:
+                    if isinstance(ag, Mapping):
+                        lines.append(f"- Arm [{ag.get('type') or ''}]: {ag.get('label') or ''} — {ag.get('description') or ''}")
+                rs = st.get("resultsSection") if isinstance(st.get("resultsSection"), Mapping) else {}
+                om_list = (rs.get("outcomeMeasuresModule") or {}).get("outcomeMeasures") if isinstance(rs.get("outcomeMeasuresModule"), Mapping) else None
+                if isinstance(om_list, list) and om_list:
+                    lines.append("Results Outcome Measures:")
+                    for om in om_list[:12]:
+                        if not isinstance(om, Mapping):
+                            continue
+                        lines.append(f"### Outcome: {om.get('title') or ''} (timeFrame: {om.get('timeFrame') or ''}, unit: {om.get('unitOfMeasure') or ''})")
+                        grp_map = {
+                            str(g.get("id")): str(g.get("title") or g.get("id"))
+                            for g in (om.get("groups") or []) if isinstance(g, Mapping) and g.get("id")
+                        }
+                        if grp_map:
+                            lines.append("  Groups: " + "; ".join(f"{gid}={gtitle}" for gid, gtitle in grp_map.items()))
+                        for cl in (om.get("classes") or [])[:6]:
+                            if not isinstance(cl, Mapping):
+                                continue
+                            if cl.get("title"):
+                                lines.append(f"  Class: {cl.get('title')}")
+                            for cat in (cl.get("categories") or [])[:6]:
+                                if not isinstance(cat, Mapping):
+                                    continue
+                                if cat.get("title"):
+                                    lines.append(f"    Category: {cat.get('title')}")
+                                for ms in (cat.get("measurements") or [])[:12]:
+                                    if not isinstance(ms, Mapping):
+                                        continue
+                                    gname = grp_map.get(str(ms.get("groupId") or ""), str(ms.get("groupId") or ""))
+                                    parts = [f"value={ms.get('value')}"]
+                                    for mk in ("spread", "lowerLimit", "upperLimit", "comment"):
+                                        if ms.get(mk) is not None and str(ms.get(mk)).strip():
+                                            parts.append(f"{mk}={ms.get(mk)}")
+                                    lines.append(f"    - {gname}: " + ", ".join(parts))
+                        for an in (om.get("analyses") or [])[:8]:
+                            if not isinstance(an, Mapping):
+                                continue
+                            aparts = []
+                            for ak in ("paramType", "paramValue", "ciPctValue", "ciLowerLimit", "ciUpperLimit", "pValue", "statisticalMethod", "groupDescription"):
+                                if an.get(ak) is not None and str(an.get(ak)).strip():
+                                    aparts.append(f"{ak}={an.get(ak)}")
+                            if aparts:
+                                lines.append("  Analysis: " + " | ".join(aparts))
+                lines.append("")
+            return _cap(lines)
+        # Europe PMC JSON (`search`)
+        if source_id == "europepmc" or (isinstance(parsed, Mapping) and isinstance(parsed.get("resultList"), Mapping)):
+            rlist = (parsed.get("resultList") or {}).get("result") if isinstance(parsed, Mapping) and isinstance(parsed.get("resultList"), Mapping) else None
+            recs = [r for r in (rlist or []) if isinstance(r, Mapping)]
+            for r in recs[:25]:
+                meta = []
+                for k in ("pmid", "pmcid", "doi", "pubYear", "journalTitle"):
+                    if r.get(k):
+                        meta.append(f"{k}={r.get(k)}")
+                lines.append("## " + (" | ".join(meta) if meta else "Record"))
+                if r.get("title"):
+                    lines.append(f"Title: {r.get('title')}")
+                if r.get("authorString"):
+                    lines.append(f"Authors: {r.get('authorString')}")
+                if r.get("abstractText"):
+                    lines.append(f"Abstract: {r.get('abstractText')}")
+                lines.append("")
+            return _cap(lines)
+        # PubMed JSON (`esearch`) or generic literature JSON
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("esearchresult"), Mapping):
+            es = parsed["esearchresult"]
+            lines.append(f"Count: {es.get('count')} | RetMax: {es.get('retmax')}")
+            lines.append("PMIDs: " + ", ".join(str(x) for x in (es.get("idlist") or [])))
+            return _cap(lines)
+        lines.append(json.dumps(parsed, indent=2, ensure_ascii=False))
+        return _cap(lines)
+
+    if ct in ("application/xml", "text/xml"):
+        ok_x, root_x, _ = validate_and_parse(raw, ct)
+        if not ok_x or not isinstance(root_x, _ET.Element):
+            return None
+        arts = list(root_x.findall(".//PubmedArticle")) or list(root_x.findall(".//article")) or [root_x]
+        for idx, art in enumerate(arts[:25], 1):
+            pmid = doi = yr = title = ""
+            abstracts: list[str] = []
+            for el in art.iter():
+                tag = el.tag.split("}")[-1].lower()
+                txt = "".join(el.itertext()).strip()
+                if not txt:
+                    continue
+                if tag == "pmid" and not pmid:
+                    pmid = txt
+                elif ((tag == "articleid" and (el.attrib.get("IdType") or "").lower() == "doi")
+                      or (tag == "article-id" and (el.attrib.get("pub-id-type") or "").lower() == "doi")) and not doi:
+                    doi = txt
+                elif tag == "year" and not yr and re.fullmatch(r"(19[5-9][0-9]|20[0-3][0-9])", txt):
+                    yr = txt
+                elif tag in ("articletitle", "article-title") and not title:
+                    title = txt
+                elif tag in ("abstracttext", "abstract"):
+                    lbl = el.attrib.get("Label") or el.attrib.get("NlmCategory") or ""
+                    abstracts.append(f"{lbl}: {txt}" if lbl else txt)
+            lines.append(f"## Article {idx} | PMID={pmid or '-'} | DOI={doi or '-'} | Year={yr or '-'}")
+            if title:
+                lines.append(f"Title: {title}")
+            for ab in abstracts[:12]:
+                lines.append(ab)
+            lines.append("")
+        return _cap(lines)
+
+    # Plain text fallback
+    try:
+        lines.append(raw.decode("utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return None
+    return _cap(lines)
 
 
 # --------------------------------------------------------------------------- SSRF-pinned HTTP(S) client (§3.2)
@@ -1241,6 +1419,11 @@ def _recover_intents(run_dir: str, rec: dict, prov: dict, allowlist: Mapping) ->
         view = build_schema_view(dest_bytes, intent["content_type"], fid, intent["source_id"], intent["endpoint"])
         SIO.write_nofollow(run_dir, f"{VIEWS_ROOT}/{fid}.schema.json",
                            json.dumps(view, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
+        ev_text = build_evidence_view(dest_bytes, intent["content_type"], fid, intent["source_id"], intent["endpoint"])
+        if ev_text is not None:
+            ev_rel = f"{EVIDENCE_VIEWS_ROOT}/{fid}.txt"
+            SIO.write_nofollow(run_dir, ev_rel, ev_text.encode("utf-8"), atomic=True)
+            SIO.chmod_nofollow(run_dir, ev_rel, 0o444)
         if intent.get("quarantine_rel"):
             SIO.remove_nofollow(run_dir, intent["quarantine_rel"], missing_ok=True)
         frec = rec["fetches"].get(fid)
@@ -1271,6 +1454,7 @@ def _write_manifest_and_digest(run_dir: str, prov: dict, rec: dict, rejected: li
                 "licence": e["licence"],
                 "wanted": e["wanted"],
                 "view": f"{VIEWS_ROOT}/{e['request_digest']}.schema.json",
+                **({"evidence_view": e["evidence_view"]} if e.get("evidence_view") else {}),
             }
             for p, e in sorted(acq_inputs.items())
         },
@@ -1378,8 +1562,8 @@ def promote(
             _reject(fid, "acquire_unparseable", perr)
             continue
 
-        # Step 5: licence + per-record licence check (AQ11)
-        ok_lic, rec_lics, lerr = check_licence(src, allowlist, parsed, ct_clean)
+        # Step 5: licence + per-record licence check (AQ11; endpoint may override redistribution)
+        ok_lic, rec_lics, lerr = check_licence(src, allowlist, parsed, ct_clean, ep=ep)
         if not ok_lic:
             SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
             frec["quarantine_rel"] = None
@@ -1390,6 +1574,9 @@ def promote(
         ext = EXT_FOR_TYPE[ct_clean]
         dest_rel = f"{ACQUIRED_ROOT}/{src_id}/{fid}.{ext}"
         wanted_final = list((wanted_map or {}).get(fid) or frec.get("wanted") or ep["wanted_kinds"])
+        ev_text = build_evidence_view(raw, ct_clean, fid, src_id, ep_name)
+        ev_view_rel = f"{EVIDENCE_VIEWS_ROOT}/{fid}.txt" if ev_text is not None else None
+        eff_redist = ep.get("redistribution") or src["licence"]["redistribution"]
         prov_entry = {
             "origin": "acquired",
             "sha256": actual_sha,
@@ -1405,7 +1592,7 @@ def promote(
             "licence": {
                 "id": src["licence"]["id"],
                 "terms_url": src["licence"]["terms_url"],
-                "redistribution": src["licence"]["redistribution"],
+                "redistribution": eff_redist,
                 **({"record_licences": rec_lics} if rec_lics else {}),
             },
             "query": {
@@ -1415,6 +1602,7 @@ def promote(
             },
             "wanted": wanted_final,
             "request_digest": fid,
+            **({"evidence_view": ev_view_rel} if ev_view_rel else {}),
         }
         rec.setdefault("intents", {})[fid] = {
             "dest_rel": dest_rel,
@@ -1437,11 +1625,14 @@ def promote(
             rejected = [rec_rejected[k] for k in sorted(rec_rejected)]
             return {"interrupted": True, "promoted": promoted, "rejected": rejected}
 
-        # Step 8: provenance, sanitized view, close intent, remove quarantined file
+        # Step 8: provenance, sanitized view, optional evidence view, close intent, remove quarantined file
         prov["inputs"][dest_rel] = prov_entry
         view = build_schema_view(raw, ct_clean, fid, src_id, ep_name)
         SIO.write_nofollow(run_dir, f"{VIEWS_ROOT}/{fid}.schema.json",
                            json.dumps(view, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
+        if ev_view_rel and ev_text is not None:
+            SIO.write_nofollow(run_dir, ev_view_rel, ev_text.encode("utf-8"), atomic=True)
+            SIO.chmod_nofollow(run_dir, ev_view_rel, 0o444)
         SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
         frec["promoted_rel"] = dest_rel
         frec["quarantine_rel"] = None
@@ -1485,7 +1676,7 @@ def verify_inventory(run_dir: str) -> dict:
         raise ArtifactTampered("artifact_tampered", f"symlink in {ACQUIRED_ROOT}: {e}") from None
 
     for sub in top_entries:
-        if sub == "_views":
+        if sub in ("_views", "_evidence_views"):
             continue
         sub_rel = f"{ACQUIRED_ROOT}/{sub}"
         # Every immediate entry under data/inputs/acquired/ (other than _views) must be a plain source dir
@@ -1528,6 +1719,17 @@ def verify_inventory(run_dir: str) -> dict:
                 raise ArtifactTampered("artifact_tampered", f"view mismatch for {view_rel}")
         except (FileNotFoundError, SIO.LinkRefused, ValueError) as e:
             raise ArtifactTampered("artifact_tampered", f"view invalid for {view_rel}: {e}") from None
+        ev_rel = entry.get("evidence_view")
+        if ev_rel:
+            exp_ev = build_evidence_view(raw, entry["content_type"], fid, entry["source_id"], entry["endpoint"])
+            try:
+                ev_raw, ev_st = SIO.read_nofollow(run_dir, str(ev_rel))
+                if exp_ev is None or ev_raw.decode("utf-8") != exp_ev:
+                    raise ArtifactTampered("artifact_tampered", f"evidence view mismatch for {ev_rel}")
+                if (ev_st.st_mode & 0o777) != 0o444:
+                    SIO.chmod_nofollow(run_dir, str(ev_rel), 0o444)
+            except (FileNotFoundError, SIO.LinkRefused, UnicodeDecodeError, OSError) as e:
+                raise ArtifactTampered("artifact_tampered", f"evidence view invalid for {ev_rel}: {e}") from None
 
     if not expected_files and "acquired_inventory_sha256" not in prov:
         return {"ok": True, "files": 0, "inventory_sha256": None, "restored_modes": []}
@@ -2286,6 +2488,51 @@ def _self_test() -> int:
                and [b["id"] for b in br_real] == ["surveillance_demographics", "trials_literature"]
                and len(br_low) == 1 and len(br_r2) == 1,
                f"AQ20 concurrent fetches keep unique short_ids, merge dedupes sha256, and branch planner splits round-1 multi-class allowlists ({res5a['short_id']}, {res5b['short_id']}, {[b['id'] for b in br_real]})")
+
+            # AQ21: shipped europepmc.search overrides source per_record with endpoint redistribution=not_allowed
+            # (fulltext_xml keeps per_record), and build_evidence_view emits verbatim multi-line excerpts
+            epmc_src = shipped["_by_id"]["europepmc"]
+            ok_epmc_search, _, _ = check_licence(
+                epmc_src, shipped,
+                {"resultList": {"result": [{"pmid": "39999999", "title": "Phase 3 trial", "abstractText": "VE was 78.4% (95% CI 65.1-86.7)."}]}},
+                "application/json",
+                ep=epmc_src["endpoints"]["search"],
+            )
+            ok_epmc_xml_bad, _, _ = check_licence(
+                epmc_src, shipped,
+                _ET.fromstring("<article><body><p>no license</p></body></article>"),
+                "application/xml",
+                ep=epmc_src["endpoints"]["fulltext_xml"],
+            )
+            ct_mini = json.dumps({
+                "studies": [{
+                    "protocolSection": {
+                        "identificationModule": {"nctId": "NCT05437510", "briefTitle": "Trial Alpha"},
+                        "statusModule": {"overallStatus": "COMPLETED"},
+                        "designModule": {"enrollmentInfo": {"count": 8058, "type": "ACTUAL"}},
+                        "armsInterventionsModule": {"armGroups": [{"label": "Active", "type": "EXPERIMENTAL", "description": "Single dose"}]},
+                    },
+                    "resultsSection": {
+                        "outcomeMeasuresModule": {"outcomeMeasures": [{
+                            "title": "Hospitalized events",
+                            "timeFrame": "180 days",
+                            "unitOfMeasure": "participants",
+                            "groups": [{"id": "OG000", "title": "Active"}],
+                            "analyses": [{"paramType": "Efficacy", "paramValue": "83.2", "ciPctValue": "95", "ciLowerLimit": "67.8", "ciUpperLimit": "92.0"}],
+                        }]},
+                    },
+                }]
+            }, separators=(",", ":")).encode("utf-8")
+            ev_ct = build_evidence_view(ct_mini, "application/json", "a" * 64, "ctgov", "studies_search") or ""
+            ev_ep = build_evidence_view(
+                json.dumps({"resultList": {"result": [{"pmid": "39999999", "doi": "10.1016/j.test.1", "pubYear": "2024",
+                                                       "title": "Phase 3 trial", "abstractText": "VE was 78.4% (95% CI 65.1-86.7)."}]}}).encode("utf-8"),
+                "application/json", "b" * 64, "europepmc", "search",
+            ) or ""
+            ok(ok_epmc_search and not ok_epmc_xml_bad
+               and "\n" in ev_ct and "NCT05437510" in ev_ct and "83.2" in ev_ct and "67.8" in ev_ct
+               and "VE was 78.4% (95% CI 65.1-86.7)." in ev_ep,
+               "AQ21 europepmc.search promotes metadata without per-record licence (fulltext_xml keeps per_record) and build_evidence_view formats verbatim excerpts")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
