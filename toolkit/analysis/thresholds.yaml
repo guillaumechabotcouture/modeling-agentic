@@ -128,3 +128,13 @@ cost_effectiveness:
   min_draws: 100                 # below this draw count, CEAC and EVPI carry status `indicative`
   max_switch_evaluations: 8      # maximum real evaluations per switching-value bisection
   switch_bracket_rel: 0.01       # target switching bracket width as a fraction of the declared range
+cross_check:
+  # Shared-contract two-branch structural cross-check (toolkit/analysis/cross_check.py).
+  # Matched baselines/accounting (<= baseline_gap_max_rel) with divergent strategy ranking is reported as
+  # structural_divergence (no error); unexplained baseline/accounting gaps above these thresholds emit a finding.
+  baseline_gap_max_rel: 0.25     # >25% unexplained baseline or cost accounting gap -> MEDIUM finding
+  severe_gap_rel: 0.50           # >50% unexplained baseline or cost accounting gap -> HIGH finding
+  cost_gap_max_rel: 0.25         # >25% intervention cost gap between engines on identical cost_items
+  effect_divergence_rel: 0.25    # >25% intervention effect-size difference (same direction, matched baseline)
+  default_n_units: 8             # matched units sampled across the unit table for dual-engine comparison
+  sign_inversion_tol: 0.05       # tolerance before flagging protection/harm sign inversion vs signed trial anchor

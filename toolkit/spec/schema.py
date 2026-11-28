@@ -354,6 +354,11 @@ class Spec:
         self.settings_path = None
         self.engine_auto, self.engine_pending, self.engine_choice_path = False, False, None
         self.engine_build = None
+        self.engine_compare = (
+            copy.deepcopy(raw["engine"]["compare"])
+            if isinstance(raw.get("engine"), Mapping) and isinstance(raw["engine"].get("compare"), Mapping)
+            else None
+        )
         self.derived = None          # derived-input obligations: None = when the run declares derivations
         if (engine_is_auto(raw.get("engine")) or engine_has_build(raw.get("engine"))) and path is None:
             self.engine_auto = engine_is_auto(raw.get("engine"))
@@ -686,6 +691,17 @@ def engine_ref_problems(raw: Mapping, *, allow_built: bool = False) -> list[str]
             check_engine_ref(r, allow_built=allow_built)
         except SpecError as e:
             out.append(str(e))
+    if isinstance(eng, Mapping) and eng.get("compare") is not None:
+        comp = eng.get("compare")
+        if not isinstance(comp, Mapping) or not isinstance(comp.get("ref"), str):
+            out.append("engine.compare: must be {ref: 'module:Class', config?: {...}}")
+        else:
+            if comp.get("config") is not None and not isinstance(comp.get("config"), Mapping):
+                out.append("engine.compare.config: must be a mapping")
+            try:
+                check_engine_ref(comp["ref"], allow_built=False)
+            except SpecError as e:
+                out.append(f"engine.compare: {e}")
     return out
 
 

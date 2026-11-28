@@ -211,6 +211,7 @@ class RunState:
     engine_build_cap_usd: float = ENGINE_BUILD_CAP_USD
     # v2 ACQUIRE (docs/design/acquire.md §2.1): off | auto; older states without these fields load as off / {}
     acquire: str = "off"
+    acquire_branches: str = "auto"        # auto | parallel | single
     acquired: dict = field(default_factory=dict)
     last_gate: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
@@ -829,6 +830,8 @@ class Machine(EngineBuildMixin):
                 spec = None
             out += P.derivation_findings(self.run_dir, spec, required=self.st.derived_inputs)
         out += self._geometry_findings()
+        from toolkit.analysis import cross_check as XC
+        out += XC.gate_findings(self.run_dir)
         import built_engine_gate as BEG
         out += BEG.gate_findings(self.run_dir)
         tamper = self._engine_tamper_problems()
@@ -1257,29 +1260,175 @@ class Machine(EngineBuildMixin):
             "sources": sources_summary,
         }
         att = int(self.st.tries.get("acquire_attempt") or 0)
-        res = self._task(f"ACQUIRE#r{round_n}:a{att + 1}", "acquire", self.st.question, self.run_dir, packet,
-                         acquire_budget=True)
-        if res is None:
-            return self._budget_out("ACQUIRE")
-        if not res.ok:
-            if att < MAX_ACQUIRE_RETRIES:
-                self.st.tries["acquire_attempt"] = att + 1
-                return self._go("ACQUIRE", f"acquire task failed (attempt {att + 1}): {res.note[:160]}")
-            self.st.tries.pop("acquire_attempt", None)
-            self._write_inputs_request(wanted, note=f"acquire task failed: {res.note}")
-            self.st.acquired.update(status=AWAITING_INPUTS, rounds=round_n,
-                                    allowlist_version=int(allowlist["version"]), allowlist_sha256=al_sha)
-            self.st.paused, self.st.status = AWAITING_INPUTS, None
-            save_state(self.run_dir, self.st)
-            self.log(f"[machine] ACQUIRE paused ({AWAITING_INPUTS}): inspect acquire/inputs_request.md")
-            return "ACQUIRE"
+        acap = float(ACQUIRE_CAP_USD)
+        aspent = float((self.st.acquired or {}).get("spent_usd") or 0.0)
+        aleft = round(acap - aspent, 4)
+        b_rem = self._budget(False)
+        rem_eff = min(aleft, b_rem["left"]) if b_rem is not None else aleft
+        br_mode = str(getattr(self.st, "acquire_branches", "auto") or "auto")
+        use_parallel = (
+            br_mode == "parallel"
+            or (br_mode == "auto" and bool(getattr(self.tasks, "supports_parallel_acquire", False)))
+        )
+        branches = (
+            ACQ.plan_acquire_branches(wanted, sources_summary, round_n=round_n, remaining_usd=rem_eff,
+                                      branch_mode=br_mode)
+            if use_parallel
+            else [{"id": "all", "role": "all", "wanted": wanted, "sources": sources_summary}]
+        )
+        if len(branches) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            from v2_tasks import TaskResult
+            # Pre-spawn single quarantine cleanup so concurrent branch Fetchers skip cleanup_on_init
+            try:
+                ACQ.Fetcher(self.run_dir, al_path, cleanup_on_init=True)
+            except ACQ.AcquireError:
+                pass
+            branch_results: dict[str, TaskResult] = {}
+            to_run: list[tuple[dict, str, dict, float, float]] = []
+            # Replay completed branches and reserve allowance cleanly across pending branches
+            pending_branches = []
+            for br in branches:
+                bkey = f"ACQUIRE#r{round_n}:b_{br['id']}:a{att + 1}"
+                j = self.st.journal.get(bkey)
+                if j and j.get("status") == "completed":
+                    branch_results[br["id"]] = TaskResult(
+                        bool(j.get("ok")), j.get("output"), 0.0, j.get("note", ""), j.get("session_id"),
+                    )
+                else:
+                    if j and j.get("status") == "started":
+                        self._charge_interrupted_entry(j)
+                    pending_branches.append((br, bkey))
+            if pending_branches:
+                aspent_now = float((self.st.acquired or {}).get("spent_usd") or 0.0)
+                aleft_now = round(acap - aspent_now, 4)
+                b_now = self._budget(False)
+                run_left = b_now["left"] if b_now is not None else None
+                per_acq = round(min(self.st.task_cap_usd, aleft_now / len(pending_branches)), 4)
+                per_allow = round(min(per_acq, run_left / len(pending_branches)), 4) if run_left is not None else per_acq
+                if per_allow <= 0:
+                    return self._budget_out("ACQUIRE")
+                if per_allow < MIN_TASK_ALLOWANCE_USD:
+                    self.st.paused, self.st.status = AWAITING_BUDGET, None
+                    self.st.history.append({
+                        "at": _now(), "paused": AWAITING_BUDGET, "reason": "acquire_cap",
+                        "state": "ACQUIRE", "task": "acquire", "allowance_usd": per_allow,
+                        "floor_usd": MIN_TASK_ALLOWANCE_USD, "spent_usd": round(aspent_now, 4), "cap_usd": acap,
+                    })
+                    save_state(self.run_dir, self.st)
+                    return "ACQUIRE"
+                per_rb = min(
+                    READBACK_CAP_USD,
+                    max(0.0, round((aleft_now - per_allow * len(pending_branches)) / len(pending_branches), 4)),
+                )
+                if run_left is not None:
+                    per_rb = min(per_rb, max(0.0, round((run_left - per_allow * len(pending_branches)) / len(pending_branches), 4)))
+                for br, bkey in pending_branches:
+                    bpkt = {
+                        "question": self.st.question,
+                        "round": round_n,
+                        "branch": br["id"],
+                        "branch_role": br["role"],
+                        "wanted_kinds": list(allowlist["wanted_kinds"]),
+                        "wanted": list(br["wanted"]),
+                        "sources": list(br["sources"]),
+                        "_allowance_usd": per_allow,
+                        "_readback_usd": per_rb,
+                    }
+                    self.st.journal[bkey] = {
+                        "task": "acquire", "branch": br["id"], "status": "started", "started": _now(),
+                        "allowance_usd": per_allow, "writeup": False, "build_budget": False,
+                        "acquire_budget": True, "readback_usd": per_rb,
+                    }
+                    to_run.append((br, bkey, bpkt, per_allow, per_rb))
+                save_state(self.run_dir, self.st)
+                setter = getattr(self.tasks, "set_allowance", None)
+                if setter:
+                    setter(per_allow, readback_usd=per_rb)
+                raised_err = None
+                with ThreadPoolExecutor(max_workers=len(to_run)) as pool:
+                    futs = {
+                        pool.submit(self.tasks.acquire, self.st.question, self.run_dir, bpkt): (br, bkey)
+                        for br, bkey, bpkt, _pa, _prb in to_run
+                    }
+                    for fut, (br, bkey) in futs.items():
+                        try:
+                            bres = fut.result()
+                        except BaseException as e:  # noqa: BLE001 -- keep started entry for resume settlement
+                            raised_err = raised_err or e
+                            continue
+                        branch_results[br["id"]] = bres
+                        self._charge(bres)
+                        self.st.acquired["spent_usd"] = round(
+                            float(self.st.acquired.get("spent_usd") or 0.0) + float(getattr(bres, "usd", 0.0) or 0.0), 4
+                        )
+                        bout = bres.output
+                        try:
+                            json.dumps(bout)
+                        except (TypeError, ValueError):
+                            bout = None
+                        self.st.journal[bkey].update(
+                            status="completed", completed=_now(), ok=bool(bres.ok), output=bout,
+                            usd=float(bres.usd or 0.0), note=(bres.note or "")[:300],
+                            session_id=getattr(bres, "session_id", None),
+                        )
+                save_state(self.run_dir, self.st)
+                if raised_err is not None:
+                    raise raised_err
+            ok_outs = [
+                branch_results[br["id"]].output
+                for br in branches
+                if br["id"] in branch_results and branch_results[br["id"]].ok
+                and isinstance(branch_results[br["id"]].output, dict)
+            ]
+            self.st.acquired["branches"] = {
+                br["id"]: {
+                    "ok": bool(branch_results[br["id"]].ok) if br["id"] in branch_results else False,
+                    "kept": len((branch_results[br["id"]].output or {}).get("keep") or [])
+                    if br["id"] in branch_results and isinstance(branch_results[br["id"]].output, dict) else 0,
+                    "note": (branch_results[br["id"]].note or "")[:160] if br["id"] in branch_results else "",
+                }
+                for br in branches
+            }
+            if not ok_outs:
+                notes = "; ".join(f"{k}:{v['note']}" for k, v in self.st.acquired["branches"].items())
+                if att < MAX_ACQUIRE_RETRIES:
+                    self.st.tries["acquire_attempt"] = att + 1
+                    return self._go("ACQUIRE", f"parallel acquire failed (attempt {att + 1}): {notes[:160]}")
+                self.st.tries.pop("acquire_attempt", None)
+                self._write_inputs_request(wanted, note=f"parallel acquire failed: {notes}")
+                self.st.acquired.update(status=AWAITING_INPUTS, rounds=round_n,
+                                        allowlist_version=int(allowlist["version"]), allowlist_sha256=al_sha)
+                self.st.paused, self.st.status = AWAITING_INPUTS, None
+                save_state(self.run_dir, self.st)
+                self.log(f"[machine] ACQUIRE paused ({AWAITING_INPUTS}): inspect acquire/inputs_request.md")
+                return "ACQUIRE"
+            merged = ACQ.merge_branch_outputs(ok_outs, self.run_dir)
+            keep, wanted_map = merged["keep"], merged["wanted_map"]
+        else:
+            res = self._task(f"ACQUIRE#r{round_n}:a{att + 1}", "acquire", self.st.question, self.run_dir, packet,
+                             acquire_budget=True)
+            if res is None:
+                return self._budget_out("ACQUIRE")
+            if not res.ok:
+                if att < MAX_ACQUIRE_RETRIES:
+                    self.st.tries["acquire_attempt"] = att + 1
+                    return self._go("ACQUIRE", f"acquire task failed (attempt {att + 1}): {res.note[:160]}")
+                self.st.tries.pop("acquire_attempt", None)
+                self._write_inputs_request(wanted, note=f"acquire task failed: {res.note}")
+                self.st.acquired.update(status=AWAITING_INPUTS, rounds=round_n,
+                                        allowlist_version=int(allowlist["version"]), allowlist_sha256=al_sha)
+                self.st.paused, self.st.status = AWAITING_INPUTS, None
+                save_state(self.run_dir, self.st)
+                self.log(f"[machine] ACQUIRE paused ({AWAITING_INPUTS}): inspect acquire/inputs_request.md")
+                return "ACQUIRE"
+            out_d = res.output if isinstance(res.output, dict) else {}
+            keep = list(out_d.get("keep") or [])
+            wanted_map = dict(out_d.get("wanted_map") or {}) if isinstance(out_d.get("wanted_map"), dict) else {}
         # 4. Promote
         before_prov = ACQ._load_provenance(self.run_dir)
         before_paths = {p for p, e in (before_prov.get("inputs") or {}).items()
                         if isinstance(e, dict) and e.get("origin") == "acquired"}
-        out_d = res.output if isinstance(res.output, dict) else {}
-        keep = list(out_d.get("keep") or [])
-        wanted_map = dict(out_d.get("wanted_map") or {}) if isinstance(out_d.get("wanted_map"), dict) else {}
         try:
             promo = ACQ.promote(self.run_dir, keep, wanted_map, allowlist_path=al_path)
         except ACQ.ArtifactTampered as e:
@@ -1834,6 +1983,14 @@ class Machine(EngineBuildMixin):
                                                  f"{MAX_CALIBRATION_REFUSALS}): {ref['reason']}"[:300])
                 why += f"; the calibration was refused {n} time(s) before (cap {MAX_CALIBRATION_REFUSALS})"
             return self._go("FINAL", why, "run_failed", extra={"resumable": cause} if cause else None)
+        if self.cross:
+            try:
+                from toolkit.analysis import cross_check as XC
+                xc = XC.run_post_analyze(self.run_dir)
+                if isinstance(xc, dict) and xc.get("status"):
+                    self.log(f"[machine] cross-check ({xc.get('mode')}): {xc.get('status')}")
+            except Exception as e:  # noqa: BLE001 -- advisory cross-check never crashes completed analysis
+                self.log(f"[machine] cross-check skipped: {type(e).__name__}: {e}")
         return self._go("CRITIQUE", "analysis built")
 
     def h_CRITIQUE(self):
@@ -2604,9 +2761,12 @@ def _record_invocation(run_dir: str, budget_usd, cap_usd) -> None:
 def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "owner", gate_mode: str = "v2",
              budget_usd: float | None = None, derived_inputs: bool = True, derive_unsandboxed: bool = False,
              engine_build_usd: float | None = None,
-             engine_unsandboxed: bool = False, acquire: str = "off") -> RunState:
+             engine_unsandboxed: bool = False, acquire: str = "off",
+             acquire_branches: str = "auto") -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
+    if acquire_branches not in ("auto", "parallel", "single"):
+        raise ValueError(f"acquire_branches must be 'auto', 'parallel', or 'single', got {acquire_branches!r}")
     os.makedirs(run_dir, exist_ok=True)
     st = load_state(run_dir)
     if st is not None:
@@ -2618,7 +2778,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
                   max_rounds=max_rounds, signoff=signoff, gate_mode=gate_mode, budget_usd=budget_usd,
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
-                  engine_build_cap_usd=eb_cap, acquire=acquire)
+                  engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches)
     try:   # keep what main.py recorded first (run_dir, pipeline, commit, launcher: scripts/lib/pipeline_id.py)
         meta = json.load(open(os.path.join(run_dir, "metadata.json")))
     except (OSError, ValueError):
@@ -2638,7 +2798,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            budget_usd: float | None = None, log=print, derive_unsandboxed: bool = False, backend=None,
            cross_engine_check: bool = True, _depth: int = 0, _stamp: dict | None = None,
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
-           acquire: str = "off") -> str:
+           acquire: str = "off", acquire_branches: str = "auto") -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
@@ -2656,7 +2816,8 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
 
     def _run_once() -> str:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
-                      engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire)
+                      engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
+                      acquire_branches=acquire_branches)
         if st.paused == AWAITING_BUDGET and budget_usd and budget_usd > (st.budget_usd or 0):
             st.history.append({"at": _now(), "budget_raised": {"from": st.budget_usd, "to": budget_usd},
                                "spent_usd": round(st.spent_usd, 4)})

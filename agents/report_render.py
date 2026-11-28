@@ -635,6 +635,10 @@ def render_report(run_dir: str, backend=None, status: str | None = None) -> str:
     cl = CF.report_lines(run_dir)
     if cl:
         lines += [""] + cl[:-1]
+    from toolkit.analysis import cross_check as XC
+    xcl = XC.report_lines(run_dir)
+    if xcl:
+        lines += [""] + xcl[:-1]
     top, prov = provisional_lines(run_dir)
     lines += prov
     stale_dt: list = []

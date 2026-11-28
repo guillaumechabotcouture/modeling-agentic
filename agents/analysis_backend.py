@@ -692,7 +692,18 @@ class _ToolkitApi:
         return signoff.status(run_dir)
 
     def cross_check(self, spec, refs, work_dir, n_units: int = 8, *, run_dir: str):
-        return {"skipped": "the cross-engine check runs on the spike analysis only; not yet for workstream B's"}
+        """Evaluate primary vs secondary engine on matched units & packages over the shared signed contract."""
+        if not refs or len(refs) < 2:
+            return {"skipped": "need at least two engine references for cross-engine check"}
+        from toolkit.analysis import cross_check as XC
+        rows = self.eligible_engines(spec) if isinstance(spec, dict) else []
+        by_ref = {r.get("ref"): (r.get("config") or {}) for r in rows if isinstance(r, dict)}
+        return XC.run_engine_pair(
+            run_dir,
+            str(refs[0]), by_ref.get(str(refs[0]), {}),
+            str(refs[1]), by_ref.get(str(refs[1]), {}),
+            n_units=n_units,
+        )
 
     def validate(self, spec, base=None) -> list[str]:
         """B's validate raises on some refusals (a bad settings leaf: schema.SpecError); the

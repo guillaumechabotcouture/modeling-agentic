@@ -1949,6 +1949,11 @@ def _self_test_acquire(ok, td: str) -> None:
             b"<article><body><p>Trial result showed efficacy 0.65 (95% CI 0.50-0.78) in 500 sites.</p></body></article>",
             {},
         ),
+        "/lit/search?q=good+lic": (
+            200, "application/json",
+            json.dumps({"records": [{"id": "1", "licence": "CC-BY-4.0"}]}).encode("utf-8"),
+            {},
+        ),
     }
     with ACQ.AcquireFixtureServer(routes) as srv:
         al_p = os.path.join(td, "acq_sm_allowlist.yaml")
@@ -2234,6 +2239,82 @@ def _self_test_acquire(ok, td: str) -> None:
            and ACQ.verify_inventory(child_am)["inventory_sha256"] == promo_sg["inventory_sha256"],
            f"T_ACQ_AMEND amendment child carries acquired bytes, record, manifest, metadata, and closed state "
            f"(meta_keys={sorted(c_meta)}, closed={(c_st.acquired if c_st else None)})")
+
+        # T_ACQ_PARALLEL_BRANCHES: parallel role-specialized ACQUIRE fan-out merges both branches deterministically,
+        # records per-branch journal keys, replays completed branches on resume, and respects acquire_branches='single'
+        d_pb = os.path.join(td, "t_acq_parallel_branches")
+        st_pb = init_run(d_pb, "Bare policy question.", signoff="none", acquire="auto",
+                         acquire_branches="parallel", derived_inputs=False)
+        pb_seen: list[str] = []
+
+        def _acq_pb(q, rd, pkt):
+            br = str(pkt.get("branch") or "all")
+            pb_seen.append(br)
+            F = ACQ.Fetcher(rd, al_p, resolver=lambda h, p: ["127.0.0.1"],
+                            _allow_test_http=True, _test_port=srv.port, _allow_loopback_ip=True,
+                            cleanup_on_init=False)
+            if br == "surveillance_demographics":
+                F.search("svc_data", "catalogue", {})
+                fid = F.fetch("svc_data", "slice", {"code": "IND1", "mode": "csv"})["fetch_id"]
+                return {"keep": [fid], "wanted_map": {fid: ["population"]}}
+            fid = F.fetch("svc_lit", "search", {"q": "good lic"})["fetch_id"]
+            return {"keep": [fid], "wanted_map": {fid: ["trial_effect"]}}
+
+        T_pb = StubTasks({"acquire": _acq_pb, "usd": 0.4})
+        m_pb = Machine(d_pb, T_pb, st_pb, log=lambda *a: None, cross_engine_check=False)
+        m_pb.acquire_allowlist = al_p
+        nxt_pb = m_pb.step()
+        st_pb_after = load_state(d_pb)
+        pb_brs = (st_pb_after.acquired or {}).get("branches") or {}
+        pb_keys = sorted(k for k in (st_pb_after.journal or {}) if k.startswith("ACQUIRE#r1:b_"))
+        # Single-branch override stays single
+        d_sb = os.path.join(td, "t_acq_single_branch")
+        st_sb = init_run(d_sb, "Bare policy question.", signoff="none", acquire="auto",
+                         acquire_branches="single", derived_inputs=False)
+        sb_seen: list[str] = []
+        T_sb = StubTasks({"acquire": lambda q, rd, pkt: (
+            sb_seen.append(str(pkt.get("branch") or "all")) or _fetch_keep(rd, "IND1", "csv", ["population"])
+        )})
+        m_sb = Machine(d_sb, T_sb, st_sb, log=lambda *a: None, cross_engine_check=False)
+        m_sb.acquire_allowlist = al_p
+        nxt_sb = m_sb.step()
+        ok(nxt_pb == "SPEC" and sorted(pb_seen) == ["surveillance_demographics", "trials_literature"]
+           and set(pb_brs) == {"surveillance_demographics", "trials_literature"}
+           and len(pb_keys) == 2 and abs(float((st_pb_after.acquired or {}).get("spent_usd") or 0.0) - 0.8) < 1e-6
+           and nxt_sb == "SPEC" and sb_seen == ["all"],
+           f"T_ACQ_PARALLEL_BRANCHES parallel fan-out merges 2 specialized branches, journals each, and respects single override "
+           f"(pb_seen={pb_seen}, pb_keys={pb_keys}, sb_seen={sb_seen})")
+
+        # T_CROSS_CHECK_E2E: spec with engine.compare writes analysis/cross_check.yaml at ANALYZE,
+        # renders Multi-Model Structural Comparison in report.md, and flags severe accounting discrepancies at GATE
+        from toolkit.analysis import cross_check as _XC
+        d_xc = os.path.join(td, "t_cross_check_e2e")
+        os.makedirs(d_xc)
+        sp_xc_p = schema.toy_spec(d_xc, n=8)
+        raw_xc = schema.direct_toy(yaml.safe_load(open(sp_xc_p, encoding="utf-8")))
+        os.unlink(sp_xc_p)
+        raw_xc["engine"] = {
+            "ref": "toolkit.engines.contract:ToyEngine",
+            "compare": {"ref": "toolkit.engines.contract:ToyEngine", "config": {}},
+        }
+        raw_xc["uncertainty"]["draws"] = 6
+        st_xc = init_run(d_xc, "Compare two engines.", signoff="lead", derived_inputs=False)
+        res_xc = Machine(d_xc, StubTasks({"spec": raw_xc}), st_xc, backend=AB.backend("toolkit"),
+                         log=lambda *a: None, cross_engine_check=True).run()
+        xc_p = os.path.join(d_xc, _XC.REL_PATH)
+        rep_xc = open(os.path.join(d_xc, "report.md"), encoding="utf-8").read() if os.path.isfile(os.path.join(d_xc, "report.md")) else ""
+        xc_doc = yaml.safe_load(open(xc_p, encoding="utf-8")) if os.path.isfile(xc_p) else {}
+        # Plant a severe discrepancy in cross_check.yaml and confirm Machine.harness_findings() surfaces it
+        xc_doc["status"] = "accounting_discrepancy"
+        xc_doc["discrepancies"] = [{"kind": "baseline_gap", "severity": "HIGH", "rel_gap": 0.75, "detail": "planted 75% gap"}]
+        _XC._write_record(d_xc, xc_doc)
+        hf_xc = Machine(d_xc, StubTasks({}), load_state(d_xc), backend=AB.backend("toolkit"),
+                        log=lambda *a: None, cross_engine_check=True).harness_findings()
+        ok(res_xc in ("completed", "completed_scope_declared") and os.path.isfile(xc_p)
+           and "## Multi-Model Structural Comparison" in rep_xc
+           and any(f.get("kind") == "cross_check_discrepancy" and f.get("severity") == "HIGH" for f in hf_xc),
+           f"T_CROSS_CHECK_E2E dual-engine cross-check persists artifact, renders report block, and gates discrepancies "
+           f"(res={res_xc}, has_xc={os.path.isfile(xc_p)}, hf={[f.get('kind') for f in hf_xc]})")
 
 
 def _self_test() -> int:
