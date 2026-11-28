@@ -572,16 +572,21 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     for fgd in figs:
         S.deliverable(os.path.join(run_dir, fgd["path"]), FG.PRODUCER, "figure")
     # ---- claims and results.md
+    tb = CL.load_admitted_trial_benchmarks(run_dir)
+    if tb is not None:
+        arts["trial_benchmarks"] = S.write("trial_benchmarks", tb, CL.PRODUCER,
+                                           [os.path.join(run_dir, "engine_build", "admission.json")])
     c = CL.write(A, run_dir, arts, point, u["data"], stab, sens, dts, cal,
                  dict(model.accuracy, **({"boundary_ranking": bnd} if bnd else {})), pv=pv, burden=bvd, anchor=anc,
-                 voi=voi, cea=cea_res)
+                 voi=voi, cea=cea_res, trial_benchmarks=tb)
     arts["claims"] = S.write("claims", c, CL.PRODUCER, [arts[k] for k in ("point", "uncertainty", "stability",
                                                                           "decision_tests", "calibration")]
                              + ([arts["plan_variants"]] if pv is not None else [])
                              + ([arts["value_of_information"]] if voi is not None else [])
                              + ([arts["cost_effectiveness"]] if cea_res is not None else [])
                              + ([arts["burden_validation"]] if bvd else [])
-                             + ([arts["burden_anchor"]] if anc else []))
+                             + ([arts["burden_anchor"]] if anc else [])
+                             + ([arts["trial_benchmarks"]] if tb is not None else []))
     for rel, role in ((c["spec"], "claims_spec"), (c["ledger"], "claims_ledger"), (c["results"], "results")):
         S.deliverable(os.path.join(run_dir, rel), CL.PRODUCER, role)
     S.manifest["wall_s"] = round(time.time() - t0, 1)

@@ -241,6 +241,7 @@ use that full repo path, not a relative path inside the run directory). Write ON
 - `ENGINE_NOTES.md` documenting equations, assumptions, and limitations in plain language
 Contract (`from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes`):
 - `EngineCard(name, version, mechanisms, components, unit_attributes, outputs, age_groups, valid_ranges, fitted={{}}, benchmarks=[], notes=[])`
+  (include every `request.unit_attributes` entry's `range` or `test_range` in `valid_ranges` so unit-attribute decision tests and calibration can check domains)
 - `ParamSpec(name=..., value=..., kind=..., units=..., lo=..., hi=..., source=...)` (use keyword args)
 - `Outcomes(per_capita={{out: {{age: float}}}}, windows={{win: {{metric: float}}}}, cost_drivers={{drv: float}}, meta={{}})`
 - Required `Model` methods: `describe(self) -> EngineCard`, `parameters(self) -> list[ParamSpec]`, plus:

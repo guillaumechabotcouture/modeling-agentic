@@ -639,6 +639,10 @@ def render_report(run_dir: str, backend=None, status: str | None = None) -> str:
     xcl = XC.report_lines(run_dir)
     if xcl:
         lines += [""] + xcl[:-1]
+    from toolkit.analysis import claims as _CL
+    tbl = _CL.trial_benchmark_report_lines(run_dir)
+    if tbl:
+        lines += [""] + tbl[:-1]
     top, prov = provisional_lines(run_dir)
     lines += prov
     stale_dt: list = []
@@ -791,6 +795,24 @@ def _self_test() -> int:
             probs = deliverable_problems(d_bad)
             _write_deliverable(d_bad)
             ok(bool(probs), f"RR7e deliverable_problems rejects {tag} ({probs}) and _write_deliverable does not crash")
+
+        # RR8: render_report appends admitted A8 trial benchmarks from analysis/trial_benchmarks.yaml
+        d_tb = os.path.join(td, "rep_tb")
+        os.makedirs(os.path.join(d_tb, "models"), exist_ok=True)
+        os.makedirs(os.path.join(d_tb, "analysis"), exist_ok=True)
+        yaml.safe_dump({"claims": [{"id": "c.val", "claim_kind": "scalar", "value": 1.0, "unit": ""}]},
+                       open(os.path.join(d_tb, "models", "claims_ledger.yaml"), "w"))
+        yaml.safe_dump({
+            "schema": "analysis.trial_benchmarks/1",
+            "data": {"engine_id": "toy_built", "snapshot_sha256": "abcd1234ef56", "status": "pass",
+                     "passed": 1, "total": 1,
+                     "trials": [{"id": "T_demo", "computed": 0.56, "band": [0.3, 0.9], "status": "in_band"}]},
+        }, open(os.path.join(d_tb, "analysis", "trial_benchmarks.yaml"), "w"))
+        open(os.path.join(d_tb, "manuscript.md"), "w").write("Draft [CLAIM:c.val].\n")
+        tb_rep = open(render_report(d_tb, fake_b, status="pending")).read()
+        ok("## Engine trial benchmarks (admitted; rendered by the harness)" in tb_rep
+           and "T_demo" in tb_rep and "0.56" in tb_rep and "in_band" in tb_rep,
+           "RR8 render_report renders admitted A8 trial benchmarks table from analysis/trial_benchmarks.yaml")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
