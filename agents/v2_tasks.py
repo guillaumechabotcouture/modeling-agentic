@@ -48,6 +48,8 @@ class Tasks(Protocol):
     def sign_spec(self, run_dir: str) -> TaskResult: ...
     def draft_evidence(self, run_dir: str, rel: str, required: dict, feedback: list) -> TaskResult: ...
     def review_spec(self, question: str, run_dir: str, critique_findings: list[dict] | None = None) -> TaskResult: ...
+    def draft_amendment(self, question: str, run_dir: str, packet: dict,
+                        feedback: list[str] | None = None) -> TaskResult: ...
     def pick_engine(self, spec: dict, eligible: list[dict], rethink: dict | None = None) -> TaskResult: ...
     def build_engine(self, run_dir: str, packet: dict, engine_id: str) -> TaskResult: ...
     def critique_engine(self, run_dir: str, round_n: int, feedback: list | None = None) -> TaskResult: ...
@@ -107,10 +109,41 @@ class StubTasks:
         self.allowances: list = []
         self._crashes = dict(self.s.get("crash") or {})
         self._spec_review_idx = 0
+        self._amend_idx = 0
+        self.child_tasks: list["StubTasks"] = []
 
     @property
     def enable_spec_review(self) -> bool:
         return "review_spec" in self.s
+
+    @property
+    def enable_auto_amend(self) -> bool:
+        return "draft_amendment" in self.s
+
+    def for_run_dir(self, run_dir: str) -> "StubTasks":
+        cs = self.s.get("child_script")
+        child = StubTasks(cs(run_dir) if callable(cs) else (cs if isinstance(cs, dict) else self.s))
+        self.child_tasks.append(child)
+        return child
+
+    def draft_amendment(self, question, run_dir, packet, feedback=None):
+        """script['draft_amendment']: dict, list[dict] (popped per call), or callable(question, run_dir, packet, feedback)."""
+        da = self.s.get("draft_amendment")
+        if callable(da):
+            res = da(question, run_dir, packet, feedback)
+        elif isinstance(da, list):
+            res = da[self._amend_idx] if self._amend_idx < len(da) else None
+            self._amend_idx += 1
+        elif isinstance(da, dict):
+            res = da
+        else:
+            res = None
+        if isinstance(res, TaskResult):
+            self.calls.append("draft_amendment")
+            return res
+        if not isinstance(res, dict):
+            return self._r("draft_amendment", False, note="no amendment scripted")
+        return self._r("draft_amendment", True, output=res, note=str(res.get("id") or "amend"))
 
     def review_spec(self, question, run_dir, critique_findings=None):
         """script['review_spec']: dict, list[dict] (popped per call), or callable(question, run_dir, critique_findings)."""

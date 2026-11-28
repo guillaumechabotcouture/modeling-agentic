@@ -859,7 +859,58 @@ def _case_presign_spec_review() -> tuple[str, str]:
         n_rev = sum(1 for c in T2.calls if c == "review_spec")
         if status2 not in ("completed", "completed_scope_declared") or n_rev != SM.MAX_PRE_SIGN_REVIEWS:
             return "fail", f"cap check failed: status={status2!r}, reviews={n_rev} != {SM.MAX_PRE_SIGN_REVIEWS}"
-    return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC with feedback, records JSON, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
+
+        # Follow-up ACQUIRE (round 2) promoting 0 new files must return to SPEC using Round-1 files, never pause
+        from agents import acquire as ACQ
+        d_f = os.path.join(td, "acq_r2_empty")
+        os.makedirs(d_f)
+        p3 = SCH.toy_spec(d_f, n=6)
+        raw3 = SCH.direct_toy(yaml.safe_load(open(p3, encoding="utf-8")))
+        raw3["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(d_f, "decision_spec.yaml")
+        routes_f = {"/api/csv": (200, "text/csv", b"unit,val\nu1,1\n", {})}
+        with ACQ.AcquireFixtureServer(routes_f) as srv_f:
+            al_f = {
+                "version": 1, "wanted_kinds": ["population", "price"], "accepted_licences": ["CC-BY-4.0"],
+                "sources": [{
+                    "id": "svc_tab", "holds": "tabular fixture", "status": "enabled", "requires_key": False,
+                    "rate_limit": {"rps": 50},
+                    "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l",
+                                "checked": "2026-01-01", "redistribution": "allowed"},
+                    "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/csv",
+                                         "allowed_content_types": ["text/csv"], "wanted_kinds": ["population", "price"],
+                                         "params": {}}},
+                }],
+            }
+            al_fp = os.path.join(td, "al_f.yaml")
+            SIO.write_nofollow(td, "al_f.yaml", yaml.safe_dump(al_f, sort_keys=False).encode("utf-8"), atomic=True)
+            acq_round = {"n": 0}
+
+            def _stub_acq(_q, rd, _pkt):
+                acq_round["n"] += 1
+                if acq_round["n"] == 1:
+                    f1 = ACQ.Fetcher(rd, al_fp, resolver=lambda _h, _p: ["127.0.0.1"],
+                                     _allow_test_http=True, _test_port=srv_f.port, _allow_loopback_ip=True)
+                    r1 = f1.fetch("svc_tab", "ep", {})
+                    return {"keep": [r1["fetch_id"]], "wanted_map": {r1["fetch_id"]: ["population"]}}
+                return {"keep": [], "wanted_map": {}}
+
+            st3 = SM.init_run(d_f, "Round 2 empty follow-up?", signoff="lead", derived_inputs=False, acquire="auto")
+            T3 = StubTasks({
+                "spec": raw3, "acquire": _stub_acq,
+                "review_spec": [
+                    {"verdict": "REVISE", "findings": [{"id": "SR-002", "severity": "HIGH", "check": "price",
+                                                        "claim": "missing price", "fix": "fetch price"}],
+                     "acquire_wanted": ["price"]},
+                    {"verdict": "PASS", "findings": [], "acquire_wanted": []},
+                ],
+            })
+            m3 = SM.Machine(d_f, T3, st3, backend=AB.backend("toolkit"), log=lambda *_: None, cross_engine_check=False)
+            m3.acquire_allowlist = al_fp
+            status3 = m3.run()
+            if status3 not in ("completed", "completed_scope_declared") or acq_round["n"] != 2:
+                return "fail", f"follow-up ACQUIRE 0-new-files did not fall back to SPEC: status={status3!r}, rounds={acq_round['n']}"
+    return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC/ACQUIRE, falls back on empty round-2 acquire, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
 
 
 def _case_calibration_holdout_e2e() -> tuple[str, str]:
@@ -904,6 +955,121 @@ def _case_calibration_holdout_e2e() -> tuple[str, str]:
     return "pass", "likelihood calibration + holdout_csv E2E wrote calibration_fit.csv, rendered results/report, 0 contract findings"
 
 
+def _case_post_analyze_auto_amend_e2e() -> tuple[str, str]:
+    import yaml
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT
+    from toolkit.spec import schema as SCH
+
+    with tempfile.TemporaryDirectory() as td:
+        par = os.path.join(td, "parent")
+        os.makedirs(par)
+        p = SCH.toy_spec(par, n=6)
+        raw = SCH.direct_toy(yaml.safe_load(open(p, encoding="utf-8")))
+        raw["uncertainty"]["draws"] = 4
+        raw.setdefault("analysis", {})["decision_tests"] = [{
+            "id": "DT_orig", "type": "envelope", "values": [8500, 9500],
+            "text": "Original envelope decision test",
+        }]
+        SIO.remove_nofollow(par, "decision_spec.yaml")
+
+        seen_amend_fb: list[list[str]] = []
+
+        class _AmendStub(StubTasks):
+            def draft_amendment(self, question, run_dir, packet, feedback=None):
+                seen_amend_fb.append(list(feedback or []))
+                return super().draft_amendment(question, run_dir, packet, feedback)
+
+        # Try 1 violates anti-p-hacking policy (removes an existing decision_test) -> refused;
+        # Try 2 submits a valid additive decision_test addressing D-001 -> creates parent.amend1 -> completes!
+        patches = [
+            {
+                "id": "bad_drop",
+                "reason": "Remove existing test (must be refused by anti-p-hacking policy)",
+                "motivated_by": {"findings": ["D-001"], "reason": "test refusal"},
+                "spec": [{"remove": "analysis.decision_tests.0"}],
+            },
+            {
+                "id": "post_r1_add_dt",
+                "reason": "Add sensitivity test on budget envelope requested by critic D-001",
+                "motivated_by": {"findings": ["D-001"], "reason": "address post-analysis critic finding"},
+                "spec": [{"add": "analysis.decision_tests", "value": {
+                    "id": "DT_amend_env", "type": "envelope", "values": [7000, 11000],
+                    "text": "Does a wider envelope range change the plan?",
+                }}],
+            },
+        ]
+        # Child run passes Round-1 critique cleanly (no HIGH findings) -> delivers accepted report.md
+        child_script = {"spec": raw}
+        parent_script = {
+            "spec": raw,
+            "critics": {1: {"critique-domain": [{
+                "id": "D-001", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+                "claim": "Sensitivity envelope range is too narrow.",
+                "fix_requires": "Owner amendment: add wider envelope decision test DT_amend_env.",
+            }]}},
+            "draft_amendment": patches,
+            "child_script": child_script,
+        }
+        SM.init_run(par, "Which package?", max_rounds=2, signoff="lead", budget_usd=30.0, derived_inputs=False)
+        T = _AmendStub(parent_script)
+        status = SM.run_v2(
+            "Which package?", par, T, max_rounds=2, signoff="lead",
+            budget_usd=30.0, log=lambda *_: None, backend=AB.backend("toolkit"),
+            cross_engine_check=False,
+        )
+        if status not in ("completed", "completed_scope_declared"):
+            return "fail", f"auto-amendment E2E did not complete in child: status={status!r}"
+        if len(seen_amend_fb) < 2 or not any("policy refused" in str(x) for x in seen_amend_fb[1]):
+            return "fail", f"anti-p-hacking Try-1 refusal was not fed back to Try 2: {seen_amend_fb}"
+        p_st = SM.load_state(par)
+        p_meta = json.load(open(os.path.join(par, "metadata.json"), encoding="utf-8"))
+        child = p_meta.get("amended_to")
+        if p_st is None or p_st.status != SM.AMENDED_PROVISIONAL or not child or not os.path.isdir(child):
+            return "fail", f"parent did not record amended_provisional + amended_to: st={p_st and p_st.status}, child={child!r}"
+        gf = CT.gate_findings(child)
+        rep_p = os.path.join(child, "report.md")
+        am_rec_p = os.path.join(child, "amendment_record.json")
+        if gf or not os.path.isfile(rep_p) or not os.path.isfile(am_rec_p):
+            return "fail", f"child missing report/record or has contract findings: gf={gf}"
+        rep_txt = open(rep_p, encoding="utf-8").read()
+        if "Provisional amendment of the signed spec" not in rep_txt or "D-001" not in rep_txt:
+            return "fail", "child report.md missing provisional amendment audit trail and triggering finding D-001"
+
+        # Depth cap: if child ALSO hits a critic HIGH, depth=1 must NOT spawn parent.amend1.amend1
+        par2 = os.path.join(td, "cap_parent")
+        os.makedirs(par2)
+        p2 = SCH.toy_spec(par2, n=6)
+        raw2 = SCH.direct_toy(yaml.safe_load(open(p2, encoding="utf-8")))
+        raw2["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(par2, "decision_spec.yaml")
+        cap_critic = {1: {"critique-domain": [{
+            "id": "D-009", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+            "claim": "Still missing sensitivity.", "fix_requires": "Owner amendment: add another test.",
+        }]}}
+        valid_p = {
+            "id": "cap_r1", "reason": "Add test", "motivated_by": {"findings": ["D-009"], "reason": "cap"},
+            "spec": [{"add": "analysis.decision_tests", "value": {
+                "id": "DT_cap1", "type": "envelope", "values": [7500, 10500], "text": "cap test",
+            }}],
+        }
+        SM.init_run(par2, "Depth cap?", max_rounds=2, signoff="lead", budget_usd=30.0, derived_inputs=False)
+        T_cap = StubTasks({
+            "spec": raw2, "critics": cap_critic, "draft_amendment": valid_p,
+            "child_script": {"spec": raw2, "critics": cap_critic, "draft_amendment": valid_p},
+        })
+        st_cap = SM.run_v2(
+            "Depth cap?", par2, T_cap, max_rounds=2, signoff="lead",
+            budget_usd=30.0, log=lambda *_: None, backend=AB.backend("toolkit"),
+            cross_engine_check=False,
+        )
+        c_cap = json.load(open(os.path.join(par2, "metadata.json"), encoding="utf-8")).get("amended_to")
+        if st_cap != "paused:awaiting_scope_signoff" or not c_cap or os.path.exists(f"{c_cap}.amend1"):
+            return "fail", f"depth cap failed: status={st_cap!r}, child={c_cap!r}, grandchild={os.path.exists(f'{c_cap}.amend1') if c_cap else None}"
+    return "pass", "post-ANALYZE auto-amendment enforces anti-p-hacking policy, completes in v2 child with audit trail, and enforces depth cap=1"
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -916,6 +1082,7 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:acquire_views_evidence_and_derivation", "matrix", _case_acquire_views_evidence_and_derivation),
         _run_check("matrix:presign_spec_review", "matrix", _case_presign_spec_review),
         _run_check("matrix:calibration_holdout_e2e", "matrix", _case_calibration_holdout_e2e),
+        _run_check("matrix:post_analyze_auto_amend_e2e", "matrix", _case_post_analyze_auto_amend_e2e),
     ]
 
 
@@ -955,7 +1122,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 15,
+    ok(rep["ok"] and rep["counts"]["total"] == 16,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:

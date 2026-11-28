@@ -506,21 +506,33 @@ def amendment_lines(run_dir: str) -> list[str]:
                                                              f" to {json.dumps(c.get('after'), default=str)[:160]}")
                        for c in rec.get("changes") or [] if isinstance(c, dict))
         parent = str((rec.get("parent_run") or {}).get("run_dir") or "")
+        mot = rec.get("motivated_by") if isinstance(rec.get("motivated_by"), dict) else {}
+        mot_ids = [str(f.get("id")) for f in (mot.get("findings") or []) if isinstance(f, dict) and f.get("id")]
+        psnap = rec.get("parent_snapshot") if isinstance(rec.get("parent_snapshot"), dict) else {}
     except (OSError, ValueError, AttributeError, TypeError) as e:
         return [f"**Provisional amendment of the signed spec ({(s7 or {}).get('provisional_amendment') or 'unnamed'}): "
                 f"its record could not be read ({type(e).__name__}); the owner has not reviewed it.**\n\n"]
     if s7 is not None:
-        how = "which the lead made from that run's rethink request and signed provisionally"
+        how = "which the lead made from that run's post-analysis findings and signed provisionally"
         cmd = (f"the owner confirms it by amending the parent with the same patch and signing that child "
                f"(`python3 -m toolkit.spec.amend {shlex.quote(parent)} --from-request --signoff owner`), or "
                "overturns it by amending the parent differently or not at all")
     else:
         how = "made with toolkit/spec/amend.py and not signed by the owner"
         cmd = "the owner confirms it by amending the parent with the same patch file and signing that child"
+    mot_txt = f" Triggering findings: {', '.join(mot_ids)}." if mot_ids else ""
+    before_parts = []
+    ph = psnap.get("headline") if isinstance(psnap.get("headline"), dict) else {}
+    for k, v in list(ph.items())[:6]:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            before_parts.append(f"{k}={v:,.4g}")
+        elif v is not None:
+            before_parts.append(f"{k}={v}")
+    before_txt = f" Prior (`v1` parent) headline before amendment: {'; '.join(before_parts)}." if before_parts else ""
     return [f"**Provisional amendment of the signed spec.** This run continues `{parent}` under amendment "
-            f"`{rec.get('id')}`, {how} (signed by {by or 'nobody yet'}); the owner has not reviewed it. Reason: "
-            f"{' '.join(str(rec.get('reason')).split())[:500]} Changes: {ch or 'none recorded'}. {cmd[0].upper() + cmd[1:]}."
-            "\n\n"]
+            f"`{rec.get('id')}`, {how} (signed by {by or 'nobody yet'}); the owner has not reviewed it.{mot_txt} Reason: "
+            f"{' '.join(str(rec.get('reason')).split())[:500]} Changes: {ch or 'none recorded'}.{before_txt} "
+            f"{cmd[0].upper() + cmd[1:]}.\n\n"]
 
 
 def _write_deliverable(run_dir: str) -> None:

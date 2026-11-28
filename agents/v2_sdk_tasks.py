@@ -270,6 +270,39 @@ Be disciplined: raise `HIGH` ONLY for concrete, actionable, high-impact defects 
 `verdict: "PASS"`.
 
 Output: {out} = {{"verdict": "PASS" | "REVISE", "findings": [{{"id": "SR-001", "severity": "HIGH" | "MEDIUM", "check": "<short_name>", "claim": "<one concise factual problem>", "fix": "<concrete spec/derivation edit>"}}], "acquire_wanted": []}}.""",
+    "draft_amendment": COMMON + """
+
+Task: bounded post-analysis spec amendment. Read `{out_in}` (the open blocking findings, calibration refusal
+diagnostics if any, and parent headline/calibration summary), `decision_spec.yaml`, `evidence_dossier.yaml`
+(if present), `results.md` (if present), `analysis/calibration_fit.csv` (if present), `analysis/trial_benchmarks.yaml`
+(if present), `critique_domain.yaml`, `critique_redteam.yaml`, and `evidence/acquired_manifest.json` (if present).
+Your job is to produce a minimal, surgical, machine-readable amendment patch for `toolkit/spec/amend.py` that fixes
+the genuine scientific, calibration, comparator, cost, or sensitivity flaws uncovered after analysis ran, so the
+harness can create a clean versioned child run (`v2`), re-run analysis, and verify improvement.
+
+Patch schema (`toolkit/spec/amend.py`):
+- Write JSON to `{out}` with keys: `id` (short alphanumeric/underscore label, e.g. `"post_analyze_r1"`), `reason`
+  (concise plain-language rationale), `motivated_by` (`{{"findings": ["<id>", ...], "reason": "..."}}` citing the
+  exact parent finding IDs from `{out_in}`), `spec` (non-empty list of patch ops on `decision_spec.yaml`), and
+  optional `dossier` (list of patch ops on `evidence_dossier.yaml` whenever any amended option, component, or
+  decision input requires a matching dossier update so sign-off passes cleanly).
+- Allowed operation objects (in order):
+  - `{{"set": "dotted.path", "value": ...}}` — replaces an existing key or list element (`[id=X]` or `.0` selector).
+  - `{{"add": "dotted.path", "value": ...}}` — appends to an existing list or inserts a new key in a mapping.
+  - `{{"remove": "dotted.path"}}` — deletes an existing key or list element (takes NO `value` key).
+- Use plain JSON values (no YAML aliases).
+
+Strict anti-p-hacking rules (enforced deterministically by the harness; violating them refuses the patch):
+1. NEVER alter `question` or `decision_maker`.
+2. NEVER drop `calibration.targets.csv` or `calibration.targets.holdout_csv`, and NEVER downgrade an empirical
+   calibration (`likelihood` / `posterior` / `emulator_inversion`) to `none` (when fixing a `calibration_refused`
+   ridge or bound issue, switch to `posterior` with priors, widen clipped ranges, or reparameterize instead).
+3. NEVER remove items from `engine.build.trials`, `validation`, or `analysis.decision_tests`, and NEVER widen
+   existing `engine.build.trials[*].band` acceptance intervals.
+4. NEVER drop existing comparators or option packages; you may add missing baselines, wire omitted treatment/medical
+   cost offsets, align prices to the declared payer tier, fix backup-care symmetry, or add sensitivity/price surfaces.
+
+Output ONLY {out} (you have read-only access to the parent run directory; do NOT edit parent files).""",
     "pick_engine": COMMON + """
 
 Task: choose the engine. {out_in} lists the registered engines, which are eligible, and why the
@@ -410,7 +443,8 @@ OWNS = {"acquire": (),
         "fix": FIX_EDITABLE, "write": ("manuscript.md",),
         # v2 autonomy 1B-ii: the dossier the spec names (draft_evidence(rel=...)); this is the default name
         "draft_evidence": ("evidence_dossier.yaml",),
-        "review_spec": ()}
+        "review_spec": (),
+        "draft_amendment": ()}
 
 
 ENGINE_SECRET_PARTS = ("engine_build/.hidden", "engine_build/hidden_reveal.json", "engine_build/reference")
@@ -1444,6 +1478,18 @@ class SdkTasks:
         return TaskResult(True, None, 0.0, "lead mode")
 
     enable_spec_review = True
+    enable_auto_amend = True
+
+    def for_run_dir(self, run_dir: str) -> "SdkTasks":
+        """Create a sibling SdkTasks bound to an amended child run directory with matching settings."""
+        return SdkTasks(
+            run_dir,
+            allow_cloud=self.cloud,
+            task_cap_usd=self.cap,
+            max_turns=self.turns if self.turns_explicit else None,
+            query_fn=self.query_fn,
+            unsandboxed_ok=self.unsandboxed_ok,
+        )
 
     def review_spec(self, question, run_dir, critique_findings=None):
         """Bounded pre-SIGN spec review: audits decision_spec.yaml + evidence_dossier.yaml before SIGN freezes them."""
@@ -1464,6 +1510,30 @@ class SdkTasks:
             OWNS["review_spec"],
             enforcement.MODEL_DEEP,
             stage="SPEC_REVIEW",
+        )
+
+    def draft_amendment(self, question, run_dir, packet, feedback=None):
+        """Bounded post-analysis spec amendment: drafts a validated amend.py JSON patch for a versioned child run."""
+        payload = dict(packet or {})
+        payload["question"] = question
+        if feedback:
+            payload["previous_patch_errors"] = list(feedback[:20])
+        inp = self._input(payload)
+        msg = (
+            f"Draft a minimal, anti-p-hacking-compliant `toolkit/spec/amend.py` JSON patch in `{OUT}` addressing "
+            f"the post-analysis findings in `{inp}`."
+        )
+        if feedback:
+            msg += "\n\nPrevious patch attempt failed validation (fix every error):\n- " + "\n- ".join(
+                map(str, feedback[:20])
+            )
+        return self._session(
+            "draft_amendment",
+            PROMPTS["draft_amendment"].format(out_in=inp, out=OUT),
+            msg,
+            OWNS["draft_amendment"],
+            enforcement.MODEL_DEEP,
+            stage="AMEND",
         )
 
     def pick_engine(self, spec, eligible, rethink=None):
@@ -1921,7 +1991,8 @@ def _self_test() -> int:
         calls = dict({"acquire": lambda: t.acquire("Q?", d, {"question": "Q?", "wanted": ["population"]}),
                       "draft_evidence": lambda: t.draft_evidence(d, "evidence_dossier.yaml", {"required": {}},
                                                                  ["entry parameter:p {x}"]),
-                      "review_spec": lambda: t.review_spec("Q?", d, [{"severity": "HIGH", "check": "baseline_burden", "text": "x"}])},
+                      "review_spec": lambda: t.review_spec("Q?", d, [{"severity": "HIGH", "check": "baseline_burden", "text": "x"}]),
+                      "draft_amendment": lambda: t.draft_amendment("Q?", d, {"trigger": "owner_decision", "findings": [{"id": "D-001"}]}, ["bad path"])},
                      **calls)
         for k, call in calls.items():
             try:
