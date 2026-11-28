@@ -442,6 +442,12 @@ def _gate_findings(run_dir: str) -> list[dict]:
         if cur_kind != "estimates":
             out.append(_f("analysis_contract_stale", f"the manifest records an estimates run, the spec's deliverable "
                                                      f"kind is {cur_kind!r}"))
+    elif man.get("deliverable_kind") == "cost_effectiveness":   # standalone CEA deliverable (toolkit/analysis/cea.py)
+        from toolkit.analysis.cea import EXPECTED_KINDS as base_k, EXPECTED_ROLES as base_r
+        cur_kind = _deliverable_kind(run_dir)
+        if cur_kind != "cost_effectiveness":
+            out.append(_f("analysis_contract_stale", f"the manifest records a cost_effectiveness run, the spec's "
+                                                     f"deliverable kind is {cur_kind!r}"))
     need_k = set(base_k) | set(exp.get("kinds") or [])
     for k in sorted(need_k - kinds):
         out.append(_f("analysis_contract_incomplete", f"the completed run has no {k} artifact", k))
@@ -547,7 +553,7 @@ def _gate_findings(run_dir: str) -> list[dict]:
     if pt_doc is not None:       # F6 S1-6 (Codex r1 P2-4): the spec, point.yaml and the plan_variants artifact agree
         out += _plan_variants(run_dir, pt_doc, pv_doc)
     out += _burden(run_dir, bv_doc, man.get("spec_signed") is True, ba_doc)
-    if man.get("deliverable_kind") != "estimates":
+    if man.get("deliverable_kind") not in ("estimates", "cost_effectiveness"):
         out += interval_findings(unc_doc, _signed_headline(run_dir))
         out += _boundary(run_dir, bd_doc, pt_doc)
         out += _value_of_information(run_dir, unc_doc, voi_doc)

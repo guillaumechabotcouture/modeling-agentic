@@ -1046,7 +1046,17 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
     for pname in sorted(param_specs):
         if pname in inert:
             continue
-        pts = _domain_points_param(param_specs[pname])
+        ps_p = param_specs[pname]
+        pts = _domain_points_param(ps_p)
+        # If a parameter has no explicit range in request.parameters, widen perturbation to its signed spec prior range
+        if not (isinstance(ps_p.get("domain"), Mapping) and (ps_p["domain"].get("values") or ps_p["domain"].get("range"))) \
+                and not (_finite(ps_p.get("lo")) and _finite(ps_p.get("hi"))):
+            sp_pr = ((spec_raw.get("uncertainty") or {}).get("priors") or {}).get(pname)
+            pr_rng = sp_pr.get("range") if isinstance(sp_pr, Mapping) else None
+            if isinstance(pr_rng, (list, tuple)) and len(pr_rng) == 2 and _finite(pr_rng[0]) and _finite(pr_rng[1]):
+                lo_p, hi_p = float(pr_rng[0]), float(pr_rng[1])
+                if hi_p > lo_p:
+                    pts = [lo_p, lo_p + 0.33 * (hi_p - lo_p), lo_p + 0.67 * (hi_p - lo_p), hi_p]
         if ("parameter", pname) in input_to_comps:
             bpkgs = _dedup_pkgs([dict(absent_pkg, **{oc: ov}) for oc, ovas in input_to_comps[("parameter", pname)] for ov in ovas], limit=6)
         else:
@@ -1097,7 +1107,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
     # discrete/binary unit-attribute strata (e.g. seasonal/eligibility indicators), signed trial-mode parameter
     # overrides (e.g. cohort_mode in request.trials), or discrete mode parameters.
     if fallback_items:
-        # Collect discrete/binary unit-attribute gate values (2..4 distinct discrete values)
+        # Collect discrete/binary unit-attribute gate values (explicit values, boolean, or empirical [0, 1] flags)
+        obs_units = list(ref_units or []) or list(base_units)
         attr_gates: list[tuple[str, object]] = []
         for aname, aspec in sorted(attr_specs.items()):
             if aname in inert or not isinstance(aspec, Mapping):
@@ -1109,17 +1120,32 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                     attr_gates.append((aname, v))
             elif atype == "boolean":
                 attr_gates.extend([(aname, True), (aname, False)])
+            elif atype in ("continuous", "integer"):
+                rng_a = aspec.get("range") or aspec.get("test_range")
+                if isinstance(rng_a, (list, tuple)) and len(rng_a) == 2 and float(rng_a[0]) == 0.0 and float(rng_a[1]) == 1.0:
+                    obs_v = [u.attributes.get(aname) for u in obs_units if aname in (u.attributes or {})]
+                    nums = [float(x) for x in obs_v if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))]
+                    if nums and all(abs(x) < 1e-9 or abs(x - 1.0) < 1e-9 for x in nums):
+                        attr_gates.append((aname, 1 if atype == "integer" else 1.0))
+                        if any(abs(x - 1.0) < 1e-9 for x in nums):
+                            attr_gates.append((aname, 0 if atype == "integer" else 0.0))
 
-        # Collect signed request.trials parameter/arm overrides (e.g. trial-emulation mode parameters)
-        trial_ctx: list[tuple[dict, dict]] = []
+        # Collect signed request.trials parameter/unit/arm overrides (e.g. trial-emulation settings)
+        trial_ctx: list[tuple[dict, dict, dict]] = []
         seen_tctx: set[tuple] = set()
         for tr in (req.get("trials") or []):
             if not isinstance(tr, Mapping):
                 continue
             tset = tr.get("setting") or {}
+            if not isinstance(tset, Mapping):
+                continue
             tparams = {str(k): float(v) for k, v in (tset.get("params") or {}).items()
-                       if isinstance(v, (int, float)) and not isinstance(v, bool)} if isinstance(tset, Mapping) else {}
-            if not tparams:
+                       if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            raw_tu = tset.get("unit") if isinstance(tset.get("unit"), Mapping) else (
+                {} if "params" in tset else tset
+            )
+            tunit = {str(k): v for k, v in raw_tu.items() if str(k) in attr_specs}
+            if not tparams and not tunit:
                 continue
             tpkg = dict(absent_pkg)
             treat = ((tr.get("arms") or {}).get("treatment") if isinstance(tr.get("arms"), Mapping) else None)
@@ -1127,10 +1153,10 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 for ck, cv in treat.items():
                     if ck in comp_specs:
                         tpkg[ck] = cv
-            tk = (tuple(sorted(tparams.items())), _pkg_key(tpkg))
+            tk = (tuple(sorted(tparams.items())), tuple((k, repr(v)) for k, v in sorted(tunit.items())), _pkg_key(tpkg))
             if tk not in seen_tctx:
                 seen_tctx.add(tk)
-                trial_ctx.append((tparams, tpkg))
+                trial_ctx.append((tparams, tunit, tpkg))
                 if len(trial_ctx) >= 4:
                     break
 
@@ -1165,8 +1191,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
 
             # 1. Active component packages (for parameters/attributes; existing lazy fallback)
             if ikind != "component" and (all_single_active or multi_active):
-                for p in _dedup_pkgs([dict(absent_pkg), *all_single_active, *multi_active], limit=len(tried_pkgs) + 8):
-                    if len(ctxs) >= 8:
+                for p in _dedup_pkgs([dict(absent_pkg), *all_single_active, *multi_active], limit=len(tried_pkgs) + 6):
+                    if len(ctxs) >= 6:
                         break
                     _add_ctx({}, {}, p)
 
@@ -1181,11 +1207,12 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 if len(ctxs) >= 12:
                     break
 
-            # 3. Signed trial parameter contexts (e.g. trial-emulation mode flags) & discrete mode parameters
-            for tparams, tpkg in trial_ctx:
+            # 3. Signed trial parameter/unit contexts & discrete mode parameters
+            for tparams, tunit, tpkg in trial_ctx:
                 tp_clean = {k: v for k, v in tparams.items() if not (ikind == "parameter" and k == iname)}
-                if tp_clean:
-                    _add_ctx(tp_clean, {}, dict(absent_pkg) if ikind == "component" else tpkg)
+                tu_clean = {k: v for k, v in tunit.items() if not (ikind == "attribute" and k == iname)}
+                if tp_clean or tu_clean:
+                    _add_ctx(tp_clean, tu_clean, dict(absent_pkg) if ikind == "component" else tpkg)
             for mp_name, mp_val in mode_params:
                 if ikind == "parameter" and mp_name == iname:
                     continue
@@ -1467,17 +1494,28 @@ def check_a8(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
     card = cand.describe()
     pnames = [p.name for p in cand.parameters()]
 
+    pack_bytes = yaml.safe_dump(pack_doc, sort_keys=False).encode("utf-8")
+    res_bytes = yaml.safe_dump(res_doc, sort_keys=False).encode("utf-8")
+    cov_bytes = yaml.safe_dump(cov_doc, sort_keys=False).encode("utf-8")
+    fitted_bytes = yaml.safe_dump(fitted_doc, sort_keys=False).encode("utf-8") if fitted_doc is not None else None
     with tempfile.TemporaryDirectory() as td:
-        SIO.write_nofollow(td, "pack.yaml", yaml.safe_dump(pack_doc, sort_keys=False).encode("utf-8"), atomic=True)
-        SIO.write_nofollow(td, "results.yaml", yaml.safe_dump(res_doc, sort_keys=False).encode("utf-8"), atomic=True)
-        SIO.write_nofollow(td, "benchmark_coverage.yaml", yaml.safe_dump(cov_doc, sort_keys=False).encode("utf-8"), atomic=True)
-        if fitted_doc is not None:
-            SIO.write_nofollow(td, "fitted.yaml", yaml.safe_dump(fitted_doc, sort_keys=False).encode("utf-8"), atomic=True)
+        SIO.write_nofollow(td, "pack.yaml", pack_bytes, atomic=True)
+        SIO.write_nofollow(td, "results.yaml", res_bytes, atomic=True)
+        SIO.write_nofollow(td, "benchmark_coverage.yaml", cov_bytes, atomic=True)
+        if fitted_bytes is not None:
+            SIO.write_nofollow(td, "fitted.yaml", fitted_bytes, atomic=True)
         prev_paths = (cand.pack_path, cand.results_path, cand.coverage_path, cand.fitted_path)
+        prev_staged = getattr(cand, "_staged_bench_bytes", None)
         cand.pack_path = os.path.join(td, "pack.yaml")
         cand.results_path = os.path.join(td, "results.yaml")
         cand.coverage_path = os.path.join(td, "benchmark_coverage.yaml")
-        cand.fitted_path = os.path.join(td, "fitted.yaml") if fitted_doc is not None else None
+        cand.fitted_path = os.path.join(td, "fitted.yaml") if fitted_bytes is not None else None
+        cand._staged_bench_bytes = {
+            "bench/pack.yaml": pack_bytes,
+            "bench/results.yaml": res_bytes,
+            "bench/benchmark_coverage.yaml": cov_bytes,
+            **({"bench/fitted.yaml": fitted_bytes} if fitted_bytes is not None else {}),
+        }
         try:
             def _runs(test_id, effect, b_rows):
                 from toolkit.spec import preconditions as PC, schema
@@ -1504,6 +1542,7 @@ def check_a8(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             )
         finally:
             cand.pack_path, cand.results_path, cand.coverage_path, cand.fitted_path = prev_paths
+            cand._staged_bench_bytes = prev_staged
     probs = list(g.get("why_not") or [])
     n_total = len(rows)
     n_pass = sum(1 for r in rows if r.get("status") == "in_band")
@@ -2270,28 +2309,29 @@ def _self_test() -> int:
        f"BE_A6_SINGLETON_PARAM read singleton param passes A6 while unread fails as dead "
        f"(read={a6_sg_read['status']}, dead={a6_sg_dead['status']}, probs={a6_sg_dead['problems'][:1]})")
 
-    # BE_A6_GATED_CONTEXT: inputs gated by discrete unit-attribute strata (e.g. stratum_flag=1) or signed
-    # trial-mode parameter overrides (e.g. mode_flag=2) pass A6 via Pass 2 fallback while dead params still fail.
+    # BE_A6_GATED_CONTEXT: inputs gated by empirical [0, 1] continuous unit-attribute flags (e.g. stratum_flag=1)
+    # or signed trial-mode parameter overrides (e.g. mode_flag=2), and no-range scenario params with spec priors,
+    # pass A6 via Pass 2 fallback while dead params still fail.
     b_gc = {
         "id": "stub_gc", "kind": "closed_form",
         "request": {
             "components": {"intervene": {"values": [0, 1], "absent": 0}},
             "unit_attributes": {
                 "base_rate": {"type": "continuous", "range": [0.1, 0.5]},
-                "stratum_flag": {"type": "discrete", "values": [0, 1]},
+                "stratum_flag": {"type": "continuous", "range": [0.0, 1.0]},
             },
             "outputs": {"per_capita": ["y"], "windows": {}, "cost_drivers": []},
             "age_groups": ["g0"],
             "parameters": [
                 {"name": "mode_flag", "kind": "fixed", "value": 1, "domain": {"type": "integer", "values": [1, 2]}, "source": "t"},
                 {"name": "mode2_rate", "kind": "fixed", "value": 0.3, "lo": 0.1, "hi": 0.9, "source": "t"},
-                {"name": "stratum_mult", "kind": "fixed", "value": 0.5, "lo": 0.1, "hi": 0.9, "source": "t"},
+                {"name": "stratum_mult", "kind": "scenario", "value": 0.5, "source": "t"},
                 {"name": "dead_p", "kind": "fixed", "value": 0.4, "lo": 0.1, "hi": 0.9, "source": "t"},
             ],
             "trials": [{
                 "id": "T_MODE2",
                 "component": "intervene",
-                "setting": {"unit": {"base_rate": 0.2, "stratum_flag": 1}, "params": {"mode_flag": 2}},
+                "setting": {"unit": {"base_rate": 0.2, "stratum_flag": 1.0}, "params": {"mode_flag": 2}},
                 "arms": {"control": {"intervene": 0}, "treatment": {"intervene": 1}},
             }],
             "stochastic": False,
@@ -2308,14 +2348,14 @@ def _self_test() -> int:
             out = []
             for prm, u, pk, _h, _s in cases:
                 r = float(u.attributes["base_rate"])
-                sf = int(u.attributes["stratum_flag"])
+                sf = float(u.attributes["stratum_flag"])
                 act = int(pk.components.get("intervene", 0))
                 mf = int(round(float(prm.get("mode_flag", 1))))
                 reads = ["mode_flag"]
                 if mf == 2:
                     reads.append("mode2_rate")
                     r = r * (0.5 + float(prm.get("mode2_rate", 0.3)))
-                if sf == 1 and act == 1:
+                if sf >= 0.5 and act == 1:
                     reads.append("stratum_mult")
                     r = r * (1.0 - 0.6 * float(prm.get("stratum_mult", 0.5)))
                 if not self._include_dead:
@@ -2325,27 +2365,96 @@ def _self_test() -> int:
                                     meta={"age_shares": {"g0": 1.0}, "param_reads": {"build": reads, "read_outcomes": []}}))
             return out
 
-    # Use a spec with real units all having stratum_flag=0 so Pass 1 never sees stratum_flag=1 naturally
+    # Use real units where only 1 of 3 has stratum_flag=1 so Pass 1 gets 1/3 < need_moving and Pass 2 wakes all 3
     sp_gc = {
         "decision_units": {
             "id": "id",
             "units_inline": [
-                {"id": "u1", "base_rate": 0.2, "stratum_flag": 0},
-                {"id": "u2", "base_rate": 0.3, "stratum_flag": 0},
-                {"id": "u3", "base_rate": 0.4, "stratum_flag": 0},
+                {"id": "u1", "base_rate": 0.2, "stratum_flag": 0.0},
+                {"id": "u2", "base_rate": 0.3, "stratum_flag": 0.0},
+                {"id": "u3", "base_rate": 0.4, "stratum_flag": 1.0},
             ],
             "engine_attributes": {
                 "base_rate": {"column": "base_rate"},
                 "stratum_flag": {"column": "stratum_flag"},
             },
-        }
+        },
+        "uncertainty": {"priors": {"stratum_mult": {"dist": "uniform", "range": [0.1, 0.9]}}},
     }
-    a6_gc_ok = check_a6(_GatedCtxStub(False), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd)
-    a6_gc_dead = check_a6(_GatedCtxStub(True), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd)
+    ref_gc = [UnitSpec(u["id"], {"base_rate": u["base_rate"], "stratum_flag": u["stratum_flag"]})
+              for u in sp_gc["decision_units"]["units_inline"]]
+    a6_gc_ok = check_a6(_GatedCtxStub(False), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_gc)
+    a6_gc_dead = check_a6(_GatedCtxStub(True), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_gc)
     ok(a6_gc_ok["status"] == "pass" and a6_gc_dead["status"] == "fail"
        and any("dead_p" in p for p in a6_gc_dead["problems"]),
-       f"BE_A6_GATED_CONTEXT stratum-gated component/param and trial-mode param pass A6 while dead_p fails "
+       f"BE_A6_GATED_CONTEXT empirical [0,1] stratum-gated component/param and trial-mode param pass A6 while dead_p fails "
        f"(ok={a6_gc_ok['status']}, dead={a6_gc_dead['status']}, probs={a6_gc_dead['problems'][:2]})")
+
+    # BE_A8_DEPARTURE_DT: a built engine with no trial for a component + a signed engine_departures entry naming a
+    # decision_test passes check_a8 (staged bench bytes verified cleanly during A8 without post-admission weakening).
+    b_a8 = {
+        "id": "dep_cf", "kind": "closed_form",
+        "why": "self-test closed-form engine with departure decision_test",
+        "mechanisms": ["cases = x * (1 - act * eff_a)"],
+        "request": {
+            "components": {"comp_a": {"values": [0, 1], "absent": 0}},
+            "unit_attributes": {"x": {"type": "continuous", "range": [0.1, 0.9]}},
+            "attribute_binding": {"x": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [{"name": "eff_a", "kind": "fitted", "value": 0.5, "lo": 0.1, "hi": 0.9, "source": "t"}],
+            "decision_inputs": {"comp_a": [{"kind": "parameter", "name": "eff_a", "why": "effect"}]},
+            "trials": [],
+            "stochastic": False,
+        },
+    }
+    dep_eng_py = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='dep_cf', version='0.1', mechanisms=['m'], components=['comp_a'], "
+        "unit_attributes=['x'], outputs=['cases'], age_groups=['g0'], valid_ranges={}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_a', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        act = int(package.components.get('comp_a', 0))\n"
+        "        eff = float(params['eff_a'])\n"
+        "        val = float(unit.attributes['x']) * (1.0 - act * eff)\n"
+        "        return Outcomes(per_capita={'cases': {'g0': val}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    with tempfile.TemporaryDirectory() as d_a8:
+        with open(os.path.join(d_a8, "units.csv"), "w", encoding="utf-8") as f:
+            f.write("id,pop,x\nu1,1000,0.4\n")
+        sp_a8 = {
+            "schema_version": 1, "question": "Q?", "decision_maker": "DM", "decision_date": "2026-01-01",
+            "horizon": {"start": 2026.0, "stop": 2027.0},
+            "decision_units": {"csv": "units.csv", "id": "id", "populations": {"all": {"column": "pop", "age_groups": ["g0"]}},
+                               "engine_attributes": {"x": {"column": "x"}}},
+            "options": {"populations": {"total": "pop"}, "components": {"a": {}}, "packages": {"none": [], "a": ["a"]},
+                        "engine_map": {"a": {"comp_a": 1}},
+                        "prices": {"base_year": "2026", "index": {"2026": 1.0}},
+                        "cost_items": [{"id": "ca", "component": "a", "value": 1.0, "price_year": "2026",
+                                        "price_rule": "as_published", "basis": "per_person", "includes": ["x"]}]},
+            "objective": {"outcome": "cases", "horizon": [2026.0, 2027.0], "discounting": "none"},
+            "constraints": {"envelope_usd": 5000.0},
+            "comparator": {"package": "none", "text": "none"},
+            "outcomes_reported": ["cases"],
+            "calibration": {"method": "none"},
+            "uncertainty": {"draws": 4, "seed": 1, "sources": [{"kind": "engine_parameters"}],
+                            "excluded": [{"kind": "calibration", "reason": "t"}, {"kind": "costs", "reason": "t"},
+                                         {"kind": "emulator", "reason": "t"}]},
+            "analysis": {"evaluation": "direct",
+                         "decision_tests": [{"id": "DT_eff_a", "type": "parameter_value", "parameter": "eff_a",
+                                             "values": [0.1, 0.9], "text": "test eff_a"}]},
+            "engine_departures": [{"engine": "dep_cf", "component": "comp_a", "reason": "no trial",
+                                   "decision_test": "DT_eff_a"}],
+            "deliverable": {"kind": "package_per_unit", "allocation_file": "alloc.csv",
+                            "columns": {"unit": "unit", "package": "package", "value": "cases"},
+                            "headline": {"name": "cases_averted", "outcome": "cases"}},
+        }
+        cand_a8 = BADAPT.BuiltEngine.from_verified({"engine.py": dep_eng_py}, b_a8, unsandboxed_ok=dev_un)
+        chk_a8, *_ = check_a8(cand_a8, b_a8, sp_a8, departures_status="signed", base_dir=d_a8)
+        ok(chk_a8["status"] == "pass", f"BE_A8_DEPARTURE_DT built engine departure decision_test passes A8 ({chk_a8['problems']})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

@@ -571,7 +571,8 @@ def render_report(run_dir: str, backend=None, status: str | None = None) -> str:
     try:
         h = backend.headline(run_dir)
     except FileNotFoundError:
-        if any(os.path.lexists(os.path.join(run_dir, "analysis", f)) for f in ("point.yaml", "estimates.yaml")):
+        if any(os.path.lexists(os.path.join(run_dir, "analysis", f))
+               for f in ("point.yaml", "estimates.yaml", "cost_effectiveness.yaml")):
             raise
         h = {}
     lines = ["", "<!-- harness: rendered from analysis/analysis.json -->", "## Numbers (rendered by the harness)", "",

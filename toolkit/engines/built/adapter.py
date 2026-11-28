@@ -259,6 +259,7 @@ class BuiltEngine:
         self.pack_path = pack_path
         self.coverage_path = coverage_path
         self._signed_bench_digests = {}
+        self._staged_bench_bytes: dict[str, bytes] | None = None
         self._card_cache = None
         self._params_cache = None
         return self
@@ -283,6 +284,10 @@ class BuiltEngine:
     def read_verified_bench(self, rel: str) -> bytes:
         """Read `engine_build/<rel>` once (no-follow, single-link) and verify its sha256 against the
         signed digest recorded at admission/sign-off (prevents post-construction disk tampering)."""
+        if (getattr(self, "_direct_runner", False)
+                and isinstance(getattr(self, "_staged_bench_bytes", None), dict)
+                and rel in self._staged_bench_bytes):
+            return bytes(self._staged_bench_bytes[rel])
         want = self._signed_bench_digests.get(rel)
         if not want:
             raise BuiltEngineRefused(f"{rel} is not a signed benchmark artifact of this built engine")

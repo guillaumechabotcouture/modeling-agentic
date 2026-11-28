@@ -584,8 +584,12 @@ class Spec:
     def comparator(self) -> str:
         return self.raw["comparator"]["package"]
 
-    def budget(self) -> float:
-        c = self.raw["constraints"]
+    def budget(self) -> float | None:
+        c = self.raw.get("constraints") or {}
+        if "envelope_usd" not in c:
+            from toolkit.spec import cea as CEASPEC
+            if CEASPEC.is_cea(self.raw):
+                return None
         return float(c["envelope_usd"]) - sum(float(v) for v in (c.get("fixed_costs_usd") or {}).values())
 
     def outcomes(self) -> list[str]:
