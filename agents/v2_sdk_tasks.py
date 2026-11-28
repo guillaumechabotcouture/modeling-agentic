@@ -124,7 +124,10 @@ following `toolkit/engines/built/requested.py`. Built engines implement `describ
 `calibration.targets.kind: observations` observing `latent: immunity` or `susceptible`, declare `immunity`
 (or `susceptible`) in `request.outputs.per_capita` so the harness reads per-group shares from `Outcomes.per_capita`.
 Under `engine.build`, every active component value used by `options.engine_map` must be covered by a
-`request.trials` entry (or an explicit `engine_departures` entry with a decision test) for admission check A8.
+`request.trials` entry (or an explicit `engine_departures` entry with a decision test) for admission check A8;
+in `engine_departures` for a built engine, set `engine: "built:<engine.build.id>"` (with the `"built:"` prefix)
+and name a `parameter_value` decision test on one of that component's `request.decision_inputs` parameters spanning
+its declared range.
 Each `request.trials` entry's published band is evaluated at your declared default parameter values in A8, so
 ensure declared defaults are numerically consistent with every declared trial band (or declare an explicit
 `engine_departures` entry with a decision test when intentionally holding a different base-case value).

@@ -1104,9 +1104,33 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             fallback_items.append((iname, ikind, pts, base_pkgs))
 
     # Pass 2 (lazy active-mode & gated-context fallback): wake inputs gated by active intervention branches,
-    # discrete/binary unit-attribute strata (e.g. seasonal/eligibility indicators), signed trial-mode parameter
-    # overrides (e.g. cohort_mode in request.trials), or discrete mode parameters.
+    # signed spec package combinations (including compound/modifier components), discrete/binary unit-attribute
+    # strata (e.g. seasonal/eligibility indicators), signed trial-mode parameter overrides, or mode/switch parameters.
     if fallback_items:
+        # Collect concrete engine packages implied by signed options.packages + options.engine_map
+        spec_pkgs: list[dict] = []
+        opts_raw = spec_raw.get("options") if isinstance(spec_raw.get("options"), Mapping) else {}
+        emap = opts_raw.get("engine_map") if isinstance(opts_raw.get("engine_map"), Mapping) else {}
+        pkgs_raw = opts_raw.get("packages")
+        if isinstance(pkgs_raw, Mapping) and emap:
+            for pk_comps in pkgs_raw.values():
+                if not isinstance(pk_comps, (list, tuple)):
+                    continue
+                pk_d = dict(absent_pkg)
+                for sc in pk_comps:
+                    sm = emap.get(sc)
+                    if isinstance(sm, Mapping):
+                        for ck, cv in sm.items():
+                            if ck in comp_specs:
+                                pk_d[ck] = cv
+                if _pkg_key(pk_d) != _pkg_key(absent_pkg):
+                    spec_pkgs.append(pk_d)
+        spec_pkgs = _dedup_pkgs(spec_pkgs, limit=10)
+        active_pkgs_ordered = _dedup_pkgs([*spec_pkgs, *all_single_active, *multi_active], limit=12)
+
+        def _n_active(pk_d: Mapping) -> int:
+            return sum(1 for c, v in pk_d.items() if c in absent_pkg and not _same_val(v, absent_pkg[c]))
+
         # Collect discrete/binary unit-attribute gate values (explicit values, boolean, or empirical [0, 1] flags)
         obs_units = list(ref_units or []) or list(base_units)
         attr_gates: list[tuple[str, object]] = []
@@ -1148,7 +1172,14 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             if not tparams and not tunit:
                 continue
             tpkg = dict(absent_pkg)
-            treat = ((tr.get("arms") or {}).get("treatment") if isinstance(tr.get("arms"), Mapping) else None)
+            tr_arms = tr.get("arms") if isinstance(tr.get("arms"), Mapping) else {}
+            treat = tr_arms.get("treatment") or tr_arms.get("treated")
+            if not isinstance(treat, Mapping):
+                treat = next(
+                    (am for am in tr_arms.values() if isinstance(am, Mapping)
+                     and any(ck in comp_specs and not _same_val(cv, absent_pkg.get(ck)) for ck, cv in am.items())),
+                    None,
+                )
             if isinstance(treat, Mapping):
                 for ck, cv in treat.items():
                     if ck in comp_specs:
@@ -1160,20 +1191,50 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 if len(trial_ctx) >= 4:
                     break
 
-        # Collect discrete mode parameters (2..4 explicit values, non-default values)
+        # Collect mode/switch parameters: discrete domain values, signed parameter_value decision_tests,
+        # and zero-default [0, hi] switches (e.g. mode/indirect-effect switches held at 0 in base case).
         mode_params: list[tuple[str, float]] = []
+        seen_mp: set[tuple[str, float]] = set()
+
+        def _add_mp(mp_name: str, mv: float) -> None:
+            if len(mode_params) >= 10:
+                return
+            key = (mp_name, round(float(mv), 9))
+            if key not in seen_mp:
+                seen_mp.add(key)
+                mode_params.append((mp_name, float(mv)))
+
         for mp_name, mp_spec in sorted(param_specs.items()):
             if mp_name in inert or not isinstance(mp_spec, Mapping):
                 continue
             dom = mp_spec.get("domain") if isinstance(mp_spec.get("domain"), Mapping) else {}
             mvals = dom.get("values")
+            def_v = mp_spec.get("value")
             if isinstance(mvals, list) and 2 <= len(mvals) <= 4:
-                def_v = mp_spec.get("value")
                 for mv in mvals:
                     if isinstance(mv, (int, float)) and not isinstance(mv, bool) and (def_v is None or float(mv) != float(def_v)):
-                        mode_params.append((mp_name, float(mv)))
+                        _add_mp(mp_name, float(mv))
+        for dt in ((spec_raw.get("analysis") or {}).get("decision_tests") or []):
+            if not isinstance(dt, Mapping) or dt.get("type") != "parameter_value":
+                continue
+            mp_name = dt.get("parameter")
+            if not isinstance(mp_name, str) or mp_name not in param_specs or mp_name in inert:
+                continue
+            def_v = param_specs[mp_name].get("value")
+            dvals = [float(v) for v in (dt.get("values") or [])
+                     if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
+            non_def = [v for v in dvals if def_v is None or abs(v - float(def_v)) > 1e-12]
+            if non_def:
+                _add_mp(mp_name, max(non_def, key=lambda v: abs(v - float(def_v or 0.0))))
+        for mp_name, mp_spec in sorted(param_specs.items()):
+            if mp_name in inert or not isinstance(mp_spec, Mapping):
+                continue
+            def_v, lo_v, hi_v = mp_spec.get("value"), mp_spec.get("lo"), mp_spec.get("hi")
+            if _finite(def_v) and _finite(lo_v) and _finite(hi_v) and float(def_v) == 0.0 and float(lo_v) == 0.0 and float(hi_v) > 0.0:
+                _add_mp(mp_name, float(hi_v))
 
-        rep_pkg = multi_active[0] if multi_active else (all_single_active[0] if all_single_active else dict(absent_pkg))
+        rep_pkg = (min(spec_pkgs, key=_n_active) if spec_pkgs
+                   else (multi_active[0] if multi_active else (all_single_active[0] if all_single_active else dict(absent_pkg))))
         fb_cases: list[tuple[dict, UnitSpec, Package, Horizon, int]] = []
         fb_plan: list[tuple[str, str, list, list[tuple[dict, dict, dict]], int, int]] = []
         for iname, ikind, pts, tried_pkgs in fallback_items:
@@ -1182,41 +1243,69 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             seen_ctx = set(tried_keys)
 
             def _add_ctx(p_ov: dict, a_ov: dict, pk_ov: dict) -> None:
-                if len(ctxs) >= 16:
+                if len(ctxs) >= 20:
                     return
                 ck = (tuple(sorted(p_ov.items())), tuple((k, repr(v)) for k, v in sorted(a_ov.items())), _pkg_key(pk_ov))
                 if ck not in seen_ctx:
                     seen_ctx.add(ck)
                     ctxs.append((dict(p_ov), dict(a_ov), dict(pk_ov)))
 
-            # 1. Active component packages (for parameters/attributes; existing lazy fallback)
-            if ikind != "component" and (all_single_active or multi_active):
-                for p in _dedup_pkgs([dict(absent_pkg), *all_single_active, *multi_active], limit=len(tried_pkgs) + 6):
-                    if len(ctxs) >= 6:
+            def _best_pkg_for_input() -> dict:
+                if ikind == "component":
+                    others = [dict(p, **{iname: absent_pkg[iname]}) for p in active_pkgs_ordered]
+                    others = [p for p in others if _pkg_key(p) != _pkg_key(absent_pkg)]
+                    return min(others, key=_n_active) if others else dict(absent_pkg)
+                di_comps = {oc for oc, _ in input_to_comps.get((ikind, iname), [])}
+                if di_comps and spec_pkgs:
+                    matching = [p for p in spec_pkgs if any(not _same_val(p.get(oc), absent_pkg.get(oc)) for oc in di_comps)]
+                    if matching:
+                        return min(matching, key=_n_active)
+                if tried_pkgs and _pkg_key(tried_pkgs[0]) != _pkg_key(absent_pkg):
+                    if not spec_pkgs:
+                        return tried_pkgs[0]
+                return rep_pkg
+
+            # 1. Active component packages (including signed spec packages and modifier-component base contexts)
+            if ikind == "component":
+                other_pkgs = _dedup_pkgs(
+                    [dict(p, **{iname: absent_pkg[iname]}) for p in active_pkgs_ordered
+                     if _pkg_key(dict(p, **{iname: absent_pkg[iname]})) != _pkg_key(absent_pkg)],
+                    limit=8,
+                )
+                for p in other_pkgs:
+                    _add_ctx({}, {}, p)
+            elif active_pkgs_ordered:
+                di_comps = {oc for oc, _ in input_to_comps.get((ikind, iname), [])}
+                prio = [p for p in spec_pkgs if di_comps and any(not _same_val(p.get(oc), absent_pkg.get(oc)) for oc in di_comps)]
+                for p in _dedup_pkgs([*prio, dict(absent_pkg), *active_pkgs_ordered], limit=len(tried_pkgs) + 8):
+                    if len(ctxs) >= 8:
                         break
                     _add_ctx({}, {}, p)
 
             # 2. Discrete/binary unit-attribute gates (e.g. stratum or eligibility flags)
-            gate_pkg = dict(absent_pkg) if ikind == "component" else (
-                tried_pkgs[0] if tried_pkgs and _pkg_key(tried_pkgs[0]) != _pkg_key(absent_pkg) else rep_pkg
-            )
-            for aname, aval in attr_gates:
-                if ikind == "attribute" and aname == iname:
-                    continue
-                _add_ctx({}, {aname: aval}, gate_pkg)
-                if len(ctxs) >= 12:
+            best_pkg = _best_pkg_for_input()
+            gate_pkgs = _dedup_pkgs([best_pkg, dict(absent_pkg)] if ikind == "component" else [best_pkg], limit=2)
+            for gpkg in gate_pkgs:
+                for aname, aval in attr_gates:
+                    if ikind == "attribute" and aname == iname:
+                        continue
+                    _add_ctx({}, {aname: aval}, gpkg)
+                    if len(ctxs) >= 14:
+                        break
+                if len(ctxs) >= 14:
                     break
 
-            # 3. Signed trial parameter/unit contexts & discrete mode parameters
+            # 3. Signed trial parameter/unit contexts & mode/switch parameters
             for tparams, tunit, tpkg in trial_ctx:
                 tp_clean = {k: v for k, v in tparams.items() if not (ikind == "parameter" and k == iname)}
                 tu_clean = {k: v for k, v in tunit.items() if not (ikind == "attribute" and k == iname)}
                 if tp_clean or tu_clean:
-                    _add_ctx(tp_clean, tu_clean, dict(absent_pkg) if ikind == "component" else tpkg)
+                    tpk = dict(tpkg, **{iname: absent_pkg[iname]}) if ikind == "component" else tpkg
+                    _add_ctx(tp_clean, tu_clean, tpk)
             for mp_name, mp_val in mode_params:
                 if ikind == "parameter" and mp_name == iname:
                     continue
-                _add_ctx({mp_name: mp_val}, {}, dict(absent_pkg) if ikind == "component" else rep_pkg)
+                _add_ctx({mp_name: mp_val}, {}, best_pkg)
 
             if not ctxs:
                 continue
@@ -1441,18 +1530,28 @@ def build_trial_bench_artifacts(cand: BADAPT.BuiltEngine, build_decl: Mapping, s
         "arms": arms,
         "benchmarks": benchmarks,
     }
-    covered_comps: set[str] = set()
+    covered_vals_by_comp: dict[str, list] = {}
     for ce in cov_benchmarks.values():
-        covered_comps.update((ce.get("covers") or {}).keys())
+        for ck, cvals in (ce.get("covers") or {}).items():
+            covered_vals_by_comp.setdefault(str(ck), []).extend(list(cvals or []))
     comps_without_bm: dict[str, dict] = {}
-    for cname in sorted(comp_specs):
-        if cname in covered_comps:
+    for cname, cspec in sorted(comp_specs.items()):
+        abs_v = cspec.get("absent")
+        active_vals = [v for v in (cspec.get("values") or []) if not _same_val(v, abs_v)]
+        cov_vals = covered_vals_by_comp.get(cname) or []
+        uncovered_vals = [v for v in active_vals if not any(_same_val(v, cv) for cv in cov_vals)]
+        if not uncovered_vals:
             continue
         di_entry = (req.get("decision_inputs") or {}).get(cname)
         di_items = di_entry if isinstance(di_entry, list) else ((di_entry or {}).get("inputs") or [])
         ep = [str(it["name"]) for it in di_items if isinstance(it, Mapping) and it.get("kind") == "parameter"]
+        reason = (
+            "no trial benchmark declared in engine.build.request.trials"
+            if not cov_vals
+            else f"no trial benchmark declared in engine.build.request.trials for value(s) {uncovered_vals!r}"
+        )
         comps_without_bm[cname] = {
-            "reason": "no trial benchmark declared in engine.build.request.trials",
+            "reason": reason,
             **({"effect_parameters": ep} if ep else {}),
         }
     cov_doc = {
@@ -2455,6 +2554,170 @@ def _self_test() -> int:
         cand_a8 = BADAPT.BuiltEngine.from_verified({"engine.py": dep_eng_py}, b_a8, unsandboxed_ok=dev_un)
         chk_a8, *_ = check_a8(cand_a8, b_a8, sp_a8, departures_status="signed", base_dir=d_a8)
         ok(chk_a8["status"] == "pass", f"BE_A8_DEPARTURE_DT built engine departure decision_test passes A8 ({chk_a8['problems']})")
+
+    # BE_A6_MODIFIER_SWITCH: compound/modifier components (only active when primary component is on),
+    # attribute-gated restriction modifiers, and zero-default switch-gated parameters pass A6 via Pass 2
+    # while genuinely dead parameters and dead components still fail A6.
+    b_mod = {
+        "id": "mod_cf", "kind": "closed_form", "why": "test modifier and switch contexts",
+        "mechanisms": ["comp_mod and comp_res modify comp_a; p_sw acts when sw > 0"],
+        "request": {
+            "components": {
+                "comp_a": {"values": [0, 1], "absent": 0},
+                "comp_mod": {"values": [0, 1], "absent": 0},
+                "comp_res": {"values": [0, 1], "absent": 0},
+                "dead_c": {"values": [0, 1], "absent": 0},
+            },
+            "unit_attributes": {
+                "x": {"type": "continuous", "range": [0.1, 0.9]},
+                "flag": {"type": "integer", "range": [0, 1]},
+            },
+            "attribute_binding": {"x": "required", "flag": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": ["doses"]},
+            "age_groups": ["g0"],
+            "parameters": [
+                {"name": "eff_a", "kind": "scenario", "value": 0.5, "lo": 0.2, "hi": 0.8, "source": "t"},
+                {"name": "p_mod", "kind": "scenario", "value": 0.3, "lo": 0.1, "hi": 0.6, "source": "t"},
+                {"name": "sw", "kind": "scenario", "value": 0.0, "lo": 0.0, "hi": 1.0, "source": "t"},
+                {"name": "p_sw", "kind": "scenario", "value": 0.4, "lo": 0.1, "hi": 0.8, "source": "t"},
+                {"name": "dead_p", "kind": "scenario", "value": 0.2, "lo": 0.1, "hi": 0.5, "source": "t"},
+            ],
+            "decision_inputs": {
+                "comp_a": [{"kind": "parameter", "name": "eff_a", "why": "primary"}],
+                "comp_mod": [{"kind": "parameter", "name": "p_mod", "why": "modifier"}],
+                "comp_res": [{"kind": "unit_attribute", "name": "flag", "why": "restriction"}],
+                "dead_c": {"inputs": [], "none_reason": "test"},
+            },
+            "trials": [],
+            "stochastic": False,
+        },
+    }
+
+    class _ModStub:
+        kind = "closed_form"
+
+        def __init__(self, include_dead: bool = False):
+            self._dead = include_dead
+
+        def run_many(self, cases):
+            outs = []
+            for prm, u, pk, hor, seed in cases:
+                x = float(u.attributes["x"])
+                flag = int(u.attributes["flag"])
+                ca = int(pk.components.get("comp_a", 0))
+                cm = int(pk.components.get("comp_mod", 0))
+                cr = int(pk.components.get("comp_res", 0))
+                eff_a = float(prm.get("eff_a", 0.5))
+                p_mod = float(prm.get("p_mod", 0.3))
+                sw = float(prm.get("sw", 0.0))
+                p_sw = float(prm.get("p_sw", 0.4))
+                _ = float(prm.get("dead_p", 0.2))
+                active = ca == 1 and not (cr == 1 and flag == 0)
+                red = 0.0
+                doses = 0.0
+                if active:
+                    red = eff_a * (1.0 + (p_mod if cm == 1 else 0.0)) * (1.0 + 0.2 * sw * p_sw)
+                    doses = 1.0 + (0.5 if cm == 1 else 0.0)
+                cases_val = x * max(0.05, 1.0 - red)
+                reads = ["eff_a", "p_mod", "sw", "p_sw"] + (["dead_p"] if self._dead else [])
+                outs.append(Outcomes(per_capita={"cases": {"g0": cases_val}}, windows={},
+                                     cost_drivers={"doses": doses},
+                                     meta={"age_shares": {"g0": 1.0}, "param_reads": {"build": reads, "read_outcomes": []}}))
+            return outs
+
+    b_mod_live = copy.deepcopy(b_mod)
+    b_mod_live["request"]["components"].pop("dead_c")
+    b_mod_live["request"]["decision_inputs"].pop("dead_c")
+    b_mod_live["request"]["parameters"] = [p for p in b_mod_live["request"]["parameters"] if p["name"] != "dead_p"]
+    sp_mod = {
+        "options": {
+            "engine_map": {"a": {"comp_a": 1}, "m": {"comp_mod": 1}, "r": {"comp_res": 1}},
+            "packages": {"none": [], "base": ["a"], "res": ["a", "r"], "res_mod": ["a", "r", "m"]},
+        },
+        "analysis": {"decision_tests": [{"id": "DT_sw", "type": "parameter_value", "parameter": "sw", "values": [0.0, 1.0]}]},
+    }
+    ref_mod = [UnitSpec("u0", {"x": 0.3, "flag": 0}), UnitSpec("u1", {"x": 0.5, "flag": 1}), UnitSpec("u2", {"x": 0.7, "flag": 0})]
+    a6_mod_ok = check_a6(_ModStub(False), b_mod_live, sp_mod, np.random.default_rng(7), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_mod)
+    a6_mod_dead = check_a6(_ModStub(True), b_mod, sp_mod, np.random.default_rng(7), n_bases=3, min_moving=2, th=th_cd, ref_units=ref_mod)
+    ok(a6_mod_ok["status"] == "pass" and a6_mod_dead["status"] == "fail"
+       and any("dead_p" in p for p in a6_mod_dead["problems"]) and any("dead_c" in p for p in a6_mod_dead["problems"]),
+       f"BE_A6_MODIFIER_SWITCH compound/restriction modifiers and switch-gated params pass A6 while dead_p/dead_c fail "
+       f"(ok={a6_mod_ok['status']}, dead={a6_mod_dead['status']}, probs={a6_mod_dead['problems'][:3]})")
+
+    # BE_A8_PARTIAL_VAL_DEPARTURE: when a multi-value component has a trial covering value 1 (in-band) while
+    # options.engine_map also uses uncovered value 2, components_without_benchmark carries its effect_parameters
+    # so a signed departure naming a decision_test passes A8, and missing/misnamed departures still fail A8.
+    b_part = {
+        "id": "part_cf", "kind": "closed_form",
+        "why": "self-test closed-form engine with partial component-value trial coverage",
+        "mechanisms": ["cases = x * (1 - eff_1 if comp_a==1 else eff_2 if comp_a==2 else 0)"],
+        "request": {
+            "components": {"comp_a": {"values": [0, 1, 2], "absent": 0}},
+            "unit_attributes": {"x": {"type": "continuous", "range": [0.1, 0.9]}},
+            "attribute_binding": {"x": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [
+                {"name": "eff_1", "kind": "fixed", "value": 0.5, "lo": 0.3, "hi": 0.7, "source": "t"},
+                {"name": "eff_2", "kind": "fixed", "value": 0.4, "lo": 0.2, "hi": 0.6, "source": "t"},
+            ],
+            "decision_inputs": {
+                "comp_a": [
+                    {"kind": "parameter", "name": "eff_1", "why": "val 1 effect"},
+                    {"kind": "parameter", "name": "eff_2", "why": "val 2 effect"},
+                ],
+            },
+            "trials": [{
+                "id": "T_v1", "dossier": "E1", "component": "comp_a",
+                "arms": {"control": {"comp_a": 0}, "treated": {"comp_a": 1}},
+                "setting": {"unit": {"x": 0.4}},
+                "window": [2026.0, 2027.0], "estimand_type": "ratio",
+                "estimand_mapping": {"value": "per_capita.cases.g0", "num": "treated", "den": "control"},
+                "published": {"lower": 0.4, "upper": 0.6, "level": 0.95},
+            }],
+            "stochastic": False,
+        },
+    }
+    part_eng_py = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:part_cf', version='0.1', mechanisms=['m'], components={'comp_a': [0, 1, 2]}, "
+        "unit_attributes={'x': 'x'}, outputs={'per_capita': ['cases']}, age_groups=['g0'], valid_ranges={'x': [0.1, 0.9]})\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_1', value=0.5, kind='fixed', units='ratio', lo=0.3, hi=0.7, source='t'), "
+        "ParamSpec(name='eff_2', value=0.4, kind='fixed', units='ratio', lo=0.2, hi=0.6, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        act = int(package.components.get('comp_a', 0))\n"
+        "        eff = float(params['eff_1']) if act == 1 else (float(params['eff_2']) if act == 2 else 0.0)\n"
+        "        val = float(unit.attributes['x']) * (1.0 - eff)\n"
+        "        return Outcomes(per_capita={'cases': {'g0': val}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    with tempfile.TemporaryDirectory() as d_pt:
+        with open(os.path.join(d_pt, "units.csv"), "w", encoding="utf-8") as f:
+            f.write("id,pop,x\nu1,1000,0.4\n")
+        sp_pt = copy.deepcopy(sp_a8)
+        sp_pt["options"]["components"] = {"a1": {"group": "g"}, "a2": {"group": "g"}}
+        sp_pt["options"]["packages"] = {"none": [], "p1": ["a1"], "p2": ["a2"]}
+        sp_pt["options"]["engine_map"] = {"a1": {"comp_a": 1}, "a2": {"comp_a": 2}}
+        sp_pt["options"]["cost_items"] = [
+            {"id": "c1", "component": "a1", "value": 1.0, "price_year": "2026", "price_rule": "as_published", "basis": "per_person", "includes": ["x"]},
+            {"id": "c2", "component": "a2", "value": 1.0, "price_year": "2026", "price_rule": "as_published", "basis": "per_person", "includes": ["x"]},
+        ]
+        sp_pt["uncertainty"] = {"draws": 4, "seed": 1, "sources": [{"kind": "costs", "items": {"c1": [0.9, 1.1]}}],
+                                "excluded": [{"kind": k, "reason": "t"} for k in ("engine_parameters", "calibration", "emulator")]}
+        sp_pt["analysis"] = {"evaluation": "direct",
+                             "decision_tests": [{"id": "DT_eff_2", "type": "parameter_value", "parameter": "eff_2",
+                                                 "values": [0.2, 0.6], "text": "test eff_2"}]}
+        sp_pt["engine_departures"] = [{"engine": "built:part_cf", "component": "comp_a", "reason": "no trial for val 2",
+                                       "decision_test": "DT_eff_2"}]
+        cand_pt = BADAPT.BuiltEngine.from_verified({"engine.py": part_eng_py}, b_part, unsandboxed_ok=dev_un)
+        chk_pt_ok, *_ = check_a8(cand_pt, b_part, sp_pt, departures_status="signed", base_dir=d_pt)
+        sp_pt_nodep = dict(sp_pt, engine_departures=[])
+        chk_pt_fail, *_ = check_a8(cand_pt, b_part, sp_pt_nodep, departures_status="signed", base_dir=d_pt)
+        ok(chk_pt_ok["status"] == "pass" and chk_pt_fail["status"] == "fail" and chk_pt_fail["routing"] == "spec_amendment",
+           f"BE_A8_PARTIAL_VAL_DEPARTURE partial component-value coverage passes A8 with signed departure and fails without "
+           f"(ok={chk_pt_ok['status']}, probs={chk_pt_ok['problems']}, nodep={chk_pt_fail['status']})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

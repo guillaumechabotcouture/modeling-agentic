@@ -278,6 +278,133 @@ def build_request_problems(spec: dict, engines=None, departures: str = "proposed
     return []
 
 
+def build_coverage_problems(spec: dict) -> list[str]:
+    """Pre-sign check for `engine.build` specs: every active `(component, value)` used in `options.engine_map`
+    (over allowed packages) must be covered by a `request.trials` arm referenced in `estimand_mapping`, OR by an
+    `engine_departures` entry naming `engine: "built:<id>"` and a `parameter_value` decision_test varying one of
+    that component's `request.decision_inputs` parameters over its declared range."""
+    from toolkit.engines import benchmark as BM, benchmark_coverage as BC
+    from toolkit.engines.built import requested as BREQ
+    from toolkit.spec import engine_parameters as PV, preconditions as PC, schema
+
+    eng = spec.get("engine") if isinstance(spec, dict) else None
+    if not schema.engine_has_build(eng):
+        return []
+    build = eng["build"]
+    if BREQ.validate_build(build):
+        return []
+    bid = str(build["id"])
+    card_name = f"built:{bid}"
+    req = build["request"]
+    comp_specs = req.get("components") or {}
+    absent_map = {c: [cs["absent"]] for c, cs in comp_specs.items()}
+
+    def _same(a, b) -> bool:
+        if isinstance(a, bool) or isinstance(b, bool):
+            return type(a) is type(b) and a == b
+        return a == b
+
+    bad: list[str] = []
+    deps = [d for d in (spec.get("engine_departures") or []) if isinstance(d, dict)]
+    for j, d in enumerate(deps):
+        de = d.get("engine")
+        if de == bid:
+            bad.append(f"engine_departures[{j}]: engine {de!r} is missing the 'built:' prefix; write engine: {card_name!r}")
+        elif de != card_name:
+            bad.append(f"engine_departures[{j}]: engine {de!r} does not match requested built engine {card_name!r}")
+
+    smap = BC._smap(spec, absent_map)
+    used = {(c, v) for pairs in smap.values() for c, v in pairs}
+    if not used:
+        return bad
+
+    covered_by_comp: dict[str, list] = {}
+    for tr in (req.get("trials") or []):
+        if not isinstance(tr, dict):
+            continue
+        tcomp = str(tr.get("component", ""))
+        arms = tr.get("arms") or {}
+        em = dict(tr.get("estimand_mapping") or {}, type=str(tr.get("estimand_type", "ratio")))
+        used_arms = set(BM._arms_of(em))
+        abs_v = (comp_specs.get(tcomp) or {}).get("absent")
+        for aname in used_arms:
+            amap = arms.get(aname) or {}
+            if tcomp in amap and not _same(amap[tcomp], abs_v):
+                covered_by_comp.setdefault(tcomp, []).append(amap[tcomp])
+
+    uncovered_by_comp: dict[str, list] = {}
+    for c, v in sorted(used, key=lambda kv: (str(kv[0]), str(kv[1]))):
+        if not any(_same(v, cv) for cv in covered_by_comp.get(c, [])):
+            uncovered_by_comp.setdefault(c, []).append(v)
+    if not uncovered_by_comp:
+        return bad
+
+    dep_by_comp = {d.get("component"): d for d in deps if d.get("engine") == card_name and d.get("component")}
+    dt_by_id = {str(t.get("id")): t for t in ((spec.get("analysis") or {}).get("decision_tests") or [])
+                if isinstance(t, dict) and t.get("id") is not None}
+    req_eng = BREQ.RequestedEngine(build)
+    sp_req = schema.Spec(spec, spec.get("_run_dir") or os.getcwd())
+    sp_req.engine_pending = False
+    sp_req._engine = req_eng
+    sp_req._engine_ref = None
+
+    for c, uvals in sorted(uncovered_by_comp.items()):
+        di_entry = (req.get("decision_inputs") or {}).get(c)
+        di_items = di_entry if isinstance(di_entry, list) else ((di_entry or {}).get("inputs") or [])
+        ep = [str(it["name"]) for it in di_items if isinstance(it, dict) and it.get("kind") == "parameter"]
+        d = dep_by_comp.get(c)
+        if d is None:
+            bad.append(
+                f"engine.build coverage: component {c!r} value(s) {uvals!r} used in options.engine_map have no "
+                f"covering trial in engine.build.request.trials; add a trial covering {uvals!r} or declare "
+                f"engine_departures entry {{engine: {card_name!r}, component: {c!r}, reason: ..., decision_test: <id>}} "
+                f"with a parameter_value decision_test on one of {ep}"
+            )
+            continue
+        tid = str(d.get("decision_test") or "")
+        t = dt_by_id.get(tid)
+        if t is None:
+            continue
+        if t.get("type") != "parameter_value":
+            bad.append(
+                f"engine_departures ({c}): decision_test {tid!r} has type {t.get('type')!r}; for an uncovered built-engine "
+                f"component it must be a parameter_value test varying one of {ep}"
+            )
+            continue
+        pname = t.get("parameter")
+        if pname not in ep:
+            bad.append(
+                f"engine_departures ({c}): decision_test {tid!r} varies {pname!r}, which is not in "
+                f"engine.build.request.decision_inputs.{c} parameter(s) {ep}"
+            )
+            continue
+        if PV.companions(t):
+            bad.append(
+                f"engine_departures ({c}): decision_test {tid!r} holds companion parameters (with); "
+                "a departure test must vary only the parameter carrying the effect"
+            )
+            continue
+        rng = PC._declared_range(sp_req, req_eng, pname)
+        if rng is None:
+            bad.append(
+                f"engine_departures ({c}): decision_test {tid!r} parameter {pname!r} has no declared range "
+                "(prior range or parameter lo/hi) to span"
+            )
+            continue
+        vals = sorted({float(x) for x in (t.get("values") or [])
+                       if isinstance(x, (int, float)) and not isinstance(x, bool)})
+        frac = float(d.get("range_fraction") or 1.0)
+        mid, half = 0.5 * (rng[0] + rng[1]), 0.5 * frac * (rng[1] - rng[0])
+        lo, hi = mid - half, mid + half
+        tol = 1e-9 * max(1.0, abs(rng[1] - rng[0]))
+        if len(vals) < 2 or vals[0] > lo + tol or vals[-1] < hi - tol:
+            bad.append(
+                f"engine_departures ({c}): decision_test {tid!r} values {vals} do not span [{lo:g}, {hi:g}] "
+                f"({frac:g} of {pname!r}'s declared range {list(rng)})"
+            )
+    return bad
+
+
 def eligible_engines(spec: dict, engines=None, departures: str = "signed") -> list[dict]:
     """[{ref, name, version, eligible, why_not, card}] for every registered engine (or every signed candidate).
     `departures`: "signed" (the engine choice) or "proposed" (the pre-sign check)."""
@@ -498,7 +625,8 @@ class _ToolkitApi:
                 # Full-registry rows (ignoring any candidates shortlist) for both build_request_problems and the sheet
                 full_spec = dict(s.raw, engine="auto", _run_dir=s.base)
                 self.candidates = self._card_rows(full_spec, engines=ENGINES, departures="proposed")
-                extra = build_request_problems(dict(s.raw, _run_dir=s.base), departures="proposed")
+                spec_ctx = dict(s.raw, _run_dir=s.base)
+                extra = build_request_problems(spec_ctx, departures="proposed") + build_coverage_problems(spec_ctx)
                 return bad + [p for p in extra if p not in bad]
             # The candidates are checked even when an engine-independent section fails, so one try of the draft
             # task hears every problem (MAX_SPEC_TRIES is small).
@@ -1424,6 +1552,46 @@ def _self_test() -> int:
            and bool(p_ninth) and "already cover" in " ".join(p_ninth),
            f"BE25 build_request_problems checks full registry despite shortlist, aligns outcomes_reported, and checks "
            f"all untruncated card mechanisms (bad={p_bad[:1]}, good={p_good}, sev={p_sev}, ninth={p_ninth[:1]})")
+        # BE25b: build_coverage_problems catches missing 'built:' prefix, uncovered partial component values,
+        # and invalid departure decision_tests before SIGN, while accepting valid built-engine departures.
+        b_cov = copy.deepcopy(b_good)
+        b_cov["id"] = "cov_mod"
+        b_cov["request"]["components"] = {"a": {"values": [0, 1, 2], "absent": 0}}
+        b_cov["request"]["trials"] = [{
+            "id": "T_v1", "dossier": "E1", "component": "a",
+            "arms": {"ctrl": {"a": 0}, "trt": {"a": 1}},
+            "setting": {"unit": {"x": 0.2}},
+            "window": [0.0, 1.0], "estimand_type": "ratio",
+            "estimand_mapping": {"value": "per_capita.cases.all", "num": "trt", "den": "ctrl"},
+            "published": {"lower": 0.4, "upper": 0.7, "level": 0.95},
+        }]
+        sp_cov_base = dict(
+            sp_good,
+            engine={"build": b_cov},
+            options={"components": {"a1": {"group": "g"}, "a2": {"group": "g"}},
+                     "packages": {"none": [], "p1": ["a1"], "p2": ["a2"]},
+                     "engine_map": {"a1": {"a": 1}, "a2": {"a": 2}}},
+            analysis={"decision_tests": [
+                {"id": "DT_eff", "type": "parameter_value", "parameter": "eff_a", "values": [0.0, 1.0]},
+                {"id": "DT_wrong", "type": "parameter_value", "parameter": "sev_mult", "values": [0.5, 2.0]},
+            ]},
+        )
+        pc_none = build_coverage_problems(sp_cov_base)
+        pc_nopfx = build_coverage_problems(dict(sp_cov_base, engine_departures=[
+            {"engine": "cov_mod", "component": "a", "reason": "r", "decision_test": "DT_eff"},
+        ]))
+        pc_wrong = build_coverage_problems(dict(sp_cov_base, engine_departures=[
+            {"engine": "built:cov_mod", "component": "a", "reason": "r", "decision_test": "DT_wrong"},
+        ]))
+        pc_ok = build_coverage_problems(dict(sp_cov_base, engine_departures=[
+            {"engine": "built:cov_mod", "component": "a", "reason": "r", "decision_test": "DT_eff"},
+        ]))
+        ok(any("no covering trial" in x for x in pc_none)
+           and any("built:" in x for x in pc_nopfx)
+           and any("decision_inputs" in x for x in pc_wrong)
+           and pc_ok == [],
+           f"BE25b build_coverage_problems validates built-engine trial/departure coverage pre-sign "
+           f"(none={pc_none[:1]}, nopfx={pc_nopfx[:1]}, wrong={pc_wrong[:1]}, ok={pc_ok})")
     _self_test_engine_choice(ok)
     _self_test_benchmark_gate(ok)
     try:
