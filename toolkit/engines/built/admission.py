@@ -542,6 +542,19 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         probs.append(f"card.components {card.components!r} != request {req_comps!r}")
     if set(card.unit_attributes) != set(req.get("unit_attributes") or {}):
         probs.append(f"card.unit_attributes {sorted(card.unit_attributes)} != request {sorted(req.get('unit_attributes') or {})}")
+    card_vr = card.valid_ranges if isinstance(card.valid_ranges, Mapping) else {}
+    for aname, aspec in (req.get("unit_attributes") or {}).items():
+        if not isinstance(aspec, Mapping):
+            continue
+        rng = aspec.get("range") if "range" in aspec else aspec.get("test_range")
+        if isinstance(rng, (list, tuple)) and len(rng) == 2 and _finite(rng[0]) and _finite(rng[1]):
+            got_vr = card_vr.get(aname)
+            if not (isinstance(got_vr, (list, tuple)) and len(got_vr) == 2
+                    and _finite(got_vr[0]) and _finite(got_vr[1])):
+                probs.append(
+                    f"card.valid_ranges missing {aname!r} (request declares range/test_range "
+                    f"{[float(rng[0]), float(rng[1])]}; include it in EngineCard.valid_ranges)"
+                )
     if list(card.age_groups) != list(req.get("age_groups") or []):
         probs.append(f"card.age_groups {card.age_groups!r} != request {req.get('age_groups')!r}")
     req_outs = req.get("outputs") or {}
@@ -2852,6 +2865,56 @@ def _self_test() -> int:
        and any("dead_p" in p for p in a6_thr_dead["problems"]),
        f"BE_A6_THRESHOLD_REF inequality-coupled and threshold params pass A6 while dead_p fails "
        f"(ok={a6_thr_ok['status']}, dead={a6_thr_dead['status']}, probs={a6_thr_dead['problems'][:2]})")
+
+    # BE_A1_VALID_RANGES: A1 catches when describe().valid_ranges drops a unit_attribute's declared test_range
+    b_vr = {
+        "id": "vr_cf", "kind": "closed_form", "why": "check valid_ranges test_range coverage",
+        "mechanisms": ["cases = x"],
+        "request": {
+            "components": {"comp_a": {"values": [0, 1], "absent": 0}},
+            "unit_attributes": {
+                "x": {"type": "continuous", "range": [0.1, 0.9], "meaning": "risk"},
+                "pop": {"type": "continuous", "test_range": [1000.0, 1000000.0], "meaning": "size"},
+            },
+            "attribute_binding": {"x": "required", "pop": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [{"name": "eff_a", "kind": "fitted", "value": 0.5, "units": "ratio", "lo": 0.1, "hi": 0.9, "source": "t"}],
+            "decision_inputs": {"comp_a": [{"kind": "parameter", "name": "eff_a", "why": "effect"}]},
+            "trials": [],
+            "stochastic": False,
+        },
+    }
+    _vr_card = (
+        "name: built:vr_cf\nversion: '0.1'\nmechanisms: ['cases = x']\n"
+        "components: {comp_a: [0, 1]}\noutputs: {per_capita: [cases], windows: [], cost_drivers: []}\nage_groups: [g0]\n"
+    ).encode("utf-8")
+    _vr_py_bad = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:vr_cf', version='0.1', mechanisms=['cases = x'], "
+        "components={'comp_a': [0, 1]}, unit_attributes={'x': 'risk', 'pop': 'size'}, "
+        "outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_a', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        v = float(unit.attributes['x']) * (1.0 - int(package.components.get('comp_a', 0)) * float(params['eff_a']))\n"
+        "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    _vr_py_ok = _vr_py_bad.replace(b"valid_ranges={'x': [0.1, 0.9]}", b"valid_ranges={'x': [0.1, 0.9], 'pop': [1000.0, 1000000.0]}")
+    _vr_u = [UnitSpec("u0", {"x": 0.4, "pop": 50000.0})]
+    _vr_p = [Package("none", {"comp_a": 0}), Package("a", {"comp_a": 1})]
+    _vr_h = Horizon(2026.0, 2027.0, (2026.0, 2027.0), {})
+    c_vr_bad = BADAPT.BuiltEngine.from_verified({"engine.py": _vr_py_bad, "card.yaml": _vr_card}, b_vr, unsandboxed_ok=dev_un)
+    c_vr_ok = BADAPT.BuiltEngine.from_verified({"engine.py": _vr_py_ok, "card.yaml": _vr_card}, b_vr, unsandboxed_ok=dev_un)
+    r_vr_bad = check_a1(c_vr_bad, b_vr, {}, _vr_u, _vr_p, _vr_h)
+    r_vr_ok = check_a1(c_vr_ok, b_vr, {}, _vr_u, _vr_p, _vr_h)
+    ok(r_vr_bad["status"] == "fail" and any("valid_ranges missing 'pop'" in p for p in r_vr_bad["problems"])
+       and r_vr_ok["status"] == "pass",
+       f"BE_A1_VALID_RANGES A1 rejects missing test_range in card.valid_ranges and accepts complete valid_ranges "
+       f"(bad={r_vr_bad['problems'][:2]}, ok={r_vr_ok['status']})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

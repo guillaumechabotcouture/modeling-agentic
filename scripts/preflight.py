@@ -690,6 +690,7 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
             "/api/csv": (200, "text/csv", csv_body, {}),
             "/api/ctgov": (200, "application/json", ct_body, {}),
             "/api/pubmed": (200, "application/xml", xml_body, {}),
+            "/api/pubmed?drop_tag=UNKEPT+QUERY+9911": (200, "application/xml", xml_body, {}),
         }
         with ACQ.AcquireFixtureServer(routes) as srv:
             al_doc = {
@@ -719,7 +720,8 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
                         "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l", "checked": "2026-01-01",
                                     "redistribution": "allowed"},
                         "endpoints": {"ep": {"host": "127.0.0.1", "path_template": "/api/pubmed",
-                                             "allowed_content_types": ["application/xml"], "wanted_kinds": ["context"], "params": {}}},
+                                             "allowed_content_types": ["application/xml"], "wanted_kinds": ["context"],
+                                             "params": {"drop_tag": {"type": "terms", "required": False}}}},
                     },
                 ],
             }
@@ -732,6 +734,8 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
             r1 = F.fetch("svc_tab", "ep", {})
             r2 = F.fetch("ctgov", "ep", {})
             r3 = F.fetch("pubmed", "ep", {})
+            # Extra fetch NOT promoted: its params must never appear in evidence/acquired_manifest.json
+            F.fetch("pubmed", "ep", {"drop_tag": "UNKEPT QUERY 9911"})
             clean, err = SDK._sanitize_acquire_output({
                 "keep": [r1["short_id"].lower(), r2["short_id"], r3["short_id"]],
                 "wanted_map": {r1["short_id"]: ["population"], r2["short_id"]: ["trial_effect"], r3["short_id"]: ["context"]},
@@ -741,6 +745,29 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
             promo = ACQ.promote(run_d, clean["keep"], clean["wanted_map"], allowlist_path=al_p)
             if len(promo.get("promoted") or []) != 3:
                 return "fail", f"promote did not promote all 3 files: {promo}"
+            man_doc, man_raw = ACQ.read_manifest(run_d)
+            if not isinstance(man_doc, dict) or man_raw is None or b"UNKEPT QUERY 9911" in man_raw:
+                return "fail", "unkept acquire query params leaked into evidence/acquired_manifest.json"
+            # Signed spec with acquired_inventory_sha256 produces zero false spec_changed_after_signoff findings
+            from agents import stage_machine as SM
+            SIO.write_nofollow(run_d, "decision_spec.yaml", b"schema_version: 1\n", atomic=True)
+            SIO.write_nofollow(
+                run_d, SM.SIGNOFF_FILE,
+                json.dumps({"acquired_inventory_sha256": promo["inventory_sha256"]}).encode("utf-8"),
+                atomic=True,
+            )
+            _ok_b = type("_SignedB", (), {"signoff_status": staticmethod(lambda _rd: "signed")})()
+            sf_ok = SM.spec_signoff_findings(run_d, "lead", backend=_ok_b)
+            if sf_ok:
+                return "fail", f"clean acquired signoff raised false findings: {sf_ok}"
+            SIO.write_nofollow(
+                run_d, SM.SIGNOFF_FILE,
+                json.dumps({"acquired_inventory_sha256": "0" * 64}).encode("utf-8"),
+                atomic=True,
+            )
+            sf_bad = SM.spec_signoff_findings(run_d, "lead", backend=_ok_b)
+            if not any(f.get("key") == "acquired_inventory" for f in sf_bad):
+                return "fail", f"mismatched acquired_inventory_sha256 did not fail closed: {sf_bad}"
             views_dir = os.path.join(run_d, ACQ.VIEWS_ROOT)
             views_txt = [open(os.path.join(views_dir, fn), encoding="utf-8").read() for fn in os.listdir(views_dir)]
             if any(marker in t for t in views_txt):

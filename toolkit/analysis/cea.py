@@ -1651,6 +1651,12 @@ def run_standalone(
     for fgd in figs:
         S.deliverable(os.path.join(run_dir, fgd["path"]), FG.PRODUCER, "figure")
 
+    # Admitted held-out trial benchmarks (agent-built engines)
+    tb = CL.load_admitted_trial_benchmarks(run_dir)
+    if tb is not None:
+        arts["trial_benchmarks"] = S.write("trial_benchmarks", tb, PRODUCER,
+                                           [os.path.join(run_dir, "engine_build", "admission.json")])
+
     # Claims ledger + results.md
     cl_list = [CL._c("uq.draws", "count", arts["uncertainty"], "data.draws", "draws")]
     cl_list += claims(CL._c, arts["cost_effectiveness"], cea_res, spec, uq_interval=scope["interval"])
@@ -1661,6 +1667,8 @@ def run_standalone(
         n_sv, f_sv = r_sv["name"], f"data.spec_values.{r_sv['name']}"
         cl_list.append(CL._c(f"spec_value.{n_sv}.value", "scalar", arts["engine"], f"{f_sv}.value", r_sv["units"]))
         cl_list.append(CL._c(f"spec_value.{n_sv}.card_value", "scalar", arts["engine"], f"{f_sv}.card_value", r_sv["units"]))
+    if tb is not None:
+        cl_list += CL.trial_benchmark_claims(arts["trial_benchmarks"], tb)
 
     _safe_io().write_nofollow(
         run_dir, CL.SPEC_REL.replace(os.sep, "/"),
@@ -1685,6 +1693,8 @@ def run_standalone(
         for drow in dts:
             md_lines.append(f"| {drow['test_id']} | [CLAIM:dt.{_cid(drow['test_id'])}.verdict] | {drow['statement']} |")
         md_lines.append("")
+    if tb is not None:
+        md_lines += CL.trial_benchmark_markdown(tb)
     rendered, unresolved = R.render_text("\n".join(md_lines) + "\n", loaded_claims)
     if unresolved:
         raise RuntimeError(f"results.md: unresolved claims {unresolved}")
@@ -1692,7 +1702,8 @@ def run_standalone(
     c_rec = {"n_claims": len(loaded_claims), "unresolved": doc.get("unresolved") or [],
              "ledger": "models/claims_ledger.yaml", "spec": CL.SPEC_REL, "results": "results.md"}
     arts["claims"] = S.write("claims", c_rec, PRODUCER,
-                             [arts["cost_effectiveness"], arts["uncertainty"], arts["decision_tests"], arts["calibration"]])
+                             [arts["cost_effectiveness"], arts["uncertainty"], arts["decision_tests"], arts["calibration"]]
+                             + ([arts["trial_benchmarks"]] if tb is not None else []))
     for rel_c, role_c in ((c_rec["spec"], "claims_spec"), (c_rec["ledger"], "claims_ledger"), (c_rec["results"], "results")):
         S.deliverable(os.path.join(run_dir, rel_c), PRODUCER, role_c)
 

@@ -265,7 +265,19 @@ def spec_signoff_findings(run_dir: str, signoff: str, backend=None) -> list[dict
                  "claim": "decision_spec.yaml changed after sign-off. It is the owner's; restore it or ask for a "
                           "new sign-off. Computational settings belong in analysis_settings.yaml."}]
     from agents import acquire as ACQ
-    if rec.get("acquired_inventory_sha256") or ACQ.has_acquired(run_dir):
+    from lib.safe_io import LinkRefused, read_nofollow
+    rec_inv = None
+    if os.path.lexists(os.path.join(run_dir, SIGNOFF_FILE)):
+        try:
+            sp_raw, sp_st = read_nofollow(run_dir, SIGNOFF_FILE)
+            if sp_st.st_nlink > 1:
+                raise OSError("hard-linked signoff file")
+            sp_rec = json.loads(sp_raw.decode("utf-8"))
+            if isinstance(sp_rec, dict):
+                rec_inv = sp_rec.get("acquired_inventory_sha256")
+        except (LinkRefused, OSError, UnicodeDecodeError, ValueError):
+            rec_inv = "__unreadable__"
+    if rec_inv or ACQ.has_acquired(run_dir):
         try:
             v_acq = ACQ.verify_inventory(run_dir)
             cur_inv = v_acq.get("inventory_sha256")
@@ -273,7 +285,7 @@ def spec_signoff_findings(run_dir: str, signoff: str, backend=None) -> list[dict
             return [{"kind": "spec_changed_after_signoff", "severity": "HIGH", "stage": "PLAN",
                      "target_stage": "PLAN", "key": "acquired_inventory", "scope_declarable": False,
                      "claim": f"acquired inventory changed after sign-off: {e}"[:600]}]
-        if rec.get("acquired_inventory_sha256") != cur_inv:
+        if rec_inv != cur_inv:
             return [{"kind": "spec_changed_after_signoff", "severity": "HIGH", "stage": "PLAN",
                      "target_stage": "PLAN", "key": "acquired_inventory", "scope_declarable": False,
                      "claim": "acquired inventory changed after sign-off: restore the signed inputs or re-sign"}]

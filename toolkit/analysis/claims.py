@@ -160,6 +160,128 @@ def _claimable(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9_\-]+", name))
 
 
+def _trial_slug(tid: str) -> str:
+    import re
+    return re.sub(r"[^A-Za-z0-9_\-]+", "_", str(tid or "").strip()).strip("_") or "trial"
+
+
+def load_admitted_trial_benchmarks(run_dir: str) -> dict | None:
+    """Load admitted A8 held-out trial benchmark rows from `engine_build/admission.json` when present."""
+    import json
+    from toolkit.analysis.artifacts import _safe_io
+    rel = "engine_build/admission.json"
+    if not os.path.lexists(os.path.join(run_dir, rel)):
+        return None
+    try:
+        raw, st = _safe_io().read_nofollow(run_dir, rel)
+        if st.st_nlink > 1:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(doc, dict):
+        return None
+    a8 = (doc.get("checks") or {}).get("A8")
+    rows = a8.get("rows") if isinstance(a8, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    clean_rows = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        band = r.get("band")
+        clean_rows.append({
+            "id": str(r["id"]),
+            "computed": float(r["computed"]) if isinstance(r.get("computed"), (int, float)) else None,
+            "band": [float(band[0]), float(band[1])] if isinstance(band, (list, tuple)) and len(band) == 2 else None,
+            "status": str(r.get("status") or ""),
+        })
+    if not clean_rows:
+        return None
+    return {
+        "engine_id": str(doc.get("engine_id") or ""),
+        "snapshot_sha256": str(doc.get("snapshot_sha256") or ""),
+        "status": str(a8.get("status") or ""),
+        "passed": int(a8.get("passed") or 0),
+        "total": int(a8.get("total") or len(clean_rows)),
+        "trials": clean_rows,
+    }
+
+
+def trial_benchmark_claims(tb_path: str, tb: dict | None) -> list[dict]:
+    """Claim specs for each admitted A8 trial benchmark row."""
+    if not isinstance(tb, dict) or not tb.get("trials"):
+        return []
+    out = []
+    for j, r in enumerate(tb["trials"]):
+        slug = _trial_slug(r.get("id", f"t{j}"))
+        if isinstance(r.get("computed"), (int, float)):
+            out.append(_c(f"trial.{slug}.computed", "scalar", tb_path, f"data.trials[{j}].computed", ""))
+        if r.get("status"):
+            out.append(_c(f"trial.{slug}.status", "label", tb_path, f"data.trials[{j}].status"))
+    return out
+
+
+def trial_benchmark_markdown(tb: dict | None) -> list[str]:
+    """results.md section for admitted A8 held-out trial benchmarks (numbers via claims)."""
+    if not isinstance(tb, dict) or not tb.get("trials"):
+        return []
+    eid = tb.get("engine_id") or "built"
+    snap = str(tb.get("snapshot_sha256") or "")[:12]
+    lines = [
+        "",
+        "## Engine trial benchmarks (admitted)",
+        "",
+        f"Admitted agent-built engine `{eid}` (snapshot `{snap}`): "
+        f"{tb.get('passed', 0)}/{tb.get('total', len(tb['trials']))} held-out trial benchmark(s) in band "
+        f"(admission check A8 status: `{tb.get('status') or 'unknown'}`).",
+        "",
+        "| Trial | Computed | Published band | Status |",
+        "|---|---:|---|---|",
+    ]
+    for j, r in enumerate(tb["trials"]):
+        slug = _trial_slug(r.get("id", f"t{j}"))
+        comp = f"[CLAIM:trial.{slug}.computed]" if isinstance(r.get("computed"), (int, float)) else "n/a"
+        st = f"[CLAIM:trial.{slug}.status]" if r.get("status") else "n/a"
+        band = r.get("band")
+        btxt = f"[{band[0]:.4g}, {band[1]:.4g}]" if isinstance(band, list) and len(band) == 2 else "n/a"
+        lines.append(f"| {r['id']} | {comp} | {btxt} | {st} |")
+    lines.append("")
+    return lines
+
+
+def trial_benchmark_report_lines(run_dir: str) -> list[str]:
+    """Harness-rendered trial benchmark block for report.md from analysis/trial_benchmarks.yaml."""
+    p = os.path.join(run_dir, "analysis", "trial_benchmarks.yaml")
+    if not os.path.isfile(p):
+        return []
+    try:
+        doc = yaml.safe_load(open(p, encoding="utf-8")) or {}
+        tb = doc.get("data") if isinstance(doc, dict) else None
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(tb, dict) or not tb.get("trials"):
+        return []
+    eid = tb.get("engine_id") or "built"
+    snap = str(tb.get("snapshot_sha256") or "")[:12]
+    lines = [
+        "## Engine trial benchmarks (admitted; rendered by the harness)",
+        "",
+        f"Engine `{eid}` (snapshot `{snap}`), admission check A8 (`{tb.get('status') or 'unknown'}`): "
+        f"{tb.get('passed', 0)}/{tb.get('total', len(tb['trials']))} held-out trial benchmark(s) in band.",
+        "",
+        "| Trial | Computed | Published band | Status |",
+        "|---|---:|---|---|",
+    ]
+    for r in tb["trials"]:
+        comp = f"{float(r['computed']):.4g}" if isinstance(r.get("computed"), (int, float)) else "n/a"
+        band = r.get("band")
+        btxt = f"[{band[0]:.4g}, {band[1]:.4g}]" if isinstance(band, list) and len(band) == 2 else "n/a"
+        lines.append(f"| {r.get('id', '?')} | {comp} | {btxt} | {r.get('status') or 'n/a'} |")
+    lines.append("")
+    return lines
+
+
 def _spec_rows(A, claimable=False) -> list[dict]:
     """The spec's engine parameter values (toolkit/spec/engine_parameters.py); `claimable`: only those whose name a
     claim id can carry (the others are rendered with their values in results.md)."""
@@ -168,14 +290,16 @@ def _spec_rows(A, claimable=False) -> list[dict]:
 
 
 def write(A, run_dir, arts, point, uq, stab, sens, dts, cal, emu_acc, pv=None, burden=None, anchor=None,
-          voi=None, cea=None) -> dict:
+          voi=None, cea=None, trial_benchmarks=None) -> dict:
     B, R = _scripts()
     from toolkit.analysis import cea as CEA, value_of_information as VOI
     spec = {"producer": PRODUCER, "produced_by": "harness",
             "claims": claim_spec(A, arts, point, uq, stab, dts, cal, burden, anchor) + variant_claims(A, arts, pv)
             + (VOI.claims(_c, arts["value_of_information"], voi) if voi is not None else [])
             + (CEA.claims(_c, arts["cost_effectiveness"], cea, A.spec, uq_interval=uq.get("interval"))
-               if cea is not None else [])}
+               if cea is not None else [])
+            + (trial_benchmark_claims(arts["trial_benchmarks"], trial_benchmarks)
+               if trial_benchmarks is not None and "trial_benchmarks" in arts else [])}
     from toolkit.analysis.artifacts import _safe_io
     _safe_io().write_nofollow(run_dir, SPEC_REL.replace(os.sep, "/"),
                               yaml.safe_dump(spec, sort_keys=False, width=120).encode(), atomic=True)
@@ -187,7 +311,8 @@ def write(A, run_dir, arts, point, uq, stab, sens, dts, cal, emu_acc, pv=None, b
     claims = R.load_claims(os.path.join(run_dir, "models", "claims_ledger.yaml"))
     text = (results_template(A, point, uq, stab, sens, dts, cal, emu_acc, burden, anchor) + variants_markdown(A, pv)
             + ("\n" + "\n".join(CEA.results_lines(cea, A.spec)) if cea is not None else "")
-            + ("\n" + "\n".join(VOI.results_lines(voi)) if voi is not None else ""))
+            + ("\n" + "\n".join(VOI.results_lines(voi)) if voi is not None else "")
+            + ("\n" + "\n".join(trial_benchmark_markdown(trial_benchmarks)) if trial_benchmarks is not None else ""))
     rendered, unresolved = R.render_text(text, claims)
     if unresolved:
         raise RuntimeError(f"results.md: unresolved claims {unresolved}")

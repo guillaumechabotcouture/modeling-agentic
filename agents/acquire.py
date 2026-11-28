@@ -1438,6 +1438,19 @@ def _recover_intents(run_dir: str, rec: dict, prov: dict, allowlist: Mapping) ->
 def _write_manifest_and_digest(run_dir: str, prov: dict, rec: dict, rejected: list[dict]) -> str:
     acq_inputs = {p: e for p, e in (prov.get("inputs") or {}).items()
                   if isinstance(e, Mapping) and e.get("origin") == "acquired"}
+    kept_fids = {str(e.get("request_digest") or "") for e in acq_inputs.values() if isinstance(e, Mapping)}
+    all_fetches = rec.get("fetches") or {}
+    kept_queries = [
+        {
+            "fetch_id": fid,
+            "source_id": r["source_id"],
+            "endpoint": r["endpoint"],
+            "params": r.get("params") or {},
+            "status": r.get("status"),
+        }
+        for fid, r in sorted(all_fetches.items())
+        if fid in kept_fids
+    ]
     manifest = {
         "allowlist_version": rec.get("allowlist_version"),
         "allowlist_sha256": rec.get("allowlist_sha256"),
@@ -1458,16 +1471,8 @@ def _write_manifest_and_digest(run_dir: str, prov: dict, rec: dict, rejected: li
             }
             for p, e in sorted(acq_inputs.items())
         },
-        "queries": [
-            {
-                "fetch_id": fid,
-                "source_id": r["source_id"],
-                "endpoint": r["endpoint"],
-                "params": r.get("params") or {},
-                "status": r.get("status"),
-            }
-            for fid, r in sorted((rec.get("fetches") or {}).items())
-        ],
+        "queries": kept_queries,
+        "unkept_query_count": max(0, len(all_fetches) - len(kept_queries)),
         "rejected": list(rejected),
     }
     manifest_bytes = json.dumps(manifest, indent=1, sort_keys=True).encode("utf-8")
@@ -2533,6 +2538,25 @@ def _self_test() -> int:
                and "\n" in ev_ct and "NCT05437510" in ev_ct and "83.2" in ev_ct and "67.8" in ev_ct
                and "VE was 78.4% (95% CI 65.1-86.7)." in ev_ep,
                "AQ21 europepmc.search promotes metadata without per-record licence (fulltext_xml keeps per_record) and build_evidence_view formats verbatim excerpts")
+
+            # AQ22: unkept fetches do NOT leak query params into evidence/acquired_manifest.json (harness acquire/record.json keeps full audit)
+            run_aq22 = os.path.join(td, "run_aq22")
+            os.makedirs(run_aq22, exist_ok=True)
+            f22 = _mk_fetcher(run_aq22)
+            f22.search("svc_data", "catalogue", {})
+            f_keep = f22.fetch("svc_data", "slice", {"code": "IND1", "mode": "csv"})
+            f_drop = f22.fetch("svc_lit", "search", {"q": "good lic"})
+            promote(run_aq22, [f_keep["fetch_id"]], allowlist_path=al_path)
+            man22, raw22 = read_manifest(run_aq22)
+            rec22 = json.loads(SIO.read_nofollow(run_aq22, RECORD_REL)[0].decode("utf-8"))
+            ok(isinstance(man22, dict) and raw22 is not None
+               and len(man22.get("queries") or []) == 1
+               and man22["queries"][0]["fetch_id"] == f_keep["fetch_id"]
+               and man22.get("unkept_query_count") == 2
+               and b"good lic" not in raw22
+               and f_drop["fetch_id"] in (rec22.get("fetches") or {}),
+               f"AQ22 unkept fetch params omitted from evidence/acquired_manifest.json while acquire/record.json retains full audit "
+               f"(kept_q={len(man22.get('queries') or [])}, unkept={man22.get('unkept_query_count')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
