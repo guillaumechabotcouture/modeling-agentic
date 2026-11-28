@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""In-sample calibration fit and out-of-sample holdout validation (disease-agnostic).
+
+    python3 toolkit/analysis/calibration_fit.py --self-test
+
+Evaluates a calibrated model (`calibration.method` in `likelihood` | `posterior` on a count/rate
+panel) at its fitted `(theta0, z0)` across every training target row (`calibration.targets.csv`)
+and every optional out-of-sample holdout row (`calibration.targets.holdout_csv`), writes
+`analysis/calibration_fit.csv`, and emits typed summary metrics, claims, and markdown sections
+for `results.md` and `report.md`. Does not modify hash-protected `toolkit/analysis/calibration.py`.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import math
+import os
+import sys
+
+import numpy as np
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from toolkit.analysis.artifacts import _safe_io  # noqa: E402
+from toolkit.engines.contract import Horizon  # noqa: E402
+
+PRODUCER = "toolkit/analysis/calibration_fit.py"
+CSV_REL = "analysis/calibration_fit.csv"
+ARTIFACT_REL = "analysis/calibration_fit.yaml"
+
+
+def _read_panel(spec, csv_rel: str) -> list[dict]:
+    t = spec["calibration"]["targets"]
+    pmap = t.get("package_map") or {}
+    with open(spec.resolve(csv_rel), newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    return [
+        {
+            "unit": str(r[t["unit"]]),
+            "t0": float(r[t["start"]]),
+            "t1": float(r[t["stop"]]) if "stop" in t else float(r[t["start"]]) + float(t["period"]),
+            "package": str(pmap.get(r[t["package"]], r[t["package"]])),
+            "observed": float(r[t["observed"]]),
+            "exposure": float(r[t["exposure"]]),
+        }
+        for r in rows
+    ]
+
+
+def _predict_rows(A, z0: dict, rows: list[dict], outcome: str, split: str) -> list[dict]:
+    h = A.spec["horizon"]
+    h0, h1 = float(h["start"]), float(h["stop"])
+    out: list[dict] = []
+    for r in rows:
+        hz = Horizon(h0, h1, (r["t0"], r["t1"]), {})
+        o = A.model.run(A.theta0, r["unit"], z0[r["unit"]], r["package"], hz)
+        ages = o.per_capita[outcome]
+        shares = o.meta.get("age_shares") or {}
+        pc = sum(float(ages[g]) * float(shares.get(g, 1.0)) for g in ages)
+        pred = float(pc * r["exposure"])
+        obs = float(r["observed"])
+        resid = pred - obs
+        rel_err = (abs(resid) / abs(obs)) if abs(obs) > 1e-12 else None
+        out.append({
+            "split": split,
+            "unit": r["unit"],
+            "start": r["t0"],
+            "stop": r["t1"],
+            "package": r["package"],
+            "observed": obs,
+            "exposure": float(r["exposure"]),
+            "predicted": pred,
+            "residual": resid,
+            "rel_err": rel_err,
+        })
+    return out
+
+
+def _metrics(rows: list[dict]) -> dict:
+    if not rows:
+        return {"n_rows": 0}
+    obs = np.array([r["observed"] for r in rows], dtype=float)
+    pred = np.array([r["predicted"] for r in rows], dtype=float)
+    err = pred - obs
+    abs_sum = float(np.sum(np.abs(obs)))
+    obs_sum = float(np.sum(obs))
+    pred_sum = float(np.sum(pred))
+    wape = float(np.sum(np.abs(err)) / abs_sum) if abs_sum > 1e-12 else None
+    rmse = float(math.sqrt(float(np.mean(err ** 2))))
+    mae = float(np.mean(np.abs(err)))
+    bias = float(pred_sum / obs_sum) if abs(obs_sum) > 1e-12 else None
+    ss_tot = float(np.sum((obs - np.mean(obs)) ** 2))
+    r2 = float(1.0 - float(np.sum(err ** 2)) / ss_tot) if ss_tot > 1e-12 and len(rows) >= 2 else None
+    return {
+        "n_rows": int(len(rows)),
+        "obs_total": obs_sum,
+        "pred_total": pred_sum,
+        "wape": wape,
+        "rmse": rmse,
+        "mae": mae,
+        "bias_ratio": bias,
+        "r2": r2,
+    }
+
+
+def evaluate_fit(A, z0: dict, run_dir: str) -> dict | None:
+    """Evaluate fitted `(A.theta0, z0)` on train and optional holdout target panels; write calibration_fit.csv."""
+    if A.method not in ("likelihood", "posterior"):
+        return None
+    from toolkit.analysis import observed_targets as OT
+    if OT.applies(A.spec):
+        return None
+    cal = A.spec.raw.get("calibration") or {}
+    t = cal.get("targets") if isinstance(cal, dict) else None
+    if not isinstance(t, dict) or not t.get("csv"):
+        return None
+    outcome = str(t.get("outcome") or A.spec.raw["objective"]["outcome"])
+    train_rows = _predict_rows(A, z0, _read_panel(A.spec, str(t["csv"])), outcome, "train")
+    holdout_rows: list[dict] = []
+    holdout_csv = t.get("holdout_csv")
+    if isinstance(holdout_csv, str) and holdout_csv.strip():
+        holdout_rows = _predict_rows(A, z0, _read_panel(A.spec, holdout_csv.strip()), outcome, "holdout")
+    all_rows = train_rows + holdout_rows
+    buf = io.StringIO(newline="")
+    cols = ["split", "unit", "start", "stop", "package", "observed", "exposure", "predicted", "residual", "rel_err"]
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+    for r in all_rows:
+        w.writerow({k: ("" if r[k] is None else r[k]) for k in cols})
+    _safe_io().write_nofollow(run_dir, CSV_REL, buf.getvalue().encode("utf-8"), atomic=True)
+    return {
+        "method": str(A.method),
+        "outcome": outcome,
+        "csv": CSV_REL,
+        "train_csv": str(t["csv"]),
+        "holdout_csv": str(holdout_csv) if holdout_csv else None,
+        "train": _metrics(train_rows),
+        "holdout": _metrics(holdout_rows) if holdout_rows else None,
+        "rows_n": len(all_rows),
+    }
+
+
+def claims(c_fn, art_path: str, doc: dict | None) -> list[dict]:
+    """Register harness claims for in-sample and out-of-sample calibration fit metrics."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("train"), dict):
+        return []
+    out: list[dict] = []
+    for split in ("train", "holdout"):
+        m = doc.get(split)
+        if not isinstance(m, dict) or not m.get("n_rows"):
+            continue
+        out.append(c_fn(f"cal.{split}.n_rows", "count", art_path, f"data.{split}.n_rows", "rows"))
+        if isinstance(m.get("wape"), (int, float)):
+            out.append(c_fn(f"cal.{split}.wape", "scalar", art_path, f"data.{split}.wape", "ratio"))
+        if isinstance(m.get("rmse"), (int, float)):
+            out.append(c_fn(f"cal.{split}.rmse", "scalar", art_path, f"data.{split}.rmse", ""))
+        if isinstance(m.get("bias_ratio"), (int, float)):
+            out.append(c_fn(f"cal.{split}.bias_ratio", "scalar", art_path, f"data.{split}.bias_ratio", "ratio"))
+    return out
+
+
+def results_lines(doc: dict | None) -> list[str]:
+    """results.md section for empirical calibration fit and out-of-sample holdout validation."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("train"), dict) or not doc["train"].get("n_rows"):
+        return []
+    lines = [
+        "",
+        "## Calibration fit and out-of-sample holdout validation",
+        "",
+        f"Calibration method `{doc.get('method')}` on outcome `{doc.get('outcome')}` (`{doc.get('csv')}`).",
+        "",
+        "| Split | Rows | WAPE | RMSE | Bias ratio (pred/obs) |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for split in ("train", "holdout"):
+        m = doc.get(split)
+        if not isinstance(m, dict) or not m.get("n_rows"):
+            continue
+        wape = f"[CLAIM:cal.{split}.wape]" if isinstance(m.get("wape"), (int, float)) else "n/a"
+        rmse = f"[CLAIM:cal.{split}.rmse]" if isinstance(m.get("rmse"), (int, float)) else "n/a"
+        bias = f"[CLAIM:cal.{split}.bias_ratio]" if isinstance(m.get("bias_ratio"), (int, float)) else "n/a"
+        lines.append(f"| {split} | [CLAIM:cal.{split}.n_rows] | {wape} | {rmse} | {bias} |")
+    if not doc.get("holdout"):
+        lines += ["", "No out-of-sample holdout target table (`calibration.targets.holdout_csv`) was declared."]
+    lines.append("")
+    return lines
+
+
+def report_lines(run_dir: str) -> list[str]:
+    """Harness-rendered calibration fit & holdout block for report.md."""
+    p = os.path.join(run_dir, ARTIFACT_REL)
+    if not os.path.isfile(p):
+        return []
+    try:
+        raw = yaml.safe_load(open(p, encoding="utf-8")) or {}
+        doc = raw.get("data") if isinstance(raw, dict) else None
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("train"), dict) or not doc["train"].get("n_rows"):
+        return []
+    lines = [
+        "## Empirical calibration fit and holdout validation (rendered by the harness)",
+        "",
+        f"Method: `{doc.get('method')}` on `{doc.get('outcome')}` (row-level predictions in `{doc.get('csv')}`).",
+        "",
+        "| Split | Rows | WAPE | RMSE | Bias ratio (pred/obs) |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for split in ("train", "holdout"):
+        m = doc.get(split)
+        if not isinstance(m, dict) or not m.get("n_rows"):
+            continue
+        w = f"{float(m['wape']):.4g}" if isinstance(m.get("wape"), (int, float)) else "n/a"
+        rm = f"{float(m['rmse']):.4g}" if isinstance(m.get("rmse"), (int, float)) else "n/a"
+        b = f"{float(m['bias_ratio']):.4g}" if isinstance(m.get("bias_ratio"), (int, float)) else "n/a"
+        lines.append(f"| {split} | {int(m['n_rows'])} | {w} | {rm} | {b} |")
+    lines.append("")
+    return lines
+
+
+def _self_test() -> int:
+    import tempfile
+    from types import SimpleNamespace
+    from toolkit.engines.contract import Outcomes
+
+    fails: list[str] = []
+
+    def ok(cond, msg):
+        print(("PASS " if cond else "FAIL ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "analysis"), exist_ok=True)
+        with open(os.path.join(td, "train.csv"), "w", encoding="utf-8") as fh:
+            fh.write("unit,start,stop,package,observed,exposure\nu1,2020,2021,none,100,1000\nu1,2021,2022,none,120,1000\n")
+        with open(os.path.join(td, "holdout.csv"), "w", encoding="utf-8") as fh:
+            fh.write("unit,start,stop,package,observed,exposure\nu1,2022,2023,none,110,1000\n")
+
+        class _Spec:
+            def __init__(self):
+                self.raw = {
+                    "horizon": {"start": 2020.0, "stop": 2025.0},
+                    "objective": {"outcome": "cases"},
+                    "calibration": {
+                        "method": "likelihood",
+                        "targets": {"csv": "train.csv", "holdout_csv": "holdout.csv",
+                                    "unit": "unit", "start": "start", "stop": "stop",
+                                    "package": "package", "observed": "observed", "exposure": "exposure"},
+                    },
+                }
+
+            def __getitem__(self, k):
+                return self.raw[k]
+
+            def resolve(self, p):
+                return os.path.join(td, p)
+
+        class _Model:
+            def run(self, theta, unit, z, pkg, hz):
+                rate = 0.11
+                return Outcomes(per_capita={"cases": {"all": rate}}, windows={}, cost_drivers={},
+                                meta={"age_shares": {"all": 1.0}})
+
+        A = SimpleNamespace(method="likelihood", spec=_Spec(), model=_Model(), theta0={})
+        doc = evaluate_fit(A, {"u1": 0.11}, td)
+        csv_p = os.path.join(td, CSV_REL)
+        ok(isinstance(doc, dict) and os.path.isfile(csv_p)
+           and doc["train"]["n_rows"] == 2 and doc["holdout"]["n_rows"] == 1
+           and abs(doc["holdout"]["wape"]) < 1e-9 and abs(doc["holdout"]["bias_ratio"] - 1.0) < 1e-9,
+           f"CFIT1 evaluate_fit computes train/holdout metrics and writes calibration_fit.csv ({doc})")
+
+        cl = claims(lambda i, k, s, f, u="": {"id": i, "kind": k, "source": s, "field": f, "unit": u},
+                    ARTIFACT_REL, doc)
+        md = "\n".join(results_lines(doc))
+        ok(len(cl) == 8 and "[CLAIM:cal.holdout.wape]" in md and "[CLAIM:cal.train.wape]" in md,
+           f"CFIT2 claims & results_lines cover train and holdout ({len(cl)} claims)")
+
+        A_none = SimpleNamespace(method="none", spec=_Spec(), model=_Model(), theta0={})
+        ok(evaluate_fit(A_none, {}, td) is None, "CFIT3 method=none skips calibration_fit cleanly")
+
+    if fails:
+        print(f"FAILED: {len(fails)} case(s)")
+        return 1
+    print("OK: all self-test cases passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_self_test() if sys.argv[1:2] == ["--self-test"] else 2)

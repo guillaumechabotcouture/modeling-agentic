@@ -643,6 +643,10 @@ def render_report(run_dir: str, backend=None, status: str | None = None) -> str:
     tbl = _CL.trial_benchmark_report_lines(run_dir)
     if tbl:
         lines += [""] + tbl[:-1]
+    from toolkit.analysis import calibration_fit as _CFIT
+    cfl = _CFIT.report_lines(run_dir)
+    if cfl:
+        lines += [""] + cfl[:-1]
     top, prov = provisional_lines(run_dir)
     lines += prov
     stale_dt: list = []

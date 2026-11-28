@@ -167,7 +167,18 @@ already-held supply that must be allocated in full with no unspent remainder, se
 A rule the check refuses often: `engine_parameters` gives no
 value for a parameter the engine card lists as calibrated or fitted (calibrate a calibrated one
 under `calibration`, or leave it to the engine; a fitted one is set by the engine's own fit: leave
-it out). A rate measured per unit from counts carries sampling error unit by unit: when the engine
+it out). When multi-period or subnational empirical burden/surveillance series are staged or acquired,
+calibrate baseline epidemiological parameters (`calibration.method: likelihood` or `posterior`, with
+`kind: calibrated` parameter(s) and/or a per-unit `calibration.attribute` fitted to
+`calibration.targets.csv`, plus an explicit temporal or subnational out-of-sample holdout table in
+`calibration.targets.holdout_csv`) rather than defaulting to `calibration: {{method: none}}`; prefer
+`calibration.method: posterior` with explicit `calibration.priors` and `calibration.observation`
+(`poisson` or `negbin`) whenever counts are sparse or parameters could trade off along a ridge so
+identifiability is classified cleanly without a `calibration_ridge` refusal, and only use
+`calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
+allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
+consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
+contract vs private list), and keep background/backup care symmetric across competing strategy arms. A rate measured per unit from counts carries sampling error unit by unit: when the engine
 card offers per-unit sampling (the package-rate engine's `baseline.sampling` in trial_priors mode,
 with each unit's event counts bound as `baseline_events`; estimate empirical over-dispersion
 max(1, chi2/df) across rounds/years when a multi-period panel is over-dispersed), declare it, then

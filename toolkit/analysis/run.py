@@ -309,6 +309,12 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     arts["calibration"] = S.write("calibration", cal, C.PRODUCER,
                                   data_in + ([arts["joint_calibration"]] if jc is not None else []))
     holder["calibration"] = arts["calibration"]
+    from toolkit.analysis import calibration_fit as CFIT
+    cfit = CFIT.evaluate_fit(A, z0, run_dir)
+    if cfit is not None:
+        cfit_in = [arts["calibration"]] + ([spec.resolve(cfit["holdout_csv"])] if cfit.get("holdout_csv") else [])
+        arts["calibration_fit"] = S.write("calibration_fit", cfit, CFIT.PRODUCER, cfit_in)
+        S.deliverable(os.path.join(run_dir, CFIT.CSV_REL), CFIT.PRODUCER, "calibration_fit")
     if A.method == "emulator_inversion":
         # F5 (2026-11-05): units whose target lies outside what the model reaches at the point values are clamped at
         # a bound of calibration.range; they stop the run here, before the point plan and the uncertainty draws
@@ -333,7 +339,7 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
         from toolkit.analysis import cea as CEA
         return CEA.run_standalone(
             run_dir, spec, S, eng, arts, data_in, eng_files, A, out0, cost0, z0, cal, events0,
-            draws=draws, log=log, t0=t0, anchor=anc,
+            draws=draws, log=log, t0=t0, anchor=anc, calibration_fit=cfit,
         )
     from toolkit.alloc import costs as acosts
     floors0 = acosts.floor_report(A.last_cost_floors, A.alloc)     # F6 S1-3: reported, never read as a real cost
@@ -578,7 +584,7 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
                                            [os.path.join(run_dir, "engine_build", "admission.json")])
     c = CL.write(A, run_dir, arts, point, u["data"], stab, sens, dts, cal,
                  dict(model.accuracy, **({"boundary_ranking": bnd} if bnd else {})), pv=pv, burden=bvd, anchor=anc,
-                 voi=voi, cea=cea_res, trial_benchmarks=tb)
+                 voi=voi, cea=cea_res, trial_benchmarks=tb, calibration_fit=cfit)
     arts["claims"] = S.write("claims", c, CL.PRODUCER, [arts[k] for k in ("point", "uncertainty", "stability",
                                                                           "decision_tests", "calibration")]
                              + ([arts["plan_variants"]] if pv is not None else [])
@@ -586,7 +592,8 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
                              + ([arts["cost_effectiveness"]] if cea_res is not None else [])
                              + ([arts["burden_validation"]] if bvd else [])
                              + ([arts["burden_anchor"]] if anc else [])
-                             + ([arts["trial_benchmarks"]] if tb is not None else []))
+                             + ([arts["trial_benchmarks"]] if tb is not None else [])
+                             + ([arts["calibration_fit"]] if cfit is not None else []))
     for rel, role in ((c["spec"], "claims_spec"), (c["ledger"], "claims_ledger"), (c["results"], "results")):
         S.deliverable(os.path.join(run_dir, rel), CL.PRODUCER, role)
     S.manifest["wall_s"] = round(time.time() - t0, 1)

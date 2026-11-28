@@ -862,6 +862,48 @@ def _case_presign_spec_review() -> tuple[str, str]:
     return "pass", f"pre-SIGN spec review bounces EVIDENCE->SPEC with feedback, records JSON, and enforces cap={SM.MAX_PRE_SIGN_REVIEWS}"
 
 
+def _case_calibration_holdout_e2e() -> tuple[str, str]:
+    import csv as _csv
+    import yaml
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT, run as AR
+
+    with tempfile.TemporaryDirectory() as td:
+        AR._direct_toy(td)
+        hist_p = os.path.join(td, "history.csv")
+        rows = list(_csv.DictReader(open(hist_p, newline="", encoding="utf-8")))
+        train_rows = [r for r in rows if int(r["year"]) < 2020]
+        hold_rows = [r for r in rows if int(r["year"]) == 2020]
+        fields = list(rows[0].keys())
+        for fn, subset in (("history.csv", train_rows), ("holdout.csv", hold_rows)):
+            buf = [",".join(fields)] + [",".join(str(r[k]) for k in fields) for r in subset]
+            SIO.write_nofollow(td, fn, ("\n".join(buf) + "\n").encode("utf-8"), atomic=True)
+        raw = yaml.safe_load(open(os.path.join(td, "decision_spec.yaml"), encoding="utf-8"))
+        raw["calibration"]["targets"]["holdout_csv"] = "holdout.csv"
+        raw["calibration"]["targets"]["frame"] = {"band": "all", "source": "synthetic preflight panel"}
+        raw["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(td, "decision_spec.yaml")
+        st = SM.init_run(td, "Calibrated allocation with holdout?", signoff="lead", derived_inputs=False)
+        status = SM.Machine(td, StubTasks({"spec": raw}), st, backend=AB.backend("toolkit"),
+                            log=lambda *_: None, cross_engine_check=False).run()
+        gf = CT.gate_findings(td)
+        csv_p = os.path.join(td, "analysis", "calibration_fit.csv")
+        rep_p = os.path.join(td, "report.md")
+        res_p = os.path.join(td, "results.md")
+        if status not in ("completed", "completed_scope_declared") or gf:
+            return "fail", f"calibrated holdout E2E status={status!r}, contract_findings={gf}"
+        if not os.path.isfile(csv_p) or not os.path.isfile(rep_p) or not os.path.isfile(res_p):
+            return "fail", "missing calibration_fit.csv, results.md, or report.md"
+        csv_txt = open(csv_p, encoding="utf-8").read()
+        rep_txt = open(rep_p, encoding="utf-8").read()
+        if "holdout," not in csv_txt or "train," not in csv_txt:
+            return "fail", f"calibration_fit.csv missing train/holdout splits: {csv_txt[:200]}"
+        if "Empirical calibration fit and holdout validation" not in rep_txt:
+            return "fail", "report.md missing calibration fit & holdout validation block"
+    return "pass", "likelihood calibration + holdout_csv E2E wrote calibration_fit.csv, rendered results/report, 0 contract findings"
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -873,6 +915,7 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:built_engine_a6_edges", "matrix", _case_built_engine_a6_edges),
         _run_check("matrix:acquire_views_evidence_and_derivation", "matrix", _case_acquire_views_evidence_and_derivation),
         _run_check("matrix:presign_spec_review", "matrix", _case_presign_spec_review),
+        _run_check("matrix:calibration_holdout_e2e", "matrix", _case_calibration_holdout_e2e),
     ]
 
 
@@ -912,7 +955,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 14,
+    ok(rep["ok"] and rep["counts"]["total"] == 15,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:
