@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import importlib
 import json
 import os
 import re
@@ -42,6 +41,8 @@ REPO = os.path.dirname(HERE)
 for _p in (REPO, HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from lib import safe_io as SIO  # noqa: E402
 
 
 @dataclass
@@ -67,27 +68,42 @@ def _run_check(name: str, layer: str, fn) -> CheckResult:
 
 
 # --------------------------------------------------------------------------- Layer 1: Environment probe
-_CORE_MODULES = (
-    "numpy", "pandas", "scipy", "yaml", "pulp", "starsim",
-    "scripts.pipeline",
-    "agents.stage_machine", "agents.v2_sdk_tasks", "agents.acquire",
-    "agents.analysis_backend", "agents.engine_build_stage", "agents.report_render",
-    "toolkit.spec.schema", "toolkit.spec.cea", "toolkit.spec.estimates",
-    "toolkit.analysis.api", "toolkit.analysis.run", "toolkit.analysis.cea", "toolkit.analysis.contract",
-    "toolkit.engines.built.admission", "toolkit.engines.built.worker",
-)
-
-
 def _check_imports() -> tuple[str, str]:
-    missing = []
-    for mod in _CORE_MODULES:
+    def _try(name: str, loader) -> str | None:
         try:
-            importlib.import_module(mod)
+            loader()
+            return None
         except Exception as e:  # noqa: BLE001
-            missing.append(f"{mod} ({type(e).__name__}: {e})")
+            return f"{name} ({type(e).__name__}: {e})"
+
+    checks = [
+        ("numpy", lambda: __import__("numpy")),
+        ("pandas", lambda: __import__("pandas")),
+        ("scipy", lambda: __import__("scipy")),
+        ("yaml", lambda: __import__("yaml")),
+        ("pulp", lambda: __import__("pulp")),
+        ("starsim", lambda: __import__("starsim")),
+        ("scripts.pipeline", lambda: __import__("scripts.pipeline")),
+        ("agents.stage_machine", lambda: __import__("agents.stage_machine")),
+        ("agents.v2_sdk_tasks", lambda: __import__("agents.v2_sdk_tasks")),
+        ("agents.acquire", lambda: __import__("agents.acquire")),
+        ("agents.analysis_backend", lambda: __import__("agents.analysis_backend")),
+        ("agents.engine_build_stage", lambda: __import__("agents.engine_build_stage")),
+        ("agents.report_render", lambda: __import__("agents.report_render")),
+        ("toolkit.spec.schema", lambda: __import__("toolkit.spec.schema")),
+        ("toolkit.spec.cea", lambda: __import__("toolkit.spec.cea")),
+        ("toolkit.spec.estimates", lambda: __import__("toolkit.spec.estimates")),
+        ("toolkit.analysis.api", lambda: __import__("toolkit.analysis.api")),
+        ("toolkit.analysis.run", lambda: __import__("toolkit.analysis.run")),
+        ("toolkit.analysis.cea", lambda: __import__("toolkit.analysis.cea")),
+        ("toolkit.analysis.contract", lambda: __import__("toolkit.analysis.contract")),
+        ("toolkit.engines.built.admission", lambda: __import__("toolkit.engines.built.admission")),
+        ("toolkit.engines.built.worker", lambda: __import__("toolkit.engines.built.worker")),
+    ]
+    missing = [err for name, fn in checks if (err := _try(name, fn)) is not None]
     if missing:
         return "fail", "import errors: " + "; ".join(missing[:5])
-    return "pass", f"{len(_CORE_MODULES)} core runtime modules imported cleanly"
+    return "pass", f"{len(checks)} core runtime modules imported cleanly"
 
 
 def _check_allowlist() -> tuple[str, str]:
@@ -181,7 +197,7 @@ def _case_deliverable_allocation_e2e() -> tuple[str, str]:
         p = SCH.toy_spec(td, n=10)
         raw = SCH.direct_toy(yaml.safe_load(open(p, encoding="utf-8")))
         raw["uncertainty"]["draws"] = 8
-        os.remove(p)
+        SIO.remove_nofollow(td, "decision_spec.yaml")
         st = SM.init_run(td, "Which package per unit?", signoff="lead", derived_inputs=False)
         status = SM.Machine(td, StubTasks({"spec": raw}), st, backend=AB.backend("toolkit"),
                             log=lambda *_: None, cross_engine_check=False).run()
@@ -393,8 +409,7 @@ def _case_built_engine_a8_retry_and_departure() -> tuple[str, str]:
 
     dev_un = BWORK.engine_sandbox_kind() is None
     with tempfile.TemporaryDirectory() as td:
-        with open(os.path.join(td, "units.csv"), "w", encoding="utf-8") as fh:
-            fh.write("id,region,grp,haz,pop\n0,r0,g0,0.20,2000\n1,r1,g1,0.35,4000\n")
+        SIO.write_nofollow(td, "units.csv", b"id,region,grp,haz,pop\n0,r0,g0,0.20,2000\n1,r1,g1,0.35,4000\n", atomic=True)
         b = _cf_preflight_build(trial_band=(0.55, 0.72))
         sp = {
             "schema_version": 1, "question": "Which package per unit?",
@@ -696,7 +711,7 @@ def _case_acquire_views_evidence_and_derivation() -> tuple[str, str]:
                 ],
             }
             al_p = os.path.join(td, "al.yaml")
-            yaml.safe_dump(al_doc, open(al_p, "w", encoding="utf-8"), sort_keys=False)
+            SIO.write_nofollow(td, "al.yaml", yaml.safe_dump(al_doc, sort_keys=False).encode("utf-8"), atomic=True)
             run_d = os.path.join(td, "run")
             os.makedirs(run_d)
             F = ACQ.Fetcher(run_d, al_p, resolver=lambda _h, _p: ["127.0.0.1"],
