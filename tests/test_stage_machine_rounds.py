@@ -519,13 +519,18 @@ def _self_test_writeup_rounds(ok, td: str, toolkit, new_run) -> None:
         sh1 = mk(dh, Th, sth).run()
         meta_h = json.load(open(os.path.join(dh, "metadata.json")))
         req_h = json.load(open(os.path.join(dh, "scope_signoff_request.json")))
+        rep_h = open(os.path.join(dh, "report.md")).read() if os.path.exists(os.path.join(dh, "report.md")) else ""
         ok(sh1 == "paused:awaiting_scope_signoff" and load_state(dh).state == "OWNER_DECISION"
            and [i.get("finding") for i in req_h.get("items") or []] == ["D-002"]
            and req_h["items"][0].get("severity") == "HIGH"
            and "critic HIGH" in str(meta_h.get("paused_why") or "")
-           and not _SS_hi.provisional(dh),
-           f"T_LEAD_NO_CRITIC_HIGH lead mode refuses to provisionally accept an open critic HIGH finding "
-           f"({sh1}, why={meta_h.get('paused_why')!r}, prov={_SS_hi.provisional(dh)})")
+           and not _SS_hi.provisional(dh)
+           and os.path.isfile(os.path.join(dh, "report.md"))
+           and "not yet decided by the final gate" in rep_h
+           and "completed_scope_declared" not in rep_h
+           and not os.path.exists(os.path.join(dh, "final_gate.json")),
+           f"T_LEAD_NO_CRITIC_HIGH lead mode refuses to provisionally accept an open critic HIGH finding while rendering a pending owner draft "
+           f"({sh1}, why={meta_h.get('paused_why')!r}, prov={_SS_hi.provisional(dh)}, has_rep={bool(rep_h)})")
         # Direct call to scope_signoff.provisional_answers with a critic HIGH item also fails closed
         try:
             _SS_hi.provisional_answers(dh, req_h["items"], 1)

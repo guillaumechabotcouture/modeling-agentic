@@ -2293,7 +2293,24 @@ class Machine(EngineBuildMixin):
         # Codex r4 of #316: the request is read, answered, recorded and closed under the sign-off lock, so an owner's
         # sign that waited on it finds the request closed (and refuses) instead of reporting an answer never applied
         with SS.locked(self.run_dir):
-            return self._owner_decision(SS)
+            nxt = self._owner_decision(SS)
+        # Hand the owner a complete, claim-verified draft report stamped `pending` ("not yet decided by the
+        # final gate") when --signoff lead pauses for owner review of open critic HIGH findings. Never writes
+        # final_gate.json, never weakens _lead_may_accept, and never clears scope_signoff_request.json.
+        if (nxt == "OWNER_DECISION"
+                and self.st.paused == "awaiting_scope_signoff"
+                and self.st.signoff == "lead"
+                and not self._has_draft()
+                and os.path.isfile(os.path.join(self.run_dir, "analysis", "manifest.json"))
+                and not self._engine_tamper_problems()):
+            res_w = self._task(f"OWNER_DRAFT#r{self.st.round}", "write", self.run_dir, "not_accepted", writeup=True)
+            if res_w is not None and res_w.ok and self._has_draft():
+                render_report(self.run_dir, self.backend, status="pending")
+                self.st.history.append({
+                    "at": _now(), "owner_draft_rendered": True, "round": self.st.round, "state": "OWNER_DECISION",
+                })
+                save_state(self.run_dir, self.st)
+        return nxt
 
     def _owner_decision(self, SS):
         try:
