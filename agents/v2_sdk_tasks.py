@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _p in (_REPO, os.path.join(_REPO, "scripts")):
@@ -276,7 +277,7 @@ Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
 Task: {reviewer} review, round {round}. Review the computed facts: the analysis artifacts in
-analysis/ (manifest.json and the *.yaml artifacts it lists), results.md, uncertainty_report.yaml,
+analysis/ (manifest.json, cross_check.yaml if present, and the *.yaml artifacts manifest lists), results.md, uncertainty_report.yaml,
 the deliverable file the spec names, engine_choice.json, decision_spec.yaml, impact_ledger.jsonl
 and the draft (manuscript.md) if it exists. Judge what code cannot: plausibility against the domain, whether the
 comparator and the objective match the question, hidden assumptions, overclaims. Write
@@ -321,7 +322,7 @@ Output: {out} = {{"ok": true, "changed": "<one line>"}}.""",
     "write": COMMON + """
 
 Task: write manuscript.md ({mode}). Read results.md and the analysis artifacts in analysis/
-(manifest.json lists them), engine_choice.json, decision_spec.yaml and scope_declaration.yaml if
+(manifest.json lists them; include cross_check.yaml if present to discuss multi-model structural agreement or divergence), engine_choice.json, decision_spec.yaml and scope_declaration.yaml if
 present. Write the narrative, the methods and the
 interpretation. Write every number as a reference [CLAIM:<id>] to models/claims_ledger.yaml
 (the ids are listed there): the harness substitutes the value. Never type a number, and never write
@@ -350,6 +351,7 @@ class PathPolicy:
     ENGINE_SECRET_PARTS = ENGINE_SECRET_PARTS
     _ENGINE_OWN_RE = re.compile(r"^models/ext/engine_([a-z0-9_]{3,24})/?$")
     _ACQ_CARD_RE = re.compile(r"^toolkit/engines/[A-Za-z0-9_.-]+/card\.yaml$")
+    _ACQ_INPUT_RE = re.compile(r"^_task_input(?:_acquire_[a-z0-9_]+)?\.json$")
 
     @staticmethod
     def within(p: str, root: str) -> bool:
@@ -607,13 +609,13 @@ class PathPolicy:
             return "acquire: reading or searching through a symlink is refused"
         if cls.within(base, root):
             rel = os.path.relpath(base, root).replace(os.sep, "/")
-            if rel == "_task_input.json" and tool == "Read":
+            if cls._ACQ_INPUT_RE.fullmatch(rel) and tool == "Read":
                 return None
-            if rel == "_task_input.json" and tool in ("Grep", "Glob") and (
-                tool == "Grep" or pattern in ("", "_task_input.json")
+            if cls._ACQ_INPUT_RE.fullmatch(rel) and tool in ("Grep", "Glob") and (
+                tool == "Grep" or pattern in ("", rel)
             ):
                 return None
-            return f"acquire: may read only _task_input.json in the run directory (not {rel!r})"
+            return f"acquire: may read only _task_input*.json in the run directory (not {rel!r})"
         if cls.within(base, repo):
             rel = os.path.relpath(base, repo).replace(os.sep, "/")
             if tool in ("Read", "Grep") and cls._ACQ_CARD_RE.fullmatch(rel):
@@ -768,7 +770,7 @@ def _file_bytes(run_dir: str, rel: str) -> bytes | None:
         return None
 
 
-def _make_acquire_mcp_server(run_dir: str, fetcher=None, allowlist_path: str | None = None):
+def _make_acquire_mcp_server(run_dir: str, fetcher=None, allowlist_path: str | None = None, *, cleanup_on_init: bool = True):
     """In-process MCP server exposing `mcp__acquire__list_sources`, `mcp__acquire__search`, and
     `mcp__acquire__fetch` ONLY for the `acquire` task (docs/design/acquire.md §§3.1-3.2)."""
     from claude_agent_sdk import create_sdk_mcp_server, tool
@@ -778,7 +780,7 @@ def _make_acquire_mcp_server(run_dir: str, fetcher=None, allowlist_path: str | N
 
     def _get_f():
         if holder["f"] is None:
-            holder["f"] = ACQ.Fetcher(run_dir, allowlist_path or ACQ.DEFAULT_ALLOWLIST)
+            holder["f"] = ACQ.Fetcher(run_dir, allowlist_path or ACQ.DEFAULT_ALLOWLIST, cleanup_on_init=cleanup_on_init)
         return holder["f"]
 
     @tool(
@@ -1111,6 +1113,8 @@ class SdkTasks:
     (RECONCILE_PROMPT); when it cannot be, the whole allowance. Never $0 for a call that ran.
     Every charge is also written to budget_ledger.json."""
 
+    supports_parallel_acquire = True
+
     def __init__(self, run_dir: str, allow_cloud: bool = False, task_cap_usd: float = 3.0, max_turns: int | None = None,
                  query_fn=None, io_root: str | None = None, unsandboxed_ok: bool = False):
         self.run_dir = os.path.abspath(run_dir)
@@ -1127,6 +1131,7 @@ class SdkTasks:
         self.turns_explicit = max_turns is not None      # a caller's cap holds for every task (Codex r1 P1-5)
         self.query_fn = query_fn
         self.n = 0
+        self._charge_lock = threading.Lock()
 
     def turns_for(self, kind: str) -> int:
         """The turn cap of one session: the caller's cap when it gave one; else BUILD_ENGINE_MAX_TURNS for
@@ -1151,25 +1156,29 @@ class SdkTasks:
         """Exactly the reported cost when there is one; otherwise the whole allowance. Never the
         duration estimate charge_session uses for a session with no id (Codex R2-2)."""
         from agents import run_budget as RB
-        ledger = RB.load_budget_ledger(self.run_dir)
-        self.n += 1
-        RB.charge_session(ledger, self.n, result, allowance, session_id=sid, elapsed_s=None, source=source)
-        if stage and ledger.get("sessions"):
-            ledger["sessions"][-1]["stage"] = stage
-        RB.write_budget_ledger(self.run_dir, ledger, None)
-        return float(ledger["sessions"][-1].get("total_cost_usd") or 0.0)
+        with self._charge_lock:
+            ledger = RB.load_budget_ledger(self.run_dir)
+            self.n += 1
+            RB.charge_session(ledger, self.n, result, allowance, session_id=sid, elapsed_s=None, source=source)
+            if stage and ledger.get("sessions"):
+                ledger["sessions"][-1]["stage"] = stage
+            RB.write_budget_ledger(self.run_dir, ledger, None)
+            return float(ledger["sessions"][-1].get("total_cost_usd") or 0.0)
 
     def _session(self, kind: str, system: str, prompt: str, owns: tuple, model: str | None = None,
                  *, mcp_servers: dict | None = None, extra_tools: list[str] | None = None,
                  force_no_cloud: bool = False, stage: str | None = None,
-                 base_tools: list[str] | None = None, env_override: dict | None = None) -> TaskResult:
+                 base_tools: list[str] | None = None, env_override: dict | None = None,
+                 allowance_override: float | None = None, readback_override: float | None = None,
+                 out_rel: str = OUT) -> TaskResult:
         import time
         from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, query
         from agents import run_budget as RB
-        allowance = self.allowance
+        allowance = self.allowance if allowance_override is None else float(allowance_override)
+        readback_cap = self.readback if readback_override is None else max(0.0, float(readback_override))
         if allowance is None or allowance <= 0:
             return TaskResult(False, None, 0.0, "no allowance: the call was not made")
-        out = os.path.join(self.run_dir, OUT)
+        out = os.path.join(self.run_dir, out_rel)
         _sio().remove_path(out, self.io_root)
         session_tools = list(TOOLS if base_tools is None else base_tools)
         allowed_tool_list = list(session_tools) + list(extra_tools or ())
@@ -1242,12 +1251,12 @@ class SdkTasks:
         source = "v2 task"
         result = seen["result"]
         charge_cap = allowance
-        if result is None and seen["sid"] and self.readback > 0:
+        if result is None and seen["sid"] and readback_cap > 0:
             # One read-back, capped at its own small budget (never the SDK's unbounded default).
             import dataclasses
             probe = dataclasses.replace(opts, resume=seen["sid"], max_turns=1, tools=[], allowed_tools=[],
-                                        hooks=None, max_budget_usd=self.readback)
-            charge_cap = allowance + self.readback
+                                        hooks=None, max_budget_usd=readback_cap)
+            charge_cap = allowance + readback_cap
 
             async def readback():
                 async for m in qf(prompt=RB.RECONCILE_PROMPT, options=probe):
@@ -1284,8 +1293,7 @@ class SdkTasks:
             return TaskResult(True, clean, usd, f"kept {len(clean['keep'])} fetch id(s)", seen["sid"])
         return TaskResult(True, output, usd, str(output.get("notes") or output.get("changed") or "")[:300], seen["sid"])
 
-    def _input(self, obj) -> str:
-        name = "_task_input.json"
+    def _input(self, obj, name: str = "_task_input.json") -> str:
         _sio().write_nofollow(self.run_dir, name, json.dumps(obj, indent=1, default=str).encode(), atomic=True)
         return name
 
@@ -1293,12 +1301,25 @@ class SdkTasks:
         """Bounded `acquire` task (docs/design/acquire.md §3.1): Read/Glob/Grep + in-process
         `mcp__acquire__*` only, no Write/Edit/WebFetch/WebSearch/Bash/Agent, MODEL_FAST,
         max_turns=40, credential-blanked env, validated schema-only output with zero prose."""
-        inp = self._input(packet)
-        srv = _make_acquire_mcp_server(self.run_dir)
+        branch = str(packet.get("branch") or "").strip() if isinstance(packet, dict) else ""
+        safe_br = re.sub(r"[^a-z0-9_]", "", branch.lower())
+        inp_name = f"_task_input_acquire_{safe_br}.json" if safe_br else "_task_input.json"
+        out_name = f"_task_output_acquire_{safe_br}.json" if safe_br else OUT
+        inp = self._input(packet, name=inp_name)
+        srv = _make_acquire_mcp_server(self.run_dir, cleanup_on_init=not bool(safe_br))
+        role = str(packet.get("branch_role") or "").strip() if isinstance(packet, dict) else ""
+        msg = f"Acquire public inputs for the policy question described in {inp}."
+        if safe_br and role:
+            msg += (f" You are the specialized `{safe_br}` acquisition branch: focus exclusively on "
+                    f"{role} using the scoped wanted kinds and sources in {inp}.")
+        kw: dict = {}
+        if isinstance(packet, dict) and packet.get("_allowance_usd") is not None:
+            kw["allowance_override"] = float(packet["_allowance_usd"])
+            kw["readback_override"] = float(packet.get("_readback_usd") or 0.0)
         return self._session(
             "acquire",
-            PROMPTS["acquire"].format(out_in=inp, out=OUT),
-            f"Acquire public inputs for the policy question described in {inp}.",
+            PROMPTS["acquire"].format(out_in=inp, out=out_name),
+            msg,
             OWNS["acquire"],
             enforcement.MODEL_FAST,
             mcp_servers={"acquire": srv},
@@ -1307,6 +1328,8 @@ class SdkTasks:
             stage="ACQUIRE",
             base_tools=ACQUIRE_TOOLS,
             env_override=enforcement.acquire_env(dict(os.environ)),
+            out_rel=out_name,
+            **kw,
         )
 
     def draft_spec(self, question, run_dir, feedback):
@@ -2286,6 +2309,51 @@ def _self_test() -> int:
                and val_cap["ok"] is False and val_cap["remaining_calls"] == 0
                and "limit" in str(val_cap["problems"][0]),
                f"S_SPEC_VALIDATE_MCP draft_spec mounts/allows mcp__spec__validate, denies other tasks, validates cleanly (val1={val1['problems'][:1]}, val_ok={val_ok['ok']}), preserves run_state.json, and enforces cap")
+
+            # S_ACQ_PARALLEL_SDK: concurrent branch-scoped SdkTasks.acquire() calls isolate input/output files,
+            # pass PathPolicy for _task_input_acquire_<branch>.json, and serialize budget_ledger charges cleanly
+            from concurrent.futures import ThreadPoolExecutor
+            par_d = os.path.join(ad, "acq_par_sdk")
+            os.makedirs(os.path.join(par_d, "acquire"), exist_ok=True)
+            pf1, pf2 = "1" * 64, "2" * 64
+            json.dump({"allowlist_version": 1, "allowlist_sha256": "0" * 64, "fetches": {
+                pf1: {"status": "ok", "short_id": "F01", "sha256": "a" * 64, "source_id": "who_gho", "endpoint": "ep"},
+                pf2: {"status": "ok", "short_id": "F02", "sha256": "b" * 64, "source_id": "ctgov", "endpoint": "ep"},
+            }}, open(os.path.join(par_d, "acquire", "record.json"), "w"))
+            par_seen: dict = {}
+
+            async def par_query(prompt=None, options=None):
+                pre = options.hooks["PreToolUse"][0].hooks[0]
+                is_surv = "surveillance_demographics" in str(prompt)
+                br_id = "surveillance_demographics" if is_surv else "trials_literature"
+                inp_f = f"_task_input_acquire_{br_id}.json"
+                rd_out = await pre({"tool_name": "Read", "tool_input": {"file_path": inp_f}}, "tp", None)
+                par_seen[br_id] = {
+                    "read_ok": (rd_out.get("hookSpecificOutput") or {}).get("permissionDecision") != "deny",
+                    "allow": options.max_budget_usd,
+                    "inp_exists": os.path.isfile(os.path.join(par_d, inp_f)),
+                }
+                sid = "F01" if is_surv else "F02"
+                kind_w = ["population"] if is_surv else ["trial_effect"]
+                yield NS(total_cost_usd=0.25, session_id=f"s_{br_id}", is_error=False,
+                         result=json.dumps({"keep": [sid], "wanted_map": {sid: kind_w}}))
+
+            t_par = SdkTasks(par_d, query_fn=par_query)
+            pkt_s = {"question": "Q?", "branch": "surveillance_demographics", "branch_role": "surveillance",
+                     "wanted": ["population"], "_allowance_usd": 2.5, "_readback_usd": 0.2}
+            pkt_l = {"question": "Q?", "branch": "trials_literature", "branch_role": "trials",
+                     "wanted": ["trial_effect"], "_allowance_usd": 2.5, "_readback_usd": 0.2}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_s = pool.submit(t_par.acquire, "Q?", par_d, pkt_s)
+                f_l = pool.submit(t_par.acquire, "Q?", par_d, pkt_l)
+                r_s, r_l = f_s.result(), f_l.result()
+            bled = json.load(open(os.path.join(par_d, "budget_ledger.json")))
+            ok(r_s.ok and r_l.ok and r_s.output["keep"] == [pf1] and r_l.output["keep"] == [pf2]
+               and par_seen["surveillance_demographics"]["read_ok"] and par_seen["trials_literature"]["read_ok"]
+               and par_seen["surveillance_demographics"]["allow"] == 2.5
+               and par_seen["trials_literature"]["allow"] == 2.5
+               and len(bled.get("sessions") or []) == 2 and abs(float(bled.get("spent_usd") or 0.0) - 0.50) < 1e-6,
+               f"S_ACQ_PARALLEL_SDK concurrent branch acquire sessions isolate inputs/outputs and serialize charges ({par_seen}, spent={bled.get('spent_usd')})")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:

@@ -43,10 +43,17 @@ DEFAULT_ALLOWLIST = os.path.join(REPO, ".claude", "orchestration", "acquire_sour
 ACQUIRE_DIR = "acquire"
 QUARANTINE_DIR = "acquire/quarantine"
 RECORD_REL = "acquire/record.json"
+RECORD_LOCK_REL = "acquire/record.lock"
 MANIFEST_REL = "evidence/acquired_manifest.json"
 PROVENANCE_REL = "data/inputs_provenance.json"
 ACQUIRED_ROOT = "data/inputs/acquired"
 VIEWS_ROOT = "data/inputs/acquired/_views"
+SURVEILLANCE_KINDS = frozenset({"population", "burden", "coverage", "price", "context"})
+TRIAL_LITERATURE_KINDS = frozenset({"trial_effect"})
+ACQUIRE_BRANCH_MIN_USD = 2.0
+
+_RECORD_LOCKS_GUARD = threading.Lock()
+_RECORD_LOCKS: dict[str, threading.Lock] = {}
 
 MAX_FETCHES_PER_ROUND = 40
 MAX_FETCHES_PER_RUN = 80
@@ -627,6 +634,145 @@ def _save_record(run_dir: str, rec: dict) -> None:
     SIO.write_nofollow(run_dir, RECORD_REL, json.dumps(rec, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
 
 
+class _record_lock:
+    """Thread-safe + cross-process flock around `acquire/record.json` mutations (never held over HTTP I/O)."""
+
+    def __init__(self, run_dir: str):
+        self.run_dir = os.path.abspath(run_dir)
+        key = os.path.realpath(self.run_dir)
+        with _RECORD_LOCKS_GUARD:
+            self._tlock = _RECORD_LOCKS.setdefault(key, threading.Lock())
+        self._fp = None
+
+    def __enter__(self):
+        self._tlock.acquire()
+        try:
+            import fcntl
+            self._fp = SIO.open_append_nofollow(self.run_dir, RECORD_LOCK_REL)
+            fcntl.flock(self._fp, fcntl.LOCK_EX)
+        except BaseException:
+            if self._fp is not None:
+                try:
+                    self._fp.close()
+                except OSError:
+                    pass
+                self._fp = None
+            self._tlock.release()
+            raise
+        return self
+
+    def __exit__(self, *_exc):
+        try:
+            if self._fp is not None:
+                import fcntl
+                try:
+                    fcntl.flock(self._fp, fcntl.LOCK_UN)
+                finally:
+                    self._fp.close()
+                    self._fp = None
+        finally:
+            self._tlock.release()
+        return False
+
+
+def _source_serves(src: Mapping, kinds: set[str]) -> bool:
+    eps = src.get("endpoints") if isinstance(src.get("endpoints"), Mapping) else {}
+    return any(
+        bool(set(ep.get("wanted_kinds") or ()) & kinds)
+        for ep in eps.values() if isinstance(ep, Mapping)
+    )
+
+
+def _is_literature_source(src: Mapping) -> bool:
+    if str(src.get("id") or "") in LITERATURE_JSON_SOURCES:
+        return True
+    eps = src.get("endpoints") if isinstance(src.get("endpoints"), Mapping) else {}
+    return bool(eps) and all(
+        set(ep.get("wanted_kinds") or ()) <= TRIAL_LITERATURE_KINDS
+        for ep in eps.values() if isinstance(ep, Mapping)
+    )
+
+
+def plan_acquire_branches(
+    wanted: list[str],
+    sources_summary: list[dict],
+    *,
+    round_n: int = 1,
+    remaining_usd: float | None = None,
+    branch_mode: str = "auto",
+    min_branch_usd: float = ACQUIRE_BRANCH_MIN_USD,
+) -> list[dict]:
+    """Plan role-specialized parallel ACQUIRE branches when round 1 spans both tabular surveillance/demographics
+    and clinical trials/literature across distinct source classes and budget permits; otherwise 1 unified branch."""
+    single = [{"id": "all", "role": "all", "wanted": list(wanted), "sources": list(sources_summary)}]
+    if branch_mode == "single" or round_n != 1:
+        return single
+    if remaining_usd is not None and float(remaining_usd) + 1e-9 < 2.0 * float(min_branch_usd):
+        return single
+    w_surv = [w for w in wanted if w in SURVEILLANCE_KINDS]
+    w_lit = [w for w in wanted if w in TRIAL_LITERATURE_KINDS]
+    if not w_surv or not w_lit:
+        return single
+    s_surv = [s for s in sources_summary if not _is_literature_source(s) and _source_serves(s, set(w_surv))]
+    s_lit = [s for s in sources_summary if _is_literature_source(s) and _source_serves(s, set(w_lit))]
+    if not s_surv:
+        s_surv = [s for s in sources_summary if _source_serves(s, set(w_surv))]
+    if not s_lit:
+        s_lit = [s for s in sources_summary if _source_serves(s, set(w_lit))]
+    surv_ids = {s.get("id") for s in s_surv}
+    lit_ids = {s.get("id") for s in s_lit}
+    if not surv_ids or not lit_ids or surv_ids == lit_ids:
+        return single
+    return [
+        {
+            "id": "surveillance_demographics",
+            "role": "tabular surveillance, epidemiology, demographics, coverage, and cost indicators",
+            "wanted": w_surv,
+            "sources": s_surv,
+        },
+        {
+            "id": "trials_literature",
+            "role": "clinical trials, efficacy/effectiveness literature, and published study records",
+            "wanted": w_lit,
+            "sources": s_lit,
+        },
+    ]
+
+
+def merge_branch_outputs(branch_outputs: list[dict], run_dir: str) -> dict:
+    """Deterministically merge `keep` and `wanted_map` from parallel ACQUIRE branches, deduplicating by both
+    canonical `fetch_id` and content `sha256` (keeping the first canonical fetch_id per identical byte payload)."""
+    keep: list[str] = []
+    wanted_map: dict[str, list[str]] = {}
+    sha_to_fid: dict[str, str] = {}
+    fetches: dict = {}
+    try:
+        raw, _ = SIO.read_nofollow(run_dir, RECORD_REL)
+        rec = json.loads(raw.decode("utf-8"))
+        if isinstance(rec, dict) and isinstance(rec.get("fetches"), dict):
+            fetches = rec["fetches"]
+    except (FileNotFoundError, OSError, ValueError):
+        fetches = {}
+
+    for out in branch_outputs or ():
+        if not isinstance(out, Mapping):
+            continue
+        wm = out.get("wanted_map") if isinstance(out.get("wanted_map"), Mapping) else {}
+        for fid_raw in (out.get("keep") or ()):
+            fid = str(fid_raw)
+            ent = fetches.get(fid) if isinstance(fetches.get(fid), Mapping) else {}
+            sha = str(ent.get("sha256") or "").lower()
+            canon = sha_to_fid.get(sha, fid) if len(sha) == 64 else fid
+            if len(sha) == 64 and sha not in sha_to_fid:
+                sha_to_fid[sha] = canon
+            if canon not in keep:
+                keep.append(canon)
+            extra_w = [str(w) for w in (wm.get(fid) or ()) if isinstance(w, str) and w]
+            if extra_w:
+                wanted_map[canon] = list(dict.fromkeys((wanted_map.get(canon) or []) + extra_w))
+    return {"keep": keep, "wanted_map": wanted_map}
+
+
 def _load_provenance(run_dir: str) -> dict:
     try:
         raw, _ = SIO.read_nofollow(run_dir, PROVENANCE_REL)
@@ -674,6 +820,7 @@ class Fetcher:
         _test_port: int | None = None,
         _allow_loopback_ip: bool = False,
         _user_agent: str = "modeling-agentic-harness/v2",
+        cleanup_on_init: bool = True,
     ):
         self.run_dir = os.path.abspath(run_dir)
         self.allowlist, self.allowlist_sha = load_allowlist(allowlist_path)
@@ -689,8 +836,10 @@ class Fetcher:
         self._user_agent = _user_agent
         self._last_req_ts: dict[str, float] = {}
         self._round_fetches = 0
-        self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
-        self._resume_cleanup()
+        with _record_lock(self.run_dir):
+            self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+            if cleanup_on_init:
+                self._resume_cleanup()
 
     def _resume_cleanup(self) -> None:
         """Delete stale `.part` downloads and hash-mismatched quarantine files via safe_io (AQ14, AQ17)."""
@@ -856,7 +1005,6 @@ class Fetcher:
         found_by: str | None = None,
     ) -> dict:
         """Fetch an allowlisted endpoint into quarantine, returning fetch id, metadata, and sanitized preview."""
-        self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
         src = self.allowlist["_by_id"].get(source_id)
         if src is None:
             raise FetchRefused("fetch_refused", f"unknown source {source_id!r}")
@@ -867,74 +1015,77 @@ class Fetcher:
         ep = src["endpoints"].get(endpoint)
         if ep is None:
             raise FetchRefused("fetch_refused", f"unknown endpoint {source_id}.{endpoint}")
-        clean_params = self._validate_params(source_id, endpoint, ep, params or {})
-        wanted_list = [str(w) for w in (wanted or ep["wanted_kinds"]) if str(w) in self.allowlist["wanted_kinds"]]
-        digest = _canonical_digest(source_id, endpoint, clean_params, self.allowlist_sha)
 
-        # Idempotent resume: return stored result without re-fetching (AQ14)
-        prev = self.record["fetches"].get(digest)
-        if prev and prev.get("status") == "ok":
-            sid = self._short_id_for(digest)
-            if prev.get("short_id") != sid:
-                prev["short_id"] = sid
-                _save_record(self.run_dir, self.record)
-            q_rel = prev.get("quarantine_rel")
-            p_rel = prev.get("promoted_rel")
-            for cand in (q_rel, p_rel):
-                if cand:
-                    try:
-                        raw_old, _ = SIO.read_nofollow(self.run_dir, cand)
-                        if hashlib.sha256(raw_old).hexdigest() == prev["sha256"]:
-                            return {
-                                "fetch_id": digest,
-                                "short_id": sid,
-                                "cached": True,
-                                "status": "ok",
-                                "bytes": prev["bytes"],
-                                "sha256": prev["sha256"],
-                                "content_type": prev["content_type"],
-                                "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
-                            }
-                    except FileNotFoundError:
-                        continue
+        with _record_lock(self.run_dir):
+            self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+            clean_params = self._validate_params(source_id, endpoint, ep, params or {})
+            wanted_list = [str(w) for w in (wanted or ep["wanted_kinds"]) if str(w) in self.allowlist["wanted_kinds"]]
+            digest = _canonical_digest(source_id, endpoint, clean_params, self.allowlist_sha)
 
-        # Quota checks from persistent record (AQ14)
-        total_n, total_b = self._total_recorded_fetches_and_bytes()
-        if self._round_fetches >= self.max_fetches_round or total_n >= self.max_fetches_run:
-            raise FetchRefused("fetch_quota_exceeded", f"fetch limit reached (round={self._round_fetches}, run={total_n})")
-        if total_b >= self.max_run_bytes:
-            raise FetchRefused("acquire_oversized", f"run byte cap reached ({total_b} >= {self.max_run_bytes})")
+            # Idempotent resume: return stored result without re-fetching (AQ14)
+            prev = self.record["fetches"].get(digest)
+            if prev and prev.get("status") == "ok":
+                sid = self._short_id_for(digest)
+                if prev.get("short_id") != sid:
+                    prev["short_id"] = sid
+                    _save_record(self.run_dir, self.record)
+                q_rel = prev.get("quarantine_rel")
+                p_rel = prev.get("promoted_rel")
+                for cand in (q_rel, p_rel):
+                    if cand:
+                        try:
+                            raw_old, _ = SIO.read_nofollow(self.run_dir, cand)
+                            if hashlib.sha256(raw_old).hexdigest() == prev["sha256"]:
+                                return {
+                                    "fetch_id": digest,
+                                    "short_id": sid,
+                                    "cached": True,
+                                    "status": "ok",
+                                    "bytes": prev["bytes"],
+                                    "sha256": prev["sha256"],
+                                    "content_type": prev["content_type"],
+                                    "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
+                                }
+                        except FileNotFoundError:
+                            continue
 
-        scheme, host, port, full_url = self._build_url(ep, clean_params)
-        path_re = _template_path_regex(ep["path_template"], ep["params"])
+            # Quota checks from persistent record (AQ14)
+            total_n, total_b = self._total_recorded_fetches_and_bytes()
+            if self._round_fetches >= self.max_fetches_round or total_n >= self.max_fetches_run:
+                raise FetchRefused("fetch_quota_exceeded", f"fetch limit reached (round={self._round_fetches}, run={total_n})")
+            if total_b >= self.max_run_bytes:
+                raise FetchRefused("acquire_oversized", f"run byte cap reached ({total_b} >= {self.max_run_bytes})")
 
-        # Per-source rate limit
+            scheme, host, port, full_url = self._build_url(ep, clean_params)
+            path_re = _template_path_regex(ep["path_template"], ep["params"])
+
+            # Verify quarantine directory is not a symlink BEFORE creating anything (AQ17)
+            dfd_q = SIO.dir_fd_nofollow(self.run_dir, QUARANTINE_DIR.split("/"), create=True)
+            os.close(dfd_q)
+
+            short_id = self._short_id_for(digest)
+            # Record intent (`started`) before network call (AQ14)
+            self.record["fetches"][digest] = {
+                "fetch_id": digest,
+                "short_id": short_id,
+                "source_id": source_id,
+                "endpoint": endpoint,
+                "params": dict(clean_params),
+                "wanted": wanted_list,
+                "tool": tool,
+                "found_by": found_by,
+                "url": full_url,
+                "status": "started",
+                "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            }
+            _save_record(self.run_dir, self.record)
+            self._round_fetches += 1
+
+        # Per-source rate limit (outside lock so parallel sources proceed concurrently)
         min_gap = 1.0 / max(float(src["rate_limit"]["rps"]), 0.01)
         last_ts = self._last_req_ts.get(source_id)
         if last_ts is not None and (time.monotonic() - last_ts) < min_gap:
             time.sleep(min_gap - (time.monotonic() - last_ts))
-
-        # Verify quarantine directory is not a symlink BEFORE creating anything (AQ17)
-        dfd_q = SIO.dir_fd_nofollow(self.run_dir, QUARANTINE_DIR.split("/"), create=True)
-        os.close(dfd_q)
-
-        short_id = self._short_id_for(digest)
-        # Record intent (`started`) before network call (AQ14)
-        self.record["fetches"][digest] = {
-            "fetch_id": digest,
-            "short_id": short_id,
-            "source_id": source_id,
-            "endpoint": endpoint,
-            "params": dict(clean_params),
-            "wanted": wanted_list,
-            "tool": tool,
-            "found_by": found_by,
-            "url": full_url,
-            "status": "started",
-            "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        }
-        _save_record(self.run_dir, self.record)
-        self._round_fetches += 1
 
         cur_url = full_url
         deadline = time.monotonic() + TOTAL_TIMEOUT_S
@@ -1000,37 +1151,47 @@ class Fetcher:
                 conn.close()
         except FetchRefused as e:
             SIO.remove_nofollow(self.run_dir, part_rel, missing_ok=True)
-            self.record["fetches"][digest].update(status=e.code, error=str(e))
-            _save_record(self.run_dir, self.record)
+            with _record_lock(self.run_dir):
+                self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+                self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
+                    status=e.code, error=str(e),
+                )
+                _save_record(self.run_dir, self.record)
             raise
         except OSError as e:
             SIO.remove_nofollow(self.run_dir, part_rel, missing_ok=True)
-            self.record["fetches"][digest].update(status="source_unavailable", error=f"{type(e).__name__}: {e}")
-            _save_record(self.run_dir, self.record)
+            with _record_lock(self.run_dir):
+                self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+                self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
+                    status="source_unavailable", error=f"{type(e).__name__}: {e}",
+                )
+                _save_record(self.run_dir, self.record)
             raise FetchRefused("source_unavailable", f"{type(e).__name__}: {e}") from None
 
         sha_hex = h.hexdigest()
-        rec_entry = self.record["fetches"][digest]
-        rec_entry.update(
-            status="ok",
-            url=cur_url,
-            retrieved_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-            sha256=sha_hex,
-            bytes=total,
-            content_type=ct_hdr,
-            http={"status": 200, "etag": etag, "last_modified": last_mod},
-            quarantine_rel=q_rel,
-        )
-        # Extract catalogue codes for downstream AQ2b binding if endpoint declares `catalogue_field`
         cat_field = ep.get("catalogue_field")
+        codes = set()
         if cat_field:
             raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
             codes = _extract_catalogue_codes(raw_q, ct_hdr, str(cat_field))
+        with _record_lock(self.run_dir):
+            self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+            rec_entry = self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id})
+            rec_entry.update(
+                status="ok",
+                url=cur_url,
+                retrieved_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                sha256=sha_hex,
+                bytes=total,
+                content_type=ct_hdr,
+                http={"status": 200, "etag": etag, "last_modified": last_mod},
+                quarantine_rel=q_rel,
+            )
             if codes:
                 cat_key = f"{source_id}:{endpoint}"
                 existing = set(self.record.setdefault("catalogue_codes", {}).get(cat_key) or [])
                 self.record["catalogue_codes"][cat_key] = sorted(existing | codes)
-        _save_record(self.run_dir, self.record)
+            _save_record(self.run_dir, self.record)
         return {
             "fetch_id": digest,
             "short_id": short_id,
@@ -2086,6 +2247,45 @@ def _self_test() -> int:
                }
                and xml_prose not in pm_view_s,
                "AQ19 short_id assigned/cached and CT.gov/PubMed views emit coded metadata with zero prose")
+
+            # AQ20: concurrent Fetcher.fetch() serializes record.json safely with unique short_ids;
+            # plan_acquire_branches splits round-1 multi-class allowlists and merge_branch_outputs dedupes by sha256
+            from concurrent.futures import ThreadPoolExecutor
+            run5 = os.path.join(td, "run5")
+            os.makedirs(run5)
+            F5a = _mk_fetcher(run5)
+            F5b = _mk_fetcher(run5)
+            F5a.search("svc_data", "catalogue", {})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(F5a.fetch, "svc_data", "slice", {"code": "IND1", "mode": "csv"})
+                fut2 = pool.submit(F5b.fetch, "svc_lit", "search", {"q": "good lic"})
+                res5a, res5b = fut1.result(), fut2.result()
+            rec5 = _load_record(run5, 1, F5a.allowlist_sha)
+            # Duplicate sha256 test in merge_branch_outputs
+            fid_dup = "d" * 64
+            rec5["fetches"][fid_dup] = dict(rec5["fetches"][res5a["fetch_id"]], fetch_id=fid_dup, short_id="F99")
+            _save_record(run5, rec5)
+            merged5 = merge_branch_outputs([
+                {"keep": [res5a["fetch_id"]], "wanted_map": {res5a["fetch_id"]: ["population"]}},
+                {"keep": [fid_dup, res5b["fetch_id"]], "wanted_map": {fid_dup: ["burden"], res5b["fetch_id"]: ["trial_effect"]}},
+            ], run5)
+            real_al, _ = load_allowlist()
+            real_srcs = [
+                {"id": s["id"], "holds": s["holds"],
+                 "endpoints": {en: {"wanted_kinds": list(ep["wanted_kinds"]), "params": dict(ep["params"])}
+                               for en, ep in s["endpoints"].items()}}
+                for s in real_al["sources"] if s["status"] == "enabled" and not s["requires_key"]
+            ]
+            br_real = plan_acquire_branches(real_al["wanted_kinds"], real_srcs, round_n=1, remaining_usd=6.0)
+            br_low = plan_acquire_branches(real_al["wanted_kinds"], real_srcs, round_n=1, remaining_usd=3.0)
+            br_r2 = plan_acquire_branches(real_al["wanted_kinds"], real_srcs, round_n=2, remaining_usd=6.0)
+            ok(res5a["short_id"] != res5b["short_id"]
+               and res5a["fetch_id"] in rec5["fetches"] and res5b["fetch_id"] in rec5["fetches"]
+               and merged5["keep"] == [res5a["fetch_id"], res5b["fetch_id"]]
+               and merged5["wanted_map"][res5a["fetch_id"]] == ["population", "burden"]
+               and [b["id"] for b in br_real] == ["surveillance_demographics", "trials_literature"]
+               and len(br_low) == 1 and len(br_r2) == 1,
+               f"AQ20 concurrent fetches keep unique short_ids, merge dedupes sha256, and branch planner splits round-1 multi-class allowlists ({res5a['short_id']}, {res5b['short_id']}, {[b['id'] for b in br_real]})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
