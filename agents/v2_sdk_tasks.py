@@ -199,11 +199,14 @@ each from a source you have read in this session (a staged input under data/inpu
 card or priors and the studies they cite), with `where` naming the file you read it in and the table
 or page ("<path>: <table>"), or a web address the source itself gives; or `no_data` with the reason
 and the borrowing rule when you have no measurement. When public literature or trial records were
-acquired, `evidence/acquired_manifest.json` lists their exact paths: you may `Read` acquired
-literature/trial files directly (`.xml`/`.txt` under `data/inputs/acquired/`, and literature/trial
-`.json` under `data/inputs/acquired/ctgov/` or `data/inputs/acquired/europepmc/`), while tabular
-datasets are inspected through `data/inputs/acquired/_views/`; never `Glob` or `Grep` inside
-`data/inputs/acquired/`. Never cite a source you have not read, and never
+acquired, `evidence/acquired_manifest.json` lists their exact paths AND compact multi-line
+`evidence_view` excerpts (`data/inputs/acquired/_evidence_views/<id>.txt`, verbatim-preserving
+excerpts of ClinicalTrials.gov trial arms/results, Europe PMC abstracts, and PubMed XML abstracts
+that fit cleanly in `Read`): read those `evidence_view` files first; you may also `Read` raw
+acquired literature/trial files directly (`.xml`/`.txt` under `data/inputs/acquired/`, and
+literature/trial `.json` under `data/inputs/acquired/ctgov/` or `data/inputs/acquired/europepmc/`),
+while tabular datasets are inspected through `data/inputs/acquired/_views/`; never `Glob` or `Grep`
+inside `data/inputs/acquired/`. Never cite a source you have not read, and never
 guess a year, a sample size or a value: when you do not have them, write no_data. Write
 `comparison` (how the observations compare with model_value on the same estimand). Keep `chosen`
 unless the evidence says otherwise; a changed range needs a decision_test the spec runs that covers
@@ -282,12 +285,18 @@ the deliverable file the spec names, engine_choice.json, decision_spec.yaml, imp
 and the draft (manuscript.md) if it exists. Judge what code cannot: plausibility against the domain, whether the
 comparator and the objective match the question, hidden assumptions, overclaims. Write
 {file} in the critique-blockers schema: reviewer: {reviewer} (this literal value), round: {round}, verdict (PASS | REVISE),
-structural_mismatch {{detected: bool}}, carried_forward (round 1: []), blockers (ids {prefix}-NNN, this prefix;
+structural_mismatch ({{detected: false}} OR when detected is true: {{detected: true, description: "<why>", evidence_files: ["<path>"], fix_requires: "RETHINK"}} — all four keys required when detected is true), carried_forward (round 1: []), blockers (ids {prefix}-NNN, this prefix;
 each with id, severity ({severities}), category ({categories}), target_stage ({stages}),
 first_seen_round, claim, evidence, fix_requires (when the fix needs the signed decision_spec.yaml changed, start it
 with "Owner amendment:": the owner decides it, no task can), resolved (true/false), and done_when (required for
 HIGH and MEDIUM). Use only those values: the gate refuses any other. Quote any YAML scalar containing `: `
 (colon-space) or use a folded block scalar (`>-`) so the file parses cleanly.
+Severity calibration: raise HIGH (or structural_mismatch.detected: true) for genuine undeclared scientific,
+numerical, sign/unit, or accounting defects, code-vs-claim contradictions, or unacknowledged biases that invalidate
+the analysis. When a modeling scope limitation or evidence gap is ALREADY explicitly declared and signed in
+decision_spec.yaml (`principle_departures`, `engine_departures`) or `evidence/dossier_draft.json`, record it as
+MEDIUM (with done_when checking transparent disclosure in manuscript.md Limitations) rather than a HIGH
+"Owner amendment:" blocker unless the analysis hides or misrepresents that limitation.
 A blocker with resolved: true also needs resolved_in_round: {round} and resolved_evidence: "<where
 the fix is, file and section>"; keep its done_when (the harness re-runs the test and reopens the
 finding if it fails). From round 2, carried_forward has one mapping per blocker of the previous
@@ -638,6 +647,7 @@ class PathPolicy:
         acq_meta = os.path.join(root, "acquire")
         acq_data = os.path.join(root, "data", "inputs", "acquired")
         views_dir = os.path.join(acq_data, "_views")
+        ev_views_dir = os.path.join(acq_data, "_evidence_views")
         for s in ([target] if target else []) + filters:
             low = s.replace("\\", "/").lower()
             parts = [p for p in low.split("/") if p]
@@ -652,6 +662,8 @@ class PathPolicy:
                     and not os.path.islink(raw_target) and not cls.has_symlink_component(raw_target, run_dir)):
                 if os.path.isfile(base):
                     ext = os.path.splitext(base)[1].lower()
+                    if cls.within(base, ev_views_dir) and ext == ".txt":
+                        return None
                     if ext in (".xml", ".txt", ".json"):
                         try:
                             from agents import acquire as ACQ
