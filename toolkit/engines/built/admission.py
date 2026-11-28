@@ -1088,35 +1088,129 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         input_state[(ikind, iname)] = {"moved_bases": best_moved, "max_rel": max_rel, "moved_outputs": moved_outs_all}
         if ikind == "parameter" and (best_moved < need_moving or (iname not in reads_build_all and iname not in reads_outcomes_all)):
             fallback_items.append((iname, ikind, pts, base_pkgs))
+        elif ikind == "component" and best_moved < need_moving:
+            fallback_items.append((iname, ikind, pts, base_pkgs))
         elif ikind == "attribute" and best_moved == 0 and len(outputs_moved) < len(out_paths):
             fallback_items.append((iname, ikind, pts, base_pkgs))
 
-    # Pass 2 (lazy active-mode fallback): wake parameters/attributes gated by active intervention branches
-    if fallback_items and (all_single_active or multi_active):
+    # Pass 2 (lazy active-mode & gated-context fallback): wake inputs gated by active intervention branches,
+    # discrete/binary unit-attribute strata (e.g. seasonal/eligibility indicators), signed trial-mode parameter
+    # overrides (e.g. cohort_mode in request.trials), or discrete mode parameters.
+    if fallback_items:
+        # Collect discrete/binary unit-attribute gate values (2..4 distinct discrete values)
+        attr_gates: list[tuple[str, object]] = []
+        for aname, aspec in sorted(attr_specs.items()):
+            if aname in inert or not isinstance(aspec, Mapping):
+                continue
+            atype = str(aspec.get("type") or "").lower()
+            vals = aspec.get("values")
+            if isinstance(vals, list) and 2 <= len(vals) <= 4:
+                for v in vals:
+                    attr_gates.append((aname, v))
+            elif atype == "boolean":
+                attr_gates.extend([(aname, True), (aname, False)])
+
+        # Collect signed request.trials parameter/arm overrides (e.g. trial-emulation mode parameters)
+        trial_ctx: list[tuple[dict, dict]] = []
+        seen_tctx: set[tuple] = set()
+        for tr in (req.get("trials") or []):
+            if not isinstance(tr, Mapping):
+                continue
+            tset = tr.get("setting") or {}
+            tparams = {str(k): float(v) for k, v in (tset.get("params") or {}).items()
+                       if isinstance(v, (int, float)) and not isinstance(v, bool)} if isinstance(tset, Mapping) else {}
+            if not tparams:
+                continue
+            tpkg = dict(absent_pkg)
+            treat = ((tr.get("arms") or {}).get("treatment") if isinstance(tr.get("arms"), Mapping) else None)
+            if isinstance(treat, Mapping):
+                for ck, cv in treat.items():
+                    if ck in comp_specs:
+                        tpkg[ck] = cv
+            tk = (tuple(sorted(tparams.items())), _pkg_key(tpkg))
+            if tk not in seen_tctx:
+                seen_tctx.add(tk)
+                trial_ctx.append((tparams, tpkg))
+                if len(trial_ctx) >= 4:
+                    break
+
+        # Collect discrete mode parameters (2..4 explicit values, non-default values)
+        mode_params: list[tuple[str, float]] = []
+        for mp_name, mp_spec in sorted(param_specs.items()):
+            if mp_name in inert or not isinstance(mp_spec, Mapping):
+                continue
+            dom = mp_spec.get("domain") if isinstance(mp_spec.get("domain"), Mapping) else {}
+            mvals = dom.get("values")
+            if isinstance(mvals, list) and 2 <= len(mvals) <= 4:
+                def_v = mp_spec.get("value")
+                for mv in mvals:
+                    if isinstance(mv, (int, float)) and not isinstance(mv, bool) and (def_v is None or float(mv) != float(def_v)):
+                        mode_params.append((mp_name, float(mv)))
+
+        rep_pkg = multi_active[0] if multi_active else (all_single_active[0] if all_single_active else dict(absent_pkg))
         fb_cases: list[tuple[dict, UnitSpec, Package, Horizon, int]] = []
-        fb_plan: list[tuple[str, str, list, list[dict], int, int]] = []
+        fb_plan: list[tuple[str, str, list, list[tuple[dict, dict, dict]], int, int]] = []
         for iname, ikind, pts, tried_pkgs in fallback_items:
-            tried_keys = {_pkg_key(p) for p in tried_pkgs}
-            fb_pkgs = [p for p in _dedup_pkgs([dict(absent_pkg), *all_single_active, *multi_active], limit=len(tried_keys) + 8)
-                       if _pkg_key(p) not in tried_keys][:8]
-            if not fb_pkgs:
+            tried_keys = {((), (), _pkg_key(p)) for p in tried_pkgs}
+            ctxs: list[tuple[dict, dict, dict]] = []  # (prm_override, attr_override, pkg_map)
+            seen_ctx = set(tried_keys)
+
+            def _add_ctx(p_ov: dict, a_ov: dict, pk_ov: dict) -> None:
+                if len(ctxs) >= 16:
+                    return
+                ck = (tuple(sorted(p_ov.items())), tuple((k, repr(v)) for k, v in sorted(a_ov.items())), _pkg_key(pk_ov))
+                if ck not in seen_ctx:
+                    seen_ctx.add(ck)
+                    ctxs.append((dict(p_ov), dict(a_ov), dict(pk_ov)))
+
+            # 1. Active component packages (for parameters/attributes; existing lazy fallback)
+            if ikind != "component" and (all_single_active or multi_active):
+                for p in _dedup_pkgs([dict(absent_pkg), *all_single_active, *multi_active], limit=len(tried_pkgs) + 8):
+                    if len(ctxs) >= 8:
+                        break
+                    _add_ctx({}, {}, p)
+
+            # 2. Discrete/binary unit-attribute gates (e.g. stratum or eligibility flags)
+            gate_pkg = dict(absent_pkg) if ikind == "component" else (
+                tried_pkgs[0] if tried_pkgs and _pkg_key(tried_pkgs[0]) != _pkg_key(absent_pkg) else rep_pkg
+            )
+            for aname, aval in attr_gates:
+                if ikind == "attribute" and aname == iname:
+                    continue
+                _add_ctx({}, {aname: aval}, gate_pkg)
+                if len(ctxs) >= 12:
+                    break
+
+            # 3. Signed trial parameter contexts (e.g. trial-emulation mode flags) & discrete mode parameters
+            for tparams, tpkg in trial_ctx:
+                tp_clean = {k: v for k, v in tparams.items() if not (ikind == "parameter" and k == iname)}
+                if tp_clean:
+                    _add_ctx(tp_clean, {}, dict(absent_pkg) if ikind == "component" else tpkg)
+            for mp_name, mp_val in mode_params:
+                if ikind == "parameter" and mp_name == iname:
+                    continue
+                _add_ctx({mp_name: mp_val}, {}, dict(absent_pkg) if ikind == "component" else rep_pkg)
+
+            if not ctxs:
                 continue
             st_idx = len(fb_cases)
-            for base_pkg in fb_pkgs:
+            for p_ov, a_ov, base_pkg in ctxs:
                 for bi, bu in enumerate(base_units):
+                    u_base = UnitSpec(f"a6fb_{bi}", dict(bu.attributes, **a_ov)) if a_ov else bu
                     for pt in pts:
-                        prm = {iname: float(pt)} if ikind == "parameter" else {}
-                        u_use = UnitSpec(f"a6fb_{bi}", dict(bu.attributes, **{iname: pt})) if ikind == "attribute" else bu
+                        prm = dict(p_ov, **{iname: float(pt)}) if ikind == "parameter" else dict(p_ov)
+                        pk_map = dict(base_pkg, **{iname: pt}) if ikind == "component" else dict(base_pkg)
+                        u_use = UnitSpec(f"a6fb_{bi}", dict(u_base.attributes, **{iname: pt})) if ikind == "attribute" else u_base
                         for s in seeds:
-                            fb_cases.append((prm, u_use, Package(f"pfb_{bi}", dict(base_pkg)), hor, s))
-            fb_plan.append((iname, ikind, pts, fb_pkgs, st_idx, len(fb_cases)))
+                            fb_cases.append((prm, u_use, Package(f"pfb_{bi}", pk_map), hor, s))
+            fb_plan.append((iname, ikind, pts, ctxs, st_idx, len(fb_cases)))
         if fb_cases:
             fb_outs = _run_chunked(fb_cases)
-            for iname, ikind, pts, fb_pkgs, st_idx, en_idx in fb_plan:
+            for iname, ikind, pts, ctxs, st_idx, en_idx in fb_plan:
                 in_outs = fb_outs[st_idx:en_idx]
                 stride = len(base_units) * len(pts) * n_seeds
                 st_rec = input_state[(ikind, iname)]
-                for mi in range(len(fb_pkgs)):
+                for mi in range(len(ctxs)):
                     mb, mrel, mouts = _eval_mode(in_outs[mi * stride:(mi + 1) * stride], len(pts))
                     st_rec["moved_bases"] = max(st_rec["moved_bases"], mb)
                     st_rec["max_rel"] = max(st_rec["max_rel"], mrel)
@@ -2175,6 +2269,83 @@ def _self_test() -> int:
        and any("n_groups" in p and "dead parameter" in p for p in a6_sg_dead["problems"]),
        f"BE_A6_SINGLETON_PARAM read singleton param passes A6 while unread fails as dead "
        f"(read={a6_sg_read['status']}, dead={a6_sg_dead['status']}, probs={a6_sg_dead['problems'][:1]})")
+
+    # BE_A6_GATED_CONTEXT: inputs gated by discrete unit-attribute strata (e.g. stratum_flag=1) or signed
+    # trial-mode parameter overrides (e.g. mode_flag=2) pass A6 via Pass 2 fallback while dead params still fail.
+    b_gc = {
+        "id": "stub_gc", "kind": "closed_form",
+        "request": {
+            "components": {"intervene": {"values": [0, 1], "absent": 0}},
+            "unit_attributes": {
+                "base_rate": {"type": "continuous", "range": [0.1, 0.5]},
+                "stratum_flag": {"type": "discrete", "values": [0, 1]},
+            },
+            "outputs": {"per_capita": ["y"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [
+                {"name": "mode_flag", "kind": "fixed", "value": 1, "domain": {"type": "integer", "values": [1, 2]}, "source": "t"},
+                {"name": "mode2_rate", "kind": "fixed", "value": 0.3, "lo": 0.1, "hi": 0.9, "source": "t"},
+                {"name": "stratum_mult", "kind": "fixed", "value": 0.5, "lo": 0.1, "hi": 0.9, "source": "t"},
+                {"name": "dead_p", "kind": "fixed", "value": 0.4, "lo": 0.1, "hi": 0.9, "source": "t"},
+            ],
+            "trials": [{
+                "id": "T_MODE2",
+                "component": "intervene",
+                "setting": {"unit": {"base_rate": 0.2, "stratum_flag": 1}, "params": {"mode_flag": 2}},
+                "arms": {"control": {"intervene": 0}, "treatment": {"intervene": 1}},
+            }],
+            "stochastic": False,
+        },
+    }
+
+    class _GatedCtxStub:
+        kind = "closed_form"
+
+        def __init__(self, include_dead: bool):
+            self._include_dead = include_dead
+
+        def run_many(self, cases):
+            out = []
+            for prm, u, pk, _h, _s in cases:
+                r = float(u.attributes["base_rate"])
+                sf = int(u.attributes["stratum_flag"])
+                act = int(pk.components.get("intervene", 0))
+                mf = int(round(float(prm.get("mode_flag", 1))))
+                reads = ["mode_flag"]
+                if mf == 2:
+                    reads.append("mode2_rate")
+                    r = r * (0.5 + float(prm.get("mode2_rate", 0.3)))
+                if sf == 1 and act == 1:
+                    reads.append("stratum_mult")
+                    r = r * (1.0 - 0.6 * float(prm.get("stratum_mult", 0.5)))
+                if not self._include_dead:
+                    reads.append("dead_p")
+                    r = r * (0.8 + 0.4 * float(prm.get("dead_p", 0.4)))
+                out.append(Outcomes({"y": {"g0": r}}, {}, {},
+                                    meta={"age_shares": {"g0": 1.0}, "param_reads": {"build": reads, "read_outcomes": []}}))
+            return out
+
+    # Use a spec with real units all having stratum_flag=0 so Pass 1 never sees stratum_flag=1 naturally
+    sp_gc = {
+        "decision_units": {
+            "id": "id",
+            "units_inline": [
+                {"id": "u1", "base_rate": 0.2, "stratum_flag": 0},
+                {"id": "u2", "base_rate": 0.3, "stratum_flag": 0},
+                {"id": "u3", "base_rate": 0.4, "stratum_flag": 0},
+            ],
+            "engine_attributes": {
+                "base_rate": {"column": "base_rate"},
+                "stratum_flag": {"column": "stratum_flag"},
+            },
+        }
+    }
+    a6_gc_ok = check_a6(_GatedCtxStub(False), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd)
+    a6_gc_dead = check_a6(_GatedCtxStub(True), b_gc, sp_gc, np.random.default_rng(6), n_bases=3, min_moving=2, th=th_cd)
+    ok(a6_gc_ok["status"] == "pass" and a6_gc_dead["status"] == "fail"
+       and any("dead_p" in p for p in a6_gc_dead["problems"]),
+       f"BE_A6_GATED_CONTEXT stratum-gated component/param and trial-mode param pass A6 while dead_p fails "
+       f"(ok={a6_gc_ok['status']}, dead={a6_gc_dead['status']}, probs={a6_gc_dead['problems'][:2]})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

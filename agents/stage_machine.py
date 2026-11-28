@@ -159,7 +159,7 @@ class AwaitingBudget(Exception):
     """Raised by Machine._task when the next paid task's allowance is below MIN_TASK_ALLOWANCE_USD; step() pauses."""
 
 
-MAX_SPEC_TRIES = 3
+MAX_SPEC_TRIES = 5
 MAX_SCHEMA_REPAIRS = 2
 MAX_CALIBRATION_REFUSALS = 2  # a refused calibration goes back to SPEC at most this often, then the run ends run_failed
 CALIBRATION_REFUSED = "calibration_refused"      # its findings-ledger kind and id
@@ -2264,6 +2264,23 @@ class Machine(EngineBuildMixin):
     def _finish(self) -> None:
         self._reveal_hidden_seed()
         self._write_meta(drop=("paused_state", "paused_why"), status=self.st.status, finished=_now())
+
+
+def validate_spec_draft(run_dir: str, *, backend=None) -> list[str]:
+    """Run `Machine._spec_checks` on `run_dir` without settling journals or mutating `run_state.json`
+    (used by `mcp__spec__validate` while `draft_spec` is live)."""
+    rd = os.path.abspath(run_dir)
+    st = load_state(rd)
+    if st is None:
+        st = RunState(question="", derived_inputs=True, derive_unsandboxed=False, signoff="owner")
+    m = object.__new__(Machine)
+    m.run_dir = rd
+    m.tasks = StubTasks()
+    m.backend = backend or AB.backend()
+    m.log = lambda *_: None
+    m.cross = False
+    m.st = st
+    return m._spec_checks(rd)
 
 
 # ------------------------------------------------------------------ helpers

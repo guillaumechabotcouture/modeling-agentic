@@ -68,6 +68,7 @@ ALLOWED_TYPES_V1 = frozenset({
 })
 TABULAR_TYPES = frozenset({"text/csv", "application/json"})
 TEXT_TYPES = frozenset({"application/xml", "text/xml", "text/plain"})
+LITERATURE_JSON_SOURCES = frozenset({"ctgov", "pubmed", "europepmc"})
 EXT_FOR_TYPE = {
     "text/csv": "csv",
     "application/json": "json",
@@ -431,8 +432,73 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
                              "non_empty": len(vals)})
         view["row_count"] = len(records)
         view["columns"] = cols
+        # Strictly coded/numeric trial-registry summary (ZERO free-text prose; preserves S_ACQ_NOPROSE)
+        if source_id == "ctgov" or (isinstance(parsed, Mapping) and "protocolSection" in parsed):
+            nct_re = re.compile(r"^NCT[0-9]{8}$")
+            studies = records if (isinstance(parsed, Mapping) and isinstance(parsed.get("studies"), list)) else [parsed]
+            nct_ids: list[str] = []
+            has_results_n = 0
+            arms_total = 0
+            outcomes_total = 0
+            for st in studies[:50]:
+                if not isinstance(st, Mapping):
+                    continue
+                ps = st.get("protocolSection") if isinstance(st.get("protocolSection"), Mapping) else {}
+                ident = ps.get("identificationModule") if isinstance(ps.get("identificationModule"), Mapping) else {}
+                nid = str(ident.get("nctId") or "").strip()
+                if nct_re.fullmatch(nid) and nid not in nct_ids:
+                    nct_ids.append(nid)
+                if st.get("hasResults") is True or isinstance(st.get("resultsSection"), Mapping):
+                    has_results_n += 1
+                arms = (ps.get("armsInterventionsModule") or {}).get("armGroups") if isinstance(ps.get("armsInterventionsModule"), Mapping) else None
+                if isinstance(arms, list):
+                    arms_total += len(arms)
+                rs = st.get("resultsSection") if isinstance(st.get("resultsSection"), Mapping) else {}
+                om = (rs.get("outcomeMeasuresModule") or {}).get("outcomeMeasures") if isinstance(rs.get("outcomeMeasuresModule"), Mapping) else None
+                if isinstance(om, list):
+                    outcomes_total += len(om)
+            view["trial_summary"] = {
+                "study_count": len(studies),
+                "nct_ids": nct_ids[:30],
+                "studies_with_results": has_results_n,
+                "arms_count": arms_total,
+                "outcome_measures_count": outcomes_total,
+            }
     else:
         view["kind"] = "literature_text"
+        # Strictly coded/numeric XML bibliographic index (digits/DOIs/years only; ZERO free-text prose)
+        if ct in ("application/xml", "text/xml"):
+            ok_x, root_x, _ = validate_and_parse(raw, ct)
+            if ok_x and isinstance(root_x, _ET.Element):
+                pmid_re = re.compile(r"^[0-9]{4,12}$")
+                doi_re = re.compile(r"^10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]{1,120}$")
+                yr_re = re.compile(r"^(19[5-9][0-9]|20[0-3][0-9])$")
+                pmids: list[str] = []
+                dois: list[str] = []
+                years: list[int] = []
+                arts = list(root_x.findall(".//PubmedArticle")) or list(root_x.findall(".//article")) or [root_x]
+                for el in root_x.iter():
+                    tag = el.tag.split("}")[-1].lower()
+                    txt = (el.text or "").strip()
+                    if not txt:
+                        continue
+                    if tag == "pmid" and pmid_re.fullmatch(txt) and txt not in pmids:
+                        pmids.append(txt)
+                    elif (tag == "articleid" and (el.attrib.get("IdType") or "").lower() == "doi") or (
+                        tag == "article-id" and (el.attrib.get("pub-id-type") or "").lower() == "doi"
+                    ):
+                        if doi_re.fullmatch(txt) and txt not in dois:
+                            dois.append(txt)
+                    elif tag == "year" and yr_re.fullmatch(txt):
+                        yi = int(txt)
+                        if yi not in years:
+                            years.append(yi)
+                view["literature_index"] = {
+                    "article_count": len(arts),
+                    "pmids": pmids[:30],
+                    "dois": dois[:30],
+                    "years": sorted(years)[:30],
+                }
     return view
 
 
@@ -767,6 +833,18 @@ class Fetcher:
         b = sum(int(r.get("bytes") or 0) for r in self.record["fetches"].values() if r.get("status") == "ok")
         return n, b
 
+    def _short_id_for(self, digest: str) -> str:
+        """Assign or reuse a short sequential handle (`F01`, `F02`, ...) for a recorded fetch."""
+        fetches = self.record.setdefault("fetches", {})
+        cur = fetches.get(digest)
+        if isinstance(cur, Mapping) and isinstance(cur.get("short_id"), str) and cur["short_id"]:
+            return cur["short_id"]
+        used = {str(r.get("short_id") or "").upper() for r in fetches.values() if isinstance(r, Mapping)}
+        seq = len(fetches) + 1
+        while f"F{seq:02d}" in used:
+            seq += 1
+        return f"F{seq:02d}"
+
     def fetch(
         self,
         source_id: str,
@@ -796,6 +874,10 @@ class Fetcher:
         # Idempotent resume: return stored result without re-fetching (AQ14)
         prev = self.record["fetches"].get(digest)
         if prev and prev.get("status") == "ok":
+            sid = self._short_id_for(digest)
+            if prev.get("short_id") != sid:
+                prev["short_id"] = sid
+                _save_record(self.run_dir, self.record)
             q_rel = prev.get("quarantine_rel")
             p_rel = prev.get("promoted_rel")
             for cand in (q_rel, p_rel):
@@ -805,12 +887,13 @@ class Fetcher:
                         if hashlib.sha256(raw_old).hexdigest() == prev["sha256"]:
                             return {
                                 "fetch_id": digest,
+                                "short_id": sid,
                                 "cached": True,
                                 "status": "ok",
                                 "bytes": prev["bytes"],
                                 "sha256": prev["sha256"],
                                 "content_type": prev["content_type"],
-                                "preview": f"<fetched source={source_id} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
+                                "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
                             }
                     except FileNotFoundError:
                         continue
@@ -835,9 +918,11 @@ class Fetcher:
         dfd_q = SIO.dir_fd_nofollow(self.run_dir, QUARANTINE_DIR.split("/"), create=True)
         os.close(dfd_q)
 
+        short_id = self._short_id_for(digest)
         # Record intent (`started`) before network call (AQ14)
         self.record["fetches"][digest] = {
             "fetch_id": digest,
+            "short_id": short_id,
             "source_id": source_id,
             "endpoint": endpoint,
             "params": dict(clean_params),
@@ -948,12 +1033,13 @@ class Fetcher:
         _save_record(self.run_dir, self.record)
         return {
             "fetch_id": digest,
+            "short_id": short_id,
             "cached": False,
             "status": "ok",
             "bytes": total,
             "sha256": sha_hex,
             "content_type": ct_hdr,
-            "preview": f"<fetched source={source_id} id={digest}>\n{sanitize_preview(bytes(preview_buf))}\n</fetched>",
+            "preview": f"<fetched source={source_id} short_id={short_id} id={digest}>\n{sanitize_preview(bytes(preview_buf))}\n</fetched>",
         }
 
     def search(self, source_id: str, endpoint: str, params: Mapping | None = None, *, wanted: list[str] | None = None) -> dict:
@@ -1951,6 +2037,55 @@ def _self_test() -> int:
                 aq17 = True
             ok(aq17 and os.listdir(scratch) == ["keep.txt"],
                "AQ17 symlinked acquire/quarantine refused with zero writes/deletes outside run")
+
+            # AQ19: short_id assignment/caching + strictly coded CT.gov JSON & PubMed XML schema views (zero prose)
+            aq19_sids = (
+                bool(r2a.get("short_id"))
+                and r2a["short_id"].startswith("F")
+                and r2b.get("short_id") == r2a["short_id"]
+                and f"short_id={r2a['short_id']}" in str(r2a.get("preview") or "")
+                and f"short_id={r2b['short_id']}" in str(r2b.get("preview") or "")
+                and r2c.get("short_id") != r2a["short_id"]
+            )
+            ct_prose = "PROSE_CTGOV_991_DO_NOT_LEAK"
+            ct_raw = json.dumps({
+                "studies": [{
+                    "protocolSection": {
+                        "identificationModule": {"nctId": "NCT01234567", "briefTitle": ct_prose},
+                        "armsInterventionsModule": {"armGroups": [{"label": ct_prose}, {"label": "Ctrl"}]},
+                    },
+                    "resultsSection": {
+                        "outcomeMeasuresModule": {"outcomeMeasures": [{"title": ct_prose}]},
+                    },
+                    "hasResults": True,
+                }]
+            }).encode("utf-8")
+            ct_view = build_schema_view(ct_raw, "application/json", "a" * 64, "ctgov", "studies")
+            ct_view_s = json.dumps(ct_view)
+            xml_prose = "PROSE_XML_882_DO_NOT_LEAK"
+            pm_raw = (
+                f"<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+                f"<PMID>38123456</PMID><Article><ArticleTitle>{xml_prose}</ArticleTitle>"
+                f"<Journal><JournalIssue><PubDate><Year>2024</Year></PubDate></JournalIssue></Journal>"
+                f"<Abstract><AbstractText>{xml_prose}</AbstractText></Abstract></Article>"
+                f"</MedlineCitation><PubmedData><ArticleIdList>"
+                f"<ArticleId IdType='doi'>10.1056/NEJMoa1234567</ArticleId>"
+                f"</ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"
+            ).encode("utf-8")
+            pm_view = build_schema_view(pm_raw, "application/xml", "b" * 64, "pubmed", "efetch")
+            pm_view_s = json.dumps(pm_view)
+            ok(aq19_sids
+               and ct_view.get("trial_summary") == {
+                   "study_count": 1, "nct_ids": ["NCT01234567"],
+                   "studies_with_results": 1, "arms_count": 2, "outcome_measures_count": 1,
+               }
+               and ct_prose not in ct_view_s
+               and pm_view.get("literature_index") == {
+                   "article_count": 1, "pmids": ["38123456"],
+                   "dois": ["10.1056/NEJMoa1234567"], "years": [2024],
+               }
+               and xml_prose not in pm_view_s,
+               "AQ19 short_id assigned/cached and CT.gov/PubMed views emit coded metadata with zero prose")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
