@@ -26,6 +26,8 @@ TOOLS = ["Read", "Glob", "Grep", "Write", "Edit"]
 ACQUIRE_TOOLS = ["Read", "Glob", "Grep"]
 ENGINE_MCP_TOOLS = ("mcp__engine__try", "mcp__engine__run")
 ACQUIRE_MCP_TOOLS = ("mcp__acquire__list_sources", "mcp__acquire__search", "mcp__acquire__fetch")
+SPEC_MCP_TOOLS = ("mcp__spec__validate",)
+MAX_SPEC_VALIDATE_CALLS = 12
 OUT = "_task_output.json"
 # baseline hb1: 4 of 10 runs lost a SPEC try to the 30-turn cap (the draft reads inputs, writes derivations and
 # iterates); the spec draft gets its own cap, still bounded by the call's dollar allowance.
@@ -99,8 +101,9 @@ Rules:
 - Select only concise, relevant slices that directly serve the `wanted` kinds (population, burden,
   coverage, trial_effect, context).
 When finished, return ONLY a JSON object (no prose outside JSON; or `{out}` when applicable) with the
-exact schema `{{"keep": ["<fetch_id>", ...], "wanted_map": {{"<fetch_id>": ["<wanted_kind>", ...]}}}}`,
-listing only fetch ids returned by the fetch tool in this session, then stop.""",
+exact schema `{{"keep": ["<short_id>", ...], "wanted_map": {{"<short_id>": ["<wanted_kind>", ...]}}}}`,
+preferring the short handle (`short_id`, e.g. `F01`, `F02`) returned by each fetch/search call in this
+session (full 64-char `fetch_id` is also accepted; never use `sha256`), then stop.""",
     "draft_spec": COMMON + """
 
 Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with the
@@ -170,7 +173,10 @@ transmissibility could move an output, vary `dynamics.generation_interval.scale_
 alternative `dynamics.transmissibility` structures (`{{pool: [constant, {{knots: [...], priors: {{...}}}}],
 weighting}}`) and list `generation_interval` / `transmissibility_structure` in `uncertainty.sources`;
 otherwise list any held-fixed structural kind in `uncertainty.excluded` with a reason so the interval
-states what it omits. Output:
+states what it omits. Before writing {out}, call `mcp__spec__validate` to run the harness's full
+pre-sign check suite (sandboxed derivations, cited inputs, schema, preconditions, geometry, signed
+config, and evidence assessment) on your draft; fix every reported problem and re-call
+`mcp__spec__validate` until it returns `ok: true`. Output:
 decision_spec.yaml, analysis_settings.yaml, data/derivations.yaml, the scripts, and {out} =
 {{"ok": true, "notes": "..."}}.""",
     "draft_evidence": COMMON + """
@@ -185,7 +191,12 @@ scaffold". Keep model_value and model_source. For each input write the evidence:
 each from a source you have read in this session (a staged input under data/inputs/, the engine's
 card or priors and the studies they cite), with `where` naming the file you read it in and the table
 or page ("<path>: <table>"), or a web address the source itself gives; or `no_data` with the reason
-and the borrowing rule when you have no measurement. Never cite a source you have not read, and never
+and the borrowing rule when you have no measurement. When public literature or trial records were
+acquired, `evidence/acquired_manifest.json` lists their exact paths: you may `Read` acquired
+literature/trial files directly (`.xml`/`.txt` under `data/inputs/acquired/`, and literature/trial
+`.json` under `data/inputs/acquired/ctgov/` or `data/inputs/acquired/europepmc/`), while tabular
+datasets are inspected through `data/inputs/acquired/_views/`; never `Glob` or `Grep` inside
+`data/inputs/acquired/`. Never cite a source you have not read, and never
 guess a year, a sample size or a value: when you do not have them, write no_data. Write
 `comparison` (how the observations compare with model_value on the same estimand). Keep `chosen`
 unless the evidence says otherwise; a changed range needs a decision_test the spec runs that covers
@@ -625,17 +636,24 @@ class PathPolicy:
         if tool in ("Grep", "Glob") and os.path.lexists(acq_meta) and cls.within(acq_meta, base):
             return f"{kind}: {tool} from {base} would reach acquire/"
         if cls.within(base, acq_data) and not cls.within(base, views_dir):
-            if kind == "draft_evidence" and tool == "Read" and target and not os.path.islink(raw_target):
+            if (kind == "draft_evidence" and tool == "Read" and target
+                    and not os.path.islink(raw_target) and not cls.has_symlink_component(raw_target, run_dir)):
                 if os.path.isfile(base):
                     ext = os.path.splitext(base)[1].lower()
-                    if ext in (".xml", ".txt"):
+                    if ext in (".xml", ".txt", ".json"):
                         try:
                             from agents import acquire as ACQ
                             rel = os.path.relpath(base, root).replace(os.sep, "/")
                             prov = ACQ._load_provenance(run_dir)
                             ent = (prov.get("inputs") or {}).get(rel)
-                            if not isinstance(ent, dict) or ent.get("content_type") in ACQ.TEXT_TYPES:
-                                return None
+                            if ext in (".xml", ".txt"):
+                                if not isinstance(ent, dict) or ent.get("content_type") in ACQ.TEXT_TYPES:
+                                    return None
+                            elif ext == ".json":
+                                if (isinstance(ent, dict)
+                                        and ent.get("content_type") == "application/json"
+                                        and ent.get("source_id") in ACQ.LITERATURE_JSON_SOURCES):
+                                    return None
                         except Exception:  # noqa: BLE001 -- fail closed on unreadable provenance
                             return f"{kind}: could not verify acquired file type for {base}"
                 return (f"{kind}: raw acquired tabular/non-text file is not readable; use "
@@ -859,39 +877,84 @@ def _extract_json_from_text(text: str):
 
 def _sanitize_acquire_output(output, run_dir: str) -> tuple[dict | None, str | None]:
     """Validate and strip `acquire` task output (§3.1, S_ACQ_RESULT, S_ACQ_NOPROSE):
-    keeps ONLY `keep` (list of ok fetch ids from `acquire/record.json`) and `wanted_map`
-    (dict of kept fetch id -> list of sanitized wanted kinds). Drops every other key including `notes`."""
+    keeps ONLY `keep` (list of canonical ok fetch ids from `acquire/record.json`) and `wanted_map`
+    (dict of kept fetch id -> list of sanitized wanted kinds). Accepts exact `fetch_id`, `short_id`
+    (e.g. `F01`, case-insensitive), unambiguous >=8-char hex prefix of an ok `fetch_id`, or
+    unambiguous exact `sha256` of an ok fetch; fails closed on unrecorded/non-ok/ambiguous ids.
+    Drops every other key including `notes`."""
     from agents import acquire as ACQ
     if not isinstance(output, dict):
         return None, "acquire output must be a JSON object with keys 'keep' and 'wanted_map'"
     raw_keep = output.get("keep")
     if not isinstance(raw_keep, list) or not all(isinstance(x, str) and x.strip() for x in raw_keep):
         return None, "acquire output 'keep' must be a list of fetch id strings"
-    keep = list(dict.fromkeys(x.strip() for x in raw_keep))
-    fetches: dict = {}
-    if keep:
+    raw_tokens = list(dict.fromkeys(x.strip() for x in raw_keep))
+    ok_fetches: dict[str, dict] = {}
+    by_short: dict[str, list[str]] = {}
+    by_sha: dict[str, list[str]] = {}
+    if raw_tokens:
         try:
             raw_rec, _ = _sio().read_nofollow(run_dir, ACQ.RECORD_REL)
             rec = json.loads(raw_rec.decode("utf-8"))
             fetches = rec.get("fetches") if isinstance(rec, dict) and isinstance(rec.get("fetches"), dict) else {}
         except Exception:  # noqa: BLE001 -- fail closed when record is absent/invalid
             return None, f"acquire_unrecorded: {ACQ.RECORD_REL} is missing or unreadable"
-        for fid in keep:
-            ent = fetches.get(fid)
-            if not isinstance(ent, dict) or ent.get("status") != "ok":
-                return None, f"acquire_unrecorded: fetch id {fid!r} was not issued as ok in this run"
+        for fid, ent in fetches.items():
+            if isinstance(ent, dict) and ent.get("status") == "ok":
+                ok_fetches[fid] = ent
+                sid = str(ent.get("short_id") or "").strip().upper()
+                if sid:
+                    by_short.setdefault(sid, []).append(fid)
+                sha = str(ent.get("sha256") or "").strip().lower()
+                if len(sha) == 64:
+                    by_sha.setdefault(sha, []).append(fid)
+
+    def _resolve(tok: str) -> tuple[str | None, str | None]:
+        t = tok.strip()
+        if not t:
+            return None, "acquire_unrecorded: empty fetch id"
+        if t in ok_fetches:
+            return t, None
+        tl = t.lower()
+        if tl in ok_fetches:
+            return tl, None
+        tu = t.upper()
+        if tu in by_short:
+            if len(by_short[tu]) == 1:
+                return by_short[tu][0], None
+            return None, f"acquire_unrecorded: short id {t!r} is ambiguous"
+        if len(t) >= 8 and re.fullmatch(r"[0-9a-fA-F]{8,64}", t):
+            pref = [fid for fid in ok_fetches if fid.lower().startswith(tl)]
+            if len(pref) == 1:
+                return pref[0], None
+            if len(pref) > 1:
+                return None, f"acquire_unrecorded: fetch id prefix {t!r} is ambiguous"
+        if len(t) == 64 and tl in by_sha:
+            if len(by_sha[tl]) == 1:
+                return by_sha[tl][0], None
+            return None, f"acquire_unrecorded: sha256 {t!r} matches multiple fetches"
+        return None, f"acquire_unrecorded: fetch id {t!r} was not issued as ok in this run"
+
+    keep: list[str] = []
+    for tok in raw_tokens:
+        fid, err = _resolve(tok)
+        if err is not None:
+            return None, err
+        if fid not in keep:
+            keep.append(fid)
     raw_wm = output.get("wanted_map")
     if raw_wm is not None and not isinstance(raw_wm, dict):
         return None, "acquire output 'wanted_map' must be a mapping"
     keep_set = set(keep)
     wanted_map: dict[str, list[str]] = {}
-    for fid, kinds in (raw_wm or {}).items():
-        sfid = str(fid).strip()
-        if sfid not in keep_set:
+    for fid_raw, kinds in (raw_wm or {}).items():
+        cfid, err = _resolve(str(fid_raw))
+        if err is not None or cfid not in keep_set:
             continue
         if isinstance(kinds, list):
             clean_k = [ACQ.sanitize_label(str(k), max_len=32, fallback="") for k in kinds if isinstance(k, str)]
-            wanted_map[sfid] = [k for k in dict.fromkeys(clean_k) if k]
+            merged = list(dict.fromkeys((wanted_map.get(cfid) or []) + [k for k in clean_k if k]))
+            wanted_map[cfid] = merged
     return {"keep": keep, "wanted_map": wanted_map}, None
 
 
@@ -979,6 +1042,57 @@ def _make_engine_mcp_server(run_dir: str, *, unsandboxed_ok: bool = False):
     return create_sdk_mcp_server(name="engine", version="1.0.0", tools=[_try_fn, _run_fn])
 
 
+def _run_spec_validate(run_dir: str, calls: dict) -> dict:
+    """Bounded helper backing `mcp__spec__validate` (enforces call cap and <=8KB payload)."""
+    from agents import stage_machine as SM
+    if calls["n"] >= MAX_SPEC_VALIDATE_CALLS:
+        return {
+            "ok": False,
+            "count": 1,
+            "problems": [f"validation call limit ({MAX_SPEC_VALIDATE_CALLS}) reached in this session"],
+            "truncated": False,
+            "remaining_calls": 0,
+        }
+    calls["n"] += 1
+    try:
+        probs = [str(p) for p in (SM.validate_spec_draft(run_dir) or [])]
+    except Exception as e:  # noqa: BLE001 -- structured error back to drafter
+        probs = [f"validation error: {type(e).__name__}: {e}"]
+    capped = [p[:400] for p in probs[:40]]
+    payload = {
+        "ok": not probs,
+        "count": len(probs),
+        "problems": capped,
+        "truncated": len(probs) > len(capped),
+        "remaining_calls": MAX_SPEC_VALIDATE_CALLS - calls["n"],
+    }
+    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
+        capped.pop()
+        payload["problems"] = capped
+        payload["truncated"] = True
+    return payload
+
+
+def _make_spec_mcp_server(run_dir: str):
+    """In-process MCP server exposing `mcp__spec__validate` ONLY for `draft_spec`."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(
+        "validate",
+        "Run the harness pre-sign check suite on the current draft (sandboxed derivations, cited inputs, "
+        "schema, preconditions, geometry, signed config, evidence assessment) without advancing the run. "
+        "Returns {ok, count, problems, remaining_calls}.",
+        {"type": "object", "properties": {}},
+    )
+    async def _validate_fn(_args):
+        payload = _run_spec_validate(run_dir, calls)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
+
+    return create_sdk_mcp_server(name="spec", version="1.0.0", tools=[_validate_fn])
+
+
 class SdkTasks:
     """Each call's dollar cap is the allowance the machine sets just before it (set_allowance: the
     run's remaining budget less the write-up reserve, at most the task cap). Spend is charged
@@ -1058,6 +1172,8 @@ class SdkTasks:
                 return enforcement.deny_output(f"{kind}: {name} is available only to build_engine")
             if isinstance(name, str) and name.startswith("mcp__acquire__") and kind != "acquire":
                 return enforcement.deny_output(f"{kind}: {name} is available only to acquire")
+            if isinstance(name, str) and name.startswith("mcp__spec__") and kind != "draft_spec":
+                return enforcement.deny_output(f"{kind}: {name} is available only to draft_spec")
             if name not in allowed_tool_set:
                 # Fail closed (main #97): no shell, so no full pipeline build and no background call.
                 return enforcement.deny_output(f"{kind}: {name} is not one of this task's tools ({', '.join(allowed_tool_list)})")
@@ -1194,10 +1310,12 @@ class SdkTasks:
         )
         p = f"Question:\n{question}\n" + _staged_list(run_dir) + acq_note + (
             f"\nThe last draft failed validation:\n- " + "\n- ".join(feedback) if feedback else "")
+        srv = _make_spec_mcp_server(self.run_dir)
         return self._session("draft_spec", PROMPTS["draft_spec"].format(
             settings=_settings_text(), skill=os.path.join(R, ".claude", "skills", "decision-spec", "SKILL.md"),
             schema=os.path.join(R, "toolkit", "spec", "schema.py"), example=os.path.join(R, "spike", "decision_spec.v2.yaml"),
-            repo=R, out=OUT), p, OWNS["draft_spec"])
+            repo=R, out=OUT), p, OWNS["draft_spec"],
+            mcp_servers={"spec": srv}, extra_tools=list(SPEC_MCP_TOOLS), stage="SPEC")
 
     def draft_evidence(self, run_dir, rel, required, feedback):
         """v2 autonomy 1B-ii (D1): fill the evidence of the dossier the harness scaffolded. The task owns that one
@@ -1700,7 +1818,7 @@ def _self_test() -> int:
                               "data/inputs/data/evals/q/sero.csv": {"source": "data/evals/q/sero.csv"}}},
                   open(os.path.join(sd, "data", "inputs_provenance.json"), "w"))
 
-        def sd_session(self_, kind, system, prompt, owns, model=None):
+        def sd_session(self_, kind, system, prompt, owns, model=None, **kw):
             where["draft_msg"] = prompt
             return TaskResult(True, {"ok": True}, 0.0, "fake")
         SdkTasks._session = sd_session
@@ -2039,6 +2157,115 @@ def _self_test() -> int:
                and any("acquired_manifest.json" in prm for k, _s, prm in captured if k == "draft_spec")
                and any("ValueError" in s and "bad.py:5" in s for s in fb_strs),
                f"S_ACQ_NOPROSE planted marker absent from prompts, views, manifest, notes, and failing derivation feedback")
+
+            # S_ACQ_SHORTID: _sanitize_acquire_output resolves short_id (case-insensitive), unique >=8-char hex
+            # prefix, and exact sha256 to canonical 64-hex fetch_id; refuses ambiguous prefix, non-ok, and unknown
+            sid_d = os.path.join(ad, "s_shortid")
+            os.makedirs(os.path.join(sid_d, "acquire"), exist_ok=True)
+            fid1 = "1234abcd" + "1" * 56
+            fid2 = "1234abce" + "2" * 56
+            fid3 = "9999dead" + "3" * 56
+            sha1 = "aa" * 32
+            sha2 = "bb" * 32
+            json.dump({"allowlist_version": 1, "allowlist_sha256": "0" * 64, "fetches": {
+                fid1: {"status": "ok", "short_id": "F01", "sha256": sha1, "source_id": "svc", "endpoint": "ep"},
+                fid2: {"status": "ok", "short_id": "F02", "sha256": sha2, "source_id": "svc", "endpoint": "ep"},
+                fid3: {"status": "failed", "short_id": "F03", "sha256": "cc" * 32, "source_id": "svc", "endpoint": "ep"},
+            }}, open(os.path.join(sid_d, "acquire", "record.json"), "w"))
+            c_ok, e_ok = _sanitize_acquire_output({
+                "keep": ["f01", "1234abce", sha1],
+                "wanted_map": {"F01": ["population"], sha2: ["burden"], "f02": ["coverage"]},
+                "notes": "drop me",
+            }, sid_d)
+            c_amb, e_amb = _sanitize_acquire_output({"keep": ["1234abc"], "wanted_map": {}}, sid_d)
+            c_amb2, e_amb2 = _sanitize_acquire_output({"keep": ["1234abcd"[:7]], "wanted_map": {}}, sid_d)
+            c_fail, e_fail = _sanitize_acquire_output({"keep": ["F03"], "wanted_map": {}}, sid_d)
+            c_unk, e_unk = _sanitize_acquire_output({"keep": ["F99"], "wanted_map": {}}, sid_d)
+            # 8-char ambiguous prefix ("1234abcd" vs "1234abce" share 7 chars; add a 3rd ok fetch sharing 8 chars)
+            fid2b = "1234abce" + "4" * 56
+            rec_amb = json.load(open(os.path.join(sid_d, "acquire", "record.json")))
+            rec_amb["fetches"][fid2b] = {"status": "ok", "short_id": "F04", "sha256": "dd" * 32, "source_id": "svc", "endpoint": "ep"}
+            json.dump(rec_amb, open(os.path.join(sid_d, "acquire", "record.json"), "w"))
+            c_amb8, e_amb8 = _sanitize_acquire_output({"keep": ["1234abce"], "wanted_map": {}}, sid_d)
+            ok(e_ok is None and c_ok == {"keep": [fid1, fid2], "wanted_map": {fid1: ["population"], fid2: ["burden", "coverage"]}}
+               and c_amb is None and "acquire_unrecorded" in str(e_amb)
+               and c_amb2 is None and "acquire_unrecorded" in str(e_amb2)
+               and c_amb8 is None and "ambiguous" in str(e_amb8)
+               and c_fail is None and "acquire_unrecorded" in str(e_fail)
+               and c_unk is None and "acquire_unrecorded" in str(e_unk),
+               f"S_ACQ_SHORTID resolves short_id/prefix/sha256 to canonical fetch_id and fails closed on ambiguous/failed/unknown ({c_ok}, {e_amb8})")
+
+            # S_ACQ_LITJSON: draft_evidence may Read acquired ctgov/europepmc JSON, not tabular worldbank/unknown JSON
+            # or Glob/Grep; draft_spec/critique/write remain denied all raw acquired literature JSON
+            lj_d = os.path.join(ad, "litjson_run")
+            for sub in ("ctgov", "europepmc", "worldbank"):
+                os.makedirs(os.path.join(lj_d, "data", "inputs", "acquired", sub), exist_ok=True)
+            ct_p = "data/inputs/acquired/ctgov/t1.json"
+            ep_p = "data/inputs/acquired/europepmc/p1.json"
+            wb_p = "data/inputs/acquired/worldbank/w1.json"
+            un_p = "data/inputs/acquired/ctgov/unrecorded.json"
+            for rel_j in (ct_p, ep_p, wb_p, un_p):
+                open(os.path.join(lj_d, rel_j), "w").write('{"ok": true}\n')
+            json.dump({"inputs": {
+                ct_p: {"origin": "acquired", "source_id": "ctgov", "content_type": "application/json", "sha256": "1" * 64},
+                ep_p: {"origin": "acquired", "source_id": "europepmc", "content_type": "application/json", "sha256": "2" * 64},
+                wb_p: {"origin": "acquired", "source_id": "worldbank", "content_type": "application/json", "sha256": "3" * 64},
+            }}, open(os.path.join(lj_d, "data", "inputs_provenance.json"), "w"))
+            lj_cases = {
+                "ev_ctgov_ok": PathPolicy.acquired_read_denied("Read", {"file_path": ct_p}, lj_d, "draft_evidence") is None,
+                "ev_epmc_ok": PathPolicy.acquired_read_denied("Read", {"file_path": ep_p}, lj_d, "draft_evidence") is None,
+                "ev_wb_denied": PathPolicy.acquired_read_denied("Read", {"file_path": wb_p}, lj_d, "draft_evidence") is not None,
+                "ev_unrec_denied": PathPolicy.acquired_read_denied("Read", {"file_path": un_p}, lj_d, "draft_evidence") is not None,
+                "ev_glob_denied": PathPolicy.acquired_read_denied("Glob", {"path": "data/inputs/acquired/ctgov", "pattern": "*.json"}, lj_d, "draft_evidence") is not None,
+                "spec_ctgov_denied": PathPolicy.acquired_read_denied("Read", {"file_path": ct_p}, lj_d, "draft_spec") is not None,
+                "crit_ctgov_denied": PathPolicy.acquired_read_denied("Read", {"file_path": ct_p}, lj_d, "critique") is not None,
+                "write_ctgov_denied": PathPolicy.acquired_read_denied("Read", {"file_path": ct_p}, lj_d, "write") is not None,
+            }
+            ok(all(lj_cases.values()), f"S_ACQ_LITJSON draft_evidence reads literature/trial JSON only; tabular & other tasks denied ({lj_cases})")
+
+            # S_SPEC_VALIDATE_MCP: draft_spec mounts spec MCP server and allows mcp__spec__validate; other tasks
+            # denied; _run_spec_validate checks draft without mutating run_state.json and enforces call cap
+            sv_d = os.path.join(ad, "spec_val_run")
+            os.makedirs(sv_d, exist_ok=True)
+            from agents import stage_machine as _SM
+            st_sv = _SM.init_run(sv_d, "Test question?", signoff="lead", derived_inputs=True)
+            st_sv.journal["SPEC#1:try1"] = {"task": "draft_spec", "status": "started", "allowance_usd": 3.0}
+            _SM.save_state(sv_d, st_sv)
+            state_before = open(os.path.join(sv_d, _SM.STATE_FILE), "rb").read()
+            sv_meta, sv_other = {}, {}
+
+            async def probe_spec_mcp(prompt=None, options=None):
+                pre = options.hooks["PreToolUse"][0].hooks[0]
+                sv_meta["has_srv"] = "spec" in (options.mcp_servers or {})
+                out_h = await pre({"tool_name": "mcp__spec__validate", "tool_input": {}}, "ts", None)
+                sv_meta["allow_spec"] = (out_h.get("hookSpecificOutput") or {}).get("permissionDecision") != "deny"
+                json.dump({"ok": True, "notes": "done"}, open(os.path.join(sv_d, OUT), "w"))
+                yield NS(total_cost_usd=0.01, session_id="s_sv", is_error=False)
+
+            async def probe_other_spec_mcp(prompt=None, options=None):
+                pre = options.hooks["PreToolUse"][0].hooks[0]
+                out_h = await pre({"tool_name": "mcp__spec__validate", "tool_input": {}}, "tso", None)
+                sv_other["denied"] = (out_h.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+                yield NS(total_cost_usd=0.01, session_id="s_svo", is_error=False)
+
+            t_sv = SdkTasks(sv_d, query_fn=probe_spec_mcp)
+            t_sv.set_allowance(1.0)
+            t_sv.draft_spec("Q?", sv_d, None)
+            t_svo = SdkTasks(sv_d, query_fn=probe_other_spec_mcp)
+            t_svo.set_allowance(1.0)
+            t_svo._session("fix", "x", "y", FIX_EDITABLE)
+            calls_c = {"n": 0}
+            val1 = _run_spec_validate(sv_d, calls_c)
+            state_after = open(os.path.join(sv_d, _SM.STATE_FILE), "rb").read()
+            calls_cap = {"n": MAX_SPEC_VALIDATE_CALLS}
+            val_cap = _run_spec_validate(sv_d, calls_cap)
+            ok(sv_meta.get("has_srv") and sv_meta.get("allow_spec") and sv_other.get("denied")
+               and val1["ok"] is False and val1["count"] >= 1
+               and val1["remaining_calls"] == MAX_SPEC_VALIDATE_CALLS - 1
+               and state_after == state_before
+               and val_cap["ok"] is False and val_cap["remaining_calls"] == 0
+               and "limit" in str(val_cap["problems"][0]),
+               f"S_SPEC_VALIDATE_MCP draft_spec mounts/allows mcp__spec__validate, denies other tasks, preserves run_state.json, and enforces cap")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:
