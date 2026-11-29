@@ -218,8 +218,8 @@ def load_patch(path, request) -> dict:
                 raise AmendError(f"{path}: {e}") from None
     elif path:
         raise AmendError("the request carries a patch: pass --patch or --from-request's patch, not both")
-    if not isinstance(src, dict) or set(src) - {"id", "reason", "spec", "dossier", "motivated_by"}:
-        raise AmendError("a patch is a mapping of id, reason, spec, dossier and motivated_by")
+    if not isinstance(src, dict) or set(src) - {"id", "reason", "spec", "dossier", "motivated_by", "acquire_wanted"}:
+        raise AmendError("a patch is a mapping of id, reason, spec, dossier, motivated_by and optional acquire_wanted")
     if src.get("id") is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", str(src["id"])):
         raise AmendError("a patch id is 1 to 40 letters, digits, '_', '.' or '-'")
     if not isinstance(src.get("reason"), str) or not src["reason"].strip():
@@ -629,9 +629,104 @@ def _seed_parent_engine_ref(parent: str, stage: str) -> dict | None:
     return info
 
 
+def _carry_forward_verified_engine(parent: str, stage: str, spec0: dict, spec1: dict) -> dict | None:
+    """Carry forward an admitted, review-passed built engine snapshot when `engine.build` is unchanged
+    across a spec-only amendment (`calibration`, `options`, `cost_effectiveness`, `decision_tests`, etc.).
+    Never copies `signoff.json` or `decline.json` so the child signs its own engine at `ENGINE_SIGN`.
+    Fails closed (returns None, falling back to normal rebuild) on any hash, review, or link mismatch."""
+    import yaml
+    from lib.safe_io import LinkRefused, read_nofollow, write_nofollow
+    from toolkit.engines.built import admission as BADM, requested as BREQ, snapshot as BSNAP
+    eb0 = (spec0.get("engine") or {}).get("build") if isinstance(spec0.get("engine"), dict) else None
+    eb1 = (spec1.get("engine") or {}).get("build") if isinstance(spec1.get("engine"), dict) else None
+    if not (isinstance(eb0, dict) and isinstance(eb1, dict)):
+        return None
+    try:
+        req_sha0 = BREQ.request_sha256(eb0)
+        req_sha1 = BREQ.request_sha256(eb1)
+    except Exception:  # noqa: BLE001
+        return None
+    if req_sha0 != req_sha1:
+        return None
+    try:
+        adm_bytes, adm_st = read_nofollow(parent, "engine_build/admission.json")
+        if adm_st.st_nlink > 1:
+            return None
+        adm = json.loads(adm_bytes.decode("utf-8"))
+    except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
+        return None
+    if not isinstance(adm, dict) or adm.get("status") != "admitted":
+        return None
+    if adm.get("request_sha256") != req_sha1:
+        return None
+    snap_sha = adm.get("snapshot_sha256")
+    if not isinstance(snap_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", snap_sha):
+        return None
+    # Verify parent's engine critique passed with zero open HIGH findings for this exact snapshot
+    try:
+        rev_bytes, rev_st = read_nofollow(parent, "engine_build/review_status.json")
+        ce_bytes, ce_st = read_nofollow(parent, "critique_engine.yaml")
+        if rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+            return None
+        rev_doc = json.loads(rev_bytes.decode("utf-8"))
+        ce_doc = yaml.safe_load(ce_bytes.decode("utf-8"))
+    except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if (not isinstance(rev_doc, dict) or rev_doc.get("snapshot_sha256") != snap_sha
+            or rev_doc.get("review_unavailable") or int(rev_doc.get("high_count") or 0) > 0
+            or str(rev_doc.get("verdict") or "").upper() != "PASS"):
+        return None
+    if not isinstance(ce_doc, dict) or str(ce_doc.get("verdict") or "").upper() != "PASS":
+        return None
+    # Verify immutable 0444 snapshot bytes and publish verified copy into stage
+    try:
+        verified_files = BSNAP.read_verified_snapshot(os.path.join(parent, "engine_build", "snapshots"), snap_sha)
+    except (BSNAP.SnapshotError, OSError):
+        return None
+    # Verify and copy bench/* files listed in admission digests
+    bench_blobs: dict[str, bytes] = {}
+    for rel_b, want_sha in (adm.get("digests") or {}).items():
+        if not isinstance(rel_b, str) or not rel_b.startswith("bench/"):
+            continue
+        try:
+            raw_b, st_b = read_nofollow(parent, f"engine_build/{rel_b}")
+            if st_b.st_nlink > 1 or _sha(raw_b) != want_sha:
+                return None
+            bench_blobs[rel_b] = raw_b
+        except (FileNotFoundError, OSError, LinkRefused):
+            return None
+    try:
+        sheet_bytes, sheet_st = read_nofollow(parent, "engine_build/admission_sheet.md")
+        if sheet_st.st_nlink > 1:
+            return None
+    except (FileNotFoundError, OSError, LinkRefused):
+        return None
+
+    BADM._publish_verified_snapshot(os.path.join(stage, "engine_build", "snapshots"), snap_sha, verified_files)
+    for rel_b, raw_b in bench_blobs.items():
+        write_nofollow(stage, f"engine_build/{rel_b}", raw_b, atomic=True)
+    write_nofollow(stage, "engine_build/admission_sheet.md", sheet_bytes, atomic=True)
+    write_nofollow(stage, "engine_build/admission.json", adm_bytes, atomic=True)
+    write_nofollow(stage, "engine_build/review_status.json", rev_bytes, atomic=True)
+    write_nofollow(stage, "critique_engine.yaml", ce_bytes, atomic=True)
+    mode = (
+        "full"
+        if (spec0.get("engine_parameters") == spec1.get("engine_parameters")
+            and spec0.get("engine_departures") == spec1.get("engine_departures"))
+        else "recheck_a8"
+    )
+    return {
+        "mode": mode,
+        "engine_id": str(eb1.get("id") or adm.get("engine_id") or ""),
+        "snapshot_sha256": snap_sha,
+        "request_sha256": req_sha1,
+    }
+
+
 def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=ROOT, log=print,
           *, auto_policy: bool = False, allow_cal_downgrade: bool = False,
-          parent_snapshot: dict | None = None) -> dict:
+          parent_snapshot: dict | None = None, allow_reacquire: bool = False,
+          acquire_wanted: list[str] | None = None) -> dict:
     """Make the child run (module docstring) and return its amendment record. AmendError: refused, no child."""
     import yaml
     from lib import pipeline_id
@@ -690,6 +785,7 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     try:
         n = _copy_tree(parent, stage)
         parent_eng_ref = _seed_parent_engine_ref(parent, stage)
+        eng_carryover = _carry_forward_verified_engine(parent, stage, spec0, spec1)
         for rel, data in ((SPEC, new_spec), *(((drel, dossier),) if dossier is not None else ())):
             mode0 = os.stat(os.path.join(stage, rel)).st_mode & 0o777
             write_nofollow(stage, rel, data, atomic=True)
@@ -730,13 +826,28 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     keep = ("question", "gate_mode", "budget_usd", "task_cap_usd", "v2_rules", "derived_inputs",
             "derive_unsandboxed", "acquire", "engine_build_cap_usd", "engine_unsandboxed")
     acq_child = dict(st["acquired"]) if isinstance(st.get("acquired"), dict) and st.get("acquired") else None
-    if acq_child is not None:
+    wanted_clean = [
+        str(w).strip() for w in (acquire_wanted or p.get("acquire_wanted") or [])
+        if isinstance(w, str) and str(w).strip() in {"population", "burden", "coverage", "trial_effect", "price", "context"}
+    ]
+    reacq_active = bool(allow_reacquire and wanted_clean)
+    if reacq_active:
+        if acq_child is None:
+            acq_child = {"rounds": 0, "spent_usd": 0.0}
+        acq_child["closed"] = False
+        acq_child["append_only"] = True
+        acq_child["rounds"] = 0    # fresh append-only round allowance in child ratchet while keeping parent 0444 files
+    elif acq_child is not None:
         acq_child["closed"] = True    # amended child reuses parent's acquired bytes and never re-fetches (§2.4)
+    init_state = "ACQUIRE" if reacq_active else "SIGN"
+    init_paused = None if reacq_active else "awaiting_signoff"
+    init_tries = ({"acquire_wanted": wanted_clean, "acquire_from": "SPEC"} if reacq_active else {})
     cst = {**{k: st[k] for k in keep if k in st},
+           **({"acquire": "auto"} if reacq_active else {}),
            **({"acquired": acq_child} if acq_child is not None else {}),
-           "max_rounds": rounds, "state": "SIGN", "round": 1, "signoff": mode, "spent_usd": 0.0,
-           "paused": "awaiting_signoff", "status": None, "tries": {}, "journal": {},
-           "history": [{"at": meta["created"], "from": None, "to": "SIGN",
+           "max_rounds": rounds, "state": init_state, "round": 1, "signoff": mode, "spent_usd": 0.0,
+           "paused": init_paused, "status": None, "tries": init_tries, "journal": {},
+           "history": [{"at": meta["created"], "from": None, "to": init_state,
                         "why": f"amendment {label} of {parent} ({len(changes)} change(s)): {reason1}"[:500]}]}
     _, cands = _pre_sign(child, st.get("derived_inputs"))   # the geometry record and candidates, at the final path
     expect = {"expect_sha256": _file_sha(child, SPEC),
@@ -765,6 +876,8 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
            "reuse": reuse(child, os.path.join(child, SPEC)), "code_pin": pin, "signoff": mode, "commands": commands,
            "motivated_by": why,
            **({"parent_engine_ref": parent_eng_ref} if parent_eng_ref else {}),
+           **({"engine_carryover": eng_carryover} if eng_carryover else {}),
+           **({"allow_reacquire": True, "acquire_wanted": wanted_clean} if reacq_active else {}),
            **({"parent_snapshot": parent_snapshot} if isinstance(parent_snapshot, dict) and parent_snapshot else {})}
     rec["run_state"] = cst
     write_nofollow(child, RECORD, json.dumps(rec, indent=1, default=str).encode(), atomic=True)
@@ -1182,6 +1295,66 @@ def _self_test() -> int:
            and os.path.isfile(os.path.join(stg_eb, PARENT_ENGINE_REF, "README.json"))
            and not os.path.exists(os.path.join(stg_eb, "engine_build")),
            f"AP3 _seed_parent_engine_ref seeds read-only parent engine reference ({ref_info})")
+        # AP4: _carry_forward_verified_engine carries over unchanged admitted+reviewed 0444 snapshot
+        # (mode=full vs mode=recheck_a8) and refuses when engine.build changes
+        from toolkit.engines.built import requested as _BREQ, snapshot as _BSNAP
+        eb_req = {
+            "id": "carry_cf", "kind": "closed_form", "why": "test carryover",
+            "mechanisms": ["y = x"],
+            "request": {
+                "components": {"c": {"values": [0, 1], "absent": 0}},
+                "unit_attributes": {"x": {"type": "continuous", "range": [0.1, 1.0]}},
+                "outputs": {"per_capita": ["y"], "windows": {}, "cost_drivers": []},
+                "age_groups": ["g0"], "parameters": [], "stochastic": False,
+            },
+        }
+        par_c = os.path.join(td, "par_carry")
+        wdir_c = os.path.join(par_c, "models", "ext", "engine_carry_cf")
+        os.makedirs(wdir_c)
+        w(par_c, "models/ext/engine_carry_cf/engine.py", "class Model:\n    pass\n")
+        w(par_c, "models/ext/engine_carry_cf/card.yaml", "name: built:carry_cf\n")
+        w(par_c, "models/ext/engine_carry_cf/ENGINE_NOTES.md", "# notes\n")
+        man_c = _BSNAP.create_snapshot(wdir_c, os.path.join(par_c, "engine_build", "snapshots"), run_static=False)
+        sha_c = man_c["snapshot_sha256"]
+        req_sha_c = _BREQ.request_sha256(eb_req)
+        pk_b = b"engine: built\n"
+        w(par_c, "engine_build/bench/pack.yaml", pk_b.decode())
+        w(par_c, "engine_build/admission_sheet.md", "# sheet\n")
+        w(par_c, "engine_build/admission.json", json.dumps({
+            "status": "admitted", "engine_id": "carry_cf", "snapshot_sha256": sha_c,
+            "request_sha256": req_sha_c, "digests": {"bench/pack.yaml": _sha(pk_b)},
+        }))
+        w(par_c, "engine_build/review_status.json", json.dumps({
+            "snapshot_sha256": sha_c, "review_unavailable": False, "verdict": "PASS", "high_count": 0,
+        }))
+        w(par_c, "critique_engine.yaml", "reviewer: critique-engine\nround: 1\nverdict: PASS\nblockers: []\n")
+        sp_c0 = {"engine": {"build": eb_req}, "engine_parameters": {"a": 1}}
+        sp_c1_full = {"engine": {"build": copy.deepcopy(eb_req)}, "engine_parameters": {"a": 1}, "note": "changed"}
+        sp_c1_a8 = {"engine": {"build": copy.deepcopy(eb_req)}, "engine_parameters": {"a": 2}}
+        eb_mod = copy.deepcopy(eb_req)
+        eb_mod["mechanisms"] = ["y = 2*x"]
+        sp_c1_mod = {"engine": {"build": eb_mod}, "engine_parameters": {"a": 1}}
+        stg_full, stg_a8, stg_mod = os.path.join(td, "stg_full"), os.path.join(td, "stg_a8"), os.path.join(td, "stg_mod")
+        for _d in (stg_full, stg_a8, stg_mod):
+            os.makedirs(_d)
+        co_full = _carry_forward_verified_engine(par_c, stg_full, sp_c0, sp_c1_full)
+        co_a8 = _carry_forward_verified_engine(par_c, stg_a8, sp_c0, sp_c1_a8)
+        co_mod = _carry_forward_verified_engine(par_c, stg_mod, sp_c0, sp_c1_mod)
+        ok(isinstance(co_full, dict) and co_full.get("mode") == "full"
+           and os.path.isfile(os.path.join(stg_full, "engine_build", "admission.json"))
+           and not os.path.exists(os.path.join(stg_full, "engine_build", "signoff.json"))
+           and isinstance(co_a8, dict) and co_a8.get("mode") == "recheck_a8"
+           and co_mod is None,
+           f"AP4 _carry_forward_verified_engine handles full/recheck_a8 carryover and rejects modified build ({co_full}, {co_a8}, {co_mod})")
+        # AP5: allow_reacquire=True sets child state to ACQUIRE with append_only=True while keeping parent files
+        yaml.safe_dump({"reason": "need more data", "spec": [{"set": "constraints.envelope_usd", "value": 9200}]}, open(pf, "w"))
+        rec_acq = amend(par, pf, signoff="lead", allow_reacquire=True, acquire_wanted=["burden"], log=lambda *a: None)
+        cst_acq = json.load(open(os.path.join(rec_acq["child"], "run_state.json")))
+        ok(cst_acq["state"] == "ACQUIRE" and cst_acq["paused"] is None
+           and cst_acq["acquired"]["closed"] is False and cst_acq["acquired"]["append_only"] is True
+           and cst_acq["tries"]["acquire_wanted"] == ["burden"],
+           f"AP5 allow_reacquire unlocks append-only ACQUIRE in child ratchet ({cst_acq['state']}, {cst_acq.get('acquired')})")
+        shutil.rmtree(rec_acq["child"])
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1

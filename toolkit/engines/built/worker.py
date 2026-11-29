@@ -842,7 +842,8 @@ def _serialize_outcomes(out) -> dict:
 
 
 def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d: dict, seed: int,
-             id_salt: str, age_shares_override: dict | None) -> dict:
+             id_salt: str, age_shares_override: dict | None,
+             timings_out: list[float] | None = None) -> dict:
     from toolkit.engines.contract import Horizon, Outcomes, Package, UnitSpec, resolve_params
 
     resolved = resolve_params(model, params_in)
@@ -857,6 +858,7 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
 
     t_build = TrackedParams(resolved)
     balance_info: dict = {}
+    _t_eval0 = time.perf_counter()
 
     if kind == "starsim_module":
         sim = model.build_sim(t_build, opaque_u, opaque_p, hor)
@@ -900,6 +902,9 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
     else:
         raise WorkerError(f"unknown engine kind {kind!r}")
 
+    _eval_ms = round((time.perf_counter() - _t_eval0) * 1000.0, 4)
+    if timings_out is not None:
+        timings_out.append(_eval_ms)
     if not isinstance(out, Outcomes):
         raise WorkerError(f"model did not return Outcomes (got {type(out).__name__})")
     # Always strip/overwrite harness-owned meta keys so model code can never forge them (BE14)
@@ -946,7 +951,8 @@ def _apply_strict_rlimits(limits: Mapping) -> None:
                 pass
 
 
-def _dispatch_action(model, kind: str, action: str, payload: Mapping, id_salt: str):
+def _dispatch_action(model, kind: str, action: str, payload: Mapping, id_salt: str,
+                     timings_out: list[float] | None = None):
     if action == "introspect":
         return {
             "card": _serialize_card(model.describe()),
@@ -960,7 +966,7 @@ def _dispatch_action(model, kind: str, action: str, payload: Mapping, id_salt: s
         return _run_one(
             model, kind, payload.get("params") or {}, payload["unit"], payload["package"],
             payload["horizon"], int(payload.get("seed", 0)), id_salt,
-            payload.get("age_shares"),
+            payload.get("age_shares"), timings_out=timings_out,
         )
     if action == "run_many":
         items = payload["items"]
@@ -968,7 +974,7 @@ def _dispatch_action(model, kind: str, action: str, payload: Mapping, id_salt: s
             _run_one(
                 model, kind, item.get("params") or {}, item["unit"], item["package"],
                 item["horizon"], int(item.get("seed", 0)), id_salt,
-                item.get("age_shares"),
+                item.get("age_shares"), timings_out=timings_out,
             )
             for item in items
         ]
@@ -1040,11 +1046,13 @@ def _worker_child() -> int:
             _apply_strict_rlimits(limits)
         files = {str(k): base64.b64decode(v) for k, v in req["files_b64"].items()}
         model = _load_model_from_bytes(files, req.get("config") or {})
+        timings: list[float] = []
         result = _dispatch_action(
             model, str(req["kind"]), str(req["action"]), req.get("payload") or {},
-            str(req.get("id_salt") or "s0"),
+            str(req.get("id_salt") or "s0"), timings_out=timings,
         )
-        _write_fd_all(proto_fd, json.dumps({"ok": True, "result": result}).encode("utf-8"))
+        _write_fd_all(proto_fd, json.dumps({"ok": True, "result": result,
+                                            **({"eval_ms": timings} if timings else {})}).encode("utf-8"))
         return 0
     except Exception as e:  # noqa: BLE001 -- structured error back to harness
         import traceback
@@ -1109,9 +1117,10 @@ def _worker_session() -> int:
             if timeout_s > 0.0:
                 signal.setitimer(signal.ITIMER_REAL, timeout_s)
             try:
+                timings: list[float] = []
                 result = _dispatch_action(
                     model, kind, action, req.get("payload") or {},
-                    str(req.get("id_salt") or default_salt),
+                    str(req.get("id_salt") or default_salt), timings_out=timings,
                 )
                 n_reqs += 1
                 ru = resource.getrusage(resource.RUSAGE_SELF)
@@ -1122,7 +1131,7 @@ def _worker_session() -> int:
                     "requests": n_reqs,
                     "pid": os.getpid(),
                 }
-                _send({"ok": True, "result": result, "stats": stats})
+                _send({"ok": True, "result": result, "stats": stats, **({"eval_ms": timings} if timings else {})})
             except _RequestTimeout:
                 _send({"ok": False, "error": f"engine worker timed out after {timeout_s}s", "fatal": True})
                 return 1
@@ -1364,6 +1373,7 @@ class _WorkerSession:
                         raise WorkerError(str(err))
                 raise WorkerError(f"engine worker error: {err}" + (f" | {tb}" if tb else ""))
             self.requests_served += 1
+            self.last_eval_ms = resp.get("eval_ms")
             stats = resp.get("stats") or {}
             cpu_lim = float(self._limits.get("cpu_s", DEFAULT_LIMITS["cpu_s"]))
             mem_lim = float(self._limits.get("memory_bytes", DEFAULT_LIMITS["memory_bytes"]))
@@ -1544,9 +1554,15 @@ def _run_in_session(
                 action, payload, id_salt=id_salt, timeout_s=wall_s,
                 max_stdout=max_stdout, max_stderr=max_stderr,
             )
+            eval_ms = getattr(sess, "last_eval_ms", None)
             if should_recycle:
                 _evict(sess)
-            return {"result": result, "sandbox": sb or "unsandboxed", "unsandboxed": sb is None}
+            return {
+                "result": result,
+                "sandbox": sb or "unsandboxed",
+                "unsandboxed": sb is None,
+                **({"eval_ms": eval_ms} if isinstance(eval_ms, list) else {}),
+            }
         except _SessionDead:
             _evict(sess)
             if attempt == 1:
@@ -1632,7 +1648,12 @@ def run_in_worker(
         raise WorkerError(f"engine worker failed (rc={rc}): {(err_s or out_s)[-400:]}") from None
     if not resp.get("ok"):
         raise WorkerError(f"engine worker error: {resp.get('error')} | {' / '.join(resp.get('traceback') or [])}")
-    return {"result": resp["result"], "sandbox": sb or "unsandboxed", "unsandboxed": sb is None}
+    return {
+        "result": resp["result"],
+        "sandbox": sb or "unsandboxed",
+        "unsandboxed": sb is None,
+        **({"eval_ms": resp["eval_ms"]} if isinstance(resp.get("eval_ms"), list) else {}),
+    }
 
 
 def _self_test() -> int:

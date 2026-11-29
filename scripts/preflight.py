@@ -1062,7 +1062,7 @@ def _case_post_analyze_auto_amend_e2e() -> tuple[str, str]:
         st_cap = SM.run_v2(
             "Depth cap?", par2, T_cap, max_rounds=2, signoff="lead",
             budget_usd=30.0, log=lambda *_: None, backend=AB.backend("toolkit"),
-            cross_engine_check=False,
+            cross_engine_check=False, max_ratchet_rounds=1,
         )
         c_cap = json.load(open(os.path.join(par2, "metadata.json"), encoding="utf-8")).get("amended_to")
         if st_cap != "paused:awaiting_scope_signoff" or not c_cap or os.path.exists(f"{c_cap}.amend1"):
@@ -1107,7 +1107,287 @@ def _case_post_analyze_auto_amend_e2e() -> tuple[str, str]:
                 or not isinstance(m3.get("amendment_aborted"), dict)
                 or not os.path.isfile(os.path.join(par3, "report.md"))):
             return "fail", f"rollback guard failed: status={st_rev!r}, meta_keys={sorted(m3)}, report={os.path.isfile(os.path.join(par3, 'report.md'))}"
-    return "pass", "post-ANALYZE auto-amendment enforces anti-p-hacking policy, completes in v2 child, enforces depth cap=1, and reverts pre-ANALYZE child failures"
+    return "pass", "post-ANALYZE auto-amendment enforces anti-p-hacking policy, completes in v2 child, enforces depth cap, and reverts pre-ANALYZE child failures"
+
+
+def _case_ratchet_commit_on_success() -> tuple[str, str]:
+    """Commit-on-success ratchet checkpointing: parent report.md is sealed BEFORE child starts,
+    parent metadata never flips amended_to until child finishes ANALYZE (survives simulated SIGKILL),
+    and wall-clock reserve skips spawning when deadline is near."""
+    import yaml
+    from agents import analysis_backend as AB
+    from agents import stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from lib import safe_io as SIO
+    from toolkit.spec import schema as SCH
+
+    with tempfile.TemporaryDirectory() as td:
+        par = os.path.join(td, "sigkill_parent")
+        os.makedirs(par)
+        p0 = SCH.toy_spec(par, n=6)
+        raw = SCH.direct_toy(yaml.safe_load(open(p0, encoding="utf-8")))
+        raw["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(par, "decision_spec.yaml")
+
+        hi_crit = {1: {"critique-domain": [{
+            "id": "D-101", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+            "claim": "Missing sensitivity test.", "fix_requires": "Owner amendment: add envelope test.",
+        }]}}
+        patch = {
+            "id": "r1_test", "reason": "Add test", "motivated_by": {"findings": ["D-101"], "reason": "fix"},
+            "spec": [{"add": "analysis.decision_tests", "value": {
+                "id": "DT_r1", "type": "envelope", "values": [7000, 11000], "text": "r1 test",
+            }}],
+        }
+        mid_snapshot: dict = {}
+
+        class _SigkillSimTasks(StubTasks):
+            def for_run_dir(self, child_dir: str):
+                # Inspect parent state BEFORE child even starts — simulates SIGKILL inside child!
+                mid_snapshot["parent_report_exists"] = os.path.isfile(os.path.join(par, "report.md"))
+                mid_snapshot["parent_meta"] = json.load(open(os.path.join(par, "metadata.json"), encoding="utf-8"))
+                mid_snapshot["parent_state"] = SM.load_state(par)
+                mid_snapshot["manifest"] = json.load(open(os.path.join(par, SM.RATCHET_MANIFEST), encoding="utf-8"))
+                raise RuntimeError("simulated_mid_child_sigkill")
+
+        SM.init_run(par, "Commit on success?", max_rounds=2, signoff="lead", budget_usd=30.0, derived_inputs=False)
+        try:
+            SM.run_v2(
+                "Commit on success?", par, _SigkillSimTasks({"spec": raw, "critics": hi_crit, "draft_amendment": patch}),
+                max_rounds=2, signoff="lead", budget_usd=30.0, log=lambda *_: None,
+                backend=AB.backend("toolkit"), cross_engine_check=False,
+            )
+            return "fail", "expected simulated crash inside child was not raised"
+        except RuntimeError as e:
+            if "simulated_mid_child_sigkill" not in str(e):
+                raise
+        p_meta = mid_snapshot.get("parent_meta") or {}
+        p_st = mid_snapshot.get("parent_state")
+        man = mid_snapshot.get("manifest") or {}
+        if (not mid_snapshot.get("parent_report_exists")
+                or p_meta.get("amended_to") is not None
+                or not p_meta.get("pending_ratchet_child")
+                or p_st is None or p_st.state == "FINAL"
+                or os.path.realpath(str(man.get("active_verified") or "")) != os.path.realpath(par)):
+            return "fail", (
+                f"commit-on-success violated mid-child: report={mid_snapshot.get('parent_report_exists')}, "
+                f"amended_to={p_meta.get('amended_to')!r}, state={p_st and p_st.state}, "
+                f"active_verified={man.get('active_verified')!r}"
+            )
+
+        # Wall-clock reserve guard: when deadline is < MIN_RATCHET_WALL_RESERVE_S away, do not spawn child
+        par_w = os.path.join(td, "wall_parent")
+        os.makedirs(par_w)
+        pw0 = SCH.toy_spec(par_w, n=6)
+        raw_w = SCH.direct_toy(yaml.safe_load(open(pw0, encoding="utf-8")))
+        raw_w["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(par_w, "decision_spec.yaml")
+        SM.init_run(par_w, "Wall reserve?", max_rounds=2, signoff="lead", budget_usd=30.0, derived_inputs=False)
+        prev_dl = os.environ.get("MA_WALL_DEADLINE_EPOCH")
+        os.environ["MA_WALL_DEADLINE_EPOCH"] = str(time.time() + 120.0)
+        try:
+            st_w = SM.run_v2(
+                "Wall reserve?", par_w, StubTasks({"spec": raw_w, "critics": hi_crit, "draft_amendment": patch}),
+                max_rounds=2, signoff="lead", budget_usd=30.0, log=lambda *_: None,
+                backend=AB.backend("toolkit"), cross_engine_check=False,
+            )
+        finally:
+            if prev_dl is None:
+                os.environ.pop("MA_WALL_DEADLINE_EPOCH", None)
+            else:
+                os.environ["MA_WALL_DEADLINE_EPOCH"] = prev_dl
+        if st_w != "paused:awaiting_scope_signoff" or os.path.exists(f"{par_w}.amend1"):
+            return "fail", f"wall reserve guard did not skip amendment: status={st_w!r}"
+    return "pass", "commit-on-success seals parent report before child, leaves amended_to unset on mid-child crash, and honors wall-clock reserve"
+
+
+def _case_ratchet_multi_round_carryover() -> tuple[str, str]:
+    """Multi-round monotonic ratchet (v1 -> v2 -> v3) with unchanged built-engine carryover:
+    v1 builds & admits a closed_form engine once; v2 and v3 amend decision_tests without rebuilding
+    (0 build_engine / critique_engine calls in v2 & v3!), advancing ratchet_manifest.active_verified to v3."""
+    import shlex
+    from agents import analysis_backend as AB
+    from agents import stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from lib import safe_io as SIO
+    from toolkit.engines.built import worker as BWORK
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    with tempfile.TemporaryDirectory() as td:
+        par = os.path.join(td, "carry_v1")
+        os.makedirs(par)
+        SIO.write_nofollow(par, "units.csv", b"unit_id,grp,pop,haz\nu1,g0,5000,0.2\nu2,g1,5000,0.3\n", atomic=True)
+        b_cf = _cf_preflight_build()
+        sp = {
+            "schema_version": 1, "question": "Carryover ratchet?", "decision_maker": "DM",
+            "decision_date": "2026-01-01", "horizon": {"start": 0.0, "stop": 1.0},
+            "decision_units": {
+                "csv": "units.csv", "id": "unit_id",
+                "populations": {"all": {"column": "pop", "age_groups": ["all"]}},
+                "engine_attributes": {"N": {"column": "pop"}, "haz": {"column": "haz"}},
+            },
+            "options": {
+                "populations": {"total": "pop"},
+                "components": {"comp_a": {}},
+                "packages": {"generate": True},
+                "engine_map": {"comp_a": {"comp_a": 1}},
+                "prices": {"base_year": "2024", "index": {"2024": 1.0}},
+                "cost_items": [{"id": "ca", "component": "comp_a", "value": 1.0, "price_year": "2024",
+                                "price_rule": "as_published", "basis": "per_person", "includes": ["x"]}],
+            },
+            "objective": {"outcome": "cases", "horizon": [0, 1], "discounting": "none"},
+            "constraints": {"envelope_usd": 9000},
+            "comparator": {"package": "none", "text": "no package"},
+            "outcomes_reported": ["cases"],
+            "calibration": {"method": "none"},
+            "evidence": {"dossier": "evidence_dossier.yaml"},
+            "uncertainty": {
+                "sources": [{"kind": "costs", "items": {"ca": [0.8, 1.2]}}],
+                "excluded": [{"kind": k, "reason": "preflight"} for k in ("engine_parameters", "calibration", "emulator")],
+            },
+            "analysis": {
+                "evaluation": "direct",
+                "stability": {"holdout_group": "grp", "covariates": ["haz"]},
+                "sensitivity": {"parameters": ["eff_a"]},
+                "decision_tests": [],
+            },
+            "engine": {"build": b_cf},
+            "deliverable": {
+                "kind": "package_per_unit", "allocation_file": "allocation_optimized.csv",
+                "columns": {"unit": "unit", "package": "package", "value": "cases_averted"},
+                "headline": {"name": "total_cases_averted", "outcome": "cases"},
+            },
+        }
+        ev_entry = {
+            "parameter:eff_a": {
+                "model_value": 0.4, "model_source": "dossier:E1",
+                "observations": [{"source": "Fixture study", "where": "Table 1", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.4}],
+                "comparison": "matches fixture", "chosen": {"value": 0.4, "rule": "fixture"},
+            },
+        }
+        real_b = AB.backend("toolkit")
+
+        class _CarryBackend:
+            settings_paths = getattr(real_b, "settings_paths", AB.SETTINGS_PATHS)
+            pre_sign_problems = real_b.pre_sign_problems
+            sign = real_b.sign
+            signed_sha = real_b.signed_sha
+            choice_spec = real_b.choice_spec
+            eligible_engines = staticmethod(lambda _s: [])
+            validate = staticmethod(lambda _p: [])
+            gate_findings = staticmethod(lambda _r: [])
+            spec_violations = staticmethod(lambda _r: [])
+            registry_violations = staticmethod(lambda _r: [])
+            headline = staticmethod(lambda _r: {"point": 1.0})
+
+            @staticmethod
+            def signoff_status(rd):
+                st_s = real_b.signoff_status(rd)
+                if dev_un and st_s == "preconditions_failed":
+                    from toolkit.spec import signoff as _SO
+                    rec_s = _SO._spec_record(rd)
+                    if rec_s and _SO._sha(os.path.join(rd, _SO.SPEC)) == (rec_s.get("sha256") or {}).get(_SO.SPEC):
+                        return "signed"
+                return st_s
+
+            @staticmethod
+            def pipeline_steps(_sp, _rd):
+                code = (
+                    "import json, os; os.makedirs('analysis', exist_ok=True); "
+                    "open('analysis/analysis.json', 'w').write(json.dumps({'headline': {'point': 1.0}})); "
+                    "open('analysis/manifest.json', 'w').write(json.dumps({'status': 'ok'})); "
+                    "open('results.md', 'w').write('# Results\\n'); "
+                    "open('analysis/allocation_optimized.csv', 'w').write('unit,package,cases_averted\\nu1,comp_a,1.0\\n')"
+                )
+                return [{"id": "analyze", "run": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+                         "inputs": ["decision_spec.yaml", "engine_choice.json", "engine_build/admission.json"],
+                         "outputs": ["analysis/analysis.json", "analysis/manifest.json", "results.md",
+                                     "analysis/allocation_optimized.csv"]}]
+
+        cf_files = _cf_preflight_files(eff_mult=1.0, tag="v1")
+        v1_crit = {1: {"critique-domain": [{
+            "id": "D-201", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+            "claim": "Add envelope test 1.", "fix_requires": "Owner amendment: add DT_1.",
+            "done_when": {"kind": "file_contains", "path": "decision_spec.yaml", "pattern": "DT_1"},
+        }]}}
+        v2_crit = {1: {"critique-domain": [{
+            "id": "D-202", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+            "claim": "Add envelope test 2.", "fix_requires": "Owner amendment: add DT_2.",
+            "done_when": {"kind": "file_contains", "path": "decision_spec.yaml", "pattern": "DT_2"},
+        }]}}
+        p_v2 = {
+            "id": "ratchet_v2", "reason": "Add DT_1", "motivated_by": {"findings": ["D-201"], "reason": "r2"},
+            "spec": [{"add": "analysis.decision_tests", "value": {
+                "id": "DT_1", "type": "envelope", "values": [7000.0, 11000.0], "text": "dt1",
+            }}],
+        }
+        p_v3 = {
+            "id": "ratchet_v3", "reason": "Add DT_2", "motivated_by": {"findings": ["D-202"], "reason": "r3"},
+            "spec": [{"add": "analysis.decision_tests", "value": {
+                "id": "DT_2", "type": "envelope", "values": [6000.0, 12000.0], "text": "dt2",
+            }}],
+        }
+        settings_doc = {"uncertainty": {"draws": 4, "seed": 1}}
+        v3_script = {"spec": sp, "settings": settings_doc, "evidence": ev_entry, "build_engine": cf_files, "critics": {}}
+        v2_script = {"spec": sp, "settings": settings_doc, "evidence": ev_entry, "build_engine": cf_files,
+                     "critics": v2_crit, "draft_amendment": p_v3, "child_script": v3_script}
+        v1_tasks = StubTasks({"spec": sp, "settings": settings_doc, "evidence": ev_entry, "build_engine": cf_files,
+                              "critics": v1_crit, "draft_amendment": p_v2, "child_script": v2_script})
+
+        SM.init_run(par, "Carryover ratchet?", max_rounds=2, signoff="lead", budget_usd=60.0,
+                    derived_inputs=False, engine_unsandboxed=dev_un)
+        st_final = SM.run_v2(
+            "Carryover ratchet?", par, v1_tasks, max_rounds=2, signoff="lead", budget_usd=60.0,
+            log=lambda *_: None, backend=_CarryBackend(), cross_engine_check=False,
+            engine_unsandboxed=dev_un, max_ratchet_rounds=3,
+        )
+        v2_dir = f"{par}.amend1"
+        v3_dir = f"{v2_dir}.amend1"
+        if not os.path.isdir(v2_dir) or not os.path.isdir(v3_dir):
+            return "fail", f"v1->v2->v3 chain missing: status={st_final!r}, v2={os.path.isdir(v2_dir)}, v3={os.path.isdir(v3_dir)}"
+        v2_tasks = v1_tasks.child_tasks[0] if v1_tasks.child_tasks else None
+        v3_tasks = v2_tasks.child_tasks[0] if (v2_tasks and v2_tasks.child_tasks) else None
+        v1_builds = [c for c in v1_tasks.calls if c.startswith("build_engine")]
+        v2_builds = [c for c in (v2_tasks.calls if v2_tasks else []) if c.startswith("build_engine")]
+        v3_builds = [c for c in (v3_tasks.calls if v3_tasks else []) if c.startswith("build_engine")]
+        v2_revs = [c for c in (v2_tasks.calls if v2_tasks else []) if c.startswith("critique_engine")]
+        v3_revs = [c for c in (v3_tasks.calls if v3_tasks else []) if c.startswith("critique_engine")]
+        man = json.load(open(os.path.join(par, SM.RATCHET_MANIFEST), encoding="utf-8"))
+        if (len(v1_builds) != 1 or v2_builds or v3_builds or v2_revs or v3_revs
+                or os.path.realpath(str(man.get("active_verified") or "")) != os.path.realpath(v3_dir)):
+            return "fail", (
+                f"engine carryover or manifest failed: v1_builds={v1_builds}, v2_builds={v2_builds}, "
+                f"v3_builds={v3_builds}, v2_revs={v2_revs}, v3_revs={v3_revs}, "
+                f"active_verified={man.get('active_verified')!r}, status={st_final!r}"
+            )
+    return "pass", f"v1->v2->v3 monotonic ratchet carried over verified built engine (0 rebuilds/re-reviews in v2/v3, status={st_final})"
+
+
+def _case_fast_verify_mcp_loop() -> tuple[str, str]:
+    """`mcp__verify__*` helpers (`data_audit`, `fit_holdout`, `accounting`) detect thin/truncated data,
+    run read-only point accounting without creating analysis/, and enforce MAX_VERIFY_CALLS."""
+    import yaml
+    from agents import v2_sdk_tasks as SDK
+    from lib import safe_io as SIO
+    from toolkit.spec import cea as CEASPEC
+
+    with tempfile.TemporaryDirectory() as td:
+        sp = CEASPEC.toy_cea_spec(td, standalone=True)
+        SIO.write_nofollow(td, "decision_spec.yaml", yaml.safe_dump(sp, sort_keys=False).encode("utf-8"), atomic=True)
+        calls = {"n": 0}
+        r_da = SDK._run_verify_probe(td, "data_audit", calls)
+        r_fh = SDK._run_verify_probe(td, "fit_holdout", calls)
+        r_ac = SDK._run_verify_probe(td, "accounting", calls)
+        if not (r_da.get("ok") and r_fh.get("ok") and r_ac.get("ok") and "cea_point" in r_ac):
+            return "fail", f"verify probes failed on toy CEA spec: da={r_da}, fh={r_fh}, ac={r_ac}"
+        if os.path.exists(os.path.join(td, "analysis")):
+            return "fail", "verify probes mutated run_dir/analysis/"
+        calls["n"] = SDK.MAX_VERIFY_CALLS
+        r_cap = SDK._run_verify_probe(td, "data_audit", calls)
+        if r_cap.get("ok") is not False or r_cap.get("status") != "limit_reached":
+            return "fail", f"MAX_VERIFY_CALLS cap not enforced: {r_cap}"
+    return "pass", "mcp__verify__* probes (data_audit, fit_holdout, accounting) succeed read-only and enforce call cap"
 
 
 def check_matrix() -> list[CheckResult]:
@@ -1123,6 +1403,9 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:presign_spec_review", "matrix", _case_presign_spec_review),
         _run_check("matrix:calibration_holdout_e2e", "matrix", _case_calibration_holdout_e2e),
         _run_check("matrix:post_analyze_auto_amend_e2e", "matrix", _case_post_analyze_auto_amend_e2e),
+        _run_check("matrix:ratchet_commit_on_success", "matrix", _case_ratchet_commit_on_success),
+        _run_check("matrix:ratchet_multi_round_carryover", "matrix", _case_ratchet_multi_round_carryover),
+        _run_check("matrix:fast_verify_mcp_loop", "matrix", _case_fast_verify_mcp_loop),
     ]
 
 
@@ -1162,7 +1445,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 16,
+    ok(rep["ok"] and rep["counts"]["total"] == 19,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:

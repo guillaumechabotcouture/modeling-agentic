@@ -136,7 +136,7 @@ EDGES = {
     "SPEC": {"EVIDENCE", "SPEC", "ACQUIRE", "FINAL"},
     "EVIDENCE": {"SIGN", "SPEC", "ACQUIRE", "FINAL"},
     "SIGN": {"ENGINE_CHOICE", "EVIDENCE", "SPEC", "SIGN", "FINAL"},
-    "ENGINE_CHOICE": {"ENGINE_BUILD", "ANALYZE", "FINAL"},
+    "ENGINE_CHOICE": {"ENGINE_BUILD", "ENGINE_SIGN", "ANALYZE", "FINAL"},
     "ENGINE_BUILD": {"ENGINE_ADMIT", "ENGINE_BUILD", "FINAL"},
     "ENGINE_ADMIT": {"ENGINE_REVIEW", "ENGINE_BUILD", "SPEC", "FINAL"},
     "ENGINE_REVIEW": {"ENGINE_SIGN", "ENGINE_BUILD", "ENGINE_REVIEW", "FINAL"},
@@ -162,9 +162,13 @@ class AwaitingBudget(Exception):
 MAX_SPEC_TRIES = 5
 MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC / ACQUIRE) while spec is still unsigned
 AMENDED_PROVISIONAL = "amended_provisional"
-MAX_AUTO_AMENDMENTS = 1       # bounded post-ANALYZE autonomous spec amendment depth in lead (auto) mode
+RATCHET_PENDING = "ratchet_pending"
+RATCHET_MANIFEST = "ratchet_manifest.json"
+MAX_RATCHET_ROUNDS = 3        # bounded post-ANALYZE monotonic ratchet depth in lead (auto) mode
+MAX_AUTO_AMENDMENTS = MAX_RATCHET_ROUNDS  # backwards-compatible alias
 MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
 MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
+MIN_RATCHET_WALL_RESERVE_S = 900.0  # reserve >=15m before MA_WALL_DEADLINE_EPOCH before launching a new ratchet child
 MAX_SCHEMA_REPAIRS = 2
 MAX_CALIBRATION_REFUSALS = 2  # a refused calibration goes back to SPEC at most this often, then the run ends run_failed
 CALIBRATION_REFUSED = "calibration_refused"      # its findings-ledger kind and id
@@ -597,14 +601,17 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
 # ------------------------------------------------------------------ the machine
 class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
-                 cross_engine_check: bool = True, amend_depth: int = 0):
+                 cross_engine_check: bool = True, amend_depth: int = 0,
+                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
         self.backend = backend or AB.backend()
         self.log = log
         self.cross = cross_engine_check
         self.amend_depth = int(amend_depth)
+        self.max_ratchet_rounds = max(0, int(max_ratchet_rounds))
         self.amended_child: str | None = None
+        self.amended_child_id: str | None = None
         st = load_state(self.run_dir)
         eff = st or state
         need_lock = eff is not None and (
@@ -1538,13 +1545,35 @@ class Machine(EngineBuildMixin):
                 self.st.tries["evidence_bonus"] = max(int(self.st.tries.get("evidence_bonus") or 0), 1)
         self._write_meta()
         return self._go("SPEC", f"acquired {len(newly_promoted)} file(s) (round {round_n})")
+    def _effective_ratchet_depth(self) -> int:
+        """Current ratchet depth from recursion argument, metadata.json, or run_state history."""
+        depth = int(self.amend_depth)
+        try:
+            from lib.safe_io import read_nofollow
+            meta = json.loads(read_nofollow(self.run_dir, "metadata.json")[0].decode("utf-8"))
+            if isinstance(meta, dict) and isinstance(meta.get("ratchet_depth"), int):
+                depth = max(depth, int(meta["ratchet_depth"]))
+        except Exception:  # noqa: BLE001
+            pass
+        for h in self.st.history:
+            if isinstance(h, dict) and isinstance(h.get("ratchet_depth"), int):
+                depth = max(depth, int(h["ratchet_depth"]))
+        return depth
+
     def _is_provisional_amendment(self) -> bool:
-        """True if this run is already a bounded provisional amendment child (depth >= MAX_AUTO_AMENDMENTS)."""
-        if self.amend_depth >= MAX_AUTO_AMENDMENTS:
-            return True
-        if os.path.lexists(os.path.join(self.run_dir, AMENDMENT_RECORD)) and self._signed_by() != "owner":
-            return True
-        return any(isinstance(h, dict) and h.get("provisional_amendment") for h in self.st.history)
+        """True if the monotonic ratchet depth cap (`max_ratchet_rounds`) has been reached."""
+        return self._effective_ratchet_depth() >= self.max_ratchet_rounds
+
+    def _wall_reserve_exceeded(self) -> bool:
+        """True if `MA_WALL_DEADLINE_EPOCH` is set and remaining wall time is below `MIN_RATCHET_WALL_RESERVE_S`."""
+        raw_dl = os.environ.get("MA_WALL_DEADLINE_EPOCH")
+        if not raw_dl:
+            return False
+        try:
+            rem = float(raw_dl) - time.time()
+            return rem < MIN_RATCHET_WALL_RESERVE_S
+        except ValueError:
+            return False
 
     def _parent_snapshot(self) -> dict:
         """Best-effort snapshot of parent v1 headline & calibration fit metrics before amendment (never raises)."""
@@ -1570,20 +1599,28 @@ class Machine(EngineBuildMixin):
 
     def _try_auto_amend(self, *, trigger: str, finding_ids: list[str],
                         allow_cal_downgrade: bool = False, req: dict | None = None) -> str | None:
-        """Bounded post-ANALYZE autonomous spec amendment in lead (auto) mode (depth cap MAX_AUTO_AMENDMENTS=1).
+        """Bounded post-ANALYZE monotonic ratchet amendment in lead (auto) mode (depth cap `max_ratchet_rounds`).
 
-        Drafts a minimal amend.py patch via `draft_amendment` (up to MAX_AMEND_DRAFT_TRIES tries), validates it
-        against deterministic anti-p-hacking rules and signability, spawns an immutable `<parent>.amend1` child
-        run carrying the remaining budget, marks this parent FINAL (`amended_provisional`, `amended_to`), and
-        returns 'FINAL' so run_v2 continues seamlessly in the child. Returns None on any refusal/failure so the
-        caller falls back cleanly to the existing owner pause.
+        Commit-on-success design:
+        1. Seals the completed parent FIRST (renders claim-verified `report.md` if missing) so even an
+           external SIGKILL/timeout inside the child never loses verified parent work.
+        2. Drafts a minimal amend.py patch via `draft_amendment`, validates anti-p-hacking policy and
+           signability, and spawns `<parent>.amend<k>` (with unchanged-engine carryover and optional
+           append-only re-acquire when `acquire_wanted` is requested).
+        3. Pauses the parent at `ratchet_pending` WITHOUT flipping `amended_to` or transitioning parent
+           to `FINAL`. `run_v2` promotes `amended_to` + `active_verified` ONLY after the child completes
+           `ANALYZE` cleanly; otherwise parent remains the active verified checkpoint.
         """
         if self.st.signoff != "lead":
             return None
         if not getattr(self.tasks, "enable_auto_amend", False) or not callable(getattr(self.tasks, "for_run_dir", None)):
             return None
-        if self._is_provisional_amendment():
-            self.log("[machine] auto-amendment skipped: depth cap reached (already in a provisional amendment child)")
+        eff_depth = self._effective_ratchet_depth()
+        if eff_depth >= self.max_ratchet_rounds:
+            self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{self.max_ratchet_rounds})")
+            return None
+        if self._wall_reserve_exceeded():
+            self.log("[machine] auto-amendment skipped: insufficient wall-clock reserve before deadline; keeping sealed parent")
             return None
         if self._signed_by() is None:
             self.log("[machine] auto-amendment skipped: parent sign-off no longer holds")
@@ -1594,6 +1631,10 @@ class Machine(EngineBuildMixin):
                 self.log(f"[machine] auto-amendment skipped: remaining budget ${left_total:.2f} < "
                          f"${MIN_AMEND_CHILD_BUDGET_USD:.2f} floor")
                 return None
+
+        # Seal parent BEFORE launching any child ratchet attempt so a hard SIGKILL never destroys completed v(k) work
+        if _analysis_completed(self.run_dir):
+            self._render_owner_draft_if_needed()
 
         from lib.safe_io import read_nofollow, remove_nofollow, write_nofollow
         from toolkit.spec import amend as AM
@@ -1614,6 +1655,8 @@ class Machine(EngineBuildMixin):
         packet = {
             "trigger": trigger,
             "round": self.st.round,
+            "ratchet_depth": eff_depth,
+            "max_ratchet_rounds": self.max_ratchet_rounds,
             "finding_ids": list(finding_ids or []),
             "open_findings": f_rows,
             "parent_snapshot": snap,
@@ -1632,7 +1675,7 @@ class Machine(EngineBuildMixin):
                 fb.append(f"try {try_n} failed to return a JSON patch dict: {(res.note or '')[:240]}")
                 continue
             raw_p = res.output
-            patch = {k: raw_p[k] for k in ("id", "reason", "spec", "dossier", "motivated_by") if k in raw_p}
+            patch = {k: raw_p[k] for k in ("id", "reason", "spec", "dossier", "motivated_by", "acquire_wanted") if k in raw_p}
             patch.setdefault("id", f"auto_{trigger}_r{self.st.round}")
             mb = patch.get("motivated_by")
             mb_ids = ([str(x).strip() for x in (mb.get("findings") or []) if isinstance(x, str) and x.strip()]
@@ -1641,11 +1684,16 @@ class Machine(EngineBuildMixin):
             mb_reason = ((str(mb.get("reason") or "").strip() if isinstance(mb, dict) else "")
                          or str(patch.get("reason") or "post-analysis amendment"))
             patch["motivated_by"] = {"findings": valid_ids, "reason": mb_reason}
+            acq_wanted = [
+                str(w).strip() for w in (raw_p.get("acquire_wanted") or [])
+                if isinstance(w, str) and str(w).strip() in {"population", "burden", "coverage", "trial_effect", "price", "context"}
+            ]
             try:
                 rec = AM.amend(
                     self.run_dir, patch=patch, signoff="lead",
                     auto_policy=True, allow_cal_downgrade=allow_cal_downgrade,
-                    parent_snapshot=snap, log=lambda *_: None,
+                    parent_snapshot=snap, allow_reacquire=bool(acq_wanted),
+                    acquire_wanted=acq_wanted or None, log=lambda *_: None,
                 )
             except AM.AmendError as e:
                 fb.append(f"try {try_n} refused by amend.py: {e}")
@@ -1668,25 +1716,30 @@ class Machine(EngineBuildMixin):
             cst.history.append({
                 "at": _now(), "provisional_amendment": rec.get("id"), "by": "lead",
                 "parent_run": self.run_dir, "trigger": trigger, "motivated_by": valid_ids,
+                "ratchet_depth": eff_depth + 1,
             })
             save_state(child, cst)
             try:
                 cmeta = json.loads(read_nofollow(child, "metadata.json")[0].decode("utf-8"))
                 if isinstance(cmeta, dict):
                     cmeta["parent_spend_usd"] = round(float(self.st.spent_usd), 4)
+                    cmeta["ratchet_depth"] = eff_depth + 1
                     write_nofollow(child, "metadata.json", json.dumps(cmeta, indent=2).encode("utf-8"), atomic=True)
             except Exception:  # noqa: BLE001
                 pass
+            # Commit-on-success: keep parent paused (NOT FINAL, NO amended_to yet!) until child completes ANALYZE
             self.amended_child = child
-            self.st.paused = None
-            self._go(
-                "FINAL",
-                f"provisional post-analysis amendment {rec.get('id')} -> {os.path.basename(child)}",
-                AMENDED_PROVISIONAL,
-                extra={"amended_to": child},
-            )
-            self._write_meta(amended_to=child)
-            return "FINAL"
+            self.amended_child_id = str(rec.get("id") or "ratchet")
+            self.st.paused = RATCHET_PENDING
+            self.st.history.append({
+                "at": _now(), "state": self.st.state, "ratchet_spawned": child,
+                "amendment_id": self.amended_child_id, "ratchet_depth": eff_depth + 1,
+                "carryover": (rec.get("engine_carryover") or {}).get("mode"),
+                "allow_reacquire": bool(rec.get("allow_reacquire")),
+            })
+            save_state(self.run_dir, self.st)
+            self._write_meta(pending_ratchet_child=child)
+            return self.st.state
         self.st.history.append({
             "at": _now(), "state": self.st.state, "auto_amend_failed": True,
             "trigger": trigger, "errors": fb[:6],
@@ -2153,6 +2206,15 @@ class Machine(EngineBuildMixin):
                 _write_json(self.run_dir, AB.ENGINE_CHOICE, dict(rec, evidence_refused={"build": bid, "why": miss}))
                 return self._go("FINAL", f"the signed evidence dossier does not cover built engine {bid}'s decision "
                                          "inputs: " + "; ".join(miss[:5]), "run_failed")
+            # Fast-path unchanged admitted+reviewed built engine carried over from parent ratchet
+            if not (prev_eb.get("status") == "signed" or int(prev_eb.get("tries") or 0) > 0):
+                try:
+                    raw_spec_co = self._spec() or {}
+                except Exception:  # noqa: BLE001
+                    raw_spec_co = {}
+                co_nxt = self._try_carryover_verified_engine(build_decl, raw_spec_co, rec)
+                if co_nxt is not None:
+                    return co_nxt
             # Clear stale sign-off/review/seed state when entering or re-entering build via ENGINE_CHOICE
             for stale_rel in ("engine_build/signoff.json", "engine_build/decline.json",
                               "engine_build/review_status.json", "engine_build/.hidden/seed.json",
@@ -3173,11 +3235,135 @@ def _analysis_completed(run_dir: str) -> bool:
     return os.path.isfile(os.path.join(run_dir, "results.md"))
 
 
-def _revert_aborted_amendment(run_dir: str, child_dir: str, child_status: str, *, tasks, backend, log,
-                              cross_engine_check: bool, amend_depth: int) -> str:
-    """When a provisional auto-amendment child fails before completing ANALYZE, keep the parent's completed analysis
-    instead of leaving `amended_to` pointing at an incomplete child: drop `amended_to`, record `amendment_aborted`,
-    account child spend, render the parent's pending owner draft if missing, and return the parent's paused status."""
+def _update_ratchet_manifest(
+    root_dir: str,
+    *,
+    active_verified: str | None = None,
+    pending_child: str | None = None,
+    clear_pending: bool = False,
+    promoted_entry: dict | None = None,
+    aborted_entry: dict | None = None,
+) -> None:
+    """Atomically maintain `ratchet_manifest.json` on the root run directory so operators, MCP clients,
+    and crash-recovery always know the exact active verified checkpoint (`active_verified`)."""
+    from lib.safe_io import read_nofollow, write_nofollow
+    doc: dict = {
+        "schema": "ratchet_manifest/1",
+        "root_run": os.path.abspath(root_dir),
+        "active_verified": None,
+        "pending_child": None,
+        "versions": [],
+        "aborted_attempts": [],
+    }
+    try:
+        raw, st = read_nofollow(root_dir, RATCHET_MANIFEST)
+        if st.st_nlink == 1:
+            prev = json.loads(raw.decode("utf-8"))
+            if isinstance(prev, dict):
+                doc.update(prev)
+    except Exception:  # noqa: BLE001
+        pass
+    if active_verified is not None:
+        doc["active_verified"] = os.path.abspath(active_verified)
+    if pending_child is not None:
+        doc["pending_child"] = os.path.abspath(pending_child)
+    elif clear_pending:
+        doc["pending_child"] = None
+    if isinstance(promoted_entry, dict):
+        vers = list(doc.get("versions") or [])
+        if not any(isinstance(v, dict) and v.get("run_dir") == promoted_entry.get("run_dir") for v in vers):
+            vers.append(promoted_entry)
+        doc["versions"] = vers
+    if isinstance(aborted_entry, dict):
+        ab = list(doc.get("aborted_attempts") or [])
+        ab.append(aborted_entry)
+        doc["aborted_attempts"] = ab
+    doc["updated_at"] = _now()
+    write_nofollow(root_dir, RATCHET_MANIFEST, json.dumps(doc, indent=2).encode("utf-8"), atomic=True)
+
+
+def _commit_promoted_amendment(
+    run_dir: str,
+    child_dir: str,
+    root_dir: str,
+    *,
+    amendment_id: str | None = None,
+    child_status: str = "",
+    tasks=None,
+    backend=None,
+    log=print,
+    cross_engine_check: bool = True,
+    amend_depth: int = 0,
+) -> None:
+    """Commit-on-success promotion: ONLY after child completes ANALYZE cleanly, mark parent FINAL
+    (`amended_provisional`), set `metadata.json["amended_to"] = child_dir`, drop `pending_ratchet_child`,
+    and advance root `ratchet_manifest.json["active_verified"]` if not already at a deeper verified child."""
+    parent_st = load_state(run_dir)
+    if parent_st is not None:
+        frm = parent_st.state
+        parent_st.paused = None
+        parent_st.state = "FINAL"
+        parent_st.status = AMENDED_PROVISIONAL
+        parent_st.history.append({
+            "at": _now(),
+            "from": frm,
+            "to": "FINAL",
+            "why": f"promoted post-analysis amendment {amendment_id or os.path.basename(child_dir)} -> {os.path.basename(child_dir)}",
+            "round": parent_st.round,
+            "spent_usd": round(parent_st.spent_usd, 4),
+            "amended_to": child_dir,
+        })
+        save_state(run_dir, parent_st)
+        m_par = Machine(run_dir, tasks, parent_st, backend=backend, log=log,
+                        cross_engine_check=cross_engine_check, amend_depth=amend_depth)
+        m_par._write_meta(
+            drop=("pending_ratchet_child", "paused_state", "paused_why"),
+            amended_to=child_dir,
+            status=AMENDED_PROVISIONAL,
+            finished=_now(),
+        )
+    # Advance root manifest active_verified only if a deeper verified descendant hasn't already promoted past child_dir
+    cur_active = None
+    try:
+        from lib.safe_io import read_nofollow
+        cur_m = json.loads(read_nofollow(root_dir, RATCHET_MANIFEST)[0].decode("utf-8"))
+        cur_active = cur_m.get("active_verified") if isinstance(cur_m, dict) else None
+    except Exception:  # noqa: BLE001
+        cur_active = None
+    abs_child = os.path.abspath(child_dir)
+    abs_parent = os.path.abspath(run_dir)
+    should_set = cur_active in (None, abs_parent) or not (isinstance(cur_active, str) and cur_active.startswith(abs_child + ".amend"))
+    _update_ratchet_manifest(
+        root_dir,
+        active_verified=abs_child if should_set else None,
+        clear_pending=True,
+        promoted_entry={
+            "run_dir": abs_child,
+            "parent_run": abs_parent,
+            "amendment_id": amendment_id,
+            "depth": amend_depth + 1,
+            "status": child_status,
+            "promoted_at": _now(),
+        },
+    )
+
+
+def _revert_aborted_amendment(
+    run_dir: str,
+    child_dir: str,
+    child_status: str,
+    *,
+    tasks,
+    backend=None,
+    log=print,
+    cross_engine_check: bool = True,
+    amend_depth: int = 0,
+    root_dir: str | None = None,
+) -> str:
+    """When a provisional amendment child stalls or fails before completing ANALYZE, restore parent
+    instead of leaving `amended_to` pointing at an incomplete child: drop `amended_to` and
+    `pending_ratchet_child`, record `amendment_aborted`, account child spend, render the parent's
+    pending owner draft if missing, and return the parent's paused status."""
     parent_st = load_state(run_dir)
     child_st = load_state(child_dir)
     child_spend = round(float(child_st.spent_usd), 4) if child_st is not None else 0.0
@@ -3205,7 +3391,7 @@ def _revert_aborted_amendment(run_dir: str, child_dir: str, child_status: str, *
     why_msg = (f"reverted incomplete amendment {os.path.basename(child_dir)} ({child_status}); "
                "kept parent completed analysis")
     m_par._write_meta(
-        drop=("amended_to",),
+        drop=("amended_to", "pending_ratchet_child"),
         status=f"paused:{restored_paused}",
         paused_state=restored_state,
         paused_why=why_msg,
@@ -3217,6 +3403,18 @@ def _revert_aborted_amendment(run_dir: str, child_dir: str, child_status: str, *
             "reason": "amendment child did not complete ANALYZE; kept parent completed analysis",
         },
     )
+    _update_ratchet_manifest(
+        root_dir or run_dir,
+        active_verified=run_dir if _analysis_completed(run_dir) else None,
+        clear_pending=True,
+        aborted_entry={
+            "child": os.path.abspath(child_dir),
+            "parent_run": os.path.abspath(run_dir),
+            "child_status": child_status,
+            "child_spent_usd": child_spend,
+            "at": _now(),
+        },
+    )
     return f"paused:{restored_paused}"
 
 
@@ -3224,10 +3422,12 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            budget_usd: float | None = None, log=print, derive_unsandboxed: bool = False, backend=None,
            cross_engine_check: bool = True, _depth: int = 0, _stamp: dict | None = None,
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
-           acquire: str = "off", acquire_branches: str = "auto") -> str:
+           acquire: str = "off", acquire_branches: str = "auto",
+           max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None) -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
+    root_dir = _root_dir or run_dir
     try:
         prev = load_state(run_dir)
     except (OSError, ValueError):
@@ -3240,7 +3440,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         or spec_has_engine_build(run_dir)
     )
 
-    def _run_once() -> tuple[str, str | None]:
+    def _run_once() -> tuple[str, str | None, str | None]:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
                       engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
                       acquire_branches=acquire_branches)
@@ -3257,37 +3457,65 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 save_state(run_dir, st)
         _record_invocation(run_dir, budget_usd, st.budget_usd)
         m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check,
-                    amend_depth=_depth)
+                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds)
         m.reopen_interrupted_analysis()
-        return m.run(), m.amended_child
+        return m.run(), m.amended_child, m.amended_child_id
 
     if not need_lock:
-        status, child_dir = _run_once()
+        status, child_dir, child_aid = _run_once()
     else:
         os.makedirs(run_dir, exist_ok=True)
         with _run_lock(run_dir):
-            status, child_dir = _run_once()
+            status, child_dir, child_aid = _run_once()
 
-    if (status == AMENDED_PROVISIONAL and child_dir and os.path.isdir(child_dir)
-            and _depth < MAX_AUTO_AMENDMENTS and callable(getattr(tasks, "for_run_dir", None))):
-        log(f"[machine] continuing provisional post-analysis amendment in {child_dir} "
-            f"(depth {_depth + 1}/{MAX_AUTO_AMENDMENTS})")
+    if (status == f"paused:{RATCHET_PENDING}" and child_dir and os.path.isdir(child_dir)
+            and _depth < max_ratchet_rounds and callable(getattr(tasks, "for_run_dir", None))):
+        _update_ratchet_manifest(
+            root_dir,
+            active_verified=run_dir if _analysis_completed(run_dir) else None,
+            pending_child=child_dir,
+        )
+        cst_pre = load_state(child_dir)
+        child_acq = "auto" if (cst_pre is not None and cst_pre.state == "ACQUIRE") else "off"
+        log(f"[machine] continuing monotonic ratchet in {child_dir} "
+            f"(depth {_depth + 1}/{max_ratchet_rounds}, acquire={child_acq})")
         child_status = run_v2(
             question, child_dir, tasks.for_run_dir(child_dir),
             max_rounds=max_rounds, signoff=signoff, budget_usd=None, log=log,
             derive_unsandboxed=derive_unsandboxed, backend=backend,
             cross_engine_check=cross_engine_check, _depth=_depth + 1,
             engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
-            acquire="off", acquire_branches=acquire_branches,
+            acquire=child_acq, acquire_branches=acquire_branches,
+            max_ratchet_rounds=max_ratchet_rounds, _root_dir=root_dir,
         )
         if _analysis_completed(run_dir) and not _analysis_completed(child_dir):
-            log(f"[machine] provisional amendment child {os.path.basename(child_dir)} did not complete ANALYZE "
-                f"({child_status}); reverting to completed parent analysis in {run_dir}")
+            log(f"[machine] ratchet child {os.path.basename(child_dir)} did not complete ANALYZE "
+                f"({child_status}); keeping sealed parent analysis in {run_dir}")
             return _revert_aborted_amendment(
                 run_dir, child_dir, child_status, tasks=tasks, backend=backend,
                 log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
+                root_dir=root_dir,
             )
+        _commit_promoted_amendment(
+            run_dir, child_dir, root_dir, amendment_id=child_aid, child_status=child_status,
+            tasks=tasks, backend=backend, log=log, cross_engine_check=cross_engine_check,
+            amend_depth=_depth,
+        )
         return child_status
+    if _depth == 0 and _analysis_completed(run_dir):
+        _update_ratchet_manifest(
+            root_dir,
+            active_verified=run_dir,
+            clear_pending=True,
+            promoted_entry={
+                "run_dir": os.path.abspath(run_dir),
+                "parent_run": None,
+                "amendment_id": "v1",
+                "depth": 0,
+                "status": status,
+                "promoted_at": _now(),
+            },
+        )
     return status
 
 
