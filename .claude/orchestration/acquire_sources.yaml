@@ -21,6 +21,8 @@ accepted_licences:
   - NLM-TERMS
   - DHS-AGGREGATE-TERMS
   - EUROPEPMC-METADATA-OPEN
+  - HDX-PER-RECORD
+  - ODC-BY-1.0
 
 sources:
   - id: who_gho
@@ -113,12 +115,136 @@ sources:
           $limit:
             type: int_range
             min: 1
-            max: 5000
+            max: 50000
             required: false
           $offset:
             type: int_range
             min: 0
+            max: 200000
+            required: false
+          $where:
+            type: pattern
+            pattern: "^[A-Za-z0-9_.,' ()<>=!+\\-/:]+$"
+            required: false
+          $select:
+            type: pattern
+            pattern: "^[A-Za-z0-9_, ()*]+$"
+            required: false
+          $order:
+            type: pattern
+            pattern: "^[A-Za-z0-9_, ]+$"
+            required: false
+      dataset_rows_csv:
+        host: data.cdc.gov
+        path_template: "/resource/{dataset_id}.csv"
+        allowed_content_types: ["text/csv"]
+        wanted_kinds: ["burden", "coverage", "population", "price", "context"]
+        params:
+          dataset_id:
+            type: code
+            pattern: "^[a-z0-9]{4}-[a-z0-9]{4}$"
+            from_catalogue: "cdc_open_data:dataset_search"
+            required: true
+          $limit:
+            type: int_range
+            min: 1
             max: 50000
+            required: false
+          $offset:
+            type: int_range
+            min: 0
+            max: 200000
+            required: false
+          $where:
+            type: pattern
+            pattern: "^[A-Za-z0-9_.,' ()<>=!+\\-/:]+$"
+            required: false
+          $select:
+            type: pattern
+            pattern: "^[A-Za-z0-9_, ()*]+$"
+            required: false
+          $order:
+            type: pattern
+            pattern: "^[A-Za-z0-9_, ]+$"
+            required: false
+
+  - id: hdx_open_data
+    holds: "Humanitarian Data Exchange (HDX) CKAN open-data API: public health, epidemiological, and demographic datasets"
+    status: enabled
+    requires_key: false
+    rate_limit:
+      rps: 2.0
+    licence:
+      id: HDX-PER-RECORD
+      terms_url: "https://data.humdata.org/about/license"
+      checked: "2026-11-28"
+      redistribution: per_record
+      accepted_record_licences:
+        - cc-by
+        - cc-by-igo
+        - cc-by-4.0
+        - cc-by-3.0
+        - cc-zero
+        - cc0
+        - odc-by
+        - other-pd
+        - Creative Commons Attribution
+        - Creative Commons Attribution International
+        - Creative Commons Attribution for Intergovernmental Organisations
+    endpoints:
+      package_search:
+        host: data.humdata.org
+        path_template: "/api/3/action/package_search"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "context"]
+        catalogue_field: "id"
+        redistribution: not_allowed
+        params:
+          q:
+            type: terms
+            required: true
+          rows:
+            type: int_range
+            min: 1
+            max: 20
+            required: false
+      package_show:
+        host: data.humdata.org
+        path_template: "/api/3/action/package_show"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "context"]
+        catalogue_field: "id"
+        redistribution: per_record
+        params:
+          id:
+            type: code
+            pattern: "^[A-Za-z0-9_-]{3,120}$"
+            from_catalogue: "hdx_open_data:package_search"
+            required: true
+      datastore_search:
+        host: data.humdata.org
+        path_template: "/api/3/action/datastore_search"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "context"]
+        redistribution: not_allowed
+        params:
+          resource_id:
+            type: code
+            pattern: "^[0-9a-f-]{36}$"
+            from_catalogue: "hdx_open_data:package_show"
+            required: true
+          limit:
+            type: int_range
+            min: 1
+            max: 10000
+            required: false
+          offset:
+            type: int_range
+            min: 0
+            max: 100000
+            required: false
+          q:
+            type: terms
             required: false
 
   - id: worldbank

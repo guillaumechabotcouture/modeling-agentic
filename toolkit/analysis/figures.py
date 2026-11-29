@@ -50,6 +50,7 @@ DECISION_SETS = {
 TIER_OF = {n: k for k, v in TIERS.items() for n in v}
 TIER_OF.update({n: "decision" for v in DECISION_SETS.values() for n in v})
 TIER_OF["ce_by_package"] = "decision"
+TIER_OF["price_surface"] = "decision"
 
 
 def deliverable_kind(spec: dict):
@@ -61,13 +62,18 @@ def deliverable_kind(spec: dict):
 def tiers_for(spec: dict) -> dict:
     kind = deliverable_kind(spec)
     dec = list(DECISION_SETS.get(kind, ()))
-    if kind == "package_per_unit" and isinstance((spec or {}).get("cost_effectiveness"), dict):
+    ce = (spec or {}).get("cost_effectiveness")
+    if kind == "package_per_unit" and isinstance(ce, dict):
         dec.append("ce_by_package")
+    if isinstance(ce, dict) and (ce.get("price_surfaces") or []):
+        dec.append("price_surface")
     return dict(TIERS, decision=tuple(dec))
 
 
 ORDER = TIERS["data_model"] + TIERS["simulation"] + tuple(n for v in DECISION_SETS.values() for n in v
-                                                         if n not in TIERS["data_model"] + TIERS["simulation"]) + ("ce_by_package",)
+                                                         if n not in TIERS["data_model"] + TIERS["simulation"]) + (
+    "ce_by_package", "price_surface",
+)
 TITLE_MAX = 95
 CAPTION_MAX = 230          # two lines of the report's caption width
 
@@ -2488,6 +2494,51 @@ def _cea_by_package(R, t):
     return fig, "Cost-effectiveness by package in plan", "Incremental discounted cost against health gained per allocated package.", rows, "CEA by package"
 
 
+def _cea_price_surface(R, t):
+    import matplotlib.patches as mpatches
+    from matplotlib.colors import ListedColormap
+    import numpy as np
+
+    doc, p, pdoc = _cea_art(R)
+    surfs = pdoc.get("price_surfaces") or {}
+    if not surfs:
+        raise Missing("no 2D price_surfaces declared in cost_effectiveness artifact")
+    sid, sdoc = next(iter(surfs.items()))
+    th_map = sdoc.get("thresholds") or {}
+    if not th_map:
+        raise Missing(f"price surface {sid!r} has no threshold evaluations")
+    tid, td = next(iter(th_map.items()))
+    xg = [float(v) for v in sdoc["x_grid"]]
+    yg = [float(v) for v in sdoc["y_grid"]]
+    grid = td["chosen_grid"]
+    strats = list(dict.fromkeys(s for row in grid for s in row))
+    s_idx = {s: i for i, s in enumerate(strats)}
+    mat = np.array([[s_idx[s] for s in row] for row in grid], dtype=float)
+    colors = [t["cat"][i % len(t["cat"])] for i in range(max(len(strats), 1))]
+    fig, ax = _cea_fig(t, 6.8, 4.6)
+    ax.imshow(mat, origin="lower", aspect="auto", cmap=ListedColormap(colors),
+              vmin=-0.5, vmax=max(len(strats) - 0.5, 0.5))
+    ax.set_xticks(range(len(xg)))
+    ax.set_xticklabels([f"{v:g}" for v in xg], fontsize=8)
+    ax.set_yticks(range(len(yg)))
+    ax.set_yticklabels([f"{v:g}" for v in yg], fontsize=8)
+    ax.set_xlabel(f"{sdoc['x_price']} (unit price)")
+    ax.set_ylabel(f"{sdoc['y_price']} (unit price)")
+    handles = [mpatches.Patch(color=colors[i], label=s) for i, s in enumerate(strats)]
+    ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    rows = [
+        {"surface": sid, "threshold": tid, "x": xg[ix], "y": yg[iy], "chosen": grid[iy][ix]}
+        for iy in range(len(yg)) for ix in range(len(xg))
+    ]
+    return (
+        fig,
+        f"Optimal strategy over {sdoc['x_price']} vs {sdoc['y_price']} ({tid})",
+        f"NMB-optimal strategy across the 2D price grid under the {p} perspective at threshold {tid}.",
+        rows,
+        "2D price surface",
+    )
+
+
 FUNCS.update({
     "ce_frontier": _cea_frontier,
     "ce_plane": _cea_plane,
@@ -2497,6 +2548,7 @@ FUNCS.update({
     "evpi": _cea_evpi,
     "switching": _cea_switching,
     "ce_by_package": _cea_by_package,
+    "price_surface": _cea_price_surface,
 })
 
 

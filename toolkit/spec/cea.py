@@ -34,6 +34,7 @@ TIMINGS = ("uniform_accrual", "annual_series")
 DEATH_HORIZONS = ("lifetime", "window")
 PRICE_ROLES = ("negotiated", "unknown")
 MAX_DISCOUNT_RATE = 0.15
+MAX_PRICE_SURFACE_CELLS = 400
 
 
 def _isnum(x) -> bool:
@@ -432,6 +433,46 @@ def problems(spec, card=None, pk: Mapping | None = None) -> list[str]:
             elif any(float(g) < lo or float(g) > hi for g in grid):
                 bad.append(f"{lbl}.grid: every grid price must lie inside range [{lo:g}, {hi:g}]")
 
+    # 7b. optional 2D bivariate price_surfaces referencing declared cost_effectiveness.prices entries
+    ps_list = ce.get("price_surfaces") or []
+    price_by_id = {
+        str(pr.get("id")): pr for pr in (pr_list if isinstance(pr_list, list) else [])
+        if isinstance(pr, Mapping) and pr.get("id")
+    }
+    if not isinstance(ps_list, list):
+        bad.append("cost_effectiveness.price_surfaces: a list")
+    else:
+        seen_ps: set[str] = set()
+        for i, ps in enumerate(ps_list):
+            if not isinstance(ps, Mapping):
+                bad.append(f"cost_effectiveness.price_surfaces[{i}]: must be a mapping")
+                continue
+            sid = str(ps.get("id") or "")
+            lbl = f"cost_effectiveness.price_surfaces.{sid or f'[{i}]'}"
+            if not sid:
+                bad.append(f"{lbl}.id: required")
+            elif sid in seen_ps:
+                bad.append(f"{lbl}: duplicate id")
+            seen_ps.add(sid)
+            xp, yp = str(ps.get("x_price") or ""), str(ps.get("y_price") or "")
+            if xp not in price_by_id:
+                bad.append(f"{lbl}.x_price: {xp!r} must reference an id in cost_effectiveness.prices")
+            if yp not in price_by_id:
+                bad.append(f"{lbl}.y_price: {yp!r} must reference an id in cost_effectiveness.prices")
+            if xp and yp and xp == yp:
+                bad.append(f"{lbl}: x_price and y_price must be distinct ({xp!r})")
+            if xp in price_by_id and yp in price_by_id:
+                gx = price_by_id[xp].get("grid") or []
+                gy = price_by_id[yp].get("grid") or []
+                if isinstance(gx, list) and isinstance(gy, list) and len(gx) * len(gy) > MAX_PRICE_SURFACE_CELLS:
+                    bad.append(
+                        f"{lbl}: 2D grid size {len(gx)}x{len(gy)}={len(gx) * len(gy)} exceeds cap {MAX_PRICE_SURFACE_CELLS}"
+                    )
+            ps_p = ps.get("perspectives")
+            if ps_p is not None:
+                if not isinstance(ps_p, list) or not ps_p or any(x not in persp_list for x in ps_p):
+                    bad.append(f"{lbl}.perspectives: non-empty subset of {persp_list} required")
+
     # 8. health_weights conditional uncertainty kind
     inc_kinds = [x.get("kind") for x in uq_sources]
     exc_kinds = {x.get("kind"): x.get("reason") for x in (uq.get("excluded") or []) if isinstance(x, Mapping) and "kind" in x}
@@ -597,6 +638,25 @@ def _self_test() -> int:
         ex5 = interpolate_life_table(pairs_lt, 5.0)
         ok(any("objective.discounting.rate" in e for e in e_dr) and lt_ok == [] and e_lt == [] and abs(ex5 - 75.25) < 1e-12,
            f"CE_SPEC5 discount-rate consistency enforced and life table interpolates cleanly (e_dr={e_dr}, e_lt={e_lt}, ex5={ex5})")
+
+        # CE_SPEC6: 2D bivariate price_surfaces validation (valid passes; x==y, unknown id, or >400 cells refused)
+        raw_ps = copy.deepcopy(raw_st)
+        raw_ps["cost_effectiveness"]["prices"].append({
+            "id": "price_a", "cost_item": "cost_a", "role": "unknown",
+            "range": [10.0, 100.0], "grid": [10.0, 50.0, 100.0],
+        })
+        raw_ps["cost_effectiveness"]["price_surfaces"] = [
+            {"id": "a_vs_b", "x_price": "price_a", "y_price": "p_b"},
+        ]
+        e_ps_ok = schema.validate(schema.Spec(raw_ps, d, os.path.join(d, "s8.yaml")))
+        raw_ps_bad = copy.deepcopy(raw_ps)
+        raw_ps_bad["cost_effectiveness"]["price_surfaces"] = [
+            {"id": "dup_axis", "x_price": "price_a", "y_price": "price_a"},
+            {"id": "missing_axis", "x_price": "price_a", "y_price": "price_nope"},
+        ]
+        e_ps_bad = schema.validate(schema.Spec(raw_ps_bad, d, os.path.join(d, "s9.yaml")))
+        ok(e_ps_ok == [] and any("distinct" in e for e in e_ps_bad) and any("price_nope" in e for e in e_ps_bad),
+           f"CE_SPEC6 2D price_surfaces validates valid pair and rejects identical/unknown axes (ok={e_ps_ok}, bad={e_ps_bad})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
