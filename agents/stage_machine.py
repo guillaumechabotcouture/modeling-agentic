@@ -135,7 +135,7 @@ EDGES = {
     "ACQUIRE": {"SPEC", "ACQUIRE", "FINAL"},
     "SPEC": {"EVIDENCE", "SPEC", "ACQUIRE", "FINAL"},
     "EVIDENCE": {"SIGN", "SPEC", "ACQUIRE", "FINAL"},
-    "SIGN": {"ENGINE_CHOICE", "EVIDENCE", "SPEC", "SIGN", "FINAL"},
+    "SIGN": {"ENGINE_CHOICE", "EVIDENCE", "SPEC", "ACQUIRE", "SIGN", "FINAL"},
     "ENGINE_CHOICE": {"ENGINE_BUILD", "ENGINE_SIGN", "ANALYZE", "FINAL"},
     "ENGINE_BUILD": {"ENGINE_ADMIT", "ENGINE_BUILD", "FINAL"},
     "ENGINE_ADMIT": {"ENGINE_REVIEW", "ENGINE_BUILD", "SPEC", "FINAL"},
@@ -168,6 +168,7 @@ MAX_RATCHET_ROUNDS = 3        # bounded post-ANALYZE monotonic ratchet depth in 
 MAX_AUTO_AMENDMENTS = MAX_RATCHET_ROUNDS  # backwards-compatible alias
 MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
 MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
+MIN_THREADS_BUDGET_USD = 15.0     # minimum remaining run budget required for automatic parallel research threads
 MIN_RATCHET_WALL_RESERVE_S = 900.0  # reserve >=15m before MA_WALL_DEADLINE_EPOCH before launching a new ratchet child
 MAX_SCHEMA_REPAIRS = 2
 MAX_CALIBRATION_REFUSALS = 2  # a refused calibration goes back to SPEC at most this often, then the run ends run_failed
@@ -221,6 +222,7 @@ class RunState:
     # v2 ACQUIRE (docs/design/acquire.md §2.1): off | auto; older states without these fields load as off / {}
     acquire: str = "off"
     acquire_branches: str = "auto"        # auto | parallel | single
+    threads: str = "auto"                 # auto | off | comma-separated research thread ids
     acquired: dict = field(default_factory=dict)
     last_gate: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
@@ -602,7 +604,7 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
 class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
                  cross_engine_check: bool = True, amend_depth: int = 0,
-                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS):
+                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, threads: str | None = None):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
         self.backend = backend or AB.backend()
@@ -625,6 +627,7 @@ class Machine(EngineBuildMixin):
                 self._load(load_state(self.run_dir), state)
         else:
             self._load(st, state)
+        self.threads_mode = str(threads if threads is not None else (getattr(self.st, "threads", "auto") or "auto"))
 
     def _load(self, st: RunState | None, state: RunState | None) -> None:
         self.st = st or state
@@ -1126,6 +1129,15 @@ class Machine(EngineBuildMixin):
                 self._go("FINAL", "the run's preconditions do not hold on resume: " + "; ".join(miss[:5]), "run_failed")
                 save_state(self.run_dir, self.st)
                 return self.st.status or self.st.state
+        if self.st.state == "FINAL" and _analysis_completed(self.run_dir):
+            from agents import gate_control as GC
+            steer = GC.consume_steer_gate(self.run_dir, "OWNER_DECISION")
+            if steer is not None and steer.get("action") in ("ratchet", "spawn_threads"):
+                am_nxt = self._try_auto_amend(
+                    trigger="owner_steer", finding_ids=[], allow_cal_downgrade=False, owner_steer=steer,
+                )
+                if am_nxt is not None:
+                    return f"paused:{RATCHET_PENDING}"
         for _ in range(max_steps):
             before = (self.st.state, len(self.st.history))
             self.step()
@@ -1597,21 +1609,106 @@ class Machine(EngineBuildMixin):
             pass
         return snap
 
+    def _run_ratchet_threads(
+        self,
+        *,
+        findings: list[dict],
+        owner_steer: dict | None = None,
+        round_tag: str = "r1",
+    ) -> dict | None:
+        """Create/route structured tickets and optionally fan out parallel research threads."""
+        from agents import research_threads as RT
+        if not callable(getattr(self.tasks, "run_thread", None)):
+            return None
+        ver_label = f"v{self._effective_ratchet_depth() + 1}"
+        RT.tickets_from_findings(self.run_dir, findings, version_opened=ver_label)
+        explicit_threads: list[str] | None = None
+        if isinstance(owner_steer, dict):
+            req_t = [str(t).strip() for t in (owner_steer.get("requested_threads") or []) if RT.valid_thread_id(str(t).strip())]
+            note_s = str(owner_steer.get("note") or "").strip()
+            if note_s:
+                t_target = req_t[0] if req_t else RT.route_finding_to_thread({"goal": note_s, "source": "owner:steer"})
+                RT.append_ticket(
+                    self.run_dir,
+                    source="owner:steer",
+                    thread=t_target,
+                    goal=note_s,
+                    severity="HIGH",
+                    evidence={"gate": owner_steer.get("gate"), "action": owner_steer.get("action")},
+                    version_opened=ver_label,
+                )
+            if req_t:
+                explicit_threads = req_t
+            elif owner_steer.get("action") == "spawn_threads":
+                explicit_threads = None
+            elif not getattr(self.tasks, "enable_research_threads", False):
+                return None
+        else:
+            mode = str(self.threads_mode or "auto").strip().lower()
+            if mode == "off":
+                return None
+            if mode == "auto":
+                if not getattr(self.tasks, "enable_research_threads", False):
+                    return None
+                if isinstance(self.st.budget_usd, (int, float)):
+                    left_b = round(float(self.st.budget_usd) - float(self.st.spent_usd), 4)
+                    if left_b < MIN_THREADS_BUDGET_USD:
+                        return None
+            else:
+                parsed = [x.strip() for x in mode.split(",") if RT.valid_thread_id(x.strip())]
+                if not parsed:
+                    return None
+                explicit_threads = parsed
+
+        thread_budget: float | None = None
+        if isinstance(self.st.budget_usd, (int, float)):
+            left_now = max(0.0, float(self.st.budget_usd) - float(self.st.spent_usd) - MIN_AMEND_CHILD_BUDGET_USD)
+            thread_budget = round(min(6.0, left_now), 4)
+            if thread_budget < MIN_TASK_ALLOWANCE_USD:
+                return None
+        try:
+            syn = RT.run_research_threads(
+                self.run_dir,
+                self.st.question,
+                tasks=self.tasks,
+                threads=explicit_threads,
+                max_parallel=3,
+                budget_usd=thread_budget,
+                round_tag=round_tag,
+                allowlist_path=getattr(self, "acquire_allowlist", None),
+            )
+        except Exception as e:  # noqa: BLE001 -- thread fan-out is advisory; never crash amendment
+            self.log(f"[machine] research threads skipped ({type(e).__name__}: {e})")
+            return None
+        if syn.get("threads"):
+            self.st.spent_usd = round(float(self.st.spent_usd) + float(syn.get("spent_usd") or 0.0), 4)
+            self.st.history.append({
+                "at": _now(), "state": self.st.state,
+                "research_threads": list(syn["threads"]),
+                "promoted_count": len(syn.get("promoted") or []),
+                "threads_spent_usd": round(float(syn.get("spent_usd") or 0.0), 4),
+            })
+            save_state(self.run_dir, self.st)
+            return syn
+        return None
+
     def _try_auto_amend(self, *, trigger: str, finding_ids: list[str],
-                        allow_cal_downgrade: bool = False, req: dict | None = None) -> str | None:
-        """Bounded post-ANALYZE monotonic ratchet amendment in lead (auto) mode (depth cap `max_ratchet_rounds`).
+                        allow_cal_downgrade: bool = False, req: dict | None = None,
+                        owner_steer: dict | None = None) -> str | None:
+        """Bounded post-ANALYZE monotonic ratchet amendment (automated lead mode OR explicit owner steer).
 
         Commit-on-success design:
         1. Seals the completed parent FIRST (renders claim-verified `report.md` if missing) so even an
            external SIGKILL/timeout inside the child never loses verified parent work.
-        2. Drafts a minimal amend.py patch via `draft_amendment`, validates anti-p-hacking policy and
-           signability, and spawns `<parent>.amend<k>` (with unchanged-engine carryover and optional
-           append-only re-acquire when `acquire_wanted` is requested).
-        3. Pauses the parent at `ratchet_pending` WITHOUT flipping `amended_to` or transitioning parent
+        2. Optionally routes tickets and runs parallel research threads (`research/synthesis_packet.json`).
+        3. Drafts a minimal amend.py patch via `draft_amendment`, validates policy & signability, and
+           spawns `<parent>.amend<k>` (with unchanged-engine carryover and optional append-only re-acquire).
+        4. Pauses the parent at `ratchet_pending` WITHOUT flipping `amended_to` or transitioning parent
            to `FINAL`. `run_v2` promotes `amended_to` + `active_verified` ONLY after the child completes
            `ANALYZE` cleanly; otherwise parent remains the active verified checkpoint.
         """
-        if self.st.signoff != "lead":
+        is_owner_steer = isinstance(owner_steer, dict)
+        if not is_owner_steer and self.st.signoff != "lead":
             return None
         if not getattr(self.tasks, "enable_auto_amend", False) or not callable(getattr(self.tasks, "for_run_dir", None)):
             return None
@@ -1619,7 +1716,7 @@ class Machine(EngineBuildMixin):
         if eff_depth >= self.max_ratchet_rounds:
             self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{self.max_ratchet_rounds})")
             return None
-        if self._wall_reserve_exceeded():
+        if not is_owner_steer and self._wall_reserve_exceeded():
             self.log("[machine] auto-amendment skipped: insufficient wall-clock reserve before deadline; keeping sealed parent")
             return None
         if self._signed_by() is None:
@@ -1640,6 +1737,11 @@ class Machine(EngineBuildMixin):
         from toolkit.spec import amend as AM
 
         prev_paused = self.st.paused
+        # Ensure amend._parent() sees either state==FINAL or a paused run before spawning the child
+        if self.st.state != "FINAL" and not self.st.paused:
+            self.st.paused = "awaiting_scope_signoff"
+            save_state(self.run_dir, self.st)
+
         led = FL.load(self.run_dir)
         open_f = FL.open_findings(led)
         target_set = set(map(str, finding_ids or []))
@@ -1651,6 +1753,11 @@ class Machine(EngineBuildMixin):
             for f in open_f
             if (not target_set or f.id in target_set or f.blocking)
         ]
+        syn = self._run_ratchet_threads(
+            findings=f_rows,
+            owner_steer=owner_steer,
+            round_tag=f"ratchet_d{eff_depth + 1}_r{self.st.round}",
+        )
         snap = self._parent_snapshot()
         packet = {
             "trigger": trigger,
@@ -1662,7 +1769,10 @@ class Machine(EngineBuildMixin):
             "parent_snapshot": snap,
             "allow_cal_downgrade": bool(allow_cal_downgrade),
             **({"rethink_request": req} if isinstance(req, dict) else {}),
+            **({"owner_steer": owner_steer} if is_owner_steer else {}),
+            **({"research_synthesis": syn} if isinstance(syn, dict) else {}),
         }
+        child_signoff = self.st.signoff if self.st.signoff in ("owner", "lead") else "owner"
         fb: list[str] = []
         for try_n in range(1, MAX_AMEND_DRAFT_TRIES + 1):
             res = self._task(f"AMEND#{self._visit()}:try{try_n}", "draft_amendment",
@@ -1676,22 +1786,27 @@ class Machine(EngineBuildMixin):
                 continue
             raw_p = res.output
             patch = {k: raw_p[k] for k in ("id", "reason", "spec", "dossier", "motivated_by", "acquire_wanted") if k in raw_p}
-            patch.setdefault("id", f"auto_{trigger}_r{self.st.round}")
+            patch.setdefault("id", f"{'owner' if is_owner_steer else 'auto'}_{trigger}_r{self.st.round}")
             mb = patch.get("motivated_by")
             mb_ids = ([str(x).strip() for x in (mb.get("findings") or []) if isinstance(x, str) and x.strip()]
                       if isinstance(mb, dict) else [])
             valid_ids = [x for x in mb_ids if x in led] or [str(x) for x in (finding_ids or []) if str(x) in led]
             mb_reason = ((str(mb.get("reason") or "").strip() if isinstance(mb, dict) else "")
+                         or (str(owner_steer.get("note") or "").strip() if is_owner_steer else "")
                          or str(patch.get("reason") or "post-analysis amendment"))
             patch["motivated_by"] = {"findings": valid_ids, "reason": mb_reason}
             acq_wanted = [
                 str(w).strip() for w in (raw_p.get("acquire_wanted") or [])
                 if isinstance(w, str) and str(w).strip() in {"population", "burden", "coverage", "trial_effect", "price", "context"}
             ]
+            if isinstance(syn, dict):
+                for w in syn.get("acquire_wanted") or []:
+                    if isinstance(w, str) and w not in acq_wanted:
+                        acq_wanted.append(w)
             try:
                 rec = AM.amend(
-                    self.run_dir, patch=patch, signoff="lead",
-                    auto_policy=True, allow_cal_downgrade=allow_cal_downgrade,
+                    self.run_dir, patch=patch, signoff=child_signoff,
+                    auto_policy=(not is_owner_steer), allow_cal_downgrade=allow_cal_downgrade,
                     parent_snapshot=snap, allow_reacquire=bool(acq_wanted),
                     acquire_wanted=acq_wanted or None, log=lambda *_: None,
                 )
@@ -1709,14 +1824,17 @@ class Machine(EngineBuildMixin):
             if cst is None:
                 fb.append(f"try {try_n}: child run_state.json missing after amend")
                 continue
-            cst.paused = None
+            if child_signoff == "lead" or cst.state != "SIGN":
+                cst.paused = None
             cst.tries["pre_sign_reviews"] = MAX_PRE_SIGN_REVIEWS
             if isinstance(self.st.budget_usd, (int, float)):
                 cst.budget_usd = round(max(0.0, float(self.st.budget_usd) - float(self.st.spent_usd)), 4)
             cst.history.append({
-                "at": _now(), "provisional_amendment": rec.get("id"), "by": "lead",
+                "at": _now(), "provisional_amendment": rec.get("id"),
+                "by": "owner" if is_owner_steer else "lead",
                 "parent_run": self.run_dir, "trigger": trigger, "motivated_by": valid_ids,
                 "ratchet_depth": eff_depth + 1,
+                **({"owner_steer_note": str(owner_steer.get("note") or "")[:300]} if is_owner_steer else {}),
             })
             save_state(child, cst)
             try:
@@ -1736,9 +1854,10 @@ class Machine(EngineBuildMixin):
                 "amendment_id": self.amended_child_id, "ratchet_depth": eff_depth + 1,
                 "carryover": (rec.get("engine_carryover") or {}).get("mode"),
                 "allow_reacquire": bool(rec.get("allow_reacquire")),
+                "by": "owner" if is_owner_steer else "lead",
             })
             save_state(self.run_dir, self.st)
-            self._write_meta(pending_ratchet_child=child)
+            self._write_meta(pending_ratchet_child=child, pending_ratchet_id=self.amended_child_id)
             return self.st.state
         self.st.history.append({
             "at": _now(), "state": self.st.state, "auto_amend_failed": True,
@@ -1950,6 +2069,28 @@ class Machine(EngineBuildMixin):
             self._close_acquire()
             return self._go("ENGINE_CHOICE", "sign-off not required (--signoff none)")
         by = self._signed_by()
+        if not self._signed_before() and by is None:
+            from agents import gate_control as GC
+            steer = GC.consume_steer_gate(self.run_dir, "SIGN")
+            if steer is not None and steer.get("action") == "revise":
+                from lib.safe_io import remove_nofollow
+                note = str(steer.get("note") or "")
+                req_t = list(steer.get("requested_threads") or [])
+                self.st.tries["spec_feedback"] = list(self.st.tries.get("spec_feedback") or []) + [
+                    f"[owner steer at SIGN] {note}"
+                ]
+                self.st.tries["spec_bonus"] = int(self.st.tries.get("spec_bonus") or 0) + 2
+                self.st.tries["evidence_bonus"] = int(self.st.tries.get("evidence_bonus") or 0) + 1
+                remove_nofollow(self.run_dir, EDR.RECORD, missing_ok=True)
+                self.st.paused = None
+                self.st.history.append({"at": _now(), "state": "SIGN", "owner_steer": steer})
+                wants_acq = any(t in ("data_forensics", "literature_evidence") for t in req_t)
+                if (wants_acq and self.st.acquire == "auto" and not self._acquire_closed()
+                        and int((self.st.acquired or {}).get("rounds") or 0) < MAX_ACQUIRE_ROUNDS):
+                    self.st.tries["acquire_notes"] = [f"[owner steer at SIGN] {note}"]
+                    self.st.tries["acquire_from"] = "SIGN"
+                    return self._go("ACQUIRE", f"owner steer at SIGN requested acquisition: {note[:120]}")
+                return self._go("SPEC", f"owner steer at SIGN requested spec revision: {note[:120]}")
         # A HIGH geometry finding the spec proposes as an exception is the owner's to approve (review of #131, P1):
         # a lead sign-off approves nothing, so the run waits for the owner here, as for a spec sign-off.
         pend = self._geometry_owner_pending()
@@ -2663,6 +2804,23 @@ class Machine(EngineBuildMixin):
         (harness_record), so the ledger counts them (Codex review of #258 P1-8). No recorded request: it fails closed.
         Under --signoff owner a lead's answer does not count: it waits."""
         import scope_signoff as SS
+        from agents import gate_control as GC
+        steer = GC.consume_steer_gate(self.run_dir, "OWNER_DECISION")
+        if steer is not None and steer.get("action") in ("ratchet", "spawn_threads"):
+            self.st.paused = "awaiting_scope_signoff"
+            save_state(self.run_dir, self.st)
+            req_ids: list[str] = []
+            try:
+                req_d = json.load(open(os.path.join(self.run_dir, OWNER_REQUEST)))
+                req_ids = [str(i.get("finding")) for i in (req_d.get("items") or [])
+                           if isinstance(i, dict) and i.get("finding")]
+            except (OSError, ValueError):
+                req_ids = []
+            am_nxt = self._try_auto_amend(
+                trigger="owner_steer", finding_ids=req_ids, allow_cal_downgrade=False, owner_steer=steer,
+            )
+            if am_nxt is not None:
+                return am_nxt
         # Codex r4 of #316: the request is read, answered, recorded and closed under the sign-off lock, so an owner's
         # sign that waited on it finds the request closed (and refuses) instead of reporting an answer never applied
         with SS.locked(self.run_dir):
@@ -3189,7 +3347,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
              budget_usd: float | None = None, derived_inputs: bool = True, derive_unsandboxed: bool = False,
              engine_build_usd: float | None = None,
              engine_unsandboxed: bool = False, acquire: str = "off",
-             acquire_branches: str = "auto") -> RunState:
+             acquire_branches: str = "auto", threads: str = "auto") -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
     if acquire_branches not in ("auto", "parallel", "single"):
@@ -3205,7 +3363,8 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
                   max_rounds=max_rounds, signoff=signoff, gate_mode=gate_mode, budget_usd=budget_usd,
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
-                  engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches)
+                  engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches,
+                  threads=str(threads or "auto"))
     try:   # keep what main.py recorded first (run_dir, pipeline, commit, launcher: scripts/lib/pipeline_id.py)
         meta = json.load(open(os.path.join(run_dir, "metadata.json")))
     except (OSError, ValueError):
@@ -3317,7 +3476,7 @@ def _commit_promoted_amendment(
         m_par = Machine(run_dir, tasks, parent_st, backend=backend, log=log,
                         cross_engine_check=cross_engine_check, amend_depth=amend_depth)
         m_par._write_meta(
-            drop=("pending_ratchet_child", "paused_state", "paused_why"),
+            drop=("pending_ratchet_child", "pending_ratchet_id", "paused_state", "paused_why"),
             amended_to=child_dir,
             status=AMENDED_PROVISIONAL,
             finished=_now(),
@@ -3391,7 +3550,7 @@ def _revert_aborted_amendment(
     why_msg = (f"reverted incomplete amendment {os.path.basename(child_dir)} ({child_status}); "
                "kept parent completed analysis")
     m_par._write_meta(
-        drop=("amended_to", "pending_ratchet_child"),
+        drop=("amended_to", "pending_ratchet_child", "pending_ratchet_id"),
         status=f"paused:{restored_paused}",
         paused_state=restored_state,
         paused_why=why_msg,
@@ -3423,7 +3582,8 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            cross_engine_check: bool = True, _depth: int = 0, _stamp: dict | None = None,
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
            acquire: str = "off", acquire_branches: str = "auto",
-           max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None) -> str:
+           max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None,
+           threads: str = "auto") -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
@@ -3432,6 +3592,22 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         prev = load_state(run_dir)
     except (OSError, ValueError):
         prev = None
+
+    # Resume a parent that already spawned an interactive ratchet child (`paused == ratchet_pending`)
+    resumed_pending_child: str | None = None
+    resumed_pending_aid: str | None = None
+    if prev is not None and prev.paused == RATCHET_PENDING:
+        try:
+            from lib.safe_io import read_nofollow
+            pmeta = json.loads(read_nofollow(run_dir, "metadata.json")[0].decode("utf-8"))
+            if isinstance(pmeta, dict):
+                cand = pmeta.get("pending_ratchet_child")
+                if isinstance(cand, str) and os.path.isdir(cand):
+                    resumed_pending_child = cand
+                    resumed_pending_aid = str(pmeta.get("pending_ratchet_id") or os.path.basename(cand))
+        except Exception:  # noqa: BLE001
+            resumed_pending_child = None
+
     need_lock = (
         (prev is not None and (
             prev.state in ("ENGINE_BUILD", "ENGINE_ADMIT", "ENGINE_REVIEW", "ENGINE_SIGN")
@@ -3443,7 +3619,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
     def _run_once() -> tuple[str, str | None, str | None]:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
                       engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
-                      acquire_branches=acquire_branches)
+                      acquire_branches=acquire_branches, threads=threads)
         if st.paused == AWAITING_BUDGET and budget_usd and budget_usd > (st.budget_usd or 0):
             st.history.append({"at": _now(), "budget_raised": {"from": st.budget_usd, "to": budget_usd},
                                "spent_usd": round(st.spent_usd, 4)})
@@ -3457,11 +3633,13 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 save_state(run_dir, st)
         _record_invocation(run_dir, budget_usd, st.budget_usd)
         m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check,
-                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds)
+                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds, threads=threads)
         m.reopen_interrupted_analysis()
         return m.run(), m.amended_child, m.amended_child_id
 
-    if not need_lock:
+    if resumed_pending_child is not None:
+        status, child_dir, child_aid = f"paused:{RATCHET_PENDING}", resumed_pending_child, resumed_pending_aid
+    elif not need_lock:
         status, child_dir, child_aid = _run_once()
     else:
         os.makedirs(run_dir, exist_ok=True)
@@ -3487,7 +3665,17 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
             acquire=child_acq, acquire_branches=acquire_branches,
             max_ratchet_rounds=max_ratchet_rounds, _root_dir=root_dir,
+            threads=threads,
         )
+        interactive_child_pause = (
+            child_status in ("paused:awaiting_signoff", "paused:awaiting_engine_signoff",
+                             "paused:awaiting_inputs", "paused:awaiting_budget")
+            and (signoff == "owner" or child_status == "paused:awaiting_budget")
+        )
+        if interactive_child_pause and not _analysis_completed(child_dir):
+            log(f"[machine] ratchet child {os.path.basename(child_dir)} paused for owner/input "
+                f"({child_status}); keeping active_verified at {run_dir} until child completes")
+            return child_status
         if _analysis_completed(run_dir) and not _analysis_completed(child_dir):
             log(f"[machine] ratchet child {os.path.basename(child_dir)} did not complete ANALYZE "
                 f"({child_status}); keeping sealed parent analysis in {run_dir}")

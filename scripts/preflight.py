@@ -1309,12 +1309,12 @@ def _case_ratchet_multi_round_carryover() -> tuple[str, str]:
         v1_crit = {1: {"critique-domain": [{
             "id": "D-201", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
             "claim": "Add envelope test 1.", "fix_requires": "Owner amendment: add DT_1.",
-            "done_when": {"kind": "file_contains", "path": "decision_spec.yaml", "pattern": "DT_1"},
+            "done_when": {"file": "decision_spec.yaml", "contains": "DT_1"},
         }]}}
         v2_crit = {1: {"critique-domain": [{
             "id": "D-202", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
             "claim": "Add envelope test 2.", "fix_requires": "Owner amendment: add DT_2.",
-            "done_when": {"kind": "file_contains", "path": "decision_spec.yaml", "pattern": "DT_2"},
+            "done_when": {"file": "decision_spec.yaml", "contains": "DT_2"},
         }]}}
         p_v2 = {
             "id": "ratchet_v2", "reason": "Add DT_1", "motivated_by": {"findings": ["D-201"], "reason": "r2"},
@@ -1390,6 +1390,367 @@ def _case_fast_verify_mcp_loop() -> tuple[str, str]:
     return "pass", "mcp__verify__* probes (data_audit, fit_holdout, accounting) succeed read-only and enforce call cap"
 
 
+def _case_parallel_research_threads() -> tuple[str, str]:
+    """Parallel ticket-driven research threads fan out concurrently (barrier-verified), promote
+    acquired bytes via acquire.promote() (0444), write research/synthesis_packet.json, and feed
+    research_synthesis into draft_amendment to produce a verified v2 child run."""
+    import threading
+    import yaml
+    from agents import acquire as ACQ
+    from agents import analysis_backend as AB
+    from agents import research_threads as RT
+    from agents import stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.spec import schema as SCH
+
+    with tempfile.TemporaryDirectory() as td:
+        par = os.path.join(td, "threads_parent")
+        os.makedirs(par)
+        p0 = SCH.toy_spec(par, n=6)
+        raw = SCH.direct_toy(yaml.safe_load(open(p0, encoding="utf-8")))
+        raw["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(par, "decision_spec.yaml")
+
+        routes = {"/api/series.csv": (200, "text/csv", b"unit,year,val\nu1,2024,10\n", {})}
+        with ACQ.AcquireFixtureServer(routes) as srv:
+            al_doc = {
+                "version": 1,
+                "wanted_kinds": ["population", "burden", "coverage", "trial_effect", "price", "context"],
+                "accepted_licences": ["CC-BY-4.0"],
+                "sources": [{
+                    "id": "pf_surv", "holds": "preflight fixture", "status": "enabled", "requires_key": False,
+                    "rate_limit": {"rps": 50},
+                    "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/l",
+                                "checked": "2026-01-01", "redistribution": "allowed"},
+                    "endpoints": {"rows": {"host": "127.0.0.1", "path_template": "/api/series.csv",
+                                           "allowed_content_types": ["text/csv"], "wanted_kinds": ["burden"],
+                                           "params": {}}},
+                }],
+            }
+            al_p = os.path.join(td, "al_pf_threads.yaml")
+            SIO.write_nofollow(td, "al_pf_threads.yaml", yaml.safe_dump(al_doc, sort_keys=False).encode("utf-8"), atomic=True)
+
+            bar = threading.Barrier(3, timeout=5.0)
+            seen_threads: list[str] = []
+            seen_lock = threading.Lock()
+            seen_syn: list[dict] = []
+
+            def _run_th(tid, _q, rd, _pkt):
+                bar.wait()
+                with seen_lock:
+                    seen_threads.append(tid)
+                if tid == "data_forensics":
+                    f = ACQ.Fetcher(rd, al_p, resolver=lambda _h, _p: ["127.0.0.1"],
+                                    _allow_test_http=True, _test_port=srv.port, _allow_loopback_ip=True)
+                    r = f.fetch("pf_surv", "rows", {}, wanted=["burden"])
+                    return {
+                        "summary": "fetched full unfiltered series",
+                        "keep_fetches": [r["short_id"]],
+                        "wanted_map": {r["short_id"]: ["burden"]},
+                        "recommendations": ["incorporate acquired burden series"],
+                    }
+                return {
+                    "summary": f"{tid} verified diagnostics",
+                    "recommendations": [f"apply {tid} fix"],
+                    "proposed_ops": [{"add": "analysis.decision_tests", "value": {
+                        "id": f"DT_{tid}", "type": "envelope", "values": [7000, 11000], "text": f"{tid} test",
+                    }}],
+                }
+
+            def _draft_amend(_q, _rd, pkt, _fb):
+                if isinstance(pkt.get("research_synthesis"), dict):
+                    seen_syn.append(pkt["research_synthesis"])
+                return {
+                    "id": "threads_v2",
+                    "reason": "Fold verified 3-thread synthesis into v2",
+                    "motivated_by": {"findings": ["D-301", "D-302", "D-303"], "reason": "parallel threads"},
+                    "spec": [{"add": "analysis.decision_tests", "value": {
+                        "id": "DT_threads_v2", "type": "envelope", "values": [7000, 11000], "text": "thread test",
+                    }}],
+                }
+
+            critics = {1: {"critique-domain": [
+                {"id": "D-301", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+                 "claim": "Surveillance dataset shows pagination truncation.",
+                 "fix_requires": "Owner amendment: fetch unfiltered dataset."},
+                {"id": "D-302", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+                 "claim": "Holdout WAPE exceeds threshold with calibration bound hits.",
+                 "fix_requires": "Owner amendment: recheck calibration scale."},
+                {"id": "D-303", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+                 "claim": "Comparator cost-effectiveness price surface missing.",
+                 "fix_requires": "Owner amendment: add price threshold test."},
+            ]}}
+            # Bind acquire_allowlist onto Machine for offline fixture promotion
+            orig_init = SM.Machine.__init__
+
+            def _patched_init(self, *a, **kw):
+                orig_init(self, *a, **kw)
+                self.acquire_allowlist = al_p
+
+            SM.Machine.__init__ = _patched_init
+            try:
+                SM.init_run(par, "Parallel threads?", max_rounds=2, signoff="lead", budget_usd=40.0,
+                            derived_inputs=False, threads="auto")
+                T = StubTasks({
+                    "spec": raw,
+                    "critics": critics,
+                    "threads": _run_th,
+                    "draft_amendment": _draft_amend,
+                    "child_script": {"spec": raw},
+                })
+                st_out = SM.run_v2(
+                    "Parallel threads?", par, T, max_rounds=2, signoff="lead",
+                    budget_usd=40.0, log=lambda *_: None, backend=AB.backend("toolkit"),
+                    cross_engine_check=False, threads="auto",
+                )
+            finally:
+                SM.Machine.__init__ = orig_init
+
+            syn_p = os.path.join(par, RT.SYNTHESIS_REL)
+            tickets = RT.load_tickets(par)
+            v2_dir = f"{par}.amend1"
+            if (st_out not in ("completed", "completed_scope_declared")
+                    or len(seen_threads) != 3
+                    or not seen_syn
+                    or not os.path.isfile(syn_p)
+                    or not seen_syn[0].get("promoted")
+                    or not all(t.get("status") == "proposed" for t in tickets)
+                    or not os.path.isdir(v2_dir)):
+                return "fail", (
+                    f"parallel research threads failed: status={st_out!r}, threads={seen_threads}, "
+                    f"syn={bool(seen_syn)}, promoted={seen_syn[0].get('promoted') if seen_syn else None}, "
+                    f"tickets={[t.get('status') for t in tickets]}"
+                )
+    return "pass", "3 concurrent research threads promoted 0444 bytes, wrote synthesis_packet.json, and fed verified v2 patch"
+
+
+def _case_owner_gate_steer_lifecycle() -> tuple[str, str]:
+    """Full 3-gate `--signoff owner` flow via gate_control.py: SIGN revise -> approve ->
+    ENGINE_SIGN revise -> approve -> OWNER_DECISION ratchet steer (with thread + carryover +
+    interactive child pause) -> v2 approve -> commit-on-success promotion to v2."""
+    import shlex
+    from agents import analysis_backend as AB
+    from agents import gate_control as GC
+    from agents import stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.engines.built import worker as BWORK
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    with tempfile.TemporaryDirectory() as td:
+        par = os.path.join(td, "owner_v1")
+        os.makedirs(par)
+        SIO.write_nofollow(par, "units.csv", b"unit_id,grp,pop,haz\nu1,g0,5000,0.2\nu2,g1,5000,0.3\n", atomic=True)
+        b_cf = _cf_preflight_build()
+        sp = {
+            "schema_version": 1, "question": "Owner lifecycle?", "decision_maker": "DM",
+            "decision_date": "2026-01-01", "horizon": {"start": 0.0, "stop": 1.0},
+            "decision_units": {
+                "csv": "units.csv", "id": "unit_id",
+                "populations": {"all": {"column": "pop", "age_groups": ["all"]}},
+                "engine_attributes": {"N": {"column": "pop"}, "haz": {"column": "haz"}},
+            },
+            "options": {
+                "populations": {"total": "pop"},
+                "components": {"comp_a": {}},
+                "packages": {"generate": True},
+                "engine_map": {"comp_a": {"comp_a": 1}},
+                "prices": {"base_year": "2024", "index": {"2024": 1.0}},
+                "cost_items": [{"id": "ca", "component": "comp_a", "value": 1.0, "price_year": "2024",
+                                "price_rule": "as_published", "basis": "per_person", "includes": ["x"]}],
+            },
+            "objective": {"outcome": "cases", "horizon": [0, 1], "discounting": "none"},
+            "constraints": {"envelope_usd": 9000},
+            "comparator": {"package": "none", "text": "no package"},
+            "outcomes_reported": ["cases"],
+            "calibration": {"method": "none"},
+            "evidence": {"dossier": "evidence_dossier.yaml"},
+            "uncertainty": {
+                "sources": [{"kind": "costs", "items": {"ca": [0.8, 1.2]}}],
+                "excluded": [{"kind": k, "reason": "preflight"} for k in ("engine_parameters", "calibration", "emulator")],
+            },
+            "analysis": {
+                "evaluation": "direct",
+                "stability": {"holdout_group": "grp", "covariates": ["haz"]},
+                "sensitivity": {"parameters": ["eff_a"]},
+                "decision_tests": [],
+            },
+            "engine": {"build": b_cf},
+            "deliverable": {
+                "kind": "package_per_unit", "allocation_file": "allocation_optimized.csv",
+                "columns": {"unit": "unit", "package": "package", "value": "cases_averted"},
+                "headline": {"name": "total_cases_averted", "outcome": "cases"},
+            },
+        }
+        ev_entry = {
+            "parameter:eff_a": {
+                "model_value": 0.4, "model_source": "dossier:E1",
+                "observations": [{"source": "Fixture study", "where": "Table 1", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.4}],
+                "comparison": "matches fixture", "chosen": {"value": 0.4, "rule": "fixture"},
+            },
+        }
+        real_b = AB.backend("toolkit")
+
+        class _OwnerBackend:
+            settings_paths = getattr(real_b, "settings_paths", AB.SETTINGS_PATHS)
+            pre_sign_problems = real_b.pre_sign_problems
+            sign = real_b.sign
+            signed_sha = real_b.signed_sha
+            choice_spec = real_b.choice_spec
+            eligible_engines = staticmethod(lambda _s: [])
+            validate = staticmethod(lambda _p: [])
+            gate_findings = staticmethod(lambda _r: [])
+            spec_violations = staticmethod(lambda _r: [])
+            registry_violations = staticmethod(lambda _r: [])
+            headline = staticmethod(lambda _r: {"point": 1.0})
+
+            @staticmethod
+            def signoff_status(rd):
+                st_s = real_b.signoff_status(rd)
+                if dev_un and st_s == "preconditions_failed":
+                    from toolkit.spec import signoff as _SO
+                    rec_s = _SO._spec_record(rd)
+                    if rec_s and _SO._sha(os.path.join(rd, _SO.SPEC)) == (rec_s.get("sha256") or {}).get(_SO.SPEC):
+                        return "signed"
+                return st_s
+
+            @staticmethod
+            def pipeline_steps(_sp, _rd):
+                code = (
+                    "import json, os; os.makedirs('analysis', exist_ok=True); "
+                    "open('analysis/analysis.json', 'w').write(json.dumps({'headline': {'point': 1.0}})); "
+                    "open('analysis/manifest.json', 'w').write(json.dumps({'status': 'ok'})); "
+                    "open('results.md', 'w').write('# Results\\n'); "
+                    "open('analysis/allocation_optimized.csv', 'w').write('unit,package,cases_averted\\nu1,comp_a,1.0\\n')"
+                )
+                return [{"id": "analyze", "run": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+                         "inputs": ["decision_spec.yaml", "engine_choice.json", "engine_build/admission.json"],
+                         "outputs": ["analysis/analysis.json", "analysis/manifest.json", "results.md",
+                                     "analysis/allocation_optimized.csv"]}]
+
+        seen_spec_fb: list[list[str]] = []
+        seen_eng_fb: list[list[str]] = []
+        seen_rt_thread: list[str] = []
+
+        class _OwnerTasks(StubTasks):
+            def draft_spec(self, question, run_dir, feedback):
+                seen_spec_fb.append(list(feedback or []))
+                return super().draft_spec(question, run_dir, feedback)
+
+            def build_engine(self, run_dir, packet, engine_id):
+                seen_eng_fb.append(list((packet or {}).get("feedback") or []))
+                return super().build_engine(run_dir, packet, engine_id)
+
+        cf_files = _cf_preflight_files(eff_mult=1.0, tag="owner")
+        v1_crit = {1: {"critique-domain": [{
+            "id": "D-401", "severity": "HIGH", "category": "METHODS", "target_stage": "PLAN",
+            "claim": "Add owner stress test.", "fix_requires": "Owner amendment: add DT_owner_v2.",
+            "done_when": {"file": "decision_spec.yaml", "contains": "DT_owner_v2"},
+        }]}}
+        p_v2 = {
+            "id": "owner_ratchet_v2", "reason": "Owner steered v2 stress test",
+            "motivated_by": {"findings": ["D-401"], "reason": "owner steer"},
+            "spec": [{"add": "analysis.decision_tests", "value": {
+                "id": "DT_owner_v2", "type": "envelope", "values": [7000.0, 11000.0], "text": "owner v2 test",
+            }}],
+        }
+        settings_doc = {"uncertainty": {"draws": 4, "seed": 1}}
+        v2_script = {"spec": sp, "settings": settings_doc, "evidence": ev_entry, "build_engine": cf_files, "critics": {}}
+        v1_script = {
+            "spec": sp, "settings": settings_doc, "evidence": ev_entry, "build_engine": cf_files,
+            "critics": v1_crit, "draft_amendment": p_v2, "child_script": v2_script,
+            "threads": {"redteam_alt_structure": lambda tid, _q, _rd, _pkt: (
+                seen_rt_thread.append(tid) or {"summary": "redteam stress checked", "recommendations": ["add DT_owner_v2"]}
+            )},
+        }
+
+        backend = _OwnerBackend()
+        SM.init_run(par, "Owner lifecycle?", max_rounds=2, signoff="owner", budget_usd=60.0,
+                    derived_inputs=False, engine_unsandboxed=dev_un)
+        T = _OwnerTasks(v1_script)
+
+        # 1. Start -> pauses at SIGN
+        s1 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                       log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        if s1 != "paused:awaiting_signoff" or GC.inspect_run(par)["pause_gate"] != "SIGN":
+            return "fail", f"expected pause at SIGN: s1={s1!r}"
+
+        # 2. Steer SIGN -> revise -> SPEC -> EVIDENCE -> pauses at SIGN again
+        GC.steer_gate(par, gate="SIGN", action="revise", note="Check horizon clarity")
+        s2 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                       log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        if s2 != "paused:awaiting_signoff" or len(seen_spec_fb) < 2 or not any("Check horizon clarity" in x for x in seen_spec_fb[1]):
+            return "fail", f"SIGN revise did not bounce with owner feedback: s2={s2!r}, fb={seen_spec_fb}"
+
+        # 3. Approve SIGN -> builds/admits/reviews engine -> pauses at ENGINE_SIGN
+        GC.approve_gate(par, gate="SIGN", note="owner signs spec")
+        s3 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                       log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        if s3 != "paused:awaiting_engine_signoff" or GC.inspect_run(par)["pause_gate"] != "ENGINE_SIGN":
+            return "fail", f"expected pause at ENGINE_SIGN: s3={s3!r}"
+
+        # 4. Steer ENGINE_SIGN -> revise -> rebuilds engine -> pauses at ENGINE_SIGN
+        GC.steer_gate(par, gate="ENGINE_SIGN", action="revise", note="Verify hazard scaling")
+        s4 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                       log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        if s4 != "paused:awaiting_engine_signoff" or len(seen_eng_fb) < 2 or not any("Verify hazard scaling" in x for x in seen_eng_fb[1]):
+            return "fail", f"ENGINE_SIGN revise did not rebuild with feedback: s4={s4!r}, fb={seen_eng_fb}"
+
+        # 5. Approve ENGINE_SIGN -> ANALYZE -> CRITIQUE -> GATE -> pauses at OWNER_DECISION
+        GC.approve_gate(par, gate="ENGINE_SIGN", note="owner signs engine")
+        s5 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                       log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        if s5 != "paused:awaiting_scope_signoff" or GC.inspect_run(par)["pause_gate"] != "OWNER_DECISION":
+            return "fail", f"expected pause at OWNER_DECISION: s5={s5!r}"
+
+        # 6. Steer OWNER_DECISION -> ratchet with redteam thread -> spawns v2, v2 pauses at SIGN, active_verified stays v1!
+        # On hosts without bwrap (local macOS dev_un), resuming a signed BuiltEngine past ENGINE_CHOICE
+        # hits EngineUnsandboxed inside evidence_gate; Linux CI runs 100% real sandboxed evidence_gate.
+        orig_eg = SM.evidence_gate
+        if dev_un:
+            SM.evidence_gate = lambda rd_, engine=None, signoff=None: [
+                m for m in orig_eg(rd_, engine=engine, signoff=signoff)
+                if "EngineUnsandboxed" not in str(m)
+            ]
+        try:
+            GC.steer_gate(par, gate="OWNER_DECISION", action="ratchet", note="Run redteam stress test in v2",
+                          requested_threads=["redteam_alt_structure"])
+            s6 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                           log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+            v2_dir = f"{par}.amend1"
+            man_mid = json.load(open(os.path.join(par, SM.RATCHET_MANIFEST), encoding="utf-8"))
+            if (s6 != "paused:awaiting_signoff" or not os.path.isdir(v2_dir)
+                    or seen_rt_thread != ["redteam_alt_structure"]
+                    or os.path.realpath(str(man_mid.get("active_verified") or "")) != os.path.realpath(par)):
+                return "fail", f"OWNER_DECISION ratchet pause failed: s6={s6!r}, rt={seen_rt_thread}, man={man_mid}"
+
+            # 7. Approve v2 SIGN -> carries over verified engine (0 rebuilds!) -> pauses at v2 ENGINE_SIGN
+            GC.approve_gate(v2_dir, gate="SIGN", note="owner signs v2 spec")
+            s7 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                           log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+            if s7 != "paused:awaiting_engine_signoff":
+                return "fail", f"expected v2 carryover pause at ENGINE_SIGN: s7={s7!r}"
+
+            # 8. Approve v2 ENGINE_SIGN -> v2 completes -> promotes active_verified = v2!
+            GC.approve_gate(v2_dir, gate="ENGINE_SIGN", note="owner signs v2 carried engine")
+            s8 = SM.run_v2("Owner lifecycle?", par, T, max_rounds=2, signoff="owner", budget_usd=60.0,
+                           log=lambda *_: None, backend=backend, cross_engine_check=False, engine_unsandboxed=dev_un)
+        finally:
+            SM.evidence_gate = orig_eg
+        man_end = json.load(open(os.path.join(par, SM.RATCHET_MANIFEST), encoding="utf-8"))
+        v2_builds = [c for ct in T.child_tasks for c in ct.calls if c.startswith("build_engine")]
+        hist_lines = SIO.read_nofollow(par, GC.STEER_HISTORY_REL)[0].decode("utf-8").splitlines()
+        if (s8 not in ("completed", "completed_scope_declared")
+                or v2_builds
+                or len(hist_lines) != 3
+                or os.path.realpath(str(man_end.get("active_verified") or "")) != os.path.realpath(v2_dir)):
+            return "fail", (
+                f"v2 owner promotion failed: s8={s8!r}, v2_builds={v2_builds}, "
+                f"steer_history={len(hist_lines)}, active_verified={man_end.get('active_verified')!r}"
+            )
+    return "pass", "full 3-gate owner lifecycle (SIGN/ENGINE_SIGN revise+approve, OWNER_DECISION ratchet+thread+carryover -> v2 promoted)"
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -1406,6 +1767,8 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:ratchet_commit_on_success", "matrix", _case_ratchet_commit_on_success),
         _run_check("matrix:ratchet_multi_round_carryover", "matrix", _case_ratchet_multi_round_carryover),
         _run_check("matrix:fast_verify_mcp_loop", "matrix", _case_fast_verify_mcp_loop),
+        _run_check("matrix:parallel_research_threads", "matrix", _case_parallel_research_threads),
+        _run_check("matrix:owner_gate_steer_lifecycle", "matrix", _case_owner_gate_steer_lifecycle),
     ]
 
 
@@ -1445,7 +1808,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 19,
+    ok(rep["ok"] and rep["counts"]["total"] == 21,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:
