@@ -256,10 +256,14 @@ def data_audit(run_dir: str, *, run_derive: bool = False, derive_unsandboxed: bo
         try:
             man = json.loads(SIO.read_nofollow(rd, man_rel)[0].decode("utf-8"))
             trunc_hits: list[str] = []
+            entries: list[tuple[str, Mapping]] = []
+            if isinstance(man.get("files"), Mapping):
+                entries.extend((str(k), v) for k, v in man["files"].items() if isinstance(v, Mapping))
             for item in (man.get("items") or []):
-                if not isinstance(item, Mapping):
-                    continue
-                vpath = item.get("schema_view")
+                if isinstance(item, Mapping):
+                    entries.append((str(item.get("path") or ""), item))
+            for fpath, item in entries:
+                vpath = item.get("view") or item.get("schema_view")
                 if not isinstance(vpath, str) or not vpath.endswith(".json"):
                     continue
                 try:
@@ -268,7 +272,7 @@ def data_audit(run_dir: str, *, run_derive: bool = False, derive_unsandboxed: bo
                     continue
                 rc = sv.get("row_count")
                 if isinstance(rc, int) and rc in ROUND_PAGE_LIMITS:
-                    trunc_hits.append(f"{item.get('path', vpath)} (rows={rc})")
+                    trunc_hits.append(f"{fpath or vpath} (rows={rc})")
             if trunc_hits:
                 warnings.append(
                     "HIGH: acquired tabular file(s) hit exact round page limit (possible API truncation; re-query with "

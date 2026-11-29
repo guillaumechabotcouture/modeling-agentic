@@ -1132,6 +1132,97 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 }
             prices_out[pid] = {"cost_item": iid, "strategy": target, "grid": grid, "cells": last_cells, "threshold": t_by_lam}
 
+        # Evaluated 2D bivariate price surfaces (cost_effectiveness.price_surfaces)
+        price_by_id = {str(pr["id"]): pr for pr in (ce.get("prices") or []) if isinstance(pr, Mapping) and pr.get("id")}
+        surfaces_out: dict[str, dict] = {}
+        for ps in (ce.get("price_surfaces") or []):
+            sid = str(ps["id"])
+            ps_persps = ps.get("perspectives")
+            if isinstance(ps_persps, list) and p not in ps_persps:
+                continue
+            pr_x, pr_y = price_by_id[str(ps["x_price"])], price_by_id[str(ps["y_price"])]
+            ix_item, iy_item = str(pr_x["cost_item"]), str(pr_y["cost_item"])
+            x_grid = [float(v) for v in pr_x["grid"]]
+            y_grid = [float(v) for v in pr_y["grid"]]
+            y_lo, y_hi = float(pr_y["range"][0]), float(pr_y["range"][1])
+            y_target = str(pr_y["strategy"]) if pr_y.get("strategy") else next(
+                (s for s in ce["strategies"] if item_comp.get(iy_item) in (A.pk.get(s) or ())),
+                next(s for s in ce["strategies"] if s != ref),
+            )
+            # Precompute strategy (cost, health) once per (px, py) cell across all thresholds
+            cell_ce: list[list[dict[str, tuple[float, float]]]] = []
+            for py_val in y_grid:
+                row_ce: list[dict[str, tuple[float, float]]] = []
+                for px_val in x_grid:
+                    _, prog_xy = extract_events_and_prog_costs(
+                        A, out0, cost_overrides={ix_item: px_val, iy_item: py_val},
+                    )
+                    t_xy = compose_perspective_totals(A.spec, units, evs0, prog_xy, life_table=life_table)
+                    row_ce.append(t_xy[p]["strategies_ce"])
+                cell_ce.append(row_ce)
+
+            surf_by_t: dict[str, dict] = {}
+            for t in thresholds:
+                tid = str(t["id"])
+                t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                chosen_grid: list[list[str]] = []
+                margin_grid: list[list[float]] = []
+                counts_s: dict[str, int] = {s: 0 for s in ce["strategies"]}
+                n_cells = len(y_grid) * len(x_grid)
+                for iy in range(len(y_grid)):
+                    c_row: list[str] = []
+                    m_row: list[float] = []
+                    for ix in range(len(x_grid)):
+                        ch_xy = nmb_choice(cell_ce[iy][ix], t_lam, reference=ref)
+                        best_s = ch_xy["chosen"]
+                        nmbs_sorted = sorted(ch_xy["nmb"].values(), reverse=True)
+                        margin = float(nmbs_sorted[0] - nmbs_sorted[1]) if len(nmbs_sorted) >= 2 else 0.0
+                        c_row.append(best_s)
+                        m_row.append(round(margin, 2))
+                        counts_s[best_s] = counts_s.get(best_s, 0) + 1
+                    chosen_grid.append(c_row)
+                    margin_grid.append(m_row)
+                n_sw = 0
+                for iy in range(len(y_grid)):
+                    for ix in range(len(x_grid)):
+                        if ix + 1 < len(x_grid) and chosen_grid[iy][ix] != chosen_grid[iy][ix + 1]:
+                            n_sw += 1
+                        if iy + 1 < len(y_grid) and chosen_grid[iy][ix] != chosen_grid[iy + 1][ix]:
+                            n_sw += 1
+                # Exact indifference contour along y for each x slice where choice changes
+                breakeven_y: list[dict] = []
+                for ix, px_val in enumerate(x_grid):
+                    col_ch = [chosen_grid[iy][ix] for iy in range(len(y_grid))]
+                    if len(set(col_ch)) > 1:
+                        def _eval_y(yv: float, _px: float = px_val, _ix: str = ix_item, _iy: str = iy_item, _p: str = p):
+                            _, prog_b = extract_events_and_prog_costs(A, out0, cost_overrides={_ix: _px, _iy: float(yv)})
+                            return compose_perspective_totals(A.spec, units, evs0, prog_b, life_table=life_table)[_p]["strategies_ce"]
+                        tp_y = threshold_price(_eval_y, y_target, t_lam, y_lo, y_hi, y_grid)
+                        breakeven_y.append({
+                            "x": px_val,
+                            "y_threshold": tp_y.get("value"),
+                            "status": tp_y.get("status"),
+                            "chosen_y_lo": col_ch[0],
+                            "chosen_y_hi": col_ch[-1],
+                        })
+                surf_by_t[tid] = {
+                    "lambda": t_lam,
+                    "chosen_grid": chosen_grid,
+                    "margin_grid": margin_grid,
+                    "share_optimal_pct": {s: round(100.0 * cnt / max(n_cells, 1), 2) for s, cnt in counts_s.items()},
+                    "n_switches": n_sw,
+                    "breakeven_y_by_x": breakeven_y,
+                }
+            surfaces_out[sid] = {
+                "x_price": str(ps["x_price"]),
+                "y_price": str(ps["y_price"]),
+                "x_cost_item": ix_item,
+                "y_cost_item": iy_item,
+                "x_grid": x_grid,
+                "y_grid": y_grid,
+                "thresholds": surf_by_t,
+            }
+
         # Undiscounted budget impact per year by payer (§5.9)
         first_chosen = th_rec[str(thresholds[0]["id"])]["chosen"]
         payers_map = {str(k): str(v) for k, v in (ce.get("payers") or {}).items()}
@@ -1150,6 +1241,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             "frontier": inc["frontier"],
             "thresholds": th_rec,
             "prices": prices_out,
+            **({"price_surfaces": surfaces_out} if surfaces_out else {}),
             "budget_impact": {"chosen": first_chosen, "reference": ref, "annual_by_payer": bi_by_payer},
         }
         if prob is not None:
@@ -1192,6 +1284,43 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
     addon = allocation_addon(A, out0, cost0, plan, life_table=life_table) if (
         plan is not None and not CEASPEC.is_cea(A.spec.raw)
     ) else None
+    # Per-stratum CEA summary for multi-unit standalone CEA studies
+    per_unit_sa: dict[str, dict] | None = None
+    if CEASPEC.is_cea(A.spec.raw) and len(A.ids) > 1:
+        hm_events = list((hm.get("events") or {}).keys())
+        cc_outcomes = [str(cc["outcome"]) for cc in (ce.get("consequence_costs") or [])]
+        needed_u = list(dict.fromkeys([*hm_events, *cc_outcomes]))
+        fn_u = lambda u, pk_: out0[str(u[A.spec.uid])]["cost"][pk_]  # noqa: E731
+        cm_u = acosts.cost_matrix(A.alloc, units, outcome=fn_u, floor=False)
+        per_unit_sa = {}
+        for u_id in A.ids:
+            u_row = A.by_id[u_id]
+            evs_u: dict[str, dict[str, dict[str, float]]] = {}
+            prog_u: dict[str, dict[str, float]] = {}
+            for s in ce["strategies"]:
+                evs_u[s] = {}
+                yg_u = out0[u_id].get("y_group") or {}
+                y_u = out0[u_id].get("y") or {}
+                for oc in needed_u:
+                    by_g = (yg_u.get(s) or {}).get(oc)
+                    if isinstance(by_g, Mapping) and by_g:
+                        evs_u[s][oc] = {str(g): float(v) for g, v in by_g.items()}
+                    else:
+                        evs_u[s][oc] = {"all": float((y_u.get(s) or {}).get(oc, 0.0))}
+                prog_u[s] = {iid: float(v) for iid, v in cm_u[u_id][s]["items"].items()}
+            tot_u = compose_perspective_totals(A.spec, [u_row], evs_u, prog_u, life_table=life_table)[first_p]
+            ce_u = tot_u["strategies_ce"]
+            inc_u = incremental_analysis(ce_u, ref, ref_health_loss=tot_u["ref_health_loss"])
+            chosen_u = {
+                str(t["id"]): nmb_choice(ce_u, float(t["lambda"] if "lambda" in t else t["usd_per_unit"]),
+                                         reference=ref, frontier=inc_u["frontier"])["chosen"]
+                for t in thresholds
+            }
+            per_unit_sa[u_id] = {
+                "frontier": inc_u["frontier"],
+                "strategies": {s: _strategy_record_with_status(r, s == ref) for s, r in inc_u["strategies"].items()},
+                "chosen_by_threshold": chosen_u,
+            }
     res_doc = {
         "perspectives": persp_out,
         "perspectives_agree": agree,
@@ -1201,6 +1330,8 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         "population": pop,
         "switching": switching,
     }
+    if per_unit_sa is not None:
+        res_doc["per_unit"] = per_unit_sa
     if addon is not None:
         res_doc["plan"] = addon
     return res_doc
@@ -1264,6 +1395,24 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
                     out.append(_c(f"cea.{pc}.{prc}.{tc}.threshold", "currency", art_rel, f"{pf}.value", cur_unit))
                     out.append(_c(f"cea.{pc}.{prc}.{tc}.bracket_lo", "currency", art_rel, f"{pf}.bracket_lo", cur_unit))
                     out.append(_c(f"cea.{pc}.{prc}.{tc}.bracket_hi", "currency", art_rel, f"{pf}.bracket_hi", cur_unit))
+
+        for sid, sdoc in (pdoc.get("price_surfaces") or {}).items():
+            sfc = _cid(sid)
+            for tid, td in (sdoc.get("thresholds") or {}).items():
+                tc = _cid(tid)
+                sf_p = f"data.perspectives.{p}.price_surfaces.{sid}.thresholds.{tid}"
+                out.append(_c(f"cea.{pc}.surface.{sfc}.{tc}.n_switches", "count", art_rel, f"{sf_p}.n_switches", "switches"))
+                for strat in (td.get("share_optimal_pct") or {}):
+                    out.append(_c(
+                        f"cea.{pc}.surface.{sfc}.{tc}.share.{_cid(strat)}", "percentage", art_rel,
+                        f"{sf_p}.share_optimal_pct.{strat}", "%",
+                    ))
+
+    for uid, udoc in (cea_data.get("per_unit") or {}).items():
+        uc = _cid(uid)
+        for tid in (udoc.get("chosen_by_threshold") or {}):
+            tc = _cid(tid)
+            out.append(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
 
     for tid in cea_data.get("perspectives_agree") or {}:
         tc = _cid(tid)
@@ -1338,6 +1487,30 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                         )
                     else:
                         L.append(f"| {pid} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | — | — |")
+        if pdoc.get("price_surfaces"):
+            L += ["", "#### Two-way price surfaces", "",
+                  "| Surface (X × Y) | Threshold | Strategy shares optimal | Grid switches |",
+                  "|---|---|---|---:|"]
+            for sid, sdoc in pdoc["price_surfaces"].items():
+                sfc = _cid(sid)
+                xy_lbl = f"{sid} ({sdoc['x_price']} × {sdoc['y_price']})"
+                for tid, td in (sdoc.get("thresholds") or {}).items():
+                    tc = _cid(tid)
+                    shares_txt = ", ".join(
+                        f"{s}: [CLAIM:cea.{pc}.surface.{sfc}.{tc}.share.{_cid(s)}]"
+                        for s in (td.get("share_optimal_pct") or {})
+                    )
+                    L.append(f"| {xy_lbl} | {tid} | {shares_txt} | [CLAIM:cea.{pc}.surface.{sfc}.{tc}.n_switches] |")
+    if cea_data.get("per_unit"):
+        th_ids_u = [str(t["id"]) for t in (spec.raw if hasattr(spec, "raw") else spec)["cost_effectiveness"]["thresholds"]]
+        L += ["", "### Per-stratum optimal strategy", "",
+              "| Stratum | " + " | ".join(th_ids_u) + " |",
+              "|---|" + "|".join("---" for _ in th_ids_u) + "|"]
+        for uid, udoc in cea_data["per_unit"].items():
+            uc = _cid(uid)
+            L.append("| " + str(uid) + " | " + " | ".join(
+                f"[CLAIM:cea.unit.{uc}.{_cid(tid)}.chosen]" for tid in th_ids_u
+            ) + " |")
     if cea_data.get("perspectives_agree"):
         L += ["", "Perspective agreement by threshold: " + ", ".join(
             f"{tid}: [CLAIM:cea.perspectives_agree.{_cid(tid)}]" for tid in cea_data["perspectives_agree"]
@@ -1636,6 +1809,27 @@ def run_standalone(
     if isinstance(lt_csv, str) and lt_csv:
         cea_in.append(spec.resolve(lt_csv))
     arts["cost_effectiveness"] = S.write("cost_effectiveness", cea_res, PRODUCER, cea_in)
+    # Write tidy CSV for 2D price surfaces whenever declared
+    surf_csv_rows: list[list] = []
+    for p_name, pdoc in (cea_res.get("perspectives") or {}).items():
+        for sid, sdoc in (pdoc.get("price_surfaces") or {}).items():
+            xg, yg = sdoc["x_grid"], sdoc["y_grid"]
+            for tid, td in (sdoc.get("thresholds") or {}).items():
+                for iy, py_val in enumerate(yg):
+                    for ix, px_val in enumerate(xg):
+                        surf_csv_rows.append([
+                            sid, p_name, tid, sdoc["x_price"], px_val, sdoc["y_price"], py_val,
+                            td["chosen_grid"][iy][ix], td["margin_grid"][iy][ix],
+                        ])
+    if surf_csv_rows:
+        import csv as _csv, io as _io
+        buf = _io.StringIO()
+        w = _csv.writer(buf)
+        w.writerow(["surface_id", "perspective", "threshold_id", "x_price_id", "x_price",
+                    "y_price_id", "y_price", "chosen", "margin_nmb"])
+        w.writerows(surf_csv_rows)
+        _safe_io().write_nofollow(run_dir, "analysis/cea_price_surfaces.csv", buf.getvalue().encode("utf-8"), atomic=True)
+        S.deliverable(os.path.join(run_dir, "analysis", "cea_price_surfaces.csv"), PRODUCER, "cea_price_surfaces")
     log(f"cost_effectiveness: perspectives={list(cea_res['perspectives'])}, headline={cea_res['headline']['chosen']}")
 
     # Spec-declared decision tests on CEA strategies
@@ -2031,6 +2225,45 @@ def _self_test() -> int:
            and hl_st.get("cea_chosen") in ("none", "pkg_a", "pkg_b"),
            f"CE_STANDALONE_E2E standalone CEA runs end-to-end through api/run/contract with 0 findings "
            f"(outs={steps_st[0]['outputs']}, gf={gf_st}, hl={hl_st})")
+
+    # CE_SURF1: 2D bivariate price_surfaces + multi-stratum standalone CEA end-to-end (CSV, claims, figure, 0 contract findings)
+    with tempfile.TemporaryDirectory() as d_sf:
+        raw_sf = CEASPEC.toy_cea_spec(d_sf, standalone=True)
+        with open(os.path.join(d_sf, "units.csv"), "w", encoding="utf-8") as f:
+            f.write("id,pop,x\nstratum_lo,10000,0.0\nstratum_hi,10000,1.0\n")
+        raw_sf["cost_effectiveness"]["prices"].append({
+            "id": "price_a", "cost_item": "cost_a", "role": "unknown",
+            "range": [5.0, 200.0], "grid": [5.0, 40.0, 100.0, 200.0],
+        })
+        raw_sf["cost_effectiveness"]["prices"][0]["range"] = [10.0, 500.0]
+        raw_sf["cost_effectiveness"]["prices"][0]["grid"] = [10.0, 100.0, 250.0, 500.0]
+        raw_sf["cost_effectiveness"]["price_surfaces"] = [
+            {"id": "a_vs_b", "x_price": "price_a", "y_price": "p_b"},
+        ]
+        raw_sf["uncertainty"] = {
+            "draws": 6, "seed": 13,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy surface test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "toy surface test"},
+            ],
+        }
+        sp_sf_path = os.path.join(d_sf, "decision_spec.yaml")
+        with open(sp_sf_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw_sf, f, sort_keys=False)
+        r_sf = ARUN.run(d_sf, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+        gf_sf = [f for f in CT.gate_findings(d_sf) if f.get("kind") != "analysis_contract_unsigned"]
+        cea_sf = r_sf["cost_effectiveness"]
+        sf_hs = cea_sf["perspectives"]["health_system"].get("price_surfaces", {}).get("a_vs_b")
+        ok(isinstance(sf_hs, dict) and len(sf_hs["x_grid"]) == 4 and len(sf_hs["y_grid"]) == 4
+           and os.path.isfile(os.path.join(d_sf, "analysis", "cea_price_surfaces.csv"))
+           and os.path.isfile(os.path.join(d_sf, "figures", "price_surface.png"))
+           and isinstance(cea_sf.get("per_unit"), dict) and set(cea_sf["per_unit"]) == {"stratum_lo", "stratum_hi"}
+           and not gf_sf,
+           f"CE_SURF1 2D bivariate price surface + multi-stratum standalone CEA + figure pass with 0 findings "
+           f"(gf={gf_sf}, units={sorted((cea_sf.get('per_unit') or {}).keys())})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

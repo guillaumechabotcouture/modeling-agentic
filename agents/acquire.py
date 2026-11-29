@@ -331,14 +331,23 @@ def _extract_record_licences(parsed: object, content_type: str) -> list[str | No
     if ct == "application/json":
         records: list[Mapping] = []
         if isinstance(parsed, Mapping):
-            for list_key in ("records", "results", "resultList", "items", "data", "value"):
-                val = parsed.get(list_key)
-                if isinstance(val, Mapping) and isinstance(val.get("result"), list):
-                    records = [r for r in val["result"] if isinstance(r, Mapping)]
-                    break
-                if isinstance(val, list):
-                    records = [r for r in val if isinstance(r, Mapping)]
-                    break
+            res_obj = parsed.get("result")
+            if isinstance(res_obj, Mapping):
+                if isinstance(res_obj.get("results"), list):
+                    records = [r for r in res_obj["results"] if isinstance(r, Mapping)]
+                elif isinstance(res_obj.get("records"), list):
+                    records = [r for r in res_obj["records"] if isinstance(r, Mapping)]
+                else:
+                    records = [res_obj]
+            if not records:
+                for list_key in ("records", "results", "resultList", "items", "data", "value"):
+                    val = parsed.get(list_key)
+                    if isinstance(val, Mapping) and isinstance(val.get("result"), list):
+                        records = [r for r in val["result"] if isinstance(r, Mapping)]
+                        break
+                    if isinstance(val, list):
+                        records = [r for r in val if isinstance(r, Mapping)]
+                        break
             if not records:
                 records = [parsed]
         elif isinstance(parsed, list):
@@ -347,7 +356,7 @@ def _extract_record_licences(parsed: object, content_type: str) -> list[str | No
             return [None]
         out: list[str | None] = []
         for r in records:
-            lv = r.get("licence") or r.get("license") or r.get("licenseCode")
+            lv = r.get("licence") or r.get("license") or r.get("licenseCode") or r.get("license_id") or r.get("license_title")
             out.append(str(lv).strip() if isinstance(lv, str) and lv.strip() else None)
         return out
     if ct in ("application/xml", "text/xml") and isinstance(parsed, _ET.Element):
@@ -1367,9 +1376,45 @@ class Fetcher:
         sha_hex = h.hexdigest()
         cat_field = ep.get("catalogue_field")
         codes = set()
+        raw_q: bytes | None = None
         if cat_field:
             raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
             codes = _extract_catalogue_codes(raw_q, ct_hdr, str(cat_field))
+        # Lightweight tabular row count & API pagination truncation hint so agents filter/paginate early
+        row_count: int | None = None
+        truncated_hint = False
+        ct_base = ct_hdr.split(";")[0].strip().lower()
+        if ct_base in TABULAR_TYPES and total <= 10 * 1024 * 1024:
+            try:
+                if raw_q is None:
+                    raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
+                if ct_base == "text/csv":
+                    row_count = max(0, len(raw_q.decode("utf-8", errors="replace").splitlines()) - 1)
+                elif ct_base == "application/json":
+                    p_obj = json.loads(raw_q.decode("utf-8"))
+                    if isinstance(p_obj, list):
+                        row_count = len(p_obj)
+                    elif isinstance(p_obj, Mapping):
+                        r_inner = p_obj.get("result")
+                        if isinstance(r_inner, Mapping) and isinstance(r_inner.get("records"), list):
+                            row_count = len(r_inner["records"])
+                        else:
+                            for lk in ("value", "Data", "data", "records", "results", "items"):
+                                if isinstance(p_obj.get(lk), list):
+                                    row_count = len(p_obj[lk])
+                                    break
+                lim_req = None
+                for lkey in ("$limit", "limit", "$top", "per_page", "perpage", "rows"):
+                    if lkey in clean_params and str(clean_params[lkey]).isdigit():
+                        lim_req = int(clean_params[lkey])
+                        break
+                if row_count is not None and row_count > 0:
+                    if (lim_req is not None and row_count == lim_req) or (
+                        lim_req is None and source_id == "cdc_open_data" and row_count == 1000
+                    ):
+                        truncated_hint = True
+            except Exception:  # noqa: BLE001 -- advisory hint only
+                row_count = None
         with _record_lock(self.run_dir):
             self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
             rec_entry = self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id})
@@ -1396,6 +1441,11 @@ class Fetcher:
             "bytes": total,
             "sha256": sha_hex,
             "content_type": ct_hdr,
+            **({"row_count": row_count} if row_count is not None else {}),
+            **({"truncated_hint": True, "truncation_note": (
+                f"returned exactly {row_count} rows matching the page limit — narrow with server-side filters "
+                "($where/$select/$order) or paginate with $offset before keeping"
+            )} if truncated_hint else {}),
             "preview": f"<fetched source={source_id} short_id={short_id} id={digest}>\n{sanitize_preview(bytes(preview_buf))}\n</fetched>",
         }
 
@@ -2582,6 +2632,46 @@ def _self_test() -> int:
                and f_drop["fetch_id"] in (rec22.get("fetches") or {}),
                f"AQ22 unkept fetch params omitted from evidence/acquired_manifest.json while acquire/record.json retains full audit "
                f"(kept_q={len(man22.get('queries') or [])}, unkept={man22.get('unkept_query_count')})")
+
+            # AQ23: shipped cdc_open_data validates SoQL $where/$select/$order and refuses injection/URLs
+            cdc_src = shipped["_by_id"]["cdc_open_data"]
+            cdc_ep = cdc_src["endpoints"]["dataset_rows"]
+            run_aq23 = os.path.join(td, "run_aq23")
+            os.makedirs(run_aq23, exist_ok=True)
+            f_ship = Fetcher(run_aq23, allowlist_path=DEFAULT_ALLOWLIST)
+            f_ship.record.setdefault("catalogue_codes", {})["cdc_open_data:dataset_search"] = ["abcd-1234"]
+            clean_soql = f_ship._validate_params("cdc_open_data", "dataset_rows", cdc_ep, {
+                "dataset_id": "abcd-1234",
+                "$where": "age_group = '0-1' AND season >= '2022-23'",
+                "$select": "season,age_group,rate",
+                "$order": "season ASC",
+                "$limit": 25000,
+            })
+            soql_bad_refused = False
+            try:
+                f_ship._validate_params("cdc_open_data", "dataset_rows", cdc_ep, {
+                    "dataset_id": "abcd-1234", "$where": "1=1; DROP TABLE x",
+                })
+            except FetchRefused:
+                soql_bad_refused = True
+            ok(clean_soql.get("$where") == "age_group = '0-1' AND season >= '2022-23'"
+               and clean_soql.get("$limit") == "25000" and soql_bad_refused,
+               f"AQ23 cdc_open_data validates safe SoQL $where/$select/$order and refuses injection ({soql_bad_refused})")
+
+            # AQ24: shipped hdx_open_data enforces per_record CKAN license_id acceptance/rejection
+            hdx_src = shipped["_by_id"]["hdx_open_data"]
+            ok_hdx_good, _, _ = check_licence(
+                hdx_src, shipped,
+                {"success": True, "result": {"id": "ds-1", "license_id": "cc-by-igo", "resources": []}},
+                "application/json", ep=hdx_src["endpoints"]["package_show"],
+            )
+            ok_hdx_bad, _, _ = check_licence(
+                hdx_src, shipped,
+                {"success": True, "result": {"id": "ds-2", "license_id": "proprietary-nc", "resources": []}},
+                "application/json", ep=hdx_src["endpoints"]["package_show"],
+            )
+            ok(ok_hdx_good and not ok_hdx_bad,
+               f"AQ24 hdx_open_data accepts cc-by-igo and rejects proprietary CKAN license_id (good={ok_hdx_good}, bad={ok_hdx_bad})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
