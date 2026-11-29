@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -50,6 +51,7 @@ class Tasks(Protocol):
     def review_spec(self, question: str, run_dir: str, critique_findings: list[dict] | None = None) -> TaskResult: ...
     def draft_amendment(self, question: str, run_dir: str, packet: dict,
                         feedback: list[str] | None = None) -> TaskResult: ...
+    def run_thread(self, thread_id: str, question: str, run_dir: str, packet: dict) -> TaskResult: ...
     def pick_engine(self, spec: dict, eligible: list[dict], rethink: dict | None = None) -> TaskResult: ...
     def build_engine(self, run_dir: str, packet: dict, engine_id: str) -> TaskResult: ...
     def critique_engine(self, run_dir: str, round_n: int, feedback: list | None = None) -> TaskResult: ...
@@ -111,6 +113,7 @@ class StubTasks:
         self._spec_review_idx = 0
         self._amend_idx = 0
         self.child_tasks: list["StubTasks"] = []
+        self._lock = threading.Lock()
 
     @property
     def enable_spec_review(self) -> bool:
@@ -119,6 +122,30 @@ class StubTasks:
     @property
     def enable_auto_amend(self) -> bool:
         return "draft_amendment" in self.s
+
+    @property
+    def enable_research_threads(self) -> bool:
+        return "threads" in self.s
+
+    def run_thread(self, thread_id: str, question: str, run_dir: str, packet: dict) -> TaskResult:
+        """script['threads']: callable(thread_id, question, run_dir, packet) or {thread_id: dict | callable}."""
+        th = self.s.get("threads")
+        if callable(th):
+            res = th(thread_id, question, run_dir, packet)
+        elif isinstance(th, dict):
+            entry = th.get(thread_id)
+            res = entry(thread_id, question, run_dir, packet) if callable(entry) else entry
+        else:
+            res = None
+        if isinstance(res, TaskResult):
+            with self._lock:
+                self.calls.append(f"thread:{thread_id}")
+            return res
+        if res is False:
+            return self._r(f"thread:{thread_id}", False, note="stub thread failed")
+        if isinstance(res, dict):
+            return self._r(f"thread:{thread_id}", True, output=res, note=str(res.get("summary") or "ok"))
+        return self._r(f"thread:{thread_id}", True, output={"summary": f"stub {thread_id}", "recommendations": []}, note="ok")
 
     def for_run_dir(self, run_dir: str) -> "StubTasks":
         cs = self.s.get("child_script")
@@ -166,10 +193,11 @@ class StubTasks:
         self.allowances.append(usd)
 
     def _r(self, name, ok=True, output=None, note=""):
-        self.calls.append(name)
-        if self._crashes.get(name, 0) > 0:
-            self._crashes[name] -= 1
-            raise RuntimeError(f"stub: {name} interrupted")
+        with self._lock:
+            self.calls.append(name)
+            if self._crashes.get(name, 0) > 0:
+                self._crashes[name] -= 1
+                raise RuntimeError(f"stub: {name} interrupted")
         return TaskResult(ok, output, float(self.s.get("usd", 0.0)), note)
 
     def acquire(self, question, run_dir, packet):

@@ -145,7 +145,8 @@ class EngineBuildMixin:
 
     def _max_engine_build_tries(self) -> int:
         repairs = int((self.st.engine_build or {}).get("repairs") or 0)
-        return MAX_ENGINE_BUILD_TRIES + repairs
+        bonus = int((self.st.engine_build or {}).get("owner_bonus_tries") or 0)
+        return MAX_ENGINE_BUILD_TRIES + repairs + bonus
 
     def _update_pending_choice_status(self, build_id: str, bstatus: str) -> None:
         try:
@@ -255,7 +256,7 @@ class EngineBuildMixin:
             "carried_over": True,
         }
         _write_json(self.run_dir, "engine_build/request.json", req_rec)
-        rec["build"] = {"id": bid, "status": "reviewed", "snapshot_sha256": snap_sha, "carried_over": co["mode"]}
+        rec["build"] = {"id": bid, "status": "admitted", "snapshot_sha256": snap_sha, "carried_over": co["mode"]}
         _write_json(self.run_dir, AB.ENGINE_CHOICE, rec)
         adm_sha = hashlib.sha256(adm_bytes).hexdigest()
         self.st.engine_build = {
@@ -806,6 +807,18 @@ class EngineBuildMixin:
         from toolkit.engines.built import signoff as BSIG
         eb = self.st.engine_build
         st_sig = BSIG.status(self.run_dir)
+        if st_sig != "signed":
+            from agents import gate_control as GC
+            steer = GC.consume_steer_gate(self.run_dir, "ENGINE_SIGN")
+            if steer is not None and steer.get("action") == "revise":
+                note = str(steer.get("note") or "")
+                self._invalidate_engine_admission()
+                if int(eb.get("tries") or 0) >= self._max_engine_build_tries():
+                    eb["owner_bonus_tries"] = int(eb.get("owner_bonus_tries") or 0) + 1
+                self.st.tries["engine_build_feedback"] = [f"[owner steer at ENGINE_SIGN] {note}"]
+                self.st.paused = None
+                self.st.history.append({"at": _now(), "state": "ENGINE_SIGN", "owner_steer": steer})
+                return self._go("ENGINE_BUILD", f"owner steer at ENGINE_SIGN: {note[:120]}")
         if st_sig == "declined":
             dec, _ = BSIG._read_json_optional(self.run_dir, BSIG.DECLINE_REL)
             dec_by = (dec or {}).get("by")

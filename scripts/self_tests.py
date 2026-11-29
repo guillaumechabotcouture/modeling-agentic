@@ -33,7 +33,7 @@ AGENT_MODULES = (
     "agents/engine_build_stage.py", "agents/report_render.py",
     "agents/v2_gate.py", "agents/findings_ledger.py", "agents/fix_loop.py",
     "agents/analysis_backend.py", "agents/v2_sdk_tasks.py",
-    "agents/acquire.py",
+    "agents/acquire.py", "agents/research_threads.py", "agents/gate_control.py",
 )
 # Files (or directory prefixes ending in "/") in scope that have no --self-test, and why.
 EXEMPT = {
