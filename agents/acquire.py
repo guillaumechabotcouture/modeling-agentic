@@ -396,6 +396,24 @@ def check_licence(
     return True, [str(x) for x in rec_lics], ""
 
 
+_XML_REF_SKIP_TAGS = frozenset({"referencelist", "reference", "ref-list", "ref", "back"})
+
+
+def _iter_article_elements(root: _ET.Element):
+    """Yield XML elements in document order while skipping bibliography/reference subtrees
+    (`ReferenceList`, `ref-list`, `back`) so article bibliographic metadata (`pmid`, `doi`, `year`)
+    never includes cited references from a fetched article's bibliography."""
+    stack = [root]
+    while stack:
+        el = stack.pop()
+        tag = el.tag.split("}")[-1].lower()
+        if tag in _XML_REF_SKIP_TAGS:
+            continue
+        yield el
+        for child in reversed(list(el)):
+            stack.append(child)
+
+
 def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str, endpoint: str) -> dict:
     """Build sanitized schema view for `draft_spec` (§3.3): NO free-text cells ever emitted."""
     ct = content_type.split(";")[0].strip().lower()
@@ -504,7 +522,7 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
                 dois: list[str] = []
                 years: list[int] = []
                 arts = list(root_x.findall(".//PubmedArticle")) or list(root_x.findall(".//article")) or [root_x]
-                for el in root_x.iter():
+                for el in _iter_article_elements(root_x):
                     tag = el.tag.split("}")[-1].lower()
                     txt = (el.text or "").strip()
                     if not txt:
@@ -654,7 +672,7 @@ def build_evidence_view(raw: bytes, content_type: str, digest: str, source_id: s
         for idx, art in enumerate(arts[:25], 1):
             pmid = doi = yr = title = ""
             abstracts: list[str] = []
-            for el in art.iter():
+            for el in _iter_article_elements(art):
                 tag = el.tag.split("}")[-1].lower()
                 txt = "".join(el.itertext()).strip()
                 if not txt:
@@ -2438,10 +2456,14 @@ def _self_test() -> int:
                 f"<Abstract><AbstractText>{xml_prose}</AbstractText></Abstract></Article>"
                 f"</MedlineCitation><PubmedData><ArticleIdList>"
                 f"<ArticleId IdType='doi'>10.1056/NEJMoa1234567</ArticleId>"
-                f"</ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"
+                f"</ArticleIdList><ReferenceList><Reference><ArticleIdList>"
+                f"<ArticleId IdType='doi'>10.9999/cited-ref-must-not-leak</ArticleId>"
+                f"<ArticleId IdType='pubmed'>99999999</ArticleId>"
+                f"</ArticleIdList></Reference></ReferenceList></PubmedData></PubmedArticle></PubmedArticleSet>"
             ).encode("utf-8")
             pm_view = build_schema_view(pm_raw, "application/xml", "b" * 64, "pubmed", "efetch")
             pm_view_s = json.dumps(pm_view)
+            pm_ev = build_evidence_view(pm_raw, "application/xml", "b" * 64, "pubmed", "efetch") or ""
             ok(aq19_sids
                and ct_view.get("trial_summary") == {
                    "study_count": 1, "nct_ids": ["NCT01234567"],
@@ -2452,8 +2474,11 @@ def _self_test() -> int:
                    "article_count": 1, "pmids": ["38123456"],
                    "dois": ["10.1056/NEJMoa1234567"], "years": [2024],
                }
-               and xml_prose not in pm_view_s,
-               "AQ19 short_id assigned/cached and CT.gov/PubMed views emit coded metadata with zero prose")
+               and xml_prose not in pm_view_s
+               and "10.9999/cited-ref-must-not-leak" not in pm_view_s
+               and "99999999" not in pm_view_s
+               and "10.9999/cited-ref-must-not-leak" not in pm_ev,
+               "AQ19 short_id assigned/cached and CT.gov/PubMed views emit coded metadata with zero prose and exclude ReferenceList citations")
 
             # AQ20: concurrent Fetcher.fetch() serializes record.json safely with unique short_ids;
             # plan_acquire_branches splits round-1 multi-class allowlists and merge_branch_outputs dedupes by sha256

@@ -1067,7 +1067,47 @@ def _case_post_analyze_auto_amend_e2e() -> tuple[str, str]:
         c_cap = json.load(open(os.path.join(par2, "metadata.json"), encoding="utf-8")).get("amended_to")
         if st_cap != "paused:awaiting_scope_signoff" or not c_cap or os.path.exists(f"{c_cap}.amend1"):
             return "fail", f"depth cap failed: status={st_cap!r}, child={c_cap!r}, grandchild={os.path.exists(f'{c_cap}.amend1') if c_cap else None}"
-    return "pass", "post-ANALYZE auto-amendment enforces anti-p-hacking policy, completes in v2 child with audit trail, and enforces depth cap=1"
+
+        # Rollback guard: if a completed parent spawns .amend1 and .amend1 stalls BEFORE completing ANALYZE
+        # (e.g. out-of-budget/failed rebuild), run_v2 must revert amended_to, record amendment_aborted, render
+        # parent's pending report.md, and preserve parent's completed analysis.
+        par3 = os.path.join(td, "revert_parent")
+        os.makedirs(par3)
+        p3 = SCH.toy_spec(par3, n=6)
+        raw3 = SCH.direct_toy(yaml.safe_load(open(p3, encoding="utf-8")))
+        raw3["uncertainty"]["draws"] = 4
+        SIO.remove_nofollow(par3, "decision_spec.yaml")
+
+        class _PreAnalyzeFailBackend:
+            def __init__(self, inner):
+                self._inner = inner
+                self.candidates = None
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def validate(self, spec_path):
+                if ".amend1" in os.path.abspath(spec_path):
+                    return ["simulated pre-ANALYZE failure in amendment child"]
+                return self._inner.validate(spec_path)
+
+        SM.init_run(par3, "Rollback guard?", max_rounds=2, signoff="lead", budget_usd=30.0, derived_inputs=False)
+        T_rev = StubTasks({
+            "spec": raw3, "critics": cap_critic, "draft_amendment": valid_p,
+            "child_script": {"spec": raw3},
+        })
+        st_rev = SM.run_v2(
+            "Rollback guard?", par3, T_rev, max_rounds=2, signoff="lead",
+            budget_usd=30.0, log=lambda *_: None, backend=_PreAnalyzeFailBackend(AB.backend("toolkit")),
+            cross_engine_check=False,
+        )
+        m3 = json.load(open(os.path.join(par3, "metadata.json"), encoding="utf-8"))
+        if (st_rev != "paused:awaiting_scope_signoff"
+                or m3.get("amended_to") is not None
+                or not isinstance(m3.get("amendment_aborted"), dict)
+                or not os.path.isfile(os.path.join(par3, "report.md"))):
+            return "fail", f"rollback guard failed: status={st_rev!r}, meta_keys={sorted(m3)}, report={os.path.isfile(os.path.join(par3, 'report.md'))}"
+    return "pass", "post-ANALYZE auto-amendment enforces anti-p-hacking policy, completes in v2 child, enforces depth cap=1, and reverts pre-ANALYZE child failures"
 
 
 def check_matrix() -> list[CheckResult]:
