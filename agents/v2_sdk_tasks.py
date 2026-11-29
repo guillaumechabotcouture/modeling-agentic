@@ -171,10 +171,14 @@ it out). When multi-period or subnational empirical burden/surveillance series a
 calibrate baseline epidemiological parameters (`calibration.method: likelihood` or `posterior`, with
 `kind: calibrated` parameter(s) and/or a per-unit `calibration.attribute` fitted to
 `calibration.targets.csv`, plus an explicit temporal or subnational out-of-sample holdout table in
-`calibration.targets.holdout_csv`) rather than defaulting to `calibration: {{method: none}}`; prefer
-`calibration.method: posterior` with explicit `calibration.priors` and `calibration.observation`
-(`poisson` or `negbin`) whenever counts are sparse or parameters could trade off along a ridge so
-identifiability is classified cleanly without a `calibration_ridge` refusal, and only use
+`calibration.targets.holdout_csv`) rather than collapsing the series into a static unit column with
+`calibration: {{method: none}}`. Choose the calibration method by total calibrated dimension
+(`len(calibration.parameters)` plus the number of units fitted): use `calibration.method: posterior`
+with explicit `calibration.priors` and `calibration.observation` (`poisson` or `negbin`) for
+low-dimensional panels (`<= 4` total calibrated dimensions, where Sobol importance sampling is fast and
+classifies identifiability cleanly without `calibration_ridge`), and use `calibration.method: likelihood`
+(fast L-BFGS-B quasi-likelihood) for larger subnational panels (`> 4` total calibrated dimensions) so
+calibration finishes promptly rather than triggering high-dimensional MCMC over dozens of units. Only use
 `calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
 allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
 consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
@@ -296,7 +300,8 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
 1. NEVER alter `question` or `decision_maker`.
 2. NEVER drop `calibration.targets.csv` or `calibration.targets.holdout_csv`, and NEVER downgrade an empirical
    calibration (`likelihood` / `posterior` / `emulator_inversion`) to `none` (when fixing a `calibration_refused`
-   ridge or bound issue, switch to `posterior` with priors, widen clipped ranges, or reparameterize instead).
+   ridge or bound issue, widen clipped ranges, reparameterize, or use `posterior` with priors for `<= 4` total
+   calibrated dimensions and `likelihood` for `> 4` dimensions).
 3. NEVER remove items from `engine.build.trials`, `validation`, or `analysis.decision_tests`, and NEVER widen
    existing `engine.build.trials[*].band` acceptance intervals.
 4. NEVER drop existing comparators or option packages; you may add missing baselines, wire omitted treatment/medical
