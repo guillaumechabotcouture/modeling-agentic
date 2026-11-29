@@ -1071,6 +1071,17 @@ def spec_scale_problems(s: "Spec") -> list[str]:
         # an engine choice is written, but the signature covers engine: auto (the choice can be revisited): the
         # scale must also hold on every engine the signed declaration lets the selection pick
         bad += check_scale(cal, scale_cards(dict(s.raw, engine=dec)))[1]
+    has_build = (engine_has_build(s.raw.get("engine"))
+                 or engine_has_build(dec)
+                 or getattr(s, "engine_build", None) is not None)
+    if (has_build and str(cal.get("method") or "none") != "none"
+            and isinstance(cal.get("attribute"), str) and cal.get("attribute")
+            and "scale" not in cal):
+        bad.append(
+            f"calibration.scale: required for built engine calibration of {cal['attribute']!r} "
+            "(declare `scale: linear` when `calibration.range` is on the attribute's native units, or "
+            "`scale: log` when `calibration.range` is in log(attribute) units passed through exp(z))"
+        )
     return list(dict.fromkeys(bad))
 
 

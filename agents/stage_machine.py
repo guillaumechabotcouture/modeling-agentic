@@ -2578,6 +2578,22 @@ class Machine(EngineBuildMixin):
             self.st.tries.pop("owner_request", None)
         save_state(self.run_dir, self.st)
 
+    def _render_owner_draft_if_needed(self) -> bool:
+        """Render a claim-verified `pending` owner draft report when --signoff lead pauses with completed analysis."""
+        if (self.st.signoff == "lead"
+                and not self._has_draft()
+                and os.path.isfile(os.path.join(self.run_dir, "analysis", "manifest.json"))
+                and not self._engine_tamper_problems()):
+            res_w = self._task(f"OWNER_DRAFT#r{self.st.round}", "write", self.run_dir, "not_accepted", writeup=True)
+            if res_w is not None and res_w.ok and self._has_draft():
+                render_report(self.run_dir, self.backend, status="pending")
+                self.st.history.append({
+                    "at": _now(), "owner_draft_rendered": True, "round": self.st.round, "state": self.st.state,
+                })
+                save_state(self.run_dir, self.st)
+                return True
+        return False
+
     def h_OWNER_DECISION(self):
         """Released by the answers to every item of the pending request: the owner's (scripts/scope_signoff.py sign
         --by owner, from the owner's shell) or, under --signoff lead (D2), the lead's provisional ones, which the harness
@@ -2615,19 +2631,8 @@ class Machine(EngineBuildMixin):
         # Hand the owner a complete, claim-verified draft report stamped `pending` ("not yet decided by the
         # final gate") when --signoff lead pauses for owner review of open critic HIGH findings. Never writes
         # final_gate.json, never weakens _lead_may_accept, and never clears scope_signoff_request.json.
-        if (nxt == "OWNER_DECISION"
-                and self.st.paused == "awaiting_scope_signoff"
-                and self.st.signoff == "lead"
-                and not self._has_draft()
-                and os.path.isfile(os.path.join(self.run_dir, "analysis", "manifest.json"))
-                and not self._engine_tamper_problems()):
-            res_w = self._task(f"OWNER_DRAFT#r{self.st.round}", "write", self.run_dir, "not_accepted", writeup=True)
-            if res_w is not None and res_w.ok and self._has_draft():
-                render_report(self.run_dir, self.backend, status="pending")
-                self.st.history.append({
-                    "at": _now(), "owner_draft_rendered": True, "round": self.st.round, "state": "OWNER_DECISION",
-                })
-                save_state(self.run_dir, self.st)
+        if nxt == "OWNER_DECISION" and self.st.paused == "awaiting_scope_signoff":
+            self._render_owner_draft_if_needed()
         return nxt
 
     def _owner_decision(self, SS):
@@ -2887,19 +2892,44 @@ def conflicts_policy_stop(run_dir: str) -> bool:
 def record_calibration_refusal(run_dir: str, ref: dict, round_n) -> None:
     """The refusal as an open HIGH finding the spec owns (findings ledger), so the spec revision reads it: the
     redraft's feedback (Machine._rethink) or the owner's amendment request (rethink_request). It names the parameters
-    at a bound and the remedy."""
+    at a bound, resolved calibration scale/range, and the remedy."""
+    import math
     ab = list(ref.get("at_bound") or [])
+    scale_note = ""
+    try:
+        from toolkit.spec import schema as _SCH
+        sp = _SCH.load(os.path.join(run_dir, AB.SPEC_FILE))
+        cal = sp.raw.get("calibration") if isinstance(sp.raw.get("calibration"), dict) else {}
+        attr = cal.get("attribute")
+        rg = cal.get("range")
+        if attr and isinstance(rg, list) and len(rg) == 2:
+            sc = cal.get("scale")
+            if sc not in ("log", "linear"):
+                try:
+                    sc = _SCH.resolved_scale(sp)
+                except Exception:  # noqa: BLE001
+                    sc = "unresolved"
+            lo, hi = float(rg[0]), float(rg[1])
+            if sc == "log":
+                scale_note = (f" [calibration.scale={sc} on {attr}: declared range [{lo:g}, {hi:g}] maps via exp(z) "
+                              f"to physical [{math.exp(lo):.4g}, {math.exp(hi):.4g}] — declare scale: linear if "
+                              f"[{lo:g}, {hi:g}] are native units]")
+            else:
+                scale_note = f" [calibration.scale={sc} on {attr}: range [{lo:g}, {hi:g}]]"
+    except Exception:  # noqa: BLE001
+        pass
     claim = (f"the calibration was refused ({ref.get('code')}): {ref.get('reason')}"
              + (f". Parameters at a bound: {', '.join(ab[:20])}" + (f" and {len(ab) - 20} more" if len(ab) > 20 else "")
-                if ab else ""))
+                if ab else "")
+             + scale_note)
     led = FL.load(run_dir)
     f = led.get(CALIBRATION_REFUSED) or FL.Finding(id=CALIBRATION_REFUSED, kind=CALIBRATION_REFUSED, severity="HIGH",
                                                     source="harness-calibration", first_seen_round=round_n)
     f.severity, f.owner_state, f.target_stage, f.status, f.blocking = "HIGH", "SPEC", "PLAN", "open", True
     f.scope_declarable, f.last_seen_round, f.claim = False, round_n, claim[:2000]
-    f.fix_requires = ("revise the spec's calibration: check calibration.scale and calibration.range against the "
-                      "attribute's values (a log scale cannot reach negative values), then the parameterisation (a "
-                      "reference package) or declared priors with method posterior")
+    f.fix_requires = ("revise the spec's calibration: check calibration.scale (explicit linear vs log) and "
+                      "calibration.range against the attribute's native values, then reparameterise (e.g. a reference "
+                      "package) or use method posterior only on fast low-dimensional engines")
     FL._event(f, round_n, "open", "harness-calibration", "calibration refused at ANALYZE")
     led[CALIBRATION_REFUSED] = f
     FL.save(run_dir, led)
@@ -3129,6 +3159,67 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
     return st
 
 
+def _analysis_completed(run_dir: str) -> bool:
+    """True iff `run_dir` has a completed, non-blocked analysis run (manifest status != blocked and results.md)."""
+    man_p = os.path.join(run_dir, "analysis", "manifest.json")
+    if not os.path.isfile(man_p):
+        return False
+    try:
+        man = json.load(open(man_p, encoding="utf-8"))
+        if isinstance(man, dict) and man.get("status") == "blocked":
+            return False
+    except (OSError, ValueError):
+        return False
+    return os.path.isfile(os.path.join(run_dir, "results.md"))
+
+
+def _revert_aborted_amendment(run_dir: str, child_dir: str, child_status: str, *, tasks, backend, log,
+                              cross_engine_check: bool, amend_depth: int) -> str:
+    """When a provisional auto-amendment child fails before completing ANALYZE, keep the parent's completed analysis
+    instead of leaving `amended_to` pointing at an incomplete child: drop `amended_to`, record `amendment_aborted`,
+    account child spend, render the parent's pending owner draft if missing, and return the parent's paused status."""
+    parent_st = load_state(run_dir)
+    child_st = load_state(child_dir)
+    child_spend = round(float(child_st.spent_usd), 4) if child_st is not None else 0.0
+    if parent_st is None:
+        return child_status
+    has_owner_req = os.path.isfile(os.path.join(run_dir, OWNER_REQUEST))
+    restored_state = "OWNER_DECISION" if has_owner_req else "SPEC"
+    restored_paused = "awaiting_scope_signoff" if has_owner_req else "awaiting_spec_amendment"
+    parent_st.spent_usd = round(float(parent_st.spent_usd) + child_spend, 4)
+    parent_st.state = restored_state
+    parent_st.status = None
+    parent_st.paused = restored_paused
+    parent_st.history.append({
+        "at": _now(),
+        "amendment_reverted": child_dir,
+        "child_status": child_status,
+        "child_state": child_st.state if child_st is not None else None,
+        "child_spent_usd": child_spend,
+        "state": restored_state,
+    })
+    save_state(run_dir, parent_st)
+    m_par = Machine(run_dir, tasks, parent_st, backend=backend, log=log,
+                    cross_engine_check=cross_engine_check, amend_depth=amend_depth)
+    m_par._render_owner_draft_if_needed()
+    why_msg = (f"reverted incomplete amendment {os.path.basename(child_dir)} ({child_status}); "
+               "kept parent completed analysis")
+    m_par._write_meta(
+        drop=("amended_to",),
+        status=f"paused:{restored_paused}",
+        paused_state=restored_state,
+        paused_why=why_msg,
+        amendment_aborted={
+            "child": child_dir,
+            "child_status": child_status,
+            "child_state": child_st.state if child_st is not None else None,
+            "child_spent_usd": child_spend,
+            "reason": "amendment child did not complete ANALYZE; kept parent completed analysis",
+        },
+    )
+    return f"paused:{restored_paused}"
+
+
 def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str = "owner",
            budget_usd: float | None = None, log=print, derive_unsandboxed: bool = False, backend=None,
            cross_engine_check: bool = True, _depth: int = 0, _stamp: dict | None = None,
@@ -3181,7 +3272,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             and _depth < MAX_AUTO_AMENDMENTS and callable(getattr(tasks, "for_run_dir", None))):
         log(f"[machine] continuing provisional post-analysis amendment in {child_dir} "
             f"(depth {_depth + 1}/{MAX_AUTO_AMENDMENTS})")
-        return run_v2(
+        child_status = run_v2(
             question, child_dir, tasks.for_run_dir(child_dir),
             max_rounds=max_rounds, signoff=signoff, budget_usd=None, log=log,
             derive_unsandboxed=derive_unsandboxed, backend=backend,
@@ -3189,6 +3280,14 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
             acquire="off", acquire_branches=acquire_branches,
         )
+        if _analysis_completed(run_dir) and not _analysis_completed(child_dir):
+            log(f"[machine] provisional amendment child {os.path.basename(child_dir)} did not complete ANALYZE "
+                f"({child_status}); reverting to completed parent analysis in {run_dir}")
+            return _revert_aborted_amendment(
+                run_dir, child_dir, child_status, tasks=tasks, backend=backend,
+                log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
+            )
+        return child_status
     return status
 
 

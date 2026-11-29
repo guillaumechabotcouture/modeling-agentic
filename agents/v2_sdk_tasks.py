@@ -172,13 +172,15 @@ calibrate baseline epidemiological parameters (`calibration.method: likelihood` 
 `kind: calibrated` parameter(s) and/or a per-unit `calibration.attribute` fitted to
 `calibration.targets.csv`, plus an explicit temporal or subnational out-of-sample holdout table in
 `calibration.targets.holdout_csv`) rather than collapsing the series into a static unit column with
-`calibration: {{method: none}}`. Choose the calibration method by total calibrated dimension
-(`len(calibration.parameters)` plus the number of units fitted): use `calibration.method: posterior`
-with explicit `calibration.priors` and `calibration.observation` (`poisson` or `negbin`) for
-low-dimensional panels (`<= 4` total calibrated dimensions, where Sobol importance sampling is fast and
-classifies identifiability cleanly without `calibration_ridge`), and use `calibration.method: likelihood`
-(fast L-BFGS-B quasi-likelihood) for larger subnational panels (`> 4` total calibrated dimensions) so
-calibration finishes promptly rather than triggering high-dimensional MCMC over dozens of units. Only use
+`calibration: {{method: none}}`. Whenever calibrating a per-unit `calibration.attribute`, ALWAYS declare
+`calibration.scale` explicitly (`scale: linear` when `calibration.range` is on the attribute's native units, e.g.
+`[0.25, 4.0]`; `scale: log` only when `calibration.range` is in `log(attribute)` units passed through `exp(z)` —
+never omit `calibration.scale` on a built engine!). Choose the calibration method for both reliability and speed:
+for any agent-built engine (`engine.build`), default to `calibration.method: likelihood` (fast L-BFGS-B
+quasi-likelihood + Fisher/profile identifiability, ~50–150 evaluations, finishing in seconds to minutes for both
+low-dimensional and high-dimensional panels); reserve `calibration.method: posterior` strictly for fast analytic
+engines (`< 2 ms/eval`, `<= 4` total calibrated dimensions) when `likelihood` hits an irreducible structural ridge
+(because Sobol importance sampling runs `>= 16,384` evaluations times the number of target rows). Only use
 `calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
 allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
 consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
@@ -300,8 +302,9 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
 1. NEVER alter `question` or `decision_maker`.
 2. NEVER drop `calibration.targets.csv` or `calibration.targets.holdout_csv`, and NEVER downgrade an empirical
    calibration (`likelihood` / `posterior` / `emulator_inversion`) to `none` (when fixing a `calibration_refused`
-   ridge or bound issue, widen clipped ranges, reparameterize, or use `posterior` with priors for `<= 4` total
-   calibrated dimensions and `likelihood` for `> 4` dimensions).
+   ridge or bound issue, verify explicit `calibration.scale: linear | log` matches `calibration.range`, widen clipped
+   ranges, or reparameterize cleanly under `method: likelihood`; use `method: posterior` only on fast `< 2 ms/eval`
+   analytic engines with `<= 4` total calibrated dimensions).
 3. NEVER remove items from `engine.build.trials`, `validation`, or `analysis.decision_tests`, and NEVER widen
    existing `engine.build.trials[*].band` acceptance intervals.
 4. NEVER drop existing comparators or option packages; you may add missing baselines, wire omitted treatment/medical
@@ -346,6 +349,12 @@ Rules:
   assignments, `def`, and `class` (NO module-level `try/except`, `if`, `for`, or bare expression calls);
   no dynamic `getattr(obj, var_name)` with non-literal attribute names; no file/process/network/interpreter
   access; no `scipy.integrate`.
+- If `{out_in}` includes `parent_engine_ref`, read `engine_build_parent_ref/engine.py` first and adapt that
+  previously admitted implementation to the amended request (preserving passing trial-benchmark behavior)
+  rather than rewriting from scratch.
+- Performance: keep `closed_form` `evaluate()` fast (`< 5 ms/eval`) using vectorized NumPy and analytic
+  solutions or coarse/adaptive timesteps rather than fine-grained multi-decade daily Python loops over
+  many strata, so calibration, uncertainty draws, and offline reproduction complete within minutes.
 - Never attempt to read `engine_build/.hidden/`, `engine_build/reference/`, `analysis/`, or any other run.
 When `mcp__engine__try(checks="all")` passes cleanly, write {out} = {{"ok": true, "notes": "<summary>"}} and stop.""",
     "critique_engine": COMMON + """
@@ -685,8 +694,9 @@ class PathPolicy:
                 )
                 allowed_run = (
                     rel in ("decision_spec.yaml", "evidence_dossier.yaml", doss_rel, "_task_input.json",
-                            "engine_build/request.json")
-                    or rel.startswith(("engine_build/try/", "data/derived/", "data/inputs/acquired/_views/"))
+                            "engine_build/request.json", "engine_build_parent_ref")
+                    or rel.startswith(("engine_build/try/", "engine_build_parent_ref/",
+                                       "data/derived/", "data/inputs/acquired/_views/"))
                     or work_ok
                 )
                 if not allowed_run:

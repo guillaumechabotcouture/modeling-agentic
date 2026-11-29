@@ -167,6 +167,18 @@ class EngineBuildMixin:
         from toolkit.engines.built import oracles as BORC
         from toolkit.engines.built import snapshot as BSNAP
         oracle_sigs = {name: str(inspect.signature(fn)) for name, fn in sorted(BORC.ORACLE_REGISTRY.items())}
+        pref_dir = os.path.join(self.run_dir, "engine_build_parent_ref")
+        parent_ref = None
+        if os.path.isdir(pref_dir) and not os.path.islink(pref_dir) and os.path.isfile(os.path.join(pref_dir, "engine.py")):
+            parent_ref = {
+                "dir": "engine_build_parent_ref",
+                "files": sorted(f for f in os.listdir(pref_dir) if not os.path.islink(os.path.join(pref_dir, f))),
+                "note": (
+                    "Admitted built engine from the parent run prior to spec amendment. Read "
+                    "engine_build_parent_ref/engine.py first and adapt it to the amended request/mechanisms "
+                    "(preserving passing trial benchmarks and contracts) rather than rewriting from scratch."
+                ),
+            }
         return {
             "build": build_decl,
             "contract_docstring": inspect.getdoc(_C) or "",
@@ -179,6 +191,7 @@ class EngineBuildMixin:
                 "work_dir": f"models/ext/engine_{build_decl['id']}/",
                 "required_files": ["engine.py", "card.yaml", "ENGINE_NOTES.md"],
             },
+            **({"parent_engine_ref": parent_ref} if parent_ref else {}),
             "checks": {
                 "S1-S3": "file/link/size audit, AST import allowlist, banned calls/dunders/top-level execution",
                 "A1": "conformance with EngineCard, card.yaml, exact request parameters, non-negative finite outputs",

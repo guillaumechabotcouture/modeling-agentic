@@ -49,13 +49,15 @@ PRODUCER = "toolkit/spec/amend.py"
 SPEC = "decision_spec.yaml"
 STATE = "run_state.json"
 REQUEST = "spec_rethink_request.json"         # agents/stage_machine.py SPEC_RETHINK_REQUEST
+PARENT_ENGINE_REF = "engine_build_parent_ref"
 FINAL_OR_PAUSED = "FINAL"
 # What a child never inherits: the parent's state and records of its own run, its sign-off and what was rendered
 # after SIGN. Top-level names (files or directories).
 NOT_COPIED = {STATE, "metadata.json", RECORD, REQUEST, "decision_spec.signoff.json",
               "decision_brief.signed", "scope_signoff.json",
               "scope_signoff_request.json", "report.md", "report_withheld.md", "manuscript.md", "final_gate.json",
-              "findings.jsonl", "declared_findings.yaml", "engine_choice.json", "engine_build", "figures", "trace.jsonl",
+              "findings.jsonl", "declared_findings.yaml", "engine_choice.json", "engine_build", PARENT_ENGINE_REF,
+              "figures", "trace.jsonl",
               "budget_ledger.json", "progress.md", "copied_run.json", "_task_input.json", "done_when_registry.json",
               "scope_declaration.yaml", "impact_ledger.jsonl"}
 NOT_COPIED_PREFIX = ("critique_", "fix_plan_", "fix_impact", "fix_progress")
@@ -582,6 +584,51 @@ def _file_sha(d: str, rel: str) -> str:
     return _sha(open(os.path.join(d, rel), "rb").read()) if os.path.isfile(os.path.join(d, rel)) else "none"
 
 
+def _seed_parent_engine_ref(parent: str, stage: str) -> dict | None:
+    """Copy the parent run's admitted built-engine snapshot source files into `stage/engine_build_parent_ref/`
+    as a read-only reference for `build_engine` so an amended child adapts the working implementation instead of
+    rewriting from scratch. Returns metadata dict if seeded, else None. Never follows symlinks."""
+    from lib.safe_io import LinkRefused, read_nofollow, write_nofollow
+    try:
+        adm_b, _ = read_nofollow(parent, "engine_build/admission.json")
+        adm = json.loads(adm_b.decode("utf-8"))
+    except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
+        return None
+    if not isinstance(adm, dict) or adm.get("status") != "admitted":
+        return None
+    snap_sha = adm.get("snapshot_sha256")
+    if not isinstance(snap_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", snap_sha):
+        return None
+    snap_rel = f"engine_build/snapshots/{snap_sha}"
+    snap_dir = os.path.join(parent, snap_rel)
+    if not os.path.isdir(snap_dir) or os.path.islink(snap_dir):
+        return None
+    if not os.path.isfile(os.path.join(snap_dir, "engine.py")) or os.path.islink(os.path.join(snap_dir, "engine.py")):
+        return None
+    copied: list[str] = []
+    for name in sorted(os.listdir(snap_dir)):
+        if name not in ("engine.py", "card.yaml", "ENGINE_NOTES.md") and not name.endswith(".py"):
+            continue
+        src_p = os.path.join(snap_dir, name)
+        if os.path.islink(src_p) or not os.path.isfile(src_p):
+            continue
+        try:
+            data, _ = read_nofollow(parent, f"{snap_rel}/{name}")
+            write_nofollow(stage, f"{PARENT_ENGINE_REF}/{name}", data, atomic=True)
+            copied.append(name)
+        except (OSError, ValueError, LinkRefused):
+            continue
+    if "engine.py" not in copied:
+        return None
+    info = {
+        "parent_engine_id": adm.get("engine_id"),
+        "parent_snapshot_sha256": snap_sha,
+        "files": copied,
+    }
+    write_nofollow(stage, f"{PARENT_ENGINE_REF}/README.json", json.dumps(info, indent=2).encode("utf-8"), atomic=True)
+    return info
+
+
 def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=ROOT, log=print,
           *, auto_policy: bool = False, allow_cal_downgrade: bool = False,
           parent_snapshot: dict | None = None) -> dict:
@@ -642,6 +689,7 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     os.mkdir(stage, os.stat(parent).st_mode & 0o777)
     try:
         n = _copy_tree(parent, stage)
+        parent_eng_ref = _seed_parent_engine_ref(parent, stage)
         for rel, data in ((SPEC, new_spec), *(((drel, dossier),) if dossier is not None else ())):
             mode0 = os.stat(os.path.join(stage, rel)).st_mode & 0o777
             write_nofollow(stage, rel, data, atomic=True)
@@ -715,7 +763,9 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
            "derivations_sha256": expect["expect_derivations_sha256"], "spec_critique": _critique(child, spec1),
            "signable": SO.check_signable(child, mode, **expect),
            "reuse": reuse(child, os.path.join(child, SPEC)), "code_pin": pin, "signoff": mode, "commands": commands,
-           "motivated_by": why, **({"parent_snapshot": parent_snapshot} if isinstance(parent_snapshot, dict) and parent_snapshot else {})}
+           "motivated_by": why,
+           **({"parent_engine_ref": parent_eng_ref} if parent_eng_ref else {}),
+           **({"parent_snapshot": parent_snapshot} if isinstance(parent_snapshot, dict) and parent_snapshot else {})}
     rec["run_state"] = cst
     write_nofollow(child, RECORD, json.dumps(rec, indent=1, default=str).encode(), atomic=True)
     if rec["signable"]["ok"]:      # last, and only when it would sign: otherwise nothing can resume the child
@@ -1115,6 +1165,23 @@ def _self_test() -> int:
             sp_base, sp_ok, [{"add": "analysis.decision_tests", "value": {"id": "DT2"}}], allow_cal_downgrade=False
         )
         ok(ok_pol == [], f"AP2 auto-amendment policy allows additive comparators and decision tests ({ok_pol})")
+        # AP3: _seed_parent_engine_ref copies admitted snapshot sources into child engine_build_parent_ref/
+        par_eb = os.path.join(td, "par_eb")
+        stg_eb = os.path.join(td, "stg_eb")
+        os.makedirs(par_eb)
+        os.makedirs(stg_eb)
+        snap_sha = "a" * 64
+        w(par_eb, "engine_build/admission.json",
+          json.dumps({"status": "admitted", "engine_id": "toy_cf", "snapshot_sha256": snap_sha}))
+        w(par_eb, f"engine_build/snapshots/{snap_sha}/engine.py", "class Model:\n    pass\n")
+        w(par_eb, f"engine_build/snapshots/{snap_sha}/card.yaml", "name: built:toy_cf\n")
+        w(par_eb, f"engine_build/snapshots/{snap_sha}/ENGINE_NOTES.md", "# notes\n")
+        ref_info = _seed_parent_engine_ref(par_eb, stg_eb)
+        ok(isinstance(ref_info, dict) and ref_info.get("parent_engine_id") == "toy_cf"
+           and os.path.isfile(os.path.join(stg_eb, PARENT_ENGINE_REF, "engine.py"))
+           and os.path.isfile(os.path.join(stg_eb, PARENT_ENGINE_REF, "README.json"))
+           and not os.path.exists(os.path.join(stg_eb, "engine_build")),
+           f"AP3 _seed_parent_engine_ref seeds read-only parent engine reference ({ref_info})")
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1
