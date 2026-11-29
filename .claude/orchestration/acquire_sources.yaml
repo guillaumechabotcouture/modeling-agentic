@@ -16,13 +16,22 @@ accepted_licences:
   - CC-BY-3.0
   - CC-BY-3.0-IGO
   - CC-BY-NC-SA-3.0-IGO
+  - CC-BY-SA-4.0
   - CC0-1.0
   - PUBLIC-DOMAIN-US-GOV
   - NLM-TERMS
   - DHS-AGGREGATE-TERMS
   - EUROPEPMC-METADATA-OPEN
   - HDX-PER-RECORD
+  - ZENODO-PER-RECORD
+  - GITHUB-PER-RECORD
   - ODC-BY-1.0
+  - ODbL-1.0
+  - MIT
+  - Apache-2.0
+  - BSD-3-Clause
+  - BSD-2-Clause
+  - Unlicense
 
 sources:
   - id: who_gho
@@ -34,7 +43,7 @@ sources:
     licence:
       id: CC-BY-4.0
       terms_url: "https://www.who.int/about/policies/publishing/data-policy"
-      checked: "2026-11-26"
+      checked: "2026-11-29"
       redistribution: allowed
     endpoints:
       indicator_catalogue:
@@ -48,6 +57,15 @@ sources:
             type: int_range
             min: 1
             max: 500
+            required: false
+          $skip:
+            type: int_range
+            min: 0
+            max: 5000
+            required: false
+          $filter:
+            type: pattern
+            pattern: "^(?:contains\\((?:tolower\\()?IndicatorName\\)?,'[A-Za-z0-9 _-]{2,60}'\\)|startswith\\(IndicatorCode,'[A-Za-z0-9_-]{2,40}'\\))$"
             required: false
       indicator_values:
         host: ghoapi.azureedge.net
@@ -67,7 +85,7 @@ sources:
             required: false
           $filter:
             type: pattern
-            pattern: "^SpatialDim eq '[A-Z]{3}'( and TimeDim ge [0-9]{4})?$"
+            pattern: "^SpatialDim eq '[A-Z]{3}'( and TimeDim (?:ge|le|eq) [0-9]{4}){0,2}$"
             required: false
 
   - id: cdc_open_data
@@ -173,12 +191,13 @@ sources:
     status: enabled
     requires_key: false
     rate_limit:
-      rps: 2.0
+      rps: 1.0
     licence:
       id: HDX-PER-RECORD
       terms_url: "https://data.humdata.org/about/license"
-      checked: "2026-11-28"
+      checked: "2026-11-29"
       redistribution: per_record
+      licence_path: "result.license_id"
       accepted_record_licences:
         - cc-by
         - cc-by-igo
@@ -214,7 +233,11 @@ sources:
         allowed_content_types: ["application/json"]
         wanted_kinds: ["population", "burden", "coverage", "context"]
         catalogue_field: "id"
+        catalogue_fields:
+          resource_id: "result.resources[].id"
+          url: "result.resources[].url"
         redistribution: per_record
+        licence_path: "result.license_id"
         params:
           id:
             type: code
@@ -226,7 +249,8 @@ sources:
         path_template: "/api/3/action/datastore_search"
         allowed_content_types: ["application/json"]
         wanted_kinds: ["population", "burden", "coverage", "context"]
-        redistribution: not_allowed
+        redistribution: inherit_parent
+        parent_catalogue: "hdx_open_data:package_show"
         params:
           resource_id:
             type: code
@@ -246,6 +270,259 @@ sources:
           q:
             type: terms
             required: false
+      resource_download:
+        host: data.humdata.org
+        path_template: "/{resource_url}"
+        url_param: "resource_url"
+        allowed_redirect_hosts:
+          - data.humdata.org
+          - proxy.hxlstandard.org
+          - s3.amazonaws.com
+          - ocha-dap-hdxd-prod.s3.amazonaws.com
+          - storage.googleapis.com
+        allow_redirect_path_change: true
+        infer_tabular_from_ext: true
+        allowed_content_types: ["text/csv", "text/tab-separated-values", "application/json", "application/zip"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "hdx_open_data:package_show:url"
+        params:
+          resource_url:
+            type: catalogue_url
+            from_catalogue: "hdx_open_data:package_show:url"
+            required: true
+
+  - id: zenodo
+    holds: "Zenodo open-science repository API: peer-reviewed research datasets, codebooks, and tabular archives"
+    status: enabled
+    requires_key: false
+    rate_limit:
+      rps: 2.0
+    licence:
+      id: ZENODO-PER-RECORD
+      terms_url: "https://about.zenodo.org/terms/"
+      checked: "2026-11-29"
+      redistribution: per_record
+      licence_path: "metadata.license.id"
+      accepted_record_licences:
+        - cc-by-4.0
+        - cc-by-3.0
+        - cc-by-sa-4.0
+        - cc0-1.0
+        - cc0
+        - mit
+        - apache-2.0
+        - bsd-3-clause
+        - bsd-2-clause
+        - odc-by-1.0
+        - odbl-1.0
+    endpoints:
+      records_search:
+        host: zenodo.org
+        path_template: "/api/records"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: not_allowed
+        catalogue_fields:
+          id: "hits.hits[].id"
+        params:
+          q:
+            type: terms
+            required: true
+          size:
+            type: int_range
+            min: 1
+            max: 20
+            required: false
+          page:
+            type: int_range
+            min: 1
+            max: 10
+            required: false
+          type:
+            type: enum
+            values: ["dataset", "software", "publication"]
+            required: false
+      record_show:
+        host: zenodo.org
+        path_template: "/api/records/{record_id}"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: per_record
+        licence_path: "metadata.license.id"
+        catalogue_fields:
+          file: "files[].key"
+        params:
+          record_id:
+            type: code
+            pattern: "^[0-9]{3,12}$"
+            from_catalogue: "zenodo:records_search:id"
+            required: true
+      record_file:
+        host: zenodo.org
+        path_template: "/api/records/{record_id}/files/{filename}/content"
+        allowed_redirect_hosts: ["zenodo.org", "cdn.zenodo.org"]
+        allow_redirect_path_change: true
+        infer_tabular_from_ext: true
+        allowed_content_types: ["text/csv", "text/tab-separated-values", "application/json", "application/zip"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "zenodo:record_show:file"
+        params:
+          record_id:
+            type: code
+            pattern: "^[0-9]{3,12}$"
+            from_catalogue: "zenodo:records_search:id"
+            required: true
+          filename:
+            type: relpath
+            from_catalogue: "zenodo:record_show:file"
+            required: true
+
+  - id: github_open_data
+    holds: "GitHub public repositories with verified open SPDX licences: structured research datasets and release archives"
+    status: enabled
+    requires_key: false
+    rate_limit:
+      rps: 1.0
+    licence:
+      id: GITHUB-PER-RECORD
+      terms_url: "https://docs.github.com/en/site-policy/github-terms/github-terms-of-service"
+      checked: "2026-11-29"
+      redistribution: per_record
+      licence_path: "license.spdx_id"
+      accepted_record_licences:
+        - CC-BY-4.0
+        - CC-BY-3.0
+        - CC-BY-SA-4.0
+        - CC0-1.0
+        - MIT
+        - Apache-2.0
+        - BSD-3-Clause
+        - BSD-2-Clause
+        - ODbL-1.0
+        - ODC-By-1.0
+        - Unlicense
+    endpoints:
+      repo_search:
+        host: api.github.com
+        path_template: "/search/repositories"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: not_allowed
+        catalogue_fields:
+          full_name: "items[].full_name"
+        params:
+          q:
+            type: terms
+            required: true
+          per_page:
+            type: int_range
+            min: 1
+            max: 20
+            required: false
+      repo_show:
+        host: api.github.com
+        path_template: "/repos/{repo_slug}"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: per_record
+        licence_path: "license.spdx_id"
+        catalogue_fields:
+          repo_slug: "full_name"
+          branch: "default_branch"
+        params:
+          repo_slug:
+            type: relpath
+            pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+            from_catalogue: "github_open_data:repo_search:full_name"
+            required: true
+      repo_tree:
+        host: api.github.com
+        path_template: "/repos/{repo_slug}/git/trees/{branch}"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "github_open_data:repo_show:repo_slug"
+        catalogue_fields:
+          path: "tree[].path"
+        params:
+          repo_slug:
+            type: relpath
+            pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+            from_catalogue: "github_open_data:repo_show:repo_slug"
+            required: true
+          branch:
+            type: code
+            pattern: "^[A-Za-z0-9_.-]{1,80}$"
+            from_catalogue: "github_open_data:repo_show:branch"
+            required: true
+          recursive:
+            type: enum
+            values: ["1"]
+            required: false
+      repo_releases:
+        host: api.github.com
+        path_template: "/repos/{repo_slug}/releases"
+        allowed_content_types: ["application/json"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "github_open_data:repo_show:repo_slug"
+        catalogue_fields:
+          asset_url: "[].assets[].browser_download_url"
+        params:
+          repo_slug:
+            type: relpath
+            pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+            from_catalogue: "github_open_data:repo_show:repo_slug"
+            required: true
+          per_page:
+            type: int_range
+            min: 1
+            max: 10
+            required: false
+      raw_file:
+        host: raw.githubusercontent.com
+        path_template: "/{repo_slug}/{branch}/{path}"
+        infer_tabular_from_ext: true
+        allowed_content_types: ["text/csv", "text/tab-separated-values", "application/json", "application/zip"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "github_open_data:repo_show:repo_slug"
+        params:
+          repo_slug:
+            type: relpath
+            pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+            from_catalogue: "github_open_data:repo_show:repo_slug"
+            required: true
+          branch:
+            type: code
+            pattern: "^[A-Za-z0-9_.-]{1,80}$"
+            from_catalogue: "github_open_data:repo_show:branch"
+            required: true
+          path:
+            type: relpath
+            from_catalogue: "github_open_data:repo_tree:path"
+            required: true
+      release_asset:
+        host: github.com
+        path_template: "/{asset_url}"
+        url_param: "asset_url"
+        allowed_redirect_hosts:
+          - github.com
+          - objects.githubusercontent.com
+          - release-assets.githubusercontent.com
+        allow_redirect_path_change: true
+        infer_tabular_from_ext: true
+        allowed_content_types: ["text/csv", "text/tab-separated-values", "application/json", "application/zip"]
+        wanted_kinds: ["population", "burden", "coverage", "price", "context"]
+        redistribution: inherit_parent
+        parent_catalogue: "github_open_data:repo_releases:asset_url"
+        params:
+          asset_url:
+            type: catalogue_url
+            from_catalogue: "github_open_data:repo_releases:asset_url"
+            required: true
 
   - id: worldbank
     holds: "World Bank Indicators API v2: population, demographics, income, and health expenditure"
