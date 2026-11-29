@@ -398,15 +398,20 @@ class BuiltEngine:
             return []
         chunk_sz = 2048 if self.kind == "closed_form" else 32
         out: list[Outcomes] = []
+        eval_ms: list[float] = []
         for a in range(0, len(cases), chunk_sz):
             items = [self._item_payload(prm, u, pkg, hor, s) for prm, u, pkg, hor, s in cases[a:a + chunk_sz]]
-            res_list = self._call_worker("run_many", payload={"items": items},
-                                         hash_seed=hash_seed, id_salt=id_salt)["result"]
+            resp = self._call_worker("run_many", payload={"items": items},
+                                     hash_seed=hash_seed, id_salt=id_salt)
+            res_list = resp["result"]
+            if isinstance(resp.get("eval_ms"), list):
+                eval_ms.extend(float(x) for x in resp["eval_ms"])
             out.extend(
                 Outcomes(per_capita=r["per_capita"], windows=r["windows"],
                          cost_drivers=r["cost_drivers"], meta=r["meta"])
                 for r in res_list
             )
+        self._last_eval_ms = eval_ms
         return out
 
 

@@ -28,7 +28,9 @@ ACQUIRE_TOOLS = ["Read", "Glob", "Grep"]
 ENGINE_MCP_TOOLS = ("mcp__engine__try", "mcp__engine__run")
 ACQUIRE_MCP_TOOLS = ("mcp__acquire__list_sources", "mcp__acquire__search", "mcp__acquire__fetch")
 SPEC_MCP_TOOLS = ("mcp__spec__validate",)
+VERIFY_MCP_TOOLS = ("mcp__verify__data_audit", "mcp__verify__fit_holdout", "mcp__verify__accounting")
 MAX_SPEC_VALIDATE_CALLS = 12
+MAX_VERIFY_CALLS = 10
 OUT = "_task_output.json"
 # baseline hb1: 4 of 10 runs lost a SPEC try to the 30-turn cap (the draft reads inputs, writes derivations and
 # iterates); the spec draft gets its own cap, still bounded by the call's dollar allowance.
@@ -207,7 +209,10 @@ otherwise list any held-fixed structural kind in `uncertainty.excluded` with a r
 states what it omits. Before writing {out}, call `mcp__spec__validate` to run the harness's full
 pre-sign check suite (sandboxed derivations, cited inputs, schema, preconditions, geometry, signed
 config, and evidence assessment) on your draft; fix every reported problem and re-call
-`mcp__spec__validate` until it returns `ok: true`. Output:
+`mcp__spec__validate` until it returns `ok: true`. Once `mcp__spec__validate` passes, call
+`mcp__verify__data_audit` (and `mcp__verify__fit_holdout` + `mcp__verify__accounting` whenever an
+engine is resolvable) to verify target/holdout row sufficiency, absence of API page-limit truncation,
+calibration identifiability, and baseline/cost-driver scaling before finishing. Output:
 decision_spec.yaml, analysis_settings.yaml, data/derivations.yaml, the scripts, and {out} =
 {{"ok": true, "notes": "..."}}.""",
     "draft_evidence": COMMON + """
@@ -309,6 +314,12 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
    existing `engine.build.trials[*].band` acceptance intervals.
 4. NEVER drop existing comparators or option packages; you may add missing baselines, wire omitted treatment/medical
    cost offsets, align prices to the declared payer tier, fix backup-care symmetry, or add sensitivity/price surfaces.
+
+You have read-only sandboxed verification tools (`mcp__verify__data_audit`, `mcp__verify__fit_holdout`,
+`mcp__verify__accounting`) to inspect current data coverage, calibration residuals/bounds, and accounting totals
+before drafting the patch. If a root cause is missing or truncated public data acquirable from the allowlist, you may
+also include optional `"acquire_wanted": ["burden", ...]` (subset of `population`, `burden`, `coverage`,
+`trial_effect`, `price`, `context`) so the child ratchet round performs an append-only targeted fetch before re-fitting.
 
 Output ONLY {out} (you have read-only access to the parent run directory; do NOT edit parent files).""",
     "pick_engine": COMMON + """
@@ -1231,6 +1242,71 @@ def _make_spec_mcp_server(run_dir: str):
     return create_sdk_mcp_server(name="spec", version="1.0.0", tools=[_validate_fn])
 
 
+def _run_verify_probe(run_dir: str, probe: str, calls: dict, *, unsandboxed_ok: bool = False) -> dict:
+    """Bounded read-only helper backing `mcp__verify__*` (enforces call cap and <=8KB payload)."""
+    from toolkit.verify import fast_checks as FC
+    if calls["n"] >= MAX_VERIFY_CALLS:
+        return {
+            "ok": False,
+            "status": "limit_reached",
+            "error": f"verify probe call limit ({MAX_VERIFY_CALLS}) reached in this session",
+            "remaining_calls": 0,
+        }
+    calls["n"] += 1
+    try:
+        if probe == "data_audit":
+            res = FC.data_audit(run_dir, run_derive=False)
+        elif probe == "fit_holdout":
+            res = FC.fit_holdout_probe(run_dir, unsandboxed_ok=unsandboxed_ok)
+        elif probe == "accounting":
+            res = FC.accounting_probe(run_dir, unsandboxed_ok=unsandboxed_ok)
+        else:
+            res = {"ok": False, "status": "unknown_probe", "error": f"unknown probe {probe!r}"}
+    except Exception as e:  # noqa: BLE001 -- structured diagnostic back to caller
+        res = {"ok": False, "status": "error", "error": f"{type(e).__name__}: {e}"}
+    res["remaining_calls"] = MAX_VERIFY_CALLS - calls["n"]
+    return FC.cap_payload(res)
+
+
+def _make_verify_mcp_server(run_dir: str, *, unsandboxed_ok: bool = False):
+    """In-process MCP server exposing read-only `mcp__verify__*` fast sandboxed probes."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(
+        "data_audit",
+        "Audit cited decision_units, calibration targets, holdout tables, and acquired tabular schemas for row "
+        "counts, stratum coverage, sparse-count units, missing holdouts, and exact page-limit truncation (<2s).",
+        {"type": "object", "properties": {}},
+    )
+    async def _data_audit_fn(_args):
+        payload = _run_verify_probe(run_dir, "data_audit", calls, unsandboxed_ok=unsandboxed_ok)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
+
+    @tool(
+        "fit_holdout",
+        "Run a fast read-only calibration + holdout WAPE/R2 + bound/identifiability probe in a scratch temp dir "
+        "(never modifies analysis/). Skips cleanly if engine.build has not been admitted yet (<15s).",
+        {"type": "object", "properties": {}},
+    )
+    async def _fit_holdout_fn(_args):
+        payload = _run_verify_probe(run_dir, "fit_holdout", calls, unsandboxed_ok=unsandboxed_ok)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
+
+    @tool(
+        "accounting",
+        "Run a fast 1-point deterministic evaluation (0 PSA draws) to check baseline/cost-driver scaling, "
+        "events-vs-doses sanity, CEA perspective totals, and projected PSA wall-clock time (<10s).",
+        {"type": "object", "properties": {}},
+    )
+    async def _accounting_fn(_args):
+        payload = _run_verify_probe(run_dir, "accounting", calls, unsandboxed_ok=unsandboxed_ok)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
+
+    return create_sdk_mcp_server(name="verify", version="1.0.0", tools=[_data_audit_fn, _fit_holdout_fn, _accounting_fn])
+
+
 class SdkTasks:
     """Each call's dollar cap is the allowance the machine sets just before it (set_allowance: the
     run's remaining budget less the write-up reserve, at most the task cap). Spend is charged
@@ -1319,6 +1395,10 @@ class SdkTasks:
                 return enforcement.deny_output(f"{kind}: {name} is available only to acquire")
             if isinstance(name, str) and name.startswith("mcp__spec__") and kind != "draft_spec":
                 return enforcement.deny_output(f"{kind}: {name} is available only to draft_spec")
+            if isinstance(name, str) and name.startswith("mcp__verify__") and kind not in (
+                "draft_spec", "draft_amendment", "review_spec", "research_thread",
+            ):
+                return enforcement.deny_output(f"{kind}: {name} is not available to this task")
             if name not in allowed_tool_set:
                 # Fail closed (main #97): no shell, so no full pipeline build and no background call.
                 return enforcement.deny_output(f"{kind}: {name} is not one of this task's tools ({', '.join(allowed_tool_list)})")
@@ -1470,11 +1550,13 @@ class SdkTasks:
         p = f"Question:\n{question}\n" + _staged_list(run_dir) + acq_note + (
             f"\nThe last draft failed validation:\n- " + "\n- ".join(feedback) if feedback else "")
         srv = _make_spec_mcp_server(self.run_dir)
+        vsrv = _make_verify_mcp_server(self.run_dir, unsandboxed_ok=self.unsandboxed_ok)
         return self._session("draft_spec", PROMPTS["draft_spec"].format(
             settings=_settings_text(), skill=os.path.join(R, ".claude", "skills", "decision-spec", "SKILL.md"),
             schema=os.path.join(R, "toolkit", "spec", "schema.py"), example=os.path.join(R, "spike", "decision_spec.v2.yaml"),
             repo=R, out=OUT), p, OWNS["draft_spec"],
-            mcp_servers={"spec": srv}, extra_tools=list(SPEC_MCP_TOOLS), stage="SPEC")
+            mcp_servers={"spec": srv, "verify": vsrv},
+            extra_tools=list(SPEC_MCP_TOOLS) + list(VERIFY_MCP_TOOLS), stage="SPEC")
 
     def draft_evidence(self, run_dir, rel, required, feedback):
         """v2 autonomy 1B-ii (D1): fill the evidence of the dossier the harness scaffolded. The task owns that one
@@ -1518,12 +1600,15 @@ class SdkTasks:
             f"spec_critique findings in `{inp}` before SIGN freezes the spec. "
             f"Write your structured JSON verdict to `{OUT}`."
         )
+        vsrv = _make_verify_mcp_server(self.run_dir, unsandboxed_ok=self.unsandboxed_ok)
         return self._session(
             "review_spec",
             PROMPTS["review_spec"].format(out_in=inp, out=OUT),
             msg,
             OWNS["review_spec"],
             enforcement.MODEL_DEEP,
+            mcp_servers={"verify": vsrv},
+            extra_tools=list(VERIFY_MCP_TOOLS),
             stage="SPEC_REVIEW",
         )
 
@@ -1542,12 +1627,15 @@ class SdkTasks:
             msg += "\n\nPrevious patch attempt failed validation (fix every error):\n- " + "\n- ".join(
                 map(str, feedback[:20])
             )
+        vsrv = _make_verify_mcp_server(self.run_dir, unsandboxed_ok=self.unsandboxed_ok)
         return self._session(
             "draft_amendment",
             PROMPTS["draft_amendment"].format(out_in=inp, out=OUT),
             msg,
             OWNS["draft_amendment"],
             enforcement.MODEL_DEEP,
+            mcp_servers={"verify": vsrv},
+            extra_tools=list(VERIFY_MCP_TOOLS),
             stage="AMEND",
         )
 

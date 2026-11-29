@@ -128,6 +128,7 @@ def _cap_summary(obj: dict, max_bytes: int) -> dict:
                     "status": c.get("status"),
                     "passed": c.get("passed"),
                     "total": c.get("total"),
+                    **({"perf": c["perf"]} if isinstance(c.get("perf"), dict) else {}),
                     "problems": [_clip_str(p, 200) for p in (c.get("problems") or [])[:3]],
                 }
                 for cid, c in (obj.get("checks") or {}).items()

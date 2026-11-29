@@ -325,7 +325,42 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
             raise AnalysisBlocked("calibration", hits, reason=f"{len(hits)} units' calibration targets lie outside "
                                   "what the model reaches inside calibration.range (clamped at a bound)")
     # ---- point and optimum
+    t_pt0 = time.perf_counter()
     out0, ben0, cost0 = A.evaluate(A.theta0, z0)
+    pt_eval_s = max(time.perf_counter() - t_pt0, 1e-9)
+    # Pre-PSA fast diagnostic checkpoint & wall-budget guard: emit structured fit/timing summary before
+    # launching multi-hundred-draw PSA so slow direct-eval engines fail fast instead of spinning to SIGKILL.
+    _n_pt_evals = max(1, len(A.ids) * len(A.pk))
+    _ms_per_eval = round((pt_eval_s * 1000.0) / _n_pt_evals, 4)
+    _uq_draws = int(draws if draws is not None else (spec["uncertainty"].get("draws") or 200))
+    _proj_psa_s = round((_ms_per_eval / 1000.0) * _n_pt_evals * max(1, _uq_draws), 2)
+    _cal_diag = {
+        "method": A.method,
+        "identifiability": cal.get("identifiability"),
+        "diagnostics": cal.get("diagnostics"),
+        "train": (cfit or {}).get("train") if isinstance(cfit, dict) else None,
+        "holdout": (cfit or {}).get("holdout") if isinstance(cfit, dict) else None,
+        "perf": {
+            "evaluation": spec["analysis"].get("evaluation", "direct"),
+            "n_units": len(A.ids),
+            "n_packages": len(A.pk),
+            "uq_draws": _uq_draws,
+            "ms_per_eval": _ms_per_eval,
+            "projected_psa_s": _proj_psa_s,
+        },
+    }
+    _sio().write_nofollow(run_dir, "analysis/calibration_diagnostics.json",
+                          json.dumps(plain(_cal_diag), indent=1, default=str).encode("utf-8"), atomic=True)
+    _psa_wall_cap = float(os.environ.get("MA_PSA_WALL_BUDGET_S", "3600"))
+    if (spec["analysis"].get("evaluation", "direct") == "direct"
+            and _psa_wall_cap > 0 and _proj_psa_s > _psa_wall_cap):
+        raise AnalysisBlocked(
+            "performance_budget",
+            [{"projected_psa_s": _proj_psa_s, "wall_budget_s": _psa_wall_cap, "ms_per_eval": _ms_per_eval}],
+            reason=(f"projected direct-eval PSA runtime ({_proj_psa_s:.0f}s at {_ms_per_eval:.2f} ms/eval × "
+                    f"{_n_pt_evals * _uq_draws} evals) exceeds wall budget ({_psa_wall_cap:.0f}s); "
+                    "vectorize the engine or switch analysis.evaluation to emulator"),
+        )
     from toolkit.analysis import burden as BV
     anc = BV.anchor_step(A, out0, A.last_events) if BV.section(spec.raw) is not None else None
     if anc is not None:     # F6 S2-5d: absolute burden at the external level; every later evaluation is anchored

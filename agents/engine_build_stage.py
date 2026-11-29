@@ -160,6 +160,123 @@ class EngineBuildMixin:
         cur["build"] = {"id": build_id, "status": bstatus}
         _write_json(self.run_dir, AB.ENGINE_CHOICE, cur)
 
+    def _try_carryover_verified_engine(self, build_decl: dict, raw_spec: dict, rec: dict) -> str | None:
+        """Fast-path unchanged admitted+reviewed built engines across spec-only ratchet amendments.
+
+        Re-verifies snapshot SHA-256, request SHA-256, admission status, critique_engine PASS, and
+        evidence coverage from scratch (fail closed: any mismatch returns None so ENGINE_CHOICE falls
+        back cleanly to ENGINE_BUILD). In `mode='recheck_a8'`, re-runs fast `check_a8` against the
+        amended `engine_parameters`/`engine_departures` before advancing to ENGINE_SIGN.
+        """
+        import yaml
+        from lib.safe_io import LinkRefused, read_nofollow, write_nofollow
+        from toolkit.engines import benchmark_coverage as BC
+        from toolkit.engines.built import adapter as BADAPT, admission as BADM, requested as BREQ, snapshot as BSNAP
+        try:
+            am_b, am_st = read_nofollow(self.run_dir, RR.AMENDMENT_RECORD)
+            if am_st.st_nlink > 1:
+                return None
+            am_rec = json.loads(am_b.decode("utf-8"))
+        except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
+            return None
+        co = am_rec.get("engine_carryover") if isinstance(am_rec, dict) else None
+        if not isinstance(co, dict) or co.get("mode") not in ("full", "recheck_a8"):
+            return None
+        bid = str(build_decl.get("id") or "")
+        req_sha = BREQ.request_sha256(build_decl)
+        snap_sha = str(co.get("snapshot_sha256") or "")
+        if co.get("request_sha256") != req_sha or len(snap_sha) != 64:
+            return None
+        try:
+            adm_bytes, adm_st = read_nofollow(self.run_dir, "engine_build/admission.json")
+            rev_bytes, rev_st = read_nofollow(self.run_dir, "engine_build/review_status.json")
+            ce_bytes, ce_st = read_nofollow(self.run_dir, "critique_engine.yaml")
+            if adm_st.st_nlink > 1 or rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+                return None
+            adm = json.loads(adm_bytes.decode("utf-8"))
+            rev = json.loads(rev_bytes.decode("utf-8"))
+            ce = yaml.safe_load(ce_bytes.decode("utf-8"))
+            verified_files = BSNAP.read_verified_snapshot(
+                os.path.join(self.run_dir, "engine_build", "snapshots"), snap_sha,
+            )
+        except Exception:  # noqa: BLE001 -- fail closed to full rebuild
+            return None
+        if (not isinstance(adm, dict) or adm.get("status") != "admitted"
+                or adm.get("snapshot_sha256") != snap_sha or adm.get("request_sha256") != req_sha):
+            return None
+        if (not isinstance(rev, dict) or rev.get("snapshot_sha256") != snap_sha
+                or rev.get("review_unavailable") or int(rev.get("high_count") or 0) > 0
+                or str(rev.get("verdict") or "").upper() != "PASS"):
+            return None
+        if not isinstance(ce, dict) or str(ce.get("verdict") or "").upper() != "PASS":
+            return None
+
+        if co["mode"] == "recheck_a8":
+            cfg_map = (build_decl.get("request") or {}).get("configs") or {}
+            default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
+            try:
+                cand = BADAPT.BuiltEngine.from_verified(
+                    verified_files, build_decl, config=default_cfg, run_dir=self.run_dir,
+                    unsandboxed_ok=self.st.engine_unsandboxed,
+                )
+                a8, pack_doc, res_doc, cov_doc, fitted_doc = BADM.check_a8(
+                    cand, build_decl, raw_spec, departures_status=BC.signature(self.run_dir),
+                    base_dir=self.run_dir,
+                )
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[machine] engine carryover A8 recheck errored ({e}); falling back to ENGINE_BUILD")
+                return None
+            if a8.get("status") != "pass":
+                self.log(f"[machine] engine carryover A8 recheck failed ({a8.get('problems', [])[:2]}); "
+                         "falling back to ENGINE_BUILD")
+                return None
+            # Update authoritative bench/* and admission.json digests atomically
+            digests = dict(adm.get("digests") or {})
+            bench_blobs = {
+                "bench/pack.yaml": yaml.safe_dump(pack_doc, sort_keys=False).encode("utf-8"),
+                "bench/results.yaml": yaml.safe_dump(res_doc, sort_keys=False).encode("utf-8"),
+                "bench/benchmark_coverage.yaml": yaml.safe_dump(cov_doc, sort_keys=False).encode("utf-8"),
+            }
+            if fitted_doc is not None:
+                bench_blobs["bench/fitted.yaml"] = yaml.safe_dump(fitted_doc, sort_keys=False).encode("utf-8")
+            for rel_b, blob in bench_blobs.items():
+                write_nofollow(self.run_dir, f"engine_build/{rel_b}", blob, atomic=True)
+                digests[rel_b] = hashlib.sha256(blob).hexdigest()
+            adm["checks"]["A8"] = a8
+            adm["digests"] = digests
+            adm_bytes = json.dumps(adm, indent=1, sort_keys=True, default=str).encode("utf-8")
+            write_nofollow(self.run_dir, "engine_build/admission.json", adm_bytes, atomic=True)
+
+        req_rec = {
+            "build": build_decl,
+            "request_sha256": req_sha,
+            "signed_spec_sha256": _spec_signed_sha(self.run_dir),
+            "recorded_at": _now(),
+            "carried_over": True,
+        }
+        _write_json(self.run_dir, "engine_build/request.json", req_rec)
+        rec["build"] = {"id": bid, "status": "reviewed", "snapshot_sha256": snap_sha, "carried_over": co["mode"]}
+        _write_json(self.run_dir, AB.ENGINE_CHOICE, rec)
+        adm_sha = hashlib.sha256(adm_bytes).hexdigest()
+        self.st.engine_build = {
+            "id": bid,
+            "kind": str(build_decl.get("kind") or "starsim_module"),
+            "status": "reviewed",
+            "require_reference": bool(build_decl.get("require_reference")),
+            "tries": 0,
+            "repairs": 0,
+            "spent_usd": 0.0,
+            "compute_reserved_usd": 0.0,
+            "compute_reservation_id": None,
+            "snapshot_sha256": snap_sha,
+            "admission_sha256": adm_sha,
+            "hidden_commitment": adm.get("hidden_commitment"),
+            "hidden_seed_snapshot": snap_sha,
+            "carried_over": co["mode"],
+        }
+        self.st.engine = None
+        return self._go("ENGINE_SIGN", f"carried over verified built engine {bid} ({snap_sha[:12]}, mode={co['mode']})")
+
     def _build_engine_packet(self, build_decl: dict, feedback: list[str] | None) -> dict:
         """Build the `_task_input.json` packet for `build_engine` (§3.5)."""
         import inspect
@@ -600,6 +717,10 @@ class EngineBuildMixin:
             self._write_request_for_owner(f"admission failed on checks {failed_ids}", fb_lines)
             return self._go("FINAL", "independent reference unavailable after retries (A11)", ENGINE_NOT_ADMITTED)
         pub_checks = [cid for cid in failed_ids if cid in BTRY.VALID_PUBLIC_CHECKS]
+        # Echo non-hidden A1_PERF latency feedback directly so build_engine knows to vectorize immediately
+        a1_perf_probs = [str(p) for p in ((checks.get("A1") or {}).get("problems") or []) if "[A1_PERF]" in str(p)]
+        if a1_perf_probs:
+            fb_lines.extend(a1_perf_probs[:2])
         if pub_checks:
             fb_lines.append(
                 f"admission failed on check(s): {failed_ids} — run mcp__engine__try(checks={pub_checks!r}) on your "

@@ -29,3 +29,9 @@ try_summary_max_bytes: 8192
 
 engine_build_cap_usd: 40.0
 engine_admit_compute_cap_usd: 15.0
+
+closed_form_direct_max_ms: 15.0
+closed_form_emulator_max_ms: 250.0
+starsim_direct_max_ms: 500.0
+starsim_emulator_max_ms: 5000.0
+perf_probe_evals: 16

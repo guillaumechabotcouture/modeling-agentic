@@ -515,9 +515,13 @@ def generate_domain_units(req: Mapping, n: int, rng: np.random.Generator, *, ref
 
 # --------------------------------------------------------------------------- Individual checks A1-A8, A11
 def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
-             units: list[UnitSpec], packages: list[Package], horizon: Horizon, *, seed: int = 1) -> dict:
-    """A1 conformance: `contract.check_engine` + exact card/parameter/output agreement with signed request."""
+             units: list[UnitSpec], packages: list[Package], horizon: Horizon, *, seed: int = 1,
+             th: Mapping | None = None) -> dict:
+    """A1 conformance + per-eval latency gate (`A1_PERF`): `contract.check_engine`, exact card/parameter/output
+    agreement with signed request, and direct/emulator evaluation latency check."""
+    import time as _time
     import yaml
+    th_eff = th if isinstance(th, Mapping) else load_thresholds()
     req = build_decl["request"]
     probs: list[str] = []
     card = cand.describe()
@@ -597,9 +601,11 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
     n_pass = 0
     if pairs:
         first_probs = C.check_engine(cand, pairs[0][0], pairs[0][1], horizon, seed=seed)
+        _t_batch0 = _time.perf_counter()
         outs = cand.run_many([({}, u, pk, horizon, seed) for u, pk in pairs])
+        _batch_elapsed_ms = (_time.perf_counter() - _t_batch0) * 1000.0
     else:
-        first_probs, outs = [], []
+        first_probs, outs, _batch_elapsed_ms = [], [], 0.0
     for idx, ((u, pk), out) in enumerate(zip(pairs, outs)):
         case_probs: list[str] = list(first_probs) if idx == 0 else []
         for k in req_outs.get("per_capita") or []:
@@ -628,8 +634,60 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             n_pass += 1
         else:
             probs.extend(case_probs[:3])
+
+    # 5. A1_PERF: inside-worker per-evaluation latency telemetry & direct/emulator wall-clock budget
+    perf: dict = {}
+    if outs:
+        raw_ms = getattr(cand, "_last_eval_ms", None)
+        ms_vals = [float(x) for x in raw_ms if _finite(x)] if isinstance(raw_ms, list) else []
+        # Skip single warm-up eval when enough samples exist so cold-import jitter never causes false fails
+        samples = ms_vals[1:] if len(ms_vals) >= 4 else ms_vals
+        if samples:
+            med_ms = float(np.median(samples))
+            p95_ms = float(np.percentile(samples, 95))
+            max_ms = float(np.max(samples))
+            timing_src = "worker_eval_ms"
+        else:
+            med_ms = _batch_elapsed_ms / max(len(outs), 1)
+            p95_ms = med_ms
+            max_ms = med_ms
+            timing_src = "batch_wall_ms"
+        eval_mode = str(((spec_raw.get("analysis") or {}).get("evaluation")
+                         if isinstance(spec_raw, Mapping) and isinstance(spec_raw.get("analysis"), Mapping)
+                         else None) or "direct")
+        kind = str(build_decl.get("kind") or getattr(cand, "kind", "closed_form") or "closed_form")
+        if kind == "closed_form":
+            cap_key = "closed_form_emulator_max_ms" if eval_mode == "emulator" else "closed_form_direct_max_ms"
+            cap_default = 250.0 if eval_mode == "emulator" else 15.0
+        else:
+            cap_key = "starsim_emulator_max_ms" if eval_mode == "emulator" else "starsim_direct_max_ms"
+            cap_default = 5000.0 if eval_mode == "emulator" else 500.0
+        cap_ms = float(th_eff.get(cap_key, cap_default))
+        uq_draws = int(((spec_raw.get("uncertainty") or {}).get("draws")
+                        if isinstance(spec_raw, Mapping) and isinstance(spec_raw.get("uncertainty"), Mapping)
+                        else None) or 200)
+        n_est_evals = max(1, len(units)) * max(1, len(packages)) * max(1, uq_draws)
+        proj_psa_s = round((med_ms / 1000.0) * n_est_evals, 2)
+        perf = {
+            "median_ms": round(med_ms, 4),
+            "p95_ms": round(p95_ms, 4),
+            "max_ms": round(max_ms, 4),
+            "cap_ms": cap_ms,
+            "eval_mode": eval_mode,
+            "kind": kind,
+            "n_samples": len(samples) if samples else len(outs),
+            "source": timing_src,
+            "projected_psa_s": proj_psa_s,
+            "ok": med_ms <= cap_ms,
+        }
+        if timing_src == "worker_eval_ms" and med_ms > cap_ms:
+            probs.append(
+                f"[A1_PERF] median eval {med_ms:.2f} ms exceeds {cap_ms:.1f} ms cap for {kind} "
+                f"({eval_mode} mode; projected PSA ~{proj_psa_s:.0f}s) — vectorize loops with numpy, "
+                "use a coarser timestep/closed-form step, or declare analysis.evaluation: emulator"
+            )
     return {"id": "A1", "status": "pass" if not probs else "fail", "passed": n_pass, "total": n_total,
-            "problems": probs[:12]}
+            "problems": probs[:12], **({"perf": perf} if perf else {})}
 
 
 def check_a2(cand: BADAPT.BuiltEngine, build_decl: Mapping, units: list[UnitSpec],
@@ -1799,7 +1857,7 @@ def run_public_checks(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: M
     pub_units = generate_domain_units(req, 2, rng)
     out_checks: dict[str, dict] = {}
     if "A1" in want:
-        out_checks["A1"] = check_a1(cand, build_decl, spec_raw, pub_units, pub_pkgs, hor)
+        out_checks["A1"] = check_a1(cand, build_decl, spec_raw, pub_units, pub_pkgs, hor, th=th)
     if "A2" in want:
         out_checks["A2"] = check_a2(cand, build_decl, pub_units, pub_pkgs, hor, th=th, check_invariance=True)
     if "A4" in want:
@@ -1901,6 +1959,10 @@ def render_admission_sheet(adm: Mapping) -> str:
     ]
     for cid, c in (adm.get("checks") or {}).items():
         note = "; ".join(str(p) for p in (c.get("problems") or [])[:2]) or "ok"
+        if cid == "A1" and isinstance(c.get("perf"), dict) and "median_ms" in c["perf"]:
+            pf = c["perf"]
+            perf_txt = f"median={pf['median_ms']:.2f}ms (cap={pf['cap_ms']:.1f}ms, est_psa={pf.get('projected_psa_s', 0):.0f}s)"
+            note = f"{perf_txt}; {note}" if note != "ok" else perf_txt
         lines.append(f"| {cid} | {c.get('status')} | {c.get('passed', 0)}/{c.get('total', 0)} | {note} |")
     a6 = (adm.get("checks") or {}).get("A6") or {}
     if a6.get("wiring"):
@@ -2030,7 +2092,7 @@ def admit(
     if real_units_err is not None:
         checks["A1"] = {"id": "A1", "status": "fail", "passed": 0, "total": 1, "problems": [real_units_err]}
     else:
-        checks["A1"] = _safe_check("A1", lambda: check_a1(cand, build_decl, spec_raw, a1_units, real_pkgs, hor))
+        checks["A1"] = _safe_check("A1", lambda: check_a1(cand, build_decl, spec_raw, a1_units, real_pkgs, hor, th=th))
     checks["A2"] = _safe_check("A2", lambda: check_a2(cand, build_decl, a2_units, real_pkgs, hor, th=th, check_invariance=True))
     checks["A4"] = _safe_check("A4", lambda: check_a4(cand, build_decl, spec_raw, _rng_from(seed_bytes, "a4"),
                                                       n_free=int(th["a4_hidden_settings"]), th=th, ref_units=real_units))
@@ -2915,6 +2977,35 @@ def _self_test() -> int:
        and r_vr_ok["status"] == "pass",
        f"BE_A1_VALID_RANGES A1 rejects missing test_range in card.valid_ranges and accepts complete valid_ranges "
        f"(bad={r_vr_bad['problems'][:2]}, ok={r_vr_ok['status']})")
+
+    # BE_A1_PERF: slow closed_form direct-eval engine fails A1_PERF with actionable hint,
+    # while the same engine passes under emulator mode and a fast closed_form engine passes direct mode.
+    _slow_py = (
+        "import math\n"
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:vr_cf', version='0.1', mechanisms=['cases = x'], "
+        "components={'comp_a': [0, 1]}, unit_attributes={'x': 'risk', 'pop': 'size'}, "
+        "outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9], 'pop': [1000.0, 1000000.0]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_a', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        acc = 0.0\n"
+        "        for i in range(400000):\n"
+        "            acc += math.sin(i * 1e-4)\n"
+        "        v = float(unit.attributes['x']) * (1.0 - int(package.components.get('comp_a', 0)) * float(params['eff_a'])) + 0.0 * acc\n"
+        "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    c_slow = BADAPT.BuiltEngine.from_verified({"engine.py": _slow_py, "card.yaml": _vr_card}, b_vr, unsandboxed_ok=dev_un)
+    r_slow_dir = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "direct"}}, _vr_u, _vr_p, _vr_h)
+    r_slow_emu = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "emulator"}}, _vr_u, _vr_p, _vr_h)
+    ok(r_slow_dir["status"] == "fail" and any("[A1_PERF]" in p for p in r_slow_dir["problems"])
+       and isinstance(r_slow_dir.get("perf"), dict) and r_slow_dir["perf"]["median_ms"] > 15.0
+       and r_slow_emu["status"] == "pass" and isinstance(r_vr_ok.get("perf"), dict) and r_vr_ok["perf"]["ok"],
+       f"BE_A1_PERF slow closed_form fails direct cap and passes emulator cap, fast passes direct "
+       f"(slow_ms={r_slow_dir.get('perf', {}).get('median_ms')}, fast_ms={r_vr_ok.get('perf', {}).get('median_ms')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
