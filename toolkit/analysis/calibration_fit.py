@@ -94,6 +94,11 @@ def _metrics(rows: list[dict]) -> dict:
     bias = float(pred_sum / obs_sum) if abs(obs_sum) > 1e-12 else None
     ss_tot = float(np.sum((obs - np.mean(obs)) ** 2))
     r2 = float(1.0 - float(np.sum(err ** 2)) / ss_tot) if ss_tot > 1e-12 and len(rows) >= 2 else None
+    pearson_r: float | None = None
+    if len(rows) >= 2 and float(np.std(obs)) > 1e-12 and float(np.std(pred)) > 1e-12:
+        r_val = float(np.corrcoef(obs, pred)[0, 1])
+        if math.isfinite(r_val):
+            pearson_r = r_val
     return {
         "n_rows": int(len(rows)),
         "obs_total": obs_sum,
@@ -103,6 +108,7 @@ def _metrics(rows: list[dict]) -> dict:
         "mae": mae,
         "bias_ratio": bias,
         "r2": r2,
+        "pearson_r": pearson_r,
     }
 
 
@@ -206,8 +212,8 @@ def report_lines(run_dir: str) -> list[str]:
         "",
         f"Method: `{doc.get('method')}` on `{doc.get('outcome')}` (row-level predictions in `{doc.get('csv')}`).",
         "",
-        "| Split | Rows | WAPE | RMSE | Bias ratio (pred/obs) |",
-        "|---|---:|---:|---:|---:|",
+        "| Split | Rows | WAPE | RMSE | Bias ratio (pred/obs) | Pearson r |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for split in ("train", "holdout"):
         m = doc.get(split)
@@ -216,7 +222,8 @@ def report_lines(run_dir: str) -> list[str]:
         w = f"{float(m['wape']):.4g}" if isinstance(m.get("wape"), (int, float)) else "n/a"
         rm = f"{float(m['rmse']):.4g}" if isinstance(m.get("rmse"), (int, float)) else "n/a"
         b = f"{float(m['bias_ratio']):.4g}" if isinstance(m.get("bias_ratio"), (int, float)) else "n/a"
-        lines.append(f"| {split} | {int(m['n_rows'])} | {w} | {rm} | {b} |")
+        pr = f"{float(m['pearson_r']):.3f}" if isinstance(m.get("pearson_r"), (int, float)) else "n/a"
+        lines.append(f"| {split} | {int(m['n_rows'])} | {w} | {rm} | {b} | {pr} |")
     lines.append("")
     return lines
 
@@ -281,6 +288,14 @@ def _self_test() -> int:
 
         A_none = SimpleNamespace(method="none", spec=_Spec(), model=_Model(), theta0={})
         ok(evaluate_fit(A_none, {}, td) is None, "CFIT3 method=none skips calibration_fit cleanly")
+
+        m_pos = _metrics([{"observed": 100.0, "predicted": 102.0}, {"observed": 80.0, "predicted": 79.0},
+                          {"observed": 60.0, "predicted": 61.0}])
+        m_neg = _metrics([{"observed": 100.0, "predicted": 50.0}, {"observed": 80.0, "predicted": 90.0},
+                          {"observed": 60.0, "predicted": 130.0}])
+        ok(isinstance(m_pos["pearson_r"], float) and m_pos["pearson_r"] > 0.99
+           and isinstance(m_neg["pearson_r"], float) and m_neg["pearson_r"] < -0.99,
+           f"CFIT4 pearson_r distinguishes aligned vs opposite-sign trajectories ({m_pos['pearson_r']}, {m_neg['pearson_r']})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

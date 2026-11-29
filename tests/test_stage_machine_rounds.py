@@ -2455,6 +2455,75 @@ def _self_test() -> int:
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"EV machine tests: {type(e).__name__}: {e}")
+        # W10_1..W10_3: calibration-fit quality findings, append_only ACQUIRE fallthrough, and budget-pause write-up reserve
+        try:
+            d_cf = os.path.join(td, "w10_calfit")
+            os.makedirs(os.path.join(d_cf, "analysis"), exist_ok=True)
+            m_cf = Machine(d_cf, StubTasks({}), RunState(question="q", signoff="lead"), backend=fast_toy, log=lambda *_: None)
+            _y.safe_dump({"data": {"method": "likelihood", "train": {"n_rows": 1, "wape": 0.0, "bias_ratio": 1.0}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_sat = [x["kind"] for x in m_cf._calibration_fit_findings()]
+            _y.safe_dump({"data": {"method": "likelihood",
+                                   "train": {"n_rows": 15, "wape": 0.43, "bias_ratio": 0.73, "pearson_r": -0.84},
+                                   "holdout": {"n_rows": 5, "wape": 1.20, "bias_ratio": 2.20, "pearson_r": -0.99}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_bad = [x["kind"] for x in m_cf._calibration_fit_findings()]
+            _y.safe_dump({"data": {"method": "likelihood",
+                                   "train": {"n_rows": 8, "wape": 0.08, "bias_ratio": 1.01, "pearson_r": 0.94},
+                                   "holdout": {"n_rows": 4, "wape": 0.14, "bias_ratio": 0.96, "pearson_r": 0.89}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_good = m_cf._calibration_fit_findings()
+            ok("calibration_saturated_fit" in f_sat
+               and set(f_bad) >= {"calibration_poor_fit", "calibration_poor_holdout", "calibration_wrong_direction"}
+               and f_good == [],
+               f"W10_1 calibration_fit_findings catches saturated/misfit/wrong-direction and clears clean fit ({f_sat}, {f_bad}, {f_good})")
+
+            # W10_2: append_only child with existing acquired file falls through to SPEC when 0 new files promoted
+            from agents import acquire as ACQ
+            w10_routes = {
+                "/api/catalogue": (200, "application/json", json.dumps([{"code": "IND1"}]).encode("utf-8"), {}),
+                "/api/slice/IND1?mode=csv": (200, "text/csv", b"unit,pop\nU1,1000\n", {}),
+            }
+            with ACQ.AcquireFixtureServer(w10_routes) as srv_w10:
+                al_p = os.path.join(td, "w10_allowlist.yaml")
+                _y.safe_dump(ACQ._test_allowlist_yaml(srv_w10.port), open(al_p, "w"), sort_keys=False)
+                d_ap = os.path.join(td, "w10_append_acq")
+                st_ap = init_run(d_ap, "Bare question.", signoff="lead", acquire="auto",
+                                 acquire_branches="single", derived_inputs=False)
+                F_ap = ACQ.Fetcher(d_ap, al_p, resolver=lambda h, p: ["127.0.0.1"],
+                                   _allow_test_http=True, _test_port=srv_w10.port, _allow_loopback_ip=True)
+                F_ap.search("svc_data", "catalogue", {})
+                fid_ap = F_ap.fetch("svc_data", "slice", {"code": "IND1", "mode": "csv"})["fetch_id"]
+                ACQ.promote(d_ap, [fid_ap], {fid_ap: ["population"]}, allowlist_path=al_p)
+                # Simulate append_only ratchet child where amend.py reset rounds=0 while preserving promoted files
+                st_ap.state = "ACQUIRE"
+                st_ap.acquired = {"append_only": True, "rounds": 0}
+                save_state(d_ap, st_ap)
+                t_ap = StubTasks({"acquire": lambda *_a, **_k: {"keep": [], "wanted_map": {}}})
+                m_ap = Machine(d_ap, t_ap, st_ap, backend=fast_toy, log=lambda *_: None)
+                m_ap.acquire_allowlist = al_p
+                nxt_ap = m_ap.h_ACQUIRE()
+                ok(nxt_ap == "SPEC" and m_ap.st.paused is None,
+                   f"W10_2 append_only child ACQUIRE with 0 new files falls through to SPEC ({nxt_ap}, paused={m_ap.st.paused})")
+
+            # W10_3: lead run pausing on AWAITING_BUDGET after completed analysis uses WRITEUP_RESERVE_USD to render report.md
+            d_bg, T_bg, st_bg = new_run("w10_budget_draft", {}, signoff="lead", budget=15.0)
+            m_bg = Machine(d_bg, T_bg, st_bg, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
+            # Advance cleanly through SPEC -> EVIDENCE -> SIGN -> ENGINE_CHOICE -> ANALYZE
+            for _ in range(20):
+                if m_bg.st.state == "CRITIQUE":
+                    break
+                m_bg.step()
+            # Spend down to $0.30 above writeup_reserve(15.0) so the next non-writeup task hits AwaitingBudget
+            from agents.run_budget import writeup_reserve as _wr
+            m_bg.st.spent_usd = round(15.0 - _wr(15.0) - 0.30, 4)
+            save_state(d_bg, m_bg.st)
+            st_out = m_bg.run(max_steps=5)
+            ok(st_out == "paused:awaiting_budget" and os.path.isfile(os.path.join(d_bg, "report.md")),
+               f"W10_3 budget-paused lead run renders pending report.md from write-up reserve ({st_out}, has_rep={os.path.isfile(os.path.join(d_bg, 'report.md'))})")
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            ok(False, f"W10 guards: {type(e).__name__}: {e}")
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

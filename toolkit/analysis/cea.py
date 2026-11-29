@@ -1104,10 +1104,6 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         for pr in (ce.get("prices") or []):
             pid = str(pr["id"])
             iid = str(pr["cost_item"])
-            target = str(pr["strategy"]) if pr.get("strategy") else next(
-                (s for s in ce["strategies"] if item_comp.get(iid) in (A.pk.get(s) or ())),
-                next(s for s in ce["strategies"] if s != ref),
-            )
             lo, hi = float(pr["range"][0]), float(pr["range"][1])
             grid = [float(x) for x in pr["grid"]]
 
@@ -1116,21 +1112,54 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 t_p = compose_perspective_totals(A.spec, units, evs0, prog_p, life_table=life_table)
                 return t_p[_p]["strategies_ce"]
 
+            ce_lo = _eval_at_price(lo)
+            ce_hi = _eval_at_price(hi)
+            affected = [
+                s for s in ce["strategies"]
+                if abs(float(ce_hi[s][0]) - float(ce_lo[s][0])) > 1e-6 * max(1.0, abs(float(ce_lo[s][0])), abs(float(ce_hi[s][0])))
+            ]
+            explicit_target = str(pr["strategy"]) if pr.get("strategy") else None
+            fallback_target = (
+                explicit_target
+                if (explicit_target and (not affected or explicit_target in affected))
+                else (
+                    affected[0]
+                    if affected
+                    else next(
+                        (s for s in ce["strategies"] if item_comp.get(iid) in (A.pk.get(s) or ())),
+                        next(s for s in ce["strategies"] if s != ref),
+                    )
+                )
+            )
             t_by_lam: dict[str, dict] = {}
+            first_target = fallback_target
             last_cells = []
-            for t in thresholds:
+            for idx_t, t in enumerate(thresholds):
                 tid = str(t["id"])
                 t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
-                tp = threshold_price(_eval_at_price, target, t_lam, lo, hi, grid)
+                if explicit_target and (not affected or explicit_target in affected):
+                    target_t = explicit_target
+                elif affected:
+                    target_t = max(affected, key=lambda s: t_lam * float(ce_lo[s][1]) - float(ce_lo[s][0]))
+                else:
+                    target_t = fallback_target
+                if idx_t == 0:
+                    first_target = target_t
+                tp = threshold_price(_eval_at_price, target_t, t_lam, lo, hi, grid)
                 last_cells = tp["cells"]
                 t_by_lam[tid] = {
+                    "strategy": target_t,
                     "status": tp["status"],
                     "value": tp["value"],
                     "bracket_lo": tp["bracket"][0] if tp.get("bracket") else None,
                     "bracket_hi": tp["bracket"][1] if tp.get("bracket") else None,
                     "bracket": tp.get("bracket"),
+                    "cells": tp["cells"],
                 }
-            prices_out[pid] = {"cost_item": iid, "strategy": target, "grid": grid, "cells": last_cells, "threshold": t_by_lam}
+            prices_out[pid] = {
+                "cost_item": iid, "strategy": first_target, "grid": grid,
+                "cells": last_cells, "threshold": t_by_lam,
+            }
 
         # Evaluated 2D bivariate price surfaces (cost_effectiveness.price_surfaces)
         price_by_id = {str(pr["id"]): pr for pr in (ce.get("prices") or []) if isinstance(pr, Mapping) and pr.get("id")}
@@ -1145,9 +1174,11 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             x_grid = [float(v) for v in pr_x["grid"]]
             y_grid = [float(v) for v in pr_y["grid"]]
             y_lo, y_hi = float(pr_y["range"][0]), float(pr_y["range"][1])
-            y_target = str(pr_y["strategy"]) if pr_y.get("strategy") else next(
-                (s for s in ce["strategies"] if item_comp.get(iy_item) in (A.pk.get(s) or ())),
-                next(s for s in ce["strategies"] if s != ref),
+            y_target = (prices_out.get(str(ps["y_price"])) or {}).get("strategy") or (
+                str(pr_y["strategy"]) if pr_y.get("strategy") else next(
+                    (s for s in ce["strategies"] if item_comp.get(iy_item) in (A.pk.get(s) or ())),
+                    next(s for s in ce["strategies"] if s != ref),
+                )
             )
             # Precompute strategy (cost, health) once per (px, py) cell across all thresholds
             cell_ce: list[list[dict[str, tuple[float, float]]]] = []
@@ -1275,6 +1306,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         "lambda": float(thresholds[0]["lambda"] if "lambda" in thresholds[0] else thresholds[0]["usd_per_unit"]),
         "chosen": hl_chosen,
         "reference": ref,
+        "frontier_vs": hl_row.get("vs"),
         "status": hl_row["status"],
         "delta_cost": hl_row["delta_cost_vs_ref"],
         "delta_health": hl_row["delta_health_vs_ref"],
@@ -1441,21 +1473,40 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
 def results_lines(cea_data: dict, spec) -> list[str]:
     """Render the §7 cost-effectiveness section for `results.md`, with every number and verdict as a claim."""
     L = ["", "## Cost-effectiveness", ""]
+    hl = cea_data["headline"]
+    hl_ref = hl.get("reference") or "reference"
+    hl_vs = hl.get("frontier_vs")
+    if hl.get("status") == "icer":
+        icer_part = (
+            f"; frontier incremental ICER (vs {hl_vs}): [CLAIM:cea.headline.icer]"
+            if (hl_vs and hl_vs != hl_ref)
+            else f"; incremental ICER (vs {hl_ref}): [CLAIM:cea.headline.icer]"
+        )
+    else:
+        icer_part = ""
     L.append(
         "Headline choice (first perspective, first threshold): **[CLAIM:cea.headline.chosen]** "
-        "(status: [CLAIM:cea.headline.status]; incremental cost vs reference: [CLAIM:cea.headline.delta_cost]; "
-        "incremental health vs reference: [CLAIM:cea.headline.delta_health]"
-        + ("; ICER: [CLAIM:cea.headline.icer]" if cea_data["headline"].get("status") == "icer" else "")
+        f"(status: [CLAIM:cea.headline.status]; deterministic incremental cost vs {hl_ref}: "
+        f"[CLAIM:cea.headline.delta_cost]; deterministic incremental health vs {hl_ref}: "
+        "[CLAIM:cea.headline.delta_health]"
+        + icer_part
         + ")."
     )
     for p, pdoc in cea_data["perspectives"].items():
         pc = _cid(p)
+        has_uq = isinstance(pdoc.get("uncertainty"), dict)
+        dc_hdr = "ΔCost vs ref (PSA median, 95% UI)" if has_uq else "ΔCost vs ref (det.)"
+        dh_hdr = "ΔHealth vs ref (PSA median, 95% UI)" if has_uq else "ΔHealth vs ref (det.)"
         L += ["", f"### Perspective: {p}", "",
-              "| Strategy | Cost | Health | ΔCost vs ref | ΔHealth vs ref | Status | ICER |",
+              f"| Strategy | Cost (det.) | Health (det.) | {dc_hdr} | {dh_hdr} | Status | Frontier ICER (det., vs prev.) |",
               "|---|---:|---:|---:|---:|---|---:|"]
         for s, row in pdoc["strategies"].items():
             sc = _cid(s)
-            icer_cell = f"[CLAIM:cea.{pc}.{sc}.icer]" if row.get("status") == "icer" and row.get("icer") is not None else "—"
+            if row.get("status") == "icer" and row.get("icer") is not None:
+                vs_arm = row.get("vs")
+                icer_cell = f"[CLAIM:cea.{pc}.{sc}.icer] (vs {vs_arm})" if vs_arm else f"[CLAIM:cea.{pc}.{sc}.icer]"
+            else:
+                icer_cell = "—"
             L.append(
                 f"| {s} | [CLAIM:cea.{pc}.{sc}.cost] | [CLAIM:cea.{pc}.{sc}.health] | "
                 f"[CLAIM:cea.{pc}.{sc}.delta_cost] | [CLAIM:cea.{pc}.{sc}.delta_health] | "
@@ -1473,20 +1524,21 @@ def results_lines(cea_data: dict, spec) -> list[str]:
             else:
                 L.append(f"| {tid} | [CLAIM:cea.{pc}.{tc}.chosen] | — | — | — |")
         if pdoc.get("prices"):
-            L += ["", "| Price input | Threshold | Status | Threshold price | Bracket |",
-                  "|---|---|---|---:|---|"]
+            L += ["", "| Price input | Target strategy | Threshold | Status | Threshold price | Bracket |",
+                  "|---|---|---|---|---:|---|"]
             for pid, prdoc in pdoc["prices"].items():
                 prc = _cid(pid)
                 for tid, tr in (prdoc.get("threshold") or {}).items():
                     tc = _cid(tid)
+                    tgt_s = str(tr.get("strategy") or prdoc.get("strategy") or "—")
                     if tr.get("value") is not None:
                         L.append(
-                            f"| {pid} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | "
+                            f"| {pid} | {tgt_s} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | "
                             f"[CLAIM:cea.{pc}.{prc}.{tc}.threshold] | "
                             f"[[CLAIM:cea.{pc}.{prc}.{tc}.bracket_lo], [CLAIM:cea.{pc}.{prc}.{tc}.bracket_hi]] |"
                         )
                     else:
-                        L.append(f"| {pid} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | — | — |")
+                        L.append(f"| {pid} | {tgt_s} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | — | — |")
         if pdoc.get("price_surfaces"):
             L += ["", "#### Two-way price surfaces", "",
                   "| Surface (X × Y) | Threshold | Strategy shares optimal | Grid switches |",
@@ -1736,6 +1788,9 @@ def run_standalone(
         raise AnalysisBlocked("point strategies", pt_hits)
 
     # Uncertainty draws (no allocation ILP solve)
+    from toolkit.analysis import burden as BV
+    bcol = BV.Collector(A) if BV.section(spec.raw) is not None else None
+    bcol = bcol if bcol is None or bcol.refs else None
     ccol = Collector(A)
     scope = spec.uncertainty_scope()
     pre = UQ.evaluate_draws(A, draws)
@@ -1751,6 +1806,8 @@ def run_standalone(
         draw_hits = [e for e in r["events"] if e.get("package") in ("*", *ce_strats)]
         if draw_hits:
             raise AnalysisBlocked(f"uncertainty draw {d}", draw_hits)
+        if bcol is not None:
+            bcol.add(r["out"], r["events"], r["cost"])
         ccol.add(r["out"], r["events"], r["cost"], r["sampled"])
         c_ref = ccol.costs[first_p][ref][-1]
         e_ref = ccol.health[first_p][ref][-1]
@@ -1832,6 +1889,23 @@ def run_standalone(
         S.deliverable(os.path.join(run_dir, "analysis", "cea_price_surfaces.csv"), PRODUCER, "cea_price_surfaces")
     log(f"cost_effectiveness: perspectives={list(cea_res['perspectives'])}, headline={cea_res['headline']['chosen']}")
 
+    # External burden validation (validation.burden), identical to run.py's allocation path
+    bvd = None
+    if bcol is not None:
+        hl_ch = cea_res["headline"]["chosen"]
+        pt_stub = {
+            "averted": {
+                oc: sum(float(out0[i]["y"][ref][oc]) - float(out0[i]["y"][hl_ch][oc]) for i in A.ids)
+                for oc in A.outcomes
+            }
+        }
+        bvd = BV.run(A, out0, z0, pt_stub, bcol, level=scope["level"], events0=events0)
+        arts["burden_validation"] = S.write(
+            "burden_validation", bvd, BV.PRODUCER,
+            [arts["calibration"], arts["uncertainty"], BV.csv_path(spec)],
+        )
+        log(f"burden validation (cost_effectiveness): {bvd['summary']}")
+
     # Spec-declared decision tests on CEA strategies
     dts = _run_spec_decision_tests(A, z0, out0, ccol.life_table, run_dir, S)
     arts["decision_tests"] = S.write("decision_tests", {"tests": dts}, PRODUCER, [arts["cost_effectiveness"]] + eng_files)
@@ -1867,6 +1941,10 @@ def run_standalone(
         cl_list += CL.trial_benchmark_claims(arts["trial_benchmarks"], tb)
     if calibration_fit is not None and "calibration_fit" in arts:
         cl_list += CFIT.claims(CL._c, arts["calibration_fit"], calibration_fit)
+    if bvd is not None and "burden_validation" in arts:
+        cl_list += BV.claims(CL._c, arts["burden_validation"], bvd)
+    if anchor is not None and "burden_anchor" in arts:
+        cl_list += BV.anchor_claims(CL._c, arts["burden_anchor"], anchor)
 
     _safe_io().write_nofollow(
         run_dir, CL.SPEC_REL.replace(os.sep, "/"),
@@ -1895,6 +1973,10 @@ def run_standalone(
         md_lines += CL.trial_benchmark_markdown(tb)
     if calibration_fit is not None:
         md_lines += CFIT.results_lines(calibration_fit)
+    if anchor is not None:
+        md_lines += BV.anchor_results_lines(anchor)
+    if bvd is not None:
+        md_lines += BV.results_lines(bvd)
     rendered, unresolved = R.render_text("\n".join(md_lines) + "\n", loaded_claims)
     if unresolved:
         raise RuntimeError(f"results.md: unresolved claims {unresolved}")
@@ -1904,7 +1986,9 @@ def run_standalone(
     arts["claims"] = S.write("claims", c_rec, PRODUCER,
                              [arts["cost_effectiveness"], arts["uncertainty"], arts["decision_tests"], arts["calibration"]]
                              + ([arts["trial_benchmarks"]] if tb is not None else [])
-                             + ([arts["calibration_fit"]] if calibration_fit is not None and "calibration_fit" in arts else []))
+                             + ([arts["calibration_fit"]] if calibration_fit is not None and "calibration_fit" in arts else [])
+                             + ([arts["burden_validation"]] if bvd is not None and "burden_validation" in arts else [])
+                             + ([arts["burden_anchor"]] if anchor is not None and "burden_anchor" in arts else []))
     for rel_c, role_c in ((c_rec["spec"], "claims_spec"), (c_rec["ledger"], "claims_ledger"), (c_rec["results"], "results")):
         S.deliverable(os.path.join(run_dir, rel_c), PRODUCER, role_c)
 
@@ -1912,13 +1996,14 @@ def run_standalone(
     S.manifest["deliverable_kind"] = "cost_effectiveness"
     S.manifest["expected"] = {
         "kinds": list(EXPECTED_KINDS) + (["emulator"] if A.model.kind == "emulator" else [])
+        + (["burden_validation"] if bvd is not None else [])
         + (["burden_anchor"] if anchor else []),
         "roles": list(EXPECTED_ROLES),
         "decision_tests": {x["test_id"]: x["path"] for x in dts if x.get("path")},
     }
     S.finalize("complete")
     return {"artifacts": arts, "cost_effectiveness": cea_res, "uncertainty": unc_data,
-            "decision_tests": dts, "calibration": cal, "wall_s": S.manifest["wall_s"]}
+            "decision_tests": dts, "calibration": cal, "burden_validation": bvd, "wall_s": S.manifest["wall_s"]}
 
 
 # --------------------------------------------------------------------------- Self-test (CE1-CE4, CE6-CE13, CE15)
@@ -2264,6 +2349,47 @@ def _self_test() -> int:
            and not gf_sf,
            f"CE_SURF1 2D bivariate price surface + multi-stratum standalone CEA + figure pass with 0 findings "
            f"(gf={gf_sf}, units={sorted((cea_sf.get('per_unit') or {}).keys())})")
+        # CE16: 1-way price threshold skips unaffected strategy (none) and keeps per-threshold cells & target strategy
+        pr_hs = cea_sf["perspectives"]["health_system"]["prices"]["p_b"]
+        th_keys = list(pr_hs["threshold"].keys())
+        ok(pr_hs["strategy"] == "pkg_b" and pr_hs["strategy"] != "none"
+           and all(pr_hs["threshold"][k].get("strategy") == "pkg_b"
+                   and isinstance(pr_hs["threshold"][k].get("cells"), list)
+                   for k in th_keys),
+           f"CE16 1-way price target skips unaffected ref and preserves per-threshold cells ({pr_hs['strategy']})")
+        md_sf = open(os.path.join(d_sf, "results.md"), encoding="utf-8").read()
+        ok("Cost (det.)" in md_sf and "PSA median, 95% UI" in md_sf and "Target strategy" in md_sf,
+           "CE16b results.md labels deterministic vs PSA-median columns and price target strategy explicitly")
+
+    # CE17: standalone CEA with validation.burden writes analysis/burden_validation.yaml with 0 contract findings
+    from toolkit.analysis import burden as BV_T
+    with tempfile.TemporaryDirectory() as d_bv:
+        raw_bv = CEASPEC.toy_cea_spec(d_bv, standalone=True)
+        with open(os.path.join(d_bv, "units.csv"), "w", encoding="utf-8") as f:
+            f.write("id,region,pop,x\nu1,r0,10000,0.0\n")
+        raw_bv["decision_units"]["region"] = "region"
+        raw_bv["validation"] = {"burden": {"csv": "refs.csv"}}
+        with open(os.path.join(d_bv, "refs.csv"), "w", encoding="utf-8") as f:
+            f.write(",".join(BV_T.COLUMNS) + "\n")
+            f.write("R1,r0,,cases,count,,2025,5000,3000,7000,estimated,synthetic ref,ratio,0.2,5.0,EXT-REF-1,\n")
+        raw_bv["uncertainty"] = {
+            "draws": 6, "seed": 19,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy burden test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "toy burden test"},
+            ],
+        }
+        with open(os.path.join(d_bv, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw_bv, f, sort_keys=False)
+        r_bv = ARUN.run(d_bv, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+        gf_bv = [f for f in CT.gate_findings(d_bv) if f.get("kind") != "analysis_contract_unsigned"]
+        ok(os.path.isfile(os.path.join(d_bv, "analysis", "burden_validation.yaml"))
+           and isinstance(r_bv.get("burden_validation"), dict)
+           and not gf_bv,
+           f"CE17 standalone CEA runs validation.burden and passes contract with 0 findings (gf={gf_bv})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

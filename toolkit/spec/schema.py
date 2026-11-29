@@ -1082,6 +1082,34 @@ def spec_scale_problems(s: "Spec") -> list[str]:
             "(declare `scale: linear` when `calibration.range` is on the attribute's native units, or "
             "`scale: log` when `calibration.range` is in log(attribute) units passed through exp(z))"
         )
+    if (str(cal.get("scale") or "") == "log"
+            and str(cal.get("method") or "none") != "none"
+            and isinstance(cal.get("attribute"), str) and cal.get("attribute")
+            and isinstance(cal.get("range"), (list, tuple)) and len(cal["range"]) == 2):
+        try:
+            lo_r, hi_r = float(cal["range"][0]), float(cal["range"][1])
+            if math.isfinite(lo_r) and math.isfinite(hi_r) and lo_r < hi_r < 700.0:
+                attr_name = str(cal["attribute"])
+                u_vals: list[float] = []
+                for urow in (s.units() or ()):
+                    if isinstance(urow, Mapping) and attr_name in urow and urow[attr_name] not in (None, ""):
+                        uv = float(urow[attr_name])
+                        if math.isfinite(uv) and uv > 0.0:
+                            u_vals.append(uv)
+                if u_vals:
+                    exp_lo, exp_hi = math.exp(lo_r), math.exp(hi_r)
+                    if (all(lo_r <= v <= hi_r for v in u_vals)
+                            and all(v < exp_lo or v > exp_hi for v in u_vals)):
+                        ln_lo = math.log(lo_r) if lo_r > 0.0 else lo_r
+                        ln_hi = math.log(hi_r) if hi_r > 0.0 else hi_r
+                        bad.append(
+                            f"calibration.scale: log with calibration.range [{lo_r:g}, {hi_r:g}] maps via exp(z) "
+                            f"to physical [{exp_lo:.4g}, {exp_hi:.4g}], which excludes every units table value of "
+                            f"{attr_name!r} (all lie inside [{lo_r:g}, {hi_r:g}]). Use `scale: linear` if the bounds "
+                            f"are on native units, or set `calibration.range: [{ln_lo:.4g}, {ln_hi:.4g}]` for log scale."
+                        )
+        except Exception:  # noqa: BLE001 -- units table absence/parse issues are checked elsewhere
+            pass
     return list(dict.fromkeys(bad))
 
 
