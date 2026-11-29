@@ -22,6 +22,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 import threading
@@ -29,7 +30,8 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as _ET
 import xml.parsers.expat as _expat
-from collections.abc import Callable, Mapping
+import zipfile
+from collections.abc import Callable, Iterable, Mapping
 
 import yaml
 
@@ -61,6 +63,10 @@ MAX_FETCHES_PER_ROUND = 40
 MAX_FETCHES_PER_RUN = 80
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_RUN_BYTES = 200 * 1024 * 1024
+MAX_ZIP_MEMBERS = 32
+MAX_ZIP_MEMBER_BYTES = MAX_FILE_BYTES
+MAX_ZIP_TOTAL_UNCOMPRESSED = 50 * 1024 * 1024
+MAX_ZIP_EXPANSION_RATIO = 50.0
 MAX_REDIRECTS = 3
 MAX_QUERY_CHARS = 512
 MAX_TERMS_CHARS = 120
@@ -68,25 +74,44 @@ MAX_TERMS_WORDS = 8
 MAX_PREVIEW_BYTES = 4096
 CONNECT_TIMEOUT_S = 20.0
 TOTAL_TIMEOUT_S = 120.0
+BLINDING_REL = "acquire/blinding.json"
 
 VALID_STATUSES = ("enabled", "excluded")
-VALID_REDISTRIBUTION = ("allowed", "not_allowed", "per_record")
-VALID_PARAM_TYPES = ("code", "enum", "int_range", "pattern", "terms")
+VALID_REDISTRIBUTION = ("allowed", "not_allowed", "per_record", "inherit_parent")
+VALID_PARAM_TYPES = ("code", "enum", "int_range", "pattern", "terms", "relpath", "catalogue_url")
 ALLOWED_TYPES_V1 = frozenset({
     "text/csv", "application/json", "application/xml", "text/xml", "text/plain",
 })
-TABULAR_TYPES = frozenset({"text/csv", "application/json"})
+ALLOWED_TYPES = ALLOWED_TYPES_V1 | frozenset({
+    "text/tab-separated-values", "application/zip",
+})
+TABULAR_TYPES = frozenset({"text/csv", "text/tab-separated-values", "application/json"})
 TEXT_TYPES = frozenset({"application/xml", "text/xml", "text/plain"})
 LITERATURE_JSON_SOURCES = frozenset({"ctgov", "pubmed", "europepmc"})
 EXT_FOR_TYPE = {
     "text/csv": "csv",
+    "text/tab-separated-values": "tsv",
     "application/json": "json",
     "application/xml": "xml",
     "text/xml": "xml",
     "text/plain": "txt",
+    "application/zip": "zip",
 }
+_EXT_TO_TABULAR_CT = {
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".tab": "text/tab-separated-values",
+    ".json": "application/json",
+    ".zip": "application/zip",
+}
+_RAW_INFERABLE_CTS = frozenset({
+    "", "text/plain", "application/octet-stream", "binary/octet-stream",
+    "application/x-zip-compressed", "application/vnd.ms-excel",
+})
 _SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9_ .\-]")
-_TERMS_RE = re.compile(r"^[A-Za-z0-9 ]+$")
+_TERMS_RE = re.compile(r"^[A-Za-z0-9 ._-]+$")
+_RELPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_ISO_DATE_COL_RE = re.compile(r"^(?:19|20)\d{2}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))$")
 _URL_LIKE_RE = re.compile(r"(?i)(?:https?://|ftp://|file://|://|\.\.|[\r\n\0])")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_.-]+)\}")
 
@@ -168,8 +193,8 @@ def load_allowlist(path: str = DEFAULT_ALLOWLIST) -> tuple[dict, str]:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(lic["checked"])):
             raise AllowlistError("allowlist_invalid", f"{sid}: licence.checked must be YYYY-MM-DD")
         redist = lic.get("redistribution")
-        if redist not in VALID_REDISTRIBUTION:
-            raise AllowlistError("allowlist_invalid", f"{sid}: licence.redistribution must be in {VALID_REDISTRIBUTION}")
+        if redist not in VALID_REDISTRIBUTION or redist == "inherit_parent":
+            raise AllowlistError("allowlist_invalid", f"{sid}: licence.redistribution must be in ('allowed', 'not_allowed', 'per_record')")
         if redist == "per_record":
             arl = lic.get("accepted_record_licences")
             if not isinstance(arl, list) or not arl:
@@ -190,8 +215,8 @@ def load_allowlist(path: str = DEFAULT_ALLOWLIST) -> tuple[dict, str]:
             if not pt.startswith("/"):
                 raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: path_template must start with '/'")
             acts = ep.get("allowed_content_types")
-            if not isinstance(acts, list) or not acts or not set(acts) <= ALLOWED_TYPES_V1:
-                raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: allowed_content_types must be subset of {sorted(ALLOWED_TYPES_V1)}")
+            if not isinstance(acts, list) or not acts or not set(acts) <= ALLOWED_TYPES:
+                raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: allowed_content_types must be subset of {sorted(ALLOWED_TYPES)}")
             ewk = ep.get("wanted_kinds")
             if not isinstance(ewk, list) or not ewk or not set(ewk) <= wk_set:
                 raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: wanted_kinds must be subset of {wk}")
@@ -203,6 +228,14 @@ def load_allowlist(path: str = DEFAULT_ALLOWLIST) -> tuple[dict, str]:
                     arl_ep = ep.get("accepted_record_licences") or lic.get("accepted_record_licences")
                     if not isinstance(arl_ep, list) or not arl_ep:
                         raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: per_record redistribution requires accepted_record_licences")
+            rhosts = ep.get("allowed_redirect_hosts")
+            if rhosts is not None:
+                if not isinstance(rhosts, list) or not all(isinstance(h, str) and h and "/" not in h and ":" not in h for h in rhosts):
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: allowed_redirect_hosts must be a list of plain hostnames")
+            cfields = ep.get("catalogue_fields")
+            if cfields is not None:
+                if not isinstance(cfields, Mapping) or not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in cfields.items()):
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: catalogue_fields must be a mapping of alias -> path")
             params = ep.get("params")
             if not isinstance(params, Mapping):
                 raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: typed params mapping required")
@@ -216,6 +249,19 @@ def load_allowlist(path: str = DEFAULT_ALLOWLIST) -> tuple[dict, str]:
                     raise AllowlistError("allowlist_invalid", f"{sid}.{ename}.params.{pname}: enum values list required")
                 if ptype == "int_range" and (pspec.get("min") is None or pspec.get("max") is None):
                     raise AllowlistError("allowlist_invalid", f"{sid}.{ename}.params.{pname}: int_range min/max required")
+                if ptype == "catalogue_url" and not str(pspec.get("from_catalogue") or ""):
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}.params.{pname}: catalogue_url requires from_catalogue")
+            url_param = ep.get("url_param")
+            if url_param is not None:
+                if url_param not in params or params[url_param].get("type") != "catalogue_url":
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: url_param {url_param!r} must reference a catalogue_url param")
+            if ep_redist == "inherit_parent":
+                pcat = ep.get("parent_catalogue") or next(
+                    (ps.get("from_catalogue") for ps in params.values() if isinstance(ps, Mapping) and ps.get("from_catalogue")),
+                    None,
+                )
+                if not pcat:
+                    raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: inherit_parent requires parent_catalogue or a from_catalogue param")
             for ph in _PLACEHOLDER_RE.findall(pt):
                 if ph not in params:
                     raise AllowlistError("allowlist_invalid", f"{sid}.{ename}: path placeholder {{{ph}}} missing from params")
@@ -273,13 +319,17 @@ def extract_plain_text(raw: bytes, content_type: str) -> str:
 def sniff_content_type(raw: bytes, header_ct: str) -> str | None:
     """Sniff bytes and require agreement with declared content type (AQ7: rejects HTML-as-JSON, binaries, PDFs)."""
     declared = (header_ct or "").split(";")[0].strip().lower()
-    if declared not in ALLOWED_TYPES_V1:
+    if declared not in ALLOWED_TYPES:
         return None
-    if not raw or b"\x00" in raw[:4096]:
+    if not raw:
         return None
-    head = raw.lstrip()[:512]
+    if declared == "application/zip":
+        return declared if raw[:4] in (b"PK\x03\x04", b"PK\x05\x06") else None
+    if b"\x00" in raw[:4096]:
+        return None
+    head = raw.lstrip(b"\xef\xbb\xbf \t\r\n")[:512]
     head_l = head.lower()
-    # Explicitly refuse PDF, archive magics, and HTML error pages
+    # Explicitly refuse PDF, archive magics, and HTML error pages for non-archive payloads
     if head.startswith((b"%PDF", b"PK\x03\x04", b"\x1f\x8b", b"BZh", b"\xfd7zXZ")):
         return None
     if head_l.startswith((b"<!doctype html", b"<html", b"<head", b"<body", b"<!--")) or b"<html" in head_l[:256]:
@@ -288,7 +338,7 @@ def sniff_content_type(raw: bytes, header_ct: str) -> str | None:
         return declared if head[:1] in (b"{", b"[") else None
     if declared in ("application/xml", "text/xml"):
         return declared if head[:1] == b"<" else None
-    if declared == "text/csv":
+    if declared in ("text/csv", "text/tab-separated-values"):
         if head[:1] in (b"{", b"[", b"<"):
             return None
         return declared
@@ -297,26 +347,164 @@ def sniff_content_type(raw: bytes, header_ct: str) -> str | None:
     return None
 
 
+def _infer_ct_from_path_hint(url: str, params: Mapping | None = None) -> str | None:
+    """Infer tabular/archive MIME type from a URL path or filename/path param extension."""
+    cands: list[str] = []
+    if isinstance(params, Mapping):
+        for k in ("filename", "path", "resource_url", "asset_url"):
+            v = params.get(k)
+            if isinstance(v, str) and v.strip():
+                cands.append(v.strip())
+    if url:
+        p = urllib.parse.urlsplit(url).path or ""
+        if p.endswith("/content"):
+            p = p[:-len("/content")]
+        cands.append(p)
+    for c in cands:
+        clean = urllib.parse.urlsplit(c).path if "://" in c else c
+        if clean.endswith("/content"):
+            clean = clean[:-len("/content")]
+        ext = os.path.splitext(clean)[1].lower()
+        if ext in _EXT_TO_TABULAR_CT:
+            return _EXT_TO_TABULAR_CT[ext]
+    return None
+
+
+def resolve_effective_content_type(
+    raw: bytes,
+    header_ct: str,
+    ep: Mapping,
+    *,
+    url: str = "",
+    params: Mapping | None = None,
+) -> str | None:
+    """Resolve effective content type, optionally normalizing raw-host `text/plain` or
+    `application/octet-stream` payloads to their sniffed tabular/archive type when enabled on `ep`."""
+    allowed = set(ep.get("allowed_content_types") or ())
+    declared = (header_ct or "").split(";")[0].strip().lower()
+    if ep.get("infer_tabular_from_ext") and declared in _RAW_INFERABLE_CTS:
+        inferred = _infer_ct_from_path_hint(url, params)
+        if inferred and inferred in allowed:
+            sniffed_inf = sniff_content_type(raw, inferred)
+            if sniffed_inf is not None:
+                return sniffed_inf
+    sniffed = sniff_content_type(raw, header_ct)
+    if sniffed is not None and sniffed in allowed:
+        return sniffed
+    return None
+
+
+def inspect_zip_safe(
+    raw: bytes,
+    *,
+    allowed_member_types: frozenset[str] = TABULAR_TYPES,
+    max_members: int = MAX_ZIP_MEMBERS,
+    max_member_bytes: int = MAX_ZIP_MEMBER_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_UNCOMPRESSED,
+    max_ratio: float = MAX_ZIP_EXPANSION_RATIO,
+) -> tuple[bool, list[dict], str]:
+    """Safely inspect and extract CSV/TSV/JSON members from a ZIP archive in memory.
+    Refuses zip-slip paths, symlinks, encrypted members, and expansion bombs (stream-counted)."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except (zipfile.BadZipFile, OSError, ValueError) as e:
+        return False, [], f"invalid ZIP archive: {e}"
+    members: list[dict] = []
+    total_uncomp = 0
+    ratio_cap = max(int(len(raw) * float(max_ratio)), 64 * 1024)
+    try:
+        with zf:
+            for info in zf.infolist():
+                mname = info.filename
+                if "\x00" in mname or "\\" in mname:
+                    return False, [], f"ZIP member has forbidden path characters: {mname!r}"
+                if mname.startswith("/") or re.match(r"^[A-Za-z]:", mname):
+                    return False, [], f"ZIP zip-slip absolute path refused: {mname!r}"
+                parts = [p for p in mname.split("/") if p]
+                if any(p == ".." for p in parts):
+                    return False, [], f"ZIP zip-slip traversal refused: {mname!r}"
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode and stat.S_ISLNK(unix_mode):
+                    return False, [], f"ZIP symlink member refused: {mname!r}"
+                if info.flag_bits & 0x1:
+                    return False, [], f"ZIP encrypted member refused: {mname!r}"
+                if info.is_dir() or not parts:
+                    continue
+                if parts[0] == "__MACOSX" or parts[-1].startswith("._"):
+                    continue
+                ext = os.path.splitext(parts[-1])[1].lower()
+                m_ct = _EXT_TO_TABULAR_CT.get(ext)
+                if not m_ct or m_ct not in allowed_member_types:
+                    continue
+                if len(members) >= max_members:
+                    return False, [], f"ZIP exceeds max supported member count ({max_members})"
+                buf = bytearray()
+                with zf.open(name=info, mode="r") as fp:
+                    while True:
+                        chunk = fp.read(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        total_uncomp += len(chunk)
+                        if len(buf) > max_member_bytes:
+                            return False, [], f"ZIP member {mname!r} exceeds byte cap ({max_member_bytes})"
+                        if total_uncomp > max_total_bytes:
+                            return False, [], f"ZIP total uncompressed bytes exceed cap ({max_total_bytes})"
+                        if total_uncomp > ratio_cap:
+                            return False, [], f"ZIP expansion ratio exceeds {max_ratio}x cap"
+                m_bytes = bytes(buf)
+                sniffed = sniff_content_type(m_bytes, m_ct)
+                if sniffed != m_ct:
+                    return False, [], f"ZIP member {mname!r} content failed {m_ct} sniff"
+                ok_m, _, merr = validate_and_parse(m_bytes, m_ct)
+                if not ok_m:
+                    return False, [], f"ZIP member {mname!r} failed parse: {merr}"
+                stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.splitext(parts[-1])[0]).strip("._")[:48] or "member"
+                members.append({
+                    "member_path": mname,
+                    "safe_stem": stem,
+                    "content_type": m_ct,
+                    "raw": m_bytes,
+                    "sha256": hashlib.sha256(m_bytes).hexdigest(),
+                    "bytes": len(m_bytes),
+                })
+    except (zipfile.BadZipFile, RuntimeError, OSError, ValueError) as e:
+        return False, [], f"ZIP extraction failed: {e}"
+    if not members:
+        return False, [], "ZIP archive contains no supported CSV/TSV/JSON members"
+    return True, members, ""
+
+
+def _parse_delimited_rows(raw: bytes, delimiter: str) -> tuple[bool, list[list[str]] | None, str]:
+    text = raw.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    while rows and all(c.strip() == "" for c in rows[-1]):
+        rows.pop()
+    if len(rows) < 2 or not rows[0] or all(not c.strip() for c in rows[0]):
+        return False, None, "delimited table requires a non-empty header and at least one data row"
+    width = len(rows[0])
+    for idx, r in enumerate(rows[1:], start=2):
+        if len(r) != width:
+            return False, None, f"table row {idx} has {len(r)} columns, expected {width}"
+    return True, rows, ""
+
+
 def validate_and_parse(raw: bytes, content_type: str) -> tuple[bool, object, str]:
     """Step 4 (§4): verify bytes parse cleanly under their declared type (never converts bytes; AQ8)."""
     ct = content_type.split(";")[0].strip().lower()
     try:
         if ct == "application/json":
-            return True, json.loads(raw.decode("utf-8")), ""
+            return True, json.loads(raw.decode("utf-8-sig")), ""
         if ct == "text/csv":
-            text = raw.decode("utf-8")
-            rows = list(csv.reader(io.StringIO(text)))
-            if len(rows) < 2 or not rows[0] or all(not c.strip() for c in rows[0]):
-                return False, None, "CSV requires a non-empty header and at least one data row"
-            width = len(rows[0])
-            for idx, r in enumerate(rows[1:], start=2):
-                if len(r) != width:
-                    return False, None, f"CSV row {idx} has {len(r)} columns, expected {width}"
-            return True, rows, ""
+            return _parse_delimited_rows(raw, ",")
+        if ct == "text/tab-separated-values":
+            return _parse_delimited_rows(raw, "\t")
+        if ct == "application/zip":
+            return inspect_zip_safe(raw)
         if ct in ("application/xml", "text/xml"):
             return True, _parse_xml_safe(raw), ""
         if ct == "text/plain":
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")
             if not text.strip():
                 return False, None, "empty text payload"
             return True, text, ""
@@ -325,10 +513,67 @@ def validate_and_parse(raw: bytes, content_type: str) -> tuple[bool, object, str
     return False, None, f"unsupported content type {ct!r}"
 
 
-def _extract_record_licences(parsed: object, content_type: str) -> list[str | None]:
-    """Extract per-record licence strings from a JSON or XML payload (AQ11)."""
+def _get_dotted(obj: object, path: str) -> str | None:
+    """Resolve a dot-separated key path (e.g. `metadata.license.id`) to a non-empty string."""
+    cur = obj
+    for seg in str(path or "").split("."):
+        if not seg:
+            continue
+        if isinstance(cur, Mapping) and seg in cur:
+            cur = cur[seg]
+        else:
+            return None
+    if isinstance(cur, str) and cur.strip():
+        return cur.strip()
+    if isinstance(cur, int) and not isinstance(cur, bool):
+        return str(cur)
+    return None
+
+
+def _extract_by_path(obj: object, expr: str) -> set[str]:
+    """Extract non-empty string/int values along a dotted path where `[]` iterates list elements."""
+    segs = [s for s in str(expr or "").split(".") if s]
+    nodes: list[object] = [obj]
+    for seg in segs:
+        nxt: list[object] = []
+        iterate_list = seg.endswith("[]")
+        key = seg[:-2] if iterate_list else seg
+        for node in nodes:
+            target = node
+            if key:
+                if isinstance(node, Mapping) and key in node:
+                    target = node[key]
+                else:
+                    continue
+            if iterate_list:
+                if isinstance(target, list):
+                    nxt.extend(target)
+            else:
+                nxt.append(target)
+        nodes = nxt
+    found: set[str] = set()
+    for leaf in nodes:
+        if isinstance(leaf, str) and leaf.strip():
+            found.add(leaf.strip())
+        elif isinstance(leaf, int) and not isinstance(leaf, bool):
+            found.add(str(leaf))
+    return found
+
+
+def _extract_record_licences(
+    parsed: object,
+    content_type: str,
+    licence_paths: list[str] | None = None,
+) -> list[str | None]:
+    """Extract per-record licence strings from a JSON or XML payload (AQ11), supporting nested dotted paths."""
     ct = content_type.split(";")[0].strip().lower()
+    paths = [p for p in (licence_paths or ()) if isinstance(p, str) and p.strip()]
     if ct == "application/json":
+        if paths and isinstance(parsed, Mapping):
+            for lp in paths:
+                top_v = _get_dotted(parsed, lp)
+                if top_v:
+                    return [top_v]
         records: list[Mapping] = []
         if isinstance(parsed, Mapping):
             res_obj = parsed.get("result")
@@ -339,6 +584,10 @@ def _extract_record_licences(parsed: object, content_type: str) -> list[str | No
                     records = [r for r in res_obj["records"] if isinstance(r, Mapping)]
                 else:
                     records = [res_obj]
+            if not records:
+                hits_obj = parsed.get("hits")
+                if isinstance(hits_obj, Mapping) and isinstance(hits_obj.get("hits"), list):
+                    records = [r for r in hits_obj["hits"] if isinstance(r, Mapping)]
             if not records:
                 for list_key in ("records", "results", "resultList", "items", "data", "value"):
                     val = parsed.get(list_key)
@@ -356,11 +605,20 @@ def _extract_record_licences(parsed: object, content_type: str) -> list[str | No
             return [None]
         out: list[str | None] = []
         for r in records:
-            lv = r.get("licence") or r.get("license") or r.get("licenseCode") or r.get("license_id") or r.get("license_title")
-            out.append(str(lv).strip() if isinstance(lv, str) and lv.strip() else None)
+            lv = None
+            for lp in paths:
+                lv = _get_dotted(r, lp)
+                if lv:
+                    break
+            if lv is None:
+                cand = r.get("licence") or r.get("license") or r.get("licenseCode") or r.get("license_id") or r.get("license_title")
+                if isinstance(cand, Mapping):
+                    cand = cand.get("id") or cand.get("spdx_id") or cand.get("name")
+                if isinstance(cand, str) and cand.strip():
+                    lv = cand.strip()
+            out.append(lv)
         return out
     if ct in ("application/xml", "text/xml") and isinstance(parsed, _ET.Element):
-        # Look for <record> / <article> containers or top-level <license> / <licence>
         recs = list(parsed.findall(".//article")) or list(parsed.findall(".//record")) or [parsed]
         out_xml: list[str | None] = []
         for rec in recs:
@@ -383,20 +641,45 @@ def check_licence(
     parsed: object,
     content_type: str,
     ep: Mapping | None = None,
+    *,
+    parent_attestation: Mapping | None = None,
+    record_fetches: Mapping | None = None,
 ) -> tuple[bool, list[str], str]:
-    """Step 5 (§4, AQ11): verify source licence and, for `per_record`, EVERY record's licence.
-    An endpoint may explicitly override `redistribution` (e.g. `not_allowed` for bibliographic search
-    metadata while full-text XML endpoints retain `per_record`)."""
+    """Step 5 (§4, AQ11): verify source licence and, for `per_record`, EVERY record's licence, or for
+    `inherit_parent`, verify cryptographic attestation from an already-validated parent record."""
     accepted = {str(x).strip().lower() for x in allowlist["accepted_licences"]}
     lic = src["licence"]
     if str(lic["id"]).strip().lower() not in accepted:
         return False, [], f"source licence {lic['id']!r} not in accepted_licences"
     eff_redist = (ep.get("redistribution") if isinstance(ep, Mapping) else None) or lic["redistribution"]
-    if eff_redist != "per_record":
-        return True, [], ""
     ep_arl = ep.get("accepted_record_licences") if isinstance(ep, Mapping) else None
     rec_acc = {str(x).strip().lower() for x in (ep_arl or lic.get("accepted_record_licences") or [])}
-    rec_lics = _extract_record_licences(parsed, content_type)
+    if eff_redist == "inherit_parent":
+        if not isinstance(parent_attestation, Mapping):
+            return False, [], "inherit_parent endpoint missing verified parent licence attestation"
+        pfid = str(parent_attestation.get("parent_fetch_id") or "")
+        psha = str(parent_attestation.get("parent_sha256") or "")
+        plics = [str(x).strip() for x in (parent_attestation.get("record_licences") or ()) if str(x).strip()]
+        if not pfid or not psha or not plics:
+            return False, [], "inherit_parent attestation incomplete (missing parent fetch/sha256/licences)"
+        if isinstance(record_fetches, Mapping):
+            pfrec = record_fetches.get(pfid)
+            if not isinstance(pfrec, Mapping) or pfrec.get("status") != "ok" or pfrec.get("sha256") != psha:
+                return False, [], f"inherit_parent parent fetch {pfid[:12]} missing or sha256 mismatch"
+        if rec_acc and any(x.lower() not in rec_acc for x in plics):
+            return False, plics, f"inherited parent licence(s) not in accepted_record_licences: {plics[:3]}"
+        return True, plics, ""
+    if eff_redist != "per_record":
+        return True, [], ""
+    lpaths: list[str] = []
+    for holder in (ep, lic):
+        if isinstance(holder, Mapping):
+            lp = holder.get("licence_path")
+            if isinstance(lp, str) and lp.strip():
+                lpaths.append(lp.strip())
+            elif isinstance(lp, list):
+                lpaths.extend(str(x).strip() for x in lp if isinstance(x, str) and x.strip())
+    rec_lics = _extract_record_licences(parsed, content_type, licence_paths=lpaths)
     if not rec_lics:
         return False, [], "per-record licence response contained no records"
     bad = [x for x in rec_lics if x is None or x.lower() not in rec_acc]
@@ -423,6 +706,20 @@ def _iter_article_elements(root: _ET.Element):
             stack.append(child)
 
 
+def _summarize_str_column(cname: str, vals: list[str]) -> dict:
+    """Summarize non-numeric string column strictly with counts or coded ISO date bounds (ZERO free-text cells)."""
+    if vals and all(_ISO_DATE_COL_RE.fullmatch(v) for v in vals):
+        return {
+            "name": cname,
+            "type": "date",
+            "min": min(vals),
+            "max": max(vals),
+            "distinct": len(set(vals)),
+            "non_empty": len(vals),
+        }
+    return {"name": cname, "type": "string", "distinct": len(set(vals)), "non_empty": len(vals)}
+
+
 def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str, endpoint: str) -> dict:
     """Build sanitized schema view for `draft_spec` (§3.3): NO free-text cells ever emitted."""
     ct = content_type.split(";")[0].strip().lower()
@@ -433,10 +730,13 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
         "content_type": ct,
         "bytes": len(raw),
     }
-    if ct == "text/csv":
-        rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
-        hdr = rows[0]
-        data = rows[1:]
+    if ct in ("text/csv", "text/tab-separated-values"):
+        delim = "\t" if ct == "text/tab-separated-values" else ","
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig")), delimiter=delim))
+        while rows and all(c.strip() == "" for c in rows[-1]):
+            rows.pop()
+        hdr = rows[0] if rows else []
+        data = rows[1:] if len(rows) > 1 else []
         cols = []
         for idx, raw_name in enumerate(hdr):
             cname = sanitize_label(raw_name, max_len=64, fallback=f"col_{idx}")
@@ -452,11 +752,11 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
                 cols.append({"name": cname, "type": "number", "min": min(nums), "max": max(nums),
                              "non_empty": len(vals)})
             else:
-                cols.append({"name": cname, "type": "string", "distinct": len(set(vals)), "non_empty": len(vals)})
+                cols.append(_summarize_str_column(cname, vals))
         view["row_count"] = len(data)
         view["columns"] = cols
     elif ct == "application/json":
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8-sig"))
         records: list[Mapping] = []
         if isinstance(parsed, list):
             if len(parsed) == 2 and isinstance(parsed[1], list):  # World Bank [meta, rows]
@@ -464,11 +764,22 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
             else:
                 records = [r for r in parsed if isinstance(r, Mapping)]
         elif isinstance(parsed, Mapping):
-            for k in ("value", "Data", "data", "results", "studies", "records"):
-                v = parsed.get(k)
-                if isinstance(v, list):
-                    records = [r for r in v if isinstance(r, Mapping)]
-                    break
+            res_inner = parsed.get("result")
+            if isinstance(res_inner, Mapping):
+                for rk in ("records", "results"):
+                    if isinstance(res_inner.get(rk), list):
+                        records = [r for r in res_inner[rk] if isinstance(r, Mapping)]
+                        break
+            if not records:
+                hits_inner = parsed.get("hits")
+                if isinstance(hits_inner, Mapping) and isinstance(hits_inner.get("hits"), list):
+                    records = [r for r in hits_inner["hits"] if isinstance(r, Mapping)]
+            if not records:
+                for k in ("value", "Data", "data", "results", "studies", "records", "items"):
+                    v = parsed.get(k)
+                    if isinstance(v, list):
+                        records = [r for r in v if isinstance(r, Mapping)]
+                        break
             if not records:
                 records = [parsed]
         keys = sorted({str(k) for r in records[:500] for k in r.keys()})
@@ -480,6 +791,10 @@ def build_schema_view(raw: bytes, content_type: str, digest: str, source_id: str
                 fvals = [float(v) for v in vals]
                 cols.append({"name": cname, "type": "number", "min": min(fvals), "max": max(fvals),
                              "non_empty": len(vals)})
+            elif vals and all(isinstance(v, str) and _ISO_DATE_COL_RE.fullmatch(v.strip()) for v in vals):
+                svals = [v.strip() for v in vals]
+                cols.append({"name": cname, "type": "date", "min": min(svals), "max": max(svals),
+                             "distinct": len(set(svals)), "non_empty": len(svals)})
             else:
                 distinct = len({json.dumps(v, sort_keys=True, default=str) for v in vals})
                 cols.append({"name": cname, "type": "categorical_or_nested", "distinct": distinct,
@@ -767,7 +1082,10 @@ def _template_path_regex(path_template: str, params_schema: Mapping) -> re.Patte
         parts.append(re.escape(path_template[pos:m.start()]))
         pname = m.group(1)
         pspec = params_schema[pname]
-        pat = pspec.get("pattern") or r"[A-Za-z0-9_.\-]+"
+        if pspec.get("type") == "relpath":
+            pat = pspec.get("pattern") or r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*"
+        else:
+            pat = pspec.get("pattern") or r"[A-Za-z0-9_.\-]+"
         pat = pat.lstrip("^").rstrip("$")
         parts.append(f"(?:{pat})")
         pos = m.end()
@@ -782,7 +1100,7 @@ def _extract_catalogue_codes(raw: bytes, content_type: str, field: str) -> set[s
     if ct != "application/json":
         return found
     try:
-        obj = json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
         return found
 
@@ -792,10 +1110,14 @@ def _extract_catalogue_codes(raw: bytes, content_type: str, field: str) -> set[s
                 val = node[field]
                 if isinstance(val, str) and val.strip():
                     found.add(val.strip())
+                elif isinstance(val, int) and not isinstance(val, bool):
+                    found.add(str(val))
                 elif isinstance(val, list):
                     for x in val:
                         if isinstance(x, str) and x.strip():
                             found.add(x.strip())
+                        elif isinstance(x, int) and not isinstance(x, bool):
+                            found.add(str(x))
             for v in node.values():
                 _walk(v)
         elif isinstance(node, list):
@@ -804,6 +1126,108 @@ def _extract_catalogue_codes(raw: bytes, content_type: str, field: str) -> set[s
 
     _walk(obj)
     return found
+
+
+def _load_blinding_config(
+    run_dir: str,
+    cutoff_date: str | None = None,
+    exclude_ids: Iterable[str] | None = None,
+) -> tuple[str | None, set[str]]:
+    """Load optional deterministic blinding rules (`cutoff_date`, `exclude_ids`) from `acquire/blinding.json`
+    merged with any explicit caller arguments."""
+    cfg_cutoff = str(cutoff_date).strip() if cutoff_date else None
+    cfg_excl: set[str] = {str(x).strip().lower() for x in (exclude_ids or ()) if str(x).strip()}
+    try:
+        raw, _ = SIO.read_nofollow(run_dir, BLINDING_REL)
+        doc = json.loads(raw.decode("utf-8"))
+        if isinstance(doc, Mapping):
+            if not cfg_cutoff and isinstance(doc.get("cutoff_date"), str) and doc["cutoff_date"].strip():
+                cfg_cutoff = doc["cutoff_date"].strip()
+            for eid in (doc.get("exclude_ids") or ()):
+                if isinstance(eid, (str, int)) and str(eid).strip():
+                    cfg_excl.add(str(eid).strip().lower())
+    except FileNotFoundError:
+        pass
+    except (ValueError, UnicodeDecodeError, SIO.LinkRefused) as e:
+        raise ArtifactTampered("blinding_config_invalid", f"{BLINDING_REL}: {e}") from None
+    if cfg_cutoff and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cfg_cutoff):
+        raise ArtifactTampered("blinding_config_invalid", f"cutoff_date must be YYYY-MM-DD, got {cfg_cutoff!r}")
+    return cfg_cutoff, cfg_excl
+
+
+def _check_blinding_params(params: Mapping[str, str], exclude_ids: set[str]) -> str | None:
+    if not exclude_ids:
+        return None
+    for pname, val in params.items():
+        low = str(val or "").strip().lower()
+        if low in exclude_ids:
+            return f"parameter {pname} matches excluded identifier {val!r}"
+        for tok in re.split(r"[,;\s]+", low):
+            if tok and tok in exclude_ids:
+                return f"parameter {pname} contains excluded identifier {tok!r}"
+    return None
+
+
+def _check_blinding_payload(
+    parsed: object,
+    content_type: str,
+    *,
+    cutoff_date: str | None = None,
+    exclude_ids: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Deterministic blinding & temporal-cutoff check on parsed JSON/XML records at promotion time."""
+    if not cutoff_date and not exclude_ids:
+        return None, None
+    excl = exclude_ids or set()
+    ct = content_type.split(";")[0].strip().lower()
+    found_ids: set[str] = set()
+    found_dates: list[str] = []
+
+    if ct == "application/json":
+        def _walk_json(node):
+            if isinstance(node, Mapping):
+                for k, v in node.items():
+                    kl = str(k).lower()
+                    if kl in ("id", "pmid", "pmcid", "doi", "nctid", "full_name", "record_id"):
+                        if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v).strip():
+                            found_ids.add(str(v).strip().lower())
+                    if kl in ("publication_date", "published_at", "pubyear", "created", "date", "studyfirstpostdate", "resultsfirstpostdate"):
+                        if isinstance(v, (str, int)) and not isinstance(v, bool):
+                            s = str(v).strip()
+                            m_full = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+                            if m_full:
+                                found_dates.append(m_full.group(1))
+                            elif re.fullmatch(r"(19|20)\d{2}", s):
+                                found_dates.append(s)
+                    if isinstance(v, (Mapping, list)):
+                        _walk_json(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk_json(item)
+        _walk_json(parsed)
+    elif ct in ("application/xml", "text/xml") and isinstance(parsed, _ET.Element):
+        for el in _iter_article_elements(parsed):
+            tag = el.tag.split("}")[-1].lower()
+            txt = (el.text or "").strip()
+            if not txt:
+                continue
+            if tag in ("pmid", "articleid", "article-id"):
+                found_ids.add(txt.lower())
+            elif tag == "year" and re.fullmatch(r"(19|20)\d{2}", txt):
+                found_dates.append(txt)
+
+    if excl:
+        hit = sorted(found_ids & excl)
+        if hit:
+            return "acquire_blinded", f"payload contains excluded identifier(s): {hit[:3]}"
+    if cutoff_date:
+        cut_yr = int(cutoff_date[:4])
+        for d in found_dates:
+            if len(d) == 10 and d > cutoff_date:
+                return "acquire_post_cutoff", f"payload date {d} exceeds cutoff_date {cutoff_date}"
+            if len(d) == 4 and int(d) > cut_yr:
+                return "acquire_post_cutoff", f"payload year {d} exceeds cutoff_date {cutoff_date}"
+    return None, None
 
 
 def _canonical_digest(source_id: str, endpoint: str, params: Mapping, allowlist_sha: str) -> str:
@@ -820,6 +1244,7 @@ def _load_record(run_dir: str, allowlist_ver: int, allowlist_sha: str) -> dict:
         raw, _ = SIO.read_nofollow(run_dir, RECORD_REL)
         doc = json.loads(raw.decode("utf-8"))
         if isinstance(doc, dict) and isinstance(doc.get("fetches"), dict):
+            doc.setdefault("catalogue_parents", {})
             return doc
     except FileNotFoundError:
         pass
@@ -830,6 +1255,7 @@ def _load_record(run_dir: str, allowlist_ver: int, allowlist_sha: str) -> dict:
         "allowlist_sha256": allowlist_sha,
         "fetches": {},
         "catalogue_codes": {},
+        "catalogue_parents": {},
         "intents": {},
         "rejected": {},
     }
@@ -1021,6 +1447,8 @@ class Fetcher:
         max_run_bytes: int = MAX_RUN_BYTES,
         max_fetches_round: int = MAX_FETCHES_PER_ROUND,
         max_fetches_run: int = MAX_FETCHES_PER_RUN,
+        cutoff_date: str | None = None,
+        exclude_ids: Iterable[str] | None = None,
         _allow_test_http: bool = False,
         _test_port: int | None = None,
         _allow_loopback_ip: bool = False,
@@ -1035,6 +1463,7 @@ class Fetcher:
         self.max_run_bytes = int(max_run_bytes)
         self.max_fetches_round = int(max_fetches_round)
         self.max_fetches_run = int(max_fetches_run)
+        self.cutoff_date, self.exclude_ids = _load_blinding_config(self.run_dir, cutoff_date=cutoff_date, exclude_ids=exclude_ids)
         self._allow_test_http = bool(_allow_test_http)
         self._test_port = _test_port
         self._allow_loopback_ip = bool(_allow_loopback_ip)
@@ -1091,6 +1520,13 @@ class Fetcher:
             })
         return out
 
+    def _allowed_hosts_for_ep(self, ep: Mapping) -> set[str]:
+        hosts = {str(ep["host"]).lower()}
+        for h in (ep.get("allowed_redirect_hosts") or ()):
+            if isinstance(h, str) and h.strip():
+                hosts.add(h.strip().lower())
+        return hosts
+
     def _validate_params(self, src_id: str, ep_name: str, ep: Mapping, params: Mapping) -> dict[str, str]:
         schema = ep["params"]
         clean: dict[str, str] = {}
@@ -1104,9 +1540,26 @@ class Fetcher:
                 continue
             raw_v = params[pname]
             val = str(raw_v).strip()
+            ptype = pspec["type"]
+            if ptype == "catalogue_url":
+                if any(bad in val for bad in ("\r", "\n", "\x00", "..")):
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: forbidden control/traversal chars")
+                cat_key = str(pspec["from_catalogue"])
+                known = set(self.record.get("catalogue_codes", {}).get(cat_key) or [])
+                if not known or val not in known:
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: URL not observed verbatim in catalogue {cat_key}")
+                u = urllib.parse.urlsplit(val)
+                exp_scheme = "http" if self._allow_test_http else "https"
+                exp_port = int(self._test_port) if (self._allow_test_http and self._test_port) else (80 if self._allow_test_http else 443)
+                actual_port = u.port or (80 if u.scheme.lower() == "http" else 443)
+                if u.scheme.lower() != exp_scheme or actual_port != exp_port:
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: disallowed URL scheme/port")
+                if (u.hostname or "").lower() not in self._allowed_hosts_for_ep(ep):
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: host {u.hostname!r} outside allowlisted hosts")
+                clean[pname] = val
+                continue
             if _URL_LIKE_RE.search(val):
                 raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: URL/path characters forbidden")
-            ptype = pspec["type"]
             if ptype == "enum":
                 if val not in [str(x) for x in pspec["values"]]:
                     raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: {val!r} not in {pspec['values']}")
@@ -1122,27 +1575,99 @@ class Fetcher:
                     raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: terms must be alphanumeric/spaces <= {MAX_TERMS_CHARS} chars")
                 if len(val.split()) > MAX_TERMS_WORDS:
                     raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: at most {MAX_TERMS_WORDS} words allowed")
+            elif ptype == "relpath":
+                if (not val or len(val) > 256 or val.startswith("/") or val.endswith("/")
+                        or "//" in val or "\\" in val or not _RELPATH_RE.fullmatch(val)):
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: invalid relative path {val!r}")
+                if pspec.get("pattern") and not re.fullmatch(pspec["pattern"], val):
+                    raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: {val!r} does not match pattern")
+                if pspec.get("from_catalogue"):
+                    cat_key = str(pspec["from_catalogue"])
+                    known = set(self.record.get("catalogue_codes", {}).get(cat_key) or [])
+                    if not known or val not in known:
+                        raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: path {val!r} not found in catalogue {cat_key}")
             elif ptype in ("code", "pattern"):
                 if not re.fullmatch(pspec["pattern"], val):
                     raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: {val!r} does not match pattern")
                 if ptype == "code" and pspec.get("from_catalogue"):
                     cat_key = str(pspec["from_catalogue"])
                     known = set(self.record.get("catalogue_codes", {}).get(cat_key) or [])
-                    parts = [x.strip() for x in re.split(r"[,;]", val) if x.strip()]
+                    delim_pat = str(pspec.get("multi_delim") or r"[,;]")
+                    parts = [x.strip() for x in re.split(delim_pat, val) if x.strip()]
                     if not known or any(p not in known for p in parts):
                         raise FetchRefused("fetch_param_refused", f"{src_id}.{ep_name}.{pname}: code {val!r} not found in catalogue {cat_key}")
             clean[pname] = val
+        blind_err = _check_blinding_params(clean, self.exclude_ids)
+        if blind_err:
+            raise FetchRefused("fetch_blinded", f"{src_id}.{ep_name}: {blind_err}")
         return clean
+
+    def _resolve_parent_attestation(
+        self,
+        src_id: str,
+        ep_name: str,
+        ep: Mapping,
+        src: Mapping,
+        clean_params: Mapping[str, str],
+    ) -> dict | None:
+        eff_redist = ep.get("redistribution") or src["licence"]["redistribution"]
+        if eff_redist != "inherit_parent":
+            return None
+        schema = ep["params"]
+        pcat = ep.get("parent_catalogue") or next(
+            (ps.get("from_catalogue") for ps in schema.values() if isinstance(ps, Mapping) and ps.get("from_catalogue")),
+            None,
+        )
+        if not pcat:
+            raise FetchRefused("fetch_licence_refused", f"{src_id}.{ep_name}: inherit_parent endpoint has no parent_catalogue")
+        cat_parents = (self.record.get("catalogue_parents") or {}).get(str(pcat)) or {}
+        chosen_att: dict | None = None
+        for pname, pspec in schema.items():
+            if pspec.get("from_catalogue") == pcat and pname in clean_params:
+                att = cat_parents.get(clean_params[pname])
+                if isinstance(att, Mapping):
+                    chosen_att = dict(att)
+                    break
+        if not chosen_att:
+            raise FetchRefused(
+                "fetch_licence_refused",
+                f"{src_id}.{ep_name}: no verified parent licence attestation in {pcat} (fetch and licence-verify parent record first)",
+            )
+        # Prevent cross-record licence spoofing (e.g., record_id from an unlicenced record paired with filename from a CC-BY record)
+        pparams = chosen_att.get("parent_params") if isinstance(chosen_att.get("parent_params"), Mapping) else {}
+        for pk, pv in pparams.items():
+            if pk in clean_params and str(clean_params[pk]) != str(pv):
+                raise FetchRefused(
+                    "fetch_licence_refused",
+                    f"{src_id}.{ep_name}: parameter {pk}={clean_params[pk]!r} does not match licence-verified parent {pk}={pv!r}",
+                )
+        pfid = str(chosen_att.get("parent_fetch_id") or "")
+        pfrec = (self.record.get("fetches") or {}).get(pfid)
+        if not isinstance(pfrec, Mapping) or pfrec.get("status") != "ok" or pfrec.get("sha256") != chosen_att.get("parent_sha256"):
+            raise FetchRefused("fetch_licence_refused", f"{src_id}.{ep_name}: parent fetch {pfid[:12]} missing or hash mismatch")
+        return chosen_att
 
     def _build_url(self, ep: Mapping, clean_params: Mapping[str, str]) -> tuple[str, str, int, str]:
         scheme = "http" if self._allow_test_http else "https"
         port = int(self._test_port) if (self._allow_test_http and self._test_port) else (80 if self._allow_test_http else 443)
+        url_param = ep.get("url_param")
+        if url_param:
+            raw_u = clean_params[str(url_param)]
+            u = urllib.parse.urlsplit(raw_u)
+            host = (u.hostname or "").lower()
+            actual_port = u.port or (80 if u.scheme.lower() == "http" else 443)
+            return u.scheme.lower(), host, actual_port, raw_u
         host = str(ep["host"])
         path = str(ep["path_template"])
         used_in_path: set[str] = set()
         for ph in _PLACEHOLDER_RE.findall(path):
             used_in_path.add(ph)
-            path = path.replace("{" + ph + "}", urllib.parse.quote(clean_params[ph], safe=""))
+            pspec = ep["params"].get(ph) or {}
+            if pspec.get("type") == "relpath":
+                quoted = "/".join(urllib.parse.quote(seg, safe="") for seg in clean_params[ph].split("/"))
+            else:
+                quoted = urllib.parse.quote(clean_params[ph], safe="")
+            path = path.replace("{" + ph + "}", quoted)
         q_items = sorted((k, v) for k, v in clean_params.items() if k not in used_in_path)
         query = urllib.parse.urlencode(q_items)
         if len(query) > MAX_QUERY_CHARS:
@@ -1166,21 +1691,23 @@ class Fetcher:
                 raise FetchRefused("fetch_refused", f"resolved non-public address {ip} for {host}")
         return addrs[0]
 
-    def _check_hop(self, url: str, ep: Mapping, path_re: re.Pattern) -> tuple[str, str, int, str]:
+    def _check_hop(self, url: str, ep: Mapping, path_re: re.Pattern, *, hop: int = 0) -> tuple[str, str, int, str]:
         u = urllib.parse.urlsplit(url)
         exp_scheme = "http" if self._allow_test_http else "https"
         exp_port = int(self._test_port) if (self._allow_test_http and self._test_port) else (80 if self._allow_test_http else 443)
         if u.scheme.lower() != exp_scheme:
             raise FetchRefused("fetch_refused", f"disallowed scheme {u.scheme!r}")
-        if (u.hostname or "").lower() != str(ep["host"]).lower():
+        h_low = (u.hostname or "").lower()
+        if h_low not in self._allowed_hosts_for_ep(ep):
             raise FetchRefused("fetch_refused", f"host {u.hostname!r} outside allowlist host {ep['host']!r}")
         actual_port = u.port or (80 if u.scheme.lower() == "http" else 443)
         if actual_port != exp_port:
             raise FetchRefused("fetch_refused", f"port {actual_port} != allowed port {exp_port}")
-        if not path_re.match(u.path or "/"):
+        skip_path = bool(ep.get("url_param")) or (hop > 0 and bool(ep.get("allow_redirect_path_change")))
+        if not skip_path and not path_re.match(u.path or "/"):
             raise FetchRefused("fetch_refused", f"path {u.path!r} outside endpoint template {ep['path_template']!r}")
         target = f"{u.path}?{u.query}" if u.query else (u.path or "/")
-        return exp_scheme, str(ep["host"]), exp_port, target
+        return exp_scheme, h_low, exp_port, target
 
     def _total_recorded_fetches_and_bytes(self) -> tuple[int, int]:
         n = len(self.record["fetches"])
@@ -1224,6 +1751,7 @@ class Fetcher:
         with _record_lock(self.run_dir):
             self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
             clean_params = self._validate_params(source_id, endpoint, ep, params or {})
+            parent_att = self._resolve_parent_attestation(source_id, endpoint, ep, src, clean_params)
             wanted_list = [str(w) for w in (wanted or ep["wanted_kinds"]) if str(w) in self.allowlist["wanted_kinds"]]
             digest = _canonical_digest(source_id, endpoint, clean_params, self.allowlist_sha)
 
@@ -1282,6 +1810,7 @@ class Fetcher:
                 "url": full_url,
                 "status": "started",
                 "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                **({"parent_licence_attestation": parent_att} if parent_att else {}),
             }
             _save_record(self.run_dir, self.record)
             self._round_fetches += 1
@@ -1301,7 +1830,7 @@ class Fetcher:
             resp = None
             conn = None
             for hop in range(MAX_REDIRECTS + 1):
-                h_scheme, h_host, h_port, h_target = self._check_hop(cur_url, ep, path_re)
+                h_scheme, h_host, h_port, h_target = self._check_hop(cur_url, ep, path_re, hop=hop)
                 pinned_ip = self._resolve_pinned(h_host, h_port)
                 rem_t = max(1.0, min(CONNECT_TIMEOUT_S, deadline - time.monotonic()))
                 if h_scheme == "https":
@@ -1375,23 +1904,80 @@ class Fetcher:
 
         sha_hex = h.hexdigest()
         cat_field = ep.get("catalogue_field")
-        codes = set()
+        cat_fields = ep.get("catalogue_fields") if isinstance(ep.get("catalogue_fields"), Mapping) else {}
+        eff_redist = ep.get("redistribution") or src["licence"]["redistribution"]
+        codes: set[str] = set()
+        field_codes: dict[str, set[str]] = {}
         raw_q: bytes | None = None
-        if cat_field:
+        ct_base = ct_hdr.split(";")[0].strip().lower()
+        need_raw = bool(
+            cat_field or cat_fields
+            or (eff_redist == "per_record")
+            or ((ct_base in TABULAR_TYPES or ct_base == "application/zip" or ep.get("infer_tabular_from_ext")) and total <= 25 * 1024 * 1024)
+        )
+        if need_raw:
             raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
-            codes = _extract_catalogue_codes(raw_q, ct_hdr, str(cat_field))
+        eff_ct = resolve_effective_content_type(raw_q, ct_hdr, ep, url=cur_url, params=clean_params) if raw_q is not None else None
+        licence_ok: bool | None = None
+        licence_error: str | None = None
+        att_to_prop: dict | None = None
+        if raw_q is not None and (cat_field or cat_fields or eff_redist == "per_record"):
+            if eff_redist == "per_record":
+                ok_p_lic, parsed_lic, _ = validate_and_parse(raw_q, eff_ct or ct_base)
+                if ok_p_lic:
+                    ok_lic, rec_lics, lerr = check_licence(src, self.allowlist, parsed_lic, eff_ct or ct_base, ep=ep)
+                else:
+                    ok_lic, rec_lics, lerr = False, [], "response unparseable for licence verification"
+                licence_ok = bool(ok_lic)
+                if ok_lic:
+                    att_to_prop = {
+                        "parent_fetch_id": digest,
+                        "parent_sha256": sha_hex,
+                        "parent_url": cur_url,
+                        "parent_source": source_id,
+                        "parent_endpoint": endpoint,
+                        "parent_params": dict(clean_params),
+                        "record_licences": list(rec_lics),
+                    }
+                else:
+                    licence_error = lerr
+            elif eff_redist == "inherit_parent" and parent_att is not None:
+                att_to_prop = dict(parent_att)
+            # Only register catalogue codes if per_record licence succeeded (or endpoint is not per_record)
+            if licence_ok is not False:
+                if cat_field:
+                    codes = _extract_catalogue_codes(raw_q, eff_ct or ct_hdr, str(cat_field))
+                if cat_fields and (eff_ct or ct_base) == "application/json":
+                    try:
+                        p_cat = json.loads(raw_q.decode("utf-8-sig"))
+                        for alias, expr in cat_fields.items():
+                            extracted = _extract_by_path(p_cat, str(expr))
+                            if extracted:
+                                field_codes[str(alias)] = extracted
+                    except (UnicodeDecodeError, ValueError):
+                        pass
+
+        # Coded ZIP member listing (zero prose) when response is a ZIP archive
+        zip_members_preview: list[dict] | None = None
+        if raw_q is not None and eff_ct == "application/zip":
+            ok_z, z_members, _ = inspect_zip_safe(raw_q)
+            if ok_z:
+                zip_members_preview = [
+                    {"member_path": m["member_path"], "content_type": m["content_type"], "bytes": m["bytes"]}
+                    for m in z_members
+                ]
+
         # Lightweight tabular row count & API pagination truncation hint so agents filter/paginate early
         row_count: int | None = None
         truncated_hint = False
-        ct_base = ct_hdr.split(";")[0].strip().lower()
-        if ct_base in TABULAR_TYPES and total <= 10 * 1024 * 1024:
+        ct_tab = eff_ct or ct_base
+        if raw_q is not None and ct_tab in TABULAR_TYPES and total <= 10 * 1024 * 1024:
             try:
-                if raw_q is None:
-                    raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
-                if ct_base == "text/csv":
-                    row_count = max(0, len(raw_q.decode("utf-8", errors="replace").splitlines()) - 1)
-                elif ct_base == "application/json":
-                    p_obj = json.loads(raw_q.decode("utf-8"))
+                if ct_tab in ("text/csv", "text/tab-separated-values"):
+                    lines = [ln for ln in raw_q.decode("utf-8-sig", errors="replace").splitlines() if ln.strip()]
+                    row_count = max(0, len(lines) - 1)
+                elif ct_tab == "application/json":
+                    p_obj = json.loads(raw_q.decode("utf-8-sig"))
                     if isinstance(p_obj, list):
                         row_count = len(p_obj)
                     elif isinstance(p_obj, Mapping):
@@ -1404,7 +1990,7 @@ class Fetcher:
                                     row_count = len(p_obj[lk])
                                     break
                 lim_req = None
-                for lkey in ("$limit", "limit", "$top", "per_page", "perpage", "rows"):
+                for lkey in ("$limit", "limit", "$top", "per_page", "perpage", "rows", "size"):
                     if lkey in clean_params and str(clean_params[lkey]).isdigit():
                         lim_req = int(clean_params[lkey])
                         break
@@ -1428,11 +2014,36 @@ class Fetcher:
                 http={"status": 200, "etag": etag, "last_modified": last_mod},
                 quarantine_rel=q_rel,
             )
+            if parent_att:
+                rec_entry["parent_licence_attestation"] = dict(parent_att)
+            if licence_ok is not None:
+                rec_entry["licence_ok"] = licence_ok
+                if licence_error:
+                    rec_entry["licence_error"] = licence_error
+            cat_codes_store = self.record.setdefault("catalogue_codes", {})
+            cat_parents_store = self.record.setdefault("catalogue_parents", {})
             if codes:
                 cat_key = f"{source_id}:{endpoint}"
-                existing = set(self.record.setdefault("catalogue_codes", {}).get(cat_key) or [])
-                self.record["catalogue_codes"][cat_key] = sorted(existing | codes)
+                existing = set(cat_codes_store.get(cat_key) or [])
+                cat_codes_store[cat_key] = sorted(existing | codes)
+                if att_to_prop:
+                    pmap = cat_parents_store.setdefault(cat_key, {})
+                    for c in codes:
+                        pmap[c] = dict(att_to_prop)
+            for alias, vals in field_codes.items():
+                akey = f"{source_id}:{endpoint}:{alias}"
+                existing_a = set(cat_codes_store.get(akey) or [])
+                cat_codes_store[akey] = sorted(existing_a | vals)
+                if att_to_prop:
+                    pmap_a = cat_parents_store.setdefault(akey, {})
+                    for v in vals:
+                        pmap_a[v] = dict(att_to_prop)
             _save_record(self.run_dir, self.record)
+        preview_body = (
+            json.dumps({"zip_members": zip_members_preview}, indent=1)
+            if zip_members_preview is not None
+            else sanitize_preview(bytes(preview_buf))
+        )
         return {
             "fetch_id": digest,
             "short_id": short_id,
@@ -1441,12 +2052,16 @@ class Fetcher:
             "bytes": total,
             "sha256": sha_hex,
             "content_type": ct_hdr,
+            **({"effective_content_type": eff_ct} if eff_ct and eff_ct != ct_base else {}),
+            **({"licence_ok": licence_ok} if licence_ok is not None else {}),
+            **({"licence_error": licence_error} if licence_error else {}),
+            **({"zip_members": zip_members_preview} if zip_members_preview is not None else {}),
             **({"row_count": row_count} if row_count is not None else {}),
             **({"truncated_hint": True, "truncation_note": (
                 f"returned exactly {row_count} rows matching the page limit — narrow with server-side filters "
-                "($where/$select/$order) or paginate with $offset before keeping"
+                "($where/$select/$order/$filter) or paginate ($offset/$skip) before keeping"
             )} if truncated_hint else {}),
-            "preview": f"<fetched source={source_id} short_id={short_id} id={digest}>\n{sanitize_preview(bytes(preview_buf))}\n</fetched>",
+            "preview": f"<fetched source={source_id} short_id={short_id} id={digest}>\n{preview_body}\n</fetched>",
         }
 
     def search(self, source_id: str, endpoint: str, params: Mapping | None = None, *, wanted: list[str] | None = None) -> dict:
@@ -1456,11 +2071,64 @@ class Fetcher:
 
 # --------------------------------------------------------------------------- Promotion (§4, AQ7-AQ11, AQ15/15b)
 def _recover_intents(run_dir: str, rec: dict, prov: dict, allowlist: Mapping) -> None:
-    """Complete or fail-closed any unfinished promotion intents after a crash (AQ15b)."""
+    """Complete or fail-closed any unfinished promotion intents after a crash (AQ15b), supporting both
+    single-file and multi-member ZIP promotions."""
     intents = dict(rec.get("intents") or {})
     if not intents:
         return
     for fid, intent in list(intents.items()):
+        if isinstance(intent.get("members"), list):
+            # Multi-member archive promotion recovery
+            q_rel = intent.get("quarantine_rel")
+            q_archive: bytes | None = None
+            by_member_path: dict[str, bytes] = {}
+            promoted_rels: list[str] = []
+            for m_ent in intent["members"]:
+                dest_rel = str(m_ent["dest_rel"])
+                exp_sha = str(m_ent["sha256"])
+                m_ct = str(m_ent["content_type"])
+                view_id = str(m_ent.get("view_id") or fid)
+                try:
+                    dest_bytes, _ = SIO.read_nofollow(run_dir, dest_rel)
+                except FileNotFoundError:
+                    dest_bytes = None
+                if dest_bytes is not None:
+                    if hashlib.sha256(dest_bytes).hexdigest() != exp_sha:
+                        raise ArtifactTampered("artifact_tampered", f"recovered destination {dest_rel} hash mismatch")
+                    SIO.chmod_nofollow(run_dir, dest_rel, 0o444)
+                else:
+                    if q_archive is None:
+                        if not q_rel:
+                            raise ArtifactTampered("artifact_tampered", f"intent {fid} has neither destination nor quarantine")
+                        q_archive, _ = SIO.read_nofollow(run_dir, q_rel)
+                        if hashlib.sha256(q_archive).hexdigest() != str(intent["archive_sha256"]):
+                            raise ArtifactTampered("artifact_tampered", f"quarantine {q_rel} archive hash mismatch")
+                        ok_z, z_ms, zerr = inspect_zip_safe(q_archive)
+                        if not ok_z:
+                            raise ArtifactTampered("artifact_tampered", f"quarantine {q_rel} zip invalid on recovery: {zerr}")
+                        by_member_path = {zm["member_path"]: zm["raw"] for zm in z_ms}
+                    m_raw = by_member_path.get(str(m_ent["archive_member"]))
+                    if m_raw is None or hashlib.sha256(m_raw).hexdigest() != exp_sha:
+                        raise ArtifactTampered("artifact_tampered", f"archive member {m_ent.get('archive_member')} mismatch on recovery")
+                    SIO.write_nofollow(run_dir, dest_rel, m_raw, atomic=True)
+                    SIO.chmod_nofollow(run_dir, dest_rel, 0o444)
+                    dest_bytes = m_raw
+                if dest_rel not in prov["inputs"]:
+                    prov["inputs"][dest_rel] = dict(m_ent["provenance_entry"])
+                view = build_schema_view(dest_bytes, m_ct, view_id, intent["source_id"], intent["endpoint"])
+                SIO.write_nofollow(run_dir, f"{VIEWS_ROOT}/{view_id}.schema.json",
+                                   json.dumps(view, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
+                promoted_rels.append(dest_rel)
+            if q_rel:
+                SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
+            frec = rec["fetches"].get(fid)
+            if frec is not None and promoted_rels:
+                frec["promoted_rel"] = promoted_rels[0]
+                frec["promoted_rels"] = promoted_rels
+                frec["quarantine_rel"] = None
+            rec["intents"].pop(fid, None)
+            continue
+
         dest_rel = str(intent["dest_rel"])
         exp_sha = str(intent["sha256"])
         try:
@@ -1534,7 +2202,8 @@ def _write_manifest_and_digest(run_dir: str, prov: dict, rec: dict, rejected: li
                 "retrieved_at": e["retrieved_at"],
                 "licence": e["licence"],
                 "wanted": e["wanted"],
-                "view": f"{VIEWS_ROOT}/{e['request_digest']}.schema.json",
+                "view": f"{VIEWS_ROOT}/{e.get('view_id') or e['request_digest']}.schema.json",
+                **({"archive_sha256": e["archive_sha256"], "archive_member": e["archive_member"]} if e.get("archive_sha256") else {}),
                 **({"evidence_view": e["evidence_view"]} if e.get("evidence_view") else {}),
             }
             for p, e in sorted(acq_inputs.items())
@@ -1559,11 +2228,14 @@ def promote(
     allowlist_path: str = DEFAULT_ALLOWLIST,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_run_bytes: int = MAX_RUN_BYTES,
+    cutoff_date: str | None = None,
+    exclude_ids: Iterable[str] | None = None,
     _stop_after_copy: bool = False,
 ) -> dict:
     """Nine-step harness promotion from `acquire/quarantine/` to `data/inputs/acquired/` (§4, AQ7-AQ11, AQ15/15b)."""
     run_dir = os.path.abspath(run_dir)
     allowlist, allowlist_sha = load_allowlist(allowlist_path)
+    eff_cutoff, eff_excl = _load_blinding_config(run_dir, cutoff_date=cutoff_date, exclude_ids=exclude_ids)
     rec = _load_record(run_dir, int(allowlist["version"]), allowlist_sha)
     prov = _load_provenance(run_dir)
     _recover_intents(run_dir, rec, prov, allowlist)
@@ -1587,9 +2259,10 @@ def promote(
         if frec is None or frec.get("status") != "ok":
             _reject(fid, "acquire_unrecorded", "fetch id not recorded ok")
             continue
-        # Idempotent if already promoted (AQ15)
-        if frec.get("promoted_rel") and frec["promoted_rel"] in prov["inputs"]:
-            promoted.append(frec["promoted_rel"])
+        # Idempotent if already promoted (AQ15 — handles both single-file and multi-member ZIP promotions)
+        prev_rels = list(frec.get("promoted_rels") or ([frec["promoted_rel"]] if frec.get("promoted_rel") else []))
+        if prev_rels and all(r in prov["inputs"] for r in prev_rels):
+            promoted.extend(prev_rels)
             continue
         # Idempotent if already rejected in an earlier promote() call (AQ15)
         if fid in rec_rejected and not frec.get("quarantine_rel"):
@@ -1618,8 +2291,11 @@ def promote(
             _reject(fid, "acquire_oversized", f"size {len(raw)} out of bounds")
             continue
 
-        # Step 3: content-type header + byte sniff agreement (AQ7)
-        ct_clean = sniff_content_type(raw, str(frec.get("content_type") or ""))
+        # Step 3: content-type header + byte sniff agreement (AQ7; optional raw-host tabular normalization)
+        ct_clean = resolve_effective_content_type(
+            raw, str(frec.get("content_type") or ""), ep,
+            url=str(frec.get("url") or ""), params=frec.get("params") or {},
+        )
         if ct_clean is None or ct_clean not in set(ep["allowed_content_types"]):
             SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
             frec["quarantine_rel"] = None
@@ -1627,7 +2303,7 @@ def promote(
                     f"header/sniff mismatch or disallowed type ({frec.get('content_type')!r})")
             continue
 
-        # Step 4: strict parse (AQ8)
+        # Step 4: strict parse (AQ8; ZIP archives run inspect_zip_safe)
         ok_parse, parsed, perr = validate_and_parse(raw, ct_clean)
         if not ok_parse:
             SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
@@ -1635,21 +2311,128 @@ def promote(
             _reject(fid, "acquire_unparseable", perr)
             continue
 
-        # Step 5: licence + per-record licence check (AQ11; endpoint may override redistribution)
-        ok_lic, rec_lics, lerr = check_licence(src, allowlist, parsed, ct_clean, ep=ep)
+        # Step 4b: deterministic blinding / temporal cutoff check
+        b_code, b_err = _check_blinding_payload(parsed, ct_clean, cutoff_date=eff_cutoff, exclude_ids=eff_excl)
+        if b_code:
+            SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
+            frec["quarantine_rel"] = None
+            _reject(fid, b_code, str(b_err))
+            continue
+
+        # Step 5: licence + per-record or inherit_parent licence check (AQ11)
+        parent_att = frec.get("parent_licence_attestation") if isinstance(frec.get("parent_licence_attestation"), Mapping) else None
+        ok_lic, rec_lics, lerr = check_licence(
+            src, allowlist, parsed, ct_clean, ep=ep,
+            parent_attestation=parent_att, record_fetches=rec.get("fetches") or {},
+        )
         if not ok_lic:
             SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
             frec["quarantine_rel"] = None
             _reject(fid, "acquire_licence_unclear", lerr)
             continue
 
+        wanted_final = list((wanted_map or {}).get(fid) or frec.get("wanted") or ep["wanted_kinds"])
+        eff_redist = ep.get("redistribution") or src["licence"]["redistribution"]
+        lic_meta: dict = {
+            "id": src["licence"]["id"],
+            "terms_url": src["licence"]["terms_url"],
+            "redistribution": "allowed" if eff_redist == "inherit_parent" else eff_redist,
+            **({"record_licences": rec_lics} if rec_lics else {}),
+        }
+        if eff_redist == "inherit_parent" and parent_att:
+            lic_meta["inherited_from"] = {
+                "fetch_id": parent_att.get("parent_fetch_id"),
+                "sha256": parent_att.get("parent_sha256"),
+                "url": parent_att.get("parent_url"),
+            }
+
+        # Step 7-8 (ZIP branch): promote verified tabular members flat at 0444 with per-member views & archive_sha256
+        if ct_clean == "application/zip":
+            members = list(parsed) if isinstance(parsed, list) else []
+            members_total = sum(int(m["bytes"]) for m in members)
+            if (total_promoted_bytes + members_total) > max_run_bytes:
+                SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
+                frec["quarantine_rel"] = None
+                _reject(fid, "acquire_oversized", f"extracted ZIP size {members_total} exceeds run byte cap")
+                continue
+            intent_members: list[dict] = []
+            for idx, m in enumerate(members, start=1):
+                m_ct = m["content_type"]
+                m_ext = EXT_FOR_TYPE[m_ct]
+                view_id = f"{fid}__m{idx:02d}"
+                dest_rel = f"{ACQUIRED_ROOT}/{src_id}/{fid}__m{idx:02d}_{m['safe_stem']}.{m_ext}"
+                m_prov = {
+                    "origin": "acquired",
+                    "sha256": m["sha256"],
+                    "bytes": m["bytes"],
+                    "content_type": m_ct,
+                    "url": frec["url"],
+                    "retrieved_at": frec["retrieved_at"],
+                    "http": dict(frec.get("http") or {}),
+                    "source_id": src_id,
+                    "endpoint": ep_name,
+                    "allowlist_version": rec["allowlist_version"],
+                    "allowlist_sha256": rec["allowlist_sha256"],
+                    "licence": dict(lic_meta),
+                    "query": {
+                        "tool": frec.get("tool", "fetch"),
+                        "params": dict(frec.get("params") or {}),
+                        "found_by": frec.get("found_by"),
+                    },
+                    "wanted": wanted_final,
+                    "request_digest": fid,
+                    "view_id": view_id,
+                    "archive_sha256": actual_sha,
+                    "archive_member": m["member_path"],
+                }
+                intent_members.append({
+                    "dest_rel": dest_rel,
+                    "sha256": m["sha256"],
+                    "content_type": m_ct,
+                    "view_id": view_id,
+                    "archive_member": m["member_path"],
+                    "provenance_entry": m_prov,
+                })
+            rec.setdefault("intents", {})[fid] = {
+                "archive_sha256": actual_sha,
+                "quarantine_rel": q_rel,
+                "source_id": src_id,
+                "endpoint": ep_name,
+                "members": intent_members,
+            }
+            _save_record(run_dir, rec)
+            for m, im in zip(members, intent_members):
+                SIO.write_nofollow(run_dir, im["dest_rel"], m["raw"], atomic=True)
+                dest_raw, _ = SIO.read_nofollow(run_dir, im["dest_rel"])
+                if hashlib.sha256(dest_raw).hexdigest() != m["sha256"]:
+                    raise ArtifactTampered("artifact_tampered", f"promoted destination {im['dest_rel']} hash mismatch after copy")
+                SIO.chmod_nofollow(run_dir, im["dest_rel"], 0o444)
+            if _stop_after_copy:
+                rejected = [rec_rejected[k] for k in sorted(rec_rejected)]
+                return {"interrupted": True, "promoted": promoted, "rejected": rejected}
+            zip_rels: list[str] = []
+            for m, im in zip(members, intent_members):
+                prov["inputs"][im["dest_rel"]] = im["provenance_entry"]
+                view = build_schema_view(m["raw"], m["content_type"], im["view_id"], src_id, ep_name)
+                SIO.write_nofollow(run_dir, f"{VIEWS_ROOT}/{im['view_id']}.schema.json",
+                                   json.dumps(view, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
+                zip_rels.append(im["dest_rel"])
+                total_promoted_bytes += m["bytes"]
+            SIO.remove_nofollow(run_dir, q_rel, missing_ok=True)
+            frec["promoted_rel"] = zip_rels[0]
+            frec["promoted_rels"] = zip_rels
+            frec["quarantine_rel"] = None
+            rec["intents"].pop(fid, None)
+            _save_provenance(run_dir, prov)
+            _save_record(run_dir, rec)
+            promoted.extend(zip_rels)
+            continue
+
         # Step 7: promotion intent, atomic no-follow copy, re-hash, chmod 0444 (AQ10, AQ15b)
         ext = EXT_FOR_TYPE[ct_clean]
         dest_rel = f"{ACQUIRED_ROOT}/{src_id}/{fid}.{ext}"
-        wanted_final = list((wanted_map or {}).get(fid) or frec.get("wanted") or ep["wanted_kinds"])
         ev_text = build_evidence_view(raw, ct_clean, fid, src_id, ep_name)
         ev_view_rel = f"{EVIDENCE_VIEWS_ROOT}/{fid}.txt" if ev_text is not None else None
-        eff_redist = ep.get("redistribution") or src["licence"]["redistribution"]
         prov_entry = {
             "origin": "acquired",
             "sha256": actual_sha,
@@ -1662,12 +2445,7 @@ def promote(
             "endpoint": ep_name,
             "allowlist_version": rec["allowlist_version"],
             "allowlist_sha256": rec["allowlist_sha256"],
-            "licence": {
-                "id": src["licence"]["id"],
-                "terms_url": src["licence"]["terms_url"],
-                "redistribution": eff_redist,
-                **({"record_licences": rec_lics} if rec_lics else {}),
-            },
+            "licence": lic_meta,
             "query": {
                 "tool": frec.get("tool", "fetch"),
                 "params": dict(frec.get("params") or {}),
@@ -1784,8 +2562,9 @@ def verify_inventory(run_dir: str) -> dict:
             restored_modes.append(rel)
         # Rebuild & compare sanitized view
         fid = str(entry["request_digest"])
-        exp_view = build_schema_view(raw, entry["content_type"], fid, entry["source_id"], entry["endpoint"])
-        view_rel = f"{VIEWS_ROOT}/{fid}.schema.json"
+        view_id = str(entry.get("view_id") or fid)
+        exp_view = build_schema_view(raw, entry["content_type"], view_id, entry["source_id"], entry["endpoint"])
+        view_rel = f"{VIEWS_ROOT}/{view_id}.schema.json"
         try:
             vraw, _ = SIO.read_nofollow(run_dir, view_rel)
             if json.loads(vraw.decode("utf-8")) != exp_view:
@@ -1860,6 +2639,10 @@ def allowlisted_hosts(allowlist_path: str = DEFAULT_ALLOWLIST) -> set[str]:
             h = str(ep.get("host") or "").strip().lower()
             if h:
                 hosts.add(h)
+            for rh in (ep.get("allowed_redirect_hosts") or ()):
+                rhs = str(rh or "").strip().lower()
+                if rhs:
+                    hosts.add(rhs)
     return hosts
 
 
@@ -2672,6 +3455,387 @@ def _self_test() -> int:
             )
             ok(ok_hdx_good and not ok_hdx_bad,
                f"AQ24 hdx_open_data accepts cc-by-igo and rejects proprietary CKAN license_id (good={ok_hdx_good}, bad={ok_hdx_bad})")
+
+        # AQ25-AQ31: PR2 open-science primitives (nested licence_path, inherit_parent, redirects, ZIP, raw-host CT, BOM/CKAN views, blinding)
+        def _mk_zip(entries: list[tuple[str, bytes, int, int]]) -> bytes:
+            bio = io.BytesIO()
+            with zipfile.ZipFile(bio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, data, ext_attr, flag_bits in entries:
+                    zi = zipfile.ZipInfo(name)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zi.external_attr = ext_attr
+                    zi.flag_bits = flag_bits
+                    zf.writestr(zi, data)
+            return bio.getvalue()
+
+        good_zip = _mk_zip([
+            ("sub/part_a.csv", b"\xef\xbb\xbfdate,count,note\n2023-01-01,10,secret_cell\n2023-06-01,25,secret2\n\n", 0, 0),
+            ("sub/part_b.tsv", b"unit\trate\nA\t1.5\nB\t2.5\n", 0, 0),
+            ("README.pdf", b"%PDF-1.4 ignored binary", 0, 0),
+        ])
+        slip_zip = _mk_zip([("../evil.csv", b"a,b\n1,2\n", 0, 0)])
+        sym_zip = _mk_zip([("link.csv", b"a,b\n1,2\n", (stat.S_IFLNK | 0o777) << 16, 0)])
+        enc_zip_ba = bytearray(_mk_zip([("enc.csv", b"a,b\n1,2\n", 0, 0)]))
+        _lh = enc_zip_ba.find(b"PK\x03\x04")
+        _cd = enc_zip_ba.find(b"PK\x01\x02")
+        if _lh >= 0:
+            enc_zip_ba[_lh + 6] |= 0x01
+        if _cd >= 0:
+            enc_zip_ba[_cd + 8] |= 0x01
+        enc_zip = bytes(enc_zip_ba)
+        bomb_zip = _mk_zip([("bomb.csv", b"a,b\n" + (b"1,2\n" * 60000), 0, 0)])
+
+        routes_pr2: dict[str, tuple[int, str, bytes, dict[str, str]]] = {}
+
+        with AcquireFixtureServer(routes_pr2) as srv2:
+            cdn_dl_url = f"http://cdn.local:{srv2.port}/storage/obj/dataset.csv"
+            cdn_redir_ok = f"http://fixture.local:{srv2.port}/hdx/dl/ok"
+            cdn_redir_evil = f"http://fixture.local:{srv2.port}/hdx/dl/evil"
+            routes_pr2.update({
+                "/z/search?q=series": (200, "application/json", json.dumps({"hits": {"hits": [{"id": 1001}, {"id": 1002}]}}).encode(), {}),
+                "/z/rec/1001": (200, "application/json", json.dumps({
+                    "id": 1001, "metadata": {"license": {"id": "cc-by-4.0"}, "publication_date": "2024-05-01"},
+                    "files": [{"key": "dir/data.csv"}, {"key": "bundle.zip"}, {"key": "bad_html.csv"}],
+                }).encode(), {}),
+                "/z/rec/1002": (200, "application/json", json.dumps({
+                    "id": 1002, "metadata": {"license": {"id": "proprietary-only"}},
+                    "files": [{"key": "dir/data.csv"}, {"key": "closed.csv"}],
+                }).encode(), {}),
+                "/z/rec/1001/files/dir/data.csv/content": (
+                    200, "text/plain; charset=utf-8",
+                    b"\xef\xbb\xbfperiod,val,comment\n2023-01-15,42,never_leak_prose\n2024-02-20,55,hidden\n\n", {},
+                ),
+                "/z/rec/1001/files/bundle.zip/content": (200, "application/octet-stream", good_zip, {}),
+                "/z/rec/1001/files/bad_html.csv/content": (200, "text/plain", b"<!DOCTYPE html><html><body>err</body></html>", {}),
+                "/hdx/pkg/ok": (200, "application/json", json.dumps({
+                    "success": True,
+                    "result": {
+                        "id": "pkg-ok", "license_id": "cc-by-4.0",
+                        "resources": [
+                            {"id": "res-1", "url": cdn_redir_ok},
+                            {"id": "res-2", "url": cdn_redir_evil},
+                        ],
+                    },
+                }).encode(), {}),
+                "/hdx/dl/ok": (302, "text/plain", b"", {"Location": cdn_dl_url}),
+                "/hdx/dl/evil": (302, "text/plain", b"", {"Location": f"http://evil.local:{srv2.port}/steal.csv"}),
+                "/storage/obj/dataset.csv": (200, "text/plain", b"unit,y\nU1,7\nU2,9\n", {}),
+                "/gh/search?q=open-data": (200, "application/json", json.dumps({"items": [{"full_name": "org/repo"}]}).encode(), {}),
+                "/gh/repos/org/repo": (200, "application/json", json.dumps({
+                    "full_name": "org/repo", "default_branch": "main", "license": {"spdx_id": "MIT"},
+                }).encode(), {}),
+                "/gh/repos/org/repo/git/trees/main?recursive=1": (200, "application/json", json.dumps({
+                    "tree": [{"path": "data/sub/table.tsv"}],
+                }).encode(), {}),
+                "/raw/org/repo/main/data/sub/table.tsv": (200, "text/plain", b"date\tv\n2022-01\t3.1\n2022-02\t4.2\n", {}),
+                "/lit/post": (200, "application/json", json.dumps({
+                    "id": "POST99", "publication_date": "2025-07-01", "data": [{"x": 1}],
+                }).encode(), {}),
+                "/lit/excl": (200, "application/json", json.dumps({
+                    "pmid": "99998888", "publication_date": "2023-01-01", "data": [{"x": 1}],
+                }).encode(), {}),
+            })
+
+            al2 = {
+                "version": 1,
+                "wanted_kinds": ["burden", "context", "trial_effect"],
+                "accepted_licences": ["CC-BY-4.0", "ZENODO-PER-RECORD", "HDX-PER-RECORD", "GITHUB-PER-RECORD"],
+                "sources": [
+                    {
+                        "id": "svc_z",
+                        "holds": "synthetic repository",
+                        "status": "enabled",
+                        "requires_key": False,
+                        "rate_limit": {"rps": 100.0},
+                        "licence": {
+                            "id": "ZENODO-PER-RECORD", "terms_url": "https://example.org/z",
+                            "checked": "2026-11-29", "redistribution": "per_record",
+                            "licence_path": "metadata.license.id",
+                            "accepted_record_licences": ["cc-by-4.0"],
+                        },
+                        "endpoints": {
+                            "search": {
+                                "host": "fixture.local", "path_template": "/z/search",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["burden"],
+                                "redistribution": "not_allowed",
+                                "catalogue_fields": {"id": "hits.hits[].id"},
+                                "params": {"q": {"type": "terms", "required": True}},
+                            },
+                            "show": {
+                                "host": "fixture.local", "path_template": "/z/rec/{record_id}",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["burden"],
+                                "redistribution": "per_record", "licence_path": "metadata.license.id",
+                                "catalogue_fields": {"file": "files[].key"},
+                                "params": {"record_id": {"type": "code", "pattern": "^[0-9]+$", "from_catalogue": "svc_z:search:id", "required": True}},
+                            },
+                            "file": {
+                                "host": "fixture.local", "path_template": "/z/rec/{record_id}/files/{filename}/content",
+                                "infer_tabular_from_ext": True,
+                                "allowed_content_types": ["text/csv", "text/tab-separated-values", "application/json", "application/zip"],
+                                "wanted_kinds": ["burden"], "redistribution": "inherit_parent",
+                                "parent_catalogue": "svc_z:show:file",
+                                "params": {
+                                    "record_id": {"type": "code", "pattern": "^[0-9]+$", "from_catalogue": "svc_z:search:id", "required": True},
+                                    "filename": {"type": "relpath", "from_catalogue": "svc_z:show:file", "required": True},
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "id": "svc_hdx",
+                        "holds": "synthetic ckan service",
+                        "status": "enabled",
+                        "requires_key": False,
+                        "rate_limit": {"rps": 100.0},
+                        "licence": {
+                            "id": "HDX-PER-RECORD", "terms_url": "https://example.org/hdx",
+                            "checked": "2026-11-29", "redistribution": "per_record",
+                            "licence_path": "result.license_id",
+                            "accepted_record_licences": ["cc-by-4.0"],
+                        },
+                        "endpoints": {
+                            "pkg": {
+                                "host": "fixture.local", "path_template": "/hdx/pkg/ok",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["burden"],
+                                "redistribution": "per_record", "licence_path": "result.license_id",
+                                "catalogue_fields": {"url": "result.resources[].url"},
+                                "params": {},
+                            },
+                            "dl": {
+                                "host": "fixture.local", "path_template": "/{resource_url}",
+                                "url_param": "resource_url",
+                                "allowed_redirect_hosts": ["fixture.local", "cdn.local"],
+                                "allow_redirect_path_change": True, "infer_tabular_from_ext": True,
+                                "allowed_content_types": ["text/csv"], "wanted_kinds": ["burden"],
+                                "redistribution": "inherit_parent", "parent_catalogue": "svc_hdx:pkg:url",
+                                "params": {"resource_url": {"type": "catalogue_url", "from_catalogue": "svc_hdx:pkg:url", "required": True}},
+                            },
+                        },
+                    },
+                    {
+                        "id": "svc_gh",
+                        "holds": "synthetic git repository service",
+                        "status": "enabled",
+                        "requires_key": False,
+                        "rate_limit": {"rps": 100.0},
+                        "licence": {
+                            "id": "GITHUB-PER-RECORD", "terms_url": "https://example.org/gh",
+                            "checked": "2026-11-29", "redistribution": "per_record",
+                            "licence_path": "license.spdx_id",
+                            "accepted_record_licences": ["MIT"],
+                        },
+                        "endpoints": {
+                            "search": {
+                                "host": "fixture.local", "path_template": "/gh/search",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["context"],
+                                "redistribution": "not_allowed",
+                                "catalogue_fields": {"full_name": "items[].full_name"},
+                                "params": {"q": {"type": "terms", "required": True}},
+                            },
+                            "show": {
+                                "host": "fixture.local", "path_template": "/gh/repos/{repo_slug}",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["context"],
+                                "redistribution": "per_record", "licence_path": "license.spdx_id",
+                                "catalogue_fields": {"repo_slug": "full_name", "branch": "default_branch"},
+                                "params": {"repo_slug": {"type": "relpath", "from_catalogue": "svc_gh:search:full_name", "required": True}},
+                            },
+                            "tree": {
+                                "host": "fixture.local", "path_template": "/gh/repos/{repo_slug}/git/trees/{branch}",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["context"],
+                                "redistribution": "inherit_parent", "parent_catalogue": "svc_gh:show:repo_slug",
+                                "catalogue_fields": {"path": "tree[].path"},
+                                "params": {
+                                    "repo_slug": {"type": "relpath", "from_catalogue": "svc_gh:show:repo_slug", "required": True},
+                                    "branch": {"type": "code", "pattern": "^[A-Za-z0-9_.-]+$", "from_catalogue": "svc_gh:show:branch", "required": True},
+                                    "recursive": {"type": "enum", "values": ["1"], "required": False},
+                                },
+                            },
+                            "raw": {
+                                "host": "fixture.local", "path_template": "/raw/{repo_slug}/{branch}/{path}",
+                                "infer_tabular_from_ext": True,
+                                "allowed_content_types": ["text/tab-separated-values"], "wanted_kinds": ["context"],
+                                "redistribution": "inherit_parent", "parent_catalogue": "svc_gh:show:repo_slug",
+                                "params": {
+                                    "repo_slug": {"type": "relpath", "from_catalogue": "svc_gh:show:repo_slug", "required": True},
+                                    "branch": {"type": "code", "pattern": "^[A-Za-z0-9_.-]+$", "from_catalogue": "svc_gh:show:branch", "required": True},
+                                    "path": {"type": "relpath", "from_catalogue": "svc_gh:tree:path", "required": True},
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "id": "svc_blind",
+                        "holds": "synthetic blinding check service",
+                        "status": "enabled",
+                        "requires_key": False,
+                        "rate_limit": {"rps": 100.0},
+                        "licence": {
+                            "id": "CC-BY-4.0", "terms_url": "https://example.org/b",
+                            "checked": "2026-11-29", "redistribution": "allowed",
+                        },
+                        "endpoints": {
+                            "get": {
+                                "host": "fixture.local", "path_template": "/lit/{slug}",
+                                "allowed_content_types": ["application/json"], "wanted_kinds": ["trial_effect"],
+                                "params": {"slug": {"type": "pattern", "pattern": "^[a-z0-9_-]+$", "required": True}},
+                            },
+                        },
+                    },
+                ],
+            }
+            SIO.write_nofollow(td, "al2.yaml", yaml.safe_dump(al2).encode("utf-8"), atomic=True)
+            al2_path = os.path.join(td, "al2.yaml")
+            run_p2 = os.path.join(td, "run_pr2")
+            os.makedirs(run_p2)
+            Fp2 = Fetcher(
+                run_p2, al2_path,
+                resolver=lambda h, p: ["127.0.0.1"],
+                cutoff_date="2024-12-31", exclude_ids=["99998888", "blocked_id"],
+                _allow_test_http=True, _test_port=srv2.port, _allow_loopback_ip=True,
+            )
+
+            # AQ25: nested licence_path + licence-gated catalogue + cross-record spoofing refused + inherit_parent provenance
+            Fp2.search("svc_z", "search", {"q": "series"})
+            z_bad = Fp2.fetch("svc_z", "show", {"record_id": "1002"})
+            z_bad_child_refused = False
+            try:
+                Fp2.fetch("svc_z", "file", {"record_id": "1002", "filename": "closed.csv"})
+            except FetchRefused as e:
+                z_bad_child_refused = e.code in ("fetch_param_refused", "fetch_licence_refused")
+            z_good = Fp2.fetch("svc_z", "show", {"record_id": "1001"})
+            # Cross-record spoof: valid filename from 1001 paired with unlicenced record_id 1002
+            z_spoof_refused = False
+            try:
+                Fp2.fetch("svc_z", "file", {"record_id": "1002", "filename": "dir/data.csv"})
+            except FetchRefused as e:
+                z_spoof_refused = e.code == "fetch_licence_refused"
+            z_csv = Fp2.fetch("svc_z", "file", {"record_id": "1001", "filename": "dir/data.csv"})
+            z_html = Fp2.fetch("svc_z", "file", {"record_id": "1001", "filename": "bad_html.csv"})
+            p25 = promote(run_p2, [z_csv["fetch_id"], z_html["fetch_id"]], allowlist_path=al2_path)
+            prov25 = _load_provenance(run_p2)
+            z_dest = f"{ACQUIRED_ROOT}/svc_z/{z_csv['fetch_id']}.csv"
+            z_ent = prov25["inputs"].get(z_dest) or {}
+            z_view = json.loads(SIO.read_nofollow(run_p2, f"{VIEWS_ROOT}/{z_csv['fetch_id']}.schema.json")[0].decode("utf-8"))
+            z_cols = {c["name"]: c for c in z_view.get("columns") or []}
+            rej25 = {r["fetch_id"]: r["code"] for r in p25["rejected"]}
+            ok(z_bad.get("licence_ok") is False and z_bad_child_refused and z_good.get("licence_ok") is True
+               and z_spoof_refused and z_ent.get("content_type") == "text/csv"
+               and (z_ent.get("licence") or {}).get("redistribution") == "allowed"
+               and ((z_ent.get("licence") or {}).get("inherited_from") or {}).get("sha256") == z_good["sha256"]
+               and rej25.get(z_html["fetch_id"]) == "acquire_type_mismatch",
+               "AQ25 nested licence_path, licence-gated catalogue, cross-record anti-spoof, and inherit_parent provenance work")
+
+            # AQ26: catalogue_url + allowed_redirect_hosts (allows CDN redirect, refuses evil redirect & invented URL)
+            Fp2.fetch("svc_hdx", "pkg", {})
+            hdx_ok = Fp2.fetch("svc_hdx", "dl", {"resource_url": cdn_redir_ok})
+            hdx_evil_refused = False
+            try:
+                Fp2.fetch("svc_hdx", "dl", {"resource_url": cdn_redir_evil})
+            except FetchRefused as e:
+                hdx_evil_refused = e.code == "fetch_refused"
+            hdx_invented_refused = False
+            try:
+                Fp2.fetch("svc_hdx", "dl", {"resource_url": f"http://cdn.local:{srv2.port}/unlisted.csv"})
+            except FetchRefused as e:
+                hdx_invented_refused = e.code == "fetch_param_refused"
+            p26 = promote(run_p2, [hdx_ok["fetch_id"]], allowlist_path=al2_path)
+            ok(len(p26["promoted"]) == 1 and hdx_evil_refused and hdx_invented_refused,
+               "AQ26 catalogue_url + allowed_redirect_hosts permits CDN redirect and refuses evil redirect or invented URL")
+
+            # AQ27: safe ZIP inspection rejects zip-slip/symlink/encrypted/bomb; good ZIP promotes flat 0444 with crash recovery & verify_inventory
+            z_slip_ok, _, _ = inspect_zip_safe(slip_zip)
+            z_sym_ok, _, _ = inspect_zip_safe(sym_zip)
+            z_enc_ok, _, _ = inspect_zip_safe(enc_zip)
+            z_bomb_ok, _, _ = inspect_zip_safe(bomb_zip, max_ratio=5.0)
+            z_fetch = Fp2.fetch("svc_z", "file", {"record_id": "1001", "filename": "bundle.zip"})
+            p27_mid = promote(run_p2, [z_fetch["fetch_id"]], allowlist_path=al2_path, _stop_after_copy=True)
+            p27_done = promote(run_p2, [z_fetch["fetch_id"]], allowlist_path=al2_path)
+            p27_idem = promote(run_p2, [z_fetch["fetch_id"]], allowlist_path=al2_path)
+            v27 = verify_inventory(run_p2)
+            prov27 = _load_provenance(run_p2)
+            zip_entries = [e for e in prov27["inputs"].values() if e.get("archive_sha256") == z_fetch["sha256"]]
+            ok(not z_slip_ok and not z_sym_ok and not z_enc_ok and not z_bomb_ok
+               and len(z_fetch.get("zip_members") or []) == 2
+               and p27_mid.get("interrupted") is True and len(p27_done["promoted"]) == 2
+               and len(p27_idem["promoted"]) == 2 and len(zip_entries) == 2 and v27["ok"],
+               f"AQ27 ZIP rejects slip/symlink/encrypted/bomb and promotes flat 0444 members with crash recovery + verify_inventory")
+
+            # AQ28: raw-host CT normalization, BOM + trailing blank lines, CKAN result.records & coded ISO date min/max in views (zero prose)
+            ckan_raw = json.dumps({
+                "success": True,
+                "result": {"records": [
+                    {"obs_date": "2021-01-01", "cases": 10, "free": "SHOULD_NOT_APPEAR"},
+                    {"obs_date": "2023-12-31", "cases": 20, "free": "ALSO_HIDDEN"},
+                ]},
+            }).encode("utf-8")
+            ckan_view = build_schema_view(ckan_raw, "application/json", "c" * 64, "hdx_open_data", "datastore_search")
+            ckan_cols = {c["name"]: c for c in ckan_view.get("columns") or []}
+            ok(z_view.get("row_count") == 2 and z_cols.get("period") == {
+                   "name": "period", "type": "date", "min": "2023-01-15", "max": "2024-02-20", "distinct": 2, "non_empty": 2,
+               }
+               and "never_leak_prose" not in json.dumps(z_view)
+               and ckan_view.get("row_count") == 2
+               and ckan_cols.get("obs_date") == {
+                   "name": "obs_date", "type": "date", "min": "2021-01-01", "max": "2023-12-31", "distinct": 2, "non_empty": 2,
+               }
+               and "SHOULD_NOT_APPEAR" not in json.dumps(ckan_view),
+               "AQ28 BOM/blank-line CSV, CKAN result.records, and coded ISO date min/max work with zero prose leakage")
+
+            # AQ29: deterministic cutoff_date and exclude_ids blinding guard
+            excl_param_refused = False
+            try:
+                Fp2.fetch("svc_blind", "get", {"slug": "blocked_id"})
+            except FetchRefused as e:
+                excl_param_refused = e.code == "fetch_blinded"
+            f_post = Fp2.fetch("svc_blind", "get", {"slug": "post"})
+            f_excl = Fp2.fetch("svc_blind", "get", {"slug": "excl"})
+            p29 = promote(run_p2, [f_post["fetch_id"], f_excl["fetch_id"]], allowlist_path=al2_path,
+                          cutoff_date="2024-12-31", exclude_ids=["99998888"])
+            rej29 = {r["fetch_id"]: r["code"] for r in p29["rejected"]}
+            ok(excl_param_refused and rej29.get(f_post["fetch_id"]) == "acquire_post_cutoff"
+               and rej29.get(f_excl["fetch_id"]) == "acquire_blinded",
+               f"AQ29 deterministic cutoff_date & exclude_ids guard blocks fetch & promote ({rej29})")
+
+            # AQ30: shipped allowlist validates who_gho $filter/$skip, hdx resource_download, zenodo, github_open_data & redirect hosts
+            who_cat_ep = shipped["_by_id"]["who_gho"]["endpoints"]["indicator_catalogue"]
+            run_aq30 = os.path.join(td, "run_aq30")
+            os.makedirs(run_aq30, exist_ok=True)
+            f_ship2 = Fetcher(run_aq30, allowlist_path=DEFAULT_ALLOWLIST)
+            who_clean = f_ship2._validate_params("who_gho", "indicator_catalogue", who_cat_ep, {
+                "$filter": "contains(tolower(IndicatorName),'incidence')", "$top": 50, "$skip": 100,
+            })
+            who_bad_refused = False
+            try:
+                f_ship2._validate_params("who_gho", "indicator_catalogue", who_cat_ep, {
+                    "$filter": "1 eq 1 or true",
+                })
+            except FetchRefused:
+                who_bad_refused = True
+            ahosts = allowlisted_hosts(DEFAULT_ALLOWLIST)
+            ok(who_clean.get("$skip") == "100" and who_bad_refused
+               and "zenodo" in shipped["_by_id"] and "github_open_data" in shipped["_by_id"]
+               and "resource_download" in shipped["_by_id"]["hdx_open_data"]["endpoints"]
+               and "objects.githubusercontent.com" in ahosts and "cdn.zenodo.org" in ahosts,
+               "AQ30 shipped allowlist validates who_gho $filter/$skip, hdx resource_download, zenodo, github_open_data, and redirect hosts")
+
+            # AQ31: two-hop github_open_data attestation propagation (show -> tree -> raw_file) and relpath traversal refusal
+            Fp2.search("svc_gh", "search", {"q": "open-data"})
+            gh_show = Fp2.fetch("svc_gh", "show", {"repo_slug": "org/repo"})
+            Fp2.fetch("svc_gh", "tree", {"repo_slug": "org/repo", "branch": "main", "recursive": "1"})
+            gh_raw = Fp2.fetch("svc_gh", "raw", {"repo_slug": "org/repo", "branch": "main", "path": "data/sub/table.tsv"})
+            relpath_bad = False
+            try:
+                Fp2.fetch("svc_gh", "raw", {"repo_slug": "org/repo", "branch": "main", "path": "../secret.tsv"})
+            except FetchRefused as e:
+                relpath_bad = e.code == "fetch_param_refused"
+            p31 = promote(run_p2, [gh_raw["fetch_id"]], allowlist_path=al2_path)
+            v31 = verify_inventory(run_p2)
+            gh_dest = f"{ACQUIRED_ROOT}/svc_gh/{gh_raw['fetch_id']}.tsv"
+            gh_ent = _load_provenance(run_p2)["inputs"].get(gh_dest) or {}
+            ok(gh_show.get("licence_ok") is True and relpath_bad and len(p31["promoted"]) == 1 and v31["ok"]
+               and gh_ent.get("content_type") == "text/tab-separated-values"
+               and ((gh_ent.get("licence") or {}).get("inherited_from") or {}).get("sha256") == gh_show["sha256"],
+               "AQ31 two-hop inherit_parent propagation (show->tree->raw TSV) and relpath traversal refusal pass verify_inventory")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
