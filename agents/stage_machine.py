@@ -159,12 +159,12 @@ class AwaitingBudget(Exception):
     """Raised by Machine._task when the next paid task's allowance is below MIN_TASK_ALLOWANCE_USD; step() pauses."""
 
 
-MAX_SPEC_TRIES = 5
+MAX_SPEC_TRIES = 3
 MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC / ACQUIRE) while spec is still unsigned
 AMENDED_PROVISIONAL = "amended_provisional"
 RATCHET_PENDING = "ratchet_pending"
 RATCHET_MANIFEST = "ratchet_manifest.json"
-MAX_RATCHET_ROUNDS = 3        # bounded post-ANALYZE monotonic ratchet depth in lead (auto) mode
+MAX_RATCHET_ROUNDS = 2        # bounded post-ANALYZE monotonic ratchet depth in lead (auto) mode
 MAX_AUTO_AMENDMENTS = MAX_RATCHET_ROUNDS  # backwards-compatible alias
 MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
 MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
@@ -222,7 +222,7 @@ class RunState:
     # v2 ACQUIRE (docs/design/acquire.md §2.1): off | auto; older states without these fields load as off / {}
     acquire: str = "off"
     acquire_branches: str = "auto"        # auto | parallel | single
-    threads: str = "auto"                 # auto | off | comma-separated research thread ids
+    threads: str = "off"                  # off | auto | comma-separated research thread ids
     acquired: dict = field(default_factory=dict)
     last_gate: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
@@ -1906,8 +1906,21 @@ class Machine(EngineBuildMixin):
                 fb.append(f"try {try_n} error ({type(e).__name__}): {e}")
                 continue
             child = rec["child"]
-            # Refresh dossier record cleanly in child and skip redundant pre-SIGN spec review
-            remove_nofollow(child, "evidence/dossier_draft.json", missing_ok=True)
+            # Deterministically refresh dossier_draft.json in clean children (zero LLM cost, skipping SIGN->EVIDENCE bounce);
+            # remove it only when re-acquire is active or the amended spec introduced unresolved dossier problems.
+            refreshed_ev = False
+            if not rec.get("allow_reacquire"):
+                try:
+                    from toolkit.spec import evidence_dossier as EDR
+                    c_raw = EDR._spec(child)
+                    c_a = EDR.assess(child, c_raw)
+                    if not c_a.get("spec_problems") and not c_a.get("problems"):
+                        EDR.finish(child, c_a, {}, 0, c_raw, ["inherited cleanly from parent amendment"])
+                        refreshed_ev = True
+                except Exception:  # noqa: BLE001 -- fall back to EVIDENCE stage on any dossier check issue
+                    refreshed_ev = False
+            if not refreshed_ev:
+                remove_nofollow(child, "evidence/dossier_draft.json", missing_ok=True)
             cst = load_state(child)
             if cst is None:
                 fb.append(f"try {try_n}: child run_state.json missing after amend")
@@ -2198,20 +2211,29 @@ class Machine(EngineBuildMixin):
                      "the record stays: restore the signed inputs, or amend the spec and relaunch (the owner signs)")
             return "SIGN"
         elif mode == "lead":
-            res = self._task(f"SIGN#{self._visit()}:sign_spec", "sign_spec", self.run_dir)
-            note = (_signoff(self.run_dir) or {}).get("note", "")
-            if res is None:                 # Codex r2 P2-3: no allowance is the budget path, not an owner pause
-                return self._budget_out("SIGN")
-            if res.ok:
-                if os.path.exists(os.path.join(self.run_dir, SIGNOFF_FILE)):
-                    from lib.safe_io import remove_nofollow
-                    remove_nofollow(self.run_dir, SIGNOFF_FILE)   # the lead's note; B writes its own record
+            if getattr(self.tasks, "sign_spec_is_local", False):
+                # Local harness signature ($0.00): never trigger AwaitingBudget on a non-LLM step
                 try:
-                    self._sign("lead", (note + " " + self._evidence_note()).strip())   # the harness records the hash
+                    self._sign("lead", ("lead mode: the harness accepts the drafted spec " + self._evidence_note()).strip())
                     self._close_acquire()
                     return self._go("ENGINE_CHOICE", "spec signed by the lead")
                 except ValueError as e:
                     self.log(f"[machine] the spec could not be signed: {e}")
+            else:
+                res = self._task(f"SIGN#{self._visit()}:sign_spec", "sign_spec", self.run_dir)
+                note = (_signoff(self.run_dir) or {}).get("note", "")
+                if res is None:                 # Codex r2 P2-3: no allowance is the budget path, not an owner pause
+                    return self._budget_out("SIGN")
+                if res.ok:
+                    if os.path.exists(os.path.join(self.run_dir, SIGNOFF_FILE)):
+                        from lib.safe_io import remove_nofollow
+                        remove_nofollow(self.run_dir, SIGNOFF_FILE)   # the lead's note; B writes its own record
+                    try:
+                        self._sign("lead", (note + " " + self._evidence_note()).strip())   # the harness records the hash
+                        self._close_acquire()
+                        return self._go("ENGINE_CHOICE", "spec signed by the lead")
+                    except ValueError as e:
+                        self.log(f"[machine] the spec could not be signed: {e}")
         self.st.paused = "awaiting_signoff"
         self.st.status = None
         save_state(self.run_dir, self.st)
@@ -2579,6 +2601,11 @@ class Machine(EngineBuildMixin):
                 self.log(f"[machine] cross-check skipped: {type(e).__name__}: {e}")
         return self._go("CRITIQUE", "analysis built")
 
+    def _critics(self) -> tuple[str, ...]:
+        """Active analysis critics for this machine (unified 1-critic pass on SdkTasks; full CRITICS on legacy stubs)."""
+        c = getattr(self.tasks, "critics", None)
+        return tuple(c) if isinstance(c, (list, tuple)) and c else CRITICS
+
     def h_CRITIQUE(self):
         if self.st.round_pending:
             self.st.round += 1
@@ -2586,13 +2613,14 @@ class Machine(EngineBuildMixin):
         if self.st.round > self.st.max_rounds:
             return self._go("FINAL", "round cap passed (gate did not stop the run)", "completed_gate_error")
         v = self._visit()
+        active_critics = self._critics()
         fb = self.st.tries.get("schema_feedback") or {}
         if not fb:
-            critics = list(CRITICS)
+            critics = list(active_critics)
         elif "*" in fb:
-            critics = list(CRITICS) + (["critique-presentation"] if self.st.post_write else [])
+            critics = list(active_critics) + (["critique-presentation"] if self.st.post_write else [])
         else:
-            critics = [r for r in fb if r in CRITICS or r == "critique-presentation"]
+            critics = [r for r in fb if r in active_critics or r == "critique-presentation"]
         for reviewer in critics:
             args = (self.run_dir, reviewer, self.st.round) + ((fb.get(reviewer) or fb.get("*"),) if fb else ())
             res = self._task(f"CRITIQUE#{v}:r{self.st.round}:{reviewer}", "critique", *args,
@@ -2608,6 +2636,7 @@ class Machine(EngineBuildMixin):
         sv = getattr(self.backend, "spec_violations", None)
         rv = getattr(self.backend, "registry_violations", None)
         d = v2_gate(self.run_dir, self.st.round, self.st.max_rounds, pw, self.harness_findings(),
+                    critics=self._critics(),
                     spec_violations=sv(self.run_dir) if sv else None,
                     registry_violations=rv(self.run_dir) if rv else None,
                     strict_done_when=self.st.v2_rules and self.st.tries.get("schema", 0) < MAX_SCHEMA_REPAIRS,
@@ -2656,16 +2685,14 @@ class Machine(EngineBuildMixin):
         self.st.last_gate = {k: (d or {}).get(k) for k in ("action", "rule_matched", "rounds_remaining", "rationale")}
         self.st.last_gate.update(round=self.st.round, post_write=pw)
         if (d or {}).get("action"):
-            FL.sync(self.run_dir, d, self.st.round, post_write=pw, lead_ok=self.st.signoff == "lead")
+            led = FL.sync(self.run_dir, d, self.st.round, post_write=pw, lead_ok=self.st.signoff == "lead")[0]
             if d.get("rule_matched") == "4m" or (str(d.get("rule_matched")) == "2" and d.get("open_tested")):
                 # these are why the loop runs: plan them
-                led = FL.load(self.run_dir)
                 for fid in d.get("open_tested") or []:
                     if fid in led:
                         led[fid].blocking = True
                 FL.save(self.run_dir, led)
             if self.st.v2_rules:
-                led = FL.load(self.run_dir)
                 # Codex review of #258 P1-10: a finding whose remedy is an owner amendment goes to the owner on every
                 # route, not only from the fix loop
                 amend = sorted(set(pending_amendments(led, d.get("resolved_by_test")) + pending_conflicts(led)))
@@ -2740,7 +2767,9 @@ class Machine(EngineBuildMixin):
                            rebuild=self.rebuild, harness_ids=self.harness_ids, headline=self.backend.headline,
                            budget=self._budget, log=self.log, guard=self.fix_guard, protect=PROTECTED_BY_FIX,
                            settings=getattr(self.backend, "settings_paths", AB.SETTINGS_PATHS),
-                           built_engine=self._has_built_engine())
+                           built_engine=self._has_built_engine(),
+                           use_deterministic_triage=bool(getattr(self.tasks, "enable_deterministic_triage", False)),
+                           engine_repairs_left=self._engine_repairs_left())
         self.st.history.append({"at": _now(), "fix_loop": summ})
         if summ.get("owner_amendments"):
             # F6 run 3: their remedy is an owner amendment of the signed spec; the owner answers, no redraft runs.
@@ -2875,7 +2904,7 @@ class Machine(EngineBuildMixin):
                 and not self._has_draft()
                 and os.path.isfile(os.path.join(self.run_dir, "analysis", "manifest.json"))
                 and not self._engine_tamper_problems()):
-            res_w = self._task(f"OWNER_DRAFT#r{self.st.round}", "write", self.run_dir, "not_accepted", writeup=True)
+            res_w = self._task(f"OWNER_DRAFT#r{self.st.round}", "write", self.run_dir, "owner_draft", writeup=True)
             if res_w is not None and res_w.ok and self._has_draft():
                 render_report(self.run_dir, self.backend, status="pending")
                 self.st.history.append({
@@ -3016,7 +3045,7 @@ class Machine(EngineBuildMixin):
 
     def _critics_behind_round(self) -> bool:
         import yaml
-        for reviewer in CRITICS:
+        for reviewer in self._critics():
             p = os.path.join(self.run_dir, FL.CRITIQUE_FILES.get(reviewer, ""))
             try:
                 doc = yaml.safe_load(open(p)) if os.path.isfile(p) else None
@@ -3435,7 +3464,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
              budget_usd: float | None = None, derived_inputs: bool = True, derive_unsandboxed: bool = False,
              engine_build_usd: float | None = None,
              engine_unsandboxed: bool = False, acquire: str = "off",
-             acquire_branches: str = "auto", threads: str = "auto") -> RunState:
+             acquire_branches: str = "auto", threads: str = "off") -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
     if acquire_branches not in ("auto", "parallel", "single"):
@@ -3452,7 +3481,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
                   engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches,
-                  threads=str(threads or "auto"))
+                  threads=str(threads or "off"))
     try:   # keep what main.py recorded first (run_dir, pipeline, commit, launcher: scripts/lib/pipeline_id.py)
         meta = json.load(open(os.path.join(run_dir, "metadata.json")))
     except (OSError, ValueError):
@@ -3671,7 +3700,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
            acquire: str = "off", acquire_branches: str = "auto",
            max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None,
-           threads: str = "auto") -> str:
+           threads: str = "off") -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
@@ -3774,9 +3803,9 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             )
         parent_has_report = os.path.isfile(os.path.join(run_dir, "report.md"))
         child_has_report = os.path.isfile(os.path.join(child_dir, "report.md"))
-        if _analysis_completed(run_dir) and parent_has_report and not child_has_report:
+        if _analysis_completed(child_dir) and not child_has_report and signoff == "lead":
             cst_r = load_state(child_dir)
-            if cst_r is not None and signoff == "lead" and _analysis_completed(child_dir):
+            if cst_r is not None:
                 try:
                     m_ch = Machine(child_dir, tasks.for_run_dir(child_dir), cst_r, backend=backend, log=log,
                                    cross_engine_check=cross_engine_check, amend_depth=_depth + 1,
@@ -3788,14 +3817,14 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 except Exception:  # noqa: BLE001
                     pass
                 child_has_report = os.path.isfile(os.path.join(child_dir, "report.md"))
-            if not child_has_report:
-                log(f"[machine] ratchet child {os.path.basename(child_dir)} lacks report.md ({child_status}); "
-                    f"keeping sealed parent report in {run_dir}")
-                return _revert_aborted_amendment(
-                    run_dir, child_dir, child_status, tasks=tasks, backend=backend,
-                    log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
-                    root_dir=root_dir,
-                )
+        if _analysis_completed(run_dir) and parent_has_report and not child_has_report:
+            log(f"[machine] ratchet child {os.path.basename(child_dir)} lacks report.md ({child_status}); "
+                f"keeping sealed parent report in {run_dir}")
+            return _revert_aborted_amendment(
+                run_dir, child_dir, child_status, tasks=tasks, backend=backend,
+                log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
+                root_dir=root_dir,
+            )
         _commit_promoted_amendment(
             run_dir, child_dir, root_dir, amendment_id=child_aid, child_status=child_status,
             tasks=tasks, backend=backend, log=log, cross_engine_check=cross_engine_check,

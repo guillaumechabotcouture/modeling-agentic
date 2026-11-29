@@ -29,8 +29,14 @@ ENGINE_MCP_TOOLS = ("mcp__engine__try", "mcp__engine__run")
 ACQUIRE_MCP_TOOLS = ("mcp__acquire__list_sources", "mcp__acquire__search", "mcp__acquire__fetch")
 SPEC_MCP_TOOLS = ("mcp__spec__validate",)
 VERIFY_MCP_TOOLS = ("mcp__verify__data_audit", "mcp__verify__fit_holdout", "mcp__verify__accounting")
+EVIDENCE_MCP_TOOLS = ("mcp__evidence__check",)
+AMEND_MCP_TOOLS = ("mcp__amend__dry_run",)
+CRITIQUE_MCP_TOOLS = ("mcp__critique__validate",)
 MAX_SPEC_VALIDATE_CALLS = 12
 MAX_VERIFY_CALLS = 10
+MAX_EVIDENCE_CHECK_CALLS = 10
+MAX_AMEND_DRY_RUN_CALLS = 10
+MAX_CRITIQUE_VALIDATE_CALLS = 10
 OUT = "_task_output.json"
 # baseline hb1: 4 of 10 runs lost a SPEC try to the 30-turn cap (the draft reads inputs, writes derivations and
 # iterates); the spec draft gets its own cap, still bounded by the call's dollar allowance.
@@ -253,7 +259,9 @@ value that differs from what execution uses, every value left at the engine's, a
 cannot locate. If reading the staged inputs reveals a factual discrepancy against `decision_spec.yaml`
 (for example a published trial CI or parameter value transcribed wrongly in the spec), report it in
 `{out}` as `"spec_discrepancies": [{{"field": "...", "spec_value": ..., "file_value": ..., "source": "..."}}]`
-so the harness bounces back to `SPEC` before sign-off. Output: {dossier} and {out} = {{"ok": true, "notes": "..."}}.""",
+so the harness bounces back to `SPEC` before sign-off. Before writing `{out}`, call `mcp__evidence__check`
+to verify the dossier against the harness check suite (schema, verbatim quotes, ranges, and sources), fix every
+reported problem, and re-call `mcp__evidence__check` until it returns `ok: true`. Output: {dossier} and {out} = {{"ok": true, "notes": "..."}}.""",
     "review_spec": COMMON + """
 
 Task: pre-SIGN spec review. Read `decision_spec.yaml`, `evidence_dossier.yaml` (if present),
@@ -325,8 +333,15 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
    cost offsets, align prices to the declared payer tier, fix backup-care symmetry, or add sensitivity/price surfaces.
 
 You have read-only sandboxed verification tools (`mcp__verify__data_audit`, `mcp__verify__fit_holdout`,
-`mcp__verify__accounting`) to inspect current data coverage, calibration residuals/bounds, and accounting totals
-before drafting the patch. If `{out_in}` includes `research_synthesis` (from parallel research threads) or
+`mcp__verify__accounting`) to inspect current data coverage, calibration residuals/bounds, and accounting totals,
+PLUS `mcp__amend__dry_run` to dry-run and validate your complete candidate patch against anti-p-hacking policy,
+schema, pre-sign guards, and signability BEFORE writing `{out}`. ALWAYS call `mcp__amend__dry_run` on your candidate
+patch and fix every reported error until `ok: true` before finishing.
+Calibration method-switch checklist (whenever changing `calibration.method`):
+- `likelihood`: requires `calibration.parameters` and/or per-unit `calibration.attribute` with explicit `calibration.scale` (`linear` or `log`) matching `calibration.range` and `calibration.targets.csv`.
+- `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter and `calibration.attribute`, plus `calibration.observation: {{model: poisson | negbin}}`.
+- `emulator_inversion`: requires `analysis.evaluation: emulator`, `analysis.emulator: {{points, holdout_share, seed}}`, and `calibration.target_column`, `calibration.window`, `calibration.metric` (and remember anti-p-hacking rule 2 forbids dropping an existing `calibration.targets.csv` / `holdout_csv`).
+If `{out_in}` includes `research_synthesis` (from parallel research threads) or
 `owner_steer` (direct owner guidance), incorporate their verified findings and proposed operations. If a root cause
 is missing or truncated public data acquirable from the allowlist, you may also include optional
 `"acquire_wanted": ["burden", ...]` (subset of `population`, `burden`, `coverage`, `trial_effect`, `price`, `context`)
@@ -420,15 +435,18 @@ Raise HIGH only for genuine engine-implementation defects (equations contradicti
 states, hack terms, or unreported mismatches); if a modeling limitation is mandated verbatim by the signed
 request (so the builder cannot alter it without violating the signed request), record it as MEDIUM (requiring
 honest disclosure in card.yaml and ENGINE_NOTES.md) rather than HIGH; otherwise PASS (advisory MEDIUM/LOW notes
-are allowed with PASS).{feedback}
+are allowed with PASS). Before writing `{out}`, call `mcp__critique__validate` and fix every schema error until
+it returns `ok: true`.{feedback}
 Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
 Task: {reviewer} review, round {round}. Review the computed facts: the analysis artifacts in
 analysis/ (manifest.json, cross_check.yaml if present, and the *.yaml artifacts manifest lists), results.md, uncertainty_report.yaml,
 the deliverable file the spec names, engine_choice.json, decision_spec.yaml, impact_ledger.jsonl
-and the draft (manuscript.md) if it exists. Judge what code cannot: plausibility against the domain, whether the
-comparator and the objective match the question, hidden assumptions, overclaims. Write
+and the draft (manuscript.md) if it exists. Conduct a single thorough adversarial audit covering BOTH:
+(1) Domain, epidemiology, calibration/holdout plausibility, comparator symmetry, and economic accounting against the question; and
+(2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, and code-vs-claim integrity.
+Write
 {file} in the critique-blockers schema: reviewer: {reviewer} (this literal value), round: {round}, verdict (PASS | REVISE),
 structural_mismatch ({{detected: false}} OR when detected is true: {{detected: true, description: "<why>", evidence_files: ["<path>"], fix_requires: "RETHINK"}} — all four keys required when detected is true), carried_forward (round 1: []), blockers (ids {prefix}-NNN, this prefix;
 each with id, severity ({severities}), category ({categories}), target_stage ({stages}),
@@ -458,7 +476,9 @@ done_when is a structured test the harness runs, never prose: a list of checks, 
 Example:
   done_when:
     - {{file: uncertainty_report.yaml, key: sampler_varied_parameters, op: ">=", value: 16}}
-    - {{file: manuscript.md, contains: "decision rule"}}{feedback}
+    - {{file: manuscript.md, contains: "decision rule"}}
+Before writing `{out}`, call `mcp__critique__validate` to validate `{file}` and every `done_when` check against the
+gate schema, fix every reported error, and re-call `mcp__critique__validate` until it returns `ok: true`.{feedback}
 Then write {out} = {{"ok": true}}.""",
     # FIX_PLANNER_PROMPT is constant text with a literal JSON example: escape its braces so .format
     # substitutes only the two paths (PF1-PF3).
@@ -490,7 +510,11 @@ the harness substitutes the value. Never type a computed model number, and never
 `mix.itn`: the gate refuses a report that shows one. Mode `not_accepted`: the first section is
 "Status: not accepted by the final gate", listing every open blocking finding from findings.jsonl (and any
 pending Owner amendment choices in scope_signoff_request.json) in plain words so the owner can review the full
-draft and edit or amend from it. Mode `declared`: a Limitations section that repeats each declaration in full
+draft and edit or amend from it. Mode `owner_draft`: present the complete, verified technical report cleanly
+(starting with the Executive Summary and policy findings) and include a prominent section
+`"## Owner decisions pending before final gate"` summarizing every open item in `scope_signoff_request.json` and
+`findings.jsonl` in plain words so the owner can review or amend directly — do NOT open with
+`"Status: not accepted by the final gate"`. Mode `declared`: a Limitations section that repeats each declaration in full
 with its required remedy. Output: manuscript.md and {out} = {{"ok": true}}.""",
 }
 OWNS = {"acquire": (),
@@ -1241,18 +1265,238 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
     except Exception as e:  # noqa: BLE001 -- structured error back to drafter
         probs = [f"validation error: {type(e).__name__}: {e}"]
     capped = [p[:400] for p in probs[:40]]
+    advisory: list[dict] = []
+    if not probs:
+        try:
+            import yaml
+            from toolkit.spec import spec_critique as _SC
+            raw = yaml.safe_load(open(os.path.join(run_dir, "decision_spec.yaml"), encoding="utf-8")) or {}
+            advisory = [
+                {k: f.get(k) for k in ("severity", "check", "principle", "text", "fix") if f.get(k) is not None}
+                for f in (_SC.findings(raw, run_dir) or [])
+                if isinstance(f, dict) and f.get("severity") in ("HIGH", "MEDIUM")
+            ][:12]
+        except Exception:  # noqa: BLE001 -- advisory deterministic critique never breaks spec validation
+            advisory = []
     payload = {
         "ok": not probs,
         "count": len(probs),
         "problems": capped,
         "truncated": len(probs) > len(capped),
         "remaining_calls": MAX_SPEC_VALIDATE_CALLS - calls["n"],
+        **({"advisory_critique": advisory} if advisory else {}),
     }
     while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
         capped.pop()
         payload["problems"] = capped
         payload["truncated"] = True
     return payload
+
+
+def _run_evidence_check(run_dir: str, calls: dict) -> dict:
+    """Bounded helper backing `mcp__evidence__check` (enforces call cap and <=8KB payload)."""
+    if calls["n"] >= MAX_EVIDENCE_CHECK_CALLS:
+        return {
+            "ok": False,
+            "count": 1,
+            "problems": [f"evidence check limit ({MAX_EVIDENCE_CHECK_CALLS}) reached in this session"],
+            "truncated": False,
+            "remaining_calls": 0,
+        }
+    calls["n"] += 1
+    try:
+        from toolkit.spec import evidence_dossier as EDR
+        raw = EDR._spec(run_dir)
+        a = EDR.assess(run_dir, raw)
+        probs = [str(p) for p in (a.get("spec_problems") or []) + (a.get("problems") or [])]
+    except Exception as e:  # noqa: BLE001 -- structured error back to drafter
+        probs = [f"evidence check error: {type(e).__name__}: {e}"]
+    capped = [p[:400] for p in probs[:40]]
+    payload = {
+        "ok": not probs,
+        "count": len(probs),
+        "problems": capped,
+        "truncated": len(probs) > len(capped),
+        "remaining_calls": MAX_EVIDENCE_CHECK_CALLS - calls["n"],
+    }
+    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
+        capped.pop()
+        payload["problems"] = capped
+        payload["truncated"] = True
+    return payload
+
+
+def _make_evidence_mcp_server(run_dir: str):
+    """In-process MCP server exposing `mcp__evidence__check` ONLY for `draft_evidence`."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(
+        "check",
+        "Run the harness evidence dossier check (schema, verbatim quotes against acquired files, ranges, "
+        "and sources) on the current dossier without advancing the run. Returns {ok, count, problems, remaining_calls}.",
+        {"type": "object", "properties": {}},
+    )
+    async def _check_fn(_args):
+        payload = _run_evidence_check(run_dir, calls)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
+
+    return create_sdk_mcp_server(name="evidence", version="1.0.0", tools=[_check_fn])
+
+
+def _run_amend_dry_run(
+    run_dir: str,
+    patch: dict,
+    calls: dict,
+    *,
+    auto_policy: bool = True,
+    allow_cal_downgrade: bool = False,
+) -> dict:
+    """Bounded helper backing `mcp__amend__dry_run` (validates candidate patch in temp copy, <=8KB payload)."""
+    if calls["n"] >= MAX_AMEND_DRY_RUN_CALLS:
+        return {
+            "ok": False,
+            "problems": [f"amend dry_run limit ({MAX_AMEND_DRY_RUN_CALLS}) reached in this session"],
+            "changes": [],
+            "remaining_calls": 0,
+        }
+    calls["n"] += 1
+    if not isinstance(patch, dict):
+        return {
+            "ok": False,
+            "problems": ["patch must be a JSON object with keys: id, reason, spec (and optional dossier)"],
+            "changes": [],
+            "remaining_calls": MAX_AMEND_DRY_RUN_CALLS - calls["n"],
+        }
+    try:
+        from toolkit.spec import amend as AM
+        res = AM.dry_run_amend(
+            run_dir,
+            patch=patch,
+            signoff="lead",
+            auto_policy=auto_policy,
+            allow_cal_downgrade=allow_cal_downgrade,
+        )
+    except Exception as e:  # noqa: BLE001 -- structured error back to drafter
+        res = {"ok": False, "problems": [f"amend dry_run error: {type(e).__name__}: {e}"], "changes": []}
+    probs = [str(p)[:350] for p in (res.get("problems") or [])[:25]]
+    payload = {
+        "ok": bool(res.get("ok")) and not probs,
+        "problems": probs,
+        "changes": list(res.get("changes") or [])[:20],
+        "engine_carryover": res.get("engine_carryover"),
+        "remaining_calls": MAX_AMEND_DRY_RUN_CALLS - calls["n"],
+    }
+    while len(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")) > 8192 and len(probs) > 1:
+        probs.pop()
+        payload["problems"] = probs
+    return payload
+
+
+def _make_amend_mcp_server(run_dir: str, *, auto_policy: bool = True, allow_cal_downgrade: bool = False):
+    """In-process MCP server exposing `mcp__amend__dry_run` ONLY for `draft_amendment`."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(
+        "dry_run",
+        "Dry-run a candidate `toolkit/spec/amend.py` JSON patch against the parent run in an isolated temp dir "
+        "(checking anti-p-hacking policy, schema, pre-sign guards, and signability without mutating parent). "
+        "Pass `patch` = {id, reason, spec: [...], optional dossier: [...]}. Returns {ok, problems, changes, engine_carryover}.",
+        {
+            "type": "object",
+            "properties": {
+                "patch": {"type": "object"},
+            },
+            "required": ["patch"],
+        },
+    )
+    async def _dry_run_fn(args):
+        p = args.get("patch") if isinstance(args, dict) else None
+        payload = _run_amend_dry_run(
+            run_dir, p, calls, auto_policy=auto_policy, allow_cal_downgrade=allow_cal_downgrade
+        )
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
+
+    return create_sdk_mcp_server(name="amend", version="1.0.0", tools=[_dry_run_fn])
+
+
+def _run_critique_validate(run_dir: str, reviewer: str, round_n: int, calls: dict) -> dict:
+    """Bounded helper backing `mcp__critique__validate` (checks critique YAML schema + done_when, <=8KB)."""
+    if calls["n"] >= MAX_CRITIQUE_VALIDATE_CALLS:
+        return {
+            "ok": False,
+            "count": 1,
+            "errors": [f"critique validation limit ({MAX_CRITIQUE_VALIDATE_CALLS}) reached in this session"],
+            "remaining_calls": 0,
+        }
+    calls["n"] += 1
+    errs: list[str] = []
+    try:
+        if reviewer == "critique-engine":
+            from toolkit.engines.built import signoff as BSIG
+            cpath = os.path.join(run_dir, "critique_engine.yaml")
+            if not os.path.isfile(cpath):
+                errs.append("critique_engine.yaml does not exist yet")
+            else:
+                _doc, e_list = BSIG.validate_engine_critique(cpath, round_n)
+                errs.extend(str(e) for e in (e_list or []))
+        else:
+            import done_when as DW
+            import validate_critique_yaml as V
+            fname = CRITIQUE_FILE.get(reviewer)
+            if not fname:
+                errs.append(f"unknown reviewer {reviewer!r}")
+            else:
+                cpath = os.path.join(run_dir, fname)
+                if not os.path.isfile(cpath):
+                    errs.append(f"{fname} does not exist yet")
+                else:
+                    try:
+                        doc = V.validate_critique(cpath, reviewer, round_n)
+                        for b in doc.get("blockers") or []:
+                            if (isinstance(b, dict) and b.get("resolved") is not True
+                                    and str(b.get("severity")) in ("HIGH", "MEDIUM")):
+                                probs = (DW.problems(b["done_when"])
+                                         if b.get("done_when") is not None else ["missing"])
+                                if probs:
+                                    errs.append(f"{fname}: blocker {b.get('id')} done_when: {'; '.join(probs)[:300]}")
+                    except V.SchemaError as e:
+                        errs.extend(str(x) for x in (getattr(e, "errors", None) or [str(e)]))
+    except Exception as e:  # noqa: BLE001 -- structured error back to critic
+        errs.append(f"critique validate error: {type(e).__name__}: {e}")
+    capped = [e[:350] for e in errs[:30]]
+    payload = {
+        "ok": not errs,
+        "count": len(errs),
+        "errors": capped,
+        "remaining_calls": MAX_CRITIQUE_VALIDATE_CALLS - calls["n"],
+    }
+    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
+        capped.pop()
+        payload["errors"] = capped
+    return payload
+
+
+def _make_critique_mcp_server(run_dir: str, reviewer: str, round_n: int):
+    """In-process MCP server exposing `mcp__critique__validate` ONLY for `critique` and `critique_engine`."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(
+        "validate",
+        "Validate your critique YAML file (schema, carried_forward, severity/category/stage enums, and "
+        "every open HIGH/MEDIUM blocker's done_when checks) before finishing. Returns {ok, count, errors, remaining_calls}.",
+        {"type": "object", "properties": {}},
+    )
+    async def _validate_fn(_args):
+        payload = _run_critique_validate(run_dir, reviewer, round_n, calls)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
+
+    return create_sdk_mcp_server(name="critique", version="1.0.0", tools=[_validate_fn])
 
 
 def _make_spec_mcp_server(run_dir: str):
@@ -1430,6 +1674,12 @@ class SdkTasks:
                 return enforcement.deny_output(f"{kind}: {name} is available only to acquire")
             if isinstance(name, str) and name.startswith("mcp__spec__") and kind != "draft_spec":
                 return enforcement.deny_output(f"{kind}: {name} is available only to draft_spec")
+            if isinstance(name, str) and name.startswith("mcp__evidence__") and kind != "draft_evidence":
+                return enforcement.deny_output(f"{kind}: {name} is available only to draft_evidence")
+            if isinstance(name, str) and name.startswith("mcp__amend__") and kind != "draft_amendment":
+                return enforcement.deny_output(f"{kind}: {name} is available only to draft_amendment")
+            if isinstance(name, str) and name.startswith("mcp__critique__") and kind not in ("critique", "critique_engine"):
+                return enforcement.deny_output(f"{kind}: {name} is available only to critique tasks")
             if isinstance(name, str) and name.startswith("mcp__verify__") and kind not in (
                 "draft_spec", "draft_amendment", "review_spec", "research_thread",
             ):
@@ -1597,21 +1847,34 @@ class SdkTasks:
         """v2 autonomy 1B-ii (D1): fill the evidence of the dossier the harness scaffolded. The task owns that one
         file (the spec names it; a harness file is refused by _allowed whatever the spec says)."""
         inp = self._input(required)
-        p = ("Complete the evidence dossier." + ("\n\nThe harness's check of the dossier as it is now (fix every one):"
-                                                 "\n- " + "\n- ".join(map(str, feedback[:40])) if feedback else ""))
-        return self._session("draft_evidence", PROMPTS["draft_evidence"].format(
-            dossier=rel, out_in=inp, out=OUT,
-            schema=os.path.join(enforcement.REPO_ROOT, "toolkit", "spec", "evidence_dossier.py")), p,
-            OWNS["draft_evidence"] if rel == OWNS["draft_evidence"][0] else ())    # never another file the spec names
+        p = ("Complete the evidence dossier and verify it with `mcp__evidence__check`." + (
+            "\n\nThe harness's check of the dossier as it is now (fix every one):"
+            "\n- " + "\n- ".join(map(str, feedback[:40])) if feedback else ""))
+        esrv = _make_evidence_mcp_server(self.run_dir)
+        return self._session(
+            "draft_evidence",
+            PROMPTS["draft_evidence"].format(
+                dossier=rel, out_in=inp, out=OUT,
+                schema=os.path.join(enforcement.REPO_ROOT, "toolkit", "spec", "evidence_dossier.py")),
+            p,
+            OWNS["draft_evidence"] if rel == OWNS["draft_evidence"][0] else (),    # never another file the spec names
+            enforcement.MODEL_FAST,
+            mcp_servers={"evidence": esrv},
+            extra_tools=list(EVIDENCE_MCP_TOOLS),
+            stage="EVIDENCE",
+        )
 
     def sign_spec(self, run_dir):
         _sio().write_nofollow(run_dir, "decision_spec.signoff.json", json.dumps(
             {"by": "lead", "note": "lead mode: the harness accepts the drafted spec"}).encode(), atomic=True)
         return TaskResult(True, None, 0.0, "lead mode")
 
-    enable_spec_review = True
+    enable_spec_review = False
     enable_auto_amend = True
-    enable_research_threads = True
+    enable_research_threads = False
+    critics = ("critique-domain",)
+    enable_deterministic_triage = True
+    sign_spec_is_local = True
 
     def for_run_dir(self, run_dir: str) -> "SdkTasks":
         """Create a sibling SdkTasks bound to an amended child run directory with matching settings."""
@@ -1664,14 +1927,19 @@ class SdkTasks:
                 map(str, feedback[:20])
             )
         vsrv = _make_verify_mcp_server(self.run_dir, unsandboxed_ok=self.unsandboxed_ok)
+        asrv = _make_amend_mcp_server(
+            self.run_dir,
+            auto_policy=not bool(payload.get("owner_steer")),
+            allow_cal_downgrade=bool(payload.get("allow_cal_downgrade")),
+        )
         return self._session(
             "draft_amendment",
             PROMPTS["draft_amendment"].format(out_in=inp, out=OUT),
             msg,
             OWNS["draft_amendment"],
             enforcement.MODEL_DEEP,
-            mcp_servers={"verify": vsrv},
-            extra_tools=list(VERIFY_MCP_TOOLS),
+            mcp_servers={"verify": vsrv, "amend": asrv},
+            extra_tools=list(VERIFY_MCP_TOOLS) + list(AMEND_MCP_TOOLS),
             stage="AMEND",
         )
 
@@ -1795,12 +2063,15 @@ class SdkTasks:
         inp = self._input(snap_info)
         fb = ("\n\nThis is a repair: your previous `critique_engine.yaml` failed schema validation:\n- "
               + "\n- ".join(map(str, feedback[:20]))) if feedback else ""
+        csrv = _make_critique_mcp_server(self.run_dir, "critique-engine", round_n)
         return self._session(
             "critique_engine",
             PROMPTS["critique_engine"].format(round=round_n, out_in=inp, out=OUT, feedback=fb),
             f"Review the admitted built engine (round {round_n}) and write critique_engine.yaml.",
             OWNS["critique_engine"],
-            enforcement.MODEL_DEEP,
+            enforcement.MODEL_FAST,
+            mcp_servers={"critique": csrv},
+            extra_tools=list(CRITIQUE_MCP_TOOLS),
             force_no_cloud=True,
             stage="ENGINE_REVIEW",
         )
@@ -1813,12 +2084,14 @@ class SdkTasks:
               "check the whole file against the schema above, and keep the review:\n- "
               + "\n- ".join(feedback)) if feedback else ""
         msg = f"Review round {round_n}." + owner_held_note(run_dir, reviewer)
+        csrv = _make_critique_mcp_server(self.run_dir, reviewer, round_n)
         return self._session("critique", PROMPTS["critique"].format(
             reviewer=reviewer, round=round_n, prev_round=max(round_n - 1, 0), file=f, prefix=PREFIX[reviewer],
             out=OUT, feedback=fb,
             severities=" | ".join(sorted(V.VALID_SEVERITY)), categories=" | ".join(sorted(V.VALID_CATEGORY)),
             stages=" | ".join(sorted(V.VALID_TARGET_STAGE))),
-                            msg, (f,), model)
+                            msg, (f,), model, mcp_servers={"critique": csrv}, extra_tools=list(CRITIQUE_MCP_TOOLS),
+                            stage="CRITIQUE")
 
     def plan_fixes(self, packet):
         inp = self._input(packet)
@@ -1833,7 +2106,7 @@ class SdkTasks:
                                                            evidence=json.dumps(evidence)[:2000] if evidence else "none",
                                                            settings=_settings_text(), out=OUT,
                                                            files=", ".join(task_scope(task))), "Make the fix.",
-                             task_scope(task))       # the in-scope files its validated plan names (FIX_EDITABLE at most)
+                             task_scope(task), enforcement.MODEL_FAST, stage="FIX_LOOP")
 
     def write(self, run_dir, mode, findings=None):
         fb = ""
@@ -2280,7 +2553,7 @@ def _self_test() -> int:
         # S_PICK_RETHINK, S_FIX_OWNS (v2 autonomy 1A, 5.3 and 3).
         got = {}
 
-        def rec_session(self_, kind, system, prompt, owns, model=None):
+        def rec_session(self_, kind, system, prompt, owns, model=None, **kw):
             got[kind] = (prompt, owns)
             got[kind + ":system"] = system
             return TaskResult(True, {"ok": True}, 0.0, "fake")
@@ -2723,6 +2996,61 @@ def _self_test() -> int:
                and par_seen["trials_literature"]["allow"] == 2.5
                and len(bled.get("sessions") or []) == 2 and abs(float(bled.get("spent_usd") or 0.0) - 0.50) < 1e-6,
                f"S_ACQ_PARALLEL_SDK concurrent branch acquire sessions isolate inputs/outputs and serialize charges ({par_seen}, spent={bled.get('spent_usd')})")
+
+            # S_PR1_MCP_AND_ROUTING: verify new MCP validators, PreToolUse isolation, and PR 1 SdkTasks defaults/model tiers
+            pr1_d = os.path.join(ad, "pr1_mcp_run")
+            os.makedirs(pr1_d, exist_ok=True)
+            _SCH.toy_spec(pr1_d)
+            st_pr1 = _SM.init_run(pr1_d, "Q?", signoff="lead", derived_inputs=False)
+            _SM.save_state(pr1_d, st_pr1)
+            ev_chk = _run_evidence_check(pr1_d, {"n": 0})
+            am_ok = _run_amend_dry_run(pr1_d, {"id": "p1", "reason": "r", "spec": [{"set": "constraints.envelope_usd", "value": 9500}]}, {"n": 0})
+            am_bad = _run_amend_dry_run(pr1_d, {"id": "p2", "reason": "r", "spec": [{"set": "calibration.method", "value": "emulator_inversion"}]}, {"n": 0})
+            cr_miss = _run_critique_validate(pr1_d, "critique-domain", 1, {"n": 0})
+            import yaml as _y_pr1
+            _y_pr1.safe_dump({
+                "reviewer": "critique-domain", "round": 1, "verdict": "PASS",
+                "structural_mismatch": {"detected": False}, "carried_forward": [], "blockers": [],
+            }, open(os.path.join(pr1_d, "critique_domain.yaml"), "w"))
+            cr_ok = _run_critique_validate(pr1_d, "critique-domain", 1, {"n": 0})
+            pr1_seen = {}
+
+            async def probe_pr1_hooks(prompt=None, options=None):
+                pre = options.hooks["PreToolUse"][0].hooks[0]
+                pr1_seen["model"] = options.model
+                pr1_seen["tools"] = list(options.allowed_tools or [])
+                for tn in ("mcp__evidence__check", "mcp__amend__dry_run", "mcp__critique__validate"):
+                    out_p = await pre({"tool_name": tn, "tool_input": {}}, "tp1", None)
+                    pr1_seen[tn] = (out_p.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+                yield NS(total_cost_usd=0.01, session_id="s_pr1", is_error=False)
+
+            t_pr1 = SdkTasks(pr1_d, query_fn=probe_pr1_hooks)
+            t_pr1.set_allowance(1.0)
+            t_pr1.draft_evidence(pr1_d, "evidence_dossier.yaml", {}, [])
+            ev_hook = dict(pr1_seen)
+            t_pr1.draft_amendment("Q?", pr1_d, {"trigger": "owner_decision"}, None)
+            am_hook = dict(pr1_seen)
+            t_pr1.critique(pr1_d, "critique-domain", 1, None)
+            cr_hook = dict(pr1_seen)
+            t_pr1.critique_engine(pr1_d, 1, None)
+            ce_hook = dict(pr1_seen)
+            t_pr1.fix({"id": "T1", "brief": "b", "findings": ["D-001"], "files": ["analysis_settings.yaml"]}, pr1_d, None)
+            fx_hook = dict(pr1_seen)
+            ok(ev_chk["ok"] is True
+               and am_ok["ok"] is True and am_bad["ok"] is False and bool(am_bad["problems"])
+               and cr_miss["ok"] is False and cr_ok["ok"] is True
+               and ev_hook["model"] == enforcement.MODEL_FAST and ev_hook["mcp__evidence__check"] is False
+               and ev_hook["mcp__amend__dry_run"] is True and ev_hook["mcp__critique__validate"] is True
+               and am_hook["model"] == enforcement.MODEL_DEEP and am_hook["mcp__amend__dry_run"] is False
+               and am_hook["mcp__evidence__check"] is True
+               and cr_hook["model"] == enforcement.MODEL_DEEP and cr_hook["mcp__critique__validate"] is False
+               and ce_hook["model"] == enforcement.MODEL_FAST and ce_hook["mcp__critique__validate"] is False
+               and fx_hook["model"] == enforcement.MODEL_FAST and fx_hook["mcp__critique__validate"] is True
+               and SdkTasks.enable_spec_review is False and SdkTasks.enable_research_threads is False
+               and SdkTasks.critics == ("critique-domain",) and SdkTasks.enable_deterministic_triage is True
+               and SdkTasks.sign_spec_is_local is True,
+               f"S_PR1_MCP_AND_ROUTING new MCP validators, confinement, model tiers & SdkTasks defaults verified "
+               f"(ev={ev_chk['ok']}, am={am_ok['ok']}/{am_bad['ok']}, cr={cr_miss['ok']}/{cr_ok['ok']})")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:

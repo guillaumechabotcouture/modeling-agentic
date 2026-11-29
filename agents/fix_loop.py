@@ -57,6 +57,99 @@ def needs_owner_amendment(f) -> bool:
     """A finding whose required remedy is an owner amendment and which the owner has not answered yet."""
     g = f.get if isinstance(f, dict) else (lambda k, _f=f: getattr(_f, k, None))
     return g("resolution_type") != "owner_decision" and bool(_OWNER_AMENDMENT.search(str(g("fix_requires") or "")))
+
+
+_SETTINGS_KINDS = frozenset({
+    "analysis_interval_degenerate",
+    "emulator_accuracy",
+    "emulator_holdout_poor",
+    "mc_noise",
+})
+_SETTINGS_TOKENS = (
+    "analysis_settings.yaml",
+    "uncertainty.draws",
+    "uncertainty.seed",
+    "emulator.points",
+    "emulator.seed",
+    "analysis.workers",
+    "psa draws",
+    "monte carlo draws",
+    "emulator points",
+    "sobol points",
+)
+
+
+def is_settings_fixable(f) -> bool:
+    """True only when a finding can genuinely be resolved inside `analysis_settings.yaml` (the 5 computational
+    leaves: draws/seeds/emulator points/workers) or a non-engine helper under `models/ext/`."""
+    g = f.get if isinstance(f, dict) else (lambda k, _f=f: getattr(_f, k, None))
+    kind = str(g("kind") or "").strip().lower()
+    if kind in _SETTINGS_KINDS:
+        return True
+    blob = " ".join(str(g(k) or "") for k in ("claim", "fix_requires")).lower()
+    if any(tok in blob for tok in _SETTINGS_TOKENS):
+        return True
+    dw = g("done_when")
+    if isinstance(dw, list) and dw:
+        files = [str(c.get("file") or "").strip().lower() for c in dw if isinstance(c, dict) and c.get("file")]
+        if files and all(in_edit_scope(fp) for fp in files):
+            return True
+    return False
+
+
+def deterministic_triage(packet: dict, *, engine_repairs_left: bool = False) -> tuple[dict, list[str]]:
+    """Deterministic 4-way gate triage replacing LLM `plan_fixes` on live runs (PR 1):
+      1. Built-engine `target_stage == 'ENGINE'` defect (with repair left) -> direct `ENGINE_BUILD` rethink.
+      2. Genuinely `analysis_settings.yaml`-fixable blocking findings -> 1 grouped `fix` task (no planner LLM).
+      3. Non-settings structural/spec/harness findings -> routed directly to `owner_amendments` so the machine
+         triggers `OWNER_DECISION` / monotonic ratchet instead of running futile `default_plan` fix loops.
+    Returns `(plan_dict, extra_owner_amendment_ids)`.
+    """
+    blocking = [
+        f for f in (packet.get("findings") or [])
+        if f.get("blocking") and f.get("resolution_type") != "owner_decision" and not is_write_up(f)
+    ]
+    if not blocking:
+        return {"tasks": [], "deferred": [], "by": "deterministic_triage"}, []
+
+    if packet.get("built_engine") and engine_repairs_left:
+        eng_ids = [
+            f["id"] for f in blocking
+            if f.get("target_stage") == "ENGINE" or f.get("owner_state") == "ENGINE_BUILD"
+        ]
+        if eng_ids:
+            return {
+                "tasks": [{
+                    "id": "T1",
+                    "findings": eng_ids,
+                    "action": "rethink",
+                    "owner_state": "ENGINE_BUILD",
+                    "brief": f"Repair built engine defect(s): {', '.join(eng_ids)}",
+                    "files": [],
+                }],
+                "deferred": [],
+                "by": "deterministic_triage",
+            }, []
+
+    settings_rows = [f for f in blocking if is_settings_fixable(f)]
+    non_settings_ids = [f["id"] for f in blocking if not is_settings_fixable(f)]
+    if settings_rows and not non_settings_ids:
+        briefs = "; ".join(f"{f['id']}: {f.get('label') or FL.short_label(f['claim'])}" for f in settings_rows)
+        return {
+            "tasks": [{
+                "id": "T1",
+                "findings": [f["id"] for f in settings_rows],
+                "action": "fix",
+                "owner_state": "ANALYZE",
+                "brief": f"Adjust computational settings in analysis_settings.yaml for {briefs}"[:500],
+                "files": ["analysis_settings.yaml"],
+            }],
+            "deferred": [],
+            "by": "deterministic_triage",
+        }, []
+
+    # Any non-settings blocking finding cannot be edited inside FIX_EDITABLE; route to OWNER_DECISION/ratchet.
+    return {"tasks": [], "deferred": [], "by": "deterministic_triage"}, non_settings_ids
 # Files the harness writes; never counted as an agent's change.
 _HARNESS_OWNED = ("findings.jsonl", IMPACT, "budget_ledger.json", "_task_input.json", "_task_output.json", "run_state.json", "trace.jsonl", "validator_history.jsonl",
                   "done_when_registry.json", "open_problems.md", "open_problems.json", "final_gate.json",
@@ -396,7 +489,8 @@ def _restore(run_dir: str, saved: dict) -> None:
 
 def run_loop(run_dir: str, round_n: int, max_rounds: int, gate: dict | None, tasks, rebuild, harness_ids,
              headline, budget=None, log=print, guard=None, protect=(), settings=None,
-             built_engine: bool = False) -> dict:
+             built_engine: bool = False, *, use_deterministic_triage: bool = False,
+             engine_repairs_left: bool = False) -> dict:
     """One fix loop. `tasks` is the machine's Tasks (plan_fixes, fix); `rebuild(run_dir)` is the S1
     runner, returning its report; `harness_ids(run_dir)` the ledger ids the harness checks report
     now; `headline(run_dir)` the numbers to record; `budget()` -> {spent, cap, left} or None.
@@ -411,19 +505,24 @@ def run_loop(run_dir: str, round_n: int, max_rounds: int, gate: dict | None, tas
     ledger = FL.load(run_dir)
     packet = build_packet(run_dir, ledger, round_n, max_rounds, gate, budget() if budget else None,
                           settings=settings, built_engine=built_engine)
-    plan, errs, tries = None, [], 0
-    while tries < 2:
-        tries += 1
-        res = tasks.plan_fixes(packet if not errs else dict(packet, plan_problems=errs))
-        plan = res.output if res.ok else None
-        errs = validate_plan(plan, packet) if res.ok else [f"planner task failed: {res.note}"]
-        if not errs:
-            break
-    if errs:
-        log(f"[fix loop] planner output rejected twice ({'; '.join(errs)[:300]}); harness default plan")
-        plan = default_plan(packet)
+    extra_owner: list[str] = []
+    if use_deterministic_triage:
+        plan, extra_owner = deterministic_triage(packet, engine_repairs_left=engine_repairs_left)
+        errs = []
+    else:
+        plan, errs, tries = None, [], 0
+        while tries < 2:
+            tries += 1
+            res = tasks.plan_fixes(packet if not errs else dict(packet, plan_problems=errs))
+            plan = res.output if res.ok else None
+            errs = validate_plan(plan, packet) if res.ok else [f"planner task failed: {res.note}"]
+            if not errs:
+                break
+        if errs:
+            log(f"[fix loop] planner output rejected twice ({'; '.join(errs)[:300]}); harness default plan")
+            plan = default_plan(packet)
     write_up = [f["id"] for f in packet["write_up"]]
-    owner = [f["id"] for f in packet["owner_amendments"]]
+    owner = list(dict.fromkeys([f["id"] for f in packet["owner_amendments"]] + extra_owner))
     _sio().write_nofollow(run_dir, f"fix_plan_r{round_n}.json",
                           json.dumps({"round": round_n, "plan": plan, "rejected": errs, "write_up": write_up,
                                       "owner_amendments": owner}, indent=1).encode(),
@@ -856,6 +955,47 @@ def _self_test() -> int:
     ok(not in_edit_scope("models/ext/engine_x/engine.py") and not in_edit_scope("models/ext/ENGINE_X/card.yaml")
        and not in_edit_scope("engine_build/admission.json") and in_edit_scope("models/ext/helper.py"),
        "BE20c fix_loop in_edit_scope refuses models/ext/engine_* and engine_build/* while allowing models/ext/helper.py")
+    # PR1_FX: deterministic_triage routes ENGINE -> ENGINE_BUILD, settings -> 1 grouped task, structural -> owner_amendments (0 planner calls)
+    with tempfile.TemporaryDirectory() as d:
+        led_tri = {
+            "burden_validation_missing:burden_validation": FL.Finding(
+                id="burden_validation_missing:burden_validation", kind="burden_validation_missing", severity="HIGH",
+                source="harness", owner_state="ANALYZE", blocking=True, claim="burden validation is missing"),
+            "D-004": FL.Finding(
+                id="D-004", kind="critique_blocker", severity="HIGH", source="critique-domain",
+                owner_state="ANALYZE", target_stage="ANALYZE", blocking=True, claim="comparator lacks treatment offset"),
+        }
+        FL.save(d, led_tri)
+        called_planner = {"n": 0}
+
+        class NoPlanTasks:
+            def plan_fixes(self, pk):
+                called_planner["n"] += 1
+                raise AssertionError("plan_fixes must not be called under deterministic_triage")
+
+            def fix(self, t, run_dir, evidence):
+                raise AssertionError("fix must not be called for non-settings findings")
+
+        s_tri = run_loop(d, 1, 3, None, NoPlanTasks(), rebuild=lambda rd: {"ok": True},
+                         harness_ids=lambda rd: set(), headline=lambda rd: {}, log=lambda *a: None,
+                         use_deterministic_triage=True)
+        pk_set = build_packet(d, {"I-1": FL.Finding(
+            id="I-1", kind="analysis_interval_degenerate", severity="HIGH", source="harness",
+            owner_state="ANALYZE", blocking=True, claim="increase uncertainty.draws in analysis_settings.yaml")},
+            1, 3, None, None)
+        p_set, o_set = deterministic_triage(pk_set)
+        pk_eng = build_packet(d, {"E-1": FL.Finding(
+            id="E-1", kind="critique_blocker", severity="HIGH", source="critique-domain",
+            owner_state="ENGINE_BUILD", target_stage="ENGINE", blocking=True, claim="equation sign error")},
+            1, 3, None, None, built_engine=True)
+        p_eng, o_eng = deterministic_triage(pk_eng, engine_repairs_left=True)
+        ok(called_planner["n"] == 0 and s_tri["tasks"] == 0
+           and set(s_tri["owner_amendments"]) == set(led_tri.keys())
+           and len(p_set["tasks"]) == 1 and p_set["tasks"][0]["files"] == ["analysis_settings.yaml"] and not o_set
+           and len(p_eng["tasks"]) == 1 and p_eng["tasks"][0]["action"] == "rethink"
+           and p_eng["tasks"][0]["owner_state"] == "ENGINE_BUILD" and not o_eng,
+           f"PR1_FX deterministic_triage skips LLM planner and routes structural/settings/ENGINE cleanly "
+           f"({s_tri}, {p_set}, {p_eng})")
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

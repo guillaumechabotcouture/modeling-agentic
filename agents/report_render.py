@@ -314,6 +314,7 @@ def _status_line(run_dir: str, status: str | None) -> str:
             st = None
         if isinstance(st, dict):
             status = st.get("status") or {"declared": "completed_scope_declared",
+                                          "owner_draft": "pending",
                                           "not_accepted": "not_accepted"}.get(st.get("write_mode") or "", "pending")
         else:
             status = "pending"

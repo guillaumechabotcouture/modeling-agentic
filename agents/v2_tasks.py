@@ -127,6 +127,19 @@ class StubTasks:
     def enable_research_threads(self) -> bool:
         return "threads" in self.s
 
+    @property
+    def critics(self) -> tuple[str, ...] | None:
+        c = self.s.get("critics_list")
+        return tuple(c) if isinstance(c, (list, tuple)) and c else None
+
+    @property
+    def enable_deterministic_triage(self) -> bool:
+        return bool(self.s.get("deterministic_triage", False))
+
+    @property
+    def sign_spec_is_local(self) -> bool:
+        return bool(self.s.get("sign_spec_is_local", False))
+
     def run_thread(self, thread_id: str, question: str, run_dir: str, packet: dict) -> TaskResult:
         """script['threads']: callable(thread_id, question, run_dir, packet) or {thread_id: dict | callable}."""
         th = self.s.get("threads")
@@ -336,6 +349,7 @@ class StubTasks:
         except (OSError, ValueError):
             pass
         head = {"accepted": "", "declared": "Status: scope declared (see Limitations).\n\n",
+                "owner_draft": "## Owner decisions pending before final gate\n\n",
                 "not_accepted": "Status: not accepted by the final gate.\n\n"}[mode]
         ref = (" It averts [CLAIM:headline.point] cases."
                if os.path.exists(os.path.join(run_dir, "models", "claims_ledger.yaml")) else "")
