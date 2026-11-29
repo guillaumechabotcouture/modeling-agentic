@@ -887,6 +887,109 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     return rec
 
 
+def dry_run_amend(
+    parent,
+    *,
+    patch: dict,
+    signoff: str | None = None,
+    auto_policy: bool = True,
+    allow_cal_downgrade: bool = False,
+) -> dict:
+    """Validate a candidate amendment JSON patch in an isolated temp directory without mutating `parent`
+    or creating a child run directory. Used by `mcp__amend__dry_run` while `draft_amendment` is live."""
+    import tempfile
+    import yaml
+    from lib.safe_io import read_nofollow, write_nofollow
+    from toolkit.spec import evidence_dossier as ED, schema, signoff as SO
+
+    parent = os.path.realpath(parent)
+    try:
+        st_raw, _ = read_nofollow(parent, STATE)
+        st = json.loads(st_raw.decode("utf-8"))
+        spec_bytes, _ = read_nofollow(parent, SPEC)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "problems": [f"parent unreadable: {type(e).__name__}: {e}"], "changes": []}
+    if not isinstance(st, dict):
+        return {"ok": False, "problems": ["parent run_state.json is invalid"], "changes": []}
+
+    try:
+        p = load_patch(patch, None)
+        _no_aliases(spec_bytes, SPEC)
+        spec0 = yaml.safe_load(spec_bytes.decode("utf-8")) or {}
+        spec1, changes = apply_ops(spec0, p["spec"], SPEC) if p.get("spec") else (spec0, [])
+    except AmendError as e:
+        return {"ok": False, "problems": [str(e)], "changes": []}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "problems": [f"patch error: {type(e).__name__}: {e}"], "changes": []}
+
+    problems: list[str] = []
+    if auto_policy:
+        problems.extend(check_auto_amendment_policy(spec0, spec1, p.get("spec") or [],
+                                                    allow_cal_downgrade=allow_cal_downgrade))
+
+    drel = ED.dossier_reference(spec1)
+    dossier = None
+    if p.get("dossier"):
+        if not drel or not os.path.isfile(os.path.join(parent, drel)):
+            problems.append("dossier operations supplied, but spec names no evidence dossier in parent")
+        else:
+            try:
+                dbytes = ED.read_dossier(parent, drel)
+                _no_aliases(dbytes, drel)
+                d0 = yaml.safe_load(dbytes.decode("utf-8")) or {}
+                d1, dch = apply_ops(d0, p["dossier"], drel)
+                if d1 != d0:
+                    dossier = _dump(d1, dbytes, f"Dry-run amendment ({p.get('id') or 'unnamed'})")
+                changes += dch
+            except AmendError as e:
+                problems.append(str(e))
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"dossier patch error: {type(e).__name__}: {e}")
+
+    if spec1 == spec0 and dossier is None:
+        problems.append("the patch changes nothing")
+    if problems:
+        return {"ok": False, "problems": problems[:20], "changes": changes[:20]}
+
+    mode = signoff or st.get("signoff")
+    if mode not in ("owner", "lead"):
+        mode = "owner"
+    new_spec = _dump(spec1, spec_bytes, f"Dry-run amendment ({p.get('id') or 'unnamed'})")
+
+    with tempfile.TemporaryDirectory(prefix="ma_amend_dry_") as td:
+        stage = os.path.join(td, "stage")
+        os.mkdir(stage)
+        _copy_tree(parent, stage)
+        eng_carryover = _carry_forward_verified_engine(parent, stage, spec0, spec1)
+        for rel, data in ((SPEC, new_spec), *(((drel, dossier),) if dossier is not None else ())):
+            write_nofollow(stage, rel, data, atomic=True)
+        errs = list(_guards(stage, spec1) or [])
+        if not errs:
+            try:
+                errs = list(schema.validate(schema.load(os.path.join(stage, SPEC), data=new_spec), pending_ok=True))
+            except Exception as e:  # noqa: BLE001
+                errs = [f"schema error: {type(e).__name__}: {e}"]
+        if not errs:
+            try:
+                errs, _cands = _pre_sign(stage, st.get("derived_inputs"))
+                errs = list(errs or [])
+            except Exception as e:  # noqa: BLE001
+                errs = [f"pre-sign check error: {type(e).__name__}: {e}"]
+        if not errs and auto_policy:
+            try:
+                sig0 = SO.check_signable(stage, mode)
+                if not sig0.get("ok"):
+                    errs.append(f"amended spec is not signable by {mode}: {sig0.get('error') or sig0.get('status')}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"signability error: {type(e).__name__}: {e}")
+        return {
+            "ok": not errs,
+            "problems": [str(x)[:350] for x in errs[:20]],
+            "changes": changes[:20],
+            "engine_carryover": (eng_carryover or {}).get("mode") if isinstance(eng_carryover, dict) else None,
+        }
+
+
 def finish(child: str, log=print) -> dict:
     """A kept child whose sign check failed: the check and commands redone, and the run state written once it would sign."""
     from lib.safe_io import read_nofollow, write_nofollow
@@ -1355,6 +1458,23 @@ def _self_test() -> int:
            and cst_acq["tries"]["acquire_wanted"] == ["burden"],
            f"AP5 allow_reacquire unlocks append-only ACQUIRE in child ratchet ({cst_acq['state']}, {cst_acq.get('acquired')})")
         shutil.rmtree(rec_acq["child"])
+        # AP6: dry_run_amend validates good & bad patches in-memory/temp dir without mutating parent
+        dr_ok = dry_run_amend(
+            par,
+            patch={"id": "dr_ok", "reason": "test dry run",
+                   "spec": [{"set": "constraints.envelope_usd", "value": 9300}]},
+            signoff="lead", auto_policy=True,
+        )
+        dr_bad = dry_run_amend(
+            par,
+            patch={"id": "dr_bad", "reason": "bad emulator switch",
+                   "spec": [{"set": "calibration.method", "value": "emulator_inversion"}]},
+            signoff="lead", auto_policy=True,
+        )
+        ok(dr_ok.get("ok") is True and not dr_ok.get("problems")
+           and dr_bad.get("ok") is False and bool(dr_bad.get("problems"))
+           and not os.path.exists(par + ".amend2"),
+           f"AP6 dry_run_amend validates clean/invalid patches without mutating parent (ok={dr_ok}, bad={dr_bad})")
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1

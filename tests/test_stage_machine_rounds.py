@@ -2521,6 +2521,34 @@ def _self_test() -> int:
             st_out = m_bg.run(max_steps=5)
             ok(st_out == "paused:awaiting_budget" and os.path.isfile(os.path.join(d_bg, "report.md")),
                f"W10_3 budget-paused lead run renders pending report.md from write-up reserve ({st_out}, has_rep={os.path.isfile(os.path.join(d_bg, 'report.md'))})")
+
+            # PR1_1: unified single critic (critics_list=("critique-domain",)) runs 1 critic only and completes cleanly
+            d_uc, T_uc, st_uc = new_run("pr1_unified_critic", {"critics_list": ["critique-domain"]}, signoff="lead")
+            s_uc = Machine(d_uc, T_uc, st_uc, backend=fast_toy, log=lambda *_: None, cross_engine_check=False).run()
+            ok(s_uc == "completed" and "critique:critique-domain:1" in T_uc.calls
+               and not any("critique-redteam" in c for c in T_uc.calls),
+               f"PR1_1 unified critic runs only critique-domain and completes cleanly ({s_uc}, {T_uc.calls})")
+
+            # PR1_2: sign_spec_is_local=True signs at SIGN even with remaining budget < $0.50 floor
+            d_sl, T_sl, st_sl = new_run("pr1_local_sign", {"sign_spec_is_local": True}, signoff="lead", budget=15.0)
+            m_sl = Machine(d_sl, T_sl, st_sl, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
+            for _ in range(10):
+                if m_sl.st.state == "SIGN":
+                    break
+                m_sl.step()
+            m_sl.st.spent_usd = round(15.0 - _wr(15.0) - 0.15, 4)
+            save_state(d_sl, m_sl.st)
+            nxt_sl = m_sl.h_SIGN()
+            ok(nxt_sl == "ENGINE_CHOICE" and "sign_spec" not in T_sl.calls,
+               f"PR1_2 sign_spec_is_local signs directly without AwaitingBudget or task call ({nxt_sl}, {T_sl.calls})")
+
+            # PR1_3: _render_owner_draft_if_needed uses write mode 'owner_draft' (no 'Status: not accepted' header)
+            rep_bg = open(os.path.join(d_bg, "report.md")).read()
+            ok("write:owner_draft" in T_bg.calls and "write:not_accepted" not in T_bg.calls
+               and "Owner decisions pending before final gate" in rep_bg
+               and "Status: not accepted by the final gate" not in rep_bg
+               and "not yet decided by the final gate" in rep_bg,
+               f"PR1_3 owner draft uses write_mode='owner_draft' with pending status and clean header ({T_bg.calls[-4:]})")
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"W10 guards: {type(e).__name__}: {e}")

@@ -765,7 +765,7 @@ def _main_v2_run(args, ident: dict, run_path: str, question: str) -> int:
         engine_unsandboxed=engine_un,
         engine_build_usd=getattr(args, "engine_build_usd", None),
         acquire="auto" if getattr(args, "acquire", False) else "off",
-        threads=getattr(args, "threads", "auto")),
+        threads=getattr(args, "threads", "off")),
         run_path)
     print(f"v2 status: {status}", flush=True)
     if status.startswith("paused:"):
@@ -800,8 +800,8 @@ def main() -> int:
     parser.add_argument("--acquire", action="store_true",
                         help="Enable the v2 ACQUIRE state before SPEC to fetch public inputs from the allowlist "
                              "when the question supplies no files (off by default; docs/design/acquire.md).")
-    parser.add_argument("--threads", type=str, default="auto",
-                        help="Parallel research thread mode for ratchet rounds: auto (default), off, or comma-separated "
+    parser.add_argument("--threads", type=str, default="off",
+                        help="Parallel research thread mode for ratchet rounds: off (default), auto, or comma-separated "
                              "thread ids (data_forensics,literature_evidence,model_calibration,economics_frontier,redteam_alt_structure).")
     parser.add_argument("--methods-critic", action="store_true",
                         help="Accepted for existing launch configs; unused by v2 (it added critique-methods to v1's STAGE 6).")
