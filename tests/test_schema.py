@@ -1127,6 +1127,23 @@ def _self_test_derived(ok) -> None:
            and attribute_notes({"method": "posterior", "attribute": "c"}, b) == []
            and attribute_notes_markdown([]) == [],
            "AB4 nothing is listed when the attribute is not calibrated or its card gives no limitation")
+        # LOG_SCALE_RANGE: scale: log with native-unit bounds excluding units table values is rejected
+        from toolkit.spec.schema import spec_scale_problems
+        with tempfile.TemporaryDirectory() as d_sc:
+            open(os.path.join(d_sc, "u.csv"), "w").write("uid,scale_x\nu1,1.0\n")
+            base_sc = {
+                "decision_units": {"csv": "u.csv", "id": "uid"},
+                "calibration": {"method": "likelihood", "attribute": "scale_x", "scale": "log", "range": [0.25, 4.0]},
+            }
+            p_bad = spec_scale_problems(Spec(base_sc, d_sc))
+            base_ok_log = copy.deepcopy(base_sc)
+            base_ok_log["calibration"]["range"] = [-1.3863, 1.3863]
+            base_ok_lin = copy.deepcopy(base_sc)
+            base_ok_lin["calibration"]["scale"] = "linear"
+            ok(any("maps via exp(z)" in e for e in p_bad)
+               and not any("maps via exp(z)" in e for e in spec_scale_problems(Spec(base_ok_log, d_sc)))
+               and not any("maps via exp(z)" in e for e in spec_scale_problems(Spec(base_ok_lin, d_sc))),
+               f"SC_LOG_RANGE rejects scale:log native-unit range [0.25,4] excluding u=1.0, accepts log bounds & linear ({p_bad})")
     # DI12: contract.py and the engines' code are unchanged (the fingerprints still match the benchmark stamps).
     from toolkit.engines.contract import code_fingerprint
     for mod, cls, res in (("toolkit.engines.malaria.engine", "MalariaEngine", "toolkit/engines/malaria/benchmarks/results.yaml"),

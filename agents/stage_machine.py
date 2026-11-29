@@ -859,6 +859,7 @@ class Machine(EngineBuildMixin):
                 spec = None
             out += P.derivation_findings(self.run_dir, spec, required=self.st.derived_inputs)
         out += self._geometry_findings()
+        out += self._calibration_fit_findings()
         from toolkit.analysis import cross_check as XC
         out += XC.gate_findings(self.run_dir)
         import built_engine_gate as BEG
@@ -934,10 +935,85 @@ class Machine(EngineBuildMixin):
     def _geometry_findings(self) -> list[dict]:
         """The standing input geometry check (toolkit/spec/geometry.py, docs/design/v2-input-geometry.md): the units'
         coordinates and areas against the declared boundaries, re-run on the current files at every gate."""
-        if not os.path.exists(os.path.join(self.run_dir, AB.SPEC_FILE)):
+        if os.path.exists(os.path.join(self.run_dir, AB.SPEC_FILE)):
+            from toolkit.spec import geometry as GEO
+            return GEO.findings(GEO.run(self.run_dir))
+        return []
+
+    def _calibration_fit_findings(self) -> list[dict]:
+        """Deterministic calibration-quality checks from analysis/calibration_fit.yaml (disease-agnostic)."""
+        cf_p = os.path.join(self.run_dir, "analysis", "calibration_fit.yaml")
+        if not os.path.isfile(cf_p):
             return []
-        from toolkit.spec import geometry as GEO
-        return GEO.findings(GEO.run(self.run_dir))
+        try:
+            import yaml
+            raw = yaml.safe_load(open(cf_p, encoding="utf-8")) or {}
+            doc = raw.get("data") if isinstance(raw, dict) else None
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(doc, dict) or doc.get("method") not in ("likelihood", "posterior"):
+            return []
+        out: list[dict] = []
+        tr = doc.get("train") if isinstance(doc.get("train"), dict) else {}
+        ho = doc.get("holdout") if isinstance(doc.get("holdout"), dict) else {}
+        tr_n = int(tr.get("n_rows") or 0)
+        ho_n = int(ho.get("n_rows") or 0)
+        if 0 < tr_n < 2:
+            out.append({
+                "kind": "calibration_saturated_fit",
+                "severity": "HIGH",
+                "stage": "PLAN",
+                "target_stage": "PLAN",
+                "key": "calibration_fit",
+                "scope_declarable": False,
+                "claim": (f"empirical calibration fits only {tr_n} training target row (0 residual degrees of freedom "
+                          "for validating profile/seasonality/stratum structure); expand calibration.targets.csv to >=2 rows"),
+                "fix_requires": "expand calibration.targets.csv to a multi-period or multi-stratum series (>=2 rows) via spec amendment",
+            })
+        tr_wape = tr.get("wape")
+        if isinstance(tr_wape, (int, float)) and tr_wape > 0.35:
+            out.append({
+                "kind": "calibration_poor_fit",
+                "severity": "HIGH",
+                "stage": "PLAN",
+                "target_stage": "PLAN",
+                "key": "calibration_fit",
+                "scope_declarable": False,
+                "claim": (f"in-sample calibration misfit is severe (train WAPE={tr_wape:.3f} > 0.35, "
+                          f"bias_ratio={tr.get('bias_ratio')}); check calibration.scale, per-capita/group scaling, "
+                          "and baseline dynamics"),
+                "fix_requires": "diagnose calibration.scale, per-capita scaling, and baseline trend/parameters via spec/engine revision",
+            })
+        ho_wape = ho.get("wape")
+        if isinstance(ho_wape, (int, float)) and ho_wape > 0.50:
+            out.append({
+                "kind": "calibration_poor_holdout",
+                "severity": "HIGH",
+                "stage": "PLAN",
+                "target_stage": "PLAN",
+                "key": "calibration_fit",
+                "scope_declarable": False,
+                "claim": (f"out-of-sample holdout misfit is severe (holdout WAPE={ho_wape:.3f} > 0.50, "
+                          f"bias_ratio={ho.get('bias_ratio')}); baseline trajectory fails to generalize"),
+                "fix_requires": "revise baseline dynamics, calibration parameterization, or holdout alignment via spec/engine revision",
+            })
+        tr_r = tr.get("pearson_r")
+        ho_r = ho.get("pearson_r")
+        bad_tr_r = tr_n >= 3 and isinstance(tr_r, (int, float)) and tr_r < 0.0
+        bad_ho_r = ho_n >= 3 and isinstance(ho_r, (int, float)) and ho_r < 0.0
+        if bad_tr_r or bad_ho_r:
+            out.append({
+                "kind": "calibration_wrong_direction",
+                "severity": "HIGH",
+                "stage": "PLAN",
+                "target_stage": "PLAN",
+                "key": "calibration_fit",
+                "scope_declarable": False,
+                "claim": (f"modeled calibration trajectory is negatively correlated with observed empirical series "
+                          f"(train r={tr_r}, holdout r={ho_r}); inspect trend/forcing parameters and baseline dynamics"),
+                "fix_requires": "correct baseline trend direction, calibration.scale, or forcing parameters so modeled trajectory aligns with observed series",
+            })
+        return out
 
     def _geometry_problems(self, rd: str | None = None) -> list[str]:
         """Before SIGN: a HIGH geometry finding not accepted by name in the spec, or a check that failed on its
@@ -1145,6 +1221,15 @@ class Machine(EngineBuildMixin):
                 break
             if (self.st.state, len(self.st.history)) == before:
                 raise RuntimeError(f"state {self.st.state} made no progress")
+        if (self.st.paused == AWAITING_BUDGET and self.st.state != "FINAL"
+                and self.st.signoff == "lead" and _analysis_completed(self.run_dir)
+                and not self._has_draft()):
+            # Spend from WRITEUP_RESERVE_USD to render a claim-verified pending report before pausing
+            try:
+                self._render_owner_draft_if_needed()
+            except AwaitingBudget:
+                pass
+            self.st.paused, self.st.status = AWAITING_BUDGET, None
         if self.st.paused and self.st.paused != AWAITING_BUDGET and self.st.state != "FINAL":   # _task: budget's own
             # the harness benchmark protocol (I1, owner-wait) reads every pause from history, not only the budget one
             self.st.history.append({"at": _now(), "paused": self.st.paused, "state": self.st.state,
@@ -1439,7 +1524,8 @@ class Machine(EngineBuildMixin):
                 prev_prov = ACQ._load_provenance(self.run_dir)
                 prev_acq = {p for p, e in (prev_prov.get("inputs") or {}).items()
                             if isinstance(e, dict) and e.get("origin") == "acquired"}
-                if round_n > 1 and prev_acq:
+                is_followup = round_n > 1 or bool((self.st.acquired or {}).get("append_only"))
+                if is_followup and prev_acq:
                     self.st.acquired.update(status="promoted", rounds=round_n)
                     self.st.tries.pop("acquire_wanted", None)
                     self.st.tries.pop("acquire_notes", None)
@@ -1474,7 +1560,8 @@ class Machine(EngineBuildMixin):
                 prev_prov = ACQ._load_provenance(self.run_dir)
                 prev_acq = {p for p, e in (prev_prov.get("inputs") or {}).items()
                             if isinstance(e, dict) and e.get("origin") == "acquired"}
-                if round_n > 1 and prev_acq:
+                is_followup = round_n > 1 or bool((self.st.acquired or {}).get("append_only"))
+                if is_followup and prev_acq:
                     self.st.acquired.update(status="promoted", rounds=round_n)
                     self.st.tries.pop("acquire_wanted", None)
                     self.st.tries.pop("acquire_notes", None)
@@ -1522,7 +1609,8 @@ class Machine(EngineBuildMixin):
         self.st.tries.pop("acquire_attempt", None)
         # 5. Exit
         if not newly_promoted:
-            if round_n > 1 and after_acq:
+            is_followup = round_n > 1 or bool((self.st.acquired or {}).get("append_only"))
+            if is_followup and after_acq:
                 self.st.acquired["status"] = "promoted"
                 self.st.tries.pop("acquire_wanted", None)
                 self.st.tries.pop("acquire_notes", None)
@@ -3684,6 +3772,30 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
                 root_dir=root_dir,
             )
+        parent_has_report = os.path.isfile(os.path.join(run_dir, "report.md"))
+        child_has_report = os.path.isfile(os.path.join(child_dir, "report.md"))
+        if _analysis_completed(run_dir) and parent_has_report and not child_has_report:
+            cst_r = load_state(child_dir)
+            if cst_r is not None and signoff == "lead" and _analysis_completed(child_dir):
+                try:
+                    m_ch = Machine(child_dir, tasks.for_run_dir(child_dir), cst_r, backend=backend, log=log,
+                                   cross_engine_check=cross_engine_check, amend_depth=_depth + 1,
+                                   max_ratchet_rounds=max_ratchet_rounds, threads=threads)
+                    prev_cp = m_ch.st.paused
+                    m_ch._render_owner_draft_if_needed()
+                    m_ch.st.paused = prev_cp
+                    save_state(child_dir, m_ch.st)
+                except Exception:  # noqa: BLE001
+                    pass
+                child_has_report = os.path.isfile(os.path.join(child_dir, "report.md"))
+            if not child_has_report:
+                log(f"[machine] ratchet child {os.path.basename(child_dir)} lacks report.md ({child_status}); "
+                    f"keeping sealed parent report in {run_dir}")
+                return _revert_aborted_amendment(
+                    run_dir, child_dir, child_status, tasks=tasks, backend=backend,
+                    log=log, cross_engine_check=cross_engine_check, amend_depth=_depth,
+                    root_dir=root_dir,
+                )
         _commit_promoted_amendment(
             run_dir, child_dir, root_dir, amendment_id=child_aid, child_status=child_status,
             tasks=tasks, backend=backend, log=log, cross_engine_check=cross_engine_check,
