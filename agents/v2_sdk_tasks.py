@@ -50,6 +50,7 @@ HARNESS_FILES = ("run_state.json", "findings.jsonl", "impact_ledger.jsonl", "met
                  "report.md", "allocation_optimized.csv", "data/inputs_provenance.json", "declared_findings.yaml",
                  "data/derivations_record.json",
                  "data/input_checks.json",
+                 "data_forensics.json",
                  "ratchet_manifest.json",
                  "research/tickets.jsonl",
                  "research/synthesis_packet.json")
@@ -162,7 +163,11 @@ ensure declared defaults are numerically consistent with every declared trial ba
 In `engine.build.mechanisms`, state unambiguously what each declared `outputs.per_capita` output equals on
 every declared `age_groups` entry and how `horizon.window` length (`stop - start`) is applied, so an
 independent A11 reference implementation agrees on every `(output, age_group)` cell. Quote ISO `decision_date` values (e.g. `"2026-01-01"`) or write an integer year. The harness has copied the question's input files into data/inputs/ (same
-relative paths; their sha256 in data/inputs_provenance.json): read them. You write code, never
+relative paths; their sha256 in data/inputs_provenance.json) and written a zero-prose empirical profile in
+`data_forensics.json` (if present): read `data_forensics.json` first to inspect row counts, truncation alerts,
+missingness, period spans/gaps, empirical overdispersion, sparse `<5` strata, cross-table unit-ID join mismatches,
+and panel/calibration diagnostics, and reconcile any data contradictions or join mismatches explicitly in
+`data/derive/*.py` and `data/README.md`. You write code, never
 tables. For each file the spec reads that is not a staged input (the units table, calibration
 targets, cost tables), write one script under data/derive/ and declare it in data/derivations.yaml
 (id, script, inputs, outputs, columns). The harness runs it as `python <script> --inputs <paths>
@@ -306,8 +311,8 @@ Output: {out} = {{"verdict": "PASS" | "REVISE", "findings": [{{"id": "SR-001", "
     "draft_amendment": COMMON + """
 
 Task: bounded post-analysis spec amendment. Read `{out_in}` (the open blocking findings, calibration refusal
-diagnostics if any, and parent headline/calibration summary), `decision_spec.yaml`, `evidence_dossier.yaml`
-(if present), `results.md` (if present), `analysis/calibration_fit.csv` (if present), `analysis/trial_benchmarks.yaml`
+diagnostics if any, and parent headline/calibration summary), `decision_spec.yaml`, `data_forensics.json` (if present),
+`evidence_dossier.yaml` (if present), `results.md` (if present), `analysis/calibration_fit.csv` (if present), `analysis/trial_benchmarks.yaml`
 (if present), `critique_domain.yaml`, `critique_redteam.yaml`, and `evidence/acquired_manifest.json` (if present).
 Your job is to produce a minimal, surgical, machine-readable amendment patch for `toolkit/spec/amend.py` that fixes
 the genuine scientific, calibration, comparator, cost, or sensitivity flaws uncovered after analysis ran, so the
@@ -502,11 +507,11 @@ Output: {out} = {{"ok": true, "changed": "<one line>"}}.""",
 
 Task: write manuscript.md ({mode}). Read results.md and the analysis artifacts in analysis/
 (manifest.json lists them; include cross_check.yaml if present to discuss multi-model structural agreement or divergence),
-engine_choice.json, decision_spec.yaml, evidence_dossier.yaml, evidence/acquired_manifest.json, data/README.md,
-and scope_declaration.yaml / scope_signoff_request.json if present. Write a complete, decision-ready
-technical report covering: executive summary & policy recommendation, empirical data forensics & source
-reconciliation (explicitly diagnosing any contradictions or adjustments documented in data/README.md and
-evidence_dossier.yaml), model structure & mechanisms, quantitative results & uncertainty/sensitivity drivers,
+engine_choice.json, decision_spec.yaml, evidence_dossier.yaml, evidence/acquired_manifest.json, data_forensics.json
+(if present), data/README.md, and scope_declaration.yaml / scope_signoff_request.json if present. Write a complete,
+decision-ready technical report covering: executive summary & policy recommendation, empirical data forensics & source
+reconciliation (explicitly diagnosing any truncation, missingness, overdispersion, join mismatches, contradictions, or
+adjustments documented in data_forensics.json, data/README.md, and evidence_dossier.yaml), model structure & mechanisms, quantitative results & uncertainty/sensitivity drivers,
 explicit limitations & scope declarations, and verified bibliography citations. Cite the primary empirical
 datasets and published studies from evidence_dossier.yaml and evidence/acquired_manifest.json explicitly in
 prose (author, year, and DOI/PMID/URL where recorded) so every cited evidence stream is traceable. Write every
@@ -1271,6 +1276,18 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
         probs = [f"validation error: {type(e).__name__}: {e}"]
     capped = [p[:400] for p in probs[:40]]
     advisory: list[dict] = []
+    forensics_warnings: list[dict] = []
+    try:
+        import data_forensics as _DF
+        st_cur = SM.load_state(run_dir)
+        df_doc = _DF.profile_run(run_dir, unsandboxed=bool(getattr(st_cur, "derive_unsandboxed", False)))
+        forensics_warnings = [
+            {k: w.get(k) for k in ("code", "severity", "file", "column", "detail") if w.get(k) is not None}
+            for w in (df_doc.get("warnings") or [])
+            if isinstance(w, dict) and w.get("severity") in ("HIGH", "MEDIUM")
+        ][:8]
+    except Exception:  # noqa: BLE001 -- advisory forensics refresh never breaks spec validation
+        forensics_warnings = []
     if not probs:
         try:
             import yaml
@@ -1290,6 +1307,7 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
         "truncated": len(probs) > len(capped),
         "remaining_calls": MAX_SPEC_VALIDATE_CALLS - calls["n"],
         **({"advisory_critique": advisory} if advisory else {}),
+        **({"forensics_warnings": forensics_warnings} if forensics_warnings else {}),
     }
     while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
         capped.pop()

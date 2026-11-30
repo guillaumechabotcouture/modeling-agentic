@@ -2549,6 +2549,45 @@ def _self_test() -> int:
                and "Status: not accepted by the final gate" not in rep_bg
                and "not yet decided by the final gate" in rep_bg,
                f"PR1_3 owner draft uses write_mode='owner_draft' with pending status and clean header ({T_bg.calls[-4:]})")
+
+            # PR3_DF1 & PR3_DF2: data_forensics.json is harness-owned, runs before draft_spec, and bounces once on API truncation
+            from agents import acquire as _ACQ, v2_sdk_tasks as _SDK
+            from lib import safe_io as _SIO
+            d_df, T_df, st_df = new_run("pr3_df_trunc", {}, signoff="lead")
+            st_df.acquire = "auto"
+            st_df.acquired = {"status": "promoted", "rounds": 1}
+            st_df.state = "SPEC"
+            save_state(d_df, st_df)
+            rows_5k = ("unit_id,year,cases\n" + "".join(f"U{i % 10},{2019 + (i % 4)},{i + 1}\n" for i in range(5000))).encode("utf-8")
+            fid_5k = "f" * 64
+            acq_5k = f"{_ACQ.ACQUIRED_ROOT}/svc_t/{fid_5k}.csv"
+            sha_5k = hashlib.sha256(rows_5k).hexdigest()
+            _SIO.write_nofollow(d_df, acq_5k, rows_5k, atomic=True)
+            _SIO.chmod_nofollow(d_df, acq_5k, 0o444)
+            v5k = _ACQ.build_schema_view(rows_5k, "text/csv", fid_5k, "svc_t", "rows")
+            _SIO.write_nofollow(d_df, f"{_ACQ.VIEWS_ROOT}/{fid_5k}.schema.json", json.dumps(v5k, indent=1, sort_keys=True).encode("utf-8"), atomic=True)
+            prov_df = _ACQ._load_provenance(d_df)
+            prov_df["inputs"][acq_5k] = {
+                "origin": "acquired", "sha256": sha_5k, "bytes": len(rows_5k), "content_type": "text/csv",
+                "url": "https://example.org/rows", "retrieved_at": "2026-11-29T00:00:00+00:00", "http": {"status": 200},
+                "source_id": "svc_t", "endpoint": "rows", "allowlist_version": 1, "allowlist_sha256": "0" * 64,
+                "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/t", "redistribution": "allowed"},
+                "query": {"tool": "fetch", "params": {}, "found_by": None}, "wanted": ["burden"], "request_digest": fid_5k,
+            }
+            _ACQ._write_manifest_and_digest(d_df, prov_df, {"allowlist_version": 1, "allowlist_sha256": "0" * 64, "fetches": {}}, [])
+            m_df = Machine(d_df, T_df, st_df, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
+            nxt_df1 = m_df.h_SPEC()
+            has_df = os.path.isfile(os.path.join(d_df, "data_forensics.json"))
+            df_notes = list(m_df.st.tries.get("acquire_notes") or [])
+            calls_after_bounce = list(T_df.calls)
+            m_df.st.state = "SPEC"
+            nxt_df2 = m_df.h_SPEC()
+            ok("data_forensics.json" in _SDK.HARNESS_FILES and has_df,
+               f"PR3_DF1 data_forensics.json is in HARNESS_FILES and written automatically at SPEC ({has_df})")
+            ok(nxt_df1 == "ACQUIRE" and "draft_spec" not in calls_after_bounce
+               and any("5000 rows" in n for n in df_notes)
+               and nxt_df2 != "ACQUIRE" and "draft_spec" in T_df.calls,
+               f"PR3_DF2 truncated 5000-row acquired table bounces once to ACQUIRE before draft_spec without looping ({nxt_df1}->{nxt_df2}, notes={df_notes})")
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"W10 guards: {type(e).__name__}: {e}")
