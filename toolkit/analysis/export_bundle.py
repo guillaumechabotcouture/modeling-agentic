@@ -117,11 +117,19 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
             raise ValueError(f"export_bundle: admitted built engine failed verification: {'; '.join(probs[:3])}")
         vfiles = dict(info.get("verified_files") or {})
         adm = info.get("adm") or {}
+        b_decl = (spec_raw.get("engine") or {}).get("build") or {}
+        b_req = (b_decl.get("request") or {}) if isinstance(b_decl, Mapping) else {}
+        cfg_map = b_req.get("configs") if isinstance(b_req, Mapping) else {}
+        default_cfg = dict((cfg_map or {}).get("default") or {}) if isinstance(cfg_map, Mapping) else {}
         eng_cfg = dict((spec_raw.get("engine") or {}).get("config") or {})
+        if default_cfg and not eng_cfg:
+            eng_cfg = default_cfg
+        build_kind = str(adm.get("kind") or (b_decl.get("kind") if isinstance(b_decl, Mapping) else None) or "closed_form")
         meta = {
             "kind": "built",
+            "build_kind": build_kind,
             "module": "engine",
-            "class_name": str(adm.get("class_name") or (spec_raw.get("engine") or {}).get("class") or ""),
+            "class_name": str(adm.get("class_name") or (spec_raw.get("engine") or {}).get("class") or "Model"),
             "snapshot_sha256": info.get("snapshot_sha256"),
             "config": eng_cfg,
         }
@@ -136,7 +144,14 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
     files: dict[str, bytes] = {}
     base_py = os.path.basename(src_file)
     with open(src_file, "rb") as f:
-        files[base_py] = f.read()
+        src_bytes = f.read()
+    files[base_py] = src_bytes
+    # Include toolkit/engines/hooks.py when a shipped engine (e.g. renewal) imports it
+    if b"toolkit.engines.hooks" in src_bytes or b"hooks" in src_bytes:
+        hooks_src = os.path.join(ROOT, "toolkit", "engines", "hooks.py")
+        if os.path.isfile(hooks_src):
+            with open(hooks_src, "rb") as f:
+                files["hooks.py"] = f.read()
     # Include sibling YAML card/priors if present in the same engine folder
     for sib in ("card.yaml", "priors.yaml", "decision_inputs.yaml"):
         sp = os.path.join(src_dir, sib)
@@ -181,12 +196,11 @@ import sys
 import types
 from typing import Any, Mapping
 
-import yaml
-
 
 # --------------------------------------------------------------------------- Contract shim & engine loader
 def _install_contract_shim(engine_dir: str) -> Any:
-    """Register `./engine/contract.py` as `toolkit.engines.contract` so the engine imports standalone."""
+    """Register `./engine/contract.py` (and optional `./engine/hooks.py`) under `toolkit.engines.*`
+    so the exported engine imports completely standalone."""
     if engine_dir not in sys.path:
         sys.path.insert(0, engine_dir)
     import contract as local_contract  # noqa: PLC0415
@@ -196,7 +210,57 @@ def _install_contract_shim(engine_dir: str) -> Any:
     tk_mod.engines = eng_pkg
     eng_pkg.contract = local_contract
     sys.modules["toolkit.engines.contract"] = local_contract
+    if os.path.isfile(os.path.join(engine_dir, "hooks.py")):
+        import hooks as local_hooks  # noqa: PLC0415
+        eng_pkg.hooks = local_hooks
+        sys.modules["toolkit.engines.hooks"] = local_hooks
     return local_contract
+
+
+class _BuiltModelAdapter:
+    """Thin standalone wrapper adapting an agent-built `Model` (`evaluate` or `build_sim`+`read_outcomes`)
+    to the standard `Engine.run(params, unit, package, horizon, seed)` contract."""
+
+    def __init__(self, model: Any, build_kind: str, contract: Any):
+        self._model = model
+        self._build_kind = build_kind
+        self._contract = contract
+        self._card = model.describe()
+
+    def describe(self):
+        return self._card
+
+    def parameters(self):
+        return self._model.parameters()
+
+    def _age_shares(self, unit: Any) -> dict[str, float]:
+        groups = [str(g) for g in (self._card.age_groups or ())]
+        if not groups:
+            return {"all": 1.0}
+        raw_ap = (unit.attributes or {}).get("age_pop") if isinstance(unit.attributes, Mapping) else None
+        if isinstance(raw_ap, Mapping):
+            vals = {g: float(raw_ap.get(g, 0.0)) for g in groups}
+            tot = sum(vals.values())
+            if tot > 0.0 and math.isfinite(tot):
+                return {g: v / tot for g, v in vals.items()}
+        u_sh = 1.0 / len(groups)
+        return {g: u_sh for g in groups}
+
+    def run(self, params: Mapping[str, Any], unit: Any, package: Any, horizon: Any, seed: int = 1):
+        resolved = self._contract.resolve_params(self._model, params)
+        if self._build_kind == "starsim_module" or (
+            hasattr(self._model, "build_sim") and hasattr(self._model, "read_outcomes")
+            and not hasattr(self._model, "evaluate")
+        ):
+            sim = self._model.build_sim(resolved, unit, package, horizon)
+            sim.pars.rand_seed = int(seed)
+            sim.run()
+            out = self._model.read_outcomes(sim, unit, package, horizon)
+        else:
+            out = self._model.evaluate(resolved, unit, package, horizon)
+        meta = dict(out.meta or {})
+        meta.setdefault("age_shares", self._age_shares(unit))
+        return self._contract.Outcomes(out.per_capita, out.windows, out.cost_drivers, meta)
 
 
 def load_engine(bundle_dir: str, state: Mapping[str, Any]):
@@ -208,23 +272,34 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
     import __ENGINE_MOD__ as mod  # noqa: PLC0415
     cls = getattr(mod, cls_name, None) if cls_name else None
     if cls is None:
-        # Auto-discover the Engine subclass inside the module
+        # Auto-discover standard Engine (`run`) or agent-built Model (`evaluate` / `build_sim`)
         for _nm, obj in vars(mod).items():
-            if isinstance(obj, type) and all(hasattr(obj, m) for m in ("describe", "parameters", "run")):
-                if obj is not contract.Engine:
-                    cls = obj
-                    break
+            if not isinstance(obj, type) or obj is contract.Engine:
+                continue
+            if all(hasattr(obj, m) for m in ("describe", "parameters", "run")):
+                cls = obj
+                break
+            if all(hasattr(obj, m) for m in ("describe", "parameters", "evaluate")):
+                cls = obj
+                break
+            if all(hasattr(obj, m) for m in ("describe", "parameters", "build_sim", "read_outcomes")):
+                cls = obj
+                break
     if cls is None:
-        raise RuntimeError("Could not locate Engine class in ./engine/__ENGINE_MOD__.py")
+        raise RuntimeError("Could not locate Engine/Model class in ./engine/__ENGINE_MOD__.py")
     cfg = dict(eng_info.get("config") or {})
     sig = inspect.signature(cls.__init__)
     params = [p for p in sig.parameters.values() if p.name != "self"]
     if not params:
-        return cls()
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return cls(**cfg)
-    kw = {k: v for k, v in cfg.items() if k in sig.parameters}
-    return cls(**kw)'''.replace("__ENGINE_MOD__", engine_module)) + '''
+        inst = cls()
+    elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        inst = cls(**cfg)
+    else:
+        kw = {k: v for k, v in cfg.items() if k in sig.parameters}
+        inst = cls(**kw)
+    if not callable(getattr(inst, "run", None)):
+        return _BuiltModelAdapter(inst, str(eng_info.get("build_kind") or "closed_form"), contract)
+    return inst'''.replace("__ENGINE_MOD__", engine_module)) + '''
 
 
 # --------------------------------------------------------------------------- Discounting & YLL (Murray 1994)
@@ -396,8 +471,9 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
         float(hz_cfg["start"]),
         float(hz_cfg["stop"]),
         (float(hz_cfg["window"][0]), float(hz_cfg["window"][1])),
-        {},
+        {str(k): list(v) for k, v in (hz_cfg.get("windows") or {}).items()},
     )
+    direct_seed = int(state.get("direct_seed", 1))
     pops = state["populations"]
     attr_map = state.get("engine_attributes") or {}
     cost_outputs = state.get("cost_outputs") or {}
@@ -415,7 +491,7 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
         yg_u: dict[str, dict[str, dict[str, float]]] = {}
         cost_u: dict[str, dict[str, float]] = {}
         for pname, pdict in packages.items():
-            res = eng.run(theta0, uspec, contract.Package(pname, dict(pdict)), hz, 0)
+            res = eng.run(theta0, uspec, contract.Package(pname, dict(pdict)), hz, direct_seed)
             gs = _group_sizes(res.meta, pops, row)
             tot_pop = sum(gs.values())
             y_u[pname] = {}
@@ -426,7 +502,8 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
                     yg_u[pname][oc] = by_g
                     y_u[pname][oc] = sum(by_g.values())
             cost_u[pname] = {}
-            for cname, drv in cost_outputs.items():
+            for cname, drv_raw in cost_outputs.items():
+                drv = str(drv_raw["cost_driver"]) if isinstance(drv_raw, Mapping) and "cost_driver" in drv_raw else str(drv_raw)
                 if drv in res.cost_drivers:
                     cost_u[pname][cname] = float(res.cost_drivers[drv]) * tot_pop
         out_by_unit[uid] = {"y": y_u, "y_group": yg_u, "cost": cost_u, "row": row}
@@ -552,23 +629,47 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) -> dict[str, Any]:
-    """Verify manifest SHA-256 digests and re-compute deterministic engine/CEA totals offline."""
-    bdir = os.path.abspath(bundle_dir)
+def _verify_manifest_digests(bdir: str) -> tuple[int, list[str]]:
+    """Verify canonical in-bundle paths, symlink refusal, required files, and SHA-256 digests
+    BEFORE executing any engine code."""
     mismatches: list[str] = []
     n_checks = 0
-
     manifest_p = os.path.join(bdir, "manifest.json")
-    if not os.path.isfile(manifest_p):
-        return {"ok": False, "n_checks": 0, "mismatches": ["missing manifest.json"]}
+    if os.path.islink(manifest_p) or not os.path.isfile(manifest_p):
+        return 0, ["missing or symlinked manifest.json"]
     manifest = json.load(open(manifest_p, encoding="utf-8"))
-    for rel, exp_sha in sorted((manifest.get("files") or {}).items()):
-        fp = os.path.join(bdir, rel)
+    files_map = manifest.get("files") if isinstance(manifest.get("files"), Mapping) else {}
+    for req_rel in ("model_math.py", "reproduce.py", "parameters/frozen_state.json", "engine/contract.py"):
+        if req_rel not in files_map:
+            mismatches.append(f"manifest missing required entry: {req_rel}")
+    bdir_real = os.path.realpath(bdir)
+    for rel, exp_sha in sorted(files_map.items()):
         n_checks += 1
+        rel_s = str(rel)
+        if os.path.isabs(rel_s) or ".." in rel_s.replace("\\\\", "/").split("/"):
+            mismatches.append(f"unsafe manifest path: {rel_s}")
+            continue
+        fp = os.path.join(bdir, rel_s)
+        if os.path.islink(fp):
+            mismatches.append(f"symlink refused: {rel_s}")
+            continue
         if not os.path.isfile(fp):
-            mismatches.append(f"missing file: {rel}")
-        elif _sha256_file(fp) != exp_sha:
-            mismatches.append(f"sha256 mismatch: {rel}")
+            mismatches.append(f"missing file: {rel_s}")
+            continue
+        if not os.path.realpath(fp).startswith(bdir_real + os.sep):
+            mismatches.append(f"path escapes bundle root: {rel_s}")
+            continue
+        if _sha256_file(fp) != exp_sha:
+            mismatches.append(f"sha256 mismatch: {rel_s}")
+    return n_checks, mismatches
+
+
+def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) -> dict[str, Any]:
+    """Verify manifest SHA-256 digests BEFORE loading/running engine code, then check numerical parity."""
+    bdir = os.path.abspath(bundle_dir)
+    n_checks, mismatches = _verify_manifest_digests(bdir)
+    if mismatches:
+        return {"ok": False, "n_checks": n_checks, "mismatches": mismatches, "computed_cea": {}}
 
     state = json.load(open(os.path.join(bdir, "parameters", "frozen_state.json"), encoding="utf-8"))
     out_u = evaluate_point(bdir, state)
@@ -587,7 +688,7 @@ def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) ->
                 _close(f"cea.{p}.{s}.cost", computed_cea[p][s]["cost"], float(vals["cost"]))
                 _close(f"cea.{p}.{s}.health", computed_cea[p][s]["health"], float(vals["health"]))
 
-    if state.get("expected_point_comparator"):
+    if state.get("expected_point_comparator") and not state.get("burden_anchored"):
         comp = str(state.get("comparator") or "none")
         for oc, exp_v in state["expected_point_comparator"].items():
             got_v = sum(float(u["y"][comp][oc]) for u in out_u.values() if comp in u["y"] and oc in u["y"][comp])
@@ -603,7 +704,8 @@ def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) ->
 
 
 def _reproduce_source() -> str:
-    """Standalone CLI for verifying the exported `model_bundle/` with `PYTHONPATH=""`."""
+    """Standalone CLI for verifying the exported `model_bundle/` with `PYTHONPATH=""`.
+    Verifies manifest paths & SHA-256 digests BEFORE importing `model_math.py` or engine code."""
     return '''#!/usr/bin/env python3
 """Offline standalone verification CLI for `model_bundle/`.
 
@@ -614,15 +716,54 @@ Run completely offline with zero external harness dependencies:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 
 BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
-if BUNDLE_DIR not in sys.path:
-    sys.path.insert(0, BUNDLE_DIR)
 
-import model_math  # noqa: E402
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pre_import_verify(bdir: str) -> tuple[int, list[str]]:
+    """Fail closed on any missing, symlinked, escaping, or tampered bundle file BEFORE importing code."""
+    mismatches: list[str] = []
+    n_checks = 0
+    manifest_p = os.path.join(bdir, "manifest.json")
+    if os.path.islink(manifest_p) or not os.path.isfile(manifest_p):
+        return 0, ["missing or symlinked manifest.json"]
+    manifest = json.load(open(manifest_p, encoding="utf-8"))
+    files_map = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    for req_rel in ("model_math.py", "reproduce.py", "parameters/frozen_state.json", "engine/contract.py"):
+        if req_rel not in files_map:
+            mismatches.append(f"manifest missing required entry: {req_rel}")
+    bdir_real = os.path.realpath(bdir)
+    for rel, exp_sha in sorted(files_map.items()):
+        n_checks += 1
+        rel_s = str(rel)
+        if os.path.isabs(rel_s) or ".." in rel_s.replace("\\\\", "/").split("/"):
+            mismatches.append(f"unsafe manifest path: {rel_s}")
+            continue
+        fp = os.path.join(bdir, rel_s)
+        if os.path.islink(fp):
+            mismatches.append(f"symlink refused: {rel_s}")
+            continue
+        if not os.path.isfile(fp):
+            mismatches.append(f"missing file: {rel_s}")
+            continue
+        if not os.path.realpath(fp).startswith(bdir_real + os.sep):
+            mismatches.append(f"path escapes bundle root: {rel_s}")
+            continue
+        if _sha256_file(fp) != exp_sha:
+            mismatches.append(f"sha256 mismatch: {rel_s}")
+    return n_checks, mismatches
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -632,7 +773,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rtol", type=float, default=1e-4, help="Relative numerical tolerance")
     args = ap.parse_args(argv)
 
-    res = model_math.verify_bundle(BUNDLE_DIR, rtol=args.rtol)
+    n_pre, pre_bad = _pre_import_verify(BUNDLE_DIR)
+    if pre_bad:
+        res = {"ok": False, "n_checks": n_pre, "mismatches": pre_bad, "computed_cea": {}}
+    else:
+        if BUNDLE_DIR not in sys.path:
+            sys.path.insert(0, BUNDLE_DIR)
+        import model_math  # noqa: PLC0415
+        res = model_math.verify_bundle(BUNDLE_DIR, rtol=args.rtol)
+
     if args.json:
         print(json.dumps(res, indent=2, default=str))
     else:
@@ -722,22 +871,51 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         if isinstance(lt_s, str) and lt_s.strip():
             lt_rel = os.path.normpath(lt_s).replace(os.sep, "/")
 
+    cal_scale = cal_cfg.get("scale")
+    if cal_scale not in ("log", "linear"):
+        try:
+            cal_scale = schema.resolved_scale(spec)
+        except Exception:  # noqa: BLE001
+            cal_scale = "linear"
+    raw_cost_outs = (spec_raw.get("analysis") or {}).get("cost_outputs") or {}
+    norm_cost_outs: dict[str, str] = {}
+    if isinstance(raw_cost_outs, Mapping):
+        for cname, drv_raw in raw_cost_outs.items():
+            if isinstance(drv_raw, Mapping) and drv_raw.get("cost_driver"):
+                norm_cost_outs[str(cname)] = str(drv_raw["cost_driver"])
+            elif isinstance(drv_raw, str) and drv_raw.strip():
+                norm_cost_outs[str(cname)] = drv_raw.strip()
+    hz_windows: dict[str, list[float]] = {}
+    try:
+        sp_hz = spec.horizon()
+        hz_windows = {str(k): [float(v[0]), float(v[1])] for k, v in (sp_hz.windows or {}).items()}
+    except Exception:  # noqa: BLE001
+        hz_windows = {}
+    burden_art_full = _read_yaml_rel(run_dir, "analysis/burden_anchor.yaml") or {}
+    burden_art = burden_art_full.get("data") if isinstance(burden_art_full.get("data"), dict) else burden_art_full
+    burden_anchored = bool(isinstance(burden_art, Mapping) and (burden_art.get("rows") or burden_art.get("anchored")))
+    exp_pt_comp = None
+    if isinstance(pt_art, dict):
+        exp_pt_comp = pt_art.get("comparator_total") or pt_art.get("comparator")
+    direct_seed = int(((spec_raw.get("analysis") or {}).get("direct") or {}).get("seed", 1))
+
     frozen_state: dict[str, Any] = {
         "schema": "model_bundle_state/1",
         "engine": eng_meta,
         "theta0": theta0,
         "z0": z0,
+        "direct_seed": direct_seed,
         "calibration_method": cal_art.get("method") or cal_cfg.get("method") or "none",
         "calibration_attribute": cal_cfg.get("attribute"),
-        "calibration_scale": cal_cfg.get("scale") or "linear",
+        "calibration_scale": cal_scale,
         "units_csv_rel": os.path.normpath(str(du["csv"])).replace(os.sep, "/"),
         "uid_col": str(du["id"]),
         "populations": du["populations"],
         "engine_attributes": du.get("engine_attributes") or {},
-        "horizon": {"start": float(hz["start"]), "stop": float(hz["stop"]), "window": win},
+        "horizon": {"start": float(hz["start"]), "stop": float(hz["stop"]), "window": win, "windows": hz_windows},
         "packages": packages_eng,
         "package_components": package_components,
-        "cost_outputs": (spec_raw.get("analysis") or {}).get("cost_outputs") or {},
+        "cost_outputs": norm_cost_outs,
         "outcomes": list(spec.outcomes()),
         "comparator": str((spec_raw.get("comparator") or {}).get("package") or "none"),
         "options": {
@@ -749,12 +927,36 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         "cost_effectiveness": ce_cfg if isinstance(ce_cfg, dict) else None,
         "life_table_rel": lt_rel,
         "expected_cea": expected_cea or None,
-        "expected_point_comparator": (pt_art.get("comparator") if isinstance(pt_art, dict) else None),
+        "expected_point_comparator": exp_pt_comp,
+        "burden_anchored": burden_anchored,
         "uncertainty_summary": (
             {k: uq_art.get(k) for k in ("draws", "seed", "label", "covers", "excludes") if k in uq_art}
             if isinstance(uq_art, dict) else None
         ),
     }
+
+    # Remove any prior files under model_bundle/ via safe_io (refusing symlinks) so stale engine/input files
+    # never survive rebuilds, without calling unreviewed shutil.rmtree.
+    def _purge_files_nofollow(rel_dir: str) -> None:
+        try:
+            names = sio.listdir_nofollow(run_dir, rel_dir)
+        except FileNotFoundError:
+            return
+        for nm in names:
+            sub = f"{rel_dir}/{nm}"
+            abs_sub = os.path.join(run_dir, sub)
+            if os.path.islink(abs_sub):
+                raise ValueError(f"export_bundle: refused symlink inside {BUNDLE_DIR_REL}: {sub}")
+            if os.path.isdir(abs_sub):
+                _purge_files_nofollow(sub)
+            else:
+                sio.remove_nofollow(run_dir, sub, missing_ok=True)
+
+    b_abs = os.path.join(run_dir, BUNDLE_DIR_REL)
+    if os.path.islink(b_abs):
+        raise ValueError(f"export_bundle: refused symlinked {BUNDLE_DIR_REL}")
+    if os.path.isdir(b_abs):
+        _purge_files_nofollow(BUNDLE_DIR_REL)
 
     written: dict[str, str] = {}
 
@@ -925,6 +1127,34 @@ def _self_test() -> int:
         ok(v4["ok"] and not v4["mismatches"] and set(st4["z0"]) == {"u1", "u2"}
            and os.path.isfile(os.path.join(exp4["bundle_dir"], "inputs", "cal.csv")),
            f"EB4 calibrated multi-unit bundle exports z0 + cal.csv & verifies offline ({v4['n_checks']} checks)")
+
+        # EB5: tamper detection runs BEFORE importing model_math.py / engine code, and re-export purges stale files
+        marker_p = os.path.join(td4, "tamper_import_marker.txt")
+        mm_p = os.path.join(exp4["bundle_dir"], "model_math.py")
+        orig_mm = open(mm_p, encoding="utf-8").read()
+        with open(mm_p, "w", encoding="utf-8") as f:
+            f.write(f"open({marker_p!r}, 'w').write('RAN')\n" + orig_mm)
+        v5 = verify_isolated(exp4["bundle_dir"])
+        stale_p = os.path.join(exp4["bundle_dir"], "stale_leftover.txt")
+        with open(stale_p, "w", encoding="utf-8") as f:
+            f.write("stale")
+        export_run(td4, verify=True)
+        ok((not v5["ok"]) and any("sha256 mismatch" in m for m in v5.get("mismatches") or [])
+           and not os.path.exists(marker_p) and not os.path.exists(stale_p),
+           f"EB5 tamper fails BEFORE importing model_math.py and re-export removes stale files ({v5.get('mismatches')})")
+
+    # EB6: analysis.cost_outputs dict mapping ({treated: {cost_driver: ...}}) + direct_seed verify offline
+    with tempfile.TemporaryDirectory() as td6:
+        raw6 = CEASPEC.toy_cea_spec(td6, standalone=True)
+        raw6["analysis"]["cost_outputs"] = {"treated": {"cost_driver": "a_doses"}}
+        raw6["analysis"]["direct"] = {"seed": 7}
+        with open(os.path.join(td6, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw6, f, sort_keys=False)
+        ARUN.run(td6, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+        exp6 = export_run(td6, verify=True)
+        st6 = json.load(open(os.path.join(exp6["bundle_dir"], "parameters", "frozen_state.json"), encoding="utf-8"))
+        ok(exp6["verified"]["ok"] and st6["cost_outputs"] == {"treated": "a_doses"} and st6["direct_seed"] == 7,
+           f"EB6 cost_outputs mapping & direct_seed verify cleanly offline ({exp6['verified']['n_checks']} checks)")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

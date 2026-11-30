@@ -55,7 +55,6 @@ _ISO_WEEK_RE = re.compile(r"^(19|20)\d{2}-W(0[1-9]|[1-4]\d|5[0-3])$")
 _YEAR_STR_RE = re.compile(r"^(19[5-9]\d|20[0-3]\d)$")
 _TIME_COL_HINT_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|month|week|season|time|t)(?:$|_)", re.I)
 _UNIT_COL_HINT_RE = re.compile(r"(?:^|_)(?:unit|id|area|region|district|state|province|county|admin|spatial|location|geo|iso|code|stratum|site)(?:$|_)", re.I)
-_API_PAGE_LIMITS = frozenset({1000, 5000, 10000, 50000})
 
 
 def _sanitize_col(name: str, idx: int) -> str:
@@ -228,8 +227,8 @@ def _profile_one_table(meta: Mapping) -> tuple[dict, dict[str, dict]]:
         origin == "acquired"
         and n_rows > 0
         and (
-            (isinstance(req_limit, int) and req_limit > 0 and n_rows == req_limit)
-            or (n_rows in _API_PAGE_LIMITS)
+            bool(meta.get("truncated_hint"))
+            or (isinstance(req_limit, int) and req_limit > 0 and n_rows == req_limit)
         )
     )
     entry["truncated_at_limit"] = hit_limit
@@ -303,7 +302,7 @@ def _profile_one_table(meta: Mapping) -> tuple[dict, dict[str, dict]]:
             mean_v = sum(s_nums) / len(s_nums)
             var_v = sum((x - mean_v) ** 2 for x in s_nums) / max(1, len(s_nums) - 1) if len(s_nums) > 1 else 0.0
             is_int = all(abs(x - round(x)) < 1e-9 for x in s_nums)
-            is_prop = (mn >= 0.0 and mx <= 1.0 and not is_int) or (mn >= 0.0 and mx <= 1.0 and distinct_n > 2)
+            is_prop = bool(mn >= 0.0 and mx <= 1.0 and not is_int)
             zero_n = sum(1 for x in s_nums if x == 0.0)
             neg_n = sum(1 for x in s_nums if x < 0.0)
             lt5_n = sum(1 for x in s_nums if 0.0 <= x < 5.0) if is_int and mn >= 0.0 else 0
@@ -334,7 +333,7 @@ def _profile_one_table(meta: Mapping) -> tuple[dict, dict[str, dict]]:
             cols_out.append(cinfo)
             col_types[cname] = "number"
             col_numeric[cname] = num_aligned
-            if is_int and 2 <= distinct_n <= MAX_KEY_CARDINALITY and not _TIME_COL_HINT_RE.search(cname):
+            if is_int and 2 <= distinct_n <= MAX_KEY_CARDINALITY and not _TIME_COL_HINT_RE.search(cname) and _UNIT_COL_HINT_RE.search(cname):
                 key_hashes[cname] = {
                     "exact": {_tok_hash(v) for v in non_empty},
                     "ci": {_tok_hash(v.lower()) for v in non_empty},
@@ -601,19 +600,19 @@ def _profile_child_main() -> int:
 def _collect_run_inputs(run_dir: str) -> tuple[list[dict], dict]:
     """Enumerate staged, acquired, and derived tabular inputs plus coded literature view metadata."""
     SIO = _sio()
-    SIO = _sio()
     from agents import acquire as ACQ
     run_dir = os.path.abspath(run_dir)
     files: list[dict] = []
     seen_rel: set[str] = set()
 
-    # 1. Acquire manifest + record (requested page limits)
+    # 1. Acquire manifest + record (requested page limits & fetch-time truncated_hint)
     man = None
     try:
         man, _ = ACQ.read_manifest(run_dir)
     except ACQ.AcquireError:
         man = None
     req_limits_by_fid: dict[str, int] = {}
+    trunc_hint_by_fid: dict[str, bool] = {}
     wanted_by_path: dict[str, list[str]] = {}
     try:
         raw_rec, _ = SIO.read_nofollow(run_dir, ACQ.RECORD_REL)
@@ -621,8 +620,10 @@ def _collect_run_inputs(run_dir: str) -> tuple[list[dict], dict]:
         for fid, frec in (rec_doc.get("fetches") or {}).items():
             if not isinstance(frec, Mapping):
                 continue
+            if frec.get("truncated_hint"):
+                trunc_hint_by_fid[str(fid)] = True
             params = frec.get("params") if isinstance(frec.get("params"), Mapping) else {}
-            for lk in ("$limit", "limit", "$top", "per_page", "perpage", "rows", "size"):
+            for lk in ACQ.PAGE_LIMIT_KEYS:
                 if lk in params and str(params[lk]).isdigit():
                     req_limits_by_fid[str(fid)] = int(params[lk])
                     break
@@ -639,7 +640,8 @@ def _collect_run_inputs(run_dir: str) -> tuple[list[dict], dict]:
             abs_p = os.path.join(run_dir, rel)
             if not os.path.isfile(abs_p) or os.path.islink(abs_p):
                 continue
-            fid = str(meta.get("fetch_id") or "")
+            fid = str(meta.get("request_digest") or meta.get("fetch_id") or "")
+            base_fid = fid.split(":", 1)[0] if ":" in fid else fid
             files.append({
                 "path": rel,
                 "abs_path": os.path.realpath(abs_p),
@@ -648,7 +650,8 @@ def _collect_run_inputs(run_dir: str) -> tuple[list[dict], dict]:
                 "bytes": int(meta.get("bytes") or os.path.getsize(abs_p)),
                 "source_id": meta.get("source_id"),
                 "endpoint": meta.get("endpoint"),
-                "requested_limit": req_limits_by_fid.get(fid),
+                "requested_limit": req_limits_by_fid.get(fid) if fid in req_limits_by_fid else req_limits_by_fid.get(base_fid),
+                "truncated_hint": bool(trunc_hint_by_fid.get(fid) or trunc_hint_by_fid.get(base_fid)),
             })
             wanted_by_path[rel] = list(meta.get("wanted") or [])
             seen_rel.add(rel)
@@ -766,10 +769,29 @@ def profile_run(run_dir: str, *, unsandboxed: bool = False) -> dict:
     wanted_by_path = extra["wanted_by_path"]
     lit_idx = extra["literature_index"]
 
+    # Fast input-fingerprint cache: skip spawning sandbox subprocess when no input file changed
+    fp_items = []
+    for f in files:
+        try:
+            st = os.stat(f["abs_path"])
+            fp_items.append([f["path"], int(st.st_size), int(st.st_mtime_ns), f.get("requested_limit"), bool(f.get("truncated_hint"))])
+        except OSError:
+            fp_items.append([f["path"], f.get("bytes"), 0, f.get("requested_limit"), bool(f.get("truncated_hint"))])
+    fp_payload = json.dumps({"files": fp_items, "lit": lit_idx, "wanted": wanted_by_path}, sort_keys=True)
+    input_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+    try:
+        prev_raw, _ = SIO.read_nofollow(run_dir, FORENSICS_FILE)
+        prev_doc = json.loads(prev_raw.decode("utf-8"))
+        if isinstance(prev_doc, dict) and prev_doc.get("input_fingerprint") == input_fp:
+            return prev_doc
+    except (FileNotFoundError, OSError, ValueError, SIO.LinkRefused):
+        pass
+
     if not files:
         doc = {
             "producer": PRODUCER,
             "sandbox": "none",
+            "input_fingerprint": input_fp,
             "elapsed_s": round(time.monotonic() - t0, 3),
             "files": [],
             "cross_table_joins": [],
@@ -800,6 +822,7 @@ def profile_run(run_dir: str, *, unsandboxed: bool = False) -> dict:
             **({"source_id": f["source_id"]} if f.get("source_id") else {}),
             **({"endpoint": f["endpoint"]} if f.get("endpoint") else {}),
             **({"requested_limit": f["requested_limit"]} if f.get("requested_limit") is not None else {}),
+            **({"truncated_hint": True} if f.get("truncated_hint") else {}),
         })
 
     child = [sys.executable, "-I", self_path, "_profile_child"]
@@ -833,6 +856,7 @@ def profile_run(run_dir: str, *, unsandboxed: bool = False) -> dict:
     doc = {
         "producer": PRODUCER,
         "sandbox": kind or "subprocess_isolated",
+        "input_fingerprint": input_fp,
         "elapsed_s": round(time.monotonic() - t0, 3),
         "files": list(parsed.get("files") or []),
         "cross_table_joins": list(parsed.get("cross_table_joins") or []),
@@ -900,6 +924,10 @@ def _self_test() -> int:
             }
         }
         SIO.write_nofollow(run1, ACQ.MANIFEST_REL, json.dumps(man).encode("utf-8"), atomic=True)
+        SIO.write_nofollow(run1, ACQ.RECORD_REL, json.dumps({
+            "allowlist_version": 1, "allowlist_sha256": "0" * 64,
+            "fetches": {"a" * 64: {"params": {"$limit": "5000"}, "truncated_hint": True}},
+        }).encode("utf-8"), atomic=True)
         SIO.write_nofollow(run1, f"{ACQ.VIEWS_ROOT}/{'b' * 64}.schema.json", json.dumps({
             "trial_summary": {"nct_ids": ["NCT01234567"], "studies_with_results": 1},
             "literature_index": {"pmids": ["39001122"], "dois": ["10.1000/test"], "years": [2024]},

@@ -21,7 +21,6 @@ for _p in (_ROOT, _SCRIPTS):
 from agents import findings_ledger as FL
 
 CRITICS = ("critique-domain", "critique-redteam")
-UNIFIED_CRITICS = ("critique-domain",)
 DECISION_BEARING_KINDS = ("decision_test_changes_plan",)
 INTERVAL_KIND = "analysis_interval_degenerate"
 OWNER_LIFECYCLE_WIRED = True

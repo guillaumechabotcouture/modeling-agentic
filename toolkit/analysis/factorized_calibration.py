@@ -79,23 +79,6 @@ def _w_to_x_single(prior, w: np.ndarray) -> np.ndarray:
     return np.asarray(prior.ppf(u), float)
 
 
-def _x_to_w_single(prior, x: float) -> float:
-    from scipy import stats
-    from scipy.special import ndtri
-    v = float(x)
-    if prior.dist in ("uniform", "loguniform"):
-        lo, hi = prior.natural_support()
-        u = (float(prior.natural(v)) - lo) / max(hi - lo, 1e-300)
-    elif prior.dist == "beta":
-        u = float(stats.beta.cdf(v, prior.a, prior.b))
-    elif prior.dist == "triangular":
-        c = (prior.mode - prior.lo) / max(prior.hi - prior.lo, 1e-300)
-        u = float(stats.triang.cdf(v, c, loc=prior.lo, scale=prior.hi - prior.lo))
-    else:
-        u = 0.5
-    return float(ndtri(np.clip(u, 1e-9, 1.0 - 1e-9)))
-
-
 def _logsumexp_1d(a: np.ndarray) -> float:
     a = np.asarray(a, float)
     m = float(np.max(a))
@@ -209,9 +192,9 @@ def _unit_1d_posterior(
         # Local curvature around coarse peak
         if 0 < best_c < len(w_coarse) - 1 and math.isfinite(lp_c[best_c - 1]) and math.isfinite(lp_c[best_c + 1]):
             curv = -(lp_c[best_c + 1] - 2.0 * lp_c[best_c] + lp_c[best_c - 1]) / (step_c ** 2)
-            # Parabolic peak refinement
+            # Parabolic peak refinement (3-point Newton step: dx = 0.5 * step * (y_l - y_r) / (y_l - 2*y_c + y_r))
             num = lp_c[best_c - 1] - lp_c[best_c + 1]
-            den = 2.0 * (lp_c[best_c - 1] - 2.0 * lp_c[best_c] + lp_c[best_c + 1])
+            den = lp_c[best_c - 1] - 2.0 * lp_c[best_c] + lp_c[best_c + 1]
             if den < -1e-12:
                 wc = float(np.clip(wc + 0.5 * step_c * (num / den), wc - step_c, wc + step_c))
             sd_est = 1.0 / math.sqrt(max(curv, 1.0))
@@ -479,6 +462,9 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     p = len(free_params)
     units = list(L.units)
     n_u = len(units)
+    expected_names = free_params + [f"z:{u}" for u in units]
+    if list(P.names) != expected_names:
+        raise ValueError(f"factorized_calibration: P.names order mismatch {list(P.names)[:6]} != {expected_names[:6]}")
     sd = int(cal.get("seed", 0) if seed is None else seed)
     rng = np.random.default_rng(sd)
     draws_kept = int(th.get("draws_kept", 4000))
@@ -534,7 +520,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 "seed": sd,
                 "diagnostics": {
                     "ess": float(draws_kept),
-                    "rhat_max": 1.0,
+                    "quadrature_exact": True,
                     "n_unit_evals": int(panel.n_unit_evals),
                     "elapsed_s": round(time.monotonic() - t0, 3),
                 },
@@ -590,22 +576,35 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         conv = True
         msg = f"factorized 1D collapsed quadrature converged across {n_u} unit(s)"
         if sample_it:
-            lp_max = float(np.max(lp_grid))
-            f_rel = np.where(np.isfinite(lp_grid), np.exp(np.clip(lp_grid - lp_max, -700.0, 0.0)), 0.0)
+            # Build exact trapezoidal quadrature weights strictly over finite, complete-unit anchors so:
+            # (1) non-finite/partial anchors get probability 0 (never KeyError), and
+            # (2) each theta draw and its conditional z_u | theta, y_u come from the exact same anchor.
+            valid_mask = np.array(
+                [math.isfinite(lp_grid[i]) and len(pu_grid_list[i]) == n_u for i in range(len(w_grid))],
+                dtype=bool,
+            )
+            if not np.any(valid_mask):
+                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature has no finite complete anchor")
+            lp_max = float(np.max(lp_grid[valid_mask]))
+            f_rel = np.where(valid_mask, np.exp(np.clip(lp_grid - lp_max, -700.0, 0.0)), 0.0)
             dw = np.diff(w_grid)
-            seg_area = 0.5 * (f_rel[:-1] + f_rel[1:]) * dw
-            tot_area = float(np.sum(seg_area))
-            if tot_area <= 0.0 or not math.isfinite(tot_area):
+            node_dx = np.zeros(len(w_grid), float)
+            if len(w_grid) == 1:
+                node_dx[0] = 1.0
+            else:
+                node_dx[0] = 0.5 * dw[0]
+                node_dx[-1] = 0.5 * dw[-1]
+                node_dx[1:-1] = 0.5 * (dw[:-1] + dw[1:])
+            node_w = np.where(valid_mask, f_rel * node_dx, 0.0)
+            tot_w = float(np.sum(node_w))
+            if tot_w <= 0.0 or not math.isfinite(tot_w):
                 raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature integral collapsed to zero")
-            cdf_th = np.concatenate([[0.0], np.cumsum(seg_area) / tot_area])
-            cdf_th[-1] = 1.0
-            u_th = (np.arange(draws_kept) + rng.random(draws_kept)) / draws_kept
-            rng.shuffle(u_th)
-            w_draws = np.interp(np.clip(u_th, 1e-9, 1.0 - 1e-9), cdf_th, w_grid)
-            # Map each theta draw to its nearest evaluated grid anchor for conditional z_u | theta, y_u
-            right_i = np.clip(np.searchsorted(w_grid, w_draws), 1, len(w_grid) - 1)
-            left_i = right_i - 1
-            anc_idx = np.where(np.abs(w_draws - w_grid[left_i]) <= np.abs(w_draws - w_grid[right_i]), left_i, right_i)
+            node_w /= tot_w
+            eff_n_1d = float(1.0 / np.sum(node_w * node_w))
+            pos = (rng.random() + np.arange(draws_kept)) / draws_kept
+            anc_idx = np.minimum(np.searchsorted(np.cumsum(node_w), pos), len(node_w) - 1)
+            rng.shuffle(anc_idx)
+            w_draws = w_grid[anc_idx]
             rows_mat = np.empty((draws_kept, 1 + n_u), float)
             rows_mat[:, 0] = _w_to_x_single(P.priors[free_params[0]], w_draws)
             u_rand = rng.random((draws_kept, n_u))
@@ -621,8 +620,9 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 "seed": sd,
                 "diagnostics": {
                     "ess": float(draws_kept),
+                    "theta_quadrature_ess": round(eff_n_1d, 1),
                     "n_theta_grid": int(len(w_grid)),
-                    "rhat_max": 1.0,
+                    "quadrature_exact": True,
                     "n_unit_evals": int(panel.n_unit_evals),
                     "elapsed_s": round(time.monotonic() - t0, 3),
                 },
@@ -673,22 +673,31 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         if sample_it:
             if not conv:
                 raise C.CalibrationRefused("posterior_factorized", msg)
+            mode_hints = {
+                u: (float(per_u_mode[u]["w_mode"]), float(per_u_mode[u]["w_sd"]))
+                for u in units if u in per_u_mode
+            }
+
+            def _neg_marg_hinted(w):
+                v, _ = _eval_marginal(np.asarray(w, float), fixed_hints=mode_hints)
+                return -v if math.isfinite(v) else 1e300
+
             H = np.zeros((p, p), float)
             f0 = -lp_mode
             for j in range(p):
                 ej = np.zeros(p)
                 ej[j] = HESS_H
-                fp = _neg_marg(w_mode + ej)
-                fm = _neg_marg(w_mode - ej)
+                fp = _neg_marg_hinted(w_mode + ej)
+                fm = _neg_marg_hinted(w_mode - ej)
                 H[j, j] = (fp - 2.0 * f0 + fm) / (HESS_H ** 2) if (fp < 1e299 and fm < 1e299) else 1.0
             for j in range(p):
                 for k in range(j + 1, p):
                     ej, ek = np.zeros(p), np.zeros(p)
                     ej[j], ek[k] = HESS_H, HESS_H
-                    fpp = _neg_marg(w_mode + ej + ek)
-                    fpm = _neg_marg(w_mode + ej - ek)
-                    fmp = _neg_marg(w_mode - ej + ek)
-                    fmm = _neg_marg(w_mode - ej - ek)
+                    fpp = _neg_marg_hinted(w_mode + ej + ek)
+                    fpm = _neg_marg_hinted(w_mode + ej - ek)
+                    fmp = _neg_marg_hinted(w_mode - ej + ek)
+                    fmm = _neg_marg_hinted(w_mode - ej - ek)
                     if all(v < 1e299 for v in (fpp, fpm, fmp, fmm)):
                         H[j, k] = H[k, j] = (fpp - fpm - fmp + fmm) / (4.0 * HESS_H * HESS_H)
             cov_w, _ = MS.laplace(H, p)
@@ -719,7 +728,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 proposals.append((m_cur, L_cur, n_st))
                 W_all.append(W_st)
                 for r_i in range(n_st):
-                    v_lp, pu_map = _eval_marginal(W_st[r_i])
+                    v_lp, pu_map = _eval_marginal(W_st[r_i], fixed_hints=mode_hints)
                     lp_all_list.append(v_lp)
                     per_u_all.append(pu_map)
                 W_cat = np.vstack(W_all)
@@ -739,10 +748,12 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 if ess >= min(float(th.get("ess_floor", 1000)) * 0.25, 0.55 * n_tot) and ess >= 80.0:
                     break
 
-            if not np.isfinite(ess) or ess < 25.0:
+            n_tot_final = sum(len(x) for x in W_all)
+            ess_gate = max(50.0, min(float(th.get("ess_floor", 1000)) * 0.25, 0.25 * n_tot_final))
+            if not np.isfinite(ess) or ess < ess_gate:
                 raise C.CalibrationRefused(
                     "posterior_factorized",
-                    f"collapsed marginal importance ESS {ess:.1f} below floor (p={p}, n_units={n_u})",
+                    f"collapsed marginal importance ESS {ess:.1f} below floor {ess_gate:.1f} (p={p}, n_units={n_u})",
                 )
             W_cat = np.vstack(W_all)
             pos = (rng.random() + np.arange(draws_kept)) / draws_kept
@@ -765,7 +776,6 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 "diagnostics": {
                     "ess": round(ess, 1),
                     "n_theta_proposals": int(len(W_cat)),
-                    "rhat_max": 1.0,
                     "n_unit_evals": int(panel.n_unit_evals),
                     "elapsed_s": round(time.monotonic() - t0, 3),
                 },

@@ -145,5 +145,6 @@ calibration_gate:
   enforce: true
   train_wape_max: 0.75
   holdout_wape_max: 0.90
+  noise_mult: 1.5
   min_pearson_r: -0.10
   min_rows_for_r: 4

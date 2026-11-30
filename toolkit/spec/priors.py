@@ -236,41 +236,106 @@ def all_priors(spec, engine, card: dict, sp: dict) -> dict:
     return out
 
 
-def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> list[str]:
-    """Return the subset of `drawn_priors` that affect baseline calibration targets under `likelihood`/`posterior`
-    calibration. A prior that leaves every baseline calibration target strictly invariant across its `[lo, hi]`
-    support (e.g. intervention efficacy/waning/uptake evaluated against `do_nothing` calibration targets) is
+def _same_comp_val(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return bool(a) is bool(b) if (isinstance(a, bool) and isinstance(b, bool)) else False
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _static_requested_coupled_priors(spec, eng, drawn_priors: dict, cal_params: set[str]) -> tuple[list[str], str | None]:
+    """Static pre-build coupling check for `RequestedEngine`: catch intervention priors whose owning component
+    is active in any `calibration.targets.csv` package right at `SPEC` (before spending budget on `ENGINE_BUILD`)."""
+    dep = {n for n in drawn_priors if n in cal_params}
+    build_decl = getattr(eng, "build_decl", None)
+    req = (build_decl.get("request") if isinstance(build_decl, dict) else None) or {}
+    comp_specs = req.get("components") if isinstance(req.get("components"), dict) else {}
+    di_raw = req.get("decision_inputs") if isinstance(req.get("decision_inputs"), dict) else {}
+    if not comp_specs or not di_raw:
+        return sorted(dep), None
+    try:
+        from toolkit.analysis import calibration as C
+        rows = C.read_targets(spec)
+    except Exception as e:  # noqa: BLE001 -- fail closed on unreadable targets
+        return sorted(drawn_priors), f"prior coupling check could not read calibration targets ({type(e).__name__}: {e})"
+    if not rows:
+        return sorted(drawn_priors), None
+    pkgs = spec.packages()
+    active_comps: set[str] = set()
+    for pkg_id in {str(r["package"]) for r in rows}:
+        if pkg_id not in pkgs:
+            continue
+        epkg = spec.engine_package(pkgs[pkg_id])
+        for cname, cspec in comp_specs.items():
+            if not isinstance(cspec, dict) or "absent" not in cspec:
+                continue
+            val = epkg.get(cname, cspec["absent"])
+            if not _same_comp_val(val, cspec["absent"]):
+                active_comps.add(str(cname))
+    if active_comps:
+        for cname in active_comps:
+            spec_or_items = di_raw.get(cname)
+            items = spec_or_items if isinstance(spec_or_items, list) else (
+                spec_or_items.get("inputs") if isinstance(spec_or_items, dict) else []
+            )
+            for item in items or []:
+                if isinstance(item, dict) and item.get("kind") == "parameter":
+                    pname = str(item.get("name") or "")
+                    if pname in drawn_priors:
+                        dep.add(pname)
+    return sorted(dep), None
+
+
+def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> tuple[list[str], str | None]:
+    """Return `(coupled_names, probe_error)` for the subset of `drawn_priors` that affect baseline calibration targets
+    under `likelihood`/`posterior` calibration. A prior that leaves every baseline calibration target strictly invariant
+    across its `[lo, hi]` support (e.g. intervention efficacy/waning/uptake absent from calibration target packages) is
     mathematically independent of the calibration likelihood (`p(theta_cal, theta_int | y) = p(theta_cal | y) p(theta_int)`)
-    and may be drawn jointly in PSA without contradicting the data. Fails closed if targets are unreadable."""
+    and may be drawn jointly in PSA without contradicting the data. Fails closed with an explicit error if targets
+    cannot be probed."""
     if not drawn_priors:
-        return []
+        return [], None
     cal = spec.raw.get("calibration") or {}
     cal_params = set(cal.get("parameters") or ())
     t = cal.get("targets") if isinstance(cal.get("targets"), dict) else {}
     csv_rel = t.get("csv")
     if not isinstance(csv_rel, str) or not csv_rel.strip():
-        return sorted(drawn_priors)
+        return sorted(drawn_priors), None
     from toolkit.analysis import observed_targets as OT
     if OT.applies(spec):
-        return sorted(drawn_priors)
-    # Pre-build placeholder (`engine: {build: ...}` before ENGINE_BUILD): refuse only calibrated params now;
-    # exact numerical independence is verified once the engine is built and admitted.
+        return sorted(drawn_priors), None
+    # Pre-build placeholder (`engine: {build: ...}` before ENGINE_BUILD): statically refuse calibrated params and
+    # intervention parameters whose owning component is active in calibration target packages; exact numerical
+    # independence is verified immediately after ENGINE_ADMIT.
     if type(eng).__name__ == "RequestedEngine" or getattr(eng, "is_placeholder", False):
-        return sorted(n for n in drawn_priors if n in cal_params)
+        return _static_requested_coupled_priors(spec, eng, drawn_priors, cal_params)
     try:
         from toolkit.analysis import calibration as C, model as M
         from toolkit.engines.contract import Horizon
         from toolkit.spec import engine_parameters as PV
         rows = C.read_targets(spec)
         if not rows:
-            return sorted(drawn_priors)
-        # Sample up to 3 representative rows (first, middle, last) across units/periods
-        idxs = sorted({0, len(rows) // 2, len(rows) - 1})
-        sample_rows = [rows[i] for i in idxs]
+            return sorted(drawn_priors), None
+        # Sample at least one row per distinct package (preserving first appearance), plus first/mid/last, cap 8
+        seen_pkgs: set[str] = set()
+        idxs: list[int] = []
+        for idx_r, r in enumerate(rows):
+            pk = str(r.get("package") or "")
+            if pk not in seen_pkgs:
+                seen_pkgs.add(pk)
+                idxs.append(idx_r)
+        for cand_i in (0, len(rows) // 2, len(rows) - 1):
+            if cand_i not in idxs:
+                idxs.append(cand_i)
+        sample_rows = [rows[i] for i in sorted(idxs)[:8]]
         dm = M.DirectModel(spec, log=lambda *_: None)
         h = spec["horizon"]
         h0, h1 = float(h["start"]), float(h["stop"])
-        outcome = str(t.get("outcome") or spec["objective"]["outcome"])
+        hz_windows = dict(dm.horizon.windows or {})
+        obj = spec.raw.get("objective") if isinstance(spec.raw.get("objective"), dict) else {}
+        outcome = str(t.get("outcome") or obj.get("outcome") or next(iter(spec.outcomes()), ""))
         zrange = cal.get("range") or [0.0, 1.0]
         z_mid = 0.5 * (float(zrange[0]) + float(zrange[1]))
         theta0 = PV.params(spec)
@@ -278,7 +343,7 @@ def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> list[str]:
         def _pred_vec(th: dict) -> list[float]:
             vals = []
             for r in sample_rows:
-                hz = Horizon(h0, h1, (r["t0"], r["t1"]), {})
+                hz = Horizon(h0, h1, (r["t0"], r["t1"]), hz_windows)
                 o = dm.run(th, r["unit"], z_mid, r["package"], hz)
                 ages = o.per_capita[outcome]
                 shares = o.meta.get("age_shares") or {}
@@ -287,6 +352,11 @@ def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> list[str]:
             return vals
 
         base_vec = _pred_vec(theta0)
+        base_vec2 = _pred_vec(theta0)
+        tols = [
+            max(1e-9 * max(1.0, abs(b1)), 10.0 * abs(b2 - b1))
+            for b1, b2 in zip(base_vec, base_vec2)
+        ]
         dep: list[str] = []
         for pname, pr in sorted(drawn_priors.items()):
             if pname in cal_params:
@@ -295,17 +365,17 @@ def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> list[str]:
             moved = False
             for edge in (float(pr.lo), float(pr.hi)):
                 v_edge = _pred_vec(dict(theta0, **{pname: edge}))
-                for b_v, e_v in zip(base_vec, v_edge):
-                    if not (math.isfinite(b_v) and math.isfinite(e_v)) or abs(e_v - b_v) > 1e-9 * max(1.0, abs(b_v)):
+                for b_v, e_v, tol in zip(base_vec, v_edge, tols):
+                    if not (math.isfinite(b_v) and math.isfinite(e_v)) or abs(e_v - b_v) > tol:
                         moved = True
                         break
                 if moved:
                     break
             if moved:
                 dep.append(pname)
-        return dep
-    except Exception:  # noqa: BLE001 -- fail closed when calibration targets cannot be probed
-        return sorted(drawn_priors)
+        return dep, None
+    except Exception as e:  # noqa: BLE001 -- fail closed with explicit diagnostic when probe fails
+        return sorted(drawn_priors), f"prior coupling probe failed ({type(e).__name__}: {e})"
 
 
 def problems(spec) -> list[str]:
@@ -341,14 +411,17 @@ def problems(spec) -> list[str]:
     inc = [x.get("kind") for x in u.get("sources") or [] if isinstance(x, dict)]
     dr_now = drawn(spec)
     if spec.raw["calibration"].get("method") in ("likelihood", "posterior") and dr_now:
-        dep_priors = _calibration_dependent_priors(spec, eng, dr_now)
+        dep_priors, probe_err = _calibration_dependent_priors(spec, eng, dr_now)
+        if probe_err:
+            bad.append(f"uncertainty: {probe_err}")
         if dep_priors:
             bad.append(
                 f"uncertainty: {spec.raw['calibration']['method']} calibration does not condition on prior draws "
                 f"(its fit and covariance hold the priors at their point values), so drawing {dep_priors} would add "
                 "variation the baseline calibration targets contradict; exclude those baseline-coupled parameter(s) "
-                "by name with a reason (calibration-independent intervention/cost priors may stay drawn), or "
-                "calibrate by emulator inversion (re-inverted per draw) (Codex r1 P1-1)"
+                "by name with a reason (calibration-independent intervention/cost priors absent from calibration "
+                "target packages may stay drawn), or calibrate by emulator inversion (re-inverted per draw) "
+                "(Codex r1 P1-1)"
             )
     if inc and not [k for k in inc if k != "priors"] and not drawn(spec):
         bad.append("uncertainty.sources: priors is the only source and every prior is excluded, so the interval "
@@ -636,6 +709,37 @@ def _self_test() -> int:
         e_ci_bad = [e for e in problems(schema.Spec(r_ci_dep, d)) if "does not condition on prior draws" in e]
         ok(not e_ci_ok and bool(e_ci_bad) and "dw" in e_ci_bad[0] and "synergy" not in e_ci_bad[0],
            f"PR22 calibration-independent prior (synergy) allowed under likelihood; baseline-coupled prior (dw) refused ({e_ci_ok}, {e_ci_bad})")
+        # PR23: static pre-build RequestedEngine check refuses intervention prior active in calibration target package
+        # (e.g. reference arm active component) while allowing absent-component intervention priors at SPEC time
+        t_mix = os.path.join(d, "cal_targets_mix.csv")
+        with open(t_mix, "w", encoding="utf-8") as f:
+            f.write("unit,start,stop,package,observed,exposure\n")
+            f.write("0,0,2,a,120,1000\n")
+            f.write("1,0,2,a,240,1000\n")
+        class _FakeReqEng:
+            is_placeholder = True
+            build_decl = {
+                "request": {
+                    "components": {
+                        "a": {"values": [0, 1], "absent": 0},
+                        "b": {"values": [0, 1], "absent": 0},
+                    },
+                    "decision_inputs": {
+                        "a": [{"kind": "parameter", "name": "eff_ref", "why": "reference arm efficacy"}],
+                        "b": [{"kind": "parameter", "name": "eff_new", "why": "new arm efficacy"}],
+                    },
+                }
+            }
+        r_req = copy.deepcopy(r_ci)
+        r_req["calibration"]["targets"]["csv"] = "cal_targets_mix.csv"
+        sp_req = schema.Spec(r_req, d)
+        dep_req, err_req = _calibration_dependent_priors(
+            sp_req, _FakeReqEng(),
+            {"eff_ref": Prior("eff_ref", "uniform", 0.3, 0.7, None, "t"),
+             "eff_new": Prior("eff_new", "uniform", 0.6, 0.9, None, "t")},
+        )
+        ok(err_req is None and dep_req == ["eff_ref"],
+           f"PR23 RequestedEngine static coupling flags active-package prior eff_ref and allows absent eff_new ({dep_req}, {err_req})")
         # the malaria card's priors file: every fixed parameter accounted for, ranges contain the point values
         try:
             from toolkit.engines.malaria.engine import MalariaEngine
