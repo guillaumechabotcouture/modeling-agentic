@@ -22,9 +22,11 @@ modifying hash-protected `toolkit/analysis/calibration.py` (`CP8`). Nothing here
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -53,6 +55,18 @@ def _C():
 def _OB():
     from toolkit.analysis import observation as ob
     return ob
+
+
+def _cal_workers() -> int:
+    """Parallel worker count for independent factorized calibration evaluations."""
+    for env_k in ("MA_CAL_WORKERS", "MA_ENGINE_WORKERS"):
+        raw = os.environ.get(env_k)
+        if raw is not None and str(raw).strip():
+            try:
+                return max(1, min(16, int(raw)))
+            except ValueError:
+                pass
+    return max(1, min(4, int(os.cpu_count() or 1)))
 
 
 def applies(spec, model, rows=None, fixed_z=None, fixed_params=None) -> bool:
@@ -110,6 +124,15 @@ class _UnitPanel:
         self.fixed_rows = [r for r in L.rows if r["unit"] not in self.rows_by_u]
         self.fixed_y = np.array([r["observed"] for r in self.fixed_rows], float) if self.fixed_rows else np.zeros(0)
         self.n_unit_evals = 0
+        self._eval_lock = threading.Lock()
+        eng = getattr(model, "eng", None)
+        self._has_run_many = bool(
+            callable(getattr(eng, "run_many", None))
+            and callable(getattr(model, "unit_spec", None))
+            and hasattr(model, "pk")
+            and hasattr(model, "seed")
+            and callable(getattr(spec, "engine_package", None))
+        )
 
     def theta_full(self, theta_free: dict[str, float]) -> dict:
         merged = dict(self.fixed_params, **theta_free)
@@ -124,12 +147,59 @@ class _UnitPanel:
             pc = sum(o.per_capita[self.L.outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
                      for g in o.per_capita[self.L.outcome])
             mus[idx] = max(float(pc * r["exposure"]), 0.0)
-        self.n_unit_evals += 1
+        with self._eval_lock:
+            self.n_unit_evals += 1
         ll = float(np.sum(ob.loglik(
             self.obs_model, self.y_by_u[u], mu=mus,
             **({"dispersion": self.dispersion} if self.dispersion is not None else {}),
         )))
         return ll if math.isfinite(ll) else -math.inf
+
+    def unit_ll_batch(self, theta_full: dict, u: str, z_vals: np.ndarray, *, parallel: bool = True) -> np.ndarray:
+        """Evaluate `unit_ll(theta_full, u, z)` across all `z` in `z_vals` using one batched `run_many()` call
+        whenever the engine supports it (eliminating per-point IPC round-trips and enabling worker parallelism)."""
+        z_arr = np.asarray(z_vals, float)
+        n_z = len(z_arr)
+        if n_z == 0:
+            return np.zeros(0, float)
+        rs = self.rows_by_u[u]
+        n_r = len(rs)
+        if not self._has_run_many or n_r == 0:
+            return np.array([self.unit_ll(theta_full, u, float(z_arr[i])) for i in range(n_z)], float)
+        from toolkit.engines.contract import Package
+        ob = _OB()
+        pkg_objs = [Package(r["package"], self.spec.engine_package(self.model.pk[r["package"]])) for r in rs]
+        hz_objs = [self.L.hz[(r["t0"], r["t1"])] for r in rs]
+        exps = [float(r["exposure"]) for r in rs]
+        seed = int(self.model.seed)
+        cases = []
+        for i in range(n_z):
+            uspec = self.model.unit_spec(u, float(z_arr[i]))
+            for j in range(n_r):
+                cases.append((theta_full, uspec, pkg_objs[j], hz_objs[j], seed))
+        try:
+            outs = self.model.eng.run_many(cases, parallel=parallel)
+        except TypeError:
+            outs = self.model.eng.run_many(cases)
+        with self._eval_lock:
+            self.n_unit_evals += n_z
+            if hasattr(self.model, "runs"):
+                self.model.runs += len(cases)
+        ll_out = np.empty(n_z, float)
+        y_u = self.y_by_u[u]
+        ll_kw = {"dispersion": self.dispersion} if self.dispersion is not None else {}
+        outcome = self.L.outcome
+        for i in range(n_z):
+            base = i * n_r
+            mus = np.empty(n_r, float)
+            for j in range(n_r):
+                o = outs[base + j]
+                pc = sum(o.per_capita[outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
+                         for g in o.per_capita[outcome])
+                mus[j] = max(float(pc * exps[j]), 0.0)
+            ll = float(np.sum(ob.loglik(self.obs_model, y_u, mu=mus, **ll_kw)))
+            ll_out[i] = ll if math.isfinite(ll) else -math.inf
+        return ll_out
 
     def fixed_ll(self, theta_full: dict) -> float:
         if not self.fixed_rows:
@@ -157,6 +227,7 @@ def _unit_1d_posterior(
     *,
     w_hint: float | None = None,
     sd_hint: float | None = None,
+    parallel_inner: bool = True,
 ) -> dict:
     """Exact 1D conditional posterior p(w_u | theta, y_u) via adaptive mode-centered quadrature in w-space.
     Returns {log_Z, w_mode, z_mode, w_sd, w_grid, cdf, log_post_grid}."""
@@ -164,11 +235,8 @@ def _unit_1d_posterior(
 
     def _lp_at(w_arr: np.ndarray) -> np.ndarray:
         z_arr = _w_to_x_single(prior_u, w_arr)
-        out = np.empty(len(w_arr), float)
-        for i in range(len(w_arr)):
-            ll = panel.unit_ll(theta_full, u, float(z_arr[i]))
-            out[i] = ll - 0.5 * float(w_arr[i]) ** 2 + log_norm_c
-        return out
+        lls = panel.unit_ll_batch(theta_full, u, z_arr, parallel=parallel_inner)
+        return lls - 0.5 * (np.asarray(w_arr, float) ** 2) + log_norm_c
 
     if w_hint is not None and sd_hint is not None and math.isfinite(w_hint) and math.isfinite(sd_hint):
         half = max(W_HALF_SPAN_SD * sd_hint, 0.25)
@@ -475,6 +543,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         w_theta: np.ndarray,
         *,
         fixed_hints: dict[str, tuple[float, float]] | None = None,
+        parallel_inner: bool = True,
     ) -> tuple[float, dict[str, dict]]:
         th_dict = {
             nm: float(_w_to_x_single(P.priors[nm], np.array([w_theta[j]]))[0])
@@ -485,13 +554,31 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         per_u: dict[str, dict] = {}
         for u in units:
             wh, sh = fixed_hints.get(u, (None, None)) if fixed_hints else (None, None)
-            pu = _unit_1d_posterior(panel, tf, u, P.priors[f"z:{u}"], w_hint=wh, sd_hint=sh)
+            pu = _unit_1d_posterior(panel, tf, u, P.priors[f"z:{u}"], w_hint=wh, sd_hint=sh,
+                                    parallel_inner=parallel_inner)
             per_u[u] = pu
             if not math.isfinite(pu["log_Z"]):
                 return -math.inf, per_u
             log_z_sum += pu["log_Z"]
         log_prior_th = -0.5 * float(np.sum(w_theta * w_theta)) - 0.5 * p * math.log(2.0 * math.pi)
         return float(log_z_sum + log_prior_th), per_u
+
+    def _eval_marginals_batch(
+        w_batch: list[np.ndarray],
+        *,
+        fixed_hints: dict[str, tuple[float, float]] | None = None,
+    ) -> list[tuple[float, dict[str, dict]]]:
+        """Evaluate independent `w_theta` points deterministically, fanning out across worker sessions when available."""
+        if not w_batch:
+            return []
+        nw = _cal_workers()
+        if len(w_batch) >= 2 and nw > 1 and panel._has_run_many:
+            with ThreadPoolExecutor(max_workers=min(nw, len(w_batch))) as ex:
+                return list(ex.map(
+                    lambda w_: _eval_marginal(np.asarray(w_, float), fixed_hints=fixed_hints, parallel_inner=False),
+                    w_batch,
+                ))
+        return [_eval_marginal(np.asarray(w_, float), fixed_hints=fixed_hints, parallel_inner=True) for w_ in w_batch]
 
     s_out = None
     c_out = None
@@ -500,7 +587,16 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     if p == 0:
         # Pure per-unit independent 1D posteriors: exact quadrature + stratified inverse-CDF draws!
         tf0 = panel.theta_full({})
-        per_u0 = {u: _unit_1d_posterior(panel, tf0, u, P.priors[f"z:{u}"]) for u in units}
+        nw = _cal_workers()
+        if n_u >= 2 and nw > 1 and panel._has_run_many:
+            with ThreadPoolExecutor(max_workers=min(nw, n_u)) as ex:
+                pu_list = list(ex.map(
+                    lambda u_: _unit_1d_posterior(panel, tf0, u_, P.priors[f"z:{u_}"], parallel_inner=False),
+                    units,
+                ))
+            per_u0 = dict(zip(units, pu_list))
+        else:
+            per_u0 = {u: _unit_1d_posterior(panel, tf0, u, P.priors[f"z:{u}"]) for u in units}
         xh = [per_u0[u]["z_mode"] for u in units]
         conv = all(math.isfinite(per_u0[u]["log_Z"]) for u in units)
         msg = f"factorized independent 1D quadrature converged across {n_u} unit(s)" if conv else "one or more units had non-finite likelihood"
@@ -529,12 +625,9 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     elif p == 1:
         # Exact 1D collapsed quadrature in w_theta space: zero IS variance, exact conditional z_u | theta, y_u!
         w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
-        lp_c = np.empty(len(w_coarse), float)
-        pu_c: list[dict[str, dict]] = []
-        for i in range(len(w_coarse)):
-            val, pu_m = _eval_marginal(np.array([w_coarse[i]]))
-            lp_c[i] = val
-            pu_c.append(pu_m)
+        coarse_res = _eval_marginals_batch([np.array([wv]) for wv in w_coarse])
+        lp_c = np.array([r[0] for r in coarse_res], float)
+        pu_c: list[dict[str, dict]] = [r[1] for r in coarse_res]
         best_c = int(np.argmax(lp_c))
         if not math.isfinite(lp_c[best_c]):
             raise C.CalibrationRefused("posterior_factorized", "collapsed 1D marginal likelihood non-finite")
@@ -547,12 +640,9 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             sd_est = min(1.0, step_c)
         half = max(W_HALF_SPAN_SD * sd_est, 1.5 * step_c)
         w_fine = np.linspace(max(-5.5, wc - half), min(5.5, wc + half), FINE_GRID_N)
-        lp_f = np.empty(len(w_fine), float)
-        pu_f: list[dict[str, dict]] = []
-        for i in range(len(w_fine)):
-            val, pu_m = _eval_marginal(np.array([w_fine[i]]))
-            lp_f[i] = val
-            pu_f.append(pu_m)
+        fine_res = _eval_marginals_batch([np.array([wv]) for wv in w_fine])
+        lp_f = np.array([r[0] for r in fine_res], float)
+        pu_f: list[dict[str, dict]] = [r[1] for r in fine_res]
         w_all = np.concatenate([w_coarse, w_fine])
         lp_all = np.concatenate([lp_c, lp_f])
         pu_all = pu_c + pu_f
@@ -633,29 +723,27 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         n_scan = max(16, min(32, 2 ** (p + 2)))
         U_scan = np.clip(qmc.Sobol(p, scramble=True, seed=sd + 11).random(n_scan), 1e-6, 1.0 - 1e-6)
         W_scan = ndtri(U_scan)
-        scan_vals = []
-        for i in range(len(W_scan)):
-            val, _ = _eval_marginal(W_scan[i])
-            scan_vals.append(val)
+        scan_res = _eval_marginals_batch([W_scan[i] for i in range(len(W_scan))])
+        scan_vals = [r[0] for r in scan_res]
         best_idx = int(np.argmax(scan_vals))
         w_start = W_scan[best_idx].copy() if math.isfinite(scan_vals[best_idx]) else np.zeros(p)
-        lp_start, _ = _eval_marginal(w_start)
-
-        def _neg_marg(w):
-            v, _ = _eval_marginal(np.asarray(w, float))
-            return -v if math.isfinite(v) else 1e300
+        lp_start = float(scan_vals[best_idx]) if math.isfinite(scan_vals[best_idx]) else _eval_marginal(w_start)[0]
 
         def _neg_marg_fg(w):
             w = np.asarray(w, float)
-            f0 = _neg_marg(w)
+            pts = [w]
+            for j in range(p):
+                ej = np.zeros(p)
+                ej[j] = GRAD_H
+                pts.append(w + ej)
+                pts.append(w - ej)
+            vals = [(-v if math.isfinite(v) else 1e300) for v, _ in _eval_marginals_batch(pts)]
+            f0 = vals[0]
             if not math.isfinite(f0) or f0 >= 1e299:
                 return 1e300, np.zeros(p)
             g = np.zeros(p)
             for j in range(p):
-                ej = np.zeros(p)
-                ej[j] = GRAD_H
-                fp = _neg_marg(w + ej)
-                fm = _neg_marg(w - ej)
+                fp, fm = vals[1 + 2 * j], vals[2 + 2 * j]
                 g[j] = (fp - fm) / (2.0 * GRAD_H) if (fp < 1e299 and fm < 1e299) else 0.0
             return f0, g
 
@@ -678,26 +766,29 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 for u in units if u in per_u_mode
             }
 
-            def _neg_marg_hinted(w):
-                v, _ = _eval_marginal(np.asarray(w, float), fixed_hints=mode_hints)
-                return -v if math.isfinite(v) else 1e300
-
             H = np.zeros((p, p), float)
             f0 = -lp_mode
+            hess_pts: list[np.ndarray] = []
             for j in range(p):
                 ej = np.zeros(p)
                 ej[j] = HESS_H
-                fp = _neg_marg_hinted(w_mode + ej)
-                fm = _neg_marg_hinted(w_mode - ej)
-                H[j, j] = (fp - 2.0 * f0 + fm) / (HESS_H ** 2) if (fp < 1e299 and fm < 1e299) else 1.0
+                hess_pts.append(w_mode + ej)
+                hess_pts.append(w_mode - ej)
             for j in range(p):
                 for k in range(j + 1, p):
                     ej, ek = np.zeros(p), np.zeros(p)
                     ej[j], ek[k] = HESS_H, HESS_H
-                    fpp = _neg_marg_hinted(w_mode + ej + ek)
-                    fpm = _neg_marg_hinted(w_mode + ej - ek)
-                    fmp = _neg_marg_hinted(w_mode - ej + ek)
-                    fmm = _neg_marg_hinted(w_mode - ej - ek)
+                    hess_pts.extend([w_mode + ej + ek, w_mode + ej - ek, w_mode - ej + ek, w_mode - ej - ek])
+            h_vals = [(-v if math.isfinite(v) else 1e300) for v, _ in _eval_marginals_batch(hess_pts, fixed_hints=mode_hints)]
+            h_pos = 0
+            for j in range(p):
+                fp, fm = h_vals[h_pos], h_vals[h_pos + 1]
+                h_pos += 2
+                H[j, j] = (fp - 2.0 * f0 + fm) / (HESS_H ** 2) if (fp < 1e299 and fm < 1e299) else 1.0
+            for j in range(p):
+                for k in range(j + 1, p):
+                    fpp, fpm, fmp, fmm = h_vals[h_pos:h_pos + 4]
+                    h_pos += 4
                     if all(v < 1e299 for v in (fpp, fpm, fmp, fmm)):
                         H[j, k] = H[k, j] = (fpp - fpm - fmp + fmm) / (4.0 * HESS_H * HESS_H)
             cov_w, _ = MS.laplace(H, p)
@@ -727,8 +818,8 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 W_st = m_cur + (Z_std @ L_cur.T) * np.sqrt(STUDENT_DF / chi)[:, None]
                 proposals.append((m_cur, L_cur, n_st))
                 W_all.append(W_st)
-                for r_i in range(n_st):
-                    v_lp, pu_map = _eval_marginal(W_st[r_i], fixed_hints=mode_hints)
+                st_res = _eval_marginals_batch([W_st[r_i] for r_i in range(n_st)], fixed_hints=mode_hints)
+                for v_lp, pu_map in st_res:
                     lp_all_list.append(v_lp)
                     per_u_all.append(pu_map)
                 W_cat = np.vstack(W_all)
@@ -1001,6 +1092,89 @@ def _self_test() -> int:
             ok("calibration_poor_fit_pre_psa" in cg_caught
                and not os.path.exists(os.path.join(d_cg, "analysis", "uncertainty.yaml")),
                f"FC5 pre-PSA calibration fit gate fails fast before 200-draw PSA ({cg_caught[:120]})")
+
+        # FC6: batched run_many + parallel worker dispatch produces bit-for-bit identical posterior (p=2, N=6)
+        from toolkit.engines.contract import UnitSpec
+
+        class _BatchSatEngine:
+            def parameters(self):
+                return [
+                    SimpleNamespace(name="beta", kind="calibrated", value=1.0, lo=0.3, hi=2.5),
+                    SimpleNamespace(name="slope", kind="calibrated", value=0.05, lo=-0.2, hi=0.3),
+                ]
+
+            def run_many(self, cases, *, parallel: bool = True):
+                out = []
+                for th, u, _pk, hz, _sd in cases:
+                    zv = max(float(u.attributes["intensity"]), 1e-9)
+                    dt_y = float(hz.window[0]) - 2020.0
+                    rate = float(th["beta"]) * math.exp(float(th["slope"]) * dt_y) * 0.04 * (zv / (1.0 + 0.5 * zv))
+                    out.append(SimpleNamespace(per_capita={"cases": {"all": rate}}, meta={"age_shares": {"all": 1.0}}))
+                return out
+
+        class _BatchModel:
+            def __init__(self):
+                self.eng = _BatchSatEngine()
+                self.pk = {"base": []}
+                self.seed = 1
+                self.runs = 0
+
+            def unit_spec(self, u, z):
+                return UnitSpec(u, {"intensity": float(z)})
+
+            def run(self, theta, unit, z, package, horizon):
+                return self.eng.run_many([(theta, self.unit_spec(unit, z), None, horizon, self.seed)])[0]
+
+        class _BatchSpec(_ToySpec):
+            def engine_package(self, _cs):
+                return {}
+
+        csv_p2 = os.path.join(td, "targets_p2.csv")
+        rng_p2 = np.random.default_rng(19)
+        with open(csv_p2, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["unit", "start", "stop", "package", "observed", "exposure"])
+            for ui in range(6):
+                uid = f"B{ui:02d}"
+                zv = 0.4 + 0.5 * ui
+                for yr in range(4):
+                    rate = 1.2 * math.exp(0.08 * yr) * 0.04 * (zv / (1.0 + 0.5 * zv))
+                    w.writerow([uid, 2020 + yr, 2021 + yr, "base", int(rng_p2.poisson(rate * 4000.0)), 4000.0])
+        raw_p2 = {
+            "horizon": {"start": 2020, "stop": 2025},
+            "objective": {"outcome": "cases"},
+            "engine_parameters": {},
+            "calibration": {
+                "method": "posterior", "attribute": "intensity", "range": [0.05, 8.0], "scale": "linear",
+                "parameters": ["beta", "slope"],
+                "targets": {"csv": "targets_p2.csv", "unit": "unit", "start": "start", "stop": "stop",
+                            "package": "package", "observed": "observed", "exposure": "exposure"},
+                "priors": {
+                    "beta": {"dist": "uniform", "range": [0.4, 2.2], "source": "test"},
+                    "slope": {"dist": "uniform", "range": [-0.15, 0.25], "source": "test"},
+                    "intensity": {"dist": "loguniform", "range": [0.05, 8.0], "source": "test"},
+                },
+                "observation": {"model": "negbin", "dispersion": 25.0},
+                "seed": 13,
+            },
+        }
+        sp_p2 = _BatchSpec(raw_p2, td)
+        prev_cw = os.environ.get("MA_CAL_WORKERS")
+        try:
+            os.environ["MA_CAL_WORKERS"] = "1"
+            f_ser = fit_posterior_panel(sp_p2, _BatchModel(), seed=13)
+            os.environ["MA_CAL_WORKERS"] = "4"
+            f_par = fit_posterior_panel(sp_p2, _BatchModel(), seed=13)
+        finally:
+            if prev_cw is None:
+                os.environ.pop("MA_CAL_WORKERS", None)
+            else:
+                os.environ["MA_CAL_WORKERS"] = prev_cw
+        ok(f_ser["sample"]["sample_id"] == f_par["sample"]["sample_id"]
+           and f_ser["theta"] == f_par["theta"] and f_ser["z"] == f_par["z"]
+           and f_par["diagnostics"]["converged"],
+           f"FC6 batched run_many + parallel worker dispatch (p=2, N=6) is bit-for-bit deterministic "
+           f"(id={f_par['sample']['sample_id'][:12]}, ESS={f_par['diagnostics'].get('ess')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

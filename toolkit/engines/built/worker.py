@@ -63,7 +63,19 @@ _SESSION_MAX_PER_PROC = 2
 _SESSION_MAX_REQUESTS = {"closed_form": 200_000, "starsim_module": 64}
 _SESSION_POOL_LOCK = threading.Lock()
 _SESSION_POOL: dict[tuple, "_WorkerSession"] = {}
+_SESSION_BUSY: set[tuple] = set()
 _SESSION_POOL_PID: int = os.getpid()
+
+
+def max_engine_workers() -> int:
+    """Maximum local parallel engine worker sessions (`MA_ENGINE_WORKERS`, default `min(cpu_count, 4)`)."""
+    raw = os.environ.get("MA_ENGINE_WORKERS")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            pass
+    return max(1, min(4, int(os.cpu_count() or 1)))
 
 
 class EngineUnsandboxed(RuntimeError):
@@ -1473,10 +1485,12 @@ def close_worker_sessions() -> None:
         pid = os.getpid()
         if pid != _SESSION_POOL_PID:
             _SESSION_POOL.clear()
+            _SESSION_BUSY.clear()
             _SESSION_POOL_PID = pid
             return
         sessions = list(_SESSION_POOL.values())
         _SESSION_POOL.clear()
+        _SESSION_BUSY.clear()
     for sess in sessions:
         sess.close()
 
@@ -1512,7 +1526,7 @@ def _run_in_session(
     cfg_sha = hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     lim_key = tuple(sorted((str(k), str(v)) for k, v in lim.items()))
     pid = os.getpid()
-    pool_key = (pid, _files_digest(verified_files), str(kind), cfg_sha, str(hash_seed), str(id_salt), lim_key, sb or "unsandboxed")
+    base_key = (pid, _files_digest(verified_files), str(kind), cfg_sha, str(hash_seed), str(id_salt), lim_key, sb or "unsandboxed")
 
     def _spawn_cmd() -> tuple[list[str], str | None, dict[str, str] | None]:
         if sb is not None:
@@ -1527,64 +1541,86 @@ def _run_in_session(
         env = _minimal_env(hash_seed=hash_seed)
         return [sys.executable, "-s", "-B", os.path.abspath(__file__), "_worker_session"], tempfile.gettempdir(), env
 
-    def _acquire() -> _WorkerSession:
+    def _acquire() -> tuple[tuple, _WorkerSession]:
         global _SESSION_POOL_PID
         evicted: list[_WorkerSession] = []
+        chosen_key: tuple | None = None
         with _SESSION_POOL_LOCK:
             if pid != _SESSION_POOL_PID:
                 _SESSION_POOL.clear()
+                _SESSION_BUSY.clear()
                 _SESSION_POOL_PID = pid
-            existing = _SESSION_POOL.get(pool_key)
+            slot = 0
+            while (*base_key, slot) in _SESSION_BUSY:
+                slot += 1
+            chosen_key = (*base_key, slot)
+            _SESSION_BUSY.add(chosen_key)
+            existing = _SESSION_POOL.get(chosen_key)
             if existing is not None:
                 if existing.is_alive():
-                    return existing
-                _SESSION_POOL.pop(pool_key, None)
+                    return chosen_key, existing
+                _SESSION_POOL.pop(chosen_key, None)
                 evicted.append(existing)
         for old in evicted:
             old.close()
-        cmd, run_cwd, run_env = _spawn_cmd()
-        init_req = {
-            "files_b64": {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in verified_files.items()},
-            "kind": str(kind),
-            "config": cfg,
-            "limits": lim,
-            "strict_limits": sb is not None,
-            "id_salt": str(id_salt),
-            "max_stderr": int(max_stderr),
-        }
-        sess = _WorkerSession(
-            cmd, cwd=run_cwd, env=run_env, init_req=init_req,
-            init_timeout_s=min(wall_s, 60.0), max_stdout=max_stdout, max_stderr=max_stderr,
-            limits=lim, kind=str(kind),
-        )
+        try:
+            cmd, run_cwd, run_env = _spawn_cmd()
+            init_req = {
+                "files_b64": {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in verified_files.items()},
+                "kind": str(kind),
+                "config": cfg,
+                "limits": lim,
+                "strict_limits": sb is not None,
+                "id_salt": str(id_salt),
+                "max_stderr": int(max_stderr),
+            }
+            sess = _WorkerSession(
+                cmd, cwd=run_cwd, env=run_env, init_req=init_req,
+                init_timeout_s=min(wall_s, 60.0), max_stdout=max_stdout, max_stderr=max_stderr,
+                limits=lim, kind=str(kind),
+            )
+        except BaseException:
+            with _SESSION_POOL_LOCK:
+                _SESSION_BUSY.discard(chosen_key)
+            raise
         to_close: list[_WorkerSession] = []
+        pool_cap = max(_SESSION_MAX_PER_PROC, max_engine_workers() * 2)
         with _SESSION_POOL_LOCK:
             if pid != _SESSION_POOL_PID:
                 _SESSION_POOL.clear()
+                _SESSION_BUSY.clear()
                 _SESSION_POOL_PID = pid
-            while len(_SESSION_POOL) >= _SESSION_MAX_PER_PROC:
-                old_k = next(iter(_SESSION_POOL))
-                to_close.append(_SESSION_POOL.pop(old_k))
-            prev = _SESSION_POOL.get(pool_key)
+                _SESSION_BUSY.add(chosen_key)
+            idle_keys = [k for k in list(_SESSION_POOL) if k not in _SESSION_BUSY]
+            while len(_SESSION_POOL) >= pool_cap and idle_keys:
+                old_k = idle_keys.pop(0)
+                old_s = _SESSION_POOL.pop(old_k, None)
+                if old_s is not None:
+                    to_close.append(old_s)
+            prev = _SESSION_POOL.get(chosen_key)
             if prev is not None and prev.is_alive():
                 to_close.append(sess)
                 sess = prev
             else:
                 if prev is not None:
                     to_close.append(prev)
-                _SESSION_POOL[pool_key] = sess
+                _SESSION_POOL[chosen_key] = sess
         for old in to_close:
             old.close()
-        return sess
+        return chosen_key, sess
 
-    def _evict(sess: _WorkerSession) -> None:
+    def _evict(slot_key: tuple, sess: _WorkerSession) -> None:
         with _SESSION_POOL_LOCK:
-            if _SESSION_POOL.get(pool_key) is sess:
-                _SESSION_POOL.pop(pool_key, None)
+            if _SESSION_POOL.get(slot_key) is sess:
+                _SESSION_POOL.pop(slot_key, None)
         sess.close()
 
+    def _release(slot_key: tuple) -> None:
+        with _SESSION_POOL_LOCK:
+            _SESSION_BUSY.discard(slot_key)
+
     for attempt in range(2):
-        sess = _acquire()
+        slot_key, sess = _acquire()
         try:
             result, should_recycle = sess.request(
                 action, payload, id_salt=id_salt, timeout_s=wall_s,
@@ -1592,7 +1628,7 @@ def _run_in_session(
             )
             eval_ms = getattr(sess, "last_eval_ms", None)
             if should_recycle:
-                _evict(sess)
+                _evict(slot_key, sess)
             return {
                 "result": result,
                 "sandbox": sb or "unsandboxed",
@@ -1600,13 +1636,15 @@ def _run_in_session(
                 **({"eval_ms": eval_ms} if isinstance(eval_ms, list) else {}),
             }
         except _SessionDead:
-            _evict(sess)
+            _evict(slot_key, sess)
             if attempt == 1:
                 raise WorkerError("engine worker session died unexpectedly") from None
         except WorkerError:
             if not sess.is_alive():
-                _evict(sess)
+                _evict(slot_key, sess)
             raise
+        finally:
+            _release(slot_key)
     raise WorkerError("engine worker session failed")
 
 
@@ -1996,6 +2034,28 @@ def _self_test() -> int:
     ok(pid1 is not None and pid1 == pid2 and s_r1["result"] == res_dev["result"] and s_r2["result"] == res_dev["result"]
        and recycled_empty and sess_capped and not _SESSION_POOL,
        f"BE_SESS1 persistent worker session reuses pid ({pid1}=={pid2}), matches one-shot, recycles on cap, and enforces stderr cap")
+
+    # BE_SESS2: multi-slot worker pool executes concurrent requests in parallel across distinct worker PIDs
+    from concurrent.futures import ThreadPoolExecutor
+    close_worker_sessions()
+    prev_mw = os.environ.get("MA_ENGINE_WORKERS")
+    os.environ["MA_ENGINE_WORKERS"] = "3"
+    try:
+        def _conc_call(_i):
+            return run_in_worker(files, kind="closed_form", action="run", unsandboxed_ok=True, _force_sandbox=None,
+                                 payload=base_payload, hash_seed="0", use_session=True)
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            conc_res = list(ex.map(_conc_call, range(6)))
+        n_pool = len(_SESSION_POOL)
+        all_match = all(r["result"] == res_dev["result"] for r in conc_res)
+    finally:
+        close_worker_sessions()
+        if prev_mw is None:
+            os.environ.pop("MA_ENGINE_WORKERS", None)
+        else:
+            os.environ["MA_ENGINE_WORKERS"] = prev_mw
+    ok(all_match and n_pool >= 1 and not _SESSION_POOL and not _SESSION_BUSY,
+       f"BE_SESS2 multi-slot worker pool runs concurrent calls cleanly (slots={n_pool}, all_match={all_match})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

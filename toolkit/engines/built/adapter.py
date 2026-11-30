@@ -363,9 +363,62 @@ class BuiltEngine:
         return Outcomes(per_capita=r["per_capita"], windows=r["windows"],
                         cost_drivers=r["cost_drivers"], meta=r["meta"])
 
+    def _dispatch_items(
+        self,
+        items: list[dict],
+        *,
+        hash_seed: str | None = None,
+        id_salt: str | None = None,
+        parallel: bool = True,
+    ) -> tuple[list[Outcomes], list[float]]:
+        """Dispatch `items` across 1 or `min(max_engine_workers(), len(items)//4)` persistent sandboxed workers
+        preserving exact input order and determinism."""
+        if not items:
+            return [], []
+        nw = BWORK.max_engine_workers() if parallel else 1
+        n_shards = min(nw, len(items) // 4) if (nw > 1 and len(items) >= 8) else 1
+        if n_shards <= 1:
+            resp = self._call_worker("run_many", payload={"items": items},
+                                     hash_seed=hash_seed, id_salt=id_salt)
+            eval_ms = [float(x) for x in resp["eval_ms"]] if isinstance(resp.get("eval_ms"), list) else []
+            outs = [
+                Outcomes(per_capita=r["per_capita"], windows=r["windows"],
+                         cost_drivers=r["cost_drivers"], meta=r["meta"])
+                for r in resp["result"]
+            ]
+            return outs, eval_ms
+        from concurrent.futures import ThreadPoolExecutor
+        base_sz, rem = divmod(len(items), n_shards)
+        shards: list[list[dict]] = []
+        pos = 0
+        for s_i in range(n_shards):
+            sz = base_sz + (1 if s_i < rem else 0)
+            shards.append(items[pos:pos + sz])
+            pos += sz
+
+        def _run_shard(sh: list[dict]) -> tuple[list[Outcomes], list[float]]:
+            resp = self._call_worker("run_many", payload={"items": sh},
+                                     hash_seed=hash_seed, id_salt=id_salt)
+            ems = [float(x) for x in resp["eval_ms"]] if isinstance(resp.get("eval_ms"), list) else []
+            os_ = [
+                Outcomes(per_capita=r["per_capita"], windows=r["windows"],
+                         cost_drivers=r["cost_drivers"], meta=r["meta"])
+                for r in resp["result"]
+            ]
+            return os_, ems
+
+        out: list[Outcomes] = []
+        eval_ms: list[float] = []
+        with ThreadPoolExecutor(max_workers=n_shards) as ex:
+            for sh_outs, sh_ms in ex.map(_run_shard, shards):
+                out.extend(sh_outs)
+                eval_ms.extend(sh_ms)
+        return out, eval_ms
+
     def run_batch(self, param_sets: list[dict], unit_or_units, packages,
                   horizon: Horizon, seed: int, *, hash_seed: str | None = None,
-                  id_salt: str | None = None, age_shares: Mapping | None = None) -> list[Outcomes]:
+                  id_salt: str | None = None, age_shares: Mapping | None = None,
+                  parallel: bool = True) -> list[Outcomes]:
         """Run a batch of `(params, unit, package)` evaluations inside chunked sandboxed workers (`run_many`).
         Accepts either a single `UnitSpec`/`Package` (broadcast across items) or per-item sequences."""
         n = len(param_sets)
@@ -382,17 +435,13 @@ class BuiltEngine:
                 self._item_payload(p, u, pk, horizon, seed, age_shares=age_shares)
                 for p, u, pk in zip(param_sets[a:a + chunk_sz], units[a:a + chunk_sz], pkgs[a:a + chunk_sz])
             ]
-            res_list = self._call_worker("run_many", payload={"items": items},
-                                         hash_seed=hash_seed, id_salt=id_salt)["result"]
-            out.extend(
-                Outcomes(per_capita=r["per_capita"], windows=r["windows"],
-                         cost_drivers=r["cost_drivers"], meta=r["meta"])
-                for r in res_list
-            )
+            part_outs, _ = self._dispatch_items(items, hash_seed=hash_seed, id_salt=id_salt, parallel=parallel)
+            out.extend(part_outs)
         return out
 
     def run_many(self, cases: list[tuple[dict, UnitSpec, Package, Horizon, int]], *,
-                 hash_seed: str | None = None, id_salt: str | None = None) -> list[Outcomes]:
+                 hash_seed: str | None = None, id_salt: str | None = None,
+                 parallel: bool = True) -> list[Outcomes]:
         """Run heterogeneous `(params, unit, package, horizon, seed)` tuples in chunked sandboxed worker calls."""
         if not cases:
             return []
@@ -401,16 +450,9 @@ class BuiltEngine:
         eval_ms: list[float] = []
         for a in range(0, len(cases), chunk_sz):
             items = [self._item_payload(prm, u, pkg, hor, s) for prm, u, pkg, hor, s in cases[a:a + chunk_sz]]
-            resp = self._call_worker("run_many", payload={"items": items},
-                                     hash_seed=hash_seed, id_salt=id_salt)
-            res_list = resp["result"]
-            if isinstance(resp.get("eval_ms"), list):
-                eval_ms.extend(float(x) for x in resp["eval_ms"])
-            out.extend(
-                Outcomes(per_capita=r["per_capita"], windows=r["windows"],
-                         cost_drivers=r["cost_drivers"], meta=r["meta"])
-                for r in res_list
-            )
+            part_outs, part_ms = self._dispatch_items(items, hash_seed=hash_seed, id_salt=id_salt, parallel=parallel)
+            out.extend(part_outs)
+            eval_ms.extend(part_ms)
         self._last_eval_ms = eval_ms
         return out
 
@@ -681,6 +723,25 @@ def _self_test() -> int:
            and rb_outs[0].per_capita == s0.per_capita and rb_outs[1].per_capita == s1.per_capita
            and rb_outs[0].cost_drivers == s0.cost_drivers and rb_outs[1].cost_drivers == s1.cost_drivers,
            "BE_BATCH1 BuiltEngine.run_batch matches run() pair-by-pair on heterogeneous units/packages")
+
+        # BE_BATCH2: parallel shard dispatch matches serial execution bit-for-bit across 16 mixed cases
+        cases16 = [
+            ({"eff_a": 0.1 + 0.04 * i}, u_b0 if i % 2 == 0 else u_b1, p_b0 if i % 3 == 0 else p_b1, h_b, 7)
+            for i in range(16)
+        ]
+        prev_ew = os.environ.get("MA_ENGINE_WORKERS")
+        os.environ["MA_ENGINE_WORKERS"] = "4"
+        try:
+            rm_par = eng1.run_many(cases16, parallel=True)
+            rm_ser = eng1.run_many(cases16, parallel=False)
+        finally:
+            if prev_ew is None:
+                os.environ.pop("MA_ENGINE_WORKERS", None)
+            else:
+                os.environ["MA_ENGINE_WORKERS"] = prev_ew
+        ok(len(rm_par) == 16 and all(a.per_capita == b.per_capita and a.cost_drivers == b.cost_drivers
+                                     for a, b in zip(rm_par, rm_ser)),
+           "BE_BATCH2 parallel shard dispatch in run_many matches serial execution bit-for-bit")
 
         # BE19e + P1-18: tampered snapshot file refused on new construction, while live adapter keeps cached code_sha256
         sdir = os.path.join(d1, "engine_build", "snapshots", info1["snapshot_sha256"])

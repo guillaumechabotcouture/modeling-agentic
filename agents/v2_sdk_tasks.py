@@ -202,7 +202,13 @@ calibrate baseline epidemiological parameters (`calibration.method: likelihood` 
 `kind: calibrated` parameter(s) and/or a per-unit `calibration.attribute` fitted to
 `calibration.targets.csv`, plus an explicit temporal or subnational out-of-sample holdout table in
 `calibration.targets.holdout_csv`) rather than collapsing the series into a static unit column with
-`calibration: {{method: none}}`. Whenever calibrating a per-unit `calibration.attribute`, ALWAYS declare
+`calibration: {{method: none}}`. When multiple independent empirical burden or surveillance streams
+are staged or acquired (for example, case notifications alongside estimated incidence, prevalence,
+seroprevalence, or mortality), anchor ALL relevant streams jointly — either via multi-source
+`calibration.targets.kind: observations` (with declared `calibration.sources` observation models)
+or by pairing primary `calibration.targets.csv` calibration with `validation.burden` external burden
+targets across the remaining outcomes — rather than fitting only one reporting stream and leaving
+total burden or mortality unanchored. Whenever calibrating a per-unit `calibration.attribute`, ALWAYS declare
 `calibration.scale` explicitly (`scale: linear` when `calibration.range` is on the attribute's native units, e.g.
 `[0.25, 4.0]`; `scale: log` only when `calibration.range` is in `log(attribute)` units passed through `exp(z)` —
 never omit `calibration.scale` on a built engine!). Choose the calibration method for both reliability and speed:
@@ -216,10 +222,14 @@ parameters exceed 8). Under `likelihood` or `posterior`, calibration-independent
 waning, uptake, or synergy whose owning component is absent from calibration target packages) may stay drawn jointly in PSA — only
 baseline-coupled priors (including any efficacy/nuisance parameter active in calibration target packages) must be excluded by name or calibrated. Only use
 `calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
-allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
-consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
-contract vs private list), keep background/backup care symmetric across competing strategy arms, and
-when the question asks for a two-way or head-to-head price comparison, declare
+allocation specs, wire averted medical/treatment consequence costs (including lifetime consequence
+cost offsets whenever the question requests lifetime accounting) to engine outputs (`cost_drivers` /
+`cost_effectiveness.consequence_costs`), match commodity prices to the declared decision-maker's
+payer tier (public contract vs private list), keep background/backup care symmetric across competing
+strategy arms, audit every primary endpoint requested by the question (lifetime vs window mortality
+discounting, threshold-breach timing, product switch/flip prices, and multi-way price comparisons)
+so no computed engine `cost_driver` or `per_capita` outcome is left unwired, and when the question
+asks for a two-way or head-to-head price comparison, declare
 `cost_effectiveness.price_surfaces: [{{id, x_price, y_price}}]` referencing two `cost_effectiveness.prices` ids. A rate measured per unit from counts carries sampling error unit by unit: when the engine
 card offers per-unit sampling (the package-rate engine's `baseline.sampling` in trial_priors mode,
 with each unit's event counts bound as `baseline_events`; estimate empirical over-dispersion
@@ -290,17 +300,24 @@ You are reviewing the draft **before SIGN freezes it**, so genuine scientific or
 can be fixed cleanly before paid engine build and analysis run.
 
 Audit these 6 decision-design checks rigorously:
-1. **Empirical calibration & out-of-sample holdout**: If `calibration.method` is `none` while multi-period or
+1. **Empirical calibration, multi-stream anchoring & out-of-sample holdout**: If `calibration.method` is `none` while multi-period or
    subnational empirical burden/surveillance data is staged, acquired, or acquirable from public sources (and no
    valid `principle_departures` explains why calibration is impossible), raise a `HIGH` finding asking to fit
    epidemiological burden parameters (`calibration.method: likelihood` or `posterior`) and declare an explicit
    out-of-sample holdout slice (`calibration.targets.holdout_csv`) rather than propagating uncalibrated priors.
+   If multiple independent empirical burden/surveillance streams were acquired or staged (e.g., notifications plus
+   estimated incidence, prevalence, seroprevalence, or mortality) yet the spec anchors only one stream without
+   joint multi-source `calibration.sources` or `validation.burden` checks across the remaining outcomes, raise a
+   `HIGH` finding asking to anchor all relevant empirical streams jointly.
 2. **Comparator symmetry & funded status quo**: Every strategy arm must share symmetric background/backup care
    (no confounded arm that retains a costly legacy backup while rival arms switch to a cheaper backup); check
    whether the currently funded status quo is represented (or explicitly declared as a principle-2 departure).
-3. **Complete economic accounting & payer price basis**: Check that averted treatment/medical consequence costs
-   are wired into cost accounting (via `cost_drivers` or consequence cost items) rather than omitted, and that
-   commodity prices match the decision-maker's payer tier (e.g. public-sector contract vs private list price).
+3. **Complete economic accounting, question-endpoint wiring & payer price basis**: Check that averted
+   treatment/medical consequence costs (including lifetime consequence cost offsets when the question specifies
+   lifetime accounting or lifetime horizon) are wired into `cost_effectiveness.consequence_costs` / `options.cost_items`
+   rather than declared in the engine and left unwired in CEA, verify `time_horizon.deaths` matches the requested
+   mortality horizon (`lifetime` vs `window`), and confirm commodity prices match the decision-maker's payer tier
+   (e.g. public-sector contract vs private list price).
 4. **Question deliverables & sensitivity surfaces**: Check that every comparator, horizon, perspective, subgroup,
    and sensitivity or multi-way price surface asked by the question is declared in `options`, `cost_effectiveness`,
    or `analysis.decision_tests`.

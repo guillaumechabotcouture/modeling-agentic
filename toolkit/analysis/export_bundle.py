@@ -217,9 +217,58 @@ def _install_contract_shim(engine_dir: str) -> Any:
     return local_contract
 
 
+_AGE_POP_ATTR_PRIORITY = (
+    "age_population", "age_populations", "age_pop", "population_by_age", "pop_by_age",
+    "age_shares", "age_weights", "age_distribution",
+)
+_AGE_POP_INCLUDE = ("pop", "share", "weight", "dist")
+_AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
+
+
+def _normalize_age_vec(age_groups: list[str], vec: Any) -> dict[str, float] | None:
+    if isinstance(vec, Mapping):
+        try:
+            fv = [float(vec.get(g, 0.0)) for g in age_groups]
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(vec, (list, tuple)) and len(vec) == len(age_groups):
+        try:
+            fv = [float(x) for x in vec]
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    tot = sum(fv)
+    if tot > 0.0 and all(math.isfinite(x) and x >= 0.0 for x in fv):
+        return {str(g): x / tot for g, x in zip(age_groups, fv)}
+    return None
+
+
+def _compute_built_age_shares(age_groups: list[str], unit_attrs: Any) -> dict[str, float]:
+    """Harness-computed `meta.age_shares` matching `toolkit/engines/built/worker.py` (BE14)."""
+    groups = [str(g) for g in (age_groups or ())]
+    if not groups:
+        return {"all": 1.0}
+    attrs = unit_attrs if isinstance(unit_attrs, Mapping) else {}
+    lower_map = {str(k).lower(): attrs[k] for k in sorted(attrs, key=str)}
+    for pname in _AGE_POP_ATTR_PRIORITY:
+        if pname in lower_map:
+            norm = _normalize_age_vec(groups, lower_map[pname])
+            if norm is not None:
+                return norm
+    for k in sorted(lower_map):
+        if ("age" in k and any(tok in k for tok in _AGE_POP_INCLUDE)
+                and not any(tok in k for tok in _AGE_POP_EXCLUDE)):
+            norm = _normalize_age_vec(groups, lower_map[k])
+            if norm is not None:
+                return norm
+    u_sh = 1.0 / len(groups)
+    return {g: u_sh for g in groups}
+
+
 class _BuiltModelAdapter:
     """Thin standalone wrapper adapting an agent-built `Model` (`evaluate` or `build_sim`+`read_outcomes`)
-    to the standard `Engine.run(params, unit, package, horizon, seed)` contract."""
+    to the standard `Engine.run(params, unit, package, horizon, seed)` contract with BE14 `age_shares` parity."""
 
     def __init__(self, model: Any, build_kind: str, contract: Any):
         self._model = model
@@ -233,21 +282,12 @@ class _BuiltModelAdapter:
     def parameters(self):
         return self._model.parameters()
 
-    def _age_shares(self, unit: Any) -> dict[str, float]:
-        groups = [str(g) for g in (self._card.age_groups or ())]
-        if not groups:
-            return {"all": 1.0}
-        raw_ap = (unit.attributes or {}).get("age_pop") if isinstance(unit.attributes, Mapping) else None
-        if isinstance(raw_ap, Mapping):
-            vals = {g: float(raw_ap.get(g, 0.0)) for g in groups}
-            tot = sum(vals.values())
-            if tot > 0.0 and math.isfinite(tot):
-                return {g: v / tot for g, v in vals.items()}
-        u_sh = 1.0 / len(groups)
-        return {g: u_sh for g in groups}
-
     def run(self, params: Mapping[str, Any], unit: Any, package: Any, horizon: Any, seed: int = 1):
         resolved = self._contract.resolve_params(self._model, params)
+        # Compute authoritative BE14 age_shares BEFORE invoking model code so mutation cannot poison them
+        auth_age_shares = _compute_built_age_shares(
+            list(self._card.age_groups or ()), getattr(unit, "attributes", None),
+        )
         if self._build_kind == "starsim_module" or (
             hasattr(self._model, "build_sim") and hasattr(self._model, "read_outcomes")
             and not hasattr(self._model, "evaluate")
@@ -259,7 +299,7 @@ class _BuiltModelAdapter:
         else:
             out = self._model.evaluate(resolved, unit, package, horizon)
         meta = dict(out.meta or {})
-        meta.setdefault("age_shares", self._age_shares(unit))
+        meta["age_shares"] = auth_age_shares
         return self._contract.Outcomes(out.per_capita, out.windows, out.cost_drivers, meta)
 
 
@@ -297,7 +337,7 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
     else:
         kw = {k: v for k, v in cfg.items() if k in sig.parameters}
         inst = cls(**kw)
-    if not callable(getattr(inst, "run", None)):
+    if str(eng_info.get("kind") or "") == "built" or not callable(getattr(inst, "run", None)):
         return _BuiltModelAdapter(inst, str(eng_info.get("build_kind") or "closed_form"), contract)
     return inst'''.replace("__ENGINE_MOD__", engine_module)) + '''
 
@@ -315,19 +355,23 @@ def discount_uniform(t0: float, t1: float, rate: float, base_year: float) -> flo
 
 
 def discount_start_of_year(t0: float, t1: float, rate: float, base_year: float) -> float:
-    """Sum of start-of-year discount factors across integer years in `[t0, t1)`."""
-    r = float(rate)
-    n = max(int(round(float(t1) - float(t0))), 1)
-    return sum((1.0 + r) ** (-(float(t0) + k - float(base_year))) for k in range(n))
+    """Sum of start-of-year discount factors across years in `[t0, t1)` (matches `cea.py` CE12)."""
+    s0, s1, r, b = float(t0), float(t1), float(rate), float(base_year)
+    n_full = int(math.floor(s1 - s0 + 1e-9))
+    rem = (s1 - s0) - n_full
+    tot = sum((1.0 + r) ** (-(s0 + j - b)) for j in range(n_full))
+    if rem > 1e-9:
+        tot += rem * ((1.0 + r) ** (-(s0 + n_full - b)))
+    return float(tot)
 
 
 def yll_discounted(remaining_life_years: float, rate: float) -> float:
-    """Murray (1994) continuous discounted years of life lost: `(1 - exp(-r*L))/r` (with `r = ln(1+rate)`)."""
+    """Murray (1994) continuous discounted years of life lost: `(1 - exp(-r*L))/r` (matches `cea.py` CE11)."""
     L = max(float(remaining_life_years), 0.0)
-    if rate <= 0.0:
+    r = float(rate)
+    if r <= 0.0:
         return L
-    lam = math.log(1.0 + float(rate))
-    return (1.0 - math.exp(-lam * L)) / lam
+    return (1.0 - math.exp(-r * L)) / r
 
 
 def interpolate_life_table(rows: list[tuple[float, float]], age: float) -> float:
@@ -421,20 +465,25 @@ def _unit_attributes(row: Mapping[str, Any], attr_map: Mapping[str, Any]) -> dic
     out: dict[str, Any] = {}
     for k, m in (attr_map or {}).items():
         if isinstance(m, Mapping):
-            if "column" in m:
+            if "value" in m:
+                out[k] = m["value"]
+            elif "column" in m:
                 raw = row[m["column"]]
-                try:
-                    out[k] = float(raw)
-                except (TypeError, ValueError):
-                    out[k] = raw
+                if "split" not in m:
+                    try:
+                        out[k] = float(raw)
+                    except (TypeError, ValueError):
+                        out[k] = raw
+                elif "empty" in m and str(raw).strip() == str(m["empty"]).strip():
+                    out[k] = []
+                else:
+                    out[k] = [float(x) for x in str(raw).split(m["split"])]
             elif "columns" in m:
                 cols = m["columns"]
                 if isinstance(cols, Mapping):
                     out[k] = {g: float(row[c]) for g, c in cols.items()}
                 else:
                     out[k] = [float(row[c]) for c in cols]
-            elif "value" in m:
-                out[k] = m["value"]
         else:
             out[k] = m
     return out
@@ -534,11 +583,14 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
     if isinstance(lt_rel, str) and lt_rel:
         lt_path = os.path.join(bundle_dir, "inputs", lt_rel)
         if os.path.isfile(lt_path):
+            lt_cfg = (ce.get("health_measure") or {}).get("life_table")
+            lt_age_col = lt_cfg.get("age") if isinstance(lt_cfg, Mapping) else None
+            lt_rem_col = lt_cfg.get("remaining") if isinstance(lt_cfg, Mapping) else None
             with open(lt_path, newline="", encoding="utf-8") as f:
                 rdr = csv.DictReader(f)
                 cols = list(rdr.fieldnames or [])
-                acol = next((c for c in cols if "age" in c.lower()), cols[0])
-                ecol = next((c for c in cols if c != acol), cols[1])
+                acol = lt_age_col if (lt_age_col in cols) else next((c for c in cols if "age" in c.lower()), cols[0])
+                ecol = lt_rem_col if (lt_rem_col in cols) else next((c for c in cols if c != acol), cols[1])
                 for r in rdr:
                     life_table.append((float(r[acol]), float(r[ecol])))
             life_table.sort(key=lambda x: x[0])
@@ -888,6 +940,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
     hz_windows: dict[str, list[float]] = {}
     try:
         sp_hz = spec.horizon()
+        win = [float(sp_hz.window[0]), float(sp_hz.window[1])]
         hz_windows = {str(k): [float(v[0]), float(v[1])] for k, v in (sp_hz.windows or {}).items()}
     except Exception:  # noqa: BLE001
         hz_windows = {}
@@ -1155,6 +1208,88 @@ def _self_test() -> int:
         st6 = json.load(open(os.path.join(exp6["bundle_dir"], "parameters", "frozen_state.json"), encoding="utf-8"))
         ok(exp6["verified"]["ok"] and st6["cost_outputs"] == {"treated": "a_doses"} and st6["direct_seed"] == 7,
            f"EB6 cost_outputs mapping & direct_seed verify cleanly offline ({exp6['verified']['n_checks']} checks)")
+
+    # EB7: lifetime-YLL CEA (`deaths: lifetime` + `life_table` at r=3%) matches `cea.py` exactly (no ln(1+r) drift)
+    with tempfile.TemporaryDirectory() as td7:
+        raw7 = CEASPEC.toy_cea_spec(td7, standalone=True)
+        with open(os.path.join(td7, "life_table.csv"), "w", encoding="utf-8") as f:
+            f.write("sex,age,ex\nall,0,78.0\nall,50,32.0\nall,80,9.0\n")
+        raw7["cost_effectiveness"]["time_horizon"]["deaths"] = "lifetime"
+        raw7["cost_effectiveness"]["health_measure"]["life_table"] = {
+            "csv": "life_table.csv", "age": "age", "remaining": "ex", "source": "toy life table",
+        }
+        raw7["cost_effectiveness"]["health_measure"]["age_at_event"] = {"all": 0.5}
+        raw7["cost_effectiveness"]["health_measure"]["age_at_event_source"] = "toy midpoint"
+        raw7["cost_effectiveness"]["health_measure"]["events"] = {"cases": {"death": True}}
+        raw7["uncertainty"] = {
+            "draws": 4, "seed": 11,
+            "sources": [{"kind": "engine_parameters"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy export test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct"},
+                {"kind": "health_weights", "reason": "death-only YLL test"},
+                {"parameter": "synergy", "reason": "toy export test"},
+            ],
+        }
+        with open(os.path.join(td7, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw7, f, sort_keys=False)
+        ARUN.run(td7, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+        exp7 = export_run(td7, verify=True)
+        ok(exp7["verified"]["ok"] and not exp7["verified"]["mismatches"],
+           f"EB7 lifetime-YLL CEA bundle verifies to cea.py precision ({exp7['verified']['n_checks']} checks)")
+
+    # EB8: built engine defining convenience run() with partial meta.age_shares obeys BE14 authoritative age_shares
+    with tempfile.TemporaryDirectory() as td8:
+        os.makedirs(os.path.join(td8, "engine"), exist_ok=True)
+        os.makedirs(os.path.join(td8, "inputs"), exist_ok=True)
+        os.makedirs(os.path.join(td8, "parameters"), exist_ok=True)
+        from toolkit.engines import contract as _c_mod
+        with open(os.path.abspath(inspect.getfile(_c_mod)), "rb") as f:
+            open(os.path.join(td8, "engine", "contract.py"), "wb").write(f.read())
+        eng_py = (
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(name='built:t8', version='1.0', mechanisms=['m'], components={},\n"
+            "            unit_attributes={}, outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []},\n"
+            "            age_groups=['g0', 'g1', 'g2'], valid_ranges={}, fitted={}, benchmarks=[], notes=[])\n"
+            "    def parameters(self):\n"
+            "        return [ParamSpec(name='r', value=0.1, kind='fixed', units='1')]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        return Outcomes(per_capita={'cases': {'g0': 0.3, 'g1': 0.6, 'g2': 0.9}},\n"
+            "            windows={}, cost_drivers={}, meta={'age_shares': {'g0': 0.9, 'g2': 0.1}})\n"
+            "    def run(self, params, unit, package, horizon, seed=0):\n"
+            "        return self.evaluate(params, unit, package, horizon)\n"
+        )
+        open(os.path.join(td8, "engine", "engine.py"), "w", encoding="utf-8").write(eng_py)
+        open(os.path.join(td8, "inputs", "u.csv"), "w", encoding="utf-8").write("id,pop\nu1,300\n")
+        st8 = {
+            "schema": "model_bundle_state/1",
+            "engine": {"kind": "built", "build_kind": "closed_form", "module": "engine", "class_name": "Model", "config": {}},
+            "theta0": {"r": 0.1}, "z0": {}, "direct_seed": 1,
+            "calibration_method": "none", "calibration_attribute": None, "calibration_scale": "linear",
+            "units_csv_rel": "u.csv", "uid_col": "id",
+            "populations": {"all": {"age_groups": ["g0", "g1", "g2"], "column": "pop"}},
+            "engine_attributes": {},
+            "horizon": {"start": 2025.0, "stop": 2026.0, "window": [2025.0, 2026.0], "windows": {}},
+            "packages": {"none": {}}, "package_components": {"none": []},
+            "cost_outputs": {}, "outcomes": ["cases"], "comparator": "none",
+            "options": {"components": {}, "populations": {"total": "pop"}, "prices": {}, "cost_items": []},
+            "cost_effectiveness": None, "life_table_rel": None, "expected_cea": None,
+            "expected_point_comparator": {"cases": 180.0}, "burden_anchored": False,
+        }
+        open(os.path.join(td8, "parameters", "frozen_state.json"), "w", encoding="utf-8").write(json.dumps(st8))
+        open(os.path.join(td8, "model_math.py"), "w", encoding="utf-8").write(_model_math_source("engine"))
+        open(os.path.join(td8, "reproduce.py"), "w", encoding="utf-8").write(_reproduce_source())
+        files8 = {}
+        for rel in ("engine/contract.py", "engine/engine.py", "inputs/u.csv", "parameters/frozen_state.json",
+                    "model_math.py", "reproduce.py"):
+            files8[rel] = _sha256_bytes(open(os.path.join(td8, rel), "rb").read())
+        open(os.path.join(td8, "manifest.json"), "w", encoding="utf-8").write(json.dumps({"files": files8}))
+        v8 = verify_isolated(td8)
+        ok(v8["ok"] and not v8["mismatches"],
+           f"EB8 built engine with convenience run() & partial age_shares obeys BE14 parity ({v8.get('mismatches')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
