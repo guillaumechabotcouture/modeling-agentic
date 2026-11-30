@@ -25,7 +25,9 @@ import math
 import os
 import secrets
 import sys
+import tempfile
 import time
+import types
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -40,6 +42,7 @@ VALID_MODES = ("local", "auto", "coiled")
 BURST_THRESHOLD_S = 180.0
 DEFAULT_IDLE_TIMEOUT = "10 minutes"
 DEFAULT_VM_TYPE = "Standard_D8s_v5"
+DEFAULT_SCHEDULER_VM_TYPE = "Standard_D2s_v5"
 MIN_BURST_WORKERS = 2
 MAX_BURST_WORKERS = 8
 
@@ -291,19 +294,110 @@ def decide_compute_route(
     }
 
 
+def _scheduler_vm_types() -> list[str]:
+    """Return priced scheduler VM types from `cloud/budget.py` (falling back to DEFAULT_SCHEDULER_VM_TYPE)."""
+    try:
+        from cloud import budget as CB
+        types = list(CB.scheduler_vm_types())
+        if types:
+            return types
+    except Exception:  # noqa: BLE001 -- optional cloud pricing helper
+        pass
+    return [DEFAULT_SCHEDULER_VM_TYPE]
+
+
+def _export_cluster_tls(cluster: Any, addr: str) -> tuple[tempfile.TemporaryDirectory | None, dict[str, str]]:
+    """Export cluster TLS credentials (`GatewaySecurity` or `distributed.Security`) via `compute.export_worker_env`.
+
+    `scripts/compute.py:_security()` reads `MA_COMPUTE_TLS_DIR/{ca.pem,cert.pem,key.pem}` to connect to
+    TLS-secured Dask schedulers (`tls://...`). Keeping the temp directory outside `run_dir` ensures run
+    archives never capture private keys; callers MUST call `tls_tmp.cleanup()` in `finally:`.
+    """
+    sec = getattr(cluster, "security", None)
+    if sec is None:
+        return None, {"MA_COMPUTE_SCHEDULER": str(addr)}
+    cert = (
+        getattr(sec, "tls_client_cert", None)
+        or getattr(sec, "tls_worker_cert", None)
+        or getattr(sec, "tls_scheduler_cert", None)
+    )
+    key = (
+        getattr(sec, "tls_client_key", None)
+        or getattr(sec, "tls_worker_key", None)
+        or getattr(sec, "tls_scheduler_key", None)
+    )
+    # Coiled GatewaySecurity uses a self-signed scheduler certificate as both CA and client cert.
+    ca = getattr(sec, "tls_ca_file", None) or cert
+    if not any((ca, cert, key)):
+        return None, {"MA_COMPUTE_SCHEDULER": str(addr)}
+    import compute as _compute
+    tls_tmp = tempfile.TemporaryDirectory(prefix="ma-burst-tls-")
+    try:
+        shim = types.SimpleNamespace(
+            scheduler=types.SimpleNamespace(address=str(addr)),
+            security=types.SimpleNamespace(tls_ca_file=ca, tls_client_cert=cert, tls_client_key=key),
+        )
+        env = _compute.export_worker_env(tls_tmp.name, worker=shim)
+    except Exception:
+        tls_tmp.cleanup()
+        raise
+    return tls_tmp, env
+
+
 def _default_coiled_factory(name: str, decision: Mapping[str, Any]):
     """Provision a short-lived ephemeral Coiled Dask cluster with auto-shutdown safety guards."""
     import coiled
+    import dask
     from cloud import coiled_ops as CO
-    return coiled.Cluster(
+    from cloud import worker_side as WS
+
+    # Allow standard COILED_TOKEN env var in addition to DASK_COILED__TOKEN / ~/.config/dask/coiled.yaml.
+    if not dask.config.get("coiled.token", None):
+        tok = os.environ.get("DASK_COILED__TOKEN") or os.environ.get("COILED_TOKEN")
+        if tok:
+            dask.config.set({"coiled.token": tok})
+
+    n_workers = int(decision.get("target_workers") or MIN_BURST_WORKERS)
+    cl = coiled.Cluster(
         name=name,
         workspace=CO.WORKSPACE,
-        n_workers=int(decision.get("target_workers") or MIN_BURST_WORKERS),
+        n_workers=n_workers,
         worker_vm_types=[str(decision.get("vm_type") or DEFAULT_VM_TYPE)],
+        scheduler_vm_types=_scheduler_vm_types(),
+        worker_options={"nthreads": 1},
+        spot_policy="on-demand",
         idle_timeout=str(decision.get("idle_timeout") or DEFAULT_IDLE_TIMEOUT),
         shutdown_on_close=True,
+        wait_for_workers=True,
         tags={"ma-ephemeral-burst": "1"},
     )
+    try:
+        import cloudpickle
+        cloudpickle.register_pickle_by_value(WS)
+        client = cl.get_client()
+        prep_paths = [os.path.realpath(ROOT)]
+        rd = decision.get("run_dir")
+        if rd:
+            prep_paths.append(os.path.realpath(str(rd)))
+        # Register an idempotent WorkerPlugin BEFORE dispatching work so BOTH current and late-joining
+        # workers install bubblewrap and prepare bundle extraction roots prior to running any chunk.
+        try:
+            plugin = WS.make_burst_prep_plugin(prep_paths)
+            client.register_plugin(plugin, name="ma-burst-worker-prep")
+        except Exception:  # noqa: BLE001 -- best-effort fallback to immediate client.run
+            client.wait_for_workers(1, timeout=900)
+            try:
+                client.run(WS.prepare_burst_worker, prep_paths)
+            except Exception:  # noqa: BLE001
+                pass
+        client.wait_for_workers(1, timeout=900)
+    except Exception:
+        try:
+            cl.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    return cl
 
 
 def _write_route_record(run_dir: str, payload: Mapping[str, Any]) -> None:
@@ -366,10 +460,18 @@ def analyze_compute_context(
         return
 
     factory = _coiled_factory or _default_coiled_factory
+    decision["run_dir"] = os.path.realpath(run_dir)
     tok = secrets.token_hex(4)
     cname = f"ma-burst-{tok}"
     cluster = None
-    prev_sched = os.environ.get("MA_COMPUTE_SCHEDULER")
+    tls_tmp: tempfile.TemporaryDirectory | None = None
+    env_keys = (
+        "MA_COMPUTE_SCHEDULER",
+        "MA_COMPUTE_TLS_DIR",
+        "MA_COMPUTE_TARGET_WORKERS",
+        "MA_COMPUTE_CORES_PER_WORKER",
+    )
+    prev_env = {k: os.environ.get(k) for k in env_keys}
     t0 = time.monotonic()
     try:
         log(f"[compute] starting ephemeral Coiled burst cluster {cname} "
@@ -378,8 +480,14 @@ def analyze_compute_context(
         addr = getattr(cluster, "scheduler_address", None)
         if not addr:
             raise RuntimeError("ephemeral Coiled cluster returned empty scheduler_address")
+        tls_tmp, cluster_env = _export_cluster_tls(cluster, str(addr))
         os.environ["MA_COMPUTE_SCHEDULER"] = str(addr)
+        if cluster_env.get("MA_COMPUTE_TLS_DIR"):
+            os.environ["MA_COMPUTE_TLS_DIR"] = cluster_env["MA_COMPUTE_TLS_DIR"]
+        os.environ["MA_COMPUTE_TARGET_WORKERS"] = str(int(decision.get("target_workers") or MIN_BURST_WORKERS))
+        os.environ["MA_COMPUTE_CORES_PER_WORKER"] = "8"
         record["burst_started"] = True
+        record["tls_configured"] = bool(cluster_env.get("MA_COMPUTE_TLS_DIR"))
         record["cluster_name"] = cname
         record["cluster_id"] = getattr(cluster, "cluster_id", None)
         _write_route_record(run_dir, record)
@@ -389,6 +497,9 @@ def analyze_compute_context(
         decision["route"] = "local_fallback"
         log(f"[compute] Coiled burst unavailable ({type(e).__name__}: {e}); falling back to parallel local workers")
         _write_route_record(run_dir, record)
+        if tls_tmp is not None:
+            tls_tmp.cleanup()
+            tls_tmp = None
         if cluster is not None:
             try:
                 cluster.close()
@@ -399,16 +510,27 @@ def analyze_compute_context(
     try:
         yield record
     finally:
-        if prev_sched is None:
-            os.environ.pop("MA_COMPUTE_SCHEDULER", None)
-        else:
-            os.environ["MA_COMPUTE_SCHEDULER"] = prev_sched
+        for k, prev in prev_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+        if tls_tmp is not None:
+            tls_tmp.cleanup()
         if cluster is not None:
             try:
                 cluster.close()
                 record["burst_torn_down"] = True
             except Exception as e:  # noqa: BLE001
                 record["teardown_error"] = f"{type(e).__name__}: {e}"[:300]
+                cid = getattr(cluster, "cluster_id", None)
+                if cid is not None:
+                    try:
+                        from cloud import coiled_ops as CO
+                        CO.stop_cluster_by_id(cname, cid, why="ephemeral burst teardown")
+                        record["burst_torn_down"] = True
+                    except Exception:  # noqa: BLE001
+                        pass
             record["burst_wall_s"] = round(time.monotonic() - t0, 2)
             _write_route_record(run_dir, record)
             log(f"[compute] ephemeral Coiled cluster {cname} torn down ({record['burst_wall_s']}s)")
@@ -505,6 +627,38 @@ def _self_test() -> int:
             sched6 = os.environ.get("MA_COMPUTE_SCHEDULER")
         ok(ran_body and rec6["fallback"] and sched6 is None and rec6["decision"]["route"] == "local_fallback",
            f"CR6 Coiled startup failure falls back gracefully to local ({rec6.get('fallback_error')})")
+
+        # CR7: GatewaySecurity-style TLS credentials exported to 0o700 dir (0o600 PEMs) and removed on exit
+        class _FakeGatewaySec:
+            tls_scheduler_cert = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n"
+            tls_scheduler_key = "-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----\n"
+
+        class _FakeTlsCluster(_FakeCluster):
+            security = _FakeGatewaySec()
+
+        seen_tls_dir = None
+        tls_modes_ok = False
+        tls_target_w = None
+        with analyze_compute_context(
+            td, mode="coiled", log=lambda *_: None,
+            _coiled_factory=lambda _n, _d: _FakeTlsCluster(), _coiled_available=True,
+        ) as rec7:
+            seen_tls_dir = os.environ.get("MA_COMPUTE_TLS_DIR")
+            tls_target_w = os.environ.get("MA_COMPUTE_TARGET_WORKERS")
+            if seen_tls_dir and os.path.isdir(seen_tls_dir):
+                dmode = os.stat(seen_tls_dir).st_mode & 0o777
+                fmodes = [os.stat(os.path.join(seen_tls_dir, fn)).st_mode & 0o777
+                          for fn in ("ca.pem", "cert.pem", "key.pem")]
+                ca_txt = open(os.path.join(seen_tls_dir, "ca.pem"), encoding="utf-8").read()
+                key_txt = open(os.path.join(seen_tls_dir, "key.pem"), encoding="utf-8").read()
+                tls_modes_ok = (dmode == 0o700 and fmodes == [0o600, 0o600, 0o600]
+                                and "FAKECERT" in ca_txt and "FAKEKEY" in key_txt)
+        ok(bool(seen_tls_dir) and tls_modes_ok and bool(tls_target_w)
+           and not os.path.exists(seen_tls_dir or "")
+           and "MA_COMPUTE_TLS_DIR" not in os.environ
+           and "MA_COMPUTE_TARGET_WORKERS" not in os.environ
+           and rec7.get("tls_configured") is True,
+           f"CR7 GatewaySecurity TLS exported (0700/0600) and cleaned up on exit (dir={seen_tls_dir})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
