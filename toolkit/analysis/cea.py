@@ -671,6 +671,27 @@ def extract_events_and_prog_costs(A, out: Mapping, *, cost_overrides: Mapping[st
     return events_by_s, prog_by_s
 
 
+def extract_reported_outcomes(A, out: Mapping) -> dict[str, dict[str, dict[str, float]]]:
+    """Aggregate every declared `spec.outcomes()` (primary + `outcomes_reported`) by strategy and subgroup."""
+    ce = A.spec.raw["cost_effectiveness"]
+    strategies = list(ce["strategies"])
+    reported = list(dict.fromkeys(A.spec.outcomes()))
+    res: dict[str, dict[str, dict[str, float]]] = {oc: {s: {} for s in strategies} for oc in reported}
+    for i in A.ids:
+        row_u = out[i]
+        yg_u = row_u.get("y_group") or {}
+        y_u = row_u.get("y") or {}
+        for s in strategies:
+            for oc in reported:
+                by_g = (yg_u.get(s) or {}).get(oc)
+                if isinstance(by_g, Mapping) and by_g:
+                    for g, val in by_g.items():
+                        res[oc][s][str(g)] = res[oc][s].get(str(g), 0.0) + float(val)
+                elif s in y_u and oc in y_u[s]:
+                    res[oc][s]["all"] = res[oc][s].get("all", 0.0) + float(y_u[s][oc])
+    return res
+
+
 class Collector:
     """Hooks into `uncertainty.run`'s `on_draw(out, events, cost, sampled)` so CEA reads the run's exact draws (§5.7)."""
 
@@ -679,6 +700,7 @@ class Collector:
         self.ce = A.spec.raw["cost_effectiveness"]
         self.perspectives = list(self.ce["perspectives"])
         self.strategies = list(self.ce["strategies"])
+        self.reported_outcomes = list(dict.fromkeys(A.spec.outcomes()))
         self.life_table = None
         th = self.ce["time_horizon"]
         hm = self.ce["health_measure"]
@@ -693,6 +715,12 @@ class Collector:
         }
         self.health: dict[str, dict[str, list[float]]] = {
             p: {s: [] for s in self.strategies} for p in self.perspectives
+        }
+        self.outcome_totals: dict[str, dict[str, list[float]]] = {
+            oc: {s: [] for s in self.strategies} for oc in self.reported_outcomes
+        }
+        self.outcome_groups: dict[str, dict[str, dict[str, list[float]]]] = {
+            oc: {} for oc in self.reported_outcomes
         }
         self.ref_hl: list[float] = []
         self.n_draws = 0
@@ -711,6 +739,21 @@ class Collector:
                 c_val, e_val = tot[p]["strategies_ce"][s]
                 self.costs[p][s].append(float(c_val))
                 self.health[p][s].append(float(e_val))
+        rep_ev = extract_reported_outcomes(self.A, out)
+        for oc in self.reported_outcomes:
+            all_grps = sorted({g for s in self.strategies for g in rep_ev[oc][s]})
+            has_sub = len(all_grps) > 1 or any(g != "all" for g in all_grps)
+            for s in self.strategies:
+                self.outcome_totals[oc][s].append(float(sum(rep_ev[oc][s].values())))
+            if has_sub:
+                for g in all_grps:
+                    gd = self.outcome_groups[oc].setdefault(g, {s: [0.0] * self.n_draws for s in self.strategies})
+                    for s in self.strategies:
+                        gd[s].append(float(rep_ev[oc][s].get(g, 0.0)))
+                for g, gd in self.outcome_groups[oc].items():
+                    if g not in all_grps:
+                        for s in self.strategies:
+                            gd[s].append(0.0)
         self.ref_hl.append(float(tot[self.perspectives[0]]["ref_health_loss"]))
         self.n_draws += 1
 
@@ -1107,10 +1150,15 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             lo, hi = float(pr["range"][0]), float(pr["range"][1])
             grid = [float(x) for x in pr["grid"]]
 
-            def _eval_at_price(pval: float, _iid: str = iid, _p: str = p) -> dict[str, tuple[float, float]]:
-                _, prog_p = extract_events_and_prog_costs(A, out0, cost_overrides={_iid: float(pval)})
-                t_p = compose_perspective_totals(A.spec, units, evs0, prog_p, life_table=life_table)
-                return t_p[_p]["strategies_ce"]
+            _price_cache: dict[float, dict[str, tuple[float, float]]] = {}
+
+            def _eval_at_price(pval: float, _iid: str = iid, _p: str = p, _cache=_price_cache) -> dict[str, tuple[float, float]]:
+                pv = float(pval)
+                if pv not in _cache:
+                    _, prog_p = extract_events_and_prog_costs(A, out0, cost_overrides={_iid: pv})
+                    t_p = compose_perspective_totals(A.spec, units, evs0, prog_p, life_table=life_table)
+                    _cache[pv] = t_p[_p]["strategies_ce"]
+                return _cache[pv]
 
             ce_lo = _eval_at_price(lo)
             ce_hi = _eval_at_price(hi)
@@ -1156,9 +1204,61 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                     "bracket": tp.get("bracket"),
                     "cells": tp["cells"],
                 }
+            # Strategy-specific break-even prices vs reference (every affected non-ref strategy)
+            thr_vs_ref: dict[str, dict[str, dict]] = {}
+            for s_aff in [s for s in affected if s != ref]:
+                def _eval_vs_ref(pval: float, _s: str = s_aff) -> dict[str, tuple[float, float]]:
+                    full = _eval_at_price(pval)
+                    return {ref: full[ref], _s: full[_s]}
+
+                thr_vs_ref[s_aff] = {}
+                for t in thresholds:
+                    tid = str(t["id"])
+                    t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                    tp_r = threshold_price(_eval_vs_ref, s_aff, t_lam, lo, hi, grid)
+                    thr_vs_ref[s_aff][tid] = {
+                        "status": tp_r["status"],
+                        "value": tp_r["value"],
+                        "bracket_lo": tp_r["bracket"][0] if tp_r.get("bracket") else None,
+                        "bracket_hi": tp_r["bracket"][1] if tp_r.get("bracket") else None,
+                    }
+            # Head-to-head pairwise break-even prices among competing active strategies with distinct price slopes
+            active_non_ref = [s for s in ce["strategies"] if s != ref]
+            pair_thr: dict[str, dict] = {}
+            pair_n = 0
+            for idx_a in range(len(active_non_ref)):
+                for idx_b in range(idx_a + 1, len(active_non_ref)):
+                    if pair_n >= 10:
+                        break
+                    s_a, s_b = active_non_ref[idx_a], active_non_ref[idx_b]
+                    dc_a = float(ce_hi[s_a][0]) - float(ce_lo[s_a][0])
+                    dc_b = float(ce_hi[s_b][0]) - float(ce_lo[s_b][0])
+                    if abs(dc_a - dc_b) <= 1e-6 * max(1.0, abs(dc_a), abs(dc_b)):
+                        continue
+                    pair_n += 1
+
+                    def _eval_pair(pval: float, _a: str = s_a, _b: str = s_b) -> dict[str, tuple[float, float]]:
+                        full = _eval_at_price(pval)
+                        return {_a: full[_a], _b: full[_b]}
+
+                    pk_id = f"{s_a}__vs__{s_b}"
+                    pair_by_t: dict[str, dict] = {}
+                    for t in thresholds:
+                        tid = str(t["id"])
+                        t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                        tp_ab = threshold_price(_eval_pair, s_a, t_lam, lo, hi, grid)
+                        pair_by_t[tid] = {
+                            "status": tp_ab["status"],
+                            "value": tp_ab["value"],
+                            "bracket_lo": tp_ab["bracket"][0] if tp_ab.get("bracket") else None,
+                            "bracket_hi": tp_ab["bracket"][1] if tp_ab.get("bracket") else None,
+                        }
+                    pair_thr[pk_id] = {"strategy_a": s_a, "strategy_b": s_b, "thresholds": pair_by_t}
             prices_out[pid] = {
                 "cost_item": iid, "strategy": first_target, "grid": grid,
                 "cells": last_cells, "threshold": t_by_lam,
+                **({"threshold_vs_ref": thr_vs_ref} if thr_vs_ref else {}),
+                **({"pairwise_thresholds": pair_thr} if pair_thr else {}),
             }
 
         # Evaluated 2D bivariate price surfaces (cost_effectiveness.price_surfaces)
@@ -1353,6 +1453,54 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 "strategies": {s: _strategy_record_with_status(r, s == ref) for s, r in inc_u["strategies"].items()},
                 "chosen_by_threshold": chosen_u,
             }
+    # Declarative disaggregated outcome tables (all outcomes_reported, signed vs_reference, optional subgroups + PSA)
+    rep0 = extract_reported_outcomes(A, out0)
+    ot_by_strat: dict[str, dict[str, dict]] = {}
+    ot_by_group: dict[str, dict[str, dict[str, dict]]] = {}
+    for oc, s_map in rep0.items():
+        ref_tot = float(sum(s_map[ref].values()))
+        ot_by_strat[oc] = {}
+        has_ot_psa = collector is not None and collector.n_draws > 0 and oc in collector.outcome_totals
+        arr_r = np.asarray(collector.outcome_totals[oc][ref], dtype=float) if has_ot_psa else None
+        for s in ce["strategies"]:
+            tot_s = float(sum(s_map[s].values()))
+            rec_s: dict = {
+                "total": tot_s,
+                "delta_vs_ref": float(tot_s - ref_tot),
+                "averted_vs_ref": float(ref_tot - tot_s),
+            }
+            if has_ot_psa and arr_r is not None:
+                arr_s = np.asarray(collector.outcome_totals[oc][s], dtype=float)
+                rec_s["total_psa"] = _interval_stats(arr_s, uq_level)
+                rec_s["delta_vs_ref_psa"] = _interval_stats(arr_s - arr_r, uq_level)
+                rec_s["averted_vs_ref_psa"] = _interval_stats(arr_r - arr_s, uq_level)
+            ot_by_strat[oc][s] = rec_s
+        all_grps = sorted({g for s in ce["strategies"] for g in s_map[s]})
+        if len(all_grps) > 1 or any(g != "all" for g in all_grps):
+            ot_by_group[oc] = {}
+            for g in all_grps:
+                ref_g = float(s_map[ref].get(g, 0.0))
+                ot_by_group[oc][g] = {}
+                gd_psa = (collector.outcome_groups.get(oc) or {}).get(g) if (collector is not None and collector.n_draws > 0) else None
+                arr_rg = np.asarray(gd_psa[ref], dtype=float) if isinstance(gd_psa, dict) and ref in gd_psa else None
+                for s in ce["strategies"]:
+                    tot_g = float(s_map[s].get(g, 0.0))
+                    rec_g: dict = {
+                        "total": tot_g,
+                        "delta_vs_ref": float(tot_g - ref_g),
+                        "averted_vs_ref": float(ref_g - tot_g),
+                    }
+                    if arr_rg is not None and isinstance(gd_psa, dict) and s in gd_psa:
+                        arr_sg = np.asarray(gd_psa[s], dtype=float)
+                        rec_g["total_psa"] = _interval_stats(arr_sg, uq_level)
+                        rec_g["delta_vs_ref_psa"] = _interval_stats(arr_sg - arr_rg, uq_level)
+                        rec_g["averted_vs_ref_psa"] = _interval_stats(arr_rg - arr_sg, uq_level)
+                    ot_by_group[oc][g][s] = rec_g
+    outcome_tables = {
+        "outcomes": list(rep0.keys()),
+        "by_strategy": ot_by_strat,
+        **({"by_group": ot_by_group} if ot_by_group else {}),
+    }
     res_doc = {
         "perspectives": persp_out,
         "perspectives_agree": agree,
@@ -1361,6 +1509,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         "timing": (ce.get("discounting") or {}).get("timing", "uniform_accrual"),
         "population": pop,
         "switching": switching,
+        "outcome_tables": outcome_tables,
     }
     if per_unit_sa is not None:
         res_doc["per_unit"] = per_unit_sa
@@ -1382,60 +1531,84 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
     icer_unit = f"{cur_unit} per {'DALY averted' if hkind == 'dalys' else 'QALY gained'}"
 
     out: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add(cdict: dict) -> None:
+        cid = str(cdict["id"])
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            out.append(cdict)
+
     for p, pdoc in cea_data["perspectives"].items():
         pc = _cid(p)
         uq_p = pdoc.get("uncertainty")
         for s, row in pdoc["strategies"].items():
             sc = _cid(s)
             base_f = f"data.perspectives.{p}.strategies.{s}"
-            out.append(_c(f"cea.{pc}.{sc}.cost", "currency", art_rel, f"{base_f}.cost", cur_unit))
-            out.append(_c(f"cea.{pc}.{sc}.health", "scalar", art_rel, f"{base_f}.health", h_unit))
+            _add(_c(f"cea.{pc}.{sc}.cost", "currency", art_rel, f"{base_f}.cost", cur_unit))
+            _add(_c(f"cea.{pc}.{sc}.health", "scalar", art_rel, f"{base_f}.health", h_unit))
             if uq_p is not None and uq_interval is not None:
-                out.append(_c(
+                _add(_c(
                     f"cea.{pc}.{sc}.delta_cost", "currency", art_rel,
                     f"data.perspectives.{p}.uncertainty.delta_cost_interval.{s}.median", cur_unit, interval=uq_interval,
                 ))
-                out.append(_c(
+                _add(_c(
                     f"cea.{pc}.{sc}.delta_health", "scalar", art_rel,
                     f"data.perspectives.{p}.uncertainty.delta_health_interval.{s}.median", h_unit, interval=uq_interval,
                 ))
             else:
-                out.append(_c(f"cea.{pc}.{sc}.delta_cost", "currency", art_rel, f"{base_f}.delta_cost_vs_ref", cur_unit))
-                out.append(_c(f"cea.{pc}.{sc}.delta_health", "scalar", art_rel, f"{base_f}.delta_health_vs_ref", h_unit))
-            out.append(_c(f"cea.{pc}.{sc}.status", "label", art_rel, f"{base_f}.status"))
+                _add(_c(f"cea.{pc}.{sc}.delta_cost", "currency", art_rel, f"{base_f}.delta_cost_vs_ref", cur_unit))
+                _add(_c(f"cea.{pc}.{sc}.delta_health", "scalar", art_rel, f"{base_f}.delta_health_vs_ref", h_unit))
+            _add(_c(f"cea.{pc}.{sc}.status", "label", art_rel, f"{base_f}.status"))
             if row.get("status") == "icer" and row.get("icer") is not None:
-                out.append(_c(f"cea.{pc}.{sc}.icer", "currency", art_rel, f"{base_f}.icer", icer_unit))
+                _add(_c(f"cea.{pc}.{sc}.icer", "currency", art_rel, f"{base_f}.icer", icer_unit))
 
         for tid, tdoc in pdoc["thresholds"].items():
             tc = _cid(tid)
             tf = f"data.perspectives.{p}.thresholds.{tid}"
-            out.append(_c(f"cea.{pc}.{tc}.chosen", "label", art_rel, f"{tf}.chosen"))
+            _add(_c(f"cea.{pc}.{tc}.chosen", "label", art_rel, f"{tf}.chosen"))
             for s in tdoc["nmb"]:
-                out.append(_c(f"cea.{pc}.{tc}.{_cid(s)}.nmb", "currency", art_rel, f"{tf}.nmb.{s}", cur_unit))
+                _add(_c(f"cea.{pc}.{tc}.{_cid(s)}.nmb", "currency", art_rel, f"{tf}.nmb.{s}", cur_unit))
             if "p_cost_effective_pct" in tdoc:
-                out.append(_c(f"cea.{pc}.{tc}.p_ce", "percentage", art_rel, f"{tf}.p_cost_effective_pct", "%"))
-                out.append(_c(f"cea.{pc}.{tc}.evpi", "currency", art_rel, f"{tf}.evpi", cur_unit))
-                out.append(_c(f"cea.{pc}.{tc}.evpi_per_person", "currency", art_rel, f"{tf}.evpi_per_person", cur_unit))
+                _add(_c(f"cea.{pc}.{tc}.p_ce", "percentage", art_rel, f"{tf}.p_cost_effective_pct", "%"))
+                _add(_c(f"cea.{pc}.{tc}.evpi", "currency", art_rel, f"{tf}.evpi", cur_unit))
+                _add(_c(f"cea.{pc}.{tc}.evpi_per_person", "currency", art_rel, f"{tf}.evpi_per_person", cur_unit))
 
         for pid, prdoc in (pdoc.get("prices") or {}).items():
             prc = _cid(pid)
             for tid, tr in (prdoc.get("threshold") or {}).items():
                 tc = _cid(tid)
                 pf = f"data.perspectives.{p}.prices.{pid}.threshold.{tid}"
-                out.append(_c(f"cea.{pc}.{prc}.{tc}.status", "label", art_rel, f"{pf}.status"))
+                _add(_c(f"cea.{pc}.{prc}.{tc}.status", "label", art_rel, f"{pf}.status"))
                 if tr.get("value") is not None:
-                    out.append(_c(f"cea.{pc}.{prc}.{tc}.threshold", "currency", art_rel, f"{pf}.value", cur_unit))
-                    out.append(_c(f"cea.{pc}.{prc}.{tc}.bracket_lo", "currency", art_rel, f"{pf}.bracket_lo", cur_unit))
-                    out.append(_c(f"cea.{pc}.{prc}.{tc}.bracket_hi", "currency", art_rel, f"{pf}.bracket_hi", cur_unit))
+                    _add(_c(f"cea.{pc}.{prc}.{tc}.threshold", "currency", art_rel, f"{pf}.value", cur_unit))
+                    _add(_c(f"cea.{pc}.{prc}.{tc}.bracket_lo", "currency", art_rel, f"{pf}.bracket_lo", cur_unit))
+                    _add(_c(f"cea.{pc}.{prc}.{tc}.bracket_hi", "currency", art_rel, f"{pf}.bracket_hi", cur_unit))
+            for s_aff, s_by_t in (prdoc.get("threshold_vs_ref") or {}).items():
+                sc_a = _cid(s_aff)
+                for tid, tr_r in (s_by_t or {}).items():
+                    tc = _cid(tid)
+                    pfr = f"data.perspectives.{p}.prices.{pid}.threshold_vs_ref.{s_aff}.{tid}"
+                    _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.status", "label", art_rel, f"{pfr}.status"))
+                    if tr_r.get("value") is not None:
+                        _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.threshold", "currency", art_rel, f"{pfr}.value", cur_unit))
+            for pk_id, pentry in (prdoc.get("pairwise_thresholds") or {}).items():
+                pkc = _cid(pk_id)
+                for tid, tr_p in (pentry.get("thresholds") or {}).items():
+                    tc = _cid(tid)
+                    pfp = f"data.perspectives.{p}.prices.{pid}.pairwise_thresholds.{pk_id}.thresholds.{tid}"
+                    _add(_c(f"cea.{pc}.{prc}.pair.{pkc}.{tc}.status", "label", art_rel, f"{pfp}.status"))
+                    if tr_p.get("value") is not None:
+                        _add(_c(f"cea.{pc}.{prc}.pair.{pkc}.{tc}.threshold", "currency", art_rel, f"{pfp}.value", cur_unit))
 
         for sid, sdoc in (pdoc.get("price_surfaces") or {}).items():
             sfc = _cid(sid)
             for tid, td in (sdoc.get("thresholds") or {}).items():
                 tc = _cid(tid)
                 sf_p = f"data.perspectives.{p}.price_surfaces.{sid}.thresholds.{tid}"
-                out.append(_c(f"cea.{pc}.surface.{sfc}.{tc}.n_switches", "count", art_rel, f"{sf_p}.n_switches", "switches"))
+                _add(_c(f"cea.{pc}.surface.{sfc}.{tc}.n_switches", "count", art_rel, f"{sf_p}.n_switches", "switches"))
                 for strat in (td.get("share_optimal_pct") or {}):
-                    out.append(_c(
+                    _add(_c(
                         f"cea.{pc}.surface.{sfc}.{tc}.share.{_cid(strat)}", "percentage", art_rel,
                         f"{sf_p}.share_optimal_pct.{strat}", "%",
                     ))
@@ -1444,29 +1617,56 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
         uc = _cid(uid)
         for tid in (udoc.get("chosen_by_threshold") or {}):
             tc = _cid(tid)
-            out.append(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
+            _add(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
 
     for tid in cea_data.get("perspectives_agree") or {}:
         tc = _cid(tid)
-        out.append(_c(f"cea.perspectives_agree.{tc}", "label", art_rel, f"data.perspectives_agree.{tid}"))
+        _add(_c(f"cea.perspectives_agree.{tc}", "label", art_rel, f"data.perspectives_agree.{tid}"))
 
     for j, sw in enumerate(cea_data.get("switching") or []):
         sw_id = _cid(sw["test_id"])
         for tid, tr in (sw.get("thresholds") or {}).items():
             tc = _cid(tid)
             sf = f"data.switching[{j}].thresholds.{tid}"
-            out.append(_c(f"cea.dt.{sw_id}.{tc}.verdict", "label", art_rel, f"{sf}.verdict"))
+            _add(_c(f"cea.dt.{sw_id}.{tc}.verdict", "label", art_rel, f"{sf}.verdict"))
             if tr.get("flip_lo") is not None and tr.get("flip_hi") is not None:
-                out.append(_c(f"cea.dt.{sw_id}.{tc}.flip_lo", "scalar", art_rel, f"{sf}.flip_lo"))
-                out.append(_c(f"cea.dt.{sw_id}.{tc}.flip_hi", "scalar", art_rel, f"{sf}.flip_hi"))
+                _add(_c(f"cea.dt.{sw_id}.{tc}.flip_lo", "scalar", art_rel, f"{sf}.flip_lo"))
+                _add(_c(f"cea.dt.{sw_id}.{tc}.flip_hi", "scalar", art_rel, f"{sf}.flip_hi"))
+
+    ot = cea_data.get("outcome_tables") or {}
+    for oc, s_map in (ot.get("by_strategy") or {}).items():
+        occ = _cid(oc)
+        for s, row in (s_map or {}).items():
+            sc = _cid(s)
+            bf = f"data.outcome_tables.by_strategy.{oc}.{s}"
+            _add(_c(f"cea.outcome.{occ}.{sc}.total", "scalar", art_rel, f"{bf}.total", oc))
+            if isinstance(row.get("averted_vs_ref_psa"), dict) and uq_interval is not None:
+                _add(_c(f"cea.outcome.{occ}.{sc}.averted_vs_ref", "scalar", art_rel,
+                        f"{bf}.averted_vs_ref_psa.median", oc, interval=uq_interval))
+            else:
+                _add(_c(f"cea.outcome.{occ}.{sc}.averted_vs_ref", "scalar", art_rel, f"{bf}.averted_vs_ref", oc))
+    for oc, g_map in (ot.get("by_group") or {}).items():
+        occ = _cid(oc)
+        for g, s_map in (g_map or {}).items():
+            gc = _cid(g)
+            for s, row in (s_map or {}).items():
+                sc = _cid(s)
+                bfg = f"data.outcome_tables.by_group.{oc}.{g}.{s}"
+                _add(_c(f"cea.outcome.{occ}.grp.{gc}.{sc}.total", "scalar", art_rel, f"{bfg}.total", oc))
+                if isinstance(row.get("averted_vs_ref_psa"), dict) and uq_interval is not None:
+                    _add(_c(f"cea.outcome.{occ}.grp.{gc}.{sc}.averted_vs_ref", "scalar", art_rel,
+                            f"{bfg}.averted_vs_ref_psa.median", oc, interval=uq_interval))
+                else:
+                    _add(_c(f"cea.outcome.{occ}.grp.{gc}.{sc}.averted_vs_ref", "scalar", art_rel,
+                            f"{bfg}.averted_vs_ref", oc))
 
     hl = cea_data["headline"]
-    out.append(_c("cea.headline.chosen", "label", art_rel, "data.headline.chosen"))
-    out.append(_c("cea.headline.status", "label", art_rel, "data.headline.status"))
-    out.append(_c("cea.headline.delta_cost", "currency", art_rel, "data.headline.delta_cost", cur_unit))
-    out.append(_c("cea.headline.delta_health", "scalar", art_rel, "data.headline.delta_health", h_unit))
+    _add(_c("cea.headline.chosen", "label", art_rel, "data.headline.chosen"))
+    _add(_c("cea.headline.status", "label", art_rel, "data.headline.status"))
+    _add(_c("cea.headline.delta_cost", "currency", art_rel, "data.headline.delta_cost", cur_unit))
+    _add(_c("cea.headline.delta_health", "scalar", art_rel, "data.headline.delta_health", h_unit))
     if hl.get("status") == "icer" and hl.get("icer") is not None:
-        out.append(_c("cea.headline.icer", "currency", art_rel, "data.headline.icer", icer_unit))
+        _add(_c("cea.headline.icer", "currency", art_rel, "data.headline.icer", icer_unit))
     return out
 
 
@@ -1526,6 +1726,7 @@ def results_lines(cea_data: dict, spec) -> list[str]:
         if pdoc.get("prices"):
             L += ["", "| Price input | Target strategy | Threshold | Status | Threshold price | Bracket |",
                   "|---|---|---|---|---:|---|"]
+            extra_price_rows: list[str] = []
             for pid, prdoc in pdoc["prices"].items():
                 prc = _cid(pid)
                 for tid, tr in (prdoc.get("threshold") or {}).items():
@@ -1539,6 +1740,30 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                         )
                     else:
                         L.append(f"| {pid} | {tgt_s} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | — | — |")
+                vs_ref_map = prdoc.get("threshold_vs_ref") or {}
+                if len(vs_ref_map) >= 2:
+                    for s_aff, s_by_t in vs_ref_map.items():
+                        sc_a = _cid(s_aff)
+                        for tid, tr_r in (s_by_t or {}).items():
+                            tc = _cid(tid)
+                            val_c = f"[CLAIM:cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.threshold]" if tr_r.get("value") is not None else "—"
+                            extra_price_rows.append(
+                                f"| {pid} | {s_aff} vs {hl_ref} | {tid} | [CLAIM:cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.status] | {val_c} |"
+                            )
+                for pk_id, pentry in (prdoc.get("pairwise_thresholds") or {}).items():
+                    pkc = _cid(pk_id)
+                    lbl_p = f"{pentry['strategy_a']} vs {pentry['strategy_b']}"
+                    for tid, tr_p in (pentry.get("thresholds") or {}).items():
+                        if tr_p.get("value") is not None:
+                            tc = _cid(tid)
+                            extra_price_rows.append(
+                                f"| {pid} | {lbl_p} | {tid} | [CLAIM:cea.{pc}.{prc}.pair.{pkc}.{tc}.status] | "
+                                f"[CLAIM:cea.{pc}.{prc}.pair.{pkc}.{tc}.threshold] |"
+                            )
+            if extra_price_rows:
+                L += ["", "#### Strategy-specific & pairwise price thresholds", "",
+                      "| Price input | Comparison | Threshold | Status | Break-even price |",
+                      "|---|---|---|---|---:|"] + extra_price_rows
         if pdoc.get("price_surfaces"):
             L += ["", "#### Two-way price surfaces", "",
                   "| Surface (X × Y) | Threshold | Strategy shares optimal | Grid switches |",
@@ -1583,6 +1808,33 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                 else:
                     cells.append(f"[CLAIM:cea.dt.{sw_id}.{tc}.verdict]")
             L.append(f"| {sw['input']} | " + " | ".join(cells) + " |")
+    ot = cea_data.get("outcome_tables") or {}
+    if ot.get("by_strategy"):
+        L += ["", "### Disaggregated outcomes by strategy", "",
+              "| Outcome | Strategy | Total (det.) | Averted vs ref (negative = excess) |",
+              "|---|---|---:|---:|"]
+        for oc, s_map in ot["by_strategy"].items():
+            occ = _cid(oc)
+            for s in s_map:
+                sc = _cid(s)
+                L.append(
+                    f"| {oc} | {s} | [CLAIM:cea.outcome.{occ}.{sc}.total] | "
+                    f"[CLAIM:cea.outcome.{occ}.{sc}.averted_vs_ref] |"
+                )
+    if ot.get("by_group"):
+        L += ["", "#### Subgroup outcomes", "",
+              "| Outcome | Subgroup | Strategy | Total (det.) | Averted vs ref (negative = excess) |",
+              "|---|---|---|---:|---:|"]
+        for oc, g_map in ot["by_group"].items():
+            occ = _cid(oc)
+            for g, s_map in g_map.items():
+                gc = _cid(g)
+                for s in s_map:
+                    sc = _cid(s)
+                    L.append(
+                        f"| {oc} | {g} | {s} | [CLAIM:cea.outcome.{occ}.grp.{gc}.{sc}.total] | "
+                        f"[CLAIM:cea.outcome.{occ}.grp.{gc}.{sc}.averted_vs_ref] |"
+                    )
     L.append("")
     return L
 
@@ -1604,8 +1856,9 @@ def headline(run_dir: str) -> dict:
 
 
 def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir: str, S) -> list[dict]:
-    """Execute spec-declared `analysis.decision_tests` (`parameter_value`, `cost_items`) on standalone CEA
-    strategies, writing harness-produced result YAMLs under `models/decision_tests/`."""
+    """Execute spec-declared `analysis.decision_tests` (`parameter_value`, `cost_items`, `unit_attribute`) on
+    standalone CEA strategies, writing harness-produced result YAMLs under `models/decision_tests/` with both
+    unconditional optimal choice and conditional active-strategy rankings."""
     from toolkit.analysis.artifacts import _safe_io, plain
     raw_tests = ((A.spec.raw.get("analysis") or {}).get("decision_tests") or [])
     if not raw_tests:
@@ -1613,27 +1866,60 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
     ce = A.spec.raw["cost_effectiveness"]
     first_p = ce["perspectives"][0]
     ref = ce["reference"]
+    active_strats = [s for s in ce["strategies"] if s != ref]
     thresholds = list(ce["thresholds"])
     units = [A.by_id[i] for i in A.ids]
     evs0, prog0 = extract_events_and_prog_costs(A, out0)
     base_ce = compose_perspective_totals(A.spec, units, evs0, prog0, life_table=life_table)[first_p]["strategies_ce"]
-    base_chosen = {
-        str(t["id"]): nmb_choice(base_ce, float(t["lambda"] if "lambda" in t else t["usd_per_unit"]),
-                                 reference=ref)["chosen"]
-        for t in thresholds
-    }
+    base_chosen: dict[str, str] = {}
+    base_active_rank: dict[str, list[str]] = {}
+    base_active_top: dict[str, str | None] = {}
+    for t in thresholds:
+        t_id = str(t["id"])
+        lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+        ch0 = nmb_choice(base_ce, lam, reference=ref)
+        base_chosen[t_id] = ch0["chosen"]
+        rk0 = sorted(active_strats, key=lambda s: (-float(ch0["nmb"][s]), s))
+        base_active_rank[t_id] = rk0
+        base_active_top[t_id] = rk0[0] if rk0 else None
 
-    def _eval_choices(ce_map: Mapping[str, tuple[float, float]]) -> tuple[dict[str, str], bool]:
+    def _eval_choices(ce_map: Mapping[str, tuple[float, float]]) -> dict:
         ch_map: dict[str, str] = {}
+        active_rank: dict[str, list[str]] = {}
+        active_top: dict[str, str | None] = {}
+        nmb_vs_ref: dict[str, dict[str, float]] = {}
         diff = False
+        active_diff = False
         for t in thresholds:
             t_id = str(t["id"])
             lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
-            ch = nmb_choice(ce_map, lam, reference=ref)["chosen"]
+            ch_res = nmb_choice(ce_map, lam, reference=ref)
+            ch = ch_res["chosen"]
+            nmbs = ch_res["nmb"]
+            ref_nmb = float(nmbs.get(ref, 0.0))
             ch_map[t_id] = ch
+            nmb_vs_ref[t_id] = {s: round(float(nmbs[s]) - ref_nmb, 2) for s in ce["strategies"] if s in nmbs}
+            rk = sorted(active_strats, key=lambda s: (-float(nmbs[s]), s))
+            active_rank[t_id] = rk
+            active_top[t_id] = rk[0] if rk else None
             if ch != base_chosen[t_id]:
                 diff = True
-        return ch_map, diff
+            if rk != base_active_rank[t_id]:
+                active_diff = True
+        return {
+            "chosen_by_threshold": ch_map,
+            "changed": diff,
+            "active_top_by_threshold": active_top,
+            "active_ranking_by_threshold": active_rank,
+            "active_ranking_changed": active_diff,
+            "nmb_vs_ref_by_threshold": nmb_vs_ref,
+        }
+
+    def _policy_note(changed_any: bool, active_changed_any: bool) -> str | None:
+        if not changed_any and active_changed_any:
+            return (f"Unconditional optimal strategy remains unchanged (baseline: {base_chosen}), "
+                    "but conditional ranking among active strategies shifts under this perturbation.")
+        return None
 
     out_rows: list[dict] = []
     for dt in raw_tests:
@@ -1651,23 +1937,29 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             if not pname or not vals:
                 out_rows.append({"test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
                                  "can_move_plan": False, "statement": f"{stmt} (missing parameter or values)",
-                                 "decision_changes": False})
+                                 "decision_changes": False, "active_ranking_changes": False})
                 continue
             rows_v = []
             changed_any = False
+            active_changed_any = False
             for val in vals:
                 theta_v = dict(A.theta0, **{pname: float(val)})
                 out_v, _, _ = A.evaluate(theta_v, z0)
                 evs_v, prog_v = extract_events_and_prog_costs(A, out_v)
                 ce_v = compose_perspective_totals(A.spec, units, evs_v, prog_v, life_table=life_table)[first_p]["strategies_ce"]
-                ch_map, diff = _eval_choices(ce_v)
-                changed_any = changed_any or diff
-                rows_v.append({"value": float(val), "chosen_by_threshold": ch_map, "changed": diff})
+                ev = _eval_choices(ce_v)
+                changed_any = changed_any or ev["changed"]
+                active_changed_any = active_changed_any or ev["active_ranking_changed"]
+                rows_v.append({"value": float(val), **ev})
+            pnote = _policy_note(changed_any, active_changed_any)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
                 "varied": {"parameter": pname, "values": [float(v) for v in vals]},
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
-                "baseline_chosen": base_chosen, "decision_changes": bool(changed_any), "results": rows_v,
+                "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
+                "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
+                **({"policy_note": pnote} if pnote else {}),
+                "results": rows_v,
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
             S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
@@ -1675,24 +1967,30 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "test_id": tid, "path": rel, "status": "ok",
                 "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
                 "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+                "active_ranking_changes": bool(active_changed_any),
             })
         elif ttype == "cost_items":
             mults = {str(k): float(v) for k, v in (dt.get("multipliers") or {}).items()}
             if not mults:
                 out_rows.append({"test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
                                  "can_move_plan": False, "statement": f"{stmt} (missing multipliers)",
-                                 "decision_changes": False})
+                                 "decision_changes": False, "active_ranking_changes": False})
                 continue
             ce_m = compose_perspective_totals(
                 A.spec, units, evs0, prog0, life_table=life_table, cost_mult=mults,
             )[first_p]["strategies_ce"]
-            ch_map, diff = _eval_choices(ce_m)
+            ev = _eval_choices(ce_m)
+            diff = ev["changed"]
+            active_diff = ev["active_ranking_changed"]
+            pnote = _policy_note(diff, active_diff)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
                 "varied": {"cost_item_multipliers": mults},
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
-                "baseline_chosen": base_chosen, "decision_changes": bool(diff),
-                "results": [{"multipliers": mults, "chosen_by_threshold": ch_map, "changed": diff}],
+                "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
+                "decision_changes": bool(diff), "active_ranking_changes": bool(active_diff),
+                **({"policy_note": pnote} if pnote else {}),
+                "results": [{"multipliers": mults, **ev}],
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
             S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
@@ -1700,6 +1998,7 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "test_id": tid, "path": rel, "status": "ok",
                 "verdict": "CHANGES_PLAN" if diff else "NO_CHANGE",
                 "can_move_plan": True, "statement": stmt, "decision_changes": bool(diff),
+                "active_ranking_changes": bool(active_diff),
             })
         elif ttype == "unit_attribute":
             from toolkit.analysis import decision_tests as _DT
@@ -1708,11 +2007,12 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 out_rows.append({
                     "test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
                     "can_move_plan": False, "statement": f"{stmt} ({pl.get('why') or 'unit_attribute not runnable'})",
-                    "decision_changes": False,
+                    "decision_changes": False, "active_ranking_changes": False,
                 })
                 continue
             rows_v = []
             changed_any = False
+            active_changed_any = False
             for pt in pl.get("perturbations") or []:
                 A2 = _DT.arm_analysis(A, pt["_rows"])
                 out_v, _, _ = A2.evaluate(A2.theta0, z0)
@@ -1720,14 +2020,19 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 ce_v = compose_perspective_totals(
                     A2.spec, A2.spec.units(), evs_v, prog_v, life_table=life_table,
                 )[first_p]["strategies_ce"]
-                ch_map, diff = _eval_choices(ce_v)
-                changed_any = changed_any or diff
-                rows_v.append({"value": pt.get("value"), "chosen_by_threshold": ch_map, "changed": diff})
+                ev = _eval_choices(ce_v)
+                changed_any = changed_any or ev["changed"]
+                active_changed_any = active_changed_any or ev["active_ranking_changed"]
+                rows_v.append({"value": pt.get("value"), **ev})
+            pnote = _policy_note(changed_any, active_changed_any)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
                 "varied": dict(pl.get("info") or {}),
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
-                "baseline_chosen": base_chosen, "decision_changes": bool(changed_any), "results": rows_v,
+                "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
+                "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
+                **({"policy_note": pnote} if pnote else {}),
+                "results": rows_v,
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
             S.deliverable(os.path.join(run_dir, rel), PRODUCER, "decision_test")
@@ -1735,13 +2040,14 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "test_id": tid, "path": rel, "status": "ok",
                 "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
                 "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+                "active_ranking_changes": bool(active_changed_any),
             })
         else:
             out_rows.append({
                 "test_id": tid, "path": None, "status": "not_run", "verdict": "NOT_RUN",
                 "can_move_plan": False,
                 "statement": f"{stmt} (standalone cost_effectiveness does not run allocation test type {ttype!r})",
-                "decision_changes": False,
+                "decision_changes": False, "active_ranking_changes": False,
             })
     return out_rows
 
@@ -2390,6 +2696,53 @@ def _self_test() -> int:
            and isinstance(r_bv.get("burden_validation"), dict)
            and not gf_bv,
            f"CE17 standalone CEA runs validation.burden and passes contract with 0 findings (gf={gf_bv})")
+
+    # CE18 (PR 4): conditional active-strategy ranking in decision tests when reference wins unconditionally,
+    # plus per-strategy `threshold_vs_ref`, `pairwise_thresholds`, and disaggregated `outcome_tables` claims.
+    with tempfile.TemporaryDirectory() as d_pr4:
+        raw_p4 = CEASPEC.toy_cea_spec(d_pr4, standalone=True)
+        # Set high programme costs + low WTP so reference ("none") wins unconditionally across all eff_a values,
+        # while active ranking between pkg_a and pkg_b flips between eff_a=0.05 and eff_a=0.95!
+        for it in raw_p4["options"]["cost_items"]:
+            it["value"] = 500.0
+        raw_p4["cost_effectiveness"]["thresholds"] = [{"id": "low_wtp", "usd_per_unit": 50.0, "source": "test"}]
+        raw_p4["cost_effectiveness"]["prices"][0]["range"] = [1.0, 500.0]
+        raw_p4["cost_effectiveness"]["prices"][0]["grid"] = [1.0, 50.0, 200.0, 500.0]
+        raw_p4["analysis"]["decision_tests"] = [
+            {"id": "dt_rank_shift", "type": "parameter_value", "parameter": "eff_a", "values": [0.05, 0.95],
+             "text": "Does varying eff_a flip the conditional ranking among active strategies?"},
+        ]
+        raw_p4["uncertainty"] = {
+            "draws": 6, "seed": 23,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy pr4 test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "toy pr4 test"},
+            ],
+        }
+        with open(os.path.join(d_pr4, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw_p4, f, sort_keys=False)
+        r_p4 = ARUN.run(d_pr4, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+        gf_p4 = [f for f in CT.gate_findings(d_pr4) if f.get("kind") != "analysis_contract_unsigned"]
+        dt_doc = yaml.safe_load(open(os.path.join(d_pr4, "models", "decision_tests", "dt_rank_shift.yaml"), encoding="utf-8"))
+        cea_p4 = r_p4["cost_effectiveness"]
+        pr_p4 = cea_p4["perspectives"]["health_system"]["prices"]["p_b"]
+        ot_p4 = cea_p4.get("outcome_tables") or {}
+        md_p4 = open(os.path.join(d_pr4, "results.md"), encoding="utf-8").read()
+        ok(dt_doc["decision_changes"] is False and dt_doc["active_ranking_changes"] is True
+           and bool(dt_doc.get("policy_note"))
+           and dt_doc["results"][0]["active_top_by_threshold"]["low_wtp"] != dt_doc["results"][1]["active_top_by_threshold"]["low_wtp"]
+           and "nmb_vs_ref_by_threshold" in dt_doc["results"][0]
+           and "pkg_b" in (pr_p4.get("threshold_vs_ref") or {})
+           and bool(pr_p4.get("pairwise_thresholds"))
+           and "cases" in (ot_p4.get("by_strategy") or {})
+           and "averted_vs_ref_psa" in ot_p4["by_strategy"]["cases"]["pkg_a"]
+           and "### Disaggregated outcomes by strategy" in md_p4
+           and not gf_p4,
+           f"CE18 conditional active ranking flips despite NO_CHANGE, threshold_vs_ref/pairwise, outcome_tables+claims pass 0 findings "
+           f"(dt_ch={dt_doc['decision_changes']}, act_ch={dt_doc['active_ranking_changes']}, gf={gf_p4})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

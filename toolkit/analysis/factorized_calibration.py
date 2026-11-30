@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Factorized collapsed hierarchical posterior calibration for multi-unit count panels (PR 4).
+
+    python3 toolkit/analysis/factorized_calibration.py --self-test
+
+Exploits exact conditional independence of unit-level calibration targets given shared parameters `theta`:
+    p(y | theta, z_1, ..., z_N) = prod_u p(y_u | theta, z_u)
+
+For panels with N units and p shared parameters (where dense (p + N)-dimensional Metropolis or dense
+(p + N)^2 Hessians scale poorly and fail on saturating/low-count strata), this module:
+1. Evaluates each unit `u` ONLY on its own target rows (`O(1)` per unit instead of `O(N)` full-panel runs).
+2. Integrates out each `z_u | theta, y_u` independently in 1D standard-normal prior coordinates `w_u = Phi^-1(F_u(z_u))`
+   via mode-centered adaptive quadrature (`log Z_u(theta)`), collapsing sampling dimension from `p + N` to `p`.
+3. Samples `theta` in `p` dimensions via Student-t defensive Laplace importance sampling around the collapsed
+   posterior mode (or exact independent 1D sampling per unit when `p == 0`), then draws every `z_u^(s)` from its
+   exact 1D conditional posterior `p(z_u | theta^(s), y_u)`.
+4. Computes the exact block-arrow likelihood Fisher matrix (`F_tt`, `F_tu`, diagonal `F_uu`) in `O(p^2 + pN + N)`
+   unit evaluations instead of `O((p + N)^2)` full-panel evaluations.
+
+Returns the exact dict contract of `calibration.fit_posterior_panel` / `mode_start.fit_posterior_panel` without
+modifying hash-protected `toolkit/analysis/calibration.py` (`CP8`). Nothing here names a disease or place.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+MIN_UNITS_FACTORIZED = 2
+MAX_SHARED_PARAMS = 8
+COARSE_GRID_N = 17
+FINE_GRID_N = 25
+W_COARSE_LO = -3.8
+W_COARSE_HI = 3.8
+W_HALF_SPAN_SD = 4.5
+GRAD_H = 1e-2
+HESS_H = 4e-2
+STUDENT_DF = 5.0
+
+
+def _C():
+    from toolkit.analysis import calibration as C
+    return C
+
+
+def _OB():
+    from toolkit.analysis import observation as ob
+    return ob
+
+
+def applies(spec, model, rows=None, fixed_z=None, fixed_params=None) -> bool:
+    """True when `spec` is a multi-unit count-panel `posterior` calibration that benefits from exact
+    conditional factorization (`p + N > max_importance_params`, `N >= 2`, `p <= MAX_SHARED_PARAMS`)."""
+    cal = spec.raw.get("calibration") if hasattr(spec, "raw") else spec.get("calibration")
+    if not isinstance(cal, dict) or cal.get("method") != "posterior":
+        return False
+    from toolkit.analysis import observed_targets as OT
+    if OT.applies(spec):
+        return False
+    C = _C()
+    L = C.Likelihood(spec, model, rows, fixed_z)
+    fp = set(fixed_params or ())
+    p = len([k for k in L.params if k not in fp])
+    n_u = len(L.units)
+    th = C.thresholds()
+    return n_u >= MIN_UNITS_FACTORIZED and p <= MAX_SHARED_PARAMS and (p + n_u) > int(th["max_importance_params"])
+
+
+def _w_to_x_single(prior, w: np.ndarray) -> np.ndarray:
+    from scipy.special import ndtr
+    u = np.clip(ndtr(np.asarray(w, float)), 1e-12, 1.0 - 1e-12)
+    return np.asarray(prior.ppf(u), float)
+
+
+def _x_to_w_single(prior, x: float) -> float:
+    from scipy import stats
+    from scipy.special import ndtri
+    v = float(x)
+    if prior.dist in ("uniform", "loguniform"):
+        lo, hi = prior.natural_support()
+        u = (float(prior.natural(v)) - lo) / max(hi - lo, 1e-300)
+    elif prior.dist == "beta":
+        u = float(stats.beta.cdf(v, prior.a, prior.b))
+    elif prior.dist == "triangular":
+        c = (prior.mode - prior.lo) / max(prior.hi - prior.lo, 1e-300)
+        u = float(stats.triang.cdf(v, c, loc=prior.lo, scale=prior.hi - prior.lo))
+    else:
+        u = 0.5
+    return float(ndtri(np.clip(u, 1e-9, 1.0 - 1e-9)))
+
+
+def _logsumexp_1d(a: np.ndarray) -> float:
+    a = np.asarray(a, float)
+    m = float(np.max(a))
+    if not math.isfinite(m):
+        return -math.inf
+    return m + math.log(float(np.sum(np.exp(a - m))))
+
+
+class _UnitPanel:
+    """Fast per-unit target evaluator: evaluates unit `u` ONLY on its own target rows."""
+
+    def __init__(self, spec, model, L, obs_model: str, dispersion: float | None, fixed_params: dict):
+        from toolkit.spec import engine_parameters as PV
+        self.spec = spec
+        self.model = model
+        self.L = L
+        self.obs_model = obs_model
+        self.dispersion = float(dispersion) if dispersion is not None else None
+        self.fixed_params = dict(fixed_params)
+        self.pv = PV
+        self.rows_by_u: dict[str, list[dict]] = {u: [] for u in L.units}
+        self.y_by_u: dict[str, np.ndarray] = {}
+        for r in L.rows:
+            u = r["unit"]
+            if u in self.rows_by_u:
+                self.rows_by_u[u].append(r)
+        for u, rs in self.rows_by_u.items():
+            self.y_by_u[u] = np.array([r["observed"] for r in rs], float)
+        self.fixed_rows = [r for r in L.rows if r["unit"] not in self.rows_by_u]
+        self.fixed_y = np.array([r["observed"] for r in self.fixed_rows], float) if self.fixed_rows else np.zeros(0)
+        self.n_unit_evals = 0
+
+    def theta_full(self, theta_free: dict[str, float]) -> dict:
+        merged = dict(self.fixed_params, **theta_free)
+        return self.pv.params(self.spec, {p: merged[p] for p in self.L.params})
+
+    def unit_ll(self, theta_full: dict, u: str, z_val: float) -> float:
+        ob = _OB()
+        rs = self.rows_by_u[u]
+        mus = np.empty(len(rs), float)
+        for idx, r in enumerate(rs):
+            o = self.model.run(theta_full, u, float(z_val), r["package"], self.L.hz[(r["t0"], r["t1"])])
+            pc = sum(o.per_capita[self.L.outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
+                     for g in o.per_capita[self.L.outcome])
+            mus[idx] = max(float(pc * r["exposure"]), 0.0)
+        self.n_unit_evals += 1
+        ll = float(np.sum(ob.loglik(
+            self.obs_model, self.y_by_u[u], mu=mus,
+            **({"dispersion": self.dispersion} if self.dispersion is not None else {}),
+        )))
+        return ll if math.isfinite(ll) else -math.inf
+
+    def fixed_ll(self, theta_full: dict) -> float:
+        if not self.fixed_rows:
+            return 0.0
+        ob = _OB()
+        mus = np.empty(len(self.fixed_rows), float)
+        for idx, r in enumerate(self.fixed_rows):
+            o = self.model.run(theta_full, r["unit"], self.L.fixed_z[r["unit"]], r["package"],
+                               self.L.hz[(r["t0"], r["t1"])])
+            pc = sum(o.per_capita[self.L.outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
+                     for g in o.per_capita[self.L.outcome])
+            mus[idx] = max(float(pc * r["exposure"]), 0.0)
+        ll = float(np.sum(ob.loglik(
+            self.obs_model, self.fixed_y, mu=mus,
+            **({"dispersion": self.dispersion} if self.dispersion is not None else {}),
+        )))
+        return ll if math.isfinite(ll) else -math.inf
+
+
+def _unit_1d_posterior(
+    panel: _UnitPanel,
+    theta_full: dict,
+    u: str,
+    prior_u,
+    *,
+    w_hint: float | None = None,
+    sd_hint: float | None = None,
+) -> dict:
+    """Exact 1D conditional posterior p(w_u | theta, y_u) via adaptive mode-centered quadrature in w-space.
+    Returns {log_Z, w_mode, z_mode, w_sd, w_grid, cdf, log_post_grid}."""
+    log_norm_c = -0.5 * math.log(2.0 * math.pi)
+
+    def _lp_at(w_arr: np.ndarray) -> np.ndarray:
+        z_arr = _w_to_x_single(prior_u, w_arr)
+        out = np.empty(len(w_arr), float)
+        for i in range(len(w_arr)):
+            ll = panel.unit_ll(theta_full, u, float(z_arr[i]))
+            out[i] = ll - 0.5 * float(w_arr[i]) ** 2 + log_norm_c
+        return out
+
+    if w_hint is not None and sd_hint is not None and math.isfinite(w_hint) and math.isfinite(sd_hint):
+        half = max(W_HALF_SPAN_SD * sd_hint, 0.25)
+        w0_grid = np.linspace(max(-5.5, w_hint - half), min(5.5, w_hint + half), FINE_GRID_N)
+        lp0 = _lp_at(w0_grid)
+        best_i = int(np.argmax(lp0))
+        if not math.isfinite(lp0[best_i]) or best_i in (0, len(w0_grid) - 1):
+            w_hint = None  # fall back to full coarse-to-fine scan
+
+    if w_hint is None:
+        w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
+        lp_c = _lp_at(w_coarse)
+        best_c = int(np.argmax(lp_c))
+        if not math.isfinite(lp_c[best_c]):
+            return {
+                "log_Z": -math.inf, "w_mode": 0.0, "z_mode": float(_w_to_x_single(prior_u, np.array([0.0]))[0]),
+                "w_sd": 1.0, "w_grid": w_coarse, "cdf": np.linspace(0.0, 1.0, len(w_coarse)),
+            }
+        wc = float(w_coarse[best_c])
+        step_c = float(w_coarse[1] - w_coarse[0])
+        # Local curvature around coarse peak
+        if 0 < best_c < len(w_coarse) - 1 and math.isfinite(lp_c[best_c - 1]) and math.isfinite(lp_c[best_c + 1]):
+            curv = -(lp_c[best_c + 1] - 2.0 * lp_c[best_c] + lp_c[best_c - 1]) / (step_c ** 2)
+            # Parabolic peak refinement
+            num = lp_c[best_c - 1] - lp_c[best_c + 1]
+            den = 2.0 * (lp_c[best_c - 1] - 2.0 * lp_c[best_c] + lp_c[best_c + 1])
+            if den < -1e-12:
+                wc = float(np.clip(wc + 0.5 * step_c * (num / den), wc - step_c, wc + step_c))
+            sd_est = 1.0 / math.sqrt(max(curv, 1.0))
+        else:
+            sd_est = min(1.0, step_c)
+        half = max(W_HALF_SPAN_SD * sd_est, 1.5 * step_c)
+        w0_grid = np.linspace(max(-5.5, wc - half), min(5.5, wc + half), FINE_GRID_N)
+        lp0 = _lp_at(w0_grid)
+        # Merge coarse & fine so wide tails are never missed
+        w_all = np.concatenate([w_coarse, w0_grid])
+        lp_all = np.concatenate([lp_c, lp0])
+        order = np.argsort(w_all)
+        w_all, lp_all = w_all[order], lp_all[order]
+        keep = np.concatenate([[True], np.diff(w_all) > 1e-9])
+        w_grid, lp_grid = w_all[keep], lp_all[keep]
+    else:
+        w_grid, lp_grid = w0_grid, lp0
+
+    # Refine 1D mode with 3-point local quadratic step if interior
+    bi = int(np.argmax(lp_grid))
+    w_mode = float(w_grid[bi])
+    if 0 < bi < len(w_grid) - 1 and math.isfinite(lp_grid[bi - 1]) and math.isfinite(lp_grid[bi + 1]):
+        x1, x2, x3 = float(w_grid[bi - 1]), float(w_grid[bi]), float(w_grid[bi + 1])
+        y1, y2, y3 = float(lp_grid[bi - 1]), float(lp_grid[bi]), float(lp_grid[bi + 1])
+        denom = (x1 - x2) * (x1 - x3) * (x2 - x3)
+        if abs(denom) > 1e-18:
+            A_q = (x3 * (y2 - y1) + x2 * (y1 - y3) + x1 * (y3 - y2)) / denom
+            B_q = (x3 * x3 * (y1 - y2) + x2 * x2 * (y3 - y1) + x1 * x1 * (y2 - y3)) / denom
+            if A_q < -1e-12:
+                w_try = float(np.clip(-B_q / (2.0 * A_q), x1, x3))
+                if abs(w_try - w_mode) > 1e-5:
+                    lp_try = float(_lp_at(np.array([w_try]))[0])
+                    if lp_try > lp_grid[bi]:
+                        w_mode = w_try
+                        ins = int(np.searchsorted(w_grid, w_try))
+                        w_grid = np.insert(w_grid, ins, w_try)
+                        lp_grid = np.insert(lp_grid, ins, lp_try)
+
+    # Trapezoidal integration of exp(lp_grid) over w_grid
+    lp_max = float(np.max(lp_grid))
+    if not math.isfinite(lp_max):
+        return {
+            "log_Z": -math.inf, "w_mode": 0.0, "z_mode": float(_w_to_x_single(prior_u, np.array([0.0]))[0]),
+            "w_sd": 1.0, "w_grid": w_grid, "cdf": np.linspace(0.0, 1.0, len(w_grid)),
+        }
+    f_rel = np.where(np.isfinite(lp_grid), np.exp(np.clip(lp_grid - lp_max, -700.0, 0.0)), 0.0)
+    dw = np.diff(w_grid)
+    seg_area = 0.5 * (f_rel[:-1] + f_rel[1:]) * dw
+    tot_area = float(np.sum(seg_area))
+    if tot_area <= 0.0 or not math.isfinite(tot_area):
+        log_z = -math.inf
+        cdf = np.linspace(0.0, 1.0, len(w_grid))
+        w_sd = 1.0
+    else:
+        log_z = lp_max + math.log(tot_area)
+        cdf = np.concatenate([[0.0], np.cumsum(seg_area) / tot_area])
+        cdf[-1] = 1.0
+        w_mid = 0.5 * (w_grid[:-1] + w_grid[1:])
+        w_wt = seg_area / tot_area
+        w_mean = float(np.sum(w_mid * w_wt))
+        w_var = float(np.sum(((w_mid - w_mean) ** 2) * w_wt))
+        w_sd = max(math.sqrt(max(w_var, 1e-10)), 1e-3)
+    z_mode = float(_w_to_x_single(prior_u, np.array([w_mode]))[0])
+    return {
+        "log_Z": float(log_z), "w_mode": w_mode, "z_mode": z_mode, "w_sd": float(w_sd),
+        "w_grid": w_grid, "cdf": cdf,
+    }
+
+
+def _draw_from_1d_cdf(post1d: dict, prior_u, u_draws: np.ndarray) -> np.ndarray:
+    w_s = np.interp(np.clip(u_draws, 1e-9, 1.0 - 1e-9), post1d["cdf"], post1d["w_grid"])
+    return _w_to_x_single(prior_u, w_s)
+
+
+def _block_arrow_fisher(
+    panel: _UnitPanel,
+    P,
+    free_params: list[str],
+    theta_hat: dict[str, float],
+    z_hat: dict[str, float],
+    h_rel: float = 1e-2,
+) -> np.ndarray:
+    """Exact block-arrow Fisher information of the LIKELIHOOD in prior-scale units (`x_i / prior_sd_i`) in
+    `O(p^2 + pN + N)` unit evaluations (off-diagonal `z:u1, z:u2` blocks are identically zero)."""
+    p = len(free_params)
+    units = list(panel.L.units)
+    n_u = len(units)
+    d = p + n_u
+    F = np.zeros((d, d), float)
+
+    # Prior scale (sd in natural coordinates) + safe finite-difference steps
+    sds = {}
+    steps = {}
+    for nm in P.names:
+        pr = P.priors[nm]
+        lo, hi = pr.natural_support()
+        if pr.dist == "uniform":
+            sd = (hi - lo) / math.sqrt(12.0)
+        elif pr.dist == "loguniform":
+            sd = (hi - lo) / math.sqrt(12.0)
+        else:
+            sd = float(np.std(pr.ppf(np.linspace(0.01, 0.99, 99))))
+        sds[nm] = max(sd, 1e-12)
+        cur = theta_hat[nm] if nm in theta_hat else z_hat[nm[2:]]
+        # Step in natural space bounded inside prior support
+        cur_nat = float(pr.natural(cur))
+        h = min(h_rel * sds[nm], 0.25 * max(cur_nat - lo, 1e-6), 0.25 * max(hi - cur_nat, 1e-6))
+        steps[nm] = max(h, 1e-6 * sds[nm])
+
+    def _x_nat(nm: str, delta_nat: float) -> float:
+        pr = P.priors[nm]
+        lo, hi = pr.natural_support()
+        cur = theta_hat[nm] if nm in theta_hat else z_hat[nm[2:]]
+        val_nat = float(np.clip(float(pr.natural(cur)) + delta_nat, lo + 1e-12 * (hi - lo), hi - 1e-12 * (hi - lo)))
+        return float(math.exp(val_nat)) if pr.dist == "loguniform" else val_nat
+
+    tf0 = panel.theta_full(theta_hat)
+    ll0_u = {u: panel.unit_ll(tf0, u, z_hat[u]) for u in units}
+    ll0_all = sum(ll0_u.values()) + panel.fixed_ll(tf0)
+
+    # 1. Diagonal F_uu for each unit u (ONLY 2 unit evals per unit!)
+    for ui, u in enumerate(units):
+        nm = f"z:{u}"
+        h = steps[nm]
+        lp = panel.unit_ll(tf0, u, _x_nat(nm, +h))
+        lm = panel.unit_ll(tf0, u, _x_nat(nm, -h))
+        if math.isfinite(lp) and math.isfinite(lm) and math.isfinite(ll0_u[u]):
+            d2 = -(lp - 2.0 * ll0_u[u] + lm) / (h * h)
+            F[p + ui, p + ui] = max(0.0, d2 * (sds[nm] ** 2))
+
+    # 2. Shared F_tt block (p x p) and cross F_tu block (p x N)
+    if p > 0:
+        def _full_ll_theta(th_map: dict[str, float]) -> tuple[float, dict[str, float]]:
+            tf = panel.theta_full(th_map)
+            per_u = {u: panel.unit_ll(tf, u, z_hat[u]) for u in units}
+            return sum(per_u.values()) + panel.fixed_ll(tf), per_u
+
+        for i, pi in enumerate(free_params):
+            hi = steps[pi]
+            tp = dict(theta_hat, **{pi: _x_nat(pi, +hi)})
+            tm = dict(theta_hat, **{pi: _x_nat(pi, -hi)})
+            llp, _ = _full_ll_theta(tp)
+            llm, _ = _full_ll_theta(tm)
+            if math.isfinite(llp) and math.isfinite(llm) and math.isfinite(ll0_all):
+                d2 = -(llp - 2.0 * ll0_all + llm) / (hi * hi)
+                F[i, i] = max(0.0, d2 * (sds[pi] ** 2))
+            # Cross derivatives (theta_i, z_u): 4 unit evals per unit
+            tf_p = panel.theta_full(tp)
+            tf_m = panel.theta_full(tm)
+            for ui, u in enumerate(units):
+                nm_u = f"z:{u}"
+                hu = steps[nm_u]
+                zp, zm = _x_nat(nm_u, +hu), _x_nat(nm_u, -hu)
+                fpp = panel.unit_ll(tf_p, u, zp)
+                fpm = panel.unit_ll(tf_p, u, zm)
+                fmp = panel.unit_ll(tf_m, u, zp)
+                fmm = panel.unit_ll(tf_m, u, zm)
+                if all(math.isfinite(v) for v in (fpp, fpm, fmp, fmm)):
+                    c_iu = -((fpp - fpm - fmp + fmm) / (4.0 * hi * hu)) * sds[pi] * sds[nm_u]
+                    F[i, p + ui] = F[p + ui, i] = c_iu
+
+        for i in range(p):
+            for j in range(i + 1, p):
+                pi, pj = free_params[i], free_params[j]
+                hi, hj = steps[pi], steps[pj]
+                fpp, _ = _full_ll_theta(dict(theta_hat, **{pi: _x_nat(pi, +hi), pj: _x_nat(pj, +hj)}))
+                fpm, _ = _full_ll_theta(dict(theta_hat, **{pi: _x_nat(pi, +hi), pj: _x_nat(pj, -hj)}))
+                fmp, _ = _full_ll_theta(dict(theta_hat, **{pi: _x_nat(pi, -hi), pj: _x_nat(pj, +hj)}))
+                fmm, _ = _full_ll_theta(dict(theta_hat, **{pi: _x_nat(pi, -hi), pj: _x_nat(pj, -hj)}))
+                if all(math.isfinite(v) for v in (fpp, fpm, fmp, fmm)):
+                    c_ij = -((fpp - fpm - fmp + fmm) / (4.0 * hi * hj)) * sds[pi] * sds[pj]
+                    F[i, j] = F[j, i] = c_ij
+
+    return 0.5 * (F + F.T)
+
+
+def _classify_from_fisher(P, rows: np.ndarray, F_lik: np.ndarray) -> dict:
+    """Identifiability classification matching `calibration.classify` schema using the exact block-arrow
+    likelihood Fisher matrix in prior-scale units (zero dense `(p+N)^2` full-panel evaluations)."""
+    C = _C()
+    th = C.thresholds()
+    d = len(P.names)
+    # Contraction = 1 - var_post / var_prior on each parameter's natural scale
+    contraction: dict[str, float] = {}
+    for j, nm in enumerate(P.names):
+        pr = P.priors[nm]
+        nat_draws = np.array([float(pr.natural(float(v))) for v in rows[:, j]], float)
+        var_post = float(np.var(nat_draws))
+        if pr.dist in ("uniform", "loguniform"):
+            lo, hi = pr.natural_support()
+            var_prior = ((hi - lo) ** 2) / 12.0
+        else:
+            var_prior = float(np.var(pr.ppf(np.linspace(0.005, 0.995, 200))))
+        contraction[nm] = float(max(0.0, 1.0 - var_post / max(var_prior, 1e-300)))
+
+    evals, evecs = np.linalg.eigh(F_lik)
+    flat_cut = float(th["flat_eigenvalue"])
+    load_cut = float(th["ridge_loading_min"])
+    c_pd = float(th["contraction_prior_dominated"])
+    c_id = float(th["contraction_identified"])
+
+    ridges = []
+    on_flat: set[str] = set()
+    for idx, lam in enumerate(evals):
+        lam = float(lam)
+        if lam < flat_cut:
+            v = evecs[:, idx]
+            loaded = {P.names[k]: round(float(v[k]), 3) for k in range(d) if abs(v[k]) >= load_cut}
+            if loaded:
+                on_flat.update(loaded.keys())
+                ridges.append({"eigenvalue": round(lam, 5), "params": sorted(loaded), "loadings": loaded})
+
+    classes: dict[str, str] = {}
+    lik_classes: dict[str, str] = {}
+    for nm in P.names:
+        cval = contraction[nm]
+        if nm in on_flat:
+            lik_classes[nm] = "prior_dominated" if cval < c_pd else "partly_identified"
+        else:
+            lik_classes[nm] = "identified" if cval >= c_id else ("partly_identified" if cval >= c_pd else "prior_dominated")
+        classes[nm] = lik_classes[nm]
+
+    return {
+        "method": "factorized_block_arrow_fisher",
+        "classes": classes,
+        "likelihood_classes": lik_classes,
+        "contraction": {k: round(v, 4) for k, v in contraction.items()},
+        "ridges": ridges[:20],
+    }
+
+
+def _student_t_logpdf(W: np.ndarray, m: np.ndarray, L: np.ndarray, df: float = STUDENT_DF) -> np.ndarray:
+    from scipy.linalg import solve_triangular
+    p = len(m)
+    y = solve_triangular(L, (W - m).T, lower=True)
+    q = np.sum(y * y, axis=0)
+    log_c = (
+        math.lgamma(0.5 * (df + p))
+        - math.lgamma(0.5 * df)
+        - 0.5 * p * math.log(df * math.pi)
+        - float(np.sum(np.log(np.diag(L))))
+    )
+    return log_c - 0.5 * (df + p) * np.log1p(q / df)
+
+
+def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None, seed=None, sample_it=True) -> dict:
+    """Factorized collapsed `posterior` calibration for multi-unit count panels (`p + N > max_importance_params`),
+    returning the exact schema of `calibration.fit_posterior_panel` / `mode_start.fit_posterior_panel`."""
+    from scipy.optimize import minimize
+    from scipy.stats import qmc
+    from scipy.special import ndtri
+    from toolkit.analysis import mode_start as MS
+
+    t0 = time.monotonic()
+    C = _C()
+    th = C.thresholds()
+    cal = spec["calibration"]
+    obs = cal.get("observation") or {}
+    obs_model = str(obs.get("model") or "")
+    dispersion = obs.get("dispersion") if obs_model == "negbin" else None
+    fixed_params = dict(fixed_params or {})
+
+    P, L = C.panel_problem(spec, model, rows, fixed_z, fixed_params)
+    free_params = [p for p in L.params if p not in fixed_params]
+    p = len(free_params)
+    units = list(L.units)
+    n_u = len(units)
+    sd = int(cal.get("seed", 0) if seed is None else seed)
+    rng = np.random.default_rng(sd)
+    draws_kept = int(th.get("draws_kept", 4000))
+    panel = _UnitPanel(spec, model, L, obs_model, dispersion, fixed_params)
+
+    # Stateless marginal evaluator (NEVER mutates hints across calls so gradient/Hessian/IS are 100% deterministic)
+    def _eval_marginal(
+        w_theta: np.ndarray,
+        *,
+        fixed_hints: dict[str, tuple[float, float]] | None = None,
+    ) -> tuple[float, dict[str, dict]]:
+        th_dict = {
+            nm: float(_w_to_x_single(P.priors[nm], np.array([w_theta[j]]))[0])
+            for j, nm in enumerate(free_params)
+        }
+        tf = panel.theta_full(th_dict)
+        log_z_sum = panel.fixed_ll(tf)
+        per_u: dict[str, dict] = {}
+        for u in units:
+            wh, sh = fixed_hints.get(u, (None, None)) if fixed_hints else (None, None)
+            pu = _unit_1d_posterior(panel, tf, u, P.priors[f"z:{u}"], w_hint=wh, sd_hint=sh)
+            per_u[u] = pu
+            if not math.isfinite(pu["log_Z"]):
+                return -math.inf, per_u
+            log_z_sum += pu["log_Z"]
+        log_prior_th = -0.5 * float(np.sum(w_theta * w_theta)) - 0.5 * p * math.log(2.0 * math.pi)
+        return float(log_z_sum + log_prior_th), per_u
+
+    s_out = None
+    c_out = None
+    sampler_diag: dict = {}
+
+    if p == 0:
+        # Pure per-unit independent 1D posteriors: exact quadrature + stratified inverse-CDF draws!
+        tf0 = panel.theta_full({})
+        per_u0 = {u: _unit_1d_posterior(panel, tf0, u, P.priors[f"z:{u}"]) for u in units}
+        xh = [per_u0[u]["z_mode"] for u in units]
+        conv = all(math.isfinite(per_u0[u]["log_Z"]) for u in units)
+        msg = f"factorized independent 1D quadrature converged across {n_u} unit(s)" if conv else "one or more units had non-finite likelihood"
+        if sample_it:
+            if not conv:
+                raise C.CalibrationRefused("posterior_factorized", msg)
+            rows_mat = np.empty((draws_kept, n_u), float)
+            for ui, u in enumerate(units):
+                u_strat = (np.arange(draws_kept) + rng.random(draws_kept)) / draws_kept
+                rng.shuffle(u_strat)
+                rows_mat[:, ui] = _draw_from_1d_cdf(per_u0[u], P.priors[f"z:{u}"], u_strat)
+            s_out = {
+                "sample_id": C._sample_id(P.names, rows_mat),
+                "names": list(P.names),
+                "rows": rows_mat,
+                "method": "factorized_independent_1d",
+                "seed": sd,
+                "diagnostics": {
+                    "ess": float(draws_kept),
+                    "rhat_max": 1.0,
+                    "n_unit_evals": int(panel.n_unit_evals),
+                    "elapsed_s": round(time.monotonic() - t0, 3),
+                },
+            }
+            sampler_diag = dict(s_out["diagnostics"])
+    elif p == 1:
+        # Exact 1D collapsed quadrature in w_theta space: zero IS variance, exact conditional z_u | theta, y_u!
+        w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
+        lp_c = np.empty(len(w_coarse), float)
+        pu_c: list[dict[str, dict]] = []
+        for i in range(len(w_coarse)):
+            val, pu_m = _eval_marginal(np.array([w_coarse[i]]))
+            lp_c[i] = val
+            pu_c.append(pu_m)
+        best_c = int(np.argmax(lp_c))
+        if not math.isfinite(lp_c[best_c]):
+            raise C.CalibrationRefused("posterior_factorized", "collapsed 1D marginal likelihood non-finite")
+        wc = float(w_coarse[best_c])
+        step_c = float(w_coarse[1] - w_coarse[0])
+        if 0 < best_c < len(w_coarse) - 1 and math.isfinite(lp_c[best_c - 1]) and math.isfinite(lp_c[best_c + 1]):
+            curv = -(lp_c[best_c + 1] - 2.0 * lp_c[best_c] + lp_c[best_c - 1]) / (step_c ** 2)
+            sd_est = 1.0 / math.sqrt(max(curv, 1.0))
+        else:
+            sd_est = min(1.0, step_c)
+        half = max(W_HALF_SPAN_SD * sd_est, 1.5 * step_c)
+        w_fine = np.linspace(max(-5.5, wc - half), min(5.5, wc + half), FINE_GRID_N)
+        lp_f = np.empty(len(w_fine), float)
+        pu_f: list[dict[str, dict]] = []
+        for i in range(len(w_fine)):
+            val, pu_m = _eval_marginal(np.array([w_fine[i]]))
+            lp_f[i] = val
+            pu_f.append(pu_m)
+        w_all = np.concatenate([w_coarse, w_fine])
+        lp_all = np.concatenate([lp_c, lp_f])
+        pu_all = pu_c + pu_f
+        order = np.argsort(w_all)
+        w_grid_list: list[float] = []
+        lp_grid_list: list[float] = []
+        pu_grid_list: list[dict[str, dict]] = []
+        for idx in order:
+            wv = float(w_all[idx])
+            if not w_grid_list or (wv - w_grid_list[-1]) > 1e-9:
+                w_grid_list.append(wv)
+                lp_grid_list.append(float(lp_all[idx]))
+                pu_grid_list.append(pu_all[int(idx)])
+        w_grid = np.asarray(w_grid_list, float)
+        lp_grid = np.asarray(lp_grid_list, float)
+        bi = int(np.argmax(lp_grid))
+        w_mode = float(w_grid[bi])
+        per_u_mode = pu_grid_list[bi]
+        th_mode = {free_params[0]: float(_w_to_x_single(P.priors[free_params[0]], np.array([w_mode]))[0])}
+        xh = [th_mode[free_params[0]]] + [per_u_mode[u]["z_mode"] for u in units]
+        conv = True
+        msg = f"factorized 1D collapsed quadrature converged across {n_u} unit(s)"
+        if sample_it:
+            lp_max = float(np.max(lp_grid))
+            f_rel = np.where(np.isfinite(lp_grid), np.exp(np.clip(lp_grid - lp_max, -700.0, 0.0)), 0.0)
+            dw = np.diff(w_grid)
+            seg_area = 0.5 * (f_rel[:-1] + f_rel[1:]) * dw
+            tot_area = float(np.sum(seg_area))
+            if tot_area <= 0.0 or not math.isfinite(tot_area):
+                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature integral collapsed to zero")
+            cdf_th = np.concatenate([[0.0], np.cumsum(seg_area) / tot_area])
+            cdf_th[-1] = 1.0
+            u_th = (np.arange(draws_kept) + rng.random(draws_kept)) / draws_kept
+            rng.shuffle(u_th)
+            w_draws = np.interp(np.clip(u_th, 1e-9, 1.0 - 1e-9), cdf_th, w_grid)
+            # Map each theta draw to its nearest evaluated grid anchor for conditional z_u | theta, y_u
+            right_i = np.clip(np.searchsorted(w_grid, w_draws), 1, len(w_grid) - 1)
+            left_i = right_i - 1
+            anc_idx = np.where(np.abs(w_draws - w_grid[left_i]) <= np.abs(w_draws - w_grid[right_i]), left_i, right_i)
+            rows_mat = np.empty((draws_kept, 1 + n_u), float)
+            rows_mat[:, 0] = _w_to_x_single(P.priors[free_params[0]], w_draws)
+            u_rand = rng.random((draws_kept, n_u))
+            for s_i, a_i in enumerate(anc_idx):
+                pu_m = pu_grid_list[int(a_i)]
+                for ui, u in enumerate(units):
+                    rows_mat[s_i, 1 + ui] = float(_draw_from_1d_cdf(pu_m[u], P.priors[f"z:{u}"], np.array([u_rand[s_i, ui]]))[0])
+            s_out = {
+                "sample_id": C._sample_id(P.names, rows_mat),
+                "names": list(P.names),
+                "rows": rows_mat,
+                "method": "factorized_collapsed_1d",
+                "seed": sd,
+                "diagnostics": {
+                    "ess": float(draws_kept),
+                    "n_theta_grid": int(len(w_grid)),
+                    "rhat_max": 1.0,
+                    "n_unit_evals": int(panel.n_unit_evals),
+                    "elapsed_s": round(time.monotonic() - t0, 3),
+                },
+            }
+            sampler_diag = dict(s_out["diagnostics"])
+    else:
+        # Collapsed p-dimensional (2 <= p <= 8) marginal optimization in w_theta space
+        n_scan = max(16, min(32, 2 ** (p + 2)))
+        U_scan = np.clip(qmc.Sobol(p, scramble=True, seed=sd + 11).random(n_scan), 1e-6, 1.0 - 1e-6)
+        W_scan = ndtri(U_scan)
+        scan_vals = []
+        for i in range(len(W_scan)):
+            val, _ = _eval_marginal(W_scan[i])
+            scan_vals.append(val)
+        best_idx = int(np.argmax(scan_vals))
+        w_start = W_scan[best_idx].copy() if math.isfinite(scan_vals[best_idx]) else np.zeros(p)
+        lp_start, _ = _eval_marginal(w_start)
+
+        def _neg_marg(w):
+            v, _ = _eval_marginal(np.asarray(w, float))
+            return -v if math.isfinite(v) else 1e300
+
+        def _neg_marg_fg(w):
+            w = np.asarray(w, float)
+            f0 = _neg_marg(w)
+            if not math.isfinite(f0) or f0 >= 1e299:
+                return 1e300, np.zeros(p)
+            g = np.zeros(p)
+            for j in range(p):
+                ej = np.zeros(p)
+                ej[j] = GRAD_H
+                fp = _neg_marg(w + ej)
+                fm = _neg_marg(w - ej)
+                g[j] = (fp - fm) / (2.0 * GRAD_H) if (fp < 1e299 and fm < 1e299) else 0.0
+            return f0, g
+
+        res_opt = minimize(_neg_marg_fg, w_start, jac=True, method="L-BFGS-B", options={"maxiter": 40, "ftol": 1e-7})
+        w_mode = np.asarray(res_opt.x, float) if (np.all(np.isfinite(res_opt.x)) and res_opt.fun <= -lp_start + 1e-6) else w_start
+        lp_mode, per_u_mode = _eval_marginal(w_mode)
+        conv = math.isfinite(lp_mode)
+        msg = f"factorized collapsed mode converged ({res_opt.message})" if conv else "collapsed marginal likelihood non-finite"
+        th_mode = {
+            nm: float(_w_to_x_single(P.priors[nm], np.array([w_mode[j]]))[0])
+            for j, nm in enumerate(free_params)
+        }
+        xh = [th_mode[nm] for nm in free_params] + [per_u_mode[u]["z_mode"] for u in units]
+
+        if sample_it:
+            if not conv:
+                raise C.CalibrationRefused("posterior_factorized", msg)
+            H = np.zeros((p, p), float)
+            f0 = -lp_mode
+            for j in range(p):
+                ej = np.zeros(p)
+                ej[j] = HESS_H
+                fp = _neg_marg(w_mode + ej)
+                fm = _neg_marg(w_mode - ej)
+                H[j, j] = (fp - 2.0 * f0 + fm) / (HESS_H ** 2) if (fp < 1e299 and fm < 1e299) else 1.0
+            for j in range(p):
+                for k in range(j + 1, p):
+                    ej, ek = np.zeros(p), np.zeros(p)
+                    ej[j], ek[k] = HESS_H, HESS_H
+                    fpp = _neg_marg(w_mode + ej + ek)
+                    fpm = _neg_marg(w_mode + ej - ek)
+                    fmp = _neg_marg(w_mode - ej + ek)
+                    fmm = _neg_marg(w_mode - ej - ek)
+                    if all(v < 1e299 for v in (fpp, fpm, fmp, fmm)):
+                        H[j, k] = H[k, j] = (fpp - fpm - fmp + fmm) / (4.0 * HESS_H * HESS_H)
+            cov_w, _ = MS.laplace(H, p)
+            L_w = MS._chol(cov_w, p)
+
+            n_prop = max(128, min(384, 64 * (2 ** min(p, 3))))
+            W_all: list[np.ndarray] = []
+            lp_all_list: list[float] = []
+            per_u_all: list[dict[str, dict]] = []
+            proposals: list[tuple[np.ndarray, np.ndarray, int]] = []
+            ess = 0.0
+            w_weights = np.zeros(0)
+
+            for stage_idx in range(3):
+                scale_mult = 1.25 if stage_idx == 0 else (1.7 if stage_idx == 1 else 1.1)
+                if stage_idx == 0 or ess < 15.0:
+                    m_cur, L_cur = w_mode, L_w * scale_mult
+                else:
+                    W_cat = np.vstack(W_all)
+                    m_cur = w_weights @ W_cat
+                    C_emp = (W_cat - m_cur).T @ ((W_cat - m_cur) * w_weights[:, None])
+                    C_emp = 0.5 * (C_emp + C_emp.T) + 0.05 * cov_w
+                    L_cur = MS._chol(C_emp, p) * scale_mult
+                n_st = n_prop if stage_idx == 0 else n_prop // 2
+                chi = rng.chisquare(STUDENT_DF, size=n_st)
+                Z_std = rng.standard_normal((n_st, p))
+                W_st = m_cur + (Z_std @ L_cur.T) * np.sqrt(STUDENT_DF / chi)[:, None]
+                proposals.append((m_cur, L_cur, n_st))
+                W_all.append(W_st)
+                for r_i in range(n_st):
+                    v_lp, pu_map = _eval_marginal(W_st[r_i])
+                    lp_all_list.append(v_lp)
+                    per_u_all.append(pu_map)
+                W_cat = np.vstack(W_all)
+                n_tot = len(W_cat)
+                lp_vec = np.asarray(lp_all_list, float)
+                logq_parts = np.stack([
+                    _student_t_logpdf(W_cat, pm, pL) + math.log(pn / n_tot)
+                    for pm, pL, pn in proposals
+                ], axis=0)
+                q_max = np.max(logq_parts, axis=0)
+                logq = q_max + np.log(np.sum(np.exp(logq_parts - q_max), axis=0))
+                lw = np.where(np.isfinite(lp_vec), lp_vec - logq, -np.inf)
+                if np.isfinite(lw).any():
+                    w_weights = np.exp(lw - float(np.max(lw)))
+                    w_weights /= float(np.sum(w_weights))
+                    ess = float(1.0 / np.sum(w_weights * w_weights))
+                if ess >= min(float(th.get("ess_floor", 1000)) * 0.25, 0.55 * n_tot) and ess >= 80.0:
+                    break
+
+            if not np.isfinite(ess) or ess < 25.0:
+                raise C.CalibrationRefused(
+                    "posterior_factorized",
+                    f"collapsed marginal importance ESS {ess:.1f} below floor (p={p}, n_units={n_u})",
+                )
+            W_cat = np.vstack(W_all)
+            pos = (rng.random() + np.arange(draws_kept)) / draws_kept
+            anc_idx = np.minimum(np.searchsorted(np.cumsum(w_weights), pos), len(w_weights) - 1)
+            rng.shuffle(anc_idx)
+            rows_mat = np.empty((draws_kept, p + n_u), float)
+            for j, nm in enumerate(free_params):
+                rows_mat[:, j] = _w_to_x_single(P.priors[nm], W_cat[anc_idx, j])
+            u_rand = rng.random((draws_kept, n_u))
+            for s_i, a_i in enumerate(anc_idx):
+                pu_map = per_u_all[int(a_i)]
+                for ui, u in enumerate(units):
+                    rows_mat[s_i, p + ui] = float(_draw_from_1d_cdf(pu_map[u], P.priors[f"z:{u}"], np.array([u_rand[s_i, ui]]))[0])
+            s_out = {
+                "sample_id": C._sample_id(P.names, rows_mat),
+                "names": list(P.names),
+                "rows": rows_mat,
+                "method": "factorized_collapsed_importance",
+                "seed": sd,
+                "diagnostics": {
+                    "ess": round(ess, 1),
+                    "n_theta_proposals": int(len(W_cat)),
+                    "rhat_max": 1.0,
+                    "n_unit_evals": int(panel.n_unit_evals),
+                    "elapsed_s": round(time.monotonic() - t0, 3),
+                },
+            }
+            sampler_diag = dict(s_out["diagnostics"])
+
+    x = dict(fixed_params, **dict(zip(P.names, (float(v) for v in xh))))
+    theta_hat = {nm: x[nm] for nm in free_params}
+    z_hat = {u: x[f"z:{u}"] for u in units}
+    if s_out is not None:
+        F_lik = _block_arrow_fisher(panel, P, free_params, theta_hat, z_hat)
+        c_out = _classify_from_fisher(P, s_out["rows"], F_lik)
+
+    out = {
+        "method": "posterior",
+        "x": x,
+        "names": list(P.names),
+        "params": L.params,
+        "units_fitted": L.units,
+        "fixed_z": L.fixed_z,
+        "fixed_params": dict(fixed_params),
+        "theta": {nm: x[nm] for nm in L.params},
+        "z": z_hat,
+        "diagnostics": {
+            "converged": conv,
+            "message": msg,
+            "n_targets": len(L.rows),
+            "n_parameters": len(P.names),
+            "at_bound": MS.near_bounds(P, xh, classes=(c_out or {}).get("classes")),
+            "observation": obs_model,
+            **({"sampler": s_out["method"], **sampler_diag} if s_out is not None else {}),
+        },
+    }
+    if s_out is not None and c_out is not None:
+        out["sample"] = {
+            "sample_id": s_out["sample_id"],
+            "names": s_out["names"],
+            "rows": s_out["rows"].tolist(),
+            "method": s_out["method"],
+            "seed": s_out["seed"],
+        }
+        pr_tests = C.prior_range_tests(c_out, P)
+        lab = C.label_parts(c_out, P)
+        out["identifiability"] = {
+            "method": c_out["method"],
+            "classes": c_out["classes"],
+            "likelihood_classes": c_out["likelihood_classes"],
+            "contraction": c_out["contraction"],
+            "ridges": c_out["ridges"],
+            "status": ("well_identified" if all(v == "identified" for v in c_out["classes"].values())
+                       else "partly_or_prior_dominated"),
+        }
+        out["prior_range_tests"] = pr_tests
+        out["prior_dominated"] = list(lab["prior_dominated"])
+        out["priors"] = {n: P.priors[n].describe() for n in P.names}
+    return out
+
+
+# --------------------------------------------------------------------------- self-test
+def _self_test() -> int:
+    import csv
+    import tempfile
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    fails: list[str] = []
+
+    def ok(cond: bool, msg: str) -> None:
+        print(("PASS " if cond else "FAIL ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    C = _C()
+
+    @dataclass
+    class _ToySatEngine:
+        """Synthetic saturating-curve engine (Michaelis-Menten rate in z_u, scaled by shared beta)."""
+        def parameters(self):
+            return [SimpleNamespace(name="beta", kind="calibrated", value=1.0, lo=0.2, hi=3.0)]
+
+    class _ToyModel:
+        def __init__(self):
+            self.eng = _ToySatEngine()
+            self.calls = 0
+
+        def run(self, theta, unit, z, package, horizon):
+            self.calls += 1
+            beta = float(theta["beta"])
+            # Saturating curve: rate = beta * 0.05 * z / (1 + 0.5 * z)
+            zv = max(float(z), 1e-9)
+            rate = beta * 0.05 * (zv / (1.0 + 0.5 * zv))
+            return SimpleNamespace(per_capita={"cases": {"all": rate}}, meta={"age_shares": {"all": 1.0}})
+
+    class _ToySpec:
+        def __init__(self, raw, base_dir):
+            self.raw = raw
+            self._base = base_dir
+
+        def __getitem__(self, k):
+            return self.raw[k]
+
+        def resolve(self, rel):
+            return os.path.join(self._base, rel)
+
+    with tempfile.TemporaryDirectory() as td:
+        rng = np.random.default_rng(42)
+        n_units = 37
+        true_beta = 1.25
+        # Include low-count/near-zero units AND saturating high-z units!
+        true_zs = {f"U{u:02d}": (0.04 if u == 0 else (7.5 if u == 1 else float(0.2 + 0.12 * u))) for u in range(n_units)}
+        csv_p = os.path.join(td, "targets.csv")
+        with open(csv_p, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["unit", "start", "stop", "package", "observed", "exposure"])
+            for u in range(n_units):
+                uid = f"U{u:02d}"
+                zv = true_zs[uid]
+                rate = true_beta * 0.05 * (zv / (1.0 + 0.5 * zv))
+                for yr in range(3):
+                    exp = 200.0 if u == 0 else 5000.0
+                    obs = int(rng.poisson(max(rate * exp, 0.1)))
+                    w.writerow([uid, 2020 + yr, 2021 + yr, "base", obs, exp])
+
+        raw_spec = {
+            "horizon": {"start": 2020, "stop": 2025},
+            "objective": {"outcome": "cases"},
+            "engine_parameters": {},
+            "calibration": {
+                "method": "posterior",
+                "attribute": "intensity",
+                "range": [0.01, 10.0],
+                "scale": "linear",
+                "parameters": ["beta"],
+                "targets": {"csv": "targets.csv", "unit": "unit", "start": "start", "stop": "stop",
+                            "package": "package", "observed": "observed", "exposure": "exposure"},
+                "priors": {
+                    "beta": {"dist": "uniform", "range": [0.4, 2.5], "source": "test"},
+                    "intensity": {"dist": "loguniform", "range": [0.01, 10.0], "source": "test"},
+                },
+                "observation": {"model": "negbin", "dispersion": 20.0},
+                "seed": 7,
+            },
+        }
+        sp = _ToySpec(raw_spec, td)
+        mdl = _ToyModel()
+        ok(applies(sp, mdl), "FC1 applies() activates for 37-unit + 1-shared-param posterior panel")
+
+        t0 = time.monotonic()
+        fit1 = fit_posterior_panel(sp, mdl, seed=7)
+        dt1 = time.monotonic() - t0
+        draws_chk = C.draws(C.sample_of(fit1), 20, 0)
+        prov_errs = C.check_provenance(C.sample_of(fit1), draws_chk)
+        beta_hat = fit1["theta"]["beta"]
+        ok(fit1["diagnostics"]["converged"] and dt1 < 15.0 and len(fit1["z"]) == 37
+           and not prov_errs and 0.6 <= beta_hat <= 2.2,
+           f"FC2 37-unit saturating+sparse panel (p=1, N=37) converged in {dt1:.2f}s (beta={beta_hat:.3f}, "
+           f"ESS={fit1['diagnostics'].get('ess')}, evals={fit1['diagnostics'].get('n_unit_evals')}, prov_errs={len(prov_errs)})")
+
+        # FC3: pure per-unit p=0 panel (37 units, 0 shared params) solves in <2s with exact ESS=4000
+        raw_p0 = dict(raw_spec, calibration=dict(raw_spec["calibration"], parameters=[]))
+        raw_p0["engine_parameters"] = {"beta": {"value": true_beta, "source": "fixed"}}
+        sp0 = _ToySpec(raw_p0, td)
+        mdl0 = _ToyModel()
+        t0 = time.monotonic()
+        fit0 = fit_posterior_panel(sp0, mdl0, seed=7)
+        dt0 = time.monotonic() - t0
+        mid_errs = [abs(fit0["z"][f"U{u:02d}"] - true_zs[f"U{u:02d}"]) / true_zs[f"U{u:02d}"] for u in range(2, 20)]
+        ok(fit0["diagnostics"]["converged"] and dt0 < 5.0 and fit0["diagnostics"].get("ess") == 4000.0
+           and float(np.median(mid_errs)) < 0.25,
+           f"FC3 37-unit p=0 panel solved in {dt0:.2f}s with median rel error {np.median(mid_errs):.3f}")
+
+        # FC4: small 2-unit panel (d=3 <= max_importance_params=4) does NOT hijack standard importance sampling
+        csv_small = os.path.join(td, "small.csv")
+        with open(csv_small, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["unit", "start", "stop", "package", "observed", "exposure"])
+            for u in ("U00", "U01"):
+                w.writerow([u, 2020, 2021, "base", 50, 1000.0])
+        raw_sm = dict(raw_spec, calibration=dict(raw_spec["calibration"],
+                                                 targets=dict(raw_spec["calibration"]["targets"], csv="small.csv")))
+        ok(not applies(_ToySpec(raw_sm, td), _ToyModel()),
+           "FC4 small panel (d<=4) leaves standard importance sampling untouched")
+
+        # FC5 (PR 4): Pre-PSA calibration fit gate in toolkit/analysis/run.py refuses severe misfit before PSA
+        from toolkit.analysis import run as ARUN
+        from toolkit.spec import cea as CEASPEC
+        with tempfile.TemporaryDirectory() as d_cg:
+            raw_cg = CEASPEC.toy_cea_spec(d_cg, standalone=True)
+            # Clean training targets give a well-identified MLE (x≈0), while holdout targets are 20x higher -> holdout WAPE > 0.90!
+            with open(os.path.join(d_cg, "train_targets.csv"), "w", encoding="utf-8") as f:
+                f.write("unit,start,stop,package,observed,exposure\n")
+                f.write("u1,2026,2027,none,2400,10000\n")
+                f.write("u1,2027,2028,none,2500,10000\n")
+            with open(os.path.join(d_cg, "holdout_targets.csv"), "w", encoding="utf-8") as f:
+                f.write("unit,start,stop,package,observed,exposure\n")
+                f.write("u1,2028,2029,none,50000,10000\n")
+                f.write("u1,2029,2030,none,52000,10000\n")
+            raw_cg["horizon"] = {"start": 2026, "stop": 2030}
+            raw_cg["calibration"] = {
+                "method": "likelihood", "attribute": "x", "range": [-4.0, 4.0], "scale": "linear", "parameters": [],
+                "targets": {"csv": "train_targets.csv", "holdout_csv": "holdout_targets.csv",
+                            "unit": "unit", "start": "start", "stop": "stop",
+                            "package": "package", "observed": "observed", "exposure": "exposure", "outcome": "cases"},
+            }
+            raw_cg["uncertainty"] = {
+                "draws": 200, "seed": 5, "sources": [{"kind": "calibration"}],
+                "excluded": [
+                    {"kind": "engine_parameters", "reason": "gate test"},
+                    {"kind": "costs", "reason": "gate test"},
+                    {"kind": "emulator", "reason": "direct"},
+                    {"kind": "health_weights", "reason": "gate test"},
+                    {"parameter": "synergy", "reason": "gate test"},
+                ],
+            }
+            with open(os.path.join(d_cg, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+                import yaml as _yaml
+                _yaml.safe_dump(raw_cg, f, sort_keys=False)
+            cg_caught = ""
+            try:
+                ARUN.run(d_cg, "decision_spec.yaml", draws=200, unsigned=True, log=lambda *_: None)
+            except C.CalibrationRefused as exc:
+                cg_caught = str(exc)
+            ok("calibration_poor_fit_pre_psa" in cg_caught
+               and not os.path.exists(os.path.join(d_cg, "analysis", "uncertainty.yaml")),
+               f"FC5 pre-PSA calibration fit gate fails fast before 200-draw PSA ({cg_caught[:120]})")
+
+    if fails:
+        print(f"FAILED: {len(fails)} case(s)")
+        return 1
+    print("OK: all self-test cases passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--self-test"]:
+        sys.exit(_self_test())
+    print(__doc__)

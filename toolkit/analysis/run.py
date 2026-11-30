@@ -351,6 +351,44 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     }
     _sio().write_nofollow(run_dir, "analysis/calibration_diagnostics.json",
                           json.dumps(plain(_cal_diag), indent=1, default=str).encode("utf-8"), atomic=True)
+    # Pre-PSA fail-fast calibration fit gate (PR 4): stop before multi-hundred-draw PSA if calibrated point
+    # predictions severely misfit training or holdout targets, routing straight to SPEC / draft_amendment.
+    if (A.method in ("likelihood", "posterior") and isinstance(cfit, dict)
+            and os.environ.get("MA_SKIP_CAL_GATE") != "1"):
+        import yaml as _cg_yaml
+        _cg_th = {}
+        try:
+            _cg_th = (_cg_yaml.safe_load(open(os.path.join(ROOT, "toolkit", "analysis", "thresholds.yaml"),
+                                              encoding="utf-8")) or {}).get("calibration_gate") or {}
+        except (OSError, _cg_yaml.YAMLError):
+            _cg_th = {}
+        if _cg_th.get("enforce", True):
+            _tr_m = cfit.get("train") if isinstance(cfit.get("train"), dict) else {}
+            _ho_m = cfit.get("holdout") if isinstance(cfit.get("holdout"), dict) else {}
+            _cg_bad: list[str] = []
+            _tr_wape_max = float(_cg_th.get("train_wape_max", 0.75))
+            _ho_wape_max = float(_cg_th.get("holdout_wape_max", 0.90))
+            _min_r = float(_cg_th.get("min_pearson_r", -0.10))
+            _min_rows = int(_cg_th.get("min_rows_for_r", 4))
+            if (_tr_m.get("obs_total") or 0) > 0 and (_tr_m.get("pred_total") or 0) <= 0:
+                _cg_bad.append(f"train predicted total collapsed to 0 (observed {_tr_m['obs_total']:.3g})")
+            if _tr_m.get("wape") is not None and float(_tr_m["wape"]) > _tr_wape_max:
+                _cg_bad.append(f"train WAPE {float(_tr_m['wape']):.2f} > {_tr_wape_max:.2f}")
+            if _ho_m.get("wape") is not None and float(_ho_m["wape"]) > _ho_wape_max:
+                _cg_bad.append(f"holdout WAPE {float(_ho_m['wape']):.2f} > {_ho_wape_max:.2f}")
+            if (int(_tr_m.get("n_rows") or 0) >= _min_rows and _tr_m.get("pearson_r") is not None
+                    and float(_tr_m["pearson_r"]) < _min_r):
+                _cg_bad.append(f"train Pearson r {float(_tr_m['pearson_r']):.2f} < {_min_r:.2f}")
+            if (int(_ho_m.get("n_rows") or 0) >= _min_rows and _ho_m.get("pearson_r") is not None
+                    and float(_ho_m["pearson_r"]) < _min_r):
+                _cg_bad.append(f"holdout Pearson r {float(_ho_m['pearson_r']):.2f} < {_min_r:.2f}")
+            if _cg_bad:
+                raise C.CalibrationRefused(
+                    "calibration_poor_fit_pre_psa",
+                    "pre-PSA calibration fit gate refused severe misfit before uncertainty draws: "
+                    + "; ".join(_cg_bad)
+                    + ". Check calibration.scale (linear vs log), calibration.range, target frame/units, or model structure.",
+                )
     _psa_wall_cap = float(os.environ.get("MA_PSA_WALL_BUDGET_S", "3600"))
     if (spec["analysis"].get("evaluation", "direct") == "direct"
             and _psa_wall_cap > 0 and _proj_psa_s > _psa_wall_cap):

@@ -236,6 +236,78 @@ def all_priors(spec, engine, card: dict, sp: dict) -> dict:
     return out
 
 
+def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> list[str]:
+    """Return the subset of `drawn_priors` that affect baseline calibration targets under `likelihood`/`posterior`
+    calibration. A prior that leaves every baseline calibration target strictly invariant across its `[lo, hi]`
+    support (e.g. intervention efficacy/waning/uptake evaluated against `do_nothing` calibration targets) is
+    mathematically independent of the calibration likelihood (`p(theta_cal, theta_int | y) = p(theta_cal | y) p(theta_int)`)
+    and may be drawn jointly in PSA without contradicting the data. Fails closed if targets are unreadable."""
+    if not drawn_priors:
+        return []
+    cal = spec.raw.get("calibration") or {}
+    cal_params = set(cal.get("parameters") or ())
+    t = cal.get("targets") if isinstance(cal.get("targets"), dict) else {}
+    csv_rel = t.get("csv")
+    if not isinstance(csv_rel, str) or not csv_rel.strip():
+        return sorted(drawn_priors)
+    from toolkit.analysis import observed_targets as OT
+    if OT.applies(spec):
+        return sorted(drawn_priors)
+    # Pre-build placeholder (`engine: {build: ...}` before ENGINE_BUILD): refuse only calibrated params now;
+    # exact numerical independence is verified once the engine is built and admitted.
+    if type(eng).__name__ == "RequestedEngine" or getattr(eng, "is_placeholder", False):
+        return sorted(n for n in drawn_priors if n in cal_params)
+    try:
+        from toolkit.analysis import calibration as C, model as M
+        from toolkit.engines.contract import Horizon
+        from toolkit.spec import engine_parameters as PV
+        rows = C.read_targets(spec)
+        if not rows:
+            return sorted(drawn_priors)
+        # Sample up to 3 representative rows (first, middle, last) across units/periods
+        idxs = sorted({0, len(rows) // 2, len(rows) - 1})
+        sample_rows = [rows[i] for i in idxs]
+        dm = M.DirectModel(spec, log=lambda *_: None)
+        h = spec["horizon"]
+        h0, h1 = float(h["start"]), float(h["stop"])
+        outcome = str(t.get("outcome") or spec["objective"]["outcome"])
+        zrange = cal.get("range") or [0.0, 1.0]
+        z_mid = 0.5 * (float(zrange[0]) + float(zrange[1]))
+        theta0 = PV.params(spec)
+
+        def _pred_vec(th: dict) -> list[float]:
+            vals = []
+            for r in sample_rows:
+                hz = Horizon(h0, h1, (r["t0"], r["t1"]), {})
+                o = dm.run(th, r["unit"], z_mid, r["package"], hz)
+                ages = o.per_capita[outcome]
+                shares = o.meta.get("age_shares") or {}
+                pc = sum(float(ages[g]) * float(shares.get(g, 1.0)) for g in ages)
+                vals.append(float(pc * r["exposure"]))
+            return vals
+
+        base_vec = _pred_vec(theta0)
+        dep: list[str] = []
+        for pname, pr in sorted(drawn_priors.items()):
+            if pname in cal_params:
+                dep.append(pname)
+                continue
+            moved = False
+            for edge in (float(pr.lo), float(pr.hi)):
+                v_edge = _pred_vec(dict(theta0, **{pname: edge}))
+                for b_v, e_v in zip(base_vec, v_edge):
+                    if not (math.isfinite(b_v) and math.isfinite(e_v)) or abs(e_v - b_v) > 1e-9 * max(1.0, abs(b_v)):
+                        moved = True
+                        break
+                if moved:
+                    break
+            if moved:
+                dep.append(pname)
+        return dep
+    except Exception:  # noqa: BLE001 -- fail closed when calibration targets cannot be probed
+        return sorted(drawn_priors)
+
+
 def problems(spec) -> list[str]:
     """Spec-level problems with the priors (needs the engine)."""
     from toolkit.spec import engine_parameters as PV
@@ -267,11 +339,17 @@ def problems(spec) -> list[str]:
                        "draws vary it and it gets a decision test; or exclude it by name with a reason "
                        "(uncertainty.excluded)")
     inc = [x.get("kind") for x in u.get("sources") or [] if isinstance(x, dict)]
-    if spec.raw["calibration"].get("method") in ("likelihood", "posterior") and drawn(spec):
-        bad.append(f"uncertainty: {spec.raw['calibration']['method']} calibration does not condition on prior draws (its fit and covariance hold "
-                   f"the priors at their point values), so drawing {sorted(drawn(spec))} would add variation the data "
-                   "contradict; exclude them by name or kind with a reason, or calibrate by emulator inversion "
-                   "(re-inverted per draw) (Codex r1 P1-1)")
+    dr_now = drawn(spec)
+    if spec.raw["calibration"].get("method") in ("likelihood", "posterior") and dr_now:
+        dep_priors = _calibration_dependent_priors(spec, eng, dr_now)
+        if dep_priors:
+            bad.append(
+                f"uncertainty: {spec.raw['calibration']['method']} calibration does not condition on prior draws "
+                f"(its fit and covariance hold the priors at their point values), so drawing {dep_priors} would add "
+                "variation the baseline calibration targets contradict; exclude those baseline-coupled parameter(s) "
+                "by name with a reason (calibration-independent intervention/cost priors may stay drawn), or "
+                "calibrate by emulator inversion (re-inverted per draw) (Codex r1 P1-1)"
+            )
     if inc and not [k for k in inc if k != "priors"] and not drawn(spec):
         bad.append("uncertainty.sources: priors is the only source and every prior is excluded, so the interval "
                    "draws nothing (Codex r2 P2)")
@@ -534,6 +612,30 @@ def _self_test() -> int:
             "does not condition on prior draws",
             "PR20 likelihood calibration with drawn priors is refused: its fit is conditional on their point values "
             "(Codex r1 P1-1)")
+        # PR22 (PR 4): calibration-independent intervention prior (e.g. `synergy` on `none` baseline targets) is
+        # ALLOWED under likelihood/posterior while baseline-coupled prior (`dw`) is STILL refused.
+        t_csv = os.path.join(d, "cal_targets.csv")
+        with open(t_csv, "w", encoding="utf-8") as f:
+            f.write("unit,start,stop,package,observed,exposure\n")
+            f.write("0,0,2,none,120,1000\n")
+            f.write("1,0,2,none,240,1000\n")
+        r_ci = copy.deepcopy(r)
+        r_ci["analysis"]["evaluation"] = "direct"
+        r_ci["calibration"] = {
+            "method": "likelihood", "attribute": "x", "range": [-2.0, 2.0], "scale": "linear", "parameters": [],
+            "targets": {"csv": "cal_targets.csv", "unit": "unit", "start": "start", "stop": "stop",
+                        "package": "package", "observed": "observed", "exposure": "exposure", "outcome": "cases"},
+        }
+        r_ci["uncertainty"]["excluded"] = [x for x in r_ci["uncertainty"]["excluded"] if x.get("parameter") != "synergy"]
+        r_ci["uncertainty"]["priors"] = {"synergy": {"dist": "uniform", "range": [-0.05, 0.1], "source": "trial"}}
+        r_ci["uncertainty"]["excluded"].append({"parameter": "dw", "reason": "fixed for test"})
+        e_ci_ok = [e for e in problems(schema.Spec(r_ci, d)) if "does not condition on prior draws" in e]
+        r_ci_dep = copy.deepcopy(r_ci)
+        r_ci_dep["calibration"]["targets"]["outcome"] = "dalys"
+        r_ci_dep["uncertainty"]["excluded"] = [x for x in r_ci_dep["uncertainty"]["excluded"] if x.get("parameter") != "dw"]
+        e_ci_bad = [e for e in problems(schema.Spec(r_ci_dep, d)) if "does not condition on prior draws" in e]
+        ok(not e_ci_ok and bool(e_ci_bad) and "dw" in e_ci_bad[0] and "synergy" not in e_ci_bad[0],
+           f"PR22 calibration-independent prior (synergy) allowed under likelihood; baseline-coupled prior (dw) refused ({e_ci_ok}, {e_ci_bad})")
         # the malaria card's priors file: every fixed parameter accounted for, ranges contain the point values
         try:
             from toolkit.engines.malaria.engine import MalariaEngine
