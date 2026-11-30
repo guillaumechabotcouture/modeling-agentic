@@ -53,6 +53,8 @@ UNSANDBOXED_MARKER = "engine_build/unsandboxed.json"
 AGE_POP_ATTR_PRIORITY = (
     "age_population", "age_populations", "age_pop", "population_by_age", "pop_by_age",
     "age_shares", "age_weights", "age_distribution",
+    "group_shares", "stratum_shares", "strata_shares", "risk_shares",
+    "pop_shares", "population_shares", "group_populations", "stratum_populations",
 )
 _AGE_POP_INCLUDE = ("pop", "share", "weight", "dist")
 _AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
@@ -664,11 +666,19 @@ def _opaque_id(salt: str, raw_id: str) -> str:
 
 
 def _normalize_age_vec(age_groups: list[str], vec) -> dict[str, float] | None:
-    if not (isinstance(vec, (list, tuple)) and len(vec) == len(age_groups)):
-        return None
-    try:
-        fv = [float(x) for x in vec]
-    except (TypeError, ValueError):
+    if isinstance(vec, Mapping):
+        if not age_groups or not all(str(g) in vec for g in age_groups):
+            return None
+        try:
+            fv = [float(vec[str(g)]) for g in age_groups]
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(vec, (list, tuple)) and len(vec) == len(age_groups):
+        try:
+            fv = [float(x) for x in vec]
+        except (TypeError, ValueError):
+            return None
+    else:
         return None
     tot = sum(fv)
     if tot > 0 and all(math.isfinite(x) and x >= 0 for x in fv):
@@ -676,14 +686,17 @@ def _normalize_age_vec(age_groups: list[str], vec) -> dict[str, float] | None:
     return None
 
 
-def _compute_age_shares(age_groups: list[str], unit_attrs: Mapping, override_shares: Mapping | None) -> dict[str, float]:
-    """Harness-computed `meta.age_shares` — always overwrites whatever the model returned (BE14).
-    Deterministic and independent of attribute dict insertion order; ignores non-population vectors."""
+def _compute_age_shares_with_source(
+    age_groups: list[str], unit_attrs: Mapping, override_shares: Mapping | None,
+) -> tuple[dict[str, float], bool]:
+    """Return `(shares, from_harness)` where `from_harness=True` whenever an authoritative override or unit
+    population/share attribute supplies the weights (BE14). When `from_harness=False`, callers may accept a
+    valid, complete, normalized `out.meta['age_shares']` from the model before falling back to uniform `1/n`."""
     if isinstance(override_shares, Mapping) and override_shares:
         vals = {str(g): float(override_shares.get(g, 0.0)) for g in age_groups}
         tot = sum(vals.values())
         if tot > 0 and all(math.isfinite(v) and v >= 0 for v in vals.values()):
-            return {g: v / tot for g, v in vals.items()}
+            return {g: v / tot for g, v in vals.items()}, True
     attrs = unit_attrs or {}
     lower_map = {str(k).lower(): attrs[k] for k in sorted(attrs, key=str)}
     # 1. Exact priority population-vector attribute names
@@ -691,16 +704,21 @@ def _compute_age_shares(age_groups: list[str], unit_attrs: Mapping, override_sha
         if pname in lower_map:
             norm = _normalize_age_vec(age_groups, lower_map[pname])
             if norm is not None:
-                return norm
+                return norm, True
     # 2. Deterministic fallback: sorted keys containing 'age' + a population/share token, excluding non-population keys
     for k in sorted(lower_map):
         if ("age" in k and any(tok in k for tok in _AGE_POP_INCLUDE)
                 and not any(tok in k for tok in _AGE_POP_EXCLUDE)):
             norm = _normalize_age_vec(age_groups, lower_map[k])
             if norm is not None:
-                return norm
+                return norm, True
     n = max(len(age_groups), 1)
-    return {str(g): 1.0 / n for g in age_groups}
+    return {str(g): 1.0 / n for g in age_groups}, False
+
+
+def _compute_age_shares(age_groups: list[str], unit_attrs: Mapping, override_shares: Mapping | None) -> dict[str, float]:
+    """Harness-computed `meta.age_shares` (BE14)."""
+    return _compute_age_shares_with_source(age_groups, unit_attrs, override_shares)[0]
 
 
 class _SnapshotFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -883,7 +901,9 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
     card = model.describe()
     # Compute authoritative age_shares BEFORE invoking model code so in-place mutation cannot poison them
     raw_attrs = copy.deepcopy(unit_d.get("attributes") or {})
-    auth_age_shares = _compute_age_shares(list(card.age_groups), raw_attrs, age_shares_override)
+    auth_age_shares, age_shares_from_harness = _compute_age_shares_with_source(
+        list(card.age_groups), raw_attrs, age_shares_override,
+    )
     opaque_u = UnitSpec(_opaque_id(id_salt, str(unit_d["id"])), copy.deepcopy(raw_attrs))
     opaque_p = Package(_opaque_id(id_salt, str(pkg_d["id"])), copy.deepcopy(pkg_d.get("components") or {}))
     hor = Horizon(float(hor_d["start"]), float(hor_d["stop"]), tuple(hor_d["window"]),
@@ -955,12 +975,18 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
         timings_out.append(_eval_ms)
     if not isinstance(out, Outcomes):
         raise WorkerError(f"model did not return Outcomes (got {type(out).__name__})")
-    # Always strip/overwrite harness-owned meta keys so model code can never forge them (BE14)
+    # Always strip/overwrite harness-owned meta keys so model code can never forge them (BE14).
+    # Only when NO authoritative unit-attribute/override share vector exists, accept a complete normalized
+    # model-computed `meta["age_shares"]` (for engines whose risk/age stratum shares are model parameters).
     meta = dict(out.meta or {})
     meta.pop("balance", None)
     meta.pop("param_reads", None)
-    meta.pop("age_shares", None)
-    meta["age_shares"] = auth_age_shares
+    model_age_shares = meta.pop("age_shares", None)
+    if age_shares_from_harness:
+        meta["age_shares"] = auth_age_shares
+    else:
+        norm_model_sh = _normalize_age_vec(list(card.age_groups), model_age_shares)
+        meta["age_shares"] = norm_model_sh if norm_model_sh is not None else auth_age_shares
     meta["param_reads"] = {
         "build": sorted(t_build.reads_by_phase["build"]),
         "read_outcomes": sorted(t_build.reads_by_phase["read_outcomes"]),
@@ -2056,6 +2082,19 @@ def _self_test() -> int:
             os.environ["MA_ENGINE_WORKERS"] = prev_mw
     ok(all_match and n_pool >= 1 and not _SESSION_POOL and not _SESSION_BUSY,
        f"BE_SESS2 multi-slot worker pool runs concurrent calls cleanly (slots={n_pool}, all_match={all_match})")
+
+    # BE14f: without unit-attribute population vectors, valid complete model meta.age_shares is preserved (not flattened to 1/n)
+    no_attr_payload = {
+        "params": {},
+        "unit": {"id": "u_strata", "attributes": {"rate_idx": 1.0}},
+        "package": {"id": "pkg1", "components": {"c": 1}},
+        "horizon": {"start": 0, "stop": 1, "window": [0, 1], "windows": {}},
+    }
+    res_strata = run_in_worker(files, kind="closed_form", action="run", unsandboxed_ok=True, _force_sandbox=None,
+                               payload=no_attr_payload, hash_seed="0")
+    sh_s = res_strata["result"]["meta"]["age_shares"]
+    ok(abs(sh_s["young"] - 0.99) < 1e-9 and abs(sh_s["old"] - 0.01) < 1e-9,
+       f"BE14f preserves valid complete model meta.age_shares when unit_attrs has no share vector ({sh_s})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

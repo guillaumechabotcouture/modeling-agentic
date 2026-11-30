@@ -220,6 +220,8 @@ def _install_contract_shim(engine_dir: str) -> Any:
 _AGE_POP_ATTR_PRIORITY = (
     "age_population", "age_populations", "age_pop", "population_by_age", "pop_by_age",
     "age_shares", "age_weights", "age_distribution",
+    "group_shares", "stratum_shares", "strata_shares", "risk_shares",
+    "pop_shares", "population_shares", "group_populations", "stratum_populations",
 )
 _AGE_POP_INCLUDE = ("pop", "share", "weight", "dist")
 _AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
@@ -227,8 +229,10 @@ _AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
 
 def _normalize_age_vec(age_groups: list[str], vec: Any) -> dict[str, float] | None:
     if isinstance(vec, Mapping):
+        if not age_groups or not all(str(g) in vec for g in age_groups):
+            return None
         try:
-            fv = [float(vec.get(g, 0.0)) for g in age_groups]
+            fv = [float(vec[str(g)]) for g in age_groups]
         except (TypeError, ValueError):
             return None
     elif isinstance(vec, (list, tuple)) and len(vec) == len(age_groups):
@@ -244,26 +248,26 @@ def _normalize_age_vec(age_groups: list[str], vec: Any) -> dict[str, float] | No
     return None
 
 
-def _compute_built_age_shares(age_groups: list[str], unit_attrs: Any) -> dict[str, float]:
+def _compute_built_age_shares(age_groups: list[str], unit_attrs: Any) -> tuple[dict[str, float], bool]:
     """Harness-computed `meta.age_shares` matching `toolkit/engines/built/worker.py` (BE14)."""
     groups = [str(g) for g in (age_groups or ())]
     if not groups:
-        return {"all": 1.0}
+        return {"all": 1.0}, True
     attrs = unit_attrs if isinstance(unit_attrs, Mapping) else {}
     lower_map = {str(k).lower(): attrs[k] for k in sorted(attrs, key=str)}
     for pname in _AGE_POP_ATTR_PRIORITY:
         if pname in lower_map:
             norm = _normalize_age_vec(groups, lower_map[pname])
             if norm is not None:
-                return norm
+                return norm, True
     for k in sorted(lower_map):
         if ("age" in k and any(tok in k for tok in _AGE_POP_INCLUDE)
                 and not any(tok in k for tok in _AGE_POP_EXCLUDE)):
             norm = _normalize_age_vec(groups, lower_map[k])
             if norm is not None:
-                return norm
+                return norm, True
     u_sh = 1.0 / len(groups)
-    return {g: u_sh for g in groups}
+    return {g: u_sh for g in groups}, False
 
 
 class _BuiltModelAdapter:
@@ -284,9 +288,10 @@ class _BuiltModelAdapter:
 
     def run(self, params: Mapping[str, Any], unit: Any, package: Any, horizon: Any, seed: int = 1):
         resolved = self._contract.resolve_params(self._model, params)
+        groups = [str(g) for g in (self._card.age_groups or ())]
         # Compute authoritative BE14 age_shares BEFORE invoking model code so mutation cannot poison them
-        auth_age_shares = _compute_built_age_shares(
-            list(self._card.age_groups or ()), getattr(unit, "attributes", None),
+        auth_age_shares, from_harness = _compute_built_age_shares(
+            groups, getattr(unit, "attributes", None),
         )
         if self._build_kind == "starsim_module" or (
             hasattr(self._model, "build_sim") and hasattr(self._model, "read_outcomes")
@@ -299,7 +304,12 @@ class _BuiltModelAdapter:
         else:
             out = self._model.evaluate(resolved, unit, package, horizon)
         meta = dict(out.meta or {})
-        meta["age_shares"] = auth_age_shares
+        model_sh = meta.pop("age_shares", None)
+        if from_harness:
+            meta["age_shares"] = auth_age_shares
+        else:
+            norm_m = _normalize_age_vec(groups, model_sh)
+            meta["age_shares"] = norm_m if norm_m is not None else auth_age_shares
         return self._contract.Outcomes(out.per_capita, out.windows, out.cost_drivers, meta)
 
 
@@ -555,6 +565,22 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
                 drv = str(drv_raw["cost_driver"]) if isinstance(drv_raw, Mapping) and "cost_driver" in drv_raw else str(drv_raw)
                 if drv in res.cost_drivers:
                     cost_u[pname][cname] = float(res.cost_drivers[drv]) * tot_pop
+        # Apply frozen burden-anchor scaling factors (matching toolkit/analysis/burden.py:apply_anchor)
+        ba = state.get("burden_anchor")
+        if isinstance(ba, Mapping):
+            fu = (ba.get("unit_factors") or {}).get(uid) or {}
+            cscale = ba.get("cost_scaling") or {}
+            if fu:
+                for pname in list(y_u):
+                    for oc, fac in fu.items():
+                        f_val = float(fac)
+                        if oc in y_u[pname]:
+                            y_u[pname][oc] = float(y_u[pname][oc]) * f_val
+                        if oc in yg_u[pname]:
+                            yg_u[pname][oc] = {g: float(v) * f_val for g, v in yg_u[pname][oc].items()}
+                    for cname, oc_key in cscale.items():
+                        if oc_key in fu and cname in cost_u[pname]:
+                            cost_u[pname][cname] = float(cost_u[pname][cname]) * float(fu[oc_key])
         out_by_unit[uid] = {"y": y_u, "y_group": yg_u, "cost": cost_u, "row": row}
     return out_by_unit
 
@@ -947,6 +973,34 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
     burden_art_full = _read_yaml_rel(run_dir, "analysis/burden_anchor.yaml") or {}
     burden_art = burden_art_full.get("data") if isinstance(burden_art_full.get("data"), dict) else burden_art_full
     burden_anchored = bool(isinstance(burden_art, Mapping) and (burden_art.get("rows") or burden_art.get("anchored")))
+    burden_anchor_payload: dict[str, Any] | None = None
+    if burden_anchored and isinstance(burden_art, Mapping):
+        unit_factors: dict[str, dict[str, float]] = {}
+        try:
+            u_rows = spec.units()
+        except Exception:  # noqa: BLE001
+            u_rows = []
+        uid_k = str(du["id"])
+        for br in (burden_art.get("rows") or []):
+            if not isinstance(br, Mapping):
+                continue
+            oc = str(br.get("outcome") or "")
+            fac = br.get("factor")
+            if not oc or not isinstance(fac, (int, float)) or isinstance(fac, bool):
+                continue
+            gcol = str(br.get("group_by") or "")
+            gval = str(br.get("group") or "*")
+            for ur in u_rows:
+                uid_s = str(ur.get(uid_k, ""))
+                if not uid_s:
+                    continue
+                if gval == "*" or str(ur.get(gcol, "")) == gval:
+                    unit_factors.setdefault(uid_s, {})[oc] = float(fac)
+        if unit_factors:
+            burden_anchor_payload = {
+                "unit_factors": unit_factors,
+                "cost_scaling": dict(burden_art.get("cost_scaling") or {}),
+            }
     exp_pt_comp = None
     if isinstance(pt_art, dict):
         exp_pt_comp = pt_art.get("comparator_total") or pt_art.get("comparator")
@@ -982,6 +1036,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         "expected_cea": expected_cea or None,
         "expected_point_comparator": exp_pt_comp,
         "burden_anchored": burden_anchored,
+        "burden_anchor": burden_anchor_payload,
         "uncertainty_summary": (
             {k: uq_art.get(k) for k in ("draws", "seed", "label", "covers", "excludes") if k in uq_art}
             if isinstance(uq_art, dict) else None
@@ -1290,6 +1345,49 @@ def _self_test() -> int:
         v8 = verify_isolated(td8)
         ok(v8["ok"] and not v8["mismatches"],
            f"EB8 built engine with convenience run() & partial age_shares obeys BE14 parity ({v8.get('mismatches')})")
+
+        # EB9: burden_anchor per-unit factors + complete model meta.age_shares verify offline to zero mismatches
+        td9 = os.path.join(td, "eb9_bundle")
+        for sub in ("engine", "inputs", "parameters"):
+            os.makedirs(os.path.join(td9, sub), exist_ok=True)
+        open(os.path.join(td9, "engine", "contract.py"), "wb").write(
+            open(os.path.join(ROOT, "toolkit", "engines", "contract.py"), "rb").read()
+        )
+        eng9_py = (
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(name='built:eb9', version='0.1', mechanisms=['t'],\n"
+            "            components={'c': [0, 1]}, unit_attributes={}, outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []},\n"
+            "            age_groups=['g0', 'g1'], valid_ranges={})\n"
+            "    def parameters(self):\n"
+            "        return [ParamSpec('r', 0.1, 'fixed', '1', 0.0, 1.0, 't')]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        return Outcomes(per_capita={'cases': {'g0': 1.0, 'g1': 0.1}}, windows={}, cost_drivers={},\n"
+            "                        meta={'age_shares': {'g0': 0.1, 'g1': 0.9}})\n"
+        )
+        open(os.path.join(td9, "engine", "engine.py"), "w", encoding="utf-8").write(eng9_py)
+        open(os.path.join(td9, "inputs", "u.csv"), "w", encoding="utf-8").write("id,pop\nu1,1000\n")
+        # Raw cases = 1000 * (0.1*1.0 + 0.9*0.1) = 190.0; burden_anchor factor 0.8 -> 152.0
+        st9 = dict(
+            st8,
+            populations={"all": {"age_groups": ["g0", "g1"], "column": "pop"}},
+            burden_anchored=False,
+            burden_anchor={"unit_factors": {"u1": {"cases": 0.8}}, "cost_scaling": {}},
+            expected_point_comparator={"cases": 152.0},
+        )
+        open(os.path.join(td9, "parameters", "frozen_state.json"), "w", encoding="utf-8").write(json.dumps(st9))
+        open(os.path.join(td9, "model_math.py"), "w", encoding="utf-8").write(_model_math_source("engine"))
+        open(os.path.join(td9, "reproduce.py"), "w", encoding="utf-8").write(_reproduce_source())
+        files9 = {
+            rel: _sha256_bytes(open(os.path.join(td9, rel), "rb").read())
+            for rel in ("engine/contract.py", "engine/engine.py", "inputs/u.csv", "parameters/frozen_state.json",
+                        "model_math.py", "reproduce.py")
+        }
+        open(os.path.join(td9, "manifest.json"), "w", encoding="utf-8").write(json.dumps({"files": files9}))
+        v9 = verify_isolated(td9)
+        ok(v9["ok"] and not v9["mismatches"],
+           f"EB9 burden_anchor unit_factors + complete model age_shares verify cleanly ({v9.get('mismatches')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

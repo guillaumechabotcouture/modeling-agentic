@@ -606,6 +606,8 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         _batch_elapsed_ms = (_time.perf_counter() - _t_batch0) * 1000.0
     else:
         first_probs, outs, _batch_elapsed_ms = [], [], 0.0
+    win_years = max(float(horizon.window[1]) - float(horizon.window[0]), 1.0)
+    per_capita_cap = 1e4 * win_years
     for idx, ((u, pk), out) in enumerate(zip(pairs, outs)):
         case_probs: list[str] = list(first_probs) if idx == 0 else []
         for k in req_outs.get("per_capita") or []:
@@ -616,6 +618,11 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 v = (out.per_capita[k] or {}).get(g)
                 if not _finite(v) or float(v) < 0.0:
                     case_probs.append(f"{u.id}/{pk.id}: per_capita.{k}[{g}]={v!r} (must be finite >= 0)")
+                elif float(v) > per_capita_cap:
+                    case_probs.append(
+                        f"{u.id}/{pk.id}: per_capita.{k}[{g}]={float(v):.3g} exceeds per-capita ceiling "
+                        f"({per_capita_cap:.3g}); Outcomes.per_capita MUST be per-person (not total population counts)"
+                    )
         for wname, metrics in req_win_metrics.items():
             if wname in horizon.windows:
                 wmap = out.windows.get(wname)
@@ -630,6 +637,11 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             dv = (out.cost_drivers or {}).get(drv)
             if not _finite(dv) or float(dv) < 0.0:
                 case_probs.append(f"{u.id}/{pk.id}: cost_driver {drv}={dv!r} (must be finite >= 0)")
+            elif float(dv) > per_capita_cap:
+                case_probs.append(
+                    f"{u.id}/{pk.id}: cost_driver {drv}={float(dv):.3g} exceeds per-capita ceiling "
+                    f"({per_capita_cap:.3g}); Outcomes.cost_drivers MUST be per-capita (divided by unit population), not total counts"
+                )
         if not case_probs:
             n_pass += 1
         else:
@@ -1487,7 +1499,9 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         elif pname in reads_outcomes_all and pname not in reads_build_all and pname not in param_roles:
             a6_probs.append(f"parameter {pname!r} was read ONLY in read_outcomes() without a signed parameter_roles entry")
             p_ok = False
-        det_strong = (not stochastic) and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= 10.0 * rel_floor
+        # For deterministic engines whose parameter was confirmed read, any >=1 base movement above rel_floor
+        # proves genuine wiring (avoids false positives on small baseline compartment shares).
+        det_strong = (not stochastic) and p_ok and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= rel_floor
         if st_rec["moved_bases"] < need_moving and not det_strong and len(_domain_points_param(param_specs[pname])) >= 2:
             a6_probs.append(f"parameter {pname!r} moved no declared output above floor "
                             f"({st_rec['moved_bases']}/{n_bases} bases, max_rel={st_rec['max_rel']:.3g}, floor={rel_floor})")
@@ -3079,6 +3093,36 @@ def _self_test() -> int:
     )
     ok(r_ma["status"] == "pass",
        f"BE_A6_MULTIARM_ZERO_DEFAULT wakes arm-2 mechanism param behind zero-default eff_2=0.0 ({r_ma.get('problems')})")
+
+    # BE_A1_PER_CAPITA: cost_drivers returning total population counts (e.g. 5e6 instead of per-capita) fails A1
+    b_pc = copy.deepcopy(b_ma)
+    b_pc["request"]["outputs"]["cost_drivers"] = ["doses"]
+    _pc_card = (
+        "name: built:pc_cf\nversion: '0.1'\nmechanisms: ['t']\n"
+        "components: {arm: [0, 1, 2]}\noutputs: {per_capita: [cases], windows: [], cost_drivers: [doses]}\nage_groups: [g0]\n"
+    ).encode("utf-8")
+    _pc_py = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:pc_cf', version='0.1', mechanisms=['t'], "
+        "components={'arm': [0, 1, 2]}, unit_attributes={'x': 'rate'}, "
+        "outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': ['doses']}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_1', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        return Outcomes(per_capita={'cases': {'g0': float(unit.attributes['x'])}}, windows={}, "
+        "cost_drivers={'doses': 5000000.0}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    b_pc["request"]["parameters"] = [b_pc["request"]["parameters"][0]]
+    c_pc = BADAPT.BuiltEngine.from_verified({"engine.py": _pc_py, "card.yaml": _pc_card}, b_pc, unsandboxed_ok=dev_un)
+    r_pc = check_a1(
+        c_pc, b_pc, {}, [UnitSpec("u0", {"x": 0.5})], [Package("p0", {"arm": 0})],
+        Horizon(0.0, 10.0, (0.0, 10.0), {}), seed=1, th=load_thresholds(),
+    )
+    ok(r_pc["status"] == "fail" and any("per-capita ceiling" in p for p in r_pc.get("problems") or []),
+       f"BE_A1_PER_CAPITA refuses total-population cost_drivers in A1 ({r_pc.get('problems')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
