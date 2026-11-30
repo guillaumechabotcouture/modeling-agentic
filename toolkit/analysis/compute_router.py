@@ -51,40 +51,51 @@ def normalize_mode(mode: str | None) -> str:
     return m
 
 
-def _read_eval_ms(run_dir: str, spec_raw: Mapping[str, Any]) -> tuple[float, str]:
-    """Read measured single-eval latency (ms) from `engine_build/admission.json` when available."""
+def _read_eval_ms(run_dir: str, spec_raw: Mapping[str, Any]) -> tuple[float, str, float | None]:
+    """Read measured single-eval latency (ms) and optional `projected_psa_s` from `engine_build/admission.json`."""
     adm_p = os.path.join(run_dir, "engine_build", "admission.json")
+    proj_psa_s: float | None = None
     if os.path.isfile(adm_p):
         try:
             adm = json.loads(open(adm_p, encoding="utf-8").read())
             if isinstance(adm, Mapping):
-                for key in ("median_eval_ms", "eval_ms_median", "t_eval_ms"):
-                    v = adm.get(key)
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                        return float(v), f"admission.{key}"
-                timing = adm.get("timing") or adm.get("bench") or adm.get("performance") or {}
-                if isinstance(timing, Mapping):
-                    for key in ("median_ms", "p50_ms", "mean_ms", "eval_ms"):
-                        v = timing.get(key)
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                            return float(v), f"admission.timing.{key}"
                 checks = adm.get("checks")
                 if isinstance(checks, Mapping):
+                    a1 = checks.get("A1")
+                    perf = a1.get("perf") if isinstance(a1, Mapping) else None
+                    if isinstance(perf, Mapping):
+                        pp = perf.get("projected_psa_s")
+                        if isinstance(pp, (int, float)) and not isinstance(pp, bool) and pp > 0:
+                            proj_psa_s = float(pp)
+                        for key in ("median_ms", "p95_ms", "max_ms"):
+                            v = perf.get(key)
+                            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                                return float(v), f"admission.checks.A1.perf.{key}", proj_psa_s
                     a10 = checks.get("A10") or checks.get("A6") or {}
                     if isinstance(a10, Mapping):
                         for key in ("median_ms", "eval_ms", "p50_ms"):
                             v = a10.get(key)
                             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                                return float(v), f"admission.checks.{key}"
+                                return float(v), f"admission.checks.{key}", proj_psa_s
+                for key in ("median_eval_ms", "eval_ms_median", "t_eval_ms"):
+                    v = adm.get(key)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        return float(v), f"admission.{key}", proj_psa_s
+                timing = adm.get("timing") or adm.get("bench") or adm.get("performance") or {}
+                if isinstance(timing, Mapping):
+                    for key in ("median_ms", "p50_ms", "mean_ms", "eval_ms"):
+                        v = timing.get(key)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            return float(v), f"admission.timing.{key}", proj_psa_s
         except (OSError, ValueError):
             pass
     eng = spec_raw.get("engine")
     if isinstance(eng, Mapping) and isinstance(eng.get("build"), Mapping):
         bkind = str(eng["build"].get("kind") or "closed_form")
         if bkind == "starsim_module":
-            return 500.0, "default_starsim_module"
-        return 5.0, "default_built_closed_form"
-    return 1.5, "default_registered_engine"
+            return 500.0, "default_starsim_module", proj_psa_s
+        return 5.0, "default_built_closed_form", proj_psa_s
+    return 1.5, "default_registered_engine", proj_psa_s
 
 
 def _count_csv_rows(path: str) -> int:
@@ -106,7 +117,7 @@ def estimate_analyze_workload(
     """Estimate `ANALYZE` engine evaluation count and local parallel wall-clock time in seconds."""
     cores = max(1, int(local_cores if local_cores is not None else (os.cpu_count() or 1)))
     eff_local_workers = min(4, cores)
-    t_eval_ms, t_src = _read_eval_ms(run_dir, spec_raw)
+    t_eval_ms, t_src, proj_psa_s = _read_eval_ms(run_dir, spec_raw)
 
     du = spec_raw.get("decision_units") if isinstance(spec_raw.get("decision_units"), Mapping) else {}
     units_rel = str(du.get("csv") or "")
@@ -134,12 +145,17 @@ def estimate_analyze_workload(
     n_target_rows = max(n_units, _count_csv_rows(os.path.join(run_dir, str(t_cfg.get("csv") or ""))))
 
     # Conservative deterministic estimate of calibration + point/UQ/decision-test engine evaluations
+    d_cal = p + (n_units if cal.get("attribute") else 0)
     if cal_method == "none":
         est_cal_evals = 0
     elif cal_method == "likelihood":
         est_cal_evals = max(60, 40 * max(1, p + 1)) * max(1, n_target_rows)
     elif cal_method == "posterior":
-        if p == 0:
+        if d_cal <= 4:
+            # Mode-centered Laplace IS (~900 draws) on slow engines vs 2^14 prior Sobol on fast engines
+            est_draws_is = 900 if (t_eval_ms * n_target_rows >= 40.0) else 16384
+            est_cal_evals = est_draws_is * n_target_rows
+        elif p == 0:
             est_cal_evals = 42 * n_target_rows
         elif p == 1:
             est_cal_evals = 42 * 42 * n_target_rows
@@ -158,6 +174,8 @@ def estimate_analyze_workload(
 
     total_evals = int(est_cal_evals + est_uq_evals)
     est_local_sec = (total_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
+    if proj_psa_s is not None:
+        est_local_sec = max(est_local_sec, float(proj_psa_s) / float(eff_local_workers))
     return {
         "t_eval_ms": round(float(t_eval_ms), 3),
         "t_eval_source": t_src,
@@ -443,7 +461,7 @@ def _self_test() -> int:
     with tempfile.TemporaryDirectory() as td:
         os.makedirs(os.path.join(td, "engine_build"), exist_ok=True)
         open(os.path.join(td, "engine_build", "admission.json"), "w", encoding="utf-8").write(
-            json.dumps({"timing": {"median_ms": 50.0}})
+            json.dumps({"checks": {"A1": {"perf": {"median_ms": 496.5, "projected_psa_s": 1986.0}}}})
         )
         open(os.path.join(td, "units.csv"), "w", encoding="utf-8").write("id,pop\n" + "".join(f"u{i},1000\n" for i in range(20)))
         open(os.path.join(td, "decision_spec.yaml"), "w", encoding="utf-8").write(
@@ -470,8 +488,10 @@ def _self_test() -> int:
             if prev is not None:
                 os.environ["MA_COMPUTE_SCHEDULER"] = prev
         ok(caught and seen_sched == "tls://fake-scheduler:8786" and "MA_COMPUTE_SCHEDULER" not in os.environ
-           and events == ["created", "closed"] and rec["burst_torn_down"],
-           f"CR5 ephemeral burst sets scheduler inside body and guarantees teardown on error ({events}, {seen_sched})")
+           and events == ["created", "closed"] and rec["burst_torn_down"]
+           and rec["estimate"]["t_eval_ms"] == 496.5
+           and rec["estimate"]["t_eval_source"] == "admission.checks.A1.perf.median_ms",
+           f"CR5 ephemeral burst reads A1.perf.median_ms, sets scheduler, and guarantees teardown on error ({events}, {rec['estimate']['t_eval_source']})")
 
         # CR6: cluster startup error falls back cleanly to parallel local workers without aborting ANALYZE
         def _boom(_n, _d):
