@@ -2004,6 +2004,29 @@ class Machine(EngineBuildMixin):
             return self._go("FINAL", "the spec did not validate", "run_failed")
         rd = self.run_dir
         stage_inputs(rd, self.st.question)
+        df_doc = None
+        try:
+            import data_forensics as _DF
+            df_doc = _DF.profile_run(rd, unsandboxed=bool(self.st.derive_unsandboxed))
+        except Exception as e:  # noqa: BLE001 -- advisory $0 forensics never blocks SPEC
+            self.log(f"[machine] data_forensics warning: {type(e).__name__}: {e}")
+        if (isinstance(df_doc, dict) and df_doc.get("truncation_alerts")
+                and self.st.acquire == "auto" and not self._acquire_closed()
+                and int((self.st.acquired or {}).get("rounds") or 0) < MAX_ACQUIRE_ROUNDS
+                and not self.st.tries.get("forensics_truncation_bounced")):
+            alerts = list(df_doc["truncation_alerts"])
+            wanted_t = sorted({str(w) for a in alerts for w in (a.get("wanted") or ["burden"]) if str(w)})
+            notes_t = [
+                f"Forensics detected exact API page-limit truncation in {a.get('source_id')}.{a.get('endpoint')} "
+                f"({a.get('row_count')} rows in {a.get('file')}): narrow with server-side filters or paginate before keeping."
+                for a in alerts[:4]
+            ]
+            self.st.tries["forensics_truncation_bounced"] = True
+            self.st.tries["acquire_wanted"] = wanted_t or ["burden"]
+            self.st.tries["acquire_notes"] = notes_t
+            self.st.tries["acquire_from"] = "SPEC"
+            return self._go("ACQUIRE", f"data_forensics detected truncated acquired table(s): {len(alerts)}",
+                            extra={"truncation_alerts": alerts[:4]})
         fb = self.st.tries.get("spec_feedback")
         # The key is fixed before the call and the try is counted only once the call returns, so an
         # interrupted draft resumes under the same key (charged once by _settle_interrupted).
