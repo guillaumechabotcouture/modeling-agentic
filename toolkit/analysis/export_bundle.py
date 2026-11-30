@@ -153,9 +153,11 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
     return files, meta
 
 
-def _model_math_source() -> str:
+def _model_math_source(engine_module: str) -> str:
     """Clean, self-contained, human-readable mathematical engine & CEA evaluator with ZERO harness imports."""
-    return '''#!/usr/bin/env python3
+    if not engine_module.isidentifier():
+        raise ValueError(f"export_bundle: invalid engine module identifier {engine_module!r}")
+    return ('''#!/usr/bin/env python3
 """Standalone scientific model & cost-effectiveness evaluation module.
 
 Self-contained reproduction module exported from a completed run. Runs completely offline with
@@ -202,9 +204,8 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
     engine_dir = os.path.join(os.path.abspath(bundle_dir), "engine")
     contract = _install_contract_shim(engine_dir)
     eng_info = state["engine"]
-    mod_name = str(eng_info.get("module") or "engine")
     cls_name = str(eng_info.get("class_name") or "")
-    mod = __import__(mod_name)
+    import __ENGINE_MOD__ as mod  # noqa: PLC0415
     cls = getattr(mod, cls_name, None) if cls_name else None
     if cls is None:
         # Auto-discover the Engine subclass inside the module
@@ -214,7 +215,7 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
                     cls = obj
                     break
     if cls is None:
-        raise RuntimeError(f"Could not locate Engine class in {mod_name}.py")
+        raise RuntimeError("Could not locate Engine class in ./engine/__ENGINE_MOD__.py")
     cfg = dict(eng_info.get("config") or {})
     sig = inspect.signature(cls.__init__)
     params = [p for p in sig.parameters.values() if p.name != "self"]
@@ -223,7 +224,7 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
         return cls(**cfg)
     kw = {k: v for k, v in cfg.items() if k in sig.parameters}
-    return cls(**kw)
+    return cls(**kw)'''.replace("__ENGINE_MOD__", engine_module)) + '''
 
 
 # --------------------------------------------------------------------------- Discounting & YLL (Murray 1994)
@@ -782,7 +783,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
 
     # 3. Frozen state, standalone model_math.py, and reproduce.py
     _put("parameters/frozen_state.json", json.dumps(frozen_state, indent=2, sort_keys=True, default=str).encode("utf-8"))
-    _put("model_math.py", _model_math_source().encode("utf-8"))
+    _put("model_math.py", _model_math_source(str(eng_meta.get("module") or "engine")).encode("utf-8"))
     _put("reproduce.py", _reproduce_source().encode("utf-8"))
 
     # 4. Content-addressed bundle manifest
