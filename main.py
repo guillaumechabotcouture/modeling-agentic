@@ -765,7 +765,8 @@ def _main_v2_run(args, ident: dict, run_path: str, question: str) -> int:
         engine_unsandboxed=engine_un,
         engine_build_usd=getattr(args, "engine_build_usd", None),
         acquire="auto" if getattr(args, "acquire", False) else "off",
-        threads=getattr(args, "threads", "off")),
+        threads=getattr(args, "threads", "off"),
+        compute=getattr(args, "compute", "local")),
         run_path)
     print(f"v2 status: {status}", flush=True)
     if status.startswith("paused:"):
@@ -803,6 +804,10 @@ def main() -> int:
     parser.add_argument("--threads", type=str, default="off",
                         help="Parallel research thread mode for ratchet rounds: off (default), auto, or comma-separated "
                              "thread ids (data_forensics,literature_evidence,model_calibration,economics_frontier,redteam_alt_structure).")
+    parser.add_argument("--compute", choices=["local", "auto", "coiled"], default="local",
+                        help="Compute backend for ANALYZE: local (default, multi-slot parallel local workers), auto "
+                             "(bursts heavy public workloads >=180s to ephemeral Coiled Dask and tears down before "
+                             "CRITIQUE/WRITE), or coiled (always attempt ephemeral Coiled burst during ANALYZE).")
     parser.add_argument("--methods-critic", action="store_true",
                         help="Accepted for existing launch configs; unused by v2 (it added critique-methods to v1's STAGE 6).")
     parser.add_argument("--signoff", choices=["owner", "lead", "none"], default="owner",

@@ -150,7 +150,7 @@ def apply_ops(doc, ops, what: str) -> tuple:
     """(new doc, changes) after the operations; AmendError on any that does not apply. `doc` is not modified."""
     if not isinstance(ops, list) or not ops:
         raise AmendError(f"{what}: the operations must be a non-empty list")
-    doc, changes = copy.deepcopy(doc), []
+    doc, changes = _deref(doc), []
     for i, op in enumerate(ops, 1):
         kinds = [k for k in OPS if isinstance(op, dict) and k in op]
         if not isinstance(op, dict) or len(kinds) != 1 or set(op) - set(OPS) - {"value"}:
@@ -179,27 +179,57 @@ def apply_ops(doc, ops, what: str) -> tuple:
     return doc, changes
 
 
+def _deref(obj, _stack: set[int] | None = None):
+    """Recursively clone mappings/lists into independent objects so YAML aliases never share mutable nodes."""
+    if isinstance(obj, (dict, list)):
+        oid = id(obj)
+        stack = set() if _stack is None else _stack
+        if oid in stack:
+            raise AmendError("cyclic YAML alias is not supported")
+        stack.add(oid)
+        try:
+            if isinstance(obj, dict):
+                return {k: _deref(v, stack) for k, v in obj.items()}
+            return [_deref(v, stack) for v in obj]
+        finally:
+            stack.discard(oid)
+    return copy.deepcopy(obj)
+
+
 def _dump(doc, original: bytes, note: str) -> bytes:
     """The amended YAML: the original's leading comment block, one line naming the amendment, then the document.
-    Comments inside the document are not carried (PyYAML); the record's changes say what moved."""
+    Comments inside the document are not carried (PyYAML); the record's changes say what moved.
+    Never emits YAML anchors/aliases so child specs stay self-contained and freely amendable."""
     import yaml
+
+    class _NoAliasSafeDumper(yaml.SafeDumper):
+        def ignore_aliases(self, data):
+            return True
+
     head = []
     for line in original.decode("utf-8", "replace").splitlines(keepends=True):
         if line.strip() and not line.lstrip().startswith("#"):
             break
         head.append(line)
-    return ("".join(head) + f"# {note}\n" + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=120)
-            ).encode("utf-8")
+    body = yaml.dump(_deref(doc), Dumper=_NoAliasSafeDumper, sort_keys=False, allow_unicode=True, width=120)
+    return ("".join(head) + f"# {note}\n" + body).encode("utf-8")
 
 
-def _no_aliases(data: bytes, what: str) -> None:
-    """A YAML alias shares one node between paths, so an edit by one path would move another: refused."""
+def _load_yaml_deref(data: bytes, what: str) -> tuple[dict, bool]:
+    """Load YAML bytes and dereference any YAML aliases into independent mutable copies (refusing cycles).
+    Returns `(doc, had_aliases)`."""
     import yaml
     try:
-        if any(isinstance(e, yaml.AliasEvent) for e in yaml.parse(data.decode("utf-8"))):
-            raise AmendError(f"{what} uses YAML aliases; write the shared values out before amending")
+        text = data.decode("utf-8")
+        had_aliases = any(isinstance(e, yaml.AliasEvent) for e in yaml.parse(text))
+        raw = yaml.safe_load(text)
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise AmendError(f"{what} does not parse: {e}") from None
+    if raw is None:
+        return {}, had_aliases
+    if not isinstance(raw, dict):
+        raise AmendError(f"{what} must be a YAML mapping")
+    return _deref(raw), had_aliases
 
 
 def load_patch(path, request) -> dict:
@@ -752,8 +782,9 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
         raise AmendError("the request names findings but the parent has no findings.jsonl to carry them")
     p = load_patch(patch, request)
     why = motivation(parent, request, p.get("motivated_by"), required=from_request)    # before anything is made
-    _no_aliases(spec_bytes, SPEC)
-    spec0 = yaml.safe_load(spec_bytes.decode("utf-8")) or {}
+    spec0, spec_had_aliases = _load_yaml_deref(spec_bytes, SPEC)
+    if spec_had_aliases:
+        log(f"note: dereferenced YAML aliases in {SPEC} before amending")
     spec1, changes = apply_ops(spec0, p["spec"], SPEC) if p.get("spec") else (spec0, [])
     if auto_policy:
         pol_errs = check_auto_amendment_policy(spec0, spec1, p.get("spec") or [],
@@ -766,8 +797,9 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
         if not drel or not os.path.isfile(os.path.join(parent, drel)):
             raise AmendError("dossier operations, but the spec names no evidence dossier in the parent")
         dbytes = ED.read_dossier(parent, drel)
-        _no_aliases(dbytes, drel)
-        d0 = yaml.safe_load(dbytes.decode("utf-8")) or {}
+        d0, d_had_aliases = _load_yaml_deref(dbytes, drel)
+        if d_had_aliases:
+            log(f"note: dereferenced YAML aliases in {drel} before amending")
         d1, dch = apply_ops(d0, p["dossier"], drel)
         if d1 != d0:
             dossier = _dump(d1, dbytes, f"Amended by {PRODUCER} ({p.get('id') or 'unnamed'})")
@@ -837,7 +869,7 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
     write_nofollow(child, "metadata.json", json.dumps(meta, indent=2).encode(), atomic=True)
     rounds = st.get("max_rounds") if type(st.get("max_rounds")) is int and st["max_rounds"] > 0 else 3
     keep = ("question", "gate_mode", "budget_usd", "task_cap_usd", "v2_rules", "derived_inputs",
-            "derive_unsandboxed", "acquire", "engine_build_cap_usd", "engine_unsandboxed")
+            "derive_unsandboxed", "acquire", "engine_build_cap_usd", "engine_unsandboxed", "threads", "compute")
     acq_child = dict(st["acquired"]) if isinstance(st.get("acquired"), dict) and st.get("acquired") else None
     wanted_clean = [
         str(w).strip() for w in (acquire_wanted or p.get("acquire_wanted") or [])
@@ -927,8 +959,7 @@ def dry_run_amend(
 
     try:
         p = load_patch(patch, None)
-        _no_aliases(spec_bytes, SPEC)
-        spec0 = yaml.safe_load(spec_bytes.decode("utf-8")) or {}
+        spec0, _ = _load_yaml_deref(spec_bytes, SPEC)
         spec1, changes = apply_ops(spec0, p["spec"], SPEC) if p.get("spec") else (spec0, [])
     except AmendError as e:
         return {"ok": False, "problems": [str(e)], "changes": []}
@@ -953,8 +984,7 @@ def dry_run_amend(
         else:
             try:
                 dbytes = ED.read_dossier(parent, drel)
-                _no_aliases(dbytes, drel)
-                d0 = yaml.safe_load(dbytes.decode("utf-8")) or {}
+                d0, _ = _load_yaml_deref(dbytes, drel)
                 d1, dch = apply_ops(d0, p["dossier"], drel)
                 if d1 != d0:
                     dossier = _dump(d1, dbytes, f"Dry-run amendment ({p.get('id') or 'unnamed'})")
@@ -1320,7 +1350,15 @@ def _self_test() -> int:
         os.remove(os.path.join(par, "data", "link.yaml"))
         refused(lambda: amend(par, pf, out=os.path.join(par, "figures", "c"), log=lambda *a: None),
                 "AM_OUT_INSIDE_PARENT_REFUSED a child inside the parent")
-        refused(lambda: _no_aliases(b"a: &v {x: 1}\nb: *v\n", "spec"), "AM_ALIAS_REFUSED a spec with YAML aliases")
+        # AM_ALIAS_DEREF: YAML aliases dereference into independent values and dump alias-free; cycles still fail closed
+        aliased_doc, had_al = _load_yaml_deref(b"a: &v\n  x: 1\nb: *v\n", "spec")
+        aliased_after, _ = apply_ops(aliased_doc, [{"set": "b.x", "value": 9}], "spec")
+        dumped_al = _dump(aliased_after, b"a: &v\n  x: 1\nb: *v\n", "alias test")
+        dumped_has_alias = any(isinstance(e, yaml.AliasEvent) for e in yaml.parse(dumped_al.decode("utf-8")))
+        ok(had_al and aliased_after["a"]["x"] == 1 and aliased_after["b"]["x"] == 9 and not dumped_has_alias,
+           f"AM_ALIAS_DEREF YAML aliases dereference cleanly into independent alias-free values ({aliased_after})")
+        refused(lambda: _load_yaml_deref(b"a: &loop\n  self: *loop\n", "spec"),
+                "AM_ALIAS_CYCLE_REFUSED cyclic YAML alias still fails closed")
         sp_ = os.path.join(par, "decision_spec.yaml")
         keep_ = open(sp_, "rb").read()
         open(sp_, "ab").write(b"# edited after signing\n")

@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Workload-adaptive compute routing & ephemeral Coiled Dask burst for heavy ANALYZE steps (PR 8).
+
+    python3 toolkit/analysis/compute_router.py --self-test
+
+Default policy (`--compute local`) stays 100% local using multi-slot parallel workers (`MA_ENGINE_WORKERS`).
+Under `--compute auto`, `ANALYZE` estimates local wall-clock runtime from `ENGINE_ADMIT`'s measured single-eval
+latency (`engine_build/admission.json`) and spec workload size (`n_units`, `n_packages`, calibration structure,
+`uncertainty.draws`):
+- Fast models (`estimated_local_sec < 180s`) stay `--compute local` (zero cloud cold-start latency, $0 cloud cost).
+- Private local data (`has_private_data=True`) stays local under `auto` unless the user explicitly opts in with
+  `--compute coiled`.
+- Heavy `ANALYZE` workloads (`>= 180s` estimated locally, or explicit `--compute coiled`) provision a short-lived
+  ephemeral Coiled Dask cluster ONLY for the `ANALYZE` step (`MA_COMPUTE_SCHEDULER`), then tear it down
+  unconditionally in a `finally:` block before `CRITIQUE` and `WRITE` (never holding idle VMs during LLM reasoning).
+- Any Coiled unavailability, missing credentials, or startup error falls back cleanly to parallel local workers so
+  cloud hiccups never abort a run. Nothing here names a disease or place.
+"""
+from __future__ import annotations
+
+import contextlib
+import csv
+import json
+import math
+import os
+import secrets
+import sys
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for _p in (ROOT, os.path.join(ROOT, "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+PRODUCER = "toolkit/analysis/compute_router.py"
+ROUTE_REL = "analysis/compute_route.json"
+VALID_MODES = ("local", "auto", "coiled")
+BURST_THRESHOLD_S = 180.0
+DEFAULT_IDLE_TIMEOUT = "10 minutes"
+DEFAULT_VM_TYPE = "Standard_D8s_v5"
+MIN_BURST_WORKERS = 2
+MAX_BURST_WORKERS = 8
+
+
+def normalize_mode(mode: str | None) -> str:
+    m = str(mode or "local").strip().lower()
+    if m not in VALID_MODES:
+        raise ValueError(f"compute mode must be one of {VALID_MODES}, got {mode!r}")
+    return m
+
+
+def _read_eval_ms(run_dir: str, spec_raw: Mapping[str, Any]) -> tuple[float, str]:
+    """Read measured single-eval latency (ms) from `engine_build/admission.json` when available."""
+    adm_p = os.path.join(run_dir, "engine_build", "admission.json")
+    if os.path.isfile(adm_p):
+        try:
+            adm = json.loads(open(adm_p, encoding="utf-8").read())
+            if isinstance(adm, Mapping):
+                for key in ("median_eval_ms", "eval_ms_median", "t_eval_ms"):
+                    v = adm.get(key)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        return float(v), f"admission.{key}"
+                timing = adm.get("timing") or adm.get("bench") or adm.get("performance") or {}
+                if isinstance(timing, Mapping):
+                    for key in ("median_ms", "p50_ms", "mean_ms", "eval_ms"):
+                        v = timing.get(key)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            return float(v), f"admission.timing.{key}"
+                checks = adm.get("checks")
+                if isinstance(checks, Mapping):
+                    a10 = checks.get("A10") or checks.get("A6") or {}
+                    if isinstance(a10, Mapping):
+                        for key in ("median_ms", "eval_ms", "p50_ms"):
+                            v = a10.get(key)
+                            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                                return float(v), f"admission.checks.{key}"
+        except (OSError, ValueError):
+            pass
+    eng = spec_raw.get("engine")
+    if isinstance(eng, Mapping) and isinstance(eng.get("build"), Mapping):
+        bkind = str(eng["build"].get("kind") or "closed_form")
+        if bkind == "starsim_module":
+            return 500.0, "default_starsim_module"
+        return 5.0, "default_built_closed_form"
+    return 1.5, "default_registered_engine"
+
+
+def _count_csv_rows(path: str) -> int:
+    if not path or not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            return sum(1 for _ in csv.DictReader(f))
+    except OSError:
+        return 0
+
+
+def estimate_analyze_workload(
+    run_dir: str,
+    spec_raw: Mapping[str, Any],
+    *,
+    local_cores: int | None = None,
+) -> dict[str, Any]:
+    """Estimate `ANALYZE` engine evaluation count and local parallel wall-clock time in seconds."""
+    cores = max(1, int(local_cores if local_cores is not None else (os.cpu_count() or 1)))
+    eff_local_workers = min(4, cores)
+    t_eval_ms, t_src = _read_eval_ms(run_dir, spec_raw)
+
+    du = spec_raw.get("decision_units") if isinstance(spec_raw.get("decision_units"), Mapping) else {}
+    units_rel = str(du.get("csv") or "")
+    n_units = max(1, _count_csv_rows(os.path.join(run_dir, units_rel)) if units_rel else 1)
+
+    opts = spec_raw.get("options") if isinstance(spec_raw.get("options"), Mapping) else {}
+    pkgs = opts.get("packages")
+    if isinstance(pkgs, Mapping) and not pkgs.get("generate"):
+        n_packages = max(1, len(pkgs))
+    elif isinstance(opts.get("components"), Mapping):
+        n_packages = max(2, min(16, 2 ** min(len(opts["components"]), 4)))
+    else:
+        n_packages = 2
+
+    an = spec_raw.get("analysis") if isinstance(spec_raw.get("analysis"), Mapping) else {}
+    eval_kind = str(an.get("evaluation") or "direct")
+    uq = spec_raw.get("uncertainty") if isinstance(spec_raw.get("uncertainty"), Mapping) else {}
+    draws = max(1, int(uq.get("draws") or 200))
+
+    cal = spec_raw.get("calibration") if isinstance(spec_raw.get("calibration"), Mapping) else {}
+    cal_method = str(cal.get("method") or "none")
+    cal_params = cal.get("parameters") if isinstance(cal.get("parameters"), list) else []
+    p = len(cal_params)
+    t_cfg = cal.get("targets") if isinstance(cal.get("targets"), Mapping) else {}
+    n_target_rows = max(n_units, _count_csv_rows(os.path.join(run_dir, str(t_cfg.get("csv") or ""))))
+
+    # Conservative deterministic estimate of calibration + point/UQ/decision-test engine evaluations
+    if cal_method == "none":
+        est_cal_evals = 0
+    elif cal_method == "likelihood":
+        est_cal_evals = max(60, 40 * max(1, p + 1)) * max(1, n_target_rows)
+    elif cal_method == "posterior":
+        if p == 0:
+            est_cal_evals = 42 * n_target_rows
+        elif p == 1:
+            est_cal_evals = 42 * 42 * n_target_rows
+        else:
+            n_prop = max(128, min(384, 64 * (2 ** min(p, 3))))
+            # Scan + optimizer + Hessian + 1.5 adaptive IS stages, each integrating 1D z_u (25 pts) per unit
+            est_cal_evals = int((32 + 25 * (2 * p + 1) + 1.5 * n_prop) * 25 * n_target_rows)
+    else:
+        est_cal_evals = 256 * n_packages
+
+    if eval_kind == "emulator":
+        em = an.get("emulator") if isinstance(an.get("emulator"), Mapping) else {}
+        est_uq_evals = int(em.get("points") or 256) * n_packages
+    else:
+        est_uq_evals = (draws + 24) * n_units * n_packages
+
+    total_evals = int(est_cal_evals + est_uq_evals)
+    est_local_sec = (total_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
+    return {
+        "t_eval_ms": round(float(t_eval_ms), 3),
+        "t_eval_source": t_src,
+        "local_cores": cores,
+        "effective_local_workers": eff_local_workers,
+        "n_units": n_units,
+        "n_packages": n_packages,
+        "draws": draws,
+        "evaluation": eval_kind,
+        "calibration_method": cal_method,
+        "n_calibration_params": p,
+        "n_target_rows": n_target_rows,
+        "estimated_cal_evals": int(est_cal_evals),
+        "estimated_uq_evals": int(est_uq_evals),
+        "estimated_total_evals": total_evals,
+        "estimated_local_sec": round(float(est_local_sec), 2),
+    }
+
+
+def _coiled_is_available() -> bool:
+    """True when `coiled` is importable and Coiled credentials/token appear configured (no network call)."""
+    try:
+        import importlib.util
+        if importlib.util.find_spec("coiled") is None:
+            return False
+    except (ImportError, ValueError):
+        return False
+    if os.environ.get("DASK_COILED__TOKEN") or os.environ.get("COILED_TOKEN"):
+        return True
+    for cfg in (
+        os.path.expanduser("~/.config/dask/coiled.yaml"),
+        os.path.expanduser("~/.coiled/config.yaml"),
+    ):
+        if os.path.isfile(cfg):
+            return True
+    return False
+
+
+def decide_compute_route(
+    mode: str,
+    estimate: Mapping[str, Any],
+    *,
+    has_private_data: bool = False,
+    scheduler_active: bool = False,
+    coiled_available: bool | None = None,
+    threshold_s: float = BURST_THRESHOLD_S,
+) -> dict[str, Any]:
+    """Pure deterministic compute routing decision for `ANALYZE`."""
+    norm_mode = normalize_mode(mode)
+    est_s = float(estimate.get("estimated_local_sec") or 0.0)
+    avail = _coiled_is_available() if coiled_available is None else bool(coiled_available)
+
+    if scheduler_active:
+        return {
+            "mode": norm_mode,
+            "route": "existing_scheduler",
+            "reason": "external Dask scheduler (MA_COMPUTE_SCHEDULER) is already active",
+            "estimated_local_sec": est_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": 0,
+        }
+    if norm_mode == "local":
+        return {
+            "mode": norm_mode,
+            "route": "local",
+            "reason": "compute mode is local (using multi-slot parallel local workers)",
+            "estimated_local_sec": est_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": int(estimate.get("effective_local_workers") or 1),
+        }
+    if norm_mode == "auto" and has_private_data:
+        return {
+            "mode": norm_mode,
+            "route": "local",
+            "reason": "private local data stays local under --compute auto (pass --compute coiled to explicitly opt in)",
+            "estimated_local_sec": est_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": int(estimate.get("effective_local_workers") or 1),
+        }
+    if norm_mode == "auto" and est_s < float(threshold_s):
+        return {
+            "mode": norm_mode,
+            "route": "local",
+            "reason": f"estimated local ANALYZE ({est_s:.1f}s) is below burst threshold ({float(threshold_s):.0f}s)",
+            "estimated_local_sec": est_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": int(estimate.get("effective_local_workers") or 1),
+        }
+    if not avail:
+        return {
+            "mode": norm_mode,
+            "route": "local_fallback",
+            "reason": "Coiled is unavailable or unconfigured; falling back to parallel local workers",
+            "estimated_local_sec": est_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": int(estimate.get("effective_local_workers") or 1),
+        }
+    # Size ephemeral cluster proportionally to estimated compute hours (bounded [MIN_BURST_WORKERS, MAX_BURST_WORKERS])
+    want_w = max(MIN_BURST_WORKERS, min(MAX_BURST_WORKERS, int(math.ceil(est_s / 180.0))))
+    return {
+        "mode": norm_mode,
+        "route": "coiled_burst",
+        "reason": (
+            f"explicit --compute coiled requested (estimated local {est_s:.1f}s)"
+            if norm_mode == "coiled"
+            else f"estimated local ANALYZE ({est_s:.1f}s) >= burst threshold ({float(threshold_s):.0f}s)"
+        ),
+        "estimated_local_sec": est_s,
+        "threshold_s": float(threshold_s),
+        "target_workers": want_w,
+        "vm_type": DEFAULT_VM_TYPE,
+        "idle_timeout": DEFAULT_IDLE_TIMEOUT,
+    }
+
+
+def _default_coiled_factory(name: str, decision: Mapping[str, Any]):
+    """Provision a short-lived ephemeral Coiled Dask cluster with auto-shutdown safety guards."""
+    import coiled
+    from cloud import coiled_ops as CO
+    return coiled.Cluster(
+        name=name,
+        workspace=CO.WORKSPACE,
+        n_workers=int(decision.get("target_workers") or MIN_BURST_WORKERS),
+        worker_vm_types=[str(decision.get("vm_type") or DEFAULT_VM_TYPE)],
+        idle_timeout=str(decision.get("idle_timeout") or DEFAULT_IDLE_TIMEOUT),
+        shutdown_on_close=True,
+        tags={"ma-ephemeral-burst": "1"},
+    )
+
+
+def _write_route_record(run_dir: str, payload: Mapping[str, Any]) -> None:
+    try:
+        from lib import safe_io as SIO
+        SIO.write_nofollow(run_dir, ROUTE_REL, json.dumps(payload, indent=2, default=str).encode("utf-8"), atomic=True)
+    except Exception:  # noqa: BLE001 -- advisory telemetry never fails analysis
+        pass
+
+
+@contextlib.contextmanager
+def analyze_compute_context(
+    run_dir: str,
+    *,
+    mode: str = "local",
+    has_private_data: bool = False,
+    threshold_s: float = BURST_THRESHOLD_S,
+    log: Callable[[str], Any] = print,
+    _coiled_factory: Callable[[str, Mapping[str, Any]], Any] | None = None,
+    _coiled_available: bool | None = None,
+):
+    """Context manager wrapping `h_ANALYZE` execution: keeps fast/private runs local, or bursts heavy
+    workloads to an ephemeral Coiled Dask cluster with guaranteed teardown before `CRITIQUE`/`WRITE`."""
+    import yaml
+
+    spec_raw: dict[str, Any] = {}
+    spec_p = os.path.join(run_dir, "decision_spec.yaml")
+    if os.path.isfile(spec_p):
+        try:
+            loaded = yaml.safe_load(open(spec_p, encoding="utf-8"))
+            if isinstance(loaded, dict):
+                spec_raw = loaded
+        except Exception:  # noqa: BLE001
+            spec_raw = {}
+
+    estimate = estimate_analyze_workload(run_dir, spec_raw)
+    sched_active = bool(os.environ.get("MA_COMPUTE_SCHEDULER"))
+    decision = decide_compute_route(
+        mode,
+        estimate,
+        has_private_data=has_private_data,
+        scheduler_active=sched_active,
+        coiled_available=_coiled_available,
+        threshold_s=threshold_s,
+    )
+    record: dict[str, Any] = {
+        "schema": "compute_route/1",
+        "producer": PRODUCER,
+        "estimate": estimate,
+        "decision": decision,
+        "burst_started": False,
+        "burst_torn_down": False,
+        "fallback": False,
+    }
+    _write_route_record(run_dir, record)
+
+    if decision["route"] != "coiled_burst":
+        log(f"[compute] route={decision['route']} ({decision['reason']})")
+        yield record
+        return
+
+    factory = _coiled_factory or _default_coiled_factory
+    tok = secrets.token_hex(4)
+    cname = f"ma-burst-{tok}"
+    cluster = None
+    prev_sched = os.environ.get("MA_COMPUTE_SCHEDULER")
+    t0 = time.monotonic()
+    try:
+        log(f"[compute] starting ephemeral Coiled burst cluster {cname} "
+            f"(workers={decision['target_workers']}, est_local={decision['estimated_local_sec']:.0f}s)")
+        cluster = factory(cname, decision)
+        addr = getattr(cluster, "scheduler_address", None)
+        if not addr:
+            raise RuntimeError("ephemeral Coiled cluster returned empty scheduler_address")
+        os.environ["MA_COMPUTE_SCHEDULER"] = str(addr)
+        record["burst_started"] = True
+        record["cluster_name"] = cname
+        record["cluster_id"] = getattr(cluster, "cluster_id", None)
+        _write_route_record(run_dir, record)
+    except Exception as e:  # noqa: BLE001 -- never crash ANALYZE on cloud startup failure
+        record["fallback"] = True
+        record["fallback_error"] = f"{type(e).__name__}: {e}"[:300]
+        decision["route"] = "local_fallback"
+        log(f"[compute] Coiled burst unavailable ({type(e).__name__}: {e}); falling back to parallel local workers")
+        _write_route_record(run_dir, record)
+        if cluster is not None:
+            try:
+                cluster.close()
+            except Exception:  # noqa: BLE001
+                pass
+            cluster = None
+
+    try:
+        yield record
+    finally:
+        if prev_sched is None:
+            os.environ.pop("MA_COMPUTE_SCHEDULER", None)
+        else:
+            os.environ["MA_COMPUTE_SCHEDULER"] = prev_sched
+        if cluster is not None:
+            try:
+                cluster.close()
+                record["burst_torn_down"] = True
+            except Exception as e:  # noqa: BLE001
+                record["teardown_error"] = f"{type(e).__name__}: {e}"[:300]
+            record["burst_wall_s"] = round(time.monotonic() - t0, 2)
+            _write_route_record(run_dir, record)
+            log(f"[compute] ephemeral Coiled cluster {cname} torn down ({record['burst_wall_s']}s)")
+
+
+# --------------------------------------------------------------------------- self-test
+def _self_test() -> int:
+    import tempfile
+
+    fails: list[str] = []
+
+    def ok(cond: bool, msg: str) -> None:
+        print(("PASS " if cond else "FAIL ") + msg)
+        if not cond:
+            fails.append(msg)
+
+    # CR1: local mode always stays local regardless of workload size
+    heavy_est = {"estimated_local_sec": 2400.0, "effective_local_workers": 4}
+    r1 = decide_compute_route("local", heavy_est, coiled_available=True)
+    ok(r1["route"] == "local", f"CR1 local mode stays local even for heavy workloads ({r1})")
+
+    # CR2: auto mode stays local for fast workloads (<180s) and for private data
+    fast_est = {"estimated_local_sec": 45.0, "effective_local_workers": 4}
+    r2a = decide_compute_route("auto", fast_est, coiled_available=True)
+    r2b = decide_compute_route("auto", heavy_est, has_private_data=True, coiled_available=True)
+    ok(r2a["route"] == "local" and r2b["route"] == "local",
+       f"CR2 auto stays local for fast models ({r2a['route']}) and private data ({r2b['route']})")
+
+    # CR3: auto mode bursts heavy public workloads when Coiled is available, falls back when unavailable
+    r3a = decide_compute_route("auto", heavy_est, coiled_available=True)
+    r3b = decide_compute_route("auto", heavy_est, coiled_available=False)
+    ok(r3a["route"] == "coiled_burst" and MIN_BURST_WORKERS <= r3a["target_workers"] <= MAX_BURST_WORKERS
+       and r3b["route"] == "local_fallback",
+       f"CR3 auto bursts when heavy+available ({r3a['route']}, w={r3a['target_workers']}) and falls back otherwise ({r3b['route']})")
+
+    # CR4: existing external MA_COMPUTE_SCHEDULER is respected without spawning a second cluster
+    r4 = decide_compute_route("coiled", heavy_est, scheduler_active=True, coiled_available=True)
+    ok(r4["route"] == "existing_scheduler", f"CR4 existing external scheduler respected ({r4})")
+
+    # CR5: ephemeral burst context injects MA_COMPUTE_SCHEDULER during body and tears down cleanly even on exception
+    events: list[str] = []
+
+    class _FakeCluster:
+        cluster_id = 999
+        scheduler_address = "tls://fake-scheduler:8786"
+
+        def close(self):
+            events.append("closed")
+
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "engine_build"), exist_ok=True)
+        open(os.path.join(td, "engine_build", "admission.json"), "w", encoding="utf-8").write(
+            json.dumps({"timing": {"median_ms": 50.0}})
+        )
+        open(os.path.join(td, "units.csv"), "w", encoding="utf-8").write("id,pop\n" + "".join(f"u{i},1000\n" for i in range(20)))
+        open(os.path.join(td, "decision_spec.yaml"), "w", encoding="utf-8").write(
+            "decision_units: {csv: units.csv}\n"
+            "options: {packages: {a: [], b: [x], c: [y], d: [z]}}\n"
+            "uncertainty: {draws: 200}\n"
+            "calibration: {method: posterior, parameters: [p1, p2], targets: {csv: units.csv}}\n"
+        )
+        prev = os.environ.pop("MA_COMPUTE_SCHEDULER", None)
+        seen_sched = None
+        caught = False
+        try:
+            try:
+                with analyze_compute_context(
+                    td, mode="auto", log=lambda *_: None,
+                    _coiled_factory=lambda _n, _d: (events.append("created") or _FakeCluster()),
+                    _coiled_available=True,
+                ) as rec:
+                    seen_sched = os.environ.get("MA_COMPUTE_SCHEDULER")
+                    raise RuntimeError("simulated analyze failure")
+            except RuntimeError:
+                caught = True
+        finally:
+            if prev is not None:
+                os.environ["MA_COMPUTE_SCHEDULER"] = prev
+        ok(caught and seen_sched == "tls://fake-scheduler:8786" and "MA_COMPUTE_SCHEDULER" not in os.environ
+           and events == ["created", "closed"] and rec["burst_torn_down"],
+           f"CR5 ephemeral burst sets scheduler inside body and guarantees teardown on error ({events}, {seen_sched})")
+
+        # CR6: cluster startup error falls back cleanly to parallel local workers without aborting ANALYZE
+        def _boom(_n, _d):
+            raise ConnectionError("no cloud quota")
+
+        ran_body = False
+        with analyze_compute_context(
+            td, mode="coiled", log=lambda *_: None, _coiled_factory=_boom, _coiled_available=True,
+        ) as rec6:
+            ran_body = True
+            sched6 = os.environ.get("MA_COMPUTE_SCHEDULER")
+        ok(ran_body and rec6["fallback"] and sched6 is None and rec6["decision"]["route"] == "local_fallback",
+           f"CR6 Coiled startup failure falls back gracefully to local ({rec6.get('fallback_error')})")
+
+    if fails:
+        print(f"FAILED: {len(fails)} case(s)")
+        return 1
+    print("OK: all self-test cases passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--self-test"]:
+        sys.exit(_self_test())
+    print(__doc__)

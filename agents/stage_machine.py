@@ -223,6 +223,7 @@ class RunState:
     acquire: str = "off"
     acquire_branches: str = "auto"        # auto | parallel | single
     threads: str = "off"                  # off | auto | comma-separated research thread ids
+    compute: str = "local"                # local | auto | coiled (ephemeral ANALYZE burst policy)
     acquired: dict = field(default_factory=dict)
     last_gate: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
@@ -604,7 +605,8 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
 class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
                  cross_engine_check: bool = True, amend_depth: int = 0,
-                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, threads: str | None = None):
+                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, threads: str | None = None,
+                 compute: str | None = None):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
         self.backend = backend or AB.backend()
@@ -628,6 +630,7 @@ class Machine(EngineBuildMixin):
         else:
             self._load(st, state)
         self.threads_mode = str(threads if threads is not None else (getattr(self.st, "threads", "auto") or "auto"))
+        self.compute_mode = str(compute if compute is not None else (getattr(self.st, "compute", "local") or "local"))
 
     def _load(self, st: RunState | None, state: RunState | None) -> None:
         self.st = st or state
@@ -2616,7 +2619,22 @@ class Machine(EngineBuildMixin):
             rep_c = P.run(self.run_dir, only="configure")
             if not rep_c.get("ok"):
                 return self._go("FINAL", f"analyze pipeline failed: {_rep_error(rep_c)}", "run_failed")
-        rep = self.rebuild(self.run_dir)
+        from toolkit.analysis import compute_router as CR
+        # Under `--compute auto`, treat non-acquired user-staged files under data/inputs/ as potentially private.
+        _has_priv = False
+        _in_dir = os.path.join(self.run_dir, "data", "inputs")
+        if os.path.isdir(_in_dir):
+            try:
+                _has_priv = any(nm != "acquired" and not nm.startswith(".") for nm in os.listdir(_in_dir))
+            except OSError:
+                _has_priv = True
+        with CR.analyze_compute_context(
+            self.run_dir,
+            mode=self.compute_mode,
+            has_private_data=_has_priv,
+            log=self.log,
+        ):
+            rep = self.rebuild(self.run_dir)
         if not rep.get("ok"):
             cause = analysis_failure_cause(rep, self.run_dir)
             why = f"analysis failed: {_rep_error(rep)}" + ("; resumable with --resume" if cause else "")
@@ -3507,11 +3525,14 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
              budget_usd: float | None = None, derived_inputs: bool = True, derive_unsandboxed: bool = False,
              engine_build_usd: float | None = None,
              engine_unsandboxed: bool = False, acquire: str = "off",
-             acquire_branches: str = "auto", threads: str = "off") -> RunState:
+             acquire_branches: str = "auto", threads: str = "off",
+             compute: str = "local") -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
     if acquire_branches not in ("auto", "parallel", "single"):
         raise ValueError(f"acquire_branches must be 'auto', 'parallel', or 'single', got {acquire_branches!r}")
+    if compute not in ("local", "auto", "coiled"):
+        raise ValueError(f"compute must be 'local', 'auto', or 'coiled', got {compute!r}")
     os.makedirs(run_dir, exist_ok=True)
     st = load_state(run_dir)
     if st is not None:
@@ -3524,7 +3545,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
                   engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches,
-                  threads=str(threads or "off"))
+                  threads=str(threads or "off"), compute=str(compute or "local"))
     try:   # keep what main.py recorded first (run_dir, pipeline, commit, launcher: scripts/lib/pipeline_id.py)
         meta = json.load(open(os.path.join(run_dir, "metadata.json")))
     except (OSError, ValueError):
@@ -3743,7 +3764,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
            acquire: str = "off", acquire_branches: str = "auto",
            max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None,
-           threads: str = "off") -> str:
+           threads: str = "off", compute: str = "local") -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
@@ -3779,7 +3800,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
     def _run_once() -> tuple[str, str | None, str | None]:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
                       engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
-                      acquire_branches=acquire_branches, threads=threads)
+                      acquire_branches=acquire_branches, threads=threads, compute=compute)
         if st.paused == AWAITING_BUDGET and budget_usd and budget_usd > (st.budget_usd or 0):
             st.history.append({"at": _now(), "budget_raised": {"from": st.budget_usd, "to": budget_usd},
                                "spent_usd": round(st.spent_usd, 4)})
@@ -3793,7 +3814,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 save_state(run_dir, st)
         _record_invocation(run_dir, budget_usd, st.budget_usd)
         m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check,
-                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds, threads=threads)
+                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds, threads=threads, compute=compute)
         m.reopen_interrupted_analysis()
         return m.run(), m.amended_child, m.amended_child_id
 
@@ -3825,7 +3846,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
             acquire=child_acq, acquire_branches=acquire_branches,
             max_ratchet_rounds=max_ratchet_rounds, _root_dir=root_dir,
-            threads=threads,
+            threads=threads, compute=compute,
         )
         interactive_child_pause = (
             child_status in ("paused:awaiting_signoff", "paused:awaiting_engine_signoff",
