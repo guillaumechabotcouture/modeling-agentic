@@ -122,6 +122,11 @@ Rules:
 - Whenever a tabular fetch returns `truncated_hint: true` (row count equals the page limit), narrow the query
   using server-side filters (e.g. `$where`, `$select`, `$order` on `cdc_open_data`, `$filter` on `who_gho`,
   or `hdx_open_data.datastore_search`) rather than keeping a truncated raw page.
+- Metadata and catalogue fetches (`zenodo.record_show`, `zenodo.records_search`, `hdx_open_data.package_show`,
+  `github_open_data.repo_tree`, `who_gho.indicator_catalogue`) return extracted `catalogue_fields` /
+  `catalogue_codes` directly in the tool JSON (even when filenames/URLs lie past the 2 KB preview): read those
+  lists and fetch the actual CSV/TSV/ZIP/JSON data file (`zenodo.record_file`, `hdx_open_data.resource_download`,
+  `github_open_data.raw_file`, `who_gho.indicator_values`) rather than stopping at metadata.
 - Use literature search endpoints (`europepmc.search`, `pubmed.esearch`, `ctgov.studies_search`) primarily
   to discover specific primary study identifiers (`pmid`, `pmcid`, `nctId`), then fetch ONLY the specific
   primary study records (`pubmed.efetch`, `europepmc.fulltext_xml`, `ctgov.study_detail`) — avoid putting

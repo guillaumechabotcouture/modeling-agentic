@@ -1777,6 +1777,8 @@ class Fetcher:
                                     "bytes": prev["bytes"],
                                     "sha256": prev["sha256"],
                                     "content_type": prev["content_type"],
+                                    **({"catalogue_codes": prev["catalogue_codes"]} if prev.get("catalogue_codes") else {}),
+                                    **({"catalogue_fields": prev["catalogue_fields"]} if prev.get("catalogue_fields") else {}),
                                     "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
                                 }
                         except FileNotFoundError:
@@ -2026,10 +2028,13 @@ class Fetcher:
                 cat_key = f"{source_id}:{endpoint}"
                 existing = set(cat_codes_store.get(cat_key) or [])
                 cat_codes_store[cat_key] = sorted(existing | codes)
+                rec_entry["catalogue_codes"] = sorted(codes)[:60]
                 if att_to_prop:
                     pmap = cat_parents_store.setdefault(cat_key, {})
                     for c in codes:
                         pmap[c] = dict(att_to_prop)
+            if field_codes:
+                rec_entry["catalogue_fields"] = {alias: sorted(vals)[:60] for alias, vals in field_codes.items()}
             for alias, vals in field_codes.items():
                 akey = f"{source_id}:{endpoint}:{alias}"
                 existing_a = set(cat_codes_store.get(akey) or [])
@@ -2056,6 +2061,8 @@ class Fetcher:
             **({"licence_ok": licence_ok} if licence_ok is not None else {}),
             **({"licence_error": licence_error} if licence_error else {}),
             **({"zip_members": zip_members_preview} if zip_members_preview is not None else {}),
+            **({"catalogue_codes": sorted(codes)[:60]} if codes else {}),
+            **({"catalogue_fields": {k: sorted(v)[:60] for k, v in field_codes.items()}} if field_codes else {}),
             **({"row_count": row_count} if row_count is not None else {}),
             **({"truncated_hint": True, "truncation_note": (
                 f"returned exactly {row_count} rows matching the page limit — narrow with server-side filters "
@@ -3821,7 +3828,8 @@ def _self_test() -> int:
             # AQ31: two-hop github_open_data attestation propagation (show -> tree -> raw_file) and relpath traversal refusal
             Fp2.search("svc_gh", "search", {"q": "open-data"})
             gh_show = Fp2.fetch("svc_gh", "show", {"repo_slug": "org/repo"})
-            Fp2.fetch("svc_gh", "tree", {"repo_slug": "org/repo", "branch": "main", "recursive": "1"})
+            gh_tree = Fp2.fetch("svc_gh", "tree", {"repo_slug": "org/repo", "branch": "main", "recursive": "1"})
+            gh_tree_cached = Fp2.fetch("svc_gh", "tree", {"repo_slug": "org/repo", "branch": "main", "recursive": "1"})
             gh_raw = Fp2.fetch("svc_gh", "raw", {"repo_slug": "org/repo", "branch": "main", "path": "data/sub/table.tsv"})
             relpath_bad = False
             try:
@@ -3833,9 +3841,11 @@ def _self_test() -> int:
             gh_dest = f"{ACQUIRED_ROOT}/svc_gh/{gh_raw['fetch_id']}.tsv"
             gh_ent = _load_provenance(run_p2)["inputs"].get(gh_dest) or {}
             ok(gh_show.get("licence_ok") is True and relpath_bad and len(p31["promoted"]) == 1 and v31["ok"]
+               and "data/sub/table.tsv" in ((gh_tree.get("catalogue_fields") or {}).get("path") or [])
+               and "data/sub/table.tsv" in ((gh_tree_cached.get("catalogue_fields") or {}).get("path") or [])
                and gh_ent.get("content_type") == "text/tab-separated-values"
                and ((gh_ent.get("licence") or {}).get("inherited_from") or {}).get("sha256") == gh_show["sha256"],
-               "AQ31 two-hop inherit_parent propagation (show->tree->raw TSV) and relpath traversal refusal pass verify_inventory")
+               "AQ31 two-hop inherit_parent propagation (show->tree->raw TSV), catalogue_fields surfacing (fresh+cached), and relpath refusal pass")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
