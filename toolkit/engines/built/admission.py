@@ -1384,7 +1384,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             if zero_default_mids:
                 all_zm = {k: v for k, v in zero_default_mids.items() if not (ikind == "parameter" and k == iname)}
                 if all_zm:
-                    _add_ctx(all_zm, {}, best_pkg)
+                    for zm_pkg in _dedup_pkgs([best_pkg, *spec_pkgs, *all_single_active, *multi_active], limit=10):
+                        _add_ctx(all_zm, {}, zm_pkg)
 
             if not ctxs:
                 continue
@@ -1433,7 +1434,7 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                 else:
                     di_comps = {oc for oc, _ in input_to_comps.get((ikind, iname), [])}
                     matching = [p for p in spec_pkgs if di_comps and any(not _same_val(p.get(oc), absent_pkg.get(oc)) for oc in di_comps)]
-                    rpkgs = _dedup_pkgs([*matching[:2], *multi_active[:1], *spec_pkgs[:4], *all_single_active[:4], dict(absent_pkg)], limit=6)
+                    rpkgs = _dedup_pkgs([*matching[:4], *multi_active, *spec_pkgs, *all_single_active[:4], dict(absent_pkg)], limit=10)
                 st_idx = len(ru_cases)
                 for rpk in rpkgs:
                     for bi, ru in enumerate(ref_sample):
@@ -3006,6 +3007,60 @@ def _self_test() -> int:
        and r_slow_emu["status"] == "pass" and isinstance(r_vr_ok.get("perf"), dict) and r_vr_ok["perf"]["ok"],
        f"BE_A1_PERF slow closed_form fails direct cap and passes emulator cap, fast passes direct "
        f"(slow_ms={r_slow_dir.get('perf', {}).get('median_ms')}, fast_ms={r_vr_ok.get('perf', {}).get('median_ms')})")
+
+    # BE_A6_MULTIARM_ZERO_DEFAULT: a 2-arm component where arm 2 has a zero-default efficacy parameter (`eff_2=0.0`,
+    # range [0, 0.5]) plus an arm-2-only mechanism parameter (`mech_2`) passes A6 cleanly across active arms, while
+    # a genuinely unwired dead parameter still fails A6.
+    b_ma = {
+        "id": "ma_cf", "kind": "closed_form", "why": "test multi-arm zero-default A6 wake-up",
+        "mechanisms": ["arm 1 uses eff_1; arm 2 uses eff_2 * mech_2"],
+        "request": {
+            "components": {"arm": {"values": [0, 1, 2], "absent": 0}},
+            "unit_attributes": {"x": {"type": "continuous", "range": [0.1, 0.9], "meaning": "rate"}},
+            "attribute_binding": {"x": "required"},
+            "outputs": {"per_capita": ["cases"], "windows": {}, "cost_drivers": []},
+            "age_groups": ["g0"],
+            "parameters": [
+                {"name": "eff_1", "kind": "fitted", "value": 0.5, "units": "ratio", "lo": 0.1, "hi": 0.9, "source": "t"},
+                {"name": "eff_2", "kind": "fitted", "value": 0.0, "units": "ratio", "lo": 0.0, "hi": 0.5, "source": "t"},
+                {"name": "mech_2", "kind": "fixed", "value": 1.0, "units": "code", "lo": 0.5, "hi": 1.5, "source": "t"},
+            ],
+            "decision_inputs": {"arm": [{"kind": "parameter", "name": "eff_1", "why": "arm 1 effect"}]},
+            "trials": [],
+            "stochastic": False,
+        },
+    }
+    _ma_card = (
+        "name: built:ma_cf\nversion: '0.1'\nmechanisms: ['two arms']\n"
+        "components: {arm: [0, 1, 2]}\noutputs: {per_capita: [cases], windows: [], cost_drivers: []}\nage_groups: [g0]\n"
+    ).encode("utf-8")
+    _ma_py = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:ma_cf', version='0.1', mechanisms=['two arms'], "
+        "components={'arm': [0, 1, 2]}, unit_attributes={'x': 'rate'}, "
+        "outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [\n"
+        "            ParamSpec(name='eff_1', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t'),\n"
+        "            ParamSpec(name='eff_2', value=0.0, kind='fitted', units='ratio', lo=0.0, hi=0.5, source='t'),\n"
+        "            ParamSpec(name='mech_2', value=1.0, kind='fixed', units='code', lo=0.5, hi=1.5, source='t'),\n"
+        "        ]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        a = int(package.components.get('arm', 0))\n"
+        "        red = float(params['eff_1']) if a == 1 else (float(params['eff_2']) * float(params['mech_2']) if a == 2 else 0.0)\n"
+        "        v = max(0.0, float(unit.attributes['x']) * (1.0 - red))\n"
+        "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    c_ma = BADAPT.BuiltEngine.from_verified({"engine.py": _ma_py, "card.yaml": _ma_card}, b_ma, unsandboxed_ok=dev_un)
+    r_ma = check_a6(
+        c_ma, b_ma, {"options": {"engine_map": {"a1": {"arm": 1}, "a2": {"arm": 2}}, "packages": {"none": [], "p1": ["a1"], "p2": ["a2"]}}},
+        np.random.default_rng(7), n_bases=3, min_moving=2, th=load_thresholds(),
+    )
+    ok(r_ma["status"] == "pass",
+       f"BE_A6_MULTIARM_ZERO_DEFAULT wakes arm-2 mechanism param behind zero-default eff_2=0.0 ({r_ma.get('problems')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
