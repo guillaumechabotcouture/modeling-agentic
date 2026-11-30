@@ -210,6 +210,14 @@ def validate(spec: dict, unit_fields: set[str] | None = None) -> list[str]:
                 errs.append(f"cost_items.{iid}: per_outcome needs `outcome: <model output name>`")
             if it.get("population") is not None:
                 errs.append(f"cost_items.{iid}: per_outcome is charged on a model output, not a population")
+            if it.get("incremental") and pk:
+                pk_sets = set(pk.values())
+                for pname, cs in pk.items():
+                    if c in cs and (cs - {c}) not in pk_sets:
+                        errs.append(
+                            f"cost_items.{iid}: incremental per_outcome item requires a package equal to "
+                            f"{pname} without {c} (add that package to options.packages or set incremental: false)"
+                        )
         if basis in PER_UNIT and it.get("population") is not None:
             errs.append(f"cost_items.{iid}: {basis} is charged once per unit receiving {c}, not on a population; "
                         "drop `population`, or use per_person")
@@ -585,6 +593,10 @@ def _self_test_structure(ok, spec, units, po, treated) -> None:
         munf = cost_matrix(po, units, outcome=neg, floors=fl3, floor=False)
         ok(munf["u0"]["c1+c2"]["items"]["c2_per_case"] < 0.0 and fl3 == [],
            f"TC35 floor=False preserves negative incremental savings for cost-effectiveness ({munf['u0']['c1+c2']['items']['c2_per_case']})")
+        po_miss = dict(po, packages={"none": [], "c1+c2": ["c1", "c2"]})
+        errs_miss = validate(po_miss)
+        ok(any("without c2" in e for e in errs_miss),
+           f"TC36 incremental per_outcome missing package-without-component caught at spec validate ({errs_miss})")
     except Exception as e:   # noqa: BLE001
         ok(False, f"TC33 floored increments are reported: {e!r}")
 
