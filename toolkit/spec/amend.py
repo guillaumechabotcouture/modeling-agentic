@@ -254,6 +254,8 @@ def check_auto_amendment_policy(spec0: dict, spec1: dict, ops: list | None,
         if (p == "validation" or p.startswith("validation.")
                 or p == "engine.build.trials" or p.startswith("engine.build.trials.")
                 or p.startswith("engine.build.trials[")
+                or p == "engine.build.request.trials" or p.startswith("engine.build.request.trials.")
+                or p.startswith("engine.build.request.trials[")
                 or p == "analysis.decision_tests" or p.startswith("analysis.decision_tests.")
                 or p.startswith("analysis.decision_tests[")):
             probs.append(f"auto-amendment may not remove `{p}` (validation, trials, and decision tests are additive/corrective only)")
@@ -272,10 +274,18 @@ def check_auto_amendment_policy(spec0: dict, spec1: dict, ops: list | None,
                 probs.append("auto-amendment may not drop `calibration.targets.holdout_csv`")
     eb0 = (spec0.get("engine") or {}).get("build") if isinstance(spec0.get("engine"), dict) else None
     eb1 = (spec1.get("engine") or {}).get("build") if isinstance(spec1.get("engine"), dict) else None
-    if isinstance(eb0, dict) and isinstance(eb0.get("trials"), list):
-        tr0 = {str(t.get("id")): t for t in eb0["trials"] if isinstance(t, dict) and t.get("id") is not None}
-        tr1 = ({str(t.get("id")): t for t in (eb1.get("trials") or []) if isinstance(t, dict) and t.get("id") is not None}
-               if isinstance(eb1, dict) and isinstance(eb1.get("trials"), list) else {})
+    def _trials_of(eb):
+        if not isinstance(eb, dict):
+            return []
+        if isinstance(eb.get("trials"), list):
+            return eb["trials"]
+        req = eb.get("request")
+        return req["trials"] if isinstance(req, dict) and isinstance(req.get("trials"), list) else []
+
+    tr0_list = _trials_of(eb0)
+    if tr0_list:
+        tr0 = {str(t.get("id")): t for t in tr0_list if isinstance(t, dict) and t.get("id") is not None}
+        tr1 = {str(t.get("id")): t for t in _trials_of(eb1) if isinstance(t, dict) and t.get("id") is not None}
         for tid, old_t in tr0.items():
             if tid not in tr1:
                 probs.append(f"auto-amendment may not drop existing trial benchmark `{tid}`")
@@ -295,11 +305,14 @@ def check_auto_amendment_policy(spec0: dict, spec1: dict, ops: list | None,
             probs.append(f"auto-amendment may not drop existing option package(s): {dropped}")
     ce0 = spec0.get("cost_effectiveness") if isinstance(spec0.get("cost_effectiveness"), dict) else {}
     ce1 = spec1.get("cost_effectiveness") if isinstance(spec1.get("cost_effectiveness"), dict) else {}
-    if isinstance(ce0.get("comparators"), list):
-        c1_set = set(ce1.get("comparators") or []) if isinstance(ce1.get("comparators"), list) else set()
-        dropped_c = [c for c in ce0["comparators"] if c not in c1_set]
-        if dropped_c:
-            probs.append(f"auto-amendment may not drop existing cost_effectiveness comparator(s): {dropped_c}")
+    for _ckey in ("comparators", "strategies"):
+        if isinstance(ce0.get(_ckey), list):
+            c1_set = set(ce1.get(_ckey) or []) if isinstance(ce1.get(_ckey), list) else set()
+            dropped_c = [c for c in ce0[_ckey] if c not in c1_set]
+            if dropped_c:
+                probs.append(f"auto-amendment may not drop existing cost_effectiveness {_ckey}: {dropped_c}")
+    if ce0.get("reference") and ce1.get("reference") != ce0.get("reference"):
+        probs.append(f"auto-amendment may not alter cost_effectiveness.reference ({ce0['reference']} -> {ce1.get('reference')})")
     return probs
 
 
@@ -923,6 +936,11 @@ def dry_run_amend(
         return {"ok": False, "problems": [f"patch error: {type(e).__name__}: {e}"], "changes": []}
 
     problems: list[str] = []
+    if p.get("motivated_by") is not None:
+        try:
+            motivation(parent, p, None)
+        except AmendError as e:
+            problems.append(str(e))
     if auto_policy:
         problems.extend(check_auto_amendment_policy(spec0, spec1, p.get("spec") or [],
                                                     allow_cal_downgrade=allow_cal_downgrade))

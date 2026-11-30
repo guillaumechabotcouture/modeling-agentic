@@ -72,37 +72,27 @@ _SETTINGS_TOKENS = (
     "emulator.points",
     "emulator.seed",
     "analysis.workers",
-    "psa draws",
-    "monte carlo draws",
-    "emulator points",
-    "sobol points",
 )
 
 
 def is_settings_fixable(f) -> bool:
     """True only when a finding can genuinely be resolved inside `analysis_settings.yaml` (the 5 computational
-    leaves: draws/seeds/emulator points/workers) or a non-engine helper under `models/ext/`."""
+    leaves: draws/seeds/emulator points/workers)."""
     g = f.get if isinstance(f, dict) else (lambda k, _f=f: getattr(_f, k, None))
     kind = str(g("kind") or "").strip().lower()
     if kind in _SETTINGS_KINDS:
         return True
     blob = " ".join(str(g(k) or "") for k in ("claim", "fix_requires")).lower()
-    if any(tok in blob for tok in _SETTINGS_TOKENS):
-        return True
-    dw = g("done_when")
-    if isinstance(dw, list) and dw:
-        files = [str(c.get("file") or "").strip().lower() for c in dw if isinstance(c, dict) and c.get("file")]
-        if files and all(in_edit_scope(fp) for fp in files):
-            return True
-    return False
+    return any(tok in blob for tok in _SETTINGS_TOKENS)
 
 
 def deterministic_triage(packet: dict, *, engine_repairs_left: bool = False) -> tuple[dict, list[str]]:
     """Deterministic 4-way gate triage replacing LLM `plan_fixes` on live runs (PR 1):
-      1. Built-engine `target_stage == 'ENGINE'` defect (with repair left) -> direct `ENGINE_BUILD` rethink.
+      1. Built-engine `target_stage == 'ENGINE'` defect (with repair left) -> direct `ENGINE_BUILD` rethink
+         (preserving any concurrent non-engine blocking findings as owner amendments).
       2. Genuinely `analysis_settings.yaml`-fixable blocking findings -> 1 grouped `fix` task (no planner LLM).
-      3. Non-settings structural/spec/harness findings -> routed directly to `owner_amendments` so the machine
-         triggers `OWNER_DECISION` / monotonic ratchet instead of running futile `default_plan` fix loops.
+      3. Non-settings structural/spec/harness findings -> routed directly to `owner_amendments` (and never
+         dropping settings tasks in mixed rounds).
     Returns `(plan_dict, extra_owner_amendment_ids)`.
     """
     blocking = [
@@ -118,6 +108,7 @@ def deterministic_triage(packet: dict, *, engine_repairs_left: bool = False) -> 
             if f.get("target_stage") == "ENGINE" or f.get("owner_state") == "ENGINE_BUILD"
         ]
         if eng_ids:
+            non_eng_ids = [f["id"] for f in blocking if f["id"] not in set(eng_ids)]
             return {
                 "tasks": [{
                     "id": "T1",
@@ -129,30 +120,26 @@ def deterministic_triage(packet: dict, *, engine_repairs_left: bool = False) -> 
                 }],
                 "deferred": [],
                 "by": "deterministic_triage",
-            }, []
+            }, non_eng_ids
 
     settings_rows = [f for f in blocking if is_settings_fixable(f)]
     non_settings_ids = [f["id"] for f in blocking if not is_settings_fixable(f)]
-    if settings_rows and not non_settings_ids:
+    tasks: list[dict] = []
+    if settings_rows:
         briefs = "; ".join(f"{f['id']}: {f.get('label') or FL.short_label(f['claim'])}" for f in settings_rows)
-        return {
-            "tasks": [{
-                "id": "T1",
-                "findings": [f["id"] for f in settings_rows],
-                "action": "fix",
-                "owner_state": "ANALYZE",
-                "brief": f"Adjust computational settings in analysis_settings.yaml for {briefs}"[:500],
-                "files": ["analysis_settings.yaml"],
-            }],
-            "deferred": [],
-            "by": "deterministic_triage",
-        }, []
-
-    # Any non-settings blocking finding cannot be edited inside FIX_EDITABLE; route to OWNER_DECISION/ratchet.
-    return {"tasks": [], "deferred": [], "by": "deterministic_triage"}, non_settings_ids
+        tasks.append({
+            "id": "T1",
+            "findings": [f["id"] for f in settings_rows],
+            "action": "fix",
+            "owner_state": "ANALYZE",
+            "brief": f"Adjust computational settings in analysis_settings.yaml for {briefs}"[:500],
+            "files": ["analysis_settings.yaml"],
+        })
+    return {"tasks": tasks, "deferred": [], "by": "deterministic_triage"}, non_settings_ids
 # Files the harness writes; never counted as an agent's change.
 _HARNESS_OWNED = ("findings.jsonl", IMPACT, "budget_ledger.json", "_task_input.json", "_task_output.json", "run_state.json", "trace.jsonl", "validator_history.jsonl",
                   "done_when_registry.json", "open_problems.md", "open_problems.json", "final_gate.json",
+                  "data_forensics.json", "model_bundle/",
                   "gate_r", "fix_plan_r", "fix_progress_r", "models/pipeline_state.json", "models/pipeline_report.json",
                   "analysis/", "engine_build/", "models/ext/engine_")
 
@@ -341,7 +328,7 @@ def validate_plan(plan, packet: dict) -> list[str]:
             elif t.get("action") == "decision_test" and not by_id[fid]["scope_declarable"]:
                 errs.append(f"{tid}: {fid} is not scope-declarable; it needs a fix, not a decision test")
             used.add(fid)
-        if len(fids) > 1 and not (isinstance(t.get("files"), list) and t["files"]):
+        if t.get("action") != "rethink" and len(fids) > 1 and not (isinstance(t.get("files"), list) and t["files"]):
             errs.append(f"{tid}: groups {len(fids)} findings, so it must name the files they share")
         if t.get("action") == "rethink" and t.get("owner_state") not in RETHINK_STATES:
             errs.append(f"{tid}: a rethink names owner_state SPEC or ENGINE_CHOICE (or ENGINE_BUILD for a built engine)")

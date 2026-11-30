@@ -1460,6 +1460,8 @@ class Machine(EngineBuildMixin):
                         "_allowance_usd": per_allow,
                         "_readback_usd": per_rb,
                     }
+                    if acq_notes:
+                        bpkt["follow_up_notes"] = acq_notes
                     self.st.journal[bkey] = {
                         "task": "acquire", "branch": br["id"], "status": "started", "started": _now(),
                         "allowance_usd": per_allow, "writeup": False, "build_budget": False,
@@ -2587,6 +2589,24 @@ class Machine(EngineBuildMixin):
         import pipeline as P
         errs = self.backend.validate(os.path.join(self.run_dir, AB.SPEC_FILE))
         if errs:
+            # Post-build prior coupling (e.g. a non-decision_input prior numerically coupled into baseline
+            # calibration targets): route through SPEC rethink/amendment (preserving the admitted engine!)
+            # instead of discarding the run fatally.
+            prior_coupled = [e for e in errs if "does not condition on prior draws" in str(e)]
+            if prior_coupled and len(prior_coupled) == len(errs) and not conflicts_policy_stop(self.run_dir):
+                n = int(self.st.tries.get(CALIBRATION_REFUSED, 0) or 0)
+                if n < MAX_CALIBRATION_REFUSALS:
+                    self.st.tries[CALIBRATION_REFUSED] = n + 1
+                    reason = "; ".join(str(e) for e in prior_coupled)[:400]
+                    record_calibration_refusal(
+                        self.run_dir,
+                        {"code": "prior_calibration_coupled", "reason": reason, "at_bound": []},
+                        self.st.round,
+                    )
+                    return self._rethink(
+                        "SPEC",
+                        f"post-build prior coupling ({n + 1}/{MAX_CALIBRATION_REFUSALS}): {reason}"[:300],
+                    )
             return self._go("FINAL", f"spec invalid for the engine: {'; '.join(errs)[:200]}", "run_failed")
         err = self._write_pipeline()
         if err:

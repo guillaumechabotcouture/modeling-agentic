@@ -1155,6 +1155,18 @@ def _load_blinding_config(
     return cfg_cutoff, cfg_excl
 
 
+PAGE_LIMIT_KEYS = ("$limit", "limit", "$top", "per_page", "perpage", "rows", "size")
+
+
+def _prioritize_catalogue_vals(vals: set[str] | list[str], limit: int = 60) -> list[str]:
+    """Order catalogue paths/codes so tabular & archive files surface ahead of repo dotfiles/docs when capped."""
+    _DATA_EXTS = (".csv", ".tsv", ".tab", ".json", ".zip", ".xlsx")
+    def _rank(v: str) -> tuple[int, str]:
+        vl = v.lower()
+        return (0 if vl.endswith(_DATA_EXTS) else 1, v)
+    return sorted(set(vals), key=_rank)[:limit]
+
+
 def _check_blinding_params(params: Mapping[str, str], exclude_ids: set[str]) -> str | None:
     if not exclude_ids:
         return None
@@ -1165,6 +1177,9 @@ def _check_blinding_params(params: Mapping[str, str], exclude_ids: set[str]) -> 
         for tok in re.split(r"[,;\s]+", low):
             if tok and tok in exclude_ids:
                 return f"parameter {pname} contains excluded identifier {tok!r}"
+        for ex in exclude_ids:
+            if len(ex) >= 4 and ex in low:
+                return f"parameter {pname} references excluded identifier {ex!r}"
     return None
 
 
@@ -1174,14 +1189,23 @@ def _check_blinding_payload(
     *,
     cutoff_date: str | None = None,
     exclude_ids: set[str] | None = None,
+    raw_bytes: bytes | None = None,
 ) -> tuple[str | None, str | None]:
-    """Deterministic blinding & temporal-cutoff check on parsed JSON/XML records at promotion time."""
+    """Deterministic blinding & temporal-cutoff check on JSON, XML, CSV/TSV, and ZIP payloads."""
     if not cutoff_date and not exclude_ids:
         return None, None
     excl = exclude_ids or set()
     ct = content_type.split(";")[0].strip().lower()
     found_ids: set[str] = set()
     found_dates: list[str] = []
+
+    def _scan_text_date(s: str) -> None:
+        s = s.strip()
+        m_full = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+        if m_full:
+            found_dates.append(m_full.group(1))
+        elif re.fullmatch(r"(19|20)\d{2}", s):
+            found_dates.append(s)
 
     if ct == "application/json":
         def _walk_json(node):
@@ -1193,12 +1217,7 @@ def _check_blinding_payload(
                             found_ids.add(str(v).strip().lower())
                     if kl in ("publication_date", "published_at", "pubyear", "created", "date", "studyfirstpostdate", "resultsfirstpostdate"):
                         if isinstance(v, (str, int)) and not isinstance(v, bool):
-                            s = str(v).strip()
-                            m_full = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
-                            if m_full:
-                                found_dates.append(m_full.group(1))
-                            elif re.fullmatch(r"(19|20)\d{2}", s):
-                                found_dates.append(s)
+                            _scan_text_date(str(v))
                     if isinstance(v, (Mapping, list)):
                         _walk_json(v)
             elif isinstance(node, list):
@@ -1215,6 +1234,35 @@ def _check_blinding_payload(
                 found_ids.add(txt.lower())
             elif tag == "year" and re.fullmatch(r"(19|20)\d{2}", txt):
                 found_dates.append(txt)
+    elif ct in ("text/csv", "text/tab-separated-values") and isinstance(parsed, tuple) and len(parsed) == 2:
+        hdr, rows = parsed
+        id_cols = {
+            idx for idx, h in enumerate(hdr or ())
+            if str(h or "").strip().lower() in ("id", "pmid", "pmcid", "doi", "nctid", "record_id", "study_id")
+        }
+        date_cols = {
+            idx for idx, h in enumerate(hdr or ())
+            if str(h or "").strip().lower() in ("date", "publication_date", "published_at", "pubyear", "year")
+        }
+        for row in (rows or ())[:5000]:
+            for idx in id_cols:
+                if idx < len(row) and str(row[idx]).strip():
+                    found_ids.add(str(row[idx]).strip().lower())
+            for idx in date_cols:
+                if idx < len(row) and str(row[idx]).strip():
+                    _scan_text_date(str(row[idx]))
+    elif ct == "application/zip" and raw_bytes is not None:
+        ok_z, z_members, _ = inspect_zip_safe(raw_bytes)
+        if ok_z:
+            for mem in z_members[:10]:
+                m_ct = str(mem.get("content_type") or "")
+                m_raw = mem.get("raw")
+                if isinstance(m_raw, bytes) and m_ct in ("application/json", "text/csv", "text/tab-separated-values", "application/xml", "text/xml"):
+                    ok_mp, m_parsed, _ = validate_and_parse(m_raw, m_ct)
+                    if ok_mp:
+                        mc, me = _check_blinding_payload(m_parsed, m_ct, cutoff_date=cutoff_date, exclude_ids=exclude_ids)
+                        if mc is not None:
+                            return mc, me
 
     if excl:
         hit = sorted(found_ids & excl)
@@ -1622,29 +1670,43 @@ class Fetcher:
             raise FetchRefused("fetch_licence_refused", f"{src_id}.{ep_name}: inherit_parent endpoint has no parent_catalogue")
         cat_parents = (self.record.get("catalogue_parents") or {}).get(str(pcat)) or {}
         chosen_att: dict | None = None
+        mismatch_err: str | None = None
         for pname, pspec in schema.items():
             if pspec.get("from_catalogue") == pcat and pname in clean_params:
-                att = cat_parents.get(clean_params[pname])
-                if isinstance(att, Mapping):
-                    chosen_att = dict(att)
+                raw_att = cat_parents.get(clean_params[pname])
+                cands = (
+                    [dict(a) for a in raw_att if isinstance(a, Mapping)]
+                    if isinstance(raw_att, list)
+                    else ([dict(raw_att)] if isinstance(raw_att, Mapping) else [])
+                )
+                for att in cands:
+                    pparams = att.get("parent_params") if isinstance(att.get("parent_params"), Mapping) else {}
+                    bad_k = next(
+                        ((pk, pv) for pk, pv in pparams.items() if pk in clean_params and str(clean_params[pk]) != str(pv)),
+                        None,
+                    )
+                    if bad_k is None:
+                        chosen_att = att
+                        break
+                    mismatch_err = (
+                        f"{src_id}.{ep_name}: parameter {bad_k[0]}={clean_params[bad_k[0]]!r} "
+                        f"does not match licence-verified parent {bad_k[0]}={bad_k[1]!r}"
+                    )
+                if chosen_att is not None:
                     break
         if not chosen_att:
+            if mismatch_err:
+                raise FetchRefused("fetch_licence_refused", mismatch_err)
             raise FetchRefused(
                 "fetch_licence_refused",
                 f"{src_id}.{ep_name}: no verified parent licence attestation in {pcat} (fetch and licence-verify parent record first)",
             )
-        # Prevent cross-record licence spoofing (e.g., record_id from an unlicenced record paired with filename from a CC-BY record)
-        pparams = chosen_att.get("parent_params") if isinstance(chosen_att.get("parent_params"), Mapping) else {}
-        for pk, pv in pparams.items():
-            if pk in clean_params and str(clean_params[pk]) != str(pv):
-                raise FetchRefused(
-                    "fetch_licence_refused",
-                    f"{src_id}.{ep_name}: parameter {pk}={clean_params[pk]!r} does not match licence-verified parent {pk}={pv!r}",
-                )
         pfid = str(chosen_att.get("parent_fetch_id") or "")
         pfrec = (self.record.get("fetches") or {}).get(pfid)
         if not isinstance(pfrec, Mapping) or pfrec.get("status") != "ok" or pfrec.get("sha256") != chosen_att.get("parent_sha256"):
             raise FetchRefused("fetch_licence_refused", f"{src_id}.{ep_name}: parent fetch {pfid[:12]} missing or hash mismatch")
+        if chosen_att.get("blinding_ok") is False or pfrec.get("blinding_ok") is False:
+            raise FetchRefused("acquire_blinded", f"{src_id}.{ep_name}: parent fetch {pfid[:12]} failed blinding check")
         return chosen_att
 
     def _build_url(self, ep: Mapping, clean_params: Mapping[str, str]) -> tuple[str, str, int, str]:
@@ -1769,6 +1831,21 @@ class Fetcher:
                         try:
                             raw_old, _ = SIO.read_nofollow(self.run_dir, cand)
                             if hashlib.sha256(raw_old).hexdigest() == prev["sha256"]:
+                                if self.cutoff_date or self.exclude_ids:
+                                    ct_old = str(prev.get("effective_content_type") or prev.get("content_type") or "").split(";")[0].strip().lower()
+                                    ok_op, p_old, _ = validate_and_parse(raw_old, ct_old) if ct_old != "application/zip" else (True, None, None)
+                                    if ok_op:
+                                        bc_c, be_c = _check_blinding_payload(
+                                            p_old, ct_old, cutoff_date=self.cutoff_date, exclude_ids=self.exclude_ids, raw_bytes=raw_old,
+                                        )
+                                        if bc_c is not None:
+                                            raise FetchRefused(bc_c, be_c or "cached response failed blinding check")
+                                z_prev = prev.get("zip_members")
+                                preview_old = (
+                                    json.dumps({"zip_members": z_prev}, indent=1)
+                                    if z_prev is not None
+                                    else sanitize_preview(raw_old)
+                                )
                                 return {
                                     "fetch_id": digest,
                                     "short_id": sid,
@@ -1777,9 +1854,18 @@ class Fetcher:
                                     "bytes": prev["bytes"],
                                     "sha256": prev["sha256"],
                                     "content_type": prev["content_type"],
+                                    **({"effective_content_type": prev["effective_content_type"]} if prev.get("effective_content_type") else {}),
+                                    **({"licence_ok": prev["licence_ok"]} if prev.get("licence_ok") is not None else {}),
+                                    **({"licence_error": prev["licence_error"]} if prev.get("licence_error") else {}),
+                                    **({"zip_members": z_prev} if z_prev is not None else {}),
                                     **({"catalogue_codes": prev["catalogue_codes"]} if prev.get("catalogue_codes") else {}),
                                     **({"catalogue_fields": prev["catalogue_fields"]} if prev.get("catalogue_fields") else {}),
-                                    "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{sanitize_preview(raw_old)}\n</fetched>",
+                                    **({"row_count": prev["row_count"]} if prev.get("row_count") is not None else {}),
+                                    **({"truncated_hint": True, "truncation_note": (
+                                        f"returned exactly {prev['row_count']} rows matching the page limit — narrow with server-side filters "
+                                        "($where/$select/$order/$filter) or paginate ($offset/$skip) before keeping"
+                                    )} if prev.get("truncated_hint") else {}),
+                                    "preview": f"<fetched source={source_id} short_id={sid} id={digest}>\n{preview_old}\n</fetched>",
                                 }
                         except FileNotFoundError:
                             continue
@@ -1915,11 +2001,28 @@ class Fetcher:
         need_raw = bool(
             cat_field or cat_fields
             or (eff_redist == "per_record")
+            or bool(self.cutoff_date or self.exclude_ids)
             or ((ct_base in TABULAR_TYPES or ct_base == "application/zip" or ep.get("infer_tabular_from_ext")) and total <= 25 * 1024 * 1024)
         )
-        if need_raw:
+        if need_raw and total <= 25 * 1024 * 1024:
             raw_q, _ = SIO.read_nofollow(self.run_dir, q_rel)
         eff_ct = resolve_effective_content_type(raw_q, ct_hdr, ep, url=cur_url, params=clean_params) if raw_q is not None else None
+        # Enforce blinding BEFORE licence/catalogue registration or returning any preview (Codex P1 #2, Claude P1-8)
+        if raw_q is not None and (self.cutoff_date or self.exclude_ids):
+            ct_b = (eff_ct or ct_base).split(";")[0].strip().lower()
+            ok_bp, parsed_bp, _ = validate_and_parse(raw_q, ct_b) if ct_b != "application/zip" else (True, None, None)
+            if ok_bp:
+                b_code, b_err = _check_blinding_payload(
+                    parsed_bp, ct_b, cutoff_date=self.cutoff_date, exclude_ids=self.exclude_ids, raw_bytes=raw_q,
+                )
+                if b_code is not None:
+                    with _record_lock(self.run_dir):
+                        self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
+                        self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
+                            status=b_code, blinding_ok=False, error=b_err, sha256=sha_hex, bytes=total,
+                        )
+                        _save_record(self.run_dir, self.record)
+                    raise FetchRefused(b_code, b_err or "payload failed blinding check")
         licence_ok: bool | None = None
         licence_error: str | None = None
         att_to_prop: dict | None = None
@@ -1940,6 +2043,7 @@ class Fetcher:
                         "parent_endpoint": endpoint,
                         "parent_params": dict(clean_params),
                         "record_licences": list(rec_lics),
+                        "blinding_ok": True,
                     }
                 else:
                     licence_error = lerr
@@ -1969,15 +2073,17 @@ class Fetcher:
                     for m in z_members
                 ]
 
-        # Lightweight tabular row count & API pagination truncation hint so agents filter/paginate early
+        # Logical tabular row count & API pagination truncation hint so agents filter/paginate early
         row_count: int | None = None
         truncated_hint = False
         ct_tab = eff_ct or ct_base
         if raw_q is not None and ct_tab in TABULAR_TYPES and total <= 10 * 1024 * 1024:
             try:
                 if ct_tab in ("text/csv", "text/tab-separated-values"):
-                    lines = [ln for ln in raw_q.decode("utf-8-sig", errors="replace").splitlines() if ln.strip()]
-                    row_count = max(0, len(lines) - 1)
+                    delim = "\t" if ct_tab == "text/tab-separated-values" else ","
+                    rdr = csv.reader(io.StringIO(raw_q.decode("utf-8-sig", errors="replace")), delimiter=delim)
+                    next(rdr, None)  # header
+                    row_count = sum(1 for r in rdr if any(str(c).strip() for c in r))
                 elif ct_tab == "application/json":
                     p_obj = json.loads(raw_q.decode("utf-8-sig"))
                     if isinstance(p_obj, list):
@@ -1992,7 +2098,7 @@ class Fetcher:
                                     row_count = len(p_obj[lk])
                                     break
                 lim_req = None
-                for lkey in ("$limit", "limit", "$top", "per_page", "perpage", "rows", "size"):
+                for lkey in PAGE_LIMIT_KEYS:
                     if lkey in clean_params and str(clean_params[lkey]).isdigit():
                         lim_req = int(clean_params[lkey])
                         break
@@ -2003,6 +2109,17 @@ class Fetcher:
                         truncated_hint = True
             except Exception:  # noqa: BLE001 -- advisory hint only
                 row_count = None
+
+        def _append_parent_att(pmap_d: dict, code_k: str, att_d: dict) -> None:
+            cur = pmap_d.get(code_k)
+            lst = list(cur) if isinstance(cur, list) else ([cur] if isinstance(cur, Mapping) else [])
+            pfid_new = att_d.get("parent_fetch_id")
+            if not any(isinstance(x, Mapping) and x.get("parent_fetch_id") == pfid_new for x in lst):
+                lst.append(dict(att_d))
+            pmap_d[code_k] = lst
+
+        codes_surfaced = _prioritize_catalogue_vals(codes, 60) if codes else []
+        fields_surfaced = {k: _prioritize_catalogue_vals(v, 60) for k, v in field_codes.items()} if field_codes else {}
         with _record_lock(self.run_dir):
             self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
             rec_entry = self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id})
@@ -2015,7 +2132,15 @@ class Fetcher:
                 content_type=ct_hdr,
                 http={"status": 200, "etag": etag, "last_modified": last_mod},
                 quarantine_rel=q_rel,
+                blinding_ok=True,
+                truncated_hint=bool(truncated_hint),
             )
+            if eff_ct and eff_ct != ct_base:
+                rec_entry["effective_content_type"] = eff_ct
+            if row_count is not None:
+                rec_entry["row_count"] = int(row_count)
+            if zip_members_preview is not None:
+                rec_entry["zip_members"] = list(zip_members_preview)
             if parent_att:
                 rec_entry["parent_licence_attestation"] = dict(parent_att)
             if licence_ok is not None:
@@ -2028,13 +2153,13 @@ class Fetcher:
                 cat_key = f"{source_id}:{endpoint}"
                 existing = set(cat_codes_store.get(cat_key) or [])
                 cat_codes_store[cat_key] = sorted(existing | codes)
-                rec_entry["catalogue_codes"] = sorted(codes)[:60]
+                rec_entry["catalogue_codes"] = codes_surfaced
                 if att_to_prop:
                     pmap = cat_parents_store.setdefault(cat_key, {})
                     for c in codes:
-                        pmap[c] = dict(att_to_prop)
-            if field_codes:
-                rec_entry["catalogue_fields"] = {alias: sorted(vals)[:60] for alias, vals in field_codes.items()}
+                        _append_parent_att(pmap, c, att_to_prop)
+            if fields_surfaced:
+                rec_entry["catalogue_fields"] = fields_surfaced
             for alias, vals in field_codes.items():
                 akey = f"{source_id}:{endpoint}:{alias}"
                 existing_a = set(cat_codes_store.get(akey) or [])
@@ -2042,7 +2167,7 @@ class Fetcher:
                 if att_to_prop:
                     pmap_a = cat_parents_store.setdefault(akey, {})
                     for v in vals:
-                        pmap_a[v] = dict(att_to_prop)
+                        _append_parent_att(pmap_a, v, att_to_prop)
             _save_record(self.run_dir, self.record)
         preview_body = (
             json.dumps({"zip_members": zip_members_preview}, indent=1)
@@ -2061,8 +2186,8 @@ class Fetcher:
             **({"licence_ok": licence_ok} if licence_ok is not None else {}),
             **({"licence_error": licence_error} if licence_error else {}),
             **({"zip_members": zip_members_preview} if zip_members_preview is not None else {}),
-            **({"catalogue_codes": sorted(codes)[:60]} if codes else {}),
-            **({"catalogue_fields": {k: sorted(v)[:60] for k, v in field_codes.items()}} if field_codes else {}),
+            **({"catalogue_codes": codes_surfaced} if codes_surfaced else {}),
+            **({"catalogue_fields": fields_surfaced} if fields_surfaced else {}),
             **({"row_count": row_count} if row_count is not None else {}),
             **({"truncated_hint": True, "truncation_note": (
                 f"returned exactly {row_count} rows matching the page limit — narrow with server-side filters "
@@ -2635,7 +2760,7 @@ def read_manifest(run_dir: str) -> tuple[dict | None, bytes | None]:
 
 
 def allowlisted_hosts(allowlist_path: str = DEFAULT_ALLOWLIST) -> set[str]:
-    """All lowercase hostnames declared by enabled endpoints in `acquire_sources.yaml`."""
+    """All lowercase primary endpoint hostnames declared in `acquire_sources.yaml` (excludes redirect CDN hosts)."""
     try:
         doc, _ = load_allowlist(allowlist_path)
     except AllowlistError:
@@ -2646,6 +2771,18 @@ def allowlisted_hosts(allowlist_path: str = DEFAULT_ALLOWLIST) -> set[str]:
             h = str(ep.get("host") or "").strip().lower()
             if h:
                 hosts.add(h)
+    return hosts
+
+
+def redirect_hosts(allowlist_path: str = DEFAULT_ALLOWLIST) -> set[str]:
+    """All lowercase allowed redirect-target hostnames declared in `acquire_sources.yaml`."""
+    try:
+        doc, _ = load_allowlist(allowlist_path)
+    except AllowlistError:
+        return set()
+    hosts: set[str] = set()
+    for s in doc.get("sources") or ():
+        for ep in (s.get("endpoints") or {}).values():
             for rh in (ep.get("allowed_redirect_hosts") or ()):
                 rhs = str(rh or "").strip().lower()
                 if rhs:
@@ -3788,20 +3925,30 @@ def _self_test() -> int:
                and "SHOULD_NOT_APPEAR" not in json.dumps(ckan_view),
                "AQ28 BOM/blank-line CSV, CKAN result.records, and coded ISO date min/max work with zero prose leakage")
 
-            # AQ29: deterministic cutoff_date and exclude_ids blinding guard
+            # AQ29: deterministic cutoff_date and exclude_ids blinding guard (pre-preview at fetch + CSV/tabular + promote)
             excl_param_refused = False
             try:
                 Fp2.fetch("svc_blind", "get", {"slug": "blocked_id"})
             except FetchRefused as e:
                 excl_param_refused = e.code == "fetch_blinded"
-            f_post = Fp2.fetch("svc_blind", "get", {"slug": "post"})
-            f_excl = Fp2.fetch("svc_blind", "get", {"slug": "excl"})
-            p29 = promote(run_p2, [f_post["fetch_id"], f_excl["fetch_id"]], allowlist_path=al2_path,
-                          cutoff_date="2024-12-31", exclude_ids=["99998888"])
-            rej29 = {r["fetch_id"]: r["code"] for r in p29["rejected"]}
-            ok(excl_param_refused and rej29.get(f_post["fetch_id"]) == "acquire_post_cutoff"
-               and rej29.get(f_excl["fetch_id"]) == "acquire_blinded",
-               f"AQ29 deterministic cutoff_date & exclude_ids guard blocks fetch & promote ({rej29})")
+            post_fetch_refused = False
+            try:
+                Fp2.fetch("svc_blind", "get", {"slug": "post"})
+            except FetchRefused as e:
+                post_fetch_refused = e.code == "acquire_post_cutoff"
+            excl_fetch_refused = False
+            try:
+                Fp2.fetch("svc_blind", "get", {"slug": "excl"})
+            except FetchRefused as e:
+                excl_fetch_refused = e.code == "acquire_blinded"
+            csv_b1, _ = _check_blinding_payload((["id", "date"], [["99998888", "2023-01-01"]]), "text/csv",
+                                                cutoff_date="2024-12-31", exclude_ids={"99998888"})
+            csv_b2, _ = _check_blinding_payload((["id", "date"], [["ok_1", "2025-05-01"]]), "text/csv",
+                                                cutoff_date="2024-12-31", exclude_ids={"99998888"})
+            ok(excl_param_refused and post_fetch_refused and excl_fetch_refused
+               and csv_b1 == "acquire_blinded" and csv_b2 == "acquire_post_cutoff",
+               f"AQ29 deterministic cutoff_date & exclude_ids guard blocks pre-preview fetch & CSV payloads "
+               f"(param={excl_param_refused}, post={post_fetch_refused}, excl={excl_fetch_refused}, csv={csv_b1}/{csv_b2})")
 
             # AQ30: shipped allowlist validates who_gho $filter/$skip, hdx resource_download, zenodo, github_open_data & redirect hosts
             who_cat_ep = shipped["_by_id"]["who_gho"]["endpoints"]["indicator_catalogue"]
@@ -3819,11 +3966,13 @@ def _self_test() -> int:
             except FetchRefused:
                 who_bad_refused = True
             ahosts = allowlisted_hosts(DEFAULT_ALLOWLIST)
+            rhosts = redirect_hosts(DEFAULT_ALLOWLIST)
             ok(who_clean.get("$skip") == "100" and who_bad_refused
                and "zenodo" in shipped["_by_id"] and "github_open_data" in shipped["_by_id"]
                and "resource_download" in shipped["_by_id"]["hdx_open_data"]["endpoints"]
-               and "objects.githubusercontent.com" in ahosts and "cdn.zenodo.org" in ahosts,
-               "AQ30 shipped allowlist validates who_gho $filter/$skip, hdx resource_download, zenodo, github_open_data, and redirect hosts")
+               and "s3.amazonaws.com" not in ahosts and "objects.githubusercontent.com" not in ahosts
+               and "objects.githubusercontent.com" in rhosts and "cdn.zenodo.org" in rhosts,
+               "AQ30 shipped allowlist validates who_gho $filter/$skip, hdx resource_download, zenodo, github_open_data, and separate redirect hosts")
 
             # AQ31: two-hop github_open_data attestation propagation (show -> tree -> raw_file) and relpath traversal refusal
             Fp2.search("svc_gh", "search", {"q": "open-data"})

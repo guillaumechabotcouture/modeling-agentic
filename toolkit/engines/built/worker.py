@@ -758,6 +758,7 @@ def _make_balance_analyzer(state_vars: Mapping):
             super().__init__(name="_harness_balance")
             self._sv = dict(sv)
             self.steps: list[dict[str, float]] = []
+            self.times: list[float | None] = []
             self.min_elem: float | None = None
 
         def _resolve_module(self, mod_name: str):
@@ -809,12 +810,32 @@ def _make_balance_analyzer(state_vars: Mapping):
                     row[str(sname)] = float(np.sum(arr))
             return row
 
+        def _now_float(self) -> float | None:
+            try:
+                t_obj = getattr(self.sim, "t", None)
+                now = getattr(t_obj, "now", None)
+                if callable(now):
+                    return float(now("year"))
+                if now is not None:
+                    return float(now)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                now2 = getattr(self.sim, "now", None)
+                if now2 is not None:
+                    return float(now2)
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
         def init_post(self):
             super().init_post()
             self.steps.append(self._snap())
+            self.times.append(self._now_float())
 
         def step(self):
             self.steps.append(self._snap())
+            self.times.append(self._now_float())
 
     return _BalanceAnalyzer(state_vars)
 
@@ -887,6 +908,18 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
             max_rel_drift = None
             if totals and totals[0] and math.isfinite(totals[0]):
                 max_rel_drift = max(abs(t - totals[0]) / max(abs(totals[0]), 1e-12) for t in totals)
+            win_start_s: dict[str, float] | None = None
+            win_stop_s: dict[str, float] | None = None
+            win_start_tot: float | None = None
+            if an.steps and len(an.times) == len(an.steps):
+                valid_t = [(idx_t, tv) for idx_t, tv in enumerate(an.times) if tv is not None and math.isfinite(tv)]
+                if valid_t:
+                    w0, w1 = float(hor.window[0]), float(hor.window[1])
+                    i0 = min(valid_t, key=lambda p: abs(p[1] - w0))[0]
+                    i1 = min(valid_t, key=lambda p: abs(p[1] - w1))[0]
+                    win_start_s = dict(an.steps[i0])
+                    win_stop_s = dict(an.steps[i1])
+                    win_start_tot = totals[i0] if i0 < len(totals) else None
             balance_info = {
                 "n_steps": len(an.steps),
                 "initial_total": totals[0] if totals else None,
@@ -895,6 +928,9 @@ def _run_one(model, kind: str, params_in: dict, unit_d: dict, pkg_d: dict, hor_d
                 "min_state": min_elem,
                 "initial_states": dict(an.steps[0]) if an.steps else {},
                 "final_states": dict(an.steps[-1]) if an.steps else {},
+                "window_start_states": win_start_s,
+                "window_stop_states": win_stop_s,
+                "window_start_total": win_start_tot,
                 "steps": an.steps[:200],
             }
     elif kind == "closed_form":

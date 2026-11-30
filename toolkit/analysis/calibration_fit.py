@@ -89,6 +89,10 @@ def _metrics(rows: list[dict]) -> dict:
     obs_sum = float(np.sum(obs))
     pred_sum = float(np.sum(pred))
     wape = float(np.sum(np.abs(err)) / abs_sum) if abs_sum > 1e-12 else None
+    exp_poisson_wape = (
+        float(np.sum(np.sqrt(2.0 * np.maximum(pred, 0.0) / math.pi)) / abs_sum)
+        if abs_sum > 1e-12 else None
+    )
     rmse = float(math.sqrt(float(np.mean(err ** 2))))
     mae = float(np.mean(np.abs(err)))
     bias = float(pred_sum / obs_sum) if abs(obs_sum) > 1e-12 else None
@@ -104,6 +108,7 @@ def _metrics(rows: list[dict]) -> dict:
         "obs_total": obs_sum,
         "pred_total": pred_sum,
         "wape": wape,
+        "expected_poisson_wape": exp_poisson_wape,
         "rmse": rmse,
         "mae": mae,
         "bias_ratio": bias,

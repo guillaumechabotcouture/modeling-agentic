@@ -902,9 +902,14 @@ def check_a5(cand: BADAPT.BuiltEngine, build_decl: Mapping, units: list[UnitSpec
         if to in in_edges:
             in_edges[to].append(tr)
 
-    a5_cases = [({}, u, packages[idx % len(packages)], horizon, 23 + idx) for idx, u in enumerate(units)]
+    n_cases = max(len(units), len(packages)) if (units and packages) else 0
+    a5_cases = [
+        ({}, units[idx % len(units)], packages[idx % len(packages)], horizon, 23 + idx)
+        for idx in range(n_cases)
+    ]
     a5_outs = cand.run_many(a5_cases) if a5_cases else []
-    for idx, (u, out) in enumerate(zip(units, a5_outs)):
+    for idx, (case, out) in enumerate(zip(a5_cases, a5_outs)):
+        u = case[1]
         n_total += 1
         c_probs: list[str] = []
         bal = (out.meta or {}).get("balance")
@@ -913,6 +918,15 @@ def check_a5(cand: BADAPT.BuiltEngine, build_decl: Mapping, units: list[UnitSpec
         else:
             init_s = bal.get("initial_states") or {}
             final_s = bal.get("final_states") or {}
+            # BE9 window alignment: when horizon.window is a strict sub-interval of [start, stop]
+            # (e.g. models with burn-in/warm-up), compare reported per-capita outputs against the
+            # compartment flow across horizon.window rather than across [start, stop].
+            use_win = (
+                abs(float(horizon.window[0]) - float(horizon.start)) > 1e-9
+                or abs(float(horizon.window[1]) - float(horizon.stop)) > 1e-9
+            )
+            w_init_s = (bal.get("window_start_states") or init_s) if use_win else init_s
+            w_final_s = (bal.get("window_stop_states") or final_s) if use_win else final_s
             miss = [s for s in decl_states if s not in init_s]
             if miss:
                 c_probs.append(f"{u.id}: state_vars() missing declared state(s) {miss}")
@@ -926,7 +940,7 @@ def check_a5(cand: BADAPT.BuiltEngine, build_decl: Mapping, units: list[UnitSpec
             # Transition-count witness (BE9): group all transitions counting the same output; if every
             # transition counting `cname` has a pure-exit or pure-entry witness, compare their summed
             # witness count divided by total population N0 against the reported output.
-            n0 = float(bal.get("initial_total") or 0.0)
+            n0 = float((bal.get("window_start_total") if use_win else None) or bal.get("initial_total") or 0.0)
             if n0 > 0 and not c_probs:
                 by_count: dict[str, list[tuple[str, str, float | None]]] = {}
                 for tr in transitions:
@@ -936,11 +950,11 @@ def check_a5(cand: BADAPT.BuiltEngine, build_decl: Mapping, units: list[UnitSpec
                         continue
                     witness_count = None
                     # Pure exit state with a single outgoing transition (e.g. S -> I in SIR)
-                    if frm in out_edges and len(out_edges[frm]) == 1 and len(in_edges[frm]) == 0 and frm in init_s:
-                        witness_count = float(init_s[frm]) - float(final_s[frm])
+                    if frm in out_edges and len(out_edges[frm]) == 1 and len(in_edges[frm]) == 0 and frm in w_init_s:
+                        witness_count = float(w_init_s[frm]) - float(w_final_s[frm])
                     # Pure sink state with a single incoming transition (e.g. I -> H in SIRH)
-                    elif to in in_edges and len(in_edges[to]) == 1 and len(out_edges[to]) == 0 and to in init_s:
-                        witness_count = float(final_s[to]) - float(init_s[to])
+                    elif to in in_edges and len(in_edges[to]) == 1 and len(out_edges[to]) == 0 and to in w_init_s:
+                        witness_count = float(w_final_s[to]) - float(w_init_s[to])
                     for cname in cnts:
                         by_count.setdefault(str(cname), []).append((str(frm), str(to), witness_count))
                 for cname, entries in by_count.items():
@@ -1863,17 +1877,21 @@ def run_public_checks(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: M
         out_checks["A2"] = check_a2(cand, build_decl, pub_units, pub_pkgs, hor, th=th, check_invariance=True)
     if "A4" in want:
         out_checks["A4"] = check_a4(cand, build_decl, spec_raw, _rng_from(PUBLIC_SEED_BYTES, "a4"), n_free=1, th=th)
+    pub_ref_units = None
+    pub_ref_pkgs: list[Package] = []
+    if base_dir and ("A5" in want or "A6" in want):
+        try:
+            pub_ref_units, pub_ref_pkgs = spec_units_and_packages(
+                spec_raw, req, base_dir=base_dir, max_units=6, max_packages=6, rng=_rng_from(PUBLIC_SEED_BYTES, "a6_ru"),
+            )
+        except Exception:  # noqa: BLE001 -- best-effort real units/packages in public try tool
+            pub_ref_units, pub_ref_pkgs = None, []
     if "A5" in want:
-        out_checks["A5"] = check_a5(cand, build_decl, pub_units, pub_pkgs, hor, th=th)
+        a5_pub_units = list(pub_units) + list((pub_ref_units or [])[:2])
+        seen_p_ids = {p.id for p in pub_pkgs}
+        a5_pub_pkgs = list(pub_pkgs) + [p for p in pub_ref_pkgs if p.id not in seen_p_ids][:4]
+        out_checks["A5"] = check_a5(cand, build_decl, a5_pub_units, a5_pub_pkgs, hor, th=th)
     if "A6" in want:
-        pub_ref_units = None
-        if base_dir:
-            try:
-                pub_ref_units, _ = spec_units_and_packages(
-                    spec_raw, req, base_dir=base_dir, max_units=6, max_packages=4, rng=_rng_from(PUBLIC_SEED_BYTES, "a6_ru"),
-                )
-            except Exception:  # noqa: BLE001 -- best-effort real units in public try tool
-                pub_ref_units = None
         out_checks["A6"] = check_a6(cand, build_decl, spec_raw, _rng_from(PUBLIC_SEED_BYTES, "a6"),
                                     n_bases=int(th["a6_base_points"]), min_moving=int(th["a6_min_moving_bases"]),
                                     th=th, ref_units=pub_ref_units)

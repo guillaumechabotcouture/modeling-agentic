@@ -745,15 +745,16 @@ class Collector:
             has_sub = len(all_grps) > 1 or any(g != "all" for g in all_grps)
             for s in self.strategies:
                 self.outcome_totals[oc][s].append(float(sum(rep_ev[oc][s].values())))
+            seen_grps = set(all_grps) if has_sub else set()
             if has_sub:
                 for g in all_grps:
                     gd = self.outcome_groups[oc].setdefault(g, {s: [0.0] * self.n_draws for s in self.strategies})
                     for s in self.strategies:
                         gd[s].append(float(rep_ev[oc][s].get(g, 0.0)))
-                for g, gd in self.outcome_groups[oc].items():
-                    if g not in all_grps:
-                        for s in self.strategies:
-                            gd[s].append(0.0)
+            for g, gd in self.outcome_groups[oc].items():
+                if g not in seen_grps:
+                    for s in self.strategies:
+                        gd[s].append(0.0)
         self.ref_hl.append(float(tot[self.perspectives[0]]["ref_health_loss"]))
         self.n_draws += 1
 
@@ -1107,6 +1108,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
     horizon_len = max(float(th["stop"]) - float(th["start"]), 1e-12)
 
     persp_out: dict[str, dict] = {}
+    _surf_xy_cache: dict[tuple[str, float, str, float], dict] = {}
     for p in perspectives:
         ce_map = tot0[p]["strategies_ce"]
         inc = incremental_analysis(ce_map, ref, ref_health_loss=tot0[p]["ref_health_loss"])
@@ -1204,9 +1206,18 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                     "bracket": tp.get("bracket"),
                     "cells": tp["cells"],
                 }
-            # Strategy-specific break-even prices vs reference (every affected non-ref strategy)
+            # Strategy-specific break-even prices vs reference (every non-ref strategy whose relative cost
+            # vs reference changes across [lo, hi], including reference-only price items!)
             thr_vs_ref: dict[str, dict[str, dict]] = {}
-            for s_aff in [s for s in affected if s != ref]:
+            rel_affected = [
+                s for s in ce["strategies"]
+                if s != ref and abs(
+                    (float(ce_hi[s][0]) - float(ce_hi[ref][0]))
+                    - (float(ce_lo[s][0]) - float(ce_lo[ref][0]))
+                ) > 1e-6 * max(1.0, abs(float(ce_hi[s][0])), abs(float(ce_lo[s][0])),
+                               abs(float(ce_hi[ref][0])), abs(float(ce_lo[ref][0])))
+            ]
+            for s_aff in rel_affected:
                 def _eval_vs_ref(pval: float, _s: str = s_aff) -> dict[str, tuple[float, float]]:
                     full = _eval_at_price(pval)
                     return {ref: full[ref], _s: full[_s]}
@@ -1280,15 +1291,19 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                     next(s for s in ce["strategies"] if s != ref),
                 )
             )
-            # Precompute strategy (cost, health) once per (px, py) cell across all thresholds
+            # Precompute strategy (cost, health) once per (px, py) cell across all perspectives & thresholds
             cell_ce: list[list[dict[str, tuple[float, float]]]] = []
             for py_val in y_grid:
                 row_ce: list[dict[str, tuple[float, float]]] = []
                 for px_val in x_grid:
-                    _, prog_xy = extract_events_and_prog_costs(
-                        A, out0, cost_overrides={ix_item: px_val, iy_item: py_val},
-                    )
-                    t_xy = compose_perspective_totals(A.spec, units, evs0, prog_xy, life_table=life_table)
+                    ckey = (ix_item, float(px_val), iy_item, float(py_val))
+                    t_xy = _surf_xy_cache.get(ckey)
+                    if t_xy is None:
+                        _, prog_xy = extract_events_and_prog_costs(
+                            A, out0, cost_overrides={ix_item: px_val, iy_item: py_val},
+                        )
+                        t_xy = compose_perspective_totals(A.spec, units, evs0, prog_xy, life_table=life_table)
+                        _surf_xy_cache[ckey] = t_xy
                     row_ce.append(t_xy[p]["strategies_ce"])
                 cell_ce.append(row_ce)
 
@@ -1531,13 +1546,19 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
     icer_unit = f"{cur_unit} per {'DALY averted' if hkind == 'dalys' else 'QALY gained'}"
 
     out: list[dict] = []
-    seen_ids: set[str] = set()
+    seen_ids: dict[str, tuple[str, str]] = {}
 
     def _add(cdict: dict) -> None:
         cid = str(cdict["id"])
-        if cid not in seen_ids:
-            seen_ids.add(cid)
-            out.append(cdict)
+        sig = (str(cdict.get("artifact") or ""), str(cdict.get("field") or ""))
+        if cid in seen_ids:
+            if seen_ids[cid] != sig:
+                raise ValueError(
+                    f"CEA claim ID collision: {cid!r} maps to both {seen_ids[cid]} and {sig}"
+                )
+            return
+        seen_ids[cid] = sig
+        out.append(cdict)
 
     for p, pdoc in cea_data["perspectives"].items():
         pc = _cid(p)

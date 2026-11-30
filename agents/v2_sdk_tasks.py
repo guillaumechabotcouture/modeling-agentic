@@ -213,8 +213,8 @@ hierarchical quadrature / conditional Laplace IS** (`toolkit/analysis/factorized
 panels in seconds without singular-Hessian ridges (use `posterior` whenever a panel has saturating curves, sparse `<5`
 strata, or prior regularization needs, and use `likelihood` when no informative calibration priors exist or shared
 parameters exceed 8). Under `likelihood` or `posterior`, calibration-independent priors (such as intervention efficacy,
-waning, uptake, or synergy evaluated against `do_nothing` baseline targets) may stay drawn jointly in PSA — only
-baseline-coupled nuisance priors that move calibration targets must be excluded by name or calibrated. Only use
+waning, uptake, or synergy whose owning component is absent from calibration target packages) may stay drawn jointly in PSA — only
+baseline-coupled priors (including any efficacy/nuisance parameter active in calibration target packages) must be excluded by name or calibrated. Only use
 `calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
 allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
 consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
@@ -322,7 +322,7 @@ Output: {out} = {{"verdict": "PASS" | "REVISE", "findings": [{{"id": "SR-001", "
 Task: bounded post-analysis spec amendment. Read `{out_in}` (the open blocking findings, calibration refusal
 diagnostics if any, and parent headline/calibration summary), `decision_spec.yaml`, `data_forensics.json` (if present),
 `evidence_dossier.yaml` (if present), `results.md` (if present), `analysis/calibration_fit.csv` (if present), `analysis/trial_benchmarks.yaml`
-(if present), `critique_domain.yaml`, `critique_redteam.yaml`, and `evidence/acquired_manifest.json` (if present).
+(if present), `critique_domain.yaml`, and `evidence/acquired_manifest.json` (if present).
 Your job is to produce a minimal, surgical, machine-readable amendment patch for `toolkit/spec/amend.py` that fixes
 the genuine scientific, calibration, comparator, cost, or sensitivity flaws uncovered after analysis ran, so the
 harness can create a clean versioned child run (`v2`), re-run analysis, and verify improvement.

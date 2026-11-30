@@ -2574,6 +2574,12 @@ def _self_test() -> int:
                 "licence": {"id": "CC-BY-4.0", "terms_url": "https://example.org/t", "redistribution": "allowed"},
                 "query": {"tool": "fetch", "params": {}, "found_by": None}, "wanted": ["burden"], "request_digest": fid_5k,
             }
+            _SIO.write_nofollow(
+                d_df, _ACQ.RECORD_REL,
+                json.dumps({"allowlist_version": 1, "allowlist_sha256": "0" * 64,
+                            "fetches": {fid_5k: {"params": {"$limit": "5000"}, "truncated_hint": True}}}).encode("utf-8"),
+                atomic=True,
+            )
             _ACQ._write_manifest_and_digest(d_df, prov_df, {"allowlist_version": 1, "allowlist_sha256": "0" * 64, "fetches": {}}, [])
             m_df = Machine(d_df, T_df, st_df, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
             nxt_df1 = m_df.h_SPEC()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -506,12 +507,65 @@ class EngineBuildMixin:
 
         man = BSNAP.create_snapshot(wdir, snaps_dir, run_static=True, request=build_decl)
         snap_sha = man["snapshot_sha256"]
+        failed_snaps = eb.get("failed_snapshots") if isinstance(eb.get("failed_snapshots"), dict) else {}
+        if snap_sha in failed_snaps:
+            prev_f = failed_snaps[snap_sha] if isinstance(failed_snaps[snap_sha], dict) else {}
+            prev_checks = prev_f.get("failed_checks") or []
+            prev_hints = list(prev_f.get("hints") or [])
+            msg = (
+                f"working copy is byte-identical to previously failed snapshot {snap_sha[:12]} "
+                f"(failed {prev_checks}); you MUST modify engine.py to fix the failure before finishing"
+            )
+            fb_same = [msg] + prev_hints[:4]
+            self.st.tries["engine_build_feedback"] = fb_same
+            if try_num < max_tries:
+                self._save()
+                return self._go("ENGINE_BUILD", f"unchanged snapshot {snap_sha[:12]} on try {try_num}/{max_tries}")
+            self._write_request_for_owner(f"unchanged failed snapshot {snap_sha[:12]}", fb_same)
+            eb["status"] = "refused"
+            return self._go("FINAL", f"engine not admitted after {try_num} tries (unchanged snapshot)",
+                            ENGINE_NOT_ADMITTED)
         eb["snapshot_sha256"] = snap_sha
         eb["status"] = "building"
         self.st.tries.pop("engine_build_feedback", None)
         self._update_pending_choice_status(bid, "building")
         self._save()
         return self._go("ENGINE_ADMIT", f"snapshot {snap_sha[:12]} built (try {try_num}/{max_tries})")
+
+    @staticmethod
+    def _scrubbed_admit_hints(checks: dict, failed_ids: list[str]) -> list[str]:
+        """Classify failed admission checks into safe, non-leaking structural category hints (zero hidden
+        unit IDs, zero hidden parameter/attribute values, zero hidden seeds)."""
+        hints: list[str] = []
+        for cid in failed_ids:
+            probs = [str(p) for p in ((checks.get(cid) or {}).get("problems") or [])]
+            if cid == "A5":
+                cats: list[str] = []
+                for p in probs:
+                    if "missing harness balance trace" in p:
+                        cats.append("A5[missing_balance_trace: implement state_vars() returning {state: (module, attr)}]")
+                    elif "missing declared state" in p:
+                        m_idx = p.find("missing declared state")
+                        cats.append(f"A5[{p[m_idx:][:120]}]")
+                    elif "negative or non-finite state" in p:
+                        cats.append("A5[negative_or_nonfinite_state: enforce >=0 finite compartment counts on all steps]")
+                    elif "closed conservation violated" in p:
+                        cats.append("A5[closed_conservation_violated: sum of declared compartments drifted across steps]")
+                    elif "disagrees with signed transition" in p:
+                        # Extract output name and transition arrow without leaking unit ID or numeric values
+                        m_out = re.search(r"output\s+('[^']+'|\"[^\"]+\")", p)
+                        m_tr = re.search(r"signed transition\s+([^\s]+)\s+witness", p)
+                        out_lbl = m_out.group(1) if m_out else "output"
+                        tr_lbl = m_tr.group(1) if m_tr else "transition"
+                        cats.append(f"A5[transition_witness_mismatch: {out_lbl} disagrees with {tr_lbl} net flow over horizon.window]")
+                    elif "exception" in p.lower() or "error" in p.lower():
+                        cats.append("A5[runtime_error: check edge-case unit attributes and multi-component packages]")
+                seen: set[str] = set()
+                for c in cats:
+                    if c not in seen:
+                        seen.add(c)
+                        hints.append(c)
+        return hints[:6]
 
     def h_ENGINE_ADMIT(self):
         from agents import run_budget as RB
@@ -526,65 +580,71 @@ class EngineBuildMixin:
         except Exception as e:  # noqa: BLE001
             return self._go("FINAL", f"cannot read decision_spec.yaml for admission: {e}", "run_failed")
 
-        # BE33: reserve admission compute against the run balance BEFORE any dispatch, reusing an
-        # existing active reservation (including an orphaned one after crash-before-save_state).
+        # BE33: reserve admission compute ONLY when a paid remote compute scheduler is active.
+        # Local-CPU admission runs sandboxed subprocess workers at $0.00 compute cost.
         cap_usd = self.st.budget_usd
+        use_remote_admit = bool(os.environ.get("MA_COMPUTE_SCHEDULER"))
         res_id = None
-        prev_res_id = eb.get("compute_reservation_id")
-        ledger0 = RB.load_budget_ledger(self.run_dir)
-        for sess in reversed(ledger0.get("sessions") or []):
-            if not isinstance(sess, dict) or sess.get("status") != "reserved":
-                continue
-            if prev_res_id and sess.get("session_id") == prev_res_id:
-                if float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD:
-                    res_id = prev_res_id
+        if use_remote_admit:
+            prev_res_id = eb.get("compute_reservation_id")
+            ledger0 = RB.load_budget_ledger(self.run_dir)
+            for sess in reversed(ledger0.get("sessions") or []):
+                if not isinstance(sess, dict) or sess.get("status") != "reserved":
+                    continue
+                if prev_res_id and sess.get("session_id") == prev_res_id:
+                    if float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD:
+                        res_id = prev_res_id
+                        break
+                elif (not prev_res_id and sess.get("stage") == "ENGINE_ADMIT"
+                      and sess.get("label") == "admission_compute"
+                      and float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD):
+                    res_id = str(sess.get("session_id"))
+                    eb["compute_reservation_id"] = res_id
+                    eb["compute_reserved_usd"] = float(sess.get("reserved_usd") or ENGINE_ADMIT_COMPUTE_CAP_USD)
+                    self._save()
                     break
-            elif (not prev_res_id and sess.get("stage") == "ENGINE_ADMIT"
-                  and sess.get("label") == "admission_compute"
-                  and float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD):
-                res_id = str(sess.get("session_id"))
-                eb["compute_reservation_id"] = res_id
-                eb["compute_reserved_usd"] = float(sess.get("reserved_usd") or ENGINE_ADMIT_COMPUTE_CAP_USD)
-                self._save()
-                break
-        if res_id is None:
-            if cap_usd is not None:
-                rem_state = round(cap_usd - self.st.spent_usd, 4)
-                if rem_state + 1e-9 < ENGINE_ADMIT_COMPUTE_CAP_USD:
+            if res_id is None:
+                if cap_usd is not None:
+                    rem_state = round(cap_usd - self.st.spent_usd, 4)
+                    if rem_state + 1e-9 < ENGINE_ADMIT_COMPUTE_CAP_USD:
+                        self.st.paused, self.st.status = AWAITING_BUDGET, None
+                        self.st.history.append({
+                            "at": _now(), "paused": AWAITING_BUDGET, "reason": "engine_admit_compute",
+                            "state": "ENGINE_ADMIT", "need_usd": ENGINE_ADMIT_COMPUTE_CAP_USD,
+                            "left_usd": rem_state, "cap_usd": cap_usd, "spent_usd": round(self.st.spent_usd, 4),
+                        })
+                        self._save()
+                        self.log(f"[machine] ENGINE_ADMIT paused before dispatch: remaining ${rem_state:.2f} < "
+                                 f"${ENGINE_ADMIT_COMPUTE_CAP_USD:.2f} admission compute cap")
+                        return "ENGINE_ADMIT"
+                ok_res, res_or_why = RB.reserve_compute(
+                    self.run_dir, ENGINE_ADMIT_COMPUTE_CAP_USD, cap_usd=cap_usd,
+                    stage="ENGINE_ADMIT", label="admission_compute",
+                )
+                if not ok_res:
                     self.st.paused, self.st.status = AWAITING_BUDGET, None
                     self.st.history.append({
                         "at": _now(), "paused": AWAITING_BUDGET, "reason": "engine_admit_compute",
                         "state": "ENGINE_ADMIT", "need_usd": ENGINE_ADMIT_COMPUTE_CAP_USD,
-                        "left_usd": rem_state, "cap_usd": cap_usd, "spent_usd": round(self.st.spent_usd, 4),
+                        "left_usd": None, "why": str(res_or_why), "cap_usd": cap_usd,
+                        "spent_usd": round(self.st.spent_usd, 4),
                     })
                     self._save()
-                    self.log(f"[machine] ENGINE_ADMIT paused before dispatch: remaining ${rem_state:.2f} < "
-                             f"${ENGINE_ADMIT_COMPUTE_CAP_USD:.2f} admission compute cap")
                     return "ENGINE_ADMIT"
-            ok_res, res_or_why = RB.reserve_compute(
-                self.run_dir, ENGINE_ADMIT_COMPUTE_CAP_USD, cap_usd=cap_usd,
-                stage="ENGINE_ADMIT", label="admission_compute",
-            )
-            if not ok_res:
-                self.st.paused, self.st.status = AWAITING_BUDGET, None
-                self.st.history.append({
-                    "at": _now(), "paused": AWAITING_BUDGET, "reason": "engine_admit_compute",
-                    "state": "ENGINE_ADMIT", "need_usd": ENGINE_ADMIT_COMPUTE_CAP_USD,
-                    "left_usd": None, "why": str(res_or_why), "cap_usd": cap_usd,
-                    "spent_usd": round(self.st.spent_usd, 4),
-                })
+                res_id = str(res_or_why)
+                eb["compute_reservation_id"] = res_id
+                eb["compute_reserved_usd"] = ENGINE_ADMIT_COMPUTE_CAP_USD
                 self._save()
-                return "ENGINE_ADMIT"
-            res_id = str(res_or_why)
-            eb["compute_reservation_id"] = res_id
-            eb["compute_reserved_usd"] = ENGINE_ADMIT_COMPUTE_CAP_USD
-            self._save()
+        else:
+            eb["compute_reservation_id"] = None
+            eb["compute_reserved_usd"] = 0.0
 
         # BE31: draw or reuse committed hidden seed for this snapshot (fails closed if missing/tampered)
         try:
             _seed_bytes, commit = self._ensure_hidden_seed(snap_sha)
         except RuntimeError as e:
-            RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
+            if res_id is not None:
+                RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
             eb["compute_reservation_id"] = None
             eb["compute_reserved_usd"] = 0.0
             _withhold_report(self.run_dir)
@@ -600,7 +660,8 @@ class EngineBuildMixin:
             try:
                 ref_files = BSNAP.read_verified_snapshot(ref_snaps, ref_sha)
             except (BSNAP.SnapshotError, OSError) as e:
-                RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
+                if res_id is not None:
+                    RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
                 eb["compute_reservation_id"] = None
                 eb["compute_reserved_usd"] = 0.0
                 _withhold_report(self.run_dir)
@@ -646,7 +707,8 @@ class EngineBuildMixin:
                 unsandboxed_ok=self.st.engine_unsandboxed,
             )
         finally:
-            RB.reconcile_compute(self.run_dir, res_id, actual_compute_usd, cap_usd=cap_usd)
+            if res_id is not None:
+                RB.reconcile_compute(self.run_dir, res_id, actual_compute_usd, cap_usd=cap_usd)
             eb["compute_reservation_id"] = None
             eb["compute_reserved_usd"] = 0.0
             self.st.spent_usd = round(self.st.spent_usd + actual_compute_usd, 4)
@@ -703,6 +765,29 @@ class EngineBuildMixin:
         if adm.get("status") == "admitted":
             eb["status"] = "admitted"
             self._update_pending_choice_status(str(eb["id"]), "admitted")
+            # Post-admit prior-coupling check BEFORE spending on ENGINE_REVIEW: if a non-decision_input
+            # prior turned out to be numerically coupled to baseline calibration targets, route cleanly
+            # to SPEC rethink/amendment (preserving this admitted engine!).
+            try:
+                errs_post = self.backend.validate(os.path.join(self.run_dir, AB.SPEC_FILE))
+                prior_coupled = [e for e in (errs_post or []) if "does not condition on prior draws" in str(e)]
+                if prior_coupled:
+                    from agents import stage_machine as _SM
+                    n_cal = int(self.st.tries.get(_SM.CALIBRATION_REFUSED, 0) or 0)
+                    if n_cal < _SM.MAX_CALIBRATION_REFUSALS and not _SM.conflicts_policy_stop(self.run_dir):
+                        self.st.tries[_SM.CALIBRATION_REFUSED] = n_cal + 1
+                        reason = "; ".join(str(e) for e in prior_coupled)[:400]
+                        _SM.record_calibration_refusal(
+                            self.run_dir,
+                            {"code": "prior_calibration_coupled", "reason": reason, "at_bound": []},
+                            self.st.round,
+                        )
+                        return self._rethink(
+                            "SPEC",
+                            f"post-admit prior coupling ({n_cal + 1}/{_SM.MAX_CALIBRATION_REFUSALS}): {reason}"[:300],
+                        )
+            except Exception:  # noqa: BLE001 -- h_ANALYZE will re-validate authoritatively
+                pass
             return self._go("ENGINE_REVIEW", f"admitted snapshot {snap_sha[:12]}")
 
         # Failed admission: fail fast if A11 is permanently unavailable because reference build failed;
@@ -722,6 +807,9 @@ class EngineBuildMixin:
         a1_perf_probs = [str(p) for p in ((checks.get("A1") or {}).get("problems") or []) if "[A1_PERF]" in str(p)]
         if a1_perf_probs:
             fb_lines.extend(a1_perf_probs[:2])
+        scrubbed_hints = self._scrubbed_admit_hints(checks, failed_ids)
+        if scrubbed_hints:
+            fb_lines.extend(scrubbed_hints)
         if pub_checks:
             fb_lines.append(
                 f"admission failed on check(s): {failed_ids} — run mcp__engine__try(checks={pub_checks!r}) on your "
@@ -729,6 +817,11 @@ class EngineBuildMixin:
             )
         elif failed_ids:
             fb_lines.append(f"admission failed on check(s): {failed_ids}")
+        if not (failed_ids == ["A8"] and a8.get("routing") == "spec_amendment"):
+            eb.setdefault("failed_snapshots", {})[snap_sha] = {
+                "failed_checks": list(failed_ids),
+                "hints": list(scrubbed_hints),
+            }
         if n_used < max_tries:
             self.st.tries["engine_build_feedback"] = fb_lines
             return self._go("ENGINE_BUILD", f"admission failed ({', '.join(failed_ids[:4])}); try {n_used}/{max_tries}")
@@ -1317,8 +1410,9 @@ def _self_test_built_engine(ok, td: str) -> None:
        f"BE31 committed hidden seed reused on resume, missing seed fails closed, and _run_lock refuses concurrent owner resume "
        f"(same_seed={sb1 == sb2}, miss_ref={missing_seed_refused}, locked={locked_ok[0]})")
 
-    # BE33: pre-dispatch compute reservation pauses before BADM.admit; interrupted build task charges lane budget;
-    # engine_build_cap pauses & resumes via run_v2(..., engine_build_usd=40.0)
+    # BE33: pre-dispatch compute reservation pauses before BADM.admit on paid remote schedulers,
+    # while local-CPU admission (no MA_COMPUTE_SCHEDULER) proceeds cleanly even when remaining < $15;
+    # interrupted build task charges lane budget; engine_build_cap pauses & resumes via run_v2(..., engine_build_usd=40.0)
     d33, T33, st33 = _mk_run("be33_budget", signoff="lead", budget=20.0)
     m33_prep = Machine(d33, T33, st33, backend=fast_b, log=lambda *a: None, cross_engine_check=False)
     for _ in range(10):
@@ -1328,7 +1422,10 @@ def _self_test_built_engine(ok, td: str) -> None:
     st33_ad = load_state(d33)
     st33_ad.spent_usd = 10.0       # remaining $10 < ENGINE_ADMIT_COMPUTE_CAP_USD ($15)
     save_state(d33, st33_ad)
+    d33_loc = os.path.join(td, "be33_local_cpu")
+    shutil.copytree(d33, d33_loc)
     admit_calls = [0]
+    admit_calls_loc = [0]
     orig_admit = BADM.admit
 
     def _spy_admit(*a, **kw):
@@ -1336,9 +1433,28 @@ def _self_test_built_engine(ok, td: str) -> None:
         return orig_admit(*a, **kw)
 
     BADM.admit = _spy_admit
+    prev_sched = os.environ.get("MA_COMPUTE_SCHEDULER")
+    os.environ["MA_COMPUTE_SCHEDULER"] = "coiled"
     try:
         s33_adm = Machine(d33, StubTasks(T33.s), None, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
     finally:
+        if prev_sched is None:
+            os.environ.pop("MA_COMPUTE_SCHEDULER", None)
+        else:
+            os.environ["MA_COMPUTE_SCHEDULER"] = prev_sched
+        BADM.admit = orig_admit
+
+    def _spy_admit_loc(*a, **kw):
+        admit_calls_loc[0] += 1
+        return orig_admit(*a, **kw)
+
+    BADM.admit = _spy_admit_loc
+    try:
+        os.environ.pop("MA_COMPUTE_SCHEDULER", None)
+        s33_loc = Machine(d33_loc, StubTasks(T33.s), None, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    finally:
+        if prev_sched is not None:
+            os.environ["MA_COMPUTE_SCHEDULER"] = prev_sched
         BADM.admit = orig_admit
     # Build-cap pause (including interrupted build task charging engine_build.spent_usd) & resume via engine_build_usd=40
     d33b, T33b, st33b = _mk_run("be33_bcap", signoff="lead", budget=100.0, engine_build_usd=1.0)
@@ -1360,12 +1476,14 @@ def _self_test_built_engine(ok, td: str) -> None:
                      log=lambda *a: None, cross_engine_check=False)
     st33b_end = load_state(d33b)
     ok(s33_adm == f"paused:{AWAITING_BUDGET}" and admit_calls[0] == 0
+       and admit_calls_loc[0] >= 1 and s33_loc != f"paused:{AWAITING_BUDGET}"
        and lane_charged and s33_bcap == f"paused:{AWAITING_BUDGET}"
        and st33b_end.engine_build_cap_usd == 40.0
        and any(h.get("engine_build_cap_raised") for h in st33b_end.history)
        and not s33_res.startswith("paused:"),
-       f"BE33 compute reservation pauses before BADM.admit (calls={admit_calls[0]}, {s33_adm}); "
-       f"interrupted build charges lane ({lane_charged}), engine_build_cap pauses ({s33_bcap}) and resumes ({s33_res})")
+       f"BE33 remote compute reservation pauses before BADM.admit (calls={admit_calls[0]}, {s33_adm}) while local CPU "
+       f"dispatches (calls={admit_calls_loc[0]}, {s33_loc}); interrupted build charges lane ({lane_charged}), "
+       f"engine_build_cap pauses ({s33_bcap}) and resumes ({s33_res})")
 
     # BEG_GATE_WIRE: manifest size tampering is caught by Machine.harness_findings() via built_engine_gate
     d_gw = os.path.join(td, "be_gate_wire")
