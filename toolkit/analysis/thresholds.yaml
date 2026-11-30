@@ -138,3 +138,12 @@ cross_check:
   effect_divergence_rel: 0.25    # >25% intervention effect-size difference (same direction, matched baseline)
   default_n_units: 8             # matched units sampled across the unit table for dual-engine comparison
   sign_inversion_tol: 0.05       # tolerance before flagging protection/harm sign inversion vs signed trial anchor
+calibration_gate:
+  # Pre-PSA fail-fast calibration quality gate (toolkit/analysis/run.py): stops before multi-hundred-draw PSA
+  # when calibrated point predictions severely misfit training or holdout targets, routing straight back to
+  # SPEC / draft_amendment. Outside `calibration` and `estimates`, so changing this restamps no engine evidence.
+  enforce: true
+  train_wape_max: 0.75
+  holdout_wape_max: 0.90
+  min_pearson_r: -0.10
+  min_rows_for_r: 4

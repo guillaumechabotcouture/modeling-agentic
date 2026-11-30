@@ -88,9 +88,13 @@ def fisher_analysis(loss_fn: Callable[[dict], float], point: dict[str, float],
     scale = []
     for n in names:
         v = abs(point[n])
+        b = bounds.get(n)
+        span = (b[1] - b[0]) if b and b[1] > b[0] else None
         if v < 1e-12:
-            b = bounds.get(n)
-            v = (b[1] - b[0]) if b and b[1] > b[0] else 1.0
+            v = span if span is not None else 1.0
+        elif span is not None and b[0] <= 0.0 <= b[1]:
+            # Near-zero parameters on sign-crossing domains (e.g. log-scale offsets) must not collapse D@H@D eigenvalues
+            v = max(v, 0.05 * span)
         scale.append(v)
     D = np.diag(scale)
     Hs = D @ H @ D

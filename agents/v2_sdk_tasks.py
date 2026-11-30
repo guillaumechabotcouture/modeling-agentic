@@ -201,11 +201,15 @@ calibrate baseline epidemiological parameters (`calibration.method: likelihood` 
 `calibration.scale` explicitly (`scale: linear` when `calibration.range` is on the attribute's native units, e.g.
 `[0.25, 4.0]`; `scale: log` only when `calibration.range` is in `log(attribute)` units passed through `exp(z)` —
 never omit `calibration.scale` on a built engine!). Choose the calibration method for both reliability and speed:
-for any agent-built engine (`engine.build`), default to `calibration.method: likelihood` (fast L-BFGS-B
-quasi-likelihood + Fisher/profile identifiability, ~50–150 evaluations, finishing in seconds to minutes for both
-low-dimensional and high-dimensional panels); reserve `calibration.method: posterior` strictly for fast analytic
-engines (`< 2 ms/eval`, `<= 4` total calibrated dimensions) when `likelihood` hits an irreducible structural ridge
-(because Sobol importance sampling runs `>= 16,384` evaluations times the number of target rows). Only use
+for any agent-built engine (`engine.build`), `calibration.method: likelihood` is fast (~50–150 evaluations via L-BFGS-B
+quasi-likelihood + Fisher/profile identifiability), AND `calibration.method: posterior` now uses **exact factorized
+hierarchical quadrature / conditional Laplace IS** (`toolkit/analysis/factorized_calibration.py`) for multi-unit panels
+(`N` per-unit latent `z:u` + `<= 8` shared `calibration.parameters`), solving 30–50 unit saturating or sparse-count
+panels in seconds without singular-Hessian ridges (use `posterior` whenever a panel has saturating curves, sparse `<5`
+strata, or prior regularization needs, and use `likelihood` when no informative calibration priors exist or shared
+parameters exceed 8). Under `likelihood` or `posterior`, calibration-independent priors (such as intervention efficacy,
+waning, uptake, or synergy evaluated against `do_nothing` baseline targets) may stay drawn jointly in PSA — only
+baseline-coupled nuisance priors that move calibration targets must be excluded by name or calibrated. Only use
 `calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
 allocation specs, wire averted medical/treatment consequence costs to engine outputs (`cost_drivers` /
 consequence `cost_items`), match commodity prices to the declared decision-maker's payer tier (public
@@ -335,8 +339,9 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
 2. NEVER drop `calibration.targets.csv` or `calibration.targets.holdout_csv`, and NEVER downgrade an empirical
    calibration (`likelihood` / `posterior` / `emulator_inversion`) to `none` (when fixing a `calibration_refused`
    ridge or bound issue, verify explicit `calibration.scale: linear | log` matches `calibration.range`, widen clipped
-   ranges, or reparameterize cleanly under `method: likelihood`; use `method: posterior` only on fast `< 2 ms/eval`
-   analytic engines with `<= 4` total calibrated dimensions).
+   ranges, or switch a multi-unit panel with `<= 8` shared parameters to `method: posterior` with sourced
+   `calibration.priors` + `calibration.observation` so the fast factorized hierarchical solver resolves saturating or
+   sparse-stratum ridges cleanly without Hessian collapse).
 3. NEVER remove items from `engine.build.trials`, `validation`, or `analysis.decision_tests`, and NEVER widen
    existing `engine.build.trials[*].band` acceptance intervals.
 4. NEVER drop existing comparators or option packages; you may add missing baselines, wire omitted treatment/medical
