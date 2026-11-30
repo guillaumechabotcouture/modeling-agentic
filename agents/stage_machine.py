@@ -2620,14 +2620,13 @@ class Machine(EngineBuildMixin):
             if not rep_c.get("ok"):
                 return self._go("FINAL", f"analyze pipeline failed: {_rep_error(rep_c)}", "run_failed")
         from toolkit.analysis import compute_router as CR
-        # Under `--compute auto`, treat non-acquired user-staged files under data/inputs/ as potentially private.
-        _has_priv = False
-        _in_dir = os.path.join(self.run_dir, "data", "inputs")
-        if os.path.isdir(_in_dir):
-            try:
-                _has_priv = any(nm != "acquired" and not nm.startswith(".") for nm in os.listdir(_in_dir))
-            except OSError:
-                _has_priv = True
+        # Under `--compute auto`, treat non-acquired user-staged inputs (recorded in data/inputs_provenance.json
+        # with origin != "acquired") as potentially private; public ACQUIRE + derived files may burst to Coiled.
+        _prov = _provenance(self.run_dir)
+        _has_priv = any(
+            isinstance(v, dict) and v.get("origin") != "acquired"
+            for v in (_prov.get("inputs") or {}).values()
+        )
         with CR.analyze_compute_context(
             self.run_dir,
             mode=self.compute_mode,

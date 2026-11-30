@@ -50,6 +50,78 @@ def ensure_bwrap(run=None, which=None, platform=None) -> str:
     return f"bwrap: install failed ({rc}); derivations that must run will fail closed"
 
 
+def prepare_burst_worker(paths: list[str] | tuple[str, ...] = ()) -> dict:
+    """Prepare a Coiled burst worker: install bubblewrap and ensure bundle staging directories exist & are writable.
+
+    `scripts/compute_worker.py` extracts run/repo bundles at their absolute paths so `task_sha`, `job_sha`, and
+    sandbox mount paths match the client identically whether the client is macOS (`/Users/...`), Docker (`/opt/...`),
+    or another Coiled VM (`/tmp/...`). Never touches sensitive system roots or live `metadata.json` directories.
+    """
+    import os
+    import shutil
+    import subprocess
+    bwrap = ensure_bwrap()
+    uid, gid = os.getuid(), os.getgid()
+    blocked = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var"}
+    has_sudo = bool(shutil.which("sudo"))
+    out_paths: dict[str, str] = {}
+    for raw in paths or ():
+        p = os.path.normpath(str(raw or ""))
+        if not p.startswith("/") or p in blocked or any(p.startswith(b + "/") for b in blocked if b != "/"):
+            out_paths[p] = "skipped:blocked"
+            continue
+        if os.path.isdir(p) and os.access(p, os.W_OK):
+            out_paths[p] = "writable"
+            continue
+        if os.path.exists(os.path.join(p, "metadata.json")):
+            out_paths[p] = "skipped:live_run"
+            continue
+        try:
+            os.makedirs(p, mode=0o755, exist_ok=True)
+            if os.access(p, os.W_OK):
+                out_paths[p] = "created"
+                continue
+        except OSError:
+            pass
+        if has_sudo:
+            try:
+                subprocess.run(["sudo", "-n", "mkdir", "-p", p], capture_output=True, text=True, timeout=30, check=True)
+                subprocess.run(["sudo", "-n", "chown", f"{uid}:{gid}", p], capture_output=True, text=True, timeout=30, check=True)
+                # Ensure ancestor dirs created under / have 0755 traversal bits so bwrap can walk them.
+                cur = os.path.dirname(p)
+                while cur and cur != "/" and cur not in blocked:
+                    subprocess.run(["sudo", "-n", "chmod", "0755", cur], capture_output=True, text=True, timeout=15)
+                    cur = os.path.dirname(cur)
+                out_paths[p] = "created_sudo"
+            except Exception as e:  # noqa: BLE001
+                out_paths[p] = f"error:{type(e).__name__}"
+        else:
+            out_paths[p] = "unwritable:no_sudo"
+    return {"bwrap": bwrap, "paths": out_paths}
+
+
+def make_burst_prep_plugin(paths: list[str] | tuple[str, ...]):
+    """Build an idempotent Dask WorkerPlugin that runs `prepare_burst_worker(paths)` on every current and future worker."""
+    from distributed.diagnostics.plugin import WorkerPlugin
+
+    prep_paths = tuple(str(p) for p in (paths or ()))
+
+    class _BurstWorkerPrepPlugin(WorkerPlugin):
+        name = "ma-burst-worker-prep"
+        idempotent = True
+
+        def __init__(self, target_paths):
+            self.target_paths = tuple(target_paths)
+
+        def setup(self, worker):
+            prepare_burst_worker(self.target_paths)
+
+        def teardown(self, worker):
+            return None
+
+    return _BurstWorkerPrepPlugin(prep_paths)
+
+
 def _run_main(cmd, cwd, env, log, timeout_s=None):
     """main.py in its own process group; past `timeout_s` the group is killed and "timeout" returned (a smoke's
     cloud-side bound), else the exit code."""

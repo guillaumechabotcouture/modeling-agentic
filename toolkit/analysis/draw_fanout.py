@@ -124,11 +124,17 @@ def config(A) -> dict | None:
         return None
     off = None
     from toolkit.engines.built import BUILT_ADAPTER_REF
+    is_built = (
+        getattr(A.spec, "engine_build", None) is not None
+        or getattr(type(A.eng), "ENGINE_REF", None) == BUILT_ADAPTER_REF
+    )
     if getattr(A.eng, "batch_equals_run", False) is not True:
         off = "the engine does not declare batch_equals_run, so its results may depend on the worker process"
-    elif (getattr(A.spec, "engine_build", None) is not None
-          or getattr(type(A.eng), "ENGINE_REF", None) == BUILT_ADAPTER_REF):
-        off = "agent-built engines execute locally inside the run's verified bubblewrap sandbox"
+    elif is_built:
+        # BE34: compute.make_bundle ships the signed engine_build/ production subset, and remote workers
+        # execute BuiltEngine inside their verified bubblewrap sandbox (same contract as batch.py).
+        if not _wire_safe([A.spec["engine"], A.model.attrs, dict(A.theta0)]):
+            off = "the engine config, unit attributes or parameters change in a JSON round trip (non-text keys)"
     else:
         out = [f for f in _engine_files(A) if not _shipped(f, kw["run_dir"])]
         if out:
@@ -174,6 +180,11 @@ def tasks(A, theta, zs) -> list[dict]:
     batch = bool(getattr(m.eng, "batch_equals_run", False) and callable(getattr(m.eng, "run_batch", None)))
     size = m.BATCH if batch else PAIRS_PER_TASK
     hz = _horizon(m)
+    from toolkit.engines.built import BUILT_ADAPTER_REF
+    eng_spec = sp["engine"]
+    if getattr(type(m.eng), "ENGINE_REF", None) == BUILT_ADAPTER_REF:
+        cfg = dict(eng_spec.get("config") or {}) if isinstance(eng_spec, dict) else {}
+        eng_spec = {"ref": BUILT_ADAPTER_REF, "config": cfg}
     out = []
     for a in range(0, len(pairs), size):
         mem = []
@@ -181,7 +192,7 @@ def tasks(A, theta, zs) -> list[dict]:
             u = m.unit_spec(i, zs.get(i) if zs else None)
             mem.append({"unit_id": u.id, "unit": dict(u.attributes), "package": k,
                         "components": sp.engine_package(m.pk[k])})
-        out.append({"engine": sp["engine"], "horizon": hz, "seed": int(m.seed), "params": dict(theta),
+        out.append({"engine": eng_spec, "horizon": hz, "seed": int(m.seed), "params": dict(theta),
                     "batch": batch, "members": mem})
     return out
 
