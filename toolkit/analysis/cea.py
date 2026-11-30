@@ -2308,6 +2308,13 @@ def run_standalone(
         "decision_tests": {x["test_id"]: x["path"] for x in dts if x.get("path")},
     }
     S.finalize("complete")
+    if os.environ.get("MA_SKIP_EXPORT_BUNDLE") != "1":
+        try:
+            from toolkit.analysis import export_bundle as EB
+            eb_info = EB.export_run(run_dir, verify=False)
+            log(f"model_bundle: exported {eb_info['n_files']} standalone files")
+        except Exception as _eb_err:  # noqa: BLE001 -- non-fatal for exotic test engines
+            log(f"model_bundle: skipped ({type(_eb_err).__name__}: {_eb_err})")
     return {"artifacts": arts, "cost_effectiveness": cea_res, "uncertainty": unc_data,
             "decision_tests": dts, "calibration": cal, "burden_validation": bvd, "wall_s": S.manifest["wall_s"]}
 
