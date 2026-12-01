@@ -376,21 +376,60 @@ def _self_test() -> int:
         os.makedirs(os.path.join(d_uc, "data", "inputs", "acquired", "who"), exist_ok=True)
         os.makedirs(os.path.join(d_uc, "data", "derive"), exist_ok=True)
         os.makedirs(os.path.join(d_uc, "data", "derived"), exist_ok=True)
+        os.makedirs(os.path.join(d_uc, "data", "inputs", "acquired", "_views"), exist_ok=True)
+        os.makedirs(os.path.join(d_uc, "data", "inputs", "acquired", "_evidence_views"), exist_ok=True)
         open(os.path.join(d_uc, "data", "inputs", "acquired", "who", "a.csv"), "w").write("x\n1\n")
+        open(os.path.join(d_uc, "data", "inputs", "acquired", "_views", "deadbeef.schema.json"), "w").write("{}\n")
+        open(os.path.join(d_uc, "data", "inputs", "acquired", "_evidence_views", "deadbeef.txt"), "w").write("ok\n")
+        open(os.path.join(d_uc, "data", "input_checks.json"), "w").write("{}\n")
         open(os.path.join(d_uc, "data", "derive", "units.py"), "w").write("# derive\n")
         open(os.path.join(d_uc, "data", "derivations.yaml"), "w").write("derivations: []\n")
         open(os.path.join(d_uc, "data", "README.md"), "w").write("# notes\n")
         open(os.path.join(d_uc, "data", "derived", "units.csv"), "w").write("unit\nu1\n")
+        import hashlib as _hl28
+        _h_yaml = _hl28.sha256(b"derivations: []\n").hexdigest()
+        _h_py = _hl28.sha256(b"# derive\n").hexdigest()
+        _h_out = _hl28.sha256(b"unit\nu1\n").hexdigest()
         json.dump(
-            {"inputs": {"data/inputs/acquired/who/a.csv": {"origin": "acquired"}}, "cited": {}},
+            {
+                "version": 1,
+                "declaration_sha256": _h_yaml,
+                "derivations": {
+                    "u": {
+                        "script": {"path": "data/derive/units.py", "sha256": _h_py},
+                        "outputs": {"data/derived/units.csv": _h_out},
+                        "ok": True,
+                    }
+                },
+            },
+            open(os.path.join(d_uc, "data", "derivations_record.json"), "w"),
+        )
+        json.dump(
+            {
+                "inputs": {
+                    "data/inputs/acquired/who/a.csv": {
+                        "origin": "acquired",
+                        "request_digest": "deadbeef",
+                        "evidence_view": "data/inputs/acquired/_evidence_views/deadbeef.txt",
+                    }
+                },
+                "cited": {"data/derived/units.csv": {"sha256": _h_out}},
+            },
             open(os.path.join(d_uc, "data", "inputs_provenance.json"), "w"),
         )
         priv_clean = _has_private_data(d_uc)
+        # Untracked dotfile, untracked derive script, and symlink must ALL be flagged private
+        open(os.path.join(d_uc, "data", ".secret.csv"), "w").write("s\n1\n")
+        priv_dot = _has_private_data(d_uc)
+        os.remove(os.path.join(d_uc, "data", ".secret.csv"))
+        open(os.path.join(d_uc, "data", "derive", "untracked.py"), "w").write("# sneak\n")
+        priv_untracked = _has_private_data(d_uc)
+        os.remove(os.path.join(d_uc, "data", "derive", "untracked.py"))
         open(os.path.join(d_uc, "data", "inputs", "local_secret.csv"), "w").write("x\n9\n")
         priv_dirty = _has_private_data(d_uc)
-        ok(priv_clean is False and priv_dirty is True,
-           f"T28c _has_private_data allows acquired+derive+derivations.yaml+README.md and still flags private inputs "
-           f"(clean={priv_clean}, dirty={priv_dirty})")
+        ok(priv_clean is False and priv_dot is True and priv_untracked is True and priv_dirty is True,
+           f"T28c _has_private_data allows verified acquired+derive+derived and rejects dotfiles/untracked/private "
+           f"(clean={priv_clean}, dot={priv_dot}, untracked={priv_untracked}, dirty={priv_dirty})")
 
         # R3-2 (F6 run 3, gap 2; narrowed, lead decision): a SPEC rethink of a signed spec never redrafts it in the run.
         # The machine writes spec_rethink_request.json (why: the rethink's brief, the findings and their remedies) and

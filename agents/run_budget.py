@@ -128,17 +128,27 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
     - Otherwise (cost unreadable): the whole remaining allowance, so the cap
       can never be exceeded (Codex reviews, PR #15 and #23)."""
     cost = getattr(result, "total_cost_usd", None) if result is not None else None
-    if isinstance(cost, (int, float)):
-        # The SDK reports CUMULATIVE cost for a resumed conversation (same
-        # session_id; verified 2026-10-23): charge only the increase.
-        sid = getattr(result, "session_id", None)
-        # Everything already charged to this conversation, including a crashed
-        # session's read-back: each report adds only its increase.
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(float(cost)) and float(cost) >= 0.0:
+        cost_f = float(cost)
+        # The SDK reports CUMULATIVE cost for a resumed conversation (same session_id; verified 2026-10-23
+        # and 2026-12-01 on SDK 0.2.189): charge only the increase. Fall back conservatively to `cost_f` if
+        # a future SDK reports per-invocation cost (cost < prev while usage shows non-zero tokens).
+        sid = getattr(result, "session_id", None) or session_id
         prev = sum(e.get("total_cost_usd") or 0 for e in ledger.get("sessions", [])
                    if sid and e.get("session_id") == sid)
-        entry = {"session": session, "session_id": sid, "reported_usd": round(cost, 4),
-                 "total_cost_usd": round(max(cost - prev, 0), 4), "source": source}
         usage = _extract_usage(result)
+        has_usage = bool(
+            usage
+            and (
+                usage.get("input_tokens", 0)
+                + usage.get("output_tokens", 0)
+                + usage.get("cache_read_input_tokens", 0)
+                + usage.get("cache_creation_input_tokens", 0)
+            ) > 0
+        )
+        delta = cost_f if (prev > 0 and cost_f < prev - 1e-9 and has_usage) else max(cost_f - prev, 0.0)
+        entry = {"session": session, "session_id": sid, "reported_usd": round(cost_f, 4),
+                 "total_cost_usd": round(delta, 4), "source": source}
         if usage is not None:
             entry["usage"] = usage
         nt = _nonneg_int(getattr(result, "num_turns", None))
@@ -150,6 +160,8 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
     else:
         entry = {"session": session, "total_cost_usd": round(allowance or 0, 4),
                  "source": "unreconciled: charged the full remaining allowance"}
+        if session_id:
+            entry["session_id"] = session_id
     ledger.setdefault("sessions", []).append(entry)
     return ledger
 

@@ -21,6 +21,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
+      code: ${{ steps.filter.outputs.code }}
+      ledger: ${{ steps.filter.outputs.ledger }}
       malaria_engine: ${{ steps.filter.outputs.malaria_engine }}
       tools: ${{ steps.filter.outputs.tools }}
     steps:
@@ -32,6 +34,16 @@ jobs:
         id: filter
         run: |
           changed="$(git diff --name-only HEAD^1 HEAD)"
+          if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -qvE '^(LICENSE.*|CITATION\.cff|[^/]*\.md|docs/.*|changes/.*|\.gitignore)$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$changed" | grep -qE '^(CHANGELOG\.md|docs/design/improvement-plan\.md|changes/)'; then
+            echo "ledger=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ledger=false" >> "$GITHUB_OUTPUT"
+          fi
           if echo "$changed" | grep -qE '^toolkit/engines/(malaria/|contract\.py$)'; then
             echo "malaria_engine=true" >> "$GITHUB_OUTPUT"
           else
@@ -45,7 +57,7 @@ jobs:
 
   self-tests:
     needs: changes
-    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped')
+    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false     # one failing shard must not hide another's failures
@@ -142,6 +154,8 @@ jobs:
           MA_REQUIRE_SANDBOX: "1"
 
   checks:
+    needs: changes
+    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' || needs.changes.outputs.ledger == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -179,23 +193,27 @@ jobs:
         run: .venv/bin/python scripts/assemble_changes.py --check-pr HEAD^1 --upstream origin/main
 
       - name: Skill attachments
+        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
         run: .venv/bin/python scripts/validate_skill_attachments.py
 
       - name: Pre-flight environment & combinatorial matrix (bwrap + $0 StubTasks)
+        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
         timeout-minutes: 5
         run: .venv/bin/python scripts/preflight.py --require-sandbox
 
       - name: Planted-defect regression eval (deterministic gates)
+        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
         run: .venv/bin/python scripts/regression_eval.py
 
       # Every gate_findings(run_dir) check against every bad-input class; known
       # failures are listed in tests/gate_fuzz_expected.yaml.
       - name: Gate fuzz (bad input never crashes a check or makes it pass)
+        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
         timeout-minutes: 3
         run: .venv/bin/python scripts/gate_fuzz.py
 
       - name: Structure metrics against main (information only)
-        if: always()
+        if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
         continue-on-error: true
         run: |
           # HEAD is the PR's merge commit (or the pushed main commit): its first

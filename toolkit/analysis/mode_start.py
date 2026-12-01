@@ -496,41 +496,54 @@ def _supports_parallel_kw(fn) -> bool:
     return False
 
 
-_CAL_META_KEYS = ("age_shares", "population")
 REMOTE_CAL_MIN_CASES = 256
 
 
-def _canon_cal(x):
+def _json_norm(x):
+    """Recursively normalize numpy scalars/arrays and dict keys to pure JSON primitives so
+    coordinator and remote worker produce identical hashes across `json.dump`/`json.load`."""
     if isinstance(x, dict):
-        return {"__map__": sorted(([str(k), type(k).__name__, _canon_cal(v)] for k, v in x.items()),
-                                  key=lambda r: (r[0], r[1]))}
+        return {str(k): _json_norm(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
-        return [_canon_cal(v) for v in x]
+        return [_json_norm(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return _json_norm(x.tolist())
+    if isinstance(x, np.generic):
+        return x.item()
     return x
 
 
-def _cal_task_sha(task: dict) -> str:
+def _cal_task_sha(obj) -> str:
     import hashlib
-    return hashlib.sha256(json.dumps(_canon_cal(task), default=str).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(_json_norm(obj), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
 
 
 def _resolve_cal_engine_spec(eng, eng_spec=None) -> dict | None:
     """Resolve serializable engine spec for remote `compute.map_fn` workers, or None for test mocks."""
     from toolkit.engines.built import BUILT_ADAPTER_REF
-    if getattr(type(eng), "ENGINE_REF", None) == BUILT_ADAPTER_REF:
-        cfg = dict(getattr(eng, "config", None) or {})
+    raw_cfg = getattr(eng, "config", None)
+    if callable(raw_cfg):
+        raw_cfg = raw_cfg()
+    eng_ref = getattr(type(eng), "ENGINE_REF", None)
+    if eng_ref == BUILT_ADAPTER_REF:
+        cfg = dict(raw_cfg or {}) if isinstance(raw_cfg, dict) else {}
         if not cfg and isinstance(eng_spec, dict) and isinstance(eng_spec.get("config"), dict):
             cfg = dict(eng_spec["config"])
-        return {"ref": BUILT_ADAPTER_REF, "config": cfg}
+        return _json_norm({"ref": BUILT_ADAPTER_REF, "config": cfg})
     if isinstance(eng_spec, dict) and eng_spec.get("ref"):
-        return dict(eng_spec)
+        return _json_norm(dict(eng_spec))
+    if isinstance(eng_ref, str) and eng_ref.strip():
+        cfg = dict(raw_cfg or {}) if isinstance(raw_cfg, dict) else {}
+        return _json_norm({"ref": eng_ref.strip(), "config": cfg})
     return None
 
 
 def _serialize_cal_case(case) -> dict:
     params, unit, pkg, hz, seed = case
     d = getattr(hz, "delivery", None)
-    return {
+    return _json_norm({
         "params": dict(params or {}),
         "unit_id": unit.id,
         "unit": dict(unit.attributes),
@@ -544,7 +557,7 @@ def _serialize_cal_case(case) -> dict:
             "delivery": None if d is None else list(d),
         },
         "seed": int(seed),
-    }
+    })
 
 
 def run_cal_chunk(task: dict) -> dict:
@@ -554,7 +567,7 @@ def run_cal_chunk(task: dict) -> dict:
     from toolkit.engines.horizon import make_horizon
     from toolkit.engines.identity import engine_identity
 
-    eng = Bt._engine(task["engine"])
+    eng = Bt._engine(task["engine"], run_dir=task.get("run_dir"))
     cases = []
     for c in task["cases"]:
         hz = c["horizon"]
@@ -565,19 +578,33 @@ def run_cal_chunk(task: dict) -> dict:
         outs = eng.run_many(cases, parallel=False) if _supports_parallel_kw(eng.run_many) else eng.run_many(cases)
     else:
         outs = [eng.run(*cs) for cs in cases]
+    rows_out = [
+        _json_norm({
+            "per_capita": o.per_capita,
+            "windows": o.windows,
+            "cost_drivers": o.cost_drivers,
+            "meta": dict(o.meta or {}),
+        })
+        for o in outs
+    ]
+    task_sha = _cal_task_sha(task)
+    eng_id = engine_identity(eng)
     return {
-        "rows": [
-            {
-                "per_capita": o.per_capita,
-                "windows": o.windows,
-                "cost_drivers": o.cost_drivers,
-                "meta": {k: o.meta[k] for k in _CAL_META_KEYS if k in (o.meta or {})},
-            }
-            for o in outs
-        ],
-        "task_sha": _cal_task_sha(task),
-        "engine": engine_identity(eng),
+        "rows": rows_out,
+        "task_sha": task_sha,
+        "engine": eng_id,
+        "rows_sha": _cal_task_sha({"task_sha": task_sha, "engine": eng_id, "rows": rows_out}),
     }
+
+
+def _env_pos_int(key: str, default: int, *, hi: int = 128) -> int:
+    raw = os.environ.get(key)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(1, min(hi, int(raw)))
+    except ValueError:
+        return default
 
 
 def _run_many_remote(eng, cases, *, run_dir: str, eng_spec: dict) -> list:
@@ -589,35 +616,49 @@ def _run_many_remote(eng, cases, *, run_dir: str, eng_spec: dict) -> list:
     from toolkit.engines.contract import Outcomes
     from toolkit.engines.identity import engine_identity
 
-    target_w = int(os.environ.get("MA_COMPUTE_TARGET_WORKERS") or 4)
-    n_chunks = max(2, min(64, max(target_w * 2, len(cases) // 128)))
-    chunk_sz = max(32, (len(cases) + n_chunks - 1) // n_chunks)
+    target_w = _env_pos_int("MA_COMPUTE_TARGET_WORKERS", 4, hi=64)
+    cores_per_w = _env_pos_int("MA_COMPUTE_CORES_PER_WORKER", 4, hi=64)
+    total_slots = max(2, target_w * cores_per_w)
+    # Aim for >=2 chunks per cluster core while bounding per-chunk case count so workers never hit timeouts.
+    chunk_sz = max(32, min(256, (len(cases) + total_slots * 2 - 1) // (total_slots * 2)))
+    rd_real = os.path.realpath(run_dir)
     tasks = [
-        {"engine": eng_spec, "cases": [_serialize_cal_case(c) for c in cases[i:i + chunk_sz]]}
+        _json_norm({
+            "engine": eng_spec,
+            "run_dir": rd_real,
+            "cases": [_serialize_cal_case(c) for c in cases[i:i + chunk_sz]],
+        })
         for i in range(0, len(cases), chunk_sz)
     ]
-    rows, _summ = compute.map_fn(
-        run_dir,
-        os.path.join(ROOT, "toolkit", "analysis", "mode_start.py") + "::run_cal_chunk",
-        tasks,
-        purpose="v2 analysis: calibration grid",
-    )
-    rows = list(rows)
+    lim = max(1, int(getattr(compute, "DEFAULT_MAX_TASKS", 2000)))
+    rows = []
+    for a in range(0, len(tasks), lim):
+        part = tasks[a:a + lim]
+        r_part, _summ = compute.map_fn(
+            rd_real,
+            os.path.join(ROOT, "toolkit", "analysis", "mode_start.py") + "::run_cal_chunk",
+            part,
+            max_tasks=lim,
+            purpose="v2 analysis: calibration grid",
+        )
+        rows.extend(list(r_part))
     ident = engine_identity(eng)
     if len(rows) != len(tasks):
         raise ValueError(f"calibration fan-out: got {len(rows)} chunk(s) for {len(tasks)} task(s)")
     outs = []
     for idx, (t, r) in enumerate(zip(tasks, rows)):
         res = r.get("result") or {}
-        if not (
-            bool(r.get("ok"))
-            and res.get("task_sha") == _cal_task_sha(t)
-            and res.get("engine") == ident
-            and len(res.get("rows") or []) == len(t["cases"])
-        ):
-            why = r.get("error") or "task_sha or engine identity mismatch"
+        t_sha = _cal_task_sha(t)
+        r_rows = res.get("rows")
+        ok_rows = (
+            isinstance(r_rows, list)
+            and len(r_rows) == len(t["cases"])
+            and res.get("rows_sha") == _cal_task_sha({"task_sha": t_sha, "engine": ident, "rows": r_rows})
+        )
+        if not (bool(r.get("ok")) and res.get("task_sha") == t_sha and res.get("engine") == ident and ok_rows):
+            why = r.get("error") or "task_sha, rows_sha, or engine identity mismatch"
             raise ValueError(f"calibration fan-out: chunk {idx} failed verification ({why})")
-        for o in res["rows"]:
+        for o in r_rows:
             outs.append(Outcomes(**o))
     return outs
 
@@ -1324,7 +1365,18 @@ def _self_test() -> int:
     class _RemoteToyEng:
         def run_many(self, cases, parallel=False):
             return [_Out16(per_capita={"c": {"g0": float(c[0]["k"]) * float(c[1].attributes["x"])}},
-                           windows={}, cost_drivers={}, meta={"age_shares": {"g0": 1.0}}) for c in cases]
+                           windows={}, cost_drivers={}, meta={"age_shares": {"g0": 1.0}, "extra_m": 7}) for c in cases]
+
+    from toolkit.engines.built import BUILT_ADAPTER_REF as _BAR16
+
+    class _BuiltLikeEng:
+        ENGINE_REF = _BAR16
+        def config(self):
+            return {2025: "y1", "alpha": np.float64(0.5)}
+
+    be_spec16 = _resolve_cal_engine_spec(_BuiltLikeEng())
+    be_cfg_ok = (isinstance(be_spec16, dict) and be_spec16.get("ref") == _BAR16
+                 and be_spec16.get("config") == {"2025": "y1", "alpha": 0.5})
 
     scripts_dir = os.path.join(ROOT, "scripts")
     if scripts_dir not in sys.path:
@@ -1335,21 +1387,35 @@ def _self_test() -> int:
     _orig_id = _Id16.engine_identity
     _toy_e = _RemoteToyEng()
     _hz16 = _mh16(2025, 2026, (2025, 2026))
-    _cases16 = [({"k": 0.1 * (i + 1)}, _US16(f"u{i}", {"x": 2.0}), _Pkg16("none", {}), _hz16, 0) for i in range(8)]
+    _cases16 = [({"k": np.float64(0.1 * (i + 1))}, _US16(f"u{i}", {"x": np.float64(2.0), 2025: np.int64(1)}),
+                 _Pkg16("none", {}), _hz16, 0) for i in range(8)]
     _prev_sc16 = os.environ.get("MA_COMPUTE_SCHEDULER")
+    _seen_rd16: list = []
     try:
-        _Bt16._engine = lambda _spec: _toy_e
+        def _fake_bt16(_spec, *, run_dir=None):
+            _seen_rd16.append(run_dir)
+            return _toy_e
+        _Bt16._engine = _fake_bt16
         _Id16.engine_identity = lambda _eng: "toy-id-16"
-        _comp16.map_fn = lambda rd, fn, tasks, **kw: ([{"ok": True, "result": run_cal_chunk(t)} for t in tasks], {"backend": "dask"})
+        # JSON round-trip tasks just like compute_worker.py to verify int-key & numpy hash stability
+        _comp16.map_fn = lambda rd, fn, tasks, **kw: (
+            [{"ok": True, "result": run_cal_chunk(json.loads(json.dumps(t)))} for t in tasks], {"backend": "dask"}
+        )
         os.environ["MA_COMPUTE_SCHEDULER"] = "tcp://127.0.0.1:8786"
         with _tf16.TemporaryDirectory() as _td16:
             outs_rem = _run_many_parallel(_toy_e, _cases16, parallel=True, run_dir=_td16,
-                                          eng_spec={"ref": "toy:Model", "config": {}}, min_remote_cases=4)
+                                          eng_spec={"ref": "toy:Model", "config": {2025: np.int64(1)}}, min_remote_cases=4)
             outs_loc = _toy_e.run_many(_cases16, parallel=False)
-            parity16 = [o.per_capita["c"]["g0"] for o in outs_rem] == [o.per_capita["c"]["g0"] for o in outs_loc]
-            # Tampered task_sha must fail closed
+            parity16 = ([o.per_capita["c"]["g0"] for o in outs_rem] == [o.per_capita["c"]["g0"] for o in outs_loc]
+                        and all(o.meta.get("extra_m") == 7 for o in outs_rem)
+                        and bool(_seen_rd16) and all(r == os.path.realpath(_td16) for r in _seen_rd16))
+            # Tampered rows (with valid task_sha) must fail closed on rows_sha
+            def _tamper_rows(t):
+                r = run_cal_chunk(json.loads(json.dumps(t)))
+                r["rows"][0]["per_capita"]["c"]["g0"] = 999.0
+                return r
             _comp16.map_fn = lambda rd, fn, tasks, **kw: (
-                [{"ok": True, "result": dict(run_cal_chunk(t), task_sha="tampered")} for t in tasks], {"backend": "dask"}
+                [{"ok": True, "result": _tamper_rows(t)} for t in tasks], {"backend": "dask"}
             )
             tamper_caught = False
             try:
@@ -1365,9 +1431,9 @@ def _self_test() -> int:
             os.environ.pop("MA_COMPUTE_SCHEDULER", None)
         else:
             os.environ["MA_COMPUTE_SCHEDULER"] = _prev_sc16
-    ok(parity16 and tamper_caught,
-       f"MS16 remote calibration fan-out matches local bit-for-bit and fails closed on task_sha tamper "
-       f"(parity={parity16}, tamper={tamper_caught})")
+    ok(be_cfg_ok and parity16 and tamper_caught,
+       f"MS16 remote calibration handles callable BuiltEngine.config(), JSON/numpy/int-key round-trip, run_dir, and rows_sha tamper "
+       f"(be_cfg={be_cfg_ok}, parity={parity16}, tamper={tamper_caught})")
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

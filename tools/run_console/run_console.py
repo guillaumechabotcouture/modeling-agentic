@@ -1542,8 +1542,8 @@ class ChatSession:
             return {"ok": False, "feedback": fb, "error": str(e)}
         ctx = chat_context(run_dir)
         hist, _ = read_jsonl_rel(run_dir, CHAT)
-        msgs = [{"role": r["role"], "content": r["text"]} for r in hist[-HISTORY_TURNS:]
-                if r.get("role") in ("user", "assistant") and r.get("text")]
+        msgs = [{"role": r["role"], "content": str(r["text"])} for r in hist[-HISTORY_TURNS:]
+                if r.get("role") in ("user", "assistant") and isinstance(r.get("text"), str) and r["text"].strip()]
         a = anchor or {}
         prefix = (f"[Anchored to {a.get('kind')} {a.get('id')} in {a.get('file')}]\n" if a.get("kind") else "")
         ev = (fb or {}).get("evidence") or shown_ok
@@ -1557,9 +1557,9 @@ class ChatSession:
             prefix += (f"[Owner {kind}, recorded as feedback {fb['id']}, layer {layer}. Acknowledge: what you "
                        "would change and in which layer.]\n")
         msgs.append({"role": "user", "content": prefix + text})
-        # Cache breakpoint on the latest historical turn so multi-turn chat history isn't re-processed uncached
-        # (2 system blocks + 1 history turn = 3 breakpoints, within Anthropic's 4-breakpoint limit).
-        if len(msgs) >= 2 and isinstance(msgs[-2].get("content"), str):
+        # Cache breakpoint on the latest non-empty historical turn so multi-turn chat history isn't re-processed
+        # uncached (2 system blocks + 1 history turn = 3 breakpoints, within Anthropic's 4-breakpoint limit).
+        if len(msgs) >= 2 and isinstance(msgs[-2].get("content"), str) and msgs[-2]["content"].strip():
             msgs[-2] = {
                 "role": msgs[-2]["role"],
                 "content": [{"type": "text", "text": msgs[-2]["content"], "cache_control": {"type": "ephemeral"}}],

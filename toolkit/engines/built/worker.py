@@ -68,24 +68,15 @@ _SESSION_POOL_PID: int = os.getpid()
 
 
 def _effective_cpu_count() -> int:
-    """Effective CPU count respecting Linux cgroup v2/v1 CPU quotas."""
-    host = max(1, int(os.cpu_count() or 1))
+    """Effective CPU count respecting cpuset affinity and nested Linux cgroup v2/v1 CPU quotas."""
     try:
-        raw = open("/sys/fs/cgroup/cpu.max").read().split()
-        if len(raw) >= 2 and raw[0] != "max":
-            q, p = int(raw[0]), int(raw[1])
-            if q > 0 and p > 0:
-                return max(1, min(host, (q + p - 1) // p))
-    except (OSError, ValueError):
-        pass
-    try:
-        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
-        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
-        if q > 0 and p > 0:
-            return max(1, min(host, (q + p - 1) // p))
-    except (OSError, ValueError):
-        pass
-    return host
+        scripts_dir = os.path.join(ROOT, "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from lib import sys_limits as SL
+        return SL.effective_cpu_count()
+    except Exception:  # noqa: BLE001 -- minimal-mount bwrap worker child does not mount scripts/
+        return max(1, int(os.cpu_count() or 1))
 
 
 def max_engine_workers() -> int:
@@ -1345,6 +1336,7 @@ class _WorkerSession:
 
     def _read_json_line(self, *, timeout_s: float, max_bytes: int) -> dict:
         assert self.proc.stdout is not None
+        self._last_err_retryable = False
         out_fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + max(timeout_s, 0.1)
         sel = selectors.DefaultSelector()
@@ -1381,6 +1373,8 @@ class _WorkerSession:
                             )
                     rc = self.proc.poll()
                     tail = self._stderr_tail_text()[-400:]
+                    # Unexpected EOF on an active worker (e.g. SIGKILL/SIGXCPU) is retryable once if reused.
+                    self._last_err_retryable = True
                     raise WorkerError(f"engine worker failed (rc={rc}): {tail}")
                 self._out_buf.extend(chunk)
                 if len(self._out_buf) > max_bytes and b"\n" not in self._out_buf:
@@ -1538,6 +1532,7 @@ def _run_in_session(
     id_salt: str,
     max_stdout: int,
     max_stderr: int,
+    explicit_cpu_s: bool = False,
 ) -> dict:
     global _SESSION_POOL_PID
     wall_s = float(lim.get("wall_s", 120))
@@ -1545,7 +1540,10 @@ def _run_in_session(
     cfg_sha = hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     lim_key = tuple(sorted((str(k), str(v)) for k, v in lim.items()))
     pid = os.getpid()
-    base_key = (pid, _files_digest(verified_files), str(kind), cfg_sha, str(hash_seed), str(id_salt), lim_key, sb or "unsandboxed")
+    base_key = (
+        pid, _files_digest(verified_files), str(kind), cfg_sha, str(hash_seed),
+        str(id_salt), lim_key, bool(explicit_cpu_s), sb or "unsandboxed",
+    )
 
     def _spawn_cmd() -> tuple[list[str], str | None, dict[str, str] | None]:
         if sb is not None:
@@ -1585,10 +1583,11 @@ def _run_in_session(
         try:
             cmd, run_cwd, run_env = _spawn_cmd()
             # Persistent workers accumulate process CPU across batches (per-request wall timeout is enforced
-            # separately by SIGALRM + _read_json_line); grant >=600s cumulative RLIMIT_CPU so mid-batch SIGKILL
-            # (rc=-9) cannot interrupt a healthy batch before the post-request recycler runs.
+            # separately by SIGALRM + _read_json_line); grant >=600s cumulative RLIMIT_CPU unless the caller
+            # explicitly supplied a tighter `limits["cpu_s"]` (e.g. admission probes).
             sess_lim = dict(lim)
-            sess_lim["cpu_s"] = max(int(lim.get("cpu_s", DEFAULT_LIMITS["cpu_s"])), 600)
+            if not explicit_cpu_s:
+                sess_lim["cpu_s"] = max(int(lim.get("cpu_s", DEFAULT_LIMITS["cpu_s"])), 600)
             init_req = {
                 "files_b64": {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in verified_files.items()},
                 "kind": str(kind),
@@ -1666,9 +1665,10 @@ def _run_in_session(
         except WorkerError:
             reused = sess.requests_served > 0
             dead = not sess.is_alive()
+            retryable = bool(getattr(sess, "_last_err_retryable", False))
             if dead:
                 _evict(slot_key, sess)
-            if attempt == 0 and reused and dead:
+            if attempt == 0 and reused and dead and retryable:
                 continue
             raise
         finally:
@@ -1708,6 +1708,7 @@ def run_in_worker(
         return _run_in_session(
             verified_files, sb=sb, kind=kind, action=action, config=config, payload=payload,
             lim=lim, hash_seed=hash_seed, id_salt=id_salt, max_stdout=max_stdout, max_stderr=max_stderr,
+            explicit_cpu_s=isinstance(limits, Mapping) and "cpu_s" in limits,
         )
     req = {
         "files_b64": {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in verified_files.items()},

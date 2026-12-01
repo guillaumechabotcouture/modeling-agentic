@@ -93,55 +93,32 @@ def _peak_mb() -> float:
                   + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * unit, 1)
 
 
+def _sys_limits():
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from lib import sys_limits as SL
+    return SL
+
+
 def _cgroup_cpu_count() -> int:
-    """Effective CPU count respecting Linux cgroup v2/v1 quotas so containers do not over-spawn host CPUs."""
-    host = max(1, int(os.cpu_count() or 1))
-    try:
-        raw = open("/sys/fs/cgroup/cpu.max").read().split()
-        if len(raw) >= 2 and raw[0] != "max":
-            q, p = int(raw[0]), int(raw[1])
-            if q > 0 and p > 0:
-                return max(1, min(host, (q + p - 1) // p))
-    except (OSError, ValueError):
-        pass
-    try:
-        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
-        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
-        if q > 0 and p > 0:
-            return max(1, min(host, (q + p - 1) // p))
-    except (OSError, ValueError):
-        pass
-    return host
+    """Effective CPU count respecting cpuset affinity and nested Linux cgroup v2/v1 quotas."""
+    return _sys_limits().effective_cpu_count()
 
 
 def _cgroup_avail_mb() -> float | None:
-    """Remaining container memory headroom from Linux cgroup v2/v1, or None when unconstrained."""
-    for lim_p, cur_p in (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-    ):
-        try:
-            lim_s = open(lim_p).read().strip()
-            if lim_s == "max":
-                continue
-            lim = int(lim_s)
-            if lim <= 0 or lim >= (1 << 60):
-                continue
-            cur = int(open(cur_p).read().strip())
-            return max(0.0, (lim - cur) / 2**20)
-        except (OSError, ValueError):
-            continue
-    return None
+    """Remaining container memory headroom from nested Linux cgroup v2/v1 (incl. reclaimable cache)."""
+    return _sys_limits().cgroup_avail_mb()
 
 
 def _avail_mb() -> float | None:
     """Memory available to new processes now (bounded by Linux cgroup limit when inside a container)."""
     host_mb: float | None = None
     try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemAvailable:"):
-                host_mb = int(line.split()[1]) / 1024
-                break
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    host_mb = int(line.split()[1]) / 1024
+                    break
     except (OSError, ValueError, IndexError):
         pass
     if host_mb is None:
@@ -157,8 +134,10 @@ def _avail_mb() -> float | None:
 
 def _mem_slots(peak_mb, avail_mb, cap: int) -> int:
     """Processes that fit: the measured peak (with headroom) into the usable memory, at most `cap`."""
-    if not peak_mb or not avail_mb:
+    if peak_mb is None or peak_mb <= 0 or avail_mb is None:
         return cap
+    if avail_mb <= 0:
+        return 1
     return max(1, min(cap, int(MEM_USABLE * avail_mb / (peak_mb * MEM_HEADROOM))))
 
 
@@ -224,9 +203,10 @@ def _local_init(run_dir: str, fn_spec: str, init_dir: str | None = None, guard_r
     the parent self-test's import-guard registration, applied before the model loads."""
     global _LOCAL_FN
     t0 = time.time()
-    # Prevent nested fan-out: when compute_worker already runs a ProcessPoolExecutor, each worker
-    # uses 1 sandboxed built-engine subprocess rather than spawning 4x more nested bwrap workers.
-    os.environ["MA_ENGINE_WORKERS"] = "1"
+    # Prevent nested fan-out inside pool child processes only (never mutate coordinator env if called in-process).
+    import multiprocessing as _mp
+    if _mp.parent_process() is not None:
+        os.environ["MA_ENGINE_WORKERS"] = "1"
     if guard_reg:
         if REPO not in sys.path:
             sys.path.insert(0, REPO)
