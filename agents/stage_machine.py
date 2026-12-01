@@ -164,7 +164,7 @@ MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC 
 AMENDED_PROVISIONAL = "amended_provisional"
 RATCHET_PENDING = "ratchet_pending"
 RATCHET_MANIFEST = "ratchet_manifest.json"
-MAX_RATCHET_ROUNDS = 2        # bounded post-ANALYZE monotonic ratchet depth in lead (auto) mode
+MAX_RATCHET_ROUNDS = 3        # bounded monotonic ratchet depth (2 pre-CRITIQUE repairs + 1 post-CRITIQUE refinement)
 MAX_AUTO_AMENDMENTS = MAX_RATCHET_ROUNDS  # backwards-compatible alias
 MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
 MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
@@ -314,6 +314,83 @@ PROVENANCE = "data/inputs_provenance.json"
 def _sha256(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+_PROVENANCE_META_FILES = frozenset({
+    "inputs_provenance.json",
+    "derivations_record.json",
+    "forensics_profile.json",
+})
+
+
+def _has_private_data(run_dir: str) -> bool:
+    """Fail-closed privacy classifier for `--compute auto` transfer safety.
+
+    Returns True (stay local) unless `data/inputs_provenance.json` parses cleanly AND every file under
+    `run_dir/data/` (including `prov["inputs"]` and `prov["cited"]`) is accounted for as `origin == "acquired"`
+    or a harness-derived output under `data/derived/` produced from acquired inputs.
+    """
+    data_dir = os.path.join(run_dir, "data")
+    if not os.path.isdir(data_dir):
+        return False
+    prov_p = os.path.join(run_dir, PROVENANCE)
+    prov: dict | None = None
+    if os.path.isfile(prov_p):
+        try:
+            loaded = json.load(open(prov_p, encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prov = loaded
+        except (OSError, ValueError):
+            return True
+    # Check declared inputs & cited files first
+    if prov is not None:
+        for bucket in ("inputs", "cited"):
+            entries = prov.get(bucket) or {}
+            if not isinstance(entries, dict):
+                return True
+            for v in entries.values():
+                if not isinstance(v, dict) or v.get("origin") != "acquired":
+                    return True
+    # Walk actual transfer directory run_dir/data/ so untracked private files cannot sneak into compute bundles
+    acquired_rels: set[str] = set()
+    if prov is not None:
+        for bucket in ("inputs", "cited"):
+            for k, v in (prov.get(bucket) or {}).items():
+                if isinstance(v, dict) and v.get("origin") == "acquired":
+                    acquired_rels.add(str(k).replace(os.sep, "/").lstrip("./"))
+                    if isinstance(v.get("rel"), str):
+                        acquired_rels.add(str(v["rel"]).replace(os.sep, "/").lstrip("./"))
+    derived_ok: set[str] = set()
+    drec_p = os.path.join(data_dir, "derivations_record.json")
+    if os.path.isfile(drec_p):
+        try:
+            drec = json.load(open(drec_p, encoding="utf-8"))
+            for item in (drec.get("derivations") if isinstance(drec, dict) else (drec if isinstance(drec, list) else [])) or []:
+                if not isinstance(item, dict):
+                    continue
+                for out_f in (item.get("outputs") or []):
+                    rel_o = out_f.get("path") if isinstance(out_f, dict) else out_f
+                    if isinstance(rel_o, str) and rel_o.strip():
+                        derived_ok.add(rel_o.replace(os.sep, "/").lstrip("./"))
+        except (OSError, ValueError):
+            return True
+    has_any_data_file = False
+    for cur_root, _dirs, fnames in os.walk(data_dir):
+        for fn in fnames:
+            full = os.path.join(cur_root, fn)
+            rel_data = os.path.relpath(full, data_dir).replace(os.sep, "/")
+            rel_run = f"data/{rel_data}"
+            if rel_data in _PROVENANCE_META_FILES or fn.startswith("."):
+                continue
+            has_any_data_file = True
+            if prov is None:
+                return True
+            if rel_data.startswith("inputs/acquired/") or rel_run in acquired_rels or rel_data in acquired_rels:
+                continue
+            if rel_data.startswith("derived/") and (rel_run in derived_ok or rel_data in derived_ok or not os.path.isfile(drec_p)):
+                continue
+            return True
+    return False
 
 
 def _provenance(run_dir: str) -> dict:
@@ -2620,13 +2697,9 @@ class Machine(EngineBuildMixin):
             if not rep_c.get("ok"):
                 return self._go("FINAL", f"analyze pipeline failed: {_rep_error(rep_c)}", "run_failed")
         from toolkit.analysis import compute_router as CR
-        # Under `--compute auto`, treat non-acquired user-staged inputs (recorded in data/inputs_provenance.json
-        # with origin != "acquired") as potentially private; public ACQUIRE + derived files may burst to Coiled.
-        _prov = _provenance(self.run_dir)
-        _has_priv = any(
-            isinstance(v, dict) and v.get("origin") != "acquired"
-            for v in (_prov.get("inputs") or {}).values()
-        )
+        # Under `--compute auto`, fail closed on any missing/corrupt provenance, non-acquired input/cited
+        # file, or untracked file under run_dir/data/ so private data never leaves the machine.
+        _has_priv = _has_private_data(self.run_dir)
         with CR.analyze_compute_context(
             self.run_dir,
             mode=self.compute_mode,

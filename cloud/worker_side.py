@@ -114,7 +114,11 @@ def make_burst_prep_plugin(paths: list[str] | tuple[str, ...]):
             self.target_paths = tuple(target_paths)
 
         def setup(self, worker):
-            prepare_burst_worker(self.target_paths)
+            res = prepare_burst_worker(self.target_paths)
+            try:
+                worker._ma_burst_prep = res
+            except Exception:  # noqa: BLE001
+                pass
 
         def teardown(self, worker):
             return None

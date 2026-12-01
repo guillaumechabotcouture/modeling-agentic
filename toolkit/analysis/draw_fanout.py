@@ -73,7 +73,9 @@ def _shipped(path: str, run_dir: str) -> bool:
     """Whether compute.make_bundle ships this file to its workers at the same path, under its own rules: inside the
     run's models/ or data/ or the repo's code dirs, in no __pycache__, .git or _truth* directory, not a file
     `_bundle_skips` leaves out (logs, batch records), and within the size limit (Codex r2 P1-3)."""
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    scripts_dir = os.path.join(ROOT, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import compute
     try:
         rd = os.path.realpath(run_dir)
@@ -233,7 +235,9 @@ def wave_size(A) -> int:
 def prefetch(A, drawn, kw) -> list[dict]:
     """[{(unit, package): Outcomes}] for each (theta, zs) in `drawn`, from one compute call. Fails closed on a failed
     task, a task whose inputs or engine identity do not match, or a missing member."""
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    scripts_dir = os.path.join(ROOT, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import compute
     from toolkit.engines.contract import Outcomes
     from toolkit.engines.identity import engine_identity

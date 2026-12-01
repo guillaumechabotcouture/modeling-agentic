@@ -765,27 +765,42 @@ class EngineBuildMixin:
         if adm.get("status") == "admitted":
             eb["status"] = "admitted"
             self._update_pending_choice_status(str(eb["id"]), "admitted")
-            # Post-admit prior-coupling check BEFORE spending on ENGINE_REVIEW: if a non-decision_input
-            # prior turned out to be numerically coupled to baseline calibration targets, route cleanly
-            # to SPEC rethink/amendment (preserving this admitted engine!).
+            # Post-admit prior-coupling check directly against the admitted BuiltEngine BEFORE spending on
+            # ENGINE_REVIEW: if a non-decision_input prior is numerically coupled to baseline calibration
+            # targets, route cleanly to SPEC rethink/amendment (preserving this admitted engine!).
             try:
-                errs_post = self.backend.validate(os.path.join(self.run_dir, AB.SPEC_FILE))
-                prior_coupled = [e for e in (errs_post or []) if "does not condition on prior draws" in str(e)]
-                if prior_coupled:
-                    from agents import stage_machine as _SM
-                    n_cal = int(self.st.tries.get(_SM.CALIBRATION_REFUSED, 0) or 0)
-                    if n_cal < _SM.MAX_CALIBRATION_REFUSALS and not _SM.conflicts_policy_stop(self.run_dir):
-                        self.st.tries[_SM.CALIBRATION_REFUSED] = n_cal + 1
-                        reason = "; ".join(str(e) for e in prior_coupled)[:400]
-                        _SM.record_calibration_refusal(
-                            self.run_dir,
-                            {"code": "prior_calibration_coupled", "reason": reason, "at_bound": []},
-                            self.st.round,
-                        )
-                        return self._rethink(
-                            "SPEC",
-                            f"post-admit prior coupling ({n_cal + 1}/{_SM.MAX_CALIBRATION_REFUSALS}): {reason}"[:300],
-                        )
+                from toolkit.engines.built.adapter import BuiltEngine
+                from toolkit.spec import priors as PRI, schema as SCH
+                spec_obj = SCH.Spec(spec_raw, self.run_dir)
+                cal_m = str(((spec_raw.get("calibration") or {}).get("method")) or "none")
+                if cal_m in ("likelihood", "posterior"):
+                    cand = BuiltEngine(
+                        self.run_dir,
+                        config=default_cfg,
+                        require_signoff=False,
+                        unsandboxed_ok=self.st.engine_unsandboxed,
+                    )
+                    drawn_p = PRI.drawn(spec_obj, eng=cand)
+                    coupled, probe_err = PRI._calibration_dependent_priors(spec_obj, cand, drawn_p)
+                    if coupled or probe_err:
+                        from agents import stage_machine as _SM
+                        n_cal = int(self.st.tries.get(_SM.CALIBRATION_REFUSED, 0) or 0)
+                        if n_cal < _SM.MAX_CALIBRATION_REFUSALS and not _SM.conflicts_policy_stop(self.run_dir):
+                            self.st.tries[_SM.CALIBRATION_REFUSED] = n_cal + 1
+                            reason = (
+                                f"uncertainty: {cal_m} calibration does not condition on prior draws; "
+                                f"prior(s) {coupled} affect baseline calibration targets"
+                                if coupled else f"uncertainty: prior independence probe failed ({probe_err})"
+                            )[:400]
+                            _SM.record_calibration_refusal(
+                                self.run_dir,
+                                {"code": "prior_calibration_coupled", "reason": reason, "at_bound": []},
+                                self.st.round,
+                            )
+                            return self._rethink(
+                                "SPEC",
+                                f"post-admit prior coupling ({n_cal + 1}/{_SM.MAX_CALIBRATION_REFUSALS}): {reason}"[:300],
+                            )
             except Exception:  # noqa: BLE001 -- h_ANALYZE will re-validate authoritatively
                 pass
             return self._go("ENGINE_REVIEW", f"admitted snapshot {snap_sha[:12]}")

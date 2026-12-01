@@ -323,6 +323,17 @@ def problems(spec, card=None, pk: Mapping | None = None) -> list[str]:
                         has_ranged_weight = True
                 elif not str(w_sub.get("excluded") or "").strip():
                     bad.append(f"{lbl}.{wkey}: declare either `range: [lo, hi]` or `excluded: <reason>`")
+            if not has_death_event and hkind in ("dalys", "qalys"):
+                reported_outs = set(str(x) for x in (raw.get("outcomes_reported") or [])) | per_cap
+                has_yll_proxy = any("yll" in str(ev_n).lower() for ev_n in events)
+                excl_reason = str(hm.get("deaths_excluded_reason") or "").strip()
+                if "deaths" in reported_outs and not has_yll_proxy and len(excl_reason) < 15:
+                    bad.append(
+                        "cost_effectiveness.health_measure.events: engine/spec models 'deaths' but "
+                        f"health_measure ({hkind}) has no `death: true` event (omitting YLL undervalues averted "
+                        "mortality); add `deaths: {death: true}` (with life_table if lifetime) or state "
+                        "`deaths_excluded_reason: <reason >= 15 chars>`"
+                    )
             if has_death_event and isinstance(th, Mapping) and th.get("deaths") == "lifetime":
                 pairs, lt_errs = load_life_table(spec)
                 bad += lt_errs

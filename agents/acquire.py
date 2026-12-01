@@ -1911,7 +1911,6 @@ class Fetcher:
 
         cur_url = full_url
         deadline = time.monotonic() + TOTAL_TIMEOUT_S
-        part_rel = f"{QUARANTINE_DIR}/{digest}.part"
         q_rel = f"{QUARANTINE_DIR}/{digest}.bin"
 
         try:
@@ -1972,7 +1971,6 @@ class Fetcher:
             finally:
                 conn.close()
         except FetchRefused as e:
-            SIO.remove_nofollow(self.run_dir, part_rel, missing_ok=True)
             with _record_lock(self.run_dir):
                 self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
                 self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
@@ -1981,7 +1979,6 @@ class Fetcher:
                 _save_record(self.run_dir, self.record)
             raise
         except OSError as e:
-            SIO.remove_nofollow(self.run_dir, part_rel, missing_ok=True)
             with _record_lock(self.run_dir):
                 self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
                 self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
@@ -2016,6 +2013,7 @@ class Fetcher:
                     parsed_bp, ct_b, cutoff_date=self.cutoff_date, exclude_ids=self.exclude_ids, raw_bytes=raw_q,
                 )
                 if b_code is not None:
+                    SIO.remove_nofollow(self.run_dir, q_rel, missing_ok=True)
                     with _record_lock(self.run_dir):
                         self.record = _load_record(self.run_dir, int(self.allowlist["version"]), self.allowlist_sha)
                         self.record["fetches"].setdefault(digest, {"fetch_id": digest, "short_id": short_id}).update(
