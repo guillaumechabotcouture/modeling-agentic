@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -316,83 +317,168 @@ def _sha256(path: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
-_PROVENANCE_META_FILES = frozenset({
+_HARNESS_DATA_META = frozenset({
     "inputs_provenance.json",
     "derivations_record.json",
     "forensics_profile.json",
-    "derivations.yaml",
-    "README.md",
+    "input_checks.json",
 })
 
 
 def _has_private_data(run_dir: str) -> bool:
     """Fail-closed privacy classifier for `--compute auto` transfer safety.
 
-    Returns True (stay local) unless `data/inputs_provenance.json` parses cleanly AND every file under
-    `run_dir/data/` (including `prov["inputs"]` and `prov["cited"]`) is accounted for as `origin == "acquired"`
-    or a harness-derived output under `data/derived/` produced from acquired inputs.
+    Returns True (stay local) unless `data/inputs_provenance.json` parses cleanly, `run_dir/data/` contains
+    zero symlinks or untracked dotfiles/files, every `prov["inputs"]` entry has `origin == "acquired"`,
+    every `prov["cited"]` entry is either acquired or a sha256-verified output in `derivations_record.json`,
+    and every non-meta file under `run_dir/data/` is strictly verified against those records.
     """
     data_dir = os.path.join(run_dir, "data")
+    if os.path.islink(data_dir):
+        return True
     if not os.path.isdir(data_dir):
         return False
     prov_p = os.path.join(run_dir, PROVENANCE)
     prov: dict | None = None
-    if os.path.isfile(prov_p):
+    if os.path.lexists(prov_p):
+        if os.path.islink(prov_p) or not os.path.isfile(prov_p):
+            return True
         try:
-            loaded = json.load(open(prov_p, encoding="utf-8"))
+            with open(prov_p, encoding="utf-8") as f:
+                loaded = json.load(f)
             if isinstance(loaded, dict):
                 prov = loaded
+            else:
+                return True
         except (OSError, ValueError):
             return True
-    # Check declared inputs & cited files first
-    if prov is not None:
-        for bucket in ("inputs", "cited"):
-            entries = prov.get(bucket) or {}
-            if not isinstance(entries, dict):
-                return True
-            for v in entries.values():
-                if not isinstance(v, dict) or v.get("origin") != "acquired":
-                    return True
-    # Walk actual transfer directory run_dir/data/ so untracked private files cannot sneak into compute bundles
-    acquired_rels: set[str] = set()
-    if prov is not None:
-        for bucket in ("inputs", "cited"):
-            for k, v in (prov.get(bucket) or {}).items():
-                if isinstance(v, dict) and v.get("origin") == "acquired":
-                    acquired_rels.add(str(k).replace(os.sep, "/").lstrip("./"))
-                    if isinstance(v.get("rel"), str):
-                        acquired_rels.add(str(v["rel"]).replace(os.sep, "/").lstrip("./"))
-    derived_ok: set[str] = set()
+    # Parse harness derivations_record.json (if present) for verified script/output paths & sha256 digests
     drec_p = os.path.join(data_dir, "derivations_record.json")
-    if os.path.isfile(drec_p):
+    drec: dict | None = None
+    decl_sha: str | None = None
+    scripts_ok: dict[str, str | None] = {}
+    derived_ok: dict[str, str | None] = {}
+    if os.path.lexists(drec_p):
+        if os.path.islink(drec_p) or not os.path.isfile(drec_p):
+            return True
         try:
-            drec = json.load(open(drec_p, encoding="utf-8"))
-            for item in (drec.get("derivations") if isinstance(drec, dict) else (drec if isinstance(drec, list) else [])) or []:
+            with open(drec_p, encoding="utf-8") as f:
+                loaded_d = json.load(f)
+            if not isinstance(loaded_d, dict):
+                return True
+            drec = loaded_d
+            if isinstance(drec.get("declaration_sha256"), str) and drec["declaration_sha256"].strip():
+                decl_sha = drec["declaration_sha256"].strip()
+            raw_ders = drec.get("derivations")
+            items = raw_ders.values() if isinstance(raw_ders, dict) else (raw_ders if isinstance(raw_ders, list) else [])
+            for item in items:
                 if not isinstance(item, dict):
                     continue
-                for out_f in (item.get("outputs") or []):
-                    rel_o = out_f.get("path") if isinstance(out_f, dict) else out_f
-                    if isinstance(rel_o, str) and rel_o.strip():
-                        derived_ok.add(rel_o.replace(os.sep, "/").lstrip("./"))
+                sc = item.get("script")
+                if isinstance(sc, dict) and isinstance(sc.get("path"), str) and sc["path"].strip():
+                    sp = sc["path"].replace(os.sep, "/").lstrip("./")
+                    scripts_ok[sp] = sc.get("sha256") if isinstance(sc.get("sha256"), str) else None
+                outs = item.get("outputs")
+                if isinstance(outs, dict):
+                    for rel_o, osha in outs.items():
+                        if isinstance(rel_o, str) and rel_o.strip():
+                            derived_ok[rel_o.replace(os.sep, "/").lstrip("./")] = osha if isinstance(osha, str) else None
+                elif isinstance(outs, list):
+                    for out_f in outs:
+                        rel_o = out_f.get("path") if isinstance(out_f, dict) else out_f
+                        osha = out_f.get("sha256") if isinstance(out_f, dict) else None
+                        if isinstance(rel_o, str) and rel_o.strip():
+                            derived_ok[rel_o.replace(os.sep, "/").lstrip("./")] = osha if isinstance(osha, str) else None
         except (OSError, ValueError):
             return True
-    has_any_data_file = False
-    for cur_root, _dirs, fnames in os.walk(data_dir):
+
+    # Check declared inputs (strictly acquired) & cited files (acquired OR verified derived outputs)
+    acquired_rels: set[str] = set()
+    if prov is not None:
+        inputs_map = prov.get("inputs") or {}
+        cited_map = prov.get("cited") or {}
+        if not isinstance(inputs_map, dict) or not isinstance(cited_map, dict):
+            return True
+        for k, v in inputs_map.items():
+            if not isinstance(v, dict) or v.get("origin") != "acquired":
+                return True
+            acquired_rels.add(str(k).replace(os.sep, "/").lstrip("./"))
+            if isinstance(v.get("rel"), str):
+                acquired_rels.add(str(v["rel"]).replace(os.sep, "/").lstrip("./"))
+            if isinstance(v.get("evidence_view"), str) and v["evidence_view"].strip():
+                acquired_rels.add(str(v["evidence_view"]).replace(os.sep, "/").lstrip("./"))
+            if isinstance(v.get("view"), str) and v["view"].strip():
+                acquired_rels.add(str(v["view"]).replace(os.sep, "/").lstrip("./"))
+            rdig = v.get("request_digest")
+            if isinstance(rdig, str) and rdig.strip():
+                acquired_rels.add(f"data/inputs/acquired/_views/{rdig.strip()}.schema.json")
+                acquired_rels.add(f"data/inputs/acquired/_views/{rdig.strip()}.preview.json")
+                acquired_rels.add(f"data/inputs/acquired/_evidence_views/{rdig.strip()}.txt")
+        for k, v in cited_map.items():
+            if not isinstance(v, dict):
+                return True
+            rk = str(k).replace(os.sep, "/").lstrip("./")
+            if v.get("origin") == "acquired":
+                acquired_rels.add(rk)
+                if isinstance(v.get("rel"), str):
+                    acquired_rels.add(str(v["rel"]).replace(os.sep, "/").lstrip("./"))
+            elif drec is not None and (rk in derived_ok or f"data/{rk}" in derived_ok):
+                exp = derived_ok.get(rk) or derived_ok.get(f"data/{rk}")
+                csha = v.get("sha256")
+                if exp is not None and isinstance(csha, str) and csha != exp:
+                    return True
+            else:
+                return True
+
+    def _matches_verified(rel_run: str, rel_data: str, full: str, table: dict[str, str | None]) -> bool:
+        for key in (rel_run, rel_data):
+            if key in table:
+                exp = table[key]
+                if exp is None:
+                    return True
+                try:
+                    return _sha256(full) == exp
+                except OSError:
+                    return False
+        return False
+
+    # Walk actual transfer directory run_dir/data/ (rejecting all symlinks and untracked files/dotfiles)
+    for cur_root, dirs, fnames in os.walk(data_dir, followlinks=False):
+        for d in dirs:
+            if os.path.islink(os.path.join(cur_root, d)):
+                return True
         for fn in fnames:
             full = os.path.join(cur_root, fn)
+            if os.path.islink(full) or not os.path.isfile(full):
+                return True
             rel_data = os.path.relpath(full, data_dir).replace(os.sep, "/")
             rel_run = f"data/{rel_data}"
-            if rel_data in _PROVENANCE_META_FILES or fn.startswith("."):
+            if rel_data in _HARNESS_DATA_META:
                 continue
-            has_any_data_file = True
             if prov is None:
                 return True
-            if rel_data.startswith("inputs/acquired/") or rel_run in acquired_rels or rel_data in acquired_rels:
+            if rel_data == "README.md":
+                continue
+            if rel_data == "derivations.yaml":
+                if drec is None:
+                    return True
+                if decl_sha is not None:
+                    try:
+                        if _sha256(full) != decl_sha:
+                            return True
+                    except OSError:
+                        return True
+                continue
+            if rel_run in acquired_rels or rel_data in acquired_rels:
                 continue
             if rel_data.startswith("derive/") and fn.endswith(".py"):
-                continue
-            if rel_data.startswith("derived/") and (rel_run in derived_ok or rel_data in derived_ok or not os.path.isfile(drec_p)):
-                continue
+                if drec is not None and _matches_verified(rel_run, rel_data, full, scripts_ok):
+                    continue
+                return True
+            if rel_data.startswith("derived/"):
+                if drec is not None and _matches_verified(rel_run, rel_data, full, derived_ok):
+                    continue
+                return True
             return True
     return False
 
@@ -861,19 +947,20 @@ class Machine(EngineBuildMixin):
             raise AwaitingBudget(name)
         a = allowance if allowance is not None else float(cap_override or self.st.task_cap_usd)
         b = self._budget(writeup)
-        # Preserve crash read-back budget whenever the run has enough left above the task floor.
-        if b is not None and b["left"] - a < READBACK_CAP_USD and a >= MIN_TASK_ALLOWANCE_USD + READBACK_CAP_USD:
-            a = round(max(MIN_TASK_ALLOWANCE_USD, b["left"] - READBACK_CAP_USD), 4)
+        # Preserve crash read-back budget whenever the run/lane has enough left above the task floor.
+        eff_left = b["left"] if b is not None else None
+        if bleft is not None:
+            eff_left = bleft if eff_left is None else min(eff_left, bleft)
+        if aleft is not None:
+            eff_left = aleft if eff_left is None else min(eff_left, aleft)
+        if eff_left is not None and eff_left - a < READBACK_CAP_USD and a >= MIN_TASK_ALLOWANCE_USD + READBACK_CAP_USD:
+            a = round(min(eff_left, max(MIN_TASK_ALLOWANCE_USD, eff_left - READBACK_CAP_USD)), 4)
         # A crash read-back is a paid call too: a small cap, from what is left after this allowance (for a
         # write-up task, left of the reserve it may use; for build/acquire tasks, also bounded by lane balance).
-        rb = READBACK_CAP_USD if b is None else max(0.0, min(READBACK_CAP_USD, round(b["left"] - a, 4)))
-        if bleft is not None:
-            rb = max(0.0, min(rb, round(bleft - a, 4)))
-        if aleft is not None:
-            rb = max(0.0, min(rb, round(aleft - a, 4)))
-        # A write-up, build-lane, or acquire task spends up to the cap itself, so its read-back allowance is part
-        # of what an interrupted one is charged (_interrupted_charge): both run and lane caps hold on resume.
-        j = dict(j or {}, task=name, status="started", started=_now(), allowance_usd=allowance, writeup=bool(writeup),
+        rb = READBACK_CAP_USD if eff_left is None else max(0.0, min(READBACK_CAP_USD, round(eff_left - a, 4)))
+        # Persist the ACTUAL granted allowance `a` (when budgeted) so crash recovery never overshoots run/lane caps.
+        journal_allowance = a if allowance is not None else None
+        j = dict(j or {}, task=name, status="started", started=_now(), allowance_usd=journal_allowance, writeup=bool(writeup),
                  build_budget=bool(build_budget), acquire_budget=bool(acquire_budget),
                  readback_usd=rb if (writeup or build_budget or acquire_budget) else 0.0)
         self.st.journal[key] = j
@@ -3623,7 +3710,12 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
     st = load_state(run_dir)
     if st is not None:
         return st
-    eff_task_cap = float(task_cap_usd) if task_cap_usd is not None else TASK_CAP_USD
+    if task_cap_usd is not None:
+        if isinstance(task_cap_usd, bool) or not isinstance(task_cap_usd, (int, float)) or not math.isfinite(float(task_cap_usd)) or float(task_cap_usd) < MIN_TASK_ALLOWANCE_USD:
+            raise ValueError(f"task_cap_usd must be finite >= {MIN_TASK_ALLOWANCE_USD}, got {task_cap_usd!r}")
+        eff_task_cap = float(task_cap_usd)
+    else:
+        eff_task_cap = TASK_CAP_USD
     eb_cap = (
         min(max(ENGINE_BUILD_CAP_USD, float(budget_usd or 0.0)), ENGINE_BUILD_CAP_MAX_USD)
         if engine_build_usd is None

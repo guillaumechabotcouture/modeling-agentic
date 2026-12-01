@@ -58,7 +58,7 @@ def _OB():
 
 
 def _cal_workers() -> int:
-    """Parallel worker count for independent factorized calibration evaluations."""
+    """Parallel worker count for independent factorized calibration evaluations (cgroup/cpuset-aware)."""
     for env_k in ("MA_CAL_WORKERS", "MA_ENGINE_WORKERS"):
         raw = os.environ.get(env_k)
         if raw is not None and str(raw).strip():
@@ -66,7 +66,14 @@ def _cal_workers() -> int:
                 return max(1, min(16, int(raw)))
             except ValueError:
                 pass
-    return max(1, min(4, int(os.cpu_count() or 1)))
+    try:
+        scripts_dir = os.path.join(ROOT, "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from lib import sys_limits as SL
+        return max(1, min(4, SL.effective_cpu_count()))
+    except Exception:  # noqa: BLE001
+        return max(1, min(4, int(os.cpu_count() or 1)))
 
 
 def applies(spec, model, rows=None, fixed_z=None, fixed_params=None) -> bool:
@@ -228,6 +235,43 @@ def _fine_grid_from_coarse(w_coarse: np.ndarray, lp_c: np.ndarray) -> np.ndarray
     return np.linspace(max(-5.5, wc - half), min(5.5, wc + half), FINE_GRID_N)
 
 
+def _hint_needs_fallback(lp0: np.ndarray) -> bool:
+    best_i = int(np.argmax(lp0))
+    edge_lp = max(float(lp0[0]), float(lp0[-1]))
+    edge_ratio = (
+        math.exp(edge_lp - float(lp0[best_i]))
+        if math.isfinite(lp0[best_i]) and math.isfinite(edge_lp)
+        else 0.0
+    )
+    return (not math.isfinite(lp0[best_i])) or best_i <= 2 or best_i >= len(lp0) - 3 or edge_ratio > 1e-3
+
+
+def _merge_coarse_fine(w_coarse: np.ndarray, lp_c: np.ndarray, w0_grid: np.ndarray, lp0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    w_all = np.concatenate([w_coarse, w0_grid])
+    lp_all = np.concatenate([lp_c, lp0])
+    order = np.argsort(w_all)
+    w_all, lp_all = w_all[order], lp_all[order]
+    keep = np.concatenate([[True], np.diff(w_all) > 1e-9])
+    return w_all[keep], lp_all[keep]
+
+
+def _quadratic_peak_try(w_grid: np.ndarray, lp_grid: np.ndarray) -> float | None:
+    bi = int(np.argmax(lp_grid))
+    w_mode = float(w_grid[bi])
+    if 0 < bi < len(w_grid) - 1 and math.isfinite(lp_grid[bi - 1]) and math.isfinite(lp_grid[bi + 1]):
+        x1, x2, x3 = float(w_grid[bi - 1]), float(w_grid[bi]), float(w_grid[bi + 1])
+        y1, y2, y3 = float(lp_grid[bi - 1]), float(lp_grid[bi]), float(lp_grid[bi + 1])
+        denom = (x1 - x2) * (x1 - x3) * (x2 - x3)
+        if abs(denom) > 1e-18:
+            A_q = (x3 * (y2 - y1) + x2 * (y1 - y3) + x1 * (y3 - y2)) / denom
+            B_q = (x3 * x3 * (y1 - y2) + x2 * x2 * (y3 - y1) + x1 * x1 * (y2 - y3)) / denom
+            if A_q < -1e-12:
+                w_try = float(np.clip(-B_q / (2.0 * A_q), x1, x3))
+                if abs(w_try - w_mode) > 1e-5:
+                    return w_try
+    return None
+
+
 def _unit_1d_posterior(
     panel: _UnitPanel,
     theta_full: dict,
@@ -240,6 +284,7 @@ def _unit_1d_posterior(
     precomputed_hint_lls: np.ndarray | None = None,
     precomputed_coarse_lls: np.ndarray | None = None,
     precomputed_fine_lls: np.ndarray | None = None,
+    precomputed_try_ll: float | None = None,
 ) -> dict:
     """Exact 1D conditional posterior p(w_u | theta, y_u) via adaptive mode-centered quadrature in w-space.
     Returns {log_Z, w_mode, z_mode, w_sd, w_grid, cdf, log_post_grid}."""
@@ -257,14 +302,7 @@ def _unit_1d_posterior(
             lp0 = np.asarray(precomputed_hint_lls, float) - 0.5 * (w0_grid ** 2) + log_norm_c
         else:
             lp0 = _lp_at(w0_grid)
-        best_i = int(np.argmax(lp0))
-        edge_lp = max(float(lp0[0]), float(lp0[-1]))
-        edge_ratio = (
-            math.exp(edge_lp - float(lp0[best_i]))
-            if math.isfinite(lp0[best_i]) and math.isfinite(edge_lp)
-            else 0.0
-        )
-        if not math.isfinite(lp0[best_i]) or best_i <= 2 or best_i >= len(w0_grid) - 3 or edge_ratio > 1e-3:
+        if _hint_needs_fallback(lp0):
             w_hint = None  # fall back to full coarse-to-fine scan
 
     if w_hint is None:
@@ -284,34 +322,24 @@ def _unit_1d_posterior(
         else:
             lp0 = _lp_at(w0_grid)
         # Merge coarse & fine so wide tails are never missed
-        w_all = np.concatenate([w_coarse, w0_grid])
-        lp_all = np.concatenate([lp_c, lp0])
-        order = np.argsort(w_all)
-        w_all, lp_all = w_all[order], lp_all[order]
-        keep = np.concatenate([[True], np.diff(w_all) > 1e-9])
-        w_grid, lp_grid = w_all[keep], lp_all[keep]
+        w_grid, lp_grid = _merge_coarse_fine(w_coarse, lp_c, w0_grid, lp0)
     else:
         w_grid, lp_grid = w0_grid, lp0
 
     # Refine 1D mode with 3-point local quadratic step if interior
     bi = int(np.argmax(lp_grid))
     w_mode = float(w_grid[bi])
-    if 0 < bi < len(w_grid) - 1 and math.isfinite(lp_grid[bi - 1]) and math.isfinite(lp_grid[bi + 1]):
-        x1, x2, x3 = float(w_grid[bi - 1]), float(w_grid[bi]), float(w_grid[bi + 1])
-        y1, y2, y3 = float(lp_grid[bi - 1]), float(lp_grid[bi]), float(lp_grid[bi + 1])
-        denom = (x1 - x2) * (x1 - x3) * (x2 - x3)
-        if abs(denom) > 1e-18:
-            A_q = (x3 * (y2 - y1) + x2 * (y1 - y3) + x1 * (y3 - y2)) / denom
-            B_q = (x3 * x3 * (y1 - y2) + x2 * x2 * (y3 - y1) + x1 * x1 * (y2 - y3)) / denom
-            if A_q < -1e-12:
-                w_try = float(np.clip(-B_q / (2.0 * A_q), x1, x3))
-                if abs(w_try - w_mode) > 1e-5:
-                    lp_try = float(_lp_at(np.array([w_try]))[0])
-                    if lp_try > lp_grid[bi]:
-                        w_mode = w_try
-                        ins = int(np.searchsorted(w_grid, w_try))
-                        w_grid = np.insert(w_grid, ins, w_try)
-                        lp_grid = np.insert(lp_grid, ins, lp_try)
+    w_try = _quadratic_peak_try(w_grid, lp_grid)
+    if w_try is not None:
+        if precomputed_try_ll is not None:
+            lp_try = float(precomputed_try_ll) - 0.5 * (w_try ** 2) + log_norm_c
+        else:
+            lp_try = float(_lp_at(np.array([w_try]))[0])
+        if lp_try > lp_grid[bi]:
+            w_mode = w_try
+            ins = int(np.searchsorted(w_grid, w_try))
+            w_grid = np.insert(w_grid, ins, w_try)
+            lp_grid = np.insert(lp_grid, ins, lp_try)
 
     # Trapezoidal integration of exp(lp_grid) over w_grid
     lp_max = float(np.max(lp_grid))
@@ -610,7 +638,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             return pre_lls
         outs_all = MS._run_many_parallel(
             panel.model.eng, cases, parallel=True,
-            run_dir=panel.run_dir, eng_spec=panel.eng_spec, min_remote_cases=1,
+            run_dir=panel.run_dir, eng_spec=panel.eng_spec,
         )
         with panel._eval_lock:
             panel.n_unit_evals += sum(nz for _, _, _, nz, _ in spans)
@@ -639,6 +667,93 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             meta[u] = (rs, pkg_objs, hz_objs, exps)
         return meta
 
+    def _remote_solve_units(
+        tfs: list[dict],
+        unit_meta: dict[str, tuple[list, list, list, list]],
+        *,
+        fixed_hints: dict[str, tuple[float, float]] | None = None,
+    ) -> list[dict[str, dict]]:
+        """Unified remote super-batch evaluator for all `(wi, u)` pairs: handles per-unit hints,
+        batched edge fallbacks, two-pass coarse->fine grids, and batched quadratic `w_try` refinements
+        so zero serial coordinator evals are needed when bursting to Coiled."""
+        log_norm_c = -0.5 * math.log(2.0 * math.pi)
+        w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
+        n_w = len(tfs)
+
+        # 1. Split per-unit valid hints vs unhinted units (preserving exact parity with _eval_marginal)
+        hint_spec: dict[str, tuple[float, float, np.ndarray]] = {}
+        if fixed_hints:
+            for u in units:
+                hv = fixed_hints.get(u)
+                if hv is not None and len(hv) == 2 and all(v is not None and math.isfinite(v) for v in hv):
+                    wh, sh = float(hv[0]), float(hv[1])
+                    half = max(W_HALF_SPAN_SD * sh, 0.25)
+                    w0_g = np.linspace(max(-5.5, wh - half), min(5.5, wh + half), FINE_GRID_N)
+                    hint_spec[u] = (wh, sh, w0_g)
+
+        pre_hint: dict[tuple[int, str], np.ndarray] = {}
+        fallback_keys: list[tuple[int, str]] = []
+        active_grid: dict[tuple[int, str], tuple[np.ndarray, np.ndarray]] = {}
+        if hint_spec:
+            hint_grids = {(wi, u): hint_spec[u][2] for wi in range(n_w) for u in hint_spec}
+            pre_hint = _remote_eval_grid(tfs, hint_grids, unit_meta)
+            for (wi, u), h_lls in pre_hint.items():
+                w0_g = hint_spec[u][2]
+                lp0 = h_lls - 0.5 * (w0_g ** 2) + log_norm_c
+                if _hint_needs_fallback(lp0):
+                    fallback_keys.append((wi, u))
+                else:
+                    active_grid[(wi, u)] = (w0_g, lp0)
+
+        # 2. Two-pass coarse -> fine super-batch for all unhinted + edge-fallback keys
+        cf_keys = [(wi, u) for wi in range(n_w) for u in units if u not in hint_spec] + fallback_keys
+        pre_coarse: dict[tuple[int, str], np.ndarray] = {}
+        pre_fine: dict[tuple[int, str], np.ndarray] = {}
+        if cf_keys:
+            pre_coarse = _remote_eval_grid(tfs, {k: w_coarse for k in cf_keys}, unit_meta)
+            fine_grids: dict[tuple[int, str], np.ndarray] = {}
+            lp_c_map: dict[tuple[int, str], np.ndarray] = {}
+            for k, c_lls in pre_coarse.items():
+                lp_c = c_lls - 0.5 * (w_coarse ** 2) + log_norm_c
+                lp_c_map[k] = lp_c
+                fg = _fine_grid_from_coarse(w_coarse, lp_c)
+                if fg is not None:
+                    fine_grids[k] = fg
+            if fine_grids:
+                pre_fine = _remote_eval_grid(tfs, fine_grids, unit_meta)
+                for k, f_lls in pre_fine.items():
+                    fg = fine_grids[k]
+                    lp0 = f_lls - 0.5 * (fg ** 2) + log_norm_c
+                    active_grid[k] = _merge_coarse_fine(w_coarse, lp_c_map[k], fg, lp0)
+
+        # 3. Single batched remote pass for all interior 3-point quadratic peak refinements (`w_try`)
+        try_grids: dict[tuple[int, str], np.ndarray] = {}
+        for k, (wg, lpg) in active_grid.items():
+            wt = _quadratic_peak_try(wg, lpg)
+            if wt is not None:
+                try_grids[k] = np.array([wt], float)
+        pre_try_raw = _remote_eval_grid(tfs, try_grids, unit_meta) if try_grids else {}
+
+        per_w_out: list[dict[str, dict]] = []
+        for wi in range(n_w):
+            tf = tfs[wi]
+            per_u: dict[str, dict] = {}
+            for u in units:
+                wh, sh = (hint_spec[u][0], hint_spec[u][1]) if u in hint_spec else (None, None)
+                t_arr = pre_try_raw.get((wi, u))
+                pu = _unit_1d_posterior(
+                    panel, tf, u, P.priors[f"z:{u}"], w_hint=wh, sd_hint=sh, parallel_inner=False,
+                    precomputed_hint_lls=pre_hint.get((wi, u)),
+                    precomputed_coarse_lls=pre_coarse.get((wi, u)),
+                    precomputed_fine_lls=pre_fine.get((wi, u)),
+                    precomputed_try_ll=(float(t_arr[0]) if t_arr is not None and len(t_arr) == 1 else None),
+                )
+                per_u[u] = pu
+                if not math.isfinite(pu["log_Z"]):
+                    break
+            per_w_out.append(per_u)
+        return per_w_out
+
     def _eval_marginals_batch(
         w_batch: list[np.ndarray],
         *,
@@ -662,85 +777,20 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 })
                 for w_theta in w_batch
             ]
-            has_valid_hints = bool(
-                fixed_hints
-                and all(
-                    fixed_hints.get(u) is not None
-                    and all(v is not None and math.isfinite(v) for v in fixed_hints[u])
-                    for u in units
-                )
-            )
-            if has_valid_hints:
-                hint_grids: dict[tuple[int, str], np.ndarray] = {}
-                for u in units:
-                    wh, sh = fixed_hints[u]
-                    half = max(W_HALF_SPAN_SD * sh, 0.25)
-                    w0_grid = np.linspace(max(-5.5, wh - half), min(5.5, wh + half), FINE_GRID_N)
-                    for wi in range(len(w_batch)):
-                        hint_grids[(wi, u)] = w0_grid
-                pre_hint = _remote_eval_grid(tfs, hint_grids, unit_meta)
-                results: list[tuple[float, dict[str, dict]]] = []
-                for wi, w_theta in enumerate(w_batch):
-                    w_arr = np.asarray(w_theta, float)
-                    tf = tfs[wi]
-                    log_z_sum = panel.fixed_ll(tf)
-                    per_u: dict[str, dict] = {}
-                    ok_all = True
+            per_w = _remote_solve_units(tfs, unit_meta, fixed_hints=fixed_hints)
+            results: list[tuple[float, dict[str, dict]]] = []
+            for wi, w_theta in enumerate(w_batch):
+                w_arr = np.asarray(w_theta, float)
+                per_u = per_w[wi]
+                if len(per_u) < len(units) or any(not math.isfinite(per_u[u]["log_Z"]) for u in units):
+                    results.append((-math.inf, per_u))
+                else:
+                    log_z_sum = panel.fixed_ll(tfs[wi])
                     for u in units:
-                        wh, sh = fixed_hints[u]
-                        pu = _unit_1d_posterior(
-                            panel, tf, u, P.priors[f"z:{u}"], w_hint=wh, sd_hint=sh,
-                            parallel_inner=False, precomputed_hint_lls=pre_hint.get((wi, u)),
-                        )
-                        per_u[u] = pu
-                        if not math.isfinite(pu["log_Z"]):
-                            ok_all = False
-                            break
-                        log_z_sum += pu["log_Z"]
-                    if not ok_all:
-                        results.append((-math.inf, per_u))
-                    else:
-                        log_prior_th = -0.5 * float(np.sum(w_arr * w_arr)) - 0.5 * p * math.log(2.0 * math.pi)
-                        results.append((float(log_z_sum + log_prior_th), per_u))
-                return results
-            else:
-                # Two-pass remote super-batch (coarse grid then adaptive fine grid) for p=1 scans/zooms
-                # and p>=2 Sobol scans, L-BFGS gradients, and finite-difference Hessians.
-                log_norm_c = -0.5 * math.log(2.0 * math.pi)
-                w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
-                coarse_grids = {(wi, u): w_coarse for wi in range(len(w_batch)) for u in units}
-                pre_coarse = _remote_eval_grid(tfs, coarse_grids, unit_meta)
-                fine_grids: dict[tuple[int, str], np.ndarray] = {}
-                for (wi, u), c_lls in pre_coarse.items():
-                    lp_c = c_lls - 0.5 * (w_coarse ** 2) + log_norm_c
-                    fg = _fine_grid_from_coarse(w_coarse, lp_c)
-                    if fg is not None:
-                        fine_grids[(wi, u)] = fg
-                pre_fine = _remote_eval_grid(tfs, fine_grids, unit_meta) if fine_grids else {}
-                results = []
-                for wi, w_theta in enumerate(w_batch):
-                    w_arr = np.asarray(w_theta, float)
-                    tf = tfs[wi]
-                    log_z_sum = panel.fixed_ll(tf)
-                    per_u = {}
-                    ok_all = True
-                    for u in units:
-                        pu = _unit_1d_posterior(
-                            panel, tf, u, P.priors[f"z:{u}"], parallel_inner=False,
-                            precomputed_coarse_lls=pre_coarse.get((wi, u)),
-                            precomputed_fine_lls=pre_fine.get((wi, u)),
-                        )
-                        per_u[u] = pu
-                        if not math.isfinite(pu["log_Z"]):
-                            ok_all = False
-                            break
-                        log_z_sum += pu["log_Z"]
-                    if not ok_all:
-                        results.append((-math.inf, per_u))
-                    else:
-                        log_prior_th = -0.5 * float(np.sum(w_arr * w_arr)) - 0.5 * p * math.log(2.0 * math.pi)
-                        results.append((float(log_z_sum + log_prior_th), per_u))
-                return results
+                        log_z_sum += per_u[u]["log_Z"]
+                    log_prior_th = -0.5 * float(np.sum(w_arr * w_arr)) - 0.5 * p * math.log(2.0 * math.pi)
+                    results.append((float(log_z_sum + log_prior_th), per_u))
+            return results
         nw = _cal_workers()
         if len(w_batch) >= 2 and nw > 1 and panel._has_run_many:
             with ThreadPoolExecutor(max_workers=min(nw, len(w_batch))) as ex:
@@ -764,24 +814,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             and panel._has_run_many
             and (panel.run_dir or getattr(panel.model.eng, "run_dir", None))
         ):
-            unit_meta = _unit_meta_cache()
-            log_norm_c = -0.5 * math.log(2.0 * math.pi)
-            w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
-            pre_coarse = _remote_eval_grid([tf0], {(0, u): w_coarse for u in units}, unit_meta)
-            fine_grids = {}
-            for (wi, u), c_lls in pre_coarse.items():
-                fg = _fine_grid_from_coarse(w_coarse, c_lls - 0.5 * (w_coarse ** 2) + log_norm_c)
-                if fg is not None:
-                    fine_grids[(wi, u)] = fg
-            pre_fine = _remote_eval_grid([tf0], fine_grids, unit_meta) if fine_grids else {}
-            per_u0 = {
-                u: _unit_1d_posterior(
-                    panel, tf0, u, P.priors[f"z:{u}"], parallel_inner=False,
-                    precomputed_coarse_lls=pre_coarse.get((0, u)),
-                    precomputed_fine_lls=pre_fine.get((0, u)),
-                )
-                for u in units
-            }
+            per_u0 = _remote_solve_units([tf0], _unit_meta_cache())[0]
         elif n_u >= 2 and nw > 1 and panel._has_run_many:
             with ThreadPoolExecutor(max_workers=min(nw, n_u)) as ex:
                 pu_list = list(ex.map(

@@ -102,7 +102,11 @@ def estimate_analyze_workload(
     local_cores: int | None = None,
 ) -> dict[str, Any]:
     """Estimate `ANALYZE` engine evaluation count and local parallel wall-clock time in seconds."""
-    cores = max(1, int(local_cores if local_cores is not None else (os.cpu_count() or 1)))
+    if local_cores is not None:
+        cores = max(1, int(local_cores))
+    else:
+        from lib import sys_limits as SL
+        cores = SL.effective_cpu_count()
     eff_local_workers = min(4, cores)
     t_eval_ms, t_src, proj_psa_s = _read_eval_ms(run_dir, spec_raw)
 
@@ -476,6 +480,19 @@ def analyze_compute_context(
 
     if decision["route"] != "coiled_burst":
         log(f"[compute] route={decision['route']} ({decision['reason']})")
+        # When routing locally (e.g. private data under --compute auto, or --compute local), clear any
+        # ambient scheduler env so downstream calibration/fan-out cannot leak work to a remote cluster.
+        if decision["route"] in ("local", "local_fallback") and (
+            os.environ.get("MA_COMPUTE_SCHEDULER") or os.environ.get("MA_COMPUTE_TLS_DIR")
+        ):
+            prev_local = {k: os.environ.pop(k, None) for k in ("MA_COMPUTE_SCHEDULER", "MA_COMPUTE_TLS_DIR")}
+            try:
+                yield record
+            finally:
+                for k, v in prev_local.items():
+                    if v is not None:
+                        os.environ[k] = v
+            return
         yield record
         return
 
@@ -699,9 +716,23 @@ def _self_test() -> int:
            and rec7.get("tls_configured") is True,
            f"CR7 GatewaySecurity TLS exported (0700/0600) and cleaned up on exit (dir={seen_tls_dir})")
 
-        # CR8: private data under --compute auto overrides ambient MA_COMPUTE_SCHEDULER
+        # CR8: private data under --compute auto overrides ambient MA_COMPUTE_SCHEDULER AND clears it inside context
         r8 = decide_compute_route("auto", heavy_est, has_private_data=True, scheduler_active=True, coiled_available=True)
-        ok(r8["route"] == "local", f"CR8 private data beats ambient scheduler under auto ({r8})")
+        prev8 = os.environ.get("MA_COMPUTE_SCHEDULER")
+        os.environ["MA_COMPUTE_SCHEDULER"] = "tcp://ambient-sched:8786"
+        try:
+            with analyze_compute_context(td, mode="auto", has_private_data=True, log=lambda *_: None,
+                                         _coiled_available=True) as _rec8:
+                sched_inside8 = os.environ.get("MA_COMPUTE_SCHEDULER")
+            sched_after8 = os.environ.get("MA_COMPUTE_SCHEDULER")
+        finally:
+            if prev8 is None:
+                os.environ.pop("MA_COMPUTE_SCHEDULER", None)
+            else:
+                os.environ["MA_COMPUTE_SCHEDULER"] = prev8
+        ok(r8["route"] == "local" and sched_inside8 is None and sched_after8 == "tcp://ambient-sched:8786",
+           f"CR8 private data beats ambient scheduler under auto and clears env inside context "
+           f"(route={r8['route']}, inside={sched_inside8}, after={sched_after8})")
 
         # CR9: local-only work (when estimated_remote_sec is below threshold) stays local
         cal_heavy_uq_fast = {"estimated_local_sec": 900.0, "estimated_remote_sec": 30.0, "effective_local_workers": 4}

@@ -2675,12 +2675,15 @@ def render(run_dir: str, out_dir: str | None = None, labels_overlay: dict | None
         res["overviews"] = contact_sheets(res, dest, run_dir, harness) if figs else {}
     except Exception as e:  # noqa: BLE001 - an overview is a convenience; its failure is recorded, not fatal
         res["overviews"] = {"error": f"{type(e).__name__}: {e}"}
-    manifest = build_figure_manifest(res, run_dir, dest, harness, deliverable=deliverable_kind(R.spec))
-    res["figure_manifest"] = manifest
-    manifest_path = os.path.join(run_dir, "analysis", "figure_manifest.json") if harness else os.path.join(dest, "figure_manifest.json")
-    if not harness:
-        os.makedirs(dest, exist_ok=True)
-    _publish(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n", run_dir if harness else dest)
+    try:
+        manifest = build_figure_manifest(res, run_dir, dest, harness, deliverable=deliverable_kind(R.spec))
+        res["figure_manifest"] = manifest
+        manifest_path = os.path.join(run_dir, "analysis", "figure_manifest.json") if harness else os.path.join(dest, "figure_manifest.json")
+        if not harness:
+            os.makedirs(dest, exist_ok=True)
+        _publish(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n", run_dir if harness else dest)
+    except Exception as e:  # noqa: BLE001 -- figure manifest is advisory; never abort figure rendering
+        res["figure_manifest"] = {"error": f"{type(e).__name__}: {e}"}
     if not harness or write_index:
         import yaml
         if not harness:
@@ -2708,7 +2711,11 @@ def build_figure_manifest(
         if tier not in by_tier:
             by_tier[tier] = []
         rel_png = str(f.get("path") or "")
-        abs_png = rel_png if os.path.isabs(rel_png) else os.path.join(run_dir, rel_png)
+        abs_png = (
+            os.path.join(run_dir, rel_png)
+            if (harness and not os.path.isabs(rel_png))
+            else os.path.abspath(rel_png)
+        )
         w = h = None
         try:
             from PIL import Image
@@ -2729,8 +2736,8 @@ def build_figure_manifest(
             "caption": f.get("caption"),
             "shows": f.get("shows"),
             "sources": list(f.get("sources") or []),
-            "offset_free": bool(f.get("offset_free", True)),
-            "sha256": _hash_file(abs_png),
+            "offset_free": bool(f.get("offset_free", False)),
+            "sha256": _hash_file(abs_png) if os.path.isfile(abs_png) else "",
             **({"width": w, "height": h} if w and h else {}),
         })
     overviews = res.get("overviews") if isinstance(res.get("overviews"), dict) else {}

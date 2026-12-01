@@ -31,7 +31,13 @@ engine_build_cap_usd: 40.0
 engine_admit_compute_cap_usd: 15.0
 
 closed_form_direct_max_ms: 15.0
+closed_form_hard_max_ms: 250.0
 closed_form_emulator_max_ms: 250.0
+closed_form_emulator_hard_max_ms: 2000.0
+direct_psa_max_s: 180.0
+emulator_psa_max_s: 1800.0
 starsim_direct_max_ms: 500.0
 starsim_emulator_max_ms: 5000.0
+starsim_hard_max_ms: 5000.0
+starsim_psa_max_s: 3600.0
 perf_probe_evals: 16

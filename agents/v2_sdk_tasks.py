@@ -9,7 +9,9 @@ reported cost. The machine (agents/stage_machine.py) decides everything else.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -417,7 +419,10 @@ Rules:
 - Performance & fidelity: vectorize array operations with NumPy rather than writing slow nested scalar Python loops
   so projected PSA and calibration fit the run's compute budget (`A1_PERF` gates on projected PSA wall time rather than
   penalizing rich small-unit dynamical models, and heavy calibration + PSA burst to cloud workers under `--compute auto`).
-  Do NOT sacrifice required disease mechanisms or timestep accuracy merely to chase sub-millisecond runtimes.
+  Do NOT sacrifice required domain mechanisms or timestep accuracy merely to chase sub-millisecond runtimes.
+- Numerical stability: guard exponentials, hazard powers, and denominators across extreme parameter corners (e.g. clamp
+  `exp` exponents and step probabilities into finite bounds) so calibration tail probes never raise `OverflowError` or
+  produce `NaN`/`Inf`.
 - Never attempt to read `engine_build/.hidden/`, `engine_build/reference/`, `analysis/`, or any other run.
 When `mcp__engine__try(checks="all")` passes cleanly, write {out} = {{"ok": true, "notes": "<summary>"}} and stop.""",
     "critique_engine": COMMON + """
@@ -884,6 +889,25 @@ class PathPolicy:
         return None
 
     @classmethod
+    def figures_read_denied(cls, tool: str, ti: dict, run_dir: str) -> str | None:
+        """Confine Read access on `figures/*` to regular non-symlink files inside this run's `figures/`."""
+        if tool != "Read":
+            return None
+        raw = ti.get("file_path") or ti.get("path") or ""
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        abs_lex = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(run_dir, raw))
+        fig_dir = os.path.normpath(os.path.join(run_dir, "figures"))
+        if abs_lex == fig_dir or abs_lex.startswith(fig_dir + os.sep):
+            if os.path.islink(abs_lex):
+                return "read of symlink inside figures/ is refused"
+            fig_real = os.path.realpath(fig_dir)
+            tgt_real = os.path.realpath(abs_lex)
+            if not (tgt_real == fig_real or tgt_real.startswith(fig_real + os.sep)):
+                return "read of figures/ path resolving outside run_dir/figures/ is refused"
+        return None
+
+    @classmethod
     def read_denied(cls, tool: str, ti: dict, run_dir: str, kind: str | None = None, owns: tuple = ()) -> str | None:
         if kind == "acquire":
             return cls.acquire_read_denied(tool, ti, run_dir)
@@ -891,6 +915,7 @@ class PathPolicy:
         return (
             cls.engine_read_denied(tool, ti, run_dir, kind=kind, engine_id=eid)
             or cls.acquired_read_denied(tool, ti, run_dir, kind=kind)
+            or cls.figures_read_denied(tool, ti, run_dir)
         )
 
     @staticmethod
@@ -1628,32 +1653,49 @@ def _make_verify_mcp_server(run_dir: str, *, unsandboxed_ok: bool = False):
     return create_sdk_mcp_server(name="verify", version="1.0.0", tools=[_data_audit_fn, _fit_holdout_fn, _accounting_fn])
 
 
+def _safe_figure_png_rel(run_dir: str, rel_path: str) -> str | None:
+    """Validate that `rel_path` is a regular non-symlink `.png` strictly inside `run_dir/figures/`."""
+    rp = str(rel_path or "").strip().replace("\\", "/")
+    if not rp.startswith("figures/") or not rp.lower().endswith(".png") or ".." in rp.split("/"):
+        return None
+    full = os.path.join(run_dir, rp)
+    if os.path.islink(full) or not os.path.isfile(full):
+        return None
+    fig_real = os.path.realpath(os.path.join(run_dir, "figures"))
+    if not os.path.realpath(full).startswith(fig_real + os.sep):
+        return None
+    return rp
+
+
 def _format_visual_critique_brief(run_dir: str) -> str:
     """Build a 3-tier (`data_model` -> `simulation` -> `decision`) visual inspection checklist from
     `analysis/figure_manifest.json` (or `figures/*.png` fallback) so `critique-domain` inspects every PNG."""
-    man_p = os.path.join(run_dir, "analysis", "figure_manifest.json")
     tier_checks = {
         "data_model": "check data coverage, calibration fit vs targets, residuals, bound-pinned posteriors, burden validation",
         "simulation": "check trajectory smoothness, burn-in equilibration, seasonality, kinks/discontinuities, non-negativity",
         "decision": "check headline CIs, frontier/dominance ordering, CEAC/EVPI/price surfaces, clipped axes/bands",
     }
     tiers: dict[str, list[tuple[str, str]]] = {"data_model": [], "simulation": [], "decision": []}
-    if os.path.isfile(man_p):
-        try:
-            doc = json.loads(open(man_p, encoding="utf-8").read())
-            raw_t = doc.get("tiers") or {}
-            for tk in ("data_model", "simulation", "decision"):
-                for ent in raw_t.get(tk) or []:
-                    if isinstance(ent, dict) and ent.get("path"):
-                        tiers[tk].append((str(ent["path"]), str(ent.get("title") or ent.get("figure") or "")))
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        raw_man, _st = _sio().read_nofollow(run_dir, "analysis/figure_manifest.json")
+        doc = json.loads(raw_man.decode("utf-8"))
+        raw_t = doc.get("tiers") or {}
+        for tk in ("data_model", "simulation", "decision"):
+            for ent in raw_t.get(tk) or []:
+                if isinstance(ent, dict) and ent.get("path"):
+                    safe_p = _safe_figure_png_rel(run_dir, str(ent["path"]))
+                    if safe_p:
+                        tiers[tk].append((safe_p, str(ent.get("title") or ent.get("figure") or "")))
+    except Exception:  # noqa: BLE001
+        pass
     if not any(tiers.values()):
         fig_dir = os.path.join(run_dir, "figures")
-        if os.path.isdir(fig_dir):
+        if os.path.isdir(fig_dir) and not os.path.islink(fig_dir):
             for fn in sorted(os.listdir(fig_dir)):
                 if fn.endswith(".png") and not fn.startswith("overview_"):
-                    tiers["data_model"].append((f"figures/{fn}", fn[:-4]))
+                    safe_p = _safe_figure_png_rel(run_dir, f"figures/{fn}")
+                    if safe_p:
+                        tiers["data_model"].append((safe_p, fn[:-4]))
     total = sum(len(v) for v in tiers.values())
     if total == 0:
         return ""
@@ -1699,14 +1741,17 @@ class SdkTasks:
         self._charge_lock = threading.Lock()
         self._resume_lock = threading.Lock()
         self._resume_cache: dict[tuple, dict] = {}
+        self._resume_last_stage: str | None = None
         try:
             _stag_raw = os.environ.get("MA_ACQUIRE_STAGGER_S")
             _stag = float(_stag_raw) if _stag_raw is not None and _stag_raw.strip() != "" else (
                 4.0 if query_fn is None else 0.0
             )
+            if not math.isfinite(_stag):
+                _stag = 4.0 if query_fn is None else 0.0
         except ValueError:
             _stag = 4.0 if query_fn is None else 0.0
-        self.acquire_stagger_s = max(0.0, _stag)
+        self.acquire_stagger_s = max(0.0, min(60.0, _stag))
 
     def turns_for(self, kind: str) -> int:
         """The turn cap of one session: the caller's cap when it gave one; else BUILD_ENGINE_MAX_TURNS for
@@ -1763,9 +1808,18 @@ class SdkTasks:
         allowed_tool_set = set(allowed_tool_list)
         eff_model = model or enforcement.MODEL_DEEP
 
+        sys_sha = hashlib.sha256(system.encode("utf-8")).hexdigest()
+        mcp_sig = tuple(sorted((mcp_servers or {}).keys()))
+        resume_ttl_s = 270.0  # safely inside default 5m prompt cache TTL so expired histories are never resumed
+
         resume_sid: str | None = None
         if resume_key is not None:
+            now_mono = time.monotonic()
             with self._resume_lock:
+                # Stage transitions (e.g. EVIDENCE -> SPEC -> EVIDENCE, or ENGINE_BUILD -> ENGINE_REVIEW)
+                # invalidate cached sessions so retries never resume across an intervening stage rewrite.
+                if stage is not None and self._resume_last_stage is not None and stage != self._resume_last_stage:
+                    self._resume_cache.clear()
                 if not is_retry:
                     self._resume_cache.pop(resume_key, None)
                 else:
@@ -1776,8 +1830,20 @@ class SdkTasks:
                         and rec.get("model") == eff_model
                         and rec.get("owns") == tuple(owns)
                         and rec.get("tools") == tuple(allowed_tool_list)
+                        and rec.get("system_sha256") == sys_sha
+                        and rec.get("mcp_sig") == mcp_sig
+                        and (now_mono - float(rec.get("cached_at", 0.0))) < resume_ttl_s
                     ):
                         resume_sid = str(rec["sid"])
+                    else:
+                        self._resume_cache.pop(resume_key, None)
+                if stage is not None:
+                    self._resume_last_stage = stage
+        elif stage is not None:
+            with self._resume_lock:
+                if self._resume_last_stage is not None and stage != self._resume_last_stage:
+                    self._resume_cache.clear()
+                self._resume_last_stage = stage
 
         async def pre(input_data, tool_use_id, context):
             name = input_data.get("tool_name")
@@ -1856,15 +1922,22 @@ class SdkTasks:
             asyncio.run(go(opts))
         except BaseException as e:  # noqa: BLE001 -- charged below, then reported (or re-raised)
             err = e
-        # If resuming a prior session failed before any message was received (e.g. transcript missing),
-        # fall back once to a cold session without double-charging.
-        if (
-            resume_sid
-            and err is not None
+        # If resuming a prior session failed cleanly before any paid turn (e.g. missing/stale transcript or
+        # zero-turn zero-cost resume error), fall back once to a cold session without double-charging.
+        _res_is_zero_err = (
+            seen["result"] is not None
+            and bool(getattr(seen["result"], "is_error", False))
+            and int(getattr(seen["result"], "num_turns", 0) or 0) == 0
+            and float(getattr(seen["result"], "total_cost_usd", 0.0) or 0.0) == 0.0
+        )
+        _err_looks_resume = (
+            err is not None
             and not isinstance(err, (KeyboardInterrupt, SystemExit))
             and seen["msgs"] == 0
             and seen["result"] is None
-        ):
+            and not any(tok in str(err).lower() for tok in ("401", "403", "429", "529", "rate limit", "overloaded", "api key", "authentication"))
+        )
+        if resume_sid and (_err_looks_resume or _res_is_zero_err):
             if resume_key is not None:
                 with self._resume_lock:
                     self._resume_cache.pop(resume_key, None)
@@ -1903,18 +1976,23 @@ class SdkTasks:
         if resume_key is not None:
             with self._resume_lock:
                 _term = getattr(result, "terminal_reason", None) if result is not None else None
+                _sub = getattr(result, "subtype", None) if result is not None else None
                 if (
                     err is None
                     and seen["sid"]
                     and result is not None
                     and not getattr(result, "is_error", False)
-                    and _term not in ("max_turns", "aborted_streaming", "aborted_tools")
+                    and (_sub is None or _sub == "success")
+                    and _term not in ("max_turns", "aborted_streaming", "aborted_tools", "max_budget_usd")
                 ):
                     self._resume_cache[resume_key] = {
                         "sid": str(seen["sid"]),
                         "model": eff_model,
                         "owns": tuple(owns),
                         "tools": tuple(allowed_tool_list),
+                        "system_sha256": sys_sha,
+                        "mcp_sig": mcp_sig,
+                        "cached_at": time.monotonic(),
                     }
                 else:
                     self._resume_cache.pop(resume_key, None)
@@ -3274,21 +3352,27 @@ def _self_test() -> int:
         with tempfile.TemporaryDirectory() as vc_d:
             os.makedirs(os.path.join(vc_d, "analysis"), exist_ok=True)
             os.makedirs(os.path.join(vc_d, "figures"), exist_ok=True)
+            for fn_p in ("calibration_fit.png", "trajectories.png", "ce_frontier.png"):
+                open(os.path.join(vc_d, "figures", fn_p), "wb").write(b"\x89PNG\r\n\x1a\n")
             png_p = os.path.join(vc_d, "figures", "calibration_fit.png")
-            open(png_p, "wb").write(b"\x89PNG\r\n\x1a\n")
+            sym_p = os.path.join(vc_d, "figures", "evil.png")
+            os.symlink("/etc/hosts", sym_p)
             open(os.path.join(vc_d, "analysis", "figure_manifest.json"), "w", encoding="utf-8").write(json.dumps({
                 "schema": "figure_manifest/1",
                 "tiers": {
-                    "data_model": [{"figure": "calibration_fit", "path": "figures/calibration_fit.png", "title": "Fit"}],
+                    "data_model": [{"figure": "calibration_fit", "path": "figures/calibration_fit.png", "title": "Fit"},
+                                   {"figure": "evil", "path": "figures/evil.png", "title": "Evil"}],
                     "simulation": [{"figure": "trajectories", "path": "figures/trajectories.png", "title": "Traj"}],
                     "decision": [{"figure": "ce_frontier", "path": "figures/ce_frontier.png", "title": "Frontier"}],
                 },
             }))
             vb = _format_visual_critique_brief(vc_d)
             rd_ok = PathPolicy.read_denied("Read", {"file_path": png_p}, vc_d, kind="critique") is None
+            rd_sym_denied = PathPolicy.read_denied("Read", {"file_path": sym_p}, vc_d, kind="critique") is not None
             ok("Tier 1 (data_model" in vb and "Tier 2 (simulation" in vb and "Tier 3 (decision" in vb
-               and "figures/ce_frontier.png" in vb and rd_ok,
-               f"S_VISUAL_CRITIQUE builds 3-tier visual audit checklist and allows critique PNG reads (rd_ok={rd_ok})")
+               and "figures/ce_frontier.png" in vb and "figures/evil.png" not in vb and rd_ok and rd_sym_denied,
+               f"S_VISUAL_CRITIQUE builds 3-tier visual audit checklist, allows PNG reads, and rejects figure symlinks "
+               f"(rd_ok={rd_ok}, sym_denied={rd_sym_denied})")
 
         # S_CACHE_STATIC: per-call dynamic variables stay in user prompt so system_prompt is byte-identical across calls
         with tempfile.TemporaryDirectory() as cs_d:

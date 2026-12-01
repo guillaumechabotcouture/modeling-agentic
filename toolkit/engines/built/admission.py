@@ -514,10 +514,50 @@ def generate_domain_units(req: Mapping, n: int, rng: np.random.Generator, *, ref
     return out
 
 
+def _spec_workload_counts(
+    spec_raw: Mapping,
+    base_dir: str | None,
+    fallback_units: int,
+    fallback_packages: int,
+) -> tuple[int, int]:
+    """Count real decision units and packages declared by `spec_raw` so `mcp__engine__try` and `ENGINE_ADMIT`
+    project identical PSA/emulator workloads (never inflated by synthetic admission probe units)."""
+    n_u: int | None = None
+    if isinstance(spec_raw, Mapping) and base_dir:
+        du = spec_raw.get("decision_units")
+        csv_rel = du.get("csv") if isinstance(du, Mapping) else None
+        if isinstance(csv_rel, str) and csv_rel.strip() and not os.path.isabs(csv_rel):
+            base_real = os.path.realpath(base_dir)
+            csv_p = os.path.normpath(os.path.join(base_dir, csv_rel))
+            try:
+                in_base = os.path.commonpath([base_real, os.path.realpath(csv_p)]) == base_real
+            except ValueError:
+                in_base = False
+            if in_base and os.path.isfile(csv_p) and not os.path.islink(csv_p):
+                try:
+                    import csv as _csv
+                    with open(csv_p, newline="", encoding="utf-8") as f:
+                        cnt = sum(1 for _ in _csv.DictReader(f))
+                    if cnt > 0:
+                        n_u = cnt
+                except OSError:
+                    pass
+    n_p: int | None = None
+    if isinstance(spec_raw, Mapping):
+        opts = spec_raw.get("options")
+        pkgs = opts.get("packages") if isinstance(opts, Mapping) else None
+        if isinstance(pkgs, Mapping) and not pkgs.get("generate"):
+            if len(pkgs) > 0:
+                n_p = len(pkgs)
+        elif isinstance(pkgs, list) and len(pkgs) > 0:
+            n_p = len(pkgs)
+    return max(1, n_u if n_u is not None else fallback_units), max(1, n_p if n_p is not None else fallback_packages)
+
+
 # --------------------------------------------------------------------------- Individual checks A1-A8, A11
 def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
              units: list[UnitSpec], packages: list[Package], horizon: Horizon, *, seed: int = 1,
-             th: Mapping | None = None) -> dict:
+             th: Mapping | None = None, base_dir: str | None = None) -> dict:
     """A1 conformance + per-eval latency gate (`A1_PERF`): `contract.check_engine`, exact card/parameter/output
     agreement with signed request, and direct/emulator evaluation latency check."""
     import time as _time
@@ -733,7 +773,8 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         if kind == "closed_form":
             cap_key = "closed_form_emulator_max_ms" if eval_mode == "emulator" else "closed_form_direct_max_ms"
             cap_default = 250.0 if eval_mode == "emulator" else 15.0
-            hard_ms = float(th_eff.get("closed_form_hard_max_ms", 2000.0 if eval_mode == "emulator" else 250.0))
+            hard_key = "closed_form_emulator_hard_max_ms" if eval_mode == "emulator" else "closed_form_hard_max_ms"
+            hard_ms = float(th_eff.get(hard_key, 2000.0 if eval_mode == "emulator" else 250.0))
             psa_cap_s = float(th_eff.get("emulator_psa_max_s" if eval_mode == "emulator" else "direct_psa_max_s",
                                          1800.0 if eval_mode == "emulator" else 180.0))
         else:
@@ -742,10 +783,19 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             hard_ms = float(th_eff.get("starsim_hard_max_ms", 5000.0))
             psa_cap_s = float(th_eff.get("starsim_psa_max_s", 3600.0))
         cap_ms = float(th_eff.get(cap_key, cap_default))
+        n_wl_units, n_wl_pkgs = _spec_workload_counts(spec_raw, base_dir, len(units), len(packages))
         uq_draws = int(((spec_raw.get("uncertainty") or {}).get("draws")
                         if isinstance(spec_raw, Mapping) and isinstance(spec_raw.get("uncertainty"), Mapping)
                         else None) or 200)
-        n_est_evals = max(1, len(units)) * max(1, len(packages)) * max(1, uq_draws)
+        if eval_mode == "emulator":
+            an_blk = spec_raw.get("analysis") if isinstance(spec_raw, Mapping) else None
+            em_blk = (an_blk.get("emulator") if isinstance(an_blk, Mapping) else None) or (
+                spec_raw.get("emulator") if isinstance(spec_raw, Mapping) else None
+            )
+            emu_pts = int((em_blk.get("points") if isinstance(em_blk, Mapping) else None) or 256)
+            n_est_evals = max(32, emu_pts) * n_wl_pkgs
+        else:
+            n_est_evals = n_wl_units * n_wl_pkgs * max(1, uq_draws)
         proj_psa_s = round((med_ms / 1000.0) * n_est_evals, 2)
         # Gate on wall budget (`proj_psa_s > psa_cap_s`) or truly runaway per-eval cost (`med_ms > hard_ms`)
         # so rich small-unit mechanistic ODEs are never artificially rejected by a 15ms cliff.
@@ -757,6 +807,8 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             "cap_ms": cap_ms,
             "hard_cap_ms": hard_ms,
             "psa_cap_s": psa_cap_s,
+            "workload_units": n_wl_units,
+            "workload_packages": n_wl_pkgs,
             "eval_mode": eval_mode,
             "kind": kind,
             "n_samples": len(samples) if samples else len(outs),
@@ -1960,7 +2012,7 @@ def run_public_checks(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: M
     pub_units = generate_domain_units(req, 2, rng)
     out_checks: dict[str, dict] = {}
     if "A1" in want:
-        out_checks["A1"] = check_a1(cand, build_decl, spec_raw, pub_units, pub_pkgs, hor, th=th)
+        out_checks["A1"] = check_a1(cand, build_decl, spec_raw, pub_units, pub_pkgs, hor, th=th, base_dir=base_dir)
     if "A2" in want:
         out_checks["A2"] = check_a2(cand, build_decl, pub_units, pub_pkgs, hor, th=th, check_invariance=True)
     if "A4" in want:
@@ -2199,7 +2251,7 @@ def admit(
     if real_units_err is not None:
         checks["A1"] = {"id": "A1", "status": "fail", "passed": 0, "total": 1, "problems": [real_units_err]}
     else:
-        checks["A1"] = _safe_check("A1", lambda: check_a1(cand, build_decl, spec_raw, a1_units, real_pkgs, hor, th=th))
+        checks["A1"] = _safe_check("A1", lambda: check_a1(cand, build_decl, spec_raw, a1_units, real_pkgs, hor, th=th, base_dir=run_dir))
     checks["A2"] = _safe_check("A2", lambda: check_a2(cand, build_decl, a2_units, real_pkgs, hor, th=th, check_invariance=True))
     checks["A4"] = _safe_check("A4", lambda: check_a4(cand, build_decl, spec_raw, _rng_from(seed_bytes, "a4"),
                                                       n_free=int(th["a4_hidden_settings"]), th=th, ref_units=real_units))
