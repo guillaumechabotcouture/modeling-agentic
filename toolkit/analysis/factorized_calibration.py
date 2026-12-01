@@ -139,25 +139,21 @@ class _UnitPanel:
         return self.pv.params(self.spec, {p: merged[p] for p in self.L.params})
 
     def unit_ll(self, theta_full: dict, u: str, z_val: float) -> float:
-        ob = _OB()
+        from toolkit.analysis import mode_start as MS
         rs = self.rows_by_u[u]
-        mus = np.empty(len(rs), float)
-        for idx, r in enumerate(rs):
-            o = self.model.run(theta_full, u, float(z_val), r["package"], self.L.hz[(r["t0"], r["t1"])])
-            pc = sum(o.per_capita[self.L.outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
-                     for g in o.per_capita[self.L.outcome])
-            mus[idx] = max(float(pc * r["exposure"]), 0.0)
+        outs = [
+            self.model.run(theta_full, u, float(z_val), r["package"], self.L.hz[(r["t0"], r["t1"])])
+            for r in rs
+        ]
         with self._eval_lock:
             self.n_unit_evals += 1
-        ll = float(np.sum(ob.loglik(
-            self.obs_model, self.y_by_u[u], mu=mus,
-            **({"dispersion": self.dispersion} if self.dispersion is not None else {}),
-        )))
-        return ll if math.isfinite(ll) else -math.inf
+        exps = [float(r["exposure"]) for r in rs]
+        return MS.panel_row_loglik(outs, self.L.outcome, exps, self.obs_model, self.y_by_u[u], dispersion=self.dispersion)
 
     def unit_ll_batch(self, theta_full: dict, u: str, z_vals: np.ndarray, *, parallel: bool = True) -> np.ndarray:
         """Evaluate `unit_ll(theta_full, u, z)` across all `z` in `z_vals` using one batched `run_many()` call
         whenever the engine supports it (eliminating per-point IPC round-trips and enabling worker parallelism)."""
+        from toolkit.analysis import mode_start as MS
         z_arr = np.asarray(z_vals, float)
         n_z = len(z_arr)
         if n_z == 0:
@@ -167,7 +163,6 @@ class _UnitPanel:
         if not self._has_run_many or n_r == 0:
             return np.array([self.unit_ll(theta_full, u, float(z_arr[i])) for i in range(n_z)], float)
         from toolkit.engines.contract import Package
-        ob = _OB()
         pkg_objs = [Package(r["package"], self.spec.engine_package(self.model.pk[r["package"]])) for r in rs]
         hz_objs = [self.L.hz[(r["t0"], r["t1"])] for r in rs]
         exps = [float(r["exposure"]) for r in rs]
@@ -177,46 +172,32 @@ class _UnitPanel:
             uspec = self.model.unit_spec(u, float(z_arr[i]))
             for j in range(n_r):
                 cases.append((theta_full, uspec, pkg_objs[j], hz_objs[j], seed))
-        try:
-            outs = self.model.eng.run_many(cases, parallel=parallel)
-        except TypeError:
-            outs = self.model.eng.run_many(cases)
+        outs = MS._run_many_parallel(self.model.eng, cases, parallel=parallel)
         with self._eval_lock:
             self.n_unit_evals += n_z
             if hasattr(self.model, "runs"):
                 self.model.runs += len(cases)
         ll_out = np.empty(n_z, float)
         y_u = self.y_by_u[u]
-        ll_kw = {"dispersion": self.dispersion} if self.dispersion is not None else {}
         outcome = self.L.outcome
         for i in range(n_z):
             base = i * n_r
-            mus = np.empty(n_r, float)
-            for j in range(n_r):
-                o = outs[base + j]
-                pc = sum(o.per_capita[outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
-                         for g in o.per_capita[outcome])
-                mus[j] = max(float(pc * exps[j]), 0.0)
-            ll = float(np.sum(ob.loglik(self.obs_model, y_u, mu=mus, **ll_kw)))
-            ll_out[i] = ll if math.isfinite(ll) else -math.inf
+            ll_out[i] = MS.panel_row_loglik(
+                outs[base:base + n_r], outcome, exps, self.obs_model, y_u, dispersion=self.dispersion,
+            )
         return ll_out
 
     def fixed_ll(self, theta_full: dict) -> float:
         if not self.fixed_rows:
             return 0.0
-        ob = _OB()
-        mus = np.empty(len(self.fixed_rows), float)
-        for idx, r in enumerate(self.fixed_rows):
-            o = self.model.run(theta_full, r["unit"], self.L.fixed_z[r["unit"]], r["package"],
-                               self.L.hz[(r["t0"], r["t1"])])
-            pc = sum(o.per_capita[self.L.outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
-                     for g in o.per_capita[self.L.outcome])
-            mus[idx] = max(float(pc * r["exposure"]), 0.0)
-        ll = float(np.sum(ob.loglik(
-            self.obs_model, self.fixed_y, mu=mus,
-            **({"dispersion": self.dispersion} if self.dispersion is not None else {}),
-        )))
-        return ll if math.isfinite(ll) else -math.inf
+        from toolkit.analysis import mode_start as MS
+        outs = [
+            self.model.run(theta_full, r["unit"], self.L.fixed_z[r["unit"]], r["package"],
+                           self.L.hz[(r["t0"], r["t1"])])
+            for r in self.fixed_rows
+        ]
+        exps = [float(r["exposure"]) for r in self.fixed_rows]
+        return MS.panel_row_loglik(outs, self.L.outcome, exps, self.obs_model, self.fixed_y, dispersion=self.dispersion)
 
 
 def _unit_1d_posterior(
@@ -243,7 +224,13 @@ def _unit_1d_posterior(
         w0_grid = np.linspace(max(-5.5, w_hint - half), min(5.5, w_hint + half), FINE_GRID_N)
         lp0 = _lp_at(w0_grid)
         best_i = int(np.argmax(lp0))
-        if not math.isfinite(lp0[best_i]) or best_i in (0, len(w0_grid) - 1):
+        edge_lp = max(float(lp0[0]), float(lp0[-1]))
+        edge_ratio = (
+            math.exp(edge_lp - float(lp0[best_i]))
+            if math.isfinite(lp0[best_i]) and math.isfinite(edge_lp)
+            else 0.0
+        )
+        if not math.isfinite(lp0[best_i]) or best_i <= 2 or best_i >= len(w0_grid) - 3 or edge_ratio > 1e-3:
             w_hint = None  # fall back to full coarse-to-fine scan
 
     if w_hint is None:
@@ -359,12 +346,7 @@ def _block_arrow_fisher(
     for nm in P.names:
         pr = P.priors[nm]
         lo, hi = pr.natural_support()
-        if pr.dist == "uniform":
-            sd = (hi - lo) / math.sqrt(12.0)
-        elif pr.dist == "loguniform":
-            sd = (hi - lo) / math.sqrt(12.0)
-        else:
-            sd = float(np.std(pr.ppf(np.linspace(0.01, 0.99, 99))))
+        sd = math.sqrt(max(float(pr.natural_var()), 1e-24))
         sds[nm] = max(sd, 1e-12)
         cur = theta_hat[nm] if nm in theta_hat else z_hat[nm[2:]]
         # Step in natural space bounded inside prior support
@@ -377,18 +359,18 @@ def _block_arrow_fisher(
         lo, hi = pr.natural_support()
         cur = theta_hat[nm] if nm in theta_hat else z_hat[nm[2:]]
         val_nat = float(np.clip(float(pr.natural(cur)) + delta_nat, lo + 1e-12 * (hi - lo), hi - 1e-12 * (hi - lo)))
-        return float(math.exp(val_nat)) if pr.dist == "loguniform" else val_nat
+        return float(pr.from_natural(val_nat))
 
     tf0 = panel.theta_full(theta_hat)
     ll0_u = {u: panel.unit_ll(tf0, u, z_hat[u]) for u in units}
     ll0_all = sum(ll0_u.values()) + panel.fixed_ll(tf0)
 
-    # 1. Diagonal F_uu for each unit u (ONLY 2 unit evals per unit!)
+    # 1. Diagonal F_uu for each unit u (1 batched call of 2 points per unit!)
     for ui, u in enumerate(units):
         nm = f"z:{u}"
         h = steps[nm]
-        lp = panel.unit_ll(tf0, u, _x_nat(nm, +h))
-        lm = panel.unit_ll(tf0, u, _x_nat(nm, -h))
+        l_pm = panel.unit_ll_batch(tf0, u, np.array([_x_nat(nm, +h), _x_nat(nm, -h)], float), parallel=False)
+        lp, lm = float(l_pm[0]), float(l_pm[1])
         if math.isfinite(lp) and math.isfinite(lm) and math.isfinite(ll0_u[u]):
             d2 = -(lp - 2.0 * ll0_u[u] + lm) / (h * h)
             F[p + ui, p + ui] = max(0.0, d2 * (sds[nm] ** 2))
@@ -409,17 +391,17 @@ def _block_arrow_fisher(
             if math.isfinite(llp) and math.isfinite(llm) and math.isfinite(ll0_all):
                 d2 = -(llp - 2.0 * ll0_all + llm) / (hi * hi)
                 F[i, i] = max(0.0, d2 * (sds[pi] ** 2))
-            # Cross derivatives (theta_i, z_u): 4 unit evals per unit
+            # Cross derivatives (theta_i, z_u): 2 batched 2-point calls per unit
             tf_p = panel.theta_full(tp)
             tf_m = panel.theta_full(tm)
             for ui, u in enumerate(units):
                 nm_u = f"z:{u}"
                 hu = steps[nm_u]
-                zp, zm = _x_nat(nm_u, +hu), _x_nat(nm_u, -hu)
-                fpp = panel.unit_ll(tf_p, u, zp)
-                fpm = panel.unit_ll(tf_p, u, zm)
-                fmp = panel.unit_ll(tf_m, u, zp)
-                fmm = panel.unit_ll(tf_m, u, zm)
+                z_pair = np.array([_x_nat(nm_u, +hu), _x_nat(nm_u, -hu)], float)
+                fp_pair = panel.unit_ll_batch(tf_p, u, z_pair, parallel=False)
+                fm_pair = panel.unit_ll_batch(tf_m, u, z_pair, parallel=False)
+                fpp, fpm = float(fp_pair[0]), float(fp_pair[1])
+                fmp, fmm = float(fm_pair[0]), float(fm_pair[1])
                 if all(math.isfinite(v) for v in (fpp, fpm, fmp, fmm)):
                     c_iu = -((fpp - fpm - fmp + fmm) / (4.0 * hi * hu)) * sds[pi] * sds[nm_u]
                     F[i, p + ui] = F[p + ui, i] = c_iu
@@ -439,51 +421,78 @@ def _block_arrow_fisher(
     return 0.5 * (F + F.T)
 
 
-def _classify_from_fisher(P, rows: np.ndarray, F_lik: np.ndarray) -> dict:
-    """Identifiability classification matching `calibration.classify` schema using the exact block-arrow
-    likelihood Fisher matrix in prior-scale units (zero dense `(p+N)^2` full-panel evaluations)."""
+def _classify_from_fisher(P, rows: np.ndarray, F_lik: np.ndarray, x_hat: dict | None = None) -> dict:
+    """Identifiability classification matching byte-locked `calibration.classify` contract using the exact
+    block-arrow likelihood Fisher matrix in prior-scale units (zero dense `(p+N)^2` full-panel evaluations)."""
     C = _C()
     th = C.thresholds()
-    d = len(P.names)
-    # Contraction = 1 - var_post / var_prior on each parameter's natural scale
+    names = list(P.names)
+    d = len(names)
+    # Contraction = 1 - var_post / var_prior on each parameter's natural scale (via Prior.natural_var())
     contraction: dict[str, float] = {}
-    for j, nm in enumerate(P.names):
+    sd_nat = np.empty(d, float)
+    for j, nm in enumerate(names):
         pr = P.priors[nm]
-        nat_draws = np.array([float(pr.natural(float(v))) for v in rows[:, j]], float)
-        var_post = float(np.var(nat_draws))
-        if pr.dist in ("uniform", "loguniform"):
-            lo, hi = pr.natural_support()
-            var_prior = ((hi - lo) ** 2) / 12.0
-        else:
-            var_prior = float(np.var(pr.ppf(np.linspace(0.005, 0.995, 200))))
-        contraction[nm] = float(max(0.0, 1.0 - var_post / max(var_prior, 1e-300)))
+        var_prior = max(float(pr.natural_var()), 1e-300)
+        sd_nat[j] = math.sqrt(var_prior)
+        nat_draws = np.asarray(pr.natural(rows[:, j]), float)
+        contraction[nm] = float(1.0 - float(np.var(nat_draws)) / var_prior)
 
-    evals, evecs = np.linalg.eigh(F_lik)
+    F_sym = 0.5 * (F_lik + F_lik.T)
+    evals, evecs = np.linalg.eigh(F_sym)
     flat_cut = float(th["flat_eigenvalue"])
     load_cut = float(th["ridge_loading_min"])
     c_pd = float(th["contraction_prior_dominated"])
     c_id = float(th["contraction_identified"])
+    flat = evals < flat_cut
+
+    # Log-scale loadings matching calibration.classify() (falls back to 1.0 if x_hat unavailable)
+    Jd = np.ones(d, float)
+    if x_hat is not None and hasattr(C, "_log_jacobian"):
+        for j, nm in enumerate(names):
+            if nm in x_hat:
+                Jd[j] = float(C._log_jacobian(P.priors[nm], float(x_hat[nm]), sd_nat[j]))
+    Vf = np.zeros((d, 0), float)
+    if np.any(flat):
+        W = Jd[:, None] * evecs[:, flat]
+        Vf, _ = np.linalg.qr(W)
 
     ridges = []
     on_flat: set[str] = set()
-    for idx, lam in enumerate(evals):
-        lam = float(lam)
-        if lam < flat_cut:
-            v = evecs[:, idx]
-            loaded = {P.names[k]: round(float(v[k]), 3) for k in range(d) if abs(v[k]) >= load_cut}
-            if loaded:
-                on_flat.update(loaded.keys())
-                ridges.append({"eigenvalue": round(lam, 5), "params": sorted(loaded), "loadings": loaded})
+    for idx in np.nonzero(flat)[0]:
+        lam = float(evals[idx])
+        w = Jd * evecs[:, idx]
+        w = w / max(float(np.linalg.norm(w)), 1e-300)
+        cut = min(load_cut, 0.5 * float(np.max(np.abs(w))))
+        loaded = [names[k] for k in range(d) if abs(w[k]) >= cut]
+        if len(loaded) >= 2:
+            on_flat.update(loaded)
+            ridges.append({
+                "eigenvalue": round(lam, 5),
+                "params": loaded,
+                "loadings": {names[k]: round(float(w[k]), 3) for k in range(d) if abs(w[k]) >= cut},
+            })
+    sub = [names[i] for i in range(d) if Vf.size and float(np.sum(Vf[i, :] ** 2)) >= load_cut ** 2]
+    if len(sub) >= 2 and Vf.shape[1] > 1:
+        ridges.append({"params": sub, "kind": "flat_subspace", "dimension": int(Vf.shape[1])})
 
     classes: dict[str, str] = {}
     lik_classes: dict[str, str] = {}
-    for nm in P.names:
-        cval = contraction[nm]
-        if nm in on_flat:
-            lik_classes[nm] = "prior_dominated" if cval < c_pd else "partly_identified"
+    for i, nm in enumerate(names):
+        sh = float(np.sum(Vf[i, :] ** 2)) if Vf.size else 0.0
+        if F_sym[i, i] < flat_cut:
+            lik_classes[nm] = "unidentified"
+        elif sh >= load_cut ** 2 or nm in on_flat:
+            lik_classes[nm] = "on_ridge"
         else:
-            lik_classes[nm] = "identified" if cval >= c_id else ("partly_identified" if cval >= c_pd else "prior_dominated")
-        classes[nm] = lik_classes[nm]
+            lik_classes[nm] = "identified"
+        cval = contraction[nm]
+        if lik_classes[nm] in ("on_ridge", "unidentified") or cval < c_pd:
+            classes[nm] = "prior_dominated"
+        elif lik_classes[nm] == "identified" and cval >= c_id:
+            classes[nm] = "identified"
+        else:
+            classes[nm] = "partly_identified"
 
     return {
         "method": "factorized_block_arrow_fisher",
@@ -492,20 +501,6 @@ def _classify_from_fisher(P, rows: np.ndarray, F_lik: np.ndarray) -> dict:
         "contraction": {k: round(v, 4) for k, v in contraction.items()},
         "ridges": ridges[:20],
     }
-
-
-def _student_t_logpdf(W: np.ndarray, m: np.ndarray, L: np.ndarray, df: float = STUDENT_DF) -> np.ndarray:
-    from scipy.linalg import solve_triangular
-    p = len(m)
-    y = solve_triangular(L, (W - m).T, lower=True)
-    q = np.sum(y * y, axis=0)
-    log_c = (
-        math.lgamma(0.5 * (df + p))
-        - math.lgamma(0.5 * df)
-        - 0.5 * p * math.log(df * math.pi)
-        - float(np.sum(np.log(np.diag(L))))
-    )
-    return log_c - 0.5 * (df + p) * np.log1p(q / df)
 
 
 def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None, seed=None, sample_it=True) -> dict:
@@ -623,7 +618,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             }
             sampler_diag = dict(s_out["diagnostics"])
     elif p == 1:
-        # Exact 1D collapsed quadrature in w_theta space: zero IS variance, exact conditional z_u | theta, y_u!
+        # Exact 1D collapsed quadrature in w_theta space with adaptive zoom + continuous inverse-CDF sampling!
         w_coarse = np.linspace(W_COARSE_LO, W_COARSE_HI, COARSE_GRID_N)
         coarse_res = _eval_marginals_batch([np.array([wv]) for wv in w_coarse])
         lp_c = np.array([r[0] for r in coarse_res], float)
@@ -643,43 +638,33 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         fine_res = _eval_marginals_batch([np.array([wv]) for wv in w_fine])
         lp_f = np.array([r[0] for r in fine_res], float)
         pu_f: list[dict[str, dict]] = [r[1] for r in fine_res]
-        w_all = np.concatenate([w_coarse, w_fine])
-        lp_all = np.concatenate([lp_c, lp_f])
-        pu_all = pu_c + pu_f
-        order = np.argsort(w_all)
-        w_grid_list: list[float] = []
-        lp_grid_list: list[float] = []
-        pu_grid_list: list[dict[str, dict]] = []
-        for idx in order:
-            wv = float(w_all[idx])
-            if not w_grid_list or (wv - w_grid_list[-1]) > 1e-9:
-                w_grid_list.append(wv)
-                lp_grid_list.append(float(lp_all[idx]))
-                pu_grid_list.append(pu_all[int(idx)])
-        w_grid = np.asarray(w_grid_list, float)
-        lp_grid = np.asarray(lp_grid_list, float)
-        bi = int(np.argmax(lp_grid))
-        w_mode = float(w_grid[bi])
-        per_u_mode = pu_grid_list[bi]
-        th_mode = {free_params[0]: float(_w_to_x_single(P.priors[free_params[0]], np.array([w_mode]))[0])}
-        xh = [th_mode[free_params[0]]] + [per_u_mode[u]["z_mode"] for u in units]
-        conv = True
-        msg = f"factorized 1D collapsed quadrature converged across {n_u} unit(s)"
-        if sample_it:
-            # Build exact trapezoidal quadrature weights strictly over finite, complete-unit anchors so:
-            # (1) non-finite/partial anchors get probability 0 (never KeyError), and
-            # (2) each theta draw and its conditional z_u | theta, y_u come from the exact same anchor.
+
+        def _merge_1d(w_a, lp_a, pu_a, w_b, lp_b, pu_b):
+            w_all = np.concatenate([w_a, w_b])
+            lp_all = np.concatenate([lp_a, lp_b])
+            pu_all = list(pu_a) + list(pu_b)
+            order = np.argsort(w_all)
+            wg, lpg, pug = [], [], []
+            for idx in order:
+                wv = float(w_all[idx])
+                if not wg or (wv - wg[-1]) > 1e-9:
+                    wg.append(wv)
+                    lpg.append(float(lp_all[idx]))
+                    pug.append(pu_all[int(idx)])
+            return np.asarray(wg, float), np.asarray(lpg, float), pug
+
+        def _quad_1d_stats(wg: np.ndarray, lpg: np.ndarray, pug: list[dict[str, dict]]):
             valid_mask = np.array(
-                [math.isfinite(lp_grid[i]) and len(pu_grid_list[i]) == n_u for i in range(len(w_grid))],
+                [math.isfinite(lpg[i]) and len(pug[i]) == n_u for i in range(len(wg))],
                 dtype=bool,
             )
             if not np.any(valid_mask):
-                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature has no finite complete anchor")
-            lp_max = float(np.max(lp_grid[valid_mask]))
-            f_rel = np.where(valid_mask, np.exp(np.clip(lp_grid - lp_max, -700.0, 0.0)), 0.0)
-            dw = np.diff(w_grid)
-            node_dx = np.zeros(len(w_grid), float)
-            if len(w_grid) == 1:
+                return valid_mask, np.zeros(len(wg)), 0.0, np.linspace(0.0, 1.0, len(wg)), 0.0, 1.0
+            lp_max = float(np.max(lpg[valid_mask]))
+            f_rel = np.where(valid_mask, np.exp(np.clip(lpg - lp_max, -700.0, 0.0)), 0.0)
+            dw = np.diff(wg)
+            node_dx = np.zeros(len(wg), float)
+            if len(wg) == 1:
                 node_dx[0] = 1.0
             else:
                 node_dx[0] = 0.5 * dw[0]
@@ -688,20 +673,93 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             node_w = np.where(valid_mask, f_rel * node_dx, 0.0)
             tot_w = float(np.sum(node_w))
             if tot_w <= 0.0 or not math.isfinite(tot_w):
-                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature integral collapsed to zero")
+                return valid_mask, np.zeros(len(wg)), 0.0, np.linspace(0.0, 1.0, len(wg)), 0.0, 1.0
             node_w /= tot_w
-            eff_n_1d = float(1.0 / np.sum(node_w * node_w))
-            pos = (rng.random() + np.arange(draws_kept)) / draws_kept
-            anc_idx = np.minimum(np.searchsorted(np.cumsum(node_w), pos), len(node_w) - 1)
-            rng.shuffle(anc_idx)
-            w_draws = w_grid[anc_idx]
+            eff_n = float(1.0 / np.sum(node_w * node_w))
+            w_mean = float(np.sum(wg * node_w))
+            w_var = float(np.sum(((wg - w_mean) ** 2) * node_w))
+            w_sd = math.sqrt(max(w_var, 1e-12))
+            # Continuous trapezoidal CDF strictly over segments with valid endpoints
+            seg_valid = valid_mask[:-1] & valid_mask[1:] if len(wg) > 1 else np.zeros(0, bool)
+            seg_area = np.where(seg_valid, 0.5 * (f_rel[:-1] + f_rel[1:]) * dw, 0.0) if len(wg) > 1 else np.zeros(0, float)
+            tot_seg = float(np.sum(seg_area))
+            if tot_seg > 0.0 and math.isfinite(tot_seg):
+                cdf = np.concatenate([[0.0], np.cumsum(seg_area) / tot_seg])
+                cdf[-1] = 1.0
+            else:
+                cdf = np.cumsum(node_w)
+                cdf[-1] = 1.0
+            return valid_mask, node_w, eff_n, cdf, w_mean, w_sd
+
+        w_grid, lp_grid, pu_grid_list = _merge_1d(w_coarse, lp_c, pu_c, w_fine, lp_f, pu_f)
+        valid_mask, node_w, eff_n_1d, cdf_theta, w_mean_1d, w_sd_1d = _quad_1d_stats(w_grid, lp_grid, pu_grid_list)
+
+        # Adaptive local zoom around the collapsed mode until grid resolves the posterior (eff_n_1d >= 20)
+        zoom_rounds = 0
+        if sample_it:
+            for _zr in range(3):
+                if not np.any(valid_mask) or eff_n_1d >= 20.0:
+                    break
+                zoom_rounds += 1
+                bi_z = int(np.argmax(np.where(valid_mask, lp_grid, -math.inf)))
+                wm_z = float(w_grid[bi_z])
+                dx_l = float(wm_z - w_grid[bi_z - 1]) if bi_z > 0 else half
+                dx_r = float(w_grid[bi_z + 1] - wm_z) if bi_z < len(w_grid) - 1 else half
+                local_dx = max(min(dx_l, dx_r), 1e-4)
+                z_half = max(min(W_HALF_SPAN_SD * max(w_sd_1d, 0.25 * local_dx), 3.0 * max(dx_l, dx_r)), 1e-3)
+                w_zoom = np.linspace(max(-5.5, wm_z - z_half), min(5.5, wm_z + z_half), FINE_GRID_N)
+                z_res = _eval_marginals_batch([np.array([wv]) for wv in w_zoom])
+                w_grid, lp_grid, pu_grid_list = _merge_1d(
+                    w_grid, lp_grid, pu_grid_list,
+                    w_zoom, np.array([r[0] for r in z_res], float), [r[1] for r in z_res],
+                )
+                valid_mask, node_w, eff_n_1d, cdf_theta, w_mean_1d, w_sd_1d = _quad_1d_stats(w_grid, lp_grid, pu_grid_list)
+
+        bi = int(np.argmax(np.where(valid_mask, lp_grid, -math.inf))) if np.any(valid_mask) else int(np.argmax(lp_grid))
+        w_mode = float(w_grid[bi])
+        per_u_mode = pu_grid_list[bi]
+        th_mode = {free_params[0]: float(_w_to_x_single(P.priors[free_params[0]], np.array([w_mode]))[0])}
+        xh = [th_mode[free_params[0]]] + [per_u_mode[u]["z_mode"] for u in units]
+        conv = bool(np.any(valid_mask))
+        msg = f"factorized 1D collapsed quadrature converged across {n_u} unit(s)"
+        if sample_it:
+            if not np.any(valid_mask):
+                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature has no finite complete anchor")
+            if float(np.sum(node_w)) <= 0.0:
+                raise C.CalibrationRefused("posterior_factorized", "collapsed 1D quadrature integral collapsed to zero")
+            if not math.isfinite(eff_n_1d) or eff_n_1d < 15.0:
+                raise C.CalibrationRefused(
+                    "posterior_factorized",
+                    f"collapsed 1D quadrature grid ESS {eff_n_1d:.1f} below minimum 15.0 after {zoom_rounds} zoom(s)",
+                )
+            # Continuous stratified inverse-CDF sampling of theta + interpolated conditional z_u | theta
+            u_theta = (rng.random() + np.arange(draws_kept)) / draws_kept
+            rng.shuffle(u_theta)
+            w_draws = np.interp(np.clip(u_theta, 1e-9, 1.0 - 1e-9), cdf_theta, w_grid)
             rows_mat = np.empty((draws_kept, 1 + n_u), float)
             rows_mat[:, 0] = _w_to_x_single(P.priors[free_params[0]], w_draws)
+            valid_idx = np.nonzero(valid_mask)[0]
+            w_valid = w_grid[valid_idx]
+            hi_pos = np.clip(np.searchsorted(w_valid, w_draws, side="right"), 0, len(valid_idx) - 1)
+            lo_pos = np.maximum(hi_pos - 1, 0)
             u_rand = rng.random((draws_kept, n_u))
-            for s_i, a_i in enumerate(anc_idx):
-                pu_m = pu_grid_list[int(a_i)]
-                for ui, u in enumerate(units):
-                    rows_mat[s_i, 1 + ui] = float(_draw_from_1d_cdf(pu_m[u], P.priors[f"z:{u}"], np.array([u_rand[s_i, ui]]))[0])
+            for s_i in range(draws_kept):
+                k_lo = int(valid_idx[lo_pos[s_i]])
+                k_hi = int(valid_idx[hi_pos[s_i]])
+                if k_lo == k_hi or (w_grid[k_hi] - w_grid[k_lo]) <= 1e-12:
+                    pu_lo = pu_grid_list[k_lo]
+                    for ui, u in enumerate(units):
+                        rows_mat[s_i, 1 + ui] = float(_draw_from_1d_cdf(pu_lo[u], P.priors[f"z:{u}"], np.array([u_rand[s_i, ui]]))[0])
+                else:
+                    alpha = float(np.clip((w_draws[s_i] - w_grid[k_lo]) / (w_grid[k_hi] - w_grid[k_lo]), 0.0, 1.0))
+                    pu_lo, pu_hi = pu_grid_list[k_lo], pu_grid_list[k_hi]
+                    for ui, u in enumerate(units):
+                        uu = np.array([u_rand[s_i, ui]])
+                        pr_u = P.priors[f"z:{u}"]
+                        w_u_lo = float(np.interp(np.clip(uu[0], 1e-9, 1.0 - 1e-9), pu_lo[u]["cdf"], pu_lo[u]["w_grid"]))
+                        w_u_hi = float(np.interp(np.clip(uu[0], 1e-9, 1.0 - 1e-9), pu_hi[u]["cdf"], pu_hi[u]["w_grid"]))
+                        w_u_interp = (1.0 - alpha) * w_u_lo + alpha * w_u_hi
+                        rows_mat[s_i, 1 + ui] = float(_w_to_x_single(pr_u, np.array([w_u_interp]))[0])
             s_out = {
                 "sample_id": C._sample_id(P.names, rows_mat),
                 "names": list(P.names),
@@ -711,6 +769,8 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 "diagnostics": {
                     "ess": float(draws_kept),
                     "theta_quadrature_ess": round(eff_n_1d, 1),
+                    "theta_zoom_rounds": int(zoom_rounds),
+                    "theta_sampling": "continuous_inverse_cdf",
                     "n_theta_grid": int(len(w_grid)),
                     "quadrature_exact": True,
                     "n_unit_evals": int(panel.n_unit_evals),
@@ -779,7 +839,9 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                     ej, ek = np.zeros(p), np.zeros(p)
                     ej[j], ek[k] = HESS_H, HESS_H
                     hess_pts.extend([w_mode + ej + ek, w_mode + ej - ek, w_mode - ej + ek, w_mode - ej - ek])
-            h_vals = [(-v if math.isfinite(v) else 1e300) for v, _ in _eval_marginals_batch(hess_pts, fixed_hints=mode_hints)]
+            # Evaluate Hessian stencil with fixed_hints=None (full deterministic coarse+fine grid) so adaptive
+            # hint-grid switching can never distort finite-difference curvature estimates.
+            h_vals = [(-v if math.isfinite(v) else 1e300) for v, _ in _eval_marginals_batch(hess_pts, fixed_hints=None)]
             h_pos = 0
             for j in range(p):
                 fp, fm = h_vals[h_pos], h_vals[h_pos + 1]
@@ -794,31 +856,46 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             cov_w, _ = MS.laplace(H, p)
             L_w = MS._chol(cov_w, p)
 
-            n_prop = max(128, min(384, 64 * (2 ** min(p, 3))))
+            ess_floor = float(th.get("ess_floor", 1000))
+            stage_sizes = (256, 1024, 1024, 1536)
             W_all: list[np.ndarray] = []
             lp_all_list: list[float] = []
             per_u_all: list[dict[str, dict]] = []
-            proposals: list[tuple[np.ndarray, np.ndarray, int]] = []
+            proposals: list[tuple[np.ndarray, np.ndarray, int, float]] = []
             ess = 0.0
             w_weights = np.zeros(0)
 
-            for stage_idx in range(3):
-                scale_mult = 1.25 if stage_idx == 0 else (1.7 if stage_idx == 1 else 1.1)
+            for stage_idx, n_st in enumerate(stage_sizes):
                 if stage_idx == 0 or ess < 15.0:
-                    m_cur, L_cur = w_mode, L_w * scale_mult
+                    m_cur, L_cur = w_mode, L_w
+                    comps = [
+                        (m_cur, L_cur * 1.15, 0.80, MS.LAPLACE_IS_FOCUSED_DF),
+                        (m_cur, L_cur * 2.20, 0.20, STUDENT_DF),
+                    ]
                 else:
                     W_cat = np.vstack(W_all)
                     m_cur = w_weights @ W_cat
                     C_emp = (W_cat - m_cur).T @ ((W_cat - m_cur) * w_weights[:, None])
                     C_emp = 0.5 * (C_emp + C_emp.T) + 0.05 * cov_w
-                    L_cur = MS._chol(C_emp, p) * scale_mult
-                n_st = n_prop if stage_idx == 0 else n_prop // 2
-                chi = rng.chisquare(STUDENT_DF, size=n_st)
-                Z_std = rng.standard_normal((n_st, p))
-                W_st = m_cur + (Z_std @ L_cur.T) * np.sqrt(STUDENT_DF / chi)[:, None]
-                proposals.append((m_cur, L_cur, n_st))
+                    L_cur = MS._chol(C_emp, p)
+                    comps = [
+                        (m_cur, L_cur * 1.08, 0.85, MS.LAPLACE_IS_FOCUSED_DF),
+                        (m_cur, L_cur * 2.00, 0.15, STUDENT_DF),
+                    ]
+                probs = np.array([c[2] for c in comps], float)
+                probs /= float(np.sum(probs))
+                counts = rng.multinomial(int(n_st), probs)
+                W_parts = []
+                for (cm, cL, _cw, cdf), cnt in zip(comps, counts):
+                    if cnt <= 0:
+                        continue
+                    chi = rng.chisquare(cdf, size=int(cnt))
+                    Z_std = rng.standard_normal((int(cnt), p))
+                    W_parts.append(cm + (Z_std @ cL.T) * np.sqrt(cdf / chi)[:, None])
+                    proposals.append((cm, cL, int(cnt), float(cdf)))
+                W_st = np.vstack(W_parts)
                 W_all.append(W_st)
-                st_res = _eval_marginals_batch([W_st[r_i] for r_i in range(n_st)], fixed_hints=mode_hints)
+                st_res = _eval_marginals_batch([W_st[r_i] for r_i in range(len(W_st))], fixed_hints=mode_hints)
                 for v_lp, pu_map in st_res:
                     lp_all_list.append(v_lp)
                     per_u_all.append(pu_map)
@@ -826,8 +903,8 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 n_tot = len(W_cat)
                 lp_vec = np.asarray(lp_all_list, float)
                 logq_parts = np.stack([
-                    _student_t_logpdf(W_cat, pm, pL) + math.log(pn / n_tot)
-                    for pm, pL, pn in proposals
+                    MS._student_t_logpdf(W_cat, pm, pL, df=pdf) + math.log(pn / n_tot)
+                    for pm, pL, pn, pdf in proposals
                 ], axis=0)
                 q_max = np.max(logq_parts, axis=0)
                 logq = q_max + np.log(np.sum(np.exp(logq_parts - q_max), axis=0))
@@ -836,15 +913,13 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                     w_weights = np.exp(lw - float(np.max(lw)))
                     w_weights /= float(np.sum(w_weights))
                     ess = float(1.0 / np.sum(w_weights * w_weights))
-                if ess >= min(float(th.get("ess_floor", 1000)) * 0.25, 0.55 * n_tot) and ess >= 80.0:
+                if ess >= ess_floor:
                     break
 
-            n_tot_final = sum(len(x) for x in W_all)
-            ess_gate = max(50.0, min(float(th.get("ess_floor", 1000)) * 0.25, 0.25 * n_tot_final))
-            if not np.isfinite(ess) or ess < ess_gate:
+            if not np.isfinite(ess) or ess < ess_floor:
                 raise C.CalibrationRefused(
                     "posterior_factorized",
-                    f"collapsed marginal importance ESS {ess:.1f} below floor {ess_gate:.1f} (p={p}, n_units={n_u})",
+                    f"collapsed marginal importance ESS {ess:.1f} below floor {ess_floor:.1f} (p={p}, n_units={n_u})",
                 )
             W_cat = np.vstack(W_all)
             pos = (rng.random() + np.arange(draws_kept)) / draws_kept
@@ -866,6 +941,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 "seed": sd,
                 "diagnostics": {
                     "ess": round(ess, 1),
+                    "ess_floor": round(ess_floor, 1),
                     "n_theta_proposals": int(len(W_cat)),
                     "n_unit_evals": int(panel.n_unit_evals),
                     "elapsed_s": round(time.monotonic() - t0, 3),
@@ -878,7 +954,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     z_hat = {u: x[f"z:{u}"] for u in units}
     if s_out is not None:
         F_lik = _block_arrow_fisher(panel, P, free_params, theta_hat, z_hat)
-        c_out = _classify_from_fisher(P, s_out["rows"], F_lik)
+        c_out = _classify_from_fisher(P, s_out["rows"], F_lik, x_hat=x)
 
     out = {
         "method": "posterior",
@@ -1172,9 +1248,36 @@ def _self_test() -> int:
                 os.environ["MA_CAL_WORKERS"] = prev_cw
         ok(f_ser["sample"]["sample_id"] == f_par["sample"]["sample_id"]
            and f_ser["theta"] == f_par["theta"] and f_ser["z"] == f_par["z"]
-           and f_par["diagnostics"]["converged"],
-           f"FC6 batched run_many + parallel worker dispatch (p=2, N=6) is bit-for-bit deterministic "
+           and f_par["diagnostics"]["converged"]
+           and float(f_par["diagnostics"].get("ess", 0.0)) >= float(C.thresholds()["ess_floor"]),
+           f"FC6 batched run_many + parallel worker dispatch (p=2, N=6) is bit-for-bit deterministic and honors ess_floor "
            f"(id={f_par['sample']['sample_id'][:12]}, ESS={f_par['diagnostics'].get('ess')})")
+
+        # FC7: p=1 continuous inverse-CDF draws + adaptive zoom yield >1000 distinct theta draws and theta_quadrature_ess >= 15
+        n_uniq_th = len(set(round(float(r[0]), 9) for r in fit1["sample"]["rows"]))
+        ok(n_uniq_th > 1000 and float(fit1["diagnostics"].get("theta_quadrature_ess", 0.0)) >= 15.0
+           and fit1["diagnostics"].get("theta_sampling") == "continuous_inverse_cdf",
+           f"FC7 p=1 draws theta continuously via inverse-CDF with adequate grid resolution "
+           f"(unique={n_uniq_th}, q_ess={fit1['diagnostics'].get('theta_quadrature_ess')}, zooms={fit1['diagnostics'].get('theta_zoom_rounds')})")
+
+        # FC8: _classify_from_fisher enforces calibration.classify() contract (on_ridge/unidentified -> prior_dominated)
+        P8 = C.Problem(
+            ["a", "b", "c"],
+            {nm: C.Prior.from_decl(nm, {"dist": "uniform", "range": [0.0, 1.0], "source": "t"}) for nm in ("a", "b", "c")},
+            lambda X: (np.zeros(len(X["a"])), {}),
+        )
+        # a & b on exact sum ridge (rank-1 Fisher [[100,100],[100,100]]), c unidentified (0)
+        F8 = np.array([[100.0, 100.0, 0.0], [100.0, 100.0, 0.0], [0.0, 0.0, 0.0]], float)
+        rows8 = np.column_stack([
+            np.linspace(0.45, 0.55, 400),
+            np.linspace(0.55, 0.45, 400),
+            np.linspace(0.05, 0.95, 400),
+        ])
+        cls8 = _classify_from_fisher(P8, rows8, F8, x_hat={"a": 0.5, "b": 0.5, "c": 0.5})
+        ok(cls8["likelihood_classes"]["a"] == "on_ridge" and cls8["likelihood_classes"]["b"] == "on_ridge"
+           and cls8["likelihood_classes"]["c"] == "unidentified"
+           and all(cls8["classes"][k] == "prior_dominated" for k in ("a", "b", "c")),
+           f"FC8 _classify_from_fisher maps on_ridge and unidentified to prior_dominated ({cls8['likelihood_classes']} -> {cls8['classes']})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
