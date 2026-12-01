@@ -161,7 +161,8 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
   `request.trials` (evaluated at declared default parameters in A8, so defaults must sit inside trial bands) or an
   explicit `engine_departures` entry (`engine: "built:<engine.build.id>"` + a `parameter_value` decision test). In
   `engine.build.mechanisms`, define each `outputs.per_capita` cell and how `horizon.window` (`stop - start`) applies.
-- `engine_parameters` gives no value for a parameter the card lists as calibrated or fitted.
+- `engine_parameters` gives no value for a parameter the card lists as calibrated or fitted (calibrate a calibrated one
+  under `calibration`, or leave it to the engine; a fitted one is set by the engine's own fit: leave it out).
 
 2. Data Forensics, Derivations & Bindings
 - Read `data_forensics.json` (if present) first to inspect row counts, truncation alerts, missingness, period spans,
