@@ -1672,7 +1672,7 @@ class SdkTasks:
 
     supports_parallel_acquire = True
 
-    def __init__(self, run_dir: str, allow_cloud: bool = False, task_cap_usd: float = 3.0, max_turns: int | None = None,
+    def __init__(self, run_dir: str, allow_cloud: bool = False, task_cap_usd: float = 15.0, max_turns: int | None = None,
                  query_fn=None, io_root: str | None = None, unsandboxed_ok: bool = False):
         self.run_dir = os.path.abspath(run_dir)
         self.io_root = os.path.abspath(io_root or run_dir)

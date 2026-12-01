@@ -67,15 +67,36 @@ _SESSION_BUSY: set[tuple] = set()
 _SESSION_POOL_PID: int = os.getpid()
 
 
+def _effective_cpu_count() -> int:
+    """Effective CPU count respecting Linux cgroup v2/v1 CPU quotas."""
+    host = max(1, int(os.cpu_count() or 1))
+    try:
+        raw = open("/sys/fs/cgroup/cpu.max").read().split()
+        if len(raw) >= 2 and raw[0] != "max":
+            q, p = int(raw[0]), int(raw[1])
+            if q > 0 and p > 0:
+                return max(1, min(host, (q + p - 1) // p))
+    except (OSError, ValueError):
+        pass
+    try:
+        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
+        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
+        if q > 0 and p > 0:
+            return max(1, min(host, (q + p - 1) // p))
+    except (OSError, ValueError):
+        pass
+    return host
+
+
 def max_engine_workers() -> int:
-    """Maximum local parallel engine worker sessions (`MA_ENGINE_WORKERS`, default `min(cpu_count, 4)`)."""
+    """Maximum local parallel engine worker sessions (`MA_ENGINE_WORKERS`, default `min(cgroup_cpus, 4)`)."""
     raw = os.environ.get("MA_ENGINE_WORKERS")
     if raw is not None and str(raw).strip():
         try:
             return max(1, min(16, int(raw)))
         except ValueError:
             pass
-    return max(1, min(4, int(os.cpu_count() or 1)))
+    return max(1, min(4, _effective_cpu_count()))
 
 
 class EngineUnsandboxed(RuntimeError):
@@ -1427,7 +1448,7 @@ class _WorkerSession:
                 "session_max_requests", _SESSION_MAX_REQUESTS.get(self._kind, 64),
             ))
             should_recycle = (
-                float(stats.get("cpu_s", 0.0)) > 0.75 * cpu_lim
+                float(stats.get("cpu_s", 0.0)) > 0.50 * cpu_lim
                 or float(stats.get("rss_bytes", 0.0)) > 0.5 * mem_lim
                 or int(stats.get("requests", self.requests_served)) >= max_reqs
             )
@@ -1563,11 +1584,16 @@ def _run_in_session(
             old.close()
         try:
             cmd, run_cwd, run_env = _spawn_cmd()
+            # Persistent workers accumulate process CPU across batches (per-request wall timeout is enforced
+            # separately by SIGALRM + _read_json_line); grant >=600s cumulative RLIMIT_CPU so mid-batch SIGKILL
+            # (rc=-9) cannot interrupt a healthy batch before the post-request recycler runs.
+            sess_lim = dict(lim)
+            sess_lim["cpu_s"] = max(int(lim.get("cpu_s", DEFAULT_LIMITS["cpu_s"])), 600)
             init_req = {
                 "files_b64": {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in verified_files.items()},
                 "kind": str(kind),
                 "config": cfg,
-                "limits": lim,
+                "limits": sess_lim,
                 "strict_limits": sb is not None,
                 "id_salt": str(id_salt),
                 "max_stderr": int(max_stderr),
@@ -1575,7 +1601,7 @@ def _run_in_session(
             sess = _WorkerSession(
                 cmd, cwd=run_cwd, env=run_env, init_req=init_req,
                 init_timeout_s=min(wall_s, 60.0), max_stdout=max_stdout, max_stderr=max_stderr,
-                limits=lim, kind=str(kind),
+                limits=sess_lim, kind=str(kind),
             )
         except BaseException:
             with _SESSION_POOL_LOCK:
@@ -1638,8 +1664,12 @@ def _run_in_session(
             if attempt == 1:
                 raise WorkerError("engine worker session died unexpectedly") from None
         except WorkerError:
-            if not sess.is_alive():
+            reused = sess.requests_served > 0
+            dead = not sess.is_alive()
+            if dead:
                 _evict(slot_key, sess)
+            if attempt == 0 and reused and dead:
+                continue
             raise
         finally:
             _release(slot_key)

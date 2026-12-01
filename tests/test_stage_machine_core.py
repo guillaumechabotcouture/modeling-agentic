@@ -328,6 +328,8 @@ def _self_test() -> int:
         # T25: an interrupted paid task. The redteam critique crashes once in round 1: on resume the
         # domain critique (completed) is not run again, and the interrupted one is charged its allowance.
         d, T, st = new_run("crash", {"crash": {"critique:critique-redteam:1": 1}, "usd": 1.0}, budget=100.0)
+        st.task_cap_usd = 3.0
+        save_state(d, st)
         m = _ToolkitMachine(d, T, st, log=lambda *a: None, cross_engine_check=False)
         try:
             m.run()
@@ -353,12 +355,42 @@ def _self_test() -> int:
         st.task_cap_usd = 9.0
         save_state(d, st)
         s = _ToolkitMachine(d, T, st, log=lambda *a: None, cross_engine_check=False).run()
-        ok(T.allowances == [9.0, 9.0, 2.0, 3.0] and "critique:critique-redteam:1" not in T.calls
+        ok(T.allowances == [9.0, 9.0, 1.75, 2.75] and "critique:critique-redteam:1" not in T.calls
            and s == "budget_exhausted",
-           f"T27 allowances follow the budget and the pair stops when it is used ({T.allowances}, {s})")
+           f"T27 allowances follow the budget (reserving $0.25 crash read-back) and the pair stops when it is used ({T.allowances}, {s})")
         jj = load_state(d).journal
         ok(all("allowance_usd" in e for k, e in jj.items() if not k.endswith("spec_sha256")),
            "T28 every journal entry records the allowance it was given")
+
+        # T28b (PR 13): default init_run with budget_usd=40 does NOT artificially clamp single tasks to $3,
+        # and _has_private_data allows acquired inputs + data/derive/*.py + derivations.yaml + data/README.md.
+        d_uc = os.path.join(td, "unclamped_cap")
+        st_uc = init_run(d_uc, "Q?", signoff="none", budget_usd=40.0)
+        m_uc = _ToolkitMachine(d_uc, StubTasks({}), st_uc, log=lambda *a: None, cross_engine_check=False)
+        al_nonw = m_uc._allowance(writeup=False)
+        al_w = m_uc._allowance(writeup=True)
+        ok(st_uc.task_cap_usd >= 15.0 and al_nonw is not None and al_nonw >= 15.0 and al_w >= 15.0,
+           f"T28b default task_cap_usd does not clamp single tasks to $3 "
+           f"(cap={st_uc.task_cap_usd}, nonw={al_nonw}, w={al_w})")
+        from agents.stage_machine import _has_private_data
+        os.makedirs(os.path.join(d_uc, "data", "inputs", "acquired", "who"), exist_ok=True)
+        os.makedirs(os.path.join(d_uc, "data", "derive"), exist_ok=True)
+        os.makedirs(os.path.join(d_uc, "data", "derived"), exist_ok=True)
+        open(os.path.join(d_uc, "data", "inputs", "acquired", "who", "a.csv"), "w").write("x\n1\n")
+        open(os.path.join(d_uc, "data", "derive", "units.py"), "w").write("# derive\n")
+        open(os.path.join(d_uc, "data", "derivations.yaml"), "w").write("derivations: []\n")
+        open(os.path.join(d_uc, "data", "README.md"), "w").write("# notes\n")
+        open(os.path.join(d_uc, "data", "derived", "units.csv"), "w").write("unit\nu1\n")
+        json.dump(
+            {"inputs": {"data/inputs/acquired/who/a.csv": {"origin": "acquired"}}, "cited": {}},
+            open(os.path.join(d_uc, "data", "inputs_provenance.json"), "w"),
+        )
+        priv_clean = _has_private_data(d_uc)
+        open(os.path.join(d_uc, "data", "inputs", "local_secret.csv"), "w").write("x\n9\n")
+        priv_dirty = _has_private_data(d_uc)
+        ok(priv_clean is False and priv_dirty is True,
+           f"T28c _has_private_data allows acquired+derive+derivations.yaml+README.md and still flags private inputs "
+           f"(clean={priv_clean}, dirty={priv_dirty})")
 
         # R3-2 (F6 run 3, gap 2; narrowed, lead decision): a SPEC rethink of a signed spec never redrafts it in the run.
         # The machine writes spec_rethink_request.json (why: the rethink's brief, the findings and their remedies) and
