@@ -829,7 +829,7 @@ def profile_run(run_dir: str, *, unsandboxed: bool = False) -> dict:
     env = _P._env("/work" if kind else tempfile.gettempdir())
     if kind:
         envargs = [a for k, v in env.items() for a in ("--setenv", k, v)]
-        full_binds = ["--tmpfs", "/work", "--ro-bind", self_path, self_path, *binds]
+        full_binds = ["--perms", "0755", "--tmpfs", "/work", "--ro-bind", self_path, self_path, *binds]
         cmd = _P._bwrap_narrow_cmd(kind, full_binds, envargs, "/work", child)
     else:
         cmd = child
