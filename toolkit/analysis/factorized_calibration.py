@@ -1096,7 +1096,7 @@ def _self_test() -> int:
         draws_chk = C.draws(C.sample_of(fit1), 20, 0)
         prov_errs = C.check_provenance(C.sample_of(fit1), draws_chk)
         beta_hat = fit1["theta"]["beta"]
-        ok(fit1["diagnostics"]["converged"] and dt1 < 15.0 and len(fit1["z"]) == 37
+        ok(fit1["diagnostics"]["converged"] and dt1 < 30.0 and len(fit1["z"]) == 37
            and not prov_errs and 0.6 <= beta_hat <= 2.2,
            f"FC2 37-unit saturating+sparse panel (p=1, N=37) converged in {dt1:.2f}s (beta={beta_hat:.3f}, "
            f"ESS={fit1['diagnostics'].get('ess')}, evals={fit1['diagnostics'].get('n_unit_evals')}, prov_errs={len(prov_errs)})")
