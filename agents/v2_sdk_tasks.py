@@ -102,11 +102,11 @@ PROMPTS = {
 
 Task: select and fetch public input datasets needed to answer the policy question, using ONLY the
 allowlisted public sources exposed by the harness MCP tools (`mcp__acquire__list_sources`,
-`mcp__acquire__search`, `mcp__acquire__fetch`). Read `{out_in}` first: it holds the question, the
-`wanted` kinds to satisfy, and the allowlist summary. You may also read `toolkit/engines/*/card.yaml`
-to see what attributes and inputs registered engines require. You have NO write, edit, shell, or
-general web tools; the harness performs every HTTP request, checks licences and formats, hashes bytes,
-and promotes only the fetch ids you choose.
+`mcp__acquire__search`, `mcp__acquire__fetch`). Read the task input JSON path named in the user
+message first: it holds the question, the `wanted` kinds to satisfy, and the allowlist summary. You
+may also read `toolkit/engines/*/card.yaml` to see what attributes and inputs registered engines
+require. You have NO write, edit, shell, or general web tools; the harness performs every HTTP
+request, checks licences and formats, hashes bytes, and promotes only the fetch ids you choose.
 Rules:
 - Discover indicator/record codes with `mcp__acquire__search` (catalogue/search endpoints) before
   calling `mcp__acquire__fetch` on endpoints that require coded parameters. On `who_gho.indicator_catalogue`,
@@ -134,8 +134,9 @@ Rules:
 - Strictly honor every blinding or exclusion rule stated in the question: NEVER put in `keep` (and never
   call `efetch`/`fulltext_xml` on) any paper or search listing containing a published modeling, impact, or
   cost-effectiveness study excluded by the question.
-When finished, return ONLY a JSON object (no prose outside JSON; or `{out}` when applicable) with the
-exact schema `{{"keep": ["<short_id>", ...], "wanted_map": {{"<short_id>": ["<wanted_kind>", ...]}}}}`,
+When finished, return ONLY a JSON object (no prose outside JSON; or write the output path named in the
+user message when applicable) with the exact schema
+`{{"keep": ["<short_id>", ...], "wanted_map": {{"<short_id>": ["<wanted_kind>", ...]}}}}`,
 preferring the short handle (`short_id`, e.g. `F01`, `F02`) returned by each fetch/search call in this
 session (full 64-char `fetch_id` is also accepted; never use `sha256`), then stop.""",
     "draft_spec": COMMON + """
@@ -217,7 +218,7 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
 Output: decision_spec.yaml, analysis_settings.yaml, data/derivations.yaml, scripts, and {out} = {{"ok": true, "notes": "..."}}.""",
     "draft_evidence": COMMON + """
 
-Task: complete the evidence dossier {dossier} for decision_spec.yaml (the owner or the lead signs both next). {out_in} lists the
+Task: complete the evidence dossier file named in the user message for decision_spec.yaml (the owner or the lead signs both next). {out_in} lists the
 decision inputs the spec's options need (what each one drives, the options that use it, and each
 engine's directory: read its card.yaml, priors.yaml, decision_inputs.yaml and notes). The schema is
 the docstring of {schema}; the check that the sign-off runs is its check(). The harness has already
@@ -246,7 +247,7 @@ cannot locate. If reading the staged inputs reveals a factual discrepancy agains
 `{out}` as `"spec_discrepancies": [{{"field": "...", "spec_value": ..., "file_value": ..., "source": "..."}}]`
 so the harness bounces back to `SPEC` before sign-off. Before writing `{out}`, call `mcp__evidence__check`
 to verify the dossier against the harness check suite (schema, verbatim quotes, ranges, and sources), fix every
-reported problem, and re-call `mcp__evidence__check` until it returns `ok: true`. Output: {dossier} and {out} = {{"ok": true, "notes": "..."}}.""",
+reported problem, and re-call `mcp__evidence__check` until it returns `ok: true`. Output: the dossier file named in the user message and {out} = {{"ok": true, "notes": "..."}}.""",
     "review_spec": COMMON + """
 
 Task: pre-SIGN spec review. Read `decision_spec.yaml`, `evidence_dossier.yaml` (if present),
@@ -343,15 +344,16 @@ so the child ratchet round performs an append-only targeted fetch before re-fitt
 Output ONLY {out} (you have read-only access to the parent run directory; do NOT edit parent files).""",
     "research_thread": COMMON + """
 
-Task: specialized parallel research thread `{thread_id}`. Read `{out_in}` first: it holds your assigned
-tickets, focus mandate, policy question, and scoped tool list. You may read run artifacts (excluding
-harness secrets and raw tabular quarantine files), run ONLY the MCP tools mounted for your thread, and
-write ONLY inside `{owned_dir}` (never edit `decision_spec.yaml`, `research/tickets.jsonl`,
-`research/synthesis_packet.json`, or any sibling thread directory).
+Task: specialized parallel research thread. Read the thread id, focus mandate, owned directory,
+input JSON path, and brief/output paths given in the user message first; the input JSON holds your
+assigned tickets, focus mandate, policy question, and scoped tool list. You may read run artifacts
+(excluding harness secrets and raw tabular quarantine files), run ONLY the MCP tools mounted for
+your thread, and write ONLY inside your owned directory named in the user message (never edit
+`decision_spec.yaml`, `research/tickets.jsonl`, `research/synthesis_packet.json`, or any sibling
+thread directory).
 
-Focus for `{thread_id}`: {focus}
-
-When finished, write your structured JSON brief to `{brief_rel}` AND `{out}` with keys:
+When finished, write your structured JSON brief to BOTH the brief path and output path named in the
+user message with keys:
 - `summary`: concise synthesis of verified evidence (<= 800 chars)
 - `findings`: list of concrete verified diagnostic findings
 - `recommendations`: list of actionable, specific changes for the next model/spec version
@@ -369,12 +371,14 @@ others are not. Pick one eligible engine and say why in two sentences (mechanism
 needs, validated benchmarks). Output: {out} = {{"engine": "<ref>", "why": "..."}}.""",
     "build_engine": COMMON + """
 
-Task: build the agent-built engine `{engine_id}` into `{work_dir}` from the signed request in {out_in}
-and `engine_build/request.json`. You have no shell; use `mcp__engine__try` (runs static checks S1-S3
-and public cases of checks A1-A6, A8) and `mcp__engine__run` (one sandboxed evaluation within request domains)
-to test your working copy. You may read `{repo}/toolkit/engines/contract.py` (always
-use that full repo path, not a relative path inside the run directory). Write ONLY these files inside `{work_dir}`
-(NEVER create scratch `.txt`/`.tmp` files there — you have no delete tool and static check S1 rejects any stray file):
+Task: build the agent-built engine named in the user message into its working directory named in the
+user message from the signed request in {out_in} and `engine_build/request.json`. You have no shell;
+use `mcp__engine__try` (runs static checks S1-S3 and public cases of checks A1-A6, A8) and
+`mcp__engine__run` (one sandboxed evaluation within request domains) to test your working copy. You
+may read `{repo}/toolkit/engines/contract.py` (always use that full repo path, not a relative path
+inside the run directory). Write ONLY these files inside your working directory named in the user
+message (NEVER create scratch `.txt`/`.tmp` files there — you have no delete tool and static check
+S1 rejects any stray file):
 - `engine.py` defining `class Model` implementing the signed contract (and optional sibling `.py` helpers)
 - `card.yaml` matching `describe()` with `benchmarks: []`, `assumptions`, and `limitations`
 - `ENGINE_NOTES.md` documenting equations, assumptions, and limitations in plain language
@@ -410,8 +414,9 @@ Rules:
 When `mcp__engine__try(checks="all")` passes cleanly, write {out} = {{"ok": true, "notes": "<summary>"}} and stop.""",
     "critique_engine": COMMON + """
 
-Task: engine review (`critique-engine`), round {round}. Inspect the admitted built engine's snapshot files
-(exact paths listed in {out_in}: `<snapshot_dir>/engine.py`, `<snapshot_dir>/card.yaml`, `<snapshot_dir>/ENGINE_NOTES.md`),
+Task: engine review (`critique-engine`). Follow the round number and any repair feedback in the user
+message. Inspect the admitted built engine's snapshot files (exact paths listed in {out_in}:
+`<snapshot_dir>/engine.py`, `<snapshot_dir>/card.yaml`, `<snapshot_dir>/ENGINE_NOTES.md`),
 `engine_build/admission.json`, `engine_build/admission_sheet.md`, `engine_build/request.json`, and the dossier
 named in {out_in} if present. Do not read `engine_build/.hidden/` or `engine_build/reference/`.
 Check every item:
@@ -420,7 +425,7 @@ Check every item:
 3. No additive hack terms exist merely to move an output (e.g. an `epsilon * p` pattern).
 4. Each parameter's declared source and range matches the signed request and dossier.
 5. Structural assumptions and limitations are stated honestly on `<snapshot_dir>/card.yaml` and `<snapshot_dir>/ENGINE_NOTES.md`.
-Write `critique_engine.yaml` with keys: `reviewer: critique-engine`, `round: {round}`,
+Write `critique_engine.yaml` with keys: `reviewer: critique-engine`, `round: <round from user message>`,
 `verdict: PASS | REVISE`, and `blockers: [...]` (ids `E-NNN`, each with `id`, `severity` in
 HIGH|MEDIUM|LOW, `category`, `target_stage: ENGINE`, `claim`, `evidence`, `fix_requires`, `resolved: bool`).
 Quote any YAML scalar containing `: ` (colon-space) or use a folded block scalar (`>-`) so the YAML parses cleanly.
@@ -429,20 +434,23 @@ states, hack terms, or unreported mismatches); if a modeling limitation is manda
 request (so the builder cannot alter it without violating the signed request), record it as MEDIUM (requiring
 honest disclosure in card.yaml and ENGINE_NOTES.md) rather than HIGH; otherwise PASS (advisory MEDIUM/LOW notes
 are allowed with PASS). First write `critique_engine.yaml` to disk, then call `mcp__critique__validate` and fix
-every schema error until it returns `ok: true`, and only then write `{out}`.{feedback}
+every schema error until it returns `ok: true`, and only then write `{out}`.
 Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
-Task: {reviewer} review, round {round}. Review the computed facts: the analysis artifacts in
-analysis/ (manifest.json, figure_manifest.json if present, cross_check.yaml if present, and the *.yaml artifacts manifest lists), results.md, uncertainty_report.yaml,
-the deliverable file the spec names, engine_choice.json, decision_spec.yaml, impact_ledger.jsonl
-and the draft (manuscript.md) if it exists. Conduct a single thorough adversarial audit covering:
+Task: adversarial critique review. Follow the literal reviewer id, output filename, blocker id prefix,
+round number, prior round number, visual inspection brief, and any repair feedback given in the user
+message. Review the computed facts: the analysis artifacts in analysis/ (manifest.json,
+figure_manifest.json if present, cross_check.yaml if present, and the *.yaml artifacts manifest
+lists), results.md, uncertainty_report.yaml, the deliverable file the spec names, engine_choice.json,
+decision_spec.yaml, impact_ledger.jsonl and the draft (manuscript.md) if it exists. Conduct a single
+thorough adversarial audit covering:
 (1) Domain, epidemiology, calibration/holdout plausibility, comparator symmetry, and economic accounting against the question;
 (2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, and code-vs-claim integrity; and
 (3) 3-Tier Visual Figure Inspection (whenever PNGs are listed in `analysis/figure_manifest.json` or `figures/*.png`): visually inspect ALL produced PNGs via `Read` in three focused tier batches — Tier 1 `data_model` (calibration fit, residuals, bound-pinned posteriors, burden validation) → Tier 2 `simulation` (trajectories, burn-in transients, seasonality, kinks/discontinuities) → Tier 3 `decision` (frontiers, CEAC/EVPI, price surfaces, clipped CIs/labels). Raise a HIGH blocker for any genuine visual anomaly (scale/unit mismatch, unphysical kink/spike, negative/clipped mass, inverted frontier, or empty/corrupt chart).
-Write
-{file} in the critique-blockers schema: reviewer: {reviewer} (this literal value), round: {round}, verdict (PASS | REVISE),
-structural_mismatch ({{detected: false}} OR when detected is true: {{detected: true, description: "<why>", evidence_files: ["<path>"], fix_requires: "RETHINK"}} — all four keys required when detected is true), carried_forward (round 1: []), blockers (ids {prefix}-NNN, this prefix;
+Write the critique YAML file named in the user message in the critique-blockers schema:
+reviewer (literal value from user message), round (integer from user message), verdict (PASS | REVISE),
+structural_mismatch ({{detected: false}} OR when detected is true: {{detected: true, description: "<why>", evidence_files: ["<path>"], fix_requires: "RETHINK"}} — all four keys required when detected is true), carried_forward (round 1: []), blockers (ids `<prefix>-NNN` using the prefix from the user message;
 each with id, severity ({severities}), category ({categories}), target_stage ({stages}),
 first_seen_round, claim, evidence, fix_requires (when the fix needs the signed decision_spec.yaml changed, start it
 with "Owner amendment:": the owner decides it, no task can), resolved (true/false), and done_when (required for
@@ -454,10 +462,10 @@ the analysis. When a modeling scope limitation or evidence gap is ALREADY explic
 decision_spec.yaml (`principle_departures`, `engine_departures`) or `evidence/dossier_draft.json`, record it as
 MEDIUM (with done_when checking transparent disclosure in manuscript.md Limitations) rather than a HIGH
 "Owner amendment:" blocker unless the analysis hides or misrepresents that limitation.
-A blocker with resolved: true also needs resolved_in_round: {round} and resolved_evidence: "<where
+A blocker with resolved: true also needs resolved_in_round: <current round> and resolved_evidence: "<where
 the fix is, file and section>"; keep its done_when (the harness re-runs the test and reopens the
 finding if it fails). From round 2, carried_forward has one mapping per blocker of the previous
-round, never a bare id: {{id: <id>, prior_round: {prev_round}, still_present: <true if the blocker
+round, never a bare id: {{id: <id>, prior_round: <previous round>, still_present: <true if the blocker
 is still open>, notes: "<one line>"}}; still_present: true needs that blocker with resolved: false,
 still_present: false needs it with resolved: true.
 
@@ -471,25 +479,25 @@ Example:
   done_when:
     - {{file: uncertainty_report.yaml, key: sampler_varied_parameters, op: ">=", value: 16}}
     - {{file: manuscript.md, contains: "decision rule"}}
-First write `{file}` to disk, then call `mcp__critique__validate` to validate `{file}` and every `done_when` check
+First write the critique YAML file to disk, then call `mcp__critique__validate` to validate it and every `done_when` check
 against the gate schema, fix every reported error and re-call `mcp__critique__validate` until it returns `ok: true`,
-and only then write `{out}` = {{"ok": true}}.{feedback}""",
+and only then write `{out}` = {{"ok": true}}.""",
     # FIX_PLANNER_PROMPT is constant text with a literal JSON example: escape its braces so .format
     # substitutes only the two paths (PF1-PF3).
     "plan_fixes": FIX_PLANNER_PROMPT.replace("{", "{{").replace("}", "}}")
     + "\nThe packet is in {out_in}. Write your JSON to {out}.",
     "fix": COMMON + """
 
-Task: fix task {tid}: {brief}
-Findings: {findings}. Evidence from the last check (if any): {evidence}
-You may edit only {files} (the files this task's plan names). analysis_settings.yaml holds only
-computational settings ({settings}).
+Task: execute the fix task specified in the user message (task id, brief, findings, prior check
+evidence, and editable files). You may edit ONLY the files listed in the user message.
+analysis_settings.yaml holds only computational settings ({settings}).
 decision_spec.yaml is signed by the owner and you cannot change it; a fix that needs it changed is
 a finding for the owner. The harness undoes any other edit, then rebuilds and measures the effect.
 Output: {out} = {{"ok": true, "changed": "<one line>"}}.""",
     "write": COMMON + """
 
-Task: write manuscript.md ({mode}). Read results.md and the analysis artifacts in analysis/
+Task: write manuscript.md in the mode specified in the user message (and fix any open report findings
+listed there). Read results.md and the analysis artifacts in analysis/
 (manifest.json lists them; include cross_check.yaml if present to discuss multi-model structural agreement or divergence),
 engine_choice.json, decision_spec.yaml, evidence_dossier.yaml, evidence/acquired_manifest.json, data_forensics.json
 (if present), data/README.md, and scope_declaration.yaml / scope_signoff_request.json if present. Write a complete,
@@ -503,7 +511,7 @@ published studies from evidence_dossier.yaml and evidence/acquired_manifest.json
 and DOI/PMID/URL where recorded) so every cited evidence stream is traceable. Write every model-computed number as a
 reference [CLAIM:<id>] to models/claims_ledger.yaml (the ids are listed there): the harness substitutes the value.
 Never type a computed model number, and never write a bare id such as `mix.itn`: the gate refuses a report that
-shows one. When `{mode}` is `final` or `declared`, open directly with the Executive Summary and quantitative policy
+shows one. When mode is `final` or `declared`, open directly with the Executive Summary and quantitative policy
 recommendation — NEVER emit stale `"pending / not yet decided"` status headers. Mode `not_accepted`: the first
 section is "Status: not accepted by the final gate", listing every open blocking finding from findings.jsonl (and any
 pending Owner amendment choices in scope_signoff_request.json) in plain words so the owner can review the full
@@ -1681,6 +1689,16 @@ class SdkTasks:
         self.query_fn = query_fn
         self.n = 0
         self._charge_lock = threading.Lock()
+        self._resume_lock = threading.Lock()
+        self._resume_cache: dict[tuple, dict] = {}
+        try:
+            _stag_raw = os.environ.get("MA_ACQUIRE_STAGGER_S")
+            _stag = float(_stag_raw) if _stag_raw is not None and _stag_raw.strip() != "" else (
+                4.0 if query_fn is None else 0.0
+            )
+        except ValueError:
+            _stag = 4.0 if query_fn is None else 0.0
+        self.acquire_stagger_s = max(0.0, _stag)
 
     def turns_for(self, kind: str) -> int:
         """The turn cap of one session: the caller's cap when it gave one; else BUILD_ENGINE_MAX_TURNS for
@@ -1721,7 +1739,8 @@ class SdkTasks:
                  force_no_cloud: bool = False, stage: str | None = None,
                  base_tools: list[str] | None = None, env_override: dict | None = None,
                  allowance_override: float | None = None, readback_override: float | None = None,
-                 out_rel: str = OUT) -> TaskResult:
+                 out_rel: str = OUT, resume_key: tuple | None = None,
+                 is_retry: bool = False) -> TaskResult:
         import time
         from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, query
         from agents import run_budget as RB
@@ -1734,6 +1753,23 @@ class SdkTasks:
         session_tools = list(TOOLS if base_tools is None else base_tools)
         allowed_tool_list = list(session_tools) + list(extra_tools or ())
         allowed_tool_set = set(allowed_tool_list)
+        eff_model = model or enforcement.MODEL_DEEP
+
+        resume_sid: str | None = None
+        if resume_key is not None:
+            with self._resume_lock:
+                if not is_retry:
+                    self._resume_cache.pop(resume_key, None)
+                else:
+                    rec = self._resume_cache.get(resume_key)
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("sid")
+                        and rec.get("model") == eff_model
+                        and rec.get("owns") == tuple(owns)
+                        and rec.get("tools") == tuple(allowed_tool_list)
+                    ):
+                        resume_sid = str(rec["sid"])
 
         async def pre(input_data, tool_use_id, context):
             name = input_data.get("tool_name")
@@ -1769,7 +1805,7 @@ class SdkTasks:
 
         opt_kw: dict = {
             "system_prompt": system,
-            "model": model or enforcement.MODEL_DEEP,
+            "model": eff_model,
             "tools": session_tools,
             "allowed_tools": allowed_tool_list,
             "permission_mode": "bypassPermissions",
@@ -1784,13 +1820,16 @@ class SdkTasks:
         }
         if mcp_servers:
             opt_kw["mcp_servers"] = mcp_servers
+        if resume_sid:
+            opt_kw["resume"] = resume_sid
         opts = ClaudeAgentOptions(**opt_kw)
 
-        seen = {"result": None, "sid": None, "text": ""}
+        seen = {"result": None, "sid": None, "text": "", "msgs": 0}
         qf = self.query_fn or query
 
-        async def go():
-            async for m in qf(prompt=prompt, options=opts):
+        async def go(run_opts):
+            async for m in qf(prompt=prompt, options=run_opts):
+                seen["msgs"] += 1
                 sid = getattr(m, "session_id", None) or ((getattr(m, "data", None) or {}).get("session_id")
                                                          if isinstance(getattr(m, "data", None), dict) else None)
                 seen["sid"] = sid or seen["sid"]
@@ -1806,9 +1845,29 @@ class SdkTasks:
         t0 = time.time()
         err = None
         try:
-            asyncio.run(go())
+            asyncio.run(go(opts))
         except BaseException as e:  # noqa: BLE001 -- charged below, then reported (or re-raised)
             err = e
+        # If resuming a prior session failed before any message was received (e.g. transcript missing),
+        # fall back once to a cold session without double-charging.
+        if (
+            resume_sid
+            and err is not None
+            and not isinstance(err, (KeyboardInterrupt, SystemExit))
+            and seen["msgs"] == 0
+            and seen["result"] is None
+        ):
+            if resume_key is not None:
+                with self._resume_lock:
+                    self._resume_cache.pop(resume_key, None)
+            opt_kw.pop("resume", None)
+            opts = ClaudeAgentOptions(**opt_kw)
+            seen = {"result": None, "sid": None, "text": "", "msgs": 0}
+            err = None
+            try:
+                asyncio.run(go(opts))
+            except BaseException as e:  # noqa: BLE001 -- charged below, then reported (or re-raised)
+                err = e
         source = "v2 task"
         result = seen["result"]
         charge_cap = allowance
@@ -1833,6 +1892,24 @@ class SdkTasks:
         elif result is None:
             source = "unknown cost: the whole allowance"
         usd = self._charge(result, charge_cap, seen["sid"], source, stage=stage)
+        if resume_key is not None:
+            with self._resume_lock:
+                _term = getattr(result, "terminal_reason", None) if result is not None else None
+                if (
+                    err is None
+                    and seen["sid"]
+                    and result is not None
+                    and not getattr(result, "is_error", False)
+                    and _term not in ("max_turns", "aborted_streaming", "aborted_tools")
+                ):
+                    self._resume_cache[resume_key] = {
+                        "sid": str(seen["sid"]),
+                        "model": eff_model,
+                        "owns": tuple(owns),
+                        "tools": tuple(allowed_tool_list),
+                    }
+                else:
+                    self._resume_cache.pop(resume_key, None)
         if isinstance(err, (KeyboardInterrupt, SystemExit)):
             raise err
         if err is not None:
@@ -1869,17 +1946,20 @@ class SdkTasks:
         inp = self._input(packet, name=inp_name)
         srv = _make_acquire_mcp_server(self.run_dir, cleanup_on_init=not bool(safe_br))
         role = str(packet.get("branch_role") or "").strip() if isinstance(packet, dict) else ""
-        msg = f"Acquire public inputs for the policy question described in {inp}."
+        msg = (
+            f"Acquire public inputs for the policy question described in `{inp}`. "
+            f"Return ONLY the JSON object (or write `{out_name}` when applicable)."
+        )
         if safe_br and role:
             msg += (f" You are the specialized `{safe_br}` acquisition branch: focus exclusively on "
-                    f"{role} using the scoped wanted kinds and sources in {inp}.")
+                    f"{role} using the scoped wanted kinds and sources in `{inp}`.")
         kw: dict = {}
         if isinstance(packet, dict) and packet.get("_allowance_usd") is not None:
             kw["allowance_override"] = float(packet["_allowance_usd"])
             kw["readback_override"] = float(packet.get("_readback_usd") or 0.0)
         return self._session(
             "acquire",
-            PROMPTS["acquire"].format(out_in=inp, out=out_name),
+            PROMPTS["acquire"].format(),
             msg,
             OWNS["acquire"],
             enforcement.MODEL_FAST,
@@ -1911,20 +1991,25 @@ class SdkTasks:
             schema=os.path.join(R, "toolkit", "spec", "schema.py"), example=os.path.join(R, "spike", "decision_spec.v2.yaml"),
             repo=R, out=OUT), p, OWNS["draft_spec"],
             mcp_servers={"spec": srv, "verify": vsrv},
-            extra_tools=list(SPEC_MCP_TOOLS) + list(VERIFY_MCP_TOOLS), stage="SPEC")
+            extra_tools=list(SPEC_MCP_TOOLS) + list(VERIFY_MCP_TOOLS), stage="SPEC",
+            resume_key=("draft_spec",), is_retry=bool(feedback))
 
     def draft_evidence(self, run_dir, rel, required, feedback):
         """v2 autonomy 1B-ii (D1): fill the evidence of the dossier the harness scaffolded. The task owns that one
         file (the spec names it; a harness file is refused by _allowed whatever the spec says)."""
         inp = self._input(required)
-        p = ("Complete the evidence dossier and verify it with `mcp__evidence__check`." + (
-            "\n\nThe harness's check of the dossier as it is now (fix every one):"
-            "\n- " + "\n- ".join(map(str, feedback[:40])) if feedback else ""))
+        p = (
+            f"Complete the evidence dossier `{rel}` and verify it with `mcp__evidence__check`."
+            + (
+                "\n\nThe harness's check of the dossier as it is now (fix every one):"
+                "\n- " + "\n- ".join(map(str, feedback[:40])) if feedback else ""
+            )
+        )
         esrv = _make_evidence_mcp_server(self.run_dir)
         return self._session(
             "draft_evidence",
             PROMPTS["draft_evidence"].format(
-                dossier=rel, out_in=inp, out=OUT,
+                out_in=inp, out=OUT,
                 schema=os.path.join(enforcement.REPO_ROOT, "toolkit", "spec", "evidence_dossier.py")),
             p,
             OWNS["draft_evidence"] if rel == OWNS["draft_evidence"][0] else (),    # never another file the spec names
@@ -1932,6 +2017,8 @@ class SdkTasks:
             mcp_servers={"evidence": esrv},
             extra_tools=list(EVIDENCE_MCP_TOOLS),
             stage="EVIDENCE",
+            resume_key=("draft_evidence", rel),
+            is_retry=bool(feedback),
         )
 
     def sign_spec(self, run_dir):
@@ -2011,6 +2098,8 @@ class SdkTasks:
             mcp_servers={"verify": vsrv, "amend": asrv},
             extra_tools=list(VERIFY_MCP_TOOLS) + list(AMEND_MCP_TOOLS),
             stage="AMEND",
+            resume_key=("draft_amendment",),
+            is_retry=bool(feedback),
         )
 
     def run_thread(self, thread_id: str, question: str, run_dir: str, packet: dict) -> TaskResult:
@@ -2044,19 +2133,15 @@ class SdkTasks:
             kw["allowance_override"] = float(packet["_allowance_usd"])
             kw["readback_override"] = float(packet.get("_readback_usd") or 0.0)
         msg = (
-            f"Execute research thread `{thread_id}` for the tickets and focus in `{inp}`. "
-            f"Write your structured brief to `{spec['brief_rel']}` and `{out_rel}`."
+            f"Execute research thread `{thread_id}`.\n"
+            f"Input JSON: `{inp}`\n"
+            f"Owned directory (write ONLY here): `{spec['owned_dir']}`\n"
+            f"Focus for `{thread_id}`: {spec['focus']}\n"
+            f"Write your structured JSON brief to `{spec['brief_rel']}` and `{out_rel}`."
         )
         return self._session(
             "research_thread",
-            PROMPTS["research_thread"].format(
-                thread_id=thread_id,
-                focus=spec["focus"],
-                owned_dir=spec["owned_dir"],
-                brief_rel=spec["brief_rel"],
-                out_in=inp,
-                out=out_rel,
-            ),
+            PROMPTS["research_thread"].format(),
             msg,
             (spec["owned_dir"],),
             enforcement.MODEL_FAST if spec["uses_acquire"] else enforcement.MODEL_DEEP,
@@ -2086,14 +2171,18 @@ class SdkTasks:
         inp = self._input(packet)
         work_rel = f"models/ext/engine_{engine_id}/"
         srv = _make_engine_mcp_server(self.run_dir, unsandboxed_ok=self.unsandboxed_ok)
-        msg = f"Build engine `{engine_id}` into `{work_rel}` from `{inp}` and verify with `mcp__engine__try`."
-        if isinstance(packet, dict) and packet.get("feedback"):
+        has_fb = bool(isinstance(packet, dict) and packet.get("feedback"))
+        msg = (
+            f"Build engine `{engine_id}` into working directory `{work_rel}` from `{inp}` "
+            f"and verify with `mcp__engine__try`."
+        )
+        if has_fb:
             msg += "\n\nFeedback from the previous try (fix every problem):\n- " + "\n- ".join(
                 map(str, packet["feedback"][:40])
             )
         return self._session(
             "build_engine",
-            PROMPTS["build_engine"].format(engine_id=engine_id, work_dir=work_rel, repo=_REPO, out_in=inp, out=OUT),
+            PROMPTS["build_engine"].format(repo=_REPO, out_in=inp, out=OUT),
             msg,
             (work_rel,),
             enforcement.MODEL_DEEP,
@@ -2101,6 +2190,8 @@ class SdkTasks:
             extra_tools=list(ENGINE_MCP_TOOLS),
             force_no_cloud=True,
             stage="ENGINE_BUILD",
+            resume_key=("build_engine", engine_id),
+            is_retry=has_fb,
         )
 
     def critique_engine(self, run_dir, round_n, feedback=None):
@@ -2133,37 +2224,63 @@ class SdkTasks:
         inp = self._input(snap_info)
         fb = ("\n\nThis is a repair: your previous `critique_engine.yaml` failed schema validation:\n- "
               + "\n- ".join(map(str, feedback[:20]))) if feedback else ""
+        msg = (
+            f"Review the admitted built engine (round {round_n}) and write `critique_engine.yaml` "
+            f"with `reviewer: critique-engine` and `round: {round_n}`.{fb}"
+        )
         csrv = _make_critique_mcp_server(self.run_dir, "critique-engine", round_n)
         return self._session(
             "critique_engine",
-            PROMPTS["critique_engine"].format(round=round_n, out_in=inp, out=OUT, feedback=fb),
-            f"Review the admitted built engine (round {round_n}) and write critique_engine.yaml.",
+            PROMPTS["critique_engine"].format(out_in=inp, out=OUT),
+            msg,
             OWNS["critique_engine"],
             enforcement.MODEL_FAST,
             mcp_servers={"critique": csrv},
             extra_tools=list(CRITIQUE_MCP_TOOLS),
             force_no_cloud=True,
             stage="ENGINE_REVIEW",
+            resume_key=("critique_engine", round_n),
+            is_retry=bool(feedback),
         )
 
     def critique(self, run_dir, reviewer, round_n, feedback=None):
         import validate_critique_yaml as V
         f = CRITIQUE_FILE[reviewer]
+        prefix = PREFIX[reviewer]
+        prev_round = max(round_n - 1, 0)
         model = enforcement.MODEL_FAST if reviewer == "critique-presentation" else enforcement.MODEL_DEEP
         fb = ("\n\nThis is a repair: the gate refused your file. These are all of its errors; fix every one, "
               "check the whole file against the schema above, and keep the review:\n- "
               + "\n- ".join(feedback)) if feedback else ""
-        msg = f"Review round {round_n}." + owner_held_note(run_dir, reviewer)
+        msg = (
+            f"Reviewer: `{reviewer}` (literal `reviewer: {reviewer}`)\n"
+            f"Output file: `{f}`\n"
+            f"Blocker id prefix: `{prefix}` (ids `{prefix}-NNN`)\n"
+            f"Round: {round_n} (`resolved_in_round: {round_n}`; for `carried_forward` from round 2+, "
+            f"use `prior_round: {prev_round}`, never a bare id)."
+            + owner_held_note(run_dir, reviewer)
+        )
         if reviewer == "critique-domain":
             msg += _format_visual_critique_brief(run_dir)
+        msg += fb
         csrv = _make_critique_mcp_server(self.run_dir, reviewer, round_n)
-        return self._session("critique", PROMPTS["critique"].format(
-            reviewer=reviewer, round=round_n, prev_round=max(round_n - 1, 0), file=f, prefix=PREFIX[reviewer],
-            out=OUT, feedback=fb,
-            severities=" | ".join(sorted(V.VALID_SEVERITY)), categories=" | ".join(sorted(V.VALID_CATEGORY)),
-            stages=" | ".join(sorted(V.VALID_TARGET_STAGE))),
-                            msg, (f,), model, mcp_servers={"critique": csrv}, extra_tools=list(CRITIQUE_MCP_TOOLS),
-                            stage="CRITIQUE")
+        return self._session(
+            "critique",
+            PROMPTS["critique"].format(
+                out=OUT,
+                severities=" | ".join(sorted(V.VALID_SEVERITY)),
+                categories=" | ".join(sorted(V.VALID_CATEGORY)),
+                stages=" | ".join(sorted(V.VALID_TARGET_STAGE)),
+            ),
+            msg,
+            (f,),
+            model,
+            mcp_servers={"critique": csrv},
+            extra_tools=list(CRITIQUE_MCP_TOOLS),
+            stage="CRITIQUE",
+            resume_key=("critique", reviewer, round_n),
+            is_retry=bool(feedback),
+        )
 
     def plan_fixes(self, packet):
         inp = self._input(packet)
@@ -2173,12 +2290,22 @@ class SdkTasks:
     def fix(self, task, run_dir, evidence):
         # A write-up finding is never a fix task (fix_loop.validate_plan; the writer gets it), so a fix task owns
         # the files its prompt names, whatever stage its plan gives.
-        return self._session("fix", PROMPTS["fix"].format(tid=task["id"], brief=task.get("brief", ""),
-                                                           findings=task["findings"],
-                                                           evidence=json.dumps(evidence)[:2000] if evidence else "none",
-                                                           settings=_settings_text(), out=OUT,
-                                                           files=", ".join(task_scope(task))), "Make the fix.",
-                             task_scope(task), enforcement.MODEL_FAST, stage="FIX_LOOP")
+        files = ", ".join(task_scope(task))
+        ev_txt = json.dumps(evidence)[:2000] if evidence else "none"
+        msg = (
+            f"Make the fix for task {task['id']}: {task.get('brief', '')}\n"
+            f"Findings: {task['findings']}\n"
+            f"Evidence from the last check (if any): {ev_txt}\n"
+            f"You may edit only {files} (the files this task's plan names)."
+        )
+        return self._session(
+            "fix",
+            PROMPTS["fix"].format(settings=_settings_text(), out=OUT),
+            msg,
+            task_scope(task),
+            enforcement.MODEL_FAST,
+            stage="FIX_LOOP",
+        )
 
     def write(self, run_dir, mode, findings=None):
         fb = ""
@@ -2187,8 +2314,8 @@ class SdkTasks:
                    + "\n- ".join(f"{f.get('id')}: {f.get('claim')}" + (f" Required: {f['fix_requires']}"
                                                                          if f.get("fix_requires") else "")
                                   for f in findings))
-        return self._session("write", PROMPTS["write"].format(mode=mode, out=OUT) + fb, "Write the draft.",
-                             OWNS["write"])
+        msg = f"Write manuscript.md in mode `{mode}`.{fb}"
+        return self._session("write", PROMPTS["write"].format(out=OUT), msg, OWNS["write"])
 
 
 SdkTasks.pick_engine = _no_session_when_sole(SdkTasks.pick_engine)
@@ -2348,18 +2475,29 @@ def _self_test() -> int:
                                    r_cur, kind="build_engine", engine_id=None) is not None,
            "BE21b neutral-parent Grep/Glob reaching another run is refused, and build_engine is scoped to its own engine_id")
         import validate_critique_yaml as V
-        cp = PROMPTS["critique"].format(reviewer="critique-domain", round=1, prev_round=0, file="f", prefix="D", out=OUT,
-                                        feedback="\n- X", severities="H", categories=" | ".join(sorted(V.VALID_CATEGORY)),
-                                        stages="S")
-        ok(all(c in cp for c in V.VALID_CATEGORY) and "- X" in cp,
-           "S11 the critique prompt lists the gate's categories and carries a repair's errors")
+        _orig_s11 = SdkTasks._session
+        _cap_s11 = {}
+
+        def _rec_s11(self_, kind, system, prompt, owns, model=None, **kw):
+            _cap_s11[kind] = (system, prompt)
+            return TaskResult(True, {"ok": True}, 0.0, "fake")
+
+        SdkTasks._session = _rec_s11
+        try:
+            SdkTasks(d).critique(d, "critique-domain", 1, feedback=["X"])
+            cp_sys1, cp_msg1 = _cap_s11["critique"]
+            SdkTasks(d).critique(d, "critique-domain", 2, feedback=None)
+            cp_sys2, cp_msg2 = _cap_s11["critique"]
+        finally:
+            SdkTasks._session = _orig_s11
+        ok(all(c in cp_sys1 for c in V.VALID_CATEGORY) and "- X" in cp_msg1 and cp_sys1 == cp_sys2,
+           "S11 the critique prompt lists the gate's categories, carries a repair's errors in user prompt, and keeps system_prompt static")
         # S17 (two v2 eval runs, 2026-11-05): critics resolved blockers without resolved_in_round or
         # resolved_evidence and wrote carried_forward as bare ids. The prompt states both requirements
         # with the round filled in, and the repair says its list is every error in the file.
-        cp2 = PROMPTS["critique"].format(reviewer="critique-domain", round=2, prev_round=1, file="f", prefix="D",
-                                         out=OUT, feedback="", severities="H", categories="C", stages="S")
-        ok(all(k in cp2 for k in ("resolved_in_round: 2", "resolved_evidence", "prior_round: 1", "still_present",
-                                  "never a bare id")),
+        cp2_all = cp_sys2 + "\n" + cp_msg2
+        ok(all(k in cp2_all for k in ("resolved_in_round: 2", "resolved_evidence", "prior_round: 1", "still_present",
+                                      "never a bare id")),
            "S17 the critique prompt states what a resolved blocker and a carried_forward entry need")
         # S17b (hb2 fix 3): the critic is told which of its findings the owner answered, to carry them forward
         from agents import findings_ledger as _FL
@@ -2377,7 +2515,7 @@ def _self_test() -> int:
            and "same id" in n_dom and "R-003 (accepted by the owner; fix)" in n_red and n_none == ""
            and owner_held_note(os.path.join(d17, "gone"), "critique-domain") == "",
            f"S17b each critic is told which of its findings the owner answered ({n_dom!r}, {n_red!r})")
-        ok("{settings}" not in PROMPTS["fix"].format(tid="T", brief="b", findings=[], evidence="", settings="a.b", out=OUT, files="f")
+        ok("{settings}" not in PROMPTS["fix"].format(settings="a.b", out=OUT)
            and "engine: auto" in PROMPTS["draft_spec"], "S10 the prompts follow the analysis backend's schema")
 
         async def crash_no_sid(prompt=None, options=None):
@@ -2544,8 +2682,8 @@ def _self_test() -> int:
         where = {}
         orig_session = SdkTasks._session
 
-        def at_session(self_, kind, system, prompt, owns, model=None):
-            where[kind] = (self_.run_dir, self_.io_root, self_.allowance, system if kind == "write" else "")
+        def at_session(self_, kind, system, prompt, owns, model=None, **kw):
+            where[kind] = (self_.run_dir, self_.io_root, self_.allowance, prompt if kind == "write" else "")
             return TaskResult(True, {"ok": True}, 0.0, "fake")
         SdkTasks._session = at_session
         try:
@@ -2647,7 +2785,7 @@ def _self_test() -> int:
            f"S_PICK_RETHINK the engine pick after a rethink names the engine left and the reasons ({got['pick_engine'][0]!r})")
         ok(got["fix_all"][1] == OWNS["fix"], f"S_FIX_OWNS a fix task owns the fix files ({got['fix_all'][1]})")
         # Codex review of #341 (P1-6): the worker writes only the in-scope files its validated plan names
-        ok(got["fix"][1] == ("analysis_settings.yaml",) and "edit only analysis_settings.yaml" in got["fix:system"],
+        ok(got["fix"][1] == ("analysis_settings.yaml",) and "edit only analysis_settings.yaml" in got["fix"][0],
            f"S_FIX_TASK_FILES a fix task owns the files its plan names, and its prompt says so ({got['fix']})")
         # Codex r3 P1-2: an owned path matches as written (case-sensitive): owning models/ext/rates.py is not owning
         # models/ext/RATES.py, a different module on a case-sensitive filesystem
@@ -3143,6 +3281,123 @@ def _self_test() -> int:
             ok("Tier 1 (data_model" in vb and "Tier 2 (simulation" in vb and "Tier 3 (decision" in vb
                and "figures/ce_frontier.png" in vb and rd_ok,
                f"S_VISUAL_CRITIQUE builds 3-tier visual audit checklist and allows critique PNG reads (rd_ok={rd_ok})")
+
+        # S_CACHE_STATIC: per-call dynamic variables stay in user prompt so system_prompt is byte-identical across calls
+        with tempfile.TemporaryDirectory() as cs_d:
+            seen_sp: dict[str, list[tuple[str, str]]] = {}
+
+            async def rec_sp(prompt=None, options=None):
+                seen_sp.setdefault(str(options.model), []).append((str(options.system_prompt), str(prompt)))
+                yield NS(total_cost_usd=0.01, session_id="s_cs", is_error=False)
+
+            t_cs = SdkTasks(cs_d, query_fn=rec_sp)
+            t_cs.set_allowance(2.0)
+            # acquire across two different parallel branches
+            seen_sp.clear()
+            t_cs.acquire("Q?", cs_d, {"branch": "burden", "branch_role": "burden data", "wanted": ["burden"]})
+            t_cs.acquire("Q?", cs_d, {"branch": "context", "branch_role": "price data", "wanted": ["price"]})
+            acq_pairs = seen_sp[enforcement.MODEL_FAST]
+            acq_same = len(acq_pairs) == 2 and acq_pairs[0][0] == acq_pairs[1][0] and acq_pairs[0][1] != acq_pairs[1][1]
+            # critique across rounds, reviewers & repair feedback
+            seen_sp.clear()
+            t_cs.critique(cs_d, "critique-domain", 1, None)
+            t_cs.critique(cs_d, "critique-domain", 2, ["bad yaml"])
+            cr_pairs = seen_sp[enforcement.MODEL_DEEP]
+            cr_same = len(cr_pairs) == 2 and cr_pairs[0][0] == cr_pairs[1][0] and "bad yaml" in cr_pairs[1][1]
+            # critique_engine across round & repair feedback
+            seen_sp.clear()
+            t_cs.critique_engine(cs_d, 1, None)
+            t_cs.critique_engine(cs_d, 2, ["err"])
+            ce_pairs = seen_sp[enforcement.MODEL_FAST]
+            ce_same = len(ce_pairs) == 2 and ce_pairs[0][0] == ce_pairs[1][0] and "err" in ce_pairs[1][1]
+            # build_engine across different engine_ids
+            seen_sp.clear()
+            t_cs.build_engine(cs_d, {"request": {"id": "eng_a"}}, "eng_a")
+            t_cs.build_engine(cs_d, {"request": {"id": "eng_b"}, "feedback": ["fix A8"]}, "eng_b")
+            be_pairs = seen_sp[enforcement.MODEL_DEEP]
+            be_same = len(be_pairs) == 2 and be_pairs[0][0] == be_pairs[1][0] and "eng_b" in be_pairs[1][1]
+            # fix across different tasks & write across modes/findings
+            seen_sp.clear()
+            t_cs.fix({"id": "T1", "brief": "b1", "findings": ["D-1"], "files": ["analysis_settings.yaml"]}, cs_d, None)
+            t_cs.fix({"id": "T2", "brief": "b2", "findings": ["D-2"], "files": ["results.md"]}, cs_d, {"x": 1})
+            fx_pairs = seen_sp[enforcement.MODEL_FAST]
+            fx_same = len(fx_pairs) == 2 and fx_pairs[0][0] == fx_pairs[1][0] and "T2" in fx_pairs[1][1]
+            seen_sp.clear()
+            t_cs.write(cs_d, "final", None)
+            t_cs.write(cs_d, "declared", [{"id": "D-9", "claim": "c", "fix_requires": "f"}])
+            wr_pairs = seen_sp[enforcement.MODEL_DEEP]
+            wr_same = len(wr_pairs) == 2 and wr_pairs[0][0] == wr_pairs[1][0] and "D-9" in wr_pairs[1][1]
+            ok(acq_same and cr_same and ce_same and be_same and fx_same and wr_same,
+               f"S_CACHE_STATIC all task system_prompts stay byte-identical across branches/rounds/feedback/modes "
+               f"(acq={acq_same}, cr={cr_same}, ce={ce_same}, be={be_same}, fx={fx_same}, wr={wr_same})")
+
+        # S_CACHE_RESUME + S_CACHE_USAGE: retries resume prev session_id, fall back cleanly on pre-init error,
+        # clear on fresh call / max_turns / child run, and record per-invocation usage + ledger usage_totals.
+        with tempfile.TemporaryDirectory() as ru_d:
+            resume_log = []
+            fail_once = {"armed": False}
+
+            async def resume_query(prompt=None, options=None):
+                rs = getattr(options, "resume", None)
+                resume_log.append(rs)
+                if rs and fail_once["armed"]:
+                    fail_once["armed"] = False
+                    raise RuntimeError("stale transcript gone")
+                sid = rs or f"sid_{len(resume_log)}"
+                open(os.path.join(ru_d, OUT), "w").write(json.dumps({"ok": True}))
+                cum = 0.30 if rs else 0.20
+                u = {
+                    "input_tokens": 10,
+                    "output_tokens": 50,
+                    "cache_read_input_tokens": 9000 if rs else 0,
+                    "cache_creation_input_tokens": 200 if rs else 10000,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 200 if rs else 10000,
+                        "ephemeral_1h_input_tokens": 0,
+                    },
+                }
+                yield NS(subtype="init", data={"session_id": sid})
+                yield NS(total_cost_usd=cum, session_id=sid, is_error=False,
+                         usage=u, num_turns=2, duration_api_ms=450)
+
+            t_ru = SdkTasks(ru_d, query_fn=resume_query)
+            t_ru.set_allowance(2.0)
+            r_try1 = t_ru.draft_spec("Q?", ru_d, None)
+            r_try2 = t_ru.draft_spec("Q?", ru_d, ["missing field"])
+            # Fallback when resume raises before any message
+            fail_once["armed"] = True
+            r_try3 = t_ru.draft_spec("Q?", ru_d, ["still missing"])
+            # Fresh call (feedback=None) must NOT resume
+            r_fresh = t_ru.draft_spec("Q?", ru_d, None)
+            # Child run via for_run_dir must have empty resume cache
+            child_ru = os.path.join(ru_d, "child")
+            os.makedirs(child_ru, exist_ok=True)
+            t_child = t_ru.for_run_dir(child_ru)
+            t_child.set_allowance(2.0)
+            # Critique round 1 -> repair resumes round 1, round 2 does NOT resume round 1
+            t_ru.critique(ru_d, "critique-domain", 1, None)
+            t_ru.critique(ru_d, "critique-domain", 1, ["schema err"])
+            t_ru.critique(ru_d, "critique-domain", 2, None)
+            led_ru = json.load(open(os.path.join(ru_d, "budget_ledger.json")))
+            ut = led_ru.get("usage_totals") or {}
+            ok(r_try1.ok and r_try2.ok and r_try3.ok and r_fresh.ok
+               and resume_log[0] is None
+               and resume_log[1] == "sid_1"
+               and resume_log[2] == "sid_1" and resume_log[3] is None  # fell back cleanly to cold session
+               and resume_log[4] is None                                # fresh feedback=None cleared resume
+               and resume_log[5] is None and resume_log[6] == "sid_6" and resume_log[7] is None
+               and not t_child._resume_cache
+               and abs(r_try2.usd - 0.10) < 1e-9,                       # resumed cumulative delta 0.30 - 0.20
+               f"S_CACHE_RESUME retries resume matching session, fall back cleanly, and isolate rounds/children "
+               f"(log={resume_log}, try2_usd={r_try2.usd})")
+            ok(ut.get("ephemeral_1h_input_tokens") == 0
+               and ut.get("ephemeral_5m_input_tokens") == 50400
+               and ut.get("cache_read_input_tokens") == 18000
+               and ut.get("output_tokens") == 350
+               and ut.get("num_turns") == 14
+               and ut.get("duration_api_ms") == 3150
+               and ut.get("cache_read_share", 0) > 0.2,
+               f"S_CACHE_USAGE budget_ledger persists per-session usage, turns, latency, and usage_totals ({ut})")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:

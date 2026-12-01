@@ -1553,10 +1553,17 @@ class Machine(EngineBuildMixin):
                 if setter:
                     setter(per_allow, readback_usd=per_rb)
                 raised_err = None
+                stagger_s = float(getattr(self.tasks, "acquire_stagger_s", 0.0) or 0.0) if len(to_run) > 1 else 0.0
+
+                def _run_acq_branch(idx: int, bpkt_in: dict):
+                    if stagger_s > 0 and idx > 0:
+                        time.sleep(stagger_s * idx)
+                    return self.tasks.acquire(self.st.question, self.run_dir, bpkt_in)
+
                 with ThreadPoolExecutor(max_workers=len(to_run)) as pool:
                     futs = {
-                        pool.submit(self.tasks.acquire, self.st.question, self.run_dir, bpkt): (br, bkey)
-                        for br, bkey, bpkt, _pa, _prb in to_run
+                        pool.submit(_run_acq_branch, idx, bpkt): (br, bkey)
+                        for idx, (br, bkey, bpkt, _pa, _prb) in enumerate(to_run)
                     }
                     for fut, (br, bkey) in futs.items():
                         try:

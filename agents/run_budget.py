@@ -37,10 +37,92 @@ RECONCILE_PROMPT = ("The previous session was interrupted by a crash. Reply with
                     "and do nothing else; the harness is reading this conversation's cost.")
 
 
+def _nonneg_int(val) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0:
+        return None
+    return int(round(f))
+
+
+def _extract_usage(result) -> dict | None:
+    """Extract normalized per-invocation token/cache usage from an SDK ResultMessage."""
+    if result is None:
+        return None
+    raw = getattr(result, "usage", None)
+    if not isinstance(raw, dict):
+        return None
+    inp = _nonneg_int(raw.get("input_tokens")) or 0
+    out = _nonneg_int(raw.get("output_tokens")) or 0
+    rd = _nonneg_int(raw.get("cache_read_input_tokens")) or 0
+    cr = _nonneg_int(raw.get("cache_creation_input_tokens")) or 0
+    cc = raw.get("cache_creation") if isinstance(raw.get("cache_creation"), dict) else {}
+    w1h = _nonneg_int(cc.get("ephemeral_1h_input_tokens")) or 0
+    w5_raw = _nonneg_int(cc.get("ephemeral_5m_input_tokens"))
+    w5 = max(cr - w1h, 0) if w5_raw is None else w5_raw
+    if cr == 0 and (w5 > 0 or w1h > 0):
+        cr = w5 + w1h
+    if not any((inp, out, rd, cr, w5, w1h)):
+        return None
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_input_tokens": rd,
+        "cache_creation_input_tokens": cr,
+        "ephemeral_5m_input_tokens": w5,
+        "ephemeral_1h_input_tokens": w1h,
+    }
+
+
+def summarize_usage(sessions: list[dict]) -> dict | None:
+    """Aggregate per-invocation token, cache, turn, and API latency totals across sessions."""
+    keys = (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "ephemeral_5m_input_tokens",
+        "ephemeral_1h_input_tokens",
+    )
+    totals = {k: 0 for k in keys}
+    num_turns = 0
+    duration_api_ms = 0
+    seen_any = False
+    for rec in sessions or ():
+        if not isinstance(rec, dict):
+            continue
+        u = rec.get("usage")
+        if isinstance(u, dict):
+            for k in keys:
+                v = _nonneg_int(u.get(k))
+                if v is not None:
+                    totals[k] += v
+                    seen_any = True
+        nt = _nonneg_int(rec.get("num_turns"))
+        if nt is not None:
+            num_turns += nt
+            seen_any = True
+        dms = _nonneg_int(rec.get("duration_api_ms"))
+        if dms is not None:
+            duration_api_ms += dms
+            seen_any = True
+    if not seen_any:
+        return None
+    prompt_total = totals["input_tokens"] + totals["cache_read_input_tokens"] + totals["cache_creation_input_tokens"]
+    return {
+        **totals,
+        "total_prompt_tokens": prompt_total,
+        "cache_read_share": round(totals["cache_read_input_tokens"] / prompt_total, 4) if prompt_total > 0 else 0.0,
+        "num_turns": num_turns,
+        "duration_api_ms": duration_api_ms,
+    }
+
+
 def charge_session(ledger: dict, session: int, result, allowance: float | None,
                    session_id: str | None = None, elapsed_s: float | None = None,
                    source: str = "result") -> dict:
-    """Record one session's spend.
+    """Record one session's spend and per-invocation token/cache usage.
     - A cost report (the session's own, or after a crash the cumulative cost
       read back by resuming the conversation): charged exactly.
     - Otherwise (cost unreadable): the whole remaining allowance, so the cap
@@ -56,6 +138,15 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
                    if sid and e.get("session_id") == sid)
         entry = {"session": session, "session_id": sid, "reported_usd": round(cost, 4),
                  "total_cost_usd": round(max(cost - prev, 0), 4), "source": source}
+        usage = _extract_usage(result)
+        if usage is not None:
+            entry["usage"] = usage
+        nt = _nonneg_int(getattr(result, "num_turns", None))
+        if nt is not None:
+            entry["num_turns"] = nt
+        dms = _nonneg_int(getattr(result, "duration_api_ms", None))
+        if dms is not None:
+            entry["duration_api_ms"] = dms
     else:
         entry = {"session": session, "total_cost_usd": round(allowance or 0, 4),
                  "source": "unreconciled: charged the full remaining allowance"}
@@ -64,13 +155,16 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
 
 
 def write_budget_ledger(run_path: str, ledger: dict, cap: float | None) -> None:
-    ledger = {**ledger, "cap_usd": cap,
-              "spent_usd": round(sum(e.get("total_cost_usd") or 0 for e in ledger["sessions"]), 4)}
+    out = {**ledger, "cap_usd": cap,
+           "spent_usd": round(sum(e.get("total_cost_usd") or 0 for e in ledger["sessions"]), 4)}
+    ut = summarize_usage(ledger.get("sessions") or [])
+    if ut is not None:
+        out["usage_totals"] = ut
     scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
     from lib.safe_io import write_nofollow       # no link followed, atomic (follow-up to review round 5)
-    write_nofollow(run_path, BUDGET_LEDGER, json.dumps(ledger, indent=2).encode(), atomic=True)
+    write_nofollow(run_path, BUDGET_LEDGER, json.dumps(out, indent=2).encode(), atomic=True)
 
 
 def writeup_reserve(cap: float | None) -> float:

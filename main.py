@@ -389,9 +389,9 @@ def _run_self_test() -> int:
     ov = enforcement.filtered_env(env, allow_cloud=False)
     ok({k: v for k, v in ov.items() if k not in ("PATH", "VIRTUAL_ENV") and "CACHE_TTL" not in k}
        == {"AZ_BATCH_ACCOUNT": "", "OPENAI_API_KEY": ""}, f"V1 env filter: {ov}")
-    ok(ov.get("CLAUDE_CODE_PROMPT_CACHE_TTL") == "1h" and ov.get("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL") == "1h"
-       and enforcement.filtered_env({**env, "MA_PROMPT_CACHE_TTL": "5m"}, False)["CLAUDE_CODE_PROMPT_CACHE_TTL"] == "5m",
-       f"V1b (Phase 31) 1-hour prompt cache for the lead and subagents, 5m on request: {ov}")
+    ok(ov.get("CLAUDE_CODE_PROMPT_CACHE_TTL") == "5m" and ov.get("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL") == "5m"
+       and enforcement.filtered_env({**env, "MA_PROMPT_CACHE_TTL": "1h"}, False)["CLAUDE_CODE_PROMPT_CACHE_TTL"] == "1h",
+       f"V1b (PR 12) 5m prompt cache default for v2 bounded sessions, 1h on request: {ov}")
     ok("AZ_BATCH_ACCOUNT" not in enforcement.filtered_env(env, allow_cloud=True),
        "V1 cloud creds kept with --cloud")
     # V2 (Phase 21 α): agents' PATH starts with this interpreter's bin/,
