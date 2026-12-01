@@ -2191,8 +2191,13 @@ class Machine(EngineBuildMixin):
         try:
             import data_forensics as _DF
             df_doc = _DF.profile_run(rd, unsandboxed=bool(self.st.derive_unsandboxed))
-        except Exception as e:  # noqa: BLE001 -- advisory $0 forensics never blocks SPEC
-            self.log(f"[machine] data_forensics warning: {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 -- advisory $0 forensics never blocks SPEC unless sandbox is broken
+            msg_df = f"{type(e).__name__}: {e}"
+            self.log(f"[machine] data_forensics warning: {msg_df}")
+            if not self.st.derive_unsandboxed and any(
+                tok in msg_df for tok in ("bwrap:", "setpriv:", "sudo:", "can't open file", "Permission denied")
+            ):
+                return self._go("FINAL", f"sandbox infrastructure failure in data_forensics: {msg_df[:220]}", "run_failed")
         if (isinstance(df_doc, dict) and df_doc.get("truncation_alerts")
                 and self.st.acquire == "auto" and not self._acquire_closed()
                 and int((self.st.acquired or {}).get("rounds") or 0) < MAX_ACQUIRE_ROUNDS
@@ -2234,6 +2239,9 @@ class Machine(EngineBuildMixin):
             if errs and not res.ok:
                 errs = [f"draft_spec failed: {res.note} (its draft was checked)"] + errs
         if errs:
+            sb_errs = [e for e in errs if str(e).startswith("derivation_sandbox_error:")]
+            if sb_errs:
+                return self._go("FINAL", f"sandbox infrastructure failure during derivation: {sb_errs[0][:220]}", "run_failed")
             missing = self._missing_inputs_from(errs)
             if (missing and self.st.acquire == "auto" and not self._acquire_closed()
                     and int((self.st.acquired or {}).get("rounds") or 0) < MAX_ACQUIRE_ROUNDS):

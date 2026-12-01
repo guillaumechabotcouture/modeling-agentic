@@ -1806,6 +1806,35 @@ def _self_test() -> int:
                and (fg.get("check_summary") or {}).get("required_not_judged") == ["D-086"],
                f"T{name[1:]} a judgement-only finding at exhaustion is declared by rule {rule}, with the check "
                f"summary in final_gate.json ({s}, {fg.get('rule_matched')}, {fg.get('check_summary')})")
+
+        # T_SANDBOX_FAILFAST: pre-script sandbox/launcher failures abort SPEC immediately (never burning 3 tries).
+        d_sf1, T_sf1, st_sf1 = new_run("sandbox_ff_df", {})
+        st_sf1.derive_unsandboxed = False
+        save_state(d_sf1, st_sf1)
+        import data_forensics as _DF_test
+        orig_prof = _DF_test.profile_run
+        try:
+            def _boom_df(*a, **k):
+                raise RuntimeError("data_forensics worker failed (rc=2): python3: can't open file '/tmp/ma_jobs/x/work/scripts/data_forensics.py': [Errno 13] Permission denied")
+            _DF_test.profile_run = _boom_df
+            s_sf1 = _ToolkitMachine(d_sf1, T_sf1, st_sf1, log=lambda *a: None, cross_engine_check=False).run()
+        finally:
+            _DF_test.profile_run = orig_prof
+        st_sf1_end = load_state(d_sf1)
+        spec_calls_sf1 = [k for k in st_sf1_end.journal if k.startswith("SPEC#")]
+
+        d_sf2, T_sf2, st_sf2 = new_run("sandbox_ff_drv", {})
+        m_sf2 = _ToolkitMachine(d_sf2, T_sf2, st_sf2, log=lambda *a: None, cross_engine_check=False)
+        m_sf2._spec_checks = lambda rd: ["derivation_sandbox_error: derivation u: sandbox/launcher failed (exit 2): Permission denied"]
+        s_sf2 = m_sf2.run()
+        st_sf2_end = load_state(d_sf2)
+        spec_calls_sf2 = [k for k in st_sf2_end.journal if k.startswith("SPEC#")]
+        ok(
+            s_sf1 == "run_failed" and len(spec_calls_sf1) == 0
+            and s_sf2 == "run_failed" and len(spec_calls_sf2) == 1,
+            f"T_SANDBOX_FAILFAST aborts SPEC immediately on data_forensics (0 tries) and derivation_sandbox_error (1 try) "
+            f"({s_sf1}/{spec_calls_sf1}, {s_sf2}/{spec_calls_sf2})",
+        )
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

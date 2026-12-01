@@ -1764,6 +1764,24 @@ def _bwrap_narrow_cmd(kind: str, binds: list, envargs: list, chdir: str, child: 
     ]
 
 
+def _sandbox_startup_error(err: str, kind: str) -> str | None:
+    """Detect pre-script sandbox/launcher failures (bwrap/setpriv/sudo/launcher open error) that occur BEFORE
+    the derivation script ever runs or touches acquired data (zero acquired prose possible)."""
+    if kind == "none" or not err or "Traceback (most recent call last):" in err:
+        return None
+    launcher_bn = os.path.basename(__file__)
+    for raw_ln in err.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if (ln.startswith(("bwrap:", "setpriv:", "sudo:"))
+                or ("can't open file" in ln and launcher_bn in ln)
+                or "error while loading shared libraries" in ln
+                or "Fatal Python error" in ln):
+            return ln[:220]
+    return None
+
+
 def _safe_acquired_err(err: str, script: str, inputs: list, cap: str | None = None) -> str:
     """Sanitize a derivation failure on an acquired input: exception class, script line, optional cap, and input path only (§3.3)."""
     exc_cls = "RuntimeError"
@@ -2035,7 +2053,11 @@ def derive(run_dir: str, unsandboxed_ok: bool = False, limits: dict | None = Non
                 entry.update(runs=1, runtime_s=r1["runtime_s"],
                              stderr_tail="" if uses_acq else r1["err"][-800:], cap=r1["cap"])
                 if r1["rc"] != 0:
-                    if uses_acq:
+                    sb_err = _sandbox_startup_error(r1["err"], kind)
+                    if sb_err:
+                        entry["code"] = "derivation_sandbox_error"
+                        why.append(f"sandbox/launcher failed before running derivation script (exit {r1['rc']}): {sb_err}")
+                    elif uses_acq:
                         entry["code"] = "derivation_failed_on_acquired"
                         why.append(_safe_acquired_err(r1["err"], d["script"], d["inputs"], cap=r1["cap"]))
                     else:
@@ -3573,6 +3595,21 @@ def _self_test_derivations(ok) -> None:
         and 0 <= i_tmpfs < i_dir_top < i_dir_leaf < i_bind_script
         and live_tmp_ok,
         f"DS4 narrow bwrap pre-creates 0755 ancestors for nested /tmp/... paths ({anc_tmp}; {live_tmp_note})",
+    )
+    sb_perm = _sandbox_startup_error(
+        "python3: can't open file '/tmp/ma_jobs/j1/work/scripts/pipeline.py': [Errno 13] Permission denied\n",
+        "bwrap-sudo",
+    )
+    sb_bwrap = _sandbox_startup_error("bwrap: Can't mkdir /tmp/ma_jobs: Permission denied\n", "bwrap-sudo")
+    sb_tb = _sandbox_startup_error(
+        'Traceback (most recent call last):\n  File "data/derive/x.py", line 1\nValueError: SECRET_DATA_PROSE\n',
+        "bwrap-sudo",
+    )
+    rep(
+        bool(sb_perm and "Permission denied" in sb_perm)
+        and bool(sb_bwrap and sb_bwrap.startswith("bwrap:"))
+        and sb_tb is None,
+        f"DS4b _sandbox_startup_error detects pre-script sandbox/launcher failures without leaking tracebacks ({sb_perm!r})",
     )
 
     # DI13: the new harness code and its messages name no disease, place or intervention (CLAUDE.md convention).
