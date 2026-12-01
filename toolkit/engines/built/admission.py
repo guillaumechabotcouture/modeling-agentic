@@ -733,32 +733,42 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         if kind == "closed_form":
             cap_key = "closed_form_emulator_max_ms" if eval_mode == "emulator" else "closed_form_direct_max_ms"
             cap_default = 250.0 if eval_mode == "emulator" else 15.0
+            hard_ms = float(th_eff.get("closed_form_hard_max_ms", 2000.0 if eval_mode == "emulator" else 250.0))
+            psa_cap_s = float(th_eff.get("emulator_psa_max_s" if eval_mode == "emulator" else "direct_psa_max_s",
+                                         1800.0 if eval_mode == "emulator" else 180.0))
         else:
             cap_key = "starsim_emulator_max_ms" if eval_mode == "emulator" else "starsim_direct_max_ms"
             cap_default = 5000.0 if eval_mode == "emulator" else 500.0
+            hard_ms = float(th_eff.get("starsim_hard_max_ms", 5000.0))
+            psa_cap_s = float(th_eff.get("starsim_psa_max_s", 3600.0))
         cap_ms = float(th_eff.get(cap_key, cap_default))
         uq_draws = int(((spec_raw.get("uncertainty") or {}).get("draws")
                         if isinstance(spec_raw, Mapping) and isinstance(spec_raw.get("uncertainty"), Mapping)
                         else None) or 200)
         n_est_evals = max(1, len(units)) * max(1, len(packages)) * max(1, uq_draws)
         proj_psa_s = round((med_ms / 1000.0) * n_est_evals, 2)
+        # Gate on wall budget (`proj_psa_s > psa_cap_s`) or truly runaway per-eval cost (`med_ms > hard_ms`)
+        # so rich small-unit mechanistic ODEs are never artificially rejected by a 15ms cliff.
+        perf_fail = (med_ms > hard_ms) or (med_ms > cap_ms and proj_psa_s > psa_cap_s)
         perf = {
             "median_ms": round(med_ms, 4),
             "p95_ms": round(p95_ms, 4),
             "max_ms": round(max_ms, 4),
             "cap_ms": cap_ms,
+            "hard_cap_ms": hard_ms,
+            "psa_cap_s": psa_cap_s,
             "eval_mode": eval_mode,
             "kind": kind,
             "n_samples": len(samples) if samples else len(outs),
             "source": timing_src,
             "projected_psa_s": proj_psa_s,
-            "ok": med_ms <= cap_ms,
+            "ok": not perf_fail,
         }
-        if timing_src == "worker_eval_ms" and med_ms > cap_ms:
+        if timing_src == "worker_eval_ms" and perf_fail:
             probs.append(
-                f"[A1_PERF] median eval {med_ms:.2f} ms exceeds {cap_ms:.1f} ms cap for {kind} "
-                f"({eval_mode} mode; projected PSA ~{proj_psa_s:.0f}s) — vectorize loops with numpy, "
-                "use a coarser timestep/closed-form step, or declare analysis.evaluation: emulator"
+                f"[A1_PERF] median eval {med_ms:.2f} ms (projected PSA ~{proj_psa_s:.0f}s vs {psa_cap_s:.0f}s wall cap; "
+                f"per-eval threshold {cap_ms:.1f} ms / hard {hard_ms:.1f} ms) for {kind} ({eval_mode} mode) — "
+                "vectorize loops with numpy, declare analysis.evaluation: emulator, or use cloud compute burst"
             )
     return {"id": "A1", "status": "pass" if not probs else "fail", "passed": n_pass, "total": n_total,
             "problems": probs[:12], **({"perf": perf} if perf else {})}
@@ -3096,13 +3106,18 @@ def _self_test() -> int:
         "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
     ).encode("utf-8")
     c_slow = BADAPT.BuiltEngine.from_verified({"engine.py": _slow_py, "card.yaml": _vr_card}, b_vr, unsandboxed_ok=dev_un)
-    r_slow_dir = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "direct"}}, _vr_u, _vr_p, _vr_h)
-    r_slow_emu = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "emulator"}}, _vr_u, _vr_p, _vr_h)
+    # High-PSA workload (draws=10000 -> projected PSA > 180s) fails direct mode and passes emulator mode;
+    # small-PSA workload (draws=50 -> rich ODE within 180s wall budget) passes direct mode without artificial 15ms cliff.
+    r_slow_dir = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "direct"}, "uncertainty": {"draws": 10000}}, _vr_u, _vr_p, _vr_h)
+    r_slow_rich = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "direct"}, "uncertainty": {"draws": 50}}, _vr_u, _vr_p, _vr_h)
+    r_slow_emu = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "emulator"}, "uncertainty": {"draws": 10000}}, _vr_u, _vr_p, _vr_h)
     ok(r_slow_dir["status"] == "fail" and any("[A1_PERF]" in p for p in r_slow_dir["problems"])
        and isinstance(r_slow_dir.get("perf"), dict) and r_slow_dir["perf"]["median_ms"] > 15.0
-       and r_slow_emu["status"] == "pass" and isinstance(r_vr_ok.get("perf"), dict) and r_vr_ok["perf"]["ok"],
-       f"BE_A1_PERF slow closed_form fails direct cap and passes emulator cap, fast passes direct "
-       f"(slow_ms={r_slow_dir.get('perf', {}).get('median_ms')}, fast_ms={r_vr_ok.get('perf', {}).get('median_ms')})")
+       and r_slow_rich["status"] == "pass" and r_slow_emu["status"] == "pass"
+       and isinstance(r_vr_ok.get("perf"), dict) and r_vr_ok["perf"]["ok"],
+       f"BE_A1_PERF heavy projected PSA fails direct cap and passes emulator cap, while rich small-PSA ODE passes direct "
+       f"(slow_ms={r_slow_dir.get('perf', {}).get('median_ms')}, rich_psa_s={r_slow_rich.get('perf', {}).get('projected_psa_s')}, "
+       f"fast_ms={r_vr_ok.get('perf', {}).get('median_ms')})")
 
     # BE_A6_MULTIARM_ZERO_DEFAULT: a 2-arm component where arm 2 has a zero-default efficacy parameter (`eff_2=0.0`,
     # range [0, 0.5]) plus an arm-2-only mechanism parameter (`mech_2`) passes A6 cleanly across active arms, while

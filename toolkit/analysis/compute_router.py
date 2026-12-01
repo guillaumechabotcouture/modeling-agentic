@@ -161,9 +161,10 @@ def estimate_analyze_workload(
 
     total_evals = int(est_cal_evals + est_uq_evals)
     est_local_sec = (total_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
-    # Calibration currently executes locally on the coordinator; only UQ/batch fan-out dispatches to
-    # MA_COMPUTE_SCHEDULER. Track remote-eligible wall time separately so VMs never idle during local calibration.
-    est_remote_sec = (est_uq_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
+    # Both UQ/batch fan-out AND posterior calibration batches (`mode_start._run_many_remote` +
+    # `factorized_calibration`) dispatch to `MA_COMPUTE_SCHEDULER` when a Coiled burst is active.
+    est_remote_cal_evals = int(est_cal_evals) if cal_method == "posterior" else 0
+    est_remote_sec = ((est_remote_cal_evals + est_uq_evals) * (t_eval_ms / 1000.0)) / float(eff_local_workers)
     if proj_psa_s is not None:
         est_remote_sec = max(est_remote_sec, float(proj_psa_s) / float(eff_local_workers))
         est_local_sec = max(est_local_sec, float(proj_psa_s) / float(eff_local_workers))
@@ -702,10 +703,35 @@ def _self_test() -> int:
         r8 = decide_compute_route("auto", heavy_est, has_private_data=True, scheduler_active=True, coiled_available=True)
         ok(r8["route"] == "local", f"CR8 private data beats ambient scheduler under auto ({r8})")
 
-        # CR9: local-only calibration work does not trigger Coiled burst when remote-eligible UQ work is fast
+        # CR9: local-only work (when estimated_remote_sec is below threshold) stays local
         cal_heavy_uq_fast = {"estimated_local_sec": 900.0, "estimated_remote_sec": 30.0, "effective_local_workers": 4}
         r9 = decide_compute_route("auto", cal_heavy_uq_fast, coiled_available=True)
-        ok(r9["route"] == "local", f"CR9 local-only calibration does not spin up idle Coiled cluster ({r9})")
+        ok(r9["route"] == "local", f"CR9 below-threshold remote work does not spin up Coiled cluster ({r9})")
+
+        # CR11: heavy posterior calibration counts toward estimated_remote_sec and triggers Coiled burst under auto
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td11:
+            os.makedirs(os.path.join(td11, "engine_build"), exist_ok=True)
+            open(os.path.join(td11, "u.csv"), "w").write("id\n" + "\n".join(f"u{i}" for i in range(20)) + "\n")
+            open(os.path.join(td11, "t.csv"), "w").write("unit,obs\n" + "\n".join(f"u{i},10" for i in range(20)) + "\n")
+            open(os.path.join(td11, "engine_build", "admission.json"), "w").write(json.dumps({
+                "checks": {"A1": {"perf": {"median_ms": 40.0}}}
+            }))
+            est11 = estimate_analyze_workload(
+                td11,
+                {
+                    "decision_units": {"csv": "u.csv"},
+                    "options": {"packages": {"none": [], "a": ["x"]}},
+                    "uncertainty": {"draws": 50},
+                    "calibration": {"method": "posterior", "parameters": ["p1", "p2"], "targets": {"csv": "t.csv"}},
+                    "engine": {"build": {"id": "e1", "kind": "closed_form"}},
+                },
+                local_cores=2,
+            )
+            r11 = decide_compute_route("auto", est11, coiled_available=True)
+            ok(est11["estimated_remote_sec"] >= 180.0 and r11["route"] == "coiled_burst",
+               f"CR11 heavy posterior calibration is remote-eligible and triggers coiled_burst under auto "
+               f"(rem_s={est11['estimated_remote_sec']}, route={r11['route']})")
 
         # CR10: BaseException (KeyboardInterrupt) inside body still cleans up TLS dir, env, and closes cluster
         ev10: list[str] = []
