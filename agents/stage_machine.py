@@ -225,6 +225,7 @@ class RunState:
     acquire_branches: str = "auto"        # auto | parallel | single
     threads: str = "off"                  # off | auto | comma-separated research thread ids
     compute: str = "local"                # local | auto | coiled (ephemeral ANALYZE burst policy)
+    autonomous_closure: bool = False      # opt-in (--autonomous-closure): close lead runs cleanly as completed_scope_declared
     acquired: dict = field(default_factory=dict)
     last_gate: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
@@ -773,7 +774,7 @@ class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
                  cross_engine_check: bool = True, amend_depth: int = 0,
                  max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, threads: str | None = None,
-                 compute: str | None = None):
+                 compute: str | None = None, autonomous_closure: bool | None = None):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
         self.backend = backend or AB.backend()
@@ -798,6 +799,9 @@ class Machine(EngineBuildMixin):
             self._load(st, state)
         self.threads_mode = str(threads if threads is not None else (getattr(self.st, "threads", "auto") or "auto"))
         self.compute_mode = str(compute if compute is not None else (getattr(self.st, "compute", "local") or "local"))
+        self.autonomous_closure = bool(
+            autonomous_closure if autonomous_closure is not None else getattr(self.st, "autonomous_closure", False)
+        )
 
     def _load(self, st: RunState | None, state: RunState | None) -> None:
         self.st = st or state
@@ -2305,6 +2309,11 @@ class Machine(EngineBuildMixin):
         else:
             signable = run("pre-sign", lambda: self.backend.pre_sign_problems(rd))
         run("geometry", lambda: self._geometry_problems(rd))
+        def _deliverables_problems() -> list[str]:
+            from toolkit.spec import deliverables as DELIV
+            ok_d, probs_d = DELIV.validate_deliverables(rd, spec_raw=spec_doc if isinstance(spec_doc, dict) else None)
+            return [] if ok_d else probs_d
+        run("deliverables", _deliverables_problems)
         if signable and run("signed-configuration", lambda: self._config_problems(rd)):
             # Codex r1 P1-2, r2 P1-3: the assessment builds the engine, only after the pre-sign guards have passed; the
             # configuration guard's own problems go back to the drafter (r3 P1-1)
@@ -2841,6 +2850,18 @@ class Machine(EngineBuildMixin):
                     self.log(f"[machine] cross-check ({xc.get('mode')}): {xc.get('status')}")
             except Exception as e:  # noqa: BLE001 -- advisory cross-check never crashes completed analysis
                 self.log(f"[machine] cross-check skipped: {type(e).__name__}: {e}")
+        try:
+            from toolkit.spec import deliverables as DELIV
+            aud = DELIV.audit_deliverables(self.run_dir, write=True)
+            if isinstance(aud, dict) and aud.get("status") != "not_declared":
+                c_aud = aud.get("counts") or {}
+                self.log(
+                    f"[machine] deliverables audit ({aud.get('status')}): "
+                    f"{c_aud.get('delivered', 0)} delivered, {c_aud.get('missing', 0)} missing, "
+                    f"{c_aud.get('declined', 0)} declined"
+                )
+        except Exception as e:  # noqa: BLE001 -- advisory deliverables audit never crashes completed analysis
+            self.log(f"[machine] deliverables audit skipped: {type(e).__name__}: {e}")
         return self._go("CRITIQUE", "analysis built")
 
     def _critics(self) -> tuple[str, ...]:
@@ -3207,12 +3228,100 @@ class Machine(EngineBuildMixin):
                 )
                 if am_nxt is not None:
                     return am_nxt
+            if self.autonomous_closure:
+                ac_nxt = self._try_autonomous_closure()
+                if ac_nxt is not None:
+                    return ac_nxt
         # Hand the owner a complete, claim-verified draft report stamped `pending` ("not yet decided by the
         # final gate") when --signoff lead pauses for owner review of open critic HIGH findings. Never writes
         # final_gate.json, never weakens _lead_may_accept, and never clears scope_signoff_request.json.
         if nxt == "OWNER_DECISION" and self.st.paused == "awaiting_scope_signoff":
             self._render_owner_draft_if_needed()
         return nxt
+
+    def _try_autonomous_closure(self) -> str | None:
+        """Opt-in (`--autonomous-closure`) terminal closure for `--signoff lead` runs after bounded ratchets are
+        exhausted at OWNER_DECISION. Never weakens `--signoff owner` or `_lead_may_accept`, refuses on any tamper
+        or non-declarable harness error, transparently records every open finding in `declared_findings.yaml`,
+        renders a claim-verified `declared` report, and terminates cleanly as `completed_scope_declared`."""
+        if not (self.autonomous_closure and self.st.signoff == "lead"):
+            return None
+        if not _analysis_completed(self.run_dir):
+            return None
+        if self._engine_tamper_problems() or self._acquired_tamper_problem():
+            return None
+        hf = self.harness_findings()
+        fatal_hf = [
+            f for f in hf
+            if isinstance(f, dict) and str(f.get("severity", "")).upper() == "HIGH"
+            and f.get("scope_declarable") is False
+            and not str(f.get("kind") or "").startswith("report_claim_")
+        ]
+        if fatal_hf:
+            self.log(f"[machine] autonomous closure refused: {len(fatal_hf)} non-declarable HIGH harness finding(s)")
+            return None
+        led = FL.load(self.run_dir)
+        open_f = FL.open_findings(led)
+        if any(getattr(f, "status", None) == "owner_declined" for f in led.values()):
+            return None
+        opened_rows = [
+            {
+                "id": f.id,
+                "severity": f.severity,
+                "source": f.source,
+                "claim": f.claim,
+                "fix_requires": f.fix_requires,
+                "tested": bool(getattr(f, "tested", False)),
+            }
+            for f in open_f
+        ]
+        close_dec = {
+            "action": "DECLARE_SCOPE",
+            "rule_matched": "autonomous_closure",
+            "round": self.st.round,
+            "post_write": True,
+            "rationale": (
+                "Autonomous closure under --autonomous-closure after bounded ratchet exhaustion: "
+                "verified analysis delivered with all open non-fatal findings declared in Limitations."
+            ),
+            "declared_findings": [r["id"] for r in opened_rows],
+        }
+        write_declared(self.run_dir, opened_rows, close_dec)
+        prev_wm = self.st.write_mode
+        self.st.write_mode = "declared"
+        res_w = self._task(f"AUTO_CLOSE#r{self.st.round}", "write", self.run_dir, "declared", writeup=True)
+        if res_w is None or not res_w.ok or not self._has_draft():
+            self.st.write_mode = prev_wm
+            save_state(self.run_dir, self.st)
+            return None
+        render_report(self.run_dir, self.backend, status="completed_scope_declared")
+        rc_errs = report_claim_findings(self.run_dir)
+        if rc_errs:
+            self.log(f"[machine] autonomous closure refused: {len(rc_errs)} report claim error(s)")
+            self.st.write_mode = prev_wm
+            save_state(self.run_dir, self.st)
+            return None
+        try:
+            req_p = os.path.join(self.run_dir, OWNER_REQUEST)
+            if os.path.isfile(req_p):
+                req_doc = json.load(open(req_p, encoding="utf-8"))
+                if isinstance(req_doc, dict):
+                    _write_json(
+                        self.run_dir,
+                        OWNER_REQUEST,
+                        dict(req_doc, pending=False, closed_by="autonomous_closure", closed_at=_now()),
+                    )
+        except (OSError, ValueError):
+            pass
+        self.st.tries.pop("owner_request", None)
+        _write_json(self.run_dir, "final_gate.json", close_dec)
+        _retire_stale_withheld(self.run_dir)
+        self.st.paused = None
+        return self._go(
+            "FINAL",
+            f"autonomous closure: verified report delivered with {len(opened_rows)} declared open finding(s)",
+            "completed_scope_declared",
+        )
 
     def _owner_decision(self, SS):
         try:
@@ -3707,7 +3816,8 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
              engine_build_usd: float | None = None,
              engine_unsandboxed: bool = False, acquire: str = "off",
              acquire_branches: str = "auto", threads: str = "off",
-             compute: str = "local", task_cap_usd: float | None = None) -> RunState:
+             compute: str = "local", task_cap_usd: float | None = None,
+             autonomous_closure: bool = False) -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
     if acquire_branches not in ("auto", "parallel", "single"):
@@ -3735,7 +3845,8 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
                   engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches,
-                  threads=str(threads or "off"), compute=str(compute or "local"))
+                  threads=str(threads or "off"), compute=str(compute or "local"),
+                  autonomous_closure=bool(autonomous_closure))
     try:   # keep what main.py recorded first (run_dir, pipeline, commit, launcher: scripts/lib/pipeline_id.py)
         meta = json.load(open(os.path.join(run_dir, "metadata.json")))
     except (OSError, ValueError):
@@ -3954,7 +4065,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
            acquire: str = "off", acquire_branches: str = "auto",
            max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None,
-           threads: str = "off", compute: str = "local") -> str:
+           threads: str = "off", compute: str = "local", autonomous_closure: bool = False) -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
     (Machine.reopen_interrupted_analysis). Holds _run_lock across built-engine runs/states (BE31)."""
@@ -3990,7 +4101,8 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
     def _run_once() -> tuple[str, str | None, str | None]:
         st = init_run(run_dir, question, max_rounds, signoff, "v2", budget_usd, derive_unsandboxed=derive_unsandboxed,
                       engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed, acquire=acquire,
-                      acquire_branches=acquire_branches, threads=threads, compute=compute)
+                      acquire_branches=acquire_branches, threads=threads, compute=compute,
+                      autonomous_closure=autonomous_closure)
         if st.paused == AWAITING_BUDGET and budget_usd and budget_usd > (st.budget_usd or 0):
             st.history.append({"at": _now(), "budget_raised": {"from": st.budget_usd, "to": budget_usd},
                                "spent_usd": round(st.spent_usd, 4)})
@@ -4004,7 +4116,8 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
                 save_state(run_dir, st)
         _record_invocation(run_dir, budget_usd, st.budget_usd)
         m = Machine(run_dir, tasks, st, backend=backend, log=log, cross_engine_check=cross_engine_check,
-                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds, threads=threads, compute=compute)
+                    amend_depth=_depth, max_ratchet_rounds=max_ratchet_rounds, threads=threads, compute=compute,
+                    autonomous_closure=autonomous_closure or bool(getattr(st, "autonomous_closure", False)))
         m.reopen_interrupted_analysis()
         return m.run(), m.amended_child, m.amended_child_id
 
@@ -4036,7 +4149,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
             engine_build_usd=engine_build_usd, engine_unsandboxed=engine_unsandboxed,
             acquire=child_acq, acquire_branches=acquire_branches,
             max_ratchet_rounds=max_ratchet_rounds, _root_dir=root_dir,
-            threads=threads, compute=compute,
+            threads=threads, compute=compute, autonomous_closure=autonomous_closure,
         )
         interactive_child_pause = (
             child_status in ("paused:awaiting_signoff", "paused:awaiting_engine_signoff",

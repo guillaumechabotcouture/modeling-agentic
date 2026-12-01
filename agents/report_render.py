@@ -127,7 +127,7 @@ def harness_owned() -> tuple:
         AB.ENGINE_CHOICE, "validator_history.jsonl", "gate_r*", "fix_plan_r*", "fix_progress_r*",
         "analysis/*", "models/pipeline*", "evidence/*", "data/*",
         "acquire", "acquire/*", "engine_build", "engine_build/*", "models/ext/engine_*", "models/ext/engine_*/*",
-        "evidence_dossier.yaml", AMENDMENT_RECORD,
+        "evidence_dossier.yaml", "deliverables.yaml", AMENDMENT_RECORD,
     )
 
 
