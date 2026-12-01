@@ -685,8 +685,9 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     if os.environ.get("MA_SKIP_EXPORT_BUNDLE") != "1":
         try:
             from toolkit.analysis import export_bundle as EB
-            eb_info = EB.export_run(run_dir, verify=False)
-            log(f"model_bundle: exported {eb_info['n_files']} standalone files")
+            eb_info = EB.export_run(run_dir, verify=False, record_verification=True)
+            v_st = (eb_info.get("verified") or {}).get("status", "unverified")
+            log(f"model_bundle: exported {eb_info['n_files']} standalone files (verify={v_st})")
         except Exception as _eb_err:  # noqa: BLE001 -- non-fatal for exotic test engines
             log(f"model_bundle: skipped ({type(_eb_err).__name__}: {_eb_err})")
     return {"artifacts": arts, "point": point, "uncertainty": u["data"], "stability": stab, "sensitivity": sens,

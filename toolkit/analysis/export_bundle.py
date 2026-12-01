@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""Self-contained scientific model bundle exporter (PR 5).
+"""Self-contained scientific model bundle exporter (PR 5 / PR 10a single-source-of-truth).
 
     python3 toolkit/analysis/export_bundle.py <run_dir> [--verify]
     python3 toolkit/analysis/export_bundle.py --self-test
 
 Exports a compact, readable, zero-external-dependency `<run_dir>/model_bundle/` from a completed
-`toolkit/analysis/run.py` directory so external reviewers, decision-makers, and blinded evaluators
-can inspect the exact mechanistic equations, economic/discounting math, frozen calibrated state,
-and reproduce deterministic outputs completely offline with `PYTHONPATH=""` (no dependency on the
-orchestration harness):
+`toolkit/analysis/run.py` or `toolkit/analysis/cea.py` directory so external reviewers, decision-makers,
+`explore.py`, and blinded evaluators can inspect exact mechanistic equations, economic/discounting math,
+frozen calibrated state, and reproduce deterministic outputs completely offline with `PYTHONPATH=""`:
 
     model_bundle/
       engine/
         contract.py          # read-only standalone copy of Engine/EngineCard/Outcomes dataclasses
-        engine.py (+ card)   # verified built-engine snapshot or registered engine module
+        horizon.py           # read-only standalone copy of Horizon/DeliveryHorizon/make_horizon
+        engine.py (+ closure)# verified built-engine snapshot or registered engine import closure
       inputs/
-        decision_spec.yaml   # frozen spec + cited CSV input tables
+        decision_spec.yaml   # frozen spec + cited CSV input tables (all contained inside inputs/)
       parameters/
-        frozen_state.json    # calibrated theta0, z0, strategies, expected deterministic totals
-      model_math.py          # readable standalone engine runner, discounting, costing & CEA math
-      reproduce.py           # offline CLI (`--verify`, `--json`)
-      manifest.json          # SHA-256 digests of every exported file + source analysis manifest
+        frozen_state.json    # calibrated theta0, z0, strategies, anchor/YLL metadata, expected totals
+      bundle_math.py         # verbatim byte-for-byte copy of toolkit/analysis/bundle_math.py
+      model_math.py          # thin offline engine runner & CEA verifier importing bundle_math.py
+      reproduce.py           # offline CLI (`--verify`, `--json`, `--json-out`)
+      manifest.json          # SHA-256 digests of every exported file + verification status
 
 Fail-closed guarantees:
 - Requires `analysis/manifest.json` with `status == "complete"`.
@@ -31,13 +32,14 @@ Fail-closed guarantees:
 from __future__ import annotations
 
 import argparse
-import csv
+import ast
 import hashlib
 import inspect
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from typing import Any, Mapping
 
 import yaml
@@ -48,6 +50,7 @@ if ROOT not in sys.path:
 
 PRODUCER = "toolkit/analysis/export_bundle.py"
 BUNDLE_DIR_REL = "model_bundle"
+_JSON_MARKER = "__DMB_BUNDLE_JSON__:"
 
 
 def _sio():
@@ -77,14 +80,31 @@ def _read_json_rel(run_dir: str, rel: str) -> dict | None:
     return doc if isinstance(doc, dict) else None
 
 
-def _collect_input_csvs(spec_raw: Mapping) -> list[str]:
-    rels: list[str] = []
+def _collect_input_csv_entries(run_dir: str, spec_raw: Mapping) -> dict[str, tuple[str, str]]:
+    """Map raw spec CSV path -> `(abs_src_path, in_bundle_rel_under_inputs)`.
+
+    Relative paths inside `run_dir` keep their normalized relative path; absolute paths are staged under
+    `_ext/<sha8>_<basename>` so nothing inside `model_bundle/` can ever read outside the bundle directory.
+    """
+    entries: dict[str, tuple[str, str]] = {}
+    run_real = os.path.realpath(run_dir)
 
     def _add(val: Any) -> None:
-        if isinstance(val, str) and val.strip() and not os.path.isabs(val):
-            norm = os.path.normpath(val).replace(os.sep, "/")
-            if not norm.startswith("..") and norm not in rels:
-                rels.append(norm)
+        if not isinstance(val, str) or not val.strip() or val in entries:
+            return
+        raw_s = val.strip()
+        if os.path.isabs(raw_s):
+            if os.path.isfile(raw_s):
+                base = os.path.basename(raw_s)
+                tag = hashlib.sha256(raw_s.encode("utf-8")).hexdigest()[:8]
+                entries[raw_s] = (raw_s, f"_ext/{tag}_{base}")
+            return
+        norm = os.path.normpath(raw_s).replace(os.sep, "/")
+        if norm.startswith(".."):
+            return
+        cand = os.path.join(run_dir, norm)
+        if os.path.isfile(cand) and os.path.realpath(cand).startswith(run_real + os.sep):
+            entries[raw_s] = (cand, norm)
 
     du = spec_raw.get("decision_units") or {}
     _add(du.get("csv"))
@@ -102,11 +122,112 @@ def _collect_input_csvs(spec_raw: Mapping) -> list[str]:
         _add(lt.get("csv"))
     elif isinstance(lt, str):
         _add(lt)
-    return rels
+    return entries
+
+
+def _collect_registered_engine_closure(src_file: str) -> tuple[dict[str, bytes], str]:
+    """Walk AST imports of a registered engine under `toolkit/engines/` so sibling modules (`model.py`,
+    `vector.py`, `hooks.py`, `horizon.py`, etc.) are bundled offline with exact package layout.
+
+    Returns `(files_map_under_engine_dir, dotted_module_under_toolkit_engines)`.
+    """
+    eng_root = os.path.realpath(os.path.join(ROOT, "toolkit", "engines"))
+    src_real = os.path.realpath(src_file)
+    files: dict[str, bytes] = {}
+
+    if not src_real.startswith(eng_root + os.sep):
+        base_py = os.path.basename(src_real)
+        with open(src_real, "rb") as f:
+            files[base_py] = f.read()
+        return files, os.path.splitext(base_py)[0]
+
+    rel_entry = os.path.relpath(src_real, eng_root).replace(os.sep, "/")
+    entry_dotted = os.path.splitext(rel_entry)[0].replace("/", ".")
+    queue: list[str] = [rel_entry]
+    visited: set[str] = set()
+
+    def _enqueue_dotted(dotted: str) -> None:
+        parts = [p for p in dotted.split(".") if p]
+        if not parts:
+            return
+        cand_py = os.path.join(eng_root, *parts) + ".py"
+        if os.path.isfile(cand_py):
+            rel = os.path.relpath(os.path.realpath(cand_py), eng_root).replace(os.sep, "/")
+            if rel not in visited:
+                queue.append(rel)
+        cand_pkg = os.path.join(eng_root, *parts, "__init__.py")
+        if os.path.isfile(cand_pkg):
+            rel = os.path.relpath(os.path.realpath(cand_pkg), eng_root).replace(os.sep, "/")
+            if rel not in visited:
+                queue.append(rel)
+
+    while queue:
+        rel = queue.pop(0)
+        if rel in visited or rel in ("contract.py", "horizon.py"):
+            continue
+        abs_p = os.path.join(eng_root, rel)
+        if not os.path.isfile(abs_p):
+            continue
+        visited.add(rel)
+        with open(abs_p, "rb") as f:
+            raw = f.read()
+        files[rel] = raw
+        # Include package __init__.py files along ancestor directories if present
+        cur_dir = os.path.dirname(rel)
+        while cur_dir:
+            init_rel = f"{cur_dir}/__init__.py"
+            if init_rel not in visited and os.path.isfile(os.path.join(eng_root, init_rel)):
+                queue.append(init_rel)
+            cur_dir = os.path.dirname(cur_dir)
+        # Parse AST imports under toolkit.engines.* and relative imports
+        try:
+            tree = ast.parse(raw.decode("utf-8"))
+        except (UnicodeDecodeError, SyntaxError):
+            continue
+        pkg_parts = rel.split("/")[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    nm = str(alias.name)
+                    if nm.startswith("toolkit.engines."):
+                        _enqueue_dotted(nm[len("toolkit.engines."):])
+            elif isinstance(node, ast.ImportFrom):
+                mod = str(node.module or "")
+                if node.level > 0:
+                    up = len(pkg_parts) - (node.level - 1)
+                    if up >= 0:
+                        base_parts = pkg_parts[:up]
+                        if mod:
+                            base_parts = base_parts + mod.split(".")
+                        if base_parts:
+                            _enqueue_dotted(".".join(base_parts))
+                        for alias in node.names:
+                            if alias.name != "*":
+                                _enqueue_dotted(".".join(base_parts + [alias.name]))
+                elif mod == "toolkit.engines":
+                    for alias in node.names:
+                        if alias.name != "*":
+                            _enqueue_dotted(alias.name)
+                elif mod.startswith("toolkit.engines."):
+                    sub = mod[len("toolkit.engines."):]
+                    _enqueue_dotted(sub)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            _enqueue_dotted(f"{sub}.{alias.name}")
+
+    # Include sibling YAML card/priors if present in the engine's directory
+    entry_dir = os.path.dirname(rel_entry)
+    for sib in ("card.yaml", "priors.yaml", "decision_inputs.yaml"):
+        sp = os.path.join(os.path.dirname(src_real), sib)
+        if os.path.isfile(sp):
+            rel_sib = f"{entry_dir}/{sib}" if entry_dir else sib
+            with open(sp, "rb") as f:
+                files[rel_sib] = f.read()
+    return files, entry_dotted
 
 
 def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[dict[str, bytes], dict[str, Any]]:
-    """Return `(files_map, engine_meta)` where `files_map` maps filenames under `model_bundle/engine/` to raw bytes."""
+    """Return `(files_map, engine_meta)` mapping relative paths under `model_bundle/engine/` to raw bytes."""
     spec_raw = spec.raw
     adm_path = os.path.join(run_dir, "engine_build", "admission.json")
     if os.path.isfile(adm_path):
@@ -121,9 +242,7 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
         b_req = (b_decl.get("request") or {}) if isinstance(b_decl, Mapping) else {}
         cfg_map = b_req.get("configs") if isinstance(b_req, Mapping) else {}
         default_cfg = dict((cfg_map or {}).get("default") or {}) if isinstance(cfg_map, Mapping) else {}
-        eng_cfg = dict((spec_raw.get("engine") or {}).get("config") or {})
-        if default_cfg and not eng_cfg:
-            eng_cfg = default_cfg
+        eng_cfg = {**default_cfg, **dict((spec_raw.get("engine") or {}).get("config") or {})}
         build_kind = str(adm.get("kind") or (b_decl.get("kind") if isinstance(b_decl, Mapping) else None) or "closed_form")
         meta = {
             "kind": "built",
@@ -140,27 +259,10 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
     cls = type(spec.engine())
     cls_name = cls.__name__
     src_file = os.path.abspath(inspect.getfile(cls))
-    src_dir = os.path.dirname(src_file)
-    files: dict[str, bytes] = {}
-    base_py = os.path.basename(src_file)
-    with open(src_file, "rb") as f:
-        src_bytes = f.read()
-    files[base_py] = src_bytes
-    # Include toolkit/engines/hooks.py when a shipped engine (e.g. renewal) imports it
-    if b"toolkit.engines.hooks" in src_bytes or b"hooks" in src_bytes:
-        hooks_src = os.path.join(ROOT, "toolkit", "engines", "hooks.py")
-        if os.path.isfile(hooks_src):
-            with open(hooks_src, "rb") as f:
-                files["hooks.py"] = f.read()
-    # Include sibling YAML card/priors if present in the same engine folder
-    for sib in ("card.yaml", "priors.yaml", "decision_inputs.yaml"):
-        sp = os.path.join(src_dir, sib)
-        if os.path.isfile(sp):
-            with open(sp, "rb") as f:
-                files[sib] = f.read()
+    files, dotted_mod = _collect_registered_engine_closure(src_file)
     meta = {
         "kind": "registered",
-        "module": os.path.splitext(base_py)[0],
+        "module": dotted_mod,
         "class_name": cls_name,
         "ref": ref,
         "config": dict(eng_block.get("config") or {}),
@@ -169,23 +271,21 @@ def _resolve_engine_files(run_dir: str, spec, eng_art: Mapping | None) -> tuple[
 
 
 def _model_math_source(engine_module: str) -> str:
-    """Clean, self-contained, human-readable mathematical engine & CEA evaluator with ZERO harness imports."""
-    if not engine_module.isidentifier():
-        raise ValueError(f"export_bundle: invalid engine module identifier {engine_module!r}")
+    """Thin, readable offline engine runner & CEA verifier delegating all math to `./bundle_math.py`."""
+    parts = [p for p in str(engine_module).split(".") if p]
+    if not parts or not all(p.isidentifier() for p in parts):
+        raise ValueError(f"export_bundle: invalid engine module path {engine_module!r}")
+    dotted = ".".join(parts)
     return ('''#!/usr/bin/env python3
 """Standalone scientific model & cost-effectiveness evaluation module.
 
 Self-contained reproduction module exported from a completed run. Runs completely offline with
-`PYTHONPATH=""` and zero external orchestration dependencies:
-1. Loads the verified mechanistic engine from `./engine/`.
-2. Re-evaluates every decision unit x strategy pair at the frozen calibrated state (`theta0`, `z0`).
-3. Computes exact age-group-weighted outcomes, discounted health losses (Murray 1994 continuous
-   YLL and uniform-accrual YLD/QALY weights), price-indexed programme & consequence costs across
-   declared perspectives (`health_system`, `societal`), dominance frontier, and NMB choices.
-4. Verifies manifest SHA-256 integrity and numerical parity against `parameters/frozen_state.json`.
+`PYTHONPATH=""` and zero external orchestration dependencies, importing all discounting, YLL,
+costing, BE14 age-share, and burden-anchor primitives from `./bundle_math.py`.
 """
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import inspect
@@ -196,83 +296,38 @@ import sys
 import types
 from typing import Any, Mapping
 
+import bundle_math as BM
 
-# --------------------------------------------------------------------------- Contract shim & engine loader
-def _install_contract_shim(engine_dir: str) -> Any:
-    """Register `./engine/contract.py` (and optional `./engine/hooks.py`) under `toolkit.engines.*`
-    so the exported engine imports completely standalone."""
-    if engine_dir not in sys.path:
-        sys.path.insert(0, engine_dir)
-    import contract as local_contract  # noqa: PLC0415
 
-    tk_mod = sys.modules.setdefault("toolkit", types.ModuleType("toolkit"))
-    eng_pkg = sys.modules.setdefault("toolkit.engines", types.ModuleType("toolkit.engines"))
+def _install_engine_pkg_shim(engine_dir: str) -> tuple[Any, Any]:
+    """Register `./engine/` as the `toolkit.engines` package so bundled engines import offline."""
+    abs_eng = os.path.abspath(engine_dir)
+    if abs_eng not in sys.path:
+        sys.path.insert(0, abs_eng)
+    tk_mod = sys.modules.get("toolkit")
+    if tk_mod is None or not hasattr(tk_mod, "__path__"):
+        tk_mod = types.ModuleType("toolkit")
+        tk_mod.__path__ = []
+        sys.modules["toolkit"] = tk_mod
+    eng_pkg = types.ModuleType("toolkit.engines")
+    eng_pkg.__path__ = [abs_eng]
+    eng_pkg.__package__ = "toolkit.engines"
     tk_mod.engines = eng_pkg
+    sys.modules["toolkit.engines"] = eng_pkg
+    import toolkit.engines.contract as local_contract  # noqa: PLC0415
+    import toolkit.engines.horizon as local_horizon  # noqa: PLC0415
     eng_pkg.contract = local_contract
-    sys.modules["toolkit.engines.contract"] = local_contract
-    if os.path.isfile(os.path.join(engine_dir, "hooks.py")):
-        import hooks as local_hooks  # noqa: PLC0415
-        eng_pkg.hooks = local_hooks
-        sys.modules["toolkit.engines.hooks"] = local_hooks
-    return local_contract
+    eng_pkg.horizon = local_horizon
+    return local_contract, local_horizon
 
 
-_AGE_POP_ATTR_PRIORITY = (
-    "age_population", "age_populations", "age_pop", "population_by_age", "pop_by_age",
-    "age_shares", "age_weights", "age_distribution",
-    "group_shares", "stratum_shares", "strata_shares", "risk_shares",
-    "pop_shares", "population_shares", "group_populations", "stratum_populations",
-)
-_AGE_POP_INCLUDE = ("pop", "share", "weight", "dist")
-_AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
-
-
-def _normalize_age_vec(age_groups: list[str], vec: Any) -> dict[str, float] | None:
-    if isinstance(vec, Mapping):
-        if not age_groups or not all(str(g) in vec for g in age_groups):
-            return None
-        try:
-            fv = [float(vec[str(g)]) for g in age_groups]
-        except (TypeError, ValueError):
-            return None
-    elif isinstance(vec, (list, tuple)) and len(vec) == len(age_groups):
-        try:
-            fv = [float(x) for x in vec]
-        except (TypeError, ValueError):
-            return None
-    else:
-        return None
-    tot = sum(fv)
-    if tot > 0.0 and all(math.isfinite(x) and x >= 0.0 for x in fv):
-        return {str(g): x / tot for g, x in zip(age_groups, fv)}
-    return None
-
-
-def _compute_built_age_shares(age_groups: list[str], unit_attrs: Any) -> tuple[dict[str, float], bool]:
-    """Harness-computed `meta.age_shares` matching `toolkit/engines/built/worker.py` (BE14)."""
-    groups = [str(g) for g in (age_groups or ())]
-    if not groups:
-        return {"all": 1.0}, True
-    attrs = unit_attrs if isinstance(unit_attrs, Mapping) else {}
-    lower_map = {str(k).lower(): attrs[k] for k in sorted(attrs, key=str)}
-    for pname in _AGE_POP_ATTR_PRIORITY:
-        if pname in lower_map:
-            norm = _normalize_age_vec(groups, lower_map[pname])
-            if norm is not None:
-                return norm, True
-    for k in sorted(lower_map):
-        if ("age" in k and any(tok in k for tok in _AGE_POP_INCLUDE)
-                and not any(tok in k for tok in _AGE_POP_EXCLUDE)):
-            norm = _normalize_age_vec(groups, lower_map[k])
-            if norm is not None:
-                return norm, True
-    u_sh = 1.0 / len(groups)
-    return {g: u_sh for g in groups}, False
+def _opaque_id(salt: str, raw_id: str) -> str:
+    return hashlib.sha256(f"{salt}:{raw_id}".encode("utf-8")).hexdigest()[:16]
 
 
 class _BuiltModelAdapter:
     """Thin standalone wrapper adapting an agent-built `Model` (`evaluate` or `build_sim`+`read_outcomes`)
-    to the standard `Engine.run(params, unit, package, horizon, seed)` contract with BE14 `age_shares` parity."""
+    to `Engine.run(params, unit, package, horizon, seed)` with BE14 `age_shares` & opaque-ID parity."""
 
     def __init__(self, model: Any, build_kind: str, contract: Any):
         self._model = model
@@ -289,26 +344,29 @@ class _BuiltModelAdapter:
     def run(self, params: Mapping[str, Any], unit: Any, package: Any, horizon: Any, seed: int = 1):
         resolved = self._contract.resolve_params(self._model, params)
         groups = [str(g) for g in (self._card.age_groups or ())]
-        # Compute authoritative BE14 age_shares BEFORE invoking model code so mutation cannot poison them
-        auth_age_shares, from_harness = _compute_built_age_shares(
-            groups, getattr(unit, "attributes", None),
+        raw_attrs = copy.deepcopy(getattr(unit, "attributes", None) or {})
+        auth_age_shares, from_harness = BM.compute_age_shares_with_source(groups, raw_attrs)
+        opaque_u = self._contract.UnitSpec(_opaque_id("bundle", str(unit.id)), copy.deepcopy(raw_attrs))
+        opaque_p = self._contract.Package(
+            _opaque_id("bundle", str(package.id)),
+            copy.deepcopy(getattr(package, "components", None) or {}),
         )
         if self._build_kind == "starsim_module" or (
             hasattr(self._model, "build_sim") and hasattr(self._model, "read_outcomes")
             and not hasattr(self._model, "evaluate")
         ):
-            sim = self._model.build_sim(resolved, unit, package, horizon)
+            sim = self._model.build_sim(resolved, opaque_u, opaque_p, horizon)
             sim.pars.rand_seed = int(seed)
             sim.run()
-            out = self._model.read_outcomes(sim, unit, package, horizon)
+            out = self._model.read_outcomes(sim, opaque_u, opaque_p, horizon)
         else:
-            out = self._model.evaluate(resolved, unit, package, horizon)
+            out = self._model.evaluate(resolved, opaque_u, opaque_p, horizon)
         meta = dict(out.meta or {})
         model_sh = meta.pop("age_shares", None)
         if from_harness:
             meta["age_shares"] = auth_age_shares
         else:
-            norm_m = _normalize_age_vec(groups, model_sh)
+            norm_m = BM.normalize_age_vec(groups, model_sh)
             meta["age_shares"] = norm_m if norm_m is not None else auth_age_shares
         return self._contract.Outcomes(out.per_capita, out.windows, out.cost_drivers, meta)
 
@@ -316,13 +374,12 @@ class _BuiltModelAdapter:
 def load_engine(bundle_dir: str, state: Mapping[str, Any]):
     """Instantiate the frozen mechanistic engine directly from `./engine/`."""
     engine_dir = os.path.join(os.path.abspath(bundle_dir), "engine")
-    contract = _install_contract_shim(engine_dir)
+    contract, _horizon_mod = _install_engine_pkg_shim(engine_dir)
     eng_info = state["engine"]
     cls_name = str(eng_info.get("class_name") or "")
-    import __ENGINE_MOD__ as mod  # noqa: PLC0415
+    import toolkit.engines.__ENGINE_MOD__ as mod  # noqa: PLC0415
     cls = getattr(mod, cls_name, None) if cls_name else None
     if cls is None:
-        # Auto-discover standard Engine (`run`) or agent-built Model (`evaluate` / `build_sim`)
         for _nm, obj in vars(mod).items():
             if not isinstance(obj, type) or obj is contract.Engine:
                 continue
@@ -336,7 +393,7 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
                 cls = obj
                 break
     if cls is None:
-        raise RuntimeError("Could not locate Engine/Model class in ./engine/__ENGINE_MOD__.py")
+        raise RuntimeError("Could not locate Engine/Model class in ./engine/__ENGINE_MOD__")
     cfg = dict(eng_info.get("config") or {})
     sig = inspect.signature(cls.__init__)
     params = [p for p in sig.parameters.values() if p.name != "self"]
@@ -349,122 +406,9 @@ def load_engine(bundle_dir: str, state: Mapping[str, Any]):
         inst = cls(**kw)
     if str(eng_info.get("kind") or "") == "built" or not callable(getattr(inst, "run", None)):
         return _BuiltModelAdapter(inst, str(eng_info.get("build_kind") or "closed_form"), contract)
-    return inst'''.replace("__ENGINE_MOD__", engine_module)) + '''
+    return inst'''.replace("__ENGINE_MOD__", dotted)) + '''
 
 
-# --------------------------------------------------------------------------- Discounting & YLL (Murray 1994)
-def discount_uniform(t0: float, t1: float, rate: float, base_year: float) -> float:
-    """Continuous uniform-accrual present-value factor over `[t0, t1]` discounted to `base_year`."""
-    r = float(rate)
-    if r == 0.0:
-        return 1.0
-    dt = max(float(t1) - float(t0), 1e-12)
-    a0, a1 = float(t0) - float(base_year), float(t1) - float(base_year)
-    lam = math.log(1.0 + r)
-    return (math.exp(-lam * a0) - math.exp(-lam * a1)) / (lam * dt)
-
-
-def discount_start_of_year(t0: float, t1: float, rate: float, base_year: float) -> float:
-    """Sum of start-of-year discount factors across years in `[t0, t1)` (matches `cea.py` CE12)."""
-    s0, s1, r, b = float(t0), float(t1), float(rate), float(base_year)
-    n_full = int(math.floor(s1 - s0 + 1e-9))
-    rem = (s1 - s0) - n_full
-    tot = sum((1.0 + r) ** (-(s0 + j - b)) for j in range(n_full))
-    if rem > 1e-9:
-        tot += rem * ((1.0 + r) ** (-(s0 + n_full - b)))
-    return float(tot)
-
-
-def yll_discounted(remaining_life_years: float, rate: float) -> float:
-    """Murray (1994) continuous discounted years of life lost: `(1 - exp(-r*L))/r` (matches `cea.py` CE11)."""
-    L = max(float(remaining_life_years), 0.0)
-    r = float(rate)
-    if r <= 0.0:
-        return L
-    return (1.0 - math.exp(-r * L)) / r
-
-
-def interpolate_life_table(rows: list[tuple[float, float]], age: float) -> float:
-    """Linear interpolation of remaining life expectancy `e(x)` at `age`."""
-    if not rows:
-        return 0.0
-    a = float(age)
-    if a <= rows[0][0]:
-        return rows[0][1]
-    if a >= rows[-1][0]:
-        return rows[-1][1]
-    for (x0, y0), (x1, y1) in zip(rows, rows[1:]):
-        if x0 <= a <= x1:
-            frac = (a - x0) / max(x1 - x0, 1e-12)
-            return y0 + frac * (y1 - y0)
-    return rows[-1][1]
-
-
-# --------------------------------------------------------------------------- Price indexing & costing
-def price_factor(item: Mapping[str, Any], prices: Mapping[str, Any]) -> float:
-    """Convert an item's unit price from `price_year` to `prices.base_year`."""
-    rule = str(item.get("price_rule") or "as_published")
-    if rule == "as_published":
-        return 1.0
-    by = str(prices["base_year"])
-    py = str(item["price_year"])
-    if rule == "index":
-        idx = {str(k): float(v) for k, v in (prices.get("index") or {}).items()}
-        return idx[by] / idx[py]
-    if rule == "local_index":
-        loc = prices["local"]
-        ex = {str(k): float(v) for k, v in (loc.get("exchange_rate") or {}).items()}
-        ix = {str(k): float(v) for k, v in (loc.get("index") or {}).items()}
-        return (ex[py] * (ix[by] / ix[py])) / ex[by]
-    return 1.0
-
-
-def item_cost(
-    it: Mapping[str, Any],
-    unit_row: Mapping[str, Any],
-    options: Mapping[str, Any],
-    *,
-    pkg_name: str,
-    pkg_components: Mapping[str, list[str]],
-    cost_drivers_by_pkg: Mapping[str, Mapping[str, float]],
-    floor: bool = False,
-) -> float:
-    """Exact programme cost of one declared cost item for `(unit, package)` in base-year currency."""
-    comps = options.get("components") or {}
-    pops = options.get("populations") or {}
-    cd = comps.get(it["component"]) or {}
-    basis = str(it["basis"])
-    if basis == "per_outcome":
-        oc_name = str(it["outcome"])
-        v = float(cost_drivers_by_pkg[pkg_name][oc_name])
-        if it.get("incremental"):
-            without = set(pkg_components[pkg_name]) - {str(it["component"])}
-            base = next((n for n, cs in pkg_components.items() if set(cs) == without), None)
-            if base is None:
-                raise ValueError(f"cost item {it['id']}: missing base package without {it['component']}")
-            b = float(cost_drivers_by_pkg[base][oc_name])
-            v = max(v - b, 0.0) if floor else (v - b)
-        q = v
-    elif basis in ("per_unit", "fixed"):
-        q = 1.0
-    else:
-        pop_key = cd["eligible"] if basis in ("per_eligible", "per_reached") else it.get("population", "total")
-        q = float(unit_row[pops[pop_key]])
-        if basis == "per_reached":
-            q *= float(cd["reach_share"])
-        if basis == "per_commodity":
-            q /= float(it["people_per_commodity"])
-    return (
-        float(it["value"])
-        * price_factor(it, options.get("prices") or {})
-        * q
-        * float(it.get("share", 1.0))
-        * float(it.get("times", 1.0))
-        * float(it.get("years", 1.0))
-    )
-
-
-# --------------------------------------------------------------------------- Deterministic evaluation
 def _calibrated_value(z: float | None, scale: str | None) -> float | None:
     if z is None:
         return None
@@ -499,22 +443,10 @@ def _unit_attributes(row: Mapping[str, Any], attr_map: Mapping[str, Any]) -> dic
     return out
 
 
-def _group_sizes(res_meta: Mapping[str, Any], pops: Mapping[str, Any], row: Mapping[str, Any]) -> dict[str, float]:
-    sh = (res_meta or {}).get("age_shares") or {}
-    out: dict[str, float] = {}
-    for pm in pops.values():
-        gs = pm["age_groups"]
-        w = sum(float(sh.get(g, 1.0 / max(len(gs), 1))) for g in gs)
-        for g in gs:
-            sg = float(sh.get(g, 1.0 / max(len(gs), 1)))
-            out[g] = out.get(g, 0.0) + (sg / w * float(row[pm["column"]]) if w > 0 else 0.0)
-    return out
-
-
 def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
     """Run the frozen engine across all `(unit, strategy)` pairs at `(theta0, z0)`."""
     engine_dir = os.path.join(os.path.abspath(bundle_dir), "engine")
-    contract = _install_contract_shim(engine_dir)
+    contract, horizon_mod = _install_engine_pkg_shim(engine_dir)
     eng = load_engine(bundle_dir, state)
 
     units_csv = os.path.join(bundle_dir, "inputs", state["units_csv_rel"])
@@ -526,18 +458,26 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
     cal_attr = state.get("calibration_attribute")
     cal_scale = state.get("calibration_scale") or "linear"
     hz_cfg = state["horizon"]
-    hz = contract.Horizon(
+    hz = horizon_mod.make_horizon(
         float(hz_cfg["start"]),
         float(hz_cfg["stop"]),
         (float(hz_cfg["window"][0]), float(hz_cfg["window"][1])),
         {str(k): list(v) for k, v in (hz_cfg.get("windows") or {}).items()},
+        hz_cfg.get("delivery"),
     )
     direct_seed = int(state.get("direct_seed", 1))
     pops = state["populations"]
     attr_map = state.get("engine_attributes") or {}
     cost_outputs = state.get("cost_outputs") or {}
+    yll_info = state.get("yll_weights")
     outcomes = list(state.get("outcomes") or [])
+    if isinstance(yll_info, Mapping):
+        if BM.YLL_OUT not in outcomes:
+            outcomes.append(BM.YLL_OUT)
+        if str(yll_info.get("dalys") or "dalys") in outcomes and BM.YLD_OUT not in outcomes:
+            outcomes.append(BM.YLD_OUT)
     packages = state["packages"]
+    ba = state.get("burden_anchor") if isinstance(state.get("burden_anchor"), Mapping) else None
 
     out_by_unit: dict[str, dict[str, Any]] = {}
     for row in unit_rows:
@@ -546,18 +486,24 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
         if cal_attr and uid in z0 and z0[uid] is not None:
             attrs[cal_attr] = _calibrated_value(z0[uid], cal_scale)
         uspec = contract.UnitSpec(uid, attrs)
+        tot_pop = BM.total_unit_population(pops, row)
         y_u: dict[str, dict[str, float]] = {}
         yg_u: dict[str, dict[str, dict[str, float]]] = {}
         cost_u: dict[str, dict[str, float]] = {}
         for pname, pdict in packages.items():
             res = eng.run(theta0, uspec, contract.Package(pname, dict(pdict)), hz, direct_seed)
-            gs = _group_sizes(res.meta, pops, row)
-            tot_pop = sum(gs.values())
+            pc = dict(res.per_capita)
+            if isinstance(yll_info, Mapping):
+                pc = BM.apply_with_yll(pc, yll_info, theta0)
+            age_sh = (res.meta or {}).get("age_shares")
+            if not isinstance(age_sh, Mapping):
+                raise ValueError(f"unit {uid}, package {pname}: engine output missing meta.age_shares")
+            gs = BM.group_sizes(age_sh, pops, row)
             y_u[pname] = {}
             yg_u[pname] = {}
             for oc in outcomes:
-                if oc in res.per_capita:
-                    by_g = {str(g): float(res.per_capita[oc][g]) * float(gs.get(g, 0.0)) for g in res.per_capita[oc]}
+                if oc in pc:
+                    by_g = {str(g): float(pc[oc][g]) * float(gs.get(g, 0.0)) for g in pc[oc]}
                     yg_u[pname][oc] = by_g
                     y_u[pname][oc] = sum(by_g.values())
             cost_u[pname] = {}
@@ -565,23 +511,18 @@ def evaluate_point(bundle_dir: str, state: Mapping[str, Any]) -> dict[str, Any]:
                 drv = str(drv_raw["cost_driver"]) if isinstance(drv_raw, Mapping) and "cost_driver" in drv_raw else str(drv_raw)
                 if drv in res.cost_drivers:
                     cost_u[pname][cname] = float(res.cost_drivers[drv]) * tot_pop
-        # Apply frozen burden-anchor scaling factors (matching toolkit/analysis/burden.py:apply_anchor)
-        ba = state.get("burden_anchor")
-        if isinstance(ba, Mapping):
+        if ba is not None:
             fu = (ba.get("unit_factors") or {}).get(uid) or {}
-            cscale = ba.get("cost_scaling") or {}
             if fu:
-                for pname in list(y_u):
-                    for oc, fac in fu.items():
-                        f_val = float(fac)
-                        if oc in y_u[pname]:
-                            y_u[pname][oc] = float(y_u[pname][oc]) * f_val
-                        if oc in yg_u[pname]:
-                            yg_u[pname][oc] = {g: float(v) * f_val for g, v in yg_u[pname][oc].items()}
-                    for cname, oc_key in cscale.items():
-                        if oc_key in fu and cname in cost_u[pname]:
-                            cost_u[pname][cname] = float(cost_u[pname][cname]) * float(fu[oc_key])
+                BM.apply_unit_burden_anchor(
+                    y_u, yg_u, cost_u, fu,
+                    cost_scaling=ba.get("cost_scaling") or {},
+                    daly_comp=ba.get("daly_comp"),
+                    daly_check=ba.get("daly_check"),
+                    uid=uid,
+                )
         out_by_unit[uid] = {"y": y_u, "y_group": yg_u, "cost": cost_u, "row": row}
+    BM.apply_outcome_adjustments(out_by_unit, state.get("outcome_adjustments"), state.get("package_components") or {})
     return out_by_unit
 
 
@@ -599,27 +540,30 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
     byr = float(disc["base_year"])
     r_c = float(disc["costs"]["rate"])
     r_h = float(disc["health"]["rate"])
-    df_c = discount_uniform(t0, t1, r_c, byr)
-    df_h = discount_uniform(t0, t1, r_h, byr)
+    df_c = BM.discount_uniform(t0, t1, r_c, byr)
+    df_h = BM.discount_uniform(t0, t1, r_h, byr)
     df_start = (1.0 + r_c) ** (-(t0 - byr)) if r_c > 0.0 else 1.0
-    df_annual = discount_start_of_year(t0, t1, r_c, byr) / max(t1 - t0, 1e-12)
+    df_annual = BM.discount_start_of_year(t0, t1, r_c, byr) / max(t1 - t0, 1e-12)
 
     life_table: list[tuple[float, float]] = []
     lt_rel = state.get("life_table_rel")
     if isinstance(lt_rel, str) and lt_rel:
         lt_path = os.path.join(bundle_dir, "inputs", lt_rel)
-        if os.path.isfile(lt_path):
-            lt_cfg = (ce.get("health_measure") or {}).get("life_table")
-            lt_age_col = lt_cfg.get("age") if isinstance(lt_cfg, Mapping) else None
-            lt_rem_col = lt_cfg.get("remaining") if isinstance(lt_cfg, Mapping) else None
-            with open(lt_path, newline="", encoding="utf-8") as f:
-                rdr = csv.DictReader(f)
-                cols = list(rdr.fieldnames or [])
-                acol = lt_age_col if (lt_age_col in cols) else next((c for c in cols if "age" in c.lower()), cols[0])
-                ecol = lt_rem_col if (lt_rem_col in cols) else next((c for c in cols if c != acol), cols[1])
-                for r in rdr:
-                    life_table.append((float(r[acol]), float(r[ecol])))
-            life_table.sort(key=lambda x: x[0])
+        if not os.path.isfile(lt_path):
+            raise FileNotFoundError(f"missing bundled life_table: {lt_rel}")
+        lt_cfg = (ce.get("health_measure") or {}).get("life_table")
+        lt_age_col = lt_cfg.get("age") if isinstance(lt_cfg, Mapping) else None
+        lt_rem_col = lt_cfg.get("remaining") if isinstance(lt_cfg, Mapping) else None
+        with open(lt_path, newline="", encoding="utf-8") as f:
+            rdr = csv.DictReader(f)
+            cols = list(rdr.fieldnames or [])
+            acol = lt_age_col if (lt_age_col in cols) else "age"
+            ecol = lt_rem_col if (lt_rem_col in cols) else "remaining_years"
+            if acol not in cols or ecol not in cols:
+                raise ValueError(f"life_table missing declared columns ({acol!r}, {ecol!r}); found {cols}")
+            for r in rdr:
+                life_table.append((float(r[acol]), float(r[ecol])))
+        life_table.sort(key=lambda x: x[0])
 
     options = state["options"]
     pkg_comps = state["package_components"]
@@ -629,12 +573,15 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
     hm = ce["health_measure"]
     hkind = str(hm["kind"])
     prices_cfg = options.get("prices") or {}
+    comps_cfg = options.get("components") or {}
+    pops_cfg = options.get("populations") or {}
+    uid_col = state["uid_col"]
 
-    # Aggregate events and programme costs across all units
     evs_by_s: dict[str, dict[str, dict[str, float]]] = {s: {} for s in strategies}
     prog_by_s: dict[str, dict[str, float]] = {s: {} for s in strategies}
-    for uid, udat in out_by_unit.items():
+    for _uid, udat in out_by_unit.items():
         urow = udat["row"]
+        cost_map = udat["cost"]
         for s in strategies:
             for oc, by_g in (udat["y_group"].get(s) or {}).items():
                 slot = evs_by_s[s].setdefault(oc, {})
@@ -643,9 +590,12 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
             cs = set(pkg_comps.get(s) or ())
             for it in (options.get("cost_items") or []):
                 if str(it["component"]) in cs:
-                    cval = item_cost(
-                        it, urow, options,
-                        pkg_name=s, pkg_components=pkg_comps, cost_drivers_by_pkg=udat["cost"], floor=False,
+                    cval = BM.item_cost_raw(
+                        it, urow,
+                        components=comps_cfg, populations=pops_cfg, prices=prices_cfg,
+                        pkg_name=s, pkg_components=pkg_comps,
+                        outcome_getter=lambda _u, pk, cm=cost_map: cm[pk],
+                        floor=False, uid_col=uid_col,
                     )
                     iid = str(it["id"])
                     prog_by_s[s][iid] = prog_by_s[s].get(iid, 0.0) + float(cval)
@@ -667,7 +617,7 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
         for cc in cc_list:
             oc = str(cc["outcome"])
             n_ev = sum(float(v) for v in (evs_by_s[s].get(oc) or {}).values())
-            u_val = float(cc["value"]) * price_factor(cc, prices_cfg)
+            u_val = float(cc["value"]) * BM.price_factor(cc, prices_cfg)
             py = str(cc["payer"])
             p_tot[py] = p_tot.get(py, 0.0) + n_ev * u_val * df_c
         costs_by_payer[s] = p_tot
@@ -679,8 +629,8 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
             if cfg.get("death") is True:
                 for g, cnt in by_g.items():
                     if th.get("deaths") == "lifetime":
-                        rem_L = interpolate_life_table(life_table, float(aae[g]))
-                        hl += float(cnt) * yll_discounted(rem_L, r_h) * df_h
+                        rem_L = BM.interpolate_life_table(life_table, float(aae[g]))
+                        hl += float(cnt) * BM.yll_discounted(rem_L, r_h) * df_h
                     else:
                         hl += float(cnt) * 0.5 * (t1 - t0) * df_h
             else:
@@ -699,62 +649,33 @@ def evaluate_cea(bundle_dir: str, state: Mapping[str, Any], out_by_unit: Mapping
     return persp_res
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _verify_manifest_digests(bdir: str) -> tuple[int, list[str]]:
-    """Verify canonical in-bundle paths, symlink refusal, required files, and SHA-256 digests
-    BEFORE executing any engine code."""
-    mismatches: list[str] = []
-    n_checks = 0
-    manifest_p = os.path.join(bdir, "manifest.json")
-    if os.path.islink(manifest_p) or not os.path.isfile(manifest_p):
-        return 0, ["missing or symlinked manifest.json"]
-    manifest = json.load(open(manifest_p, encoding="utf-8"))
-    files_map = manifest.get("files") if isinstance(manifest.get("files"), Mapping) else {}
-    for req_rel in ("model_math.py", "reproduce.py", "parameters/frozen_state.json", "engine/contract.py"):
-        if req_rel not in files_map:
-            mismatches.append(f"manifest missing required entry: {req_rel}")
-    bdir_real = os.path.realpath(bdir)
-    for rel, exp_sha in sorted(files_map.items()):
-        n_checks += 1
-        rel_s = str(rel)
-        if os.path.isabs(rel_s) or ".." in rel_s.replace("\\\\", "/").split("/"):
-            mismatches.append(f"unsafe manifest path: {rel_s}")
-            continue
-        fp = os.path.join(bdir, rel_s)
-        if os.path.islink(fp):
-            mismatches.append(f"symlink refused: {rel_s}")
-            continue
-        if not os.path.isfile(fp):
-            mismatches.append(f"missing file: {rel_s}")
-            continue
-        if not os.path.realpath(fp).startswith(bdir_real + os.sep):
-            mismatches.append(f"path escapes bundle root: {rel_s}")
-            continue
-        if _sha256_file(fp) != exp_sha:
-            mismatches.append(f"sha256 mismatch: {rel_s}")
-    return n_checks, mismatches
-
-
 def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) -> dict[str, Any]:
-    """Verify manifest SHA-256 digests BEFORE loading/running engine code, then check numerical parity."""
+    """Verify manifest SHA-256 digests BEFORE running engine code, then verify numerical parity."""
     bdir = os.path.abspath(bundle_dir)
-    n_checks, mismatches = _verify_manifest_digests(bdir)
+    n_digest, mismatches = BM.verify_manifest_digests(bdir)
     if mismatches:
-        return {"ok": False, "n_checks": n_checks, "mismatches": mismatches, "computed_cea": {}}
+        return {
+            "ok": False, "status": "failed_digests",
+            "n_checks": n_digest, "n_digest_checks": n_digest, "n_numeric_checks": 0,
+            "mismatches": mismatches, "computed_cea": {},
+        }
 
-    state = json.load(open(os.path.join(bdir, "parameters", "frozen_state.json"), encoding="utf-8"))
+    with open(os.path.join(bdir, "parameters", "frozen_state.json"), encoding="utf-8") as f:
+        state = json.load(f)
+
+    if str(state.get("evaluation") or "direct") == "emulator":
+        return {
+            "ok": True, "status": "skipped_emulator",
+            "n_checks": n_digest, "n_digest_checks": n_digest, "n_numeric_checks": 0,
+            "mismatches": [], "computed_cea": {},
+        }
+
     out_u = evaluate_point(bdir, state)
+    n_numeric = 0
 
     def _close(label: str, got: float, exp: float) -> None:
-        nonlocal n_checks
-        n_checks += 1
+        nonlocal n_numeric
+        n_numeric += 1
         if not math.isfinite(got) or abs(got - exp) > max(atol, rtol * max(abs(exp), 1.0)):
             mismatches.append(f"{label}: computed {got:.6g} != expected {exp:.6g}")
 
@@ -766,15 +687,22 @@ def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) ->
                 _close(f"cea.{p}.{s}.cost", computed_cea[p][s]["cost"], float(vals["cost"]))
                 _close(f"cea.{p}.{s}.health", computed_cea[p][s]["health"], float(vals["health"]))
 
-    if state.get("expected_point_comparator") and not state.get("burden_anchored"):
+    if state.get("expected_point_comparator"):
         comp = str(state.get("comparator") or "none")
         for oc, exp_v in state["expected_point_comparator"].items():
             got_v = sum(float(u["y"][comp][oc]) for u in out_u.values() if comp in u["y"] and oc in u["y"][comp])
             _close(f"point.comparator.{oc}", got_v, float(exp_v))
 
+    if n_numeric == 0:
+        mismatches.append("no numeric parity targets found in frozen_state.json (expected_cea / expected_point_comparator)")
+
+    ok = len(mismatches) == 0
     return {
-        "ok": len(mismatches) == 0,
-        "n_checks": n_checks,
+        "ok": ok,
+        "status": "passed" if ok else "failed_numeric",
+        "n_checks": n_digest + n_numeric,
+        "n_digest_checks": n_digest,
+        "n_numeric_checks": n_numeric,
         "mismatches": mismatches,
         "computed_cea": computed_cea,
     }
@@ -782,9 +710,12 @@ def verify_bundle(bundle_dir: str, *, rtol: float = 1e-4, atol: float = 1e-6) ->
 
 
 def _reproduce_source() -> str:
-    """Standalone CLI for verifying the exported `model_bundle/` with `PYTHONPATH=""`.
-    Verifies manifest paths & SHA-256 digests BEFORE importing `model_math.py` or engine code."""
-    return '''#!/usr/bin/env python3
+    """Standalone CLI for verifying `model_bundle/` with `PYTHONPATH=""`.
+
+    Verifies `manifest.json` paths & SHA-256 digests BEFORE importing `bundle_math.py`, `model_math.py`,
+    or any engine code, and supports `--json-out` so stray engine stdout cannot corrupt JSON results.
+    """
+    return f'''#!/usr/bin/env python3
 """Offline standalone verification CLI for `model_bundle/`.
 
 Run completely offline with zero external harness dependencies:
@@ -800,6 +731,7 @@ import os
 import sys
 
 BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
+_JSON_MARKER = {_JSON_MARKER!r}
 
 
 def _sha256_file(path: str) -> str:
@@ -811,36 +743,37 @@ def _sha256_file(path: str) -> str:
 
 
 def _pre_import_verify(bdir: str) -> tuple[int, list[str]]:
-    """Fail closed on any missing, symlinked, escaping, or tampered bundle file BEFORE importing code."""
+    """Fail closed on any missing, symlinked, escaping, or tampered file BEFORE importing any bundle code."""
     mismatches: list[str] = []
     n_checks = 0
     manifest_p = os.path.join(bdir, "manifest.json")
     if os.path.islink(manifest_p) or not os.path.isfile(manifest_p):
         return 0, ["missing or symlinked manifest.json"]
-    manifest = json.load(open(manifest_p, encoding="utf-8"))
-    files_map = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
-    for req_rel in ("model_math.py", "reproduce.py", "parameters/frozen_state.json", "engine/contract.py"):
+    with open(manifest_p, encoding="utf-8") as f:
+        manifest = json.load(f)
+    files_map = manifest.get("files") if isinstance(manifest.get("files"), dict) else {{}}
+    for req_rel in ("bundle_math.py", "model_math.py", "reproduce.py", "parameters/frozen_state.json", "engine/contract.py"):
         if req_rel not in files_map:
-            mismatches.append(f"manifest missing required entry: {req_rel}")
+            mismatches.append(f"manifest missing required entry: {{req_rel}}")
     bdir_real = os.path.realpath(bdir)
     for rel, exp_sha in sorted(files_map.items()):
         n_checks += 1
         rel_s = str(rel)
         if os.path.isabs(rel_s) or ".." in rel_s.replace("\\\\", "/").split("/"):
-            mismatches.append(f"unsafe manifest path: {rel_s}")
+            mismatches.append(f"unsafe manifest path: {{rel_s}}")
             continue
         fp = os.path.join(bdir, rel_s)
         if os.path.islink(fp):
-            mismatches.append(f"symlink refused: {rel_s}")
+            mismatches.append(f"symlink refused: {{rel_s}}")
             continue
         if not os.path.isfile(fp):
-            mismatches.append(f"missing file: {rel_s}")
+            mismatches.append(f"missing file: {{rel_s}}")
             continue
         if not os.path.realpath(fp).startswith(bdir_real + os.sep):
-            mismatches.append(f"path escapes bundle root: {rel_s}")
+            mismatches.append(f"path escapes bundle root: {{rel_s}}")
             continue
         if _sha256_file(fp) != exp_sha:
-            mismatches.append(f"sha256 mismatch: {rel_s}")
+            mismatches.append(f"sha256 mismatch: {{rel_s}}")
     return n_checks, mismatches
 
 
@@ -848,25 +781,37 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify standalone model bundle offline.")
     ap.add_argument("--verify", action="store_true", help="Verify manifest digests and numerical parity")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    ap.add_argument("--json-out", default="", help="Optional path to write JSON payload cleanly")
     ap.add_argument("--rtol", type=float, default=1e-4, help="Relative numerical tolerance")
     args = ap.parse_args(argv)
 
     n_pre, pre_bad = _pre_import_verify(BUNDLE_DIR)
     if pre_bad:
-        res = {"ok": False, "n_checks": n_pre, "mismatches": pre_bad, "computed_cea": {}}
+        res = {{
+            "ok": False, "status": "failed_digests",
+            "n_checks": n_pre, "n_digest_checks": n_pre, "n_numeric_checks": 0,
+            "mismatches": pre_bad, "computed_cea": {{}},
+        }}
     else:
         if BUNDLE_DIR not in sys.path:
             sys.path.insert(0, BUNDLE_DIR)
         import model_math  # noqa: PLC0415
         res = model_math.verify_bundle(BUNDLE_DIR, rtol=args.rtol)
 
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2, default=str)
     if args.json:
-        print(json.dumps(res, indent=2, default=str))
+        print(_JSON_MARKER + json.dumps(res, default=str))
     else:
         status = "PASS" if res["ok"] else "FAIL"
-        print(f"[reproduce] {status}: {res['n_checks']} check(s), {len(res['mismatches'])} mismatch(es)")
+        print(
+            f"[reproduce] {{status}} ({{res.get('status', '')}}): "
+            f"{{res.get('n_digest_checks', 0)}} digest + {{res.get('n_numeric_checks', 0)}} numeric check(s), "
+            f"{{len(res['mismatches'])}} mismatch(es)"
+        )
         for m in res["mismatches"]:
-            print(f"  - {m}")
+            print(f"  - {{m}}")
     return 0 if res["ok"] else 1
 
 
@@ -875,7 +820,7 @@ if __name__ == "__main__":
 '''
 
 
-def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
+def export_run(run_dir: str, *, verify: bool = False, record_verification: bool = False) -> dict[str, Any]:
     """Export a completed `run_dir` into `<run_dir>/model_bundle/` and optionally self-verify isolated."""
     sio = _sio()
     man_bytes, _ = sio.read_nofollow(run_dir, "analysis/manifest.json")
@@ -885,6 +830,8 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
     source_manifest_sha = _sha256_bytes(man_bytes)
 
     from toolkit.spec import schema
+    from toolkit.analysis import burden as BV
+    from toolkit.analysis import outcome_adjust as OA
     spec = schema.load(os.path.join(run_dir, "decision_spec.yaml"))
     spec_raw = spec.raw
 
@@ -901,7 +848,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
 
     eng_files, eng_meta = _resolve_engine_files(run_dir, spec, eng_art)
 
-    # Resolve exact frozen theta0 and z0
+    # Resolve exact frozen theta0 (including spec values, external posterior_point, joint.best, and cal theta)
     theta0: dict[str, float] = {}
     for p in (eng_art.get("parameters") or []):
         if isinstance(p, dict) and p.get("name") is not None and p.get("value") is not None:
@@ -909,6 +856,12 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
     for nm, sv in (eng_art.get("spec_values") or {}).items():
         if isinstance(sv, dict) and sv.get("value") is not None:
             theta0[str(nm)] = float(sv["value"])
+    for nm, val in ((manifest.get("engine") or {}).get("posterior_point") or {}).items():
+        if val is not None:
+            theta0[str(nm)] = float(val)
+    for nm, val in ((cal_art.get("joint") or {}).get("best") or {}).items():
+        if val is not None:
+            theta0[str(nm)] = float(val)
     for nm, val in (cal_art.get("theta") or {}).items():
         if val is not None:
             theta0[str(nm)] = float(val)
@@ -921,7 +874,8 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
     cal_cfg = spec_raw.get("calibration") or {}
     du = spec_raw["decision_units"]
     hz = spec_raw["horizon"]
-    obj_h = (spec_raw.get("objective") or {}).get("horizon") or [hz["start"], hz["stop"]]
+    obj_cfg = spec_raw.get("objective") or {}
+    obj_h = obj_cfg.get("horizon") or [hz["start"], hz["stop"]]
     ce_cfg = spec_raw.get("cost_effectiveness")
     if isinstance(ce_cfg, dict) and isinstance(ce_cfg.get("time_horizon"), dict):
         win = [float(ce_cfg["time_horizon"]["start"]), float(ce_cfg["time_horizon"]["stop"])]
@@ -942,12 +896,17 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
                     if isinstance(r, dict) and r.get("cost") is not None and r.get("health") is not None
                 }
 
+    csv_entries = _collect_input_csv_entries(run_dir, spec_raw)
+    raw_units_csv = str(du["csv"]).strip()
+    units_csv_rel = csv_entries[raw_units_csv][1] if raw_units_csv in csv_entries else os.path.normpath(raw_units_csv).replace(os.sep, "/")
+
     lt_rel = None
     if isinstance(ce_cfg, dict):
         lt_raw = (ce_cfg.get("health_measure") or {}).get("life_table")
         lt_s = lt_raw.get("csv") if isinstance(lt_raw, dict) else (lt_raw if isinstance(lt_raw, str) else None)
         if isinstance(lt_s, str) and lt_s.strip():
-            lt_rel = os.path.normpath(lt_s).replace(os.sep, "/")
+            lt_key = lt_s.strip()
+            lt_rel = csv_entries[lt_key][1] if lt_key in csv_entries else os.path.normpath(lt_key).replace(os.sep, "/")
 
     cal_scale = cal_cfg.get("scale")
     if cal_scale not in ("log", "linear"):
@@ -963,13 +922,23 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
                 norm_cost_outs[str(cname)] = str(drv_raw["cost_driver"])
             elif isinstance(drv_raw, str) and drv_raw.strip():
                 norm_cost_outs[str(cname)] = drv_raw.strip()
+
     hz_windows: dict[str, list[float]] = {}
+    hz_delivery = None
     try:
-        sp_hz = spec.horizon()
+        bw = BV.model_window(spec)
+        sp_hz = spec.horizon({BV.WINDOW: bw["window"]} if bw else None)
         win = [float(sp_hz.window[0]), float(sp_hz.window[1])]
         hz_windows = {str(k): [float(v[0]), float(v[1])] for k, v in (sp_hz.windows or {}).items()}
+        d_raw = getattr(sp_hz, "delivery", None)
+        if d_raw is not None:
+            hz_delivery = [float(d_raw[0]), float(d_raw[1])]
     except Exception:  # noqa: BLE001
         hz_windows = {}
+        if isinstance(obj_cfg.get("delivery"), (list, tuple)) and len(obj_cfg["delivery"]) == 2:
+            hz_delivery = [float(obj_cfg["delivery"][0]), float(obj_cfg["delivery"][1])]
+
+    yll_info = BV.yll_weights(spec)
     burden_art_full = _read_yaml_rel(run_dir, "analysis/burden_anchor.yaml") or {}
     burden_art = burden_art_full.get("data") if isinstance(burden_art_full.get("data"), dict) else burden_art_full
     burden_anchored = bool(isinstance(burden_art, Mapping) and (burden_art.get("rows") or burden_art.get("anchored")))
@@ -981,6 +950,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             u_rows = []
         uid_k = str(du["id"])
+        anchored_outcomes: set[str] = set()
         for br in (burden_art.get("rows") or []):
             if not isinstance(br, Mapping):
                 continue
@@ -988,6 +958,7 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
             fac = br.get("factor")
             if not oc or not isinstance(fac, (int, float)) or isinstance(fac, bool):
                 continue
+            anchored_outcomes.add(oc)
             gcol = str(br.get("group_by") or "")
             gval = str(br.get("group") or "*")
             for ur in u_rows:
@@ -996,18 +967,38 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
                     continue
                 if gval == "*" or str(ur.get(gcol, "")) == gval:
                     unit_factors.setdefault(uid_s, {})[oc] = float(fac)
+        daly_comp, daly_check = None, None
+        try:
+            bcfg = BV.section(spec_raw)
+            if isinstance(bcfg, Mapping):
+                daly_comp, _ = BV._daly_composition(spec.outcomes(), bcfg, anchored_outcomes)
+                daly_check, _ = BV._daly_check(spec.outcomes(), bcfg, anchored_outcomes)
+        except Exception:  # noqa: BLE001
+            daly_comp, daly_check = None, None
         if unit_factors:
             burden_anchor_payload = {
                 "unit_factors": unit_factors,
                 "cost_scaling": dict(burden_art.get("cost_scaling") or {}),
+                "daly_comp": daly_comp,
+                "daly_check": daly_check,
             }
+
     exp_pt_comp = None
     if isinstance(pt_art, dict):
         exp_pt_comp = pt_art.get("comparator_total") or pt_art.get("comparator")
     direct_seed = int(((spec_raw.get("analysis") or {}).get("direct") or {}).get("seed", 1))
+    exp_kinds = list(((manifest.get("expected") or {}).get("kinds")) or [])
+    evaluation_mode = "emulator" if "emulator" in exp_kinds else "direct"
+
+    alloc_pops: dict[str, Any] = {}
+    try:
+        alloc_pops = dict((spec.alloc_spec().get("units") or {}).get("populations") or {})
+    except Exception:  # noqa: BLE001
+        alloc_pops = dict((spec_raw.get("options") or {}).get("populations") or {})
 
     frozen_state: dict[str, Any] = {
         "schema": "model_bundle_state/1",
+        "evaluation": evaluation_mode,
         "engine": eng_meta,
         "theta0": theta0,
         "z0": z0,
@@ -1015,19 +1006,24 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         "calibration_method": cal_art.get("method") or cal_cfg.get("method") or "none",
         "calibration_attribute": cal_cfg.get("attribute"),
         "calibration_scale": cal_scale,
-        "units_csv_rel": os.path.normpath(str(du["csv"])).replace(os.sep, "/"),
+        "units_csv_rel": units_csv_rel,
         "uid_col": str(du["id"]),
         "populations": du["populations"],
         "engine_attributes": du.get("engine_attributes") or {},
-        "horizon": {"start": float(hz["start"]), "stop": float(hz["stop"]), "window": win, "windows": hz_windows},
+        "horizon": {
+            "start": float(hz["start"]), "stop": float(hz["stop"]),
+            "window": win, "windows": hz_windows, "delivery": hz_delivery,
+        },
         "packages": packages_eng,
         "package_components": package_components,
         "cost_outputs": norm_cost_outs,
         "outcomes": list(spec.outcomes()),
+        "yll_weights": yll_info,
+        "outcome_adjustments": OA.config(spec_raw) or None,
         "comparator": str((spec_raw.get("comparator") or {}).get("package") or "none"),
         "options": {
             "components": (spec_raw.get("options") or {}).get("components") or {},
-            "populations": (spec_raw.get("options") or {}).get("populations") or {},
+            "populations": alloc_pops,
             "prices": (spec_raw.get("options") or {}).get("prices") or {},
             "cost_items": (spec_raw.get("options") or {}).get("cost_items") or [],
         },
@@ -1043,8 +1039,6 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         ),
     }
 
-    # Remove any prior files under model_bundle/ via safe_io (refusing symlinks) so stale engine/input files
-    # never survive rebuilds, without calling unreviewed shutil.rmtree.
     def _purge_files_nofollow(rel_dir: str) -> None:
         try:
             names = sio.listdir_nofollow(run_dir, rel_dir)
@@ -1073,34 +1067,49 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         sio.write_nofollow(run_dir, f"{BUNDLE_DIR_REL}/{norm}", data, atomic=True)
         written[norm] = _sha256_bytes(data)
 
-    # 1. Engine files + standalone read-only copy of contract.py
+    # 1. Engine files + verbatim contract.py + horizon.py + shared bundle_math.py
     from toolkit.engines import contract as _contract_mod
+    from toolkit.engines import horizon as _horizon_mod
+    from toolkit.analysis import bundle_math as _bm_mod
     with open(os.path.abspath(inspect.getfile(_contract_mod)), "rb") as f:
         _put("engine/contract.py", f.read())
+    with open(os.path.abspath(inspect.getfile(_horizon_mod)), "rb") as f:
+        _put("engine/horizon.py", f.read())
+    with open(os.path.abspath(inspect.getfile(_bm_mod)), "rb") as f:
+        _put("bundle_math.py", f.read())
     for fname, fbytes in sorted(eng_files.items()):
         _put(f"engine/{fname}", fbytes)
 
-    # 2. Frozen spec, optional dossier, and cited input CSVs
+    # 2. Frozen spec, optional dossier, and cited input CSVs (contained strictly inside inputs/)
     spec_bytes, _ = sio.read_nofollow(run_dir, "decision_spec.yaml")
     _put("inputs/decision_spec.yaml", spec_bytes)
     if os.path.isfile(os.path.join(run_dir, "evidence_dossier.yaml")):
         dos_bytes, _ = sio.read_nofollow(run_dir, "evidence_dossier.yaml")
         _put("inputs/evidence_dossier.yaml", dos_bytes)
-    for csv_rel in _collect_input_csvs(spec_raw):
-        if os.path.isfile(os.path.join(run_dir, csv_rel)):
-            cbytes, _ = sio.read_nofollow(run_dir, csv_rel)
-            _put(f"inputs/{csv_rel}", cbytes)
+    seen_dest: set[str] = set()
+    for raw_k, (abs_src, dest_rel) in csv_entries.items():
+        if dest_rel in seen_dest:
+            continue
+        seen_dest.add(dest_rel)
+        if os.path.isabs(raw_k):
+            with open(abs_src, "rb") as f:
+                cbytes = f.read()
+        else:
+            cbytes, _ = sio.read_nofollow(run_dir, dest_rel)
+        _put(f"inputs/{dest_rel}", cbytes)
 
-    # 3. Frozen state, standalone model_math.py, and reproduce.py
+    # 3. Frozen state, thin standalone model_math.py, and reproduce.py
     _put("parameters/frozen_state.json", json.dumps(frozen_state, indent=2, sort_keys=True, default=str).encode("utf-8"))
     _put("model_math.py", _model_math_source(str(eng_meta.get("module") or "engine")).encode("utf-8"))
     _put("reproduce.py", _reproduce_source().encode("utf-8"))
 
     # 4. Content-addressed bundle manifest
-    bundle_manifest = {
+    bundle_manifest: dict[str, Any] = {
         "schema": "model_bundle_manifest/1",
         "producer": PRODUCER,
         "source_analysis_manifest_sha256": source_manifest_sha,
+        "evaluation": evaluation_mode,
+        "verification": {"status": "unverified", "n_digest_checks": 0, "n_numeric_checks": 0, "mismatches": []},
         "files": dict(sorted(written.items())),
     }
     sio.write_nofollow(
@@ -1115,41 +1124,80 @@ def export_run(run_dir: str, *, verify: bool = False) -> dict[str, Any]:
         "n_files": len(written) + 1,
         "source_analysis_manifest_sha256": source_manifest_sha,
     }
-    if verify:
+    if verify or record_verification:
         v = verify_isolated(out["bundle_dir"])
         out["verified"] = v
-        if not v.get("ok"):
+        bundle_manifest["verification"] = {
+            "status": str(v.get("status") or ("passed" if v.get("ok") else "failed")),
+            "ok": bool(v.get("ok")),
+            "n_digest_checks": int(v.get("n_digest_checks") or 0),
+            "n_numeric_checks": int(v.get("n_numeric_checks") or 0),
+            "mismatches": list(v.get("mismatches") or []),
+        }
+        sio.write_nofollow(
+            run_dir,
+            f"{BUNDLE_DIR_REL}/manifest.json",
+            json.dumps(bundle_manifest, indent=2, sort_keys=True).encode("utf-8"),
+            atomic=True,
+        )
+        if verify and not v.get("ok"):
             raise RuntimeError(f"export_bundle: isolated verification failed: {v}")
     return out
 
 
 def verify_isolated(bundle_dir: str, *, timeout_s: int = 60) -> dict[str, Any]:
-    """Run `reproduce.py --verify --json` in a subprocess with `PYTHONPATH=""` (zero harness access)."""
+    """Run `reproduce.py --verify --json-out` in a subprocess with `PYTHONPATH=""` (zero harness access)."""
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "PYTHONPATH": "",
         "PYTHONNOUSERSITE": "1",
     }
-    proc = subprocess.run(
-        [sys.executable, "reproduce.py", "--verify", "--json"],
-        cwd=os.path.abspath(bundle_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    if proc.returncode != 0:
+    with tempfile.TemporaryDirectory(prefix="ma-bundle-verify-") as tmpd:
+        out_json = os.path.join(tmpd, "verify.json")
         try:
-            payload = json.loads(proc.stdout)
-        except ValueError:
-            payload = {"ok": False, "returncode": proc.returncode, "stderr": proc.stderr[-500:], "stdout": proc.stdout[-500:]}
-        payload.setdefault("ok", False)
-        return payload
-    return json.loads(proc.stdout)
+            proc = subprocess.run(
+                [sys.executable, "reproduce.py", "--verify", "--json", "--json-out", out_json],
+                cwd=os.path.abspath(bundle_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False, "status": "timeout",
+                "n_checks": 0, "n_digest_checks": 0, "n_numeric_checks": 0,
+                "mismatches": [f"reproduce.py timed out after {timeout_s}s"],
+            }
+        if os.path.isfile(out_json):
+            try:
+                with open(out_json, encoding="utf-8") as f:
+                    payload = json.load(f)
+                if proc.returncode != 0:
+                    payload.setdefault("ok", False)
+                return payload
+            except ValueError:
+                pass
+        for ln in reversed((proc.stdout or "").splitlines()):
+            if ln.startswith(_JSON_MARKER):
+                try:
+                    payload = json.loads(ln[len(_JSON_MARKER):])
+                    if proc.returncode != 0:
+                        payload.setdefault("ok", False)
+                    return payload
+                except ValueError:
+                    break
+        return {
+            "ok": False, "status": "subprocess_error",
+            "returncode": proc.returncode,
+            "n_checks": 0, "n_digest_checks": 0, "n_numeric_checks": 0,
+            "mismatches": [f"reproduce.py rc={proc.returncode}"],
+            "stderr": (proc.stderr or "")[-500:],
+            "stdout": (proc.stdout or "")[-500:],
+        }
 
 
 def _self_test() -> int:
-    import tempfile
     from toolkit.analysis import run as ARUN
     from toolkit.spec import cea as CEASPEC
 
@@ -1178,8 +1226,10 @@ def _self_test() -> int:
         ARUN.run(td, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
         exp = export_run(td, verify=True)
         v = exp["verified"]
-        ok(v["ok"] and v["n_checks"] >= 10 and not v["mismatches"],
-           f"EB1 standalone CEA bundle exports & passes isolated PYTHONPATH='' verification ({v['n_checks']} checks)")
+        man = json.load(open(os.path.join(exp["bundle_dir"], "manifest.json"), encoding="utf-8"))
+        ok(v["ok"] and v["n_numeric_checks"] >= 4 and not v["mismatches"]
+           and man["verification"]["status"] == "passed",
+           f"EB1 standalone CEA bundle exports & passes isolated PYTHONPATH='' verification ({v['n_digest_checks']}+{v['n_numeric_checks']} checks)")
 
         # EB2: tampering a single byte in frozen_state.json causes isolated verify to fail closed
         fs_p = os.path.join(exp["bundle_dir"], "parameters", "frozen_state.json")
@@ -1236,7 +1286,7 @@ def _self_test() -> int:
            and os.path.isfile(os.path.join(exp4["bundle_dir"], "inputs", "cal.csv")),
            f"EB4 calibrated multi-unit bundle exports z0 + cal.csv & verifies offline ({v4['n_checks']} checks)")
 
-        # EB5: tamper detection runs BEFORE importing model_math.py / engine code, and re-export purges stale files
+        # EB5: tamper detection runs BEFORE importing model_math.py / bundle_math.py, and re-export purges stale files
         marker_p = os.path.join(td4, "tamper_import_marker.txt")
         mm_p = os.path.join(exp4["bundle_dir"], "model_math.py")
         orig_mm = open(mm_p, encoding="utf-8").read()
@@ -1251,7 +1301,7 @@ def _self_test() -> int:
            and not os.path.exists(marker_p) and not os.path.exists(stale_p),
            f"EB5 tamper fails BEFORE importing model_math.py and re-export removes stale files ({v5.get('mismatches')})")
 
-    # EB6: analysis.cost_outputs dict mapping ({treated: {cost_driver: ...}}) + direct_seed verify offline
+    # EB6: analysis.cost_outputs dict mapping + direct_seed verify offline
     with tempfile.TemporaryDirectory() as td6:
         raw6 = CEASPEC.toy_cea_spec(td6, standalone=True)
         raw6["analysis"]["cost_outputs"] = {"treated": {"cost_driver": "a_doses"}}
@@ -1264,7 +1314,7 @@ def _self_test() -> int:
         ok(exp6["verified"]["ok"] and st6["cost_outputs"] == {"treated": "a_doses"} and st6["direct_seed"] == 7,
            f"EB6 cost_outputs mapping & direct_seed verify cleanly offline ({exp6['verified']['n_checks']} checks)")
 
-    # EB7: lifetime-YLL CEA (`deaths: lifetime` + `life_table` at r=3%) matches `cea.py` exactly (no ln(1+r) drift)
+    # EB7: lifetime-YLL CEA (`deaths: lifetime` + `life_table` at r=3%) matches `cea.py` exactly
     with tempfile.TemporaryDirectory() as td7:
         raw7 = CEASPEC.toy_cea_spec(td7, standalone=True)
         with open(os.path.join(td7, "life_table.csv"), "w", encoding="utf-8") as f:
@@ -1294,15 +1344,31 @@ def _self_test() -> int:
         ok(exp7["verified"]["ok"] and not exp7["verified"]["mismatches"],
            f"EB7 lifetime-YLL CEA bundle verifies to cea.py precision ({exp7['verified']['n_checks']} checks)")
 
-    # EB8: built engine defining convenience run() with partial meta.age_shares obeys BE14 authoritative age_shares
+    # Helper for synthetic built-engine bundle tests (EB8..EB10)
+    def _stage_built_bundle(bdir: str, eng_py: str, u_csv: str, state: dict) -> None:
+        for sub in ("engine", "inputs", "parameters"):
+            os.makedirs(os.path.join(bdir, sub), exist_ok=True)
+        for src_rel, dst_rel in (
+            ("toolkit/engines/contract.py", "engine/contract.py"),
+            ("toolkit/engines/horizon.py", "engine/horizon.py"),
+            ("toolkit/analysis/bundle_math.py", "bundle_math.py"),
+        ):
+            open(os.path.join(bdir, dst_rel), "wb").write(open(os.path.join(ROOT, src_rel), "rb").read())
+        open(os.path.join(bdir, "engine", "engine.py"), "w", encoding="utf-8").write(eng_py)
+        open(os.path.join(bdir, "inputs", "u.csv"), "w", encoding="utf-8").write(u_csv)
+        open(os.path.join(bdir, "parameters", "frozen_state.json"), "w", encoding="utf-8").write(json.dumps(state))
+        open(os.path.join(bdir, "model_math.py"), "w", encoding="utf-8").write(_model_math_source("engine"))
+        open(os.path.join(bdir, "reproduce.py"), "w", encoding="utf-8").write(_reproduce_source())
+        rels = (
+            "bundle_math.py", "engine/contract.py", "engine/horizon.py", "engine/engine.py",
+            "inputs/u.csv", "parameters/frozen_state.json", "model_math.py", "reproduce.py",
+        )
+        files = {rel: _sha256_bytes(open(os.path.join(bdir, rel), "rb").read()) for rel in rels}
+        open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8").write(json.dumps({"files": files}))
+
     with tempfile.TemporaryDirectory() as td8:
-        os.makedirs(os.path.join(td8, "engine"), exist_ok=True)
-        os.makedirs(os.path.join(td8, "inputs"), exist_ok=True)
-        os.makedirs(os.path.join(td8, "parameters"), exist_ok=True)
-        from toolkit.engines import contract as _c_mod
-        with open(os.path.abspath(inspect.getfile(_c_mod)), "rb") as f:
-            open(os.path.join(td8, "engine", "contract.py"), "wb").write(f.read())
-        eng_py = (
+        # EB8: built engine with convenience run(), stray print(), and partial age_shares obeys BE14 parity
+        eng8 = (
             "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
             "class Model:\n"
             "    def describe(self):\n"
@@ -1312,82 +1378,88 @@ def _self_test() -> int:
             "    def parameters(self):\n"
             "        return [ParamSpec(name='r', value=0.1, kind='fixed', units='1')]\n"
             "    def evaluate(self, params, unit, package, horizon):\n"
+            "        print('stray engine log line')\n"
             "        return Outcomes(per_capita={'cases': {'g0': 0.3, 'g1': 0.6, 'g2': 0.9}},\n"
             "            windows={}, cost_drivers={}, meta={'age_shares': {'g0': 0.9, 'g2': 0.1}})\n"
             "    def run(self, params, unit, package, horizon, seed=0):\n"
             "        return self.evaluate(params, unit, package, horizon)\n"
         )
-        open(os.path.join(td8, "engine", "engine.py"), "w", encoding="utf-8").write(eng_py)
-        open(os.path.join(td8, "inputs", "u.csv"), "w", encoding="utf-8").write("id,pop\nu1,300\n")
         st8 = {
-            "schema": "model_bundle_state/1",
+            "schema": "model_bundle_state/1", "evaluation": "direct",
             "engine": {"kind": "built", "build_kind": "closed_form", "module": "engine", "class_name": "Model", "config": {}},
             "theta0": {"r": 0.1}, "z0": {}, "direct_seed": 1,
             "calibration_method": "none", "calibration_attribute": None, "calibration_scale": "linear",
             "units_csv_rel": "u.csv", "uid_col": "id",
             "populations": {"all": {"age_groups": ["g0", "g1", "g2"], "column": "pop"}},
             "engine_attributes": {},
-            "horizon": {"start": 2025.0, "stop": 2026.0, "window": [2025.0, 2026.0], "windows": {}},
+            "horizon": {"start": 2025.0, "stop": 2026.0, "window": [2025.0, 2026.0], "windows": {}, "delivery": None},
             "packages": {"none": {}}, "package_components": {"none": []},
             "cost_outputs": {}, "outcomes": ["cases"], "comparator": "none",
             "options": {"components": {}, "populations": {"total": "pop"}, "prices": {}, "cost_items": []},
             "cost_effectiveness": None, "life_table_rel": None, "expected_cea": None,
             "expected_point_comparator": {"cases": 180.0}, "burden_anchored": False,
         }
-        open(os.path.join(td8, "parameters", "frozen_state.json"), "w", encoding="utf-8").write(json.dumps(st8))
-        open(os.path.join(td8, "model_math.py"), "w", encoding="utf-8").write(_model_math_source("engine"))
-        open(os.path.join(td8, "reproduce.py"), "w", encoding="utf-8").write(_reproduce_source())
-        files8 = {}
-        for rel in ("engine/contract.py", "engine/engine.py", "inputs/u.csv", "parameters/frozen_state.json",
-                    "model_math.py", "reproduce.py"):
-            files8[rel] = _sha256_bytes(open(os.path.join(td8, rel), "rb").read())
-        open(os.path.join(td8, "manifest.json"), "w", encoding="utf-8").write(json.dumps({"files": files8}))
+        _stage_built_bundle(td8, eng8, "id,pop\nu1,300\n", st8)
         v8 = verify_isolated(td8)
-        ok(v8["ok"] and not v8["mismatches"],
-           f"EB8 built engine with convenience run() & partial age_shares obeys BE14 parity ({v8.get('mismatches')})")
+        ok(v8["ok"] and v8["n_numeric_checks"] == 1 and not v8["mismatches"],
+           f"EB8 built engine with stray stdout & partial age_shares obeys BE14 parity ({v8.get('mismatches')})")
 
-        # EB9: burden_anchor per-unit factors + complete model meta.age_shares verify offline to zero mismatches
-        td9 = os.path.join(td, "eb9_bundle")
-        for sub in ("engine", "inputs", "parameters"):
-            os.makedirs(os.path.join(td9, sub), exist_ok=True)
-        open(os.path.join(td9, "engine", "contract.py"), "wb").write(
-            open(os.path.join(ROOT, "toolkit", "engines", "contract.py"), "rb").read()
-        )
-        eng9_py = (
+        # EB9: burden_anchored=True ACTUALLY verifies expected_point_comparator + YLL/YLD DALY recomposition
+        td9 = os.path.join(td8, "eb9")
+        eng9 = (
             "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
             "class Model:\n"
             "    def describe(self):\n"
             "        return EngineCard(name='built:eb9', version='0.1', mechanisms=['t'],\n"
-            "            components={'c': [0, 1]}, unit_attributes={}, outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []},\n"
+            "            components={'c': [0, 1]}, unit_attributes={}, outputs={'per_capita': ['cases', 'deaths', 'dalys'], 'windows': [], 'cost_drivers': []},\n"
             "            age_groups=['g0', 'g1'], valid_ranges={})\n"
             "    def parameters(self):\n"
             "        return [ParamSpec('r', 0.1, 'fixed', '1', 0.0, 1.0, 't')]\n"
             "    def evaluate(self, params, unit, package, horizon):\n"
-            "        return Outcomes(per_capita={'cases': {'g0': 1.0, 'g1': 0.1}}, windows={}, cost_drivers={},\n"
-            "                        meta={'age_shares': {'g0': 0.1, 'g1': 0.9}})\n"
+            "        return Outcomes(\n"
+            "            per_capita={'cases': {'g0': 1.0, 'g1': 0.1}, 'deaths': {'g0': 0.01, 'g1': 0.002}, 'dalys': {'g0': 0.6, 'g1': 0.08}},\n"
+            "            windows={}, cost_drivers={}, meta={'age_shares': {'g0': 0.1, 'g1': 0.9}},\n"
+            "        )\n"
         )
-        open(os.path.join(td9, "engine", "engine.py"), "w", encoding="utf-8").write(eng9_py)
-        open(os.path.join(td9, "inputs", "u.csv"), "w", encoding="utf-8").write("id,pop\nu1,1000\n")
-        # Raw cases = 1000 * (0.1*1.0 + 0.9*0.1) = 190.0; burden_anchor factor 0.8 -> 152.0
+        # g0 pop=100, g1 pop=900:
+        # raw cases = 100*1.0 + 900*0.1 = 190 -> *0.8 = 152.0
+        # raw deaths = 100*0.01 + 900*0.002 = 2.8 -> *2.0 = 5.6
+        # raw YLL (w: g0=50, g1=30) = 100*0.5 + 900*0.06 = 50 + 54 = 104 -> *2.0 = 208
+        # raw YLD = (100*0.6 - 50) + (900*0.08 - 54) = 10 + 18 = 28 -> *0.8 = 22.4
+        # anchored dalys = 208 + 22.4 = 230.4
         st9 = dict(
             st8,
             populations={"all": {"age_groups": ["g0", "g1"], "column": "pop"}},
-            burden_anchored=False,
-            burden_anchor={"unit_factors": {"u1": {"cases": 0.8}}, "cost_scaling": {}},
-            expected_point_comparator={"cases": 152.0},
+            outcomes=["cases", "deaths", "dalys"],
+            yll_weights={"deaths": "deaths", "dalys": "dalys", "w": {"g0": 50.0, "g1": 30.0}},
+            burden_anchored=True,
+            burden_anchor={
+                "unit_factors": {"u1": {"cases": 0.8, "deaths": 2.0}},
+                "cost_scaling": {},
+                "daly_comp": {"outcome": "dalys", "deaths": "deaths", "cases": "cases"},
+                "daly_check": None,
+            },
+            expected_point_comparator={"cases": 152.0, "deaths": 5.6, "dalys": 230.4},
         )
-        open(os.path.join(td9, "parameters", "frozen_state.json"), "w", encoding="utf-8").write(json.dumps(st9))
-        open(os.path.join(td9, "model_math.py"), "w", encoding="utf-8").write(_model_math_source("engine"))
-        open(os.path.join(td9, "reproduce.py"), "w", encoding="utf-8").write(_reproduce_source())
-        files9 = {
-            rel: _sha256_bytes(open(os.path.join(td9, rel), "rb").read())
-            for rel in ("engine/contract.py", "engine/engine.py", "inputs/u.csv", "parameters/frozen_state.json",
-                        "model_math.py", "reproduce.py")
-        }
-        open(os.path.join(td9, "manifest.json"), "w", encoding="utf-8").write(json.dumps({"files": files9}))
+        _stage_built_bundle(td9, eng9, "id,pop\nu1,1000\n", st9)
         v9 = verify_isolated(td9)
-        ok(v9["ok"] and not v9["mismatches"],
-           f"EB9 burden_anchor unit_factors + complete model age_shares verify cleanly ({v9.get('mismatches')})")
+        ok(v9["ok"] and v9["n_numeric_checks"] == 3 and not v9["mismatches"],
+           f"EB9 burden_anchored=True verifies anchored cases/deaths + composed DALYs ({v9.get('mismatches')})")
+
+        # EB10: zero numeric checks on a direct bundle fails closed (no vacuous PASS on digests alone)
+        td10 = os.path.join(td8, "eb10")
+        st10 = dict(st8, expected_cea=None, expected_point_comparator=None)
+        _stage_built_bundle(td10, eng8, "id,pop\nu1,300\n", st10)
+        v10 = verify_isolated(td10)
+        ok((not v10["ok"]) and v10.get("n_numeric_checks") == 0,
+           f"EB10 direct bundle with zero numeric checks fails closed ({v10.get('mismatches')})")
+
+        # EB11: registered engine AST closure bundles sibling modules & imports cleanly offline (PYTHONPATH="")
+        comp_eng = os.path.join(ROOT, "toolkit", "engines", "compartmental", "engine.py")
+        if os.path.isfile(comp_eng):
+            cfiles, cdotted = _collect_registered_engine_closure(comp_eng)
+            ok("compartmental/engine.py" in cfiles and cdotted == "compartmental.engine",
+               f"EB11 registered engine AST closure resolves package path ({cdotted}, {len(cfiles)} files)")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

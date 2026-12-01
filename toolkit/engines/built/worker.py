@@ -56,8 +56,6 @@ AGE_POP_ATTR_PRIORITY = (
     "group_shares", "stratum_shares", "strata_shares", "risk_shares",
     "pop_shares", "population_shares", "group_populations", "stratum_populations",
 )
-_AGE_POP_INCLUDE = ("pop", "share", "weight", "dist")
-_AGE_POP_EXCLUDE = ("contact", "rate", "mort", "hazard", "eff")
 _SANDBOX_CACHE: list[str | None] = []
 _SANDBOX_DIAG: list[str] = []
 _RO_MOUNT_CACHE: dict[tuple, list[str]] = {}
@@ -380,13 +378,16 @@ def _bwrap_engine_cmd(kind: str, envargs: list[str], child: list[str],
     # (never mounting the repo directory and never binding /dev/null onto regular files).
     contract_py = os.path.join(ROOT, "toolkit", "engines", "contract.py")
     hooks_py = os.path.join(ROOT, "toolkit", "engines", "hooks.py")
+    bundle_math_py = os.path.join(ROOT, "toolkit", "analysis", "bundle_math.py")
     worker_py = os.path.abspath(__file__)
     binds += [
         "--perms", "0755", "--tmpfs", "/harness",
         "--perms", "0755", "--dir", "/harness/toolkit",
         "--perms", "0755", "--dir", "/harness/toolkit/engines",
+        "--perms", "0755", "--dir", "/harness/toolkit/analysis",
         "--ro-bind", contract_py, "/harness/toolkit/engines/contract.py",
         "--ro-bind", hooks_py, "/harness/toolkit/engines/hooks.py",
+        "--ro-bind", bundle_math_py, "/harness/toolkit/analysis/bundle_math.py",
         "--ro-bind", worker_py, "/harness/worker.py",
         "--remount-ro", "/harness",
     ]
@@ -665,55 +666,26 @@ def _opaque_id(salt: str, raw_id: str) -> str:
     return hashlib.sha256(f"{salt}:{raw_id}".encode("utf-8")).hexdigest()[:16]
 
 
+def _bm():
+    here_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.isfile(os.path.join(here_dir, "toolkit", "analysis", "bundle_math.py")):
+        if here_dir not in sys.path:
+            sys.path.insert(0, here_dir)
+    elif ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from toolkit.analysis import bundle_math as BM
+    return BM
+
+
 def _normalize_age_vec(age_groups: list[str], vec) -> dict[str, float] | None:
-    if isinstance(vec, Mapping):
-        if not age_groups or not all(str(g) in vec for g in age_groups):
-            return None
-        try:
-            fv = [float(vec[str(g)]) for g in age_groups]
-        except (TypeError, ValueError):
-            return None
-    elif isinstance(vec, (list, tuple)) and len(vec) == len(age_groups):
-        try:
-            fv = [float(x) for x in vec]
-        except (TypeError, ValueError):
-            return None
-    else:
-        return None
-    tot = sum(fv)
-    if tot > 0 and all(math.isfinite(x) and x >= 0 for x in fv):
-        return {str(g): x / tot for g, x in zip(age_groups, fv)}
-    return None
+    return _bm().normalize_age_vec(age_groups, vec)
 
 
 def _compute_age_shares_with_source(
     age_groups: list[str], unit_attrs: Mapping, override_shares: Mapping | None,
 ) -> tuple[dict[str, float], bool]:
-    """Return `(shares, from_harness)` where `from_harness=True` whenever an authoritative override or unit
-    population/share attribute supplies the weights (BE14). When `from_harness=False`, callers may accept a
-    valid, complete, normalized `out.meta['age_shares']` from the model before falling back to uniform `1/n`."""
-    if isinstance(override_shares, Mapping) and override_shares:
-        vals = {str(g): float(override_shares.get(g, 0.0)) for g in age_groups}
-        tot = sum(vals.values())
-        if tot > 0 and all(math.isfinite(v) and v >= 0 for v in vals.values()):
-            return {g: v / tot for g, v in vals.items()}, True
-    attrs = unit_attrs or {}
-    lower_map = {str(k).lower(): attrs[k] for k in sorted(attrs, key=str)}
-    # 1. Exact priority population-vector attribute names
-    for pname in AGE_POP_ATTR_PRIORITY:
-        if pname in lower_map:
-            norm = _normalize_age_vec(age_groups, lower_map[pname])
-            if norm is not None:
-                return norm, True
-    # 2. Deterministic fallback: sorted keys containing 'age' + a population/share token, excluding non-population keys
-    for k in sorted(lower_map):
-        if ("age" in k and any(tok in k for tok in _AGE_POP_INCLUDE)
-                and not any(tok in k for tok in _AGE_POP_EXCLUDE)):
-            norm = _normalize_age_vec(age_groups, lower_map[k])
-            if norm is not None:
-                return norm, True
-    n = max(len(age_groups), 1)
-    return {str(g): 1.0 / n for g in age_groups}, False
+    """Return `(shares, from_harness)` delegating to shared `toolkit/analysis/bundle_math.py` (BE14)."""
+    return _bm().compute_age_shares_with_source(age_groups, unit_attrs, override_shares)
 
 
 def _compute_age_shares(age_groups: list[str], unit_attrs: Mapping, override_shares: Mapping | None) -> dict[str, float]:

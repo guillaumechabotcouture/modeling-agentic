@@ -89,21 +89,7 @@ def load_life_table(spec) -> tuple[list[tuple[float, float]], list[str]]:
     return pairs, []
 
 
-def interpolate_life_table(pairs: list[tuple[float, float]], age: float) -> float:
-    """Linearly interpolate remaining life expectancy at `age` inside the table bounds (fails closed outside)."""
-    if not pairs:
-        raise ValueError("empty life table")
-    a = float(age)
-    if a < pairs[0][0] or a > pairs[-1][0]:
-        raise ValueError(f"age {a:g} lies outside life table range [{pairs[0][0]:g}, {pairs[-1][0]:g}]")
-    for i, (ai, exi) in enumerate(pairs):
-        if a == ai:
-            return float(exi)
-        if ai > a:
-            a0, ex0 = pairs[i - 1]
-            w = (a - a0) / (ai - a0)
-            return float(ex0 + w * (exi - ex0))
-    return float(pairs[-1][1])
+from toolkit.analysis.bundle_math import interpolate_life_table  # noqa: E402,F401
 
 
 def _check_price_item(it: Mapping, prices: Mapping, label: str) -> list[str]:

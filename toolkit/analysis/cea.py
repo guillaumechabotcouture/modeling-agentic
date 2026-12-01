@@ -43,45 +43,11 @@ def load_thresholds() -> dict:
 
 
 # --------------------------------------------------------------------------- Discounting & health measures (§5.1)
-def discount_uniform(start: float, stop: float, rate: float, base_year: float) -> float:
-    """Mean continuous discount factor of (1 + r)^-(t - base_year) over uniform accrual on [start, stop].
-    Matches `core.discount_factor` and CE12 (300 over [0, 3] at 3% -> 287.083)."""
-    t0, t1, r, b = float(start), float(stop), float(rate), float(base_year)
-    if t1 <= t0:
-        raise ValueError(f"discount_uniform: stop ({t1}) must exceed start ({t0})")
-    if r < 0.0:
-        raise ValueError(f"discount_uniform: negative rate {r}")
-    if r == 0.0:
-        return 1.0
-    k = math.log(1.0 + r)
-    return (math.exp(-k * (t0 - b)) - math.exp(-k * (t1 - b))) / (k * (t1 - t0))
-
-
-def discount_start_of_year(start: float, stop: float, rate: float, base_year: float) -> float:
-    """Sum of start-of-year discount factors (1 + r)^-(y - base_year) for annual charges over [start, stop).
-    Matches CE12 (100/yr for 3 years at 3%, start of year -> 291.347)."""
-    t0, t1, r, b = float(start), float(stop), float(rate), float(base_year)
-    if t1 <= t0:
-        raise ValueError(f"discount_start_of_year: stop ({t1}) must exceed start ({t0})")
-    if r < 0.0:
-        raise ValueError(f"discount_start_of_year: negative rate {r}")
-    n_full = int(math.floor(t1 - t0 + 1e-9))
-    rem = (t1 - t0) - n_full
-    tot = sum((1.0 + r) ** (-(t0 + j - b)) for j in range(n_full))
-    if rem > 1e-9:
-        tot += rem * ((1.0 + r) ** (-(t0 + n_full - b)))
-    return float(tot)
-
-
-def yll_discounted(remaining_years: float, rate: float) -> float:
-    """Continuous discounted remaining life years (Murray 1994, no age weighting; CE11):
-    `(1 - exp(-r * L)) / r` for `r > 0`, else `L`."""
-    L, r = float(remaining_years), float(rate)
-    if L < 0.0 or r < 0.0:
-        raise ValueError(f"yll_discounted: remaining_years ({L}) and rate ({r}) must be >= 0")
-    if r == 0.0:
-        return L
-    return (1.0 - math.exp(-r * L)) / r
+from toolkit.analysis.bundle_math import (  # noqa: E402
+    discount_start_of_year,
+    discount_uniform,
+    yll_discounted,
+)
 
 
 # --------------------------------------------------------------------------- Degenerate-ratio guard (§5.4)
@@ -2332,8 +2298,9 @@ def run_standalone(
     if os.environ.get("MA_SKIP_EXPORT_BUNDLE") != "1":
         try:
             from toolkit.analysis import export_bundle as EB
-            eb_info = EB.export_run(run_dir, verify=False)
-            log(f"model_bundle: exported {eb_info['n_files']} standalone files")
+            eb_info = EB.export_run(run_dir, verify=False, record_verification=True)
+            v_st = (eb_info.get("verified") or {}).get("status", "unverified")
+            log(f"model_bundle: exported {eb_info['n_files']} standalone files (verify={v_st})")
         except Exception as _eb_err:  # noqa: BLE001 -- non-fatal for exotic test engines
             log(f"model_bundle: skipped ({type(_eb_err).__name__}: {_eb_err})")
     return {"artifacts": arts, "cost_effectiveness": cea_res, "uncertainty": unc_data,
