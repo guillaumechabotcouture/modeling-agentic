@@ -153,9 +153,16 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
 - Only when no registered engine card represents a mechanism the decision turns on, declare
   `engine: {{build: {{id, kind, why, mechanisms, request}}}}` (or `{{auto: true, candidates: [...], build: {{...}}}}`)
   following `toolkit/engines/built/requested.py`.
-- Prefer mechanistic dynamical models (discrete-time or ODE compartmental / stock-flow / cohort-progression built
-  engines with background/competing mortality over multi-year horizons) over static algebraic multipliers whenever
-  the decision turns on transmission, progression cascades, strain/resistance competition, waning, or population turnover.
+- Choose scientific mechanism fidelity FIRST, then match the compute strategy to it (never dumb down required
+  transmission, network, heterogeneity, or multi-timescale mechanisms merely to minimize local runtime):
+  - When the decision turns on individual-level heterogeneity, contact/transmission networks, repeated-exposure
+    history, or stochastic outbreak fadeout/emergence, prefer `kind: starsim_module` (paired with
+    `analysis.evaluation: emulator` and held-out emulator validation or cloud compute bursts when direct PSA is heavy).
+  - When the decision turns on multi-timescale deterministic transmission, age/risk strata, progression cascades,
+    strain/resistance competition, waning, or population turnover, prefer a vectorized ODE/RK4 or stock-flow
+    `closed_form` engine (with background/competing mortality over multi-year horizons) over static algebraic
+    multipliers; heavy posterior calibration and UQ bursts automatically dispatch to cloud workers under `--compute auto`.
+  - Reserve lightweight analytic `closed_form` models for genuinely short-horizon cohort or static allocation problems.
 - Built-engine contract: implement `describe()`, `parameters()`, and `evaluate()` (or `build_sim()`/`read_outcomes()`),
   never `initial_state()`. When observing `latent: immunity` or `susceptible` under `calibration.targets.kind: observations`,
   declare them in `request.outputs.per_capita`. Every active component value in `options.engine_map` must be covered by
@@ -407,9 +414,10 @@ Rules:
 - If `{out_in}` includes `parent_engine_ref`, read `engine_build_parent_ref/engine.py` first and adapt that
   previously admitted implementation to the amended request (preserving passing trial-benchmark behavior)
   rather than rewriting from scratch.
-- Performance: keep `closed_form` `evaluate()` fast (`< 5 ms/eval`) using vectorized NumPy and analytic
-  solutions or coarse/adaptive timesteps rather than fine-grained multi-decade daily Python loops over
-  many strata, so calibration, uncertainty draws, and offline reproduction complete within minutes.
+- Performance & fidelity: vectorize array operations with NumPy rather than writing slow nested scalar Python loops
+  so projected PSA and calibration fit the run's compute budget (`A1_PERF` gates on projected PSA wall time rather than
+  penalizing rich small-unit dynamical models, and heavy calibration + PSA burst to cloud workers under `--compute auto`).
+  Do NOT sacrifice required disease mechanisms or timestep accuracy merely to chase sub-millisecond runtimes.
 - Never attempt to read `engine_build/.hidden/`, `engine_build/reference/`, `analysis/`, or any other run.
 When `mcp__engine__try(checks="all")` passes cleanly, write {out} = {{"ok": true, "notes": "<summary>"}} and stop.""",
     "critique_engine": COMMON + """
