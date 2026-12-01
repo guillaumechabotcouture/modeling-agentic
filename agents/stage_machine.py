@@ -150,7 +150,7 @@ EDGES = {
     "FINAL": set(),
 }
 LLM_STATES = ("ACQUIRE", "SPEC", "ENGINE_CHOICE", "ENGINE_BUILD", "ENGINE_REVIEW", "CRITIQUE", "FIX_LOOP", "WRITE")
-TASK_CAP_USD = 3.0            # one bounded task's allowance, at most what the run has left
+TASK_CAP_USD = 15.0           # single-task runaway ceiling (5x legacy $3; bounded by max_turns + run --max-budget-usd)
 READBACK_CAP_USD = 0.25       # one crash read-back (resume for one tool-less turn), at most what is left
 OWNER_REQUEST = "scope_signoff_request.json"   # scripts/scope_signoff.py REQUEST: `show` / `sign` read it
 
@@ -320,6 +320,8 @@ _PROVENANCE_META_FILES = frozenset({
     "inputs_provenance.json",
     "derivations_record.json",
     "forensics_profile.json",
+    "derivations.yaml",
+    "README.md",
 })
 
 
@@ -386,6 +388,8 @@ def _has_private_data(run_dir: str) -> bool:
             if prov is None:
                 return True
             if rel_data.startswith("inputs/acquired/") or rel_run in acquired_rels or rel_data in acquired_rels:
+                continue
+            if rel_data.startswith("derive/") and fn.endswith(".py"):
                 continue
             if rel_data.startswith("derived/") and (rel_run in derived_ok or rel_data in derived_ok or not os.path.isfile(drec_p)):
                 continue
@@ -857,6 +861,9 @@ class Machine(EngineBuildMixin):
             raise AwaitingBudget(name)
         a = allowance if allowance is not None else float(cap_override or self.st.task_cap_usd)
         b = self._budget(writeup)
+        # Preserve crash read-back budget whenever the run has enough left above the task floor.
+        if b is not None and b["left"] - a < READBACK_CAP_USD and a >= MIN_TASK_ALLOWANCE_USD + READBACK_CAP_USD:
+            a = round(max(MIN_TASK_ALLOWANCE_USD, b["left"] - READBACK_CAP_USD), 4)
         # A crash read-back is a paid call too: a small cap, from what is left after this allowance (for a
         # write-up task, left of the reserve it may use; for build/acquire tasks, also bounded by lane balance).
         rb = READBACK_CAP_USD if b is None else max(0.0, min(READBACK_CAP_USD, round(b["left"] - a, 4)))
@@ -3605,7 +3612,7 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
              engine_build_usd: float | None = None,
              engine_unsandboxed: bool = False, acquire: str = "off",
              acquire_branches: str = "auto", threads: str = "off",
-             compute: str = "local") -> RunState:
+             compute: str = "local", task_cap_usd: float | None = None) -> RunState:
     if acquire not in ("off", "auto"):
         raise ValueError(f"acquire must be 'off' or 'auto', got {acquire!r}")
     if acquire_branches not in ("auto", "parallel", "single"):
@@ -3616,11 +3623,15 @@ def init_run(run_dir: str, question: str, max_rounds: int = 3, signoff: str = "o
     st = load_state(run_dir)
     if st is not None:
         return st
-    eb_cap = ENGINE_BUILD_CAP_USD if engine_build_usd is None else min(
-        max(float(engine_build_usd), MIN_TASK_ALLOWANCE_USD), ENGINE_BUILD_CAP_MAX_USD
+    eff_task_cap = float(task_cap_usd) if task_cap_usd is not None else TASK_CAP_USD
+    eb_cap = (
+        min(max(ENGINE_BUILD_CAP_USD, float(budget_usd or 0.0)), ENGINE_BUILD_CAP_MAX_USD)
+        if engine_build_usd is None
+        else min(max(float(engine_build_usd), MIN_TASK_ALLOWANCE_USD), ENGINE_BUILD_CAP_MAX_USD)
     )
     st = RunState(question=question, state="ACQUIRE" if acquire == "auto" else "SPEC",
                   max_rounds=max_rounds, signoff=signoff, gate_mode=gate_mode, budget_usd=budget_usd,
+                  task_cap_usd=eff_task_cap,
                   derived_inputs=derived_inputs, derive_unsandboxed=derive_unsandboxed,
                   engine_unsandboxed=engine_unsandboxed,
                   engine_build_cap_usd=eb_cap, acquire=acquire, acquire_branches=acquire_branches,

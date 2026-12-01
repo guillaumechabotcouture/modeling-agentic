@@ -93,18 +93,66 @@ def _peak_mb() -> float:
                   + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * unit, 1)
 
 
+def _cgroup_cpu_count() -> int:
+    """Effective CPU count respecting Linux cgroup v2/v1 quotas so containers do not over-spawn host CPUs."""
+    host = max(1, int(os.cpu_count() or 1))
+    try:
+        raw = open("/sys/fs/cgroup/cpu.max").read().split()
+        if len(raw) >= 2 and raw[0] != "max":
+            q, p = int(raw[0]), int(raw[1])
+            if q > 0 and p > 0:
+                return max(1, min(host, (q + p - 1) // p))
+    except (OSError, ValueError):
+        pass
+    try:
+        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
+        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
+        if q > 0 and p > 0:
+            return max(1, min(host, (q + p - 1) // p))
+    except (OSError, ValueError):
+        pass
+    return host
+
+
+def _cgroup_avail_mb() -> float | None:
+    """Remaining container memory headroom from Linux cgroup v2/v1, or None when unconstrained."""
+    for lim_p, cur_p in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            lim_s = open(lim_p).read().strip()
+            if lim_s == "max":
+                continue
+            lim = int(lim_s)
+            if lim <= 0 or lim >= (1 << 60):
+                continue
+            cur = int(open(cur_p).read().strip())
+            return max(0.0, (lim - cur) / 2**20)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _avail_mb() -> float | None:
-    """Memory available to new processes now (Linux MemAvailable; elsewhere half of RAM)."""
+    """Memory available to new processes now (bounded by Linux cgroup limit when inside a container)."""
+    host_mb: float | None = None
     try:
         for line in open("/proc/meminfo"):
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) / 1024
+                host_mb = int(line.split()[1]) / 1024
+                break
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**20 / 2
-    except (ValueError, OSError, AttributeError):
-        return None
+    if host_mb is None:
+        try:
+            host_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**20 / 2
+        except (ValueError, OSError, AttributeError):
+            host_mb = None
+    cg_mb = _cgroup_avail_mb()
+    if cg_mb is not None and host_mb is not None:
+        return min(host_mb, cg_mb)
+    return cg_mb if cg_mb is not None else host_mb
 
 
 def _mem_slots(peak_mb, avail_mb, cap: int) -> int:
@@ -176,6 +224,9 @@ def _local_init(run_dir: str, fn_spec: str, init_dir: str | None = None, guard_r
     the parent self-test's import-guard registration, applied before the model loads."""
     global _LOCAL_FN
     t0 = time.time()
+    # Prevent nested fan-out: when compute_worker already runs a ProcessPoolExecutor, each worker
+    # uses 1 sandboxed built-engine subprocess rather than spawning 4x more nested bwrap workers.
+    os.environ["MA_ENGINE_WORKERS"] = "1"
     if guard_reg:
         if REPO not in sys.path:
             sys.path.insert(0, REPO)
@@ -684,7 +735,9 @@ def _map_local(run_dir, fn_spec, inputs, max_workers, deadline=None, allowance_s
     import multiprocessing as mp
     import tempfile
     progress = {} if progress is None else progress
-    n = max(1, min(max_workers or max(1, (os.cpu_count() or 2) - 1), len(inputs) or 1))
+    eff_cpus = _cgroup_cpu_count()
+    default_slots = eff_cpus if eff_cpus <= 2 else max(1, eff_cpus - 1)
+    n = max(1, min(max_workers or default_slots, len(inputs) or 1))
     progress.update(slots=n, cores_per_slot=1, core_s=0.0)
     user_deadline = deadline
     avail = _avail_mb()

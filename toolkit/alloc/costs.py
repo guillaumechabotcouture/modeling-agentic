@@ -319,7 +319,7 @@ def item_cost(it: dict, unit: dict, spec: dict, package: str | None = None, outc
             q *= float(cd["reach_share"])
         if basis == "per_commodity":
             q /= float(it["people_per_commodity"])
-    return (float(it["value"]) * _factor(it, spec["prices"]) * q * float(it.get("share", 1.0))
+    return (float(it["value"]) * _factor(it, spec.get("prices") or {}) * q * float(it.get("share", 1.0))
             * float(it.get("times", 1.0)) * float(it.get("years", 1.0)))
 
 
@@ -597,6 +597,11 @@ def _self_test_structure(ok, spec, units, po, treated) -> None:
         errs_miss = validate(po_miss)
         ok(any("without c2" in e for e in errs_miss),
            f"TC36 incremental per_outcome missing package-without-component caught at spec validate ({errs_miss})")
+        po_noprice = {k: v for k, v in po.items() if k != "prices"}
+        po_noprice["cost_items"] = [dict(it, price_rule="as_published") for it in po["cost_items"]]
+        m_np = cost_matrix(po_noprice, units, outcome=treated)
+        ok(m_np["u0"]["c1+c2"]["total"] > 0,
+           f"TC37 cost_matrix succeeds when prices block is omitted and items use price_rule=as_published ({m_np['u0']['c1+c2']['total']})")
     except Exception as e:   # noqa: BLE001
         ok(False, f"TC33 floored increments are reported: {e!r}")
 
