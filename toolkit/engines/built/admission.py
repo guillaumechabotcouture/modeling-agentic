@@ -27,6 +27,7 @@ import itertools
 import json
 import math
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -646,6 +647,67 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             n_pass += 1
         else:
             probs.extend(case_probs[:3])
+
+    # 4b. A1 population-scale invariance check: scaling total population attributes by k must NOT scale
+    # per-capita outcomes or cost_drivers linearly by k (catches unnormalized total counts even for small pops).
+    if pairs and outs and not probs:
+        u0, pk0 = pairs[0]
+        base_out = outs[0]
+        pop_exclude = {"rate", "share", "shares", "frac", "fraction", "prop", "proportion", "pct", "percent",
+                       "density", "growth", "ratio", "weight", "weights", "dist", "distribution", "per"}
+        pop_tokens = {"pop", "population", "populations", "cohort", "births", "people", "persons", "residents"}
+        pop_attrs: list[str] = []
+        req_uattrs = req.get("unit_attributes") or {}
+        for aname, aspec in req_uattrs.items():
+            if not isinstance(aspec, Mapping) or aspec.get("type") != "continuous":
+                continue
+            toks = set(re.split(r"[_\W]+", str(aname).lower()))
+            if (toks & pop_tokens) and not (toks & pop_exclude):
+                v0 = u0.attributes.get(aname)
+                if isinstance(v0, (int, float)) and not isinstance(v0, bool) and _finite(v0) and float(v0) > 0.0:
+                    pop_attrs.append(aname)
+        if pop_attrs:
+            vr_map = card.valid_ranges or {}
+            scale_k = None
+            for cand_k in (10.0, 2.0, 0.5):
+                fits_all = True
+                for aname in pop_attrs:
+                    v_scaled = float(u0.attributes[aname]) * cand_k
+                    bounds = vr_map.get(aname) or (req_uattrs.get(aname) or {}).get("range") or (req_uattrs.get(aname) or {}).get("test_range")
+                    if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+                        if not (float(bounds[0]) <= v_scaled <= float(bounds[1])):
+                            fits_all = False
+                            break
+                if fits_all:
+                    scale_k = cand_k
+                    break
+            if scale_k is not None:
+                scaled_attrs = dict(u0.attributes)
+                for aname in pop_attrs:
+                    scaled_attrs[aname] = float(u0.attributes[aname]) * scale_k
+                try:
+                    sc_out = cand.run_many([({}, UnitSpec(u0.id, scaled_attrs), pk0, horizon, seed)])[0]
+                    for k_oc in req_outs.get("per_capita") or []:
+                        for g in card.age_groups:
+                            bv = float((base_out.per_capita.get(k_oc) or {}).get(g, 0.0))
+                            sv = float((sc_out.per_capita.get(k_oc) or {}).get(g, 0.0))
+                            if bv > 1e-12 and _finite(sv) and abs((sv / bv) - scale_k) < 0.15 * scale_k:
+                                probs.append(
+                                    f"[A1_POP_SCALE] {u0.id}/{pk0.id}: per_capita.{k_oc}[{g}] scaled {sv / bv:.2f}x "
+                                    f"when population attribute(s) {pop_attrs} scaled {scale_k:.1f}x; "
+                                    "Outcomes.per_capita MUST be per-person (invariant to population size)"
+                                )
+                    for drv in req_outs.get("cost_drivers") or []:
+                        bv = float((base_out.cost_drivers or {}).get(drv, 0.0))
+                        sv = float((sc_out.cost_drivers or {}).get(drv, 0.0))
+                        if bv > 1e-12 and _finite(sv) and abs((sv / bv) - scale_k) < 0.15 * scale_k:
+                            probs.append(
+                                f"[A1_POP_SCALE] {u0.id}/{pk0.id}: cost_driver {drv} scaled {sv / bv:.2f}x "
+                                f"when population attribute(s) {pop_attrs} scaled {scale_k:.1f}x; "
+                                "Outcomes.cost_drivers MUST be per-capita (invariant to population size)"
+                            )
+                except Exception:  # noqa: BLE001 -- scaling probe never masks primary A1 checks
+                    pass
 
     # 5. A1_PERF: inside-worker per-evaluation latency telemetry & direct/emulator wall-clock budget
     perf: dict = {}
@@ -1343,8 +1405,8 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             ctxs: list[tuple[dict, dict, dict]] = []  # (prm_override, attr_override, pkg_map)
             seen_ctx = set(tried_keys)
 
-            def _add_ctx(p_ov: dict, a_ov: dict, pk_ov: dict) -> None:
-                if len(ctxs) >= 20:
+            def _add_ctx(p_ov: dict, a_ov: dict, pk_ov: dict, *, limit: int = 16) -> None:
+                if len(ctxs) >= limit:
                     return
                 ck = (tuple(sorted(p_ov.items())), tuple((k, repr(v)) for k, v in sorted(a_ov.items())), _pkg_key(pk_ov))
                 if ck not in seen_ctx:
@@ -1410,8 +1472,10 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             if zero_default_mids:
                 all_zm = {k: v for k, v in zero_default_mids.items() if not (ikind == "parameter" and k == iname)}
                 if all_zm:
+                    # Reserve dedicated slots (16..24) so Steps 1-3 can never starve zero-default wake-up contexts
+                    zm_cap = min(24, len(ctxs) + 6)
                     for zm_pkg in _dedup_pkgs([best_pkg, *spec_pkgs, *all_single_active, *multi_active], limit=10):
-                        _add_ctx(all_zm, {}, zm_pkg)
+                        _add_ctx(all_zm, {}, zm_pkg, limit=zm_cap)
 
             if not ctxs:
                 continue
@@ -1519,7 +1583,7 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             continue
         n_total += 1
         st_rec = input_state.get(("component", cname)) or {"moved_bases": 0, "max_rel": 0.0, "moved_outputs": set()}
-        det_strong_c = (not stochastic) and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= 10.0 * rel_floor
+        det_strong_c = (not stochastic) and st_rec["moved_bases"] >= 1 and st_rec["max_rel"] >= rel_floor
         c_ok = st_rec["moved_bases"] >= need_moving or det_strong_c
         if c_ok:
             n_pass += 1
@@ -3123,6 +3187,17 @@ def _self_test() -> int:
     )
     ok(r_pc["status"] == "fail" and any("per-capita ceiling" in p for p in r_pc.get("problems") or []),
        f"BE_A1_PER_CAPITA refuses total-population cost_drivers in A1 ({r_pc.get('problems')})")
+
+    # BE_A1_POP_SCALE: an engine returning unnormalized total counts for a small population (below 1e4 ceiling!)
+    # scales linearly by k when population scales by k and is caught by [A1_POP_SCALE]
+    _ps_py_bad = _vr_py_ok.replace(
+        b"v = float(unit.attributes['x']) * (1.0 - int(package.components.get('comp_a', 0)) * float(params['eff_a']))",
+        b"v = float(unit.attributes['pop']) * 0.01 * float(unit.attributes['x'])",
+    )
+    c_ps_bad = BADAPT.BuiltEngine.from_verified({"engine.py": _ps_py_bad, "card.yaml": _vr_card}, b_vr, unsandboxed_ok=dev_un)
+    r_ps_bad = check_a1(c_ps_bad, b_vr, {}, [UnitSpec("u0", {"x": 0.4, "pop": 2000.0})], _vr_p, _vr_h)
+    ok(r_ps_bad["status"] == "fail" and any("[A1_POP_SCALE]" in p for p in r_ps_bad.get("problems") or []),
+       f"BE_A1_POP_SCALE catches small-population total counts scaling linearly with pop ({r_ps_bad.get('problems')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

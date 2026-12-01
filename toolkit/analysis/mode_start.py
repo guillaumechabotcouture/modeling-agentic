@@ -36,10 +36,11 @@ calibration.posterior, and that path does not come here. Nothing here names a di
 """
 from __future__ import annotations
 
+import inspect
+import json
 import math
 import os
 import sys
-import time
 
 import numpy as np
 
@@ -478,8 +479,73 @@ def sample(P, seed: int = 0, modes: dict | None = None, after_scan=None, **overr
 
 
 BOUND_FRAC = 0.02                 # posterior mode within this fraction of a finite prior span is flagged at_bound
-SLOW_SOBOL_CUTOFF_S = 30.0        # switch slow d<=4 built engines from 2^14 blind prior Sobol to mode-centered Laplace IS
+SLOW_SOBOL_CUTOFF_S = 180.0       # deterministic 1-core Sobol cost cutoff (s) from A1.perf.median_ms for d<=4 engines
 LAPLACE_IS_DF = 5.0
+LAPLACE_IS_FOCUSED_DF = 12.0
+
+
+def _supports_parallel_kw(fn) -> bool:
+    """Return True iff `fn` explicitly accepts a `parallel` keyword argument (or `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.name == "parallel" or p.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _run_many_parallel(eng, cases, *, parallel: bool = True):
+    """Invoke `eng.run_many(cases, parallel=...)` only when `run_many` declares `parallel` (never masking engine TypeErrors)."""
+    fn = eng.run_many
+    if _supports_parallel_kw(fn):
+        return fn(cases, parallel=parallel)
+    return fn(cases)
+
+
+def panel_row_loglik(outs, outcome: str, exps, obs_model: str, y: np.ndarray, dispersion: float | None = None) -> float:
+    """Shared count-panel log-likelihood matching byte-locked `calibration.py:983` (`np.maximum(mu, 0.0)`)."""
+    from toolkit.analysis import observation as ob
+    n_r = len(exps)
+    raw_mus = np.empty(n_r, float)
+    for j in range(n_r):
+        o = outs[j]
+        pc = sum(o.per_capita[outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
+                 for g in o.per_capita[outcome])
+        raw_mus[j] = float(pc) * float(exps[j])
+    if not np.all(np.isfinite(raw_mus)):
+        return -np.inf
+    mus = np.maximum(raw_mus, 0.0)
+    ll_kw = {"dispersion": float(dispersion)} if dispersion is not None else {}
+    val = float(np.sum(ob.loglik(obs_model, y, mu=mus, **ll_kw)))
+    return val if math.isfinite(val) else -np.inf
+
+
+def _admission_eval_ms(model) -> tuple[float | None, str]:
+    """Read deterministic `checks.A1.perf.median_ms` and engine kind from an admitted engine's record (never wall clock)."""
+    eng = getattr(model, "eng", None)
+    if eng is None:
+        return None, ""
+    kind = str(getattr(eng, "kind", "") or "")
+    adm = getattr(eng, "_admission", None)
+    if not isinstance(adm, dict):
+        run_dir = getattr(eng, "run_dir", None)
+        if run_dir:
+            adm_path = os.path.join(str(run_dir), "engine_build", "admission.json")
+            if os.path.isfile(adm_path):
+                try:
+                    adm = json.loads(open(adm_path, encoding="utf-8").read())
+                except (OSError, ValueError):
+                    adm = None
+    if isinstance(adm, dict):
+        perf = ((adm.get("checks") or {}).get("A1") or {}).get("perf") or {}
+        if not kind and isinstance(perf, dict):
+            kind = str(perf.get("kind") or "")
+        med = perf.get("median_ms") if isinstance(perf, dict) else None
+        if isinstance(med, (int, float)) and math.isfinite(float(med)) and float(med) > 0.0:
+            return float(med), kind
+    return None, kind
 
 
 def _student_t_logpdf(Z: np.ndarray, m: np.ndarray, L: np.ndarray, df: float = LAPLACE_IS_DF) -> np.ndarray:
@@ -510,7 +576,6 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
         and len(L.rows) > 0
     ):
         return False
-    from toolkit.analysis import observation as ob
     from toolkit.engines.contract import Package
 
     cal = spec["calibration"]
@@ -519,7 +584,6 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
     if model_ not in ("poisson", "negbin"):
         return False
     k = obs.get("dispersion") if model_ == "negbin" else None
-    ll_kw = {"dispersion": float(k)} if k else {}
     y = np.array([r["observed"] for r in L.rows], float)
     n_r = len(L.rows)
     names = list(P.names)
@@ -541,23 +605,13 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
             uspecs = {u: model.unit_spec(u, zs[u]) for u in set(units_r)}
             for j in range(n_r):
                 cases.append((theta, uspecs[units_r[j]], pkg_objs[j], hz_objs[j], seed))
-        try:
-            outs = eng.run_many(cases, parallel=True)
-        except TypeError:
-            outs = eng.run_many(cases)
+        outs = _run_many_parallel(eng, cases, parallel=True)
         if hasattr(model, "runs"):
             model.runs += len(cases)
         out = np.full(n, -np.inf)
         for i in range(n):
             base = i * n_r
-            mus = np.empty(n_r, float)
-            for j in range(n_r):
-                o = outs[base + j]
-                pc = sum(o.per_capita[outcome][g] * o.meta.get("age_shares", {}).get(g, 1.0)
-                         for g in o.per_capita[outcome])
-                mus[j] = max(float(pc * exps[j]), 0.0)
-            val = float(np.sum(ob.loglik(model_, y, mu=mus, **ll_kw)))
-            out[i] = val if math.isfinite(val) else -np.inf
+            out[i] = panel_row_loglik(outs[base:base + n_r], outcome, exps, model_, y, dispersion=k)
         return out, {}
 
     P.loglik_fn = ll_batch
@@ -567,7 +621,8 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
 def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, maxiter: int = 25) -> dict:
     """Mode-centered defensive Student-t mixture importance sampling in `z = Phi^-1(F(x))` coordinates for slow
     `d <= max_importance_params` built engines where blind `2^14` prior Sobol would take hours.
-    Unbiased (exact balance-heuristic MIS weights against target `ll + _logphi(z)`) and fails closed below ESS floor."""
+    Asymptotically consistent (balance-heuristic MIS weights against target `ll + _logphi(z)`) and fails closed
+    below `th['ess_floor']`."""
     from scipy.special import logsumexp
     from scipy.stats import norm, qmc
 
@@ -606,44 +661,79 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
     mw /= float(np.sum(mw))
     mode_L = [_chol(m["cov"], d) for m in modes]
 
-    # 2. Defensive Student-t mixture importance sampling (up to 3 adaptive stages, 1 parallel batch per stage)
-    stage_sizes = (256, 256, 512)
+    # 2. Defensive Student-t mixture importance sampling (up to 4 adaptive stages, 1 parallel batch per stage)
+    # Preserves multi-mode mixture structure across stages and honors byte-locked `ess_floor`.
+    ess_floor = float(th.get("ess_floor", 1000))
+    stage_sizes = (256, 1024, 1536, 2048)
     Z_all: list[np.ndarray] = []
     ll_all: list[np.ndarray] = []
     aux_all: list[dict] = []
-    # Each proposal component is (mean, cholesky_L, weight_count)
-    proposals: list[tuple[np.ndarray, np.ndarray, float]] = []
+    # Each proposal component is (mean, cholesky_L, weight_count, df)
+    proposals: list[tuple[np.ndarray, np.ndarray, float, float]] = []
     w_weights = np.zeros(0)
     ess = 0.0
+    cur_modes_m = [m["z"].copy() for m in modes]
+    cur_modes_L = [L.copy() for L in mode_L]
+    cur_modes_w = mw.copy()
 
     for st_idx, n_st in enumerate(stage_sizes):
+        comps: list[tuple[np.ndarray, np.ndarray, float, float]] = []
         if st_idx == 0 or ess < 20.0:
-            # 80% mode-centered (scale 1.25) + 20% wide defensive (scale 2.2) across kept modes
-            comps: list[tuple[np.ndarray, np.ndarray, float]] = []
+            # 80% focused + 20% heavy-tailed defensive across all kept modes
             for mi, m in enumerate(modes):
-                comps.append((m["z"], mode_L[mi] * 1.25, 0.80 * float(mw[mi])))
-                comps.append((m["z"], mode_L[mi] * 2.20, 0.20 * float(mw[mi])))
-        else:
+                comps.append((m["z"], mode_L[mi] * 1.15, 0.80 * float(mw[mi]), LAPLACE_IS_FOCUSED_DF))
+                comps.append((m["z"], mode_L[mi] * 2.20, 0.20 * float(mw[mi]), LAPLACE_IS_DF))
+        elif len(modes) == 1:
             Z_cat = np.vstack(Z_all)
             m_emp = w_weights @ Z_cat
             C_emp = (Z_cat - m_emp).T @ ((Z_cat - m_emp) * w_weights[:, None])
             C_emp = 0.5 * (C_emp + C_emp.T) + 0.05 * modes[0]["cov"]
             L_emp = _chol(C_emp, d)
             comps = [
-                (m_emp, L_emp * 1.15, 0.80),
-                (m_emp, L_emp * 2.00, 0.20),
+                (m_emp, L_emp * 1.08, 0.85, LAPLACE_IS_FOCUSED_DF),
+                (m_emp, L_emp * 2.00, 0.15, LAPLACE_IS_DF),
             ]
+        else:
+            # Soft-responsibility per-mode update preserves every competing mode without collapsing to the valley
+            Z_cat = np.vstack(Z_all)
+            log_r = np.stack([
+                _student_t_logpdf(Z_cat, cur_modes_m[mi], cur_modes_L[mi] * 1.5, df=LAPLACE_IS_DF)
+                + math.log(max(float(cur_modes_w[mi]), 1e-12))
+                for mi in range(len(modes))
+            ], axis=0)
+            log_r -= logsumexp(log_r, axis=0, keepdims=True)
+            resp = np.exp(log_r)
+            new_w = np.empty(len(modes), float)
+            for mi, m in enumerate(modes):
+                wk = w_weights * resp[mi]
+                sw = float(np.sum(wk))
+                new_w[mi] = max(sw, 0.05 / len(modes))
+                if sw >= 1e-3:
+                    wk_n = wk / sw
+                    mk = wk_n @ Z_cat
+                    Ck = (Z_cat - mk).T @ ((Z_cat - mk) * wk_n[:, None])
+                    Ck = 0.5 * (Ck + Ck.T) + 0.05 * m["cov"]
+                    cur_modes_m[mi] = mk
+                    cur_modes_L[mi] = _chol(Ck, d)
+                else:
+                    cur_modes_m[mi] = m["z"].copy()
+                    cur_modes_L[mi] = mode_L[mi].copy()
+            cur_modes_w = new_w / float(np.sum(new_w))
+            for mi in range(len(modes)):
+                comps.append((cur_modes_m[mi], cur_modes_L[mi] * 1.12, 0.85 * float(cur_modes_w[mi]), LAPLACE_IS_FOCUSED_DF))
+                comps.append((cur_modes_m[mi], cur_modes_L[mi] * 2.10, 0.15 * float(cur_modes_w[mi]), LAPLACE_IS_DF))
+
         probs = np.array([c[2] for c in comps], float)
         probs /= float(np.sum(probs))
         counts = rng.multinomial(n_st, probs)
         Z_parts = []
-        for (cm, cL, _cw), cnt in zip(comps, counts):
+        for (cm, cL, _cw, cdf), cnt in zip(comps, counts):
             if cnt <= 0:
                 continue
-            chi = rng.chisquare(LAPLACE_IS_DF, size=int(cnt))
+            chi = rng.chisquare(cdf, size=int(cnt))
             z_std = rng.standard_normal((int(cnt), d))
-            Z_parts.append(cm + (z_std @ cL.T) * np.sqrt(LAPLACE_IS_DF / chi)[:, None])
-            proposals.append((cm, cL, float(cnt)))
+            Z_parts.append(cm + (z_std @ cL.T) * np.sqrt(cdf / chi)[:, None])
+            proposals.append((cm, cL, float(cnt), float(cdf)))
         Z_st = np.vstack(Z_parts)
         ll_st, ax_st = P.evaluate(P.x_of_z(Z_st))
         Z_all.append(Z_st)
@@ -654,8 +744,8 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
         ll_cat = np.concatenate(ll_all)
         n_tot = float(len(Z_cat))
         logq_parts = np.stack([
-            _student_t_logpdf(Z_cat, pm, pL) + math.log(pcnt / n_tot)
-            for pm, pL, pcnt in proposals
+            _student_t_logpdf(Z_cat, pm, pL, df=pdf) + math.log(pcnt / n_tot)
+            for pm, pL, pcnt, pdf in proposals
         ], axis=0)
         logq = logsumexp(logq_parts, axis=0)
         lp_cat = ll_cat + C._logphi(Z_cat)
@@ -664,17 +754,16 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
             w_weights = np.exp(lw - float(np.max(lw)))
             w_weights /= float(np.sum(w_weights))
             ess = float(1.0 / np.sum(w_weights * w_weights))
-        if ess >= min(float(th.get("ess_floor", 1000)), 0.55 * n_tot) and ess >= 160.0:
+        if ess >= ess_floor:
             break
 
     Z_cat = np.vstack(Z_all)
     ll_cat = np.concatenate(ll_all)
     n_tot_i = len(Z_cat)
-    ess_gate = max(100.0, min(float(th.get("ess_floor", 1000)) * 0.25, 0.25 * n_tot_i))
-    if not math.isfinite(ess) or ess < ess_gate:
+    if not math.isfinite(ess) or ess < ess_floor:
         raise C.CalibrationRefused(
             "posterior_ess",
-            f"mode-centered Laplace importance ESS {ess:.1f} below floor {ess_gate:.1f} (d={d}, n={n_tot_i})",
+            f"mode-centered Laplace importance ESS {ess:.1f} below floor {ess_floor:.1f} (d={d}, n={n_tot_i})",
         )
 
     M = int(th.get("draws_kept", 4000))
@@ -699,6 +788,7 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
         "priors": {n: P.priors[n].describe() for n in P.names},
         "diagnostics": {
             "ess": round(ess, 1),
+            "ess_floor": round(ess_floor, 1),
             "n_proposals": int(n_tot_i),
             "modes_kept": len(modes),
             "modes_dropped": int(dropped),
@@ -765,16 +855,29 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     P, L = C.panel_problem(spec, model, rows, fixed_z, fixed_params)
     batched = _batch_panel_loglik(spec, model, L, dict(fixed_params or {}), P)
     s = c = None
+    sampler_decision: dict | None = None
     if sample_it:
         sd = spec["calibration"].get("seed", 0) if seed is None else seed
         use_laplace_is = False
         if batched and P.names and not uses_metropolis(P):
-            # Probe 1 batched evaluation of 4 prior-center points to measure real wall-clock speed
-            t_p0 = time.monotonic()
-            _ = P.evaluate(P.x_of_z(np.zeros((4, len(P.names)))))
-            dt_4 = max(time.monotonic() - t_p0, 1e-6)
-            est_sobol_s = (16384.0 / 4.0) * dt_4
-            use_laplace_is = est_sobol_s > SLOW_SOBOL_CUTOFF_S
+            # Deterministic selection from signed admission A1.perf.median_ms (never live wall-clock probing)
+            med_ms, eng_kind = _admission_eval_ms(model)
+            est_sobol_1core_s = (
+                (16384.0 * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
+            )
+            use_laplace_is = (
+                eng_kind == "starsim_module"
+                or (est_sobol_1core_s is not None and est_sobol_1core_s > SLOW_SOBOL_CUTOFF_S)
+            )
+            sampler_decision = {
+                "rule": "deterministic_a1_perf",
+                "a1_median_ms": round(med_ms, 4) if med_ms is not None else None,
+                "n_rows": int(len(L.rows)),
+                "est_sobol_1core_s": round(est_sobol_1core_s, 2) if est_sobol_1core_s is not None else None,
+                "cutoff_s": SLOW_SOBOL_CUTOFF_S,
+                "engine_kind": eng_kind or None,
+                "selected": "laplace_importance" if use_laplace_is else "calibration_default",
+            }
         if use_laplace_is:
             s = _laplace_importance_sample(P, seed=int(sd), th=C.thresholds())
         else:
@@ -790,7 +893,8 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
            "theta": {p: x[p] for p in L.params}, "z": {u: x[f"z:{u}"] for u in L.units},
            "diagnostics": {"converged": conv, "message": msg, "n_targets": len(L.rows), "n_parameters": len(P.names),
                            "at_bound": near_bounds(P, xh, classes=(c or {}).get("classes")),
-                           "observation": (spec["calibration"].get("observation") or {}).get("model")}}
+                           "observation": (spec["calibration"].get("observation") or {}).get("model"),
+                           **({"sampler_decision": sampler_decision} if sampler_decision is not None else {})}}
     if s is not None:
         out["sample"] = {"sample_id": s["sample_id"], "names": s["names"], "rows": s["rows"].tolist(),
                          "method": s["method"], "seed": s["seed"]}
@@ -1023,17 +1127,55 @@ def _self_test() -> int:
     except C.CalibrationRefused as e:
         refused12 = e.code == "posterior_mcmc"
         ok(refused12, f"MS12 asymmetric bimodal mixture with narrow spike refuses rather than missing half the mass ({e})")
-    # MS13: _laplace_importance_sample recovers tight 3D posterior with high ESS and valid provenance in <500 evals
+    # MS13: _laplace_importance_sample recovers tight 3D posterior with ESS >= ess_floor and valid provenance
     P13, mu13 = _toy(d=3, s=0.02, mu=[0.62, 0.35, 0.70])
     s13 = _laplace_importance_sample(P13, seed=7, th=C.thresholds())
     mean13 = np.mean(s13["rows"], axis=0)
     sd13 = np.std(s13["rows"], axis=0)
     prov13 = C.check_provenance(s13, C.draws(s13, 20, 0))
     ok(s13["method"] == "laplace_importance" and len(s13["rows"]) == 4000
+       and s13["diagnostics"]["ess"] >= C.thresholds()["ess_floor"]
        and np.all(np.abs(mean13 - mu13) < 0.01) and np.all(np.abs(sd13 - 0.02) < 0.008)
-       and not prov13 and s13["evaluations"] < 1500,
+       and not prov13 and s13["evaluations"] < 2000,
        f"MS13 mode-centered Laplace IS recovers tight 3D posterior in {s13['evaluations']} evals "
        f"(mean={np.round(mean13, 3)}, sd={np.round(sd13, 4)}, ESS={s13['diagnostics']['ess']})")
+    # MS14: _laplace_importance_sample preserves multi-mode posterior across adaptive stages and honors ess_floor
+    names14 = ["p0", "p1"]
+    pri14 = {n: C.Prior.from_decl(n, {"dist": "uniform", "range": [0.0, 1.0], "source": "toy"}) for n in names14}
+
+    def ll14(X):
+        x0, x1 = np.asarray(X["p0"], float), np.asarray(X["p1"], float)
+        l1 = -0.5 * (((x0 - 0.25) / 0.03) ** 2 + ((x1 - 0.50) / 0.03) ** 2)
+        l2 = -0.5 * (((x0 - 0.75) / 0.03) ** 2 + ((x1 - 0.50) / 0.03) ** 2)
+        return logsumexp(np.stack([l1, l2], axis=0), axis=0), {}
+    P14 = C.Problem(names14, pri14, ll14)
+    s14 = _laplace_importance_sample(P14, seed=11, th=C.thresholds())
+    share_hi = float(np.mean(s14["rows"][:, 0] > 0.5))
+    ok(s14["diagnostics"]["modes_kept"] >= 2 and 0.35 <= share_hi <= 0.65
+       and s14["diagnostics"]["ess"] >= C.thresholds()["ess_floor"],
+       f"MS14 Laplace IS preserves bimodal mixture across stages (modes={s14['diagnostics']['modes_kept']}, "
+       f"share_hi={share_hi:.3f}, ESS={s14['diagnostics']['ess']})")
+    # MS15: _run_many_parallel propagates engine TypeError (never swallowed) and _admission_eval_ms is deterministic
+    from types import SimpleNamespace as _NS
+    class _BrokenParEng:
+        def run_many(self, cases, parallel=True):
+            raise TypeError("internal engine bug")
+    class _LegacyEng:
+        def run_many(self, cases):
+            return ["ok"] * len(cases)
+    te_propagated = False
+    try:
+        _run_many_parallel(_BrokenParEng(), [1, 2], parallel=True)
+    except TypeError as exc:
+        te_propagated = "internal engine bug" in str(exc)
+    legacy_ok = _run_many_parallel(_LegacyEng(), [1, 2], parallel=True) == ["ok", "ok"]
+    med_fast, kind_fast = _admission_eval_ms(_NS(eng=_NS(kind="closed_form", _admission={"checks": {"A1": {"perf": {"median_ms": 0.4}}}})))
+    med_slow, kind_slow = _admission_eval_ms(_NS(eng=_NS(kind="starsim_module", _admission={"checks": {"A1": {"perf": {"median_ms": 42.5}}}})))
+    nan_ll = panel_row_loglik([_NS(per_capita={"c": {"g": float("nan")}}, meta={"age_shares": {"g": 1.0}})], "c", [100.0], "poisson", np.array([10.0]))
+    ok(te_propagated and legacy_ok and med_fast == 0.4 and kind_fast == "closed_form"
+       and med_slow == 42.5 and kind_slow == "starsim_module" and nan_ll == -np.inf,
+       f"MS15 _run_many_parallel propagates TypeError, _admission_eval_ms reads A1 perf deterministically, "
+       f"and panel_row_loglik maps NaN to -inf (te={te_propagated}, leg={legacy_ok}, med={med_fast}/{med_slow}, nan_ll={nan_ll})")
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1
