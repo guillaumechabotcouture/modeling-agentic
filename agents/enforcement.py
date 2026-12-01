@@ -76,8 +76,8 @@ def hash_harness(repo_root: str = REPO_ROOT) -> dict[str, str]:
 # resolved them to the 4.x family, so runs silently used older models
 # than intended and metadata could not say which. Bump these together
 # with claude-agent-sdk in requirements.txt.
-MODEL_DEEP = "claude-opus-5-5"     # synthesis, modeling, adversarial critique
-MODEL_FAST = "claude-sonnet-5-5"   # data wrangling, presentation critique
+MODEL_DEEP = os.environ.get("MA_MODEL_DEEP", "").strip() or "claude-opus-5-5"     # synthesis, modeling, adversarial critique
+MODEL_FAST = os.environ.get("MA_MODEL_FAST", "").strip() or "claude-sonnet-5-5"   # data wrangling, presentation critique
 
 # ---------------------------------------------------------------------------
 # Environment

@@ -10,7 +10,7 @@
 # Cloud execution extras live in requirements-cloud.txt.
 
 # --- Harness (main.py, agents/, scripts/) ---
-claude-agent-sdk==0.2.169   # bundles CLI 2.1.305; must know the pinned MODEL_* ids (agents/enforcement.py)
+claude-agent-sdk==0.2.189   # bundles latest Claude Code CLI knowing claude-opus-5-5 / claude-fable-5-2 / claude-sonnet-5-5 (agents/enforcement.py)
 python-dotenv==1.2.2
 anthropic==2.3.0        # tools/run_console/run_console.py chat only (official SDK, imported on the first chat message)
 PyYAML==6.0.3

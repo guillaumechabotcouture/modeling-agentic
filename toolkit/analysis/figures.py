@@ -2675,6 +2675,12 @@ def render(run_dir: str, out_dir: str | None = None, labels_overlay: dict | None
         res["overviews"] = contact_sheets(res, dest, run_dir, harness) if figs else {}
     except Exception as e:  # noqa: BLE001 - an overview is a convenience; its failure is recorded, not fatal
         res["overviews"] = {"error": f"{type(e).__name__}: {e}"}
+    manifest = build_figure_manifest(res, run_dir, dest, harness, deliverable=deliverable_kind(R.spec))
+    res["figure_manifest"] = manifest
+    manifest_path = os.path.join(run_dir, "analysis", "figure_manifest.json") if harness else os.path.join(dest, "figure_manifest.json")
+    if not harness:
+        os.makedirs(dest, exist_ok=True)
+    _publish(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n", run_dir if harness else dest)
     if not harness or write_index:
         import yaml
         if not harness:
@@ -2683,6 +2689,63 @@ def render(run_dir: str, out_dir: str | None = None, labels_overlay: dict | None
                  yaml.safe_dump({"run_dir": run_dir, "producer": PRODUCER, **res}, sort_keys=False, width=120),
                  run_dir if harness else dest)
     return res
+
+
+def build_figure_manifest(
+    res: dict,
+    run_dir: str,
+    dest: str,
+    harness: bool,
+    *,
+    deliverable: str | None = None,
+) -> dict:
+    """Build a 3-tier (`data_model`, `simulation`, `decision`) figure manifest indexing every rendered PNG,
+    its SVG/CSV/provenance sidecars, dimensions, caption, and SHA-256 digest for multimodal visual critique
+    and sidebar gallery clients."""
+    by_tier: dict[str, list[dict]] = {"data_model": [], "simulation": [], "decision": []}
+    for f in res.get("figures") or []:
+        tier = str(f.get("tier") or "data_model")
+        if tier not in by_tier:
+            by_tier[tier] = []
+        rel_png = str(f.get("path") or "")
+        abs_png = rel_png if os.path.isabs(rel_png) else os.path.join(run_dir, rel_png)
+        w = h = None
+        try:
+            from PIL import Image
+            with Image.open(abs_png) as im:
+                w, h = int(im.width), int(im.height)
+        except Exception:  # noqa: BLE001
+            pass
+        prov_abs = _provenance_path(abs_png)
+        prov_rel = (os.path.relpath(prov_abs, run_dir) if harness else prov_abs) if os.path.exists(prov_abs) else None
+        by_tier[tier].append({
+            "figure": f.get("figure"),
+            "tier": tier,
+            "path": rel_png,
+            "svg": f.get("svg"),
+            "table": f.get("table"),
+            "provenance": prov_rel,
+            "title": f.get("title"),
+            "caption": f.get("caption"),
+            "shows": f.get("shows"),
+            "sources": list(f.get("sources") or []),
+            "offset_free": bool(f.get("offset_free", True)),
+            "sha256": _hash_file(abs_png),
+            **({"width": w, "height": h} if w and h else {}),
+        })
+    overviews = res.get("overviews") if isinstance(res.get("overviews"), dict) else {}
+    return {
+        "schema": "figure_manifest/1",
+        "producer": PRODUCER,
+        "deliverable_kind": deliverable,
+        "counts": {
+            "total": sum(len(v) for v in by_tier.values()),
+            **{k: len(v) for k, v in by_tier.items()},
+        },
+        "tiers": by_tier,
+        "overviews": {k: v for k, v in overviews.items() if k in ("data_model", "simulation", "decision")},
+        "not_produced": list(res.get("not_produced") or []),
+    }
 
 
 # --------------------------------------------------------------------------- comparison
@@ -3852,6 +3915,11 @@ def _self_test() -> int:
         drawn_cea = {f["figure"] for f in r_cea["figures"]}
         ok(drawn_cea == set(DECISION_SETS["cost_effectiveness"]) and all(f["offset_free"] for f in r_cea["figures"]),
            f"F_CEA1 all 7 cost_effectiveness decision figures render offset-free ({sorted(drawn_cea)}, notp={r_cea['not_produced']})")
+        fm_cea = json.load(open(os.path.join(out_cea, "figure_manifest.json")))
+        ok(fm_cea.get("schema") == "figure_manifest/1" and fm_cea["counts"]["decision"] == 7
+           and all(e.get("sha256") and e.get("width", 0) > 0 for e in fm_cea["tiers"]["decision"])
+           and os.path.isfile(os.path.join(d, "analysis", "figure_manifest.json")),
+           f"F_MANIFEST1 tiered figure_manifest.json written with sha256/dimensions ({fm_cea['counts']})")
     print("OK: all self-test cases passed." if not fails else f"FAILED: {len(fails)} case(s)")
     return 1 if fails else 0
 
