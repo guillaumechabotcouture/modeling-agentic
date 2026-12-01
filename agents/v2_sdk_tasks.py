@@ -140,125 +140,80 @@ preferring the short handle (`short_id`, e.g. `F01`, `F02`) returned by each fet
 session (full 64-char `fetch_id` is also accepted; never use `sha256`), then stop.""",
     "draft_spec": COMMON + """
 
-Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with the
-computational settings only ({settings}; not repeated in the spec). Follow {skill} (the schema is the
-docstring of {schema}; a full example is {example}). Engine: write `engine: auto` when the harness
-can configure an engine from the rest of the spec (its components and outcome, or an estimates spec's
-`dynamics`); it then chooses the engine after sign-off. `auto` cannot configure an engine whose
-structure, run mode or groups are part of what the owner signs: when the question needs one ({skill}
-and the engine's card say which and list the fields), name it with its configuration,
-`engine: {{ref: '<module>:<Class>', config: {{...}}}}`. Name the engine the same way to run it in a
-mode other than its default, or to use an engine that `auto` configures only from an estimates spec
-in a spec that is not one. A named configuration is used as written, and the named engine is then
-the only one considered. Only when no registered engine card represents a mechanism the decision turns on
-(checked against the full registry, or with a `why` naming a request mechanism no eligible card has),
-you may declare `engine: {{build: {{id, kind, why, mechanisms, request}}}}` (or `{{auto: true, candidates: [...], build: {{...}}}}`)
-following `toolkit/engines/built/requested.py`. Built engines implement `describe()`, `parameters()`, and
-`evaluate()` (or `build_sim()`/`read_outcomes()`), never `initial_state()`: when pairing `engine.build` with
-`calibration.targets.kind: observations` observing `latent: immunity` or `susceptible`, declare `immunity`
-(or `susceptible`) in `request.outputs.per_capita` so the harness reads per-group shares from `Outcomes.per_capita`.
-Under `engine.build`, every active component value used by `options.engine_map` must be covered by a
-`request.trials` entry (or an explicit `engine_departures` entry with a decision test) for admission check A8;
-in `engine_departures` for a built engine, set `engine: "built:<engine.build.id>"` (with the `"built:"` prefix)
-and name a `parameter_value` decision test on one of that component's `request.decision_inputs` parameters spanning
-its declared range.
-Each `request.trials` entry's published band is evaluated at your declared default parameter values in A8, so
-ensure declared defaults are numerically consistent with every declared trial band (or declare an explicit
-`engine_departures` entry with a decision test when intentionally holding a different base-case value).
-In `engine.build.mechanisms`, state unambiguously what each declared `outputs.per_capita` output equals on
-every declared `age_groups` entry and how `horizon.window` length (`stop - start`) is applied, so an
-independent A11 reference implementation agrees on every `(output, age_group)` cell. Quote ISO `decision_date` values (e.g. `"2026-01-01"`) or write an integer year. The harness has copied the question's input files into data/inputs/ (same
-relative paths; their sha256 in data/inputs_provenance.json) and written a zero-prose empirical profile in
-`data_forensics.json` (if present): read `data_forensics.json` first to inspect row counts, truncation alerts,
-missingness, period spans/gaps, empirical overdispersion, sparse `<5` strata, cross-table unit-ID join mismatches,
-and panel/calibration diagnostics, and reconcile any data contradictions or join mismatches explicitly in
-`data/derive/*.py` and `data/README.md`. You write code, never
-tables. For each file the spec reads that is not a staged input (the units table, calibration
-targets, cost tables), write one script under data/derive/ and declare it in data/derivations.yaml
-(id, script, inputs, outputs, columns). The harness runs it as `python <script> --inputs <paths>
---outputs <paths>` in a sandbox (no network, inputs read-only, only the standard library, numpy,
-pandas and pyyaml), twice, and writes its outputs to data/derived/, where you cannot write; if it
-fails, the next try shows you its error. Every column of every staged table a derivation reads is in
-columns.uses or in columns.ignores with a reason, and a staged table no derivation reads is in
-ignored_inputs with a reason: the owner sees what you chose not to use. Bind every engine unit
-attribute in decision_units.engine_attributes, or accept the engine card's default by name in
-decision_units.defaults_accepted with a reason (each engine's attribute_binding.yaml lists the
-defaults). Declare the calibration target's frame (the population band it measures) and, when it
-differs from the engine output it is compared with, the mapping. A prior goes on an engine
-parameter, never on a unit attribute bound to data. Note what each derivation does in
-data/README.md. Every file the spec cites is a staged input or a derived output; paths are relative
-to the run directory. When the options use a component whose effect depends on decision inputs
-(each engine's decision_inputs.yaml), name the evidence dossier: `evidence: {{dossier:
-evidence_dossier.yaml}}`; do not write the dossier: the harness drafts it after the spec. When the
-question asks to minimise or maximise an expected quantity (an objective stated in expectation), set
-`deliverable.plan: expected_value`. When the question specifies a fixed
-already-held supply that must be allocated in full with no unspent remainder, set
-`constraints.envelope_exact: true` (with fixed unit costs, `costs` excluded from uncertainty sources).
-A rule the check refuses often: `engine_parameters` gives no
-value for a parameter the engine card lists as calibrated or fitted (calibrate a calibrated one
-under `calibration`, or leave it to the engine; a fitted one is set by the engine's own fit: leave
-it out). When multi-period or subnational empirical burden/surveillance series are staged or acquired,
-calibrate baseline epidemiological parameters (`calibration.method: likelihood` or `posterior`, with
-`kind: calibrated` parameter(s) and/or a per-unit `calibration.attribute` fitted to
-`calibration.targets.csv`, plus an explicit temporal or subnational out-of-sample holdout table in
-`calibration.targets.holdout_csv`) rather than collapsing the series into a static unit column with
-`calibration: {{method: none}}`. When multiple independent empirical burden or surveillance streams
-are staged or acquired (for example, case notifications alongside estimated incidence, prevalence,
-seroprevalence, or mortality), anchor ALL relevant streams jointly — either via multi-source
-`calibration.targets.kind: observations` (with declared `calibration.sources` observation models)
-or by pairing primary `calibration.targets.csv` calibration with `validation.burden` external burden
-targets across the remaining outcomes — rather than fitting only one reporting stream and leaving
-total burden or mortality unanchored. Whenever calibrating a per-unit `calibration.attribute`, ALWAYS declare
-`calibration.scale` explicitly (`scale: linear` when `calibration.range` is on the attribute's native units, e.g.
-`[0.25, 4.0]`; `scale: log` only when `calibration.range` is in `log(attribute)` units passed through `exp(z)` —
-never omit `calibration.scale` on a built engine!). Choose the calibration method for both reliability and speed:
-for any agent-built engine (`engine.build`), `calibration.method: likelihood` is fast (~50–150 evaluations via L-BFGS-B
-quasi-likelihood + Fisher/profile identifiability), AND `calibration.method: posterior` now uses **exact factorized
-hierarchical quadrature / conditional Laplace IS** (`toolkit/analysis/factorized_calibration.py`) for multi-unit panels
-(`N` per-unit latent `z:u` + `<= 8` shared `calibration.parameters`), solving 30–50 unit saturating or sparse-count
-panels in seconds without singular-Hessian ridges (use `posterior` whenever a panel has saturating curves, sparse `<5`
-strata, or prior regularization needs, and use `likelihood` when no informative calibration priors exist or shared
-parameters exceed 8). Under `likelihood` or `posterior`, calibration-independent priors (such as intervention efficacy,
-waning, uptake, or synergy whose owning component is absent from calibration target packages) may stay drawn jointly in PSA — only
-baseline-coupled priors (including any efficacy/nuisance parameter active in calibration target packages) must be excluded by name or calibrated. Only use
-`calibration: {{method: none}}` when no empirical calibration targets exist. In cost-effectiveness and
-allocation specs, wire averted medical/treatment consequence costs (including lifetime consequence
-cost offsets whenever the question requests lifetime accounting) to engine outputs (`cost_drivers` /
-`cost_effectiveness.consequence_costs`), match commodity prices to the declared decision-maker's
-payer tier (public contract vs private list), keep background/backup care symmetric across competing
-strategy arms, audit every primary endpoint requested by the question (lifetime vs window mortality
-discounting, threshold-breach timing, product switch/flip prices, and multi-way price comparisons)
-so no computed engine `cost_driver` or `per_capita` outcome is left unwired, and when the question
-asks for a two-way or head-to-head price comparison, declare
-`cost_effectiveness.price_surfaces: [{{id, x_price, y_price}}]` referencing two `cost_effectiveness.prices` ids. A rate measured per unit from counts carries sampling error unit by unit: when the engine
-card offers per-unit sampling (the package-rate engine's `baseline.sampling` in trial_priors mode,
-with each unit's event counts bound as `baseline_events`; estimate empirical over-dispersion
-max(1, chi2/df) across rounds/years when a multi-period panel is over-dispersed), declare it, then
-list the `unit_rates` uncertainty source, or exclude it with a reason; a headline interval with next
-to no width goes to the owner. When both an administrative cohort coverage series and a finite-sample
-serosurvey exist for the compartmental engine, do not plug raw survey proportions into fixed `s0`
-(`initialiser: given`): where `structure: birth_cohorts` applies, bind the cohort series with
-`initialiser: cohort_history` and calibrate per-unit `coverage_scale` against the survey's `binomial`
-(or `betabinomial` with a design effect) observations (`targets.kind: observations`), or calibrate
-`per_group_parameters: [s0]` when `structure: age_groups_contact_matrix` is required, so the posterior
-shrinks sampling noise and propagates per-unit immunity uncertainty. Before copying any engine-card calibration
-prior range (such as a per-unit scaling factor), check both the direction and spread implied by the observed
-targets across all units and widen the range whenever observed data sit near or beyond either bound so the
-prior does not clip the fit. For an estimates spec, when
-structural assumptions such as generation-interval uncertainty or constant versus time-varying
-transmissibility could move an output, vary `dynamics.generation_interval.scale_range` and/or pool
-alternative `dynamics.transmissibility` structures (`{{pool: [constant, {{knots: [...], priors: {{...}}}}],
-weighting}}`) and list `generation_interval` / `transmissibility_structure` in `uncertainty.sources`;
-otherwise list any held-fixed structural kind in `uncertainty.excluded` with a reason so the interval
-states what it omits. Before writing {out}, call `mcp__spec__validate` to run the harness's full
-pre-sign check suite (sandboxed derivations, cited inputs, schema, preconditions, geometry, signed
-config, and evidence assessment) on your draft; fix every reported problem and re-call
-`mcp__spec__validate` until it returns `ok: true`. Once `mcp__spec__validate` passes, call
-`mcp__verify__data_audit` (and `mcp__verify__fit_holdout` + `mcp__verify__accounting` whenever an
-engine is resolvable) to verify target/holdout row sufficiency, absence of API page-limit truncation,
-calibration identifiability, and baseline/cost-driver scaling before finishing. Output:
-decision_spec.yaml, analysis_settings.yaml, data/derivations.yaml, the scripts, and {out} =
-{{"ok": true, "notes": "..."}}.""",
+Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with the computational settings only
+({settings}; not repeated in the spec). Follow {skill} (schema: {schema}; example: {example}). Quote ISO
+`decision_date` values (e.g. `"2026-01-01"`) or write an integer year.
+
+1. Engine & Mechanistic Depth
+- Write `engine: auto` when the harness can configure an engine from the spec (its components and outcome, or an
+  estimates spec's `dynamics`); it chooses the engine after sign-off.
+- `auto` cannot configure an engine whose structure, run mode, or groups are part of what the owner signs: name it
+  as `engine: {{ref: '<module>:<Class>', config: {{...}}}}` (used as written, and the only engine considered).
+- Only when no registered engine card represents a mechanism the decision turns on, declare
+  `engine: {{build: {{id, kind, why, mechanisms, request}}}}` (or `{{auto: true, candidates: [...], build: {{...}}}}`)
+  following `toolkit/engines/built/requested.py`.
+- Prefer mechanistic dynamical models (discrete-time or ODE compartmental / stock-flow / cohort-progression built
+  engines with background/competing mortality over multi-year horizons) over static algebraic multipliers whenever
+  the decision turns on transmission, progression cascades, strain/resistance competition, waning, or population turnover.
+- Built-engine contract: implement `describe()`, `parameters()`, and `evaluate()` (or `build_sim()`/`read_outcomes()`),
+  never `initial_state()`. When observing `latent: immunity` or `susceptible` under `calibration.targets.kind: observations`,
+  declare them in `request.outputs.per_capita`. Every active component value in `options.engine_map` must be covered by
+  `request.trials` (evaluated at declared default parameters in A8, so defaults must sit inside trial bands) or an
+  explicit `engine_departures` entry (`engine: "built:<engine.build.id>"` + a `parameter_value` decision test). In
+  `engine.build.mechanisms`, define each `outputs.per_capita` cell and how `horizon.window` (`stop - start`) applies.
+- `engine_parameters` gives no value for a parameter the card lists as calibrated or fitted.
+
+2. Data Forensics, Derivations & Bindings
+- Read `data_forensics.json` (if present) first to inspect row counts, truncation alerts, missingness, period spans,
+  overdispersion, sparse `<5` strata, and cross-table join mismatches; reconcile every issue explicitly in
+  `data/derive/*.py` and `data/README.md`.
+- Write code, never hand-typed tables: for every derived table (units, calibration targets, holdout, costs), write a
+  script under `data/derive/` declared in `data/derivations.yaml` (`id, script, inputs, outputs, columns`), run by
+  the harness in a network-free sandbox (`--inputs ... --outputs ...`) writing to `data/derived/`. Every column of
+  every read input is listed in `columns.uses` or `columns.ignores` (with reason); unread inputs go in `ignored_inputs`.
+- Bind every engine unit attribute in `decision_units.engine_attributes` or accept defaults in `defaults_accepted`
+  (with reason). A prior goes on an engine parameter, never on a unit attribute bound to data. Paths are relative to
+  the run directory; staged inputs live under `data/inputs/` (provenance in `data/inputs_provenance.json`).
+- When options use a component with decision inputs, set `evidence: {{dossier: evidence_dossier.yaml}}` (harness drafts it next).
+
+3. Calibration, Holdout & Multi-Stream Anchoring
+- When multi-period or subnational empirical series exist, calibrate baseline parameters (`calibration.method: posterior`
+  or `likelihood`, plus an explicit temporal or subnational `calibration.targets.holdout_csv`) rather than collapsing
+  series into static unit columns with `calibration: {{method: none}}` (use `none` only when no empirical targets exist).
+- Anchor ALL primary empirical streams jointly whenever multiple streams exist (notifications alongside incidence,
+  prevalence, seroprevalence, or mortality) — via multi-source `calibration.targets.kind: observations` (with
+  `calibration.sources`) or primary `calibration.targets.csv` paired with `validation.burden` external targets — rather
+  than fitting a single stream under a fixed reporting multiplier.
+- Declare target frame/mapping when it differs from engine output, and ALWAYS declare `calibration.scale` explicitly
+  (`linear` for native attribute units; `log` only when `calibration.range` is in `log(attribute)` units).
+- Prefer `calibration.method: posterior` with informative literature-backed priors for coupled parameters, saturating
+  curves, or sparse `<5` strata (`factorized_calibration.py` solves multi-unit panels with `<= 8` shared params quickly);
+  use `likelihood` only when single-stream identifiability is clean or shared parameters exceed 8. Widen any prior range
+  if observed targets sit near either bound. Under `likelihood`/`posterior`, calibration-independent intervention priors
+  stay drawn in PSA; baseline-coupled priors must be calibrated or excluded by name.
+- When both administrative cohort coverage and a finite-sample serosurvey exist for the compartmental engine, bind
+  `initialiser: cohort_history` and calibrate `coverage_scale` against binomial/betabinomial observations (or calibrate
+  `per_group_parameters: [s0]` for `age_groups_contact_matrix`) rather than plugging raw survey proportions into fixed `s0`.
+
+4. Deliverables, Cost-Effectiveness & Fiscal Completeness
+- Set `deliverable.plan: expected_value` for objectives stated in expectation; set `constraints.envelope_exact: true`
+  for fixed already-held supply that must be fully allocated (fixed unit costs, `costs` excluded from uncertainty).
+- Whenever the question asks for cost-effectiveness, ICERs, WTP thresholds, DALYs/QALYs, budget impact, or threshold
+  prices, declare a complete `cost_effectiveness` section: wire averted treatment/lifetime consequence cost offsets
+  (`cost_drivers` / `cost_effectiveness.consequence_costs`), match prices to the decision-maker's payer tier, keep
+  background/backup care symmetric across arms, mark `death: true` on mortality events inside `health_measure.events`
+  whenever modeling deaths with DALYs/QALYs (so YLLs are never silently zero), include standalone single-component
+  packages alongside combined packages when contrasting mechanisms, and declare `cost_effectiveness.price_surfaces:
+  [{{id, x_price, y_price}}]` for two-way price comparisons.
+
+5. Uncertainty & Pre-Sign Verification
+- For count-derived unit rates with sampling error, enable per-unit sampling (`baseline.sampling`, `baseline_events`,
+  empirical overdispersion `max(1, chi2/df)`) and list `unit_rates` in `uncertainty.sources` (or exclude with reason).
+- For estimates specs, vary `dynamics.generation_interval.scale_range` and/or pool `dynamics.transmissibility`
+  (`{{pool: [constant, {{knots: [...], priors: {{...}}}}], weighting}}`) in `uncertainty.sources`, or exclude with reason.
+- Before writing `{out}`, call `mcp__spec__validate` and fix every reported problem until `ok: true`, then call
+  `mcp__verify__data_audit` (and `mcp__verify__fit_holdout` + `mcp__verify__accounting` when an engine is resolvable).
+Output: decision_spec.yaml, analysis_settings.yaml, data/derivations.yaml, scripts, and {out} = {{"ok": true, "notes": "..."}}.""",
     "draft_evidence": COMMON + """
 
 Task: complete the evidence dossier {dossier} for decision_spec.yaml (the owner or the lead signs both next). {out_in} lists the
@@ -538,14 +493,17 @@ engine_choice.json, decision_spec.yaml, evidence_dossier.yaml, evidence/acquired
 (if present), data/README.md, and scope_declaration.yaml / scope_signoff_request.json if present. Write a complete,
 decision-ready technical report covering: executive summary & policy recommendation, empirical data forensics & source
 reconciliation (explicitly diagnosing any truncation, missingness, overdispersion, join mismatches, contradictions, or
-adjustments documented in data_forensics.json, data/README.md, and evidence_dossier.yaml), model structure & mechanisms, quantitative results & uncertainty/sensitivity drivers,
-explicit limitations & scope declarations, and verified bibliography citations. Cite the primary empirical
-datasets and published studies from evidence_dossier.yaml and evidence/acquired_manifest.json explicitly in
-prose (author, year, and DOI/PMID/URL where recorded) so every cited evidence stream is traceable. Write every
-model-computed number as a reference [CLAIM:<id>] to models/claims_ledger.yaml (the ids are listed there):
-the harness substitutes the value. Never type a computed model number, and never write a bare id such as
-`mix.itn`: the gate refuses a report that shows one. Mode `not_accepted`: the first section is
-"Status: not accepted by the final gate", listing every open blocking finding from findings.jsonl (and any
+adjustments documented in data_forensics.json, data/README.md, and evidence_dossier.yaml), model structure & mechanisms,
+quantitative results (including budget-impact schedules, threshold/cost-saving prices, price surfaces, and standalone
+component contrasts alongside combined packages whenever computed) & uncertainty/sensitivity drivers, explicit
+limitations & scope declarations, and verified bibliography citations. Cite the primary empirical datasets and
+published studies from evidence_dossier.yaml and evidence/acquired_manifest.json explicitly in prose (author, year,
+and DOI/PMID/URL where recorded) so every cited evidence stream is traceable. Write every model-computed number as a
+reference [CLAIM:<id>] to models/claims_ledger.yaml (the ids are listed there): the harness substitutes the value.
+Never type a computed model number, and never write a bare id such as `mix.itn`: the gate refuses a report that
+shows one. When `{mode}` is `final` or `declared`, open directly with the Executive Summary and quantitative policy
+recommendation — NEVER emit stale `"pending / not yet decided"` status headers. Mode `not_accepted`: the first
+section is "Status: not accepted by the final gate", listing every open blocking finding from findings.jsonl (and any
 pending Owner amendment choices in scope_signoff_request.json) in plain words so the owner can review the full
 draft and edit or amend from it. Mode `owner_draft`: present the complete, verified technical report cleanly
 (starting with the Executive Summary and policy findings) and include a prominent section
@@ -1285,6 +1243,38 @@ def _make_engine_mcp_server(run_dir: str, *, unsandboxed_ok: bool = False):
     return create_sdk_mcp_server(name="engine", version="1.0.0", tools=[_try_fn, _run_fn])
 
 
+def _cap_json_payload(payload: dict, list_key: str, *, max_bytes: int = 8192, set_truncated: bool = False) -> dict:
+    """Trim `payload[list_key]` from the tail until its serialized JSON fits within `max_bytes`."""
+    items = payload.get(list_key)
+    if isinstance(items, list):
+        while len(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")) > max_bytes and len(items) > 1:
+            items.pop()
+            payload[list_key] = items
+            if set_truncated:
+                payload["truncated"] = True
+    return payload
+
+
+def _make_single_tool_mcp_server(
+    server_name: str,
+    tool_name: str,
+    description: str,
+    schema: dict,
+    runner,
+):
+    """Generic in-process MCP server factory exposing one bounded JSON tool (reused by spec/evidence/amend/critique)."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    calls = {"n": 0}
+
+    @tool(tool_name, description, schema)
+    async def _fn(args):
+        payload = runner(args if isinstance(args, dict) else {}, calls)
+        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
+
+    return create_sdk_mcp_server(name=server_name, version="1.0.0", tools=[_fn])
+
+
 def _run_spec_validate(run_dir: str, calls: dict) -> dict:
     """Bounded helper backing `mcp__spec__validate` (enforces call cap and <=8KB payload)."""
     from agents import stage_machine as SM
@@ -1371,11 +1361,7 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
         **({"advisory_critique": advisory} if advisory else {}),
         **({"forensics_warnings": forensics_warnings} if forensics_warnings else {}),
     }
-    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
-        capped.pop()
-        payload["problems"] = capped
-        payload["truncated"] = True
-    return payload
+    return _cap_json_payload(payload, "problems", set_truncated=True)
 
 
 def _run_evidence_check(run_dir: str, calls: dict) -> dict:
@@ -1404,30 +1390,19 @@ def _run_evidence_check(run_dir: str, calls: dict) -> dict:
         "truncated": len(probs) > len(capped),
         "remaining_calls": MAX_EVIDENCE_CHECK_CALLS - calls["n"],
     }
-    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
-        capped.pop()
-        payload["problems"] = capped
-        payload["truncated"] = True
-    return payload
+    return _cap_json_payload(payload, "problems", set_truncated=True)
 
 
 def _make_evidence_mcp_server(run_dir: str):
     """In-process MCP server exposing `mcp__evidence__check` ONLY for `draft_evidence`."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
-
-    calls = {"n": 0}
-
-    @tool(
+    return _make_single_tool_mcp_server(
+        "evidence",
         "check",
         "Run the harness evidence dossier check (schema, verbatim quotes against acquired files, ranges, "
         "and sources) on the current dossier without advancing the run. Returns {ok, count, problems, remaining_calls}.",
         {"type": "object", "properties": {}},
+        lambda _args, calls: _run_evidence_check(run_dir, calls),
     )
-    async def _check_fn(_args):
-        payload = _run_evidence_check(run_dir, calls)
-        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
-
-    return create_sdk_mcp_server(name="evidence", version="1.0.0", tools=[_check_fn])
 
 
 def _run_amend_dry_run(
@@ -1473,39 +1448,22 @@ def _run_amend_dry_run(
         "engine_carryover": res.get("engine_carryover"),
         "remaining_calls": MAX_AMEND_DRY_RUN_CALLS - calls["n"],
     }
-    while len(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")) > 8192 and len(probs) > 1:
-        probs.pop()
-        payload["problems"] = probs
-    return payload
+    return _cap_json_payload(payload, "problems")
 
 
 def _make_amend_mcp_server(run_dir: str, *, auto_policy: bool = True, allow_cal_downgrade: bool = False):
     """In-process MCP server exposing `mcp__amend__dry_run` ONLY for `draft_amendment`."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
-
-    calls = {"n": 0}
-
-    @tool(
+    return _make_single_tool_mcp_server(
+        "amend",
         "dry_run",
         "Dry-run a candidate `toolkit/spec/amend.py` JSON patch against the parent run in an isolated temp dir "
         "(checking anti-p-hacking policy, schema, pre-sign guards, and signability without mutating parent). "
         "Pass `patch` = {id, reason, spec: [...], optional dossier: [...]}. Returns {ok, problems, changes, engine_carryover}.",
-        {
-            "type": "object",
-            "properties": {
-                "patch": {"type": "object"},
-            },
-            "required": ["patch"],
-        },
+        {"type": "object", "properties": {"patch": {"type": "object"}}, "required": ["patch"]},
+        lambda args, calls: _run_amend_dry_run(
+            run_dir, args.get("patch"), calls, auto_policy=auto_policy, allow_cal_downgrade=allow_cal_downgrade
+        ),
     )
-    async def _dry_run_fn(args):
-        p = args.get("patch") if isinstance(args, dict) else None
-        payload = _run_amend_dry_run(
-            run_dir, p, calls, auto_policy=auto_policy, allow_cal_downgrade=allow_cal_downgrade
-        )
-        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}]}
-
-    return create_sdk_mcp_server(name="amend", version="1.0.0", tools=[_dry_run_fn])
 
 
 def _run_critique_validate(run_dir: str, reviewer: str, round_n: int, calls: dict) -> dict:
@@ -1559,49 +1517,32 @@ def _run_critique_validate(run_dir: str, reviewer: str, round_n: int, calls: dic
         "errors": capped,
         "remaining_calls": MAX_CRITIQUE_VALIDATE_CALLS - calls["n"],
     }
-    while len(json.dumps(payload, sort_keys=True).encode("utf-8")) > 8192 and len(capped) > 1:
-        capped.pop()
-        payload["errors"] = capped
-    return payload
+    return _cap_json_payload(payload, "errors")
 
 
 def _make_critique_mcp_server(run_dir: str, reviewer: str, round_n: int):
     """In-process MCP server exposing `mcp__critique__validate` ONLY for `critique` and `critique_engine`."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
-
-    calls = {"n": 0}
-
-    @tool(
+    return _make_single_tool_mcp_server(
+        "critique",
         "validate",
         "Validate your critique YAML file (schema, carried_forward, severity/category/stage enums, and "
         "every open HIGH/MEDIUM blocker's done_when checks) before finishing. Returns {ok, count, errors, remaining_calls}.",
         {"type": "object", "properties": {}},
+        lambda _args, calls: _run_critique_validate(run_dir, reviewer, round_n, calls),
     )
-    async def _validate_fn(_args):
-        payload = _run_critique_validate(run_dir, reviewer, round_n, calls)
-        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
-
-    return create_sdk_mcp_server(name="critique", version="1.0.0", tools=[_validate_fn])
 
 
 def _make_spec_mcp_server(run_dir: str):
     """In-process MCP server exposing `mcp__spec__validate` ONLY for `draft_spec`."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
-
-    calls = {"n": 0}
-
-    @tool(
+    return _make_single_tool_mcp_server(
+        "spec",
         "validate",
         "Run the harness pre-sign check suite on the current draft (sandboxed derivations, cited inputs, "
         "schema, preconditions, geometry, signed config, evidence assessment) without advancing the run. "
         "Returns {ok, count, problems, remaining_calls}.",
         {"type": "object", "properties": {}},
+        lambda _args, calls: _run_spec_validate(run_dir, calls),
     )
-    async def _validate_fn(_args):
-        payload = _run_spec_validate(run_dir, calls)
-        return {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}
-
-    return create_sdk_mcp_server(name="spec", version="1.0.0", tools=[_validate_fn])
 
 
 def _run_verify_probe(run_dir: str, probe: str, calls: dict, *, unsandboxed_ok: bool = False) -> dict:
