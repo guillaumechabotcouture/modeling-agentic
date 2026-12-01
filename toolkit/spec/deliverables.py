@@ -528,4 +528,6 @@ def _self_test() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_self_test())
+    if sys.argv[1:2] == ["--self-test"]:
+        raise SystemExit(_self_test())
+    print(__doc__)
