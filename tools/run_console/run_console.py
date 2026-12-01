@@ -1448,8 +1448,14 @@ def input_token_bound(client, system: list, msgs: list) -> tuple[int, str]:
         n = client.messages.count_tokens(model=MODEL, system=system, messages=msgs).input_tokens
         return int(n), "count_tokens"
     except Exception:  # noqa: BLE001 -- no count: the byte bound, which is always above it
-        n = sum(len(str(b.get("text") or "").encode()) for b in system) + sum(
-            len(str(m.get("content") or "").encode()) for m in msgs)
+        def _msg_bytes(m: dict) -> int:
+            c = m.get("content")
+            if isinstance(c, list):
+                return sum(len(str(b.get("text") or "").encode()) if isinstance(b, dict) else len(str(b).encode())
+                           for b in c)
+            return len(str(c or "").encode())
+
+        n = sum(len(str(b.get("text") or "").encode()) for b in system) + sum(_msg_bytes(m) for m in msgs)
         return n, "UTF-8 bytes (upper bound)"
 
 
@@ -1551,6 +1557,13 @@ class ChatSession:
             prefix += (f"[Owner {kind}, recorded as feedback {fb['id']}, layer {layer}. Acknowledge: what you "
                        "would change and in which layer.]\n")
         msgs.append({"role": "user", "content": prefix + text})
+        # Cache breakpoint on the latest historical turn so multi-turn chat history isn't re-processed uncached
+        # (2 system blocks + 1 history turn = 3 breakpoints, within Anthropic's 4-breakpoint limit).
+        if len(msgs) >= 2 and isinstance(msgs[-2].get("content"), str):
+            msgs[-2] = {
+                "role": msgs[-2]["role"],
+                "content": [{"type": "text", "text": msgs[-2]["content"], "cache_control": {"type": "ephemeral"}}],
+            }
         try:
             client = self.client_factory()
         except Exception as e:  # noqa: BLE001 -- no key or no SDK: said on the page
@@ -2647,8 +2660,10 @@ def _self_test() -> int:
             rows, _ = read_jsonl(os.path.join(rd, CHAT))
             ok([x["role"] for x in rows] == ["user", "assistant"], "RC7e the turn is persisted in owner/chat.jsonl")
             cs.send(rd, "And the interval?")
-            ok(len(calls) == 2 and [m["role"] for m in calls[1]["messages"]] == ["user", "assistant", "user"],
-               "RC7f the next turn carries the persisted history")
+            _hist_turn = calls[1]["messages"][-2]["content"] if len(calls) >= 2 else None
+            ok(len(calls) == 2 and [m["role"] for m in calls[1]["messages"]] == ["user", "assistant", "user"]
+               and isinstance(_hist_turn, list) and _hist_turn[0].get("cache_control") == {"type": "ephemeral"},
+               "RC7f the next turn carries the persisted history with a cache breakpoint on the latest prior turn")
             cs.spent = 0.45
             r = cs.send(rd, "One more?")
             ok(not r["ok"] and "chat cap" in r["error"] and len(calls) == 2, "RC7g a call past the session cap is "

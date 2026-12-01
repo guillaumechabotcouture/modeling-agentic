@@ -83,16 +83,15 @@ MODEL_FAST = os.environ.get("MA_MODEL_FAST", "").strip() or "claude-sonnet-5-5" 
 # Environment
 # ---------------------------------------------------------------------------
 
-# Phase 31: the prompt cache lives 1 hour instead of 5 minutes, for the lead
-# and for subagents. E7 attempt 6: 44% of the measured spend was the cache
-# being re-written after 5-60 min waits (the lead waiting on subagents, the
-# modeler on simulations); replayed on that run, 1 h writes would have cut
-# cache spend from $300 to about $186. MA_PROMPT_CACHE_TTL=5m restores the
-# default for comparison.
+# Prompt-cache TTL. v2 runs heavy compute (ANALYZE, ENGINE_ADMIT) between SDK
+# sessions and bounds in-session MCP tools to <= 120s, so inter-turn gaps stay
+# well below 5 minutes (0 / 406 > 5m in automated v2 traces). Defaulting to 5m
+# avoids the +60% 1h cache-write surcharge (2.0x vs 1.25x base input) while
+# preserving MA_PROMPT_CACHE_TTL=1h as an opt-in override.
 def cache_env(environ: dict[str, str]) -> dict[str, str]:
-    ttl = environ.get("MA_PROMPT_CACHE_TTL", "1h")
+    ttl = environ.get("MA_PROMPT_CACHE_TTL", "5m")
     if ttl not in ("1h", "5m"):
-        ttl = "1h"
+        ttl = "5m"
     return {"CLAUDE_CODE_PROMPT_CACHE_TTL": ttl, "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL": ttl}
 
 
