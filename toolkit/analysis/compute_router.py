@@ -74,22 +74,6 @@ def _read_eval_ms(run_dir: str, spec_raw: Mapping[str, Any]) -> tuple[float, str
                             v = perf.get(key)
                             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
                                 return float(v), f"admission.checks.A1.perf.{key}", proj_psa_s
-                    a10 = checks.get("A10") or checks.get("A6") or {}
-                    if isinstance(a10, Mapping):
-                        for key in ("median_ms", "eval_ms", "p50_ms"):
-                            v = a10.get(key)
-                            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                                return float(v), f"admission.checks.{key}", proj_psa_s
-                for key in ("median_eval_ms", "eval_ms_median", "t_eval_ms"):
-                    v = adm.get(key)
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                        return float(v), f"admission.{key}", proj_psa_s
-                timing = adm.get("timing") or adm.get("bench") or adm.get("performance") or {}
-                if isinstance(timing, Mapping):
-                    for key in ("median_ms", "p50_ms", "mean_ms", "eval_ms"):
-                        v = timing.get(key)
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                            return float(v), f"admission.timing.{key}", proj_psa_s
         except (OSError, ValueError):
             pass
     eng = spec_raw.get("engine")
@@ -177,8 +161,15 @@ def estimate_analyze_workload(
 
     total_evals = int(est_cal_evals + est_uq_evals)
     est_local_sec = (total_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
+    # Calibration currently executes locally on the coordinator; only UQ/batch fan-out dispatches to
+    # MA_COMPUTE_SCHEDULER. Track remote-eligible wall time separately so VMs never idle during local calibration.
+    est_remote_sec = (est_uq_evals * (t_eval_ms / 1000.0)) / float(eff_local_workers)
     if proj_psa_s is not None:
+        est_remote_sec = max(est_remote_sec, float(proj_psa_s) / float(eff_local_workers))
         est_local_sec = max(est_local_sec, float(proj_psa_s) / float(eff_local_workers))
+    is_built = isinstance(spec_raw.get("engine"), Mapping) and isinstance((spec_raw.get("engine") or {}).get("build"), Mapping)
+    if not is_built and os.path.isfile(os.path.join(run_dir, "engine_build", "admission.json")):
+        is_built = True
     return {
         "t_eval_ms": round(float(t_eval_ms), 3),
         "t_eval_source": t_src,
@@ -195,6 +186,8 @@ def estimate_analyze_workload(
         "estimated_uq_evals": int(est_uq_evals),
         "estimated_total_evals": total_evals,
         "estimated_local_sec": round(float(est_local_sec), 2),
+        "estimated_remote_sec": round(float(est_remote_sec), 2),
+        "requires_bwrap": bool(is_built),
     }
 
 
@@ -217,6 +210,14 @@ def _coiled_is_available() -> bool:
     return False
 
 
+def _vm_cores(vm_type: str) -> int:
+    import re
+    m = re.search(r"_[A-Za-z](\d+)", str(vm_type or ""))
+    if m:
+        return max(1, int(m.group(1)))
+    return 8
+
+
 def decide_compute_route(
     mode: str,
     estimate: Mapping[str, Any],
@@ -229,41 +230,47 @@ def decide_compute_route(
     """Pure deterministic compute routing decision for `ANALYZE`."""
     norm_mode = normalize_mode(mode)
     est_s = float(estimate.get("estimated_local_sec") or 0.0)
+    est_rem_s = float(estimate.get("estimated_remote_sec") if estimate.get("estimated_remote_sec") is not None else est_s)
     avail = _coiled_is_available() if coiled_available is None else bool(coiled_available)
 
-    if scheduler_active:
-        return {
-            "mode": norm_mode,
-            "route": "existing_scheduler",
-            "reason": "external Dask scheduler (MA_COMPUTE_SCHEDULER) is already active",
-            "estimated_local_sec": est_s,
-            "threshold_s": float(threshold_s),
-            "target_workers": 0,
-        }
     if norm_mode == "local":
         return {
             "mode": norm_mode,
             "route": "local",
             "reason": "compute mode is local (using multi-slot parallel local workers)",
             "estimated_local_sec": est_s,
+            "estimated_remote_sec": est_rem_s,
             "threshold_s": float(threshold_s),
             "target_workers": int(estimate.get("effective_local_workers") or 1),
         }
+    # Check private-data locality BEFORE honoring an ambient MA_COMPUTE_SCHEDULER under auto mode.
     if norm_mode == "auto" and has_private_data:
         return {
             "mode": norm_mode,
             "route": "local",
             "reason": "private local data stays local under --compute auto (pass --compute coiled to explicitly opt in)",
             "estimated_local_sec": est_s,
+            "estimated_remote_sec": est_rem_s,
             "threshold_s": float(threshold_s),
             "target_workers": int(estimate.get("effective_local_workers") or 1),
         }
-    if norm_mode == "auto" and est_s < float(threshold_s):
+    if scheduler_active:
+        return {
+            "mode": norm_mode,
+            "route": "existing_scheduler",
+            "reason": "external Dask scheduler (MA_COMPUTE_SCHEDULER) is already active",
+            "estimated_local_sec": est_s,
+            "estimated_remote_sec": est_rem_s,
+            "threshold_s": float(threshold_s),
+            "target_workers": 0,
+        }
+    if norm_mode == "auto" and est_rem_s < float(threshold_s):
         return {
             "mode": norm_mode,
             "route": "local",
-            "reason": f"estimated local ANALYZE ({est_s:.1f}s) is below burst threshold ({float(threshold_s):.0f}s)",
+            "reason": f"estimated local remote-eligible ANALYZE ({est_rem_s:.1f}s) is below burst threshold ({float(threshold_s):.0f}s)",
             "estimated_local_sec": est_s,
+            "estimated_remote_sec": est_rem_s,
             "threshold_s": float(threshold_s),
             "target_workers": int(estimate.get("effective_local_workers") or 1),
         }
@@ -273,24 +280,27 @@ def decide_compute_route(
             "route": "local_fallback",
             "reason": "Coiled is unavailable or unconfigured; falling back to parallel local workers",
             "estimated_local_sec": est_s,
+            "estimated_remote_sec": est_rem_s,
             "threshold_s": float(threshold_s),
             "target_workers": int(estimate.get("effective_local_workers") or 1),
         }
-    # Size ephemeral cluster proportionally to estimated compute hours (bounded [MIN_BURST_WORKERS, MAX_BURST_WORKERS])
-    want_w = max(MIN_BURST_WORKERS, min(MAX_BURST_WORKERS, int(math.ceil(est_s / 180.0))))
+    # Size ephemeral cluster proportionally to remote-eligible compute (bounded [MIN_BURST_WORKERS, MAX_BURST_WORKERS])
+    want_w = max(MIN_BURST_WORKERS, min(MAX_BURST_WORKERS, int(math.ceil(max(est_rem_s, 1.0) / 180.0))))
     return {
         "mode": norm_mode,
         "route": "coiled_burst",
         "reason": (
-            f"explicit --compute coiled requested (estimated local {est_s:.1f}s)"
+            f"explicit --compute coiled requested (estimated remote {est_rem_s:.1f}s)"
             if norm_mode == "coiled"
-            else f"estimated local ANALYZE ({est_s:.1f}s) >= burst threshold ({float(threshold_s):.0f}s)"
+            else f"estimated local remote-eligible ANALYZE ({est_rem_s:.1f}s) >= burst threshold ({float(threshold_s):.0f}s)"
         ),
         "estimated_local_sec": est_s,
+        "estimated_remote_sec": est_rem_s,
         "threshold_s": float(threshold_s),
         "target_workers": want_w,
         "vm_type": DEFAULT_VM_TYPE,
         "idle_timeout": DEFAULT_IDLE_TIMEOUT,
+        "requires_bwrap": bool(estimate.get("requires_bwrap")),
     }
 
 
@@ -315,20 +325,26 @@ def _export_cluster_tls(cluster: Any, addr: str) -> tuple[tempfile.TemporaryDire
     """
     sec = getattr(cluster, "security", None)
     if sec is None:
+        if str(addr).startswith("tls://") and getattr(cluster, "require_tls", False):
+            raise RuntimeError(f"TLS scheduler {addr} exposed no security object")
         return None, {"MA_COMPUTE_SCHEDULER": str(addr)}
     cert = (
         getattr(sec, "tls_client_cert", None)
         or getattr(sec, "tls_worker_cert", None)
         or getattr(sec, "tls_scheduler_cert", None)
+        or getattr(sec, "tls_cert", None)
     )
     key = (
         getattr(sec, "tls_client_key", None)
         or getattr(sec, "tls_worker_key", None)
         or getattr(sec, "tls_scheduler_key", None)
+        or getattr(sec, "tls_key", None)
     )
     # Coiled GatewaySecurity uses a self-signed scheduler certificate as both CA and client cert.
     ca = getattr(sec, "tls_ca_file", None) or cert
     if not any((ca, cert, key)):
+        if str(addr).startswith("tls://"):
+            raise RuntimeError(f"TLS scheduler {addr} security object lacked cert/key attributes")
         return None, {"MA_COMPUTE_SCHEDULER": str(addr)}
     import compute as _compute
     tls_tmp = tempfile.TemporaryDirectory(prefix="ma-burst-tls-")
@@ -374,24 +390,27 @@ def _default_coiled_factory(name: str, decision: Mapping[str, Any]):
     try:
         import cloudpickle
         cloudpickle.register_pickle_by_value(WS)
-        client = cl.get_client()
         prep_paths = [os.path.realpath(ROOT)]
         rd = decision.get("run_dir")
         if rd:
             prep_paths.append(os.path.realpath(str(rd)))
-        # Register an idempotent WorkerPlugin BEFORE dispatching work so BOTH current and late-joining
-        # workers install bubblewrap and prepare bundle extraction roots prior to running any chunk.
-        try:
+        with cl.get_client() as client:
+            # Register an idempotent WorkerPlugin BEFORE dispatching work so BOTH current and late-joining
+            # workers install bubblewrap and prepare bundle extraction roots prior to running any chunk.
             plugin = WS.make_burst_prep_plugin(prep_paths)
-            client.register_plugin(plugin, name="ma-burst-worker-prep")
-        except Exception:  # noqa: BLE001 -- best-effort fallback to immediate client.run
-            client.wait_for_workers(1, timeout=900)
             try:
+                client.register_plugin(plugin, name="ma-burst-worker-prep")
+            except Exception:  # noqa: BLE001 -- fallback to immediate client.run
+                client.wait_for_workers(1, timeout=900)
                 client.run(WS.prepare_burst_worker, prep_paths)
-            except Exception:  # noqa: BLE001
-                pass
-        client.wait_for_workers(1, timeout=900)
-    except Exception:
+            client.wait_for_workers(1, timeout=900)
+            # Verify worker readiness explicitly (fail closed into local fallback if bwrap missing for built engines)
+            prep_results = client.run(WS.prepare_burst_worker, prep_paths)
+            if decision.get("requires_bwrap"):
+                no_bwrap = [w for w, r in (prep_results or {}).items() if not (isinstance(r, Mapping) and r.get("bwrap"))]
+                if no_bwrap:
+                    raise RuntimeError(f"Coiled burst worker(s) lack bubblewrap required for BuiltEngine: {no_bwrap[:3]}")
+    except BaseException:
         try:
             cl.close()
         except Exception:  # noqa: BLE001
@@ -472,42 +491,70 @@ def analyze_compute_context(
         "MA_COMPUTE_CORES_PER_WORKER",
     )
     prev_env = {k: os.environ.get(k) for k in env_keys}
-    t0 = time.monotonic()
-    try:
-        log(f"[compute] starting ephemeral Coiled burst cluster {cname} "
-            f"(workers={decision['target_workers']}, est_local={decision['estimated_local_sec']:.0f}s)")
-        cluster = factory(cname, decision)
-        addr = getattr(cluster, "scheduler_address", None)
-        if not addr:
-            raise RuntimeError("ephemeral Coiled cluster returned empty scheduler_address")
-        tls_tmp, cluster_env = _export_cluster_tls(cluster, str(addr))
-        os.environ["MA_COMPUTE_SCHEDULER"] = str(addr)
-        if cluster_env.get("MA_COMPUTE_TLS_DIR"):
-            os.environ["MA_COMPUTE_TLS_DIR"] = cluster_env["MA_COMPUTE_TLS_DIR"]
-        os.environ["MA_COMPUTE_TARGET_WORKERS"] = str(int(decision.get("target_workers") or MIN_BURST_WORKERS))
-        os.environ["MA_COMPUTE_CORES_PER_WORKER"] = "8"
-        record["burst_started"] = True
-        record["tls_configured"] = bool(cluster_env.get("MA_COMPUTE_TLS_DIR"))
-        record["cluster_name"] = cname
-        record["cluster_id"] = getattr(cluster, "cluster_id", None)
-        _write_route_record(run_dir, record)
-    except Exception as e:  # noqa: BLE001 -- never crash ANALYZE on cloud startup failure
-        record["fallback"] = True
-        record["fallback_error"] = f"{type(e).__name__}: {e}"[:300]
-        decision["route"] = "local_fallback"
-        log(f"[compute] Coiled burst unavailable ({type(e).__name__}: {e}); falling back to parallel local workers")
-        _write_route_record(run_dir, record)
-        if tls_tmp is not None:
-            tls_tmp.cleanup()
-            tls_tmp = None
-        if cluster is not None:
-            try:
-                cluster.close()
-            except Exception:  # noqa: BLE001
-                pass
-            cluster = None
+    def _cleanup_cluster(cl_obj: Any, rec: dict[str, Any]) -> None:
+        if cl_obj is None:
+            return
+        try:
+            cl_obj.close()
+            rec["burst_torn_down"] = True
+            rec["teardown_status"] = "stopped"
+        except Exception as e:  # noqa: BLE001
+            rec["teardown_error"] = f"{type(e).__name__}: {e}"[:300]
+            rec["teardown_status"] = "failed"
+            cid = getattr(cl_obj, "cluster_id", None)
+            if cid is not None:
+                try:
+                    import coiled
+                    from cloud import coiled_ops as CO
+                    coiled.delete_cluster(cluster_id=cid, workspace=CO.WORKSPACE)
+                    rec["burst_torn_down"] = True
+                    rec["teardown_status"] = "stop_requested"
+                except Exception as e2:  # noqa: BLE001
+                    rec["teardown_fallback_error"] = f"{type(e2).__name__}: {e2}"[:300]
+                    rec["burst_torn_down"] = False
 
+    t0 = time.monotonic()
+    # Single unified try/finally covering BaseException (including KeyboardInterrupt) so startup
+    # interruptions never leak live Coiled VMs, TLS private keys, or mutated process environment.
     try:
+        try:
+            log(f"[compute] starting ephemeral Coiled burst cluster {cname} "
+                f"(workers={decision['target_workers']}, est_remote={decision.get('estimated_remote_sec', decision['estimated_local_sec']):.0f}s)")
+            cluster = factory(cname, decision)
+            record["cluster_name"] = cname
+            record["cluster_id"] = getattr(cluster, "cluster_id", None)
+            addr = getattr(cluster, "scheduler_address", None)
+            if not addr:
+                raise RuntimeError("ephemeral Coiled cluster returned empty scheduler_address")
+            tls_tmp, cluster_env = _export_cluster_tls(cluster, str(addr))
+            os.environ["MA_COMPUTE_SCHEDULER"] = str(addr)
+            if cluster_env.get("MA_COMPUTE_TLS_DIR"):
+                os.environ["MA_COMPUTE_TLS_DIR"] = cluster_env["MA_COMPUTE_TLS_DIR"]
+            os.environ["MA_COMPUTE_TARGET_WORKERS"] = str(int(decision.get("target_workers") or MIN_BURST_WORKERS))
+            os.environ["MA_COMPUTE_CORES_PER_WORKER"] = str(_vm_cores(str(decision.get("vm_type") or DEFAULT_VM_TYPE)))
+            record["burst_started"] = True
+            record["tls_configured"] = bool(cluster_env.get("MA_COMPUTE_TLS_DIR"))
+            _write_route_record(run_dir, record)
+        except Exception as e:  # noqa: BLE001 -- never crash ANALYZE on cloud startup failure
+            record["fallback"] = True
+            record["fallback_error"] = f"{type(e).__name__}: {e}"[:300]
+            decision["route"] = "local_fallback"
+            log(f"[compute] Coiled burst unavailable ({type(e).__name__}: {e}); falling back to parallel local workers")
+            for k, prev in prev_env.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+            if tls_tmp is not None:
+                try:
+                    tls_tmp.cleanup()
+                finally:
+                    tls_tmp = None
+            if cluster is not None:
+                _cleanup_cluster(cluster, record)
+                cluster = None
+            _write_route_record(run_dir, record)
+
         yield record
     finally:
         for k, prev in prev_env.items():
@@ -516,24 +563,15 @@ def analyze_compute_context(
             else:
                 os.environ[k] = prev
         if tls_tmp is not None:
-            tls_tmp.cleanup()
-        if cluster is not None:
             try:
-                cluster.close()
-                record["burst_torn_down"] = True
-            except Exception as e:  # noqa: BLE001
-                record["teardown_error"] = f"{type(e).__name__}: {e}"[:300]
-                cid = getattr(cluster, "cluster_id", None)
-                if cid is not None:
-                    try:
-                        from cloud import coiled_ops as CO
-                        CO.stop_cluster_by_id(cname, cid, why="ephemeral burst teardown")
-                        record["burst_torn_down"] = True
-                    except Exception:  # noqa: BLE001
-                        pass
+                tls_tmp.cleanup()
+            except Exception:  # noqa: BLE001 -- never let TLS tempdir error skip cluster teardown
+                pass
+        if cluster is not None:
+            _cleanup_cluster(cluster, record)
             record["burst_wall_s"] = round(time.monotonic() - t0, 2)
             _write_route_record(run_dir, record)
-            log(f"[compute] ephemeral Coiled cluster {cname} torn down ({record['burst_wall_s']}s)")
+            log(f"[compute] ephemeral Coiled cluster {cname} teardown={record.get('teardown_status')} ({record['burst_wall_s']}s)")
 
 
 # --------------------------------------------------------------------------- self-test
@@ -659,6 +697,38 @@ def _self_test() -> int:
            and "MA_COMPUTE_TARGET_WORKERS" not in os.environ
            and rec7.get("tls_configured") is True,
            f"CR7 GatewaySecurity TLS exported (0700/0600) and cleaned up on exit (dir={seen_tls_dir})")
+
+        # CR8: private data under --compute auto overrides ambient MA_COMPUTE_SCHEDULER
+        r8 = decide_compute_route("auto", heavy_est, has_private_data=True, scheduler_active=True, coiled_available=True)
+        ok(r8["route"] == "local", f"CR8 private data beats ambient scheduler under auto ({r8})")
+
+        # CR9: local-only calibration work does not trigger Coiled burst when remote-eligible UQ work is fast
+        cal_heavy_uq_fast = {"estimated_local_sec": 900.0, "estimated_remote_sec": 30.0, "effective_local_workers": 4}
+        r9 = decide_compute_route("auto", cal_heavy_uq_fast, coiled_available=True)
+        ok(r9["route"] == "local", f"CR9 local-only calibration does not spin up idle Coiled cluster ({r9})")
+
+        # CR10: BaseException (KeyboardInterrupt) inside body still cleans up TLS dir, env, and closes cluster
+        ev10: list[str] = []
+
+        class _FakeInterruptCluster(_FakeTlsCluster):
+            def close(self):
+                ev10.append("closed")
+
+        tls10 = None
+        caught_ki = False
+        try:
+            with analyze_compute_context(
+                td, mode="coiled", log=lambda *_: None,
+                _coiled_factory=lambda _n, _d: (ev10.append("created") or _FakeInterruptCluster()),
+                _coiled_available=True,
+            ) as rec10:
+                tls10 = os.environ.get("MA_COMPUTE_TLS_DIR")
+                raise KeyboardInterrupt("simulated ctrl-c")
+        except KeyboardInterrupt:
+            caught_ki = True
+        ok(caught_ki and ev10 == ["created", "closed"] and bool(tls10) and not os.path.exists(tls10 or "")
+           and "MA_COMPUTE_SCHEDULER" not in os.environ and rec10.get("teardown_status") == "stopped",
+           f"CR10 KeyboardInterrupt triggers guaranteed cluster + TLS + env teardown ({ev10}, {rec10.get('teardown_status')})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

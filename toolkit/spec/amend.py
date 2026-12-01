@@ -179,8 +179,18 @@ def apply_ops(doc, ops, what: str) -> tuple:
     return doc, changes
 
 
-def _deref(obj, _stack: set[int] | None = None):
-    """Recursively clone mappings/lists into independent objects so YAML aliases never share mutable nodes."""
+_MAX_DEREF_NODES = 50_000
+_MAX_DEREF_DEPTH = 64
+
+
+def _deref(obj, _stack: set[int] | None = None, _budget: list[int] | None = None, _depth: int = 0):
+    """Recursively clone mappings/lists into independent objects, refusing cycles and unbounded alias graphs."""
+    if _depth > _MAX_DEREF_DEPTH:
+        raise AmendError(f"YAML nesting depth exceeded limit ({_MAX_DEREF_DEPTH})")
+    budget = [_MAX_DEREF_NODES] if _budget is None else _budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise AmendError(f"YAML alias expansion exceeded node limit ({_MAX_DEREF_NODES})")
     if isinstance(obj, (dict, list)):
         oid = id(obj)
         stack = set() if _stack is None else _stack
@@ -189,8 +199,8 @@ def _deref(obj, _stack: set[int] | None = None):
         stack.add(oid)
         try:
             if isinstance(obj, dict):
-                return {k: _deref(v, stack) for k, v in obj.items()}
-            return [_deref(v, stack) for v in obj]
+                return {k: _deref(v, stack, budget, _depth + 1) for k, v in obj.items()}
+            return [_deref(v, stack, budget, _depth + 1) for v in obj]
         finally:
             stack.discard(oid)
     return copy.deepcopy(obj)
@@ -969,7 +979,7 @@ def dry_run_amend(
     problems: list[str] = []
     if p.get("motivated_by") is not None:
         try:
-            motivation(parent, p, None)
+            motivation(parent, None, p.get("motivated_by"), required=False)
         except AmendError as e:
             problems.append(str(e))
     if auto_policy:

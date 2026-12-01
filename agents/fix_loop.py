@@ -75,6 +75,16 @@ _SETTINGS_TOKENS = (
 )
 
 
+_NEGATED_SETTINGS_RE = (
+    "not fixable in analysis_settings",
+    "cannot be fixed in analysis_settings",
+    "can't be fixed in analysis_settings",
+    "outside analysis_settings",
+    "beyond analysis_settings",
+    "not in analysis_settings",
+)
+
+
 def is_settings_fixable(f) -> bool:
     """True only when a finding can genuinely be resolved inside `analysis_settings.yaml` (the 5 computational
     leaves: draws/seeds/emulator points/workers)."""
@@ -83,6 +93,8 @@ def is_settings_fixable(f) -> bool:
     if kind in _SETTINGS_KINDS:
         return True
     blob = " ".join(str(g(k) or "") for k in ("claim", "fix_requires")).lower()
+    if any(neg in blob for neg in _NEGATED_SETTINGS_RE):
+        return False
     return any(tok in blob for tok in _SETTINGS_TOKENS)
 
 

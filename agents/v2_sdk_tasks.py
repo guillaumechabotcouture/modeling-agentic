@@ -472,8 +472,8 @@ Raise HIGH only for genuine engine-implementation defects (equations contradicti
 states, hack terms, or unreported mismatches); if a modeling limitation is mandated verbatim by the signed
 request (so the builder cannot alter it without violating the signed request), record it as MEDIUM (requiring
 honest disclosure in card.yaml and ENGINE_NOTES.md) rather than HIGH; otherwise PASS (advisory MEDIUM/LOW notes
-are allowed with PASS). Before writing `{out}`, call `mcp__critique__validate` and fix every schema error until
-it returns `ok: true`.{feedback}
+are allowed with PASS). First write `critique_engine.yaml` to disk, then call `mcp__critique__validate` and fix
+every schema error until it returns `ok: true`, and only then write `{out}`.{feedback}
 Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
@@ -514,9 +514,9 @@ Example:
   done_when:
     - {{file: uncertainty_report.yaml, key: sampler_varied_parameters, op: ">=", value: 16}}
     - {{file: manuscript.md, contains: "decision rule"}}
-Before writing `{out}`, call `mcp__critique__validate` to validate `{file}` and every `done_when` check against the
-gate schema, fix every reported error, and re-call `mcp__critique__validate` until it returns `ok: true`.{feedback}
-Then write {out} = {{"ok": true}}.""",
+First write `{file}` to disk, then call `mcp__critique__validate` to validate `{file}` and every `done_when` check
+against the gate schema, fix every reported error and re-call `mcp__critique__validate` until it returns `ok: true`,
+and only then write `{out}` = {{"ok": true}}.{feedback}""",
     # FIX_PLANNER_PROMPT is constant text with a literal JSON example: escape its braces so .format
     # substitutes only the two paths (PF1-PF3).
     "plan_fixes": FIX_PLANNER_PROMPT.replace("{", "{{").replace("}", "}}")
@@ -1305,18 +1305,35 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
     advisory: list[dict] = []
     forensics_warnings: list[dict] = []
     try:
-        import data_forensics as _DF
-        st_cur = SM.load_state(run_dir)
-        df_doc = _DF.profile_run(run_dir, unsandboxed=bool(getattr(st_cur, "derive_unsandboxed", False)))
+        prof_p = os.path.join(run_dir, "data", "forensics_profile.json")
+        need_refresh = not os.path.isfile(prof_p)
+        if not need_refresh:
+            prof_mt = os.path.getmtime(prof_p)
+            for sub in ("inputs", "derived"):
+                sd = os.path.join(run_dir, "data", sub)
+                if os.path.isdir(sd):
+                    for cur_r, _ds, fns in os.walk(sd):
+                        if any(os.path.getmtime(os.path.join(cur_r, fn)) > prof_mt for fn in fns):
+                            need_refresh = True
+                            break
+                if need_refresh:
+                    break
+        if need_refresh:
+            import data_forensics as _DF
+            st_cur = SM.load_state(run_dir)
+            df_doc = _DF.profile_run(run_dir, unsandboxed=bool(getattr(st_cur, "derive_unsandboxed", False)))
+        else:
+            df_doc = json.load(open(prof_p, encoding="utf-8"))
         forensics_warnings = [
             {k: w.get(k) for k in ("code", "severity", "file", "column", "detail") if w.get(k) is not None}
             for w in (df_doc.get("warnings") or [])
             if isinstance(w, dict) and w.get("severity") in ("HIGH", "MEDIUM")
         ][:8]
-    except Exception:  # noqa: BLE001 -- advisory forensics refresh never breaks spec validation
+    except Exception:  # noqa: BLE001 -- advisory forensics read never breaks spec validation
         forensics_warnings = []
     if not probs:
         try:
+            import re as _re
             import yaml
             from toolkit.spec import spec_critique as _SC
             raw = yaml.safe_load(open(os.path.join(run_dir, "decision_spec.yaml"), encoding="utf-8")) or {}
@@ -1324,7 +1341,25 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
                 {k: f.get(k) for k in ("severity", "check", "principle", "text", "fix") if f.get(k) is not None}
                 for f in (_SC.findings(raw, run_dir) or [])
                 if isinstance(f, dict) and f.get("severity") in ("HIGH", "MEDIUM")
-            ][:12]
+            ][:10]
+            q_txt = str(raw.get("question") or "")
+            if (not raw.get("cost_effectiveness")
+                    and _re.search(r"\b(cost[- ]effectiveness|icer|willingness[- ]to[- ]pay|wtp|qaly|daly)\b", q_txt, _re.I)):
+                advisory.append({
+                    "severity": "HIGH",
+                    "check": "cea_completeness",
+                    "text": "The commissioning question requests cost-effectiveness / ICER / WTP evaluation, but decision_spec.yaml omits `cost_effectiveness`.",
+                    "fix": "Add a `cost_effectiveness` section (perspectives, time_horizon, discounting, health_measure, thresholds, and named comparison packages) so ICERs and frontiers are computed.",
+                })
+            cal_s = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else {}
+            n_cal_dims = len(cal_s.get("parameters") or []) + (1 if cal_s.get("attribute") else 0)
+            if str(cal_s.get("method") or "") == "likelihood" and n_cal_dims >= 2:
+                advisory.append({
+                    "severity": "MEDIUM",
+                    "check": "calibration_method_risk",
+                    "text": f"calibration.method is 'likelihood' with {n_cal_dims} coupled parameter dimensions; multi-parameter likelihood frequently triggers calibration_ridge refusals.",
+                    "fix": "Prefer calibration.method: posterior with informative literature-backed priors for coupled parameters unless single-stream identifiability is verified.",
+                })
         except Exception:  # noqa: BLE001 -- advisory deterministic critique never breaks spec validation
             advisory = []
     payload = {

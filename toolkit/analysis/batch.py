@@ -288,7 +288,7 @@ def run_job(job: dict) -> dict:
     """One engine run (the compute.py function), with its provenance: the job's input hash and the engine's identity
     and code fingerprint (Codex P1-3). Engine instances are cached per process."""
     from toolkit.engines.identity import engine_identity
-    eng = _engine(job["engine"])
+    eng = _engine(job["engine"], run_dir=job.get("run_dir"))
     hz = job["horizon"]
     h = make_horizon(hz["start"], hz["stop"], hz["window"], job.get("windows"), hz.get("delivery"))
     o = eng.run(job["params"], UnitSpec(str(job["point"]), job["unit"]), Package(job["package"], job["components"]),
