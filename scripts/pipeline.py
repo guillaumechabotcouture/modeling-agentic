@@ -1704,7 +1704,8 @@ def _narrow_ro_prefixes() -> list[str]:
 
 def _narrow_ancestor_dirs(paths: list[str], covered_dirs: set[str]) -> list[str]:
     """Strict ancestor directories of `paths` (shallowest first) to create with mode 0755 before binding,
-    so root-started bwrap-sudo + setpriv never encounters 0700 root-owned auto-created parents."""
+    so root-started bwrap-sudo + setpriv never encounters 0700 root-owned auto-created parents (including
+    nested `/tmp/...` paths such as `/tmp/ma_jobs/<job>/work/scripts/...` inside fresh `--tmpfs /tmp`)."""
     skip = {"/", "/dev", "/proc", "/tmp", "/bin", "/sbin", "/lib", "/lib64", "/lib32"} | {
         os.path.normpath(p).rstrip("/") for p in paths if p
     }
@@ -1712,7 +1713,7 @@ def _narrow_ancestor_dirs(paths: list[str], covered_dirs: set[str]) -> list[str]
     for p in paths:
         cur = os.path.dirname(os.path.normpath(p))
         while cur and cur != "/":
-            if cur not in skip and not cur.startswith("/tmp/") and not any(cur.startswith(d + "/") for d in covered_dirs):
+            if cur not in skip and not any(cur.startswith(d + "/") for d in covered_dirs):
                 ancs.add(cur)
             nxt = os.path.dirname(cur)
             if nxt == cur:
@@ -1739,6 +1740,12 @@ def _bwrap_narrow_cmd(kind: str, binds: list, envargs: list, chdir: str, child: 
         if binds[i] in ("--bind", "--ro-bind") and isinstance(binds[i + 2], str)
     ]
     covered_dirs = {os.path.normpath(p).rstrip("/") for p in ro_list if p and os.path.isdir(p)}
+    for i in range(len(binds)):
+        if binds[i] == "--bind" and i + 2 < len(binds) and isinstance(binds[i + 1], str) and isinstance(binds[i + 2], str):
+            if os.path.isdir(binds[i + 1]):
+                covered_dirs.add(os.path.normpath(binds[i + 2]).rstrip("/"))
+        elif binds[i] == "--tmpfs" and i + 1 < len(binds) and isinstance(binds[i + 1], str):
+            covered_dirs.add(os.path.normpath(binds[i + 1]).rstrip("/"))
     top_binds: list[str] = []
     for top in ("/bin", "/sbin", "/lib", "/lib64", "/lib32"):
         if os.path.islink(top):
@@ -3507,6 +3514,66 @@ def _self_test_derivations(ok) -> None:
                 and rc_se == 1 and "SystemExit at data/derive/exit_probe.py:1" in s_exit
                 and "SECRET_EXIT_PROSE_42" not in s_exit,
                 f"DS1/DS3 narrowed bwrap omits --ro-bind / / and sanitizes ValueError & SystemExit ({s_err}; {s_exit})")
+
+    # DS4: nested /tmp/... script/work paths get explicit 0755 ancestor dirs inside fresh --tmpfs /tmp
+    # (prevents root-owned 0700 auto-created /tmp/ma_jobs/... parents blocking setpriv under bwrap-sudo).
+    nested_script = "/tmp/ma_jobs/job123/work/scripts/data_forensics.py"
+    anc_tmp = _narrow_ancestor_dirs(
+        [nested_script, "/tmp/nested_work/derive_x/data/inputs/a.csv", "/work/in_000.csv"],
+        {"/tmp/nested_work/derive_x", "/work"},
+    )
+    want_anc = [
+        "/tmp/ma_jobs",
+        "/tmp/ma_jobs/job123",
+        "/tmp/ma_jobs/job123/work",
+        "/tmp/ma_jobs/job123/work/scripts",
+        "/tmp/nested_work",
+    ]
+    cmd_tmp = _bwrap_narrow_cmd(
+        "bwrap-sudo",
+        ["--perms", "0755", "--tmpfs", "/work", "--ro-bind", os.path.abspath(__file__), nested_script],
+        [],
+        "/work",
+        [sys.executable, "-I", nested_script],
+    )
+    def _find_subseq(seq: list, sub: list) -> int:
+        for idx in range(len(seq) - len(sub) + 1):
+            if seq[idx:idx + len(sub)] == sub:
+                return idx
+        return -1
+    i_tmpfs = _find_subseq(cmd_tmp, ["--tmpfs", "/tmp"])
+    i_dir_top = _find_subseq(cmd_tmp, ["--perms", "0755", "--dir", "/tmp/ma_jobs"])
+    i_dir_leaf = _find_subseq(cmd_tmp, ["--perms", "0755", "--dir", "/tmp/ma_jobs/job123/work/scripts"])
+    i_bind_script = _find_subseq(cmd_tmp, ["--ro-bind", os.path.abspath(__file__), nested_script])
+    live_tmp_ok = True
+    live_tmp_note = "cmd-check"
+    sb_ds4 = sandbox_kind()
+    if sb_ds4:
+        with tempfile.TemporaryDirectory() as td_ns:
+            probe_py = os.path.join(td_ns, "probe_nested.py")
+            open(probe_py, "w", encoding="utf-8").write("print('NESTED_TMP_BWRAP_OK')\n")
+            nested_dst = "/tmp/ma_jobs/ds4_probe/work/scripts/probe_nested.py"
+            env_ns = _env("/work")
+            envargs_ns = [a for k, v in env_ns.items() for a in ("--setenv", k, v)]
+            cmd_live = _bwrap_narrow_cmd(
+                sb_ds4,
+                ["--perms", "0755", "--tmpfs", "/work", "--ro-bind", probe_py, nested_dst],
+                envargs_ns,
+                "/work",
+                [sys.executable, "-I", nested_dst],
+            )
+            r_live = subprocess.run(cmd_live, capture_output=True, text=True, timeout=30)
+            live_tmp_ok = (r_live.returncode == 0 and "NESTED_TMP_BWRAP_OK" in (r_live.stdout or ""))
+            live_tmp_note = f"{sb_ds4} rc={r_live.returncode} out={(r_live.stdout or '').strip()!r} err={(r_live.stderr or '').strip()[:120]!r}"
+    rep(
+        all(a in anc_tmp for a in want_anc)
+        and "/tmp" not in anc_tmp
+        and "/tmp/nested_work/derive_x/data" not in anc_tmp
+        and "/work/in_000.csv" not in anc_tmp
+        and 0 <= i_tmpfs < i_dir_top < i_dir_leaf < i_bind_script
+        and live_tmp_ok,
+        f"DS4 narrow bwrap pre-creates 0755 ancestors for nested /tmp/... paths ({anc_tmp}; {live_tmp_note})",
+    )
 
     # DI13: the new harness code and its messages name no disease, place or intervention (CLAUDE.md convention).
     try:
