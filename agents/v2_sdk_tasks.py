@@ -434,11 +434,12 @@ Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
     "critique": COMMON + """
 
 Task: {reviewer} review, round {round}. Review the computed facts: the analysis artifacts in
-analysis/ (manifest.json, cross_check.yaml if present, and the *.yaml artifacts manifest lists), results.md, uncertainty_report.yaml,
+analysis/ (manifest.json, figure_manifest.json if present, cross_check.yaml if present, and the *.yaml artifacts manifest lists), results.md, uncertainty_report.yaml,
 the deliverable file the spec names, engine_choice.json, decision_spec.yaml, impact_ledger.jsonl
-and the draft (manuscript.md) if it exists. Conduct a single thorough adversarial audit covering BOTH:
-(1) Domain, epidemiology, calibration/holdout plausibility, comparator symmetry, and economic accounting against the question; and
-(2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, and code-vs-claim integrity.
+and the draft (manuscript.md) if it exists. Conduct a single thorough adversarial audit covering:
+(1) Domain, epidemiology, calibration/holdout plausibility, comparator symmetry, and economic accounting against the question;
+(2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, and code-vs-claim integrity; and
+(3) 3-Tier Visual Figure Inspection (whenever PNGs are listed in `analysis/figure_manifest.json` or `figures/*.png`): visually inspect ALL produced PNGs via `Read` in three focused tier batches — Tier 1 `data_model` (calibration fit, residuals, bound-pinned posteriors, burden validation) → Tier 2 `simulation` (trajectories, burn-in transients, seasonality, kinks/discontinuities) → Tier 3 `decision` (frontiers, CEAC/EVPI, price surfaces, clipped CIs/labels). Raise a HIGH blocker for any genuine visual anomaly (scale/unit mismatch, unphysical kink/spike, negative/clipped mass, inverted frontier, or empty/corrupt chart).
 Write
 {file} in the critique-blockers schema: reviewer: {reviewer} (this literal value), round: {round}, verdict (PASS | REVISE),
 structural_mismatch ({{detected: false}} OR when detected is true: {{detected: true, description: "<why>", evidence_files: ["<path>"], fix_requires: "RETHINK"}} — all four keys required when detected is true), carried_forward (round 1: []), blockers (ids {prefix}-NNN, this prefix;
@@ -1611,6 +1612,48 @@ def _make_verify_mcp_server(run_dir: str, *, unsandboxed_ok: bool = False):
     return create_sdk_mcp_server(name="verify", version="1.0.0", tools=[_data_audit_fn, _fit_holdout_fn, _accounting_fn])
 
 
+def _format_visual_critique_brief(run_dir: str) -> str:
+    """Build a 3-tier (`data_model` -> `simulation` -> `decision`) visual inspection checklist from
+    `analysis/figure_manifest.json` (or `figures/*.png` fallback) so `critique-domain` inspects every PNG."""
+    man_p = os.path.join(run_dir, "analysis", "figure_manifest.json")
+    tier_checks = {
+        "data_model": "check data coverage, calibration fit vs targets, residuals, bound-pinned posteriors, burden validation",
+        "simulation": "check trajectory smoothness, burn-in equilibration, seasonality, kinks/discontinuities, non-negativity",
+        "decision": "check headline CIs, frontier/dominance ordering, CEAC/EVPI/price surfaces, clipped axes/bands",
+    }
+    tiers: dict[str, list[tuple[str, str]]] = {"data_model": [], "simulation": [], "decision": []}
+    if os.path.isfile(man_p):
+        try:
+            doc = json.loads(open(man_p, encoding="utf-8").read())
+            raw_t = doc.get("tiers") or {}
+            for tk in ("data_model", "simulation", "decision"):
+                for ent in raw_t.get(tk) or []:
+                    if isinstance(ent, dict) and ent.get("path"):
+                        tiers[tk].append((str(ent["path"]), str(ent.get("title") or ent.get("figure") or "")))
+        except Exception:  # noqa: BLE001
+            pass
+    if not any(tiers.values()):
+        fig_dir = os.path.join(run_dir, "figures")
+        if os.path.isdir(fig_dir):
+            for fn in sorted(os.listdir(fig_dir)):
+                if fn.endswith(".png") and not fn.startswith("overview_"):
+                    tiers["data_model"].append((f"figures/{fn}", fn[:-4]))
+    total = sum(len(v) for v in tiers.values())
+    if total == 0:
+        return ""
+    lines = [
+        f"\n\nVisual Figure Audit ({total} rendered PNG(s) — inspect EVERY PNG via Read in 3 tier batches):"
+    ]
+    for idx, tk in enumerate(("data_model", "simulation", "decision"), start=1):
+        items = tiers[tk]
+        if not items:
+            continue
+        lines.append(f"- Tier {idx} ({tk}, {len(items)} PNG(s) — {tier_checks[tk]}):")
+        for rel_p, title in items:
+            lines.append(f"  - `{rel_p}`" + (f" ({title[:90]})" if title else ""))
+    return "\n".join(lines)
+
+
 class SdkTasks:
     """Each call's dollar cap is the allowance the machine sets just before it (set_allowance: the
     run's remaining budget less the write-up reserve, at most the task cap). Spend is charged
@@ -2111,6 +2154,8 @@ class SdkTasks:
               "check the whole file against the schema above, and keep the review:\n- "
               + "\n- ".join(feedback)) if feedback else ""
         msg = f"Review round {round_n}." + owner_held_note(run_dir, reviewer)
+        if reviewer == "critique-domain":
+            msg += _format_visual_critique_brief(run_dir)
         csrv = _make_critique_mcp_server(self.run_dir, reviewer, round_n)
         return self._session("critique", PROMPTS["critique"].format(
             reviewer=reviewer, round=round_n, prev_round=max(round_n - 1, 0), file=f, prefix=PREFIX[reviewer],
@@ -3078,6 +3123,26 @@ def _self_test() -> int:
                and SdkTasks.sign_spec_is_local is True,
                f"S_PR1_MCP_AND_ROUTING new MCP validators, confinement, model tiers & SdkTasks defaults verified "
                f"(ev={ev_chk['ok']}, am={am_ok['ok']}/{am_bad['ok']}, cr={cr_miss['ok']}/{cr_ok['ok']})")
+
+        # S_VISUAL_CRITIQUE: 3-tier figure_manifest brief + PNG read allowance for critique-domain
+        with tempfile.TemporaryDirectory() as vc_d:
+            os.makedirs(os.path.join(vc_d, "analysis"), exist_ok=True)
+            os.makedirs(os.path.join(vc_d, "figures"), exist_ok=True)
+            png_p = os.path.join(vc_d, "figures", "calibration_fit.png")
+            open(png_p, "wb").write(b"\x89PNG\r\n\x1a\n")
+            open(os.path.join(vc_d, "analysis", "figure_manifest.json"), "w", encoding="utf-8").write(json.dumps({
+                "schema": "figure_manifest/1",
+                "tiers": {
+                    "data_model": [{"figure": "calibration_fit", "path": "figures/calibration_fit.png", "title": "Fit"}],
+                    "simulation": [{"figure": "trajectories", "path": "figures/trajectories.png", "title": "Traj"}],
+                    "decision": [{"figure": "ce_frontier", "path": "figures/ce_frontier.png", "title": "Frontier"}],
+                },
+            }))
+            vb = _format_visual_critique_brief(vc_d)
+            rd_ok = PathPolicy.read_denied("Read", {"file_path": png_p}, vc_d, kind="critique") is None
+            ok("Tier 1 (data_model" in vb and "Tier 2 (simulation" in vb and "Tier 3 (decision" in vb
+               and "figures/ce_frontier.png" in vb and rd_ok,
+               f"S_VISUAL_CRITIQUE builds 3-tier visual audit checklist and allows critique PNG reads (rd_ok={rd_ok})")
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:
