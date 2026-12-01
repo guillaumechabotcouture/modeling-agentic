@@ -88,6 +88,10 @@ import tempfile
 
 import yaml
 
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
 BASES = ("per_person", "per_eligible", "per_reached", "per_commodity", "per_unit", "fixed", "per_outcome")
 PER_UNIT = ("per_unit", "fixed")     # F6 S1-3: a fixed amount per unit receiving the component (`fixed`: older name)
 MIN_REASON = 10
@@ -211,13 +215,16 @@ def validate(spec: dict, unit_fields: set[str] | None = None) -> list[str]:
             if it.get("population") is not None:
                 errs.append(f"cost_items.{iid}: per_outcome is charged on a model output, not a population")
             if it.get("incremental") and pk:
-                pk_sets = set(pk.values())
+                from toolkit.analysis.bundle_math import resolve_incremental_base
                 for pname, cs in pk.items():
-                    if c in cs and (cs - {c}) not in pk_sets:
-                        errs.append(
-                            f"cost_items.{iid}: incremental per_outcome item requires a package equal to "
-                            f"{pname} without {c} (add that package to options.packages or set incremental: false)"
-                        )
+                    if c in cs:
+                        try:
+                            resolve_incremental_base(pname, c, pk)
+                        except ValueError as exc:
+                            errs.append(
+                                f"cost_items.{iid}: incremental per_outcome item {exc} "
+                                f"(add a unique package equal to {pname} without {c} to options.packages)"
+                            )
         if basis in PER_UNIT and it.get("population") is not None:
             errs.append(f"cost_items.{iid}: {basis} is charged once per unit receiving {c}, not on a population; "
                         "drop `population`, or use per_person")
@@ -264,16 +271,8 @@ def validate(spec: dict, unit_fields: set[str] | None = None) -> list[str]:
 
 
 def _factor(it: dict, prices: dict) -> float:
-    if it["price_rule"] == "as_published":
-        return 1.0
-    b, py = str(prices["base_year"]), str(it["price_year"])
-    if it["price_rule"] == "local_index":
-        loc = prices["local"]
-        xr = {str(k): float(v) for k, v in loc["exchange_rate"].items()}
-        li = {str(k): float(v) for k, v in loc["index"].items()}
-        return xr[py] / xr[b] * li[b] / li[py]
-    idx = {str(k): float(v) for k, v in prices["index"].items()}
-    return idx[b] / idx[py]
+    from toolkit.analysis.bundle_math import price_factor
+    return price_factor(it, prices)
 
 
 def item_cost(it: dict, unit: dict, spec: dict, package: str | None = None, outcome=None, pk=None,
@@ -295,10 +294,11 @@ def item_cost(it: dict, unit: dict, spec: dict, package: str | None = None, outc
             raise ValueError(f"outcome {it['outcome']} for unit {unit.get(spec['units']['id'])}, package {package} "
                              "is not a number")
         if it.get("incremental"):
-            without = pk[package] - {it["component"]}
-            base = next((n for n, cs in pk.items() if cs == without), None)
-            if base is None:
-                raise ValueError(f"cost item {it['id']}: no package is {package} without {it['component']}")
+            from toolkit.analysis.bundle_math import resolve_incremental_base
+            try:
+                base = resolve_incremental_base(package, it["component"], pk)
+            except ValueError as exc:
+                raise ValueError(f"cost item {it['id']}: {exc}") from exc
             b = _num(outcome(unit, base).get(it["outcome"]))
             if b is None:
                 raise ValueError(f"outcome {it['outcome']} for package {base} is not a number")

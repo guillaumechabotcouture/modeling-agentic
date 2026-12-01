@@ -94,17 +94,9 @@ def _yll_value(spec, theta):
 
 
 def group_sizes(res, pops: dict, unit: dict) -> dict:
-    """{engine group: people} with the weighting the aggregate outcomes use: within each population band of
-    decision_units.populations, the engine's age shares renormalised and multiplied by the band's population column,
-    summed over bands. So per-group counts always add up to the unit's aggregate outcome."""
-    sh = res["meta"]["age_shares"]
-    out = {}
-    for pm in pops.values():
-        gs = pm["age_groups"]
-        w = sum(sh[g] for g in gs)
-        for g in gs:
-            out[g] = out.get(g, 0.0) + (sh[g] / w * float(unit[pm["column"]]) if w > 0 else 0.0)
-    return out
+    """{engine group: people} with the weighting the aggregate outcomes use (shared with `bundle_math.py`)."""
+    from toolkit.analysis import bundle_math as BM
+    return BM.group_sizes(res["meta"]["age_shares"], pops, unit)
 
 
 class EmulatorModel:
