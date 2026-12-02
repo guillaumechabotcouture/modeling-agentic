@@ -955,14 +955,17 @@ def _self_test_bundle_data_set(ok) -> None:
         ok(info.get("data_set_files") == len(want) == 4,
            f"BD4 the bundle reports the data-set files it ships ({info})")
         # BE34 (docs/design/agent-built-engines.md §5.1): make_bundle ships ONLY the production subset of engine_build/
-        # (admission.json, signoff.json, request.json, signed snapshot, bench/) and NEVER .hidden/, reference/, try/,
-        # hidden_reveal.json, or working copies models/ext/engine_*
+        # (admission.json, admission_sheet.md, signoff.json, request.json, signed snapshot, bench/) + repo dep manifests
+        # and NEVER .hidden/, reference/, try/, hidden_reveal.json, or working copies models/ext/engine_*
         sha_ok = "a" * 64
         sha_old = "b" * 64
+        for dm in ("requirements.txt", "requirements-agent.txt", "requirements-cloud.txt"):
+            w(dm, f"# {dm}\n", repo)
         w("run_state.json", json.dumps({"signoff": "owner"}), rd)
         w("decision_spec.yaml", "engine: {}\n", rd)
         w("decision_spec.signoff.json", json.dumps({"signed_by": "owner", "sha256": {}}), rd)
         w("engine_build/admission.json", json.dumps({"status": "admitted", "snapshot_sha256": sha_ok}), rd)
+        w("engine_build/admission_sheet.md", "# Admission sheet\n", rd)
         w("engine_build/signoff.json", json.dumps({"by": "owner", "snapshot_sha256": sha_ok}), rd)
         w("engine_build/request.json", json.dumps({"id": "m"}), rd)
         w(f"engine_build/snapshots/{sha_ok}.json", "{}", rd)
@@ -986,10 +989,11 @@ def _self_test_bundle_data_set(ok) -> None:
         be_names = {"/" + n for n in tarfile.open(fileobj=io.BytesIO(b_be)).getnames()}
         want_in = {os.path.join(rd, rel) for rel in (
             "run_state.json", "decision_spec.yaml", "decision_spec.signoff.json",
-            "engine_build/admission.json", "engine_build/signoff.json", "engine_build/request.json",
+            "engine_build/admission.json", "engine_build/admission_sheet.md",
+            "engine_build/signoff.json", "engine_build/request.json",
             f"engine_build/snapshots/{sha_ok}.json", f"engine_build/snapshots/{sha_ok}/engine.py",
             "engine_build/bench/results.yaml",
-        )}
+        )} | {os.path.join(repo, dm) for dm in ("requirements.txt", "requirements-agent.txt", "requirements-cloud.txt")}
         want_out = {os.path.join(rd, rel) for rel in (
             f"engine_build/snapshots/{sha_old}.json", f"engine_build/snapshots/{sha_old}/engine.py",
             "engine_build/.hidden/seed.json", "engine_build/hidden_reveal.json",
@@ -997,8 +1001,48 @@ def _self_test_bundle_data_set(ok) -> None:
             "models/ext/engine_m/engine.py",
         )}
         ok(want_in <= be_names and not (want_out & be_names) and fp_a == fp_work and fp_a != fp_b,
-           f"BE34 make_bundle ships production subset + signoff files (never .hidden/reference/try/working copy) "
+           f"BE34 make_bundle ships production subset + signoff + dep manifests (never .hidden/reference/try/working copy) "
            f"and fingerprint ignores working copy while covering snapshot (missing={sorted(want_in - be_names)}, leaked={sorted(want_out & be_names)})")
+
+        # BE34b: an extracted bundle on a fresh peer worker passes verify_admitted_engine, constructs BuiltEngine,
+        # and computes the exact same engine_identity (including deps_sha256) as the coordinator.
+        if REPO not in sys.path:
+            sys.path.insert(0, REPO)
+        from toolkit.engines.built import adapter as BADAPT
+        from toolkit.engines.built import snapshot as BSNAP
+        from toolkit.engines.identity import engine_identity as _eng_id
+        py_src = (
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(name='built:two_stage_mod', version='0.1', mechanisms=['m'],\n"
+            "                          components={'comp_a': [0, 1]}, unit_attributes={'N': 'n', 'rate_in': 'r'},\n"
+            "                          outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []},\n"
+            "                          age_groups=['all'], valid_ranges={'rate_in': [0.01, 0.5]})\n"
+            "    def parameters(self):\n"
+            "        return [ParamSpec('eff_a', 0.6, 'fitted', lo=0.2, hi=0.9, source='dossier:E1')]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        return Outcomes(per_capita={'cases': {'all': 0.1}}, windows={}, cost_drivers={}, meta={})\n"
+        ).encode("utf-8")
+        rd_be = os.path.join(td, "signed_be_run")
+        os.makedirs(rd_be, exist_ok=True)
+        BADAPT._self_test_fixture(rd_be, py_src=py_src, sign_by="lead", run_mode="lead")
+        b_real, _ = make_bundle(rd_be)
+        ext_root = os.path.join(td, "peer_worker_root")
+        os.makedirs(ext_root, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(b_real), mode="r:gz") as tf_be:
+            tf_be.extractall(ext_root, filter="data")
+        ext_rd = os.path.join(ext_root, os.path.realpath(rd_be).lstrip("/"))
+        ext_repo = os.path.join(ext_root, os.path.realpath(REPO).lstrip("/"))
+        _info_w, probs_w = BSNAP.verify_admitted_engine(ext_rd, require_signoff=True)
+        eng_coord = BADAPT.BuiltEngine(run_dir=rd_be, _unsandboxed_ok=True)
+        id_coord = _eng_id(eng_coord)
+        with mock.patch.object(BADAPT, "ROOT", ext_repo):
+            eng_worker = BADAPT.BuiltEngine(run_dir=ext_rd, _unsandboxed_ok=True)
+            id_worker = _eng_id(eng_worker)
+        ok(probs_w == [] and id_worker == id_coord and id_worker.get("deps_sha256") == BADAPT.deps_sha256(),
+           f"BE34b extracted bundle verifies & matches coordinator engine_identity on fresh peer worker "
+           f"(probs={probs_w}, diff={{k: (id_coord.get(k), id_worker.get(k)) for k in set(id_coord)|set(id_worker) if id_coord.get(k)!=id_worker.get(k)}})")
 
 
 def _self_test_signoff_reuse(ok) -> None:

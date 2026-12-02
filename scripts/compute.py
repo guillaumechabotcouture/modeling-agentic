@@ -111,8 +111,8 @@ def step_wall_s(environ=None) -> float | None:
 
 def _built_engine_prod_files(run_dir: str, *, confined: bool = False) -> list[str]:
     """Production subset of `engine_build/` shipped to Coiled workers and fingerprinted (docs/design/
-    agent-built-engines.md §5.1, BE34): `admission.json`, `signoff.json`, `request.json`, the signed
-    snapshot (`snapshots/<sha>.json` + `snapshots/<sha>/*`), and `bench/*`. Never includes `.hidden/`,
+    agent-built-engines.md §5.1, BE34): `admission.json`, `admission_sheet.md`, `signoff.json`, `request.json`,
+    the signed snapshot (`snapshots/<sha>.json` + `snapshots/<sha>/*`), and `bench/*`. Never includes `.hidden/`,
     `reference/`, `try/`, `hidden_reveal.json`, or working copies under `models/ext/engine_*`.
     Refuses symlinked parent directories and reads metadata through no-follow fds (`lib.safe_io`)."""
     from lib import safe_io as SIO
@@ -130,7 +130,7 @@ def _built_engine_prod_files(run_dir: str, *, confined: bool = False) -> list[st
             raise ValueError(f"{rel_p} is a link: not fingerprinted (confined)")
 
     out: list[str] = []
-    for name in ("admission.json", "signoff.json", "request.json"):
+    for name in ("admission.json", "admission_sheet.md", "signoff.json", "request.json"):
         p = os.path.join(eb, name)
         if os.path.islink(p):
             _reject_or_skip(f"engine_build/{name}")
@@ -255,6 +255,16 @@ def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple
         be_prod = _built_engine_prod_files(run_dir)
         for p in be_prod + (_built_engine_bundle_extras(run_dir) if be_prod else []):
             if p in added:
+                continue
+            try:
+                t.add(p, arcname=p.lstrip("/"))
+            except OSError:
+                continue
+            added.add(p)
+            n += 1
+        for m in FP_DEP_MANIFESTS:
+            p = os.path.join(REPO, m)
+            if p in added or not os.path.isfile(p):
                 continue
             try:
                 t.add(p, arcname=p.lstrip("/"))
