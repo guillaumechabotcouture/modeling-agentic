@@ -561,7 +561,7 @@ def _self_test() -> int:
         SIO.write_nofollow(rd, DELIVERABLES_REL, yaml.safe_dump(deliv7).encode("utf-8"), atomic=True)
         cea7 = {
             "data": {
-                "plan": {"chosen": "arm_a"},
+                "plan": {"per_unit": {"u1": {"plan_package": "arm_a"}}},
                 "perspectives": {
                     "health_system": {
                         "strategies": {"ref": {}, "arm_a": {}},

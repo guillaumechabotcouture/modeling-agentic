@@ -2784,6 +2784,9 @@ def _self_test() -> int:
             try:
                 Machine(d_nf, T_nf, st_nf, backend=fast_toy, log=lambda *_: None, cross_engine_check=False).step()
                 st_nf2 = load_state(d_nf)
+                pre_state, pre_wm = st_nf2.state, st_nf2.write_mode
+                pre_flag, pre_pend = st_nf2.tries.get("noop_fix_loop_round"), st_nf2.round_pending
+                pre_plan_renamed = os.path.isfile(os.path.join(d_nf, "fix_plan_r1_prewrite.json"))
                 # (b) post-write with manuscript.md routes to GATE (not direct FINAL)
                 open(os.path.join(d_nf, "manuscript.md"), "w", encoding="utf-8").write("# Draft\n")
                 st_nf2.state, st_nf2.round, st_nf2.round_pending, st_nf2.post_write = "FIX_LOOP", 1, True, True
@@ -2793,15 +2796,15 @@ def _self_test() -> int:
             finally:
                 _FX17.run_loop = _real_rl17
             ok(
-                st_nf2.state == "WRITE"
-                and st_nf2.write_mode == "not_accepted"
-                and st_nf2.tries.get("noop_fix_loop_round") == 1
-                and not st_nf2.round_pending
-                and os.path.isfile(os.path.join(d_nf, "fix_plan_r1_prewrite.json"))
+                pre_state == "WRITE"
+                and pre_wm == "not_accepted"
+                and pre_flag == 1
+                and not pre_pend
+                and pre_plan_renamed
                 and st_nf3.state == "GATE" and st_nf3.post_write is True
                 and st_nf3.tries.get("noop_fix_loop_round") == 1,
                 f"PR17_3 0-task deterministic_triage routes pre-write->WRITE and post-write->GATE with round-scoped flag "
-                f"(pre={st_nf2.state}, post={st_nf3.state}, round_flag={st_nf3.tries.get('noop_fix_loop_round')})",
+                f"(pre={pre_state}, post={st_nf3.state}, round_flag={st_nf3.tries.get('noop_fix_loop_round')})",
             )
 
             # PR17_4 (P0 fix for #459): autonomous_closure refuses when non-declarable kind omits scope_declarable
@@ -2827,6 +2830,10 @@ def _self_test() -> int:
             _orig_write5 = T_ac5.write
             def _bad_claim_write(rd, mode, **kw):
                 res = _orig_write5(rd, mode, **kw)
+                os.makedirs(os.path.join(rd, "models"), exist_ok=True)
+                open(os.path.join(rd, "models", "claims_ledger.yaml"), "w", encoding="utf-8").write(
+                    "claims:\n  - id: headline.point\n    claim_kind: scalar\n    value: 1.0\n"
+                )
                 open(os.path.join(rd, "manuscript.md"), "a", encoding="utf-8").write("\nUnresolved [CLAIM:does.not.exist].\n")
                 return res
             T_ac5.write = _bad_claim_write
@@ -2855,11 +2862,10 @@ def _self_test() -> int:
             _RB17.charge_session(led_rb, 2, _R17(1.23454), None, session_id="sid-1", source="lead")  # slight 4dp drift down
             _RB17.charge_session(led_rb, 3, _R17(1.50000), None, session_id="sid-1", source="lead")  # real increment
             spent_rb = sum(float(e.get("total_cost_usd") or 0.0) for e in led_rb["sessions"])
-            d_rb = os.path.join(root, "pr17_rb")
-            os.makedirs(d_rb, exist_ok=True)
-            ok_res, rid_rb = _RB17.reserve_compute(d_rb, 15.0, cap_usd=100.0, stage="ENGINE_ADMIT")
-            _RB17.reconcile_compute(d_rb, rid_rb, 0.0, cap_usd=100.0)
-            led_disk = _RB17.load_budget_ledger(d_rb)
+            with tempfile.TemporaryDirectory() as d_rb:
+                ok_res, rid_rb = _RB17.reserve_compute(d_rb, 15.0, cap_usd=100.0, stage="ENGINE_ADMIT")
+                _RB17.reconcile_compute(d_rb, rid_rb, 0.0, cap_usd=100.0)
+                led_disk = _RB17.load_budget_ledger(d_rb)
             ok(
                 abs(spent_rb - 1.5) < 1e-3
                 and ok_res and rid_rb
