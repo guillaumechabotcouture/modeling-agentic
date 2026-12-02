@@ -1929,7 +1929,12 @@ def _validate_analysis(s, card, pnames, cols, pk) -> list[str]:
     diags = an.get("diagnostics") or {}
     if diags:
         from toolkit.analysis import batch as _Bt
-        avail_w = _Bt.diagnostic_windows(s)
+        avail_w = set(_Bt.diagnostic_windows(s))
+        eng_raw = s.raw.get("engine") if isinstance(s.raw.get("engine"), dict) else {}
+        eng_build = eng_raw.get("build") if isinstance(eng_raw.get("build"), dict) else {}
+        req_w = ((eng_build.get("request") or {}).get("outputs") or {}).get("windows") if isinstance(eng_build.get("request"), dict) else None
+        if isinstance(req_w, dict):
+            avail_w |= {str(k) for k in req_w if str(k) != _Bt.CAL_WINDOW}
         for name, d in diags.items():
             if not isinstance(d, dict) or d.get("metric") not in card.outputs.get("windows", []):
                 bad.append(f"analysis.diagnostics.{name}: {d!r} is not an engine window metric")

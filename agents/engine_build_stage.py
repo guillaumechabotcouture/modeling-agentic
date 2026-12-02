@@ -44,7 +44,9 @@ ENGINE_BUILD_CAP_USD = 40.0
 ENGINE_BUILD_CAP_MAX_USD = 200.0
 ENGINE_BUILD_TRY_CAP_USD = 15.0
 ENGINE_REVIEW_CAP_USD = 3.0
-ENGINE_ADMIT_COMPUTE_CAP_USD = 15.0
+# BADM.admit() runs local sandboxed worker subprocesses at $0 LLM cost; cloud VM compute is metered separately
+# by cloud/budget.py and must never reserve against the Anthropic LLM --max-budget-usd cap.
+ENGINE_ADMIT_COMPUTE_CAP_USD = 0.0
 AWAITING_ENGINE_SIGNOFF = "awaiting_engine_signoff"
 ENGINE_NOT_ADMITTED = "completed_engine_not_admitted"
 ENGINE_DECLINED = "completed_engine_declined"
@@ -568,7 +570,6 @@ class EngineBuildMixin:
         return hints[:6]
 
     def h_ENGINE_ADMIT(self):
-        from agents import run_budget as RB
         from toolkit.engines.built import admission as BADM
         eb = self.st.engine_build
         snap_sha = eb.get("snapshot_sha256")
@@ -580,73 +581,15 @@ class EngineBuildMixin:
         except Exception as e:  # noqa: BLE001
             return self._go("FINAL", f"cannot read decision_spec.yaml for admission: {e}", "run_failed")
 
-        # BE33: reserve admission compute ONLY when a paid remote compute scheduler is active.
-        # Local-CPU admission runs sandboxed subprocess workers at $0.00 compute cost.
-        cap_usd = self.st.budget_usd
-        use_remote_admit = bool(os.environ.get("MA_COMPUTE_SCHEDULER"))
-        res_id = None
-        if use_remote_admit:
-            prev_res_id = eb.get("compute_reservation_id")
-            ledger0 = RB.load_budget_ledger(self.run_dir)
-            for sess in reversed(ledger0.get("sessions") or []):
-                if not isinstance(sess, dict) or sess.get("status") != "reserved":
-                    continue
-                if prev_res_id and sess.get("session_id") == prev_res_id:
-                    if float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD:
-                        res_id = prev_res_id
-                        break
-                elif (not prev_res_id and sess.get("stage") == "ENGINE_ADMIT"
-                      and sess.get("label") == "admission_compute"
-                      and float(sess.get("reserved_usd") or 0.0) + 1e-9 >= ENGINE_ADMIT_COMPUTE_CAP_USD):
-                    res_id = str(sess.get("session_id"))
-                    eb["compute_reservation_id"] = res_id
-                    eb["compute_reserved_usd"] = float(sess.get("reserved_usd") or ENGINE_ADMIT_COMPUTE_CAP_USD)
-                    self._save()
-                    break
-            if res_id is None:
-                if cap_usd is not None:
-                    rem_state = round(cap_usd - self.st.spent_usd, 4)
-                    if rem_state + 1e-9 < ENGINE_ADMIT_COMPUTE_CAP_USD:
-                        self.st.paused, self.st.status = AWAITING_BUDGET, None
-                        self.st.history.append({
-                            "at": _now(), "paused": AWAITING_BUDGET, "reason": "engine_admit_compute",
-                            "state": "ENGINE_ADMIT", "need_usd": ENGINE_ADMIT_COMPUTE_CAP_USD,
-                            "left_usd": rem_state, "cap_usd": cap_usd, "spent_usd": round(self.st.spent_usd, 4),
-                        })
-                        self._save()
-                        self.log(f"[machine] ENGINE_ADMIT paused before dispatch: remaining ${rem_state:.2f} < "
-                                 f"${ENGINE_ADMIT_COMPUTE_CAP_USD:.2f} admission compute cap")
-                        return "ENGINE_ADMIT"
-                ok_res, res_or_why = RB.reserve_compute(
-                    self.run_dir, ENGINE_ADMIT_COMPUTE_CAP_USD, cap_usd=cap_usd,
-                    stage="ENGINE_ADMIT", label="admission_compute",
-                )
-                if not ok_res:
-                    self.st.paused, self.st.status = AWAITING_BUDGET, None
-                    self.st.history.append({
-                        "at": _now(), "paused": AWAITING_BUDGET, "reason": "engine_admit_compute",
-                        "state": "ENGINE_ADMIT", "need_usd": ENGINE_ADMIT_COMPUTE_CAP_USD,
-                        "left_usd": None, "why": str(res_or_why), "cap_usd": cap_usd,
-                        "spent_usd": round(self.st.spent_usd, 4),
-                    })
-                    self._save()
-                    return "ENGINE_ADMIT"
-                res_id = str(res_or_why)
-                eb["compute_reservation_id"] = res_id
-                eb["compute_reserved_usd"] = ENGINE_ADMIT_COMPUTE_CAP_USD
-                self._save()
-        else:
-            eb["compute_reservation_id"] = None
-            eb["compute_reserved_usd"] = 0.0
+        # BADM.admit() executes purely locally in sandboxed worker subprocesses ($0 LLM cost); never reserve
+        # phantom compute dollars against the run's LLM --max-budget-usd cap even when MA_COMPUTE_SCHEDULER is set.
+        eb["compute_reservation_id"] = None
+        eb["compute_reserved_usd"] = 0.0
 
         # BE31: draw or reuse committed hidden seed for this snapshot (fails closed if missing/tampered)
         try:
             _seed_bytes, commit = self._ensure_hidden_seed(snap_sha)
         except RuntimeError as e:
-            if res_id is not None:
-                RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
-            eb["compute_reservation_id"] = None
-            eb["compute_reserved_usd"] = 0.0
             _withhold_report(self.run_dir)
             return self._go("FINAL", f"hidden seed tampered: {e}", "artifact_tampered")
 
@@ -660,10 +603,6 @@ class EngineBuildMixin:
             try:
                 ref_files = BSNAP.read_verified_snapshot(ref_snaps, ref_sha)
             except (BSNAP.SnapshotError, OSError) as e:
-                if res_id is not None:
-                    RB.reconcile_compute(self.run_dir, res_id, 0.0, cap_usd=cap_usd)
-                eb["compute_reservation_id"] = None
-                eb["compute_reserved_usd"] = 0.0
                 _withhold_report(self.run_dir)
                 return self._go("FINAL", f"reference snapshot tampered: {e}", "artifact_tampered")
         else:
@@ -692,26 +631,18 @@ class EngineBuildMixin:
         req_ref = bool(eb.get("require_reference"))
         cfg_map = (build_decl.get("request") or {}).get("configs") or {}
         default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
-        actual_compute_usd = 0.0
-        try:
-            adm = BADM.admit(
-                self.run_dir,
-                snap_sha,
-                build_decl,
-                spec_raw,
-                config=default_cfg,
-                reference_files=ref_files,
-                require_reference=req_ref,
-                dossier_bytes=dossier_bytes,
-                departures_status=BC.signature(self.run_dir),
-                unsandboxed_ok=self.st.engine_unsandboxed,
-            )
-        finally:
-            if res_id is not None:
-                RB.reconcile_compute(self.run_dir, res_id, actual_compute_usd, cap_usd=cap_usd)
-            eb["compute_reservation_id"] = None
-            eb["compute_reserved_usd"] = 0.0
-            self.st.spent_usd = round(self.st.spent_usd + actual_compute_usd, 4)
+        adm = BADM.admit(
+            self.run_dir,
+            snap_sha,
+            build_decl,
+            spec_raw,
+            config=default_cfg,
+            reference_files=ref_files,
+            require_reference=req_ref,
+            dossier_bytes=dossier_bytes,
+            departures_status=BC.signature(self.run_dir),
+            unsandboxed_ok=self.st.engine_unsandboxed,
+        )
 
         from lib.safe_io import read_nofollow
         adm_sha = hashlib.sha256(read_nofollow(self.run_dir, "engine_build/admission.json")[0]).hexdigest()
@@ -1425,9 +1356,9 @@ def _self_test_built_engine(ok, td: str) -> None:
        f"BE31 committed hidden seed reused on resume, missing seed fails closed, and _run_lock refuses concurrent owner resume "
        f"(same_seed={sb1 == sb2}, miss_ref={missing_seed_refused}, locked={locked_ok[0]})")
 
-    # BE33: pre-dispatch compute reservation pauses before BADM.admit on paid remote schedulers,
-    # while local-CPU admission (no MA_COMPUTE_SCHEDULER) proceeds cleanly even when remaining < $15;
-    # interrupted build task charges lane budget; engine_build_cap pauses & resumes via run_v2(..., engine_build_usd=40.0)
+    # BE33: BADM.admit() runs locally at $0 LLM cost and never pauses against the LLM --max-budget-usd cap
+    # (whether or not MA_COMPUTE_SCHEDULER is set); interrupted build task charges lane budget;
+    # engine_build_cap pauses & resumes via run_v2(..., engine_build_usd=40.0)
     d33, T33, st33 = _mk_run("be33_budget", signoff="lead", budget=20.0)
     m33_prep = Machine(d33, T33, st33, backend=fast_b, log=lambda *a: None, cross_engine_check=False)
     for _ in range(10):
@@ -1435,7 +1366,7 @@ def _self_test_built_engine(ok, td: str) -> None:
             break
         m33_prep.step()
     st33_ad = load_state(d33)
-    st33_ad.spent_usd = 10.0       # remaining $10 < ENGINE_ADMIT_COMPUTE_CAP_USD ($15)
+    st33_ad.spent_usd = 10.0       # remaining $10 (previously blocked by phantom $15 reserve when scheduler was set)
     save_state(d33, st33_ad)
     d33_loc = os.path.join(td, "be33_local_cpu")
     shutil.copytree(d33, d33_loc)
@@ -1490,14 +1421,14 @@ def _self_test_built_engine(ok, td: str) -> None:
                      engine_build_usd=40.0, engine_unsandboxed=dev_un, backend=fast_b,
                      log=lambda *a: None, cross_engine_check=False)
     st33b_end = load_state(d33b)
-    ok(s33_adm == f"paused:{AWAITING_BUDGET}" and admit_calls[0] == 0
+    ok(admit_calls[0] >= 1 and s33_adm != f"paused:{AWAITING_BUDGET}"
        and admit_calls_loc[0] >= 1 and s33_loc != f"paused:{AWAITING_BUDGET}"
        and lane_charged and s33_bcap == f"paused:{AWAITING_BUDGET}"
        and st33b_end.engine_build_cap_usd == 40.0
        and any(h.get("engine_build_cap_raised") for h in st33b_end.history)
        and not s33_res.startswith("paused:"),
-       f"BE33 remote compute reservation pauses before BADM.admit (calls={admit_calls[0]}, {s33_adm}) while local CPU "
-       f"dispatches (calls={admit_calls_loc[0]}, {s33_loc}); interrupted build charges lane ({lane_charged}), "
+       f"BE33 local ENGINE_ADMIT dispatches at $0 LLM cost even when MA_COMPUTE_SCHEDULER is set (calls={admit_calls[0]}, "
+       f"{s33_adm}; local calls={admit_calls_loc[0]}, {s33_loc}); interrupted build charges lane ({lane_charged}), "
        f"engine_build_cap pauses ({s33_bcap}) and resumes ({s33_res})")
 
     # BEG_GATE_WIRE: manifest size tampering is caught by Machine.harness_findings() via built_engine_gate
