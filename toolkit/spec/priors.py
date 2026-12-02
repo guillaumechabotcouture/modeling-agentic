@@ -330,7 +330,9 @@ def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> tuple[list[s
             if cand_i not in idxs:
                 idxs.append(cand_i)
         sample_rows = [rows[i] for i in sorted(idxs)[:8]]
-        dm = M.DirectModel(spec, log=lambda *_: None)
+        from toolkit.spec import schema as _SCH
+        spec_use = _SCH.with_engine(spec, eng) if eng is not None else spec
+        dm = M.DirectModel(spec_use, log=lambda *_: None)
         h = spec["horizon"]
         h0, h1 = float(h["start"]), float(h["stop"])
         hz_windows = dict(dm.horizon.windows or {})
@@ -740,6 +742,15 @@ def _self_test() -> int:
         )
         ok(err_req is None and dep_req == ["eff_ref"],
            f"PR23 RequestedEngine static coupling flags active-package prior eff_ref and allows absent eff_new ({dep_req}, {err_req})")
+        # PR24 (PR 17 #7): _calibration_dependent_priors accepts an already-instantiated `eng` on an unsigned
+        # `engine: {build: ...}` spec (before engine_choice.json exists) via schema.with_engine(spec, eng).
+        r_bld = copy.deepcopy(r_ci_dep)
+        r_bld["engine"] = {"build": {"id": "toy_built_pr24", "kind": "closed_form", "rationale": "test"}}
+        sp_bld = schema.Spec(r_bld, d)
+        eng_bld = ToyPriorEngine(priors_path=pp)
+        dep_bld, err_bld = _calibration_dependent_priors(sp_bld, eng_bld, {"dw": drawn(s)["dw"]})
+        ok(err_bld is None and dep_bld == ["dw"],
+           f"PR24 unsigned built-engine spec detects baseline-coupled prior via schema.with_engine ({dep_bld}, {err_bld})")
         # the malaria card's priors file: every fixed parameter accounted for, ranges contain the point values
         try:
             from toolkit.engines.malaria.engine import MalariaEngine

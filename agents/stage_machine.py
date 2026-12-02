@@ -19,6 +19,7 @@ built-engine handlers and locking live in agents/engine_build_stage.py.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -165,8 +166,11 @@ MAX_PRE_SIGN_REVIEWS = 2      # bounded pre-SIGN spec reviews (EVIDENCE -> SPEC 
 AMENDED_PROVISIONAL = "amended_provisional"
 RATCHET_PENDING = "ratchet_pending"
 RATCHET_MANIFEST = "ratchet_manifest.json"
-MAX_RATCHET_ROUNDS = 3        # bounded monotonic ratchet depth (2 pre-CRITIQUE repairs + 1 post-CRITIQUE refinement)
+MAX_RATCHET_ROUNDS = 3        # bounded monotonic pre-CRITIQUE ratchet depth (calibration / A8 / spec_rethink repairs)
+MAX_POST_CRITIQUE_RATCHETS = 2  # dedicated post-CRITIQUE refinement budget (owner_decision / owner_steer / post-ANALYZE rethink)
+MAX_TOTAL_RATCHET_ROUNDS = MAX_RATCHET_ROUNDS + MAX_POST_CRITIQUE_RATCHETS  # hard combined ceiling (5)
 MAX_AUTO_AMENDMENTS = MAX_RATCHET_ROUNDS  # backwards-compatible alias
+_POST_CRITIQUE_TRIGGERS = frozenset({"owner_decision", "owner_steer"})
 MAX_AMEND_DRAFT_TRIES = 2     # max draft_amendment tries to produce a valid, anti-p-hacking-compliant patch
 MIN_AMEND_CHILD_BUDGET_USD = 4.0  # minimum remaining run budget required to spawn an amended child run
 MIN_THREADS_BUDGET_USD = 15.0     # minimum remaining run budget required for automatic parallel research threads
@@ -326,6 +330,145 @@ _HARNESS_DATA_META = frozenset({
 })
 
 
+_MAX_DERIVE_HELPER_BYTES = 131072  # 128 KiB ceiling for imported helper .py modules under data/derive/
+_MAX_DERIVE_HELPER_DEPTH = 2
+
+
+def _has_symlink_component(base_dir: str, target_path: str) -> bool:
+    """True if `target_path` or any directory component below `base_dir` is a symlink."""
+    cur = os.path.normpath(target_path)
+    base = os.path.normpath(base_dir)
+    while True:
+        if os.path.islink(cur):
+            return True
+        if cur == base:
+            return False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return True
+        cur = parent
+
+
+def _derive_imported_helpers(data_dir: str, scripts_ok: dict[str, str | None]) -> set[str]:
+    """Return realpaths of plain helper `.py` modules under `data/derive/` that are statically imported
+    (up to `_MAX_DERIVE_HELPER_DEPTH` hops) by at least one sha256-verified script in `scripts_ok`.
+
+    Fail-closed: rejects symlinks, files > 128 KiB, non-UTF8 files, invalid Python ASTs, and any file
+    outside `data/derive/`.
+    """
+    derive_dir = os.path.join(data_dir, "derive")
+    if os.path.islink(derive_dir) or not os.path.isdir(derive_dir):
+        return set()
+    derive_real = os.path.realpath(derive_dir)
+    frontier: list[tuple[str, int]] = []
+    visited: set[str] = set()
+    allowed: set[str] = set()
+
+    for sp, exp_sha in scripts_ok.items():
+        rel_d = sp[5:] if sp.startswith("data/") else sp
+        cand = os.path.normpath(os.path.join(data_dir, rel_d))
+        if _has_symlink_component(data_dir, cand) or not os.path.isfile(cand):
+            continue
+        real_p = os.path.realpath(cand)
+        if not (real_p == derive_real or real_p.startswith(derive_real + os.sep)):
+            continue
+        if exp_sha is not None:
+            try:
+                if _sha256(cand) != exp_sha:
+                    continue
+            except OSError:
+                continue
+        if real_p not in visited:
+            visited.add(real_p)
+            frontier.append((cand, 0))
+
+    def _valid_helper(path: str) -> str | None:
+        if not path.endswith(".py"):
+            return None
+        if _has_symlink_component(data_dir, path) or not os.path.isfile(path):
+            return None
+        real_p = os.path.realpath(path)
+        if not real_p.startswith(derive_real + os.sep):
+            return None
+        try:
+            if os.path.getsize(path) > _MAX_DERIVE_HELPER_BYTES:
+                return None
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            ast.parse(src, filename=os.path.basename(path))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            return None
+        return real_p
+
+    def _module_candidates(cur_dir: str, mod_name: str, level: int) -> list[str]:
+        roots: list[str] = []
+        if level > 0:
+            base = cur_dir
+            for _ in range(level - 1):
+                base = os.path.dirname(base)
+            roots.append(base)
+        else:
+            roots.extend((cur_dir, derive_dir))
+        parts = [p for p in mod_name.split(".") if p and p not in (".", "..")]
+        if not parts:
+            return []
+        # Strip leading `data.derive.` or `derive.` prefix if scripts import via package path
+        trimmed = list(parts)
+        if len(trimmed) >= 2 and trimmed[0] == "data" and trimmed[1] == "derive":
+            trimmed = trimmed[2:]
+        elif len(trimmed) >= 2 and trimmed[0] == "derive":
+            trimmed = trimmed[1:]
+        variants = [parts] + ([trimmed] if trimmed and trimmed != parts else [])
+        out: list[str] = []
+        for root in roots:
+            for v in variants:
+                rel_p = os.path.join(*v)
+                out.append(os.path.join(root, rel_p + ".py"))
+                out.append(os.path.join(root, rel_p, "__init__.py"))
+        return out
+
+    idx = 0
+    while idx < len(frontier):
+        cur_path, depth = frontier[idx]
+        idx += 1
+        if depth >= _MAX_DERIVE_HELPER_DEPTH:
+            continue
+        try:
+            if os.path.getsize(cur_path) > max(_MAX_DERIVE_HELPER_BYTES, 524288):
+                continue
+            with open(cur_path, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=os.path.basename(cur_path))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue
+        cur_dir = os.path.dirname(cur_path)
+        cands: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name:
+                        cands.extend(_module_candidates(cur_dir, alias.name, 0))
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(node.level or 0)
+                if node.module:
+                    cands.extend(_module_candidates(cur_dir, node.module, lvl))
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            cands.extend(_module_candidates(cur_dir, f"{node.module}.{alias.name}", lvl))
+                elif lvl > 0:
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            cands.extend(_module_candidates(cur_dir, alias.name, lvl))
+        for cand in cands:
+            real_c = _valid_helper(cand)
+            if real_c is None:
+                continue
+            allowed.add(real_c)
+            if real_c not in visited and depth + 1 < _MAX_DERIVE_HELPER_DEPTH:
+                visited.add(real_c)
+                frontier.append((cand, depth + 1))
+    return allowed
+
+
 def _has_private_data(run_dir: str) -> bool:
     """Fail-closed privacy classifier for `--compute auto` transfer safety.
 
@@ -444,6 +587,7 @@ def _has_private_data(run_dir: str) -> bool:
         return False
 
     # Walk actual transfer directory run_dir/data/ (rejecting all symlinks and untracked files/dotfiles)
+    derive_helpers_cache: set[str] | None = None
     for cur_root, dirs, fnames in os.walk(data_dir, followlinks=False):
         for d in dirs:
             if os.path.islink(os.path.join(cur_root, d)):
@@ -475,6 +619,11 @@ def _has_private_data(run_dir: str) -> bool:
             if rel_data.startswith("derive/") and fn.endswith(".py"):
                 if drec is not None and _matches_verified(rel_run, rel_data, full, scripts_ok):
                     continue
+                if drec is not None:
+                    if derive_helpers_cache is None:
+                        derive_helpers_cache = _derive_imported_helpers(data_dir, scripts_ok)
+                    if os.path.realpath(full) in derive_helpers_cache:
+                        continue
                 return True
             if rel_data.startswith("derived/"):
                 if drec is not None and _matches_verified(rel_run, rel_data, full, derived_ok):
@@ -1847,9 +1996,52 @@ class Machine(EngineBuildMixin):
                 depth = max(depth, int(h["ratchet_depth"]))
         return depth
 
+    def _ratchet_phase_counts(self) -> tuple[int, int]:
+        """Return `(pre_depth, post_depth)` from metadata.json and run_state history.
+
+        Pre-critique ratchets (calibration refusal, A8 admission mismatch, pre-ANALYZE rethink)
+        and post-critique ratchets (`owner_decision`, `owner_steer`, post-ANALYZE rethink) have
+        separate budgets under default policy so pre-critique calibration/A8 repairs never starve
+        post-critique refinement.
+        """
+        pre, post = 0, 0
+        try:
+            from lib.safe_io import read_nofollow
+            meta = json.loads(read_nofollow(self.run_dir, "metadata.json")[0].decode("utf-8"))
+            if isinstance(meta, dict):
+                if isinstance(meta.get("ratchet_pre_depth"), int):
+                    pre = max(pre, int(meta["ratchet_pre_depth"]))
+                if isinstance(meta.get("ratchet_post_depth"), int):
+                    post = max(post, int(meta["ratchet_post_depth"]))
+        except Exception:  # noqa: BLE001
+            pass
+        for h in self.st.history:
+            if isinstance(h, dict):
+                if isinstance(h.get("ratchet_pre_depth"), int):
+                    pre = max(pre, int(h["ratchet_pre_depth"]))
+                if isinstance(h.get("ratchet_post_depth"), int):
+                    post = max(post, int(h["ratchet_post_depth"]))
+        eff = self._effective_ratchet_depth()
+        if pre + post < eff:
+            pre += eff - (pre + post)
+        return pre, post
+
+    def _ratchet_total_cap(self) -> int:
+        """Total ratchet cap: `MAX_TOTAL_RATCHET_ROUNDS` under default policy, or exact caller override."""
+        if self.max_ratchet_rounds != MAX_RATCHET_ROUNDS:
+            return self.max_ratchet_rounds
+        return MAX_TOTAL_RATCHET_ROUNDS
+
+    def _ratchet_phase_for(self, trigger: str) -> str:
+        if trigger in _POST_CRITIQUE_TRIGGERS:
+            return "post"
+        if trigger == "spec_rethink" and _analysis_completed(self.run_dir):
+            return "post"
+        return "pre"
+
     def _is_provisional_amendment(self) -> bool:
-        """True if the monotonic ratchet depth cap (`max_ratchet_rounds`) has been reached."""
-        return self._effective_ratchet_depth() >= self.max_ratchet_rounds
+        """True if the monotonic ratchet depth cap has been reached."""
+        return self._effective_ratchet_depth() >= self._ratchet_total_cap()
 
     def _wall_reserve_exceeded(self) -> bool:
         """True if `MA_WALL_DEADLINE_EPOCH` is set and remaining wall time is below `MIN_RATCHET_WALL_RESERVE_S`."""
@@ -1988,9 +2180,25 @@ class Machine(EngineBuildMixin):
         if not getattr(self.tasks, "enable_auto_amend", False) or not callable(getattr(self.tasks, "for_run_dir", None)):
             return None
         eff_depth = self._effective_ratchet_depth()
-        if eff_depth >= self.max_ratchet_rounds:
-            self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{self.max_ratchet_rounds})")
-            return None
+        total_cap = self._ratchet_total_cap()
+        phase = self._ratchet_phase_for(trigger)
+        pre_depth, post_depth = self._ratchet_phase_counts()
+        if self.max_ratchet_rounds != MAX_RATCHET_ROUNDS:
+            if eff_depth >= self.max_ratchet_rounds:
+                self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{self.max_ratchet_rounds})")
+                return None
+        else:
+            if eff_depth >= total_cap:
+                self.log(f"[machine] auto-amendment skipped: total ratchet depth cap reached ({eff_depth}/{total_cap})")
+                return None
+            if phase == "pre" and pre_depth >= MAX_RATCHET_ROUNDS:
+                self.log(f"[machine] auto-amendment skipped: pre-critique ratchet cap reached ({pre_depth}/{MAX_RATCHET_ROUNDS})")
+                return None
+            if phase == "post" and post_depth >= MAX_POST_CRITIQUE_RATCHETS:
+                self.log(f"[machine] auto-amendment skipped: post-critique ratchet cap reached ({post_depth}/{MAX_POST_CRITIQUE_RATCHETS})")
+                return None
+        next_pre = pre_depth + (1 if phase == "pre" else 0)
+        next_post = post_depth + (1 if phase == "post" else 0)
         if not is_owner_steer and self._wall_reserve_exceeded():
             self.log("[machine] auto-amendment skipped: insufficient wall-clock reserve before deadline; keeping sealed parent")
             return None
@@ -2038,7 +2246,10 @@ class Machine(EngineBuildMixin):
             "trigger": trigger,
             "round": self.st.round,
             "ratchet_depth": eff_depth,
-            "max_ratchet_rounds": self.max_ratchet_rounds,
+            "ratchet_phase": phase,
+            "ratchet_pre_depth": pre_depth,
+            "ratchet_post_depth": post_depth,
+            "max_ratchet_rounds": total_cap,
             "finding_ids": list(finding_ids or []),
             "open_findings": f_rows,
             "parent_snapshot": snap,
@@ -2121,7 +2332,8 @@ class Machine(EngineBuildMixin):
                 "at": _now(), "provisional_amendment": rec.get("id"),
                 "by": "owner" if is_owner_steer else "lead",
                 "parent_run": self.run_dir, "trigger": trigger, "motivated_by": valid_ids,
-                "ratchet_depth": eff_depth + 1,
+                "ratchet_depth": eff_depth + 1, "ratchet_phase": phase,
+                "ratchet_pre_depth": next_pre, "ratchet_post_depth": next_post,
                 **({"owner_steer_note": str(owner_steer.get("note") or "")[:300]} if is_owner_steer else {}),
             })
             save_state(child, cst)
@@ -2130,6 +2342,9 @@ class Machine(EngineBuildMixin):
                 if isinstance(cmeta, dict):
                     cmeta["parent_spend_usd"] = round(float(self.st.spent_usd), 4)
                     cmeta["ratchet_depth"] = eff_depth + 1
+                    cmeta["ratchet_phase"] = phase
+                    cmeta["ratchet_pre_depth"] = next_pre
+                    cmeta["ratchet_post_depth"] = next_post
                     write_nofollow(child, "metadata.json", json.dumps(cmeta, indent=2).encode("utf-8"), atomic=True)
             except Exception:  # noqa: BLE001
                 pass
@@ -2140,6 +2355,7 @@ class Machine(EngineBuildMixin):
             self.st.history.append({
                 "at": _now(), "state": self.st.state, "ratchet_spawned": child,
                 "amendment_id": self.amended_child_id, "ratchet_depth": eff_depth + 1,
+                "ratchet_phase": phase, "ratchet_pre_depth": next_pre, "ratchet_post_depth": next_post,
                 "carryover": (rec.get("engine_carryover") or {}).get("mode"),
                 "allow_reacquire": bool(rec.get("allow_reacquire")),
                 "by": "owner" if is_owner_steer else "lead",
@@ -2898,7 +3114,8 @@ class Machine(EngineBuildMixin):
         waiting: list = []        # findings awaiting the owner's answer: no final disposition is published before it
         sv = getattr(self.backend, "spec_violations", None)
         rv = getattr(self.backend, "registry_violations", None)
-        d = v2_gate(self.run_dir, self.st.round, self.st.max_rounds, pw, self.harness_findings(),
+        eff_max_rounds = self.st.round if (pw and self.st.tries.get("noop_fix_loop")) else self.st.max_rounds
+        d = v2_gate(self.run_dir, self.st.round, eff_max_rounds, pw, self.harness_findings(),
                     critics=self._critics(),
                     spec_violations=sv(self.run_dir) if sv else None,
                     registry_violations=rv(self.run_dir) if rv else None,
@@ -3034,6 +3251,8 @@ class Machine(EngineBuildMixin):
                            use_deterministic_triage=bool(getattr(self.tasks, "enable_deterministic_triage", False)),
                            engine_repairs_left=self._engine_repairs_left())
         self.st.history.append({"at": _now(), "fix_loop": summ})
+        if summ.get("tasks"):
+            self.st.tries.pop("noop_fix_loop", None)
         if summ.get("owner_amendments"):
             # F6 run 3: their remedy is an owner amendment of the signed spec; the owner answers, no redraft runs.
             self._request_owner(FL.load(self.run_dir), summ["owner_amendments"])
@@ -3090,6 +3309,25 @@ class Machine(EngineBuildMixin):
             self.st.write_mode = "declared" if held_now else "accepted"
             return self._go("WRITE", "fix loop: no task; every open finding is the write-up's"
                                      + (f" or the owner's ({', '.join(held_now)[:120]})" if held_now else ""))
+        if (not summ["tasks"] and not summ.get("rows")
+                and summ.get("plan_by") == "deterministic_triage"
+                and not self._fixable_open()):
+            # Deterministic triage emitted 0 tasks and 0 owner amendments with no open fixable finding:
+            # nothing in the workspace changed, so re-running CRITIQUE rounds 2..max_rounds would review
+            # identical untouched files until hitting rule 5 (RUN_FAILED -> WRITE).
+            self.st.tries["noop_fix_loop"] = True
+            self.st.round_pending = False
+            if not self._drafted():
+                if os.path.lexists(os.path.join(self.run_dir, f"fix_plan_r{self.st.round}.json")):
+                    from lib.safe_io import rename_nofollow
+                    rename_nofollow(self.run_dir, f"fix_plan_r{self.st.round}.json",
+                                    f"fix_plan_r{self.st.round}_prewrite.json")
+                self.st.write_mode = "not_accepted"
+                return self._go("WRITE", "fix loop: 0 task(s) from deterministic triage; nothing changed to re-critique")
+            if self._has_draft():
+                render_report(self.run_dir, self.backend, status="run_failed")
+            return self._go("FINAL", "fix loop: 0 task(s) post-write from deterministic triage; nothing changed to re-critique",
+                            "run_failed")
         return self._go("CRITIQUE", f"fix loop: {summ['rows']} task(s), {summ['passed']} passed their checks")
 
     def _drafted(self) -> bool:
@@ -4130,8 +4368,9 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         with _run_lock(run_dir):
             status, child_dir, child_aid = _run_once()
 
+    total_ratchet_cap = MAX_TOTAL_RATCHET_ROUNDS if max_ratchet_rounds == MAX_RATCHET_ROUNDS else max_ratchet_rounds
     if (status == f"paused:{RATCHET_PENDING}" and child_dir and os.path.isdir(child_dir)
-            and _depth < max_ratchet_rounds and callable(getattr(tasks, "for_run_dir", None))):
+            and _depth < total_ratchet_cap and callable(getattr(tasks, "for_run_dir", None))):
         _update_ratchet_manifest(
             root_dir,
             active_verified=run_dir if _analysis_completed(run_dir) else None,
@@ -4140,7 +4379,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         cst_pre = load_state(child_dir)
         child_acq = "auto" if (cst_pre is not None and cst_pre.state == "ACQUIRE") else "off"
         log(f"[machine] continuing monotonic ratchet in {child_dir} "
-            f"(depth {_depth + 1}/{max_ratchet_rounds}, acquire={child_acq})")
+            f"(depth {_depth + 1}/{total_ratchet_cap}, acquire={child_acq})")
         child_status = run_v2(
             question, child_dir, tasks.for_run_dir(child_dir),
             max_rounds=max_rounds, signoff=signoff, budget_usd=None, log=log,

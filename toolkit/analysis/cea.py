@@ -344,6 +344,7 @@ def compose_perspective_totals(
     discount_overrides: Mapping[str, float] | None = None,
     timing_override: str | None = None,
     consequence_overrides: Mapping[str, float] | None = None,
+    strategies: list[str] | None = None,
 ) -> dict:
     """Compose discounted total costs and health (relative to reference) per perspective and strategy (§5.1).
 
@@ -389,10 +390,12 @@ def compose_perspective_totals(
         if lt_errs:
             raise ValueError("; ".join(lt_errs))
 
+    ref = ce["reference"]
+    strat_list = list(dict.fromkeys([ref, *(strategies if strategies is not None else ce["strategies"])]))
     health_loss: dict[str, float] = {}
     costs_by_payer: dict[str, dict[str, float]] = {}
 
-    for s in ce["strategies"]:
+    for s in strat_list:
         ev_s = events_by_strategy[s]
         # Programme costs by payer
         p_tot: dict[str, float] = {p: 0.0 for p in CEASPEC.PAYERS}
@@ -437,19 +440,18 @@ def compose_perspective_totals(
                 hl += sum(float(v) for v in by_g.values()) * wv * dur * df_h
         health_loss[s] = hl
 
-    ref = ce["reference"]
     ref_hl = health_loss[ref]
     # E(s) = health gained relative to reference (DALYs averted or QALYs gained -> higher is better)
-    health_rel = {s: ref_hl - health_loss[s] for s in ce["strategies"]}
+    health_rel = {s: ref_hl - health_loss[s] for s in strat_list}
 
     out: dict[str, dict] = {}
     for p in ce["perspectives"]:
         if p == "health_system":
-            c_map = {s: costs_by_payer[s]["health_system"] for s in ce["strategies"]}
+            c_map = {s: costs_by_payer[s]["health_system"] for s in strat_list}
         else:
-            c_map = {s: sum(costs_by_payer[s].values()) for s in ce["strategies"]}
+            c_map = {s: sum(costs_by_payer[s].values()) for s in strat_list}
         out[p] = {
-            "strategies_ce": {s: (c_map[s], health_rel[s]) for s in ce["strategies"]},
+            "strategies_ce": {s: (c_map[s], health_rel[s]) for s in strat_list},
             "costs_by_payer": costs_by_payer,
             "health_loss": health_loss,
             "ref_health_loss": ref_hl,
@@ -953,7 +955,8 @@ def allocation_addon(A, out0: Mapping, cost0: Mapping, plan: Mapping[str, str], 
             feas_pks = [ref, *feas_pks]
         evs_u: dict[str, dict[str, dict[str, float]]] = {}
         prog_u: dict[str, dict[str, float]] = {}
-        for s in ce["strategies"]:
+        eval_pks = list(dict.fromkeys([*ce["strategies"], *A.pk]))
+        for s in eval_pks:
             evs_u[s] = {}
             yg_u = out0[u_id].get("y_group") or {}
             y_u = out0[u_id].get("y") or {}
@@ -964,7 +967,9 @@ def allocation_addon(A, out0: Mapping, cost0: Mapping, plan: Mapping[str, str], 
                 else:
                     evs_u[s][oc] = {"all": float((y_u.get(s) or {}).get(oc, 0.0))}
             prog_u[s] = {iid: float(v) for iid, v in cm[u_id][s]["items"].items()}
-        tot_u = compose_perspective_totals(A.spec, [u_row], evs_u, prog_u, life_table=life_table)[first_p]
+        tot_u = compose_perspective_totals(
+            A.spec, [u_row], evs_u, prog_u, life_table=life_table, strategies=eval_pks
+        )[first_p]
         ce_feas = {p: tot_u["strategies_ce"][p] for p in feas_pks}
         unit_ce[u_id] = tot_u["strategies_ce"]
         inc_u = incremental_analysis(ce_feas, ref, ref_health_loss=tot_u["ref_health_loss"]) if len(ce_feas) >= 2 else {
@@ -985,7 +990,7 @@ def allocation_addon(A, out0: Mapping, cost0: Mapping, plan: Mapping[str, str], 
 
     # 2. Per-package summary across units receiving each package in `plan`
     by_pkg: dict[str, dict] = {}
-    for pk in ce["strategies"]:
+    for pk in list(dict.fromkeys([*ce["strategies"], *(plan[i] for i in A.ids)])):
         u_ids = [i for i in A.ids if plan[i] == pk]
         if not u_ids:
             continue
@@ -2191,6 +2196,8 @@ def run_standalone(
     bcol = BV.Collector(A) if BV.section(spec.raw) is not None else None
     bcol = bcol if bcol is None or bcol.refs else None
     ccol = Collector(A)
+    diag_spec = (spec.raw.get("analysis") or {}).get("diagnostics") or {}
+    dcol = CL.DiagnosticCollector(diag_spec.keys(), A.ids, ce_strats, ref) if diag_spec else None
     scope = spec.uncertainty_scope()
     pre = UQ.evaluate_draws(A, draws)
     nd, sd, D = pre["draws"], pre["seed"], pre["drawer"]
@@ -2207,6 +2214,8 @@ def run_standalone(
             raise AnalysisBlocked(f"uncertainty draw {d}", draw_hits)
         if bcol is not None:
             bcol.add(r["out"], r["events"], r["cost"])
+        if dcol is not None:
+            dcol.add(r["out"], r["events"], r["cost"])
         ccol.add(r["out"], r["events"], r["cost"], r["sampled"])
         c_ref = ccol.costs[first_p][ref][-1]
         e_ref = ccol.health[first_p][ref][-1]
@@ -2235,6 +2244,9 @@ def run_standalone(
         "draw_plan": plan_,
         "prior_dominated": sorted(set(plan_["prior_dominated"]) | set((A.lik or {}).get("prior_dominated") or [])),
     }
+    d_psa = dcol.summarize(level=scope["level"]) if dcol is not None else {}
+    if d_psa:
+        unc_data["diagnostics"] = d_psa
     arts["uncertainty"] = S.write("uncertainty", unc_data, UQ.PRODUCER, [arts["calibration"]] + eng_files)
     agg = UQ.summarise_outputs(outs_u, samples, nd, level=scope["level"], summary=_q)
     rep = {
@@ -2259,6 +2271,9 @@ def run_standalone(
 
     # Point + probabilistic CEA
     cea_res = run_cea(A, out0, cost0, collector=ccol, plan=None, uq_level=scope["level"])
+    d_pt = CL.summarize_diagnostics_point(diag_spec, out0, A.ids, ce_strats, ref)
+    if d_pt:
+        cea_res["diagnostics"] = d_pt
     cea_in = [arts["calibration"], arts["uncertainty"]]
     lt_p = ((spec.raw.get("cost_effectiveness") or {}).get("health_measure") or {}).get("life_table")
     lt_csv = lt_p.get("csv") if isinstance(lt_p, dict) else (lt_p if isinstance(lt_p, str) else None)
@@ -2363,6 +2378,8 @@ def run_standalone(
         f"Uncertainty draws: [CLAIM:uq.draws] ({scope['label']}).",
         *results_lines(cea_res, spec),
     ]
+    if d_pt:
+        md_lines += CL.diagnostics_results_lines(d_pt, d_psa, ref)
     if dts:
         md_lines += ["", "## Decision tests", "", "| Test | Verdict | Statement |", "|---|---|---|"]
         for drow in dts:
@@ -2913,6 +2930,38 @@ def _self_test() -> int:
             f"deliverables audit complete & 0 contract findings (bi_chosen={bi_16['chosen']}, cs={cs_16.get('status')}, "
             f"aud={aud_16['counts']}, gf={gf_p16})",
         )
+
+        # CE20 (PR 17 #1 & #5):
+        # (a) allocation_addon handles subset cost_effectiveness.strategies when plan[i] selects an extra A.pk package.
+        # (b) DirectModel + summarize_diagnostics_point + DiagnosticCollector emit per-package point+PSA diagnostics & md.
+        with tempfile.TemporaryDirectory() as d20:
+            raw20 = CEASPEC.toy_cea_spec(d20, standalone=False)
+            raw20["cost_effectiveness"]["strategies"] = ["none", "pkg_a"]
+            raw20["analysis"]["diagnostics"] = {"base_prev": {"metric": "prev", "window": "decision"}}
+            sp20 = schema.Spec(raw20, d20, os.path.join(d20, "decision_spec.yaml"))
+            m20 = MOD.DirectModel(sp20)
+            A20 = CORE.Analysis(sp20, m20)
+            z20 = {i: None for i in A20.ids}
+            out20, _ben20, cost20 = A20.evaluate(A20.theta0, z20)
+            plan20 = {i: "pkg_b" for i in A20.ids}
+            addon20 = allocation_addon(A20, out20, cost20, plan20)
+            dspec20 = raw20["analysis"]["diagnostics"]
+            dpt20 = CL.summarize_diagnostics_point(dspec20, out20, A20.ids, A20.pk, A20.comp)
+            dcol20 = CL.DiagnosticCollector(dspec20.keys(), A20.ids, A20.pk, A20.comp)
+            dcol20.add(out20)
+            dcol20.add(out20)
+            dpsa20 = dcol20.summarize(0.95)
+            dmd20 = "\n".join(CL.diagnostics_results_lines(dpt20, dpsa20, A20.comp))
+            ok(
+                "pkg_b" in addon20["by_package"]
+                and isinstance(addon20["plan_vs_reference"]["cost"], float)
+                and set(dpt20["base_prev"]["by_package"]) == set(A20.pk)
+                and set(dpsa20["base_prev"]["by_package"]) == set(A20.pk)
+                and "## Engine diagnostics (declared in analysis.diagnostics)" in dmd20
+                and "| base_prev | decision | prev | pkg_b |" in dmd20,
+                f"CE20 allocation_addon supports subset strategies without KeyError and DirectModel diagnostics emit "
+                f"per-package point+PSA+md (addon_pkgs={sorted(addon20['by_package'])}, diag_pkgs={sorted(dpt20['base_prev']['by_package'])})",
+            )
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

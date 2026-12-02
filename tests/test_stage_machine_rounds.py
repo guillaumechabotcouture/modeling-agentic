@@ -2696,6 +2696,99 @@ def _self_test() -> int:
                 f"PR16_2 autonomous_closure closes lead cleanly ({s_ac1}), preserves default pause ({s_ac0}), "
                 f"owner pause ({s_ac2}), and fatal-finding refusal ({s_ac3})",
             )
+
+            # PR17_1: _has_private_data allows small statically imported helper .py modules under data/derive/
+            # while rejecting unimported .py modules, invalid syntax .py, and untracked .csv files.
+            d_hp = os.path.join(td, "pr17_helper_privacy")
+            os.makedirs(os.path.join(d_hp, "data", "derive"), exist_ok=True)
+            os.makedirs(os.path.join(d_hp, "data", "derived"), exist_ok=True)
+            main_py = os.path.join(d_hp, "data", "derive", "build_panel.py")
+            helper_py = os.path.join(d_hp, "data", "derive", "common_helpers.py")
+            out_csv = os.path.join(d_hp, "data", "derived", "panel.csv")
+            open(helper_py, "w", encoding="utf-8").write("def scale(x):\n    return x * 2\n")
+            open(main_py, "w", encoding="utf-8").write("import common_helpers\nVAL = common_helpers.scale(3)\n")
+            open(out_csv, "w", encoding="utf-8").write("id,v\nu1,6\n")
+            decl_p = os.path.join(d_hp, "data", "derivations.yaml")
+            open(decl_p, "w", encoding="utf-8").write("derivations: []\n")
+            json.dump({"inputs": {}, "cited": {"data/derived/panel.csv": {"sha256": sm._sha256(out_csv)}}},
+                      open(os.path.join(d_hp, "data", "inputs_provenance.json"), "w", encoding="utf-8"))
+            json.dump({
+                "declaration_sha256": sm._sha256(decl_p),
+                "derivations": [{"script": {"path": "data/derive/build_panel.py", "sha256": sm._sha256(main_py)},
+                                 "outputs": {"data/derived/panel.csv": sm._sha256(out_csv)}}],
+            }, open(os.path.join(d_hp, "data", "derivations_record.json"), "w", encoding="utf-8"))
+            hp_imported_ok = (sm._has_private_data(d_hp) is False)
+            unimp_py = os.path.join(d_hp, "data", "derive", "unreferenced_extra.py")
+            open(unimp_py, "w", encoding="utf-8").write("SECRET = 1\n")
+            hp_unimported_blocked = (sm._has_private_data(d_hp) is True)
+            os.remove(unimp_py)
+            open(helper_py, "w", encoding="utf-8").write("not valid python ::: (\n")
+            hp_bad_syntax_blocked = (sm._has_private_data(d_hp) is True)
+            open(helper_py, "w", encoding="utf-8").write("def scale(x):\n    return x * 2\n")
+            extra_csv = os.path.join(d_hp, "data", "derive", "private.csv")
+            open(extra_csv, "w", encoding="utf-8").write("a,b\n1,2\n")
+            hp_csv_blocked = (sm._has_private_data(d_hp) is True)
+            os.remove(extra_csv)
+            ok(
+                hp_imported_ok and hp_unimported_blocked and hp_bad_syntax_blocked and hp_csv_blocked,
+                f"PR17_1 _has_private_data accepts imported derive helper .py and blocks unimported/syntax-err/csv "
+                f"(imp={hp_imported_ok}, unimp={hp_unimported_blocked}, syn={hp_bad_syntax_blocked}, csv={hp_csv_blocked})",
+            )
+
+            # PR17_2: phase-separated ratchet depth gives post-critique ratchets 2 dedicated slots even after
+            # 3 pre-critique retries, while preserving exact custom max_ratchet_rounds overrides.
+            d_rp, T_rp, st_rp = new_run("pr17_ratchet_phases", {}, signoff="lead")
+            st_rp.history.append({"ratchet_depth": 3, "ratchet_pre_depth": 3, "ratchet_post_depth": 0})
+            save_state(d_rp, st_rp)
+            m_rp_def = Machine(d_rp, T_rp, st_rp, backend=fast_toy, log=lambda *_: None, cross_engine_check=False, amend_depth=3)
+            pre_c, post_c = m_rp_def._ratchet_phase_counts()
+            cap_def = m_rp_def._ratchet_total_cap()
+            ph_pre = m_rp_def._ratchet_phase_for("spec_rethink")
+            ph_post = m_rp_def._ratchet_phase_for("owner_decision")
+            m_rp_custom = Machine(d_rp, T_rp, st_rp, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                                  amend_depth=1, max_ratchet_rounds=1)
+            ok(
+                (pre_c, post_c) == (3, 0)
+                and cap_def == sm.MAX_TOTAL_RATCHET_ROUNDS == 5
+                and ph_pre == "pre" and ph_post == "post"
+                and not m_rp_def._is_provisional_amendment()
+                and m_rp_custom._ratchet_total_cap() == 1
+                and m_rp_custom._is_provisional_amendment(),
+                f"PR17_2 phase-separated ratchet depth allows post-critique slots after 3 pre retries and honors custom cap "
+                f"(counts={(pre_c, post_c)}, cap={cap_def}, custom_cap={m_rp_custom._ratchet_total_cap()})",
+            )
+
+            # PR17_3: h_FIX_LOOP 0-task deterministic_triage short-circuit routes directly to WRITE -> post-write GATE
+            # -> FINAL without burning redundant round 2/3 CRITIQUE loops when accept_blockers prevents _shortcut_held.
+            import fix_loop as _FX17
+            d_nf, T_nf, st_nf = new_run("pr17_noop_fixloop", {}, max_rounds=3, signoff="lead")
+            json.dump({"action": "PATCH_OR_RETHINK", "rule_matched": "2", "open_tested": [],
+                       "unresolved_high": [{"id": "burden_outside_tolerance:x", "reviewer": "rigor-artifacts", "severity": "HIGH"}],
+                       "accept_blockers": ["burden_outside_tolerance:x"], "owner_held": [], "open_tested_ids": []},
+                      open(os.path.join(d_nf, "gate_r1.json"), "w", encoding="utf-8"))
+            FL.save(d_nf, {"B1": FL.Finding(id="B1", kind="burden_outside_tolerance", severity="HIGH",
+                                            source="rigor-artifacts", status="owner_accepted",
+                                            resolution_type="owner_decision", blocking=True)})
+            open(os.path.join(d_nf, "fix_plan_r1.json"), "w", encoding="utf-8").write('{"round": 1, "plan": {"tasks": []}}')
+            st_nf.state, st_nf.round, st_nf.round_pending, st_nf.post_write = "FIX_LOOP", 1, True, False
+            save_state(d_nf, st_nf)
+            _real_rl17 = _FX17.run_loop
+            _FX17.run_loop = lambda *a, **k: {"round": 1, "tasks": 0, "rows": 0, "passed": 0, "rethink": None,
+                                              "plan_by": "deterministic_triage", "write_up": [], "owner_amendments": []}
+            try:
+                Machine(d_nf, T_nf, st_nf, backend=fast_toy, log=lambda *_: None, cross_engine_check=False).step()
+            finally:
+                _FX17.run_loop = _real_rl17
+            st_nf2 = load_state(d_nf)
+            ok(
+                st_nf2.state == "WRITE"
+                and st_nf2.write_mode == "not_accepted"
+                and st_nf2.tries.get("noop_fix_loop") is True
+                and not st_nf2.round_pending
+                and os.path.isfile(os.path.join(d_nf, "fix_plan_r1_prewrite.json")),
+                f"PR17_3 0-task deterministic_triage short-circuits directly to WRITE(not_accepted) without redundant CRITIQUE "
+                f"(state={st_nf2.state}, mode={st_nf2.write_mode}, noop={st_nf2.tries.get('noop_fix_loop')})",
+            )
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"W10 guards: {type(e).__name__}: {e}")

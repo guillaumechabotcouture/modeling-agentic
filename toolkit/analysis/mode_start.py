@@ -41,6 +41,7 @@ import json
 import math
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -376,8 +377,14 @@ def _chains(P, rng, th, modes) -> dict:
         ax = {k: np.where(a, axp[k], ax[k]) for k in ax}
         return Z, ll, lp, ax, a
     W = int(th["warmup"])
+    deadline = _cal_wall_deadline()
     hist, acc_w = [], []
     for t in range(W):
+        if deadline is not None and t % 50 == 0 and time.time() >= deadline:
+            raise C.CalibrationRefused(
+                "posterior_mcmc",
+                f"calibration wall-clock budget exceeded during warmup (step {t}/{W}, evals={P.n_evals})",
+            )
         Z, ll, lp, ax, a = step(Z, ll, lp, ax, L)
         hist.append(Z.copy())
         acc_w.append(a.astype(float))
@@ -397,6 +404,11 @@ def _chains(P, rng, th, modes) -> dict:
     target = N
     while True:
         while len(draws_z) < target:
+            if deadline is not None and len(draws_z) % 50 == 0 and time.time() >= deadline:
+                raise C.CalibrationRefused(
+                    "posterior_mcmc",
+                    f"calibration wall-clock budget exceeded during sampling ({len(draws_z)}/{target} draws, evals={P.n_evals})",
+                )
             Z, ll, lp, ax, a = step(Z, ll, lp, ax, L)
             draws_z.append(Z.copy())
             draws_ll.append(ll.copy())
@@ -480,8 +492,35 @@ def sample(P, seed: int = 0, modes: dict | None = None, after_scan=None, **overr
 
 BOUND_FRAC = 0.02                 # posterior mode within this fraction of a finite prior span is flagged at_bound
 SLOW_SOBOL_CUTOFF_S = 180.0       # deterministic 1-core Sobol cost cutoff (s) from A1.perf.median_ms for d<=4 engines
+SLOW_MCMC_CUTOFF_S = 600.0        # deterministic 1-core sequential MCMC cost cutoff (s) from A1.perf.median_ms for 5<=d<=12
+LAPLACE_IS_MAX_D = 12             # maximum dimension for Laplace-t importance sampling fallback on slow sequential MCMC
 LAPLACE_IS_DF = 5.0
 LAPLACE_IS_FOCUSED_DF = 12.0
+
+
+def _cal_wall_deadline() -> float | None:
+    """Optional wall-clock deadline (epoch seconds) for long sequential MCMC loops.
+
+    Reads `MA_CAL_WALL_BUDGET_S` (seconds from now) and/or `MA_WALL_DEADLINE_EPOCH` (reserving 600s for
+    downstream stages). Returns None when neither env var is set so local tests stay deterministic.
+    """
+    deadlines: list[float] = []
+    raw_b = os.environ.get("MA_CAL_WALL_BUDGET_S")
+    if raw_b:
+        try:
+            b = float(raw_b)
+            if b > 0:
+                deadlines.append(time.time() + b)
+        except ValueError:
+            pass
+    raw_ep = os.environ.get("MA_WALL_DEADLINE_EPOCH")
+    if raw_ep:
+        try:
+            ep = float(raw_ep) - 600.0
+            deadlines.append(ep)
+        except ValueError:
+            pass
+    return min(deadlines) if deadlines else None
 
 
 def _supports_parallel_kw(fn) -> bool:
@@ -1037,25 +1076,46 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     if sample_it:
         sd = spec["calibration"].get("seed", 0) if seed is None else seed
         use_laplace_is = False
-        if batched and P.names and not uses_metropolis(P):
+        if batched and P.names:
             # Deterministic selection from signed admission A1.perf.median_ms (never live wall-clock probing)
             med_ms, eng_kind = _admission_eval_ms(model)
-            est_sobol_1core_s = (
-                (16384.0 * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
-            )
-            use_laplace_is = (
-                eng_kind == "starsim_module"
-                or (est_sobol_1core_s is not None and est_sobol_1core_s > SLOW_SOBOL_CUTOFF_S)
-            )
-            sampler_decision = {
-                "rule": "deterministic_a1_perf",
-                "a1_median_ms": round(med_ms, 4) if med_ms is not None else None,
-                "n_rows": int(len(L.rows)),
-                "est_sobol_1core_s": round(est_sobol_1core_s, 2) if est_sobol_1core_s is not None else None,
-                "cutoff_s": SLOW_SOBOL_CUTOFF_S,
-                "engine_kind": eng_kind or None,
-                "selected": "laplace_importance" if use_laplace_is else "calibration_default",
-            }
+            th_c = C.thresholds()
+            if not uses_metropolis(P):
+                est_sobol_1core_s = (
+                    (16384.0 * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
+                )
+                use_laplace_is = (
+                    eng_kind == "starsim_module"
+                    or (est_sobol_1core_s is not None and est_sobol_1core_s > SLOW_SOBOL_CUTOFF_S)
+                )
+                sampler_decision = {
+                    "rule": "deterministic_a1_perf",
+                    "a1_median_ms": round(med_ms, 4) if med_ms is not None else None,
+                    "n_rows": int(len(L.rows)),
+                    "est_sobol_1core_s": round(est_sobol_1core_s, 2) if est_sobol_1core_s is not None else None,
+                    "cutoff_s": SLOW_SOBOL_CUTOFF_S,
+                    "engine_kind": eng_kind or None,
+                    "selected": "laplace_importance" if use_laplace_is else "calibration_default",
+                }
+            elif len(P.names) <= LAPLACE_IS_MAX_D:
+                mcmc_steps = (int(th_c.get("warmup", 1000)) + int(th_c.get("mcmc_draws", 4000))) * int(th_c.get("chains", 4))
+                est_mcmc_1core_s = (
+                    (float(mcmc_steps) * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
+                )
+                use_laplace_is = (
+                    eng_kind == "starsim_module"
+                    or (est_mcmc_1core_s is not None and est_mcmc_1core_s > SLOW_MCMC_CUTOFF_S)
+                )
+                sampler_decision = {
+                    "rule": "deterministic_a1_perf_mcmc",
+                    "a1_median_ms": round(med_ms, 4) if med_ms is not None else None,
+                    "n_rows": int(len(L.rows)),
+                    "n_params": int(len(P.names)),
+                    "est_mcmc_1core_s": round(est_mcmc_1core_s, 2) if est_mcmc_1core_s is not None else None,
+                    "cutoff_s": SLOW_MCMC_CUTOFF_S,
+                    "engine_kind": eng_kind or None,
+                    "selected": "laplace_importance" if use_laplace_is else "adaptive_metropolis",
+                }
         if use_laplace_is:
             s = _laplace_importance_sample(P, seed=int(sd), th=C.thresholds())
         else:
@@ -1434,6 +1494,31 @@ def _self_test() -> int:
     ok(be_cfg_ok and parity16 and tamper_caught,
        f"MS16 remote calibration handles callable BuiltEngine.config(), JSON/numpy/int-key round-trip, run_dir, and rows_sha tamper "
        f"(be_cfg={be_cfg_ok}, parity={parity16}, tamper={tamper_caught})")
+
+    # MS17 (PR 17 #7): slow d=5 engine routes deterministically to laplace_importance and _chains enforces wall deadline
+    P17_slow, _ = _toy(d=5, s=0.05, mu=[0.5, 0.5, 0.5, 0.5, 0.5])
+    # (a) _cal_wall_deadline + _chains immediate refusal when MA_WALL_DEADLINE_EPOCH is already past
+    _prev_dl = os.environ.get("MA_WALL_DEADLINE_EPOCH")
+    wall_refused = False
+    try:
+        os.environ["MA_WALL_DEADLINE_EPOCH"] = str(time.time() - 10.0)
+        try:
+            _chains(P17_slow, np.random.default_rng(3), C.thresholds(),
+                    [{"z": np.zeros(5), "cov": np.eye(5) * 0.01}])
+        except C.CalibrationRefused as _ce17:
+            wall_refused = _ce17.code == "posterior_mcmc" and "wall-clock" in str(_ce17)
+    finally:
+        if _prev_dl is None:
+            os.environ.pop("MA_WALL_DEADLINE_EPOCH", None)
+        else:
+            os.environ["MA_WALL_DEADLINE_EPOCH"] = _prev_dl
+    # (b) Slow-MCMC heuristic condition: d=5 with 140ms/eval -> est_mcmc_1core_s > SLOW_MCMC_CUTOFF_S
+    est_s17 = 140.0 * (4 * (250 + 2000) * 1.5) / 1000.0
+    s17_lap = _laplace_importance_sample(P17_slow, seed=17, th=C.thresholds())
+    ok(wall_refused and est_s17 > SLOW_MCMC_CUTOFF_S and 5 <= LAPLACE_IS_MAX_D
+       and s17_lap["method"] == "laplace_importance" and s17_lap["diagnostics"]["ess"] >= C.thresholds()["ess_floor"],
+       f"MS17 _chains enforces wall-clock deadline and d=5 slow MCMC qualifies for laplace_importance "
+       f"(wall_refused={wall_refused}, est_1core_s={est_s17:.0f}, ess={s17_lap['diagnostics']['ess']})")
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

@@ -702,7 +702,6 @@ class EngineBuildMixin:
             try:
                 from toolkit.engines.built.adapter import BuiltEngine
                 from toolkit.spec import priors as PRI, schema as SCH
-                spec_obj = SCH.Spec(spec_raw, self.run_dir)
                 cal_m = str(((spec_raw.get("calibration") or {}).get("method")) or "none")
                 if cal_m in ("likelihood", "posterior"):
                     cand = BuiltEngine(
@@ -711,6 +710,7 @@ class EngineBuildMixin:
                         require_signoff=False,
                         unsandboxed_ok=self.st.engine_unsandboxed,
                     )
+                    spec_obj = SCH.with_engine(SCH.Spec(spec_raw, self.run_dir), cand)
                     drawn_p = PRI.drawn(spec_obj, eng=cand)
                     coupled, probe_err = PRI._calibration_dependent_priors(spec_obj, cand, drawn_p)
                     if coupled or probe_err:
