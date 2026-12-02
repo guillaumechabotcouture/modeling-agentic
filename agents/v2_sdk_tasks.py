@@ -46,6 +46,8 @@ SPEC_MAX_TURNS = 60
 ACQUIRE_MAX_TURNS = 40
 RESEARCH_THREAD_MAX_TURNS = 25
 BUILD_ENGINE_MAX_TURNS = 150
+# 32 MiB JSON stream buffer so visual figure critique reading large PNGs never trips the SDK's 1 MiB default.
+SDK_MAX_BUFFER_BYTES = 32 * 1024 * 1024
 # Files only the harness writes in a v2 run.
 HARNESS_FILES = ("run_state.json", "findings.jsonl", "impact_ledger.jsonl", "metadata.json", "final_gate.json",
                  "decision_spec.signoff.json", "engine_choice.json", "validator_history.jsonl", "done_when_registry.json",
@@ -1886,6 +1888,7 @@ class SdkTasks:
             "cwd": self.run_dir,
             "max_turns": self.turns_for(kind),
             "max_budget_usd": allowance,
+            "max_buffer_size": SDK_MAX_BUFFER_BYTES,
             "setting_sources": [],
             "env": env_override if env_override is not None else enforcement.filtered_env(
                 dict(os.environ), False if force_no_cloud else self.cloud
@@ -2657,6 +2660,7 @@ def _self_test() -> int:
         async def probe_mcp(prompt=None, options=None):
             pre = options.hooks["PreToolUse"][0].hooks[0]
             mcp_check["turns"] = options.max_turns
+            mcp_check["buf"] = options.max_buffer_size
             mcp_check["has_srv"] = "engine" in (options.mcp_servers or {})
             mcp_check["cloud_blank"] = options.env.get("AZ_BATCH_ACCOUNT") == ""
             for tname in ("mcp__engine__try", "mcp__engine__run", "Bash"):
@@ -2685,7 +2689,8 @@ def _self_test() -> int:
         t_ot = SdkTasks(d, query_fn=probe_other_mcp)
         t_ot.set_allowance(1.0)
         t_ot._session("fix", "x", "y", FIX_EDITABLE)
-        ok(mcp_check.get("turns") == BUILD_ENGINE_MAX_TURNS and mcp_check.get("has_srv")
+        ok(mcp_check.get("turns") == BUILD_ENGINE_MAX_TURNS and mcp_check.get("buf") == SDK_MAX_BUFFER_BYTES
+           and mcp_check.get("has_srv")
            and mcp_check.get("cloud_blank") and mcp_check.get("mcp__engine__try") is False
            and mcp_check.get("mcp__engine__run") is False and mcp_check.get("Bash") is True
            and other_mcp == {"mcp__engine__try": True, "mcp__engine__run": True},

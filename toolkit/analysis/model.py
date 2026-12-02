@@ -506,7 +506,8 @@ class DirectModel:
         self.attrs = {i: spec.unit_attributes(u) for i, u in self.by_id.items()}
         self.cal_attr = spec["calibration"].get("attribute")
         self.bw = BV.model_window(spec)       # F6 S2-5b: only the burden model window is added (none: unchanged)
-        self.horizon = spec.horizon({BV.WINDOW: self.bw["window"]} if self.bw else None)
+        from toolkit.analysis import batch as Bt
+        self.horizon = spec.horizon(Bt.windows(spec) or None)
         self.fitted_names = [p.name for p in self.eng.parameters() if p.kind == "fitted"]
         self.accuracy = {"direct": True, "note": "outcomes from the engine itself; no emulator error"}
         self.runs = 0

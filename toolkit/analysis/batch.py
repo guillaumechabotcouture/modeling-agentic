@@ -110,13 +110,80 @@ def calibrated_value(spec, z: float) -> float:
     return float(math.exp(z)) if _schema.resolved_scale(spec) == "log" else float(z)
 
 
+def _cal_window_span(spec) -> list | None:
+    """Resolve the calibration `[start, stop]` span from `calibration.window` or `calibration.targets.csv`."""
+    cal = spec["calibration"] if isinstance(spec["calibration"], dict) else {}
+    w = cal.get("window")
+    if isinstance(w, (list, tuple)) and len(w) == 2:
+        try:
+            a, b = float(w[0]), float(w[1])
+            if math.isfinite(a) and math.isfinite(b) and a < b:
+                return list(w)
+        except (TypeError, ValueError):
+            pass
+    t = cal.get("targets") if isinstance(cal.get("targets"), dict) else None
+    if t and t.get("csv") and t.get("start"):
+        try:
+            import csv
+            with open(spec.resolve(t["csv"]), newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            sc, ec, per = t["start"], t.get("stop"), t.get("period")
+            starts, stops = [], []
+            for r in rows:
+                s0 = float(r[sc])
+                s1 = float(r[ec]) if ec else s0 + float(per)
+                if math.isfinite(s0) and math.isfinite(s1) and s0 < s1:
+                    starts.append(s0)
+                    stops.append(s1)
+            if starts and stops:
+                lo, hi = min(starts), max(stops)
+                return [int(lo) if lo.is_integer() else lo, int(hi) if hi.is_integer() else hi]
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
+def diagnostic_windows(spec) -> dict:
+    """Named windows the harness can populate for `analysis.diagnostics` (`cal`, `decision`, `burden_validation`)."""
+    from toolkit.analysis import burden as BV
+    out: dict = {}
+    cw = _cal_window_span(spec)
+    if cw is not None:
+        out[CAL_WINDOW] = cw
+    obj = spec["objective"] if isinstance(spec["objective"], dict) else {}
+    oh = obj.get("horizon")
+    if isinstance(oh, (list, tuple)) and len(oh) == 2:
+        try:
+            a, b = float(oh[0]), float(oh[1])
+            if math.isfinite(a) and math.isfinite(b) and a < b:
+                out["decision"] = list(oh)
+        except (TypeError, ValueError):
+            pass
+    mw = BV.model_window(spec)
+    if mw:
+        out[BV.WINDOW] = list(mw["window"])
+    return out
+
+
 def windows(spec) -> dict:
-    """The engine's named windows: the calibration window (emulator inversion) and, only when the spec declares one,
-    the burden validation's model window (F6 S2-5b), so other specs' job hashes stay."""
+    """The engine's named windows: the calibration window (emulator inversion), burden validation's model window
+    (F6 S2-5b), and any named window explicitly requested by `analysis.diagnostics` (added only when referenced so
+    other specs' job hashes stay)."""
     from toolkit.analysis import burden as BV
     cal, mw = spec["calibration"], BV.model_window(spec)
     out = {CAL_WINDOW: list(cal["window"])} if cal.get("method") == "emulator_inversion" else {}
-    return dict(out, **({BV.WINDOW: mw["window"]} if mw else {}))
+    if mw:
+        out[BV.WINDOW] = list(mw["window"])
+    diags = (spec["analysis"].get("diagnostics") or {})
+    if diags:
+        avail = diagnostic_windows(spec)
+        for d in diags.values():
+            if not isinstance(d, dict):
+                continue
+            wn = d.get("window", CAL_WINDOW)
+            if wn not in out and wn in avail:
+                out[wn] = avail[wn]
+    return out
 
 
 def independent_features(spec) -> tuple[list, dict]:
@@ -659,6 +726,52 @@ def _self_test() -> int:
                f"BA-SC1 an undeclared scale for an attribute whose card range goes below 0 is linear, and the toy panel "
                f"calibrates ({spec.calibration_scale()}, {why})")
     case("BA-SC1", ba_sc1)
+
+    def ba_dw1():
+        """Diagnostic windows: panel-CSV specs with no diagnostics stay unchanged ({}), while diagnostics
+        referencing `cal` and `decision` populate those named windows from `calibration.targets.csv` and
+        `objective.horizon`, and `schema.validate` refuses unprovided diagnostic window names."""
+        import yaml
+        from toolkit.analysis import run as R
+        from toolkit.analysis.model import DirectModel
+        from toolkit.spec import schema as _SC
+        with tempfile.TemporaryDirectory() as d:
+            R._direct_toy(d)
+            sp = os.path.join(d, "decision_spec.yaml")
+            spec0 = _SC.load(sp)
+            w0 = windows(spec0)
+            m0 = DirectModel(spec0, log=lambda *a: None)
+            raw = yaml.safe_load(open(sp))
+            eng_win_metrics = list(spec0.engine().describe().outputs.get("windows") or [])
+            metric_nm = eng_win_metrics[0] if eng_win_metrics else None
+            raw["analysis"]["diagnostics"] = {
+                "cal_check": {"window": "cal", "metric": metric_nm, "summary": ["median"]},
+                "dec_check": {"window": "decision", "metric": metric_nm, "summary": ["median"]},
+            } if metric_nm else {}
+            yaml.safe_dump(raw, open(sp, "w"))
+            spec1 = _SC.load(sp)
+            w1 = windows(spec1)
+            m1 = DirectModel(spec1, log=lambda *a: None)
+            # Also verify schema refuses an unknown diagnostic window name at SPEC time
+            raw_bad = dict(raw)
+            raw_bad["analysis"] = dict(raw["analysis"], diagnostics={
+                "bogus": {"window": "nonexistent_window", "metric": metric_nm or "x", "summary": ["median"]},
+            })
+            sp_bad = os.path.join(d, "decision_spec_bad.yaml")
+            yaml.safe_dump(raw_bad, open(sp_bad, "w"))
+            errs_bad = _SC.validate(_SC.load(sp_bad))
+            has_win_err = any("nonexistent_window" in e for e in errs_bad)
+            cal_span = diagnostic_windows(spec1).get("cal")
+            dec_span = diagnostic_windows(spec1).get("decision")
+            ok(w0 == {} and (m0.horizon.windows or {}) == {}
+               and bool(metric_nm)
+               and w1.get("cal") == cal_span and w1.get("decision") == dec_span
+               and list(m1.horizon.windows.get("cal") or []) == cal_span
+               and list(m1.horizon.windows.get("decision") or []) == dec_span
+               and has_win_err,
+               f"BA-DW1 diagnostic windows stay empty when unused, populate cal/decision on DirectModel when declared, "
+               f"and schema rejects unknown window names (w0={w0}, w1={w1}, hw={m1.horizon.windows}, errs_bad={errs_bad[:2]})")
+    case("BA-DW1", ba_dw1)
     if fails:
         print(f"FAILED: {len(fails)} self-test case(s)")
         return 1
