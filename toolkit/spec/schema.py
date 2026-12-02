@@ -1292,6 +1292,7 @@ def with_engine(s: Spec, ref, config: dict | None = None) -> Spec:
         out._engine_ref = None
         out.engine_pending = False
     out.settings_path, out.derived = s.settings_path, s.derived
+    out.engine_build = s.engine_build
     return out
 
 
@@ -1931,7 +1932,9 @@ def _validate_analysis(s, card, pnames, cols, pk) -> list[str]:
         from toolkit.analysis import batch as _Bt
         avail_w = set(_Bt.diagnostic_windows(s))
         eng_raw = s.raw.get("engine") if isinstance(s.raw.get("engine"), dict) else {}
-        eng_build = eng_raw.get("build") if isinstance(eng_raw.get("build"), dict) else {}
+        eng_build = s.engine_build if isinstance(getattr(s, "engine_build", None), dict) else (
+            eng_raw.get("build") if isinstance(eng_raw.get("build"), dict) else {}
+        )
         req_w = ((eng_build.get("request") or {}).get("outputs") or {}).get("windows") if isinstance(eng_build.get("request"), dict) else None
         if isinstance(req_w, dict):
             avail_w |= {str(k) for k in req_w if str(k) != _Bt.CAL_WINDOW}
