@@ -761,7 +761,9 @@ def _self_test() -> int:
             yaml.safe_dump(raw_bad, open(sp_bad, "w"))
             errs_bad = _SC.validate(_SC.load(sp_bad))
             has_win_err = any("nonexistent_window" in e for e in errs_bad)
-            # Engine-declared custom windows (e.g. engine.build.request.outputs.windows) are allowed
+            # Engine-declared custom windows (e.g. engine.build.request.outputs.windows) are allowed,
+            # both before and after _resolve_engine_choice replaces s.raw["engine"] with {"ref": ...}
+            # while retaining the original build block on s.engine_build.
             raw_cust = dict(raw)
             raw_cust["engine"] = dict(raw["engine"], build={"request": {"outputs": {"windows": {"custom_10y": [metric_nm]}}}})
             raw_cust["analysis"] = dict(raw["analysis"], diagnostics={
@@ -769,8 +771,12 @@ def _self_test() -> int:
             })
             sp_cust = os.path.join(d, "decision_spec_cust.yaml")
             yaml.safe_dump(raw_cust, open(sp_cust, "w"))
-            errs_cust = _SC._validate_analysis(_SC.load(sp_cust), spec0.engine().describe(), {}, set(), {})
-            cust_ok = not any("custom_10y" in e for e in errs_cust)
+            s_cust = _SC.load(sp_cust)
+            errs_cust = _SC._validate_analysis(s_cust, spec0.engine().describe(), {}, set(), {})
+            s_cust_res = _SC.with_engine(s_cust, raw["engine"]["ref"], raw["engine"].get("config"))
+            errs_cust_res = _SC._validate_analysis(s_cust_res, spec0.engine().describe(), {}, set(), {})
+            cust_ok = (not any("custom_10y" in e for e in errs_cust)
+                       and not any("custom_10y" in e for e in errs_cust_res))
             cal_span = diagnostic_windows(spec1).get("cal")
             dec_span = diagnostic_windows(spec1).get("decision")
             ok(w0 == {} and (m0.horizon.windows or {}) == {}
