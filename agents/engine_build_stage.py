@@ -187,13 +187,47 @@ class EngineBuildMixin:
         except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
             return None
         co = am_rec.get("engine_carryover") if isinstance(am_rec, dict) else None
-        if not isinstance(co, dict) or co.get("mode") not in ("full", "recheck_a8"):
+        if not isinstance(co, dict) or co.get("mode") not in ("full", "recheck_a8", "re_admit"):
             return None
         bid = str(build_decl.get("id") or "")
         req_sha = BREQ.request_sha256(build_decl)
         snap_sha = str(co.get("snapshot_sha256") or "")
         if co.get("request_sha256") != req_sha or len(snap_sha) != 64:
             return None
+        if co["mode"] == "re_admit":
+            try:
+                BSNAP.read_verified_snapshot(os.path.join(self.run_dir, "engine_build", "snapshots"), snap_sha)
+            except Exception:  # noqa: BLE001 -- fail closed to full rebuild
+                return None
+            req_rec = {
+                "build": build_decl,
+                "request_sha256": req_sha,
+                "signed_spec_sha256": _spec_signed_sha(self.run_dir),
+                "recorded_at": _now(),
+                "carried_over": True,
+            }
+            _write_json(self.run_dir, "engine_build/request.json", req_rec)
+            rec["build"] = {"id": bid, "status": "building", "snapshot_sha256": snap_sha, "carried_over": "re_admit"}
+            _write_json(self.run_dir, AB.ENGINE_CHOICE, rec)
+            self.st.engine_build = {
+                "id": bid,
+                "kind": str(build_decl.get("kind") or "starsim_module"),
+                "status": "building",
+                "require_reference": bool(build_decl.get("require_reference")),
+                "tries": 0,
+                "repairs": 0,
+                "review_repairs": 0,
+                "spent_usd": 0.0,
+                "compute_reserved_usd": 0.0,
+                "compute_reservation_id": None,
+                "snapshot_sha256": snap_sha,
+                "admission_sha256": None,
+                "hidden_commitment": None,
+                "hidden_seed_snapshot": None,
+                "carried_over": "re_admit",
+            }
+            self.st.engine = None
+            return self._go("ENGINE_ADMIT", f"re-admitting carried built engine {bid} ({snap_sha[:12]}, mode=re_admit)")
         try:
             adm_bytes, adm_st = read_nofollow(self.run_dir, "engine_build/admission.json")
             rev_bytes, rev_st = read_nofollow(self.run_dir, "engine_build/review_status.json")
@@ -675,12 +709,29 @@ class EngineBuildMixin:
         a8_amend = (
             a8.get("status") == "fail"
             and a8.get("routing") == "spec_amendment"
-            and (a8_missing_bm or n_used >= max_tries)
+            and (a8_missing_bm or n_used >= max_tries
+                 or (eb.get("carried_over") == "re_admit" and not other_gating_failed))
         )
         if a8_amend:
             probs = list(a8.get("problems") or [])
-            claim_txt = "; ".join(probs[:6])
-            fix_req = "Owner amendment: add signed engine_departures or decision_test"
+            oob_ids = list(a8.get("out_of_band_ids") or [
+                str(r["id"]) for r in (a8.get("rows") or [])
+                if isinstance(r, dict) and r.get("id") and r.get("status") not in ("in_band", None)
+            ])
+            card_name = f"built:{eb.get('id', '')}"
+            claim_txt = "; ".join(probs)
+            if oob_ids:
+                fix_req = (
+                    f"Owner amendment: add a separate signed engine_departures entry for EACH out-of-band benchmark "
+                    f"{oob_ids} using key benchmark: '<id>' (NOT component:), engine: {card_name!r}, reason, and a "
+                    f"parameter_value decision_test spanning its effect parameter's declared range "
+                    f"(use component: only for uncovered components with no benchmark)"
+                )
+            else:
+                fix_req = (
+                    f"Owner amendment: add signed engine_departures (engine: {card_name!r}, component: '<name>' for "
+                    f"uncovered components or benchmark: '<id>' for out-of-band benchmarks) and matching decision_test"
+                )
             led = FL.load(self.run_dir)
             led["engine_admit_amendment"] = FL.Finding(
                 id="engine_admit_amendment", kind="engine_admit_amendment", severity="HIGH",
@@ -696,11 +747,13 @@ class EngineBuildMixin:
                 "source": "ENGINE_ADMIT",
                 "signed_spec_sha256": _spec_signed_sha(self.run_dir),
                 "working_spec_sha256": signed_hash(self.run_dir),
+                "engine_name": card_name,
+                **({"out_of_band_benchmarks": oob_ids} if oob_ids else {}),
                 "briefs": [{"task": "ENGINE_ADMIT", "findings": ["A8"],
-                            "brief": "; ".join(probs[:4])}],
+                            "brief": claim_txt}],
                 "findings": [{"id": "engine_admit_amendment", "severity": "HIGH",
                               "claim": claim_txt, "fix_requires": fix_req}],
-                "next": "amend decision_spec.yaml (add engine_departures or decision_test) and relaunch with reuse",
+                "next": fix_req,
             }
             _write_json(self.run_dir, SPEC_RETHINK_REQUEST, req_doc)
             self.st.tries["spec_amendment"] = True
@@ -1506,6 +1559,85 @@ def _self_test_built_engine(ok, td: str) -> None:
         and int((st34_end.engine_build or {}).get("review_repairs") or 0) == 1,
         f"BE34 ENGINE_REVIEW gets 1 dedicated review_repairs try after admit try 2/2 then pauses at ENGINE_SIGN "
         f"(s={s34}, builds={rev_builds[0]}, reviews={rev_calls[0]}, rev_rep={(st34_end.engine_build or {}).get('review_repairs')})",
+    )
+
+    # BE35 (PR 18): end-to-end A8 out-of-band amendment flow:
+    # (1) ENGINE_ADMIT records full out_of_band_benchmarks + explicit `benchmark:` instructions;
+    # (2) amend.dry_run_amend catches wrong `component:` departure live via check_a8 and accepts `benchmark: TR1`;
+    # (3) amend.amend creates child with mode='re_admit' that skips ENGINE_BUILD (0 builds) and passes ENGINE_ADMIT->ENGINE_SIGN!
+    from toolkit.spec import amend as _AM
+    d35, T35, st35 = _mk_run("be35_a8_readmit", signoff="lead", include_trial_oob=True)
+    # Give comp_a a real decision_inputs parameter (`base_scale`) + minimal evidence dossier entry
+    T35.s["spec"]["engine"]["build"]["request"]["decision_inputs"]["comp_a"] = {
+        "inputs": [{"kind": "parameter", "name": "base_scale", "why": "scales baseline and intervention hazard"}],
+    }
+    T35.s["spec"]["evidence"] = {"dossier": "evidence_dossier.yaml"}
+    T35.s["evidence"] = {
+        "parameter:base_scale": {
+            "model_value": 1.0,
+            "model_source": "card default for unit test",
+            "no_data": {"reason": "synthetic unit test", "borrowing_rule": "card default"},
+            "chosen": {"value": 1.0, "rule": "card default"},
+            "comparison": "synthetic unit test",
+        },
+    }
+    s35_p = Machine(d35, T35, st35, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    rq35 = json.load(open(os.path.join(d35, SPEC_RETHINK_REQUEST))) if os.path.exists(os.path.join(d35, SPEC_RETHINK_REQUEST)) else {}
+    # Dry-run with WRONG `component:` departure -> must fail live A8 check with explicit mismatch hint
+    dt35 = {"id": "DT_bs", "type": "parameter_value", "parameter": "base_scale", "values": [0.5, 1.5], "text": "test base_scale"}
+    patch_wrong = {
+        "id": "a8_wrong_key",
+        "reason": "wrongly keyed by component instead of benchmark",
+        "motivated_by": {"findings": ["engine_admit_amendment"], "reason": "A8 out of band"},
+        "spec": [
+            {"add": "analysis.decision_tests", "value": dt35},
+            {"add": "engine_departures", "value": [{"engine": "built:cf_mod", "component": "comp_a",
+                                                    "reason": "miss", "decision_test": "DT_bs"}]},
+        ],
+    }
+    dr35_wrong = _AM.dry_run_amend(d35, patch=patch_wrong, signoff="lead", auto_policy=True)
+    # Dry-run with RIGHT `benchmark: TR1` departure -> must pass live A8 check and report mode='re_admit'
+    patch_right = {
+        "id": "a8_bench_key",
+        "reason": "declare held-out benchmark TR1 departure keyed by benchmark id",
+        "motivated_by": {"findings": ["engine_admit_amendment"], "reason": "A8 out of band"},
+        "spec": [
+            {"add": "analysis.decision_tests", "value": dt35},
+            {"add": "engine_departures", "value": [{"engine": "built:cf_mod", "benchmark": "TR1",
+                                                    "reason": "held-out trial miss stands", "decision_test": "DT_bs"}]},
+        ],
+    }
+    dr35_right = _AM.dry_run_amend(d35, patch=patch_right, signoff="lead", auto_policy=True)
+    pf35 = os.path.join(td, "patch_be35.json")
+    json.dump(patch_right, open(pf35, "w", encoding="utf-8"))
+    rec35 = _AM.amend(d35, pf35, from_request=True, signoff="lead", auto_policy=True, log=lambda *a: None)
+    child35 = rec35["child"]
+    builds35 = [0]
+
+    def _forbid_build35(_rd, _pk, _eid):
+        builds35[0] += 1
+        return _cf_files(tag="should_not_rebuild")
+
+    T35c = StubTasks(dict(T35.s, build_engine=_forbid_build35))
+    s35_c = Machine(child35, T35c, None, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    st35_c = load_state(child35)
+    jumped_readmit = any(h.get("from") == "ENGINE_CHOICE" and h.get("to") == "ENGINE_ADMIT" for h in st35_c.history)
+    ok(
+        s35_p == f"paused:{AWAITING_SPEC_AMENDMENT}"
+        and rq35.get("out_of_band_benchmarks") == ["TR1"]
+        and "benchmark:" in str(rq35.get("next") or "")
+        and dr35_wrong.get("ok") is False
+        and any("only cover uncovered components" in p and "TR1" in p for p in (dr35_wrong.get("problems") or []))
+        and dr35_right.get("ok") is True
+        and dr35_right.get("engine_carryover") == "re_admit"
+        and (rec35.get("engine_carryover") or {}).get("mode") == "re_admit"
+        and jumped_readmit
+        and (st35_c.engine_build or {}).get("status") == "signed"
+        and ((builds35[0] == 0 and s35_c == "completed") or (dev_un and s35_c == "run_failed")),
+        f"BE35 A8 out-of-band amendment validates live via dry_run_amend and re-admits carried snapshot with 0 rebuilds "
+        f"(p={s35_p}, oob={rq35.get('out_of_band_benchmarks')}, wrong_ok={dr35_wrong.get('ok')}, "
+        f"right_ok={dr35_right.get('ok')}/{dr35_right.get('engine_carryover')}, jumped={jumped_readmit}, "
+        f"builds={builds35[0]}, eb_st={(st35_c.engine_build or {}).get('status')}, child={s35_c})",
     )
 
 

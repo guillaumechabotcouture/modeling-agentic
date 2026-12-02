@@ -387,13 +387,15 @@ def gate(cov, cov_problems, engine_name, raw, record, departures, departures_sta
             pending.append((i, f"benchmark {i} ({r.get('metric', '')}; role {role}: "
                                f"{ROLE_MEANING.get(role, ROLE_MEANING['unknown'])}) covers {', '.join(comps)} and is "
                                f"{st} (computed {r.get('computed')}, band {r.get('band')}): the engine is not eligible "
-                               "for it without an owner-signed engine_departures entry",
+                               f"for it without an owner-signed engine_departures entry naming benchmark: {i}",
                             effect_parameters(entries[i], version), {s for s, _c, _v in hits},
                             {"benchmark_status": st, "role": role, "components": comps},
                             {"benchmark": i, "estimand": entries[i].get("estimand"), "rescaled": entries[i].get("rescaled"),
                              "maps": {s_: {c_ for c_, _v in prs} for s_, prs in smap.items()},
                              "pair": {c: {s for s, cc, _v in hits if cc == c} for c in (entries[i].get("covers") or {})}}))
     counts = departures_status in COUNTING
+    comp_deps = {d.get("component") for d in departures or []
+                 if isinstance(d, dict) and d.get("engine") == engine_name and d.get("component")}
     for key, kind, params, comps, failing, ctx in pending:
         d = deps.get(key)
         if d is not None and counts:
@@ -406,6 +408,11 @@ def gate(cov, cov_problems, engine_name, raw, record, departures, departures_sta
             kind += f"; its departure does not count: decision test {d.get('decision_test')!r} {why}"
         elif d is not None:
             kind += "; its departure does not count: the spec is not signed by the owner or the lead (or changed since)"
+        elif failing["role"] != "none":
+            covered_comps = sorted(set((entries.get(key) or {}).get("covers") or {}) & comp_deps)
+            if covered_comps:
+                kind += (f"; note: component departure(s) {covered_comps} only cover uncovered components, "
+                         f"not out-of-band benchmark {key!r} (declare benchmark: {key!r})")
         out["why_not"].append(kind)
         if failing["role"] != "none":
             out["blocking"].append({"id": key, "role": failing["role"], "status": failing["benchmark_status"]})
@@ -915,6 +922,23 @@ def _self_test_posterior(ok, cov, both):
        and all(isinstance(v, str) and len(v) == 64 for v in td.values())
        and '"target_digests": tdig' in open(EF.__file__).read(),
        "BC19 the fit writes the digests of the pack it evaluated, which a normal fit shares with the pack file")
+    # BC20 (PR 18): an out-of-band benchmark message explicitly names `benchmark: <id>` and flags a mismatched
+    # `component:` departure that only covers uncovered components.
+    cov20 = {
+        "engine": "built:toy_a8",
+        "absent_values": {"c_a": [0]},
+        "benchmarks": {"B1": {"covers": {"c_a": [1]}, "estimand": "effect_vs_none", "effect_parameters": ["p1"]}},
+    }
+    raw20 = {"options": {"components": {"c_a": {}}, "packages": {"generate": True}, "engine_map": {"c_a": {"c_a": 1}}}}
+    rows20 = [{"id": "B1", "metric": "m", "role": "held_out", "status": "out_of_band", "computed": 0.5, "band": [0.1, 0.3]}]
+    g20 = gate(
+        cov20, [], "built:toy_a8", raw20, lambda: (rows20, None),
+        [{"engine": "built:toy_a8", "component": "c_a", "reason": "wrong key", "decision_test": "DT1"}],
+        "provisional_lead", policy="built",
+    )
+    w20 = " ".join(g20.get("why_not") or [])
+    ok("naming benchmark: B1" in w20 and "only cover uncovered components" in w20 and "declare benchmark: 'B1'" in w20,
+       f"BC20 out-of-band benchmark explicitly names benchmark: <id> and flags component: mismatch ({w20[:220]})")
 
 
 if __name__ == "__main__":

@@ -3066,24 +3066,26 @@ def _self_test() -> int:
             with open(cal_csv, "w", encoding="utf-8") as cf21:
                 cf21.write("unit,start,stop,package,observed,exposure\n")
                 for urow in schema.Spec(raw21, d21, os.path.join(d21, "decision_spec.yaml")).units():
-                    cf21.write(f"{urow['id']},2026,2027,none,200,1000\n")
+                    cf21.write(f"{urow['id']},2026,2027,none,746,1000\n")
+            raw21["decision_units"].pop("engine_attributes", None)
             raw21["calibration"] = {
                 "method": "posterior",
                 "attribute": "x",
                 "range": [0.05, 0.95],
                 "scale": "linear",
+                "parameters": [],
                 "observation": {"model": "poisson"},
                 "priors": {"x": {"dist": "uniform", "range": [0.05, 0.95], "source": "toy"}},
                 "targets": {"csv": "cal_targets.csv", "outcome": "cases", "unit": "unit", "start": "start",
                             "stop": "stop", "package": "package", "observed": "observed", "exposure": "exposure"},
             }
-            raw21["uncertainty"]["sources"] = ["calibration", "costs"]
-            raw21["uncertainty"]["excluded"] = {
-                "engine_parameters": "held at point values in CE21 posterior provenance test",
-                "emulator": "direct evaluation",
-                "priors": "held at point values in CE21 posterior provenance test",
-                "health_weights": "fixed in CE21",
-            }
+            raw21["uncertainty"]["sources"] = [{"kind": "calibration"}, {"kind": "health_weights"}]
+            raw21["uncertainty"]["excluded"] = [
+                {"kind": "engine_parameters", "reason": "held at point values in CE21"},
+                {"parameter": "synergy", "reason": "toy test"},
+                {"kind": "costs", "reason": "negotiated price grid"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+            ]
             with open(os.path.join(d21, "decision_spec.yaml"), "w", encoding="utf-8") as sf21:
                 yaml.safe_dump(raw21, sf21, sort_keys=False)
             r21 = ARUN.run(d21, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)

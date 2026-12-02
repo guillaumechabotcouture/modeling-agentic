@@ -1976,6 +1976,7 @@ def check_a8(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             cand.pack_path, cand.results_path, cand.coverage_path, cand.fitted_path = prev_paths
             cand._staged_bench_bytes = prev_staged
     probs = list(g.get("why_not") or [])
+    oob_ids = sorted({str(b["id"]) for b in (g.get("blocking") or []) if isinstance(b, dict) and b.get("id")})
     n_total = len(rows)
     n_pass = sum(1 for r in rows if r.get("status") == "in_band")
     routing = "spec_amendment" if (probs and (g.get("blocking") or any("no benchmark" in p for p in probs))) else None
@@ -1984,10 +1985,11 @@ def check_a8(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         "status": "pass" if not probs else "fail",
         "passed": n_pass,
         "total": n_total,
-        "problems": probs[:12],
+        "problems": probs[:50],
         "rows": [{"id": r.get("id"), "computed": r.get("computed"), "band": r.get("band"), "status": r.get("status")}
                  for r in rows],
         "routing": routing,
+        **({"out_of_band_ids": oob_ids} if oob_ids else {}),
     }
     return chk, pack_doc, res_doc, cov_doc, fitted_doc
 
