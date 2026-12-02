@@ -45,6 +45,7 @@ OUT = "_task_output.json"
 SPEC_MAX_TURNS = 60
 ACQUIRE_MAX_TURNS = 40
 RESEARCH_THREAD_MAX_TURNS = 25
+WRITE_MAX_TURNS = 50
 BUILD_ENGINE_MAX_TURNS = 150
 # 32 MiB JSON stream buffer so visual figure critique reading large PNGs never trips the SDK's 1 MiB default.
 SDK_MAX_BUFFER_BYTES = 32 * 1024 * 1024
@@ -346,8 +347,13 @@ Strict anti-p-hacking rules (enforced deterministically by the harness; violatin
 You have read-only sandboxed verification tools (`mcp__verify__data_audit`, `mcp__verify__fit_holdout`,
 `mcp__verify__accounting`) to inspect current data coverage, calibration residuals/bounds, and accounting totals,
 PLUS `mcp__amend__dry_run` to dry-run and validate your complete candidate patch against anti-p-hacking policy,
-schema, pre-sign guards, and signability BEFORE writing `{out}`. ALWAYS call `mcp__amend__dry_run` on your candidate
-patch and fix every reported error until `ok: true` before finishing.
+schema, pre-sign guards, signability, and (for built-engine A8 amendments) live A8 benchmark coverage BEFORE writing `{out}`.
+ALWAYS call `mcp__amend__dry_run` on your candidate patch and fix every reported error until `ok: true` before finishing.
+Built-engine A8 `engine_departures` schema (whenever fixing `engine_admit_amendment` / A8 out-of-band benchmarks):
+- Every out-of-band benchmark requires its OWN `engine_departures` entry keyed by `"benchmark": "<benchmark_id>"`
+  (NOT `"component"`): `{{"engine": "built:<id>", "benchmark": "<benchmark_id>", "reason": "...", "decision_test": "<dt_id>"}}`,
+  where `<dt_id>` is a `parameter_value` decision test varying one of that benchmark's effect parameters over its full declared range.
+- `"component": "<name>"` entries ONLY cover components with NO benchmark (`components_without_benchmark`) and do NOT clear out-of-band benchmarks.
 Calibration method-switch checklist (whenever changing `calibration.method`):
 - `likelihood`: requires `calibration.parameters` and/or per-unit `calibration.attribute` with explicit `calibration.scale` (`linear` or `log`) matching `calibration.range` and `calibration.targets.csv`.
 - `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter and `calibration.attribute`, plus `calibration.observation: {{model: poisson | negbin}}`.
@@ -1496,7 +1502,7 @@ def _run_amend_dry_run(
         )
     except Exception as e:  # noqa: BLE001 -- structured error back to drafter
         res = {"ok": False, "problems": [f"amend dry_run error: {type(e).__name__}: {e}"], "changes": []}
-    probs = [str(p)[:350] for p in (res.get("problems") or [])[:25]]
+    probs = [str(p)[:450] for p in (res.get("problems") or [])[:40]]
     payload = {
         "ok": bool(res.get("ok")) and not probs,
         "problems": probs,
@@ -1790,6 +1796,8 @@ class SdkTasks:
             return ACQUIRE_MAX_TURNS
         if kind == "research_thread":
             return RESEARCH_THREAD_MAX_TURNS
+        if kind == "write":
+            return WRITE_MAX_TURNS
         return self.turns
 
     def set_allowance(self, usd: float, readback_usd: float | None = None) -> None:

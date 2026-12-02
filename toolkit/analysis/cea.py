@@ -2259,6 +2259,52 @@ def run_standalone(
         for k, v in (r["sampled"] or {}).items():
             samples.setdefault(k, []).append(v)
 
+    prov = None
+    if A.method == "posterior" and D.post_draws is not None:
+        from toolkit.analysis import calibration as C
+        smp = C.sample_of(A.lik)
+        found = C.check_provenance(smp, D.records)
+        prov = {
+            "sample_id": smp["sample_id"],
+            "draws": len(D.records),
+            "rows": [r["row"] for r in D.records],
+            "applied": D.records,
+            "findings": found,
+            "alarms": C.spread_alarm(smp, D.records),
+        }
+        if found:
+            raise ValueError(
+                f"uncertainty: {len(found)} draws are not rows of the canonical posterior sample "
+                f"(e.g. {found[0]})"
+            )
+        pd_post = list((A.lik or {}).get("prior_dominated") or [])
+        if pd_post:
+            import sys as _sys
+            _sc_dir = os.path.join(ROOT, "scripts")
+            if _sc_dir not in _sys.path:
+                _sys.path.insert(0, _sc_dir)
+            import render_claims
+            meta = dict(scope["interval"])
+            meta["prior_dominated"] = sorted(set(meta.get("prior_dominated") or []) | set(pd_post))
+            scope = dict(scope, interval=meta, label=render_claims.interval_label(meta))
+    if D.jc_draws is not None:
+        from toolkit.analysis import calibration as C
+        smp = A.joint["sample"]
+        found = C.check_provenance(smp, D.jc_records)
+        if found:
+            raise ValueError(
+                f"uncertainty: {len(found)} draws are not rows of the joint calibration's region sample "
+                f"(e.g. {found[0]})"
+            )
+        prov = dict(
+            prov or {},
+            joint_calibration={
+                "sample_id": smp["sample_id"],
+                "draws": len(D.jc_records),
+                "rows": [r["row"] for r in D.jc_records],
+                "alarms": C.spread_alarm(smp, D.jc_records),
+            },
+        )
     plan_ = PRI.plan(spec)
     plan_["emulator_error"] = (getattr(A.model, "accuracy", {}) or {}).get("error_model") if "emulator" in D.src else None
     unc_data = {
@@ -2275,6 +2321,8 @@ def run_standalone(
         "draw_plan": plan_,
         "prior_dominated": sorted(set(plan_["prior_dominated"]) | set((A.lik or {}).get("prior_dominated") or [])),
     }
+    if prov is not None:
+        unc_data["draw_provenance"] = prov
     d_psa = dcol.summarize(level=scope["level"]) if dcol is not None else {}
     if d_psa:
         unc_data["diagnostics"] = d_psa
@@ -3008,6 +3056,49 @@ def _self_test() -> int:
                 f"CE20 allocation_addon supports subset strategies while keeping no_envelope scoped to ce.strategies, "
                 f"and DirectModel diagnostics emit claim-backed point+PSA+md "
                 f"(addon_pkgs={sorted(addon20['by_package'])}, no_env={sorted(no_env_pkgs20)})",
+            )
+
+        # CE21 (PR 18): standalone CEA with calibration.method == "posterior" writes draw_provenance into
+        # analysis/uncertainty.yaml so contract.gate_findings emits ZERO analysis_contract_uncovered_parameter.
+        with tempfile.TemporaryDirectory() as d21:
+            raw21 = CEASPEC.toy_cea_spec(d21, standalone=True)
+            cal_csv = os.path.join(d21, "cal_targets.csv")
+            with open(cal_csv, "w", encoding="utf-8") as cf21:
+                cf21.write("unit,start,stop,package,observed,exposure\n")
+                for urow in schema.Spec(raw21, d21, os.path.join(d21, "decision_spec.yaml")).units():
+                    cf21.write(f"{urow['id']},2026,2027,none,746,1000\n")
+            raw21["decision_units"].pop("engine_attributes", None)
+            raw21["calibration"] = {
+                "method": "posterior",
+                "attribute": "x",
+                "range": [0.05, 0.95],
+                "scale": "linear",
+                "parameters": [],
+                "observation": {"model": "poisson"},
+                "priors": {"x": {"dist": "uniform", "range": [0.05, 0.95], "source": "toy"}},
+                "targets": {"csv": "cal_targets.csv", "outcome": "cases", "unit": "unit", "start": "start",
+                            "stop": "stop", "package": "package", "observed": "observed", "exposure": "exposure"},
+            }
+            raw21["uncertainty"]["sources"] = [{"kind": "calibration"}, {"kind": "health_weights"}]
+            raw21["uncertainty"]["excluded"] = [
+                {"kind": "engine_parameters", "reason": "held at point values in CE21"},
+                {"parameter": "synergy", "reason": "toy test"},
+                {"kind": "costs", "reason": "negotiated price grid"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+            ]
+            with open(os.path.join(d21, "decision_spec.yaml"), "w", encoding="utf-8") as sf21:
+                yaml.safe_dump(raw21, sf21, sort_keys=False)
+            r21 = ARUN.run(d21, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+            cal21_sid = ((r21["calibration"].get("sample") or {}).get("sample_id"))
+            unc21_prov = r21["uncertainty"].get("draw_provenance") or {}
+            gf21 = [f for f in CT.gate_findings(d21) if f.get("kind") != "analysis_contract_unsigned"]
+            ok(
+                bool(cal21_sid)
+                and unc21_prov.get("sample_id") == cal21_sid
+                and len(unc21_prov.get("applied") or []) == 6
+                and not any(f.get("kind") == "analysis_contract_uncovered_parameter" for f in gf21),
+                f"CE21 standalone CEA posterior writes draw_provenance matching calibration sample_id and clears contract gate "
+                f"(sid={str(cal21_sid)[:10]}, prov_sid={str(unc21_prov.get('sample_id'))[:10]}, gf={[f.get('kind') for f in gf21]})",
             )
 
     if fails:

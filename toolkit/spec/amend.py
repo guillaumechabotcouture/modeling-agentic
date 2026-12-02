@@ -637,17 +637,36 @@ def _file_sha(d: str, rel: str) -> str:
     return _sha(open(os.path.join(d, rel), "rb").read()) if os.path.isfile(os.path.join(d, rel)) else "none"
 
 
+def _is_a8_only_admission_failure(adm: dict) -> bool:
+    """True iff `adm` failed ONLY on A8 (`routing == 'spec_amendment'`) while S1-S3 and every other
+    gating check (`A1`, `A2`, `A4`, `A5`, `A6`, `A11`) passed / skipped / was not applicable."""
+    if not isinstance(adm, dict) or adm.get("status") == "admitted":
+        return False
+    if adm.get("static_problems"):
+        return False
+    checks = adm.get("checks") if isinstance(adm.get("checks"), dict) else {}
+    a8 = checks.get("A8") if isinstance(checks.get("A8"), dict) else {}
+    if a8.get("status") != "fail" or a8.get("routing") != "spec_amendment":
+        return False
+    for cid in ("A1", "A2", "A4", "A5", "A6", "A11"):
+        st = (checks.get(cid) or {}).get("status") if isinstance(checks.get(cid), dict) else None
+        if st not in ("pass", "skipped", "not_applicable"):
+            return False
+    return True
+
+
 def _seed_parent_engine_ref(parent: str, stage: str) -> dict | None:
-    """Copy the parent run's admitted built-engine snapshot source files into `stage/engine_build_parent_ref/`
-    as a read-only reference for `build_engine` so an amended child adapts the working implementation instead of
-    rewriting from scratch. Returns metadata dict if seeded, else None. Never follows symlinks."""
+    """Copy the parent run's admitted (or A8-only-failed) built-engine snapshot source files into
+    `stage/engine_build_parent_ref/` as a read-only reference for `build_engine` so an amended child adapts
+    the working implementation instead of rewriting from scratch. Returns metadata dict if seeded, else None.
+    Never follows symlinks."""
     from lib.safe_io import LinkRefused, read_nofollow, write_nofollow
     try:
         adm_b, _ = read_nofollow(parent, "engine_build/admission.json")
         adm = json.loads(adm_b.decode("utf-8"))
     except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
         return None
-    if not isinstance(adm, dict) or adm.get("status") != "admitted":
+    if not isinstance(adm, dict) or (adm.get("status") != "admitted" and not _is_a8_only_admission_failure(adm)):
         return None
     snap_sha = adm.get("snapshot_sha256")
     if not isinstance(snap_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", snap_sha):
@@ -708,12 +727,29 @@ def _carry_forward_verified_engine(parent: str, stage: str, spec0: dict, spec1: 
         adm = json.loads(adm_bytes.decode("utf-8"))
     except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
         return None
-    if not isinstance(adm, dict) or adm.get("status") != "admitted":
+    if not isinstance(adm, dict):
         return None
     if adm.get("request_sha256") != req_sha1:
         return None
     snap_sha = adm.get("snapshot_sha256")
     if not isinstance(snap_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", snap_sha):
+        return None
+    if _is_a8_only_admission_failure(adm):
+        # Parent built snapshot passed S1-S3 and A1-A6/A11 and failed ONLY A8 (spec_amendment): carry ONLY
+        # the verified immutable snapshot into stage so the child re-runs full ENGINE_ADMIT + ENGINE_REVIEW
+        # on the amended spec without burning a from-scratch engine rewrite.
+        try:
+            verified_files = BSNAP.read_verified_snapshot(os.path.join(parent, "engine_build", "snapshots"), snap_sha)
+        except (BSNAP.SnapshotError, OSError):
+            return None
+        BADM._publish_verified_snapshot(os.path.join(stage, "engine_build", "snapshots"), snap_sha, verified_files)
+        return {
+            "mode": "re_admit",
+            "engine_id": str(eb1.get("id") or adm.get("engine_id") or ""),
+            "snapshot_sha256": snap_sha,
+            "request_sha256": req_sha1,
+        }
+    if adm.get("status") != "admitted":
         return None
     # Verify parent's engine critique passed with zero open HIGH findings for this exact snapshot
     try:
@@ -1015,7 +1051,7 @@ def dry_run_amend(
     new_spec = _dump(spec1, spec_bytes, f"Dry-run amendment ({p.get('id') or 'unnamed'})")
 
     with tempfile.TemporaryDirectory(prefix="ma_amend_dry_") as td:
-        stage = os.path.join(td, "stage")
+        stage = os.path.join(os.path.realpath(td), "stage")
         os.mkdir(stage)
         _copy_tree(parent, stage)
         eng_carryover = _carry_forward_verified_engine(parent, stage, spec0, spec1)
@@ -1040,9 +1076,31 @@ def dry_run_amend(
                     errs.append(f"amended spec is not signable by {mode}: {sig0.get('error') or sig0.get('status')}")
             except Exception as e:  # noqa: BLE001
                 errs.append(f"signability error: {type(e).__name__}: {e}")
+        if not errs and isinstance(eng_carryover, dict) and eng_carryover.get("mode") in ("recheck_a8", "re_admit"):
+            try:
+                from toolkit.engines.built import adapter as BADAPT, admission as BADM, snapshot as BSNAP
+                build_decl = dict((spec1.get("engine") or {}).get("build") or {})
+                cfg_map = (build_decl.get("request") or {}).get("configs") or {}
+                default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
+                verified_files = BSNAP.read_verified_snapshot(
+                    os.path.join(stage, "engine_build", "snapshots"), eng_carryover["snapshot_sha256"],
+                )
+                cand = BADAPT.BuiltEngine.from_verified(
+                    verified_files, build_decl, config=default_cfg, run_dir=stage,
+                    unsandboxed_ok=bool(st.get("engine_unsandboxed")),
+                )
+                dep_st = "provisional_lead" if mode == "lead" else "proposed"
+                a8, _pk, _rs, _cv, _ft = BADM.check_a8(
+                    cand, build_decl, spec1, departures_status=dep_st, base_dir=stage,
+                )
+                if a8.get("status") != "pass":
+                    for ap in (a8.get("problems") or ["A8 failed"]):
+                        errs.append(f"A8 check on carried built engine: {ap}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"A8 check on carried built engine errored: {type(e).__name__}: {e}")
         return {
             "ok": not errs,
-            "problems": [str(x)[:350] for x in errs[:20]],
+            "problems": [str(x)[:450] for x in errs[:40]],
             "changes": changes[:20],
             "engine_carryover": (eng_carryover or {}).get("mode") if isinstance(eng_carryover, dict) else None,
         }
@@ -1541,6 +1599,45 @@ def _self_test() -> int:
            and dr_bad.get("ok") is False and bool(dr_bad.get("problems"))
            and not os.path.exists(par + ".amend2"),
            f"AP6 dry_run_amend validates clean/invalid patches without mutating parent (ok={dr_ok}, bad={dr_bad})")
+        # AP7 (PR 18): A8-only failed built snapshot carries forward as mode='re_admit' (snapshot only, no
+        # admission/review/signoff copied) AND seeds engine_build_parent_ref, while refusing non-A8 failures.
+        par_a8 = os.path.join(td, "par_a8_only")
+        wdir_a8 = os.path.join(par_a8, "models", "ext", "engine_carry_cf")
+        os.makedirs(wdir_a8)
+        w(par_a8, "models/ext/engine_carry_cf/engine.py", "class Model:\n    pass\n")
+        w(par_a8, "models/ext/engine_carry_cf/card.yaml", "name: built:carry_cf\n")
+        w(par_a8, "models/ext/engine_carry_cf/ENGINE_NOTES.md", "# notes\n")
+        man_a8 = _BSNAP.create_snapshot(wdir_a8, os.path.join(par_a8, "engine_build", "snapshots"), run_static=False)
+        sha_a8 = man_a8["snapshot_sha256"]
+        adm_a8_only = {
+            "status": "not_admitted", "engine_id": "carry_cf", "snapshot_sha256": sha_a8,
+            "request_sha256": req_sha_c, "static_problems": [],
+            "checks": {
+                "A1": {"status": "pass"}, "A2": {"status": "pass"}, "A4": {"status": "pass"},
+                "A5": {"status": "not_applicable"}, "A6": {"status": "pass"}, "A11": {"status": "skipped"},
+                "A8": {"status": "fail", "routing": "spec_amendment", "problems": ["benchmark B1 out_of_band"]},
+            },
+        }
+        w(par_a8, "engine_build/admission.json", json.dumps(adm_a8_only))
+        stg_ra = os.path.join(td, "stg_re_admit")
+        os.makedirs(stg_ra)
+        ref_a8 = _seed_parent_engine_ref(par_a8, stg_ra)
+        co_ra = _carry_forward_verified_engine(par_a8, stg_ra, sp_c0, sp_c1_a8)
+        # Also verify refusal when A6 failed alongside A8
+        adm_a6_fail = copy.deepcopy(adm_a8_only)
+        adm_a6_fail["checks"]["A6"]["status"] = "fail"
+        w(par_a8, "engine_build/admission.json", json.dumps(adm_a6_fail))
+        stg_a6f = os.path.join(td, "stg_a6_fail")
+        os.makedirs(stg_a6f)
+        co_a6f = _carry_forward_verified_engine(par_a8, stg_a6f, sp_c0, sp_c1_a8)
+        ok(isinstance(ref_a8, dict) and os.path.isfile(os.path.join(stg_ra, PARENT_ENGINE_REF, "engine.py"))
+           and isinstance(co_ra, dict) and co_ra.get("mode") == "re_admit"
+           and os.path.isfile(os.path.join(stg_ra, "engine_build", "snapshots", sha_a8, "engine.py"))
+           and not os.path.exists(os.path.join(stg_ra, "engine_build", "admission.json"))
+           and not os.path.exists(os.path.join(stg_ra, "engine_build", "review_status.json"))
+           and co_a6f is None,
+           f"AP7 A8-only failed snapshot carries forward as mode=re_admit (snapshot only) and seeds parent ref; "
+           f"non-A8 failure refused (co_ra={co_ra}, co_a6f={co_a6f})")
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1
