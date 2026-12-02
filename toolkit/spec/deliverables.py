@@ -196,7 +196,15 @@ def _check_artifact_delivery(
     first_p = next(iter(persps.values()), {}) if isinstance(persps, Mapping) and persps else {}
 
     if kind in ("comparator", "standalone_arm"):
-        target_tokens = [r.split(".")[-1] for r in refs]
+        comp_pkg = ((spec_raw.get("comparator") or {}).get("package")
+                    if isinstance(spec_raw, Mapping) and isinstance(spec_raw.get("comparator"), Mapping) else None)
+        target_tokens: list[str] = []
+        for r in refs:
+            rs = str(r).strip()
+            if rs in ("comparator", "comparator.package") and isinstance(comp_pkg, str) and comp_pkg.strip():
+                target_tokens.append(comp_pkg.strip())
+            else:
+                target_tokens.append(rs.split(".")[-1])
         if isinstance(first_p, Mapping) and isinstance(first_p.get("strategies"), Mapping):
             strats = set(first_p["strategies"].keys())
             hits = [t for t in target_tokens if t in strats]
@@ -320,7 +328,14 @@ def _check_artifact_delivery(
         if os.path.isfile(cal_csv) and os.path.getsize(cal_csv) > 0:
             cids = _match_claims(claim_ids, [r"^cal\."])
             return True, cids, "analysis/calibration_fit.csv computed"
-        return False, [], "analysis/calibration_fit.csv missing or empty"
+        cal_doc = _load_yaml_rel(run_dir, "analysis/calibration.yaml")
+        cal_data = (cal_doc.get("data") if isinstance(cal_doc, Mapping) and isinstance(cal_doc.get("data"), Mapping) else cal_doc)
+        if (isinstance(cal_data, Mapping)
+                and str(cal_data.get("method") or "") in ("posterior", "likelihood", "emulator_inversion")
+                and (cal_data.get("diagnostics") or cal_data.get("observed_targets") or cal_data.get("targets"))):
+            cids = _match_claims(claim_ids, [r"^cal\.", r"^calibration\."])
+            return True, cids, f"analysis/calibration.yaml computed ({cal_data.get('method')})"
+        return False, [], "analysis/calibration_fit.csv and calibrated analysis/calibration.yaml missing or empty"
 
     if has_manifest:
         return True, [], "spec_ref resolved and analysis completed"
@@ -541,8 +556,11 @@ def _self_test() -> int:
         ok("[DELIVERED]" in brief and "[MISSING]" in brief and "[DECLINED]" in brief and "[CLAIM:cea." in brief,
            f"DL6 format_deliverables_brief renders checklist with claims ({len(brief)} chars)")
 
-        # DL7: exact prices[id=...] matching, subgroup_targeting accepts cea_data.plan, and cost_saving_vs_ref + zero_wtp
+        # DL7: exact prices[id=...] matching, subgroup_targeting accepts cea_data.plan, cost_saving_vs_ref + zero_wtp,
+        # comparator ref dereference, and calibration_target backed by observed_targets calibration.yaml
         spec7 = {
+            "comparator": {"package": "ref"},
+            "calibration": {"method": "posterior", "observed_targets": [{"id": "t1"}]},
             "options": {"packages": {"ref": [], "arm_a": ["a"]}},
             "cost_effectiveness": {
                 "perspectives": ["health_system"],
@@ -556,9 +574,13 @@ def _self_test() -> int:
                 {"id": "d_tp_b", "kind": "threshold_price", "description": "Price B", "spec_ref": "cost_effectiveness.prices[id=p_b]"},
                 {"id": "d_cs_a", "kind": "cost_saving_price", "description": "Zero-WTP A", "spec_ref": "cost_effectiveness.prices[id=p_a]"},
                 {"id": "d_sub_plan", "kind": "subgroup_targeting", "description": "Plan targeting", "spec_ref": "options.packages.arm_a"},
+                {"id": "d_comp", "kind": "comparator", "description": "Baseline comparator", "spec_ref": "comparator"},
+                {"id": "d_cal", "kind": "calibration_target", "description": "Posterior targets", "spec_ref": "calibration.observed_targets"},
             ]
         }
         SIO.write_nofollow(rd, DELIVERABLES_REL, yaml.safe_dump(deliv7).encode("utf-8"), atomic=True)
+        cal7 = {"data": {"method": "posterior", "diagnostics": {"n_targets": 2}}}
+        SIO.write_nofollow(rd, "analysis/calibration.yaml", yaml.safe_dump(cal7).encode("utf-8"), atomic=True)
         cea7 = {
             "data": {
                 "plan": {"per_unit": {"u1": {"plan_package": "arm_a"}}},
@@ -584,8 +606,10 @@ def _self_test() -> int:
             b7["d_tp_a"]["status"] == "delivered"
             and b7["d_tp_b"]["status"] == "missing"
             and b7["d_cs_a"]["status"] == "delivered" and "zero_wtp" in (b7["d_cs_a"]["claims"] or [""])[0]
-            and b7["d_sub_plan"]["status"] == "delivered",
-            f"DL7 enforces exact price id matching, zero_wtp cost_saving_vs_ref, and plan subgroup_targeting ({aud7['counts']})",
+            and b7["d_sub_plan"]["status"] == "delivered"
+            and b7["d_comp"]["status"] == "delivered"
+            and b7["d_cal"]["status"] == "delivered",
+            f"DL7 enforces exact price id matching, zero_wtp, plan targeting, comparator dereference, and observed_targets cal ({aud7['counts']})",
         )
 
         # DL2: bad spec_ref and missing both spec_ref/declined_reason rejected

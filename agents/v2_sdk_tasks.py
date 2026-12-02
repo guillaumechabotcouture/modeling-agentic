@@ -45,6 +45,7 @@ OUT = "_task_output.json"
 SPEC_MAX_TURNS = 60
 ACQUIRE_MAX_TURNS = 40
 RESEARCH_THREAD_MAX_TURNS = 25
+WRITE_MAX_TURNS = 50
 BUILD_ENGINE_MAX_TURNS = 150
 # 32 MiB JSON stream buffer so visual figure critique reading large PNGs never trips the SDK's 1 MiB default.
 SDK_MAX_BUFFER_BYTES = 32 * 1024 * 1024
@@ -1790,6 +1791,8 @@ class SdkTasks:
             return ACQUIRE_MAX_TURNS
         if kind == "research_thread":
             return RESEARCH_THREAD_MAX_TURNS
+        if kind == "write":
+            return WRITE_MAX_TURNS
         return self.turns
 
     def set_allowance(self, usd: float, readback_usd: float | None = None) -> None:

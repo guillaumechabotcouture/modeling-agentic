@@ -796,17 +796,38 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             n_est_evals = max(32, emu_pts) * n_wl_pkgs
         else:
             n_est_evals = n_wl_units * n_wl_pkgs * max(1, uq_draws)
-        proj_psa_s = round((med_ms / 1000.0) * n_est_evals, 2)
-        # Gate on wall budget (`proj_psa_s > psa_cap_s`) or truly runaway per-eval cost (`med_ms > hard_ms`)
+        # When an active remote compute scheduler is attached (e.g. Coiled Dask burst), account for
+        # parallel worker capacity (conservative 0.75 efficiency, capped at 64) and configured
+        # MA_PSA_WALL_BUDGET_S while keeping `med_ms > hard_ms` strictly enforced.
+        eff_parallelism = 1.0
+        eff_psa_cap_s = psa_cap_s
+        if os.environ.get("MA_COMPUTE_SCHEDULER"):
+            try:
+                _tw = max(1, int(os.environ.get("MA_COMPUTE_TARGET_WORKERS") or 1))
+                _cpw = max(1, int(os.environ.get("MA_COMPUTE_CORES_PER_WORKER") or 1))
+                eff_parallelism = max(1.0, min(64.0, 0.75 * float(_tw * _cpw)))
+            except ValueError:
+                eff_parallelism = 1.0
+            _raw_wb = os.environ.get("MA_PSA_WALL_BUDGET_S")
+            if _raw_wb:
+                try:
+                    _wb = float(_raw_wb)
+                    if math.isfinite(_wb) and _wb > 0.0:
+                        eff_psa_cap_s = max(psa_cap_s, min(7200.0, _wb))
+                except ValueError:
+                    pass
+        proj_psa_s = round(((med_ms / 1000.0) * n_est_evals) / eff_parallelism, 2)
+        # Gate on wall budget (`proj_psa_s > eff_psa_cap_s`) or truly runaway per-eval cost (`med_ms > hard_ms`)
         # so rich small-unit mechanistic ODEs are never artificially rejected by a 15ms cliff.
-        perf_fail = (med_ms > hard_ms) or (med_ms > cap_ms and proj_psa_s > psa_cap_s)
+        perf_fail = (med_ms > hard_ms) or (med_ms > cap_ms and proj_psa_s > eff_psa_cap_s)
         perf = {
             "median_ms": round(med_ms, 4),
             "p95_ms": round(p95_ms, 4),
             "max_ms": round(max_ms, 4),
             "cap_ms": cap_ms,
             "hard_cap_ms": hard_ms,
-            "psa_cap_s": psa_cap_s,
+            "psa_cap_s": eff_psa_cap_s,
+            "eff_parallelism": round(eff_parallelism, 2),
             "workload_units": n_wl_units,
             "workload_packages": n_wl_pkgs,
             "eval_mode": eval_mode,
@@ -818,7 +839,7 @@ def check_a1(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
         }
         if timing_src == "worker_eval_ms" and perf_fail:
             probs.append(
-                f"[A1_PERF] median eval {med_ms:.2f} ms (projected PSA ~{proj_psa_s:.0f}s vs {psa_cap_s:.0f}s wall cap; "
+                f"[A1_PERF] median eval {med_ms:.2f} ms (projected PSA ~{proj_psa_s:.0f}s vs {eff_psa_cap_s:.0f}s wall cap; "
                 f"per-eval threshold {cap_ms:.1f} ms / hard {hard_ms:.1f} ms) for {kind} ({eval_mode} mode) — "
                 "vectorize loops with numpy, declare analysis.evaluation: emulator, or use cloud compute burst"
             )
@@ -1658,13 +1679,44 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
             "moved_outputs": sorted(st_rec["moved_outputs"]), "a6_ok": c_ok,
         })
 
-    # Every declared output must be moved by at least one input
+    # Every core declared output (per_capita, cost_drivers, calibration windows) must be moved by at least one input.
+    # Non-calibration diagnostic-only window outputs declared exclusively in `analysis.diagnostics` (e.g. capped
+    # time-to-threshold metrics that saturate at the horizon cap or zero floor at baseline) are recorded as notes
+    # rather than fatal A6 rejections so valid engines are not rejected for saturated threshold diagnostics.
+    cal_blk = spec_raw.get("calibration") if isinstance(spec_raw, Mapping) else None
+    cal_win_metrics: set[tuple[str, str]] = set()
+    if isinstance(cal_blk, Mapping):
+        if isinstance(cal_blk.get("metric"), str) and cal_blk["metric"].strip():
+            cal_win_metrics.add(("cal", cal_blk["metric"].strip()))
+        for ot_item in (cal_blk.get("observed_targets") or []):
+            if isinstance(ot_item, Mapping):
+                ow = str(ot_item.get("window") or "cal")
+                om = str(ot_item.get("metric") or ot_item.get("outcome") or "").strip()
+                if om:
+                    cal_win_metrics.add((ow, om))
+    an_blk_a6 = spec_raw.get("analysis") if isinstance(spec_raw, Mapping) else None
+    diag_blk_a6 = an_blk_a6.get("diagnostics") if isinstance(an_blk_a6, Mapping) else None
+    diag_only_win_paths: set[str] = set()
+    if isinstance(diag_blk_a6, Mapping):
+        for dv in diag_blk_a6.values():
+            if not isinstance(dv, Mapping):
+                continue
+            dw = str(dv.get("window") or "cal").strip()
+            dm = str(dv.get("metric") or "").strip()
+            if dw and dm and dw != "cal" and (dw, dm) not in cal_win_metrics:
+                diag_only_win_paths.add(f"windows.{dw}.{dm}")
+
+    flat_diag_outputs: list[str] = []
     for op in out_paths:
         if op not in outputs_moved:
-            a6_probs.append(f"declared output {op!r} was not moved by any input in A6")
+            if op in diag_only_win_paths:
+                flat_diag_outputs.append(op)
+            else:
+                a6_probs.append(f"declared output {op!r} was not moved by any input in A6")
 
     return {"id": "A6", "status": "pass" if not a6_probs else "fail",
-            "passed": n_pass, "total": n_total, "problems": a6_probs[:12], "wiring": wiring_rows}
+            "passed": n_pass, "total": n_total, "problems": a6_probs[:12], "wiring": wiring_rows,
+            **({"flat_diagnostic_outputs": sorted(flat_diag_outputs)} if flat_diag_outputs else {})}
 
 
 def build_trial_bench_artifacts(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping) -> tuple[dict, dict, dict, dict | None]:
@@ -3265,6 +3317,78 @@ def _self_test() -> int:
     r_ps_bad = check_a1(c_ps_bad, b_vr, {}, [UnitSpec("u0", {"x": 0.4, "pop": 2000.0})], _vr_p, _vr_h)
     ok(r_ps_bad["status"] == "fail" and any("[A1_POP_SCALE]" in p for p in r_ps_bad.get("problems") or []),
        f"BE_A1_POP_SCALE catches small-population total counts scaling linearly with pop ({r_ps_bad.get('problems')})")
+
+    # BE_A1_PERF_CLOUD: active Dask scheduler (MA_COMPUTE_SCHEDULER + workers/cores + MA_PSA_WALL_BUDGET_S)
+    # scales projected PSA by conservative worker parallelism while keeping hard_ms strict.
+    _saved_env_cl = {k: os.environ.get(k) for k in (
+        "MA_COMPUTE_SCHEDULER", "MA_COMPUTE_TARGET_WORKERS", "MA_COMPUTE_CORES_PER_WORKER", "MA_PSA_WALL_BUDGET_S",
+    )}
+    try:
+        os.environ["MA_COMPUTE_SCHEDULER"] = "tcp://127.0.0.1:8786"
+        os.environ["MA_COMPUTE_TARGET_WORKERS"] = "3"
+        os.environ["MA_COMPUTE_CORES_PER_WORKER"] = "8"
+        os.environ["MA_PSA_WALL_BUDGET_S"] = "2400"
+        r_slow_cloud = check_a1(c_slow, b_vr, {"analysis": {"evaluation": "direct"}, "uncertainty": {"draws": 10000}}, _vr_u, _vr_p, _vr_h)
+        r_slow_hard = check_a1(
+            c_slow, b_vr, {"analysis": {"evaluation": "direct"}, "uncertainty": {"draws": 10000}}, _vr_u, _vr_p, _vr_h,
+            th=dict(load_thresholds(), closed_form_hard_max_ms=1.0),
+        )
+    finally:
+        for _k, _v in _saved_env_cl.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    ok(
+        r_slow_cloud["status"] == "pass"
+        and (r_slow_cloud.get("perf") or {}).get("eff_parallelism", 1.0) >= 18.0
+        and r_slow_hard["status"] == "fail" and any("[A1_PERF]" in p for p in r_slow_hard.get("problems") or []),
+        f"BE_A1_PERF_CLOUD scales projected PSA on active scheduler while keeping hard_ms strict "
+        f"(cloud={r_slow_cloud['status']}, par={(r_slow_cloud.get('perf') or {}).get('eff_parallelism')}, hard={r_slow_hard['status']})",
+    )
+
+    # BE_A6_FLAT_DIAG: capped diagnostic-only non-cal window output passes A6 with flat_diagnostic_outputs note,
+    # while a flat calibration window output (`windows.cal.prev`) still fails A6.
+    b_fd = copy.deepcopy(b_ma)
+    b_fd["request"]["parameters"] = [b_fd["request"]["parameters"][0]]
+    b_fd["request"]["components"] = {"arm": {"values": [0, 1], "absent": 0}}
+    b_fd["request"]["outputs"]["windows"] = {"decision": ["years_cap"], "cal": ["prev"]}
+    _fd_card = (
+        "name: built:fd_cf\nversion: '0.1'\nmechanisms: ['t']\n"
+        "components: {arm: [0, 1]}\noutputs: {per_capita: [cases], windows: [years_cap, prev], cost_drivers: []}\nage_groups: [g0]\n"
+    ).encode("utf-8")
+    _fd_py_ok = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:fd_cf', version='0.1', mechanisms=['t'], "
+        "components={'arm': [0, 1]}, unit_attributes={'x': 'rate'}, "
+        "outputs={'per_capita': ['cases'], 'windows': ['years_cap', 'prev'], 'cost_drivers': []}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [ParamSpec(name='eff_1', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t')]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        x = float(unit.attributes['x'])\n"
+        "        v = max(0.0, x * (1.0 - int(package.components.get('arm', 0)) * float(params['eff_1'])))\n"
+        "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={'decision': {'years_cap': 15.0}, 'cal': {'prev': x}}, "
+        "cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    _fd_py_bad = _fd_py_ok.replace(b"'prev': x", b"'prev': 0.5")
+    c_fd_ok = BADAPT.BuiltEngine.from_verified({"engine.py": _fd_py_ok, "card.yaml": _fd_card}, b_fd, unsandboxed_ok=dev_un)
+    c_fd_bad = BADAPT.BuiltEngine.from_verified({"engine.py": _fd_py_bad, "card.yaml": _fd_card}, b_fd, unsandboxed_ok=dev_un)
+    sp_fd = {
+        "options": {"engine_map": {"a1": {"arm": 1}}, "packages": {"none": [], "p1": ["a1"]}},
+        "analysis": {"diagnostics": {"t_cap": {"window": "decision", "metric": "years_cap"}}},
+        "calibration": {"metric": "prev"},
+    }
+    r_fd_ok = check_a6(c_fd_ok, b_fd, sp_fd, np.random.default_rng(11), n_bases=3, min_moving=2, th=load_thresholds())
+    r_fd_bad = check_a6(c_fd_bad, b_fd, sp_fd, np.random.default_rng(11), n_bases=3, min_moving=2, th=load_thresholds())
+    ok(
+        r_fd_ok["status"] == "pass" and r_fd_ok.get("flat_diagnostic_outputs") == ["windows.decision.years_cap"]
+        and r_fd_bad["status"] == "fail" and any("windows.cal.prev" in p for p in r_fd_bad.get("problems") or []),
+        f"BE_A6_FLAT_DIAG allows saturated diagnostic-only window output while still failing flat cal window "
+        f"(ok={r_fd_ok['status']}, flat={r_fd_ok.get('flat_diagnostic_outputs')}, bad={r_fd_bad.get('problems')})",
+    )
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

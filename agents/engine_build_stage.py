@@ -40,6 +40,7 @@ POST_ENGINE_SIGN_STATES = (
 
 MAX_ENGINE_BUILD_TRIES = 2
 MAX_ENGINE_REPAIRS = 1
+MAX_ENGINE_REVIEW_REPAIRS = 1
 ENGINE_BUILD_CAP_USD = 40.0
 ENGINE_BUILD_CAP_MAX_USD = 200.0
 ENGINE_BUILD_TRY_CAP_USD = 15.0
@@ -147,9 +148,11 @@ class EngineBuildMixin:
         return BSNAP.verify_admitted_engine(self.run_dir, require_signoff=True)[1]
 
     def _max_engine_build_tries(self) -> int:
-        repairs = int((self.st.engine_build or {}).get("repairs") or 0)
-        bonus = int((self.st.engine_build or {}).get("owner_bonus_tries") or 0)
-        return MAX_ENGINE_BUILD_TRIES + repairs + bonus
+        eb = self.st.engine_build or {}
+        repairs = int(eb.get("repairs") or 0)
+        rev_repairs = int(eb.get("review_repairs") or 0)
+        bonus = int(eb.get("owner_bonus_tries") or 0)
+        return MAX_ENGINE_BUILD_TRIES + repairs + rev_repairs + bonus
 
     def _update_pending_choice_status(self, build_id: str, bstatus: str) -> None:
         try:
@@ -726,7 +729,7 @@ class EngineBuildMixin:
                         unsandboxed_ok=self.st.engine_unsandboxed,
                     )
                     spec_obj = SCH.with_engine(SCH.Spec(spec_raw, self.run_dir), cand)
-                    drawn_p = PRI.drawn(spec_obj, eng=cand)
+                    drawn_p = PRI.drawn(spec_obj)
                     coupled, probe_err = PRI._calibration_dependent_priors(spec_obj, cand, drawn_p)
                     if coupled:
                         from agents import stage_machine as _SM
@@ -847,7 +850,11 @@ class EngineBuildMixin:
             "recorded_at": _now(),
         })
         n_used = int(eb.get("tries") or 0)
-        if open_high and n_used < self._max_engine_build_tries():
+        rev_repairs = int(eb.get("review_repairs") or 0)
+        can_review_repair = (n_used < self._max_engine_build_tries()) or (rev_repairs < MAX_ENGINE_REVIEW_REPAIRS)
+        if open_high and can_review_repair:
+            if n_used >= self._max_engine_build_tries():
+                eb["review_repairs"] = rev_repairs + 1
             self._invalidate_engine_admission()
             self.st.tries["engine_build_feedback"] = [
                 f"engine reviewer {b['id']} ({b['severity']}): {b['claim']} Required: {b['fix_requires']}"
@@ -1459,6 +1466,47 @@ def _self_test_built_engine(ok, td: str) -> None:
     hf_gw = Machine(d_gw, StubTasks(lead_T.s), load_state(d_gw), backend=fast_b, log=lambda *a: None, cross_engine_check=False).harness_findings()
     ok(any(f.get("kind") == "built_engine_snapshot_invalid" and "size mismatch" in str(f.get("claim")) for f in hf_gw),
        f"BEG_GATE_WIRE harness_findings runs built_engine_gate ({[f.get('kind') for f in hf_gw]})")
+
+    # BE34: ENGINE_REVIEW REVISE (HIGH=1) gets 1 dedicated review_repairs try even after admission used try 2/2,
+    # then stops at ENGINE_SIGN if a second REVISE persists.
+    rev_builds = [0]
+    rev_calls = [0]
+
+    def _build_34(_rd, _pk, _eid):
+        rev_builds[0] += 1
+        files = _cf_files(tag=f"rev{rev_builds[0]}")
+        if rev_builds[0] == 1:
+            files = dict(files, **{"engine.py": b"raise RuntimeError('try1_fail')\n"})
+        return files
+
+    def _crit_eng_34(_rd, rn, _fb):
+        rev_calls[0] += 1
+        return {
+            "reviewer": "critique-engine",
+            "round": rn,
+            "verdict": "REVISE",
+            "blockers": [{
+                "id": f"E-00{rev_calls[0]}",
+                "severity": "HIGH",
+                "resolved": False,
+                "claim": "unit test HIGH engine finding",
+                "evidence": "engine.py line 1",
+                "fix_requires": "patch engine",
+            }],
+        }
+
+    d34, T34, st34 = _mk_run("be34_review_repair", signoff="lead", build_fn=_build_34)
+    T34.s["critique_engine"] = _crit_eng_34
+    s34 = Machine(d34, T34, st34, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    st34_end = load_state(d34)
+    ok(
+        s34 == f"paused:{AWAITING_ENGINE_SIGNOFF}"
+        and rev_builds[0] == 3
+        and rev_calls[0] == 2
+        and int((st34_end.engine_build or {}).get("review_repairs") or 0) == 1,
+        f"BE34 ENGINE_REVIEW gets 1 dedicated review_repairs try after admit try 2/2 then pauses at ENGINE_SIGN "
+        f"(s={s34}, builds={rev_builds[0]}, reviews={rev_calls[0]}, rev_rep={(st34_end.engine_build or {}).get('review_repairs')})",
+    )
 
 
 
