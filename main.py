@@ -759,6 +759,10 @@ def _main_v2_run(args, ident: dict, run_path: str, question: str) -> int:
     derive_un = getattr(args, "dev_unsandboxed_derivations", False)
     engine_un = getattr(args, "dev_unsandboxed_engine", False)
     tasks = v2_sdk_tasks.SdkTasks(run_path, allow_cloud=args.cloud, unsandboxed_ok=engine_un)
+    auto_close = bool(
+        getattr(args, "autonomous_closure", False)
+        or (args.signoff == "lead" and os.environ.get("MA_AUTONOMOUS_CLOSURE", "").strip().lower() in ("1", "true", "yes"))
+    )
     status = run_v2_and_store(lambda: stage_machine.run_v2(
         question, run_path, tasks, max_rounds=args.max_rounds, signoff=args.signoff,
         budget_usd=args.max_budget_usd, derive_unsandboxed=derive_un,
@@ -766,7 +770,8 @@ def _main_v2_run(args, ident: dict, run_path: str, question: str) -> int:
         engine_build_usd=getattr(args, "engine_build_usd", None),
         acquire="auto" if getattr(args, "acquire", False) else "off",
         threads=getattr(args, "threads", "off"),
-        compute=getattr(args, "compute", "local")),
+        compute=getattr(args, "compute", "local"),
+        autonomous_closure=auto_close),
         run_path)
     print(f"v2 status: {status}", flush=True)
     if status.startswith("paused:"):
@@ -813,6 +818,10 @@ def main() -> int:
     parser.add_argument("--signoff", choices=["owner", "lead", "none"], default="owner",
                         help="Who signs the decision spec before compute: the owner (default; the run pauses at SIGN), "
                              "the lead (unattended test runs), or none")
+    parser.add_argument("--autonomous-closure", action="store_true",
+                        help="Opt-in for --signoff lead: when bounded ratchets exhaust on open non-fatal critic "
+                             "findings at OWNER_DECISION, transparently declare them in declared_findings.yaml and "
+                             "deliver a claim-verified report as completed_scope_declared instead of pausing pending.")
     parser.add_argument("--signoff-hours", type=float, default=24.0,
                         help="Accepted for existing launch configs; unused by v2 (it timed the retired v1 sign-off wait)")
     parser.add_argument("--self-test", action="store_true",

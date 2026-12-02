@@ -2594,6 +2594,108 @@ def _self_test() -> int:
                and any("5000 rows" in n for n in df_notes)
                and nxt_df2 != "ACQUIRE" and "draft_spec" in T_df.calls,
                f"PR3_DF2 truncated 5000-row acquired table bounces once to ACQUIRE before draft_spec without looping ({nxt_df1}->{nxt_df2}, notes={df_notes})")
+
+            # PR16_1: deliverables.yaml validated in _spec_checks / validate_spec_draft and audited after ANALYZE
+            import yaml as _y16
+            d_dl, T_dl, st_dl = new_run("pr16_deliv_flow", {"critics_list": ["critique-domain"]}, signoff="lead")
+            m_dl = Machine(d_dl, T_dl, st_dl, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
+            # Step once through SPEC to produce valid decision_spec.yaml, then test bad vs good deliverables.yaml
+            m_dl.step()
+            _SIO.write_nofollow(
+                d_dl, "deliverables.yaml",
+                _y16.safe_dump({"deliverables": [{"id": "d_bad", "kind": "comparator", "description": "Bad", "spec_ref": "options.packages.nope"}]}).encode("utf-8"),
+                atomic=True,
+            )
+            bad_dl_probs = sm.validate_spec_draft(d_dl, backend=fast_toy)
+            _SIO.write_nofollow(
+                d_dl, "deliverables.yaml",
+                _y16.safe_dump({"deliverables": [
+                    {"id": "d_hor", "kind": "horizon", "description": "Analysis horizon", "spec_ref": "objective"},
+                    {"id": "d_dec", "kind": "other", "description": "Out-of-scope arm", "declined_reason": "No empirical data"},
+                ]}).encode("utf-8"),
+                atomic=True,
+            )
+            good_dl_probs = sm.validate_spec_draft(d_dl, backend=fast_toy)
+            s_dl = m_dl.run()
+            aud_dl_p = os.path.join(d_dl, "analysis", "deliverables_audit.json")
+            aud_dl = json.load(open(aud_dl_p, encoding="utf-8")) if os.path.isfile(aud_dl_p) else {}
+            ok(
+                any("deliverables.yaml" in p for p in bad_dl_probs)
+                and not any("deliverables.yaml" in p for p in good_dl_probs)
+                and s_dl == "completed"
+                and aud_dl.get("status") == "complete"
+                and aud_dl.get("counts") == {"delivered": 1, "missing": 0, "declined": 1},
+                f"PR16_1 deliverables.yaml validated by validate_spec_draft & audited after ANALYZE "
+                f"(bad={bad_dl_probs[:1]}, s={s_dl}, aud={aud_dl.get('counts')})",
+            )
+
+            # PR16_2: --autonomous-closure cleanly closes lead runs at OWNER_DECISION (ratchet exhausted) as
+            # completed_scope_declared, while default (False) and --signoff owner STILL pause at awaiting_scope_signoff.
+            hi_amend = {
+                "id": "D-160", "severity": "HIGH", "target_stage": "PLAN",
+                "claim": "External data gap prevents modeling secondary cohort",
+                "fix_requires": "Owner amendment: add secondary cohort if external data becomes available",
+                "done_when": [{"judgement": "limitations section discloses secondary cohort scope"}],
+            }
+            # (a) Default autonomous_closure=False still pauses at paused:awaiting_scope_signoff
+            d_ac0, T_ac0, st_ac0 = new_run(
+                "pr16_ac_default", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="lead",
+            )
+            s_ac0 = Machine(d_ac0, T_ac0, st_ac0, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0).run()
+            # (b) autonomous_closure=True under --signoff lead closes cleanly as completed_scope_declared
+            d_ac1, T_ac1, st_ac1 = new_run(
+                "pr16_ac_enabled", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="lead",
+            )
+            st_ac1.autonomous_closure = True
+            save_state(d_ac1, st_ac1)
+            s_ac1 = Machine(d_ac1, T_ac1, st_ac1, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True).run()
+            fg_ac1 = json.load(open(os.path.join(d_ac1, "final_gate.json"), encoding="utf-8")) if os.path.isfile(os.path.join(d_ac1, "final_gate.json")) else {}
+            req_ac1 = json.load(open(os.path.join(d_ac1, sm.OWNER_REQUEST), encoding="utf-8")) if os.path.isfile(os.path.join(d_ac1, sm.OWNER_REQUEST)) else {}
+            rep_ac1 = open(os.path.join(d_ac1, "report.md"), encoding="utf-8").read() if os.path.isfile(os.path.join(d_ac1, "report.md")) else ""
+            decl_ac1 = _y16.safe_load(open(os.path.join(d_ac1, sm.DECLARED_FILE), encoding="utf-8")) if os.path.isfile(os.path.join(d_ac1, sm.DECLARED_FILE)) else {}
+            # (c) autonomous_closure=True under --signoff owner STILL pauses (never weakens owner governance)
+            d_ac2, T_ac2, st_ac2 = new_run(
+                "pr16_ac_owner", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="owner",
+            )
+            st_ac2.autonomous_closure = True
+            save_state(d_ac2, st_ac2)
+            m_ac2 = Machine(d_ac2, T_ac2, st_ac2, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True)
+            s_ac2_pre = m_ac2.run()  # pauses at SIGN first
+            fast_toy.sign(d_ac2, "owner", "approved")
+            s_ac2 = Machine(d_ac2, T_ac2, None, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True).run()
+            # (d) autonomous_closure=True refuses when a non-declarable HIGH harness finding exists
+            d_ac3, T_ac3, st_ac3 = new_run(
+                "pr16_ac_fatal", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="lead",
+            )
+            st_ac3.autonomous_closure = True
+            save_state(d_ac3, st_ac3)
+            m_ac3 = Machine(d_ac3, T_ac3, st_ac3, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True)
+            orig_hf3 = m_ac3.harness_findings
+            m_ac3.harness_findings = lambda: orig_hf3() + [{"kind": "calibration_poor_fit", "severity": "HIGH", "scope_declarable": False, "claim": "bad fit"}]
+            s_ac3 = m_ac3.run()
+            ok(
+                s_ac0 == "paused:awaiting_scope_signoff"
+                and s_ac1 == "completed_scope_declared"
+                and fg_ac1.get("rule_matched") == "autonomous_closure"
+                and req_ac1.get("pending") is False and req_ac1.get("closed_by") == "autonomous_closure"
+                and "declared scope, not accepted" in rep_ac1
+                and "not yet decided by the final gate" not in rep_ac1
+                and any(x.get("id") == "D-160" for x in (decl_ac1.get("declared") or []))
+                and s_ac2_pre == "paused:awaiting_signoff"
+                and s_ac2 == "paused:awaiting_scope_signoff"
+                and s_ac3 == "paused:awaiting_scope_signoff",
+                f"PR16_2 autonomous_closure closes lead cleanly ({s_ac1}), preserves default pause ({s_ac0}), "
+                f"owner pause ({s_ac2}), and fatal-finding refusal ({s_ac3})",
+            )
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"W10 guards: {type(e).__name__}: {e}")

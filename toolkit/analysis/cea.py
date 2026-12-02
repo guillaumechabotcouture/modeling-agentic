@@ -1199,6 +1199,14 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                         "bracket_lo": tp_r["bracket"][0] if tp_r.get("bracket") else None,
                         "bracket_hi": tp_r["bracket"][1] if tp_r.get("bracket") else None,
                     }
+                if "cost_saving" not in thr_vs_ref[s_aff]:
+                    tp_cs = threshold_price(_eval_vs_ref, s_aff, 0.0, lo, hi, grid)
+                    thr_vs_ref[s_aff]["cost_saving"] = {
+                        "status": tp_cs["status"],
+                        "value": tp_cs["value"],
+                        "bracket_lo": tp_cs["bracket"][0] if tp_cs.get("bracket") else None,
+                        "bracket_hi": tp_cs["bracket"][1] if tp_cs.get("bracket") else None,
+                    }
             # Head-to-head pairwise break-even prices among competing active strategies with distinct price slopes
             active_non_ref = [s for s in ce["strategies"] if s != ref]
             pair_thr: dict[str, dict] = {}
@@ -1335,18 +1343,58 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 "thresholds": surf_by_t,
             }
 
-        # Undiscounted budget impact per year by payer (§5.9)
+        # Undiscounted budget impact per year by payer (§5.9) + full per-strategy fiscal decomposition
         first_chosen = th_rec[str(thresholds[0]["id"])]["chosen"]
         payers_map = {str(k): str(v) for k, v in (ce.get("payers") or {}).items()}
         prices_cfg = A.spec.raw["options"].get("prices") or {}
-        bi_by_payer: dict[str, float] = {py: 0.0 for py in CEASPEC.PAYERS}
-        for s_tag, sign in ((first_chosen, 1.0), (ref, -1.0)):
+        p_payers = ("health_system",) if p == "health_system" else tuple(CEASPEC.PAYERS)
+
+        undisc_prog_py: dict[str, dict[str, float]] = {}
+        undisc_cons_py: dict[str, dict[str, float]] = {}
+        for s_tag in ce["strategies"]:
+            pg_py = {py: 0.0 for py in CEASPEC.PAYERS}
             for iid, raw_c in (prog0.get(s_tag) or {}).items():
-                bi_by_payer[payers_map.get(iid, "health_system")] += sign * float(raw_c) / horizon_len
+                pg_py[payers_map.get(iid, "health_system")] += float(raw_c)
+            cs_py = {py: 0.0 for py in CEASPEC.PAYERS}
             for cc in (ce.get("consequence_costs") or []):
                 n_ev = sum(float(v) for v in (evs0[s_tag].get(str(cc["outcome"])) or {}).values())
                 u_val = float(cc["value"]) * acosts._factor(cc, prices_cfg)
-                bi_by_payer[str(cc["payer"])] += sign * n_ev * u_val / horizon_len
+                cs_py[str(cc["payer"])] += n_ev * u_val
+            undisc_prog_py[s_tag] = pg_py
+            undisc_cons_py[s_tag] = cs_py
+
+        bi_by_payer: dict[str, float] = {
+            py: ((undisc_prog_py[first_chosen][py] + undisc_cons_py[first_chosen][py])
+                 - (undisc_prog_py[ref][py] + undisc_cons_py[ref][py])) / horizon_len
+            for py in CEASPEC.PAYERS
+        }
+        ref_prog_p = sum(undisc_prog_py[ref][py] for py in p_payers)
+        ref_cons_p = sum(undisc_cons_py[ref][py] for py in p_payers)
+        bi_by_strategy: dict[str, dict] = {}
+        for s_tag in ce["strategies"]:
+            gross_tot = sum(undisc_prog_py[s_tag][py] for py in p_payers)
+            cons_tot = sum(undisc_cons_py[s_tag][py] for py in p_payers)
+            gross_d = gross_tot - ref_prog_p
+            cons_d = cons_tot - ref_cons_p
+            net_tot = gross_d + cons_d
+            tot_by_py = {
+                py: float((undisc_prog_py[s_tag][py] + undisc_cons_py[s_tag][py])
+                          - (undisc_prog_py[ref][py] + undisc_cons_py[ref][py]))
+                for py in CEASPEC.PAYERS
+            }
+            bi_by_strategy[s_tag] = {
+                "gross_program_total": float(gross_tot),
+                "gross_program_annual": float(gross_tot / horizon_len),
+                "consequence_total": float(cons_tot),
+                "consequence_annual": float(cons_tot / horizon_len),
+                "gross_delta_vs_ref": float(gross_d),
+                "consequence_delta_vs_ref": float(cons_d),
+                "net_total_vs_ref": float(net_tot),
+                "net_annual_vs_ref": float(net_tot / horizon_len),
+                "discounted_net_total_vs_ref": float(ce_map[s_tag][0] - ce_map[ref][0]),
+                "total_by_payer": tot_by_py,
+                "annual_by_payer": {py: float(v / horizon_len) for py, v in tot_by_py.items()},
+            }
 
         p_block: dict = {
             "strategies": strat_rows,
@@ -1354,7 +1402,13 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             "thresholds": th_rec,
             "prices": prices_out,
             **({"price_surfaces": surfaces_out} if surfaces_out else {}),
-            "budget_impact": {"chosen": first_chosen, "reference": ref, "annual_by_payer": bi_by_payer},
+            "budget_impact": {
+                "chosen": first_chosen,
+                "reference": ref,
+                "horizon_years": float(horizon_len),
+                "annual_by_payer": bi_by_payer,
+                "by_strategy": bi_by_strategy,
+            },
         }
         if prob is not None:
             p_block["uncertainty"] = {
@@ -1399,6 +1453,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
     ) else None
     # Per-stratum CEA summary for multi-unit standalone CEA studies
     per_unit_sa: dict[str, dict] | None = None
+    per_unit_targeting: dict[str, dict[str, list[str]]] | None = None
     if CEASPEC.is_cea(A.spec.raw) and len(A.ids) > 1:
         hm_events = list((hm.get("events") or {}).keys())
         cc_outcomes = [str(cc["outcome"]) for cc in (ce.get("consequence_costs") or [])]
@@ -1424,16 +1479,28 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             tot_u = compose_perspective_totals(A.spec, [u_row], evs_u, prog_u, life_table=life_table)[first_p]
             ce_u = tot_u["strategies_ce"]
             inc_u = incremental_analysis(ce_u, ref, ref_health_loss=tot_u["ref_health_loss"])
-            chosen_u = {
-                str(t["id"]): nmb_choice(ce_u, float(t["lambda"] if "lambda" in t else t["usd_per_unit"]),
-                                         reference=ref, frontier=inc_u["frontier"])["chosen"]
-                for t in thresholds
-            }
+            chosen_u: dict[str, str] = {}
+            nmb_u: dict[str, dict[str, float]] = {}
+            for t in thresholds:
+                tid = str(t["id"])
+                lam_t = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                ch_u = nmb_choice(ce_u, lam_t, reference=ref, frontier=inc_u["frontier"])
+                chosen_u[tid] = ch_u["chosen"]
+                nmb_u[tid] = {s: float(v) for s, v in ch_u["nmb"].items()}
             per_unit_sa[u_id] = {
                 "frontier": inc_u["frontier"],
                 "strategies": {s: _strategy_record_with_status(r, s == ref) for s, r in inc_u["strategies"].items()},
                 "chosen_by_threshold": chosen_u,
+                "nmb_by_threshold": nmb_u,
             }
+        per_unit_targeting = {}
+        for t in thresholds:
+            tid = str(t["id"])
+            by_s: dict[str, list[str]] = {}
+            for u_id in A.ids:
+                cs = per_unit_sa[u_id]["chosen_by_threshold"][tid]
+                by_s.setdefault(cs, []).append(u_id)
+            per_unit_targeting[tid] = by_s
     # Declarative disaggregated outcome tables (all outcomes_reported, signed vs_reference, optional subgroups + PSA)
     rep0 = extract_reported_outcomes(A, out0)
     ot_by_strat: dict[str, dict[str, dict]] = {}
@@ -1494,6 +1561,8 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
     }
     if per_unit_sa is not None:
         res_doc["per_unit"] = per_unit_sa
+    if per_unit_targeting is not None:
+        res_doc["per_unit_targeting"] = per_unit_targeting
     if addon is not None:
         res_doc["plan"] = addon
     return res_doc
@@ -1600,11 +1669,32 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
                         f"{sf_p}.share_optimal_pct.{strat}", "%",
                     ))
 
+        bi_doc = pdoc.get("budget_impact") or {}
+        bi_ref = str(bi_doc.get("reference") or ce["reference"])
+        for s_bi in (bi_doc.get("by_strategy") or {}):
+            if s_bi == bi_ref:
+                continue
+            sc_bi = _cid(s_bi)
+            bf_bi = f"data.perspectives.{p}.budget_impact.by_strategy.{s_bi}"
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.gross_total", "currency", art_rel, f"{bf_bi}.gross_program_total", cur_unit))
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.gross_delta", "currency", art_rel, f"{bf_bi}.gross_delta_vs_ref", cur_unit))
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.consequence_delta", "currency", art_rel, f"{bf_bi}.consequence_delta_vs_ref", cur_unit))
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.net_total", "currency", art_rel, f"{bf_bi}.net_total_vs_ref", cur_unit))
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.net_annual", "currency", art_rel, f"{bf_bi}.net_annual_vs_ref", cur_unit))
+            _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.discounted_net_total", "currency", art_rel, f"{bf_bi}.discounted_net_total_vs_ref", cur_unit))
+
     for uid, udoc in (cea_data.get("per_unit") or {}).items():
         uc = _cid(uid)
         for tid in (udoc.get("chosen_by_threshold") or {}):
             tc = _cid(tid)
             _add(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
+        for tid, smap in (udoc.get("nmb_by_threshold") or {}).items():
+            tc = _cid(tid)
+            for s_u in (smap or {}):
+                _add(_c(
+                    f"cea.unit.{uc}.{tc}.{_cid(s_u)}.nmb", "currency", art_rel,
+                    f"data.per_unit.{uid}.nmb_by_threshold.{tid}.{s_u}", cur_unit,
+                ))
 
     for tid in cea_data.get("perspectives_agree") or {}:
         tc = _cid(tid)
@@ -1728,7 +1818,7 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                     else:
                         L.append(f"| {pid} | {tgt_s} | {tid} | [CLAIM:cea.{pc}.{prc}.{tc}.status] | — | — |")
                 vs_ref_map = prdoc.get("threshold_vs_ref") or {}
-                if len(vs_ref_map) >= 2:
+                if vs_ref_map:
                     for s_aff, s_by_t in vs_ref_map.items():
                         sc_a = _cid(s_aff)
                         for tid, tr_r in (s_by_t or {}).items():
@@ -1765,6 +1855,22 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                         for s in (td.get("share_optimal_pct") or {})
                     )
                     L.append(f"| {xy_lbl} | {tid} | {shares_txt} | [CLAIM:cea.{pc}.surface.{sfc}.{tc}.n_switches] |")
+        bi_doc = pdoc.get("budget_impact") or {}
+        bi_ref = str(bi_doc.get("reference") or hl_ref)
+        bi_strats = [s for s in (bi_doc.get("by_strategy") or {}) if s != bi_ref]
+        if bi_strats:
+            L += ["", "#### Fiscal budget impact vs reference (undiscounted over horizon)", "",
+                  "| Strategy | Gross programme Δ | Consequence cost Δ | Net total Δ (horizon) | Net annual Δ | Discounted net Δ |",
+                  "|---|---:|---:|---:|---:|---:|"]
+            for s_bi in bi_strats:
+                sc_bi = _cid(s_bi)
+                L.append(
+                    f"| {s_bi} | [CLAIM:cea.{pc}.budget_impact.{sc_bi}.gross_delta] | "
+                    f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.consequence_delta] | "
+                    f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.net_total] | "
+                    f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.net_annual] | "
+                    f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.discounted_net_total] |"
+                )
     if cea_data.get("per_unit"):
         th_ids_u = [str(t["id"]) for t in (spec.raw if hasattr(spec, "raw") else spec)["cost_effectiveness"]["thresholds"]]
         L += ["", "### Per-stratum optimal strategy", "",
@@ -2738,6 +2844,75 @@ def _self_test() -> int:
            and not gf_p4,
            f"CE18 conditional active ranking flips despite NO_CHANGE, threshold_vs_ref/pairwise, outcome_tables+claims pass 0 findings "
            f"(dt_ch={dt_doc['decision_changes']}, act_ch={dt_doc['active_ranking_changes']}, gf={gf_p4})")
+
+    # CE19 (PR 16): full per-strategy fiscal budget impact even when reference wins, cost_saving (lambda=0)
+    # threshold on single-active-arm spec, per-stratum NMB + targeting summary, and deliverables.yaml audit.
+    with tempfile.TemporaryDirectory() as d_p16:
+        from toolkit.spec import deliverables as DELIV
+        raw_p16 = CEASPEC.toy_cea_spec(d_p16, standalone=True)
+        with open(os.path.join(d_p16, "units.csv"), "w", encoding="utf-8") as f:
+            f.write("id,pop,x\nstratum_lo,10000,0.0\nstratum_hi,10000,1.0\n")
+        # Keep only reference + 1 active arm ("pkg_b") at high price so reference wins at base price,
+        # while cost_saving (lambda=0) threshold still solves on single-active-arm spec.
+        raw_p16["options"]["packages"] = {"none": [], "pkg_b": ["b"]}
+        raw_p16["cost_effectiveness"]["strategies"] = ["none", "pkg_b"]
+        b_items = [it for it in raw_p16["options"]["cost_items"] if it["component"] == "b"]
+        b_iid = str(b_items[0]["id"])
+        b_items[0]["value"] = 500.0
+        raw_p16["options"]["cost_items"] = b_items
+        raw_p16["cost_effectiveness"]["payers"] = {b_iid: "health_system"}
+        raw_p16["cost_effectiveness"]["thresholds"] = [{"id": "low_wtp", "usd_per_unit": 20.0, "source": "test"}]
+        raw_p16["cost_effectiveness"]["prices"] = [{
+            "id": "p_b", "cost_item": b_iid, "strategy": "pkg_b", "role": "negotiated",
+            "range": [0.0, 500.0], "grid": [0.0, 50.0, 200.0, 500.0],
+        }]
+        raw_p16["uncertainty"] = {
+            "draws": 6, "seed": 29,
+            "sources": [{"kind": "engine_parameters"}, {"kind": "health_weights"}],
+            "excluded": [
+                {"kind": "calibration", "reason": "toy pr16 test"},
+                {"kind": "costs", "reason": "fixed prices"},
+                {"kind": "emulator", "reason": "direct evaluation"},
+                {"parameter": "synergy", "reason": "toy pr16 test"},
+            ],
+        }
+        with open(os.path.join(d_p16, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(raw_p16, f, sort_keys=False)
+        deliv_p16 = {
+            "deliverables": [
+                {"id": "d_arm", "kind": "standalone_arm", "description": "Package B vs none", "spec_ref": "options.packages.pkg_b"},
+                {"id": "d_bi", "kind": "budget_impact", "description": "Fiscal budget impact", "spec_ref": "cost_effectiveness"},
+                {"id": "d_cs", "kind": "cost_saving_price", "description": "Cost-saving price for B", "spec_ref": "cost_effectiveness.prices[id=p_b]"},
+                {"id": "d_sub", "kind": "subgroup_targeting", "description": "Per-stratum NMB targeting", "spec_ref": "options.packages.pkg_b"},
+            ]
+        }
+        with open(os.path.join(d_p16, "deliverables.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(deliv_p16, f, sort_keys=False)
+        r_p16 = ARUN.run(d_p16, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+        gf_p16 = [f for f in CT.gate_findings(d_p16) if f.get("kind") != "analysis_contract_unsigned"]
+        cea_16 = r_p16["cost_effectiveness"]
+        hs_16 = cea_16["perspectives"]["health_system"]
+        bi_16 = hs_16["budget_impact"]
+        cs_16 = hs_16["prices"]["p_b"]["threshold_vs_ref"]["pkg_b"].get("cost_saving") or {}
+        md_16 = open(os.path.join(d_p16, "results.md"), encoding="utf-8").read()
+        aud_16 = DELIV.audit_deliverables(d_p16, write=True)
+        ok(
+            bi_16["chosen"] == "none"
+            and bi_16["by_strategy"]["pkg_b"]["gross_program_total"] > 0.0
+            and bi_16["by_strategy"]["pkg_b"]["net_total_vs_ref"] != 0.0
+            and bi_16["horizon_years"] > 0.0
+            and cs_16.get("status") in ("threshold", "above_range", "below_range", "multiple_thresholds")
+            and "#### Fiscal budget impact vs reference" in md_16
+            and "cost_saving" in md_16
+            and "per_unit_targeting" in cea_16
+            and all("nmb_by_threshold" in u for u in (cea_16.get("per_unit") or {}).values())
+            and aud_16["status"] == "complete"
+            and aud_16["counts"]["delivered"] == 4
+            and not gf_p16,
+            f"CE19 per-strategy fiscal BI (even when ref wins), 1-arm cost_saving price, per_unit_targeting+NMB, "
+            f"deliverables audit complete & 0 contract findings (bi_chosen={bi_16['chosen']}, cs={cs_16.get('status')}, "
+            f"aud={aud_16['counts']}, gf={gf_p16})",
+        )
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

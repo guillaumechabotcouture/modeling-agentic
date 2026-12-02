@@ -209,6 +209,12 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
   `per_group_parameters: [s0]` for `age_groups_contact_matrix`) rather than plugging raw survey proportions into fixed `s0`.
 
 4. Deliverables, Cost-Effectiveness & Fiscal Completeness
+- Write `deliverables.yaml` alongside `decision_spec.yaml` with top-level key `deliverables: [...]` enumerating every
+  distinct policy deliverable requested in the question (`id`, `kind` in `comparator | standalone_arm | perspective |
+  horizon | budget_impact | threshold_price | cost_saving_price | price_surface | subgroup_targeting | sensitivity |
+  calibration_target | other`, `description`, and either `spec_ref` — a dotted path inside `decision_spec.yaml` such as
+  `options.packages.<arm>` or `cost_effectiveness.prices[id=<pid>]` — or an explicit `declined_reason`). `mcp__spec__validate`
+  validates every `spec_ref` deterministically, and the harness audits delivery against `analysis/` outputs after `ANALYZE`.
 - Set `deliverable.plan: expected_value` for objectives stated in expectation; set `constraints.envelope_exact: true`
   for fixed already-held supply that must be fully allocated (fixed unit costs, `costs` excluded from uncertainty).
 - Whenever the question asks for cost-effectiveness, ICERs, WTP thresholds, DALYs/QALYs, budget impact, or threshold
@@ -440,6 +446,7 @@ Check every item:
 3. No additive hack terms exist merely to move an output (e.g. an `epsilon * p` pattern).
 4. Each parameter's declared source and range matches the signed request and dossier.
 5. Structural assumptions and limitations are stated honestly on `<snapshot_dir>/card.yaml` and `<snapshot_dir>/ENGINE_NOTES.md`.
+6. Multi-year dynamics account for competing/background mortality and horizon window scaling (using `horizon.window` duration `t1 - t0` rather than assuming `t0 == 0` or ignoring background exit rates), with finite numerical guards across extreme parameter corners.
 Write `critique_engine.yaml` with keys: `reviewer: critique-engine`, `round: <round from user message>`,
 `verdict: PASS | REVISE`, and `blockers: [...]` (ids `E-NNN`, each with `id`, `severity` in
 HIGH|MEDIUM|LOW, `category`, `target_stage: ENGINE`, `claim`, `evidence`, `fix_requires`, `resolved: bool`).
@@ -456,7 +463,7 @@ Output: `critique_engine.yaml` and {out} = {{"ok": true}}.""",
 Task: adversarial critique review. Follow the literal reviewer id, output filename, blocker id prefix,
 round number, prior round number, visual inspection brief, and any repair feedback given in the user
 message. Review the computed facts: the analysis artifacts in analysis/ (manifest.json,
-figure_manifest.json if present, cross_check.yaml if present, and the *.yaml artifacts manifest
+deliverables_audit.json if present, figure_manifest.json if present, cross_check.yaml if present, and the *.yaml artifacts manifest
 lists), results.md, uncertainty_report.yaml, the deliverable file the spec names, engine_choice.json,
 decision_spec.yaml, impact_ledger.jsonl and the draft (manuscript.md) if it exists. Conduct a single
 thorough adversarial audit covering:
@@ -471,12 +478,14 @@ first_seen_round, claim, evidence, fix_requires (when the fix needs the signed d
 with "Owner amendment:": the owner decides it, no task can), resolved (true/false), and done_when (required for
 HIGH and MEDIUM). Use only those values: the gate refuses any other. Quote any YAML scalar containing `: `
 (colon-space) or use a folded block scalar (`>-`) so the file parses cleanly.
-Severity calibration: raise HIGH (or structural_mismatch.detected: true) for genuine undeclared scientific,
-numerical, sign/unit, or accounting defects, code-vs-claim contradictions, or unacknowledged biases that invalidate
-the analysis. When a modeling scope limitation or evidence gap is ALREADY explicitly declared and signed in
-decision_spec.yaml (`principle_departures`, `engine_departures`) or `evidence/dossier_draft.json`, record it as
-MEDIUM (with done_when checking transparent disclosure in manuscript.md Limitations) rather than a HIGH
-"Owner amendment:" blocker unless the analysis hides or misrepresents that limitation.
+Severity calibration: raise HIGH (or structural_mismatch.detected: true) ONLY for genuine falsifying scientific,
+numerical, sign/unit, or accounting defects, code-vs-claim contradictions, omitted computable brief deliverables
+flagged `[MISSING]` in `analysis/deliverables_audit.json`, or unacknowledged biases that invalidate the analysis.
+When a modeling scope limitation, external-data gap, or non-computable caveat is ALREADY explicitly declared and
+signed in decision_spec.yaml (`principle_departures`, `engine_departures`), `deliverables.yaml` (`declined_reason`),
+or `evidence/dossier_draft.json` — or cannot be resolved from available empirical inputs — record it as MEDIUM (with
+done_when checking transparent disclosure in manuscript.md Limitations) rather than a HIGH "Owner amendment:" blocker
+unless the analysis hides or misrepresents that limitation.
 A blocker with resolved: true also needs resolved_in_round: <current round> and resolved_evidence: "<where
 the fix is, file and section>"; keep its done_when (the harness re-runs the test and reopens the
 finding if it fails). From round 2, carried_forward has one mapping per blocker of the previous
@@ -513,15 +522,17 @@ Output: {out} = {{"ok": true, "changed": "<one line>"}}.""",
 
 Task: write manuscript.md in the mode specified in the user message (and fix any open report findings
 listed there). Read results.md and the analysis artifacts in analysis/
-(manifest.json lists them; include cross_check.yaml if present to discuss multi-model structural agreement or divergence),
+(manifest.json lists them; include deliverables_audit.json if present and cross_check.yaml if present to discuss multi-model structural agreement or divergence),
 engine_choice.json, decision_spec.yaml, evidence_dossier.yaml, evidence/acquired_manifest.json, data_forensics.json
-(if present), data/README.md, and scope_declaration.yaml / scope_signoff_request.json if present. Write a complete,
+(if present), data/README.md, and declared_findings.yaml / scope_declaration.yaml / scope_signoff_request.json if present. Write a complete,
 decision-ready technical report covering: executive summary & policy recommendation, empirical data forensics & source
 reconciliation (explicitly diagnosing any truncation, missingness, overdispersion, join mismatches, contradictions, or
 adjustments documented in data_forensics.json, data/README.md, and evidence_dossier.yaml), model structure & mechanisms,
-quantitative results (including budget-impact schedules, threshold/cost-saving prices, price surfaces, and standalone
-component contrasts alongside combined packages whenever computed) & uncertainty/sensitivity drivers, explicit
-limitations & scope declarations, and verified bibliography citations. Cite the primary empirical datasets and
+quantitative results (explicitly reporting every `[DELIVERED]` item from the brief deliverables checklist — including
+per-strategy fiscal budget-impact schedules, threshold and cost-saving prices, price surfaces, per-stratum targeting
+rules, and standalone component contrasts alongside combined packages whenever computed) & uncertainty/sensitivity drivers,
+explicit limitations & scope declarations (accounting for every `[DECLINED]` or `[MISSING]` deliverable and every
+declared finding), and verified bibliography citations. Cite the primary empirical datasets and
 published studies from evidence_dossier.yaml and evidence/acquired_manifest.json explicitly in prose (author, year,
 and DOI/PMID/URL where recorded) so every cited evidence stream is traceable. Write every model-computed number as a
 reference [CLAIM:<id>] to models/claims_ledger.yaml (the ids are listed there): the harness substitutes the value.
@@ -538,8 +549,8 @@ draft and edit or amend from it. Mode `owner_draft`: present the complete, verif
 with its required remedy. Output: manuscript.md and {out} = {{"ok": true}}.""",
 }
 OWNS = {"acquire": (),
-        "draft_spec": ("decision_spec.yaml", "analysis_settings.yaml", "data/derive/", "data/derivations.yaml",
-                       "data/README.md"), "pick_engine": (), "plan_fixes": (),
+        "draft_spec": ("decision_spec.yaml", "deliverables.yaml", "analysis_settings.yaml", "data/derive/",
+                       "data/derivations.yaml", "data/README.md"), "pick_engine": (), "plan_fixes": (),
         "critique": (), "critique_engine": ("critique_engine.yaml",),
         "fix": FIX_EDITABLE, "write": ("manuscript.md",),
         # v2 autonomy 1B-ii: the dossier the spec names (draft_evidence(rel=...)); this is the default name
@@ -1714,6 +1725,17 @@ def _format_visual_critique_brief(run_dir: str) -> str:
     return "\n".join(lines)
 
 
+def _format_deliverables_brief_note(run_dir: str) -> str:
+    """Compact dynamic checklist from `analysis/deliverables_audit.json` injected into user messages
+    (never into static system prompts) for `critique-domain` and `write`."""
+    try:
+        from toolkit.spec import deliverables as DELIV
+        brief = DELIV.format_deliverables_brief(run_dir)
+    except Exception:  # noqa: BLE001 -- advisory checklist never blocks session startup
+        return ""
+    return f"\n\n{brief}" if brief else ""
+
+
 class SdkTasks:
     """Each call's dollar cap is the allowance the machine sets just before it (set_allowance: the
     run's remaining budget less the write-up reserve, at most the task cap). Spend is charged
@@ -2323,7 +2345,7 @@ class SdkTasks:
             PROMPTS["critique_engine"].format(out_in=inp, out=OUT),
             msg,
             OWNS["critique_engine"],
-            enforcement.MODEL_FAST,
+            enforcement.MODEL_DEEP,
             mcp_servers={"critique": csrv},
             extra_tools=list(CRITIQUE_MCP_TOOLS),
             force_no_cloud=True,
@@ -2351,6 +2373,7 @@ class SdkTasks:
         )
         if reviewer == "critique-domain":
             msg += _format_visual_critique_brief(run_dir)
+            msg += _format_deliverables_brief_note(run_dir)
         msg += fb
         csrv = _make_critique_mcp_server(self.run_dir, reviewer, round_n)
         return self._session(
@@ -2403,7 +2426,7 @@ class SdkTasks:
                    + "\n- ".join(f"{f.get('id')}: {f.get('claim')}" + (f" Required: {f['fix_requires']}"
                                                                          if f.get("fix_requires") else "")
                                   for f in findings))
-        msg = f"Write manuscript.md in mode `{mode}`.{fb}"
+        msg = f"Write manuscript.md in mode `{mode}`." + _format_deliverables_brief_note(run_dir) + fb
         return self._session("write", PROMPTS["write"].format(out=OUT), msg, OWNS["write"])
 
 
@@ -3345,7 +3368,7 @@ def _self_test() -> int:
                and am_hook["model"] == enforcement.MODEL_DEEP and am_hook["mcp__amend__dry_run"] is False
                and am_hook["mcp__evidence__check"] is True
                and cr_hook["model"] == enforcement.MODEL_DEEP and cr_hook["mcp__critique__validate"] is False
-               and ce_hook["model"] == enforcement.MODEL_FAST and ce_hook["mcp__critique__validate"] is False
+               and ce_hook["model"] == enforcement.MODEL_DEEP and ce_hook["mcp__critique__validate"] is False
                and fx_hook["model"] == enforcement.MODEL_FAST and fx_hook["mcp__critique__validate"] is True
                and SdkTasks.enable_spec_review is False and SdkTasks.enable_research_threads is False
                and SdkTasks.critics == ("critique-domain",) and SdkTasks.enable_deterministic_triage is True
@@ -3405,7 +3428,7 @@ def _self_test() -> int:
             seen_sp.clear()
             t_cs.critique_engine(cs_d, 1, None)
             t_cs.critique_engine(cs_d, 2, ["err"])
-            ce_pairs = seen_sp[enforcement.MODEL_FAST]
+            ce_pairs = seen_sp[enforcement.MODEL_DEEP]
             ce_same = len(ce_pairs) == 2 and ce_pairs[0][0] == ce_pairs[1][0] and "err" in ce_pairs[1][1]
             # build_engine across different engine_ids
             seen_sp.clear()
@@ -3495,6 +3518,50 @@ def _self_test() -> int:
                and ut.get("duration_api_ms") == 3150
                and ut.get("cache_read_share", 0) > 0.2,
                f"S_CACHE_USAGE budget_ledger persists per-session usage, turns, latency, and usage_totals ({ut})")
+
+        # S_PR16_POLICY_CONTRACT: deliverables.yaml owned by draft_spec, critique_engine runs on MODEL_DEEP,
+        # and write/critique-domain inject deliverables brief into user prompt while keeping system_prompt static.
+        with tempfile.TemporaryDirectory() as p16_d:
+            os.makedirs(os.path.join(p16_d, "analysis"), exist_ok=True)
+            _sio().write_nofollow(
+                p16_d,
+                "analysis/deliverables_audit.json",
+                json.dumps({
+                    "schema": "deliverables_audit/1",
+                    "status": "complete",
+                    "counts": {"delivered": 1, "missing": 0, "declined": 0},
+                    "items": [{"id": "d_bi", "kind": "budget_impact", "description": "5yr BI",
+                               "status": "delivered", "claims": ["cea.health_system.budget_impact.arm_a.net_total"]}],
+                }).encode("utf-8"),
+                atomic=True,
+            )
+            seen_p16: list[tuple[str, str, str, str]] = []
+
+            async def p16_query(prompt=None, options=None):
+                seen_p16.append((
+                    str(getattr(options, "model", "")),
+                    str(getattr(options, "system_prompt", "")),
+                    str(prompt or ""),
+                    "",
+                ))
+                _sio().write_nofollow(p16_d, OUT, json.dumps({"ok": True}).encode("utf-8"), atomic=True)
+                yield NS(subtype="init", data={"session_id": f"p16_{len(seen_p16)}"})
+                yield NS(total_cost_usd=0.05, session_id=f"p16_{len(seen_p16)}", is_error=False)
+
+            t_p16 = SdkTasks(p16_d, query_fn=p16_query)
+            t_p16.set_allowance(2.0)
+            t_p16.critique_engine(p16_d, 1)
+            t_p16.critique(p16_d, "critique-domain", 1)
+            t_p16.write(p16_d, "declared")
+            ok(
+                "deliverables.yaml" in OWNS["draft_spec"]
+                and PathPolicy.write_allowed("deliverables.yaml", p16_d, OWNS["draft_spec"], kind="draft_spec") is None
+                and seen_p16[0][0] == enforcement.MODEL_DEEP
+                and "Brief deliverables contract" in seen_p16[1][2] and "Brief deliverables contract" not in seen_p16[1][1]
+                and "Brief deliverables contract" in seen_p16[2][2] and "Brief deliverables contract" not in seen_p16[2][1],
+                f"S_PR16_POLICY_CONTRACT deliverables owned, critique_engine=MODEL_DEEP, user-msg brief keeps system_prompt static "
+                f"(models={[x[0] for x in seen_p16]})",
+            )
     except Exception as e:  # noqa: BLE001
         ok(False, f"S_ACQ_* self-tests: {type(e).__name__}: {e}")
     if fails:
