@@ -761,6 +761,16 @@ def _self_test() -> int:
             yaml.safe_dump(raw_bad, open(sp_bad, "w"))
             errs_bad = _SC.validate(_SC.load(sp_bad))
             has_win_err = any("nonexistent_window" in e for e in errs_bad)
+            # Engine-declared custom windows (e.g. engine.build.request.outputs.windows) are allowed
+            raw_cust = dict(raw)
+            raw_cust["engine"] = dict(raw["engine"], build={"request": {"outputs": {"windows": {"custom_10y": [metric_nm]}}}})
+            raw_cust["analysis"] = dict(raw["analysis"], diagnostics={
+                "c10": {"window": "custom_10y", "metric": metric_nm, "summary": ["median"]},
+            })
+            sp_cust = os.path.join(d, "decision_spec_cust.yaml")
+            yaml.safe_dump(raw_cust, open(sp_cust, "w"))
+            errs_cust = _SC._validate_analysis(_SC.load(sp_cust), spec0.engine().describe(), {}, set(), {})
+            cust_ok = not any("custom_10y" in e for e in errs_cust)
             cal_span = diagnostic_windows(spec1).get("cal")
             dec_span = diagnostic_windows(spec1).get("decision")
             ok(w0 == {} and (m0.horizon.windows or {}) == {}
@@ -768,9 +778,10 @@ def _self_test() -> int:
                and w1.get("cal") == cal_span and w1.get("decision") == dec_span
                and list(m1.horizon.windows.get("cal") or []) == cal_span
                and list(m1.horizon.windows.get("decision") or []) == dec_span
-               and has_win_err,
+               and has_win_err and cust_ok,
                f"BA-DW1 diagnostic windows stay empty when unused, populate cal/decision on DirectModel when declared, "
-               f"and schema rejects unknown window names (w0={w0}, w1={w1}, hw={m1.horizon.windows}, errs_bad={errs_bad[:2]})")
+               f"allow engine-declared custom windows, and reject unknown window names (w0={w0}, w1={w1}, "
+               f"errs_bad={errs_bad[:2]}, errs_cust={errs_cust[:2]})")
     case("BA-DW1", ba_dw1)
     if fails:
         print(f"FAILED: {len(fails)} self-test case(s)")
