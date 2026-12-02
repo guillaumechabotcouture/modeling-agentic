@@ -598,11 +598,15 @@ class DirectModel:
                                   if P in self.pops} for o, mp in self.bw["metrics"].items()}
                     row["burden_group"] = {k: bg}          # S2-5c: per population group; the total needs every one
                     row["burden"] = {k: {o: sum(g.values()) for o, g in bg.items() if set(g) == set(self.pops)}}
-                if k == self.comp:
-                    for n, d in self.diagnostics.items():
-                        # 1C-b 2d-ii: a declared diagnostic the engine does not report fails closed (was NaN)
-                        row["diag"][n] = _metric({"windows": r.windows}, d.get("window", CAL_WINDOW), d["metric"],
-                                                 f"diagnostic {n!r}, unit {i}")
+                if self.diagnostics:
+                    dp = {
+                        n: _metric({"windows": r.windows}, d.get("window", CAL_WINDOW), d["metric"],
+                                   f"diagnostic {n!r}, unit {i}, package {k}")
+                        for n, d in self.diagnostics.items()
+                    }
+                    row.setdefault("diag_by_pkg", {})[k] = dp
+                    if k == self.comp:
+                        row["diag"] = dict(dp)
             if self.yll:
                 BV.finish_parts(row, self.yll, BV.window_weights(self.spec, self.yll, _yll_value(self.spec, theta)))
             out[i] = row

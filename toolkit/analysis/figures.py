@@ -657,7 +657,7 @@ def fig_data_coverage(R, t):
         a3.barh([v - 0.18 for v in ys], [x["ignored"] for x in inputs], height=0.34, color=t["cat"][1],
                 label="ignored (with a reason)")
         a3.set_yticks(list(ys))
-        a3.set_yticklabels([textwrap.shorten(os.path.basename(x["input"]), 42, placeholder="…") for x in inputs],
+        a3.set_yticklabels([_clip(os.path.basename(x["input"]), 42) for x in inputs],
                            fontsize=7)
         FS.set_axis_format(a3, "x", "count")
         a3.legend(loc="lower right", fontsize=7)
@@ -698,8 +698,9 @@ def fig_unit_attributes(R, t):
     ncol = 3
     nrow = math.ceil(len(panels) / ncol)
     ph = 0.17 * len(regs) + 0.7
-    fig = _fig(t, 8.2, ph * nrow + 0.8)
-    gs = fig.add_gridspec(nrow, ncol, left=0.1, right=0.99, top=_top(fig, 0.7), bottom=0.04, hspace=0.6, wspace=0.12)
+    fig = _fig(t, 8.2, ph * nrow + 0.9)
+    gs = fig.add_gridspec(nrow, ncol, left=0.1, right=0.98, top=_top(fig, 0.7),
+                          bottom=max(0.08, 0.48 / fig.get_figheight()), hspace=0.65, wspace=0.14)
     rows, outside = [], 0
     for n, (kind, name, cols, split) in enumerate(panels):
         ax = fig.add_subplot(gs[n // ncol, n % ncol])
@@ -735,7 +736,7 @@ def fig_unit_attributes(R, t):
             ax.set_yticklabels(regs[::-1] if n % ncol == 0 else [], fontsize=6.5)
             _x_format(ax, [r["value"] for r in rows if r.get("attribute") == name and r.get("value") is not None])
         ax.tick_params(labelsize=6.5)
-        ax.set_title(textwrap.shorten(name, 34, placeholder="…"), fontsize=8, loc="left", color=t["ink"])
+        ax.set_title(_clip(name, 34), fontsize=8, loc="left", color=t["ink"])
     vals_bound = [a for a in _bound_attributes(R) if a["kind"] == "value"]
     title = (f"{len(attrs)} unit attributes across {len(R.ids)} {R.labels.unit_title()}; {outside} outside the "
              f"engine's valid ranges")
@@ -905,7 +906,7 @@ def fig_design_coverage(R, t):
         ax.set_ylim(-0.6, 1.6)
         _x_format(ax, [v for v in dv + uv if v is not None])
         ax.tick_params(labelsize=6.5)
-        ax.set_title(textwrap.shorten(name, 34, placeholder="…"), fontsize=8, loc="left", color=t["ink"])
+        ax.set_title(_clip(name, 34), fontsize=8, loc="left", color=t["ink"])
         dv_ok = [v for v in dv if v is not None]
         uv_ok = [v for v in uv if v is not None]
         out = [v for v in uv_ok if dv_ok and not (min(dv_ok) <= v <= max(dv_ok))]
@@ -2308,12 +2309,85 @@ def _cea_art(R):
     return doc, first_p, doc["perspectives"][first_p]
 
 
-def _cea_fig(t, w, h, *, left: float = 0.12):
+def _cea_fig(t, w, h, *, left: float = 0.12, right: float = 0.96, bottom: float | None = None):
     fig = _fig(t, w, h)
     fh = fig.get_figheight()
-    ax = fig.add_axes([left, 0.55 / fh, 0.96 - left, _top(fig, 0.62) - 0.55 / fh])
+    bot = (0.58 / fh) if bottom is None else bottom
+    ax = fig.add_axes([left, bot, max(0.25, right - left), max(0.25, _top(fig, 0.62) - bot)])
     FS.style(ax, t, grid="both")
     return fig, ax
+
+
+def _cea_health_unit(R) -> str:
+    hm = ((R.spec.get("cost_effectiveness") or {}).get("health_measure") or {}) if isinstance(R.spec, dict) else {}
+    if not hm:
+        doc_ce = R.opt("cost_effectiveness") or {}
+        if isinstance(doc_ce, dict):
+            hm = doc_ce.get("health_measure") or {}
+    kind = str(hm.get("kind") or "").strip().lower()
+    if kind in ("qaly", "qalys"):
+        return "QALYs"
+    if kind in ("daly", "dalys"):
+        return "DALYs"
+    return "health units"
+
+
+def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t, *, include_origin: bool = False) -> None:
+    """Place scatter annotations inside padded axis limits without right-edge clipping or overlaps."""
+    pts_ok = [(str(lb), float(x), float(y)) for lb, x, y in pts if _finite(x) and _finite(y)]
+    if not pts_ok:
+        return
+    xs = [p[1] for p in pts_ok] + ([0.0] if include_origin else [])
+    ys = [p[2] for p in pts_ok] + ([0.0] if include_origin else [])
+    x_lo, x_hi = min(xs), max(xs)
+    y_lo, y_hi = min(ys), max(ys)
+    x_span = (x_hi - x_lo) if x_hi > x_lo else max(abs(x_hi), 1.0)
+    y_span = (y_hi - y_lo) if y_hi > y_lo else max(abs(y_hi), 1.0)
+    ax.set_xlim(x_lo - 0.10 * x_span, x_hi + 0.24 * x_span)
+    ax.set_ylim(y_lo - 0.14 * y_span, y_hi + 0.16 * y_span)
+    cur_x0, cur_x1 = ax.get_xlim()
+    cur_y0, cur_y1 = ax.get_ylim()
+    rx = max(cur_x1 - cur_x0, 1e-12)
+    ry = max(cur_y1 - cur_y0, 1e-12)
+    # Group coincident coordinates into one combined annotation so stacked strategies never collide
+    grouped: list[tuple[list[str], float, float]] = []
+    for label, x, y in sorted(pts_ok, key=lambda item: (item[2], item[1], item[0])):
+        hit = None
+        for idx_g, (_lbs, gx, gy) in enumerate(grouped):
+            if abs(x - gx) <= 1e-6 * x_span and abs(y - gy) <= 1e-6 * y_span:
+                hit = idx_g
+                break
+        if hit is not None:
+            grouped[hit][0].append(label)
+        else:
+            grouped.append(([label], x, y))
+    placed: list[tuple[float, float]] = []
+    for labels_g, x, y in grouped:
+        text_lbl = _clip(", ".join(labels_g), 36) if len(labels_g) > 1 else _clip(labels_g[0], 32)
+        nx = (x - cur_x0) / rx
+        ny = (y - cur_y0) / ry
+        flip_left = nx > 0.72
+        dx = -6 if flip_left else 6
+        ha = "right" if flip_left else "left"
+        dy = 4
+        # Deterministic vertical repulsion against previously placed nearby labels
+        for _ in range(12):
+            ny_eff = ny + (dy / 220.0)
+            if not any(abs(nx - px) < 0.24 and abs(ny_eff - py) < 0.065 for px, py in placed):
+                break
+            dy = (-dy - 6) if dy > 0 else (-dy + 8)
+        placed.append((nx, ny + (dy / 220.0)))
+        ax.annotate(
+            text_lbl,
+            (x, y),
+            textcoords="offset points",
+            xytext=(dx, dy),
+            ha=ha,
+            va="center",
+            fontsize=7.5,
+            color=t["ink"],
+            clip_on=True,
+        )
 
 
 def _cea_frontier(R, t):
@@ -2322,24 +2396,24 @@ def _cea_frontier(R, t):
     fr = list(pdoc.get("frontier") or [])
     if len(st) < 2:
         raise Missing("cost_effectiveness artifact has fewer than 2 strategies")
-    fig, ax = _cea_fig(t, 6.8, 4.4)
+    hunit = _cea_health_unit(R)
+    fig, ax = _cea_fig(t, 7.2, 4.6, left=0.14)
     xs = [float(st[s]["health"]) for s in st]
     ys = [float(st[s]["cost"]) for s in st]
     ax.scatter(xs, ys, color=t["muted"], s=45, zorder=3)
     if fr:
         ax.plot([float(st[s]["health"]) for s in fr], [float(st[s]["cost"]) for s in fr],
                 color=t["cat"][0], lw=2.0, marker="o", ms=7, zorder=4, label="Frontier")
-    for s, r in st.items():
-        ax.annotate(s, (float(r["health"]), float(r["cost"])), textcoords="offset points", xytext=(5, 4),
-                    fontsize=8, color=t["ink"])
-    ax.set_xlabel("Incremental health gained vs reference")
+    _place_scatter_labels(ax, [(s, float(r["health"]), float(r["cost"])) for s, r in st.items()], t)
+    ax.set_xlabel(f"Incremental health gained vs reference ({hunit})")
     ax.set_ylabel("Discounted cost")
     FS.set_axis_format(ax, "x")
     FS.set_axis_format(ax, "y", "money")
-    ax.legend(frameon=False, fontsize=8)
+    if fr:
+        ax.legend(frameon=True, framealpha=0.85, edgecolor="none", fontsize=8, loc="best")
     rows = [{"strategy": s, "cost": r["cost"], "health": r["health"], "status": r["status"], "icer": r.get("icer")}
             for s, r in st.items()]
-    return fig, f"Cost-effectiveness frontier ({p})", f"Discounted cost against health gained ({p}); frontier: {', '.join(fr)}.", rows, "cost-effectiveness frontier"
+    return fig, f"Cost-effectiveness frontier ({p})", f"Discounted cost against health gained ({p}, {hunit}); frontier: {', '.join(fr)}.", rows, "cost-effectiveness frontier"
 
 
 def _cea_plane(R, t):
@@ -2348,22 +2422,25 @@ def _cea_plane(R, t):
     uq = pdoc.get("uncertainty") or {}
     if not st:
         raise Missing("no strategies in cost_effectiveness artifact")
-    fig, ax = _cea_fig(t, 6.8, 4.4)
+    hunit = _cea_health_unit(R)
+    fig, ax = _cea_fig(t, 7.2, 4.6, left=0.14)
     ax.axhline(0.0, color=t["grid"], lw=1.0)
     ax.axvline(0.0, color=t["grid"], lw=1.0)
     rows = []
+    pts = []
     for idx, (s, r) in enumerate(st.items()):
         de, dc = float(r.get("delta_health_vs_ref", 0.0)), float(r.get("delta_cost_vs_ref", 0.0))
-        ax.scatter([de], [dc], s=55, color=t["cat"][idx % len(t["cat"])], zorder=4, label=s)
-        ax.annotate(s, (de, dc), textcoords="offset points", xytext=(5, 4), fontsize=8, color=t["ink"])
+        ax.scatter([de], [dc], s=55, color=t["cat"][idx % len(t["cat"])], zorder=4, label=_clip(s, 30))
+        pts.append((s, de, dc))
         qs = (uq.get("quadrant_share") or {}).get(s) or {}
         rows.append({"strategy": s, "delta_health": de, "delta_cost": dc, **qs})
-    ax.set_xlabel("Incremental health (ΔE vs reference)")
+    _place_scatter_labels(ax, pts, t, include_origin=True)
+    ax.set_xlabel(f"Incremental health (Δ{hunit} vs reference)")
     ax.set_ylabel("Incremental cost (ΔC vs reference)")
     FS.set_axis_format(ax, "x")
     FS.set_axis_format(ax, "y", "money")
-    ax.legend(frameon=False, fontsize=8)
-    return fig, f"Cost-effectiveness plane ({p})", f"Incremental cost vs incremental health against reference ({p}).", rows, "cost-effectiveness plane"
+    ax.legend(frameon=True, framealpha=0.85, edgecolor="none", fontsize=7.5, loc="best")
+    return fig, f"Cost-effectiveness plane ({p})", f"Incremental cost vs incremental health ({hunit}) against reference ({p}).", rows, "cost-effectiveness plane"
 
 
 def _cea_ceac(R, t):
@@ -2421,14 +2498,51 @@ def _cea_threshold_price(R, t):
     pts = [(float(th_defs[tid]["lambda"]), tr) for tid, tr in th_map.items() if tid in th_defs]
     if not pts:
         raise Missing(f"no threshold-price evaluations for {pid}")
-    fig, ax = _cea_fig(t, 6.6, 4.0)
+    fig, ax = _cea_fig(t, 6.8, 4.2, left=0.14)
+    cells = prices[pid].get("cells") or []
+    grid_ps = [float(c["price"]) for c in cells if c.get("price") is not None]
     rows = []
+    finite_pts: list[tuple[float, float]] = []
+    out_of_range: list[tuple[float, str]] = []
     for lam, tr in sorted(pts):
         v = tr.get("value")
-        if v is not None:
+        st_lbl = str(tr.get("status") or "")
+        if v is not None and _finite(v):
+            finite_pts.append((lam, float(v)))
             ax.scatter([lam], [float(v)], color=t["cat"][0], s=55, zorder=4)
-        rows.append({"lambda": lam, "status": tr.get("status"), "threshold_price": v})
-    ax.set_xlabel("Threshold λ")
+        else:
+            out_of_range.append((lam, st_lbl))
+        rows.append({"lambda": lam, "status": st_lbl, "threshold_price": v})
+    lams = [lam for lam, _ in sorted(pts)]
+    lam_lo, lam_hi = min(lams), max(lams)
+    lam_pad = 0.15 * (lam_hi - lam_lo) if lam_hi > lam_lo else max(0.2 * abs(lam_lo), 1.0)
+    ax.set_xlim(lam_lo - lam_pad, lam_hi + lam_pad)
+    if grid_ps:
+        p_lo, p_hi = min(grid_ps), max(grid_ps)
+        ax.axhspan(p_lo, p_hi, color=t["muted"], alpha=0.10, zorder=1, label="Evaluated price grid")
+        if finite_pts:
+            y_lo = min(p_lo, *(y for _, y in finite_pts))
+            y_hi = max(p_hi, *(y for _, y in finite_pts))
+        else:
+            y_lo, y_hi = p_lo, p_hi
+        y_span = (y_hi - y_lo) if y_hi > y_lo else max(abs(y_hi), 1.0)
+        ax.set_ylim(y_lo - 0.15 * y_span, y_hi + 0.18 * y_span)
+        for lam, st_lbl in out_of_range:
+            up = "ABOVE" in st_lbl.upper()
+            ym = p_hi if up else p_lo
+            ax.scatter([lam], [ym], marker="^" if up else "v", s=65, color=t["cat"][1], zorder=4)
+            ax.annotate(st_lbl or "NO_THRESHOLD", (lam, ym), textcoords="offset points",
+                        xytext=(0, 7 if up else -11), ha="center", fontsize=7.5, color=t["ink"])
+    elif not finite_pts:
+        ax.set_ylim(0.0, 1.0)
+    if not finite_pts:
+        statuses = ", ".join(sorted({st for _, st in out_of_range if st})) or "NO_THRESHOLD"
+        rng_txt = f"tested price range [{min(grid_ps):g}, {max(grid_ps):g}]" if grid_ps else "tested price grid"
+        ax.text(0.5, 0.52, f"No interior threshold price found ({statuses})\nacross {rng_txt}",
+                transform=ax.transAxes, ha="center", va="center", fontsize=8.5, color=t["ink"],
+                bbox={"boxstyle": "round,pad=0.4", "facecolor": t["surface"], "edgecolor": t["grid"], "alpha": 0.92})
+    hunit = _cea_health_unit(R)
+    ax.set_xlabel(f"Threshold λ (cost per {hunit[:-1] if hunit.endswith('s') else hunit})")
     ax.set_ylabel(f"Threshold price ({pid})")
     FS.set_axis_format(ax, "x", "money")
     FS.set_axis_format(ax, "y", "money")
@@ -2458,20 +2572,52 @@ def _cea_switching(R, t):
     sw = [r for r in (doc.get("switching") or []) if isinstance(r.get("range"), list) and len(r["range"]) == 2]
     if not sw:
         raise Missing("no ranged switching tests recorded in cost_effectiveness artifact")
-    fig, ax = _cea_fig(t, 6.8, max(3.4, 0.55 * len(sw) + 1.5), left=0.26)
+    ylabels = [
+        f"{_clip(str(r['input']), 32)} [{float(r['range'][0]):g}, {float(r['range'][1]):g}]"
+        for r in sw
+    ]
+    max_lbl = max((len(lb) for lb in ylabels), default=16)
+    left_m = min(0.48, max(0.26, 0.0082 * max_lbl + 0.06))
+    fig, ax = _cea_fig(t, 7.6, max(3.6, 0.58 * len(sw) + 1.6), left=left_m, right=0.95)
     rows = []
+    any_flip = False
     for idx, r in enumerate(sw):
-        lo, hi = float(r["range"][0]), float(r["range"][1])
-        ax.plot([lo, hi], [idx, idx], color=t["muted"], lw=4.0, solid_capstyle="round")
+        lo, hi = sorted((float(r["range"][0]), float(r["range"][1])))
+        span = hi - lo
+        if span > 0:
+            ax.plot([0.0, 1.0], [idx, idx], color=t["muted"], lw=4.5, solid_capstyle="round", zorder=2)
+            ax.scatter([0.0, 1.0], [idx, idx], color=t["muted"], s=18, zorder=3)
+        else:
+            ax.scatter([0.5], [idx], color=t["muted"], s=26, zorder=3)
+        flips: list[tuple[float, float]] = []
         for tid, tr in (r.get("thresholds") or {}).items():
             if tr.get("flip_lo") is not None and tr.get("flip_hi") is not None:
-                ax.plot([float(tr["flip_lo"]), float(tr["flip_hi"])], [idx, idx], color=t["cat"][0], lw=6.0)
-        rows.append({"test_id": r["test_id"], "input": r["input"], "lo": lo, "hi": hi})
+                flo, fhi = sorted((float(tr["flip_lo"]), float(tr["flip_hi"])))
+                flips.append((flo, fhi))
+                if span > 0:
+                    u0 = max(0.0, min(1.0, (flo - lo) / span))
+                    u1 = max(0.0, min(1.0, (fhi - lo) / span))
+                    ax.plot([u0, u1], [idx, idx], color=t["cat"][0], lw=7.0, solid_capstyle="butt", zorder=4)
+                    ax.scatter([u0, u1], [idx, idx], color=t["cat"][0], s=32, zorder=5)
+                else:
+                    ax.scatter([0.5], [idx], color=t["cat"][0], s=44, zorder=5)
+                any_flip = True
+        if flips:
+            flo, fhi = flips[0]
+            mid_u = max(0.05, min(0.95, ((0.5 * (flo + fhi) - lo) / span) if span > 0 else 0.5))
+            ax.annotate(f"flip: {flo:g}–{fhi:g}", (mid_u, idx), textcoords="offset points",
+                        xytext=(0, 8), ha="center", fontsize=7.5, color=t["cat"][0], fontweight="bold")
+        rows.append({"test_id": r["test_id"], "input": r["input"], "lo": lo, "hi": hi,
+                     "flip_lo": flips[0][0] if flips else None, "flip_hi": flips[0][1] if flips else None})
+    ax.set_xlim(-0.04, 1.04)
+    ax.set_xticks([0.0, 0.25, 0.5, 0.75, 1.0])
+    ax.set_xticklabels(["0% (low)", "25%", "50%", "75%", "100% (high)"], fontsize=8)
     ax.set_yticks(range(len(sw)))
-    ax.set_yticklabels([r["input"] for r in sw], fontsize=8)
-    ax.set_xlabel("Tested input range (switching bracket highlighted)")
-    FS.set_axis_format(ax, "x")
-    return fig, "Switching-value tests", "Tested ranges with evaluated switching brackets marked.", rows, "CEA switching tests"
+    ax.set_yticklabels(ylabels, fontsize=7.5)
+    ax.set_ylim(-0.6, len(sw) - 0.35)
+    ax.set_xlabel("Normalised position within each input's tested range"
+                  + (" (switching bracket highlighted)" if any_flip else " (no switching bracket in tested ranges)"))
+    return fig, "Switching-value tests", "Normalised tested ranges ([low, high] per row) with switching brackets highlighted.", rows, "CEA switching tests"
 
 
 def _cea_by_package(R, t):
@@ -2480,18 +2626,21 @@ def _cea_by_package(R, t):
     by_pkg = plan_doc.get("by_package") or {}
     if not by_pkg:
         raise Missing("no allocation add-on by_package summary in cost_effectiveness artifact")
-    fig, ax = _cea_fig(t, 6.6, 4.2)
+    hunit = _cea_health_unit(R)
+    fig, ax = _cea_fig(t, 7.2, 4.5, left=0.14)
     rows = []
+    pts = []
     for idx, (pk, r) in enumerate(by_pkg.items()):
         de, dc = float(r["delta_health"]), float(r["delta_cost"])
         ax.scatter([de], [dc], s=60, color=t["cat"][idx % len(t["cat"])], zorder=4)
-        ax.annotate(pk, (de, dc), textcoords="offset points", xytext=(5, 4), fontsize=8, color=t["ink"])
+        pts.append((pk, de, dc))
         rows.append({"package": pk, "units": r["units"], "delta_cost": dc, "delta_health": de, "status": r["status"]})
-    ax.set_xlabel("Incremental health gained vs comparator")
+    _place_scatter_labels(ax, pts, t, include_origin=True)
+    ax.set_xlabel(f"Incremental health gained vs comparator ({hunit})")
     ax.set_ylabel("Incremental discounted cost vs comparator")
     FS.set_axis_format(ax, "x")
     FS.set_axis_format(ax, "y", "money")
-    return fig, "Cost-effectiveness by package in plan", "Incremental discounted cost against health gained per allocated package.", rows, "CEA by package"
+    return fig, "Cost-effectiveness by package in plan", f"Incremental discounted cost against health gained ({hunit}) per allocated package.", rows, "CEA by package"
 
 
 def _cea_price_surface(R, t):
@@ -2515,7 +2664,7 @@ def _cea_price_surface(R, t):
     s_idx = {s: i for i, s in enumerate(strats)}
     mat = np.array([[s_idx[s] for s in row] for row in grid], dtype=float)
     colors = [t["cat"][i % len(t["cat"])] for i in range(max(len(strats), 1))]
-    fig, ax = _cea_fig(t, 6.8, 4.6)
+    fig, ax = _cea_fig(t, 8.2, 4.8, left=0.10, right=0.66)
     ax.imshow(mat, origin="lower", aspect="auto", cmap=ListedColormap(colors),
               vmin=-0.5, vmax=max(len(strats) - 0.5, 0.5))
     ax.set_xticks(range(len(xg)))
@@ -2524,8 +2673,10 @@ def _cea_price_surface(R, t):
     ax.set_yticklabels([f"{v:g}" for v in yg], fontsize=8)
     ax.set_xlabel(f"{sdoc['x_price']} (unit price)")
     ax.set_ylabel(f"{sdoc['y_price']} (unit price)")
-    handles = [mpatches.Patch(color=colors[i], label=s) for i, s in enumerate(strats)]
-    ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    handles = [mpatches.Patch(color=colors[i], label=_clip(str(s), 28)) for i, s in enumerate(strats)]
+    ax.legend(handles=handles, title="Optimal strategy", title_fontsize=8,
+              frameon=True, framealpha=0.9, edgecolor=t["grid"], fontsize=7.5,
+              loc="upper left", bbox_to_anchor=(1.02, 1.0))
     rows = [
         {"surface": sid, "threshold": tid, "x": xg[ix], "y": yg[iy], "chosen": grid[iy][ix]}
         for iy in range(len(yg)) for ix in range(len(xg))
@@ -3927,6 +4078,70 @@ def _self_test() -> int:
            and all(e.get("sha256") and e.get("width", 0) > 0 for e in fm_cea["tiers"]["decision"])
            and os.path.isfile(os.path.join(d, "analysis", "figure_manifest.json")),
            f"F_MANIFEST1 tiered figure_manifest.json written with sha256/dimensions ({fm_cea['counts']})")
+        # F_PR17: visual-critique fixes (below-range threshold_price, normalized switching, legend-in-canvas surface, spaceless _clip)
+        t_pr17 = FS.theme()
+        long_fn = "long_spaceless_surveillance_panel_2024_table.csv"
+        clipped_fn = _clip(long_fn, 28)
+        d_pr17 = os.path.join(base, "cea_pr17")
+        os.makedirs(os.path.join(d_pr17, "analysis"), exist_ok=True)
+        open(os.path.join(d_pr17, "units.csv"), "w").write("id,pop,x\nu1,1000,0.1\n")
+        yaml.safe_dump({
+            "schema_version": 1, "deliverable": {"kind": "cost_effectiveness"},
+            "decision_units": {"csv": "units.csv", "id": "id"},
+            "options": {"components": {"a": {}, "b": {}}, "packages": {"none": [], "pkg_a": ["a"], "pkg_b": ["b"]}},
+            "comparator": {"package": "none"},
+        }, open(os.path.join(d_pr17, "decision_spec.yaml"), "w"))
+        yaml.safe_dump({"schema": "analysis.cost_effectiveness/1", "data": {
+            "perspectives": {"health_system": {
+                "strategies": {
+                    "none": {"cost": 0.0, "health": 0.0, "delta_cost_vs_ref": 0.0, "delta_health_vs_ref": 0.0, "status": "reference", "icer": None},
+                    "pkg_a": {"cost": 1000.0, "health": 5.0, "delta_cost_vs_ref": 1000.0, "delta_health_vs_ref": 5.0, "status": "icer", "icer": 200.0},
+                    "pkg_b": {"cost": 1050.0, "health": 5.1, "delta_cost_vs_ref": 1050.0, "delta_health_vs_ref": 5.1, "status": "icer", "icer": 500.0},
+                },
+                "frontier": ["none", "pkg_a", "pkg_b"],
+                "thresholds": {"t1": {"lambda": 500.0, "chosen": "pkg_a"}},
+                "prices": {"p_a": {"cells": [{"price": 100.0, "chosen": "none", "margin": -50.0}, {"price": 500.0, "chosen": "none", "margin": -450.0}],
+                                   "threshold": {"t1": {"status": "below_range", "value": None}}}},
+                "price_surfaces": {"s1": {"x_price": "p_a", "y_price": "p_b", "x_grid": [10.0, 20.0], "y_grid": [5.0, 15.0],
+                                          "thresholds": {"t1": {"chosen_grid": [["pkg_a", "none"], ["pkg_b", "pkg_a"]]}}}},
+            }},
+            "health_measure": {"kind": "qalys", "events": {}},
+            "switching": [
+                {"test_id": "hw", "input": "health_weight:cases", "range": [0.05, 0.15],
+                 "thresholds": {"t1": {"verdict": "flips", "flip_lo": 0.09, "flip_hi": 0.11}}},
+                {"test_id": "cost_prog", "input": "cost:program_setup_usd", "range": [0.0, 500000.0],
+                 "thresholds": {"t1": {"verdict": "no_flip"}}},
+                {"test_id": "zero_span", "input": "fixed:point_val", "range": [10.0, 10.0],
+                 "thresholds": {"t1": {"verdict": "flips", "flip_lo": 10.0, "flip_hi": 10.0}}},
+            ],
+        }}, open(os.path.join(d_pr17, "analysis", "cost_effectiveness.yaml"), "w"))
+        R17 = RunData(d_pr17)
+        fig_tp = _cea_threshold_price(R17, t_pr17)[0]
+        tp_texts = " ".join(tx.get_text() for ax in fig_tp.axes for tx in ax.texts)
+        tp_ylim = fig_tp.axes[0].get_ylim()
+        plt.close(fig_tp)
+        fig_sw = _cea_switching(R17, t_pr17)[0]
+        sw_xlim = fig_sw.axes[0].get_xlim()
+        sw_yticks = [lb.get_text() for lb in fig_sw.axes[0].get_yticklabels()]
+        plt.close(fig_sw)
+        fig_fr = _cea_frontier(R17, t_pr17)[0]
+        fr_xlab = fig_fr.axes[0].get_xlabel()
+        plt.close(fig_fr)
+        fig_pl = _cea_plane(R17, t_pr17)[0]
+        pl_xlim, pl_ylim = fig_pl.axes[0].get_xlim(), fig_pl.axes[0].get_ylim()
+        plt.close(fig_pl)
+        fig_ps = _cea_price_surface(R17, t_pr17)[0]
+        ps_ax_right = fig_ps.axes[0].get_position().x1
+        plt.close(fig_ps)
+        ok(
+            len(clipped_fn) == 28 and clipped_fn.startswith("long_spaceless_") and clipped_fn.endswith("…")
+            and "below_range" in tp_texts.lower() and tp_ylim[0] <= 100.0 and tp_ylim[1] >= 500.0
+            and -0.1 <= sw_xlim[0] <= 0.0 and 1.0 <= sw_xlim[1] <= 1.15 and any("[" in y for y in sw_yticks)
+            and "QALYs" in fr_xlab
+            and pl_xlim[0] <= 0.0 <= pl_xlim[1] and pl_ylim[0] <= 0.0 <= pl_ylim[1]
+            and ps_ax_right <= 0.70,
+            f"F_PR17 visual fixes verified (clip={clipped_fn!r}, tp_ylim={tp_ylim}, sw_xlim={sw_xlim}, fr_xlab={fr_xlab!r}, pl_origin={(pl_xlim, pl_ylim)}, ps_x1={ps_ax_right:.2f})",
+        )
     print("OK: all self-test cases passed." if not fails else f"FAILED: {len(fails)} case(s)")
     return 1 if fails else 0
 

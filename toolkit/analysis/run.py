@@ -445,15 +445,15 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     # Codex r3: the analysis's full engine identity (code, params, config), on both evaluation paths, so later steps
     # (the trajectory step) can be checked against it without batch rows
     point.update(engine_identity=engine_identity(eng))
+    diag_spec = spec["analysis"].get("diagnostics") or {}
+    diag_summary = CL.summarize_diagnostics_point(diag_spec, out0, A.ids, A.pk, A.comp)
     point.update(plan=plan, n_units=len(A.ids),
                  # 1C-c (D3): the status and the relative gap it was proven within, with the threads and time limit
                  solver=_solver_record(evp["solution"] if evp else sol),
                  interactions=interactions(A, out0), rule=decision_rule(A, out0, plan),
                  model_corrections={"n": len(events0), "on_plan": on_plan, "kinds": sorted({e["kind"] for e in events0}),
                                     "examples": events0[:20]},
-                 diagnostics={n: {"max": max(out0[i]["diag"][n] for i in A.ids),
-                                  "median": sorted(out0[i]["diag"][n] for i in A.ids)[len(A.ids) // 2]}
-                              for n in (spec["analysis"].get("diagnostics") or {})},
+                 diagnostics=diag_summary,
                  per_unit={i: {"package": plan[i], "benefit": ben0[i][plan[i]], "cost": cost0[i][plan[i]],
                                "averted": {o: out0[i]["y"][A.comp][o] - out0[i]["y"][plan[i]][o] for o in A.outcomes},
                                "z": z0[i], **({"calibration_flag": A.flagged[i]["reason"],
@@ -489,7 +489,9 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     from toolkit.spec import cea as CEASPEC
     from toolkit.analysis import cea as CEA
     ccol = CEA.Collector(A) if CEASPEC.has_cea(spec.raw) else None
-    hooks = [h.add for h in (bcol, fcol) if h is not None]
+
+    dcol = CL.DiagnosticCollector(diag_spec.keys(), A.ids, A.pk, A.comp) if diag_spec else None
+    hooks = [h.add for h in (bcol, fcol, dcol) if h is not None]
     from toolkit.analysis import value_of_information as VOI
     nd_ = UQ._n_seed(A, draws)[0]
     vcol = VOI.Collector(A) if VOI.expected(spec.raw) and nd_ >= VOI.thresholds()["min_draws"] else None
@@ -503,6 +505,10 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
     u = UQ.run(A, plan, spec["deliverable"]["headline"]["name"], draws=draws, pre=pre,
                on_draw=_on_draw if (hooks or ccol is not None) else None,
                on_solve=vcol.add if vcol is not None else None)
+    if dcol is not None:
+        d_psa = dcol.summarize(level=u["data"]["interval"].get("level", 0.95))
+        if d_psa:
+            u["data"]["diagnostics"] = d_psa
     arts["uncertainty"] = S.write("uncertainty", u["data"], UQ.PRODUCER, [arts["point"]] + eng_files)
     S.deliverable(UQ.write_report(run_dir, u["report"]), UQ.PRODUCER, "uncertainty_report")
     log(f"UQ: {u['data']['fixed_plan'][A.primary]} ({u['data']['label']})")

@@ -583,6 +583,16 @@ class EngineBuildMixin:
 
         # BADM.admit() executes purely locally in sandboxed worker subprocesses ($0 LLM cost); never reserve
         # phantom compute dollars against the run's LLM --max-budget-usd cap even when MA_COMPUTE_SCHEDULER is set.
+        # Also reconcile any stranded pre-#462 ENGINE_ADMIT compute reservations on resume so $15 is never stuck.
+        try:
+            from agents import run_budget as _RB
+            _bled = _RB.load_budget_ledger(self.run_dir)
+            for _se in list(_bled.get("sessions") or []):
+                if (isinstance(_se, dict) and _se.get("status") == "reserved"
+                        and _se.get("stage") == "ENGINE_ADMIT" and _se.get("session_id")):
+                    _RB.reconcile_compute(self.run_dir, str(_se["session_id"]), 0.0, cap_usd=self.st.budget_usd)
+        except Exception as _re:  # noqa: BLE001 -- best-effort reconciliation of legacy reservation
+            self.log(f"[machine] legacy ENGINE_ADMIT reservation reconcile skipped: {type(_re).__name__}: {_re}")
         eb["compute_reservation_id"] = None
         eb["compute_reserved_usd"] = 0.0
 
@@ -700,20 +710,25 @@ class EngineBuildMixin:
             # ENGINE_REVIEW: if a non-decision_input prior is numerically coupled to baseline calibration
             # targets, route cleanly to SPEC rethink/amendment (preserving this admitted engine!).
             try:
+                from toolkit.engines.built import snapshot as BSNAP
                 from toolkit.engines.built.adapter import BuiltEngine
                 from toolkit.spec import priors as PRI, schema as SCH
-                spec_obj = SCH.Spec(spec_raw, self.run_dir)
                 cal_m = str(((spec_raw.get("calibration") or {}).get("method")) or "none")
                 if cal_m in ("likelihood", "posterior"):
-                    cand = BuiltEngine(
-                        self.run_dir,
+                    snap_files = BSNAP.read_verified_snapshot(
+                        os.path.join(self.run_dir, "engine_build", "snapshots"), snap_sha
+                    )
+                    cand = BuiltEngine.from_verified(
+                        snap_files,
+                        build_decl,
                         config=default_cfg,
-                        require_signoff=False,
+                        run_dir=self.run_dir,
                         unsandboxed_ok=self.st.engine_unsandboxed,
                     )
+                    spec_obj = SCH.with_engine(SCH.Spec(spec_raw, self.run_dir), cand)
                     drawn_p = PRI.drawn(spec_obj, eng=cand)
                     coupled, probe_err = PRI._calibration_dependent_priors(spec_obj, cand, drawn_p)
-                    if coupled or probe_err:
+                    if coupled:
                         from agents import stage_machine as _SM
                         n_cal = int(self.st.tries.get(_SM.CALIBRATION_REFUSED, 0) or 0)
                         if n_cal < _SM.MAX_CALIBRATION_REFUSALS and not _SM.conflicts_policy_stop(self.run_dir):
@@ -721,7 +736,6 @@ class EngineBuildMixin:
                             reason = (
                                 f"uncertainty: {cal_m} calibration does not condition on prior draws; "
                                 f"prior(s) {coupled} affect baseline calibration targets"
-                                if coupled else f"uncertainty: prior independence probe failed ({probe_err})"
                             )[:400]
                             _SM.record_calibration_refusal(
                                 self.run_dir,
@@ -732,8 +746,10 @@ class EngineBuildMixin:
                                 "SPEC",
                                 f"post-admit prior coupling ({n_cal + 1}/{_SM.MAX_CALIBRATION_REFUSALS}): {reason}"[:300],
                             )
-            except Exception:  # noqa: BLE001 -- h_ANALYZE will re-validate authoritatively
-                pass
+                    elif probe_err:
+                        self.log(f"[machine] post-admit prior-coupling probe note (deferring to ANALYZE): {probe_err}")
+            except Exception as _pe:  # noqa: BLE001 -- h_ANALYZE will re-validate authoritatively
+                self.log(f"[machine] post-admit prior-coupling probe skipped: {type(_pe).__name__}: {_pe}")
             return self._go("ENGINE_REVIEW", f"admitted snapshot {snap_sha[:12]}")
 
         # Failed admission: fail fast if A11 is permanently unavailable because reference build failed;

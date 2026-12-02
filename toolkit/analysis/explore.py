@@ -218,8 +218,6 @@ def _build_runner_wrapper(
         "_set_lim(resource.RLIMIT_FSIZE, _FSZ)\n"
         "if _STRICT:\n"
         "    _set_lim(resource.RLIMIT_AS, _MEM)\n"
-        "    if hasattr(resource, 'RLIMIT_NPROC'):\n"
-        "        _set_lim(resource.RLIMIT_NPROC, 64)\n"
         f"BUNDLE_DIR = {bundle_dir!r}\n"
         f"ANALYSIS_DIR = {analysis_dir!r}\n"
         f"OUT_DIR = {out_dir!r}\n"
