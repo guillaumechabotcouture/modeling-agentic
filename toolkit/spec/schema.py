@@ -1926,9 +1926,20 @@ def _validate_analysis(s, card, pnames, cols, pk) -> list[str]:
     bad += _V.validate(s.raw, cols, s.units(), pk, s.uid)
     from toolkit.analysis import value_of_information as _VOI      # F6: analysis.value_of_information
     bad += _VOI.validate(s.raw)
-    for name, d in (an.get("diagnostics") or {}).items():
-        if (d or {}).get("metric") not in card.outputs.get("windows", []):
-            bad.append(f"analysis.diagnostics.{name}: {d!r} is not an engine window metric")
+    diags = an.get("diagnostics") or {}
+    if diags:
+        from toolkit.analysis import batch as _Bt
+        avail_w = _Bt.diagnostic_windows(s)
+        for name, d in diags.items():
+            if not isinstance(d, dict) or d.get("metric") not in card.outputs.get("windows", []):
+                bad.append(f"analysis.diagnostics.{name}: {d!r} is not an engine window metric")
+            else:
+                wn = d.get("window", _Bt.CAL_WINDOW)
+                if wn not in avail_w:
+                    bad.append(
+                        f"analysis.diagnostics.{name}: window {wn!r} is not provided by the harness "
+                        f"(available: {sorted(avail_w)})"
+                    )
     st = an.get("stability") or {}
     if st:
         if st.get("holdout_group") not in cols:
