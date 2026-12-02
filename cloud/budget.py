@@ -549,15 +549,62 @@ def load_budget(scope, env=None) -> dict:
 class CoiledSource:
     """All Coiled access for spend: the IDM workspace only, read-only."""
 
+    _LIST_BATCH = 8
+    _DETAILS_CONCURRENCY = 16
+
     def list_clusters(self) -> list:
+        import asyncio
         import coiled
-        cs = coiled.list_clusters(workspace=WORKSPACE, max_pages=None)
-        return cs if isinstance(cs, list) else list(cs.values())
+        from coiled.v2.core import CloudV2
+        if not hasattr(CloudV2, "_list_clusters_page"):
+            cs = coiled.list_clusters(workspace=WORKSPACE, max_pages=None)
+            return cs if isinstance(cs, list) else list(cs.values())
+        with CloudV2() as cloud:
+            async def _fetch_pages():
+                out = {}
+                page = 0
+                page_size = None
+                while True:
+                    pages = await asyncio.gather(
+                        *(cloud._list_clusters_page(p, workspace=WORKSPACE)
+                          for p in range(page, page + self._LIST_BATCH))
+                    )
+                    done = False
+                    for rows, has_more in pages:
+                        if page_size is None and rows:
+                            page_size = len(rows)
+                        for c in rows:
+                            out.setdefault(c["id"], c)
+                        if not has_more or (page_size is not None and len(rows) < page_size):
+                            done = True
+                    if done:
+                        break
+                    page += self._LIST_BATCH
+                return list(out.values())
+            return cloud._sync(_fetch_pages)
 
     def details(self, cid) -> dict:
         from coiled.v2.core import CloudV2    # the raw record: coiled.cluster_details drops the cost fields
         with CloudV2() as cloud:
             return cloud._get_cluster_details_synced(cluster_id=cid, workspace=WORKSPACE)
+
+    def details_many(self, cids) -> dict:
+        """Fetch raw cluster details for `cids` over a single shared CloudV2 session with bounded concurrency."""
+        uniq = list(dict.fromkeys(cids))
+        if not uniq:
+            return {}
+        import asyncio
+        from coiled.v2.core import CloudV2
+        if not hasattr(CloudV2, "_get_cluster_details"):
+            return {cid: self.details(cid) for cid in uniq}
+        with CloudV2() as cloud:
+            async def _fetch_all():
+                sem = asyncio.Semaphore(self._DETAILS_CONCURRENCY)
+                async def _one(cid):
+                    async with sem:
+                        return cid, await cloud._get_cluster_details(cluster_id=cid, workspace=WORKSPACE)
+                return dict(await asyncio.gather(*(_one(cid) for cid in uniq)))
+            return cloud._sync(_fetch_all)
 
 
 _RUNNING = ("started", "running", "ready")
@@ -669,7 +716,9 @@ def _measure(rec, env, now) -> dict:
         upd = _ts((c.get("current_state") or {}).get("updated")) if isinstance(c.get("current_state"), dict) else None
         return t >= start or state_of(c) != "stopped" or upd is None or upd >= start
     counted = [c for t, c in mine if overlaps(t, c)]
-    dets = {c["id"]: src.details(c["id"]) for c in counted}
+    counted_ids = [c["id"] for c in counted]
+    dets = (src.details_many(counted_ids) if hasattr(src, "details_many")
+            else {cid: src.details(cid) for cid in counted_ids})
     sample = []
     for t, c in mine:
         if len(sample) >= RATE_SAMPLE:
@@ -1943,6 +1992,56 @@ def _self_test() -> int:
                f"BR22h a pre-window cluster that has finished (final bill under its lifetime estimate) reserves the cap "
                f"less what it billed, the ledger stays valid, and a later launch fits: {g[1]} / {nxt[1]}")
         case("BR22", bg22)
+
+        def bg24():
+            # BR24: batched `details_many` matches single-item `details` bit-for-bit in 1 batch call and fails closed
+            t = clock[0]
+            r = signed("k24", usd=200.0)
+            items24 = [
+                _item(101, "lw-smoke-1", t + 10, "stopped", t + 1810),
+                _item(102, "lw-smoke-2", t + 20, "stopped", t + 3620),
+                _item(103, "lw-smoke-3", t + 30, "running", t + 600),
+            ]
+            dets24 = {
+                101: _det(101, "lw-smoke-1", t + 10, 0, 1.5, "stopped", insts=[(t + 10, t + 1810, "vmA")]),
+                102: _det(102, "lw-smoke-2", t + 20, 0, 3.0, "stopped", insts=[(t + 20, t + 3620, "vmA")]),
+                103: _det(103, "lw-smoke-3", t + 30, 0, 0.5, "running", insts=[(t + 30, t + 600, "vmA")]),
+            }
+            serial_src = _FakeSource(items24, dets24)
+            with_env(env(r, source=serial_src))
+            s_serial = spend("f6")
+
+            class _BatchSource(_FakeSource):
+                def __init__(self, items, details, fail=False):
+                    super().__init__(items, details)
+                    self.batch_calls = 0
+                    self.single_calls = 0
+                    self._fail = fail
+
+                def details(self, cid):
+                    self.single_calls += 1
+                    return super().details(cid)
+
+                def details_many(self, cids):
+                    self.batch_calls += 1
+                    if self._fail:
+                        raise TimeoutError("simulated API timeout")
+                    return {cid: _FakeSource.details(self, cid) for cid in cids}
+
+            batch_src = _BatchSource(items24, dets24)
+            with_env(env(r, source=batch_src))
+            s_batch = spend("f6")
+            fail_src = _BatchSource(items24, dets24, fail=True)
+            with_env(env(r, source=fail_src))
+            g_fail = launch_budget_ok("f6", 10, "lw-smoke-4", reserve=False)
+            ok(batch_src.batch_calls == 1 and batch_src.single_calls == 0
+               and s_batch["used_usd"] == s_serial["used_usd"]
+               and s_batch["billed_usd"] == s_serial["billed_usd"]
+               and g_fail[0] is False and "TimeoutError" in g_fail[1],
+               f"BR24 details_many batches counted cluster fetches in 1 call matching serial spend and fails closed "
+               f"(calls={batch_src.batch_calls}/{batch_src.single_calls}, usd={s_batch['used_usd']}=={s_serial['used_usd']}, "
+               f"fail={g_fail})")
+        case("BR24", bg24)
     _ENV = real_env
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
