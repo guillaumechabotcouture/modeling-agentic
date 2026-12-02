@@ -672,6 +672,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         unit_meta: dict[str, tuple[list, list, list, list]],
         *,
         fixed_hints: dict[str, tuple[float, float]] | None = None,
+        stop_on_nonfinite: bool = True,
     ) -> list[dict[str, dict]]:
         """Unified remote super-batch evaluator for all `(wi, u)` pairs: handles per-unit hints,
         batched edge fallbacks, two-pass coarse->fine grids, and batched quadratic `w_try` refinements
@@ -749,7 +750,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                     precomputed_try_ll=(float(t_arr[0]) if t_arr is not None and len(t_arr) == 1 else None),
                 )
                 per_u[u] = pu
-                if not math.isfinite(pu["log_Z"]):
+                if stop_on_nonfinite and not math.isfinite(pu["log_Z"]):
                     break
             per_w_out.append(per_u)
         return per_w_out
@@ -814,7 +815,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             and panel._has_run_many
             and (panel.run_dir or getattr(panel.model.eng, "run_dir", None))
         ):
-            per_u0 = _remote_solve_units([tf0], _unit_meta_cache())[0]
+            per_u0 = _remote_solve_units([tf0], _unit_meta_cache(), stop_on_nonfinite=False)[0]
         elif n_u >= 2 and nw > 1 and panel._has_run_many:
             with ThreadPoolExecutor(max_workers=min(nw, n_u)) as ex:
                 pu_list = list(ex.map(
@@ -824,8 +825,8 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             per_u0 = dict(zip(units, pu_list))
         else:
             per_u0 = {u: _unit_1d_posterior(panel, tf0, u, P.priors[f"z:{u}"]) for u in units}
-        xh = [per_u0[u]["z_mode"] for u in units]
-        conv = all(math.isfinite(per_u0[u]["log_Z"]) for u in units)
+        conv = len(per_u0) == len(units) and all(u in per_u0 and math.isfinite(per_u0[u]["log_Z"]) for u in units)
+        xh = [per_u0[u]["z_mode"] if u in per_u0 else float(P.priors[f"z:{u}"].point) for u in units]
         msg = f"factorized independent 1D quadrature converged across {n_u} unit(s)" if conv else "one or more units had non-finite likelihood"
         if sample_it:
             if not conv:

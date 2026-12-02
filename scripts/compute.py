@@ -229,6 +229,9 @@ def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple
                     dirs[:] = []
                     continue
                 dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git") and not d.startswith("_truth")
+                           and not (root == os.path.join(run_dir, "data")
+                                    and os.path.realpath(dp) == os.path.realpath(os.path.join(run_dir, "data"))
+                                    and d == "derive")
                            and not (root == os.path.join(run_dir, "models")
                                     and os.path.realpath(dp) == os.path.realpath(os.path.join(run_dir, "models", "ext"))
                                     and d.startswith("engine_"))]

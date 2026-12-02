@@ -204,7 +204,7 @@ def _check_artifact_delivery(
                 cids = _match_claims(claim_ids, [rf"^cea\.[^.]+\.{re.escape(h)}\." for h in hits])
                 return True, cids, f"strategy {hits} computed in cost_effectiveness.yaml"
         if has_manifest:
-            cids = _match_claims(claim_ids, [rf"{re.escape(t)}" for t in target_tokens])
+            cids = _match_claims(claim_ids, [rf"(?:^|\.){re.escape(t)}(?:\.|$)" for t in target_tokens if t])
             if cids:
                 return True, cids, f"referenced in claims ledger ({len(cids)} claim(s))"
         return False, [], f"strategy {target_tokens} not found in computed outputs"
@@ -220,10 +220,14 @@ def _check_artifact_delivery(
         return False, [], f"perspective {target_tokens} missing from cost_effectiveness.yaml"
 
     if kind == "horizon":
-        if has_manifest:
-            cids = _match_claims(claim_ids, [r"^cea\.headline\.", r"^plan\."])
+        has_out = (
+            os.path.isfile(os.path.join(run_dir, "analysis", "point.yaml"))
+            or os.path.isfile(os.path.join(run_dir, "analysis", "cost_effectiveness.yaml"))
+        )
+        if has_manifest and has_out:
+            cids = _match_claims(claim_ids, [r"^cea\.headline\.", r"^headline\.", r"^plan\."])
             return True, cids, "horizon evaluated in completed analysis"
-        return False, [], "analysis manifest missing"
+        return False, [], "analysis manifest or headline output missing"
 
     if kind == "budget_impact":
         bi = first_p.get("budget_impact") if isinstance(first_p, Mapping) else None
@@ -232,28 +236,56 @@ def _check_artifact_delivery(
             return True, cids, "budget_impact computed in cost_effectiveness.yaml"
         return False, [], "budget_impact block missing from cost_effectiveness.yaml"
 
+    def _named_price_ids() -> list[str]:
+        found_p: list[str] = []
+        for r in refs:
+            m = re.search(r"prices\[id=([^\]]+)\]", str(r))
+            if m and m.group(1).strip():
+                found_p.append(m.group(1).strip())
+        return found_p
+
     if kind == "threshold_price":
         prices = first_p.get("prices") if isinstance(first_p, Mapping) else None
+        req_pids = _named_price_ids()
         if isinstance(prices, Mapping) and prices:
+            if req_pids:
+                missing_p = [pid for pid in req_pids if pid not in prices or not isinstance(prices.get(pid), Mapping)
+                             or not (prices[pid].get("threshold") or prices[pid].get("threshold_vs_ref"))]
+                if missing_p:
+                    return False, [], f"requested price item(s) {missing_p} missing evaluated thresholds in cost_effectiveness.yaml"
+                cids = _match_claims(claim_ids, [rf"^cea\.[^.]+\.{re.escape(pid)}\." for pid in req_pids])
+                return True, cids, f"requested price threshold item(s) {req_pids} computed"
             cids = _match_claims(claim_ids, [r"^cea\.[^.]+\.[^.]+\.(?:vs_ref\.[^.]+\.)?[^.]+\.threshold$"])
             return True, cids, f"{len(prices)} price threshold item(s) computed"
         return False, [], "prices block missing from cost_effectiveness.yaml"
 
     if kind == "cost_saving_price":
         prices = first_p.get("prices") if isinstance(first_p, Mapping) else None
+        req_pids = _named_price_ids()
+        target_pids = req_pids if req_pids else (list(prices.keys()) if isinstance(prices, Mapping) else [])
         has_cs = False
-        if isinstance(prices, Mapping):
-            for pr in prices.values():
-                if not isinstance(pr, Mapping):
-                    continue
-                for s_map in (pr.get("threshold_vs_ref") or {}).values():
+        if isinstance(prices, Mapping) and target_pids:
+            def _price_has_cs(pr_obj) -> bool:
+                if not isinstance(pr_obj, Mapping):
+                    return False
+                if isinstance(pr_obj.get("cost_saving_vs_ref"), Mapping) and pr_obj["cost_saving_vs_ref"]:
+                    return True
+                for s_map in (pr_obj.get("threshold_vs_ref") or {}).values():
                     if isinstance(s_map, Mapping) and "cost_saving" in s_map:
-                        has_cs = True
-                        break
+                        return True
+                return False
+
+            if req_pids:
+                has_cs = all(pid in prices and _price_has_cs(prices[pid]) for pid in req_pids)
+            else:
+                has_cs = any(_price_has_cs(prices[pid]) for pid in target_pids)
         if has_cs:
-            cids = _match_claims(claim_ids, [r"\.cost_saving\.(?:threshold|status)$"])
+            pats = ([rf"^cea\.[^.]+\.{re.escape(pid)}\..*(?:cost_saving|zero_wtp)\." for pid in req_pids]
+                    if req_pids else [r"\.(?:cost_saving|zero_wtp)\.(?:threshold|status)$"])
+            cids = _match_claims(claim_ids, pats)
             return True, cids, "cost_saving (lambda=0) break-even price computed"
-        return False, [], "cost_saving threshold price missing from cost_effectiveness.yaml"
+        return False, [], (f"cost_saving threshold price missing for {req_pids}" if req_pids
+                           else "cost_saving threshold price missing from cost_effectiveness.yaml")
 
     if kind == "price_surface":
         surfs = first_p.get("price_surfaces") if isinstance(first_p, Mapping) else None
@@ -265,7 +297,8 @@ def _check_artifact_delivery(
     if kind == "subgroup_targeting":
         per_u = cea_data.get("per_unit") if isinstance(cea_data, Mapping) else None
         by_grp = ((cea_data.get("outcome_tables") or {}).get("by_group") if isinstance(cea_data, Mapping) else None)
-        addon_u = ((cea_data.get("allocation_addon") or {}).get("per_unit") if isinstance(cea_data, Mapping) else None)
+        plan_blk = (cea_data.get("plan") or cea_data.get("allocation_addon")) if isinstance(cea_data, Mapping) else None
+        addon_u = (plan_blk.get("per_unit") if isinstance(plan_blk, Mapping) else None)
         if per_u or by_grp or addon_u:
             cids = _match_claims(claim_ids, [r"^cea\.unit\.", r"^cea\.outcome\.[^.]+\.grp\."])
             return True, cids, "per-stratum / subgroup outputs computed"
@@ -273,8 +306,11 @@ def _check_artifact_delivery(
 
     if kind == "sensitivity":
         sw = cea_data.get("switching") if isinstance(cea_data, Mapping) else None
-        has_uq = os.path.isfile(os.path.join(run_dir, "analysis", "uncertainty.yaml"))
-        if sw or has_uq:
+        has_sens = os.path.isfile(os.path.join(run_dir, "analysis", "sensitivity.yaml"))
+        uq_doc = _load_yaml_rel(run_dir, "analysis/uncertainty.yaml")
+        uq_data = (uq_doc.get("data") if isinstance(uq_doc, Mapping) and isinstance(uq_doc.get("data"), Mapping) else uq_doc)
+        has_uq_draws = isinstance(uq_data, Mapping) and int(uq_data.get("draws") or 0) > 0
+        if sw or has_sens or has_uq_draws:
             cids = _match_claims(claim_ids, [r"^cea\.dt\.", r"^dt\.", r"^uq\."])
             return True, cids, "switching / decision-test / uncertainty analysis computed"
         return False, [], "sensitivity / uncertainty outputs missing"
@@ -504,6 +540,53 @@ def _self_test() -> int:
         brief = format_deliverables_brief(rd)
         ok("[DELIVERED]" in brief and "[MISSING]" in brief and "[DECLINED]" in brief and "[CLAIM:cea." in brief,
            f"DL6 format_deliverables_brief renders checklist with claims ({len(brief)} chars)")
+
+        # DL7: exact prices[id=...] matching, subgroup_targeting accepts cea_data.plan, and cost_saving_vs_ref + zero_wtp
+        spec7 = {
+            "options": {"packages": {"ref": [], "arm_a": ["a"]}},
+            "cost_effectiveness": {
+                "perspectives": ["health_system"],
+                "prices": [{"id": "p_a", "cost_item": "c_a"}, {"id": "p_b", "cost_item": "c_b"}],
+            },
+        }
+        SIO.write_nofollow(rd, "decision_spec.yaml", yaml.safe_dump(spec7).encode("utf-8"), atomic=True)
+        deliv7 = {
+            "deliverables": [
+                {"id": "d_tp_a", "kind": "threshold_price", "description": "Price A", "spec_ref": "cost_effectiveness.prices[id=p_a]"},
+                {"id": "d_tp_b", "kind": "threshold_price", "description": "Price B", "spec_ref": "cost_effectiveness.prices[id=p_b]"},
+                {"id": "d_cs_a", "kind": "cost_saving_price", "description": "Zero-WTP A", "spec_ref": "cost_effectiveness.prices[id=p_a]"},
+                {"id": "d_sub_plan", "kind": "subgroup_targeting", "description": "Plan targeting", "spec_ref": "options.packages.arm_a"},
+            ]
+        }
+        SIO.write_nofollow(rd, DELIVERABLES_REL, yaml.safe_dump(deliv7).encode("utf-8"), atomic=True)
+        cea7 = {
+            "data": {
+                "plan": {"chosen": "arm_a"},
+                "perspectives": {
+                    "health_system": {
+                        "strategies": {"ref": {}, "arm_a": {}},
+                        "prices": {
+                            "p_a": {
+                                "threshold_vs_ref": {"arm_a": {"t1": {"value": 10.0}}},
+                                "cost_saving_vs_ref": {"arm_a": {"status": "threshold", "value": 4.0}},
+                            },
+                        },
+                    },
+                },
+            }
+        }
+        SIO.write_nofollow(rd, "analysis/cost_effectiveness.yaml", yaml.safe_dump(cea7).encode("utf-8"), atomic=True)
+        ledger7 = {"claims": [{"id": "cea.health_system.p_a.vs_ref.arm_a.zero_wtp.threshold"}]}
+        SIO.write_nofollow(rd, "models/claims_ledger.yaml", yaml.safe_dump(ledger7).encode("utf-8"), atomic=True)
+        aud7 = audit_deliverables(rd, write=False)
+        b7 = {x["id"]: x for x in aud7["items"]}
+        ok(
+            b7["d_tp_a"]["status"] == "delivered"
+            and b7["d_tp_b"]["status"] == "missing"
+            and b7["d_cs_a"]["status"] == "delivered" and "zero_wtp" in (b7["d_cs_a"]["claims"] or [""])[0]
+            and b7["d_sub_plan"]["status"] == "delivered",
+            f"DL7 enforces exact price id matching, zero_wtp cost_saving_vs_ref, and plan subgroup_targeting ({aud7['counts']})",
+        )
 
         # DL2: bad spec_ref and missing both spec_ref/declined_reason rejected
         bad = {"deliverables": [{"id": "d_bad", "kind": "comparator", "description": "Bad", "spec_ref": "options.packages.nonexistent"},

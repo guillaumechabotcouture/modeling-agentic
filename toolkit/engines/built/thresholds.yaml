@@ -28,7 +28,7 @@ try_memory_bytes: 2147483648
 try_summary_max_bytes: 8192
 
 engine_build_cap_usd: 40.0
-engine_admit_compute_cap_usd: 15.0
+engine_admit_compute_cap_usd: 0.0
 
 closed_form_direct_max_ms: 15.0
 closed_form_hard_max_ms: 250.0

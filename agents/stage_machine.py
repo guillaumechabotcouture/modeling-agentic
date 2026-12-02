@@ -19,7 +19,6 @@ built-engine handlers and locking live in agents/engine_build_stage.py.
 """
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import math
@@ -146,7 +145,7 @@ EDGES = {
     "ANALYZE": {"CRITIQUE", "SPEC", "FINAL"},
     "CRITIQUE": {"GATE", "WRITE", "FINAL"},
     "GATE": {"WRITE", "FIX_LOOP", "SPEC", "ENGINE_CHOICE", "ENGINE_BUILD", "OWNER_DECISION", "CRITIQUE", "FINAL"},
-    "FIX_LOOP": {"CRITIQUE", "SPEC", "ENGINE_CHOICE", "ENGINE_BUILD", "WRITE", "OWNER_DECISION", "FINAL"},
+    "FIX_LOOP": {"CRITIQUE", "GATE", "SPEC", "ENGINE_CHOICE", "ENGINE_BUILD", "WRITE", "OWNER_DECISION", "FINAL"},
     "OWNER_DECISION": {"GATE", "OWNER_DECISION", "FINAL"},
     "WRITE": {"CRITIQUE", "GATE", "FINAL"},
     "FINAL": set(),
@@ -330,152 +329,13 @@ _HARNESS_DATA_META = frozenset({
 })
 
 
-_MAX_DERIVE_HELPER_BYTES = 131072  # 128 KiB ceiling for imported helper .py modules under data/derive/
-_MAX_DERIVE_HELPER_DEPTH = 2
-
-
-def _has_symlink_component(base_dir: str, target_path: str) -> bool:
-    """True if `target_path` or any directory component below `base_dir` is a symlink."""
-    cur = os.path.normpath(target_path)
-    base = os.path.normpath(base_dir)
-    while True:
-        if os.path.islink(cur):
-            return True
-        if cur == base:
-            return False
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return True
-        cur = parent
-
-
-def _derive_imported_helpers(data_dir: str, scripts_ok: dict[str, str | None]) -> set[str]:
-    """Return realpaths of plain helper `.py` modules under `data/derive/` that are statically imported
-    (up to `_MAX_DERIVE_HELPER_DEPTH` hops) by at least one sha256-verified script in `scripts_ok`.
-
-    Fail-closed: rejects symlinks, files > 128 KiB, non-UTF8 files, invalid Python ASTs, and any file
-    outside `data/derive/`.
-    """
-    derive_dir = os.path.join(data_dir, "derive")
-    if os.path.islink(derive_dir) or not os.path.isdir(derive_dir):
-        return set()
-    derive_real = os.path.realpath(derive_dir)
-    frontier: list[tuple[str, int]] = []
-    visited: set[str] = set()
-    allowed: set[str] = set()
-
-    for sp, exp_sha in scripts_ok.items():
-        rel_d = sp[5:] if sp.startswith("data/") else sp
-        cand = os.path.normpath(os.path.join(data_dir, rel_d))
-        if _has_symlink_component(data_dir, cand) or not os.path.isfile(cand):
-            continue
-        real_p = os.path.realpath(cand)
-        if not (real_p == derive_real or real_p.startswith(derive_real + os.sep)):
-            continue
-        if exp_sha is not None:
-            try:
-                if _sha256(cand) != exp_sha:
-                    continue
-            except OSError:
-                continue
-        if real_p not in visited:
-            visited.add(real_p)
-            frontier.append((cand, 0))
-
-    def _valid_helper(path: str) -> str | None:
-        if not path.endswith(".py"):
-            return None
-        if _has_symlink_component(data_dir, path) or not os.path.isfile(path):
-            return None
-        real_p = os.path.realpath(path)
-        if not real_p.startswith(derive_real + os.sep):
-            return None
-        try:
-            if os.path.getsize(path) > _MAX_DERIVE_HELPER_BYTES:
-                return None
-            with open(path, encoding="utf-8") as f:
-                src = f.read()
-            ast.parse(src, filename=os.path.basename(path))
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
-            return None
-        return real_p
-
-    def _module_candidates(cur_dir: str, mod_name: str, level: int) -> list[str]:
-        roots: list[str] = []
-        if level > 0:
-            base = cur_dir
-            for _ in range(level - 1):
-                base = os.path.dirname(base)
-            roots.append(base)
-        else:
-            roots.extend((cur_dir, derive_dir))
-        parts = [p for p in mod_name.split(".") if p and p not in (".", "..")]
-        if not parts:
-            return []
-        # Strip leading `data.derive.` or `derive.` prefix if scripts import via package path
-        trimmed = list(parts)
-        if len(trimmed) >= 2 and trimmed[0] == "data" and trimmed[1] == "derive":
-            trimmed = trimmed[2:]
-        elif len(trimmed) >= 2 and trimmed[0] == "derive":
-            trimmed = trimmed[1:]
-        variants = [parts] + ([trimmed] if trimmed and trimmed != parts else [])
-        out: list[str] = []
-        for root in roots:
-            for v in variants:
-                rel_p = os.path.join(*v)
-                out.append(os.path.join(root, rel_p + ".py"))
-                out.append(os.path.join(root, rel_p, "__init__.py"))
-        return out
-
-    idx = 0
-    while idx < len(frontier):
-        cur_path, depth = frontier[idx]
-        idx += 1
-        if depth >= _MAX_DERIVE_HELPER_DEPTH:
-            continue
-        try:
-            if os.path.getsize(cur_path) > max(_MAX_DERIVE_HELPER_BYTES, 524288):
-                continue
-            with open(cur_path, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=os.path.basename(cur_path))
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
-            continue
-        cur_dir = os.path.dirname(cur_path)
-        cands: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name:
-                        cands.extend(_module_candidates(cur_dir, alias.name, 0))
-            elif isinstance(node, ast.ImportFrom):
-                lvl = int(node.level or 0)
-                if node.module:
-                    cands.extend(_module_candidates(cur_dir, node.module, lvl))
-                    for alias in node.names:
-                        if alias.name and alias.name != "*":
-                            cands.extend(_module_candidates(cur_dir, f"{node.module}.{alias.name}", lvl))
-                elif lvl > 0:
-                    for alias in node.names:
-                        if alias.name and alias.name != "*":
-                            cands.extend(_module_candidates(cur_dir, alias.name, lvl))
-        for cand in cands:
-            real_c = _valid_helper(cand)
-            if real_c is None:
-                continue
-            allowed.add(real_c)
-            if real_c not in visited and depth + 1 < _MAX_DERIVE_HELPER_DEPTH:
-                visited.add(real_c)
-                frontier.append((cand, depth + 1))
-    return allowed
-
-
 def _has_private_data(run_dir: str) -> bool:
     """Fail-closed privacy classifier for `--compute auto` transfer safety.
 
     Returns True (stay local) unless `data/inputs_provenance.json` parses cleanly, `run_dir/data/` contains
     zero symlinks or untracked dotfiles/files, every `prov["inputs"]` entry has `origin == "acquired"`,
     every `prov["cited"]` entry is either acquired or a sha256-verified output in `derivations_record.json`,
-    and every non-meta file under `run_dir/data/` is strictly verified against those records.
+    and every non-meta file under `run_dir/data/` is strictly verified by sha256 against those records.
     """
     data_dir = os.path.join(run_dir, "data")
     if os.path.islink(data_dir):
@@ -496,11 +356,12 @@ def _has_private_data(run_dir: str) -> bool:
                 return True
         except (OSError, ValueError):
             return True
-    # Parse harness derivations_record.json (if present) for verified script/output paths & sha256 digests
+    # Parse harness derivations_record.json (if present) for verified script/helper/output paths & sha256 digests
     drec_p = os.path.join(data_dir, "derivations_record.json")
     drec: dict | None = None
     decl_sha: str | None = None
     scripts_ok: dict[str, str | None] = {}
+    helpers_ok: dict[str, str | None] = {}
     derived_ok: dict[str, str | None] = {}
     if os.path.lexists(drec_p):
         if os.path.islink(drec_p) or not os.path.isfile(drec_p):
@@ -513,6 +374,11 @@ def _has_private_data(run_dir: str) -> bool:
             drec = loaded_d
             if isinstance(drec.get("declaration_sha256"), str) and drec["declaration_sha256"].strip():
                 decl_sha = drec["declaration_sha256"].strip()
+            top_helpers = drec.get("helpers")
+            if isinstance(top_helpers, dict):
+                for rel_h, hsha in top_helpers.items():
+                    if isinstance(rel_h, str) and rel_h.strip():
+                        helpers_ok[rel_h.replace(os.sep, "/").lstrip("./")] = hsha if isinstance(hsha, str) else None
             raw_ders = drec.get("derivations")
             items = raw_ders.values() if isinstance(raw_ders, dict) else (raw_ders if isinstance(raw_ders, list) else [])
             for item in items:
@@ -522,6 +388,11 @@ def _has_private_data(run_dir: str) -> bool:
                 if isinstance(sc, dict) and isinstance(sc.get("path"), str) and sc["path"].strip():
                     sp = sc["path"].replace(os.sep, "/").lstrip("./")
                     scripts_ok[sp] = sc.get("sha256") if isinstance(sc.get("sha256"), str) else None
+                item_helpers = item.get("helpers")
+                if isinstance(item_helpers, dict):
+                    for rel_h, hsha in item_helpers.items():
+                        if isinstance(rel_h, str) and rel_h.strip():
+                            helpers_ok[rel_h.replace(os.sep, "/").lstrip("./")] = hsha if isinstance(hsha, str) else None
                 outs = item.get("outputs")
                 if isinstance(outs, dict):
                     for rel_o, osha in outs.items():
@@ -569,7 +440,9 @@ def _has_private_data(run_dir: str) -> bool:
             elif drec is not None and (rk in derived_ok or f"data/{rk}" in derived_ok):
                 exp = derived_ok.get(rk) or derived_ok.get(f"data/{rk}")
                 csha = v.get("sha256")
-                if exp is not None and isinstance(csha, str) and csha != exp:
+                if not (isinstance(exp, str) and len(exp) == 64):
+                    return True
+                if isinstance(csha, str) and csha != exp:
                     return True
             else:
                 return True
@@ -578,8 +451,8 @@ def _has_private_data(run_dir: str) -> bool:
         for key in (rel_run, rel_data):
             if key in table:
                 exp = table[key]
-                if exp is None:
-                    return True
+                if not (isinstance(exp, str) and len(exp) == 64):
+                    return False
                 try:
                     return _sha256(full) == exp
                 except OSError:
@@ -587,7 +460,6 @@ def _has_private_data(run_dir: str) -> bool:
         return False
 
     # Walk actual transfer directory run_dir/data/ (rejecting all symlinks and untracked files/dotfiles)
-    derive_helpers_cache: set[str] | None = None
     for cur_root, dirs, fnames in os.walk(data_dir, followlinks=False):
         for d in dirs:
             if os.path.islink(os.path.join(cur_root, d)):
@@ -617,13 +489,11 @@ def _has_private_data(run_dir: str) -> bool:
             if rel_run in acquired_rels or rel_data in acquired_rels:
                 continue
             if rel_data.startswith("derive/") and fn.endswith(".py"):
-                if drec is not None and _matches_verified(rel_run, rel_data, full, scripts_ok):
+                if drec is not None and (
+                    _matches_verified(rel_run, rel_data, full, scripts_ok)
+                    or _matches_verified(rel_run, rel_data, full, helpers_ok)
+                ):
                     continue
-                if drec is not None:
-                    if derive_helpers_cache is None:
-                        derive_helpers_cache = _derive_imported_helpers(data_dir, scripts_ok)
-                    if os.path.realpath(full) in derive_helpers_cache:
-                        continue
                 return True
             if rel_data.startswith("derived/"):
                 if drec is not None and _matches_verified(rel_run, rel_data, full, derived_ok):
@@ -922,7 +792,7 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
 class Machine(EngineBuildMixin):
     def __init__(self, run_dir: str, tasks, state: RunState | None = None, backend=None, log=print,
                  cross_engine_check: bool = True, amend_depth: int = 0,
-                 max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, threads: str | None = None,
+                 max_ratchet_rounds: int | None = None, threads: str | None = None,
                  compute: str | None = None, autonomous_closure: bool | None = None):
         self.run_dir = os.path.abspath(run_dir)
         self.tasks = tasks
@@ -930,7 +800,8 @@ class Machine(EngineBuildMixin):
         self.log = log
         self.cross = cross_engine_check
         self.amend_depth = int(amend_depth)
-        self.max_ratchet_rounds = max(0, int(max_ratchet_rounds))
+        self._custom_max_ratchet: int | None = None if max_ratchet_rounds is None else max(0, int(max_ratchet_rounds))
+        self.max_ratchet_rounds = MAX_RATCHET_ROUNDS if self._custom_max_ratchet is None else self._custom_max_ratchet
         self.amended_child: str | None = None
         self.amended_child_id: str | None = None
         st = load_state(self.run_dir)
@@ -1402,6 +1273,7 @@ class Machine(EngineBuildMixin):
         findings that state owns, each with its remedy. An unsigned spec is redrafted with them as its feedback and a
         fresh count of tries (a signed one is the owner's to amend: h_SPEC); the engine pick is told the engine the
         run left. Nothing read here can stop the back-edge: a file that is not what it should be adds no reason."""
+        self.st.tries.pop("noop_fix_loop_round", None)
         try:
             out = self._rethink_reasons(to, planned)
         except Exception as e:  # noqa: BLE001 -- advisory text: the back-edge is taken without it
@@ -2027,9 +1899,9 @@ class Machine(EngineBuildMixin):
         return pre, post
 
     def _ratchet_total_cap(self) -> int:
-        """Total ratchet cap: `MAX_TOTAL_RATCHET_ROUNDS` under default policy, or exact caller override."""
-        if self.max_ratchet_rounds != MAX_RATCHET_ROUNDS:
-            return self.max_ratchet_rounds
+        """Total ratchet cap: `MAX_TOTAL_RATCHET_ROUNDS` under default (`None`) policy, or exact caller override."""
+        if getattr(self, "_custom_max_ratchet", None) is not None:
+            return int(self._custom_max_ratchet)
         return MAX_TOTAL_RATCHET_ROUNDS
 
     def _ratchet_phase_for(self, trigger: str) -> str:
@@ -2039,9 +1911,18 @@ class Machine(EngineBuildMixin):
             return "post"
         return "pre"
 
-    def _is_provisional_amendment(self) -> bool:
-        """True if the monotonic ratchet depth cap has been reached."""
-        return self._effective_ratchet_depth() >= self._ratchet_total_cap()
+    def _is_provisional_amendment(self, trigger: str | None = None) -> bool:
+        """True if the monotonic ratchet depth cap has been reached (optionally for a specific trigger phase)."""
+        eff = self._effective_ratchet_depth()
+        if getattr(self, "_custom_max_ratchet", None) is not None:
+            return eff >= int(self._custom_max_ratchet)
+        if eff >= MAX_TOTAL_RATCHET_ROUNDS:
+            return True
+        if trigger is not None:
+            pre, post = self._ratchet_phase_counts()
+            ph = self._ratchet_phase_for(trigger)
+            return (pre >= MAX_RATCHET_ROUNDS) if ph == "pre" else (post >= MAX_POST_CRITIQUE_RATCHETS)
+        return False
 
     def _wall_reserve_exceeded(self) -> bool:
         """True if `MA_WALL_DEADLINE_EPOCH` is set and remaining wall time is below `MIN_RATCHET_WALL_RESERVE_S`."""
@@ -2183,9 +2064,9 @@ class Machine(EngineBuildMixin):
         total_cap = self._ratchet_total_cap()
         phase = self._ratchet_phase_for(trigger)
         pre_depth, post_depth = self._ratchet_phase_counts()
-        if self.max_ratchet_rounds != MAX_RATCHET_ROUNDS:
-            if eff_depth >= self.max_ratchet_rounds:
-                self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{self.max_ratchet_rounds})")
+        if getattr(self, "_custom_max_ratchet", None) is not None:
+            if eff_depth >= total_cap:
+                self.log(f"[machine] auto-amendment skipped: ratchet depth cap reached ({eff_depth}/{total_cap})")
                 return None
         else:
             if eff_depth >= total_cap:
@@ -2372,6 +2253,7 @@ class Machine(EngineBuildMixin):
         return None
 
     def h_SPEC(self):
+        self.st.tries.pop("noop_fix_loop_round", None)
         if self.st.tries.get("spec_amendment") or spec_signed_once(self.run_dir):
             # F6 run 3 (gap 2): a rethink of a signed spec is the owner's amendment, never a redraft in this run (an
             # amended spec cannot be re-signed in a signed run dir): the request, then a pause; in lead (auto) mode,
@@ -3000,6 +2882,7 @@ class Machine(EngineBuildMixin):
         return cause
 
     def h_ANALYZE(self):
+        self.st.tries.pop("noop_fix_loop_round", None)
         import pipeline as P
         errs = self.backend.validate(os.path.join(self.run_dir, AB.SPEC_FILE))
         if errs:
@@ -3045,7 +2928,7 @@ class Machine(EngineBuildMixin):
             cause = analysis_failure_cause(rep, self.run_dir)
             why = f"analysis failed: {_rep_error(rep)}" + ("; resumable with --resume" if cause else "")
             ref = None if cause else calibration_refusal(rep, self.run_dir)
-            if ref is not None and not conflicts_policy_stop(self.run_dir):
+            if ref is not None and ref.get("code") != "wall_clock" and not conflicts_policy_stop(self.run_dir):
                 # eval baseline: a refused calibration (a ridge, a fit pinned at its bounds) is a finding about the
                 # spec's calibration, not the end of the run: it goes to the spec revision with the refusal reason and
                 # the parameters at a bound, at most MAX_CALIBRATION_REFUSALS times (an unsigned spec is redrafted
@@ -3114,7 +2997,10 @@ class Machine(EngineBuildMixin):
         waiting: list = []        # findings awaiting the owner's answer: no final disposition is published before it
         sv = getattr(self.backend, "spec_violations", None)
         rv = getattr(self.backend, "registry_violations", None)
-        eff_max_rounds = self.st.round if (pw and self.st.tries.get("noop_fix_loop")) else self.st.max_rounds
+        is_noop_gate = bool(pw and self.st.tries.get("noop_fix_loop_round") == self.st.round)
+        if is_noop_gate:
+            self.st.tries.pop("noop_fix_loop_round", None)
+        eff_max_rounds = self.st.round if is_noop_gate else self.st.max_rounds
         d = v2_gate(self.run_dir, self.st.round, eff_max_rounds, pw, self.harness_findings(),
                     critics=self._critics(),
                     spec_violations=sv(self.run_dir) if sv else None,
@@ -3237,6 +3123,7 @@ class Machine(EngineBuildMixin):
         return self._go(nxt, why, status)
 
     def h_FIX_LOOP(self):
+        self.st.tries.pop("noop_fix_loop_round", None)
         v = self._visit()
         k = f"FIX_LOOP#{v}:spec_sha256"
         if k not in self.st.journal:                       # the reference a fix may not move
@@ -3251,8 +3138,6 @@ class Machine(EngineBuildMixin):
                            use_deterministic_triage=bool(getattr(self.tasks, "enable_deterministic_triage", False)),
                            engine_repairs_left=self._engine_repairs_left())
         self.st.history.append({"at": _now(), "fix_loop": summ})
-        if summ.get("tasks"):
-            self.st.tries.pop("noop_fix_loop", None)
         if summ.get("owner_amendments"):
             # F6 run 3: their remedy is an owner amendment of the signed spec; the owner answers, no redraft runs.
             self._request_owner(FL.load(self.run_dir), summ["owner_amendments"])
@@ -3314,8 +3199,10 @@ class Machine(EngineBuildMixin):
                 and not self._fixable_open()):
             # Deterministic triage emitted 0 tasks and 0 owner amendments with no open fixable finding:
             # nothing in the workspace changed, so re-running CRITIQUE rounds 2..max_rounds would review
-            # identical untouched files until hitting rule 5 (RUN_FAILED -> WRITE).
-            self.st.tries["noop_fix_loop"] = True
+            # identical untouched files until hitting rule 5. Route both pre-write and post-write paths
+            # through the real post-write GATE (clamped to this round via `noop_fix_loop_round`) so the
+            # gate always publishes `final_gate.json`, stamps `report.md`, and preserves OWNER_DECISION.
+            self.st.tries["noop_fix_loop_round"] = int(self.st.round)
             self.st.round_pending = False
             if not self._drafted():
                 if os.path.lexists(os.path.join(self.run_dir, f"fix_plan_r{self.st.round}.json")):
@@ -3324,10 +3211,8 @@ class Machine(EngineBuildMixin):
                                     f"fix_plan_r{self.st.round}_prewrite.json")
                 self.st.write_mode = "not_accepted"
                 return self._go("WRITE", "fix loop: 0 task(s) from deterministic triage; nothing changed to re-critique")
-            if self._has_draft():
-                render_report(self.run_dir, self.backend, status="run_failed")
-            return self._go("FINAL", "fix loop: 0 task(s) post-write from deterministic triage; nothing changed to re-critique",
-                            "run_failed")
+            self.st.post_write = True
+            return self._go("GATE", "fix loop: 0 task(s) post-write from deterministic triage; returning to terminal gate")
         return self._go("CRITIQUE", f"fix loop: {summ['rows']} task(s), {summ['passed']} passed their checks")
 
     def _drafted(self) -> bool:
@@ -3423,6 +3308,7 @@ class Machine(EngineBuildMixin):
         Under --signoff owner a lead's answer does not count: it waits."""
         import scope_signoff as SS
         from agents import gate_control as GC
+        self.st.tries.pop("noop_fix_loop_round", None)
         steer = GC.consume_steer_gate(self.run_dir, "OWNER_DECISION")
         if steer is not None and steer.get("action") in ("ratchet", "spawn_threads"):
             self.st.paused = "awaiting_scope_signoff"
@@ -3480,27 +3366,46 @@ class Machine(EngineBuildMixin):
     def _try_autonomous_closure(self) -> str | None:
         """Opt-in (`--autonomous-closure`) terminal closure for `--signoff lead` runs after bounded ratchets are
         exhausted at OWNER_DECISION. Never weakens `--signoff owner` or `_lead_may_accept`, refuses on any tamper
-        or non-declarable harness error, transparently records every open finding in `declared_findings.yaml`,
-        renders a claim-verified `declared` report, and terminates cleanly as `completed_scope_declared`."""
+        or non-declarable harness/gate error, verifies claims BEFORE publishing `completed_scope_declared` or
+        `declared_findings.yaml`, and terminates cleanly as `completed_scope_declared`."""
         if not (self.autonomous_closure and self.st.signoff == "lead"):
             return None
         if not _analysis_completed(self.run_dir):
             return None
         if self._engine_tamper_problems() or self._acquired_tamper_problem():
             return None
+        import validate_critique_yaml as _V
+        from lib.safe_io import read_nofollow, remove_nofollow, write_nofollow
+
         hf = self.harness_findings()
         fatal_hf = [
             f for f in hf
             if isinstance(f, dict) and str(f.get("severity", "")).upper() == "HIGH"
-            and f.get("scope_declarable") is False
             and not str(f.get("kind") or "").startswith("report_claim_")
+            and _V.is_non_declarable(f.get("kind"), f.get("scope_declarable"))
         ]
         if fatal_hf:
             self.log(f"[machine] autonomous closure refused: {len(fatal_hf)} non-declarable HIGH harness finding(s)")
             return None
+        last_g = self._last_decision()
+        if isinstance(last_g, dict) and (
+            last_g.get("accept_blockers") or last_g.get("structural_mismatch")
+            or last_g.get("spec_violations") or last_g.get("registry_violations")
+        ):
+            self.log("[machine] autonomous closure refused: latest gate carries non-declarable blockers or structural mismatch")
+            return None
         led = FL.load(self.run_dir)
         open_f = FL.open_findings(led)
         if any(getattr(f, "status", None) == "owner_declined" for f in led.values()):
+            return None
+        fatal_led = [
+            f for f in open_f
+            if str(getattr(f, "severity", "")).upper() == "HIGH"
+            and not str(getattr(f, "kind", "") or "").startswith("report_claim_")
+            and _V.is_non_declarable(getattr(f, "kind", None), getattr(f, "scope_declarable", None))
+        ]
+        if fatal_led:
+            self.log(f"[machine] autonomous closure refused: {len(fatal_led)} non-declarable open HIGH finding(s)")
             return None
         opened_rows = [
             {
@@ -3524,25 +3429,41 @@ class Machine(EngineBuildMixin):
             ),
             "declared_findings": [r["id"] for r in opened_rows],
         }
+        prev_decl: bytes | None = None
+        if os.path.lexists(os.path.join(self.run_dir, DECLARED_FILE)):
+            try:
+                prev_decl = read_nofollow(self.run_dir, DECLARED_FILE)[0]
+            except OSError:
+                prev_decl = None
+
+        def _rollback_decl() -> None:
+            if prev_decl is not None:
+                write_nofollow(self.run_dir, DECLARED_FILE, prev_decl, atomic=True)
+            else:
+                remove_nofollow(self.run_dir, DECLARED_FILE, missing_ok=True)
+
         write_declared(self.run_dir, opened_rows, close_dec)
         prev_wm = self.st.write_mode
         self.st.write_mode = "declared"
         res_w = self._task(f"AUTO_CLOSE#r{self.st.round}", "write", self.run_dir, "declared", writeup=True)
         if res_w is None or not res_w.ok or not self._has_draft():
+            _rollback_decl()
             self.st.write_mode = prev_wm
             save_state(self.run_dir, self.st)
             return None
-        render_report(self.run_dir, self.backend, status="completed_scope_declared")
+        # Render as `pending` FIRST while validating report claims; never stamp `completed_scope_declared` until verified.
+        render_report(self.run_dir, self.backend, status="pending")
         rc_errs = report_claim_findings(self.run_dir)
         if rc_errs:
+            _rollback_decl()
             self.log(f"[machine] autonomous closure refused: {len(rc_errs)} report claim error(s)")
             self.st.write_mode = prev_wm
             save_state(self.run_dir, self.st)
             return None
+        render_report(self.run_dir, self.backend, status="completed_scope_declared")
         try:
-            req_p = os.path.join(self.run_dir, OWNER_REQUEST)
-            if os.path.isfile(req_p):
-                req_doc = json.load(open(req_p, encoding="utf-8"))
+            if os.path.lexists(os.path.join(self.run_dir, OWNER_REQUEST)):
+                req_doc = json.loads(read_nofollow(self.run_dir, OWNER_REQUEST)[0].decode("utf-8"))
                 if isinstance(req_doc, dict):
                     _write_json(
                         self.run_dir,
@@ -4302,7 +4223,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
            cross_engine_check: bool = True, _depth: int = 0, _stamp: dict | None = None,
            engine_build_usd: float | None = None, engine_unsandboxed: bool = False,
            acquire: str = "off", acquire_branches: str = "auto",
-           max_ratchet_rounds: int = MAX_RATCHET_ROUNDS, _root_dir: str | None = None,
+           max_ratchet_rounds: int | None = None, _root_dir: str | None = None,
            threads: str = "off", compute: str = "local", autonomous_closure: bool = False) -> str:
     """Entry point for main.py --v2 (and the dry run). Resumes when run_state.json exists, also a run that ended
     run_failed because its analysis step timed out, was killed or lost engine rows to the machine
@@ -4368,7 +4289,7 @@ def run_v2(question: str, run_dir: str, tasks, max_rounds: int = 3, signoff: str
         with _run_lock(run_dir):
             status, child_dir, child_aid = _run_once()
 
-    total_ratchet_cap = MAX_TOTAL_RATCHET_ROUNDS if max_ratchet_rounds == MAX_RATCHET_ROUNDS else max_ratchet_rounds
+    total_ratchet_cap = MAX_TOTAL_RATCHET_ROUNDS if max_ratchet_rounds is None else max(0, int(max_ratchet_rounds))
     if (status == f"paused:{RATCHET_PENDING}" and child_dir and os.path.isdir(child_dir)
             and _depth < total_ratchet_cap and callable(getattr(tasks, "for_run_dir", None))):
         _update_ratchet_manifest(

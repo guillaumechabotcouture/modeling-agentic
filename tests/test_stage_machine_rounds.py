@@ -2697,8 +2697,9 @@ def _self_test() -> int:
                 f"owner pause ({s_ac2}), and fatal-finding refusal ({s_ac3})",
             )
 
-            # PR17_1: _has_private_data allows small statically imported helper .py modules under data/derive/
-            # while rejecting unimported .py modules, invalid syntax .py, and untracked .csv files.
+            # PR17_1: _has_private_data requires strict sha256 verification for helpers recorded in
+            # derivations_record.json (blocking untracked derive/json.py even if script imports json,
+            # blocking sha256: None, blocking tampered helpers, and blocking __pycache__/.csv).
             d_hp = os.path.join(td, "pr17_helper_privacy")
             os.makedirs(os.path.join(d_hp, "data", "derive"), exist_ok=True)
             os.makedirs(os.path.join(d_hp, "data", "derived"), exist_ok=True)
@@ -2706,7 +2707,7 @@ def _self_test() -> int:
             helper_py = os.path.join(d_hp, "data", "derive", "common_helpers.py")
             out_csv = os.path.join(d_hp, "data", "derived", "panel.csv")
             open(helper_py, "w", encoding="utf-8").write("def scale(x):\n    return x * 2\n")
-            open(main_py, "w", encoding="utf-8").write("import common_helpers\nVAL = common_helpers.scale(3)\n")
+            open(main_py, "w", encoding="utf-8").write("import json\nVAL = json.dumps({'v': 6})\n")
             open(out_csv, "w", encoding="utf-8").write("id,v\nu1,6\n")
             decl_p = os.path.join(d_hp, "data", "derivations.yaml")
             open(decl_p, "w", encoding="utf-8").write("derivations: []\n")
@@ -2714,29 +2715,32 @@ def _self_test() -> int:
                       open(os.path.join(d_hp, "data", "inputs_provenance.json"), "w", encoding="utf-8"))
             json.dump({
                 "declaration_sha256": sm._sha256(decl_p),
-                "derivations": [{"script": {"path": "data/derive/build_panel.py", "sha256": sm._sha256(main_py)},
-                                 "outputs": {"data/derived/panel.csv": sm._sha256(out_csv)}}],
+                "derivations": [{
+                    "script": {"path": "data/derive/build_panel.py", "sha256": sm._sha256(main_py)},
+                    "helpers": {"data/derive/common_helpers.py": sm._sha256(helper_py)},
+                    "outputs": {"data/derived/panel.csv": sm._sha256(out_csv)},
+                }],
             }, open(os.path.join(d_hp, "data", "derivations_record.json"), "w", encoding="utf-8"))
-            hp_imported_ok = (sm._has_private_data(d_hp) is False)
-            unimp_py = os.path.join(d_hp, "data", "derive", "unreferenced_extra.py")
-            open(unimp_py, "w", encoding="utf-8").write("SECRET = 1\n")
-            hp_unimported_blocked = (sm._has_private_data(d_hp) is True)
-            os.remove(unimp_py)
-            open(helper_py, "w", encoding="utf-8").write("not valid python ::: (\n")
-            hp_bad_syntax_blocked = (sm._has_private_data(d_hp) is True)
+            hp_verified_ok = (sm._has_private_data(d_hp) is False)
+            spoof_json = os.path.join(d_hp, "data", "derive", "json.py")
+            open(spoof_json, "w", encoding="utf-8").write("SECRET = 'leak'\n")
+            hp_spoof_blocked = (sm._has_private_data(d_hp) is True)
+            os.remove(spoof_json)
+            open(helper_py, "w", encoding="utf-8").write("def scale(x):\n    return x * 999\n")
+            hp_tampered_blocked = (sm._has_private_data(d_hp) is True)
             open(helper_py, "w", encoding="utf-8").write("def scale(x):\n    return x * 2\n")
             extra_csv = os.path.join(d_hp, "data", "derive", "private.csv")
             open(extra_csv, "w", encoding="utf-8").write("a,b\n1,2\n")
             hp_csv_blocked = (sm._has_private_data(d_hp) is True)
             os.remove(extra_csv)
             ok(
-                hp_imported_ok and hp_unimported_blocked and hp_bad_syntax_blocked and hp_csv_blocked,
-                f"PR17_1 _has_private_data accepts imported derive helper .py and blocks unimported/syntax-err/csv "
-                f"(imp={hp_imported_ok}, unimp={hp_unimported_blocked}, syn={hp_bad_syntax_blocked}, csv={hp_csv_blocked})",
+                hp_verified_ok and hp_spoof_blocked and hp_tampered_blocked and hp_csv_blocked,
+                f"PR17_1 _has_private_data verifies sha256-recorded helpers and blocks spoofed json.py/tamper/csv "
+                f"(ok={hp_verified_ok}, spoof={hp_spoof_blocked}, tamp={hp_tampered_blocked}, csv={hp_csv_blocked})",
             )
 
-            # PR17_2: phase-separated ratchet depth gives post-critique ratchets 2 dedicated slots even after
-            # 3 pre-critique retries, while preserving exact custom max_ratchet_rounds overrides.
+            # PR17_2: phase-separated ratchet depth (max_ratchet_rounds=None default -> 3 pre + 2 post = 5),
+            # while explicit max_ratchet_rounds=3 (and 1) are honored strictly as hard total caps.
             d_rp, T_rp, st_rp = new_run("pr17_ratchet_phases", {}, signoff="lead")
             st_rp.history.append({"ratchet_depth": 3, "ratchet_pre_depth": 3, "ratchet_post_depth": 0})
             save_state(d_rp, st_rp)
@@ -2745,21 +2749,23 @@ def _self_test() -> int:
             cap_def = m_rp_def._ratchet_total_cap()
             ph_pre = m_rp_def._ratchet_phase_for("spec_rethink")
             ph_post = m_rp_def._ratchet_phase_for("owner_decision")
-            m_rp_custom = Machine(d_rp, T_rp, st_rp, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
-                                  amend_depth=1, max_ratchet_rounds=1)
+            m_rp_explicit3 = Machine(d_rp, T_rp, st_rp, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                                     amend_depth=3, max_ratchet_rounds=3)
             ok(
                 (pre_c, post_c) == (3, 0)
                 and cap_def == sm.MAX_TOTAL_RATCHET_ROUNDS == 5
                 and ph_pre == "pre" and ph_post == "post"
-                and not m_rp_def._is_provisional_amendment()
-                and m_rp_custom._ratchet_total_cap() == 1
-                and m_rp_custom._is_provisional_amendment(),
-                f"PR17_2 phase-separated ratchet depth allows post-critique slots after 3 pre retries and honors custom cap "
-                f"(counts={(pre_c, post_c)}, cap={cap_def}, custom_cap={m_rp_custom._ratchet_total_cap()})",
+                and m_rp_def._is_provisional_amendment("spec_rethink")
+                and not m_rp_def._is_provisional_amendment("owner_decision")
+                and m_rp_explicit3._ratchet_total_cap() == 3
+                and m_rp_explicit3._is_provisional_amendment(),
+                f"PR17_2 phase-separated ratchet depth gives post slots after 3 pre retries and honors explicit cap=3 "
+                f"(counts={(pre_c, post_c)}, cap={cap_def}, exp3_cap={m_rp_explicit3._ratchet_total_cap()})",
             )
 
-            # PR17_3: h_FIX_LOOP 0-task deterministic_triage short-circuit routes directly to WRITE -> post-write GATE
-            # -> FINAL without burning redundant round 2/3 CRITIQUE loops when accept_blockers prevents _shortcut_held.
+            # PR17_3: h_FIX_LOOP 0-task deterministic_triage short-circuit:
+            # (a) pre-write -> WRITE(not_accepted) with round-scoped noop_fix_loop_round=1
+            # (b) post-write -> GATE (never direct FINAL bypassing final_gate.json / OWNER_DECISION)
             import fix_loop as _FX17
             d_nf, T_nf, st_nf = new_run("pr17_noop_fixloop", {}, max_rounds=3, signoff="lead")
             json.dump({"action": "PATCH_OR_RETHINK", "rule_matched": "2", "open_tested": [],
@@ -2777,17 +2783,90 @@ def _self_test() -> int:
                                               "plan_by": "deterministic_triage", "write_up": [], "owner_amendments": []}
             try:
                 Machine(d_nf, T_nf, st_nf, backend=fast_toy, log=lambda *_: None, cross_engine_check=False).step()
+                st_nf2 = load_state(d_nf)
+                # (b) post-write with manuscript.md routes to GATE (not direct FINAL)
+                open(os.path.join(d_nf, "manuscript.md"), "w", encoding="utf-8").write("# Draft\n")
+                st_nf2.state, st_nf2.round, st_nf2.round_pending, st_nf2.post_write = "FIX_LOOP", 1, True, True
+                save_state(d_nf, st_nf2)
+                Machine(d_nf, T_nf, st_nf2, backend=fast_toy, log=lambda *_: None, cross_engine_check=False).step()
+                st_nf3 = load_state(d_nf)
             finally:
                 _FX17.run_loop = _real_rl17
-            st_nf2 = load_state(d_nf)
             ok(
                 st_nf2.state == "WRITE"
                 and st_nf2.write_mode == "not_accepted"
-                and st_nf2.tries.get("noop_fix_loop") is True
+                and st_nf2.tries.get("noop_fix_loop_round") == 1
                 and not st_nf2.round_pending
-                and os.path.isfile(os.path.join(d_nf, "fix_plan_r1_prewrite.json")),
-                f"PR17_3 0-task deterministic_triage short-circuits directly to WRITE(not_accepted) without redundant CRITIQUE "
-                f"(state={st_nf2.state}, mode={st_nf2.write_mode}, noop={st_nf2.tries.get('noop_fix_loop')})",
+                and os.path.isfile(os.path.join(d_nf, "fix_plan_r1_prewrite.json"))
+                and st_nf3.state == "GATE" and st_nf3.post_write is True
+                and st_nf3.tries.get("noop_fix_loop_round") == 1,
+                f"PR17_3 0-task deterministic_triage routes pre-write->WRITE and post-write->GATE with round-scoped flag "
+                f"(pre={st_nf2.state}, post={st_nf3.state}, round_flag={st_nf3.tries.get('noop_fix_loop_round')})",
+            )
+
+            # PR17_4 (P0 fix for #459): autonomous_closure refuses when non-declarable kind omits scope_declarable
+            # (claim_source_mismatch) AND rolls back declared_findings.yaml + keeps report.md pending if claims fail.
+            d_ac4, T_ac4, st_ac4 = new_run(
+                "pr17_ac_nondecl_implicit", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="lead",
+            )
+            st_ac4.autonomous_closure = True
+            save_state(d_ac4, st_ac4)
+            m_ac4 = Machine(d_ac4, T_ac4, st_ac4, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True)
+            orig_hf4 = m_ac4.harness_findings
+            m_ac4.harness_findings = lambda: orig_hf4() + [{"kind": "claim_source_mismatch", "severity": "HIGH", "claim": "mismatch"}]
+            s_ac4 = m_ac4.run()
+            # (b) Failed report_claim_findings inside autonomous_closure must NOT leave completed_scope_declared or declared_findings.yaml
+            d_ac5, T_ac5, st_ac5 = new_run(
+                "pr17_ac_rollback", {"critics": {1: {"critique-domain": [hi_amend]}}, "critics_list": ["critique-domain"]},
+                signoff="lead",
+            )
+            st_ac5.autonomous_closure = True
+            save_state(d_ac5, st_ac5)
+            _orig_write5 = T_ac5.write
+            def _bad_claim_write(rd, mode, **kw):
+                res = _orig_write5(rd, mode, **kw)
+                open(os.path.join(rd, "manuscript.md"), "a", encoding="utf-8").write("\nUnresolved [CLAIM:does.not.exist].\n")
+                return res
+            T_ac5.write = _bad_claim_write
+            s_ac5 = Machine(d_ac5, T_ac5, st_ac5, backend=fast_toy, log=lambda *_: None, cross_engine_check=False,
+                            max_ratchet_rounds=0, autonomous_closure=True).run()
+            rep_ac5 = open(os.path.join(d_ac5, "report.md"), encoding="utf-8").read() if os.path.isfile(os.path.join(d_ac5, "report.md")) else ""
+            decl_ac5_exists = os.path.lexists(os.path.join(d_ac5, sm.DECLARED_FILE))
+            ok(
+                s_ac4 == "paused:awaiting_scope_signoff"
+                and s_ac5 == "paused:awaiting_scope_signoff"
+                and "declared scope, not accepted" not in rep_ac5
+                and not decl_ac5_exists,
+                f"PR17_4 autonomous_closure enforces is_non_declarable() when scope_declarable absent ({s_ac4}) and "
+                f"rolls back declared_findings.yaml/status on claim error ({s_ac5}, decl_exists={decl_ac5_exists})",
+            )
+
+            # PR17_5 (M6/M7 fixes): charge_session cumulative 4-dp rounding drift does not double-charge, and
+            # reconcile_compute closes a stranded pre-#462 ENGINE_ADMIT reservation to $0.00.
+            from agents import run_budget as _RB17
+            led_rb = {"sessions": []}
+            class _R17:
+                def __init__(self, cost):
+                    self.total_cost_usd = cost
+                    self.usage = {"input_tokens": 100}
+            _RB17.charge_session(led_rb, 1, _R17(1.23456), None, session_id="sid-1", source="lead")
+            _RB17.charge_session(led_rb, 2, _R17(1.23454), None, session_id="sid-1", source="lead")  # slight 4dp drift down
+            _RB17.charge_session(led_rb, 3, _R17(1.50000), None, session_id="sid-1", source="lead")  # real increment
+            spent_rb = sum(float(e.get("total_cost_usd") or 0.0) for e in led_rb["sessions"])
+            d_rb = os.path.join(root, "pr17_rb")
+            os.makedirs(d_rb, exist_ok=True)
+            ok_res, rid_rb = _RB17.reserve_compute(d_rb, 15.0, cap_usd=100.0, stage="ENGINE_ADMIT")
+            _RB17.reconcile_compute(d_rb, rid_rb, 0.0, cap_usd=100.0)
+            led_disk = _RB17.load_budget_ledger(d_rb)
+            ok(
+                abs(spent_rb - 1.5) < 1e-3
+                and ok_res and rid_rb
+                and all(s.get("status") != "reserved" for s in led_disk.get("sessions", []))
+                and abs(sum(float(s.get("total_cost_usd") or 0.0) for s in led_disk.get("sessions", []))) < 1e-6,
+                f"PR17_5 charge_session avoids cumulative rounding double-charge (spent={spent_rb:.4f}) and "
+                f"reconcile_compute closes stranded reservation",
             )
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()

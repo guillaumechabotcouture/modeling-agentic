@@ -1018,14 +1018,16 @@ def allocation_addon(A, out0: Mapping, cost0: Mapping, plan: Mapping[str, str], 
     }
 
     # 4. No-envelope plan at each threshold using toolkit ILP (`A.solve` with unbinding budget)
+    # Scope candidates strictly to `ce["strategies"]` so no_envelope stays consistent with per_unit frontiers/choices.
     from toolkit.analysis.core import auxiliary
     no_env: dict[str, dict] = {}
+    ce_strat_set = set(ce["strategies"])
     zero_cost = {i: {p: 0.0 for p in A.pk} for i in A.ids}
     for t in thresholds:
         tid = str(t["id"])
         lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
         nmb_ben = {
-            i: {p: (lam * unit_ce[i][p][1] - unit_ce[i][p][0]) if p in unit_ce[i] else -1e18 for p in A.pk}
+            i: {p: (lam * unit_ce[i][p][1] - unit_ce[i][p][0]) if (p in ce_strat_set and p in unit_ce[i]) else -1e18 for p in A.pk}
             for i in A.ids
         }
         with auxiliary(A, "cea_no_envelope"):
@@ -1188,6 +1190,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 ) > 1e-6 * max(1.0, abs(float(ce_hi[s][0])), abs(float(ce_lo[s][0])),
                                abs(float(ce_hi[ref][0])), abs(float(ce_lo[ref][0])))
             ]
+            cost_saving_vs_ref: dict[str, dict] = {}
             for s_aff in rel_affected:
                 def _eval_vs_ref(pval: float, _s: str = s_aff) -> dict[str, tuple[float, float]]:
                     full = _eval_at_price(pval)
@@ -1204,14 +1207,16 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                         "bracket_lo": tp_r["bracket"][0] if tp_r.get("bracket") else None,
                         "bracket_hi": tp_r["bracket"][1] if tp_r.get("bracket") else None,
                     }
+                tp_cs = threshold_price(_eval_vs_ref, s_aff, 0.0, lo, hi, grid)
+                cs_rec = {
+                    "status": tp_cs["status"],
+                    "value": tp_cs["value"],
+                    "bracket_lo": tp_cs["bracket"][0] if tp_cs.get("bracket") else None,
+                    "bracket_hi": tp_cs["bracket"][1] if tp_cs.get("bracket") else None,
+                }
+                cost_saving_vs_ref[s_aff] = cs_rec
                 if "cost_saving" not in thr_vs_ref[s_aff]:
-                    tp_cs = threshold_price(_eval_vs_ref, s_aff, 0.0, lo, hi, grid)
-                    thr_vs_ref[s_aff]["cost_saving"] = {
-                        "status": tp_cs["status"],
-                        "value": tp_cs["value"],
-                        "bracket_lo": tp_cs["bracket"][0] if tp_cs.get("bracket") else None,
-                        "bracket_hi": tp_cs["bracket"][1] if tp_cs.get("bracket") else None,
-                    }
+                    thr_vs_ref[s_aff]["cost_saving"] = dict(cs_rec)
             # Head-to-head pairwise break-even prices among competing active strategies with distinct price slopes
             active_non_ref = [s for s in ce["strategies"] if s != ref]
             pair_thr: dict[str, dict] = {}
@@ -1248,6 +1253,7 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 "cost_item": iid, "strategy": first_target, "grid": grid,
                 "cells": last_cells, "threshold": t_by_lam,
                 **({"threshold_vs_ref": thr_vs_ref} if thr_vs_ref else {}),
+                **({"cost_saving_vs_ref": cost_saving_vs_ref} if cost_saving_vs_ref else {}),
                 **({"pairwise_thresholds": pair_thr} if pair_thr else {}),
             }
 
@@ -1653,6 +1659,13 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
                     _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.status", "label", art_rel, f"{pfr}.status"))
                     if tr_r.get("value") is not None:
                         _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.threshold", "currency", art_rel, f"{pfr}.value", cur_unit))
+            for s_aff, tr_cs in (prdoc.get("cost_saving_vs_ref") or {}).items():
+                sc_a = _cid(s_aff)
+                if isinstance(tr_cs, Mapping):
+                    pfcs = f"data.perspectives.{p}.prices.{pid}.cost_saving_vs_ref.{s_aff}"
+                    _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.zero_wtp.status", "label", art_rel, f"{pfcs}.status"))
+                    if tr_cs.get("value") is not None:
+                        _add(_c(f"cea.{pc}.{prc}.vs_ref.{sc_a}.zero_wtp.threshold", "currency", art_rel, f"{pfcs}.value", cur_unit))
             for pk_id, pentry in (prdoc.get("pairwise_thresholds") or {}).items():
                 pkc = _cid(pk_id)
                 for tid, tr_p in (pentry.get("thresholds") or {}).items():
@@ -1688,18 +1701,20 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
             _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.net_annual", "currency", art_rel, f"{bf_bi}.net_annual_vs_ref", cur_unit))
             _add(_c(f"cea.{pc}.budget_impact.{sc_bi}.discounted_net_total", "currency", art_rel, f"{bf_bi}.discounted_net_total_vs_ref", cur_unit))
 
-    for uid, udoc in (cea_data.get("per_unit") or {}).items():
-        uc = _cid(uid)
-        for tid in (udoc.get("chosen_by_threshold") or {}):
-            tc = _cid(tid)
-            _add(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
-        for tid, smap in (udoc.get("nmb_by_threshold") or {}).items():
-            tc = _cid(tid)
-            for s_u in (smap or {}):
-                _add(_c(
-                    f"cea.unit.{uc}.{tc}.{_cid(s_u)}.nmb", "currency", art_rel,
-                    f"data.per_unit.{uid}.nmb_by_threshold.{tid}.{s_u}", cur_unit,
-                ))
+    per_unit_map = cea_data.get("per_unit") or {}
+    if len(per_unit_map) <= 50:
+        for uid, udoc in per_unit_map.items():
+            uc = _cid(uid)
+            for tid in (udoc.get("chosen_by_threshold") or {}):
+                tc = _cid(tid)
+                _add(_c(f"cea.unit.{uc}.{tc}.chosen", "label", art_rel, f"data.per_unit.{uid}.chosen_by_threshold.{tid}"))
+            for tid, smap in (udoc.get("nmb_by_threshold") or {}).items():
+                tc = _cid(tid)
+                for s_u in (smap or {}):
+                    _add(_c(
+                        f"cea.unit.{uc}.{tc}.{_cid(s_u)}.nmb", "currency", art_rel,
+                        f"data.per_unit.{uid}.nmb_by_threshold.{tid}.{s_u}", cur_unit,
+                    ))
 
     for tid in cea_data.get("perspectives_agree") or {}:
         tc = _cid(tid)
@@ -1832,6 +1847,16 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                             extra_price_rows.append(
                                 f"| {pid} | {s_aff} vs {hl_ref} | {tid} | [CLAIM:cea.{pc}.{prc}.vs_ref.{sc_a}.{tc}.status] | {val_c} |"
                             )
+                for s_aff, tr_cs in (prdoc.get("cost_saving_vs_ref") or {}).items():
+                    if isinstance(tr_cs, Mapping) and "cost_saving" in ((vs_ref_map.get(s_aff) or {})):
+                        # User threshold already occupies "cost_saving" in threshold_vs_ref; surface dedicated zero-WTP row too
+                        if (vs_ref_map[s_aff]["cost_saving"].get("value") != tr_cs.get("value")
+                                or vs_ref_map[s_aff]["cost_saving"].get("status") != tr_cs.get("status")):
+                            sc_a = _cid(s_aff)
+                            val_c = f"[CLAIM:cea.{pc}.{prc}.vs_ref.{sc_a}.zero_wtp.threshold]" if tr_cs.get("value") is not None else "—"
+                            extra_price_rows.append(
+                                f"| {pid} | {s_aff} vs {hl_ref} | zero_wtp | [CLAIM:cea.{pc}.{prc}.vs_ref.{sc_a}.zero_wtp.status] | {val_c} |"
+                            )
                 for pk_id, pentry in (prdoc.get("pairwise_thresholds") or {}).items():
                     pkc = _cid(pk_id)
                     lbl_p = f"{pentry['strategy_a']} vs {pentry['strategy_b']}"
@@ -1876,16 +1901,21 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                     f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.net_annual] | "
                     f"[CLAIM:cea.{pc}.budget_impact.{sc_bi}.discounted_net_total] |"
                 )
-    if cea_data.get("per_unit"):
+    per_unit_map = cea_data.get("per_unit") or {}
+    if 0 < len(per_unit_map) <= 50:
         th_ids_u = [str(t["id"]) for t in (spec.raw if hasattr(spec, "raw") else spec)["cost_effectiveness"]["thresholds"]]
         L += ["", "### Per-stratum optimal strategy", "",
               "| Stratum | " + " | ".join(th_ids_u) + " |",
               "|---|" + "|".join("---" for _ in th_ids_u) + "|"]
-        for uid, udoc in cea_data["per_unit"].items():
+        for uid, udoc in per_unit_map.items():
             uc = _cid(uid)
             L.append("| " + str(uid) + " | " + " | ".join(
                 f"[CLAIM:cea.unit.{uc}.{_cid(tid)}.chosen]" for tid in th_ids_u
             ) + " |")
+    elif len(per_unit_map) > 50:
+        L += ["", "### Per-stratum optimal strategy", "",
+              f"Per-stratum NMB and optimal choices for all {len(per_unit_map)} strata are recorded in "
+              "`analysis/cost_effectiveness.yaml` (`data.per_unit`; individual unit claims omitted above 50 strata)."]
     if cea_data.get("perspectives_agree"):
         L += ["", "Perspective agreement by threshold: " + ", ".join(
             f"{tid}: [CLAIM:cea.perspectives_agree.{_cid(tid)}]" for tid in cea_data["perspectives_agree"]
@@ -2197,7 +2227,8 @@ def run_standalone(
     bcol = bcol if bcol is None or bcol.refs else None
     ccol = Collector(A)
     diag_spec = (spec.raw.get("analysis") or {}).get("diagnostics") or {}
-    dcol = CL.DiagnosticCollector(diag_spec.keys(), A.ids, ce_strats, ref) if diag_spec else None
+    diag_comp = getattr(A, "comp", ref)
+    dcol = CL.DiagnosticCollector(diag_spec.keys(), A.ids, ce_strats, diag_comp) if diag_spec else None
     scope = spec.uncertainty_scope()
     pre = UQ.evaluate_draws(A, draws)
     nd, sd, D = pre["draws"], pre["seed"], pre["drawer"]
@@ -2271,7 +2302,7 @@ def run_standalone(
 
     # Point + probabilistic CEA
     cea_res = run_cea(A, out0, cost0, collector=ccol, plan=None, uq_level=scope["level"])
-    d_pt = CL.summarize_diagnostics_point(diag_spec, out0, A.ids, ce_strats, ref)
+    d_pt = CL.summarize_diagnostics_point(diag_spec, out0, A.ids, ce_strats, diag_comp)
     if d_pt:
         cea_res["diagnostics"] = d_pt
     cea_in = [arts["calibration"], arts["uncertainty"]]
@@ -2351,6 +2382,11 @@ def run_standalone(
         cl_list.append(CL._c(f"spec_value.{n_sv}.value", "scalar", arts["engine"], f"{f_sv}.value", r_sv["units"]))
         cl_list.append(CL._c(f"spec_value.{n_sv}.card_value", "scalar", arts["engine"], f"{f_sv}.card_value", r_sv["units"]))
     from toolkit.analysis import calibration_fit as CFIT
+    if d_pt:
+        cl_list += CL.diagnostic_claims(
+            CL._c, arts["cost_effectiveness"], "data.diagnostics", arts["uncertainty"],
+            d_pt, d_psa, diag_comp, uq_interval=scope["interval"],
+        )
     if tb is not None:
         cl_list += CL.trial_benchmark_claims(arts["trial_benchmarks"], tb)
     if calibration_fit is not None and "calibration_fit" in arts:
@@ -2379,7 +2415,7 @@ def run_standalone(
         *results_lines(cea_res, spec),
     ]
     if d_pt:
-        md_lines += CL.diagnostics_results_lines(d_pt, d_psa, ref)
+        md_lines += CL.diagnostics_results_lines(d_pt, d_psa, diag_comp)
     if dts:
         md_lines += ["", "## Decision tests", "", "| Test | Verdict | Statement |", "|---|---|---|"]
         for drow in dts:
@@ -2951,16 +2987,27 @@ def _self_test() -> int:
             dcol20.add(out20)
             dcol20.add(out20)
             dpsa20 = dcol20.summarize(0.95)
+            dcl20 = CL.diagnostic_claims(CL._c, "analysis/point.yaml", "data.diagnostics", "analysis/uncertainty.yaml",
+                                         dpt20, dpsa20, A20.comp)
             dmd20 = "\n".join(CL.diagnostics_results_lines(dpt20, dpsa20, A20.comp))
+            no_env_pkgs20 = {
+                pkg for ne_d in (addon20.get("no_envelope") or {}).values()
+                for pkg in (ne_d.get("packages") or {})
+            }
             ok(
                 "pkg_b" in addon20["by_package"]
+                and "pkg_b" not in no_env_pkgs20
                 and isinstance(addon20["plan_vs_reference"]["cost"], float)
                 and set(dpt20["base_prev"]["by_package"]) == set(A20.pk)
                 and set(dpsa20["base_prev"]["by_package"]) == set(A20.pk)
+                and any(c["id"] == "diag.base_prev.pkg_b.median" for c in dcl20)
+                and any(c["id"] == "diag.base_prev.pkg_b.psa_median" for c in dcl20)
                 and "## Engine diagnostics (declared in analysis.diagnostics)" in dmd20
-                and "| base_prev | decision | prev | pkg_b |" in dmd20,
-                f"CE20 allocation_addon supports subset strategies without KeyError and DirectModel diagnostics emit "
-                f"per-package point+PSA+md (addon_pkgs={sorted(addon20['by_package'])}, diag_pkgs={sorted(dpt20['base_prev']['by_package'])})",
+                and "[CLAIM:diag.base_prev.pkg_b.median]" in dmd20
+                and "[CLAIM:diag.base_prev.pkg_b.psa_median]" in dmd20,
+                f"CE20 allocation_addon supports subset strategies while keeping no_envelope scoped to ce.strategies, "
+                f"and DirectModel diagnostics emit claim-backed point+PSA+md "
+                f"(addon_pkgs={sorted(addon20['by_package'])}, no_env={sorted(no_env_pkgs20)})",
             )
 
     if fails:

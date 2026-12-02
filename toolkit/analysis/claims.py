@@ -152,6 +152,12 @@ def claim_spec(A, arts: dict, point: dict, uq: dict, stab: dict, dts: list, cal:
     if anchor:      # F6 S2-5d: absolute burden anchored to external estimates
         from toolkit.analysis import burden as BV
         cl += BV.anchor_claims(_c, arts["burden_anchor"], anchor)
+    if point.get("diagnostics"):
+        cl += diagnostic_claims(
+            _c, arts["point"], "data.diagnostics", arts.get("uncertainty"),
+            point.get("diagnostics"), (uq.get("diagnostics") if isinstance(uq, dict) else None),
+            A.comp, uq_interval=(uq.get("interval") if isinstance(uq, dict) else None),
+        )
     return cl
 
 
@@ -483,15 +489,33 @@ def _tested_text(d: dict, t: str) -> str:
 
 
 def summarize_diagnostics_point(diag_spec: dict | None, out0: dict, ids, packages, comp: str) -> dict:
-    """Summarize declared `analysis.diagnostics` metrics at point values (comparator + per-package)."""
+    """Summarize declared `analysis.diagnostics` metrics at point values (comparator + per-package).
+
+    Fails closed if `out0` carries diagnostics and a declared diagnostic is missing on any unit,
+    and explicitly filters non-finite values before taking order statistics.
+    """
+    import math as _math
     if not isinstance(diag_spec, dict) or not diag_spec:
         return {}
     id_list = list(ids)
     pk_list = list(packages)
     has_by_pkg = any(out0[i].get("diag_by_pkg") for i in id_list)
+    has_any_diag = has_by_pkg or any(out0[i].get("diag") for i in id_list)
     summary: dict = {}
     for n, d_cfg in diag_spec.items():
-        vals_c = sorted(float(out0[i]["diag"][n]) for i in id_list if n in (out0[i].get("diag") or {}))
+        if has_any_diag:
+            missing_u = [i for i in id_list if n not in (out0[i].get("diag") or {})
+                         and n not in ((out0[i].get("diag_by_pkg") or {}).get(comp) or {})]
+            if missing_u:
+                raise ValueError(f"analysis.diagnostics.{n}: missing on {len(missing_u)} unit(s) (e.g. {missing_u[:3]})")
+        raw_c: list[float] = []
+        for i in id_list:
+            if n in (out0[i].get("diag") or {}):
+                raw_c.append(float(out0[i]["diag"][n]))
+            elif n in ((out0[i].get("diag_by_pkg") or {}).get(comp) or {}):
+                raw_c.append(float(out0[i]["diag_by_pkg"][comp][n]))
+        vals_c = sorted(v for v in raw_c if _math.isfinite(v))
+        n_nonfin_c = len(raw_c) - len(vals_c)
         entry: dict = {
             "window": d_cfg.get("window", "cal") if isinstance(d_cfg, dict) else "cal",
             "metric": d_cfg.get("metric") if isinstance(d_cfg, dict) else None,
@@ -499,17 +523,25 @@ def summarize_diagnostics_point(diag_spec: dict | None, out0: dict, ids, package
         if vals_c:
             entry["max"] = vals_c[-1]
             entry["median"] = vals_c[len(vals_c) // 2]
+        if n_nonfin_c:
+            entry["n_nonfinite"] = int(n_nonfin_c)
         if has_by_pkg:
             by_pk: dict = {}
             for pk in pk_list:
                 if all(pk in (out0[i].get("diag_by_pkg") or {}) and n in out0[i]["diag_by_pkg"][pk] for i in id_list):
-                    vp = sorted(float(out0[i]["diag_by_pkg"][pk][n]) for i in id_list)
-                    by_pk[pk] = {"median": vp[len(vp) // 2], "min": vp[0], "max": vp[-1]}
+                    raw_p = [float(out0[i]["diag_by_pkg"][pk][n]) for i in id_list]
+                    vp = sorted(v for v in raw_p if _math.isfinite(v))
+                    if vp:
+                        pk_row = {"median": vp[len(vp) // 2], "min": vp[0], "max": vp[-1]}
+                        if len(vp) < len(raw_p):
+                            pk_row["n_nonfinite"] = int(len(raw_p) - len(vp))
+                        by_pk[pk] = pk_row
             if by_pk:
                 entry["by_package"] = by_pk
-                if "median" not in entry and comp in by_pk:
-                    entry["median"] = by_pk[comp]["median"]
-                    entry["max"] = by_pk[comp]["max"]
+                if "median" not in entry:
+                    ref_pk = comp if comp in by_pk else next(iter(by_pk))
+                    entry["median"] = by_pk[ref_pk]["median"]
+                    entry["max"] = by_pk[ref_pk]["max"]
         if "median" in entry or "by_package" in entry:
             summary[n] = entry
     return summary
@@ -526,16 +558,19 @@ class DiagnosticCollector:
         self.samples: dict[str, dict[str, list[float]]] = {n: {} for n in self.names}
 
     def add(self, out, _ev=None, _cost=None) -> None:
+        import math as _math
         has_by_pkg = any(out[i].get("diag_by_pkg") for i in self.ids)
         for n in self.names:
             if has_by_pkg:
                 for pk in self.pks:
                     if all(pk in (out[i].get("diag_by_pkg") or {}) and n in out[i]["diag_by_pkg"][pk] for i in self.ids):
-                        vp = sorted(float(out[i]["diag_by_pkg"][pk][n]) for i in self.ids)
-                        self.samples[n].setdefault(pk, []).append(vp[len(vp) // 2])
+                        vp = sorted(v for v in (float(out[i]["diag_by_pkg"][pk][n]) for i in self.ids) if _math.isfinite(v))
+                        if vp:
+                            self.samples[n].setdefault(pk, []).append(vp[len(vp) // 2])
             elif all(n in (out[i].get("diag") or {}) for i in self.ids):
-                vp = sorted(float(out[i]["diag"][n]) for i in self.ids)
-                self.samples[n].setdefault(self.comp, []).append(vp[len(vp) // 2])
+                vp = sorted(v for v in (float(out[i]["diag"][n]) for i in self.ids) if _math.isfinite(v))
+                if vp:
+                    self.samples[n].setdefault(self.comp, []).append(vp[len(vp) // 2])
 
     def summarize(self, level: float = 0.95) -> dict:
         import numpy as _np
@@ -557,8 +592,71 @@ class DiagnosticCollector:
         return out_d
 
 
+def diagnostic_claims(
+    c_fn,
+    point_art: str,
+    point_prefix: str,
+    uq_art: str | None,
+    diags_pt: dict | None,
+    diags_uq: dict | None,
+    comp: str,
+    *,
+    uq_interval=None,
+) -> list[dict]:
+    """Emit claim specs (`diag.<name>.*`) for declared `analysis.diagnostics` point & PSA summaries."""
+    if not isinstance(diags_pt, dict) or not diags_pt:
+        return []
+    diags_uq = diags_uq if isinstance(diags_uq, dict) else {}
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def _push(spec_c: dict) -> None:
+        cid = spec_c["id"]
+        if cid not in seen:
+            seen.add(cid)
+            out.append(spec_c)
+
+    has_pk = any(isinstance(v, dict) and v.get("by_package") for v in diags_pt.values())
+    for dname, dv in diags_pt.items():
+        if not isinstance(dv, dict):
+            continue
+        dc = _cid(dname)
+        met = str(dv.get("metric") or "")
+        psa_pk = (diags_uq.get(dname) or {}).get("by_package") or {}
+        if has_pk:
+            by_pk = dv.get("by_package") or ({comp: {"median": dv.get("median")}} if dv.get("median") is not None else {})
+            for pk, pv_d in by_pk.items():
+                pkc = _cid(pk)
+                if isinstance(pv_d, dict) and pv_d.get("median") is not None:
+                    pf = f"{point_prefix}.{dname}.by_package.{pk}.median" if dv.get("by_package") else f"{point_prefix}.{dname}.median"
+                    _push(c_fn(f"diag.{dc}.{pkc}.median", "scalar", point_art, pf, met))
+                if uq_art and isinstance(psa_pk.get(pk), dict) and psa_pk[pk].get("median") is not None:
+                    uf = f"data.diagnostics.{dname}.by_package.{pk}"
+                    iv_kw = {"interval": uq_interval} if uq_interval is not None else {}
+                    _push(c_fn(f"diag.{dc}.{pkc}.psa_median", "scalar", uq_art, f"{uf}.median", met, **iv_kw))
+                    if psa_pk[pk].get("lo") is not None:
+                        _push(c_fn(f"diag.{dc}.{pkc}.psa_lo", "scalar", uq_art, f"{uf}.lo", met))
+                    if psa_pk[pk].get("hi") is not None:
+                        _push(c_fn(f"diag.{dc}.{pkc}.psa_hi", "scalar", uq_art, f"{uf}.hi", met))
+        else:
+            if dv.get("median") is not None:
+                _push(c_fn(f"diag.{dc}.median", "scalar", point_art, f"{point_prefix}.{dname}.median", met))
+            if dv.get("max") is not None:
+                _push(c_fn(f"diag.{dc}.max", "scalar", point_art, f"{point_prefix}.{dname}.max", met))
+            ps = psa_pk.get(comp) if isinstance(psa_pk, dict) else None
+            if uq_art and isinstance(ps, dict) and ps.get("median") is not None:
+                uf = f"data.diagnostics.{dname}.by_package.{comp}"
+                iv_kw = {"interval": uq_interval} if uq_interval is not None else {}
+                _push(c_fn(f"diag.{dc}.psa_median", "scalar", uq_art, f"{uf}.median", met, **iv_kw))
+                if ps.get("lo") is not None:
+                    _push(c_fn(f"diag.{dc}.psa_lo", "scalar", uq_art, f"{uf}.lo", met))
+                if ps.get("hi") is not None:
+                    _push(c_fn(f"diag.{dc}.psa_hi", "scalar", uq_art, f"{uf}.hi", met))
+    return out
+
+
 def diagnostics_results_lines(diags_pt: dict | None, diags_uq: dict | None, comp: str) -> list[str]:
-    """Render declared `analysis.diagnostics` point + PSA table for `results.md`."""
+    """Render declared `analysis.diagnostics` point + PSA table for `results.md` using `[CLAIM:...]` tokens."""
     if not isinstance(diags_pt, dict) or not diags_pt:
         return []
     diags_uq = diags_uq if isinstance(diags_uq, dict) else {}
@@ -570,21 +668,30 @@ def diagnostics_results_lines(diags_pt: dict | None, diags_uq: dict | None, comp
         for dname, dv in diags_pt.items():
             if not isinstance(dv, dict):
                 continue
+            dc = _cid(dname)
             win_s = str(dv.get("window") or "cal")
             met_s = str(dv.get("metric") or "")
-            by_pk = dv.get("by_package") or {comp: {"median": dv.get("median")}}
+            by_pk = dv.get("by_package") or ({comp: {"median": dv.get("median")}} if dv.get("median") is not None else {})
             psa_pk = (diags_uq.get(dname) or {}).get("by_package") or {}
             for pk, pv_d in by_pk.items():
+                pkc = _cid(pk)
+                pt_txt = f"[CLAIM:diag.{dc}.{pkc}.median]" if (isinstance(pv_d, dict) and pv_d.get("median") is not None) else "n/a"
                 ps = psa_pk.get(pk)
-                psa_txt = f"{_fmt(ps['median'])} ({_fmt(ps['lo'])} to {_fmt(ps['hi'])})" if isinstance(ps, dict) else "n/a"
-                L.append(f"| {dname} | {win_s} | {met_s} | {pk} | {_fmt(pv_d.get('median'))} | {psa_txt} |")
+                psa_txt = f"[CLAIM:diag.{dc}.{pkc}.psa_median]" if (isinstance(ps, dict) and ps.get("median") is not None) else "n/a"
+                L.append(f"| {dname} | {win_s} | {met_s} | {pk} | {pt_txt} | {psa_txt} |")
     else:
-        L += ["| Diagnostic | Window | Metric | Comparator median | Comparator max |",
-              "|---|---|---|---|---|"]
+        L += ["| Diagnostic | Window | Metric | Comparator median | Comparator max | PSA median (UI) |",
+              "|---|---|---|---|---|---|"]
         for dname, dv in diags_pt.items():
             if isinstance(dv, dict):
+                dc = _cid(dname)
+                psa_pk = (diags_uq.get(dname) or {}).get("by_package") or {}
+                ps = psa_pk.get(comp) if isinstance(psa_pk, dict) else None
+                med_txt = f"[CLAIM:diag.{dc}.median]" if dv.get("median") is not None else "n/a"
+                max_txt = f"[CLAIM:diag.{dc}.max]" if dv.get("max") is not None else "n/a"
+                psa_txt = f"[CLAIM:diag.{dc}.psa_median]" if (isinstance(ps, dict) and ps.get("median") is not None) else "n/a"
                 L.append(f"| {dname} | {dv.get('window') or 'cal'} | {dv.get('metric') or ''} | "
-                         f"{_fmt(dv.get('median'))} | {_fmt(dv.get('max'))} |")
+                         f"{med_txt} | {max_txt} | {psa_txt} |")
     L.append("")
     return L
 

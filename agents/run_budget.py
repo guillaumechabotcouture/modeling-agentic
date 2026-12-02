@@ -134,8 +134,13 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
         # and 2026-12-01 on SDK 0.2.189): charge only the increase. Fall back conservatively to `cost_f` if
         # a future SDK reports per-invocation cost (cost < prev while usage shows non-zero tokens).
         sid = getattr(result, "session_id", None) or session_id
-        prev = sum(e.get("total_cost_usd") or 0 for e in ledger.get("sessions", [])
-                   if sid and e.get("session_id") == sid)
+        sid_entries = [e for e in ledger.get("sessions", []) if sid and e.get("session_id") == sid]
+        prev = sum(float(e.get("total_cost_usd") or 0.0) for e in sid_entries)
+        prev_reported = max(
+            (float(e["reported_usd"]) for e in sid_entries
+             if isinstance(e.get("reported_usd"), (int, float)) and not isinstance(e.get("reported_usd"), bool)),
+            default=prev,
+        )
         usage = _extract_usage(result)
         has_usage = bool(
             usage
@@ -146,8 +151,10 @@ def charge_session(ledger: dict, session: int, result, allowance: float | None,
                 + usage.get("cache_creation_input_tokens", 0)
             ) > 0
         )
-        delta = cost_f if (prev > 0 and cost_f < prev - 1e-9 and has_usage) else max(cost_f - prev, 0.0)
-        entry = {"session": session, "session_id": sid, "reported_usd": round(cost_f, 4),
+        # Compare against max prior reported cumulative cost with >=1e-3 tolerance so 4-dp rounding drift
+        # across resumed turns never triggers a spurious full cumulative re-charge.
+        delta = cost_f if (prev_reported > 0 and cost_f < prev_reported - 1e-3 and has_usage) else max(cost_f - prev_reported, 0.0)
+        entry = {"session": session, "session_id": sid, "reported_usd": round(cost_f, 6),
                  "total_cost_usd": round(delta, 4), "source": source}
         if usage is not None:
             entry["usage"] = usage

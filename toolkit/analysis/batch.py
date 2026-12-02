@@ -162,6 +162,28 @@ def diagnostic_windows(spec) -> dict:
     mw = BV.model_window(spec)
     if mw:
         out[BV.WINDOW] = list(mw["window"])
+    # Include engine-declared custom diagnostic windows (`engine.build.request.outputs.windows`) with the
+    # decision/horizon span so `windows(spec)` and `_validate_analysis()` share one authoritative window map.
+    eng_raw = spec.raw.get("engine") if isinstance(getattr(spec, "raw", None), dict) and isinstance(spec.raw.get("engine"), dict) else {}
+    eng_build = spec.engine_build if isinstance(getattr(spec, "engine_build", None), dict) else (
+        eng_raw.get("build") if isinstance(eng_raw.get("build"), dict) else {}
+    )
+    req_w = ((eng_build.get("request") or {}).get("outputs") or {}).get("windows") if isinstance(eng_build.get("request"), dict) else None
+    if isinstance(req_w, dict):
+        hz = spec.raw.get("horizon") if isinstance(getattr(spec, "raw", None), dict) and isinstance(spec.raw.get("horizon"), dict) else {}
+        fallback_span = out.get("decision")
+        if fallback_span is None and hz.get("start") is not None and hz.get("stop") is not None:
+            try:
+                ha, hb = float(hz["start"]), float(hz["stop"])
+                if math.isfinite(ha) and math.isfinite(hb) and ha < hb:
+                    fallback_span = [hz["start"], hz["stop"]]
+            except (TypeError, ValueError):
+                fallback_span = None
+        if fallback_span is not None:
+            for k in req_w:
+                wn = str(k)
+                if wn != CAL_WINDOW and wn not in out:
+                    out[wn] = list(fallback_span)
     return out
 
 
@@ -775,10 +797,20 @@ def _self_test() -> int:
             errs_cust = _SC._validate_analysis(s_cust, spec0.engine().describe(), {}, set(), {})
             s_cust_res = _SC.with_engine(s_cust, raw["engine"]["ref"], raw["engine"].get("config"))
             errs_cust_res = _SC._validate_analysis(s_cust_res, spec0.engine().describe(), {}, set(), {})
-            cust_ok = (not any("custom_10y" in e for e in errs_cust)
-                       and not any("custom_10y" in e for e in errs_cust_res))
+            w_cust = windows(s_cust_res)
+            raw_cust_badm = dict(raw_cust)
+            raw_cust_badm["analysis"] = dict(raw["analysis"], diagnostics={
+                "c10_bad": {"window": "custom_10y", "metric": "not_declared_in_custom_window", "summary": ["median"]},
+            })
+            sp_cust_badm = os.path.join(d, "decision_spec_cust_badm.yaml")
+            yaml.safe_dump(raw_cust_badm, open(sp_cust_badm, "w"))
+            errs_cust_badm = _SC._validate_analysis(_SC.load(sp_cust_badm), spec0.engine().describe(), {}, set(), {})
             cal_span = diagnostic_windows(spec1).get("cal")
             dec_span = diagnostic_windows(spec1).get("decision")
+            cust_ok = (not any("custom_10y" in e for e in errs_cust)
+                       and not any("custom_10y" in e for e in errs_cust_res)
+                       and w_cust.get("custom_10y") == dec_span
+                       and any("not_declared_in_custom_window" in e for e in errs_cust_badm))
             ok(w0 == {} and (m0.horizon.windows or {}) == {}
                and bool(metric_nm)
                and w1.get("cal") == cal_span and w1.get("decision") == dec_span

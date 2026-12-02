@@ -2332,12 +2332,13 @@ def _cea_health_unit(R) -> str:
     return "health units"
 
 
-def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t) -> None:
+def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t, *, include_origin: bool = False) -> None:
     """Place scatter annotations inside padded axis limits without right-edge clipping or overlaps."""
-    if not pts:
+    pts_ok = [(str(lb), float(x), float(y)) for lb, x, y in pts if _finite(x) and _finite(y)]
+    if not pts_ok:
         return
-    xs = [p[1] for p in pts]
-    ys = [p[2] for p in pts]
+    xs = [p[1] for p in pts_ok] + ([0.0] if include_origin else [])
+    ys = [p[2] for p in pts_ok] + ([0.0] if include_origin else [])
     x_lo, x_hi = min(xs), max(xs)
     y_lo, y_hi = min(ys), max(ys)
     x_span = (x_hi - x_lo) if x_hi > x_lo else max(abs(x_hi), 1.0)
@@ -2348,8 +2349,21 @@ def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t) -> None:
     cur_y0, cur_y1 = ax.get_ylim()
     rx = max(cur_x1 - cur_x0, 1e-12)
     ry = max(cur_y1 - cur_y0, 1e-12)
+    # Group coincident coordinates into one combined annotation so stacked strategies never collide
+    grouped: list[tuple[list[str], float, float]] = []
+    for label, x, y in sorted(pts_ok, key=lambda item: (item[2], item[1], item[0])):
+        hit = None
+        for idx_g, (_lbs, gx, gy) in enumerate(grouped):
+            if abs(x - gx) <= 1e-6 * x_span and abs(y - gy) <= 1e-6 * y_span:
+                hit = idx_g
+                break
+        if hit is not None:
+            grouped[hit][0].append(label)
+        else:
+            grouped.append(([label], x, y))
     placed: list[tuple[float, float]] = []
-    for label, x, y in sorted(pts, key=lambda item: (item[2], item[1])):
+    for labels_g, x, y in grouped:
+        text_lbl = _clip(", ".join(labels_g), 36) if len(labels_g) > 1 else _clip(labels_g[0], 32)
         nx = (x - cur_x0) / rx
         ny = (y - cur_y0) / ry
         flip_left = nx > 0.72
@@ -2357,14 +2371,14 @@ def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t) -> None:
         ha = "right" if flip_left else "left"
         dy = 4
         # Deterministic vertical repulsion against previously placed nearby labels
-        for _ in range(8):
+        for _ in range(12):
             ny_eff = ny + (dy / 220.0)
             if not any(abs(nx - px) < 0.24 and abs(ny_eff - py) < 0.065 for px, py in placed):
                 break
             dy = (-dy - 6) if dy > 0 else (-dy + 8)
         placed.append((nx, ny + (dy / 220.0)))
         ax.annotate(
-            _clip(str(label), 32),
+            text_lbl,
             (x, y),
             textcoords="offset points",
             xytext=(dx, dy),
@@ -2420,7 +2434,7 @@ def _cea_plane(R, t):
         pts.append((s, de, dc))
         qs = (uq.get("quadrant_share") or {}).get(s) or {}
         rows.append({"strategy": s, "delta_health": de, "delta_cost": dc, **qs})
-    _place_scatter_labels(ax, pts, t)
+    _place_scatter_labels(ax, pts, t, include_origin=True)
     ax.set_xlabel(f"Incremental health (Δ{hunit} vs reference)")
     ax.set_ylabel("Incremental cost (ΔC vs reference)")
     FS.set_axis_format(ax, "x")
@@ -2568,22 +2582,25 @@ def _cea_switching(R, t):
     rows = []
     any_flip = False
     for idx, r in enumerate(sw):
-        lo, hi = float(r["range"][0]), float(r["range"][1])
+        lo, hi = sorted((float(r["range"][0]), float(r["range"][1])))
         span = hi - lo
-        ax.plot([0.0, 1.0], [idx, idx], color=t["muted"], lw=4.5, solid_capstyle="round", zorder=2)
-        ax.scatter([0.0, 1.0], [idx, idx], color=t["muted"], s=18, zorder=3)
+        if span > 0:
+            ax.plot([0.0, 1.0], [idx, idx], color=t["muted"], lw=4.5, solid_capstyle="round", zorder=2)
+            ax.scatter([0.0, 1.0], [idx, idx], color=t["muted"], s=18, zorder=3)
+        else:
+            ax.scatter([0.5], [idx], color=t["muted"], s=26, zorder=3)
         flips: list[tuple[float, float]] = []
         for tid, tr in (r.get("thresholds") or {}).items():
             if tr.get("flip_lo") is not None and tr.get("flip_hi") is not None:
-                flo, fhi = float(tr["flip_lo"]), float(tr["flip_hi"])
+                flo, fhi = sorted((float(tr["flip_lo"]), float(tr["flip_hi"])))
                 flips.append((flo, fhi))
                 if span > 0:
                     u0 = max(0.0, min(1.0, (flo - lo) / span))
                     u1 = max(0.0, min(1.0, (fhi - lo) / span))
+                    ax.plot([u0, u1], [idx, idx], color=t["cat"][0], lw=7.0, solid_capstyle="butt", zorder=4)
+                    ax.scatter([u0, u1], [idx, idx], color=t["cat"][0], s=32, zorder=5)
                 else:
-                    u0, u1 = 0.0, 1.0
-                ax.plot([u0, u1], [idx, idx], color=t["cat"][0], lw=7.0, solid_capstyle="butt", zorder=4)
-                ax.scatter([u0, u1], [idx, idx], color=t["cat"][0], s=32, zorder=5)
+                    ax.scatter([0.5], [idx], color=t["cat"][0], s=44, zorder=5)
                 any_flip = True
         if flips:
             flo, fhi = flips[0]
@@ -2618,7 +2635,7 @@ def _cea_by_package(R, t):
         ax.scatter([de], [dc], s=60, color=t["cat"][idx % len(t["cat"])], zorder=4)
         pts.append((pk, de, dc))
         rows.append({"package": pk, "units": r["units"], "delta_cost": dc, "delta_health": de, "status": r["status"]})
-    _place_scatter_labels(ax, pts, t)
+    _place_scatter_labels(ax, pts, t, include_origin=True)
     ax.set_xlabel(f"Incremental health gained vs comparator ({hunit})")
     ax.set_ylabel("Incremental discounted cost vs comparator")
     FS.set_axis_format(ax, "x")
@@ -4094,6 +4111,8 @@ def _self_test() -> int:
                  "thresholds": {"t1": {"verdict": "flips", "flip_lo": 0.09, "flip_hi": 0.11}}},
                 {"test_id": "cost_prog", "input": "cost:program_setup_usd", "range": [0.0, 500000.0],
                  "thresholds": {"t1": {"verdict": "no_flip"}}},
+                {"test_id": "zero_span", "input": "fixed:point_val", "range": [10.0, 10.0],
+                 "thresholds": {"t1": {"verdict": "flips", "flip_lo": 10.0, "flip_hi": 10.0}}},
             ],
         }}, open(os.path.join(d_pr17, "analysis", "cost_effectiveness.yaml"), "w"))
         R17 = RunData(d_pr17)
@@ -4108,6 +4127,9 @@ def _self_test() -> int:
         fig_fr = _cea_frontier(R17, t_pr17)[0]
         fr_xlab = fig_fr.axes[0].get_xlabel()
         plt.close(fig_fr)
+        fig_pl = _cea_plane(R17, t_pr17)[0]
+        pl_xlim, pl_ylim = fig_pl.axes[0].get_xlim(), fig_pl.axes[0].get_ylim()
+        plt.close(fig_pl)
         fig_ps = _cea_price_surface(R17, t_pr17)[0]
         ps_ax_right = fig_ps.axes[0].get_position().x1
         plt.close(fig_ps)
@@ -4116,8 +4138,9 @@ def _self_test() -> int:
             and "below_range" in tp_texts.lower() and tp_ylim[0] <= 100.0 and tp_ylim[1] >= 500.0
             and -0.1 <= sw_xlim[0] <= 0.0 and 1.0 <= sw_xlim[1] <= 1.15 and any("[" in y for y in sw_yticks)
             and "QALYs" in fr_xlab
+            and pl_xlim[0] <= 0.0 <= pl_xlim[1] and pl_ylim[0] <= 0.0 <= pl_ylim[1]
             and ps_ax_right <= 0.70,
-            f"F_PR17 visual fixes verified (clip={clipped_fn!r}, tp_ylim={tp_ylim}, sw_xlim={sw_xlim}, fr_xlab={fr_xlab!r}, ps_x1={ps_ax_right:.2f})",
+            f"F_PR17 visual fixes verified (clip={clipped_fn!r}, tp_ylim={tp_ylim}, sw_xlim={sw_xlim}, fr_xlab={fr_xlab!r}, pl_origin={(pl_xlim, pl_ylim)}, ps_x1={ps_ax_right:.2f})",
         )
     print("OK: all self-test cases passed." if not fails else f"FAILED: {len(fails)} case(s)")
     return 1 if fails else 0

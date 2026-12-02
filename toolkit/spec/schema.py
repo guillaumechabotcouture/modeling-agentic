@@ -1936,8 +1936,6 @@ def _validate_analysis(s, card, pnames, cols, pk) -> list[str]:
             eng_raw.get("build") if isinstance(eng_raw.get("build"), dict) else {}
         )
         req_w = ((eng_build.get("request") or {}).get("outputs") or {}).get("windows") if isinstance(eng_build.get("request"), dict) else None
-        if isinstance(req_w, dict):
-            avail_w |= {str(k) for k in req_w if str(k) != _Bt.CAL_WINDOW}
         for name, d in diags.items():
             if not isinstance(d, dict) or d.get("metric") not in card.outputs.get("windows", []):
                 bad.append(f"analysis.diagnostics.{name}: {d!r} is not an engine window metric")
@@ -1947,6 +1945,11 @@ def _validate_analysis(s, card, pnames, cols, pk) -> list[str]:
                     bad.append(
                         f"analysis.diagnostics.{name}: window {wn!r} is not provided by the harness "
                         f"(available: {sorted(avail_w)})"
+                    )
+                elif isinstance(req_w, dict) and wn in req_w and isinstance(req_w[wn], list) and d.get("metric") not in req_w[wn]:
+                    bad.append(
+                        f"analysis.diagnostics.{name}: metric {d.get('metric')!r} is not declared on window {wn!r} "
+                        f"(declared: {req_w[wn]})"
                     )
     st = an.get("stability") or {}
     if st:

@@ -1829,6 +1829,10 @@ def _child(argv: list) -> int:
     import resource
     import runpy
     lim, strict, script, rest = json.loads(argv[0]), argv[1] == "strict", argv[2], argv[3:]
+    nonce = lim.pop("_started_nonce", None) if isinstance(lim, dict) else None
+    if isinstance(nonce, str) and nonce:
+        sys.stderr.write(f"__MA_DERIVE_STARTED__:{nonce}\n")
+        sys.stderr.flush()
     for name, key, extra in (("RLIMIT_AS", "memory_bytes", 0), ("RLIMIT_CPU", "cpu_s", 2),
                              ("RLIMIT_FSIZE", "file_bytes", 0), ("RLIMIT_NPROC", "nproc", 0)):
         r = getattr(resource, name, None)
@@ -1898,7 +1902,9 @@ def _run_derivation(d: dict, run_dir: str, kind: str, lim: dict, strip: dict | N
             mounts += ["--ro-bind", src, dest]
     for rel in d["outputs"]:
         os.makedirs(os.path.dirname(os.path.join(work, rel)), exist_ok=True)
-    child = [sys.executable, "-I", os.path.abspath(__file__), "_derive_child", json.dumps(lim),
+    started_nonce = hashlib.sha256(os.urandom(16)).hexdigest()[:24]
+    lim_child = dict(lim, _started_nonce=started_nonce)
+    child = [sys.executable, "-I", "-B", os.path.abspath(__file__), "_derive_child", json.dumps(lim_child),
              "strict" if kind != "none" else "lenient", d["script"], "--inputs", *d["inputs"], "--outputs", *d["outputs"]]
     env = _env(work)
     if kind == "none":
@@ -1912,7 +1918,11 @@ def _run_derivation(d: dict, run_dir: str, kind: str, lim: dict, strip: dict | N
                                 "--bind", work, work, *mounts], envargs, work, child)
     t0 = time.time()
     rc, err = _run_cmd(cmd, work, float(d.get("timeout_s") or lim["wall_s"]), env)
-    res.update(rc=rc, err=err, runtime_s=round(time.time() - t0, 3))
+    marker_ln = f"__MA_DERIVE_STARTED__:{started_nonce}"
+    child_started = any(ln.strip() == marker_ln for ln in err.splitlines())
+    if child_started:
+        err = "\n".join(ln for ln in err.splitlines() if ln.strip() != marker_ln)
+    res.update(rc=rc, err=err, runtime_s=round(time.time() - t0, 3), child_started=child_started)
     if rc is None:
         res["cap"] = "wall_s"
     elif rc in (-signal.SIGXCPU, 128 + signal.SIGXCPU, -signal.SIGKILL, 128 + signal.SIGKILL):
@@ -2053,7 +2063,7 @@ def derive(run_dir: str, unsandboxed_ok: bool = False, limits: dict | None = Non
                 entry.update(runs=1, runtime_s=r1["runtime_s"],
                              stderr_tail="" if uses_acq else r1["err"][-800:], cap=r1["cap"])
                 if r1["rc"] != 0:
-                    sb_err = _sandbox_startup_error(r1["err"], kind)
+                    sb_err = None if r1.get("child_started") else _sandbox_startup_error(r1["err"], kind)
                     if sb_err:
                         entry["code"] = "derivation_sandbox_error"
                         why.append(f"sandbox/launcher failed before running derivation script (exit {r1['rc']}): {sb_err}")
@@ -3611,6 +3621,30 @@ def _self_test_derivations(ok) -> None:
         and sb_tb is None,
         f"DS4b _sandbox_startup_error detects pre-script sandbox/launcher failures without leaking tracebacks ({sb_perm!r})",
     )
+    with tempfile.TemporaryDirectory() as td_sp:
+        rd_sp = os.path.realpath(td_sp)
+        os.makedirs(os.path.join(rd_sp, "data", "derive"), exist_ok=True)
+        os.makedirs(os.path.join(rd_sp, "data", "acquired"), exist_ok=True)
+        os.makedirs(os.path.join(rd_sp, "data", "derived"), exist_ok=True)
+        open(os.path.join(rd_sp, "data", "acquired", "a.csv"), "w", encoding="utf-8").write("x\n1\n")
+        open(os.path.join(rd_sp, "data", "derive", "spoof.py"), "w", encoding="utf-8").write(
+            "import sys\nsys.stderr.write('bwrap: SECRET_SPOOF_99\\n')\nraise SystemExit(1)\n"
+        )
+        r_sp = _run_derivation(
+            {"id": "sp", "script": "data/derive/spoof.py", "inputs": ["data/acquired/a.csv"],
+             "outputs": ["data/derived/out.csv"]},
+            rd_sp, "none", LIMITS,
+        )
+        shutil.rmtree(r_sp["work"], ignore_errors=True)
+        shutil.rmtree(r_sp["side"], ignore_errors=True)
+        sb_after_start = None if r_sp.get("child_started") else _sandbox_startup_error(r_sp["err"], "bwrap")
+        safe_sp = _safe_acquired_err(r_sp["err"], "data/derive/spoof.py", ["data/acquired/a.csv"])
+        rep(
+            r_sp["rc"] == 1 and r_sp.get("child_started") is True
+            and sb_after_start is None and "SECRET_SPOOF_99" not in safe_sp
+            and "__MA_DERIVE_STARTED__" not in r_sp["err"],
+            f"DS4c child_started nonce prevents child bwrap: stderr spoofing from bypassing redaction ({safe_sp!r})",
+        )
 
     # DI13: the new harness code and its messages name no disease, place or intervention (CLAUDE.md convention).
     try:
