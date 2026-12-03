@@ -82,11 +82,11 @@ def applies(spec, model, rows=None, fixed_z=None, fixed_params=None) -> bool:
     cal = spec.raw.get("calibration") if hasattr(spec, "raw") else spec.get("calibration")
     if not isinstance(cal, dict) or cal.get("method") != "posterior":
         return False
-    from toolkit.analysis import observed_targets as OT
+    from toolkit.analysis import observed_targets as OT, panel_targets as PT
     if OT.applies(spec):
         return False
     C = _C()
-    L = C.Likelihood(spec, model, rows, fixed_z)
+    L = PT.PanelLikelihood(spec, model, rows, fixed_z)
     fp = set(fixed_params or ())
     p = len([k for k in L.params if k not in fp])
     n_u = len(L.units)
@@ -112,6 +112,7 @@ class _UnitPanel:
     """Fast per-unit target evaluator: evaluates unit `u` ONLY on its own target rows."""
 
     def __init__(self, spec, model, L, obs_model: str, dispersion: float | None, fixed_params: dict):
+        from toolkit.analysis import panel_targets as PT
         from toolkit.spec import engine_parameters as PV
         self.spec = spec
         self.model = model
@@ -120,16 +121,21 @@ class _UnitPanel:
         self.dispersion = float(dispersion) if dispersion is not None else None
         self.fixed_params = dict(fixed_params)
         self.pv = PV
+        h = spec["horizon"]
+        h0, h1 = float(h["start"]), float(h["stop"])
         self.rows_by_u: dict[str, list[dict]] = {u: [] for u in L.units}
         self.y_by_u: dict[str, np.ndarray] = {}
+        self.sims_by_u: dict[str, tuple[list, list[int]]] = {}
         for r in L.rows:
             u = r["unit"]
             if u in self.rows_by_u:
                 self.rows_by_u[u].append(r)
         for u, rs in self.rows_by_u.items():
             self.y_by_u[u] = np.array([r["observed"] for r in rs], float)
+            self.sims_by_u[u] = PT.sim_plan(rs, h0, h1)
         self.fixed_rows = [r for r in L.rows if r["unit"] not in self.rows_by_u]
         self.fixed_y = np.array([r["observed"] for r in self.fixed_rows], float) if self.fixed_rows else np.zeros(0)
+        self.fixed_sims = PT.sim_plan(self.fixed_rows, h0, h1) if self.fixed_rows else ([], [])
         self.n_unit_evals = 0
         self._eval_lock = threading.Lock()
         eng = getattr(model, "eng", None)
@@ -152,38 +158,38 @@ class _UnitPanel:
         return self.pv.params(self.spec, {p: merged[p] for p in self.L.params})
 
     def unit_ll(self, theta_full: dict, u: str, z_val: float) -> float:
-        from toolkit.analysis import mode_start as MS
+        from toolkit.analysis import panel_targets as PT
         rs = self.rows_by_u[u]
+        usims, r2s = self.sims_by_u[u]
         outs = [
-            self.model.run(theta_full, u, float(z_val), r["package"], self.L.hz[(r["t0"], r["t1"])])
-            for r in rs
+            self.model.run(theta_full, u, float(z_val), pkg, hz_obj)
+            for (_u, pkg, _t0, _t1, hz_obj) in usims
         ]
         with self._eval_lock:
             self.n_unit_evals += 1
-        exps = [float(r["exposure"]) for r in rs]
-        return MS.panel_row_loglik(outs, self.L.outcome, exps, self.obs_model, self.y_by_u[u], dispersion=self.dispersion)
+        return PT.score_rows_from_outs(outs, rs, r2s)
 
     def unit_ll_batch(self, theta_full: dict, u: str, z_vals: np.ndarray, *, parallel: bool = True) -> np.ndarray:
-        """Evaluate `unit_ll(theta_full, u, z)` across all `z` in `z_vals` using one batched `run_many()` call
-        whenever the engine supports it (eliminating per-point IPC round-trips and enabling worker parallelism)."""
-        from toolkit.analysis import mode_start as MS
+        """Evaluate `unit_ll(theta_full, u, z)` across all `z` in `z_vals` using one deduplicated batched
+        `run_many()` call whenever the engine supports it."""
+        from toolkit.analysis import mode_start as MS, panel_targets as PT
         z_arr = np.asarray(z_vals, float)
         n_z = len(z_arr)
         if n_z == 0:
             return np.zeros(0, float)
         rs = self.rows_by_u[u]
-        n_r = len(rs)
-        if not self._has_run_many or n_r == 0:
+        usims, r2s = self.sims_by_u[u]
+        n_s = len(usims)
+        if not self._has_run_many or n_s == 0:
             return np.array([self.unit_ll(theta_full, u, float(z_arr[i])) for i in range(n_z)], float)
         from toolkit.engines.contract import Package
-        pkg_objs = [Package(r["package"], self.spec.engine_package(self.model.pk[r["package"]])) for r in rs]
-        hz_objs = [self.L.hz[(r["t0"], r["t1"])] for r in rs]
-        exps = [float(r["exposure"]) for r in rs]
+        pkg_objs = [Package(s[1], self.spec.engine_package(self.model.pk[s[1]])) for s in usims]
+        hz_objs = [s[4] for s in usims]
         seed = int(self.model.seed)
         cases = []
         for i in range(n_z):
             uspec = self.model.unit_spec(u, float(z_arr[i]))
-            for j in range(n_r):
+            for j in range(n_s):
                 cases.append((theta_full, uspec, pkg_objs[j], hz_objs[j], seed))
         outs = MS._run_many_parallel(self.model.eng, cases, parallel=parallel)
         with self._eval_lock:
@@ -191,26 +197,21 @@ class _UnitPanel:
             if hasattr(self.model, "runs"):
                 self.model.runs += len(cases)
         ll_out = np.empty(n_z, float)
-        y_u = self.y_by_u[u]
-        outcome = self.L.outcome
         for i in range(n_z):
-            base = i * n_r
-            ll_out[i] = MS.panel_row_loglik(
-                outs[base:base + n_r], outcome, exps, self.obs_model, y_u, dispersion=self.dispersion,
-            )
+            base = i * n_s
+            ll_out[i] = PT.score_rows_from_outs(outs[base:base + n_s], rs, r2s)
         return ll_out
 
     def fixed_ll(self, theta_full: dict) -> float:
         if not self.fixed_rows:
             return 0.0
-        from toolkit.analysis import mode_start as MS
+        from toolkit.analysis import panel_targets as PT
+        fsims, r2s = self.fixed_sims
         outs = [
-            self.model.run(theta_full, r["unit"], self.L.fixed_z[r["unit"]], r["package"],
-                           self.L.hz[(r["t0"], r["t1"])])
-            for r in self.fixed_rows
+            self.model.run(theta_full, u, self.L.fixed_z.get(u), pkg, hz_obj)
+            for (u, pkg, _t0, _t1, hz_obj) in fsims
         ]
-        exps = [float(r["exposure"]) for r in self.fixed_rows]
-        return MS.panel_row_loglik(outs, self.L.outcome, exps, self.obs_model, self.fixed_y, dispersion=self.dispersion)
+        return PT.score_rows_from_outs(outs, self.fixed_rows, r2s)
 
 
 def _fine_grid_from_coarse(w_coarse: np.ndarray, lp_c: np.ndarray) -> np.ndarray | None:
@@ -562,7 +563,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     from scipy.optimize import minimize
     from scipy.stats import qmc
     from scipy.special import ndtri
-    from toolkit.analysis import mode_start as MS
+    from toolkit.analysis import mode_start as MS, panel_targets as PT
 
     t0 = time.monotonic()
     C = _C()
@@ -573,7 +574,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     dispersion = obs.get("dispersion") if obs_model == "negbin" else None
     fixed_params = dict(fixed_params or {})
 
-    P, L = C.panel_problem(spec, model, rows, fixed_z, fixed_params)
+    P, L = PT.panel_problem(spec, model, rows, fixed_z, fixed_params)
     free_params = [p for p in L.params if p not in fixed_params]
     p = len(free_params)
     units = list(L.units)
@@ -616,23 +617,23 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         grid_by_key: dict[tuple[int, str], np.ndarray],
         unit_meta: dict[str, tuple[list, list, list, list]],
     ) -> dict[tuple[int, str], np.ndarray]:
-        """Super-batch `(theta_idx, unit, z_grid)` simulations into one `MS._run_many_parallel` call."""
+        """Super-batch deduplicated `(theta_idx, unit, z_grid)` simulations into one `MS._run_many_parallel` call."""
         cases = []
         spans: list[tuple[int, str, int, int, int]] = []
         seed_i = int(panel.model.seed)
         for (wi, u), w_arr in grid_by_key.items():
-            rs, pkg_objs, hz_objs, _exps = unit_meta[u]
-            n_r = len(rs)
-            if n_r == 0 or len(w_arr) == 0:
+            rs, pkg_objs, hz_objs, r2s = unit_meta[u]
+            n_s = len(pkg_objs)
+            if n_s == 0 or len(w_arr) == 0:
                 continue
             z_arr = _w_to_x_single(P.priors[f"z:{u}"], w_arr)
             tf = tfs[wi]
             start_c = len(cases)
             for zv in z_arr:
                 uspec = panel.model.unit_spec(u, float(zv))
-                for j in range(n_r):
+                for j in range(n_s):
                     cases.append((tf, uspec, pkg_objs[j], hz_objs[j], seed_i))
-            spans.append((wi, u, start_c, len(z_arr), n_r))
+            spans.append((wi, u, start_c, len(z_arr), n_s))
         pre_lls: dict[tuple[int, str], np.ndarray] = {}
         if not cases:
             return pre_lls
@@ -644,15 +645,12 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             panel.n_unit_evals += sum(nz for _, _, _, nz, _ in spans)
         if hasattr(panel.model, "runs"):
             panel.model.runs += len(cases)
-        for wi, u, start_c, n_z, n_r in spans:
-            _rs, _pkgs, _hzs, exps = unit_meta[u]
+        for wi, u, start_c, n_z, n_s in spans:
+            rs, _pkgs, _hzs, r2s = unit_meta[u]
             lls_u = np.empty(n_z, float)
             for zi in range(n_z):
-                base = start_c + zi * n_r
-                lls_u[zi] = MS.panel_row_loglik(
-                    outs_all[base:base + n_r], panel.L.outcome, exps,
-                    panel.obs_model, panel.y_by_u[u], dispersion=panel.dispersion,
-                )
+                base = start_c + zi * n_s
+                lls_u[zi] = PT.score_rows_from_outs(outs_all[base:base + n_s], rs, r2s)
             pre_lls[(wi, u)] = lls_u
         return pre_lls
 
@@ -661,10 +659,10 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
         meta: dict[str, tuple[list, list, list, list]] = {}
         for u in units:
             rs = panel.rows_by_u[u]
-            pkg_objs = [Package(r["package"], panel.spec.engine_package(panel.model.pk[r["package"]])) for r in rs]
-            hz_objs = [panel.L.hz[(r["t0"], r["t1"])] for r in rs]
-            exps = [float(r["exposure"]) for r in rs]
-            meta[u] = (rs, pkg_objs, hz_objs, exps)
+            usims, r2s = panel.sims_by_u[u]
+            pkg_objs = [Package(s[1], panel.spec.engine_package(panel.model.pk[s[1]])) for s in usims]
+            hz_objs = [s[4] for s in usims]
+            meta[u] = (rs, pkg_objs, hz_objs, r2s)
         return meta
 
     def _remote_solve_units(
@@ -1206,6 +1204,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             "n_parameters": len(P.names),
             "at_bound": MS.near_bounds(P, xh, classes=(c_out or {}).get("classes")),
             "observation": obs_model,
+            "fit": PT.fit_rows_at(L, x) if L.rows else [],
             **({"sampler": s_out["method"], **sampler_diag} if s_out is not None else {}),
         },
     }

@@ -1154,9 +1154,11 @@ class Machine(EngineBuildMixin):
         out: list[dict] = []
         tr = doc.get("train") if isinstance(doc.get("train"), dict) else {}
         ho = doc.get("holdout") if isinstance(doc.get("holdout"), dict) else {}
+        by_s = doc.get("by_stream") if isinstance(doc.get("by_stream"), dict) else {}
         tr_n = int(tr.get("n_rows") or 0)
         ho_n = int(ho.get("n_rows") or 0)
-        if 0 < tr_n < 2:
+        n_params = int(doc.get("n_params") or 0)
+        if (0 < tr_n < 2) or (tr_n > 0 and n_params > 0 and n_params >= tr_n):
             out.append({
                 "kind": "calibration_saturated_fit",
                 "severity": "HIGH",
@@ -1164,12 +1166,34 @@ class Machine(EngineBuildMixin):
                 "target_stage": "PLAN",
                 "key": "calibration_fit",
                 "scope_declarable": False,
-                "claim": (f"empirical calibration fits only {tr_n} training target row (0 residual degrees of freedom "
-                          "for validating profile/seasonality/stratum structure); expand calibration.targets.csv to >=2 rows"),
-                "fix_requires": "expand calibration.targets.csv to a multi-period or multi-stratum series (>=2 rows) via spec amendment",
+                "claim": (f"empirical calibration is saturated ({tr_n} training row(s) vs {n_params} free parameter(s), "
+                          "<=0 residual degrees of freedom); expand calibration.targets.csv or omit per-unit calibration.attribute "
+                          "to fit shared global parameters"),
+                "fix_requires": "add multi-period/multi-stream calibration rows or drop redundant per-unit calibration.attribute so n_rows > n_parameters",
             })
-        tr_wape = tr.get("wape")
-        if isinstance(tr_wape, (int, float)) and tr_wape > 0.35:
+        slices = (
+            [(f"stream[{sk}]", sd.get("train") or {}, sd.get("holdout") or {})
+             for sk, sd in by_s.items() if isinstance(sd, dict)]
+            if len(by_s) > 1 else [("", tr, ho)]
+        )
+        poor_tr: list[str] = []
+        poor_ho: list[str] = []
+        wrong_dir: list[str] = []
+        for tag, s_tr, s_ho in slices:
+            pfx = f"{tag} " if tag else ""
+            tw = s_tr.get("wape")
+            if isinstance(tw, (int, float)) and tw > 0.35:
+                poor_tr.append(f"{pfx}train WAPE={tw:.3f} (bias={s_tr.get('bias_ratio')})")
+            hw = s_ho.get("wape")
+            if isinstance(hw, (int, float)) and hw > 0.50:
+                poor_ho.append(f"{pfx}holdout WAPE={hw:.3f} (bias={s_ho.get('bias_ratio')})")
+            tn_i, hn_i = int(s_tr.get("n_rows") or 0), int(s_ho.get("n_rows") or 0)
+            tr_ri, ho_ri = s_tr.get("pearson_r"), s_ho.get("pearson_r")
+            if tn_i >= 3 and isinstance(tr_ri, (int, float)) and tr_ri < -1e-6 and (not isinstance(tw, (int, float)) or tw > 0.20):
+                wrong_dir.append(f"{pfx}train r={tr_ri:.3f}")
+            if hn_i >= 3 and isinstance(ho_ri, (int, float)) and ho_ri < -1e-6 and (not isinstance(hw, (int, float)) or hw > 0.20):
+                wrong_dir.append(f"{pfx}holdout r={ho_ri:.3f}")
+        if poor_tr:
             out.append({
                 "kind": "calibration_poor_fit",
                 "severity": "HIGH",
@@ -1177,13 +1201,11 @@ class Machine(EngineBuildMixin):
                 "target_stage": "PLAN",
                 "key": "calibration_fit",
                 "scope_declarable": False,
-                "claim": (f"in-sample calibration misfit is severe (train WAPE={tr_wape:.3f} > 0.35, "
-                          f"bias_ratio={tr.get('bias_ratio')}); check calibration.scale, per-capita/group scaling, "
-                          "and baseline dynamics"),
+                "claim": (f"in-sample calibration misfit is severe ({'; '.join(poor_tr[:4])} > 0.35); "
+                          "check calibration.scale, per-capita/group scaling, and baseline dynamics"),
                 "fix_requires": "diagnose calibration.scale, per-capita scaling, and baseline trend/parameters via spec/engine revision",
             })
-        ho_wape = ho.get("wape")
-        if isinstance(ho_wape, (int, float)) and ho_wape > 0.50:
+        if poor_ho:
             out.append({
                 "kind": "calibration_poor_holdout",
                 "severity": "HIGH",
@@ -1191,21 +1213,11 @@ class Machine(EngineBuildMixin):
                 "target_stage": "PLAN",
                 "key": "calibration_fit",
                 "scope_declarable": False,
-                "claim": (f"out-of-sample holdout misfit is severe (holdout WAPE={ho_wape:.3f} > 0.50, "
-                          f"bias_ratio={ho.get('bias_ratio')}); baseline trajectory fails to generalize"),
+                "claim": (f"out-of-sample holdout misfit is severe ({'; '.join(poor_ho[:4])} > 0.50); "
+                          "baseline trajectory fails to generalize"),
                 "fix_requires": "revise baseline dynamics, calibration parameterization, or holdout alignment via spec/engine revision",
             })
-        tr_r = tr.get("pearson_r")
-        ho_r = ho.get("pearson_r")
-        bad_tr_r = (
-            tr_n >= 3 and isinstance(tr_r, (int, float)) and tr_r < -1e-6
-            and (not isinstance(tr_wape, (int, float)) or tr_wape > 0.20)
-        )
-        bad_ho_r = (
-            ho_n >= 3 and isinstance(ho_r, (int, float)) and ho_r < -1e-6
-            and (not isinstance(ho_wape, (int, float)) or ho_wape > 0.20)
-        )
-        if bad_tr_r or bad_ho_r:
+        if wrong_dir:
             out.append({
                 "kind": "calibration_wrong_direction",
                 "severity": "HIGH",
@@ -1214,7 +1226,7 @@ class Machine(EngineBuildMixin):
                 "key": "calibration_fit",
                 "scope_declarable": False,
                 "claim": (f"modeled calibration trajectory is negatively correlated with observed empirical series "
-                          f"(train r={tr_r}, holdout r={ho_r}); inspect trend/forcing parameters and baseline dynamics"),
+                          f"({'; '.join(wrong_dir[:4])}); inspect trend/forcing parameters and baseline dynamics"),
                 "fix_requires": "correct baseline trend direction, calibration.scale, or forcing parameters so modeled trajectory aligns with observed series",
             })
         return out

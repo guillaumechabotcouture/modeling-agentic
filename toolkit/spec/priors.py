@@ -312,45 +312,39 @@ def _calibration_dependent_priors(spec, eng, drawn_priors: dict) -> tuple[list[s
     if type(eng).__name__ == "RequestedEngine" or getattr(eng, "is_placeholder", False):
         return _static_requested_coupled_priors(spec, eng, drawn_priors, cal_params)
     try:
-        from toolkit.analysis import calibration as C, model as M
-        from toolkit.engines.contract import Horizon
+        from toolkit.analysis import model as M, panel_targets as PT
         from toolkit.spec import engine_parameters as PV
-        rows = C.read_targets(spec)
+        rows = PT.read_targets(spec)
         if not rows:
             return sorted(drawn_priors), None
-        # Sample at least one row per distinct package (preserving first appearance), plus first/mid/last, cap 8
-        seen_pkgs: set[str] = set()
+        # Sample at least one row per distinct (package, outcome, age_group), plus first/mid/last, cap 16
+        seen_keys: set[tuple[str, str, str]] = set()
         idxs: list[int] = []
         for idx_r, r in enumerate(rows):
-            pk = str(r.get("package") or "")
-            if pk not in seen_pkgs:
-                seen_pkgs.add(pk)
+            rk = (str(r.get("package") or ""), str(r.get("outcome") or ""), str(r.get("age_group") or "all"))
+            if rk not in seen_keys:
+                seen_keys.add(rk)
                 idxs.append(idx_r)
         for cand_i in (0, len(rows) // 2, len(rows) - 1):
             if cand_i not in idxs:
                 idxs.append(cand_i)
-        sample_rows = [rows[i] for i in sorted(idxs)[:8]]
+        sample_rows = [rows[i] for i in sorted(idxs)[:16]]
         from toolkit.spec import schema as _SCH
         spec_use = _SCH.with_engine(spec, eng) if eng is not None else spec
         dm = M.DirectModel(spec_use, log=lambda *_: None)
         h = spec["horizon"]
         h0, h1 = float(h["start"]), float(h["stop"])
-        hz_windows = dict(dm.horizon.windows or {})
-        obj = spec.raw.get("objective") if isinstance(spec.raw.get("objective"), dict) else {}
-        outcome = str(t.get("outcome") or obj.get("outcome") or next(iter(spec.outcomes()), ""))
-        zrange = cal.get("range") or [0.0, 1.0]
-        z_mid = 0.5 * (float(zrange[0]) + float(zrange[1]))
+        unique_sims, row_to_sim = PT.sim_plan(sample_rows, h0, h1)
+        zrange = cal.get("range")
+        z_mid = (0.5 * (float(zrange[0]) + float(zrange[1]))) if (cal.get("attribute") and isinstance(zrange, list) and len(zrange) == 2) else None
         theta0 = PV.params(spec)
 
         def _pred_vec(th: dict) -> list[float]:
+            outs = [dm.run(th, u, z_mid, pkg, hz_obj) for (u, pkg, _t0, _t1, hz_obj) in unique_sims]
             vals = []
-            for r in sample_rows:
-                hz = Horizon(h0, h1, (r["t0"], r["t1"]), hz_windows)
-                o = dm.run(th, r["unit"], z_mid, r["package"], hz)
-                ages = o.per_capita[outcome]
-                shares = o.meta.get("age_shares") or {}
-                pc = sum(float(ages[g]) * float(shares.get(g, 1.0)) for g in ages)
-                vals.append(float(pc * r["exposure"]))
+            for j, r in enumerate(sample_rows):
+                mv = PT.extract_value(outs[row_to_sim[j]], r["outcome"], r.get("age_group", "all"))
+                vals.append(float(PT.row_predicted_and_var(r, mv)[0]))
             return vals
 
         base_vec = _pred_vec(theta0)

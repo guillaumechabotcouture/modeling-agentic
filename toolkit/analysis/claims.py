@@ -788,7 +788,9 @@ def results_template(A, point, uq, stab, sens, dts, cal, emu_acc, burden=None, a
         L.append("")
     elif cal.get("method") == "likelihood":
         d = cal["diagnostics"]
-        L += [f"Poisson quasi-likelihood over {d['n_targets']} targets and {d['n_parameters']} parameters; dispersion "
+        obs_lbl = d.get("observation")
+        lik_hdr = "Poisson quasi-likelihood" if (not obs_lbl or obs_lbl == "poisson") else f"Composite likelihood ({obs_lbl})"
+        L += [f"{lik_hdr} over {d['n_targets']} targets and {d['n_parameters']} parameters; dispersion "
               f"[CLAIM:calibration.dispersion]; converged: {d['converged']}; parameters at a bound: "
               f"{d['at_bound'] or 'none'}.", "", "| Parameter | Estimate | SE | Identifiability |", "|---|---|---|---|"]
         for p, v in (cal["identifiability"].get("parameters") or {}).items():

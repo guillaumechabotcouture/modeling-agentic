@@ -194,17 +194,24 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
 - When multi-period or subnational empirical series exist, calibrate baseline parameters (`calibration.method: posterior`
   or `likelihood`, plus an explicit temporal or subnational `calibration.targets.holdout_csv`) rather than collapsing
   series into static unit columns with `calibration: {{method: none}}` (use `none` only when no empirical targets exist).
-- Anchor ALL primary empirical streams jointly whenever multiple streams exist (notifications alongside incidence,
-  prevalence, seroprevalence, or mortality) — via multi-source `calibration.targets.kind: observations` (with
-  `calibration.sources`) or primary `calibration.targets.csv` paired with `validation.burden` external targets — rather
-  than fitting a single stream under a fixed reporting multiplier.
-- Declare target frame/mapping when it differs from engine output, and ALWAYS declare `calibration.scale` explicitly
-  (`linear` for native attribute units; `log` only when `calibration.range` is in `log(attribute)` units).
-- Prefer `calibration.method: posterior` with informative literature-backed priors for coupled parameters, saturating
-  curves, or sparse `<5` strata (`factorized_calibration.py` solves multi-unit panels with `<= 8` shared params quickly);
-  use `likelihood` only when single-stream identifiability is clean or shared parameters exceed 8. Widen any prior range
-  if observed targets sit near either bound. Under `likelihood`/`posterior`, calibration-independent intervention priors
-  stay drawn in PSA; baseline-coupled priors must be calibrated or excluded by name.
+- Anchor ALL primary empirical streams and age bands jointly whenever multiple series exist (notifications alongside
+  incidence, prevalence, seroprevalence, mortality, or age-stratified outcomes): a single panel CSV (`calibration.targets.csv`
+  + `holdout_csv`) supports optional `outcome` (any `per_capita` output or `windows.<w>.<m>`), `age_group` (`all`, a
+  single age group, or `g1;g2` population-weighted), `likelihood` (`poisson|negbin|binomial|betabinomial|normal|lognormal`,
+  with `calibration.observation.model: mixed` for mixed-likelihood panels), `exposure`, `se`, and `weight` — with automatic
+  `(unit, package, t0, t1)` simulation deduplication. Alternatively use `calibration.targets.kind: observations` (with
+  `calibration.sources`) or pair with `validation.burden` external targets; never collapse multi-stream data to a single
+  `age_group="all"` stream under a fixed multiplier.
+- Global-only vs per-unit calibration: `calibration.attribute` and `calibration.range` are OPTIONAL for `likelihood` and
+  `posterior`. Omit them to fit shared global `calibration.parameters` only (and NEVER force a free per-unit `attribute`
+  when `n_units + n_parameters >= n_train_rows`, which creates a saturated zero-df fit). Whenever `attribute` is set,
+  ALWAYS declare `calibration.scale` explicitly (`linear` for native units; `log` only when `calibration.range` is in
+  `log(attribute)` units). Declare target frame/mapping when it differs from engine output.
+- Prefer `calibration.method: posterior` with informative literature-backed priors for coupled parameters, multi-stream
+  panels, saturating curves, or sparse `<5` strata (`factorized_calibration.py` solves multi-unit panels with `<= 8` shared
+  params quickly); use `likelihood` only when single-stream identifiability is clean or shared parameters exceed 8. Widen
+  any prior range if observed targets sit near either bound. Under `likelihood`/`posterior`, calibration-independent
+  intervention priors stay drawn in PSA; baseline-coupled priors must be calibrated or excluded by name.
 - When both administrative cohort coverage and a finite-sample serosurvey exist for the compartmental engine, bind
   `initialiser: cohort_history` and calibrate `coverage_scale` against binomial/betabinomial observations (or calibrate
   `per_group_parameters: [s0]` for `age_groups_contact_matrix`) rather than plugging raw survey proportions into fixed `s0`.
@@ -214,17 +221,29 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
   distinct policy deliverable requested in the question (`id`, `kind` in `comparator | standalone_arm | perspective |
   horizon | budget_impact | threshold_price | cost_saving_price | price_surface | subgroup_targeting | sensitivity |
   calibration_target | other`, `description`, and either `spec_ref` — a dotted path inside `decision_spec.yaml` such as
-  `options.packages.<arm>` or `cost_effectiveness.prices[id=<pid>]` — or an explicit `declined_reason`). `mcp__spec__validate`
-  validates every `spec_ref` deterministically, and the harness audits delivery against `analysis/` outputs after `ANALYZE`.
+  `options.packages.<arm>`, `cost_effectiveness.prices[id=<pid>]`, or `cost_effectiveness.reporting_horizons[id=<hid>]` —
+  or an explicit `declined_reason`). `mcp__spec__validate` validates every `spec_ref` deterministically, and the harness
+  audits delivery against `analysis/` outputs after `ANALYZE`.
 - Set `deliverable.plan: expected_value` for objectives stated in expectation; set `constraints.envelope_exact: true`
   for fixed already-held supply that must be fully allocated (fixed unit costs, `costs` excluded from uncertainty).
 - Whenever the question asks for cost-effectiveness, ICERs, WTP thresholds, DALYs/QALYs, budget impact, or threshold
   prices, declare a complete `cost_effectiveness` section: wire averted treatment/lifetime consequence cost offsets
   (`cost_drivers` / `cost_effectiveness.consequence_costs`), match prices to the decision-maker's payer tier, keep
   background/backup care symmetric across arms, mark `death: true` on mortality events inside `health_measure.events`
-  whenever modeling deaths with DALYs/QALYs (so YLLs are never silently zero), include standalone single-component
-  packages alongside combined packages when contrasting mechanisms, and declare `cost_effectiveness.price_surfaces:
-  [{{id, x_price, y_price}}]` for two-way price comparisons.
+  whenever modeling deaths with DALYs/QALYs (so YLLs are never silently zero), and include standalone single-component
+  packages alongside combined packages when contrasting mechanisms.
+- Multi-horizon, 2D price surfaces, and fixed-budget comparisons (standalone CEA):
+  - When the question requests both a short-term fiscal horizon and a longer epidemiological/lifetime horizon, declare
+    `cost_effectiveness.reporting_horizons: [{{id, start, stop, deaths?, discounting?, budget_impact?}}]` so all horizons
+    are evaluated with full frontier, ICER, NMB, and fiscal tables.
+  - Declare every uncertain/negotiated product price in `cost_effectiveness.prices` (when `>= 2` prices are declared, the
+    harness automatically computes the 2D bivariate NMB-optimal surface, `cea_price_surfaces.csv`, and `price_surface.png`;
+    add explicit `cost_effectiveness.price_surfaces: [{{id, x_price, y_price}}]` to specify custom pairs).
+  - When the question compares strategies under fixed annual or horizon spending caps, declare
+    `cost_effectiveness.budget_envelopes: {{horizon_id?, basis: gross_program | net_health_system, period: annual | horizon,
+    envelopes: [{{id, usd}}], uptake_control?: {{<arm>: {{parameter: <param>, bounds: [lo, hi]}}}}}}`
+    (supply `uptake_control` for nonlinear/transmission engines so the harness solves exact mechanistic uptake via
+    `brentq` at each cap and renders `budget_frontier.png`).
 
 5. Uncertainty & Pre-Sign Verification
 - For count-derived unit rates with sampling error, enable per-unit sampling (`baseline.sampling`, `baseline_events`,
@@ -280,10 +299,12 @@ Audit these 6 decision-design checks rigorously:
    valid `principle_departures` explains why calibration is impossible), raise a `HIGH` finding asking to fit
    epidemiological burden parameters (`calibration.method: likelihood` or `posterior`) and declare an explicit
    out-of-sample holdout slice (`calibration.targets.holdout_csv`) rather than propagating uncalibrated priors.
-   If multiple independent empirical burden/surveillance streams were acquired or staged (e.g., notifications plus
-   estimated incidence, prevalence, seroprevalence, or mortality) yet the spec anchors only one stream without
-   joint multi-source `calibration.sources` or `validation.burden` checks across the remaining outcomes, raise a
-   `HIGH` finding asking to anchor all relevant empirical streams jointly.
+   If multiple independent empirical burden/surveillance streams or age bands were acquired or staged (e.g., notifications
+   plus incidence, prevalence, seroprevalence, mortality, or age-stratified outcomes) yet the spec anchors only one
+   `age_group="all"` stream, raise a `HIGH` finding asking to anchor all relevant streams jointly via multi-column
+   `calibration.targets.csv` (`outcome`, `age_group`, `likelihood`, `se`, `weight`) or multi-source `calibration.sources`.
+   Also flag any saturated calibration (`n_units + n_parameters >= n_train_rows` with per-unit `attribute` set) and
+   ask to omit `calibration.attribute`/`range` (global parameters only) or add multi-stream/multi-period rows.
 2. **Comparator symmetry & funded status quo**: Every strategy arm must share symmetric background/backup care
    (no confounded arm that retains a costly legacy backup while rival arms switch to a cheaper backup); check
    whether the currently funded status quo is represented (or explicitly declared as a principle-2 departure).
@@ -293,9 +314,11 @@ Audit these 6 decision-design checks rigorously:
    rather than declared in the engine and left unwired in CEA, verify `time_horizon.deaths` matches the requested
    mortality horizon (`lifetime` vs `window`), and confirm commodity prices match the decision-maker's payer tier
    (e.g. public-sector contract vs private list price).
-4. **Question deliverables & sensitivity surfaces**: Check that every comparator, horizon, perspective, subgroup,
-   and sensitivity or multi-way price surface asked by the question is declared in `options`, `cost_effectiveness`,
-   or `analysis.decision_tests`.
+4. **Question deliverables, multi-horizon & budget/price surfaces**: Check that every comparator, horizon
+   (`cost_effectiveness.reporting_horizons` whenever multiple fiscal/epidemiological horizons are requested),
+   perspective, subgroup, fixed-budget comparison (`cost_effectiveness.budget_envelopes` with optional `uptake_control`),
+   and 1-way/2D price surface (`cost_effectiveness.prices` / `price_surfaces`) asked by the question is declared in
+   `options`, `cost_effectiveness`, or `analysis.decision_tests`.
 5. **Evidence currency & missing confirmatory trials/data**: Check whether major confirmatory trials or primary
    surveillance streams needed for the decision inputs are missing from `evidence_dossier.yaml` /
    `evidence/acquired_manifest.json` (strictly honoring every blinding/exclusion rule stated in the question!).
@@ -355,8 +378,8 @@ Built-engine A8 `engine_departures` schema (whenever fixing `engine_admit_amendm
   where `<dt_id>` is a `parameter_value` decision test varying one of that benchmark's effect parameters over its full declared range.
 - `"component": "<name>"` entries ONLY cover components with NO benchmark (`components_without_benchmark`) and do NOT clear out-of-band benchmarks.
 Calibration method-switch checklist (whenever changing `calibration.method`):
-- `likelihood`: requires `calibration.parameters` and/or per-unit `calibration.attribute` with explicit `calibration.scale` (`linear` or `log`) matching `calibration.range` and `calibration.targets.csv`.
-- `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter and `calibration.attribute`, plus `calibration.observation: {{model: poisson | negbin}}`.
+- `likelihood`: requires `calibration.parameters` and/or optional per-unit `calibration.attribute` (with explicit `calibration.scale: linear | log` matching `calibration.range` when `attribute` is set; omit `attribute`/`range` for global-only fits to avoid saturated `n_params >= n_train_rows` panels) and `calibration.targets.csv` (which supports optional `outcome`, `age_group`, `likelihood`, `se`, `weight`, `exposure`).
+- `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter (and `calibration.attribute` if set), plus `calibration.observation: {{model: poisson | negbin | binomial | betabinomial | normal | lognormal | mixed}}`.
 - `emulator_inversion`: requires `analysis.evaluation: emulator`, `analysis.emulator: {{points, holdout_share, seed}}`, and `calibration.target_column`, `calibration.window`, `calibration.metric` (and remember anti-p-hacking rule 2 forbids dropping an existing `calibration.targets.csv` / `holdout_csv`).
 If `{out_in}` includes `research_synthesis` (from parallel research threads) or
 `owner_steer` (direct owner guidance), incorporate their verified findings and proposed operations. If a root cause
@@ -422,7 +445,9 @@ Rules:
   check, not the basis of the decision.
 - It must declare and use EXACTLY the parameters the signed request names (name, kind, value, lo, hi,
   units, source; omit `lo`/`hi` when omitted in the request). Read every non-inert parameter inside the
-  dynamics (never via post-hoc formulas or tiny epsilon terms), and make sure every declared output is live.
+  dynamics (never via post-hoc formulas or tiny epsilon terms), and make sure every declared output is live
+  (including every requested age group in `outputs.per_capita`, every `outputs.windows` metric used in calibration,
+  and continuous response over `[lo, hi]` for any parameter referenced by `cost_effectiveness.budget_envelopes.uptake_control`).
 - Obey static checks S1-S3 in {out_in}: module top level may contain ONLY imports, simple constant
   assignments, `def`, and `class` (NO module-level `try/except`, `if`, `for`, or bare expression calls);
   no dynamic `getattr(obj, var_name)` with non-literal attribute names; no file/process/network/interpreter
@@ -1412,6 +1437,47 @@ def _run_spec_validate(run_dir: str, calls: dict) -> dict:
                     "text": f"calibration.method is 'likelihood' with {n_cal_dims} coupled parameter dimensions; multi-parameter likelihood frequently triggers calibration_ridge refusals.",
                     "fix": "Prefer calibration.method: posterior with informative literature-backed priors for coupled parameters unless single-stream identifiability is verified.",
                 })
+            # PR20 pre-sign advisory 1: saturated per-unit calibration (n_units + n_params >= n_train_rows)
+            if str(cal_s.get("method") or "") in ("likelihood", "posterior") and cal_s.get("attribute"):
+                try:
+                    import csv as _csv
+                    du_csv = (raw.get("decision_units") or {}).get("csv") if isinstance(raw.get("decision_units"), dict) else None
+                    tg_csv = (cal_s.get("targets") or {}).get("csv") if isinstance(cal_s.get("targets"), dict) else None
+                    if du_csv and tg_csv:
+                        du_p = os.path.join(run_dir, str(du_csv))
+                        tg_p = os.path.join(run_dir, str(tg_csv))
+                        if os.path.isfile(du_p) and os.path.isfile(tg_p):
+                            with open(du_p, encoding="utf-8") as _f:
+                                n_u = sum(1 for _ in _csv.DictReader(_f))
+                            with open(tg_p, encoding="utf-8") as _f:
+                                n_tr = sum(1 for _ in _csv.DictReader(_f))
+                            n_p_tot = n_u + len(cal_s.get("parameters") or [])
+                            if n_tr > 0 and n_p_tot >= n_tr:
+                                advisory.append({
+                                    "severity": "MEDIUM",
+                                    "check": "calibration_saturation_risk",
+                                    "text": f"Per-unit calibration.attribute '{cal_s.get('attribute')}' creates {n_p_tot} free parameters against only {n_tr} training row(s) (df={n_tr - n_p_tot} <= 0).",
+                                    "fix": "Omit calibration.attribute/range to fit shared global calibration.parameters only, or expand calibration.targets.csv with multi-period, multi-outcome, or multi-age-band rows so df > 0.",
+                                })
+                except Exception:  # noqa: BLE001 -- advisory check never blocks spec validation
+                    pass
+            # PR20 pre-sign advisory 2: CEA time_horizon mismatch vs objective.horizon without reporting_horizons
+            ce_s = raw.get("cost_effectiveness") if isinstance(raw.get("cost_effectiveness"), dict) else {}
+            if ce_s and not ce_s.get("reporting_horizons"):
+                th_s = ce_s.get("time_horizon") if isinstance(ce_s.get("time_horizon"), dict) else {}
+                ob_h = (raw.get("objective") or {}).get("horizon") if isinstance(raw.get("objective"), dict) else None
+                if (isinstance(ob_h, (list, tuple)) and len(ob_h) == 2
+                        and th_s.get("start") is not None and th_s.get("stop") is not None):
+                    try:
+                        if abs(float(th_s["start"]) - float(ob_h[0])) > 1e-6 or abs(float(th_s["stop"]) - float(ob_h[1])) > 1e-6:
+                            advisory.append({
+                                "severity": "MEDIUM",
+                                "check": "cea_horizon_mismatch",
+                                "text": f"cost_effectiveness.time_horizon [{th_s['start']}, {th_s['stop']}] differs from objective.horizon {list(ob_h)} and no cost_effectiveness.reporting_horizons are declared.",
+                                "fix": "Align time_horizon with objective.horizon or declare both windows explicitly via cost_effectiveness.reporting_horizons.",
+                            })
+                    except (TypeError, ValueError):
+                        pass
         except Exception:  # noqa: BLE001 -- advisory deterministic critique never breaks spec validation
             advisory = []
     payload = {

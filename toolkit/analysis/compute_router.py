@@ -146,6 +146,10 @@ def estimate_analyze_workload(
             # Mode-centered Laplace IS (~900 draws) on slow engines vs 2^14 prior Sobol on fast engines
             est_draws_is = 900 if (t_eval_ms * n_target_rows >= 40.0) else 16384
             est_cal_evals = est_draws_is * n_target_rows
+        elif not cal.get("attribute"):
+            # Pure global parameters (no per-unit attribute): Laplace IS (~1200 draws) or mode-started Metropolis
+            est_draws_g = 1200 if (d_cal <= 10 and t_eval_ms * n_target_rows >= 25.0) else 20000
+            est_cal_evals = est_draws_g * n_target_rows
         elif p == 0:
             est_cal_evals = 42 * n_target_rows
         elif p == 1:

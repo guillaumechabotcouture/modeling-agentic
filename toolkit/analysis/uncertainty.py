@@ -320,7 +320,9 @@ class Drawer:
                 for p in A.lik["params"]:
                     theta[p] = float(x[p])
                     sampled[p] = theta[p]
-                zs = {i: float(x.get(f"z:{i}", A.lik["fixed_z"].get(i))) for i in A.ids}
+                fz = A.lik["fixed_z"]
+                zs = {i: (float(x[f"z:{i}"]) if f"z:{i}" in x else (None if fz.get(i) is None else float(fz[i])))
+                      for i in A.ids}
             elif kind == "calibration" and A.method == "posterior":
                 r = self.post_draws[len(self.records)]
                 v = r["values"]

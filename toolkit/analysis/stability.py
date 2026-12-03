@@ -28,6 +28,9 @@ import yaml
 from toolkit.analysis import calibration as C, mode_start as MS, moves as MV
 from toolkit.analysis.core import SolveFailed, auxiliary, best_known, merge_costs
 
+_ORIG_C_READ_TARGETS = C.read_targets
+_ORIG_C_FIT_LIKELIHOOD = C.fit_likelihood
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PRODUCER = "toolkit/analysis/stability.py"
 MIN_FOLD_UNITS = 5
@@ -137,12 +140,19 @@ def run(A, z0, out0, ben0, cost0, plan) -> dict:
             ben_f.update(bh)
             cost_f = merge_costs(cost0, ch)
         elif A.method in ("likelihood", "posterior"):
-            rows = [r for r in C.read_targets(A.spec) if r["unit"] not in set(hid)]
+            from toolkit.analysis import panel_targets as PT
+            _read_fn = C.read_targets if C.read_targets is not _ORIG_C_READ_TARGETS else PT.read_targets
+            _fit_fn = C.fit_likelihood if C.fit_likelihood is not _ORIG_C_FIT_LIKELIHOOD else PT.fit_likelihood
+            rows = [r for r in _read_fn(A.spec) if r["unit"] not in set(hid)]
+            if not rows:
+                folds.append({"group": gv, "status": "not_run", "n_units": len(hid),
+                              "reason": "holding out this group leaves no training target rows"})
+                continue
             try:
-                fit = (C.fit_likelihood(A.spec, A.model, rows=rows, fixed_z={i: z0[i] for i in hid},
-                                        start={**{p: A.lik["x"][p] for p in A.lik["params"]},
-                                               **{f"z:{u}": A.lik["z"][u] for u in A.lik["z"] if u not in hid}},
-                                        identifiability=False) if A.method == "likelihood" else
+                fit = (_fit_fn(A.spec, A.model, rows=rows, fixed_z={i: z0[i] for i in hid},
+                               start={**{p: A.lik["x"][p] for p in A.lik["params"]},
+                                      **{f"z:{u}": A.lik["z"][u] for u in A.lik["z"] if u not in hid}},
+                               identifiability=False) if A.method == "likelihood" else
                        MS.fit_posterior_panel(A.spec, A.model, rows=rows, fixed_z={i: z0[i] for i in hid},
                                               sample_it=False))
             except C.CalibrationRefused as e:     # 1C-b 2c-ii: one refused refit is that fold's result, not a crash
@@ -150,7 +160,8 @@ def run(A, z0, out0, ben0, cost0, plan) -> dict:
                               "reason": f"the calibration without the held-out units was refused ({e})"})
                 continue
             theta = dict(A.theta0, **fit["theta"])
-            zh = dict(fit["z"], **{i: z0[i] for i in hid})
+            fz = fit.get("fixed_z") or {}
+            zh = {i: fit["z"].get(i, fz.get(i, z0.get(i))) for i in A.ids}
             _, ben_f, cost_f = A.evaluate(theta, zh)
         else:
             return {"method": "skipped", "reason": "calibration.method none: nothing is calibrated, nothing to hold out",

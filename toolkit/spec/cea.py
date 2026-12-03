@@ -33,8 +33,36 @@ HEALTH_KINDS = ("dalys", "qalys")
 TIMINGS = ("uniform_accrual", "annual_series")
 DEATH_HORIZONS = ("lifetime", "window")
 PRICE_ROLES = ("negotiated", "unknown")
+BUDGET_BASES = ("gross_program", "net_health_system")
+BUDGET_PERIODS = ("annual", "horizon")
 MAX_DISCOUNT_RATE = 0.15
 MAX_PRICE_SURFACE_CELLS = 400
+
+
+def effective_price_surfaces(ce: Mapping | None) -> list[dict]:
+    """Return declared 2D price surfaces, or auto-synthesize the default pairwise surface when `price_surfaces`
+    is omitted and >=2 `prices` entries exist with `nx * ny <= MAX_PRICE_SURFACE_CELLS`. An explicit empty list
+    `price_surfaces: []` disables auto-generation."""
+    if not isinstance(ce, Mapping):
+        return []
+    if "price_surfaces" in ce and ce["price_surfaces"] is not None:
+        return [dict(ps) for ps in (ce["price_surfaces"] or []) if isinstance(ps, Mapping)]
+    prs = [pr for pr in (ce.get("prices") or []) if isinstance(pr, Mapping) and pr.get("id")]
+    if len(prs) < 2:
+        return []
+    p0, p1 = prs[0], prs[1]
+    g0, g1 = p0.get("grid") or [], p1.get("grid") or []
+    if (str(p0["id"]) != str(p1["id"])
+            and isinstance(g0, list) and isinstance(g1, list)
+            and len(g0) >= 2 and len(g1) >= 2
+            and len(g0) * len(g1) <= MAX_PRICE_SURFACE_CELLS):
+        return [{
+            "id": f"{p0['id']}_x_{p1['id']}",
+            "x_price": str(p0["id"]),
+            "y_price": str(p1["id"]),
+            "auto": True,
+        }]
+    return []
 
 
 def _isnum(x) -> bool:
@@ -470,6 +498,114 @@ def problems(spec, card=None, pk: Mapping | None = None) -> list[str]:
                 if not isinstance(ps_p, list) or not ps_p or any(x not in persp_list for x in ps_p):
                     bad.append(f"{lbl}.perspectives: non-empty subset of {persp_list} required")
 
+    # 7c. optional multi-horizon reporting_horizons (e.g., 10-yr fiscal/within-window alongside lifetime CEA)
+    rh_list = ce.get("reporting_horizons")
+    rh_ids: set[str] = set()
+    if rh_list is not None:
+        if not isinstance(rh_list, list):
+            bad.append("cost_effectiveness.reporting_horizons: a list of {id, start, stop, deaths, ...}")
+        else:
+            has_any_death_ev = isinstance(hm, Mapping) and isinstance(hm.get("events"), Mapping) and any(
+                isinstance(v, Mapping) and v.get("death") is True for v in hm["events"].values()
+            )
+            has_lt = isinstance(hm, Mapping) and isinstance(hm.get("life_table"), Mapping)
+            for i, rh in enumerate(rh_list):
+                if not isinstance(rh, Mapping):
+                    bad.append(f"cost_effectiveness.reporting_horizons[{i}]: must be a mapping")
+                    continue
+                hid = str(rh.get("id") or "")
+                lbl = f"cost_effectiveness.reporting_horizons.{hid or f'[{i}]'}"
+                if not hid or hid == "primary":
+                    bad.append(f"{lbl}.id: non-empty id (not 'primary') required")
+                elif hid in rh_ids:
+                    bad.append(f"{lbl}: duplicate id")
+                rh_ids.add(hid)
+                rs, re_ = rh.get("start"), rh.get("stop")
+                if not (_isnum(rs) and _isnum(re_) and float(rs) < float(re_)):
+                    bad.append(f"{lbl}: finite start < stop required")
+                elif _isnum(hor.get("start")) and _isnum(hor.get("stop")):
+                    if float(rs) < float(hor["start"]) - 1e-9 or float(re_) > float(hor["stop"]) + 1e-9:
+                        bad.append(f"{lbl}: must lie inside spec horizon")
+                rd = rh.get("deaths")
+                if rd not in DEATH_HORIZONS:
+                    bad.append(f"{lbl}.deaths: one of {DEATH_HORIZONS}")
+                elif rd == "lifetime" and has_any_death_ev and not has_lt:
+                    bad.append(f"{lbl}: deaths=lifetime requires cost_effectiveness.health_measure.life_table")
+                r_disc = rh.get("discounting")
+                if r_disc is not None:
+                    if not isinstance(r_disc, Mapping):
+                        bad.append(f"{lbl}.discounting: must be a mapping")
+                    else:
+                        for dk in ("costs", "health"):
+                            if dk in r_disc:
+                                sub = r_disc.get(dk)
+                                rv = sub.get("rate") if isinstance(sub, Mapping) else None
+                                if not (_isnum(rv) and 0.0 <= float(rv) <= MAX_DISCOUNT_RATE):
+                                    bad.append(f"{lbl}.discounting.{dk}.rate: number in [0, {MAX_DISCOUNT_RATE}] required")
+                        if "base_year" in r_disc and not _isnum(r_disc.get("base_year")):
+                            bad.append(f"{lbl}.discounting.base_year: numeric year required")
+
+    # 7d. optional standalone budget_envelopes (fiscal feasibility + Tier-2 mechanistic uptake scaling)
+    be_cfg = ce.get("budget_envelopes")
+    if be_cfg is not None:
+        if not isinstance(be_cfg, Mapping):
+            bad.append("cost_effectiveness.budget_envelopes: mapping {basis?, period?, horizon_id?, envelopes, uptake_control?} required")
+        else:
+            basis = str(be_cfg.get("basis") or "gross_program")
+            if basis not in BUDGET_BASES:
+                bad.append(f"cost_effectiveness.budget_envelopes.basis: one of {BUDGET_BASES}")
+            period = str(be_cfg.get("period") or "annual")
+            if period not in BUDGET_PERIODS:
+                bad.append(f"cost_effectiveness.budget_envelopes.period: one of {BUDGET_PERIODS}")
+            bhid = be_cfg.get("horizon_id")
+            if bhid is not None and str(bhid) not in ({"primary"} | rh_ids):
+                bad.append(f"cost_effectiveness.budget_envelopes.horizon_id: {bhid!r} must be 'primary' or a declared reporting_horizons id")
+            envs = be_cfg.get("envelopes")
+            if not isinstance(envs, list) or not envs:
+                bad.append("cost_effectiveness.budget_envelopes.envelopes: non-empty list of {id, usd} required")
+            else:
+                seen_e: set[str] = set()
+                for i, ev in enumerate(envs):
+                    if not isinstance(ev, Mapping):
+                        bad.append(f"cost_effectiveness.budget_envelopes.envelopes[{i}]: must be a mapping")
+                        continue
+                    eid = str(ev.get("id") or "")
+                    if not eid:
+                        bad.append(f"cost_effectiveness.budget_envelopes.envelopes[{i}].id: required")
+                    elif eid in seen_e:
+                        bad.append(f"cost_effectiveness.budget_envelopes.envelopes.{eid}: duplicate id")
+                    seen_e.add(eid)
+                    if not (_isnum(ev.get("usd")) and float(ev["usd"]) > 0.0):
+                        bad.append(f"cost_effectiveness.budget_envelopes.envelopes.{eid or f'[{i}]'}.usd: positive number required")
+            uc = be_cfg.get("uptake_control")
+            if uc is not None:
+                if not isinstance(uc, Mapping):
+                    bad.append("cost_effectiveness.budget_envelopes.uptake_control: mapping {strategy: {parameter, bounds}} required")
+                else:
+                    eng_pnames: set[str] = set()
+                    if hasattr(spec, "engine"):
+                        try:
+                            eng_pnames = {p.name for p in spec.engine().parameters()}
+                        except Exception:  # noqa: BLE001
+                            eng_pnames = set()
+                    strats_set = set(ce.get("strategies") or [])
+                    ref_s = ce.get("reference")
+                    for st_k, ucfg in uc.items():
+                        ulbl = f"cost_effectiveness.budget_envelopes.uptake_control.{st_k}"
+                        if st_k not in strats_set or st_k == ref_s:
+                            bad.append(f"{ulbl}: must be a non-reference strategy in cost_effectiveness.strategies")
+                        if not isinstance(ucfg, Mapping):
+                            bad.append(f"{ulbl}: must be a mapping {{parameter, bounds}}")
+                            continue
+                        pm = str(ucfg.get("parameter") or "")
+                        if not pm:
+                            bad.append(f"{ulbl}.parameter: required")
+                        elif eng_pnames and pm not in eng_pnames:
+                            bad.append(f"{ulbl}.parameter: {pm!r} is not an engine parameter")
+                        bnds = ucfg.get("bounds")
+                        if not (isinstance(bnds, list) and len(bnds) == 2 and all(_isnum(x) for x in bnds) and float(bnds[0]) < float(bnds[1])):
+                            bad.append(f"{ulbl}.bounds: [lo, hi] with lo < hi required")
+
     # 8. health_weights conditional uncertainty kind
     inc_kinds = [x.get("kind") for x in uq_sources]
     exc_kinds = {x.get("kind"): x.get("reason") for x in (uq.get("excluded") or []) if isinstance(x, Mapping) and "kind" in x}
@@ -654,6 +790,31 @@ def _self_test() -> int:
         e_ps_bad = schema.validate(schema.Spec(raw_ps_bad, d, os.path.join(d, "s9.yaml")))
         ok(e_ps_ok == [] and any("distinct" in e for e in e_ps_bad) and any("price_nope" in e for e in e_ps_bad),
            f"CE_SPEC6 2D price_surfaces validates valid pair and rejects identical/unknown axes (ok={e_ps_ok}, bad={e_ps_bad})")
+
+        # CE_SPEC7 (PR 20): reporting_horizons, budget_envelopes + uptake_control, and auto 2D price_surfaces
+        raw_p20 = copy.deepcopy(raw_ps)
+        raw_p20["cost_effectiveness"].pop("price_surfaces", None)
+        auto_sf = effective_price_surfaces(raw_p20["cost_effectiveness"])
+        raw_p20["cost_effectiveness"]["reporting_horizons"] = [
+            {"id": "fiscal_1yr", "start": 2026.0, "stop": 2027.0, "deaths": "window"},
+        ]
+        raw_p20["cost_effectiveness"]["budget_envelopes"] = {
+            "basis": "gross_program",
+            "period": "annual",
+            "horizon_id": "fiscal_1yr",
+            "envelopes": [{"id": "cap_50k", "usd": 50000.0}, {"id": "cap_200k", "usd": 200000.0}],
+            "uptake_control": {"pkg_a": {"parameter": "eff_a", "bounds": [0.0, 0.9]}},
+        }
+        e_p20_ok = schema.validate(schema.Spec(raw_p20, d, os.path.join(d, "s10.yaml")))
+        raw_p20_bad = copy.deepcopy(raw_p20)
+        raw_p20_bad["cost_effectiveness"]["budget_envelopes"]["horizon_id"] = "missing_h"
+        raw_p20_bad["cost_effectiveness"]["budget_envelopes"]["uptake_control"]["pkg_a"]["parameter"] = "nope_param"
+        e_p20_bad = schema.validate(schema.Spec(raw_p20_bad, d, os.path.join(d, "s11.yaml")))
+        ok(len(auto_sf) == 1 and auto_sf[0].get("auto") is True
+           and e_p20_ok == []
+           and any("missing_h" in e for e in e_p20_bad)
+           and any("nope_param" in e for e in e_p20_bad),
+           f"CE_SPEC7 reporting_horizons, budget_envelopes+uptake_control, and auto 2D price_surfaces validated (ok={e_p20_ok}, bad={e_p20_bad})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

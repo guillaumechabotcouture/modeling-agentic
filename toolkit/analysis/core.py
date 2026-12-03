@@ -236,9 +236,9 @@ class Analysis:
 
     def fit_calibration(self):
         if self.method in ("likelihood", "posterior"):
-            from toolkit.analysis import factorized_calibration as FC, mode_start as MS
+            from toolkit.analysis import factorized_calibration as FC, mode_start as MS, panel_targets as PT
             if self.method == "likelihood":
-                fit = C.fit_likelihood
+                fit = PT.fit_likelihood
             elif FC.applies(self.spec, self.model):
                 fit = FC.fit_posterior_panel
             else:

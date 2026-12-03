@@ -51,6 +51,7 @@ TIER_OF = {n: k for k, v in TIERS.items() for n in v}
 TIER_OF.update({n: "decision" for v in DECISION_SETS.values() for n in v})
 TIER_OF["ce_by_package"] = "decision"
 TIER_OF["price_surface"] = "decision"
+TIER_OF["budget_frontier"] = "decision"
 
 
 def deliverable_kind(spec: dict):
@@ -65,14 +66,18 @@ def tiers_for(spec: dict) -> dict:
     ce = (spec or {}).get("cost_effectiveness")
     if kind == "package_per_unit" and isinstance(ce, dict):
         dec.append("ce_by_package")
-    if isinstance(ce, dict) and (ce.get("price_surfaces") or []):
-        dec.append("price_surface")
+    if isinstance(ce, dict):
+        from toolkit.spec import cea as CEASPEC
+        if CEASPEC.effective_price_surfaces(ce):
+            dec.append("price_surface")
+        if ce.get("budget_envelopes") or ce.get("reporting_horizons"):
+            dec.append("budget_frontier")
     return dict(TIERS, decision=tuple(dec))
 
 
 ORDER = TIERS["data_model"] + TIERS["simulation"] + tuple(n for v in DECISION_SETS.values() for n in v
                                                          if n not in TIERS["data_model"] + TIERS["simulation"]) + (
-    "ce_by_package", "price_surface",
+    "ce_by_package", "price_surface", "budget_frontier",
 )
 TITLE_MAX = 95
 CAPTION_MAX = 230          # two lines of the report's caption width
@@ -2839,9 +2844,23 @@ def _cea_by_package(R, t):
     return fig, "Cost-effectiveness by package in plan", f"Incremental discounted cost against health gained ({hunit}) per allocated package.", rows, "CEA by package"
 
 
+def _grid_edges(vals: list[float]):
+    """Compute monotone cell edges for pcolormesh from a sorted list of >=2 grid coordinates."""
+    import numpy as np
+    arr = np.asarray(vals, dtype=float)
+    if len(arr) < 2:
+        v = float(arr[0]) if len(arr) == 1 else 0.0
+        return np.array([v - 0.5, v + 0.5], dtype=float)
+    mids = 0.5 * (arr[:-1] + arr[1:])
+    lo = arr[0] - 0.5 * (arr[1] - arr[0])
+    hi = arr[-1] + 0.5 * (arr[-1] - arr[-2])
+    return np.concatenate([[lo], mids, [hi]])
+
+
 def _cea_price_surface(R, t):
     import matplotlib.patches as mpatches
     from matplotlib.colors import ListedColormap
+    import matplotlib.pyplot as plt
     import numpy as np
 
     doc, p, pdoc = _cea_art(R)
@@ -2852,37 +2871,139 @@ def _cea_price_surface(R, t):
     th_map = sdoc.get("thresholds") or {}
     if not th_map:
         raise Missing(f"price surface {sid!r} has no threshold evaluations")
-    tid, td = next(iter(th_map.items()))
+    th_items = list(th_map.items())[:3]
     xg = [float(v) for v in sdoc["x_grid"]]
     yg = [float(v) for v in sdoc["y_grid"]]
-    grid = td["chosen_grid"]
-    strats = list(dict.fromkeys(s for row in grid for s in row))
-    s_idx = {s: i for i, s in enumerate(strats)}
-    mat = np.array([[s_idx[s] for s in row] for row in grid], dtype=float)
-    colors = [t["cat"][i % len(t["cat"])] for i in range(max(len(strats), 1))]
-    fig, ax = _cea_fig(t, 8.2, 4.8, left=0.10, right=0.66)
-    ax.imshow(mat, origin="lower", aspect="auto", cmap=ListedColormap(colors),
-              vmin=-0.5, vmax=max(len(strats) - 0.5, 0.5))
-    ax.set_xticks(range(len(xg)))
-    ax.set_xticklabels([f"{v:g}" for v in xg], fontsize=8)
-    ax.set_yticks(range(len(yg)))
-    ax.set_yticklabels([f"{v:g}" for v in yg], fontsize=8)
-    ax.set_xlabel(f"{sdoc['x_price']} (unit price)")
-    ax.set_ylabel(f"{sdoc['y_price']} (unit price)")
-    handles = [mpatches.Patch(color=colors[i], label=_clip(str(s), 28)) for i, s in enumerate(strats)]
-    ax.legend(handles=handles, title="Optimal strategy", title_fontsize=8,
-              frameon=True, framealpha=0.9, edgecolor=t["grid"], fontsize=7.5,
-              loc="upper left", bbox_to_anchor=(1.02, 1.0))
-    rows = [
-        {"surface": sid, "threshold": tid, "x": xg[ix], "y": yg[iy], "chosen": grid[iy][ix]}
-        for iy in range(len(yg)) for ix in range(len(xg))
-    ]
+    xe = _grid_edges(xg)
+    ye = _grid_edges(yg)
+    all_strats = list(dict.fromkeys(
+        s for _, td in th_items for row in td["chosen_grid"] for s in row
+    ))
+    s_idx = {s: i for i, s in enumerate(all_strats)}
+    styles = _cea_strategy_styles(all_strats, t)
+    colors = [styles[s]["color"] for s in all_strats] or [t["cat"][0]]
+    cmap = ListedColormap(colors)
+
+    n_panels = len(th_items)
+    fig_w = 6.0 + 3.0 * n_panels
+    fig, axes = plt.subplots(1, n_panels, figsize=(fig_w, 4.8), squeeze=False, sharey=True)
+    fig.patch.set_facecolor(t["surface"])
+    fig.subplots_adjust(left=0.09, right=0.68 if n_panels == 1 else 0.80, bottom=0.14, top=0.84, wspace=0.12)
+
+    xb = sdoc.get("x_base_price")
+    yb = sdoc.get("y_base_price")
+    rows: list[dict] = []
+    for k, (tid, td) in enumerate(th_items):
+        ax = axes[0, k]
+        FS.style(ax, t, grid="")
+        grid = td["chosen_grid"]
+        mat = np.array([[s_idx[s] for s in row] for row in grid], dtype=float)
+        ax.pcolormesh(xe, ye, mat, cmap=cmap, vmin=-0.5, vmax=max(len(all_strats) - 0.5, 0.5),
+                      shading="flat", edgecolors="none")
+        if xb is not None and yb is not None and xe[0] <= float(xb) <= xe[-1] and ye[0] <= float(yb) <= ye[-1]:
+            ax.axvline(float(xb), color="#111111", lw=0.9, ls="--", alpha=0.75)
+            ax.axhline(float(yb), color="#111111", lw=0.9, ls="--", alpha=0.75)
+            ax.scatter([float(xb)], [float(yb)], marker="*", s=80, color="#ffffff",
+                       edgecolor="#111111", linewidth=0.9, zorder=5)
+        lam = td.get("lambda")
+        ax.set_title(f"{tid}" + (f" (${float(lam):,.0f})" if isinstance(lam, (int, float)) else ""), fontsize=9.5, pad=6)
+        ax.set_xlabel(f"{sdoc['x_price']} (unit price)", fontsize=8.5)
+        FS.set_axis_format(ax, "x", "money")
+        if k == 0:
+            ax.set_ylabel(f"{sdoc['y_price']} (unit price)", fontsize=8.5)
+            FS.set_axis_format(ax, "y", "money")
+        ax.tick_params(labelsize=8)
+        for iy in range(len(yg)):
+            for ix in range(len(xg)):
+                rows.append({"surface": sid, "threshold": tid, "x": xg[ix], "y": yg[iy], "chosen": grid[iy][ix]})
+
+    handles = [mpatches.Patch(color=colors[i], label=_clip(str(s), 30)) for i, s in enumerate(all_strats)]
+    if xb is not None and yb is not None:
+        handles.append(plt.Line2D([], [], marker="*", ls="--", color="#111111", markerfacecolor="#ffffff",
+                                  markersize=8, lw=0.9, label=f"Base ({float(xb):g}, {float(yb):g})"))
+    axes[0, -1].legend(handles=handles, title="Optimal strategy", title_fontsize=8,
+                       frameon=True, framealpha=0.92, edgecolor=t["grid"], fontsize=7.5,
+                       loc="upper left", bbox_to_anchor=(1.03, 1.0))
+    t_lbl = ", ".join(tid for tid, _ in th_items)
     return (
         fig,
-        f"Optimal strategy over {sdoc['x_price']} vs {sdoc['y_price']} ({tid})",
-        f"NMB-optimal strategy across the 2D price grid under the {p} perspective at threshold {tid}.",
+        f"Optimal strategy over {sdoc['x_price']} vs {sdoc['y_price']} ({t_lbl})",
+        f"NMB-optimal strategy across true 2D price coordinates under the {p} perspective.",
         rows,
         "2D price surface",
+    )
+
+
+def _cea_budget_frontier(R, t):
+    import numpy as np
+
+    doc, p, pdoc = _cea_art(R)
+    be = doc.get("budget_envelopes")
+    if isinstance(be, dict) and (be.get("envelopes") or {}):
+        envs = sorted(be["envelopes"].values(), key=lambda e: float(e["usd"]))
+        caps = [float(e["usd"]) for e in envs]
+        strats = list(dict.fromkeys(s for e in envs for s in (e.get("strategies") or {})))
+        styles = _cea_strategy_styles(strats, t)
+        fig, ax = _cea_fig(t, 8.8, 4.8, left=0.11, right=0.72)
+        rows: list[dict] = []
+        for s in strats:
+            st = styles[s]
+            ys = [float(((e.get("strategies") or {}).get(s) or {}).get("delta_health_vs_ref", 0.0)) for e in envs]
+            ax.plot(caps, ys, color=st["color"], marker=st["marker"], linestyle=st["linestyle"], lw=1.8, markersize=6, label=_clip(s, 30))
+            for e, yv in zip(envs, ys):
+                srow = (e.get("strategies") or {}).get(s) or {}
+                rows.append({"envelope": e["id"], "cap_usd": float(e["usd"]), "strategy": s,
+                             "scale": srow.get("scale"), "spend": srow.get("spend"),
+                             "delta_health_vs_ref": yv, "mode": srow.get("scaling_mode")})
+        for e in envs:
+            ax.axvline(float(e["usd"]), color=t["grid"], lw=0.8, ls=":", zorder=1)
+        ax.set_xlabel(f"Budget envelope ({be.get('basis')}, {be.get('period')}, USD)")
+        ax.set_ylabel("Health gained vs reference")
+        FS.set_axis_format(ax, "x", "money")
+        FS.set_axis_format(ax, "y")
+        ax.legend(title="Strategy", title_fontsize=8, frameon=True, framealpha=0.92,
+                  edgecolor=t["grid"], fontsize=7.5, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+        return (
+            fig,
+            f"Budget-constrained strategy comparison ({be.get('horizon_id')})",
+            f"Health gained vs reference across {len(envs)} budget cap(s) ({be.get('basis')}, {be.get('period')}).",
+            rows,
+            "budget frontier",
+        )
+    horizons = doc.get("horizons") or {}
+    if not horizons:
+        raise Missing("no budget_envelopes or reporting_horizons in cost_effectiveness artifact")
+    # Multi-horizon comparison bar chart: net annual fiscal cost across primary + secondary horizons
+    h_keys = ["primary"] + list(horizons.keys())
+    bi_p = (pdoc.get("budget_impact") or {}).get("by_strategy") or {}
+    ref = str((pdoc.get("budget_impact") or {}).get("reference") or "")
+    strats = [s for s in bi_p if s != ref]
+    if not strats:
+        raise Missing("no non-reference strategies for multi-horizon comparison")
+    fig, ax = _cea_fig(t, 8.8, 4.8, left=0.11, right=0.72)
+    x = np.arange(len(strats), dtype=float)
+    w = 0.72 / max(len(h_keys), 1)
+    rows = []
+    for hi, hk in enumerate(h_keys):
+        bi_map = bi_p if hk == "primary" else (((horizons[hk].get("perspectives") or {}).get(p) or {}).get("budget_impact") or {}).get("by_strategy") or {}
+        vals = [float((bi_map.get(s) or {}).get("net_annual_vs_ref", 0.0)) for s in strats]
+        ax.bar(x + (hi - 0.5 * (len(h_keys) - 1)) * w, vals, width=w * 0.9,
+               color=t["cat"][hi % len(t["cat"])], label=hk)
+        for s, v in zip(strats, vals):
+            rows.append({"horizon": hk, "strategy": s, "net_annual_vs_ref": v})
+    ax.axhline(0.0, color=t["ink"], lw=0.7)
+    ax.set_xticks(x)
+    ax.set_xticklabels([_clip(s, 18) for s in strats], fontsize=8, rotation=15 if len(strats) > 4 else 0)
+    ax.set_ylabel("Net annual fiscal impact vs ref (USD)")
+    FS.set_axis_format(ax, "y", "money")
+    ax.legend(title="Horizon", title_fontsize=8, frameon=True, framealpha=0.92,
+              edgecolor=t["grid"], fontsize=7.5, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+    return (
+        fig,
+        f"Multi-horizon net annual fiscal impact ({p})",
+        f"Comparison of undiscounted net annual fiscal impact across horizons {h_keys}.",
+        rows,
+        "multi-horizon fiscal",
     )
 
 
@@ -2896,6 +3017,7 @@ FUNCS.update({
     "switching": _cea_switching,
     "ce_by_package": _cea_by_package,
     "price_surface": _cea_price_surface,
+    "budget_frontier": _cea_budget_frontier,
 })
 
 
@@ -4428,6 +4550,46 @@ def _self_test() -> int:
             and cc_nlines == 10,
             f"F_PR19 10-strategy CEA geometry guard (uniq_cm={len(uniq_cm)}, uniq_cl={len(uniq_cl)}, "
             f"fr_n={fr_n}, pl_n={pl_n}, arr={(fr_arr, pl_arr)}, clip={(fr_clip, pl_clip)}, lclip={(fr_lclip, pl_lclip)})",
+        )
+
+        # F_PR20: true-coordinate multi-threshold 2D price_surface (with base crosshair) + budget_frontier
+        ce_p20 = {
+            "perspectives": {
+                "health_system": {
+                    "strategies": {},
+                    "price_surfaces": {
+                        "p1_x_p2": {
+                            "x_price": "price_a", "y_price": "price_b",
+                            "x_base_price": 30.0, "y_base_price": 50.0,
+                            "x_grid": [10.0, 30.0, 100.0], "y_grid": [20.0, 50.0, 200.0],
+                            "thresholds": {
+                                "low": {"lambda": 1000.0, "chosen_grid": [["s1", "s1", "s2"], ["s1", "s2", "s2"], ["s2", "s2", "none"]]},
+                                "high": {"lambda": 5000.0, "chosen_grid": [["s1", "s1", "s1"], ["s1", "s1", "s2"], ["s1", "s2", "s2"]]},
+                            },
+                        },
+                    },
+                },
+            },
+            "budget_envelopes": {
+                "basis": "gross_program", "period": "annual", "horizon_id": "fiscal_10yr",
+                "envelopes": {
+                    "cap_75m": {"id": "cap_75m", "usd": 75e6, "strategies": {"s1": {"scale": 0.5, "spend": 75e6, "delta_health_vs_ref": 1200.0, "scaling_mode": "mechanistic_brentq"}, "s2": {"scale": 1.0, "spend": 60e6, "delta_health_vs_ref": 900.0, "scaling_mode": "full_scale_fits"}}},
+                    "cap_150m": {"id": "cap_150m", "usd": 150e6, "strategies": {"s1": {"scale": 1.0, "spend": 140e6, "delta_health_vs_ref": 2300.0, "scaling_mode": "full_scale_fits"}, "s2": {"scale": 1.0, "spend": 60e6, "delta_health_vs_ref": 900.0, "scaling_mode": "full_scale_fits"}}},
+                },
+            },
+        }
+        R20 = type("R20", (), {"art": lambda self, k: ce_p20 if k == "cost_effectiveness" else None})()
+        f20_ps, _, _, rows20_ps, _ = _cea_price_surface(R20, t_pr19)
+        f20_bf, _, _, rows20_bf, _ = _cea_budget_frontier(R20, t_pr19)
+        ps_axes = len(f20_ps.axes)
+        ps_xlim = f20_ps.axes[0].get_xlim()
+        bf_lines = len([ln for ln in f20_bf.axes[0].lines if ln.get_label() and not ln.get_label().startswith("_")])
+        plt.close(f20_ps)
+        plt.close(f20_bf)
+        ok(
+            ps_axes == 2 and ps_xlim[1] > 50.0 and len(rows20_ps) == 18
+            and bf_lines == 2 and len(rows20_bf) == 4,
+            f"F_PR20 multi-threshold true-coord price_surface + budget_frontier (axes={ps_axes}, xlim={ps_xlim}, rows_ps={len(rows20_ps)}, bf_lines={bf_lines})",
         )
     print("OK: all self-test cases passed." if not fails else f"FAILED: {len(fails)} case(s)")
     return 1 if fails else 0

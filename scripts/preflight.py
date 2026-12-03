@@ -2194,6 +2194,493 @@ def _case_full_stack_built_cea_departure_canary() -> tuple[str, str]:
     )
 
 
+def _case_joint_cal_multihorizon_budget_cea_canary() -> tuple[str, str]:
+    """PR 20 end-to-end canary: multi-age-group (g0, g1) BuiltEngine x global-only (attribute=None)
+    multi-outcome/age-band/mixed-likelihood (poisson + binomial + normal + windows.w0.surv_index)
+    posterior calibration with holdout x standalone CEA with primary + secondary reporting_horizons,
+    auto 2D price_surfaces + CSV, mechanistic brentq budget_envelopes.uptake_control, upgraded figures
+    (price_surface.png + budget_frontier.png), deliverables audit, export_bundle --verify, and 0 findings."""
+    import math
+    import yaml as _y
+    from agents import analysis_backend as AB
+    from agents import stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT
+    from toolkit.analysis import export_bundle as EB
+    from toolkit.engines.built import worker as BWORK
+    from toolkit.spec import deliverables as DELIV
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    with tempfile.TemporaryDirectory() as td:
+        # 2 units with 40% g0 / 60% g1 age split and distinct baseline hazard multipliers
+        SIO.write_nofollow(
+            td, "units.csv",
+            b"id,region,pop_g0,pop_g1,pop,haz_mult\n"
+            b"u1,r1,4000,6000,10000,1.0\n"
+            b"u2,r2,4000,6000,10000,1.4\n",
+            atomic=True,
+        )
+        # Generate exact synthetic targets at true (base_rate=0.18, age_ratio=0.55) across 4 distinct streams:
+        #   1) cases | g0 | poisson (exposure=4000)
+        #   2) cases | g1 | poisson (exposure=6000)
+        #   3) severe_events | g0;g1 | binomial (exposure=10000)
+        #   4) windows.w0.surv_index | all | normal (se=0.02, weight=1.5)
+        br_true, ar_true = 0.18, 0.55
+        tr_lines = ["unit,start,stop,package,observed,exposure,outcome,age_group,likelihood,se,weight"]
+        ho_lines = ["unit,start,stop,package,observed,exposure,outcome,age_group,likelihood,se,weight"]
+        for uid, hm in (("u1", 1.0), ("u2", 1.4)):
+            h0 = br_true * hm
+            h1 = br_true * ar_true * hm
+            c0 = 1.0 - math.exp(-h0)
+            c1 = 1.0 - math.exp(-h1)
+            sev_mix = 0.4 * (0.20 * c0) + 0.6 * (0.05 * c1)
+            surv0 = math.exp(-h0)
+            for yr_idx, (t0, t1, dst) in enumerate(((2022, 2023, tr_lines), (2023, 2024, tr_lines),
+                                                    (2024, 2025, tr_lines), (2025, 2026, ho_lines))):
+                jit = 1.0 + (0.008 * ((yr_idx % 3) - 1))
+                dst.append(f"{uid},{t0},{t1},none,{round(4000 * c0 * jit)},4000,cases,g0,poisson,,1.0")
+                dst.append(f"{uid},{t0},{t1},none,{round(6000 * c1 * jit)},6000,cases,g1,poisson,,1.0")
+                dst.append(f"{uid},{t0},{t1},none,{round(10000 * sev_mix * jit)},10000,severe_events,g0;g1,binomial,,1.0")
+                dst.append(f"{uid},{t0},{t1},none,{surv0 * jit:.6f},1,windows.w0.surv_index,all,normal,0.02,1.5")
+        SIO.write_nofollow(td, "train_targets.csv", ("\n".join(tr_lines) + "\n").encode("utf-8"), atomic=True)
+        SIO.write_nofollow(td, "holdout_targets.csv", ("\n".join(ho_lines) + "\n").encode("utf-8"), atomic=True)
+
+        build_decl = {
+            "id": "pf_pr20_canary",
+            "kind": "closed_form",
+            "why": "PR 20 multi-age-band, multi-stream calibration + multi-horizon & mechanistic uptake budget CEA canary.",
+            "mechanisms": [
+                "age_stratified_hazard_ratio",
+                "mechanistic_uptake_saturation",
+                "exponential_survival",
+            ],
+            "request": {
+                "stochastic": False,
+                "per_capita_invariant_to_N": True,
+                "age_groups": ["g0", "g1"],
+                "components": {
+                    "comp_a": {"values": [0, 1], "absent": 0},
+                    "comp_b": {"values": [0, 1], "absent": 0},
+                },
+                "unit_attributes": {
+                    "N": {"type": "continuous", "range": [1000.0, 2000000.0]},
+                    "haz_mult": {"type": "continuous", "range": [0.5, 2.5]},
+                },
+                "outputs": {
+                    "per_capita": ["cases", "severe_events"],
+                    "windows": {"w0": ["surv_index"]},
+                    "cost_drivers": ["doses_a", "doses_b"],
+                },
+                "parameters": [
+                    {"name": "base_rate", "value": 0.20, "kind": "calibrated", "lo": 0.05, "hi": 0.35,
+                     "units": "per_year", "source": "dossier:E0"},
+                    {"name": "age_ratio", "value": 0.50, "kind": "calibrated", "lo": 0.20, "hi": 1.00,
+                     "units": "ratio", "source": "dossier:E0"},
+                    {"name": "eff_a", "value": 0.45, "kind": "fixed", "lo": 0.20, "hi": 0.80,
+                     "units": "share", "source": "dossier:E1"},
+                    {"name": "eff_b", "value": 0.30, "kind": "fixed", "lo": 0.10, "hi": 0.70,
+                     "units": "share", "source": "dossier:E2"},
+                    {"name": "uptake_a", "value": 1.0, "kind": "fixed", "lo": 0.0, "hi": 1.0,
+                     "units": "share", "source": "dossier:E3"},
+                    {"name": "uptake_b", "value": 1.0, "kind": "fixed", "lo": 0.0, "hi": 1.0,
+                     "units": "share", "source": "dossier:E3"},
+                ],
+                "attribute_binding": {"N": "required", "haz_mult": "required"},
+                "decision_inputs": {
+                    "comp_a": [{"kind": "parameter", "name": "eff_a", "why": "effect of comp_a"}],
+                    "comp_b": [{"kind": "parameter", "name": "eff_b", "why": "effect of comp_b"}],
+                },
+                "expected_effects": {
+                    "comp_a": {"cases": "-", "severe_events": "-", "surv_index": "+", "doses_a": "+"},
+                    "comp_b": {"cases": "-", "severe_events": "-", "surv_index": "+", "doses_b": "+"},
+                    "base_rate": {"cases": "+", "severe_events": "+", "surv_index": "-"},
+                    "age_ratio": {"cases": "+", "severe_events": "+"},
+                    "eff_a": {"cases": "-", "severe_events": "-", "surv_index": "+"},
+                    "eff_b": {"cases": "-", "severe_events": "-", "surv_index": "+"},
+                    "uptake_a": {"cases": "-", "severe_events": "-", "surv_index": "+", "doses_a": "+"},
+                    "uptake_b": {"cases": "-", "severe_events": "-", "surv_index": "+", "doses_b": "+"},
+                    "haz_mult": {"cases": "+", "severe_events": "+", "surv_index": "-"},
+                },
+                "inert": {"N": {"reason": "per-capita outcomes invariant to N"}},
+                "seed_test_setting": {"unit": {"N": 10000.0, "haz_mult": 1.0}},
+                "reductions": [
+                    {
+                        "id": "RED_SURV",
+                        "oracle": "constant_hazard_survival",
+                        "oracle_args": {"hazard": 0.2, "dt": 1.0},
+                        "set": {"comp_a": 0, "comp_b": 0, "base_rate": 0.2, "age_ratio": 0.5,
+                                "eff_a": 0.45, "eff_b": 0.30, "uptake_a": 1.0, "uptake_b": 1.0},
+                        "unit": {"N": 10000.0, "haz_mult": 1.0},
+                        "horizon": {"start": 0.0, "stop": 1.0, "window": [0.0, 1.0], "windows": {"w0": [0.0, 1.0]}},
+                        "compare": {"windows.w0.surv_index": {"abs": 1e-6}},
+                    },
+                ],
+                "trials": [
+                    {
+                        "id": "TR_A", "dossier": "E1", "component": "comp_a",
+                        "arms": {"ctrl": {"comp_a": 0, "comp_b": 0}, "trt": {"comp_a": 1, "comp_b": 0}},
+                        "setting": {"unit": {"N": 10000.0, "haz_mult": 1.0}},
+                        "window": [0.0, 1.0], "estimand_type": "ratio",
+                        "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.g0"},
+                        "published": {"lower": 0.45, "upper": 0.70, "level": 0.95},
+                    },
+                    {
+                        "id": "TR_B", "dossier": "E2", "component": "comp_b",
+                        "arms": {"ctrl": {"comp_a": 0, "comp_b": 0}, "trt": {"comp_a": 0, "comp_b": 1}},
+                        "setting": {"unit": {"N": 10000.0, "haz_mult": 1.0}},
+                        "window": [0.0, 1.0], "estimand_type": "ratio",
+                        "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.g0"},
+                        "published": {"lower": 0.60, "upper": 0.85, "level": 0.95},
+                    },
+                ],
+                "reference_tolerance": {"abs": 0.02, "rel": 0.04},
+            },
+        }
+        eng_src = (
+            "import math\n"
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(\n"
+            "            name='built:pf_pr20_canary', version='0.1',\n"
+            "            mechanisms=['age_stratified_hazard_ratio', 'mechanistic_uptake_saturation', 'exponential_survival'],\n"
+            "            components={'comp_a': [0, 1], 'comp_b': [0, 1]},\n"
+            "            unit_attributes={'N': 'pop', 'haz_mult': 'baseline hazard multiplier'},\n"
+            "            outputs={'per_capita': ['cases', 'severe_events'], 'windows': ['surv_index'], 'cost_drivers': ['doses_a', 'doses_b']},\n"
+            "            age_groups=['g0', 'g1'], valid_ranges={'N': [1000.0, 2000000.0], 'haz_mult': [0.5, 2.5]},\n"
+            "        )\n"
+            "    def parameters(self):\n"
+            "        return [\n"
+            "            ParamSpec('base_rate', 0.20, 'calibrated', units='per_year', lo=0.05, hi=0.35, source='dossier:E0'),\n"
+            "            ParamSpec('age_ratio', 0.50, 'calibrated', units='ratio', lo=0.20, hi=1.00, source='dossier:E0'),\n"
+            "            ParamSpec('eff_a', 0.45, 'fixed', units='share', lo=0.20, hi=0.80, source='dossier:E1'),\n"
+            "            ParamSpec('eff_b', 0.30, 'fixed', units='share', lo=0.10, hi=0.70, source='dossier:E2'),\n"
+            "            ParamSpec('uptake_a', 1.0, 'fixed', units='share', lo=0.0, hi=1.0, source='dossier:E3'),\n"
+            "            ParamSpec('uptake_b', 1.0, 'fixed', units='share', lo=0.0, hi=1.0, source='dossier:E3'),\n"
+            "        ]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        w0, w1 = getattr(horizon, 'window', None) or (horizon.start, horizon.stop)\n"
+            "        dt = max(float(w1) - float(w0), 1e-6)\n"
+            "        hm = float(unit.attributes['haz_mult'])\n"
+            "        br = float(params.get('base_rate', 0.20))\n"
+            "        ar = float(params.get('age_ratio', 0.50))\n"
+            "        ea = float(params.get('eff_a', 0.45))\n"
+            "        eb = float(params.get('eff_b', 0.30))\n"
+            "        ua = max(0.0, min(1.0, float(params.get('uptake_a', 1.0))))\n"
+            "        ub = max(0.0, min(1.0, float(params.get('uptake_b', 1.0))))\n"
+            "        ca = int(package.components.get('comp_a', 0))\n"
+            "        cb = int(package.components.get('comp_b', 0))\n"
+            "        red = max(0.05, (1.0 - (ea * ua if ca else 0.0)) * (1.0 - (eb * ub if cb else 0.0)))\n"
+            "        h0 = br * hm * red\n"
+            "        h1 = br * ar * hm * red\n"
+            "        c0 = 1.0 - math.exp(-h0 * dt)\n"
+            "        c1 = 1.0 - math.exp(-h1 * dt)\n"
+            "        surv0 = math.exp(-h0 * dt)\n"
+            "        return Outcomes(\n"
+            "            per_capita={'cases': {'g0': c0, 'g1': c1}, 'severe_events': {'g0': 0.20 * c0, 'g1': 0.05 * c1}},\n"
+            "            windows={'w0': {'surv_index': surv0}},\n"
+            "            cost_drivers={'doses_a': float(ca) * ua * dt, 'doses_b': float(cb) * ub * dt},\n"
+            "            meta={'age_shares': {'g0': 0.4, 'g1': 0.6}},\n"
+            "        )\n"
+        )
+        card_src = (
+            "name: built:pf_pr20_canary\nversion: '0.1'\nkind: closed_form\n"
+            "mechanisms:\n  - age_stratified_hazard_ratio\n  - mechanistic_uptake_saturation\n  - exponential_survival\n"
+            "components:\n  comp_a: [0, 1]\n  comp_b: [0, 1]\n"
+            "unit_attributes:\n  N: pop\n  haz_mult: baseline hazard multiplier\n"
+            "outputs:\n  per_capita: [cases, severe_events]\n  windows: [surv_index]\n  cost_drivers: [doses_a, doses_b]\n"
+            "age_groups: [g0, g1]\nvalid_ranges:\n  N: [1000.0, 2000000.0]\n  haz_mult: [0.5, 2.5]\n"
+            "benchmarks: []\nassumptions:\n  - pr20 canary\nlimitations:\n  - pr20 canary\n"
+        )
+        eng_files = {
+            "engine.py": eng_src.encode("utf-8"),
+            "card.yaml": card_src.encode("utf-8"),
+            "ENGINE_NOTES.md": b"# pf_pr20_canary\n\nPR 20 canary engine.\n",
+        }
+
+        spec_pr20 = {
+            "schema_version": 1,
+            "question": "Compare strategies across 3-yr fiscal and 10-yr horizons, 2D prices, and fixed budget caps.",
+            "decision_maker": "programme director",
+            "decision_date": 2026,
+            "engine": {"build": build_decl},
+            "horizon": {"start": 2022, "stop": 2036},
+            "decision_units": {
+                "csv": "units.csv", "id": "id", "region": "region",
+                "populations": {
+                    "g0": {"column": "pop_g0", "age_groups": ["g0"]},
+                    "g1": {"column": "pop_g1", "age_groups": ["g1"]},
+                },
+                "engine_attributes": {"N": {"column": "pop"}, "haz_mult": {"column": "haz_mult"}},
+            },
+            "options": {
+                "populations": {"total": "pop"},
+                "components": {"comp_a": {}, "comp_b": {}},
+                "packages": {"none": [], "arm_a": ["comp_a"], "arm_b": ["comp_b"], "combo": ["comp_a", "comp_b"]},
+                "engine_map": {"comp_a": {"comp_a": 1}, "comp_b": {"comp_b": 1}},
+                "prices": {"base_year": "2026", "index": {"2026": 1.0}},
+                "cost_items": [
+                    {"id": "cost_a", "component": "comp_a", "value": 8.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_a",
+                     "includes": ["delivery"], "payer": "health_system"},
+                    {"id": "cost_b", "component": "comp_b", "value": 5.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_b",
+                     "includes": ["delivery"], "payer": "health_system"},
+                ],
+            },
+            "objective": {"outcome": "cases", "horizon": [2026, 2036], "discounting": "none"},
+            "comparator": {"package": "none", "text": "status quo"},
+            "outcomes_reported": ["cases", "severe_events"],
+            "calibration": {
+                "method": "posterior",
+                "parameters": ["base_rate", "age_ratio"],
+                "observation": {"model": "mixed"},
+                "priors": {
+                    "base_rate": {"dist": "uniform", "range": [0.05, 0.35], "source": "canary"},
+                    "age_ratio": {"dist": "uniform", "range": [0.20, 1.00], "source": "canary"},
+                },
+                "seed": 19,
+                "targets": {
+                    "csv": "train_targets.csv", "holdout_csv": "holdout_targets.csv",
+                    "unit": "unit", "start": "start", "stop": "stop", "package": "package",
+                    "observed": "observed", "exposure": "exposure", "outcome": "outcome",
+                    "age_group": "age_group", "likelihood": "likelihood", "se": "se", "weight": "weight",
+                },
+            },
+            "evidence": {"dossier": "evidence_dossier.yaml"},
+            "uncertainty": {
+                "draws": 6, "seed": 23,
+                "sources": [{"kind": "calibration"}, {"kind": "health_weights"}],
+                "excluded": [
+                    {"kind": "engine_parameters", "reason": "canary fixed"},
+                    {"kind": "costs", "reason": "fixed prices"},
+                    {"kind": "emulator", "reason": "direct evaluation"},
+                ],
+            },
+            "analysis": {
+                "evaluation": "direct",
+                "cost_outputs": {"doses_a": {"cost_driver": "doses_a"}, "doses_b": {"cost_driver": "doses_b"}},
+                "decision_tests": [
+                    {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a",
+                     "values": [0.25, 0.75], "text": "Does varying eff_a change the preferred strategy?"},
+                ],
+            },
+            "cost_effectiveness": {
+                "strategies": ["none", "arm_a", "arm_b", "combo"],
+                "reference": "none",
+                "perspectives": ["health_system"],
+                "time_horizon": {"start": 2026.0, "stop": 2036.0, "deaths": "window"},
+                "reporting_horizons": [
+                    {"id": "fiscal_3yr", "start": 2026.0, "stop": 2029.0, "deaths": "window"},
+                ],
+                "payers": {"cost_a": "health_system", "cost_b": "health_system"},
+                "discounting": {"costs": {"rate": 0.03}, "health": {"rate": 0.03}, "base_year": 2026, "timing": "uniform_accrual"},
+                "health_measure": {
+                    "kind": "dalys",
+                    "events": {
+                        "cases": {"yld": {"weight": 0.05, "duration_years": 0.1, "range": [0.03, 0.07], "source": "canary"}},
+                        "severe_events": {"yld": {"weight": 0.4, "duration_years": 0.5, "range": [0.3, 0.5], "source": "canary"}},
+                    },
+                },
+                "consequence_costs": [
+                    {"id": "cc_sev", "outcome": "severe_events", "value": 400.0, "price_year": "2026",
+                     "price_rule": "as_published", "payer": "health_system", "source": "canary"},
+                ],
+                "thresholds": [
+                    {"id": "wtp_low", "usd_per_unit": 1000.0, "source": "canary"},
+                    {"id": "wtp_high", "usd_per_unit": 5000.0, "source": "canary"},
+                ],
+                "prices": [
+                    {"id": "p_a", "cost_item": "cost_a", "role": "negotiated", "range": [2.0, 20.0], "grid": [2.0, 8.0, 20.0]},
+                    {"id": "p_b", "cost_item": "cost_b", "role": "negotiated", "range": [1.0, 15.0], "grid": [1.0, 5.0, 15.0]},
+                ],
+                "budget_envelopes": {
+                    "horizon_id": "fiscal_3yr",
+                    "basis": "gross_program",
+                    "period": "horizon",
+                    "envelopes": [
+                        {"id": "cap_tight", "usd": 120000.0},
+                        {"id": "cap_wide", "usd": 600000.0},
+                    ],
+                    "uptake_control": {
+                        "arm_a": {"parameter": "uptake_a", "bounds": [0.0, 1.0]},
+                        "arm_b": {"parameter": "uptake_b", "bounds": [0.0, 1.0]},
+                    },
+                },
+            },
+            "deliverable": {"kind": "cost_effectiveness"},
+        }
+        deliv_doc = {
+            "deliverables": [
+                {"id": "d_h3", "kind": "horizon", "description": "3-year fiscal horizon",
+                 "spec_ref": "cost_effectiveness.reporting_horizons[id=fiscal_3yr]"},
+                {"id": "d_be", "kind": "budget_impact", "description": "Fixed budget envelopes",
+                 "spec_ref": "cost_effectiveness.budget_envelopes"},
+                {"id": "d_ps", "kind": "price_surface", "description": "Auto 2D price surface",
+                 "spec_ref": "cost_effectiveness.prices[id=p_a]"},
+            ],
+        }
+        SIO.write_nofollow(td, "deliverables.yaml", _y.safe_dump(deliv_doc, sort_keys=False).encode("utf-8"), atomic=True)
+
+        ev_entries = {
+            "parameter:eff_a": {
+                "model_value": 0.45, "model_source": "dossier:E1",
+                "observations": [{"source": "Study A", "where": "Table 1", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.45}],
+                "comparison": "matches", "chosen": {"value": 0.45, "rule": "fixture"},
+            },
+            "parameter:eff_b": {
+                "model_value": 0.30, "model_source": "dossier:E2",
+                "observations": [{"source": "Study B", "where": "Table 2", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.30}],
+                "comparison": "matches", "chosen": {"value": 0.30, "rule": "fixture"},
+            },
+        }
+
+        def _verify_pr20_outputs(run_dir: str, *, allow_unsigned: bool = False) -> tuple[bool, str]:
+            gf = CT.gate_findings(run_dir)
+            if allow_unsigned:
+                gf = [f for f in gf if f.get("kind") != "analysis_contract_unsigned"]
+            cal_art = (_y.safe_load(open(os.path.join(run_dir, "analysis", "calibration.yaml"), encoding="utf-8")) or {}).get("data") or {}
+            cfit_art = (_y.safe_load(open(os.path.join(run_dir, "analysis", "calibration_fit.yaml"), encoding="utf-8")) or {}).get("data") or {}
+            ce_art = (_y.safe_load(open(os.path.join(run_dir, "analysis", "cost_effectiveness.yaml"), encoding="utf-8")) or {}).get("data") or {}
+            th = cal_art.get("theta") or {}
+            br_hat, ar_hat = float(th.get("base_rate", -1.0)), float(th.get("age_ratio", -1.0))
+            cal_ok = (
+                abs(br_hat - br_true) < 0.03 and abs(ar_hat - ar_true) < 0.08
+                and not (cal_art.get("units_fitted") or [])
+                and len(cfit_art.get("by_stream") or {}) == 4
+                and int(cfit_art.get("df", 0)) > 0
+                and isinstance(cfit_art.get("holdout"), dict)
+            )
+            hz_ok = "fiscal_3yr" in (ce_art.get("horizons") or {})
+            surfs = (((ce_art.get("perspectives") or {}).get("health_system") or {}).get("price_surfaces") or {})
+            sf_ok = bool(surfs) and os.path.isfile(os.path.join(run_dir, "analysis", "cea_price_surfaces.csv"))
+            tight_a = ((((ce_art.get("budget_envelopes") or {}).get("envelopes") or {}).get("cap_tight") or {}).get("strategies") or {}).get("arm_a") or {}
+            be_ok = (
+                tight_a.get("scaling_mode") == "mechanistic_brentq"
+                and tight_a.get("fits_envelope") is False
+                and 0.0 < float(tight_a.get("scale", 0.0)) < 1.0
+                and abs(float(tight_a.get("spend", 0.0)) - 120000.0) <= 50.0
+            )
+            figs_ok = all(os.path.isfile(os.path.join(run_dir, "figures", fn)) for fn in ("price_surface.png", "budget_frontier.png"))
+            aud = DELIV.audit_deliverables(run_dir, write=False)
+            deliv_ok = aud.get("counts", {}).get("missing") == 0 and aud.get("counts", {}).get("delivered") == 3
+            if not (gf == [] and cal_ok and hz_ok and sf_ok and be_ok and figs_ok and deliv_ok):
+                return False, (
+                    f"gf={[f.get('kind') for f in gf]}, br={br_hat:.4f}, ar={ar_hat:.4f}, "
+                    f"streams={sorted((cfit_art.get('by_stream') or {}).keys())}, df={cfit_art.get('df')}, "
+                    f"hz_ok={hz_ok}, sf_ok={sf_ok}, tight_a={tight_a}, figs_ok={figs_ok}, aud={aud.get('counts')}"
+                )
+            return True, f"br={br_hat:.3f}, ar={ar_hat:.3f}, streams=4, df={cfit_art.get('df')}, tight_scale={tight_a.get('scale'):.3f}"
+
+        st = SM.init_run(
+            td, spec_pr20["question"], signoff="lead", derived_inputs=False,
+            engine_unsandboxed=dev_un, autonomous_closure=True,
+        )
+        tasks = StubTasks({
+            "spec": spec_pr20,
+            "evidence": ev_entries,
+            "build_engine": lambda _rd, _pk, _eid: eng_files,
+            "critics": {},
+            "manuscript": "PR 20 canary report.\n",
+        })
+        logs: list[str] = []
+        status = SM.Machine(
+            td, tasks, st, backend=AB.backend("toolkit"), log=logs.append, cross_engine_check=False,
+        ).run()
+        if dev_un:
+            end_st = SM.load_state(td)
+            hist_edges = {(h.get("from"), h.get("to")) for h in (end_st.history or []) if h.get("from") and h.get("to")}
+            req_edges = {
+                ("ENGINE_BUILD", "ENGINE_ADMIT"),
+                ("ENGINE_ADMIT", "ENGINE_REVIEW"),
+                ("ENGINE_REVIEW", "ENGINE_SIGN"),
+                ("ENGINE_SIGN", "ANALYZE"),
+            }
+            if not req_edges.issubset(hist_edges):
+                return "fail", f"PR20 BuiltEngine macOS path missed stages: got={sorted(hist_edges)}, status={status!r}, tail={logs[-8:]}"
+            # On macOS (no bwrap), verify the full PR 20 analysis + figures + deliverables stack using the same Model in-process
+            from toolkit.analysis import run as ARUN
+            from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec
+            from toolkit.spec import schema as SCH
+
+            class _DirectPR20Engine:
+                def describe(self):
+                    return EngineCard(
+                        name="built:pf_pr20_canary", version="0.1",
+                        mechanisms=["age_stratified_hazard_ratio", "mechanistic_uptake_saturation", "exponential_survival"],
+                        components={"comp_a": [0, 1], "comp_b": [0, 1]},
+                        unit_attributes={"N": "pop", "haz_mult": "baseline hazard multiplier"},
+                        outputs={"per_capita": ["cases", "severe_events"], "windows": ["surv_index"], "cost_drivers": ["doses_a", "doses_b"]},
+                        age_groups=["g0", "g1"], valid_ranges={"N": [1000.0, 2000000.0], "haz_mult": [0.5, 2.5]},
+                    )
+
+                def parameters(self):
+                    return [
+                        ParamSpec("base_rate", 0.20, "calibrated", units="per_year", lo=0.05, hi=0.35, source="dossier:E0"),
+                        ParamSpec("age_ratio", 0.50, "calibrated", units="ratio", lo=0.20, hi=1.00, source="dossier:E0"),
+                        ParamSpec("eff_a", 0.45, "fixed", units="share", lo=0.20, hi=0.80, source="dossier:E1"),
+                        ParamSpec("eff_b", 0.30, "fixed", units="share", lo=0.10, hi=0.70, source="dossier:E2"),
+                        ParamSpec("uptake_a", 1.0, "fixed", units="share", lo=0.0, hi=1.0, source="dossier:E3"),
+                        ParamSpec("uptake_b", 1.0, "fixed", units="share", lo=0.0, hi=1.0, source="dossier:E3"),
+                    ]
+
+                def run(self, params, unit, package, horizon, seed=1):
+                    w0, w1 = getattr(horizon, "window", None) or (horizon.start, horizon.stop)
+                    dt = max(float(w1) - float(w0), 1e-6)
+                    hm = float(unit.attributes["haz_mult"])
+                    br = float(params.get("base_rate", 0.20))
+                    ar = float(params.get("age_ratio", 0.50))
+                    ea = float(params.get("eff_a", 0.45))
+                    eb = float(params.get("eff_b", 0.30))
+                    ua = max(0.0, min(1.0, float(params.get("uptake_a", 1.0))))
+                    ub = max(0.0, min(1.0, float(params.get("uptake_b", 1.0))))
+                    ca = int(package.components.get("comp_a", 0))
+                    cb = int(package.components.get("comp_b", 0))
+                    red = max(0.05, (1.0 - (ea * ua if ca else 0.0)) * (1.0 - (eb * ub if cb else 0.0)))
+                    h0 = br * hm * red
+                    h1 = br * ar * hm * red
+                    c0 = 1.0 - math.exp(-h0 * dt)
+                    c1 = 1.0 - math.exp(-h1 * dt)
+                    surv0 = math.exp(-h0 * dt)
+                    return Outcomes(
+                        per_capita={"cases": {"g0": c0, "g1": c1}, "severe_events": {"g0": 0.20 * c0, "g1": 0.05 * c1}},
+                        windows={"w0": {"surv_index": surv0}},
+                        cost_drivers={"doses_a": float(ca) * ua * dt, "doses_b": float(cb) * ub * dt},
+                        meta={"age_shares": {"g0": 0.4, "g1": 0.6}},
+                    )
+
+            with tempfile.TemporaryDirectory() as td_loc:
+                for fn in ("units.csv", "train_targets.csv", "holdout_targets.csv", "deliverables.yaml"):
+                    SIO.write_nofollow(td_loc, fn, SIO.read_nofollow(td, fn)[0], atomic=True)
+                sp_loc = dict(spec_pr20)
+                sp_loc["engine"] = {"ref": "toolkit.engines.contract:ToyEngine"}
+                sp_loc.pop("evidence", None)
+                SIO.write_nofollow(td_loc, "decision_spec.yaml", _y.safe_dump(sp_loc, sort_keys=False).encode("utf-8"), atomic=True)
+                orig_load = SCH.load_engine
+                SCH.load_engine = lambda _e, **_kw: _DirectPR20Engine()
+                try:
+                    ARUN.run(td_loc, unsigned=True, log=lambda *_: None)
+                    ok_v, msg_v = _verify_pr20_outputs(td_loc, allow_unsigned=True)
+                finally:
+                    SCH.load_engine = orig_load
+                if not ok_v:
+                    return "fail", f"PR20 macOS split verification failed: {msg_v}"
+            return "pass", f"PR20 canary (dev macOS split: BuiltEngine->ENGINE_SIGN + in-process multi-stream/horizon/2D-surface/brentq-uptake: {msg_v})"
+
+        if status not in ("completed", "completed_scope_declared"):
+            end_st = SM.load_state(td)
+            return "fail", f"PR20 Linux canary did not complete: status={status!r}, stage={end_st.stage!r}, tail={logs[-8:]}"
+        ok_v, msg_v = _verify_pr20_outputs(td)
+        if not ok_v:
+            return "fail", f"PR20 Linux canary outputs failed: {msg_v}"
+        exp_res = EB.export_run(td, verify=True)
+        if not (exp_res.get("verified") or {}).get("ok"):
+            return "fail", f"PR20 export_bundle --verify failed: {exp_res.get('verified')}"
+    return "pass", f"PR20 full-stack BuiltEngine(bwrap) canary ({msg_v}, export_bundle verified, 0 findings)"
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -2213,6 +2700,7 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:parallel_research_threads", "matrix", _case_parallel_research_threads),
         _run_check("matrix:owner_gate_steer_lifecycle", "matrix", _case_owner_gate_steer_lifecycle),
         _run_check("matrix:full_stack_built_cea_departure_canary", "matrix", _case_full_stack_built_cea_departure_canary),
+        _run_check("matrix:joint_cal_multihorizon_budget_cea_canary", "matrix", _case_joint_cal_multihorizon_budget_cea_canary),
     ]
 
 
@@ -2252,7 +2740,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 22,
+    ok(rep["ok"] and rep["counts"]["total"] == 23,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:

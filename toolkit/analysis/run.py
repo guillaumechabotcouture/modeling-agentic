@@ -365,6 +365,7 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
         if _cg_th.get("enforce", True):
             _tr_m = cfit.get("train") if isinstance(cfit.get("train"), dict) else {}
             _ho_m = cfit.get("holdout") if isinstance(cfit.get("holdout"), dict) else {}
+            _by_s = cfit.get("by_stream") if isinstance(cfit.get("by_stream"), dict) else {}
             _cg_bad: list[str] = []
             _tr_wape_max = float(_cg_th.get("train_wape_max", 0.75))
             _ho_wape_max = float(_cg_th.get("holdout_wape_max", 0.90))
@@ -372,22 +373,28 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
             _min_r = float(_cg_th.get("min_pearson_r", -0.10))
             _min_rows = int(_cg_th.get("min_rows_for_r", 4))
             _min_wape_r = float(_cg_th.get("min_wape_for_r", 0.25))
-            _tr_eff_max = max(_tr_wape_max, _noise_mult * float(_tr_m.get("expected_poisson_wape") or 0.0))
-            _ho_eff_max = max(_ho_wape_max, _noise_mult * float(_ho_m.get("expected_poisson_wape") or 0.0))
-            if (_tr_m.get("obs_total") or 0) > 0 and (_tr_m.get("pred_total") or 0) <= 0:
-                _cg_bad.append(f"train predicted total collapsed to 0 (observed {_tr_m['obs_total']:.3g})")
-            if _tr_m.get("wape") is not None and float(_tr_m["wape"]) > _tr_eff_max:
-                _cg_bad.append(f"train WAPE {float(_tr_m['wape']):.2f} > {_tr_eff_max:.2f}")
-            if _ho_m.get("wape") is not None and float(_ho_m["wape"]) > _ho_eff_max:
-                _cg_bad.append(f"holdout WAPE {float(_ho_m['wape']):.2f} > {_ho_eff_max:.2f}")
-            if (int(_tr_m.get("n_rows") or 0) >= _min_rows and _tr_m.get("pearson_r") is not None
-                    and float(_tr_m["pearson_r"]) < _min_r
-                    and (_tr_m.get("wape") is None or float(_tr_m["wape"]) > _min_wape_r)):
-                _cg_bad.append(f"train Pearson r {float(_tr_m['pearson_r']):.2f} < {_min_r:.2f}")
-            if (int(_ho_m.get("n_rows") or 0) >= _min_rows and _ho_m.get("pearson_r") is not None
-                    and float(_ho_m["pearson_r"]) < _min_r
-                    and (_ho_m.get("wape") is None or float(_ho_m["wape"]) > _min_wape_r)):
-                _cg_bad.append(f"holdout Pearson r {float(_ho_m['pearson_r']):.2f} < {_min_r:.2f}")
+
+            def _check_split(label: str, m_dict: dict, wape_cap: float) -> None:
+                if not isinstance(m_dict, dict) or not m_dict.get("n_rows"):
+                    return
+                eff_max = max(wape_cap, _noise_mult * float(m_dict.get("expected_poisson_wape") or 0.0))
+                if (m_dict.get("obs_total") or 0) > 0 and (m_dict.get("pred_total") or 0) <= 0:
+                    _cg_bad.append(f"{label} predicted total collapsed to 0 (observed {m_dict['obs_total']:.3g})")
+                if m_dict.get("wape") is not None and float(m_dict["wape"]) > eff_max:
+                    _cg_bad.append(f"{label} WAPE {float(m_dict['wape']):.2f} > {eff_max:.2f}")
+                if (int(m_dict.get("n_rows") or 0) >= _min_rows and m_dict.get("pearson_r") is not None
+                        and float(m_dict["pearson_r"]) < _min_r
+                        and (m_dict.get("wape") is None or float(m_dict["wape"]) > _min_wape_r)):
+                    _cg_bad.append(f"{label} Pearson r {float(m_dict['pearson_r']):.2f} < {_min_r:.2f}")
+
+            if len(_by_s) > 1:
+                for _sk, _sd in _by_s.items():
+                    if isinstance(_sd, dict):
+                        _check_split(f"stream[{_sk}] train", _sd.get("train") or {}, _tr_wape_max)
+                        _check_split(f"stream[{_sk}] holdout", _sd.get("holdout") or {}, _ho_wape_max)
+            else:
+                _check_split("train", _tr_m, _tr_wape_max)
+                _check_split("holdout", _ho_m, _ho_wape_max)
             if _cg_bad:
                 raise C.CalibrationRefused(
                     "calibration_poor_fit_pre_psa",
@@ -525,6 +532,7 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
         if isinstance(lt_csv, str) and lt_csv:
             cea_in.append(spec.resolve(lt_csv))
         arts["cost_effectiveness"] = S.write("cost_effectiveness", cea_res, CEA.PRODUCER, cea_in)
+        CEA.write_price_surfaces_csv(run_dir, cea_res, S=S)
         log(f"cost_effectiveness: perspectives={list(cea_res['perspectives'])}")
     voi = None
     if VOI.expected(spec.raw):        # F6: which drawn input is worth better data, from the same draws
