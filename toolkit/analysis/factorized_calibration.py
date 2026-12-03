@@ -1403,6 +1403,44 @@ def _self_test() -> int:
                and not os.path.exists(os.path.join(d_cg, "analysis", "uncertainty.yaml")),
                f"FC5 pre-PSA calibration fit gate fails fast before 200-draw PSA ({cg_caught[:120]})")
 
+        # FC5b (PR 19 specificity): accurate 4-point low-slope holdout (WAPE ~0.10, pearson_r < -0.50) must NOT refuse
+        with tempfile.TemporaryDirectory() as d_cgb:
+            raw_cgb = CEASPEC.toy_cea_spec(d_cgb, standalone=True)
+            with open(os.path.join(d_cgb, "train_targets.csv"), "w", encoding="utf-8") as f:
+                f.write("unit,start,stop,package,observed,exposure\n")
+                f.write("u1,2026,2027,none,2400,10000\n")
+                f.write("u1,2027,2028,none,2450,10000\n")
+            # Gently varying 4-point holdout within ~8% of constant prediction (~2425) -> WAPE ~0.08, negative r if pred drifts
+            with open(os.path.join(d_cgb, "holdout_targets.csv"), "w", encoding="utf-8") as f:
+                f.write("unit,start,stop,package,observed,exposure\n")
+                f.write("u1,2028,2029,none,2600,10000\n")
+                f.write("u1,2029,2030,none,2500,10000\n")
+                f.write("u1,2030,2031,none,2350,10000\n")
+                f.write("u1,2031,2032,none,2250,10000\n")
+            raw_cgb["horizon"] = {"start": 2026, "stop": 2032}
+            raw_cgb["calibration"] = {
+                "method": "likelihood", "attribute": "x", "range": [-4.0, 4.0], "scale": "linear", "parameters": [],
+                "targets": {"csv": "train_targets.csv", "holdout_csv": "holdout_targets.csv",
+                            "unit": "unit", "start": "start", "stop": "stop",
+                            "package": "package", "observed": "observed", "exposure": "exposure", "outcome": "cases"},
+            }
+            raw_cgb["uncertainty"] = {
+                "draws": 6, "seed": 5, "sources": [{"kind": "calibration"}],
+                "excluded": [
+                    {"kind": "engine_parameters", "reason": "gate test"},
+                    {"kind": "costs", "reason": "gate test"},
+                    {"kind": "emulator", "reason": "direct"},
+                    {"kind": "health_weights", "reason": "gate test"},
+                    {"parameter": "synergy", "reason": "gate test"},
+                ],
+            }
+            with open(os.path.join(d_cgb, "decision_spec.yaml"), "w", encoding="utf-8") as f:
+                import yaml as _yaml
+                _yaml.safe_dump(raw_cgb, f, sort_keys=False)
+            r_cgb = ARUN.run(d_cgb, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+            ok("uncertainty" in r_cgb and os.path.exists(os.path.join(d_cgb, "analysis", "uncertainty.yaml")),
+               "FC5b pre-PSA gate specificity: accurate low-slope 4-point holdout (WAPE < 0.25) is not falsely refused")
+
         # FC6: batched run_many + parallel worker dispatch produces bit-for-bit identical posterior (p=2, N=6)
         from toolkit.engines.contract import UnitSpec
 

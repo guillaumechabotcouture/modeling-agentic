@@ -1751,6 +1751,449 @@ def _case_owner_gate_steer_lifecycle() -> tuple[str, str]:
     return "pass", "full 3-gate owner lifecycle (SIGN/ENGINE_SIGN revise+approve, OWNER_DECISION ratchet+thread+carryover -> v2 promoted)"
 
 
+def _case_full_stack_built_cea_departure_canary() -> tuple[str, str]:
+    """PR 19 production-shape $0 canary: real BuiltEngine x standalone CEA (6 strategies incl. coincident pair) x
+    unrepeated consequence_costs outcome x out-of-band trial with signed engine_departures + decision_test x
+    O(10^6)-scale calibration + low-slope accurate holdout x real figures + contract gate + autonomous_closure."""
+    from agents import analysis_backend as AB, stage_machine as SM
+    from agents.v2_tasks import StubTasks
+    from toolkit.analysis import contract as CT
+    from toolkit.engines.built import worker as BWORK
+    import yaml as _y
+
+    dev_un = BWORK.engine_sandbox_kind() is None
+    with tempfile.TemporaryDirectory() as td:
+        SIO.write_nofollow(td, "units.csv", b"id,region,pop,haz\nu1,r0,1000000,0.20\n", atomic=True)
+        SIO.write_nofollow(td, "life_table.csv", b"age,remaining\n0,75.0\n50,30.0\n80,8.0\n", atomic=True)
+        # O(10^6) national-scale training & gently-sloped 4-point holdout (WAPE < 0.10, constant/slight-drift pred)
+        SIO.write_nofollow(
+            td, "train_targets.csv",
+            b"unit,start,stop,package,observed,exposure\n"
+            b"u1,2020,2021,none,181000,1000000\n"
+            b"u1,2021,2022,none,182000,1000000\n"
+            b"u1,2022,2023,none,180500,1000000\n"
+            b"u1,2023,2024,none,181500,1000000\n",
+            atomic=True,
+        )
+        SIO.write_nofollow(
+            td, "holdout_targets.csv",
+            b"unit,start,stop,package,observed,exposure\n"
+            b"u1,2024,2025,none,190000,1000000\n"
+            b"u1,2025,2026,none,185000,1000000\n"
+            b"u1,2026,2027,none,178000,1000000\n"
+            b"u1,2027,2028,none,172000,1000000\n",
+            atomic=True,
+        )
+        build_decl = {
+            "id": "pf_cea_canary",
+            "kind": "closed_form",
+            "why": "Production-shape canary combining built engine, standalone CEA, departures, and calibration",
+            "mechanisms": ["custom_coupled_hazard_scaling", "exponential_survival"],
+            "request": {
+                "stochastic": False,
+                "per_capita_invariant_to_N": True,
+                "components": {
+                    "comp_a": {"values": [0, 1, 2], "absent": 0},
+                    "comp_b": {"values": [0, 1], "absent": 0},
+                },
+                "unit_attributes": {
+                    "N": {"type": "continuous", "range": [1000.0, 2000000.0]},
+                    "haz": {"type": "continuous", "range": [0.05, 0.5]},
+                },
+                "outputs": {
+                    "per_capita": ["cases", "severe_events"],
+                    "windows": {"w0": ["surv"]},
+                    "cost_drivers": ["doses_a", "doses_b"],
+                },
+                "age_groups": ["all"],
+                "parameters": [
+                    {"name": "eff_a", "value": 0.4, "kind": "fixed", "lo": 0.1, "hi": 0.8, "units": "share", "source": "dossier:E1"},
+                    {"name": "eff_b", "value": 0.3, "kind": "fixed", "lo": 0.1, "hi": 0.7, "units": "share", "source": "dossier:E2"},
+                ],
+                "attribute_binding": {"N": "required", "haz": "required"},
+                "decision_inputs": {
+                    "comp_a": [{"kind": "parameter", "name": "eff_a", "why": "effect of comp_a"}],
+                    "comp_b": [{"kind": "parameter", "name": "eff_b", "why": "effect of comp_b"}],
+                },
+                "expected_effects": {
+                    "comp_a": {"cases": "-", "severe_events": "-", "surv": "+", "doses_a": "+"},
+                    "comp_b": {"cases": "-", "severe_events": "-", "surv": "+", "doses_b": "+"},
+                    "eff_a": {"cases": "-", "severe_events": "-", "surv": "+"},
+                    "eff_b": {"cases": "-", "severe_events": "-", "surv": "+"},
+                    "haz": {"cases": "+", "severe_events": "+", "surv": "-"},
+                },
+                "inert": {"N": {"reason": "per-capita outcomes invariant to N"}},
+                "seed_test_setting": {"unit": {"N": 10000.0, "haz": 0.2}},
+                "reductions": [
+                    {
+                        "id": "RED_SURV",
+                        "oracle": "constant_hazard_survival",
+                        "oracle_args": {"hazard": 0.2, "dt": 1.0},
+                        "set": {"comp_a": 0, "comp_b": 0, "eff_a": 0.4, "eff_b": 0.3},
+                        "unit": {"N": 10000.0, "haz": 0.2},
+                        "horizon": {"start": 0.0, "stop": 1.0, "window": [0.0, 1.0], "windows": {"w0": [0.0, 1.0]}},
+                        "compare": {"windows.w0.surv": {"abs": 1e-6}},
+                    },
+                ],
+                "trials": [
+                    {
+                        "id": "TR_OOB_A",
+                        "dossier": "E1",
+                        "component": "comp_a",
+                        "arms": {"ctrl": {"comp_a": 0, "comp_b": 0}, "trt": {"comp_a": 1, "comp_b": 0}},
+                        "setting": {"unit": {"N": 10000.0, "haz": 0.2}},
+                        "window": [0.0, 1.0],
+                        "estimand_type": "ratio",
+                        "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.all"},
+                        "published": {"lower": 0.20, "upper": 0.30, "level": 0.95},
+                    },
+                    {
+                        "id": "TR_IN_A2",
+                        "dossier": "E1",
+                        "component": "comp_a",
+                        "arms": {"ctrl": {"comp_a": 0, "comp_b": 0}, "trt": {"comp_a": 2, "comp_b": 0}},
+                        "setting": {"unit": {"N": 10000.0, "haz": 0.2}},
+                        "window": [0.0, 1.0],
+                        "estimand_type": "ratio",
+                        "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.all"},
+                        "published": {"lower": 0.45, "upper": 0.70, "level": 0.95},
+                    },
+                    {
+                        "id": "TR_IN_B",
+                        "dossier": "E2",
+                        "component": "comp_b",
+                        "arms": {"ctrl": {"comp_a": 0, "comp_b": 0}, "trt": {"comp_a": 0, "comp_b": 1}},
+                        "setting": {"unit": {"N": 10000.0, "haz": 0.2}},
+                        "window": [0.0, 1.0],
+                        "estimand_type": "ratio",
+                        "estimand_mapping": {"num": "trt", "den": "ctrl", "value": "per_capita.cases.all"},
+                        "published": {"lower": 0.60, "upper": 0.85, "level": 0.95},
+                    },
+                ],
+                "reference_tolerance": {"abs": 0.02, "rel": 0.04},
+            },
+        }
+        eng_src = (
+            "import math\n"
+            "from toolkit.engines.contract import EngineCard, Outcomes, ParamSpec\n"
+            "class Model:\n"
+            "    def describe(self):\n"
+            "        return EngineCard(\n"
+            "            name='built:pf_cea_canary', version='0.1',\n"
+            "            mechanisms=['custom_coupled_hazard_scaling', 'exponential_survival'],\n"
+            "            components={'comp_a': [0, 1, 2], 'comp_b': [0, 1]},\n"
+            "            unit_attributes={'N': 'pop', 'haz': 'hazard'},\n"
+            "            outputs={'per_capita': ['cases', 'severe_events'], 'windows': ['surv'], 'cost_drivers': ['doses_a', 'doses_b']},\n"
+            "            age_groups=['all'], valid_ranges={'N': [1000.0, 2000000.0], 'haz': [0.05, 0.5]},\n"
+            "        )\n"
+            "    def parameters(self):\n"
+            "        return [\n"
+            "            ParamSpec('eff_a', 0.4, 'fixed', units='share', lo=0.1, hi=0.8, source='dossier:E1'),\n"
+            "            ParamSpec('eff_b', 0.3, 'fixed', units='share', lo=0.1, hi=0.7, source='dossier:E2'),\n"
+            "        ]\n"
+            "    def evaluate(self, params, unit, package, horizon):\n"
+            "        w0, w1 = getattr(horizon, 'window', None) or (horizon.start, horizon.stop)\n"
+            "        dt = max(float(w1) - float(w0), 1e-6)\n"
+            "        haz = float(unit.attributes['haz'])\n"
+            "        ea = float(params.get('eff_a', 0.4))\n"
+            "        eb = float(params.get('eff_b', 0.3))\n"
+            "        ca = int(package.components.get('comp_a', 0))\n"
+            "        cb = int(package.components.get('comp_b', 0))\n"
+            "        eff_a_lvl = 0.0 if ca == 0 else (ea if ca == 1 else min(0.95, 1.15 * ea))\n"
+            "        eff_b_lvl = 0.0 if cb == 0 else eb\n"
+            "        h_eff = haz * max(0.05, (1.0 - eff_a_lvl) * (1.0 - eff_b_lvl))\n"
+            "        surv = math.exp(-h_eff * dt)\n"
+            "        cases = 1.0 - surv\n"
+            "        return Outcomes(\n"
+            "            per_capita={'cases': {'all': cases}, 'severe_events': {'all': 0.15 * cases}},\n"
+            "            windows={'w0': {'surv': surv}},\n"
+            "            cost_drivers={'doses_a': float(ca), 'doses_b': float(cb)},\n"
+            "        )\n"
+        )
+        card_src = (
+            "name: built:pf_cea_canary\nversion: '0.1'\nkind: closed_form\n"
+            "mechanisms:\n  - custom_coupled_hazard_scaling\n  - exponential_survival\n"
+            "components:\n  comp_a: [0, 1, 2]\n  comp_b: [0, 1]\n"
+            "unit_attributes:\n  N: pop\n  haz: hazard\n"
+            "outputs:\n  per_capita: [cases, severe_events]\n  windows: [surv]\n  cost_drivers: [doses_a, doses_b]\n"
+            "age_groups: [all]\nvalid_ranges:\n  N: [1000.0, 2000000.0]\n  haz: [0.05, 0.5]\n"
+            "benchmarks: []\nassumptions:\n  - canary\nlimitations:\n  - canary\n"
+        )
+        eng_files = {
+            "engine.py": eng_src.encode("utf-8"),
+            "card.yaml": card_src.encode("utf-8"),
+            "ENGINE_NOTES.md": b"# pf_cea_canary\n\nProduction-shape canary.\n",
+        }
+        # Deliberately omit severe_events from outcomes_reported to guard Fix #2 (Spec.outcomes() union)
+        spec_canary = {
+            "schema_version": 1, "question": "Which intervention strategy is cost-effective?",
+            "decision_maker": "programme manager", "decision_date": 2026,
+            "engine": {"build": build_decl},
+            "engine_departures": [
+                {"engine": "built:pf_cea_canary", "benchmark": "TR_OOB_A",
+                 "reason": "canary departure", "decision_test": "dt_eff_a"},
+            ],
+            "horizon": {"start": 2020, "stop": 2028},
+            "decision_units": {
+                "csv": "units.csv", "id": "id", "region": "region",
+                "populations": {"all": {"column": "pop", "age_groups": ["all"]}},
+                "engine_attributes": {"N": {"column": "pop"}},
+            },
+            "options": {
+                "populations": {"total": "pop"},
+                "components": {"comp_a_1": {}, "comp_a_clone": {}, "comp_a_2": {}, "comp_b": {}},
+                "packages": {
+                    "none": [],
+                    "a_low": ["comp_a_1"],
+                    "a_low_clone": ["comp_a_clone"],
+                    "a_high": ["comp_a_2"],
+                    "b_only": ["comp_b"],
+                    "combo": ["comp_a_1", "comp_b"],
+                },
+                "engine_map": {
+                    "comp_a_1": {"comp_a": 1},
+                    "comp_a_clone": {"comp_a": 1},
+                    "comp_a_2": {"comp_a": 2},
+                    "comp_b": {"comp_b": 1},
+                },
+                "prices": {"base_year": "2026", "index": {"2026": 1.0}},
+                "cost_items": [
+                    {"id": "cost_a1", "component": "comp_a_1", "value": 25.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_a",
+                     "includes": ["delivery"], "payer": "health_system"},
+                    {"id": "cost_ac", "component": "comp_a_clone", "value": 25.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_a",
+                     "includes": ["delivery"], "payer": "health_system"},
+                    {"id": "cost_a2", "component": "comp_a_2", "value": 30.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_a",
+                     "includes": ["delivery"], "payer": "health_system"},
+                    {"id": "cost_b", "component": "comp_b", "value": 18.0, "price_year": "2026",
+                     "price_rule": "as_published", "basis": "per_outcome", "outcome": "doses_b",
+                     "includes": ["delivery"], "payer": "health_system"},
+                ],
+            },
+            "objective": {"outcome": "cases", "horizon": [2026, 2027], "discounting": "none"},
+            "comparator": {"package": "none", "text": "status quo"},
+            "outcomes_reported": ["cases"],
+            "calibration": {
+                "method": "likelihood", "attribute": "haz", "range": [0.05, 0.5], "scale": "linear", "parameters": [],
+                "targets": {
+                    "csv": "train_targets.csv", "holdout_csv": "holdout_targets.csv",
+                    "unit": "unit", "start": "start", "stop": "stop",
+                    "package": "package", "observed": "observed", "exposure": "exposure", "outcome": "cases",
+                },
+            },
+            "evidence": {"dossier": "evidence_dossier.yaml"},
+            "uncertainty": {
+                "draws": 6, "seed": 17,
+                "sources": [{"kind": "calibration"}, {"kind": "health_weights"}],
+                "excluded": [
+                    {"kind": "engine_parameters", "reason": "canary fixed"},
+                    {"kind": "costs", "reason": "fixed prices"},
+                    {"kind": "emulator", "reason": "direct evaluation"},
+                ],
+            },
+            "analysis": {
+                "evaluation": "direct",
+                "cost_outputs": {"doses_a": {"cost_driver": "doses_a"}, "doses_b": {"cost_driver": "doses_b"}},
+                "decision_tests": [
+                    {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a",
+                     "values": [0.1, 0.8], "text": "Does varying eff_a change the preferred strategy?"},
+                ],
+            },
+            "cost_effectiveness": {
+                "strategies": ["none", "a_low", "a_low_clone", "a_high", "b_only", "combo"],
+                "reference": "none",
+                "perspectives": ["health_system"],
+                "time_horizon": {"start": 2026.0, "stop": 2027.0, "deaths": "window"},
+                "payers": {
+                    "cost_a1": "health_system",
+                    "cost_ac": "health_system",
+                    "cost_a2": "health_system",
+                    "cost_b": "health_system",
+                },
+                "discounting": {"costs": {"rate": 0.03}, "health": {"rate": 0.03}, "base_year": 2026, "timing": "uniform_accrual"},
+                "health_measure": {
+                    "kind": "dalys",
+                    "events": {
+                        "cases": {"yld": {"weight": 0.05, "duration_years": 0.1, "range": [0.03, 0.07], "source": "canary"}},
+                        "severe_events": {"yld": {"weight": 0.4, "duration_years": 0.5, "range": [0.3, 0.5], "source": "canary"}},
+                    },
+                },
+                "consequence_costs": [
+                    {"id": "cc_severe", "outcome": "severe_events", "value": 500.0, "price_year": "2026",
+                     "price_rule": "as_published", "payer": "health_system", "source": "canary"},
+                ],
+                "thresholds": [{"id": "wtp_1", "usd_per_unit": 2000.0, "source": "canary"}],
+                "prices": [{"id": "p_a", "cost_item": "cost_a1", "role": "negotiated", "range": [5.0, 100.0], "grid": [5.0, 25.0, 100.0]}],
+            },
+            "deliverable": {"kind": "cost_effectiveness"},
+        }
+        ev_entries = {
+            "parameter:eff_a": {
+                "model_value": 0.4, "model_source": "dossier:E1",
+                "observations": [{"source": "Study A", "where": "Table 1", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.4}],
+                "comparison": "matches", "chosen": {"value": 0.4, "rule": "fixture"},
+            },
+            "parameter:eff_b": {
+                "model_value": 0.3, "model_source": "dossier:E2",
+                "observations": [{"source": "Study B", "where": "Table 2", "year": 2025,
+                                  "sites": 1, "n": 500, "sampling_frame": "general population", "value": 0.3}],
+                "comparison": "matches", "chosen": {"value": 0.3, "rule": "fixture"},
+            },
+        }
+        st = SM.init_run(
+            td, spec_canary["question"], signoff="lead", derived_inputs=False,
+            engine_unsandboxed=dev_un, autonomous_closure=True,
+        )
+        tasks = StubTasks({
+            "spec": spec_canary,
+            "evidence": ev_entries,
+            "build_engine": lambda _rd, _pk, _eid: eng_files,
+            "critics": {
+                1: {
+                    "critique-domain": [{
+                        "id": "D-001", "severity": "HIGH",
+                        "claim": "Owner scope choice on arm symmetry.",
+                        "fix_requires": "Owner amendment: optional arm.",
+                        "done_when": [{"judgement": "Owner decides whether to add the optional arm."}],
+                    }],
+                },
+            },
+            "manuscript": "Production-shape canary report rendered cleanly.\n",
+        })
+        logs: list[str] = []
+        status = SM.Machine(
+            td, tasks, st, backend=AB.backend("toolkit"), log=logs.append, cross_engine_check=False,
+        ).run()
+        if dev_un:
+            # On macOS (no bwrap), BuiltEngine intentionally fails closed at ANALYZE (EngineUnsandboxed),
+            # so assert BuiltEngine cleared SPEC->EVIDENCE->SIGN->ENGINE_BUILD->ENGINE_ADMIT(A8 departure)->ENGINE_REVIEW->ENGINE_SIGN,
+            # and verify the full standalone CEA + unrepeated outcome + O(10^6) calibration + autonomous_closure path via ToyEngine.
+            end_st = SM.load_state(td)
+            hist_edges = {(h.get("from"), h.get("to")) for h in (end_st.history or []) if h.get("from") and h.get("to")}
+            req_edges = {
+                ("ENGINE_BUILD", "ENGINE_ADMIT"),
+                ("ENGINE_ADMIT", "ENGINE_REVIEW"),
+                ("ENGINE_REVIEW", "ENGINE_SIGN"),
+                ("ENGINE_SIGN", "ANALYZE"),
+            }
+            if not req_edges.issubset(hist_edges):
+                return "fail", f"BuiltEngine macOS path missed stages: got={sorted(hist_edges)}, status={status!r}"
+            from toolkit.spec import cea as CEASPEC
+            with tempfile.TemporaryDirectory() as td_cea:
+                raw_c = CEASPEC.toy_cea_spec(td_cea, standalone=True)
+                raw_c["decision_units"].pop("engine_attributes", None)
+                raw_c["objective"]["outcome"] = "dalys"
+                raw_c["outcomes_reported"] = ["dalys"]  # cases ONLY in cost_effectiveness!
+                raw_c["options"]["components"] = {"a": {}, "b": {}}
+                raw_c["options"]["packages"] = {
+                    "none": [], "a1": ["a"], "a1_clone": ["a"], "b1": ["b"], "ab1": ["a", "b"], "ab2": ["a", "b"],
+                }
+                raw_c["cost_effectiveness"]["strategies"] = ["none", "a1", "a1_clone", "b1", "ab1", "ab2"]
+                raw_c["analysis"]["decision_tests"] = [
+                    {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a",
+                     "values": [0.1, 0.9], "text": "Does varying eff_a change the preferred strategy?"},
+                ]
+                SIO.write_nofollow(
+                    td_cea, "train_targets.csv",
+                    b"unit,start,stop,package,observed,exposure\n"
+                    b"u1,2026,2027,none,240000,1000000\n"
+                    b"u1,2027,2028,none,242000,1000000\n"
+                    b"u1,2028,2029,none,241000,1000000\n"
+                    b"u1,2029,2030,none,243000,1000000\n",
+                    atomic=True,
+                )
+                SIO.write_nofollow(
+                    td_cea, "holdout_targets.csv",
+                    b"unit,start,stop,package,observed,exposure\n"
+                    b"u1,2030,2031,none,255000,1000000\n"
+                    b"u1,2031,2032,none,248000,1000000\n"
+                    b"u1,2032,2033,none,238000,1000000\n"
+                    b"u1,2033,2034,none,229000,1000000\n",
+                    atomic=True,
+                )
+                raw_c["horizon"] = {"start": 2026, "stop": 2034}
+                raw_c["calibration"] = {
+                    "method": "likelihood", "attribute": "x", "range": [-4.0, 4.0], "scale": "linear", "parameters": [],
+                    "targets": {"csv": "train_targets.csv", "holdout_csv": "holdout_targets.csv",
+                                "unit": "unit", "start": "start", "stop": "stop",
+                                "package": "package", "observed": "observed", "exposure": "exposure", "outcome": "cases"},
+                }
+                raw_c["uncertainty"] = {
+                    "draws": 6, "seed": 17, "sources": [{"kind": "calibration"}, {"kind": "health_weights"}],
+                    "excluded": [
+                        {"kind": "engine_parameters", "reason": "canary fixed"},
+                        {"parameter": "synergy", "reason": "canary fixed"},
+                        {"kind": "costs", "reason": "fixed prices"},
+                        {"kind": "emulator", "reason": "direct evaluation"},
+                    ],
+                }
+                st_c = SM.init_run(
+                    td_cea, "Which strategy is cost-effective?", signoff="lead", derived_inputs=False,
+                    autonomous_closure=True,
+                )
+                tasks_c = StubTasks({
+                    "spec": raw_c,
+                    "critics": {1: {"critique-domain": [{
+                        "id": "D-001", "severity": "HIGH",
+                        "claim": "Owner scope choice.", "fix_requires": "Owner amendment: optional arm.",
+                        "done_when": [{"judgement": "Owner decides whether to add the optional arm."}],
+                    }]}},
+                    "manuscript": "Standalone CEA canary report.\n",
+                })
+                st_c_end = SM.Machine(
+                    td_cea, tasks_c, st_c, backend=AB.backend("toolkit"), log=lambda *_: None, cross_engine_check=False,
+                ).run()
+                gf_c = CT.gate_findings(td_cea)
+                ce_c = _y.safe_load(open(os.path.join(td_cea, "analysis", "cost_effectiveness.yaml"), encoding="utf-8")) or {}
+                hs_c = (((ce_c.get("data") or {}).get("perspectives") or {}).get("health_system") or {}).get("strategies") or {}
+                conseq_c = float((hs_c.get("none") or {}).get("cost", 0.0)) > 0.0
+                cfit_c = _y.safe_load(open(os.path.join(td_cea, "analysis", "calibration_fit.yaml"), encoding="utf-8")) or {}
+                tr_rc = ((cfit_c.get("data") or {}).get("train") or {}).get("pearson_r")
+                dt_c = _y.safe_load(open(os.path.join(td_cea, "models", "decision_tests", "dt_eff_a.yaml"), encoding="utf-8")) or {}
+                figs_c = all(os.path.isfile(os.path.join(td_cea, "figures", fn)) for fn in ("ce_frontier.png", "ce_plane.png", "ceac.png"))
+                rep_c = os.path.isfile(os.path.join(td_cea, "report.md"))
+                if not (st_c_end == "completed_scope_declared" and gf_c == [] and conseq_c
+                        and tr_rc is None and dt_c.get("status") == "run" and figs_c and rep_c):
+                    return "fail", (
+                        f"macOS CEA canary failed: status={st_c_end!r}, gf={[f.get('kind') for f in gf_c]}, "
+                        f"conseq={conseq_c}, tr_r={tr_rc!r}, dt_st={dt_c.get('status')!r}, figs={figs_c}, rep={rep_c}"
+                    )
+            return "pass", (
+                "full-stack canary (dev macOS split: BuiltEngine A8-departure->ENGINE_SIGN + "
+                "CEA(6)/unrepeated-outcome/O(10^6)-cal/autonomous_closure -> completed_scope_declared, 0 contract findings)"
+            )
+        ce_p = os.path.join(td, "analysis", "cost_effectiveness.yaml")
+        cfit_p = os.path.join(td, "analysis", "calibration_fit.yaml")
+        if not os.path.isfile(ce_p) or not os.path.isfile(cfit_p):
+            end_st = SM.load_state(td)
+            return "fail", (
+                f"full-stack canary missing analysis artifacts: status={status!r}, stage={end_st.stage!r}, "
+                f"ce={os.path.isfile(ce_p)}, cfit={os.path.isfile(cfit_p)}, tail={logs[-10:]}"
+            )
+        gf = CT.gate_findings(td)
+        dep_f = CT.departure_findings(td)
+        ce_art = _y.safe_load(open(ce_p, encoding="utf-8")) or {}
+        hs_strats = (((ce_art.get("data") or {}).get("perspectives") or {}).get("health_system") or {}).get("strategies") or {}
+        # "none" has zero programme cost items, so positive total cost proves unrepeated "severe_events" consequence cost was extracted!
+        conseq_ok = float((hs_strats.get("none") or {}).get("cost", 0.0)) > 0.0
+        cfit_art = _y.safe_load(open(cfit_p, encoding="utf-8")) or {}
+        tr_r = ((cfit_art.get("data") or {}).get("train") or {}).get("pearson_r")
+        has_figs = all(os.path.isfile(os.path.join(td, "figures", fn)) for fn in ("ce_frontier.png", "ce_plane.png", "ceac.png"))
+        has_rep = os.path.isfile(os.path.join(td, "report.md"))
+        if not (status == "completed_scope_declared" and gf == [] and dep_f == [] and conseq_ok and tr_r is None and has_figs and has_rep):
+            return "fail", (
+                f"full-stack canary failed: status={status!r}, gf={[f.get('kind') for f in gf]}, "
+                f"dep_f={dep_f}, conseq_ok={conseq_ok}, tr_r={tr_r!r}, has_figs={has_figs}, has_rep={has_rep}, tail={logs[-6:]}"
+            )
+    return "pass", (
+        f"full-stack BuiltEngine(bwrap) x CEA(6) x departure x unrepeated-outcome x O(10^6)-cal canary -> {status!r} "
+        "(0 contract findings, 0 departure findings, non-zero consequence costs)"
+    )
+
+
 def check_matrix() -> list[CheckResult]:
     return [
         _run_check("matrix:spec_validate_mcp", "matrix", _case_spec_validate_mcp),
@@ -1769,6 +2212,7 @@ def check_matrix() -> list[CheckResult]:
         _run_check("matrix:fast_verify_mcp_loop", "matrix", _case_fast_verify_mcp_loop),
         _run_check("matrix:parallel_research_threads", "matrix", _case_parallel_research_threads),
         _run_check("matrix:owner_gate_steer_lifecycle", "matrix", _case_owner_gate_steer_lifecycle),
+        _run_check("matrix:full_stack_built_cea_departure_canary", "matrix", _case_full_stack_built_cea_departure_canary),
     ]
 
 
@@ -1808,7 +2252,7 @@ def _self_test() -> int:
     rep = run_preflight(env=True, matrix=True, require_sandbox=os.environ.get("MA_REQUIRE_SANDBOX") == "1")
     for r in rep["results"]:
         ok(r["status"] != "fail", f"PF2 {r['name']} [{r['status']}, {r['elapsed_s']}s]: {r['detail']}")
-    ok(rep["ok"] and rep["counts"]["total"] == 21,
+    ok(rep["ok"] and rep["counts"]["total"] == 22,
        f"PF3 full preflight report ok={rep['ok']} counts={rep['counts']} ({rep['elapsed_s']}s)")
 
     if fails:

@@ -622,6 +622,7 @@ def extract_events_and_prog_costs(A, out: Mapping, *, cost_overrides: Mapping[st
 
     events_by_s: dict[str, dict[str, dict[str, float]]] = {s: {oc: {} for oc in needed_outcomes} for s in strategies}
     prog_by_s: dict[str, dict[str, float]] = {s: {} for s in strategies}
+    seen_outcomes: set[str] = set()
     for i in A.ids:
         row_u = out[i]
         yg_u = row_u.get("y_group") or {}
@@ -630,12 +631,21 @@ def extract_events_and_prog_costs(A, out: Mapping, *, cost_overrides: Mapping[st
             for oc in needed_outcomes:
                 by_g = (yg_u.get(s) or {}).get(oc)
                 if isinstance(by_g, Mapping) and by_g:
+                    seen_outcomes.add(oc)
                     for g, val in by_g.items():
                         events_by_s[s][oc][str(g)] = events_by_s[s][oc].get(str(g), 0.0) + float(val)
                 elif s in y_u and oc in y_u[s]:
+                    seen_outcomes.add(oc)
                     events_by_s[s][oc]["all"] = events_by_s[s][oc].get("all", 0.0) + float(y_u[s][oc])
             for iid, val in cm[i][s]["items"].items():
                 prog_by_s[s][iid] = prog_by_s[s].get(iid, 0.0) + float(val)
+    if A.ids and strategies:
+        missing_oc = [oc for oc in needed_outcomes if oc not in seen_outcomes]
+        if missing_oc:
+            raise ValueError(
+                f"cost_effectiveness outcome(s) {missing_oc} missing from engine outputs "
+                "(must be produced by the engine and included in spec.outcomes())"
+            )
     return events_by_s, prog_by_s
 
 
@@ -2049,6 +2059,23 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                     "but conditional ranking among active strategies shifts under this perturbation.")
         return None
 
+    pkg_components = {str(k): sorted(v) for k, v in A.pk.items()}
+
+    def _pkg_benefit_delta(ce_v: Mapping, out_v: Mapping) -> dict[str, float]:
+        deltas: dict[str, float] = {}
+        for k in A.pk:
+            dh = 0.0
+            if k in ce_v and k in base_ce:
+                dh = abs(float(ce_v[k][1]) - float(base_ce[k][1]))
+            dy = max(
+                (abs(float(((out_v.get(i) or {}).get("y") or {}).get(k, {}).get(A.primary, 0.0))
+                     - float(((out0.get(i) or {}).get("y") or {}).get(k, {}).get(A.primary, 0.0)))
+                 for i in A.ids),
+                default=0.0,
+            )
+            deltas[str(k)] = max(dh, dy)
+        return deltas
+
     out_rows: list[dict] = []
     for dt in raw_tests:
         if not isinstance(dt, Mapping):
@@ -2067,26 +2094,52 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                                  "can_move_plan": False, "statement": f"{stmt} (missing parameter or values)",
                                  "decision_changes": False, "active_ranking_changes": False})
                 continue
+            companions = (
+                {str(wk): float(wv) for wk, wv in dt["with"].items()}
+                if isinstance(dt.get("with"), Mapping) and dt["with"] else {}
+            )
+            base_val = A.theta0.get(pname)
             rows_v = []
+            ident_flags: list[bool] = []
+            ben_delta = {str(k): 0.0 for k in A.pk}
             changed_any = False
             active_changed_any = False
             for val in vals:
-                theta_v = dict(A.theta0, **{pname: float(val)})
+                v_f = float(val)
+                is_id = (
+                    base_val is not None
+                    and abs(v_f - float(base_val)) <= 1e-12 * max(1.0, abs(float(base_val)))
+                    and all(
+                        wk in A.theta0 and abs(wv - float(A.theta0[wk])) <= 1e-12 * max(1.0, abs(float(A.theta0[wk])))
+                        for wk, wv in companions.items()
+                    )
+                )
+                ident_flags.append(bool(is_id))
+                theta_v = dict(A.theta0, **companions, **{pname: v_f})
                 out_v, _, _ = A.evaluate(theta_v, z0)
                 evs_v, prog_v = extract_events_and_prog_costs(A, out_v)
                 ce_v = compose_perspective_totals(A.spec, units, evs_v, prog_v, life_table=life_table)[first_p]["strategies_ce"]
+                for k_d, d_val in _pkg_benefit_delta(ce_v, out_v).items():
+                    if d_val > ben_delta[k_d]:
+                        ben_delta[k_d] = d_val
                 ev = _eval_choices(ce_v)
                 changed_any = changed_any or ev["changed"]
                 active_changed_any = active_changed_any or ev["active_ranking_changed"]
-                rows_v.append({"value": float(val), **ev})
+                rows_v.append({"value": v_f, **ev})
             pnote = _policy_note(changed_any, active_changed_any)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "status": "run",
                 "varied": {"parameter": pname, "values": [float(v) for v in vals]},
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
                 "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
                 "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
                 **({"policy_note": pnote} if pnote else {}),
+                **({"with": companions} if companions else {}),
+                "perturbation_identity": ident_flags,
+                "missing_subtraction": [],
+                "benefit_change_by_package": ben_delta,
+                "package_components": pkg_components,
                 "results": rows_v,
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
@@ -2113,11 +2166,16 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             pnote = _policy_note(diff, active_diff)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "status": "run",
                 "varied": {"cost_item_multipliers": mults},
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
                 "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
                 "decision_changes": bool(diff), "active_ranking_changes": bool(active_diff),
                 **({"policy_note": pnote} if pnote else {}),
+                "perturbation_identity": [all(abs(m - 1.0) <= 1e-12 for m in mults.values())],
+                "missing_subtraction": [],
+                "benefit_change_by_package": {str(k): 0.0 for k in A.pk},
+                "package_components": pkg_components,
                 "results": [{"multipliers": mults, **ev}],
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
@@ -2139,15 +2197,21 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 })
                 continue
             rows_v = []
+            ident_flags = []
+            ben_delta = {str(k): 0.0 for k in A.pk}
             changed_any = False
             active_changed_any = False
             for pt in pl.get("perturbations") or []:
+                ident_flags.append(bool(pt.get("identity")))
                 A2 = _DT.arm_analysis(A, pt["_rows"])
                 out_v, _, _ = A2.evaluate(A2.theta0, z0)
                 evs_v, prog_v = extract_events_and_prog_costs(A2, out_v)
                 ce_v = compose_perspective_totals(
                     A2.spec, A2.spec.units(), evs_v, prog_v, life_table=life_table,
                 )[first_p]["strategies_ce"]
+                for k_d, d_val in _pkg_benefit_delta(ce_v, out_v).items():
+                    if d_val > ben_delta[k_d]:
+                        ben_delta[k_d] = d_val
                 ev = _eval_choices(ce_v)
                 changed_any = changed_any or ev["changed"]
                 active_changed_any = active_changed_any or ev["active_ranking_changed"]
@@ -2155,11 +2219,16 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             pnote = _policy_note(changed_any, active_changed_any)
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
+                "status": "run",
                 "varied": dict(pl.get("info") or {}),
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
                 "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
                 "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
                 **({"policy_note": pnote} if pnote else {}),
+                "perturbation_identity": ident_flags,
+                "missing_subtraction": [],
+                "benefit_change_by_package": ben_delta,
+                "package_components": pkg_components,
                 "results": rows_v,
             }
             _safe_io().write_nofollow(run_dir, rel, yaml.safe_dump(plain(doc), sort_keys=False).encode("utf-8"), atomic=True)
@@ -3099,6 +3168,68 @@ def _self_test() -> int:
                 and not any(f.get("kind") == "analysis_contract_uncovered_parameter" for f in gf21),
                 f"CE21 standalone CEA posterior writes draw_provenance matching calibration sample_id and clears contract gate "
                 f"(sid={str(cal21_sid)[:10]}, prov_sid={str(unc21_prov.get('sample_id'))[:10]}, gf={[f.get('kind') for f in gf21]})",
+            )
+
+        # CE22 (PR 19): standalone CEA decision_tests satisfy departure_verdicts contract (effective departure -> 0 findings,
+        # cost-only departure -> departure_test_ineffective), AND CEA outcomes omitted from outcomes_reported are still
+        # extracted into consequence_costs (while truly missing outcomes fail closed with ValueError).
+        with tempfile.TemporaryDirectory() as d22:
+            raw22 = CEASPEC.toy_cea_spec(d22, standalone=True)
+            # Remove "cases" from outcomes_reported while keeping it in health_measure.events & consequence_costs
+            # (with primary objective.outcome = "dalys" so "cases" is ONLY referenced by cost_effectiveness!)
+            raw22["objective"]["outcome"] = "dalys"
+            raw22["outcomes_reported"] = ["dalys"]
+            raw22["engine_departures"] = [
+                {"engine": "toy", "component": "a", "reason": "parity check", "decision_test": "dt_eff_a"},
+            ]
+            raw22["analysis"]["decision_tests"] = [
+                {"id": "dt_eff_a", "type": "parameter_value", "parameter": "eff_a", "values": [0.1, 0.9],
+                 "text": "Departure check varying eff_a"},
+                {"id": "dt_cost_only", "type": "cost_items", "multipliers": {"cost_a": 2.0},
+                 "text": "Cost-only perturbation cannot carry clinical departure"},
+            ]
+            with open(os.path.join(d22, "decision_spec.yaml"), "w", encoding="utf-8") as sf22:
+                yaml.safe_dump(raw22, sf22, sort_keys=False)
+            sp22 = schema.load(os.path.join(d22, "decision_spec.yaml"))
+            r22 = ARUN.run(d22, "decision_spec.yaml", draws=6, unsigned=True, log=lambda *_: None)
+            dt_rec22 = yaml.safe_load(open(os.path.join(d22, "models", "decision_tests", "dt_eff_a.yaml"), encoding="utf-8"))
+            dt_cost22 = yaml.safe_load(open(os.path.join(d22, "models", "decision_tests", "dt_cost_only.yaml"), encoding="utf-8"))
+            hs22 = r22["cost_effectiveness"]["perspectives"]["health_system"]["strategies"]
+            # "none" has zero programme cost items, so positive total cost proves unrepeated "cases" consequence cost was extracted!
+            conseq_nonzero = float((hs22.get("none") or {}).get("cost", 0.0)) > 0.0
+            from toolkit.analysis import decision_tests as _DT22
+            tgt22 = {"a": {"components": ["a"], "estimand": "main"}}
+            v_ok22 = _DT22.departure_verdicts(
+                [{"engine": "toy", "component": "a", "decision_test": "dt_eff_a"}],
+                tgt22,
+                {str(dt_rec22.get("test_id")): dt_rec22},
+            )
+            # Negative check: pointing departure to cost-only test must still fail closed (effective=False)
+            v_bad22 = _DT22.departure_verdicts(
+                [{"engine": "toy", "component": "a", "decision_test": "dt_cost_only"}],
+                tgt22,
+                {str(dt_cost22.get("test_id")): dt_cost22},
+            )
+            # Fail-closed check: missing needed_outcome raises ValueError instead of silent 0.0
+            from toolkit.analysis import core as _ACORE
+            A22 = _ACORE.Analysis(sp22, d22)
+            out22_missing = {i: {"y": {k: {"dalys": 1.0} for k in A22.pk}, "y_group": {},
+                                 "cost": {k: {"doses_a": 1.0, "doses_b": 1.0} for k in A22.pk}} for i in A22.ids}
+            raised_missing = False
+            try:
+                extract_events_and_prog_costs(A22, out22_missing)
+            except ValueError:
+                raised_missing = True
+            ok(
+                "cases" in sp22.outcomes()
+                and conseq_nonzero
+                and dt_rec22.get("status") == "run"
+                and isinstance(dt_rec22.get("benefit_change_by_package"), dict)
+                and bool(v_ok22) and v_ok22[0]["effective"] is True
+                and bool(v_bad22) and v_bad22[0]["effective"] is False
+                and raised_missing,
+                f"CE22 standalone CEA departure contract parity + unrepeated CEA outcomes + fail-closed missing outcome "
+                f"(outcomes={sp22.outcomes()}, conseq={conseq_nonzero}, v_ok={v_ok22}, v_bad={v_bad22}, raised={raised_missing})",
             )
 
     if fails:

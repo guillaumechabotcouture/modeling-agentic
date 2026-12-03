@@ -599,8 +599,20 @@ class Spec:
 
     def outcomes(self) -> list[str]:
         prim = self.raw["objective"]["outcome"]
-        rest = [o for o in self.raw.get("outcomes_reported") or [] if o != prim]
-        return [prim] + rest
+        out = [prim] + [o for o in self.raw.get("outcomes_reported") or [] if o != prim]
+        ce = self.raw.get("cost_effectiveness")
+        if isinstance(ce, dict):
+            hm = ce.get("health_measure")
+            if isinstance(hm, dict) and isinstance(hm.get("events"), dict):
+                for oc in hm["events"]:
+                    if isinstance(oc, str) and oc and oc not in out:
+                        out.append(oc)
+            for cc in (ce.get("consequence_costs") or []):
+                if isinstance(cc, dict):
+                    oc = cc.get("outcome")
+                    if isinstance(oc, str) and oc and oc not in out:
+                        out.append(oc)
+        return out
 
     def uncertainty_scope(self) -> dict:
         """What an interval covers and what it does not (spike lesson 6), for labels."""

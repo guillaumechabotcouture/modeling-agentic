@@ -371,6 +371,7 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
             _noise_mult = float(_cg_th.get("noise_mult", 1.5))
             _min_r = float(_cg_th.get("min_pearson_r", -0.10))
             _min_rows = int(_cg_th.get("min_rows_for_r", 4))
+            _min_wape_r = float(_cg_th.get("min_wape_for_r", 0.25))
             _tr_eff_max = max(_tr_wape_max, _noise_mult * float(_tr_m.get("expected_poisson_wape") or 0.0))
             _ho_eff_max = max(_ho_wape_max, _noise_mult * float(_ho_m.get("expected_poisson_wape") or 0.0))
             if (_tr_m.get("obs_total") or 0) > 0 and (_tr_m.get("pred_total") or 0) <= 0:
@@ -380,10 +381,12 @@ def _run(run_dir, spec_rel, draws, unsigned, log, compute_kw, holder) -> dict:
             if _ho_m.get("wape") is not None and float(_ho_m["wape"]) > _ho_eff_max:
                 _cg_bad.append(f"holdout WAPE {float(_ho_m['wape']):.2f} > {_ho_eff_max:.2f}")
             if (int(_tr_m.get("n_rows") or 0) >= _min_rows and _tr_m.get("pearson_r") is not None
-                    and float(_tr_m["pearson_r"]) < _min_r):
+                    and float(_tr_m["pearson_r"]) < _min_r
+                    and (_tr_m.get("wape") is None or float(_tr_m["wape"]) > _min_wape_r)):
                 _cg_bad.append(f"train Pearson r {float(_tr_m['pearson_r']):.2f} < {_min_r:.2f}")
             if (int(_ho_m.get("n_rows") or 0) >= _min_rows and _ho_m.get("pearson_r") is not None
-                    and float(_ho_m["pearson_r"]) < _min_r):
+                    and float(_ho_m["pearson_r"]) < _min_r
+                    and (_ho_m.get("wape") is None or float(_ho_m["wape"]) > _min_wape_r)):
                 _cg_bad.append(f"holdout Pearson r {float(_ho_m['pearson_r']):.2f} < {_min_r:.2f}")
             if _cg_bad:
                 raise C.CalibrationRefused(
