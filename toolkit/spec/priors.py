@@ -256,8 +256,8 @@ def _static_requested_coupled_priors(spec, eng, drawn_priors: dict, cal_params: 
     if not comp_specs or not di_raw:
         return sorted(dep), None
     try:
-        from toolkit.analysis import calibration as C
-        rows = C.read_targets(spec)
+        from toolkit.analysis import panel_targets as PT
+        rows = PT.read_targets(spec)
     except Exception as e:  # noqa: BLE001 -- fail closed on unreadable targets
         return sorted(drawn_priors), f"prior coupling check could not read calibration targets ({type(e).__name__}: {e})"
     if not rows:
@@ -415,9 +415,10 @@ def problems(spec) -> list[str]:
                 f"uncertainty: {spec.raw['calibration']['method']} calibration does not condition on prior draws "
                 f"(its fit and covariance hold the priors at their point values), so drawing {dep_priors} would add "
                 "variation the baseline calibration targets contradict; exclude those baseline-coupled parameter(s) "
-                "by name with a reason (calibration-independent intervention/cost priors absent from calibration "
-                "target packages may stay drawn), or calibrate by emulator inversion (re-inverted per draw) "
-                "(Codex r1 P1-1)"
+                "by name in uncertainty.excluded with a reason (or move them into calibration.parameters; "
+                "calibration-independent intervention/cost priors absent from calibration target packages may stay "
+                "drawn). Do NOT switch calibration.method from posterior to likelihood — both reject baseline-coupled "
+                "priors (Codex r1 P1-1)"
             )
     if inc and not [k for k in inc if k != "priors"] and not drawn(spec):
         bad.append("uncertainty.sources: priors is the only source and every prior is excluded, so the interval "
@@ -736,6 +737,25 @@ def _self_test() -> int:
         )
         ok(err_req is None and dep_req == ["eff_ref"],
            f"PR23 RequestedEngine static coupling flags active-package prior eff_ref and allows absent eff_new ({dep_req}, {err_req})")
+        # PR25 (PR 20.1): RequestedEngine static coupling reads multi-outcome PR20 panel CSVs via panel_targets
+        # (with outcome_column instead of top-level outcome) and coupling refusal warns NOT to switch posterior->likelihood.
+        t_mo = os.path.join(d, "cal_targets_mo.csv")
+        with open(t_mo, "w", encoding="utf-8") as f:
+            f.write("unit,start,stop,package,outcome,observed,exposure\n")
+            f.write("0,0,2,a,cases,120,1000\n")
+            f.write("1,0,2,a,dalys,240,1000\n")
+        r_req_mo = copy.deepcopy(r_req)
+        r_req_mo["calibration"]["targets"].pop("outcome", None)
+        r_req_mo["calibration"]["targets"]["outcome_column"] = "outcome"
+        r_req_mo["calibration"]["targets"]["csv"] = "cal_targets_mo.csv"
+        dep_mo, err_mo = _calibration_dependent_priors(
+            schema.Spec(r_req_mo, d), _FakeReqEng(),
+            {"eff_ref": Prior("eff_ref", "uniform", 0.3, 0.7, None, "t"),
+             "eff_new": Prior("eff_new", "uniform", 0.6, 0.9, None, "t")},
+        )
+        ok(err_mo is None and dep_mo == ["eff_ref"]
+           and any("Do NOT switch calibration.method from posterior to likelihood" in e for e in e_ci_bad),
+           f"PR25 RequestedEngine static check handles multi-outcome panel CSVs and refusal warns against posterior->likelihood ({dep_mo}, {err_mo})")
         # PR24 (PR 17 #7): _calibration_dependent_priors accepts an already-instantiated `eng` on an unsigned
         # `engine: {build: ...}` spec (before engine_choice.json exists) via schema.with_engine(spec, eng).
         r_bld = copy.deepcopy(r_ci_dep)

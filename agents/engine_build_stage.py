@@ -187,7 +187,7 @@ class EngineBuildMixin:
         except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError):
             return None
         co = am_rec.get("engine_carryover") if isinstance(am_rec, dict) else None
-        if not isinstance(co, dict) or co.get("mode") not in ("full", "recheck_a8", "re_admit"):
+        if not isinstance(co, dict) or co.get("mode") not in ("full", "recheck_a8", "re_admit", "re_review", "re_review_a8"):
             return None
         bid = str(build_decl.get("id") or "")
         req_sha = BREQ.request_sha256(build_decl)
@@ -228,31 +228,48 @@ class EngineBuildMixin:
             }
             self.st.engine = None
             return self._go("ENGINE_ADMIT", f"re-admitting carried built engine {bid} ({snap_sha[:12]}, mode=re_admit)")
+        needs_review = co["mode"] in ("re_review", "re_review_a8")
         try:
             adm_bytes, adm_st = read_nofollow(self.run_dir, "engine_build/admission.json")
-            rev_bytes, rev_st = read_nofollow(self.run_dir, "engine_build/review_status.json")
-            ce_bytes, ce_st = read_nofollow(self.run_dir, "critique_engine.yaml")
-            if adm_st.st_nlink > 1 or rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+            sheet_bytes, sheet_st = read_nofollow(self.run_dir, "engine_build/admission_sheet.md")
+            if adm_st.st_nlink > 1 or sheet_st.st_nlink > 1 or not sheet_bytes:
                 return None
             adm = json.loads(adm_bytes.decode("utf-8"))
-            rev = json.loads(rev_bytes.decode("utf-8"))
-            ce = yaml.safe_load(ce_bytes.decode("utf-8"))
             verified_files = BSNAP.read_verified_snapshot(
                 os.path.join(self.run_dir, "engine_build", "snapshots"), snap_sha,
             )
+            if not needs_review:
+                rev_bytes, rev_st = read_nofollow(self.run_dir, "engine_build/review_status.json")
+                ce_bytes, ce_st = read_nofollow(self.run_dir, "critique_engine.yaml")
+                if rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+                    return None
+                rev = json.loads(rev_bytes.decode("utf-8"))
+                ce = yaml.safe_load(ce_bytes.decode("utf-8"))
+            else:
+                rev, ce = None, None
         except Exception:  # noqa: BLE001 -- fail closed to full rebuild
             return None
         if (not isinstance(adm, dict) or adm.get("status") != "admitted"
                 or adm.get("snapshot_sha256") != snap_sha or adm.get("request_sha256") != req_sha):
             return None
-        if (not isinstance(rev, dict) or rev.get("snapshot_sha256") != snap_sha
-                or rev.get("review_unavailable") or int(rev.get("high_count") or 0) > 0
-                or str(rev.get("verdict") or "").upper() != "PASS"):
-            return None
-        if not isinstance(ce, dict) or str(ce.get("verdict") or "").upper() != "PASS":
-            return None
+        for rel_b, want_sha in (adm.get("digests") or {}).items():
+            if not isinstance(rel_b, str) or not rel_b.startswith("bench/"):
+                continue
+            try:
+                raw_b, st_b = read_nofollow(self.run_dir, f"engine_build/{rel_b}")
+                if st_b.st_nlink > 1 or hashlib.sha256(raw_b).hexdigest() != want_sha:
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+        if not needs_review:
+            if (not isinstance(rev, dict) or rev.get("snapshot_sha256") != snap_sha
+                    or rev.get("review_unavailable") or int(rev.get("high_count") or 0) > 0
+                    or str(rev.get("verdict") or "").upper() != "PASS"):
+                return None
+            if not isinstance(ce, dict) or str(ce.get("verdict") or "").upper() != "PASS":
+                return None
 
-        if co["mode"] == "recheck_a8":
+        if co["mode"] in ("recheck_a8", "re_review_a8"):
             cfg_map = (build_decl.get("request") or {}).get("configs") or {}
             default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
             try:
@@ -302,10 +319,11 @@ class EngineBuildMixin:
         self.st.engine_build = {
             "id": bid,
             "kind": str(build_decl.get("kind") or "starsim_module"),
-            "status": "reviewed",
+            "status": "admitted" if needs_review else "reviewed",
             "require_reference": bool(build_decl.get("require_reference")),
             "tries": 0,
             "repairs": 0,
+            "review_repairs": 0,
             "spent_usd": 0.0,
             "compute_reserved_usd": 0.0,
             "compute_reservation_id": None,
@@ -316,6 +334,11 @@ class EngineBuildMixin:
             "carried_over": co["mode"],
         }
         self.st.engine = None
+        if needs_review:
+            return self._go(
+                "ENGINE_REVIEW",
+                f"carried over admitted built engine {bid} ({snap_sha[:12]}, mode={co['mode']})",
+            )
         return self._go("ENGINE_SIGN", f"carried over verified built engine {bid} ({snap_sha[:12]}, mode={co['mode']})")
 
     def _build_engine_packet(self, build_decl: dict, feedback: list[str] | None) -> dict:
@@ -791,7 +814,9 @@ class EngineBuildMixin:
                             self.st.tries[_SM.CALIBRATION_REFUSED] = n_cal + 1
                             reason = (
                                 f"uncertainty: {cal_m} calibration does not condition on prior draws; "
-                                f"prior(s) {coupled} affect baseline calibration targets"
+                                f"prior(s) {coupled} affect baseline calibration targets — exclude them by name in "
+                                "uncertainty.excluded with a reason (or move them into calibration.parameters); "
+                                "do NOT switch posterior to likelihood"
                             )[:400]
                             _SM.record_calibration_refusal(
                                 self.run_dir,
@@ -1638,6 +1663,87 @@ def _self_test_built_engine(ok, td: str) -> None:
         f"(p={s35_p}, oob={rq35.get('out_of_band_benchmarks')}, wrong_ok={dr35_wrong.get('ok')}, "
         f"right_ok={dr35_right.get('ok')}/{dr35_right.get('engine_carryover')}, jumped={jumped_readmit}, "
         f"builds={builds35[0]}, eb_st={(st35_c.engine_build or {}).get('status')}, child={s35_c})",
+    )
+
+    # BE36 (PR 20.1): post-admit prior-coupling bounce carries admitted snapshot as mode='re_review':
+    # (1) dry_run_amend catches switching posterior->likelihood while leaving base_scale coupled;
+    # (2) excluding base_scale passes dry_run_amend with engine_carryover='re_review';
+    # (3) child run jumps ENGINE_CHOICE -> ENGINE_REVIEW -> ENGINE_SIGN with 0 ENGINE_BUILD and 0 ENGINE_ADMIT!
+    d36, T36, st36 = _mk_run("be36_rereview_carryover", signoff="lead", include_trial_oob=False)
+    cal36_csv = os.path.join(d36, "cal_targets.csv")
+    with open(cal36_csv, "w", encoding="utf-8") as cf36:
+        cf36.write("unit,start,stop,package,observed,exposure\n")
+        for uid_36, obs_36 in (("0", 180), ("1", 300), ("2", 140), ("3", 330)):
+            cf36.write(f"{uid_36},0,1,none,{obs_36},1000\n")
+    T36.s["spec"]["decision_units"]["engine_attributes"].pop("haz", None)
+    T36.s["spec"]["calibration"] = {
+        "method": "posterior",
+        "attribute": "haz",
+        "range": [0.1, 0.5],
+        "scale": "linear",
+        "parameters": [],
+        "observation": {"model": "poisson"},
+        "priors": {"haz": {"dist": "uniform", "range": [0.1, 0.5], "source": "test"}},
+        "targets": {"csv": "cal_targets.csv", "outcome": "cases", "unit": "unit", "start": "start",
+                    "stop": "stop", "package": "package", "observed": "observed", "exposure": "exposure"},
+    }
+    T36.s["spec"]["uncertainty"] = {
+        "sources": [{"kind": "calibration"}, {"kind": "priors"}],
+        "priors": {"base_scale": {"dist": "uniform", "range": [0.8, 1.2], "source": "test"}},
+        "excluded": [{"kind": k, "reason": "test"} for k in ("engine_parameters", "costs", "emulator")],
+    }
+    s36_p = Machine(d36, T36, st36, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    # Bad patch: switch posterior->likelihood WITHOUT excluding coupled base_scale -> live probe catches it!
+    patch36_bad = {
+        "id": "bad_switch_lik",
+        "reason": "wrongly switch posterior to likelihood without excluding coupled prior",
+        "spec": [
+            {"set": "calibration.method", "value": "likelihood"},
+            {"remove": "calibration.observation"},
+            {"remove": "calibration.priors"},
+        ],
+    }
+    dr36_bad = _AM.dry_run_amend(d36, patch=patch36_bad, signoff="lead", auto_policy=True)
+    # Good patch: exclude coupled base_scale by name -> passes dry_run_amend with engine_carryover='re_review'!
+    patch36_ok = {
+        "id": "exclude_coupled",
+        "reason": "exclude baseline-coupled prior base_scale by name",
+        "spec": [
+            {"add": "uncertainty.excluded", "value": {"parameter": "base_scale", "reason": "coupled to baseline targets"}},
+        ],
+    }
+    dr36_ok = _AM.dry_run_amend(d36, patch=patch36_ok, signoff="lead", auto_policy=True)
+    pf36 = os.path.join(td, "patch_be36.json")
+    json.dump(patch36_ok, open(pf36, "w", encoding="utf-8"))
+    rec36 = _AM.amend(d36, pf36, signoff="lead", auto_policy=True, log=lambda *a: None)
+    child36 = rec36["child"]
+    builds36 = [0]
+
+    def _forbid_build36(_rd, _pk, _eid):
+        builds36[0] += 1
+        return _cf_files(tag="should_not_rebuild")
+
+    T36c = StubTasks(dict(T36.s, build_engine=_forbid_build36))
+    s36_c = Machine(child36, T36c, None, backend=fast_b, log=lambda *a: None, cross_engine_check=False).run()
+    st36_c = load_state(child36)
+    edges36 = [(h.get("from"), h.get("to")) for h in st36_c.history if "to" in h]
+    an_idx36 = edges36.index(("ENGINE_SIGN", "ANALYZE")) if ("ENGINE_SIGN", "ANALYZE") in edges36 else -1
+    pre_an36 = edges36[:an_idx36 + 1] if an_idx36 >= 0 else edges36
+    ok(
+        s36_p == f"paused:{AWAITING_SPEC_AMENDMENT}"
+        and dr36_bad.get("ok") is False
+        and any("base_scale" in p and "do NOT switch posterior to likelihood" in p for p in (dr36_bad.get("problems") or []))
+        and dr36_ok.get("ok") is True
+        and dr36_ok.get("engine_carryover") == "re_review"
+        and (rec36.get("engine_carryover") or {}).get("mode") == "re_review"
+        and an_idx36 >= 0
+        and ("ENGINE_CHOICE", "ENGINE_REVIEW") in pre_an36
+        and ("ENGINE_REVIEW", "ENGINE_SIGN") in pre_an36
+        and not any(t in ("ENGINE_BUILD", "ENGINE_ADMIT") for _, t in pre_an36)
+        and ((builds36[0] == 0 and s36_c == "completed") or (dev_un and s36_c == "run_failed"))
+        and (st36_c.engine_build or {}).get("status") == "signed",
+        f"BE36 post-admit prior coupling bounces to SPEC, dry_run catches bad switch, child carries re_review directly to ENGINE_REVIEW with 0 builds/admits "
+        f"(p={s36_p}, bad_ok={dr36_bad.get('ok')}, ok={dr36_ok.get('ok')}/{dr36_ok.get('engine_carryover')}, pre_an={pre_an36}, builds={builds36[0]}, c={s36_c})",
     )
 
 

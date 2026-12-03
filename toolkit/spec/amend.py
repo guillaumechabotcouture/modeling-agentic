@@ -751,22 +751,31 @@ def _carry_forward_verified_engine(parent: str, stage: str, spec0: dict, spec1: 
         }
     if adm.get("status") != "admitted":
         return None
-    # Verify parent's engine critique passed with zero open HIGH findings for this exact snapshot
-    try:
-        rev_bytes, rev_st = read_nofollow(parent, "engine_build/review_status.json")
-        ce_bytes, ce_st = read_nofollow(parent, "critique_engine.yaml")
-        if rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+    rev_path = os.path.join(parent, "engine_build", "review_status.json")
+    ce_path = os.path.join(parent, "critique_engine.yaml")
+    has_rev = os.path.lexists(rev_path)
+    has_ce = os.path.lexists(ce_path)
+    if has_rev != has_ce:
+        return None
+    rev_bytes: bytes | None = None
+    ce_bytes: bytes | None = None
+    if has_rev and has_ce:
+        # Verify parent's engine critique passed with zero open HIGH findings for this exact snapshot
+        try:
+            rev_bytes, rev_st = read_nofollow(parent, "engine_build/review_status.json")
+            ce_bytes, ce_st = read_nofollow(parent, "critique_engine.yaml")
+            if rev_st.st_nlink > 1 or ce_st.st_nlink > 1:
+                return None
+            rev_doc = json.loads(rev_bytes.decode("utf-8"))
+            ce_doc = yaml.safe_load(ce_bytes.decode("utf-8"))
+        except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError, yaml.YAMLError):
             return None
-        rev_doc = json.loads(rev_bytes.decode("utf-8"))
-        ce_doc = yaml.safe_load(ce_bytes.decode("utf-8"))
-    except (FileNotFoundError, OSError, ValueError, LinkRefused, UnicodeDecodeError, yaml.YAMLError):
-        return None
-    if (not isinstance(rev_doc, dict) or rev_doc.get("snapshot_sha256") != snap_sha
-            or rev_doc.get("review_unavailable") or int(rev_doc.get("high_count") or 0) > 0
-            or str(rev_doc.get("verdict") or "").upper() != "PASS"):
-        return None
-    if not isinstance(ce_doc, dict) or str(ce_doc.get("verdict") or "").upper() != "PASS":
-        return None
+        if (not isinstance(rev_doc, dict) or rev_doc.get("snapshot_sha256") != snap_sha
+                or rev_doc.get("review_unavailable") or int(rev_doc.get("high_count") or 0) > 0
+                or str(rev_doc.get("verdict") or "").upper() != "PASS"):
+            return None
+        if not isinstance(ce_doc, dict) or str(ce_doc.get("verdict") or "").upper() != "PASS":
+            return None
     # Verify immutable 0444 snapshot bytes and publish verified copy into stage
     try:
         verified_files = BSNAP.read_verified_snapshot(os.path.join(parent, "engine_build", "snapshots"), snap_sha)
@@ -796,20 +805,91 @@ def _carry_forward_verified_engine(parent: str, stage: str, spec0: dict, spec1: 
         write_nofollow(stage, f"engine_build/{rel_b}", raw_b, atomic=True)
     write_nofollow(stage, "engine_build/admission_sheet.md", sheet_bytes, atomic=True)
     write_nofollow(stage, "engine_build/admission.json", adm_bytes, atomic=True)
-    write_nofollow(stage, "engine_build/review_status.json", rev_bytes, atomic=True)
-    write_nofollow(stage, "critique_engine.yaml", ce_bytes, atomic=True)
-    mode = (
-        "full"
-        if (spec0.get("engine_parameters") == spec1.get("engine_parameters")
-            and spec0.get("engine_departures") == spec1.get("engine_departures"))
-        else "recheck_a8"
+    same_params_dep = (
+        spec0.get("engine_parameters") == spec1.get("engine_parameters")
+        and spec0.get("engine_departures") == spec1.get("engine_departures")
     )
+    if rev_bytes is not None and ce_bytes is not None:
+        write_nofollow(stage, "engine_build/review_status.json", rev_bytes, atomic=True)
+        write_nofollow(stage, "critique_engine.yaml", ce_bytes, atomic=True)
+        mode = "full" if same_params_dep else "recheck_a8"
+    else:
+        # Admitted (A1-A11 PASS) before ENGINE_REVIEW ran (e.g. post-admit prior coupling bounce):
+        # carry the verified admitted snapshot + bench evidence so child jumps directly to ENGINE_REVIEW.
+        mode = "re_review" if same_params_dep else "re_review_a8"
     return {
         "mode": mode,
         "engine_id": str(eb1.get("id") or adm.get("engine_id") or ""),
         "snapshot_sha256": snap_sha,
         "request_sha256": req_sha1,
     }
+
+
+def _check_carried_engine_live(
+    stage: str,
+    spec1: dict,
+    st: dict,
+    eng_carryover: dict | None,
+    mode: str,
+    *,
+    run_a8: bool = True,
+) -> list[str]:
+    """Run fast live checks against a carried-over verified BuiltEngine snapshot:
+    (1) A8 benchmark coverage when `run_a8` and mode requires A8 recheck;
+    (2) exact numerical prior-calibration coupling probe when `calibration.method` is likelihood/posterior."""
+    if not isinstance(eng_carryover, dict):
+        return []
+    co_mode = str(eng_carryover.get("mode") or "")
+    need_a8 = bool(run_a8 and co_mode in ("recheck_a8", "re_admit", "re_review_a8"))
+    cal_m = str(((spec1.get("calibration") or {}).get("method")) or "none")
+    need_prior = cal_m in ("likelihood", "posterior")
+    if not (need_a8 or need_prior):
+        return []
+    errs: list[str] = []
+    try:
+        from toolkit.engines.built import adapter as BADAPT, admission as BADM, snapshot as BSNAP
+        from toolkit.spec import priors as PRI, schema
+        build_decl = dict((spec1.get("engine") or {}).get("build") or {})
+        cfg_map = (build_decl.get("request") or {}).get("configs") or {}
+        default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
+        verified_files = BSNAP.read_verified_snapshot(
+            os.path.join(stage, "engine_build", "snapshots"), eng_carryover["snapshot_sha256"],
+        )
+        cand = BADAPT.BuiltEngine.from_verified(
+            verified_files, build_decl, config=default_cfg, run_dir=stage,
+            unsandboxed_ok=bool(st.get("engine_unsandboxed")),
+        )
+    except Exception as e:  # noqa: BLE001
+        return [f"carried built engine verification errored: {type(e).__name__}: {e}"]
+    if need_a8:
+        try:
+            dep_st = "provisional_lead" if mode == "lead" else "proposed"
+            a8, _pk, _rs, _cv, _ft = BADM.check_a8(
+                cand, build_decl, spec1, departures_status=dep_st, base_dir=stage,
+            )
+            if a8.get("status") != "pass":
+                for ap in (a8.get("problems") or ["A8 failed"]):
+                    errs.append(f"A8 check on carried built engine: {ap}")
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"A8 check on carried built engine errored: {type(e).__name__}: {e}")
+    if need_prior:
+        try:
+            spec_cand = schema.with_engine(schema.Spec(spec1, stage, os.path.join(stage, SPEC)), cand)
+            drawn_p = PRI.drawn(spec_cand)
+            if drawn_p:
+                coupled, probe_err = PRI._calibration_dependent_priors(spec_cand, cand, drawn_p)
+                if coupled:
+                    errs.append(
+                        f"uncertainty: {cal_m} calibration does not condition on prior draws; "
+                        f"prior(s) {coupled} affect baseline calibration targets on the carried built engine — "
+                        "exclude them by name in uncertainty.excluded with a reason (or move them into "
+                        "calibration.parameters); do NOT switch posterior to likelihood"
+                    )
+                elif probe_err:
+                    errs.append(f"prior coupling probe on carried built engine: {probe_err}")
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"prior coupling check on carried built engine errored: {type(e).__name__}: {e}")
+    return errs
 
 
 def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=ROOT, log=print,
@@ -886,6 +966,8 @@ def amend(parent, patch=None, from_request=False, out=None, signoff=None, repo=R
             errs = list(schema.validate(schema.load(os.path.join(stage, SPEC), data=new_spec), pending_ok=True))
         if not errs:               # what h_SPEC checks before SIGN (backend pre-sign checks, geometry)
             errs, cands = _pre_sign(stage, st.get("derived_inputs"))
+        if not errs and auto_policy and isinstance(eng_carryover, dict):
+            errs = _check_carried_engine_live(stage, spec1, st, eng_carryover, mode, run_a8=False)
         if errs:
             raise AmendError("the amended spec does not validate: " + "; ".join(map(str, errs[:10])))
         if auto_policy:
@@ -1076,28 +1158,8 @@ def dry_run_amend(
                     errs.append(f"amended spec is not signable by {mode}: {sig0.get('error') or sig0.get('status')}")
             except Exception as e:  # noqa: BLE001
                 errs.append(f"signability error: {type(e).__name__}: {e}")
-        if not errs and isinstance(eng_carryover, dict) and eng_carryover.get("mode") in ("recheck_a8", "re_admit"):
-            try:
-                from toolkit.engines.built import adapter as BADAPT, admission as BADM, snapshot as BSNAP
-                build_decl = dict((spec1.get("engine") or {}).get("build") or {})
-                cfg_map = (build_decl.get("request") or {}).get("configs") or {}
-                default_cfg = dict(cfg_map.get("default") or {}) if isinstance(cfg_map, dict) else {}
-                verified_files = BSNAP.read_verified_snapshot(
-                    os.path.join(stage, "engine_build", "snapshots"), eng_carryover["snapshot_sha256"],
-                )
-                cand = BADAPT.BuiltEngine.from_verified(
-                    verified_files, build_decl, config=default_cfg, run_dir=stage,
-                    unsandboxed_ok=bool(st.get("engine_unsandboxed")),
-                )
-                dep_st = "provisional_lead" if mode == "lead" else "proposed"
-                a8, _pk, _rs, _cv, _ft = BADM.check_a8(
-                    cand, build_decl, spec1, departures_status=dep_st, base_dir=stage,
-                )
-                if a8.get("status") != "pass":
-                    for ap in (a8.get("problems") or ["A8 failed"]):
-                        errs.append(f"A8 check on carried built engine: {ap}")
-            except Exception as e:  # noqa: BLE001
-                errs.append(f"A8 check on carried built engine errored: {type(e).__name__}: {e}")
+        if not errs and isinstance(eng_carryover, dict):
+            errs.extend(_check_carried_engine_live(stage, spec1, st, eng_carryover, mode, run_a8=True))
         return {
             "ok": not errs,
             "problems": [str(x)[:450] for x in errs[:40]],
@@ -1638,6 +1700,29 @@ def _self_test() -> int:
            and co_a6f is None,
            f"AP7 A8-only failed snapshot carries forward as mode=re_admit (snapshot only) and seeds parent ref; "
            f"non-A8 failure refused (co_ra={co_ra}, co_a6f={co_a6f})")
+        # AP8 (PR 20.1): admitted-but-unreviewed built snapshot (e.g. post-admit prior-coupling bounce before
+        # ENGINE_REVIEW) carries forward as mode='re_review' / 're_review_a8' (with admission+bench, no review/signoff),
+        # while half-present review artifacts fail closed (None).
+        par_rr = os.path.join(td, "par_re_review")
+        shutil.copytree(par_c, par_rr)
+        os.remove(os.path.join(par_rr, "engine_build", "review_status.json"))
+        os.remove(os.path.join(par_rr, "critique_engine.yaml"))
+        stg_rr = os.path.join(td, "stg_re_review")
+        stg_rr_a8 = os.path.join(td, "stg_re_review_a8")
+        stg_half = os.path.join(td, "stg_half_rev")
+        for _d in (stg_rr, stg_rr_a8, stg_half):
+            os.makedirs(_d)
+        co_rr = _carry_forward_verified_engine(par_rr, stg_rr, sp_c0, sp_c1_full)
+        co_rr_a8 = _carry_forward_verified_engine(par_rr, stg_rr_a8, sp_c0, sp_c1_a8)
+        w(par_rr, "critique_engine.yaml", "reviewer: critique-engine\nround: 1\nverdict: PASS\nblockers: []\n")
+        co_half = _carry_forward_verified_engine(par_rr, stg_half, sp_c0, sp_c1_full)
+        ok(isinstance(co_rr, dict) and co_rr.get("mode") == "re_review"
+           and os.path.isfile(os.path.join(stg_rr, "engine_build", "admission.json"))
+           and not os.path.exists(os.path.join(stg_rr, "engine_build", "review_status.json"))
+           and not os.path.exists(os.path.join(stg_rr, "critique_engine.yaml"))
+           and isinstance(co_rr_a8, dict) and co_rr_a8.get("mode") == "re_review_a8"
+           and co_half is None,
+           f"AP8 admitted-unreviewed snapshot carries forward as re_review/re_review_a8 and refuses half-review ({co_rr}, {co_rr_a8}, {co_half})")
     if fails:
         print(f"FAIL: {len(fails)} self-test case(s) failed")
         return 1

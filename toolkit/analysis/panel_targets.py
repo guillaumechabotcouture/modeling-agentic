@@ -280,6 +280,8 @@ def _row_ll_exact(row: dict, model_val: float) -> float:
     y = float(row["observed"])
     exp = float(row.get("exposure", 1.0))
     wt = float(row.get("weight", 1.0))
+    if lik in ("poisson", "negbin", "binomial", "betabinomial") and abs(y - round(y)) <= 1e-6:
+        y = float(round(y))
     if lik == "poisson":
         mu = max(float(model_val) * exp, 0.0)
         val = float(ob.loglik("poisson", y, mu=mu))
@@ -288,10 +290,14 @@ def _row_ll_exact(row: dict, model_val: float) -> float:
         val = float(ob.loglik("negbin", y, mu=mu, dispersion=float(row["dispersion"])))
     elif lik == "binomial":
         n = float(row["n"] if row.get("n") is not None else exp)
+        if abs(n - round(n)) <= 1e-6:
+            n = float(round(n))
         p = min(1.0, max(0.0, float(model_val)))
         val = float(ob.loglik("binomial", y, n=n, p=p))
     elif lik == "betabinomial":
         n = float(row["n"] if row.get("n") is not None else exp)
+        if abs(n - round(n)) <= 1e-6:
+            n = float(round(n))
         p = min(1.0, max(0.0, float(model_val)))
         val = float(ob.loglik("betabinomial", y, n=n, p=p, design_effect=float(row.get("design_effect", 1.0))))
     elif lik == "normal":
@@ -854,6 +860,29 @@ def _self_test() -> int:
         ll_ln_zero = _row_ll_exact({"observed": 0.2, "exposure": 1.0, "likelihood": "lognormal", "se": 0.1, "weight": 1.0}, 0.0)
         ok(math.isfinite(ll_ln) and ll_ln_zero == -math.inf,
            f"PT7 lognormal scores positive prediction finitely and returns -inf on mu<=0 ({ll_ln:.2f}, {ll_ln_zero})")
+
+        # PT8 (PR 20.1): discrete count schema check rejects fractional observed counts on posterior at SPEC,
+        # while float-serialized near-integers within 1e-6 score cleanly in _row_ll_exact.
+        ll_near_int = _row_ll_exact(
+            {"observed": 100.0 + 1e-9, "exposure": 1000.0, "likelihood": "negbin", "dispersion": 5.0, "weight": 1.0},
+            0.1,
+        )
+        with open(os.path.join(td, "targets_frac.csv"), "w", encoding="utf-8") as f:
+            f.write("unit,start,stop,package,outcome,age_group,likelihood,observed,exposure,se,n,weight\n")
+            f.write("u1,2020,2021,none,events_a,all,negbin,86457.064,100000,,,1.0\n")
+        raw_frac = dict(raw_p)
+        raw_frac["calibration"] = dict(raw_p["calibration"], targets=dict(raw_p["calibration"]["targets"], csv="targets_frac.csv"))
+        sp_frac = SCH.Spec(raw_frac, td, os.path.join(td, "decision_spec.yaml"))
+        sp_frac._engine = eng
+        errs_frac = SCH._validate_panel_table(
+            sp_frac, eng.describe(), raw_frac["calibration"], raw_frac["calibration"]["targets"],
+            "targets_frac.csv", "calibration.targets", set(sp_frac.unit_ids()), sp_frac.packages(),
+        )
+        ok(
+            math.isfinite(ll_near_int)
+            and any("integer observed counts" in e and "86457.064" in e for e in errs_frac),
+            f"PT8 schema rejects fractional posterior counts at SPEC while _row_ll_exact tolerates 1e-9 float jitter ({ll_near_int:.2f}, {errs_frac})",
+        )
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")

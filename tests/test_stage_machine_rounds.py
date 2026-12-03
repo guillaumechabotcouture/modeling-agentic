@@ -755,10 +755,33 @@ def _self_test_writeup_rounds(ok, td: str, toolkit, new_run) -> None:
            f"HB2-6 the accepted dependence names its reference plan, the price case, every unit, an unsettled solve, "
            f"who accepted it, and never shows a changed or unbound record as accepted ({txt!r}, {txt_l!r}, {st6})")
 
+    def preserve_prior_rendered_report():
+        # WR11 (PR 20.1): if round-1 WRITE rendered report.md and a post-write revision WRITE fails
+        # (or runs out of budget), h_WRITE restores the verified prior manuscript.md and preserves report.md
+        # under completed_scope_declared instead of downgrading to completed_no_report.
+        import shutil
+        src = os.path.join(td, "wr_writeup_rev")
+        d = os.path.join(td, "wr11_preserve_report")
+        shutil.copytree(src, d)
+        orig_ms = open(os.path.join(d, "manuscript.md"), "rb").read()
+        T_fail = StubTasks({"fail": {"write": "transient sdk timeout"}})
+        st = load_state(d)
+        st.state, st.round, st.post_write, st.round_pending, st.write_mode = "WRITE", 2, False, False, "accepted"
+        st.status, st.forced_status = None, None
+        save_state(d, st)
+        s = mk(d, T_fail, st).run()
+        ok(
+            s == "completed_scope_declared"
+            and os.path.isfile(os.path.join(d, "report.md"))
+            and open(os.path.join(d, "manuscript.md"), "rb").read() == orig_ms
+            and "completed_no_report" != s,
+            f"WR11 failed post-write revision preserves verified prior rendered report instead of completed_no_report (status={s})",
+        )
+
     for name, fn in (("HB2-5-6", hb2_request_and_report), ("HB2-7", hb2_fp_and_stale), ("WR1-WR3", writeup_rereview), ("WR1b", writeup_rereview_not_accepted),
                      ("WR4-WR6", owner_held_run),
                      ("WR7", medium_rule_unit), ("WR8", zero_tasks_prewrite), ("WR9", pending_post_write),
-                     ("WR10", answer_binds_current_text)):
+                     ("WR10", answer_binds_current_text), ("WR11", preserve_prior_rendered_report)):
         case(name, fn)
 
 
