@@ -232,16 +232,28 @@ def _check_artifact_delivery(
             os.path.isfile(os.path.join(run_dir, "analysis", "point.yaml"))
             or os.path.isfile(os.path.join(run_dir, "analysis", "cost_effectiveness.yaml"))
         )
+        req_hids = []
+        for r in refs:
+            m = re.search(r"reporting_horizons\[id=([^\]]+)\]", str(r))
+            if m and m.group(1).strip():
+                req_hids.append(m.group(1).strip())
+        if req_hids:
+            hmap = cea_data.get("horizons") if isinstance(cea_data, Mapping) else None
+            if isinstance(hmap, Mapping) and all(hid in hmap for hid in req_hids):
+                cids = _match_claims(claim_ids, [rf"^cea\.horizon\.{re.escape(hid)}\." for hid in req_hids])
+                return True, cids, f"reporting horizon(s) {req_hids} evaluated in cost_effectiveness.yaml"
+            return False, [], f"reporting horizon(s) {req_hids} missing from cost_effectiveness.yaml"
         if has_manifest and has_out:
-            cids = _match_claims(claim_ids, [r"^cea\.headline\.", r"^headline\.", r"^plan\."])
+            cids = _match_claims(claim_ids, [r"^cea\.headline\.", r"^cea\.horizon\.", r"^headline\.", r"^plan\."])
             return True, cids, "horizon evaluated in completed analysis"
         return False, [], "analysis manifest or headline output missing"
 
     if kind == "budget_impact":
         bi = first_p.get("budget_impact") if isinstance(first_p, Mapping) else None
-        if isinstance(bi, Mapping) and (bi.get("by_strategy") or bi.get("annual_by_payer")):
-            cids = _match_claims(claim_ids, [r"^cea\.[^.]+\.(?:bi|budget_impact)\."])
-            return True, cids, "budget_impact computed in cost_effectiveness.yaml"
+        be = cea_data.get("budget_envelopes") if isinstance(cea_data, Mapping) else None
+        if (isinstance(bi, Mapping) and (bi.get("by_strategy") or bi.get("annual_by_payer"))) or isinstance(be, Mapping):
+            cids = _match_claims(claim_ids, [r"^cea\.[^.]+\.(?:bi|budget_impact)\.", r"^cea\.envelope\."])
+            return True, cids, "budget_impact/budget_envelopes computed in cost_effectiveness.yaml"
         return False, [], "budget_impact block missing from cost_effectiveness.yaml"
 
     def _named_price_ids() -> list[str]:

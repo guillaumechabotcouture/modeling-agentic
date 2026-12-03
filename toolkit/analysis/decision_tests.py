@@ -1067,12 +1067,16 @@ def _run_one(A, dt, z0, ben0, cost0, plan, uq_data, out0=None) -> dict:
                 extra[v] = {"calibration_clamped_units": sum(bool(x[1]) for x in cz.values())}   # Codex r1 P1-3
             elif A.method == "posterior" and (p in (A.lik or {}).get("params", []) or p.startswith("z:")
                                               or p in (A.lik or {}).get("nuisance", [])):
-                from toolkit.analysis import mode_start as MS
+                from toolkit.analysis import factorized_calibration as FC, mode_start as MS
                 if p.startswith("z:"):     # a unit attribute at each end of its range, the calibration redone
-                    fit = MS.fit_posterior_panel(A.spec, A.model, fixed_z={p[2:]: float(v)}, sample_it=False)
+                    fz_kw = {p[2:]: float(v)}
+                    _fit_fn = FC.fit_posterior_panel if FC.applies(A.spec, A.model, fixed_z=fz_kw) else MS.fit_posterior_panel
+                    fit = _fit_fn(A.spec, A.model, fixed_z=fz_kw, sample_it=False)
                     zs = dict(fit["z"], **{p[2:]: float(v)})
                 else:                      # an engine parameter, or a source's bias parameter (never an engine input)
-                    fit = MS.fit_posterior_panel(A.spec, A.model, fixed_params={p: float(v)}, sample_it=False)
+                    fp_kw = {p: float(v)}
+                    _fit_fn = FC.fit_posterior_panel if FC.applies(A.spec, A.model, fixed_params=fp_kw) else MS.fit_posterior_panel
+                    fit = _fit_fn(A.spec, A.model, fixed_params=fp_kw, sample_it=False)
                     zs = dict(fit["z"])
                 zs = {i: zs.get(i, fit["fixed_z"].get(i)) for i in A.ids}
                 theta = dict({k: x for k, x in A.theta0.items() if k != p or k in fit["theta"]}, **fit["theta"])

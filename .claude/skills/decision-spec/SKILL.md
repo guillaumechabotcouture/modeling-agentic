@@ -84,13 +84,40 @@ draft with `python3 toolkit/spec/schema.py <run_dir>/decision_spec.yaml` until i
 7. **Comparator.** The package that represents what happens without the plan, and the
    text that says so.
 8. **Calibration.** `emulator_inversion` (an attribute per unit to a target column, for a
-   slow engine), `likelihood` (calibrated engine parameters and a per-unit attribute fitted
-   to a panel of observed counts by unit, period and package), or `none`. Only parameters
-   the engine card marks `calibrated` may be fitted per run. Declare the target's frame:
-   `calibration.target_frame: {band, source}` (for a panel, `calibration.targets.frame`), the
-   population band the target measures. When that band differs from the engine output it is
-   compared with, declare `mapping: {to: <output>, method, source}`; otherwise the target is
-   refused (`target_frame_unmapped`). No source is the truth (v2d §3.4).
+   slow engine), `likelihood` or `posterior` (calibrated global `calibration.parameters`,
+   optionally paired with a per-unit `calibration.attribute` + `range` + `scale`, fitted to a
+   panel of empirical targets by unit, period, and package), or `none` (only when no empirical
+   targets exist). Only parameters the engine card marks `calibrated` may be fitted per run.
+   - **Global-only vs per-unit calibration:** `calibration.attribute` and `calibration.range` are
+     optional for `likelihood` and `posterior`. Omit them to fit shared global
+     `calibration.parameters` only (and avoid saturated `n_params >= n_train_rows` fits when
+     units have only 1–2 observations). Whenever `attribute` is set, ALWAYS set `scale: linear`
+     (native units) or `scale: log` (`range` in `log(attribute)` units) explicitly.
+   - **Multi-outcome × multi-age-band × multi-likelihood panels:** A single `calibration.targets.csv`
+     (and matching `holdout_csv`) can jointly anchor multiple empirical streams, age bands, and
+     observation models without splitting runs. Required columns: `unit`, `start`, `package`,
+     `observed` (plus `stop` when window length is not 1). Optional columns (all verified by
+     `schema.py` and deduplicated per `(unit, package, t0, t1)` evaluation):
+     - `outcome`: any engine `per_capita` output or `windows.<window>.<metric>` (defaults to
+       `calibration.targets.outcome` or `objective.outcome`).
+     - `age_group`: `all`, a single engine age group, or semicolon-joined groups (`g1;g2`,
+       population-weighted from the units table).
+     - `likelihood`: `poisson`, `negbin`, `binomial`, `betabinomial`, `normal`, or `lognormal`
+       (defaults to `calibration.observation.model` or `poisson`). For mixed-likelihood panels
+       under `posterior`, set `calibration.observation.model: mixed` (or `per_row`), with
+       optional `dispersion` for `negbin`/`betabinomial`.
+     - `exposure`: person-years for count models (`poisson`/`negbin`) or trial denominator `n`
+       for proportion models (`binomial`/`betabinomial`; optional for `normal`/`lognormal`).
+     - `se`: observation standard error (required for `normal`/`lognormal` rows when not
+       derived from `exposure`) and `weight`: positive stream weight (default `1.0`).
+   - Prefer `calibration.method: posterior` with sourced `calibration.priors` for coupled
+     parameters, multi-stream panels, or sparse counts, and ALWAYS split an out-of-sample
+     `calibration.targets.holdout_csv` when temporal or spatial splits exist.
+   - Declare the target's frame: `calibration.target_frame: {band, source}` (for a panel,
+     `calibration.targets.frame`), the population band the target measures. When that band
+     differs from the engine output it is compared with, declare `mapping: {to: <output>,
+     method, source}`; otherwise the target is refused (`target_frame_unmapped`). No source is
+     the truth (v2d §3.4).
 9. **Uncertainty: declare the sources up front.** Every kind in
    `schema.UNCERTAINTY_KINDS` is either a source or excluded with a reason. The report's
    interval label is rendered from this list ("95% UI over calibration; not covered: unit
@@ -283,6 +310,62 @@ with nothing to allocate. Write `deliverable.kind: estimates`. The sections are 
 - **What the data do and do not determine** is computed, not written. Each undetermined parameter gets an automatic
   test at both ends of its declared range, and each output is classed `determined_by_data` or
   `set_by_declared_ranges`.
+
+## Cost-effectiveness, fiscal horizons, 2D price surfaces, and budget envelopes
+
+Whenever the question asks for cost-effectiveness, ICERs, net monetary benefit (NMB), WTP
+thresholds, DALYs/QALYs, budget impact, threshold prices, or fixed-budget strategy comparisons,
+declare a complete `cost_effectiveness` section (full schema in `toolkit/spec/cea.py`). Use
+`deliverable.kind: cost_effectiveness` for standalone strategy evaluation (no allocation ILP),
+or keep `deliverable.kind: package_per_unit` to attach CEA as an add-on to unit allocation.
+
+- **Core accounting.** Declare `strategies` (include standalone single-component arms alongside
+  combined arms when contrasting mechanisms), `reference` (funded status quo), `perspectives`
+  (`health_system`, `societal`, ...), `time_horizon: {start, stop, deaths: window | lifetime}`,
+  `payers` (mapping every cost item to its payer), `discounting: {costs: {rate}, health: {rate},
+  base_year, timing: uniform_accrual | start_of_year}`, `health_measure: {kind: dalys | qalys,
+  events: {<outcome>: {yld?: {...}, death?: true, yll_age_years?: ...}}}`, `consequence_costs`
+  (averted medical/treatment cost offsets wired to engine outcomes), `thresholds: [{id,
+  usd_per_unit, source}]`, and optional `budget_impact: {horizon_years, payers, ...}`. Mark
+  `death: true` on mortality events so YLLs are never silently zero, keep background/backup care
+  symmetric across arms, and match prices to the decision-maker's payer tier.
+- **Multi-horizon reporting (`cost_effectiveness.reporting_horizons`).** When the question asks
+  for both a short-term fiscal horizon and a longer epidemiological/lifetime horizon (e.g., 5–10
+  years alongside 25 years or lifetime), declare `reporting_horizons: [{id, start, stop,
+  deaths?: window | lifetime, discounting?: {...}, budget_impact?: {...}}]` (up to 6 secondary
+  horizons). The harness evaluates each horizon's full discounted costs, health, frontier/ICERs,
+  NMB choices, and fiscal budget impact, emits `cea.horizon.<id>.*` claims, renders multi-horizon
+  tables in `results.md`, and verifies `spec_ref: cost_effectiveness.reporting_horizons[id=<id>]`
+  in `deliverables.yaml`.
+- **1-way threshold prices and automatic 2D price surfaces (`prices`, `price_surfaces`).**
+  Declare uncertain or negotiated product prices in `prices: [{id, cost_item, role, range:
+  [lo, hi], grid: [...], target_strategy?: ...}]`. Whenever two or more prices are declared and
+  `price_surfaces` is omitted, the harness automatically computes the 2D bivariate NMB-optimal
+  surface for the first pair (plus `analysis/cea_price_surfaces.csv` and `figures/price_surface.png`
+  on true price coordinates with a base-price crosshair across WTP thresholds). Declare
+  `price_surfaces: [{id, x_price, y_price}]` explicitly to pick specific pairs or multiple surfaces.
+- **Budget-constrained standalone strategy comparison (`cost_effectiveness.budget_envelopes`).**
+  When comparing standalone strategies under fixed annual or horizon spending caps, declare:
+
+      cost_effectiveness:
+        budget_envelopes:
+          horizon_id: primary            # or any reporting_horizons id
+          basis: gross_program           # or net_health_system
+          period: annual                 # or horizon
+          envelopes:
+            - {id: cap_low, usd: 5000000}
+            - {id: cap_mid, usd: 15000000}
+          # Optional Tier 2 mechanistic uptake solver (for nonlinear / transmission engines):
+          # uptake_control:
+          #   arm_a: {parameter: uptake_a, bounds: [0.0, 1.0]}
+          #   arm_b: {parameter: uptake_b, bounds: [0.0, 1.0]}
+
+  For each envelope and strategy, the harness computes `full_scale_spend`, `fits_envelope`,
+  `budget_gap_usd`, feasible `scale`, `spend`, `delta_cost_vs_ref`, `delta_health_vs_ref`,
+  `icer_vs_ref`, `nmb_by_threshold`, `cea.envelope.*` claims, a summary table in `results.md`,
+  and `figures/budget_frontier.png`. With `uptake_control`, strategies exceeding a cap are
+  re-evaluated mechanistically via `brentq` over each strategy's `{parameter, bounds}` instead of
+  linear proportional scaling.
 
 ## Agent-built engines (`engine.build`)
 

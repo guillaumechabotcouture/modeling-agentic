@@ -345,6 +345,7 @@ def compose_perspective_totals(
     timing_override: str | None = None,
     consequence_overrides: Mapping[str, float] | None = None,
     strategies: list[str] | None = None,
+    horizon_override: Mapping | None = None,
 ) -> dict:
     """Compose discounted total costs and health (relative to reference) per perspective and strategy (§5.1).
 
@@ -353,8 +354,9 @@ def compose_perspective_totals(
     """
     raw = spec.raw if hasattr(spec, "raw") else spec
     ce = raw["cost_effectiveness"]
-    th = ce["time_horizon"]
-    disc = ce["discounting"]
+    th = dict(ce["time_horizon"], **horizon_override) if isinstance(horizon_override, Mapping) else ce["time_horizon"]
+    h_disc = horizon_override.get("discounting") if isinstance(horizon_override, Mapping) else None
+    disc = dict(ce["discounting"], **h_disc) if isinstance(h_disc, Mapping) else ce["discounting"]
     t0, t1 = float(th["start"]), float(th["stop"])
     b_yr = float(disc["base_year"])
     d_ov = dict(discount_overrides or {})
@@ -1066,6 +1068,361 @@ def allocation_addon(A, out0: Mapping, cost0: Mapping, plan: Mapping[str, str], 
     }
 
 
+def _horizon_budget_impact(ce: Mapping, A, evs: Mapping, prog: Mapping, tot: Mapping,
+                           p: str, first_chosen: str, horizon_len: float) -> dict:
+    """Compute undiscounted per-payer and per-strategy fiscal budget impact over `horizon_len`."""
+    ref = ce["reference"]
+    payers_map = {str(k): str(v) for k, v in (ce.get("payers") or {}).items()}
+    prices_cfg = A.spec.raw["options"].get("prices") or {}
+    p_payers = ("health_system",) if p == "health_system" else tuple(CEASPEC.PAYERS)
+    ce_map = tot[p]["strategies_ce"]
+    undisc_prog_py: dict[str, dict[str, float]] = {}
+    undisc_cons_py: dict[str, dict[str, float]] = {}
+    for s_tag in ce["strategies"]:
+        pg_py = {py: 0.0 for py in CEASPEC.PAYERS}
+        for iid, raw_c in (prog.get(s_tag) or {}).items():
+            pg_py[payers_map.get(iid, "health_system")] += float(raw_c)
+        cs_py = {py: 0.0 for py in CEASPEC.PAYERS}
+        for cc in (ce.get("consequence_costs") or []):
+            n_ev = sum(float(v) for v in (evs[s_tag].get(str(cc["outcome"])) or {}).values())
+            u_val = float(cc["value"]) * acosts._factor(cc, prices_cfg)
+            cs_py[str(cc["payer"])] += n_ev * u_val
+        undisc_prog_py[s_tag] = pg_py
+        undisc_cons_py[s_tag] = cs_py
+    bi_by_payer = {
+        py: ((undisc_prog_py[first_chosen][py] + undisc_cons_py[first_chosen][py])
+             - (undisc_prog_py[ref][py] + undisc_cons_py[ref][py])) / horizon_len
+        for py in CEASPEC.PAYERS
+    }
+    ref_prog_p = sum(undisc_prog_py[ref][py] for py in p_payers)
+    ref_cons_p = sum(undisc_cons_py[ref][py] for py in p_payers)
+    bi_by_strategy: dict[str, dict] = {}
+    for s_tag in ce["strategies"]:
+        gross_tot = sum(undisc_prog_py[s_tag][py] for py in p_payers)
+        cons_tot = sum(undisc_cons_py[s_tag][py] for py in p_payers)
+        gross_d = gross_tot - ref_prog_p
+        cons_d = cons_tot - ref_cons_p
+        net_tot = gross_d + cons_d
+        tot_by_py = {
+            py: float((undisc_prog_py[s_tag][py] + undisc_cons_py[s_tag][py])
+                      - (undisc_prog_py[ref][py] + undisc_cons_py[ref][py]))
+            for py in CEASPEC.PAYERS
+        }
+        bi_by_strategy[s_tag] = {
+            "gross_program_total": float(gross_tot),
+            "gross_program_annual": float(gross_tot / horizon_len),
+            "consequence_total": float(cons_tot),
+            "consequence_annual": float(cons_tot / horizon_len),
+            "gross_delta_vs_ref": float(gross_d),
+            "consequence_delta_vs_ref": float(cons_d),
+            "net_total_vs_ref": float(net_tot),
+            "net_annual_vs_ref": float(net_tot / horizon_len),
+            "discounted_net_total_vs_ref": float(ce_map[s_tag][0] - ce_map[ref][0]),
+            "total_by_payer": tot_by_py,
+            "annual_by_payer": {py: float(v / horizon_len) for py, v in tot_by_py.items()},
+        }
+    return {
+        "chosen": first_chosen,
+        "reference": ref,
+        "horizon_years": float(horizon_len),
+        "annual_by_payer": bi_by_payer,
+        "by_strategy": bi_by_strategy,
+    }
+
+
+def _evaluate_window_out(A, out0: Mapping, primary_win: tuple[float, float], target_win: tuple[float, float]) -> Mapping:
+    """Return `out0` directly when `(start, stop)` matches the primary horizon; otherwise evaluate `A.model` on
+    the requested `(start, stop)` window (DirectModel)."""
+    if abs(target_win[0] - primary_win[0]) <= 1e-9 and abs(target_win[1] - primary_win[1]) <= 1e-9:
+        return out0
+    if not hasattr(A.model, "horizon") or not callable(getattr(A.model, "predict", None)):
+        return out0
+    from toolkit.engines.contract import Horizon as _Hz
+    z0 = {i: v[0] for i, v in A.calibrate(A.theta0).items()}
+    orig_hz = A.model.horizon
+    A.model.horizon = _Hz(orig_hz.start, orig_hz.stop, (float(target_win[0]), float(target_win[1])),
+                          dict(orig_hz.windows or {}))
+    try:
+        return A.model.predict(z0, A.theta0, A.ids)
+    finally:
+        A.model.horizon = orig_hz
+
+
+def _run_reporting_horizons(A, out0: Mapping, evs0: Mapping, prog0: Mapping, units: list[dict],
+                            life_table: list[tuple[float, float]] | None) -> tuple[dict, dict]:
+    """Evaluate optional `cost_effectiveness.reporting_horizons` side-by-side with the primary horizon."""
+    ce = A.spec.raw["cost_effectiveness"]
+    rh_list = ce.get("reporting_horizons") or []
+    if not rh_list:
+        return {}, {}
+    ref = ce["reference"]
+    th_prim = ce["time_horizon"]
+    prim_win = (float(th_prim["start"]), float(th_prim["stop"]))
+    perspectives = list(ce["perspectives"])
+    thresholds = list(ce["thresholds"])
+    item_comp = {str(it["id"]): str(it["component"]) for it in (A.spec.raw["options"].get("cost_items") or []) if isinstance(it, Mapping)}
+    win_cache: dict[tuple[float, float], tuple[Mapping, dict, dict]] = {prim_win: (out0, dict(evs0), dict(prog0))}
+    horizons_out: dict[str, dict] = {}
+    ctx_by_hid: dict[str, dict] = {}
+    for rh in rh_list:
+        hid = str(rh["id"])
+        h_win = (float(rh["start"]), float(rh["stop"]))
+        h_len = max(h_win[1] - h_win[0], 1e-12)
+        if h_win not in win_cache:
+            out_h = _evaluate_window_out(A, out0, prim_win, h_win)
+            evs_h, prog_h = extract_events_and_prog_costs(A, out_h)
+            win_cache[h_win] = (out_h, evs_h, prog_h)
+        out_h, evs_h, prog_h = win_cache[h_win]
+        tot_h = compose_perspective_totals(A.spec, units, evs_h, prog_h, life_table=life_table, horizon_override=rh)
+        inc_prices = bool(rh.get("include_prices", True))
+        p_map: dict[str, dict] = {}
+        for p in perspectives:
+            ce_map = tot_h[p]["strategies_ce"]
+            inc = incremental_analysis(ce_map, ref, ref_health_loss=tot_h[p]["ref_health_loss"])
+            strat_rows = {s: _strategy_record_with_status(r, s == ref) for s, r in inc["strategies"].items()}
+            th_rec = {}
+            for t in thresholds:
+                tid = str(t["id"])
+                lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                ch = nmb_choice(ce_map, lam, reference=ref, frontier=inc["frontier"])
+                th_rec[tid] = {"lambda": lam, "chosen": ch["chosen"], "nmb": ch["nmb"], "tie": ch["tie"]}
+            first_ch = th_rec[str(thresholds[0]["id"])]["chosen"]
+            bi_h = _horizon_budget_impact(ce, A, evs_h, prog_h, tot_h, p, first_ch, h_len)
+            prices_h: dict[str, dict] = {}
+            if inc_prices:
+                for pr in (ce.get("prices") or []):
+                    pid = str(pr["id"])
+                    iid = str(pr["cost_item"])
+                    p_lo, p_hi = float(pr["range"][0]), float(pr["range"][1])
+                    p_grid = [float(v) for v in pr["grid"]]
+                    comp_name = item_comp.get(iid)
+                    target_s = str(pr["strategy"]) if pr.get("strategy") else next(
+                        (s for s in ce["strategies"] if comp_name in (A.pk.get(s) or ())),
+                        next(s for s in ce["strategies"] if s != ref),
+                    )
+                    def _eval_h(val: float, _iid: str = iid, _p: str = p, _out=out_h, _evs=evs_h, _rh=rh):
+                        _, pg = extract_events_and_prog_costs(A, _out, cost_overrides={_iid: float(val)})
+                        return compose_perspective_totals(A.spec, units, _evs, pg, life_table=life_table, horizon_override=_rh)[_p]["strategies_ce"]
+                    thr_vs_ref_h: dict[str, dict] = {}
+                    for t in thresholds:
+                        tid = str(t["id"])
+                        t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                        thr_vs_ref_h[tid] = threshold_price(
+                            lambda v, _e=_eval_h, _ts=target_s, _r=ref: {k: _e(v)[k] for k in (_r, _ts)},
+                            target_s, t_lam, p_lo, p_hi, p_grid,
+                        )
+                    cs_vs_ref_h = threshold_price(
+                        lambda v, _e=_eval_h, _ts=target_s, _r=ref: {k: _e(v)[k] for k in (_r, _ts)},
+                        target_s, 0.0, p_lo, p_hi, p_grid,
+                    )
+                    prices_h[pid] = {
+                        "cost_item": iid,
+                        "strategy": target_s,
+                        "threshold_vs_ref": thr_vs_ref_h,
+                        "cost_saving_vs_ref": cs_vs_ref_h,
+                    }
+            p_map[p] = {
+                "strategies": strat_rows,
+                "frontier": inc["frontier"],
+                "thresholds": th_rec,
+                "budget_impact": bi_h,
+                **({"prices": prices_h} if prices_h else {}),
+            }
+        horizons_out[hid] = {
+            "id": hid,
+            "start": h_win[0],
+            "stop": h_win[1],
+            "horizon_years": float(h_len),
+            "deaths": str(rh["deaths"]),
+            "perspectives": p_map,
+        }
+        ctx_by_hid[hid] = {"out": out_h, "evs": evs_h, "prog": prog_h, "tot": tot_h, "win": h_win, "len": h_len, "override": rh}
+    return horizons_out, ctx_by_hid
+
+
+def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0: Mapping,
+                          persp_out: Mapping, horizons_out: Mapping, ctx_by_hid: Mapping,
+                          units: list[dict], life_table: list[tuple[float, float]] | None) -> dict | None:
+    """Evaluate standalone `cost_effectiveness.budget_envelopes` (Tier 1 fiscal feasibility + linear scaling;
+    Tier 2 mechanistic `brentq` uptake scaling when `uptake_control` is declared)."""
+    ce = A.spec.raw["cost_effectiveness"]
+    be_cfg = ce.get("budget_envelopes")
+    if not isinstance(be_cfg, Mapping) or not (be_cfg.get("envelopes") or []):
+        return None
+    from scipy.optimize import brentq
+    from toolkit.engines.contract import Horizon as _Hz
+
+    basis = str(be_cfg.get("basis") or "gross_program")
+    period = str(be_cfg.get("period") or "annual")
+    hid = str(be_cfg.get("horizon_id") or "primary")
+    ref = ce["reference"]
+    first_p = ce["perspectives"][0]
+    thresholds = list(ce["thresholds"])
+    uc_map = be_cfg.get("uptake_control") if isinstance(be_cfg.get("uptake_control"), Mapping) else {}
+
+    if hid != "primary" and hid in ctx_by_hid:
+        ctx = ctx_by_hid[hid]
+        out_u0, evs_u0, prog_u0, tot_u0 = ctx["out"], ctx["evs"], ctx["prog"], ctx["tot"]
+        h_win, h_len, h_ov = ctx["win"], ctx["len"], ctx["override"]
+        bi_by_s = horizons_out[hid]["perspectives"][first_p]["budget_impact"]["by_strategy"]
+    else:
+        th_prim = ce["time_horizon"]
+        out_u0, evs_u0, prog_u0, tot_u0 = out0, evs0, prog0, tot0
+        h_win = (float(th_prim["start"]), float(th_prim["stop"]))
+        h_len = max(h_win[1] - h_win[0], 1e-12)
+        h_ov = None
+        bi_by_s = persp_out[first_p]["budget_impact"]["by_strategy"]
+
+    def _extract_spend(bi_s_row: Mapping) -> float:
+        if basis == "net_health_system":
+            return float(bi_s_row["net_annual_vs_ref"] if period == "annual" else bi_s_row["net_total_vs_ref"])
+        return float(bi_s_row["gross_program_annual"] if period == "annual" else bi_s_row["gross_program_total"])
+
+    z0 = {i: v[0] for i, v in A.calibrate(A.theta0).items()} if uc_map else {}
+    ce_base = tot_u0[first_p]["strategies_ce"]
+    ref_c0, ref_h0 = ce_base[ref]
+    non_ref = [s for s in ce["strategies"] if s != ref]
+
+    def _eval_mech_strategy(s_name: str, param_name: str, u_val: float) -> tuple[float, float, float]:
+        """Return `(spend, delta_cost_vs_ref, delta_health_vs_ref)` for strategy `s_name` at uptake `u_val`."""
+        orig_hz = getattr(A.model, "horizon", None)
+        orig_pkgs = getattr(A.model, "packages", None)
+        try:
+            if orig_hz is not None:
+                A.model.horizon = _Hz(orig_hz.start, orig_hz.stop, h_win, dict(orig_hz.windows or {}))
+            if isinstance(orig_pkgs, list):
+                A.model.packages = [s_name]
+            out_s = A.model.predict(z0, dict(A.theta0, **{param_name: float(u_val)}), A.ids)
+        finally:
+            if orig_hz is not None:
+                A.model.horizon = orig_hz
+            if orig_pkgs is not None:
+                A.model.packages = orig_pkgs
+        merged = {
+            uid: {
+                k: dict(out_u0[uid][k], **{s_name: out_s[uid][k][s_name]})
+                for k in ("y", "y_group", "cost")
+                if k in out_u0[uid] and k in out_s[uid]
+            }
+            for uid in A.ids
+        }
+        evs_m, prog_m = extract_events_and_prog_costs(A, merged)
+        tot_m = compose_perspective_totals(A.spec, units, evs_m, prog_m, life_table=life_table, horizon_override=h_ov)
+        bi_m = _horizon_budget_impact(ce, A, evs_m, prog_m, tot_m, first_p, s_name, h_len)["by_strategy"][s_name]
+        c_m, h_m = tot_m[first_p]["strategies_ce"][s_name]
+        return _extract_spend(bi_m), float(c_m - ref_c0), float(h_m - ref_h0)
+
+    env_results: dict[str, dict] = {}
+    for env in be_cfg["envelopes"]:
+        eid = str(env["id"])
+        cap_usd = float(env["usd"])
+        strat_res: dict[str, dict] = {}
+        for s_name in non_ref:
+            full_spend = _extract_spend(bi_by_s[s_name])
+            dc_full = float(ce_base[s_name][0] - ref_c0)
+            dh_full = float(ce_base[s_name][1] - ref_h0)
+            fits = full_spend <= cap_usd + 1e-9
+            gap = float(full_spend - cap_usd)
+            if fits:
+                scale = 1.0
+                spend_eff, dc_eff, dh_eff = full_spend, dc_full, dh_full
+                mode = "full_scale_fits"
+            elif s_name in uc_map and hasattr(A.model, "predict"):
+                uc_s = uc_map[s_name]
+                pm = str(uc_s["parameter"])
+                lo, hi = float(uc_s["bounds"][0]), float(uc_s["bounds"][1])
+                sp_lo, dc_lo, dh_lo = _eval_mech_strategy(s_name, pm, lo)
+                sp_hi, dc_hi, dh_hi = _eval_mech_strategy(s_name, pm, hi)
+                if sp_hi <= cap_usd + 1e-9:
+                    scale, spend_eff, dc_eff, dh_eff, mode = hi, sp_hi, dc_hi, dh_hi, "mechanistic_fits_at_hi"
+                elif sp_lo >= cap_usd - 1e-9:
+                    scale, spend_eff, dc_eff, dh_eff, mode = lo, sp_lo, dc_lo, dh_lo, "mechanistic_above_cap_at_lo"
+                else:
+                    try:
+                        u_star = float(brentq(lambda u_: _eval_mech_strategy(s_name, pm, u_)[0] - cap_usd, lo, hi, xtol=1e-4, maxiter=24))
+                        spend_eff, dc_eff, dh_eff = _eval_mech_strategy(s_name, pm, u_star)
+                        scale, mode = u_star, "mechanistic_brentq"
+                    except ValueError:
+                        scale = max(0.0, min(1.0, cap_usd / max(full_spend, 1e-12)))
+                        spend_eff, dc_eff, dh_eff = scale * full_spend, scale * dc_full, scale * dh_full
+                        mode = "linear_proportional"
+            else:
+                scale = max(0.0, min(1.0, cap_usd / max(full_spend, 1e-12))) if full_spend > 0.0 else 1.0
+                spend_eff, dc_eff, dh_eff = scale * full_spend, scale * dc_full, scale * dh_full
+                mode = "linear_proportional"
+            icer_eff = (dc_eff / dh_eff) if dh_eff > 1e-12 else None
+            nmb_by_t = {
+                str(t["id"]): float((t["lambda"] if "lambda" in t else t["usd_per_unit"]) * dh_eff - dc_eff)
+                for t in thresholds
+            }
+            strat_res[s_name] = {
+                "full_scale_spend": float(full_spend),
+                "fits_envelope": bool(fits),
+                "budget_gap_usd": float(gap),
+                "scaling_mode": mode,
+                "scale": float(scale),
+                "spend": float(spend_eff),
+                "delta_cost_vs_ref": float(dc_eff),
+                "delta_health_vs_ref": float(dh_eff),
+                "icer_vs_ref": float(icer_eff) if icer_eff is not None else None,
+                "nmb_by_threshold": nmb_by_t,
+            }
+        # Rank strategies at equal budget B (only those with spend <= cap + 1% or best available)
+        feasible = [s for s in non_ref if strat_res[s]["spend"] <= cap_usd * 1.01 + 1e-6]
+        best_h = max(feasible, key=lambda s: strat_res[s]["delta_health_vs_ref"]) if feasible else ref
+        best_by_t = {}
+        for t in thresholds:
+            tid = str(t["id"])
+            cand = [(ref, 0.0)] + [(s, strat_res[s]["nmb_by_threshold"][tid]) for s in feasible]
+            best_by_t[tid] = max(cand, key=lambda kv: kv[1])[0]
+        env_results[eid] = {
+            "id": eid,
+            "usd": cap_usd,
+            **({"source": str(env["source"])} if env.get("source") else {}),
+            "best_strategy": best_h,
+            "best_by_threshold": best_by_t,
+            "strategies": strat_res,
+        }
+    return {
+        "basis": basis,
+        "period": period,
+        "perspective": first_p,
+        "horizon_id": hid,
+        "horizon_years": float(h_len),
+        "envelopes": env_results,
+    }
+
+
+def write_price_surfaces_csv(run_dir: str, cea_res: Mapping, S=None) -> str | None:
+    """Write tidy `analysis/cea_price_surfaces.csv` whenever 2D price surfaces were evaluated (standalone or add-on)."""
+    surf_csv_rows: list[list] = []
+    for p_name, pdoc in (cea_res.get("perspectives") or {}).items():
+        for sid, sdoc in (pdoc.get("price_surfaces") or {}).items():
+            xg, yg = sdoc["x_grid"], sdoc["y_grid"]
+            for tid, td in (sdoc.get("thresholds") or {}).items():
+                for iy, py_val in enumerate(yg):
+                    for ix, px_val in enumerate(xg):
+                        surf_csv_rows.append([
+                            sid, p_name, tid, sdoc["x_price"], px_val, sdoc["y_price"], py_val,
+                            td["chosen_grid"][iy][ix], td["margin_grid"][iy][ix],
+                        ])
+    if not surf_csv_rows:
+        return None
+    import csv as _csv, io as _io
+    from toolkit.analysis.artifacts import _safe_io
+    buf = _io.StringIO()
+    w = _csv.writer(buf)
+    w.writerow(["surface_id", "perspective", "threshold_id", "x_price_id", "x_price",
+                "y_price_id", "y_price", "chosen", "margin_nmb"])
+    w.writerows(surf_csv_rows)
+    rel = "analysis/cea_price_surfaces.csv"
+    _safe_io().write_nofollow(run_dir, rel, buf.getvalue().encode("utf-8"), atomic=True)
+    full = os.path.join(run_dir, "analysis", "cea_price_surfaces.csv")
+    if S is not None:
+        S.deliverable(full, PRODUCER, "cea_price_surfaces")
+    return full
+
+
 def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None, *,
             plan: Mapping[str, str] | None = None, uq_level: float = 0.95) -> dict:
     """Compute the full `analysis/cost_effectiveness.yaml` payload (§7) from the point evaluation and UQ collector."""
@@ -1079,7 +1436,11 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
     pop = _population_total(A)
 
     life_table = collector.life_table if collector is not None else None
-    if life_table is None and th.get("deaths") == "lifetime" and any(
+    any_lifetime = th.get("deaths") == "lifetime" or any(
+        isinstance(rh, Mapping) and rh.get("deaths") == "lifetime"
+        for rh in (ce.get("reporting_horizons") or [])
+    )
+    if life_table is None and any_lifetime and any(
         isinstance(cfg, Mapping) and cfg.get("death") is True for cfg in (hm.get("events") or {}).values()
     ):
         life_table, errs = CEASPEC.load_life_table(A.spec)
@@ -1267,10 +1628,15 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 **({"pairwise_thresholds": pair_thr} if pair_thr else {}),
             }
 
-        # Evaluated 2D bivariate price surfaces (cost_effectiveness.price_surfaces)
+        # Evaluated 2D bivariate price surfaces (explicit or auto-synthesized when >=2 prices declared)
         price_by_id = {str(pr["id"]): pr for pr in (ce.get("prices") or []) if isinstance(pr, Mapping) and pr.get("id")}
+        item_val_map = {
+            str(it["id"]): float(it["value"])
+            for it in (A.spec.raw["options"].get("cost_items") or [])
+            if isinstance(it, Mapping) and it.get("id") and it.get("value") is not None
+        }
         surfaces_out: dict[str, dict] = {}
-        for ps in (ce.get("price_surfaces") or []):
+        for ps in CEASPEC.effective_price_surfaces(ce):
             sid = str(ps["id"])
             ps_persps = ps.get("perspectives")
             if isinstance(ps_persps, list) and p not in ps_persps:
@@ -1359,8 +1725,11 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                 "y_price": str(ps["y_price"]),
                 "x_cost_item": ix_item,
                 "y_cost_item": iy_item,
+                "x_base_price": item_val_map.get(ix_item),
+                "y_base_price": item_val_map.get(iy_item),
                 "x_grid": x_grid,
                 "y_grid": y_grid,
+                "auto": bool(ps.get("auto", False)),
                 "thresholds": surf_by_t,
             }
 
@@ -1570,6 +1939,10 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         "by_strategy": ot_by_strat,
         **({"by_group": ot_by_group} if ot_by_group else {}),
     }
+    horizons_out, ctx_by_hid = _run_reporting_horizons(A, out0, evs0, prog0, units, life_table)
+    budget_env_out = _run_budget_envelopes(
+        A, out0, evs0, prog0, tot0, persp_out, horizons_out, ctx_by_hid, units, life_table,
+    )
     res_doc = {
         "perspectives": persp_out,
         "perspectives_agree": agree,
@@ -1580,6 +1953,10 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
         "switching": switching,
         "outcome_tables": outcome_tables,
     }
+    if horizons_out:
+        res_doc["horizons"] = horizons_out
+    if budget_env_out is not None:
+        res_doc["budget_envelopes"] = budget_env_out
     if per_unit_sa is not None:
         res_doc["per_unit"] = per_unit_sa
     if per_unit_targeting is not None:
@@ -1766,6 +2143,52 @@ def claims(_c, art_rel: str, cea_data: dict, spec, uq_interval: dict | None = No
                 else:
                     _add(_c(f"cea.outcome.{occ}.grp.{gc}.{sc}.averted_vs_ref", "scalar", art_rel,
                             f"{bfg}.averted_vs_ref", oc))
+
+    for hid, hdoc in (cea_data.get("horizons") or {}).items():
+        hc = _cid(hid)
+        for p, pdoc in (hdoc.get("perspectives") or {}).items():
+            pc = _cid(p)
+            for s, srow in (pdoc.get("strategies") or {}).items():
+                sc = _cid(s)
+                bf_h = f"data.horizons.{hid}.perspectives.{p}.strategies.{s}"
+                _add(_c(f"cea.horizon.{hc}.{pc}.{sc}.cost", "currency", art_rel, f"{bf_h}.cost", cur_unit))
+                _add(_c(f"cea.horizon.{hc}.{pc}.{sc}.health", "scalar", art_rel, f"{bf_h}.health", h_unit))
+                if srow.get("status") == "icer" and srow.get("icer") is not None:
+                    _add(_c(f"cea.horizon.{hc}.{pc}.{sc}.icer", "currency", art_rel, f"{bf_h}.icer", icer_unit))
+            bi_h = pdoc.get("budget_impact") or {}
+            bi_ref_h = str(bi_h.get("reference") or ce["reference"])
+            for s_bi in (bi_h.get("by_strategy") or {}):
+                if s_bi == bi_ref_h:
+                    continue
+                sc_bi = _cid(s_bi)
+                bf_bi = f"data.horizons.{hid}.perspectives.{p}.budget_impact.by_strategy.{s_bi}"
+                _add(_c(f"cea.horizon.{hc}.{pc}.budget_impact.{sc_bi}.gross_annual", "currency", art_rel, f"{bf_bi}.gross_program_annual", cur_unit))
+                _add(_c(f"cea.horizon.{hc}.{pc}.budget_impact.{sc_bi}.net_annual", "currency", art_rel, f"{bf_bi}.net_annual_vs_ref", cur_unit))
+            for pid, prdoc in (pdoc.get("prices") or {}).items():
+                prc = _cid(pid)
+                for tid, tr_v in (prdoc.get("threshold_vs_ref") or {}).items():
+                    tc = _cid(tid)
+                    if isinstance(tr_v, dict) and tr_v.get("value") is not None:
+                        _add(_c(f"cea.horizon.{hc}.{pc}.{prc}.{tc}.threshold_vs_ref", "currency", art_rel,
+                                f"data.horizons.{hid}.perspectives.{p}.prices.{pid}.threshold_vs_ref.{tid}.value", cur_unit))
+                cs_v = prdoc.get("cost_saving_vs_ref")
+                if isinstance(cs_v, dict) and cs_v.get("value") is not None:
+                    _add(_c(f"cea.horizon.{hc}.{pc}.{prc}.cost_saving_vs_ref", "currency", art_rel,
+                            f"data.horizons.{hid}.perspectives.{p}.prices.{pid}.cost_saving_vs_ref.value", cur_unit))
+
+    be_doc = cea_data.get("budget_envelopes")
+    if isinstance(be_doc, Mapping):
+        for eid, edoc in (be_doc.get("envelopes") or {}).items():
+            ec = _cid(eid)
+            _add(_c(f"cea.envelope.{ec}.best_strategy", "label", art_rel, f"data.budget_envelopes.envelopes.{eid}.best_strategy"))
+            for s_e, srow in (edoc.get("strategies") or {}).items():
+                sc_e = _cid(s_e)
+                bf_e = f"data.budget_envelopes.envelopes.{eid}.strategies.{s_e}"
+                _add(_c(f"cea.envelope.{ec}.{sc_e}.scale", "scalar", art_rel, f"{bf_e}.scale", "share"))
+                _add(_c(f"cea.envelope.{ec}.{sc_e}.spend", "currency", art_rel, f"{bf_e}.spend", cur_unit))
+                _add(_c(f"cea.envelope.{ec}.{sc_e}.delta_health", "scalar", art_rel, f"{bf_e}.delta_health_vs_ref", h_unit))
+                if srow.get("icer_vs_ref") is not None:
+                    _add(_c(f"cea.envelope.{ec}.{sc_e}.icer_vs_ref", "currency", art_rel, f"{bf_e}.icer_vs_ref", icer_unit))
 
     hl = cea_data["headline"]
     _add(_c("cea.headline.chosen", "label", art_rel, "data.headline.chosen"))
@@ -1973,6 +2396,43 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                         f"| {oc} | {g} | {s} | [CLAIM:cea.outcome.{occ}.grp.{gc}.{sc}.total] | "
                         f"[CLAIM:cea.outcome.{occ}.grp.{gc}.{sc}.averted_vs_ref] |"
                     )
+    horizons_map = cea_data.get("horizons") or {}
+    if horizons_map:
+        first_p_name = next(iter(cea_data.get("perspectives") or {}), "health_system")
+        pc0 = _cid(first_p_name)
+        L += ["", "### Multi-horizon CEA & fiscal comparison", "",
+              "| Horizon | Window | Deaths | Strategy | Gross annual spend | Net annual Δ | Status / ICER |",
+              "|---|---|---|---|---:|---:|---:|"]
+        for hid, hdoc in horizons_map.items():
+            hc = _cid(hid)
+            pdoc_h = (hdoc.get("perspectives") or {}).get(first_p_name) or {}
+            bi_h_s = (pdoc_h.get("budget_impact") or {}).get("by_strategy") or {}
+            ref_h = str((pdoc_h.get("budget_impact") or {}).get("reference") or "")
+            win_str = f"{hdoc.get('start'):g}–{hdoc.get('stop'):g}"
+            for s, srow in (pdoc_h.get("strategies") or {}).items():
+                if s == ref_h:
+                    continue
+                sc = _cid(s)
+                ga = f"[CLAIM:cea.horizon.{hc}.{pc0}.budget_impact.{sc}.gross_annual]" if s in bi_h_s else "n/a"
+                na = f"[CLAIM:cea.horizon.{hc}.{pc0}.budget_impact.{sc}.net_annual]" if s in bi_h_s else "n/a"
+                ic_str = f"[CLAIM:cea.horizon.{hc}.{pc0}.{sc}.icer]" if (srow.get("status") == "icer" and srow.get("icer") is not None) else str(srow.get("status") or "")
+                L.append(f"| `{hid}` | {win_str} | {hdoc.get('deaths')} | {s} | {ga} | {na} | {ic_str} |")
+
+    be_doc = cea_data.get("budget_envelopes")
+    if isinstance(be_doc, Mapping) and (be_doc.get("envelopes") or {}):
+        L += ["", f"### Budget-constrained strategy comparison ({be_doc.get('basis')}, {be_doc.get('period')}, horizon `{be_doc.get('horizon_id')}`)", "",
+              "| Envelope | Cap | Strategy | Mode | Scale | Spend | Δ Health | Best at cap |",
+              "|---|---:|---|---|---:|---:|---:|---|"]
+        for eid, edoc in (be_doc.get("envelopes") or {}).items():
+            ec = _cid(eid)
+            for s_e, srow in (edoc.get("strategies") or {}).items():
+                sc_e = _cid(s_e)
+                L.append(
+                    f"| `{eid}` | {float(edoc['usd']):,.0f} | {s_e} | {srow.get('scaling_mode')} | "
+                    f"[CLAIM:cea.envelope.{ec}.{sc_e}.scale] | [CLAIM:cea.envelope.{ec}.{sc_e}.spend] | "
+                    f"[CLAIM:cea.envelope.{ec}.{sc_e}.delta_health] | [CLAIM:cea.envelope.{ec}.best_strategy] |"
+                )
+
     L.append("")
     return L
 
@@ -2428,27 +2888,7 @@ def run_standalone(
     if isinstance(lt_csv, str) and lt_csv:
         cea_in.append(spec.resolve(lt_csv))
     arts["cost_effectiveness"] = S.write("cost_effectiveness", cea_res, PRODUCER, cea_in)
-    # Write tidy CSV for 2D price surfaces whenever declared
-    surf_csv_rows: list[list] = []
-    for p_name, pdoc in (cea_res.get("perspectives") or {}).items():
-        for sid, sdoc in (pdoc.get("price_surfaces") or {}).items():
-            xg, yg = sdoc["x_grid"], sdoc["y_grid"]
-            for tid, td in (sdoc.get("thresholds") or {}).items():
-                for iy, py_val in enumerate(yg):
-                    for ix, px_val in enumerate(xg):
-                        surf_csv_rows.append([
-                            sid, p_name, tid, sdoc["x_price"], px_val, sdoc["y_price"], py_val,
-                            td["chosen_grid"][iy][ix], td["margin_grid"][iy][ix],
-                        ])
-    if surf_csv_rows:
-        import csv as _csv, io as _io
-        buf = _io.StringIO()
-        w = _csv.writer(buf)
-        w.writerow(["surface_id", "perspective", "threshold_id", "x_price_id", "x_price",
-                    "y_price_id", "y_price", "chosen", "margin_nmb"])
-        w.writerows(surf_csv_rows)
-        _safe_io().write_nofollow(run_dir, "analysis/cea_price_surfaces.csv", buf.getvalue().encode("utf-8"), atomic=True)
-        S.deliverable(os.path.join(run_dir, "analysis", "cea_price_surfaces.csv"), PRODUCER, "cea_price_surfaces")
+    write_price_surfaces_csv(run_dir, cea_res, S=S)
     log(f"cost_effectiveness: perspectives={list(cea_res['perspectives'])}, headline={cea_res['headline']['chosen']}")
 
     # External burden validation (validation.burden), identical to run.py's allocation path
@@ -3230,6 +3670,48 @@ def _self_test() -> int:
                 and raised_missing,
                 f"CE22 standalone CEA departure contract parity + unrepeated CEA outcomes + fail-closed missing outcome "
                 f"(outcomes={sp22.outcomes()}, conseq={conseq_nonzero}, v_ok={v_ok22}, v_bad={v_bad22}, raised={raised_missing})",
+            )
+
+        # CE23 (PR 20): multi-horizon reporting_horizons + auto 2D price_surfaces + standalone budget_envelopes
+        with tempfile.TemporaryDirectory() as d23:
+            raw23 = CEASPEC.toy_cea_spec(d23, standalone=True)
+            raw23["horizon"] = {"start": 2026.0, "stop": 2036.0}
+            raw23["objective"]["horizon"] = [2026.0, 2036.0]
+            raw23["cost_effectiveness"]["time_horizon"] = {"start": 2026.0, "stop": 2036.0, "deaths": "window"}
+            # Add second price item WITHOUT explicit price_surfaces -> auto 2D surface!
+            raw23["cost_effectiveness"]["prices"].append({
+                "id": "p_a", "cost_item": "cost_a", "role": "unknown",
+                "range": [5.0, 100.0], "grid": [5.0, 25.0, 100.0],
+            })
+            raw23["cost_effectiveness"].pop("price_surfaces", None)
+            raw23["cost_effectiveness"]["reporting_horizons"] = [
+                {"id": "fiscal_2yr", "start": 2026.0, "stop": 2028.0, "deaths": "window", "include_prices": True},
+            ]
+            raw23["cost_effectiveness"]["budget_envelopes"] = {
+                "basis": "gross_program",
+                "period": "annual",
+                "horizon_id": "fiscal_2yr",
+                "envelopes": [{"id": "tight_10k", "usd": 10000.0}, {"id": "wide_5m", "usd": 5000000.0}],
+            }
+            yaml.safe_dump(raw23, open(os.path.join(d23, "decision_spec.yaml"), "w"), sort_keys=False)
+            sp23 = schema.load(os.path.join(d23, "decision_spec.yaml"))
+            errs23 = schema.validate(sp23)
+            r23 = ARUN.run(d23, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+            ce23 = r23["cost_effectiveness"]
+            hs23 = ce23["perspectives"]["health_system"]
+            has_auto_sf = bool(hs23.get("price_surfaces")) and os.path.isfile(os.path.join(d23, "analysis", "cea_price_surfaces.csv"))
+            has_hz23 = "fiscal_2yr" in (ce23.get("horizons") or {})
+            be23 = ce23.get("budget_envelopes") or {}
+            tight_a = (((be23.get("envelopes") or {}).get("tight_10k") or {}).get("strategies") or {}).get("pkg_a") or {}
+            wide_a = (((be23.get("envelopes") or {}).get("wide_5m") or {}).get("strategies") or {}).get("pkg_a") or {}
+            res_md23 = open(os.path.join(d23, "results.md"), encoding="utf-8").read()
+            ok(
+                errs23 == [] and has_auto_sf and has_hz23
+                and wide_a.get("fits_envelope") is True
+                and isinstance(tight_a.get("scale"), float) and 0.0 <= tight_a["scale"] <= 1.0
+                and "Multi-horizon CEA & fiscal comparison" in res_md23
+                and "Budget-constrained strategy comparison" in res_md23,
+                f"CE23 multi-horizon + auto 2D price_surfaces + budget_envelopes E2E (errs={errs23}, auto_sf={has_auto_sf}, hz={has_hz23}, tight_a={tight_a})",
             )
 
     if fails:

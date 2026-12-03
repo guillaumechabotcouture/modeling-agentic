@@ -42,7 +42,17 @@ def engine_needs(spec: dict) -> dict:
     cal, an = spec.get("calibration") or {}, spec.get("analysis") or {}
     outs = [(spec.get("objective") or {}).get("outcome")] + list(spec.get("outcomes_reported") or [])
     if cal.get("method") in ("likelihood", "posterior"):
-        outs.append((cal.get("targets") or {}).get("outcome") or (spec.get("objective") or {}).get("outcome"))
+        t_cal = cal.get("targets") or {}
+        oc_t = t_cal.get("outcome")
+        if t_cal.get("kind") != "observations" and not t_cal.get("outcome_column") and not t_cal.get("outcome_col"):
+            if isinstance(oc_t, str) and oc_t.startswith("windows."):
+                parts_w = oc_t.split(".")
+                if len(parts_w) == 3 and parts_w[2]:
+                    wins.append(parts_w[2])
+            elif oc_t and str(oc_t).strip() != "outcome":
+                outs.append(oc_t)
+            elif not oc_t:
+                outs.append((spec.get("objective") or {}).get("outcome"))
     wins = ([cal["metric"]] if cal.get("method") == "emulator_inversion" and cal.get("metric") else []) + \
         [d.get("metric") for d in (an.get("diagnostics") or {}).values()]
     du = spec.get("decision_units") or {}

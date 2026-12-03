@@ -68,9 +68,12 @@ docs/design/v2-spec-and-analysis.md §1):
     outcomes_reported: [dalys, cases]
     calibration:
       method: emulator_inversion | likelihood | posterior | none
-      ...                                  # see CALIBRATION_FIELDS
-      targets: {kind: observations, ...}   # posterior on observations of group states and outcomes through
-                                       # declared sources (toolkit/analysis/observed_targets.py)
+      ...                                  # see CALIBRATION_FIELDS; attribute/range optional for likelihood/posterior
+                                           # when calibrating shared global `parameters` (toolkit/analysis/panel_targets.py)
+      targets:                             # panel: csv, unit, start, stop|period, package, observed, [exposure];
+                                           # optional multi-stream columns: outcome_column, age_group, likelihood
+                                           # (poisson|negbin|binomial|betabinomial|normal|lognormal), se, dispersion,
+                                           # design_effect, n, weight; holdout_csv; OR kind: observations (observed_targets.py)
       target_frame: {band, source, mapping: {to, method, source}}   # the population band the target measures; a
                                            # mapping when it is not the compared output's (targets.frame for a panel)
     uncertainty:                           # spike lesson 6: sources declared up front
@@ -201,11 +204,11 @@ DELIVERABLE_KINDS = ("package_per_unit", "estimates", "cost_effectiveness")    #
 PLAN_RULES = ("point", "expected_value")     # deliverable.plan (toolkit/analysis/plan_rule.py); absent: point
 CALIBRATION_FIELDS = {
     "emulator_inversion": ("attribute", "range", "target_column", "window", "metric"),
-    "likelihood": ("attribute", "range", "parameters", "targets"),
-    "posterior": ("attribute", "range", "parameters", "targets", "priors", "observation"),   # v2d §3.1
+    "likelihood": ("parameters", "targets"),                               # attribute+range optional when global params fitted
+    "posterior": ("parameters", "targets", "priors", "observation"),       # v2d §3.1; attribute+range optional
     "none": (),
 }
-TARGET_FIELDS = ("csv", "unit", "start", "package", "observed", "exposure")   # and `stop` (a column) or `period` (years)
+TARGET_FIELDS = ("csv", "unit", "start", "package", "observed")            # plus `stop`|`period`, optional `exposure`/multi-stream cols
 
 
 class SpecError(ValueError):
@@ -1227,7 +1230,7 @@ def attribute_problems(s: Spec, eng) -> list[str]:
         bad.append("engine_attribute_unbound: decision_units.defaults_accepted is {attribute: reason}")
         acc = {}
     cal = s.raw.get("calibration") or {}
-    moved = {cal.get("attribute")} if cal.get("method") not in (None, "none") else set()
+    moved = {cal["attribute"]} if (cal.get("method") not in (None, "none") and cal.get("attribute")) else set()
     if cal.get("method") == "posterior":     # a unit attribute with a declared prior is moved by the calibration
         moved |= set(cal.get("priors") or {})
     for a in card.unit_attributes:
@@ -1272,7 +1275,8 @@ def frame_problems(s: Spec) -> list[str]:
         compared, fr, where = cal.get("metric"), cal.get("target_frame"), "calibration.target_frame"
     else:
         t = cal.get("targets") or {}
-        compared = t.get("outcome", (s.raw.get("objective") or {}).get("outcome"))
+        has_oc_col = bool(t.get("outcome_column") or t.get("outcome_col") or t.get("outcome") == "outcome")
+        compared = "multi_stream" if has_oc_col else t.get("outcome", (s.raw.get("objective") or {}).get("outcome"))
         if compared is None:            # an estimates spec: the latent quantity of the target's source
             src = [x for x in ((s.raw.get("observations") or {}).get("sources") or [])
                    if isinstance(x, dict) and x.get("id") == t.get("source")]
@@ -1281,7 +1285,7 @@ def frame_problems(s: Spec) -> list[str]:
     if not (isinstance(fr, dict) and str(fr.get("band") or "").strip() and str(fr.get("source") or "").strip()):
         return [f"target_frame_unmapped: {where}: declare the frame of the calibration target {{band, source}}: the "
                 f"population band it measures, compared with engine output {compared}"]
-    if fr["band"] == compared:
+    if fr["band"] == compared or (compared == "multi_stream" and str(fr["band"]).strip()):
         return []
     mp = fr.get("mapping")
     if isinstance(mp, dict) and mp.get("to") == compared and str(mp.get("method") or "").strip() \
@@ -1662,6 +1666,99 @@ def _validate_calibration(s, card, pnames, cols) -> list[str]:
     return _validate_calibration_method(s, card, pnames, cols, cal, m)
 
 
+def _validate_panel_table(s, card, cal, t, csv_rel: str, label: str, ids: set, pk: dict) -> list[str]:
+    from toolkit.analysis import panel_targets as PT
+    bad: list[str] = []
+    try:
+        with open(s.resolve(csv_rel), newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fnames = list(reader.fieldnames or [])
+            rows = list(reader)
+    except OSError as e:
+        return [f"{label}: table unreadable: {e}"]
+    if not rows:
+        return [f"{label}: the table is empty"]
+    tc = set(fnames)
+    bad += [f"{label}.{k}: no column {t[k]}" for k in TARGET_FIELDS[1:] if t[k] not in tc]
+    if "stop" in t and t["stop"] not in tc:
+        bad.append(f"{label}.stop: no column {t['stop']}")
+    for opt_k in ("exposure", "outcome_column", "outcome_col", "age_group", "likelihood",
+                  "se", "sd", "dispersion", "design_effect", "n", "weight"):
+        if t.get(opt_k) and str(t[opt_k]).strip() not in tc:
+            bad.append(f"{label}.{opt_k}: no column {t[opt_k]}")
+    if bad:
+        return bad
+    try:
+        parsed = PT.read_targets(s, csv_rel=csv_rel)
+    except (OSError, KeyError, ValueError) as e:
+        return [f"{label}: invalid row values: {type(e).__name__}: {e}"]
+    unk_u = sorted({r["unit"] for r in parsed} - ids)
+    unk_p = sorted({r["package"] for r in parsed} - set(pk))
+    if unk_u:
+        bad.append(f"{label}: units not in decision_units: {unk_u[:5]}")
+    if unk_p:
+        bad.append(f"{label}: packages not in options (map them with package_map): {unk_p[:5]}")
+    pc_outs = set((card.outputs or {}).get("per_capita") or [])
+    win_outs = set((card.outputs or {}).get("windows") or [])
+    age_groups = set(card.age_groups or [])
+    obs = cal.get("observation") or {}
+    obs_model = str(obs.get("model") or "poisson").strip().lower()
+    has_lik_col = bool(t.get("likelihood"))
+    has_exp_col = bool(t.get("exposure"))
+    has_n_col = bool(t.get("n"))
+    for idx, r in enumerate(parsed):
+        w = f"{label} row {idx + 1}"
+        oc = r["outcome"]
+        w_m = PT.parse_window_outcome(oc)
+        if w_m is not None:
+            if w_m[1] not in win_outs:
+                bad.append(f"{w}: window outcome {oc!r} metric {w_m[1]!r} is not an engine window output")
+        elif oc not in pc_outs:
+            bad.append(f"{label}.outcome: {oc!r} is not an engine per-capita output")
+        ag = r.get("age_group", "all")
+        if ag and ag != "all":
+            parts = [p.strip() for p in ag.split(";") if p.strip()]
+            miss_ag = [p for p in parts if p not in age_groups]
+            if not parts or miss_ag:
+                bad.append(f"{w}: age_group {ag!r} contains group(s) not in engine age_groups {sorted(age_groups)}")
+        lik = r.get("likelihood", "poisson")
+        if obs_model in ("mixed", "per_row") and not has_lik_col:
+            bad.append(f"{label}.likelihood: required when calibration.observation.model is {obs_model!r}")
+            break
+        if lik not in PT.LIKELIHOOD_MODELS:
+            bad.append(f"{w}: likelihood {lik!r} not in {PT.LIKELIHOOD_MODELS}")
+            continue
+        if lik in ("poisson", "negbin"):
+            if not has_exp_col:
+                bad.append(f"{label}.exposure: required for {lik} rows")
+                break
+            if r["exposure"] <= 0 or not math.isfinite(r["exposure"]) or r["observed"] < 0:
+                bad.append(f"{w}: {lik} requires exposure > 0 and observed >= 0")
+            if lik == "negbin" and not (r.get("dispersion") is not None and r["dispersion"] > 0):
+                bad.append(f"{w}: negbin requires dispersion > 0 (column or calibration.observation.dispersion)")
+        elif lik in ("binomial", "betabinomial"):
+            if not (has_n_col or has_exp_col):
+                bad.append(f"{label}.n: binomial/betabinomial requires `n` or `exposure` column")
+                break
+            n_v = r.get("n") if r.get("n") is not None else r["exposure"]
+            if n_v is None or n_v <= 0 or not (0.0 <= r["observed"] <= n_v):
+                bad.append(f"{w}: {lik} requires sample size n > 0 with 0 <= observed <= n")
+            if lik == "betabinomial" and r.get("design_effect", 1.0) < 1.0:
+                bad.append(f"{w}: betabinomial requires design_effect >= 1.0")
+        elif lik == "normal":
+            if r.get("se") is None or not (math.isfinite(r["se"]) and r["se"] > 0):
+                bad.append(f"{w}: normal requires se > 0 (column or calibration.observation.sd)")
+        elif lik == "lognormal":
+            if r["observed"] <= 0 or r.get("se") is None or not (math.isfinite(r["se"]) and r["se"] > 0):
+                bad.append(f"{w}: lognormal requires observed > 0 and se > 0")
+        wt = r.get("weight", 1.0)
+        if not (math.isfinite(wt) and wt > 0):
+            bad.append(f"{w}: weight must be finite and > 0")
+        if len(bad) >= 8:
+            break
+    return bad
+
+
 def _validate_calibration_method(s, card, pnames, cols, cal, m) -> list[str]:
     from toolkit.analysis import observed_targets as OT
     if OT.applies(s):          # posterior on observations of group states and outcomes, through declared sources
@@ -1669,12 +1766,20 @@ def _validate_calibration_method(s, card, pnames, cols, cal, m) -> list[str]:
     bad = [f"calibration.{k}: required for {m}" for k in CALIBRATION_FIELDS[m] if k not in cal]
     if bad or m == "none":
         return bad
-    if cal["attribute"] not in card.unit_attributes:
-        bad.append(f"calibration.attribute: {cal['attribute']} is not declared by the engine")
-    rg = cal["range"]
-    if not (isinstance(rg, list) and len(rg) == 2 and all(_isnum(x) for x in rg) and rg[0] < rg[1]):
-        bad.append("calibration.range: [lo, hi] on the attribute's scale (calibration.scale; when undeclared, what "
-                   "the engine card's range implies, else linear)")
+    has_attr = cal.get("attribute") is not None
+    has_range = cal.get("range") is not None
+    if m in ("likelihood", "posterior"):
+        if has_attr != has_range:
+            bad.append("calibration: give attribute and range together (or neither)")
+        if not has_attr and not (cal.get("parameters") or []):
+            bad.append(f"calibration: {m} requires calibration.parameters and/or calibration.attribute")
+    if has_attr:
+        if cal["attribute"] not in card.unit_attributes:
+            bad.append(f"calibration.attribute: {cal['attribute']} is not declared by the engine")
+        rg = cal.get("range")
+        if not (isinstance(rg, list) and len(rg) == 2 and all(_isnum(x) for x in rg) and rg[0] < rg[1]):
+            bad.append("calibration.range: [lo, hi] on the attribute's scale (calibration.scale; when undeclared, what "
+                       "the engine card's range implies, else linear)")
     if m == "emulator_inversion":
         if cal["target_column"] not in cols:
             bad.append(f"calibration.target_column: the units table has no column {cal['target_column']}")
@@ -1694,54 +1799,15 @@ def _validate_calibration_method(s, card, pnames, cols, cal, m) -> list[str]:
         miss = [k for k in TARGET_FIELDS if k not in (t or {})]
         if miss:
             return bad + [f"calibration.targets: give {', '.join(miss)}"]
-        try:
-            with open(s.resolve(t["csv"]), newline="", encoding="utf-8") as f:
-                rows = list(csv.DictReader(f))
-        except OSError as e:
-            return bad + [f"calibration.targets: table unreadable: {e}"]
-        if not rows:
-            return bad + ["calibration.targets: the table is empty"]
-        tc = set(rows[0])
-        bad += [f"calibration.targets.{k}: no column {t[k]}" for k in TARGET_FIELDS[1:] if t[k] not in tc]
-        if "stop" in t:
-            if t["stop"] not in tc:
-                bad.append(f"calibration.targets.stop: no column {t['stop']}")
-        elif not (_isnum(t.get("period")) and t["period"] > 0):
+        if "stop" not in t and not (_isnum(t.get("period")) and t["period"] > 0):
             bad.append("calibration.targets: give `stop` (a column) or `period` (years per row)")
         if bad:
             return bad
         ids = set(s.unit_ids())
         pk = s.packages()
-        pmap = t.get("package_map") or {}
-        unk_u = sorted({row[t["unit"]] for row in rows} - ids)
-        unk_p = sorted({pmap.get(row[t["package"]], row[t["package"]]) for row in rows} - set(pk))
-        if unk_u:
-            bad.append(f"calibration.targets: units not in decision_units: {unk_u[:5]}")
-        if unk_p:
-            bad.append(f"calibration.targets: packages not in options (map them with package_map): {unk_p[:5]}")
-        if t.get("outcome", s.raw["objective"]["outcome"]) not in card.outputs.get("per_capita", []):
-            bad.append("calibration.targets.outcome: not an engine per-capita output")
+        bad += _validate_panel_table(s, card, cal, t, str(t["csv"]), "calibration.targets", ids, pk)
         if t.get("holdout_csv"):
-            try:
-                with open(s.resolve(t["holdout_csv"]), newline="", encoding="utf-8") as fh:
-                    hrows = list(csv.DictReader(fh))
-            except OSError as e:
-                bad.append(f"calibration.targets.holdout_csv: table unreadable: {e}")
-                hrows = []
-            if not hrows and not any("holdout_csv: table unreadable" in b for b in bad):
-                bad.append("calibration.targets.holdout_csv: the table is empty")
-            elif hrows:
-                hc = set(hrows[0])
-                bad += [f"calibration.targets.holdout_csv.{k}: no column {t[k]}" for k in TARGET_FIELDS[1:] if t[k] not in hc]
-                if "stop" in t and t["stop"] not in hc:
-                    bad.append(f"calibration.targets.holdout_csv.stop: no column {t['stop']}")
-                if not any("holdout_csv" in b for b in bad):
-                    h_unk_u = sorted({row[t["unit"]] for row in hrows} - ids)
-                    h_unk_p = sorted({pmap.get(row[t["package"]], row[t["package"]]) for row in hrows} - set(pk))
-                    if h_unk_u:
-                        bad.append(f"calibration.targets.holdout_csv: units not in decision_units: {h_unk_u[:5]}")
-                    if h_unk_p:
-                        bad.append(f"calibration.targets.holdout_csv: packages not in options: {h_unk_p[:5]}")
+            bad += _validate_panel_table(s, card, cal, t, str(t["holdout_csv"]), "calibration.targets.holdout_csv", ids, pk)
     if m == "posterior":
         bad += _validate_posterior(cal, s.raw["analysis"].get("evaluation"), s.raw["decision_units"])
     if cal.get("joint") is not None:       # joint calibration (toolkit/analysis/joint_calibration.py)
@@ -1752,7 +1818,8 @@ def _validate_calibration_method(s, card, pnames, cols, cal, m) -> list[str]:
 
 def _validate_posterior(cal, evaluation="direct", du=None) -> list[str]:
     """v2d §3.1: every quantity the posterior moves has a declared prior with its source (no silent defaults), and the
-    count panel names its observation model."""
+    panel names its observation model (single or per-row mixed)."""
+    from toolkit.analysis import panel_targets as PT
     from toolkit.analysis.calibration import Prior
     bad = []
     if evaluation != "direct":      # Codex r2-5: the posterior evaluates the engine itself
@@ -1760,7 +1827,9 @@ def _validate_posterior(cal, evaluation="direct", du=None) -> list[str]:
     pri = cal.get("priors")
     if not isinstance(pri, dict):
         return ["calibration.priors: a mapping {name: {dist, range, source}}"]
-    for n in list(cal.get("parameters") or []) + [cal.get("attribute")]:
+    attr = cal.get("attribute")
+    need = list(cal.get("parameters") or []) + ([attr] if attr is not None else [])
+    for n in need:
         d = pri.get(n)
         if d is None:
             bad.append(f"calibration.priors: {n} has no prior (no silent defaults)")
@@ -1776,14 +1845,22 @@ def _validate_posterior(cal, evaluation="direct", du=None) -> list[str]:
         bad.append(f"prior_target_not_parameter: calibration.priors: {n} is a unit attribute bound to data column "
                    f"{bound[n]}, not an engine parameter: declare that column's uncertainty where it arises, as the "
                    "observation of a latent quantity through a source with a frame and a bias model (v2d §3.4)")
-    extra = sorted(set(pri) - set(cal.get("parameters") or []) - {cal.get("attribute")} - set(bound))
+    extra = sorted(set(pri) - set(need) - set(bound))
     if extra:
         bad.append(f"calibration.priors: {extra} are not calibrated by this spec")
     ob = cal.get("observation") or {}
-    if ob.get("model") not in ("poisson", "negbin"):
-        bad.append("calibration.observation.model: poisson | negbin")
-    elif ob["model"] == "negbin" and not (_isnum(ob.get("dispersion")) and ob["dispersion"] > 0):
+    t = cal.get("targets") or {}
+    om = str(ob.get("model") or "").strip().lower()
+    if om not in PT.PANEL_OBS_MODELS:
+        bad.append(f"calibration.observation.model: {' | '.join(PT.PANEL_OBS_MODELS)}")
+    elif om in ("mixed", "per_row") and not t.get("likelihood"):
+        bad.append(f"calibration.targets.likelihood: required when calibration.observation.model is {om!r}")
+    elif om == "negbin" and not t.get("dispersion") and not (_isnum(ob.get("dispersion")) and ob["dispersion"] > 0):
         bad.append("calibration.observation.dispersion: a positive number for negbin")
+    elif om in ("normal", "lognormal") and not (t.get("se") or t.get("sd")):
+        sd_v = ob.get("sd") if ob.get("sd") is not None else ob.get("se")
+        if not (_isnum(sd_v) and sd_v > 0):
+            bad.append(f"calibration.observation.sd: a positive number for {om} (or give targets.se column)")
     return bad
 
 

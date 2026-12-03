@@ -184,9 +184,9 @@ def data_audit(run_dir: str, *, run_derive: bool = False, derive_unsandboxed: bo
     targets = cal.get("targets") if isinstance(cal.get("targets"), Mapping) else {}
     if cal_method != "none":
         t_csv = targets.get("csv")
-        t_id = str(targets.get("unit_col") or targets.get("id") or du_id)
-        t_val = str(targets.get("column") or targets.get("value_col") or targets.get("events_col") or "value")
-        t_per = next((c for c in ("period", "year", "season", "time", "date", "week", "month")
+        t_id = str(targets.get("unit") or targets.get("unit_col") or targets.get("id") or du_id)
+        t_val = str(targets.get("observed") or targets.get("column") or targets.get("value_col") or targets.get("events_col") or "value")
+        t_per = str(targets.get("start") or "") or next((c for c in ("period", "year", "season", "time", "date", "week", "month")
                       if isinstance(t_csv, str)), None)
         if isinstance(t_csv, str) and t_csv.strip():
             # Auto-detect value & period columns from header if default absent
@@ -227,9 +227,11 @@ def data_audit(run_dir: str, *, run_derive: bool = False, derive_unsandboxed: bo
                     warnings.append(
                         f"sparse-count warning: {len(low_u)} unit(s) have counts < {int(LOW_COUNT_THRESHOLD)} "
                         f"({low_u[:6]}); per-unit free calibration on low-count strata frequently triggers "
-                        "identifiability ridges — consider hierarchical/shared pooling or wider over-dispersion"
+                        "identifiability ridges — consider omitting per-unit calibration.attribute (fit shared global "
+                        "calibration.parameters) or wider over-dispersion"
                     )
-                if (t_tr.get("value_stats") or {}).get("n_negative", 0) > 0:
+                obs_m_raw = str((cal.get("observation") or {}).get("model") or "").lower()
+                if (t_tr.get("value_stats") or {}).get("n_negative", 0) > 0 and obs_m_raw not in ("normal", "mixed", "per_row"):
                     problems.append(f"calibration.targets.csv has negative values in {t_val!r}")
                 if not targets.get("holdout_csv") and int(t_tr.get("unique_periods") or 0) >= 4:
                     warnings.append(

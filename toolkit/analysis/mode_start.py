@@ -789,8 +789,9 @@ def _student_t_logpdf(Z: np.ndarray, m: np.ndarray, L: np.ndarray, df: float = L
 
 
 def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
-    """Attach a batched `run_many(..., parallel=True)` log-likelihood to `P` when `model.eng` supports `run_many`.
-    Matches `calibration.panel_problem` bit-for-bit without modifying hash-protected `calibration.py` (`CP8`)."""
+    """Attach a deduplicated batched `run_many(..., parallel=True)` log-likelihood to `P` when `model.eng`
+    supports `run_many`. Handles single- and multi-outcome, multi-age-band, mixed-likelihood, and optional-attribute
+    panels without modifying hash-protected `calibration.py` (`CP8`)."""
     eng = getattr(model, "eng", None)
     if not (
         callable(getattr(eng, "run_many", None))
@@ -801,35 +802,33 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
         and len(L.rows) > 0
     ):
         return False
+    from toolkit.analysis import panel_targets as PT
     from toolkit.engines.contract import Package
 
-    cal = spec["calibration"]
-    obs = cal.get("observation") or {}
-    model_ = obs.get("model")
-    if model_ not in ("poisson", "negbin"):
-        return False
-    k = obs.get("dispersion") if model_ == "negbin" else None
-    y = np.array([r["observed"] for r in L.rows], float)
-    n_r = len(L.rows)
     names = list(P.names)
-    pkg_objs = [Package(r["package"], spec.engine_package(model.pk[r["package"]])) for r in L.rows]
-    hz_objs = [L.hz[(r["t0"], r["t1"])] for r in L.rows]
-    exps = [float(r["exposure"]) for r in L.rows]
-    units_r = [r["unit"] for r in L.rows]
+    unique_sims = getattr(L, "unique_sims", None)
+    row_to_sim = getattr(L, "row_to_sim", None)
+    if unique_sims is None or row_to_sim is None:
+        h = spec["horizon"]
+        unique_sims, row_to_sim = PT.sim_plan(L.rows, float(h["start"]), float(h["stop"]))
+    n_s = len(unique_sims)
+    sim_units = [s[0] for s in unique_sims]
+    sim_pkgs = [Package(s[1], spec.engine_package(model.pk[s[1]])) for s in unique_sims]
+    sim_hzs = [s[4] for s in unique_sims]
+    rows_l = list(L.rows)
     seed = int(model.seed)
-    outcome = L.outcome
 
     def ll_batch(X):
-        n = len(next(iter(X.values())))
+        n = len(next(iter(X.values()))) if X else 1
         if n == 0:
             return np.zeros(0, float), {}
         cases = []
         for i in range(n):
             x = dict(fixed_params, **{nm: float(X[nm][i]) for nm in names})
             theta, zs = L.split(x)
-            uspecs = {u: model.unit_spec(u, zs[u]) for u in set(units_r)}
-            for j in range(n_r):
-                cases.append((theta, uspecs[units_r[j]], pkg_objs[j], hz_objs[j], seed))
+            uspecs = {u: model.unit_spec(u, zs.get(u)) for u in set(sim_units)}
+            for j in range(n_s):
+                cases.append((theta, uspecs[sim_units[j]], sim_pkgs[j], sim_hzs[j], seed))
         outs = _run_many_parallel(
             eng, cases, parallel=True,
             run_dir=getattr(spec, "base", None) or getattr(spec, "run_dir", None) or getattr(eng, "run_dir", None),
@@ -839,8 +838,8 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
             model.runs += len(cases)
         out = np.full(n, -np.inf)
         for i in range(n):
-            base = i * n_r
-            out[i] = panel_row_loglik(outs[base:base + n_r], outcome, exps, model_, y, dispersion=k)
+            base = i * n_s
+            out[i] = PT.score_rows_from_outs(outs[base:base + n_s], rows_l, row_to_sim)
         return out, {}
 
     P.loglik_fn = ll_batch
@@ -1076,13 +1075,14 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     """`posterior` calibration of a count panel using mode-started per-chain adaptive Metropolis above
     `max_importance_params` (and `observed_targets.fit` for observation targets), keeping `calibration.py`
     untouched and returning the exact shape of `calibration.fit_posterior_panel`."""
-    from toolkit.analysis import observed_targets as OT
+    from toolkit.analysis import observed_targets as OT, panel_targets as PT
     if OT.applies(spec):
         return OT.fit(spec, model, rows=rows, fixed_z=fixed_z, fixed_params=fixed_params, seed=seed,
                       sample_it=sample_it)
     C = _C()
-    P, L = C.panel_problem(spec, model, rows, fixed_z, fixed_params)
+    P, L = PT.panel_problem(spec, model, rows, fixed_z, fixed_params)
     batched = _batch_panel_loglik(spec, model, L, dict(fixed_params or {}), P)
+    n_sims_per_eval = len(getattr(L, "unique_sims", L.rows))
     s = c = None
     sampler_decision: dict | None = None
     if sample_it:
@@ -1094,7 +1094,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             th_c = C.thresholds()
             if not uses_metropolis(P):
                 est_sobol_1core_s = (
-                    (16384.0 * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
+                    (16384.0 * n_sims_per_eval * med_ms) / 1000.0 if med_ms is not None else None
                 )
                 use_laplace_is = (
                     eng_kind == "starsim_module"
@@ -1104,6 +1104,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                     "rule": "deterministic_a1_perf",
                     "a1_median_ms": round(med_ms, 4) if med_ms is not None else None,
                     "n_rows": int(len(L.rows)),
+                    "n_sims": int(n_sims_per_eval),
                     "est_sobol_1core_s": round(est_sobol_1core_s, 2) if est_sobol_1core_s is not None else None,
                     "cutoff_s": SLOW_SOBOL_CUTOFF_S,
                     "engine_kind": eng_kind or None,
@@ -1112,7 +1113,7 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             elif len(P.names) <= LAPLACE_IS_MAX_D:
                 mcmc_steps = (int(th_c.get("warmup", 1000)) + int(th_c.get("mcmc_draws", 4000))) * int(th_c.get("chains", 4))
                 est_mcmc_1core_s = (
-                    (float(mcmc_steps) * len(L.rows) * med_ms) / 1000.0 if med_ms is not None else None
+                    (float(mcmc_steps) * n_sims_per_eval * med_ms) / 1000.0 if med_ms is not None else None
                 )
                 use_laplace_is = (
                     est_mcmc_1core_s is not None and est_mcmc_1core_s > SLOW_MCMC_CUTOFF_S
@@ -1138,12 +1139,14 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
     else:
         xh, conv, msg = [], True, "every parameter fixed: the configuration is evaluated as given"
     x = dict(fixed_params or {}, **dict(zip(P.names, (float(v) for v in xh))))
+    fit_rows = PT.fit_rows_at(L, x) if L.rows else []
     out = {"method": "posterior", "x": x, "names": list(P.names), "params": L.params, "units_fitted": L.units,
            "fixed_z": L.fixed_z, "fixed_params": dict(fixed_params or {}),
            "theta": {p: x[p] for p in L.params}, "z": {u: x[f"z:{u}"] for u in L.units},
            "diagnostics": {"converged": conv, "message": msg, "n_targets": len(L.rows), "n_parameters": len(P.names),
                            "at_bound": near_bounds(P, xh, classes=(c or {}).get("classes")),
                            "observation": (spec["calibration"].get("observation") or {}).get("model"),
+                           "fit": fit_rows,
                            **({"sampler_decision": sampler_decision} if sampler_decision is not None else {})}}
     if s is not None:
         out["sample"] = {"sample_id": s["sample_id"], "names": s["names"], "rows": s["rows"].tolist(),
