@@ -1197,8 +1197,14 @@ class Machine(EngineBuildMixin):
             })
         tr_r = tr.get("pearson_r")
         ho_r = ho.get("pearson_r")
-        bad_tr_r = tr_n >= 3 and isinstance(tr_r, (int, float)) and tr_r < 0.0
-        bad_ho_r = ho_n >= 3 and isinstance(ho_r, (int, float)) and ho_r < 0.0
+        bad_tr_r = (
+            tr_n >= 3 and isinstance(tr_r, (int, float)) and tr_r < -1e-6
+            and (not isinstance(tr_wape, (int, float)) or tr_wape > 0.20)
+        )
+        bad_ho_r = (
+            ho_n >= 3 and isinstance(ho_r, (int, float)) and ho_r < -1e-6
+            and (not isinstance(ho_wape, (int, float)) or ho_wape > 0.20)
+        )
         if bad_tr_r or bad_ho_r:
             out.append({
                 "kind": "calibration_wrong_direction",

@@ -2478,6 +2478,16 @@ def _self_test() -> int:
                and f_good == [],
                f"W10_1 calibration_fit_findings catches saturated/misfit/wrong-direction and clears clean fit ({f_sat}, {f_bad}, {f_good})")
 
+            # W10_1b (PR 19 specificity): float-zero pearson_r (-9.89e-17) and accurate low-WAPE holdout (WAPE=0.106, r=-0.90)
+            # must NOT trigger calibration_wrong_direction
+            _y.safe_dump({"data": {"method": "posterior",
+                                   "train": {"n_rows": 6, "wape": 0.12, "bias_ratio": 0.96, "pearson_r": -9.89e-17},
+                                   "holdout": {"n_rows": 4, "wape": 0.106, "bias_ratio": 1.11, "pearson_r": -0.901}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_spec_ok = m_cf._calibration_fit_findings()
+            ok(not any(x["kind"] == "calibration_wrong_direction" for x in f_spec_ok),
+               f"W10_1b calibration_wrong_direction ignores float-zero noise and low-WAPE negative holdout ({f_spec_ok})")
+
             # W10_2: append_only child with existing acquired file falls through to SPEC when 0 new files promoted
             from agents import acquire as ACQ
             w10_routes = {

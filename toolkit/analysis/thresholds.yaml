@@ -148,3 +148,4 @@ calibration_gate:
   noise_mult: 1.5
   min_pearson_r: -0.10
   min_rows_for_r: 4
+  min_wape_for_r: 0.25         # negative Pearson r only refuses pre-PSA when WAPE also exceeds 25% (avoids killing accurate near-flat holdouts)

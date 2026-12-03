@@ -2332,26 +2332,42 @@ def _cea_health_unit(R) -> str:
     return "health units"
 
 
-def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t, *, include_origin: bool = False) -> None:
-    """Place scatter annotations inside padded axis limits without right-edge clipping or overlaps."""
-    pts_ok = [(str(lb), float(x), float(y)) for lb, x, y in pts if _finite(x) and _finite(y)]
-    if not pts_ok:
-        return
-    xs = [p[1] for p in pts_ok] + ([0.0] if include_origin else [])
-    ys = [p[2] for p in pts_ok] + ([0.0] if include_origin else [])
-    x_lo, x_hi = min(xs), max(xs)
-    y_lo, y_hi = min(ys), max(ys)
-    x_span = (x_hi - x_lo) if x_hi > x_lo else max(abs(x_hi), 1.0)
-    y_span = (y_hi - y_lo) if y_hi > y_lo else max(abs(y_hi), 1.0)
-    ax.set_xlim(x_lo - 0.10 * x_span, x_hi + 0.24 * x_span)
-    ax.set_ylim(y_lo - 0.14 * y_span, y_hi + 0.16 * y_span)
-    cur_x0, cur_x1 = ax.get_xlim()
-    cur_y0, cur_y1 = ax.get_ylim()
-    rx = max(cur_x1 - cur_x0, 1e-12)
-    ry = max(cur_y1 - cur_y0, 1e-12)
-    # Group coincident coordinates into one combined annotation so stacked strategies never collide
+_CEA_EXTRA_COLORS = (
+    "#1b9e77", "#d95f02", "#7570b3", "#e7298a",
+    "#66a61e", "#e6ab02", "#a6761d", "#4d4d4d",
+)
+_CEA_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*")
+_CEA_LINESTYLES = ("-", "--", "-.", ":")
+
+
+def _cea_strategy_styles(names: list[str], t: dict) -> dict[str, dict]:
+    """Deterministic, distinct (color, marker, linestyle) per strategy consistent across all CEA figures."""
+    base = list(t.get("cat") or [])
+    palette = list(base)
+    seen_c = {c.lower() for c in palette if isinstance(c, str)}
+    for c in _CEA_EXTRA_COLORS:
+        if c.lower() not in seen_c:
+            palette.append(c)
+            seen_c.add(c.lower())
+    n_pal = max(len(palette), 1)
+    out: dict[str, dict] = {}
+    for idx, name in enumerate(names):
+        color = palette[idx % n_pal]
+        tier = idx // n_pal
+        marker = _CEA_MARKERS[idx % len(_CEA_MARKERS)] if len(names) > len(base) else "o"
+        ls = _CEA_LINESTYLES[(tier + (idx // max(len(base), 1))) % len(_CEA_LINESTYLES)]
+        # Ensure every strategy gets a unique (color, marker) and unique (color, ls) when N > len(base)
+        if len(names) > n_pal:
+            marker = _CEA_MARKERS[(idx % len(_CEA_MARKERS))]
+            ls = _CEA_LINESTYLES[(tier % len(_CEA_LINESTYLES))]
+        out[str(name)] = {"color": color, "marker": marker, "linestyle": ls, "index": idx + 1}
+    return out
+
+
+def _group_coincident_pts(pts: list[tuple[str, float, float]], x_span: float, y_span: float) -> list[tuple[list[str], float, float]]:
+    """Group coincident coordinates into one entry so stacked/identical strategies never overlap."""
     grouped: list[tuple[list[str], float, float]] = []
-    for label, x, y in sorted(pts_ok, key=lambda item: (item[2], item[1], item[0])):
+    for label, x, y in sorted(pts, key=lambda item: (item[1], item[2], item[0])):
         hit = None
         for idx_g, (_lbs, gx, gy) in enumerate(grouped):
             if abs(x - gx) <= 1e-6 * x_span and abs(y - gy) <= 1e-6 * y_span:
@@ -2361,33 +2377,151 @@ def _place_scatter_labels(ax, pts: list[tuple[str, float, float]], t, *, include
             grouped[hit][0].append(label)
         else:
             grouped.append(([label], x, y))
-    placed: list[tuple[float, float]] = []
-    for labels_g, x, y in grouped:
-        text_lbl = _clip(", ".join(labels_g), 36) if len(labels_g) > 1 else _clip(labels_g[0], 32)
+    return grouped
+
+
+def _place_scatter_labels(
+    ax,
+    pts: list[tuple[str, float, float]],
+    t,
+    *,
+    include_origin: bool = False,
+    badge_mode: bool = False,
+) -> list[tuple[str, list[str]]]:
+    """Place scatter annotations strictly inside axes bounds with leader lines pointing to each exact (x, y).
+
+    Returns `[(tag, [strategy_names...]), ...]` for optional numbered legend keys when `badge_mode=True`.
+    """
+    pts_ok = [(str(lb), float(x), float(y)) for lb, x, y in pts if _finite(x) and _finite(y)]
+    if not pts_ok:
+        return []
+    xs = [p[1] for p in pts_ok] + ([0.0] if include_origin else [])
+    ys = [p[2] for p in pts_ok] + ([0.0] if include_origin else [])
+    x_lo, x_hi = min(xs), max(xs)
+    y_lo, y_hi = min(ys), max(ys)
+    x_span = (x_hi - x_lo) if x_hi > x_lo else max(abs(x_hi), 1.0)
+    y_span = (y_hi - y_lo) if y_hi > y_lo else max(abs(y_hi), 1.0)
+    pad_r = 0.16 if badge_mode else 0.28
+    ax.set_xlim(x_lo - 0.14 * x_span, x_hi + pad_r * x_span)
+    ax.set_ylim(y_lo - 0.16 * y_span, y_hi + 0.18 * y_span)
+    cur_x0, cur_x1 = ax.get_xlim()
+    cur_y0, cur_y1 = ax.get_ylim()
+    rx = max(cur_x1 - cur_x0, 1e-12)
+    ry = max(cur_y1 - cur_y0, 1e-12)
+
+    grouped = _group_coincident_pts(pts_ok, x_span, y_span)
+    all_norm_pts = [((gx - cur_x0) / rx, (gy - cur_y0) / ry) for _lbs, gx, gy in grouped]
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    key_entries: list[tuple[str, list[str]]] = []
+
+    # Candidate offsets in axes-fraction coordinates around each point (near ring -> wider rings)
+    cand_offsets: list[tuple[float, float]] = []
+    for rad_x, rad_y in ((0.045, 0.055), (0.085, 0.095), (0.135, 0.145), (0.195, 0.205), (0.265, 0.265)):
+        cand_offsets.extend([
+            (rad_x, rad_y), (rad_x, -rad_y), (-rad_x, rad_y), (-rad_x, -rad_y),
+            (0.0, rad_y), (0.0, -rad_y), (rad_x, 0.0), (-rad_x, 0.0),
+            (rad_x * 0.6, rad_y * 1.25), (-rad_x * 0.6, rad_y * 1.25),
+            (rad_x * 0.6, -rad_y * 1.25), (-rad_x * 0.6, -rad_y * 1.25),
+        ])
+
+    for g_idx, (labels_g, x, y) in enumerate(grouped):
+        tag = f"[{g_idx + 1}]"
+        key_entries.append((tag, list(labels_g)))
+        if badge_mode:
+            text_lbl = tag
+            w_est = 0.055 + 0.012 * len(tag)
+            h_est = 0.062
+        else:
+            raw_lbl = ", ".join(labels_g)
+            text_lbl = _clip(raw_lbl, 34)
+            w_est = min(0.46, 0.013 * len(text_lbl) + 0.04)
+            h_est = 0.068
+
         nx = (x - cur_x0) / rx
         ny = (y - cur_y0) / ry
-        flip_left = nx > 0.72
-        dx = -6 if flip_left else 6
-        ha = "right" if flip_left else "left"
-        dy = 4
-        # Deterministic vertical repulsion against previously placed nearby labels
-        for _ in range(12):
-            ny_eff = ny + (dy / 220.0)
-            if not any(abs(nx - px) < 0.24 and abs(ny_eff - py) < 0.065 for px, py in placed):
-                break
-            dy = (-dy - 6) if dy > 0 else (-dy + 8)
-        placed.append((nx, ny + (dy / 220.0)))
+
+        best_score = float("inf")
+        best_pos = (min(max(nx + 0.04, 0.03), 0.97 - w_est), min(max(ny + 0.04, 0.06), 0.94))
+        best_ha = "left"
+
+        for ox, oy in cand_offsets:
+            tx = nx + ox
+            ty = ny + oy
+            ha = "right" if ox < -1e-6 else ("center" if abs(ox) <= 1e-6 else "left")
+            if ha == "left":
+                bx0, bx1 = tx, tx + w_est
+            elif ha == "right":
+                bx0, bx1 = tx - w_est, tx
+            else:
+                bx0, bx1 = tx - 0.5 * w_est, tx + 0.5 * w_est
+            by0, by1 = ty - 0.5 * h_est, ty + 0.5 * h_est
+
+            # Strictly penalize any box extending outside [0.02, 0.98] x [0.04, 0.96]
+            out_pen = 0.0
+            if bx0 < 0.02:
+                out_pen += (0.02 - bx0) * 500.0
+            if bx1 > 0.98:
+                out_pen += (bx1 - 0.98) * 500.0
+            if by0 < 0.04:
+                out_pen += (0.04 - by0) * 500.0
+            if by1 > 0.96:
+                out_pen += (by1 - 0.96) * 500.0
+
+            # Overlap penalty against previously placed label boxes
+            box_pen = 0.0
+            for px0, px1, py0, py1 in placed_boxes:
+                ov_x = max(0.0, min(bx1, px1) - max(bx0, px0))
+                ov_y = max(0.0, min(by1, py1) - max(by0, py0))
+                if ov_x > 0.0 and ov_y > 0.0:
+                    box_pen += 200.0 + 400.0 * ov_x * ov_y
+
+            # Overlap penalty against all data markers (avoid landing on another point!)
+            pt_pen = 0.0
+            for mx, my in all_norm_pts:
+                if (bx0 - 0.015) <= mx <= (bx1 + 0.015) and (by0 - 0.015) <= my <= (by1 + 0.015):
+                    pt_pen += 60.0
+
+            dist_pen = (ox * ox + oy * oy) * 12.0
+            score = out_pen + box_pen + pt_pen + dist_pen
+            if score < best_score:
+                best_score = score
+                best_pos = (tx, ty)
+                best_ha = ha
+                if out_pen == 0.0 and box_pen == 0.0 and pt_pen == 0.0:
+                    break
+
+        tx, ty = best_pos
+        # Final strict clamp into axes bounds so text never clips at figure edges
+        if best_ha == "left":
+            tx = min(max(tx, 0.02), max(0.02, 0.98 - w_est))
+            bx0, bx1 = tx, tx + w_est
+        elif best_ha == "right":
+            tx = min(max(tx, min(0.98, 0.02 + w_est)), 0.98)
+            bx0, bx1 = tx - w_est, tx
+        else:
+            tx = min(max(tx, 0.02 + 0.5 * w_est), max(0.02 + 0.5 * w_est, 0.98 - 0.5 * w_est))
+            bx0, bx1 = tx - 0.5 * w_est, tx + 0.5 * w_est
+        ty = min(max(ty, 0.04 + 0.5 * h_est), 0.96 - 0.5 * h_est)
+        by0, by1 = ty - 0.5 * h_est, ty + 0.5 * h_est
+        placed_boxes.append((bx0, bx1, by0, by1))
+
         ax.annotate(
             text_lbl,
-            (x, y),
-            textcoords="offset points",
-            xytext=(dx, dy),
-            ha=ha,
+            xy=(x, y),
+            xycoords="data",
+            xytext=(tx, ty),
+            textcoords="axes fraction",
+            ha=best_ha,
             va="center",
-            fontsize=7.5,
+            fontsize=7.5 if not badge_mode else 7.8,
+            fontweight="bold" if badge_mode else "normal",
             color=t["ink"],
-            clip_on=True,
+            bbox={"boxstyle": "round,pad=0.15", "facecolor": t["surface"], "edgecolor": "none", "alpha": 0.85},
+            arrowprops={"arrowstyle": "-", "color": t["muted"], "lw": 0.8, "shrinkA": 1.5, "shrinkB": 3.5},
+            zorder=6,
+            clip_on=False,
         )
+    return key_entries
 
 
 def _cea_frontier(R, t):
@@ -2397,19 +2531,48 @@ def _cea_frontier(R, t):
     if len(st) < 2:
         raise Missing("cost_effectiveness artifact has fewer than 2 strategies")
     hunit = _cea_health_unit(R)
-    fig, ax = _cea_fig(t, 7.2, 4.6, left=0.14)
-    xs = [float(st[s]["health"]) for s in st]
-    ys = [float(st[s]["cost"]) for s in st]
-    ax.scatter(xs, ys, color=t["muted"], s=45, zorder=3)
+    strat_names = list(st.keys())
+    styles = _cea_strategy_styles(strat_names, t)
+    use_badges = len(strat_names) >= 6
+    fig, ax = _cea_fig(t, 9.8 if use_badges else 7.8, 5.0 if use_badges else 4.6,
+                       left=0.11 if use_badges else 0.14, right=0.58 if use_badges else 0.96)
     if fr:
         ax.plot([float(st[s]["health"]) for s in fr], [float(st[s]["cost"]) for s in fr],
-                color=t["cat"][0], lw=2.0, marker="o", ms=7, zorder=4, label="Frontier")
-    _place_scatter_labels(ax, [(s, float(r["health"]), float(r["cost"])) for s, r in st.items()], t)
+                color=t["cat"][0], lw=2.0, zorder=3, label="Efficiency frontier")
+    for s in strat_names:
+        r = st[s]
+        sy = styles[s]
+        is_fr = s in fr
+        ax.scatter([float(r["health"])], [float(r["cost"])],
+                   color=sy["color"], marker=sy["marker"],
+                   s=64 if is_fr else 48,
+                   edgecolors=t["ink"] if is_fr else t["surface"],
+                   linewidths=1.1 if is_fr else 0.6, zorder=4)
+    key_entries = _place_scatter_labels(
+        ax, [(s, float(r["health"]), float(r["cost"])) for s, r in st.items()], t,
+        badge_mode=use_badges,
+    )
     ax.set_xlabel(f"Incremental health gained vs reference ({hunit})")
     ax.set_ylabel("Discounted cost")
     FS.set_axis_format(ax, "x")
     FS.set_axis_format(ax, "y", "money")
-    if fr:
+    if use_badges:
+        from matplotlib.lines import Line2D
+        handles = []
+        if fr:
+            handles.append(Line2D([0], [0], color=t["cat"][0], lw=2.0, label="Efficiency frontier"))
+        for tag, lbs in key_entries:
+            sy = styles[lbs[0]]
+            suffix = " (identical)" if len(lbs) > 1 else ""
+            lbl_txt = f"{tag} {' = '.join(lbs)}{suffix}"
+            lbl_wrap = textwrap.fill(lbl_txt, width=42, subsequent_indent="    ",
+                                     break_long_words=False, break_on_hyphens=False)
+            handles.append(Line2D([0], [0], marker=sy["marker"], color="none",
+                                  markerfacecolor=sy["color"], markeredgecolor=t["surface"],
+                                  markersize=6.5, label=lbl_wrap))
+        ax.legend(handles=handles, frameon=False, fontsize=7.2, loc="upper left",
+                  bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, handletextpad=0.4, labelspacing=0.45)
+    elif fr:
         ax.legend(frameon=True, framealpha=0.85, edgecolor="none", fontsize=8, loc="best")
     rows = [{"strategy": s, "cost": r["cost"], "health": r["health"], "status": r["status"], "icer": r.get("icer")}
             for s, r in st.items()]
@@ -2423,23 +2586,44 @@ def _cea_plane(R, t):
     if not st:
         raise Missing("no strategies in cost_effectiveness artifact")
     hunit = _cea_health_unit(R)
-    fig, ax = _cea_fig(t, 7.2, 4.6, left=0.14)
+    strat_names = list(st.keys())
+    styles = _cea_strategy_styles(strat_names, t)
+    use_badges = len(strat_names) >= 6
+    fig, ax = _cea_fig(t, 9.8 if use_badges else 8.6, 5.0 if use_badges else 4.6,
+                       left=0.11 if use_badges else 0.13, right=0.58 if use_badges else 0.68)
     ax.axhline(0.0, color=t["grid"], lw=1.0)
     ax.axvline(0.0, color=t["grid"], lw=1.0)
     rows = []
     pts = []
-    for idx, (s, r) in enumerate(st.items()):
+    for s, r in st.items():
         de, dc = float(r.get("delta_health_vs_ref", 0.0)), float(r.get("delta_cost_vs_ref", 0.0))
-        ax.scatter([de], [dc], s=55, color=t["cat"][idx % len(t["cat"])], zorder=4, label=_clip(s, 30))
+        sy = styles[s]
+        ax.scatter([de], [dc], s=58, color=sy["color"], marker=sy["marker"],
+                   edgecolors=t["surface"], linewidths=0.7, zorder=4, label=s)
         pts.append((s, de, dc))
         qs = (uq.get("quadrant_share") or {}).get(s) or {}
         rows.append({"strategy": s, "delta_health": de, "delta_cost": dc, **qs})
-    _place_scatter_labels(ax, pts, t, include_origin=True)
+    key_entries = _place_scatter_labels(ax, pts, t, include_origin=True, badge_mode=use_badges)
     ax.set_xlabel(f"Incremental health (Δ{hunit} vs reference)")
     ax.set_ylabel("Incremental cost (ΔC vs reference)")
     FS.set_axis_format(ax, "x")
     FS.set_axis_format(ax, "y", "money")
-    ax.legend(frameon=True, framealpha=0.85, edgecolor="none", fontsize=7.5, loc="best")
+    if use_badges:
+        from matplotlib.lines import Line2D
+        handles = []
+        for tag, lbs in key_entries:
+            sy = styles[lbs[0]]
+            suffix = " (identical)" if len(lbs) > 1 else ""
+            lbl_txt = f"{tag} {' = '.join(lbs)}{suffix}"
+            lbl_wrap = textwrap.fill(lbl_txt, width=42, subsequent_indent="    ",
+                                     break_long_words=False, break_on_hyphens=False)
+            handles.append(Line2D([0], [0], marker=sy["marker"], color="none",
+                                  markerfacecolor=sy["color"], markeredgecolor=t["surface"],
+                                  markersize=6.5, label=lbl_wrap))
+        ax.legend(handles=handles, frameon=False, fontsize=7.2, loc="upper left",
+                  bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, handletextpad=0.4, labelspacing=0.45)
+    else:
+        ax.legend(frameon=False, fontsize=7.5, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0)
     return fig, f"Cost-effectiveness plane ({p})", f"Incremental cost vs incremental health ({hunit}) against reference ({p}).", rows, "cost-effectiveness plane"
 
 
@@ -2450,9 +2634,18 @@ def _cea_ceac(R, t):
     shares = ceac.get("share") or {}
     if not lams or not shares:
         raise Missing("no CEAC draws recorded in cost_effectiveness artifact")
-    fig, ax = _cea_fig(t, 6.8, 4.4)
-    for idx, (s, vals) in enumerate(shares.items()):
-        ax.plot(lams, [100.0 * float(v) for v in vals], color=t["cat"][idx % len(t["cat"])], lw=1.8, label=s)
+    strat_names = list((pdoc.get("strategies") or shares).keys())
+    for s in shares:
+        if s not in strat_names:
+            strat_names.append(s)
+    styles = _cea_strategy_styles(strat_names, t)
+    wide = len(shares) >= 5
+    fig, ax = _cea_fig(t, 9.2 if wide else 6.8, 4.6 if wide else 4.4,
+                       left=0.10 if wide else 0.12, right=0.62 if wide else 0.96)
+    for s, vals in shares.items():
+        sy = styles[s]
+        ax.plot(lams, [100.0 * float(v) for v in vals], color=sy["color"], ls=sy["linestyle"],
+                lw=1.9, alpha=0.92, label=textwrap.fill(str(s), width=34) if wide else str(s))
     for tid, td in (pdoc.get("thresholds") or {}).items():
         ax.axvline(float(td["lambda"]), color=t["muted"], ls="--", lw=1.0)
     ax.set_xlabel("Threshold λ (cost per unit health)")
@@ -2460,7 +2653,10 @@ def _cea_ceac(R, t):
     ax.set_ylim(-2, 102)
     FS.set_axis_format(ax, "x", "money")
     FS.set_axis_format(ax, "y")
-    ax.legend(frameon=False, fontsize=8)
+    if wide:
+        ax.legend(frameon=False, fontsize=7.3, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0)
+    else:
+        ax.legend(frameon=False, fontsize=8)
     rows = [{"lambda": lams[j], **{s: shares[s][j] for s in shares}} for j in range(len(lams))]
     return fig, f"Cost-effectiveness acceptability curves ({p})", f"Share of draws with highest NMB across threshold λ ({p}).", rows, "CEAC and frontier"
 
@@ -4141,6 +4337,97 @@ def _self_test() -> int:
             and pl_xlim[0] <= 0.0 <= pl_xlim[1] and pl_ylim[0] <= 0.0 <= pl_ylim[1]
             and ps_ax_right <= 0.70,
             f"F_PR17 visual fixes verified (clip={clipped_fn!r}, tp_ylim={tp_ylim}, sw_xlim={sw_xlim}, fr_xlab={fr_xlab!r}, pl_origin={(pl_xlim, pl_ylim)}, ps_x1={ps_ax_right:.2f})",
+        )
+
+    # F_PR19 (PR 19 geometry guard): 10-strategy clustered CEA fixture with a coincident pair and long names.
+    # Renders onto FigureCanvasAgg and asserts: leader lines on every annotation, zero text clipping outside
+    # canvas bounds, distinct (color, marker) & (color, linestyle) across all 10 strategies, and "(identical)" marking.
+    with tempfile.TemporaryDirectory() as d_pr19:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        os.makedirs(os.path.join(d_pr19, "analysis"), exist_ok=True)
+        t_pr19 = FS.theme()
+        strat10 = {}
+        ceac_shares10 = {}
+        coords10 = [
+            ("reference_baseline_arm", 0.0, 0.0),
+            ("strategy_alpha_universal_scaleup", 12000.0, 4.0e7),
+            ("strategy_beta_targeted_subgroup", 12500.0, 4.1e7),
+            ("strategy_gamma_clustered_option", 12800.0, 4.2e7),
+            ("strategy_delta_identical_primary", 25000.0, 9.0e7),
+            ("strategy_epsilon_identical_clone", 25000.0, 9.0e7),
+            ("strategy_zeta_high_intensity_a", 41000.0, 1.5e8),
+            ("strategy_eta_high_intensity_b", 42000.0, 1.6e8),
+            ("strategy_theta_near_right_edge", 58000.0, 2.3e8),
+            ("strategy_iota_frontier_endpoint_long_name", 60000.0, 2.4e8),
+        ]
+        for idx10, (sname, hv, cv) in enumerate(coords10):
+            strat10[sname] = {
+                "health": hv, "cost": cv, "status": "frontier" if idx10 in (0, 1, 9) else "dominated",
+                "delta_health_vs_ref": hv, "delta_cost_vs_ref": cv,
+            }
+            ceac_shares10[sname] = [1.0 if idx10 == 0 else 0.0, 0.5 if idx10 in (4, 5) else 0.0, 1.0 if idx10 == 9 else 0.0]
+        open(os.path.join(d_pr19, "units.csv"), "w").write("id,pop,x\nu1,1000,0.1\n")
+        yaml.safe_dump({
+            "schema_version": 1, "deliverable": {"kind": "cost_effectiveness"},
+            "decision_units": {"csv": "units.csv", "id": "id"},
+            "options": {"components": {"a": {}}, "packages": {s: [] for s, _, _ in coords10}},
+            "comparator": {"package": "reference_baseline_arm"},
+            "cost_effectiveness": {"health_measure": {"kind": "dalys"}},
+        }, open(os.path.join(d_pr19, "decision_spec.yaml"), "w"))
+        yaml.safe_dump({"data": {
+            "perspectives": {"health_system": {
+                "strategies": strat10,
+                "frontier": ["reference_baseline_arm", "strategy_alpha_universal_scaleup", "strategy_iota_frontier_endpoint_long_name"],
+                "thresholds": {"t1": {"lambda": 5000.0, "chosen": "strategy_iota_frontier_endpoint_long_name"}},
+                "ceac": {"lambda": [0.0, 5000.0, 20000.0], "share": ceac_shares10},
+            }},
+            "health_measure": {"kind": "dalys", "events": {}},
+        }}, open(os.path.join(d_pr19, "analysis", "cost_effectiveness.yaml"), "w"))
+        R19 = RunData(d_pr19)
+        styles10 = _cea_strategy_styles([s for s, _, _ in coords10], t_pr19)
+        uniq_cm = {(v["color"], v["marker"]) for v in styles10.values()}
+        uniq_cl = {(v["color"], v["linestyle"]) for v in styles10.values()}
+
+        def _check_fig_geom(fig):
+            FigureCanvasAgg(fig)
+            fig.canvas.draw()
+            ren = fig.canvas.get_renderer()
+            fw, fh = fig.bbox.width, fig.bbox.height
+            ax0 = fig.axes[0]
+            anns = [tx for tx in ax0.texts if hasattr(tx, "arrow_patch")]
+            all_arrowed = bool(anns) and all(a.arrow_patch is not None for a in anns)
+            clipped = []
+            for a in anns:
+                bb = a.get_window_extent(ren)
+                if bb.x0 < -2.0 or bb.x1 > fw + 2.0 or bb.y0 < -2.0 or bb.y1 > fh + 2.0:
+                    clipped.append((a.get_text(), (round(bb.x0, 1), round(bb.x1, 1), round(fw, 1))))
+            leg = ax0.get_legend()
+            leg_txt = " ".join(tx.get_text() for tx in (leg.get_texts() if leg else []))
+            leg_clipped = False
+            if leg is not None:
+                lbb = leg.get_window_extent(ren)
+                leg_clipped = (lbb.x1 > fw + 6.0) or (lbb.y0 < -6.0)
+            return all_arrowed, clipped, leg_txt, leg_clipped, len(anns)
+
+        f19_fr = _cea_frontier(R19, t_pr19)[0]
+        fr_arr, fr_clip, fr_leg, fr_lclip, fr_n = _check_fig_geom(f19_fr)
+        plt.close(f19_fr)
+        f19_pl = _cea_plane(R19, t_pr19)[0]
+        pl_arr, pl_clip, pl_leg, pl_lclip, pl_n = _check_fig_geom(f19_pl)
+        plt.close(f19_pl)
+        f19_cc = _cea_ceac(R19, t_pr19)[0]
+        cc_nlines = len([ln for ln in f19_cc.axes[0].lines if ln.get_label() and not ln.get_label().startswith("_")])
+        plt.close(f19_cc)
+        ok(
+            len(uniq_cm) == 10 and len(uniq_cl) == 10
+            and fr_n == 9 and pl_n == 9  # 10 strategies with 1 identical pair -> 9 grouped markers
+            and fr_arr and pl_arr
+            and not fr_clip and not pl_clip and not fr_lclip and not pl_lclip
+            and "(identical)" in fr_leg and "(identical)" in pl_leg
+            and "strategy_iota_frontier_endpoint_long_name" in fr_leg
+            and cc_nlines == 10,
+            f"F_PR19 10-strategy CEA geometry guard (uniq_cm={len(uniq_cm)}, uniq_cl={len(uniq_cl)}, "
+            f"fr_n={fr_n}, pl_n={pl_n}, arr={(fr_arr, pl_arr)}, clip={(fr_clip, pl_clip)}, lclip={(fr_lclip, pl_lclip)})",
         )
     print("OK: all self-test cases passed." if not fails else f"FAILED: {len(fails)} case(s)")
     return 1 if fails else 0

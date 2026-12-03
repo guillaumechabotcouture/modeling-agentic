@@ -99,7 +99,9 @@ def _metrics(rows: list[dict]) -> dict:
     ss_tot = float(np.sum((obs - np.mean(obs)) ** 2))
     r2 = float(1.0 - float(np.sum(err ** 2)) / ss_tot) if ss_tot > 1e-12 and len(rows) >= 2 else None
     pearson_r: float | None = None
-    if len(rows) >= 2 and float(np.std(obs)) > 1e-12 and float(np.std(pred)) > 1e-12:
+    obs_std_tol = 1e-9 * max(float(np.mean(np.abs(obs))), 1.0)
+    pred_std_tol = 1e-9 * max(float(np.mean(np.abs(pred))), 1.0)
+    if len(rows) >= 2 and float(np.std(obs)) > obs_std_tol and float(np.std(pred)) > pred_std_tol:
         r_val = float(np.corrcoef(obs, pred)[0, 1])
         if math.isfinite(r_val):
             pearson_r = r_val
@@ -301,6 +303,18 @@ def _self_test() -> int:
         ok(isinstance(m_pos["pearson_r"], float) and m_pos["pearson_r"] > 0.99
            and isinstance(m_neg["pearson_r"], float) and m_neg["pearson_r"] < -0.99,
            f"CFIT4 pearson_r distinguishes aligned vs opposite-sign trajectories ({m_pos['pearson_r']}, {m_neg['pearson_r']})")
+
+        # CFIT5 (PR 19): national-scale O(10^6) constant equilibrium predictions emit pearson_r=None (not float-zero noise)
+        m_const_big = _metrics([
+            {"observed": 586510.0, "predicted": 421644.8918697998},
+            {"observed": 1649008.0, "predicted": 421644.8918697998},
+            {"observed": 2220482.0, "predicted": 421644.8918697998},
+            {"observed": 512827.0, "predicted": 421644.8918697998},
+            {"observed": 470269.0, "predicted": 421644.8918697998},
+            {"observed": 2253883.0, "predicted": 421644.8918697998},
+        ])
+        ok(m_const_big["pearson_r"] is None,
+           f"CFIT5 constant O(10^6) predictions emit pearson_r=None rather than float-zero noise ({m_const_big['pearson_r']!r})")
 
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
