@@ -1892,7 +1892,8 @@ def _case_full_stack_built_cea_departure_canary() -> tuple[str, str]:
             "            ParamSpec('eff_b', 0.3, 'fixed', units='share', lo=0.1, hi=0.7, source='dossier:E2'),\n"
             "        ]\n"
             "    def evaluate(self, params, unit, package, horizon):\n"
-            "        dt = max(float(horizon.stop) - float(horizon.start), 1e-6)\n"
+            "        w0, w1 = getattr(horizon, 'window', None) or (horizon.start, horizon.stop)\n"
+            "        dt = max(float(w1) - float(w0), 1e-6)\n"
             "        haz = float(unit.attributes['haz'])\n"
             "        ea = float(params.get('eff_a', 0.4))\n"
             "        eb = float(params.get('eff_b', 0.3))\n"
@@ -2062,8 +2063,9 @@ def _case_full_stack_built_cea_departure_canary() -> tuple[str, str]:
             },
             "manuscript": "Production-shape canary report rendered cleanly.\n",
         })
+        logs: list[str] = []
         status = SM.Machine(
-            td, tasks, st, backend=AB.backend("toolkit"), log=lambda *_: None, cross_engine_check=False,
+            td, tasks, st, backend=AB.backend("toolkit"), log=logs.append, cross_engine_check=False,
         ).run()
         if dev_un:
             # On macOS (no bwrap), BuiltEngine intentionally fails closed at ANALYZE (EngineUnsandboxed),
@@ -2163,20 +2165,28 @@ def _case_full_stack_built_cea_departure_canary() -> tuple[str, str]:
                 "full-stack canary (dev macOS split: BuiltEngine A8-departure->ENGINE_SIGN + "
                 "CEA(6)/unrepeated-outcome/O(10^6)-cal/autonomous_closure -> completed_scope_declared, 0 contract findings)"
             )
+        ce_p = os.path.join(td, "analysis", "cost_effectiveness.yaml")
+        cfit_p = os.path.join(td, "analysis", "calibration_fit.yaml")
+        if not os.path.isfile(ce_p) or not os.path.isfile(cfit_p):
+            end_st = SM.load_state(td)
+            return "fail", (
+                f"full-stack canary missing analysis artifacts: status={status!r}, stage={end_st.stage!r}, "
+                f"ce={os.path.isfile(ce_p)}, cfit={os.path.isfile(cfit_p)}, tail={logs[-10:]}"
+            )
         gf = CT.gate_findings(td)
         dep_f = CT.departure_findings(td)
-        ce_art = _y.safe_load(open(os.path.join(td, "analysis", "cost_effectiveness.yaml"), encoding="utf-8")) or {}
+        ce_art = _y.safe_load(open(ce_p, encoding="utf-8")) or {}
         hs_strats = (((ce_art.get("data") or {}).get("perspectives") or {}).get("health_system") or {}).get("strategies") or {}
         # "none" has zero programme cost items, so positive total cost proves unrepeated "severe_events" consequence cost was extracted!
         conseq_ok = float((hs_strats.get("none") or {}).get("cost", 0.0)) > 0.0
-        cfit_art = _y.safe_load(open(os.path.join(td, "analysis", "calibration_fit.yaml"), encoding="utf-8")) or {}
+        cfit_art = _y.safe_load(open(cfit_p, encoding="utf-8")) or {}
         tr_r = ((cfit_art.get("data") or {}).get("train") or {}).get("pearson_r")
         has_figs = all(os.path.isfile(os.path.join(td, "figures", fn)) for fn in ("ce_frontier.png", "ce_plane.png", "ceac.png"))
         has_rep = os.path.isfile(os.path.join(td, "report.md"))
         if not (status == "completed_scope_declared" and gf == [] and dep_f == [] and conseq_ok and tr_r is None and has_figs and has_rep):
             return "fail", (
                 f"full-stack canary failed: status={status!r}, gf={[f.get('kind') for f in gf]}, "
-                f"dep_f={dep_f}, conseq_ok={conseq_ok}, tr_r={tr_r!r}, has_figs={has_figs}, has_rep={has_rep}"
+                f"dep_f={dep_f}, conseq_ok={conseq_ok}, tr_r={tr_r!r}, has_figs={has_figs}, has_rep={has_rep}, tail={logs[-6:]}"
             )
     return "pass", (
         f"full-stack BuiltEngine(bwrap) x CEA(6) x departure x unrepeated-outcome x O(10^6)-cal canary -> {status!r} "
