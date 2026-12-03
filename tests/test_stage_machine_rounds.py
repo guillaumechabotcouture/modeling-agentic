@@ -2511,6 +2511,23 @@ def _self_test() -> int:
             ok(not any(x["kind"] == "calibration_wrong_direction" for x in f_spec_ok),
                f"W10_1b calibration_wrong_direction ignores float-zero noise and low-WAPE negative holdout ({f_spec_ok})")
 
+            # W10_1c (PR 20.2 specificity): unbiased overdispersed negbin equilibrium fit (bias=0.80, WAPE=0.59, r=-0.05)
+            # clears cleanly, whereas strongly biased negbin (bias=0.35) or genuinely inverse trend (r=-0.65) still flags
+            _y.safe_dump({"data": {"method": "posterior",
+                                   "by_stream": {"notified": {"likelihood": "negbin"}},
+                                   "train": {"n_rows": 6, "wape": 0.59, "bias_ratio": 0.80, "pearson_r": -0.054},
+                                   "holdout": {"n_rows": 3, "wape": 0.61, "bias_ratio": 0.72, "pearson_r": -0.04}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_od_ok = m_cf._calibration_fit_findings()
+            _y.safe_dump({"data": {"method": "posterior",
+                                   "by_stream": {"notified": {"likelihood": "negbin"}},
+                                   "train": {"n_rows": 6, "wape": 0.59, "bias_ratio": 0.35, "pearson_r": -0.65},
+                                   "holdout": {"n_rows": 3, "wape": 0.61, "bias_ratio": 0.35, "pearson_r": -0.50}}},
+                         open(os.path.join(d_cf, "analysis", "calibration_fit.yaml"), "w"))
+            f_od_bad = {x["kind"] for x in m_cf._calibration_fit_findings()}
+            ok(f_od_ok == [] and f_od_bad >= {"calibration_poor_fit", "calibration_poor_holdout", "calibration_wrong_direction"},
+               f"W10_1c overdispersed unbiased negbin equilibrium fit clears while biased/inverse trend still flags ({f_od_ok}, {sorted(f_od_bad)})")
+
             # W10_2: append_only child with existing acquired file falls through to SPEC when 0 new files promoted
             from agents import acquire as ACQ
             w10_routes = {
@@ -2906,6 +2923,59 @@ def _self_test() -> int:
                 and abs(sum(float(s.get("total_cost_usd") or 0.0) for s in led_disk.get("sessions", []))) < 1e-6,
                 f"PR17_5 charge_session avoids cumulative rounding double-charge (spent={spent_rb:.4f}) and "
                 f"reconcile_compute closes stranded reservation",
+            )
+
+            # PR20_2: severe (>2x) burden_outside_tolerance and calibration_poor_fit block provisional lead accept
+            # in _lead_may_accept, FL.lead_answer_allowed, and scope_signoff.provisional_answers, while mild
+            # burden_outside_tolerance (without lead_blocks_provisional) remains lead-acceptable.
+            import scope_signoff as _SS202
+            sev_item = {
+                "finding": "burden_outside_tolerance:burden:deaths",
+                "kind": "burden_outside_tolerance",
+                "lead_blocks_provisional": True,
+                "fingerprint": "fp_sev_202",
+            }
+            mild_item = {
+                "finding": "burden_outside_tolerance:burden:mild",
+                "kind": "burden_outside_tolerance",
+                "fingerprint": "fp_mild_202",
+            }
+            cal_item = {
+                "finding": "calibration_poor_fit:calibration_fit",
+                "kind": "calibration_poor_fit",
+                "fingerprint": "fp_cal_202",
+            }
+            led_202 = {
+                "burden_outside_tolerance:burden:deaths": FL.Finding(
+                    id="burden_outside_tolerance:burden:deaths",
+                    kind="burden_outside_tolerance",
+                    severity="HIGH",
+                    source="toolkit/analysis/burden.py",
+                    lead_blocks_provisional=True,
+                ),
+            }
+            ss_refused_sev = False
+            ss_refused_cal = False
+            with tempfile.TemporaryDirectory() as d_ss202:
+                try:
+                    _SS202.provisional_answers(d_ss202, [sev_item], 1)
+                except ValueError as _ve202:
+                    ss_refused_sev = "severe" in str(_ve202).lower()
+                try:
+                    _SS202.provisional_answers(d_ss202, [cal_item], 1)
+                except ValueError as _ve202b:
+                    ss_refused_cal = "severe" in str(_ve202b).lower()
+            ok(
+                not _lead_may_accept(sev_item, {})
+                and not _lead_may_accept({"finding": "burden_outside_tolerance:burden:deaths", "kind": "burden_outside_tolerance"}, led_202)
+                and _lead_may_accept(mild_item, {})
+                and not _lead_may_accept(cal_item, {})
+                and not FL.lead_answer_allowed(led_202["burden_outside_tolerance:burden:deaths"], {"by": "lead"})
+                and FL.lead_answer_allowed(led_202["burden_outside_tolerance:burden:deaths"], {"by": "owner"})
+                and not FL.lead_answer_allowed(cal_item, {"by": "lead"})
+                and ss_refused_sev and ss_refused_cal,
+                f"PR20_2 severe >2x burden_outside_tolerance and calibration_poor_fit block provisional lead accept "
+                f"across _lead_may_accept, FL.lead_answer_allowed, and scope_signoff (ss_sev={ss_refused_sev}, ss_cal={ss_refused_cal})",
             )
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()

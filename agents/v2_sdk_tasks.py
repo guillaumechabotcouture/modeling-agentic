@@ -209,9 +209,13 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
   `log(attribute)` units). Declare target frame/mapping when it differs from engine output.
 - Prefer `calibration.method: posterior` with informative literature-backed priors for coupled parameters, multi-stream
   panels, saturating curves, or sparse `<5` strata (`factorized_calibration.py` solves multi-unit panels with `<= 8` shared
-  params quickly); use `likelihood` only when single-stream identifiability is clean or shared parameters exceed 8. Widen
-  any prior range if observed targets sit near either bound. Under `likelihood`/`posterior`, calibration-independent
-  intervention priors stay drawn in PSA; baseline-coupled priors must be calibrated or excluded by name.
+  params quickly, and `mode_start.py` solves curved/correlated `d <= 16` built-engine posteriors via batched Laplace-IS +
+  affine-invariant ensemble MCMC); use `likelihood` only when single-stream identifiability is clean or shared parameters
+  exceed 16. Jointly calibrate governing baseline/natural-history/mortality parameters against ALL available empirical
+  streams (including mortality/burden totals) rather than stripping `calibration.parameters` to 2 parameters and excluding
+  a dozen coupled baseline parameters in `uncertainty.excluded`. Widen any prior range if observed targets sit near either
+  bound. Under `likelihood`/`posterior`, calibration-independent intervention priors stay drawn in PSA; baseline-coupled
+  priors must be calibrated or excluded by name.
 - When both administrative cohort coverage and a finite-sample serosurvey exist for the compartmental engine, bind
   `initialiser: cohort_history` and calibrate `coverage_scale` against binomial/betabinomial observations (or calibrate
   `per_group_parameters: [s0]` for `age_groups_contact_matrix`) rather than plugging raw survey proportions into fixed `s0`.
@@ -377,8 +381,9 @@ Built-engine A8 `engine_departures` schema (whenever fixing `engine_admit_amendm
   (NOT `"component"`): `{{"engine": "built:<id>", "benchmark": "<benchmark_id>", "reason": "...", "decision_test": "<dt_id>"}}`,
   where `<dt_id>` is a `parameter_value` decision test varying one of that benchmark's effect parameters over its full declared range.
 - `"component": "<name>"` entries ONLY cover components with NO benchmark (`components_without_benchmark`) and do NOT clear out-of-band benchmarks.
-Calibration method-switch checklist (whenever changing `calibration.method`):
-- Fixing `prior_calibration_coupled` (`... does not condition on prior draws`): exclude the named baseline-coupled parameter(s) by name in `uncertainty.excluded` with a reason (or move them into `calibration.parameters` with sourced `calibration.priors`); NEVER switch `posterior` to `likelihood` (both require baseline-coupled priors to be calibrated or excluded, and multi-parameter `likelihood` causes `calibration_ridge`).
+Calibration method-switch checklist (whenever changing `calibration.method` or fixing burden/calibration findings):
+- Fixing `burden_outside_tolerance` (>2x external burden/mortality discrepancy): NEVER try to scope-declare away a >2x burden mismatch; add the external burden/mortality stream to `calibration.targets.csv` (or fix the engine equations) and jointly calibrate its governing baseline/natural-history/mortality parameters under `calibration.method: posterior` (batched Laplace-IS + affine-invariant ensemble MCMC handles curved/correlated `d <= 16` posteriors).
+- Fixing `prior_calibration_coupled` (`... does not condition on prior draws`): prefer moving key baseline-coupled natural-history/mortality parameters INTO `calibration.parameters` with sourced `calibration.priors` (so their uncertainty stays jointly propagated in PSA) rather than excluding many baseline parameters in `uncertainty.excluded`; exclude by name only truly nuisance/fixed parameters. NEVER switch `posterior` to `likelihood` (both require baseline-coupled priors to be calibrated or excluded, and multi-parameter `likelihood` causes `calibration_ridge`).
 - `likelihood`: requires `calibration.parameters` and/or optional per-unit `calibration.attribute` (with explicit `calibration.scale: linear | log` matching `calibration.range` when `attribute` is set; omit `attribute`/`range` for global-only fits to avoid saturated `n_params >= n_train_rows` panels) and `calibration.targets.csv` (which supports optional `outcome`, `age_group`, `likelihood`, `se`, `weight`, `exposure`).
 - `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter (and `calibration.attribute` if set), plus `calibration.observation: {{model: poisson | negbin | binomial | betabinomial | normal | lognormal | mixed}}`.
 - `emulator_inversion`: requires `analysis.evaluation: emulator`, `analysis.emulator: {{points, holdout_share, seed}}`, and `calibration.target_column`, `calibration.window`, `calibration.metric` (and remember anti-p-hacking rule 2 forbids dropping an existing `calibration.targets.csv` / `holdout_csv`).

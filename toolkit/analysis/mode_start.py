@@ -503,10 +503,18 @@ def sample(P, seed: int = 0, modes: dict | None = None, after_scan=None,
 
 BOUND_FRAC = 0.02                 # posterior mode within this fraction of a finite prior span is flagged at_bound
 SLOW_SOBOL_CUTOFF_S = 180.0       # deterministic 1-core Sobol cost cutoff (s) from A1.perf.median_ms for d<=4 engines
-SLOW_MCMC_CUTOFF_S = 600.0        # deterministic 1-core sequential MCMC cost cutoff (s) from A1.perf.median_ms for 5<=d<=12
-LAPLACE_IS_MAX_D = 12             # maximum dimension for Laplace-t importance sampling fallback on slow sequential MCMC
+SLOW_MCMC_CUTOFF_S = 600.0        # deterministic 1-core sequential MCMC cost cutoff (s) from A1.perf.median_ms for 5<=d<=16
+LAPLACE_IS_MAX_D = 16             # maximum dimension for Laplace-t IS + PMC/SMC fallback on slow engines
 LAPLACE_IS_DF = 5.0
 LAPLACE_IS_FOCUSED_DF = 12.0
+PMC_MAX_D = 5                     # maximum dimension for mode-seeded local PMC before handing off to Tempered SMC
+PMC_MAX_STAGES = 8                # parallel local-PMC stages (each 2048 evals) for curved d<=5 posteriors
+PMC_STAGE_N = 2048
+SMC_PARTICLES = 128               # particles per strictly independent Tempered SMC chain (4x64 = 256 cases/half-step)
+SMC_TARGET_ESS_FRAC = 0.65        # adaptive tempering ESS fraction per chain
+SMC_MAX_STAGES = 40               # maximum adaptive tempering stages before failing closed
+SMC_SWEEPS_INIT = 12              # initial post-beta=1 parallel block-DE-MC sampling sweeps
+SMC_MAX_DOUBLINGS = 3             # up to 8x initial sampling sweeps before failing closed
 
 
 def _cal_wall_deadline() -> float | None:
@@ -846,20 +854,565 @@ def _batch_panel_loglik(spec, model, L, fixed_params: dict, P) -> bool:
     return True
 
 
-def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, maxiter: int = 25) -> dict:
+def _tempered_weights(lw: np.ndarray, target_ess: float) -> np.ndarray:
+    """Compute tempered softmax weights over finite log-weights `lw` so initialization ESS >= `target_ess`."""
+    lw = np.asarray(lw, float)
+    n = len(lw)
+    if n == 0:
+        return np.zeros(0, float)
+    if n == 1:
+        return np.ones(1, float)
+    lw0 = lw - float(np.max(lw))
+    goal = min(float(target_ess), 0.9 * float(n))
+
+    def _w_ess(beta: float) -> tuple[np.ndarray, float]:
+        s = beta * lw0
+        w = np.exp(s - float(np.max(s)))
+        w /= float(np.sum(w))
+        return w, float(1.0 / np.sum(w * w))
+
+    w1, ess1 = _w_ess(1.0)
+    if ess1 >= goal:
+        return w1
+    lo, hi = 0.0, 1.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        _, em = _w_ess(mid)
+        if em >= goal:
+            lo = mid
+        else:
+            hi = mid
+    return _w_ess(lo)[0]
+
+
+def _ensemble_diagnostics(Z_chains: np.ndarray) -> tuple[float, float]:
+    """Rank-normalised split nested R-hat (plain and folded) and autocorrelation-adjusted superchain bulk ESS
+    across `C` strictly independent sub-ensembles `Z_chains` of shape `(C, T, K_sub, d)`.
+
+    Each sub-ensemble is split in half along time `T`, giving `M = 2 * C` split superchains. Between-superchain
+    variance `b_split` checks both cross-ensemble agreement and stationarity (plain & folded R-hat); bulk ESS
+    combines within-superchain autocorrelation of the `K_sub`-particle mean trace (`tau_w`, Geyer initial positive
+    sequence) with `b_split / M` conservatively without double-counting `b_split` inside `rho_w`. Never inflates
+    ESS by coupled, collapsed, or frozen particles.
+    """
+    from scipy.special import ndtri
+    from scipy.stats import rankdata
+
+    n_c, n_t, k_sub, d = Z_chains.shape
+    t_h = n_t // 2
+    if n_c < 2 or t_h < 4 or k_sub < 1:
+        return float("inf"), 0.0
+    m_sc = 2 * n_c
+    n_sc = t_h * k_sub
+
+    def _one_stat(vals: np.ndarray) -> tuple[float, float]:
+        v = vals[:, :2 * t_h, :]
+        r = rankdata(v.ravel()).reshape(v.shape)
+        u_full = ndtri((r - 0.375) / (v.size + 0.25))
+        u = np.concatenate([u_full[:, :t_h, :], u_full[:, t_h:2 * t_h, :]], axis=0)  # (M, t_h, k_sub)
+        u_flat = u.reshape(m_sc, n_sc)
+        w = float(np.mean(np.var(u_flat, axis=1, ddof=1)))
+        if not (math.isfinite(w) and w > 0.0):
+            return float("inf"), 0.0
+        b_split = float(np.var(np.mean(u_flat, axis=1), ddof=1))
+        rhat = float(math.sqrt(((n_sc - 1.0) / n_sc * w + b_split) / w))
+        s_tr = np.mean(u, axis=2)  # (M, t_h)
+        f = np.fft.rfft(s_tr - s_tr.mean(axis=1, keepdims=True), n=2 * t_h, axis=1)
+        acov = np.fft.irfft(f * np.conj(f), axis=1)[:, :t_h] / t_h
+        w_s = float(np.mean(acov[:, 0]) * t_h / max(t_h - 1, 1))
+        if not (math.isfinite(w_s) and w_s > 1e-12):
+            v_grand = max(b_split / m_sc, w / (n_c * k_sub))
+            return rhat, min(float(n_c * k_sub), float(w / max(v_grand, 1e-30)))
+        rho_w = np.mean(acov, axis=0) / max(float(np.mean(acov[:, 0])), 1e-30)
+        rho_w[0] = 1.0
+        s_sum, prev = 0.0, float("inf")
+        for t in range(0, t_h - 1, 2):
+            p = float(rho_w[t] + rho_w[t + 1])
+            if p < 0.0:
+                break
+            p = min(p, prev)
+            s_sum += p
+            prev = p
+        tau_w = max(1.0, -1.0 + 2.0 * s_sum)
+        v_grand = max((w_s * tau_w) / (m_sc * t_h), b_split / m_sc)
+        ess = min(float(m_sc * t_h * k_sub), float(w / max(v_grand, 1e-30)))
+        return rhat, max(0.0, ess)
+
+    rh_list, ess_list = [], []
+    for j in range(d):
+        raw = Z_chains[:, :, :, j]
+        rh_p, ess_p = _one_stat(raw)
+        rh_f, _ = _one_stat(np.abs(raw - np.median(raw)))
+        rh_list.append(max(rh_p, rh_f))
+        ess_list.append(ess_p)
+    return max(rh_list), min(ess_list)
+
+
+def _corr_blocks(Z_c: np.ndarray, max_block: int = 3, thresh: float = 0.40) -> list[list[int]]:
+    """Partition coordinates `0..d-1` into strongly correlated blocks of size `<= max_block` via Kruskal order
+    on `|corr(Z_c)|` (so highest-correlated pairs always merge first without stranding partners)."""
+    d = Z_c.shape[1]
+    if d <= 2:
+        return [list(range(d))]
+    sd = np.std(Z_c, axis=0)
+    sd = np.where(sd > 1e-12, sd, 1.0)
+    zn = (Z_c - np.mean(Z_c, axis=0)) / sd
+    corr = np.abs((zn.T @ zn) / max(len(Z_c) - 1, 1))
+    np.fill_diagonal(corr, 0.0)
+    edges = [
+        (float(corr[i, j]), i, j)
+        for i in range(d) for j in range(i + 1, d)
+        if math.isfinite(float(corr[i, j])) and float(corr[i, j]) >= thresh
+    ]
+    edges.sort(reverse=True)
+    parent = list(range(d))
+    comps = {i: [i] for i in range(d)}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _val, i, j in edges:
+        ri, rj = _find(i), _find(j)
+        if ri == rj:
+            continue
+        if len(comps[ri]) + len(comps[rj]) <= max_block:
+            parent[rj] = ri
+            comps[ri].extend(comps.pop(rj))
+    return [sorted(c) for c in comps.values()]
+
+
+def _pmc_refine(P, rng, th: dict, modes: list[dict], Z_init: np.ndarray, ll_init: np.ndarray,
+                aux_init: dict, init_proposals: list[tuple[np.ndarray, np.ndarray, float, float]], *,
+                deadline: float | None = None, seed: int = 0, modes_dropped: int = 0) -> dict | None:
+    """Mode-seeded local Population Monte Carlo (`calibration._pmc_mixture`, balance-heuristic MIS) for curved
+    `d <= PMC_MAX_D` posteriors where elliptical Student-t Laplace IS stalls below `ess_floor`. Returns a
+    canonical sample dict when `ess >= ess_floor`, else None (allowing seamless fallthrough to Tempered SMC)."""
+    from scipy.special import logsumexp
+
+    C = _C()
+    d = len(P.names)
+    ess_floor = float(th.get("ess_floor", 1000))
+    n_init = int(len(Z_init))
+
+    # Represent initial Laplace-t stages as one cached mixture component + optional prior exploration stage
+    def _t_mix_lp(Zq: np.ndarray) -> np.ndarray:
+        parts = np.stack([
+            _student_t_logpdf(Zq, pm, pL, df=pdf) + math.log(pcnt / float(n_init))
+            for pm, pL, pcnt, pdf in init_proposals
+        ], axis=0)
+        return logsumexp(parts, axis=0)
+
+    def _comp_lp(comp, Zq: np.ndarray) -> np.ndarray:
+        kind, _n, obj = comp
+        if kind == "lap_t":
+            return _t_mix_lp(Zq)
+        if kind == "prior":
+            return C._logphi(Zq)
+        return C._mix_logpdf(Zq, obj)
+
+    Z = np.asarray(Z_init, float)
+    ll = np.asarray(ll_init, float)
+    aux = {k: np.asarray(v, float) for k, v in aux_init.items()}
+    c0 = ("lap_t", n_init, None)
+    comps = [c0]
+    dens = [_t_mix_lp(Z)]
+
+    # Add a compact 512-point prior-normal defensive exploration batch so wide curved tails outside the Laplace
+    # mode basin are populated before fitting local PMC kernels.
+    if deadline is not None and time.time() >= deadline:
+        raise C.CalibrationRefused(
+            "wall_clock", f"calibration wall-clock budget exceeded before PMC refinement (evals={P.n_evals})"
+        )
+    n_prior = 512
+    Z_pr = rng.standard_normal((n_prior, d))
+    ll_pr, aux_pr = P.evaluate(P.x_of_z(Z_pr))
+    c_pr = ("prior", n_prior, None)
+    dens = [np.concatenate([dq, _comp_lp(c, Z_pr)]) for c, dq in zip(comps, dens)]
+    Z = np.vstack([Z, Z_pr])
+    ll = np.concatenate([ll, ll_pr])
+    aux = {k: np.concatenate([aux[k], aux_pr[k]]) for k in aux}
+    dens.append(_comp_lp(c_pr, Z))
+    comps.append(c_pr)
+
+    def _weights() -> tuple[np.ndarray | None, np.ndarray, float]:
+        logq = [dq + math.log(c[1] / float(len(Z))) for c, dq in zip(comps, dens)]
+        lw = ll + C._logphi(Z) - logsumexp(np.stack(logq, axis=0), axis=0)
+        lw = np.where(np.isfinite(lw), lw, -np.inf)
+        if not np.isfinite(lw).any():
+            return None, lw, 0.0
+        w = np.exp(lw - float(np.max(lw)))
+        w /= float(np.sum(w))
+        return w, lw, float(1.0 / np.sum(w * w))
+
+    w, lw, ess = _weights()
+    stages_run = 0
+    for st in range(1, PMC_MAX_STAGES + 1):
+        if w is None or ess >= ess_floor:
+            break
+        if deadline is not None and time.time() >= deadline:
+            raise C.CalibrationRefused(
+                "wall_clock", f"calibration wall-clock budget exceeded during PMC stage {st} (evals={P.n_evals})"
+            )
+        w_prop = w
+        if ess < 30.0:
+            fin = np.isfinite(lw)
+            w_prop = np.zeros_like(w)
+            w_prop[fin] = _tempered_weights(lw[fin], 64.0)
+        m_emp = w_prop @ Z
+        C_emp = (Z - m_emp).T @ ((Z - m_emp) * w_prop[:, None])
+        C_emp = 1.5 * 0.5 * (C_emp + C_emp.T) + 0.02 * modes[0]["cov"] + 1e-6 * np.eye(d)
+        mix = C._pmc_mixture(Z, w_prop, m_emp, C_emp, rng, dict(th, pmc_centres=256, pmc_defensive=0.15))
+        Zs = C._mix_sample(mix, PMC_STAGE_N, rng)
+        lls, auxs = P.evaluate(P.x_of_z(Zs))
+        comp = ("mix", PMC_STAGE_N, mix)
+        dens = [np.concatenate([dq, _comp_lp(c, Zs)]) for c, dq in zip(comps, dens)]
+        Z = np.vstack([Z, Zs])
+        ll = np.concatenate([ll, lls])
+        aux = {k: np.concatenate([aux[k], auxs[k]]) for k in aux}
+        dens.append(_comp_lp(comp, Z))
+        comps.append(comp)
+        stages_run = st
+        w, lw, ess = _weights()
+
+    if w is None or not math.isfinite(ess) or ess < ess_floor:
+        return None
+
+    M = int(th.get("draws_kept", 4000))
+    pos = (rng.random() + np.arange(M)) / M
+    idx = np.minimum(np.searchsorted(np.cumsum(w), pos), len(Z) - 1)
+    rng.shuffle(idx)
+    X_all = P.x_of_z(Z)
+    rows = X_all[idx]
+    best_i = int(np.argmax(ll + C._logphi(Z)))
+    return {
+        "method": "laplace_pmc",
+        "names": list(P.names),
+        "rows": rows,
+        "aux_rows": {k: v[idx] for k, v in aux.items()},
+        "ll_rows": ll[idx],
+        "best": X_all[best_i],
+        "best_ll": float(ll[best_i]),
+        "seed": int(seed),
+        "sample_id": C._sample_id(P.names, rows),
+        "evaluations": int(P.n_evals),
+        "priors": {n: P.priors[n].describe() for n in P.names},
+        "diagnostics": {
+            "ess": round(float(ess), 1),
+            "ess_floor": round(ess_floor, 1),
+            "n_proposals": int(len(Z)),
+            "pmc_stages": int(stages_run),
+            "modes_kept": len(modes),
+            "modes_dropped": int(modes_dropped),
+            "start": "posterior_mode",
+        },
+    }
+
+
+def _tempered_smc_mcmc(P, rng, th: dict, *, deadline: float | None = None, seed: int = 0,
+                       laplace_ess: float | None = None, modes_kept: int = 0, modes_dropped: int = 0,
+                       n_part: int = SMC_PARTICLES) -> dict:
+    """Batched 4-chain Correlation-Block Tempered SMC + parallel DE-MC sampling in `z = Phi^-1(F(x))`.
+
+    Runs `C` strictly independent Tempered SMC chains (`n_part` particles each, initialized from scrambled Sobol
+    prior draws `N(0, I)`). Each chain adapts its own tempering schedule `beta: 0 -> 1` targeting `0.65 * n_part`
+    incremental ESS and mutates via Kruskal correlation-block multi-scale DE-MC (all `C * n_part / 2` active
+    particles evaluated in ONE parallel `P.evaluate` batch per half-step). Blocks and step scales are strictly
+    frozen before `beta = 1.0` sampling, and convergence is checked with rank-normalised split nested R-hat and
+    superchain bulk ESS (`_ensemble_diagnostics`). Fails closed if `rhat_max` or `ess_bulk_min` is not met.
+    """
+    from scipy.stats import norm, qmc
+
+    C = _C()
+    d = len(P.names)
+    n_chains = max(2, int(th.get("chains", 4)))
+    k_sub = max(16, int(n_part) + (int(n_part) % 2))
+    h_half = k_sub // 2
+    halves = ((slice(0, h_half), slice(h_half, k_sub)), (slice(h_half, k_sub), slice(0, h_half)))
+
+    def _check_dl(where: str) -> None:
+        if deadline is not None and time.time() >= deadline:
+            raise C.CalibrationRefused(
+                "wall_clock",
+                f"tempered SMC wall-clock budget exceeded during {where} (evals={P.n_evals}, d={d})",
+            )
+
+    _check_dl("pre-init")
+    Z = np.empty((n_chains, k_sub, d), float)
+    for c in range(n_chains):
+        u0 = qmc.Sobol(d, scramble=True, seed=int(seed) * 17 + c + 1).random(k_sub)
+        Z[c] = norm.ppf(np.clip(u0, 1e-9, 1.0 - 1e-9))
+
+    zf0 = Z.reshape(n_chains * k_sub, d)
+    ll0, ax0 = P.evaluate(P.x_of_z(zf0))
+    ll = ll0.reshape(n_chains, k_sub).copy()
+    lphi = C._logphi(zf0).reshape(n_chains, k_sub).copy()
+    aux = {k: v.reshape(n_chains, k_sub).copy() for k, v in ax0.items()}
+    if any(not np.isfinite(ll[c]).any() for c in range(n_chains)):
+        raise C.CalibrationRefused(
+            "posterior_mcmc", f"tempered SMC: a chain had no finite prior likelihood (d={d}, n={k_sub})"
+        )
+
+    betas = np.zeros(n_chains, float)
+    chain_sc = np.ones(n_chains, float)
+
+    def _find_beta(ll_c: np.ndarray, b_cur: float, target_ess: float) -> float:
+        fin = np.isfinite(ll_c)
+        if not fin.any():
+            return 1.0
+        ll_v = ll_c[fin]
+
+        def _ess_at(b: float) -> float:
+            dw = (b - b_cur) * ll_v
+            dw -= float(np.max(dw))
+            w = np.exp(dw)
+            s = float(np.sum(w))
+            if not (math.isfinite(s) and s > 0.0):
+                return 0.0
+            w /= s
+            return float(1.0 / np.sum(w * w))
+
+        if _ess_at(1.0) >= target_ess:
+            return 1.0
+        lo, hi = b_cur, 1.0
+        for _ in range(30):
+            mid = 0.5 * (lo + hi)
+            if _ess_at(mid) >= target_ess:
+                lo = mid
+            else:
+                hi = mid
+        return max(lo, min(1.0, b_cur + 1e-6))
+
+    def _step_blocks(mut_c: np.ndarray, blocks_by_c: dict[int, list[list[int]]], *,
+                     adapt: bool = False, do_full: bool = True) -> float:
+        n_m = len(mut_c)
+        mc_idx = np.arange(n_m)[:, None]
+        max_nb = max(len(blocks_by_c[int(c)]) for c in mut_c)
+        ac_c = np.zeros(n_m, float)
+        cnt_c = np.zeros(n_m, float)
+        for b_idx in range(max_nb):
+            masks = np.zeros((n_m, d), dtype=bool)
+            m_dims = np.zeros(n_m, float)
+            for ii, c in enumerate(mut_c):
+                blks = blocks_by_c[int(c)]
+                blk = blks[b_idx] if b_idx < len(blks) else list(range(d))
+                masks[ii, blk] = True
+                m_dims[ii] = float(len(blk))
+            for act_sl, cmp_sl in halves:
+                za = Z[mut_c, act_sl, :]
+                zc = Z[mut_c, cmp_sl, :]
+                p1 = rng.integers(0, h_half, size=(n_m, h_half))
+                p2 = (p1 + rng.integers(1, h_half, size=(n_m, h_half))) % h_half
+                diff = zc[mc_idx, p1] - zc[mc_idx, p2]
+                g0 = (2.38 / np.sqrt(2.0 * m_dims))[:, None] * chain_sc[mut_c, None]
+                u = rng.random((n_m, h_half))
+                sc = np.where(
+                    u < 0.15, 1.0,
+                    np.where(u < 0.75, g0 * rng.uniform(0.6, 1.4, (n_m, h_half)),
+                             0.25 * g0 * rng.uniform(0.5, 1.5, (n_m, h_half))),
+                )
+                zp = za + np.where(masks[:, None, :], sc[:, :, None] * diff, 0.0)
+                zf = zp.reshape(n_m * h_half, d)
+                llp_f, axp_f = P.evaluate(P.x_of_z(zf))
+                lphip_f = C._logphi(zf)
+                llp = llp_f.reshape(n_m, h_half)
+                lphip = lphip_f.reshape(n_m, h_half)
+                d_lp = np.where(
+                    np.isfinite(llp),
+                    betas[mut_c, None] * (llp - ll[mut_c, act_sl]) + (lphip - lphi[mut_c, act_sl]),
+                    -np.inf,
+                )
+                acc = np.log(rng.random((n_m, h_half))) < d_lp
+                for ii, c in enumerate(mut_c):
+                    ci = int(c)
+                    if acc[ii].any():
+                        Z[ci, act_sl, :] = np.where(acc[ii, :, None], zp[ii], za[ii])
+                        ll[ci, act_sl] = np.where(acc[ii], llp[ii], ll[ci, act_sl])
+                        lphi[ci, act_sl] = np.where(acc[ii], lphip[ii], lphi[ci, act_sl])
+                        for k in aux:
+                            ax_ii = axp_f[k].reshape(n_m, h_half)[ii]
+                            aux[k][ci, act_sl] = np.where(acc[ii], ax_ii, aux[k][ci, act_sl])
+                    ac_c[ii] += float(np.mean(acc[ii]))
+                    cnt_c[ii] += 1.0
+        if do_full and max_nb > 1:
+            for act_sl, cmp_sl in halves:
+                za = Z[mut_c, act_sl, :]
+                zc = Z[mut_c, cmp_sl, :]
+                p1 = rng.integers(0, h_half, size=(n_m, h_half))
+                p2 = (p1 + rng.integers(1, h_half, size=(n_m, h_half))) % h_half
+                diff = zc[mc_idx, p1] - zc[mc_idx, p2]
+                g0 = (2.38 / math.sqrt(2.0 * d)) * chain_sc[mut_c, None]
+                u = rng.random((n_m, h_half))
+                sc = np.where(u < 0.15, 1.0, g0 * rng.uniform(0.5, 1.3, (n_m, h_half)))
+                zp = za + sc[:, :, None] * diff
+                zf = zp.reshape(n_m * h_half, d)
+                llp_f, axp_f = P.evaluate(P.x_of_z(zf))
+                lphip_f = C._logphi(zf)
+                llp = llp_f.reshape(n_m, h_half)
+                lphip = lphip_f.reshape(n_m, h_half)
+                d_lp = np.where(
+                    np.isfinite(llp),
+                    betas[mut_c, None] * (llp - ll[mut_c, act_sl]) + (lphip - lphi[mut_c, act_sl]),
+                    -np.inf,
+                )
+                acc = np.log(rng.random((n_m, h_half))) < d_lp
+                for ii, c in enumerate(mut_c):
+                    ci = int(c)
+                    if acc[ii].any():
+                        Z[ci, act_sl, :] = np.where(acc[ii, :, None], zp[ii], za[ii])
+                        ll[ci, act_sl] = np.where(acc[ii], llp[ii], ll[ci, act_sl])
+                        lphi[ci, act_sl] = np.where(acc[ii], lphip[ii], lphi[ci, act_sl])
+                        for k in aux:
+                            ax_ii = axp_f[k].reshape(n_m, h_half)[ii]
+                            aux[k][ci, act_sl] = np.where(acc[ii], ax_ii, aux[k][ci, act_sl])
+                    ac_c[ii] += float(np.mean(acc[ii]))
+                    cnt_c[ii] += 1.0
+        rates = ac_c / np.maximum(cnt_c, 1.0)
+        if adapt:
+            for ii, c in enumerate(mut_c):
+                ci = int(c)
+                chain_sc[ci] = float(np.clip(chain_sc[ci] * math.exp(0.6 * (rates[ii] - 0.35)), 0.15, 2.5))
+        return float(np.mean(rates))
+
+    stage = 0
+    while np.any(betas < 1.0) and stage < SMC_MAX_STAGES:
+        _check_dl(f"tempering stage {stage}")
+        stage += 1
+        active_c = betas < 1.0
+        for c in range(n_chains):
+            if not active_c[c]:
+                continue
+            b_new = _find_beta(ll[c], float(betas[c]), SMC_TARGET_ESS_FRAC * k_sub)
+            dw = np.where(np.isfinite(ll[c]), (b_new - betas[c]) * ll[c], -np.inf)
+            dw -= float(np.max(dw))
+            w = np.exp(dw)
+            w /= float(np.sum(w))
+            pos = (rng.random() + np.arange(k_sub)) / k_sub
+            idx = np.minimum(np.searchsorted(np.cumsum(w), pos), k_sub - 1)
+            Z[c] = Z[c, idx]
+            ll[c] = ll[c, idx]
+            lphi[c] = lphi[c, idx]
+            for k in aux:
+                aux[k][c] = aux[k][c, idx]
+            betas[c] = b_new
+        mut_c = np.where(active_c)[0]
+        blks = {int(c): _corr_blocks(Z[int(c)]) for c in mut_c}
+        for s_m in range(3):
+            _check_dl(f"tempering stage {stage} mutation {s_m}")
+            _step_blocks(mut_c, blks, adapt=True, do_full=(s_m == 2))
+
+    if np.any(betas < 1.0):
+        raise C.CalibrationRefused(
+            "posterior_mcmc",
+            f"tempered SMC did not reach beta=1.0 within {SMC_MAX_STAGES} stages (min_beta={float(np.min(betas)):.4f}, d={d})",
+        )
+
+    # Strictly freeze per-chain blocks and step scales before beta=1.0 Markov sampling
+    all_c = np.arange(n_chains)
+    frozen_blks = {int(c): _corr_blocks(Z[int(c)]) for c in all_c}
+    for s_b in range(3):
+        _check_dl(f"post-temper burn {s_b}")
+        _step_blocks(all_c, frozen_blks, adapt=False, do_full=(s_b == 2))
+
+    max_dbl = min(int(th.get("mcmc_max_doublings", SMC_MAX_DOUBLINGS)), SMC_MAX_DOUBLINGS)
+    draws_z: list[np.ndarray] = []
+    draws_ll: list[np.ndarray] = []
+    draws_lp: list[np.ndarray] = []
+    draws_ax: list[dict] = []
+    acc_s: list[float] = []
+    doublings = 0
+    target_sw = SMC_SWEEPS_INIT
+    rhat, essb = float("inf"), 0.0
+    burn_drop = 0
+
+    while True:
+        while len(draws_z) < target_sw:
+            _check_dl(f"sampling sweep {len(draws_z)}/{target_sw}")
+            acc_s.append(_step_blocks(all_c, frozen_blks, adapt=False, do_full=(len(draws_z) % 3 == 0)))
+            draws_z.append(Z.copy())
+            draws_ll.append(ll.copy())
+            draws_lp.append((ll + lphi).copy())
+            draws_ax.append({k: v.copy() for k, v in aux.items()})
+        ch_all = np.stack(draws_z, axis=1)  # (n_chains, T, k_sub, d)
+        rhat, essb = _ensemble_diagnostics(ch_all)
+        burn_drop = 0
+        if not (rhat <= th["rhat_max"] and essb >= th["ess_bulk_min"]) and ch_all.shape[1] >= 2 * SMC_SWEEPS_INIT:
+            drop_cand = ch_all.shape[1] // 2
+            rh_t, es_t = _ensemble_diagnostics(ch_all[:, drop_cand:, :, :])
+            if rh_t <= th["rhat_max"] and es_t >= th["ess_bulk_min"]:
+                rhat, essb, burn_drop = rh_t, es_t, drop_cand
+        if (rhat <= th["rhat_max"] and essb >= th["ess_bulk_min"]) or doublings >= max_dbl:
+            break
+        doublings += 1
+        target_sw *= 2
+
+    if not (rhat <= th["rhat_max"] and essb >= th["ess_bulk_min"]):
+        raise C.CalibrationRefused(
+            "posterior_mcmc",
+            f"tempered SMC R-hat {rhat:.4f} (max {th['rhat_max']}) and bulk ESS {essb:.0f} "
+            f"(min {th['ess_bulk_min']}) after {doublings} doublings (d={d}, particles={n_chains}x{k_sub})",
+        )
+
+    Z_kept = np.stack(draws_z[burn_drop:], axis=0).reshape(-1, d)
+    ll_kept = np.stack(draws_ll[burn_drop:], axis=0).reshape(-1)
+    lp_kept = np.stack(draws_lp[burn_drop:], axis=0).reshape(-1)
+    aux_kept = {k: np.stack([x[k] for x in draws_ax[burn_drop:]], axis=0).reshape(-1) for k in aux}
+    M = min(int(th.get("draws_kept", 4000)), len(Z_kept))
+    idx = np.unique(np.linspace(0, len(Z_kept) - 1, M).round().astype(int))
+    X_rows = P.x_of_z(Z_kept[idx])
+    best_i = int(np.argmax(lp_kept))
+    best_x = P.x_of_z(Z_kept[best_i:best_i + 1])[0]
+    diag = {
+        "chains": int(n_chains),
+        "particles_per_chain": int(k_sub),
+        "tempering_stages": int(stage),
+        "sweeps": int(len(draws_z) - burn_drop),
+        "blocks": len(frozen_blks[0]),
+        "rhat_max": round(float(rhat), 4),
+        "ess_bulk_min": round(float(essb), 1),
+        "acceptance": round(float(np.mean(acc_s[burn_drop:])), 4),
+        "doublings": int(doublings),
+        "modes_kept": int(modes_kept),
+        "modes_dropped": int(modes_dropped),
+        "start": "laplace_importance_fallback" if laplace_ess is not None else "tempered_smc",
+    }
+    if laplace_ess is not None:
+        diag["laplace_is_ess"] = round(float(laplace_ess), 1)
+    return {
+        "method": "ensemble_mcmc",
+        "names": list(P.names),
+        "rows": X_rows,
+        "aux_rows": {k: v[idx] for k, v in aux_kept.items()},
+        "ll_rows": ll_kept[idx],
+        "best": best_x,
+        "best_ll": float(ll_kept[best_i]),
+        "seed": int(seed),
+        "sample_id": C._sample_id(P.names, X_rows),
+        "evaluations": int(P.n_evals),
+        "priors": {n: P.priors[n].describe() for n in P.names},
+        "diagnostics": diag,
+    }
+
+
+def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int | None = None, maxiter: int = 25,
+                               fallback_ensemble: bool = False, deadline: float | None = None) -> dict:
     """Mode-centered defensive Student-t mixture importance sampling in `z = Phi^-1(F(x))` coordinates for slow
-    `d <= max_importance_params` built engines where blind `2^14` prior Sobol would take hours.
+    built engines where blind `2^14` prior Sobol or sequential 4-chain Metropolis would take hours.
     Asymptotically consistent (balance-heuristic MIS weights against target `ll + _logphi(z)`) and fails closed
-    below `th['ess_floor']`."""
+    below `th['ess_floor']` — or seamlessly hands off the modes and weighted ridge cloud to batched
+    affine-invariant `_ensemble_mcmc` when `fallback_ensemble=True`."""
     from scipy.special import logsumexp
     from scipy.stats import norm, qmc
 
     C = _C()
     d = len(P.names)
     rng = np.random.default_rng(int(seed))
+    eff_scan = int(scan_log2) if scan_log2 is not None else (7 if d >= 6 else 6)
 
     # 1. Compact scrambled Sobol prior scan (1 parallel batch) + multi-start mode optimization
-    U0 = qmc.Sobol(d, scramble=True, seed=int(seed) + 11).random_base2(int(scan_log2))
+    U0 = qmc.Sobol(d, scramble=True, seed=int(seed) + 11).random_base2(eff_scan)
     Z0 = norm.ppf(np.clip(U0, 1e-9, 1.0 - 1e-9))
     f0 = _neg_log_post(P, Z0)
     finite = [int(i) for i in np.argsort(f0, kind="stable") if np.isfinite(f0[i])]
@@ -899,12 +1452,18 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
     # Each proposal component is (mean, cholesky_L, weight_count, df)
     proposals: list[tuple[np.ndarray, np.ndarray, float, float]] = []
     w_weights = np.zeros(0)
+    lw_last = np.zeros(0)
     ess = 0.0
     cur_modes_m = [m["z"].copy() for m in modes]
     cur_modes_L = [L.copy() for L in mode_L]
     cur_modes_w = mw.copy()
 
     for st_idx, n_st in enumerate(stage_sizes):
+        if deadline is not None and time.time() >= deadline:
+            raise C.CalibrationRefused(
+                "wall_clock",
+                f"calibration wall-clock budget exceeded during laplace_importance stage {st_idx} (evals={P.n_evals})",
+            )
         comps: list[tuple[np.ndarray, np.ndarray, float, float]] = []
         if st_idx == 0 or ess < 20.0:
             # 80% focused + 20% heavy-tailed defensive across all kept modes
@@ -977,18 +1536,38 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
         ], axis=0)
         logq = logsumexp(logq_parts, axis=0)
         lp_cat = ll_cat + C._logphi(Z_cat)
-        lw = np.where(np.isfinite(lp_cat), lp_cat - logq, -np.inf)
-        if np.isfinite(lw).any():
-            w_weights = np.exp(lw - float(np.max(lw)))
+        lw_last = np.where(np.isfinite(lp_cat), lp_cat - logq, -np.inf)
+        if np.isfinite(lw_last).any():
+            w_weights = np.exp(lw_last - float(np.max(lw_last)))
             w_weights /= float(np.sum(w_weights))
             ess = float(1.0 / np.sum(w_weights * w_weights))
         if ess >= ess_floor:
             break
+        # Curved/non-elliptical early handoff: if remaining elliptical stages cannot plausibly reach 75% of
+        # ess_floor at current efficiency, hand off the weighted ridge cloud straight to affine-invariant MCMC.
+        if fallback_ensemble and st_idx >= 1:
+            rem_n = float(sum(stage_sizes[st_idx + 1:]))
+            if rem_n > 0.0 and (not math.isfinite(ess) or ess * (n_tot + rem_n) / n_tot < 0.75 * ess_floor):
+                break
 
     Z_cat = np.vstack(Z_all)
     ll_cat = np.concatenate(ll_all)
+    aux_cat = {k: np.concatenate([a[k] for a in aux_all]) for k in (aux_all[0] if aux_all else {})}
     n_tot_i = len(Z_cat)
     if not math.isfinite(ess) or ess < ess_floor:
+        if fallback_ensemble:
+            if d <= PMC_MAX_D:
+                pmc_res = _pmc_refine(
+                    P, rng, th, modes, Z_cat, ll_cat, aux_cat, proposals,
+                    deadline=deadline, seed=int(seed), modes_dropped=int(dropped),
+                )
+                if pmc_res is not None:
+                    return pmc_res
+            return _tempered_smc_mcmc(
+                P, rng, th, deadline=deadline, seed=int(seed),
+                laplace_ess=ess if math.isfinite(ess) else 0.0,
+                modes_kept=len(modes), modes_dropped=int(dropped),
+            )
         raise C.CalibrationRefused(
             "posterior_ess",
             f"mode-centered Laplace importance ESS {ess:.1f} below floor {ess_floor:.1f} (d={d}, n={n_tot_i})",
@@ -1000,7 +1579,6 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int = 6, ma
     rng.shuffle(idx)
     X_cat = P.x_of_z(Z_cat)
     rows = X_cat[idx]
-    aux_cat = {k: np.concatenate([a[k] for a in aux_all]) for k in (aux_all[0] if aux_all else {})}
     best_i = int(np.argmax(ll_cat + C._logphi(Z_cat)))
     return {
         "method": "laplace_importance",
@@ -1130,7 +1708,11 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
                 }
         cal_deadline = _cal_wall_deadline()
         if use_laplace_is:
-            s = _laplace_importance_sample(P, seed=int(sd), th=C.thresholds())
+            s = _laplace_importance_sample(
+                P, seed=int(sd), th=C.thresholds(), fallback_ensemble=True, deadline=cal_deadline,
+            )
+            if isinstance(sampler_decision, dict):
+                sampler_decision["resolved_sampler"] = s.get("method")
         else:
             s = sample(P, seed=int(sd), deadline=cal_deadline)
         c = C.classify(P, s)
@@ -1547,6 +2129,99 @@ def _self_test() -> int:
        f"MS17 sample/_chains enforce non-retryable wall_clock deadline pre-init (NaN-safe) and d=5 slow MCMC qualifies "
        f"(wall_refused={wall_refused}, zero_evals={zero_evals_preinit}, nan_safe={nan_safe}, est_1core_s={est_s17:.0f}, "
        f"ess={s17_lap['diagnostics']['ess']})")
+
+    # MS18 (PR 20.2): strongly curved 4D banana posterior refuses under pure elliptical Laplace IS (posterior_ess),
+    # then converges cleanly via Tier-2 mode-seeded local PMC (`fallback_ensemble=True`);
+    # MS19 (PR 20.2): 8D curved multi-block hyperbolic ODE posterior refuses pure Laplace IS and converges cleanly
+    # via Tier-3 4-chain correlation-block Tempered SMC (`ensemble_mcmc`); `_ensemble_diagnostics` rejects split modes.
+    names18 = ["p0", "p1", "p2", "p3"]
+    pri18 = {n: C.Prior.from_decl(n, {"dist": "uniform", "range": [0.0, 1.0], "source": "toy"}) for n in names18}
+
+    def ll18(X):
+        x0, x1, x2, x3 = (np.asarray(X[n], float) for n in names18)
+        curve1 = 0.25 + 1.8 * (x0 - 0.5) ** 2
+        curve2 = 0.50 + 0.9 * (x0 - 0.5) - 1.2 * (x0 - 0.5) ** 2
+        return (
+            -0.5 * ((x0 - 0.5) / 0.16) ** 2
+            - 0.5 * ((x1 - curve1) / 0.008) ** 2
+            - 0.5 * ((x2 - curve2) / 0.012) ** 2
+            - 0.5 * ((x3 - 0.6) / 0.04) ** 2
+        ), {"curve_err": x1 - curve1}
+
+    P18a = C.Problem(names18, pri18, ll18)
+    lap18_refused = False
+    try:
+        _laplace_importance_sample(P18a, seed=18, th=C.thresholds(), fallback_ensemble=False)
+    except C.CalibrationRefused as _ce18:
+        lap18_refused = (_ce18.code == "posterior_ess")
+
+    P18b = C.Problem(names18, pri18, ll18)
+    s18 = _laplace_importance_sample(P18b, seed=18, th=C.thresholds(), fallback_ensemble=True)
+    dg18 = s18["diagnostics"]
+    rows18 = s18["rows"]
+    perp_err = float(np.std(rows18[:, 1] - (0.25 + 1.8 * (rows18[:, 0] - 0.5) ** 2)))
+    x0_sd = float(np.std(rows18[:, 0]))
+    prov18 = C.check_provenance(s18, C.draws(s18, 20, 0))
+    ok(
+        lap18_refused
+        and s18["method"] in ("laplace_pmc", "ensemble_mcmc")
+        and (dg18.get("ess", 0.0) >= C.thresholds()["ess_floor"]
+             if s18["method"] == "laplace_pmc"
+             else (dg18["rhat_max"] <= C.thresholds()["rhat_max"] and dg18["ess_bulk_min"] >= C.thresholds()["ess_bulk_min"]))
+        and 0.09 <= x0_sd <= 0.22
+        and perp_err < 0.015
+        and not prov18
+        and "curve_err" in (s18.get("aux_rows") or {}),
+        f"MS18 curved 4D banana refuses pure Laplace IS (refused={lap18_refused}) and converges via fallback "
+        f"(method={s18['method']}, diag={dg18}, x0_sd={x0_sd:.3f}, perp_err={perp_err:.4f}, evals={s18['evaluations']})",
+    )
+
+    names19 = [f"p{i}" for i in range(8)]
+    pri19 = {n: C.Prior.from_decl(n, {"dist": "uniform", "range": [0.0, 1.0], "source": "toy"}) for n in names19}
+
+    def ll19(X):
+        xs = [np.asarray(X[n], float) for n in names19]
+        return (
+            -0.5 * ((xs[0] * xs[1] - 0.24) / 0.015) ** 2
+            - 0.5 * ((xs[0] + 0.5 * xs[1] - 0.78) / 0.08) ** 2
+            - 0.5 * ((xs[2] * xs[3] - 0.20) / 0.015) ** 2
+            - 0.5 * ((xs[4] / (xs[4] + xs[5] + 0.05) - 0.55) / 0.03) ** 2
+            - 0.5 * ((xs[6] - 0.5 * xs[7] - 0.25) / 0.03) ** 2
+        ), {"prod01": xs[0] * xs[1]}
+
+    P19a = C.Problem(names19, pri19, ll19)
+    lap19_refused = False
+    try:
+        _laplace_importance_sample(P19a, seed=7, th=C.thresholds(), fallback_ensemble=False)
+    except C.CalibrationRefused as _ce19:
+        lap19_refused = (_ce19.code == "posterior_ess")
+
+    P19b = C.Problem(names19, pri19, ll19)
+    s19 = _laplace_importance_sample(P19b, seed=7, th=C.thresholds(), fallback_ensemble=True)
+    dg19 = s19["diagnostics"]
+    rows19 = s19["rows"]
+    prod01_m = float(np.mean(rows19[:, 0] * rows19[:, 1]))
+    prod23_m = float(np.mean(rows19[:, 2] * rows19[:, 3]))
+    prov19 = C.check_provenance(s19, C.draws(s19, 20, 0))
+    rng19 = np.random.default_rng(19)
+    bad_ch = rng19.normal(size=(4, 60, 16, 2))
+    bad_ch[0] += 3.0
+    rh_bad, es_bad = _ensemble_diagnostics(bad_ch)
+    ok(
+        lap19_refused
+        and s19["method"] == "ensemble_mcmc"
+        and dg19["rhat_max"] <= C.thresholds()["rhat_max"]
+        and dg19["ess_bulk_min"] >= C.thresholds()["ess_bulk_min"]
+        and dg19.get("start") == "laplace_importance_fallback"
+        and abs(prod01_m - 0.24) < 0.02
+        and abs(prod23_m - 0.20) < 0.02
+        and not prov19
+        and "prod01" in (s19.get("aux_rows") or {})
+        and rh_bad > 1.2 and es_bad < 50.0,
+        f"MS19 curved 8D hyperbolic ODE refuses pure Laplace IS (refused={lap19_refused}) and converges via Tempered SMC "
+        f"(method={s19['method']}, R-hat={dg19['rhat_max']}, ESS={dg19['ess_bulk_min']}, blocks={dg19['blocks']}, "
+        f"prod01={prod01_m:.3f}, prod23={prod23_m:.3f}, bad_rhat={rh_bad:.2f}, evals={s19['evaluations']})",
+    )
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
         return 1

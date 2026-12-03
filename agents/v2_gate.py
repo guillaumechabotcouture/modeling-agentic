@@ -112,11 +112,20 @@ def _bearing_item(run_dir: str, v: dict) -> dict:
     gid = FL.gate_id(v)
     why = ("a measured decision test changes the plan" if v.get("kind") in DECISION_BEARING_KINDS
            else "the headline's uncertainty interval has next to no width" if v.get("kind") == INTERVAL_KIND
+           else "modeled absolute burden disagrees with an independent external estimate by more than 2x"
+           if v.get("kind") == "burden_outside_tolerance"
            else "the finding bears on the decision")
-    return {"finding": gid, "kind": v.get("kind"), "reason": why,
+    item = {"finding": gid, "kind": v.get("kind"), "reason": why,
             "claim": v.get("claim", ""), "declarations": [], "declared": False, "fingerprint": _bearing_fp(v, ev),
             "record": "toolkit",
             "result_sha256": (ev or {}).get("result_sha256") if isinstance(ev, dict) else None}
+    if v.get("lead_blocks_provisional"):
+        item["lead_blocks_provisional"] = True
+    if v.get("fix_requires"):
+        item["fix_requires"] = v["fix_requires"]
+    if v.get("ratio") is not None:
+        item["ratio"] = v["ratio"]
+    return item
 
 
 def _answer_counts(a: dict, mode: str) -> bool:
@@ -152,7 +161,7 @@ def apply_owner_rule(run_dir: str, round_n: int, viols: list[dict], rule="auto",
                     v["owner_resolution"] = True
                 item = _bearing_item(run_dir, v)
                 a = answers.get(item["fingerprint"]) or {}
-                if str(a.get("finding")) == item["finding"] and _answer_counts(a, mode):
+                if str(a.get("finding")) == item["finding"] and _answer_counts(a, mode) and FL.lead_answer_allowed(v, a):
                     if a.get("decision") == "accept":
                         v["owner_signed"] = {"by": a.get("by"), "at": a.get("at"), "fingerprint": item["fingerprint"],
                                              "record": item["record"], "result_sha256": item["result_sha256"],

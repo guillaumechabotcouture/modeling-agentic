@@ -776,6 +776,7 @@ def request_owner_amendments(run_dir: str, round_n: int, ledger: dict, ids: list
         items.append({"finding": fid, "kind": getattr(f, "kind", None) or FL.CRITIC_KIND,
                       "severity": getattr(f, "severity", None), "source": getattr(f, "source", None),
                       "claim": claim, "fix_requires": fix, **opts,
+                      **({"lead_blocks_provisional": True} if getattr(f, "lead_blocks_provisional", False) else {}),
                       "reason": ("a held-out calibration target's automatic decision test changes the plan or could "
                                  "not run (conflicts.policy declare_and_test)") if conflict else
                       "its required remedy is an owner amendment of the signed decision spec",
@@ -1171,27 +1172,38 @@ class Machine(EngineBuildMixin):
                           "to fit shared global parameters"),
                 "fix_requires": "add multi-period/multi-stream calibration rows or drop redundant per-unit calibration.attribute so n_rows > n_parameters",
             })
+        single_ll = (
+            str(next(iter(by_s.values())).get("likelihood") or "").strip().lower()
+            if len(by_s) == 1 and isinstance(next(iter(by_s.values())), dict)
+            else str(doc.get("likelihood") or "").strip().lower()
+        )
         slices = (
-            [(f"stream[{sk}]", sd.get("train") or {}, sd.get("holdout") or {})
+            [(f"stream[{sk}]", sd.get("train") or {}, sd.get("holdout") or {},
+              str(sd.get("likelihood") or "").strip().lower())
              for sk, sd in by_s.items() if isinstance(sd, dict)]
-            if len(by_s) > 1 else [("", tr, ho)]
+            if len(by_s) > 1 else [("", tr, ho, single_ll)]
         )
         poor_tr: list[str] = []
         poor_ho: list[str] = []
         wrong_dir: list[str] = []
-        for tag, s_tr, s_ho in slices:
+        for tag, s_tr, s_ho, ll_kind in slices:
             pfx = f"{tag} " if tag else ""
+            overdisp = ll_kind in ("negbin", "betabinomial")
             tw = s_tr.get("wape")
-            if isinstance(tw, (int, float)) and tw > 0.35:
-                poor_tr.append(f"{pfx}train WAPE={tw:.3f} (bias={s_tr.get('bias_ratio')})")
+            t_br = s_tr.get("bias_ratio")
+            tw_lim = 0.75 if (overdisp and isinstance(t_br, (int, float)) and 0.5 <= t_br <= 2.0) else 0.35
+            if isinstance(tw, (int, float)) and tw > tw_lim:
+                poor_tr.append(f"{pfx}train WAPE={tw:.3f} (bias={t_br})")
             hw = s_ho.get("wape")
-            if isinstance(hw, (int, float)) and hw > 0.50:
-                poor_ho.append(f"{pfx}holdout WAPE={hw:.3f} (bias={s_ho.get('bias_ratio')})")
+            h_br = s_ho.get("bias_ratio")
+            hw_lim = 0.90 if (overdisp and isinstance(h_br, (int, float)) and 0.5 <= h_br <= 2.0) else 0.50
+            if isinstance(hw, (int, float)) and hw > hw_lim:
+                poor_ho.append(f"{pfx}holdout WAPE={hw:.3f} (bias={h_br})")
             tn_i, hn_i = int(s_tr.get("n_rows") or 0), int(s_ho.get("n_rows") or 0)
             tr_ri, ho_ri = s_tr.get("pearson_r"), s_ho.get("pearson_r")
-            if tn_i >= 3 and isinstance(tr_ri, (int, float)) and tr_ri < -1e-6 and (not isinstance(tw, (int, float)) or tw > 0.20):
+            if tn_i >= 3 and isinstance(tr_ri, (int, float)) and tr_ri < -0.15 and (not isinstance(tw, (int, float)) or tw > 0.20):
                 wrong_dir.append(f"{pfx}train r={tr_ri:.3f}")
-            if hn_i >= 3 and isinstance(ho_ri, (int, float)) and ho_ri < -1e-6 and (not isinstance(hw, (int, float)) or hw > 0.20):
+            if hn_i >= 3 and isinstance(ho_ri, (int, float)) and ho_ri < -0.15 and (not isinstance(hw, (int, float)) or hw > 0.20):
                 wrong_dir.append(f"{pfx}holdout r={ho_ri:.3f}")
         if poor_tr:
             out.append({
@@ -3547,13 +3559,21 @@ class Machine(EngineBuildMixin):
                 answers, bad = SS.load_answers(self.run_dir)
             if blocked:
                 b_ids = [str(i.get("finding")) for i in blocked]
+                has_critic_hi = any(
+                    (i.get("kind") == FL.CRITIC_KIND or str(i.get("source") or "").startswith("critique"))
+                    for i in blocked
+                )
+                why_blk = (
+                    f"owner policy: the lead may not provisionally accept open critic HIGH finding(s) {', '.join(b_ids)}"
+                    if has_critic_hi
+                    else f"owner policy: the lead may not provisionally accept severe burden/calibration discrepancy finding(s) {', '.join(b_ids)}"
+                )
                 last = self.st.history[-1] if self.st.history else {}
                 if not (last.get("state") == "OWNER_DECISION" and last.get("lead_refused_provisional") == b_ids
                         and last.get("round") == self.st.round):
                     self.st.history.append({
                         "at": _now(), "lead_refused_provisional": b_ids, "round": self.st.round,
-                        "why": f"owner policy: the lead may not provisionally accept open critic HIGH finding(s) "
-                               f"{', '.join(b_ids)}",
+                        "why": why_blk,
                         "state": "OWNER_DECISION"})
         answered = bool(want) and not bad and all(done(fp) for fp in want)
         if answered:
