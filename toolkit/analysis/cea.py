@@ -1197,29 +1197,33 @@ def _run_reporting_horizons(A, out0: Mapping, evs0: Mapping, prog0: Mapping, uni
                     p_grid = [float(v) for v in pr["grid"]]
                     comp_name = item_comp.get(iid)
                     target_s = str(pr["strategy"]) if pr.get("strategy") else next(
-                        (s for s in ce["strategies"] if comp_name in (A.pk.get(s) or ())),
-                        next(s for s in ce["strategies"] if s != ref),
+                        (s for s in ce["strategies"] if s != ref and comp_name in (A.pk.get(s) or ())),
+                        next((s for s in ce["strategies"] if s != ref), ref),
                     )
+                    if target_s == ref:
+                        target_s = next((s for s in ce["strategies"] if s != ref), ref)
                     def _eval_h(val: float, _iid: str = iid, _p: str = p, _out=out_h, _evs=evs_h, _rh=rh):
                         _, pg = extract_events_and_prog_costs(A, _out, cost_overrides={_iid: float(val)})
                         return compose_perspective_totals(A.spec, units, _evs, pg, life_table=life_table, horizon_override=_rh)[_p]["strategies_ce"]
                     thr_vs_ref_h: dict[str, dict] = {}
-                    for t in thresholds:
-                        tid = str(t["id"])
-                        t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
-                        thr_vs_ref_h[tid] = threshold_price(
+                    cs_vs_ref_h: dict | None = None
+                    if target_s != ref:
+                        for t in thresholds:
+                            tid = str(t["id"])
+                            t_lam = float(t["lambda"] if "lambda" in t else t["usd_per_unit"])
+                            thr_vs_ref_h[tid] = threshold_price(
+                                lambda v, _e=_eval_h, _ts=target_s, _r=ref: {k: _e(v)[k] for k in (_r, _ts)},
+                                target_s, t_lam, p_lo, p_hi, p_grid,
+                            )
+                        cs_vs_ref_h = threshold_price(
                             lambda v, _e=_eval_h, _ts=target_s, _r=ref: {k: _e(v)[k] for k in (_r, _ts)},
-                            target_s, t_lam, p_lo, p_hi, p_grid,
+                            target_s, 0.0, p_lo, p_hi, p_grid,
                         )
-                    cs_vs_ref_h = threshold_price(
-                        lambda v, _e=_eval_h, _ts=target_s, _r=ref: {k: _e(v)[k] for k in (_r, _ts)},
-                        target_s, 0.0, p_lo, p_hi, p_grid,
-                    )
                     prices_h[pid] = {
                         "cost_item": iid,
                         "strategy": target_s,
                         "threshold_vs_ref": thr_vs_ref_h,
-                        "cost_saving_vs_ref": cs_vs_ref_h,
+                        **({"cost_saving_vs_ref": cs_vs_ref_h} if cs_vs_ref_h is not None else {}),
                     }
             p_map[p] = {
                 "strategies": strat_rows,
@@ -1520,8 +1524,8 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
                     affected[0]
                     if affected
                     else next(
-                        (s for s in ce["strategies"] if item_comp.get(iid) in (A.pk.get(s) or ())),
-                        next(s for s in ce["strategies"] if s != ref),
+                        (s for s in ce["strategies"] if s != ref and item_comp.get(iid) in (A.pk.get(s) or ())),
+                        next((s for s in ce["strategies"] if s != ref), ref),
                     )
                 )
             )
@@ -1648,8 +1652,8 @@ def run_cea(A, out0: Mapping, cost0: Mapping, collector: Collector | None = None
             y_lo, y_hi = float(pr_y["range"][0]), float(pr_y["range"][1])
             y_target = (prices_out.get(str(ps["y_price"])) or {}).get("strategy") or (
                 str(pr_y["strategy"]) if pr_y.get("strategy") else next(
-                    (s for s in ce["strategies"] if item_comp.get(iy_item) in (A.pk.get(s) or ())),
-                    next(s for s in ce["strategies"] if s != ref),
+                    (s for s in ce["strategies"] if s != ref and item_comp.get(iy_item) in (A.pk.get(s) or ())),
+                    next((s for s in ce["strategies"] if s != ref), ref),
                 )
             )
             # Precompute strategy (cost, health) once per (px, py) cell across all perspectives & thresholds
@@ -3712,6 +3716,36 @@ def _self_test() -> int:
                 and "Multi-horizon CEA & fiscal comparison" in res_md23
                 and "Budget-constrained strategy comparison" in res_md23,
                 f"CE23 multi-horizon + auto 2D price_surfaces + budget_envelopes E2E (errs={errs23}, auto_sf={has_auto_sf}, hz={has_hz23}, tight_a={tight_a})",
+            )
+
+        # CE23b (PR 20.1): priced cost item shared by reference strategy (ref = pkg_a) does NOT pick ref as
+        # target_s in reporting_horizons or price_surfaces (no threshold_price len(st)<2 crash).
+        with tempfile.TemporaryDirectory() as d23b:
+            raw23b = CEASPEC.toy_cea_spec(d23b, standalone=True)
+            raw23b["horizon"] = {"start": 2026.0, "stop": 2036.0}
+            raw23b["objective"]["horizon"] = [2026.0, 2036.0]
+            raw23b["cost_effectiveness"]["time_horizon"] = {"start": 2026.0, "stop": 2036.0, "deaths": "window"}
+            raw23b["comparator"] = {"package": "pkg_a", "text": "status quo a"}
+            raw23b["options"]["components"]["b"].pop("group", None)
+            raw23b["options"]["packages"]["pkg_ab"] = ["a", "b"]
+            raw23b["cost_effectiveness"]["reference"] = "pkg_a"
+            raw23b["cost_effectiveness"]["strategies"] = ["pkg_a", "pkg_b", "pkg_ab"]
+            raw23b["cost_effectiveness"]["prices"] = [
+                {"id": "p_a", "cost_item": "cost_a", "role": "unknown", "range": [5.0, 100.0], "grid": [5.0, 25.0, 100.0]},
+                {"id": "p_b", "cost_item": "cost_b", "role": "unknown", "range": [10.0, 200.0], "grid": [10.0, 50.0, 200.0]},
+            ]
+            raw23b["cost_effectiveness"].pop("price_surfaces", None)
+            raw23b["cost_effectiveness"]["reporting_horizons"] = [
+                {"id": "fiscal_2yr", "start": 2026.0, "stop": 2028.0, "deaths": "window", "include_prices": True},
+            ]
+            yaml.safe_dump(raw23b, open(os.path.join(d23b, "decision_spec.yaml"), "w"), sort_keys=False)
+            r23b = ARUN.run(d23b, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+            hz_p23b = (((r23b["cost_effectiveness"].get("horizons") or {}).get("fiscal_2yr") or {})
+                       .get("perspectives") or {}).get("health_system", {}).get("prices", {})
+            ok(
+                "p_a" in hz_p23b and hz_p23b["p_a"].get("strategy") != "pkg_a"
+                and bool((r23b["cost_effectiveness"]["perspectives"]["health_system"]).get("price_surfaces")),
+                f"CE23b priced item shared with ref avoids target_s==ref crash in reporting_horizons & price_surfaces ({hz_p23b.get('p_a')})",
             )
 
     if fails:

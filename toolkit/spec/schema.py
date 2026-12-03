@@ -1706,6 +1706,7 @@ def _validate_panel_table(s, card, cal, t, csv_rel: str, label: str, ids: set, p
     has_lik_col = bool(t.get("likelihood"))
     has_exp_col = bool(t.get("exposure"))
     has_n_col = bool(t.get("n"))
+    is_post = str(cal.get("method") or "") == "posterior"
     for idx, r in enumerate(parsed):
         w = f"{label} row {idx + 1}"
         oc = r["outcome"]
@@ -1734,6 +1735,11 @@ def _validate_panel_table(s, card, cal, t, csv_rel: str, label: str, ids: set, p
                 break
             if r["exposure"] <= 0 or not math.isfinite(r["exposure"]) or r["observed"] < 0:
                 bad.append(f"{w}: {lik} requires exposure > 0 and observed >= 0")
+            elif is_post and abs(r["observed"] - round(r["observed"])) > 1e-6:
+                bad.append(
+                    f"{w}: {lik} posterior requires integer observed counts (got {r['observed']}); "
+                    "round counts to integers in your derivation script or use likelihood='normal'/'lognormal' with explicit se"
+                )
             if lik == "negbin" and not (r.get("dispersion") is not None and r["dispersion"] > 0):
                 bad.append(f"{w}: negbin requires dispersion > 0 (column or calibration.observation.dispersion)")
         elif lik in ("binomial", "betabinomial"):
@@ -1743,8 +1749,17 @@ def _validate_panel_table(s, card, cal, t, csv_rel: str, label: str, ids: set, p
             n_v = r.get("n") if r.get("n") is not None else r["exposure"]
             if n_v is None or n_v <= 0 or not (0.0 <= r["observed"] <= n_v):
                 bad.append(f"{w}: {lik} requires sample size n > 0 with 0 <= observed <= n")
-            if lik == "betabinomial" and r.get("design_effect", 1.0) < 1.0:
-                bad.append(f"{w}: betabinomial requires design_effect >= 1.0")
+            elif is_post and (abs(r["observed"] - round(r["observed"])) > 1e-6 or abs(n_v - round(n_v)) > 1e-6):
+                bad.append(
+                    f"{w}: {lik} posterior requires integer observed counts and sample size n "
+                    f"(got observed={r['observed']}, n={n_v}); round to integers or use likelihood='normal'/'lognormal' with explicit se"
+                )
+            if lik == "betabinomial":
+                deff_v = float(r.get("design_effect", 1.0))
+                if deff_v < 1.0:
+                    bad.append(f"{w}: betabinomial requires design_effect >= 1.0")
+                elif n_v is not None and n_v > 1.0 and deff_v > 1.0 and (deff_v - 1.0) / (float(n_v) - 1.0) >= 1.0:
+                    bad.append(f"{w}: betabinomial design_effect {deff_v} is too large for sample size n={n_v} (requires design_effect < n)")
         elif lik == "normal":
             if r.get("se") is None or not (math.isfinite(r["se"]) and r["se"] > 0):
                 bad.append(f"{w}: normal requires se > 0 (column or calibration.observation.sd)")

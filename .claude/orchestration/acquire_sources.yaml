@@ -690,7 +690,7 @@ sources:
         host: www.ebi.ac.uk
         path_template: "/europepmc/webservices/rest/search"
         allowed_content_types: ["application/json"]
-        wanted_kinds: ["trial_effect", "burden", "coverage"]
+        wanted_kinds: ["trial_effect", "burden", "coverage", "price", "context"]
         catalogue_field: "pmcid"
         redistribution: not_allowed
         params:
@@ -714,7 +714,7 @@ sources:
         host: www.ebi.ac.uk
         path_template: "/europepmc/webservices/rest/{pmcid}/fullTextXML"
         allowed_content_types: ["application/xml", "text/xml"]
-        wanted_kinds: ["trial_effect"]
+        wanted_kinds: ["trial_effect", "burden", "coverage", "price", "context"]
         params:
           pmcid:
             type: code
@@ -738,7 +738,7 @@ sources:
         host: eutils.ncbi.nlm.nih.gov
         path_template: "/entrez/eutils/esearch.fcgi"
         allowed_content_types: ["application/json"]
-        wanted_kinds: ["trial_effect", "burden"]
+        wanted_kinds: ["trial_effect", "burden", "coverage", "price", "context"]
         catalogue_field: "idlist"
         params:
           db:
@@ -761,7 +761,7 @@ sources:
         host: eutils.ncbi.nlm.nih.gov
         path_template: "/entrez/eutils/efetch.fcgi"
         allowed_content_types: ["application/xml", "text/xml", "text/plain"]
-        wanted_kinds: ["trial_effect"]
+        wanted_kinds: ["trial_effect", "burden", "coverage", "price", "context"]
         params:
           db:
             type: enum

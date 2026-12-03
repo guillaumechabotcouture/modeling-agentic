@@ -137,7 +137,7 @@ EDGES = {
     "SPEC": {"EVIDENCE", "SPEC", "ACQUIRE", "FINAL"},
     "EVIDENCE": {"SIGN", "SPEC", "ACQUIRE", "FINAL"},
     "SIGN": {"ENGINE_CHOICE", "EVIDENCE", "SPEC", "ACQUIRE", "SIGN", "FINAL"},
-    "ENGINE_CHOICE": {"ENGINE_BUILD", "ENGINE_ADMIT", "ENGINE_SIGN", "ANALYZE", "FINAL"},
+    "ENGINE_CHOICE": {"ENGINE_BUILD", "ENGINE_ADMIT", "ENGINE_REVIEW", "ENGINE_SIGN", "ANALYZE", "FINAL"},
     "ENGINE_BUILD": {"ENGINE_ADMIT", "ENGINE_BUILD", "FINAL"},
     "ENGINE_ADMIT": {"ENGINE_REVIEW", "ENGINE_BUILD", "SPEC", "FINAL"},
     "ENGINE_REVIEW": {"ENGINE_SIGN", "ENGINE_BUILD", "ENGINE_REVIEW", "FINAL"},
@@ -3593,11 +3593,31 @@ class Machine(EngineBuildMixin):
         known = _ledger_claims(self.run_dir)
         wf = [{"id": f.id, "claim": _quoted(f.claim, known), "fix_requires": _quoted(f.fix_requires, known)}
               for f in FL.open_findings(FL.load(self.run_dir)) if FX.is_write_up(f)]
+        prev_ms: bytes | None = None
+        if self._has_draft() and os.path.isfile(os.path.join(self.run_dir, "report.md")):
+            try:
+                from lib.safe_io import LinkRefused, read_nofollow
+                raw_ms, st_ms = read_nofollow(self.run_dir, "manuscript.md")
+                if st_ms.st_nlink == 1 and raw_ms.strip():
+                    prev_ms = raw_ms
+            except (OSError, ValueError, LinkRefused):
+                prev_ms = None
         res = self._task(f"WRITE#{self._visit()}:{mode}", "write", self.run_dir, mode,
                          writeup=True, **({"findings": wf} if wf else {}))
-        if res is None:
-            return self._go("FINAL", "no budget left for the write-up", "completed_no_report")
-        if not res.ok or not self._has_draft():
+        if res is None or not res.ok or not self._has_draft():
+            if prev_ms is not None:
+                from lib.safe_io import write_nofollow
+                write_nofollow(self.run_dir, "manuscript.md", prev_ms, atomic=True)
+                keep_status = "completed_gate_not_accepted" if mode == "not_accepted" else "completed_scope_declared"
+                render_report(self.run_dir, self.backend, status=keep_status)
+                why_keep = (
+                    "no budget left for write-up revision; preserved verified prior rendered report"
+                    if res is None
+                    else f"write-up revision did not complete ({res.note or 'no draft'}); preserved verified prior rendered report"
+                )
+                return self._go("FINAL", why_keep, keep_status)
+            if res is None:
+                return self._go("FINAL", "no budget left for the write-up", "completed_no_report")
             return self._go("FINAL", "the writer produced no draft", "completed_no_report")
         render_report(self.run_dir, self.backend)
         self.st.post_write = True
