@@ -740,7 +740,11 @@ def _provisional_locked(run_dir: str, items: list[dict], round_n: Optional[int],
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
     new = {}
     non_high = ("MEDIUM", "LOW", "INFO")
+    blocked_kinds = ("calibration_poor_fit", "calibration_poor_holdout", "calibration_wrong_direction")
     for it in items:
+        if it.get("lead_blocks_provisional") is True or it.get("kind") in blocked_kinds:
+            raise ValueError(f"provisional lead answer refused for severe discrepancy finding {it.get('finding')!r} "
+                             "(owner policy: severe burden/calibration discrepancies require amendment or owner sign-off)")
         is_critic = (it.get("kind") == "critique_blocker"
                      or str(it.get("source") or "").startswith("critique"))
         if is_critic and not (isinstance(it.get("severity"), str) and it["severity"].upper() in non_high):

@@ -72,6 +72,7 @@ class Finding:
     status: str = "open"
     blocking: bool = False            # in the gate's unresolved_high / accept_blockers
     scope_declarable: bool = True
+    lead_blocks_provisional: bool = False
     first_seen_round: int | None = None
     last_seen_round: int | None = None
     instances: int = 1
@@ -82,7 +83,10 @@ class Finding:
     events: list = field(default_factory=list)
 
     def to_row(self) -> dict:
-        return asdict(self)
+        row = asdict(self)
+        if not row.get("lead_blocks_provisional"):
+            row.pop("lead_blocks_provisional", None)
+        return row
 
 
 _DW_ROWS = ("done_when_regressed", "done_when_unmet", "done_when_dropped")    # gate rows keyed by a finding's id
@@ -283,6 +287,7 @@ def from_gate(decision: dict, round_n: int | None) -> tuple[list[Finding], list[
                 id=fid, kind=str(v["kind"]), key=gate_key(v), severity=sev, source=src, owner_state=st,
                 owner_state_known=known, target_stage=str(stage or ""),
                 scope_declarable=v.get("scope_declarable") is not False,
+                lead_blocks_provisional=bool(v.get("lead_blocks_provisional")),
                 first_seen_round=v.get("first_seen_round", round_n), last_seen_round=round_n,
                 claim=str(v.get("claim") or v.get("evidence") or ""), fix_requires=remedy(v),
                 done_when=tests_of(v.get("done_when")))       # a done_when row carries its finding's test
@@ -473,7 +478,7 @@ def sync(run_dir: str, decision: dict | None, round_n: int | None, post_write: b
             continue
         # keep identity and history; refresh what the source now says
         for k in ("severity", "claim", "fix_requires", "owner_state", "owner_state_known", "target_stage", "instances",
-                  "scope_declarable", "last_seen_round"):
+                  "scope_declarable", "lead_blocks_provisional", "last_seen_round"):
             if not (k == "fix_requires" and new.fix_requires is None):   # a gate row without one keeps the remedy
                 setattr(old, k, getattr(new, k))
         if not new.source.startswith("critique"):
@@ -581,19 +586,27 @@ def sync(run_dir: str, decision: dict | None, round_n: int | None, post_write: b
 
 
 NON_HIGH_SEVERITIES = ("MEDIUM", "LOW", "INFO")
+LEAD_PROVISIONAL_BLOCK_KINDS = ("calibration_poor_fit", "calibration_poor_holdout", "calibration_wrong_direction")
 
 
 def lead_answer_allowed(finding_or_item, answer: dict | None) -> bool:
-    """Owner policy (2026-11-24): a lead answer never counts for an open critic HIGH finding (fails closed when a
-    critic finding has missing or unrecognised severity). An owner answer always counts."""
+    """Owner policy (2026-11-24; extended PR 20.2): a lead answer never counts for an open critic HIGH finding,
+    for a finding marked `lead_blocks_provisional` (e.g. >2x external burden discrepancy), or for severe calibration
+    misfit kinds (`LEAD_PROVISIONAL_BLOCK_KINDS`). An owner answer always counts."""
     if not isinstance(answer, dict) or answer.get("by") != "lead":
         return True
     if isinstance(finding_or_item, dict):
-        kind, src, sev = finding_or_item.get("kind"), finding_or_item.get("source"), finding_or_item.get("severity")
+        kind = finding_or_item.get("kind")
+        src = finding_or_item.get("source")
+        sev = finding_or_item.get("severity")
+        blk = bool(finding_or_item.get("lead_blocks_provisional"))
     else:
         kind = getattr(finding_or_item, "kind", None)
         src = getattr(finding_or_item, "source", None)
         sev = getattr(finding_or_item, "severity", None)
+        blk = bool(getattr(finding_or_item, "lead_blocks_provisional", False))
+    if blk or kind in LEAD_PROVISIONAL_BLOCK_KINDS:
+        return False
     is_critic = (kind == CRITIC_KIND) or (isinstance(src, str) and src.startswith("critique"))
     if not is_critic:
         return True

@@ -1255,10 +1255,24 @@ def findings(raw, data, expected=None) -> list[dict]:
             m = r["model"]
             iv = (f"{r['lower']:.4g}-{r['upper']:.4g}" if r.get("interval", "published") == "published"
                   else "no published interval")
-            out.append(_f("burden_outside_tolerance", (
+            f_row = _f("burden_outside_tolerance", (
                 f"{r['outcome']} in {r['group']}{' ages ' + r['age_band'] if r.get('age_band') else ''}: model "
                 f"{m['point']:.4g} ({m['low']:.4g}-{m['high']:.4g}) against the {r['kind']} {r['value']:.4g} "
-                f"({iv}, {r['source']}); outside its {r['tolerance']['type']} tolerance"), f"burden:{rid}", True))
+                f"({iv}, {r['source']}); outside its {r['tolerance']['type']} tolerance"), f"burden:{rid}", True)
+            ratio = r.get("ratio")
+            sev_lo, sev_hi = th["default_ratio_band"]
+            if isinstance(ratio, (int, float)) and math.isfinite(ratio) and ratio >= 0.0:
+                f_row["ratio"] = float(ratio)
+                if ratio < sev_lo or ratio > sev_hi:
+                    f_row["decision_bearing"] = True
+                    f_row["lead_blocks_provisional"] = True
+                    f_row["fix_requires"] = (
+                        f"Owner amendment: reconcile the severe burden discrepancy (ratio={ratio:.2f}, outside "
+                        f"{sev_lo:g}-{sev_hi:g}x) by adding this burden/mortality stream to calibration.targets.csv "
+                        "and jointly calibrating its governing baseline/natural-history parameters under "
+                        "calibration.method: posterior, or correcting the engine equations."
+                    )
+            out.append(f_row)
     return out
 
 
@@ -1391,6 +1405,20 @@ def _self_test() -> int:
     fo = findings(sec, {"references": [r2]}, [ref])
     ok([(x["kind"], x["scope_declarable"], x["key"]) for x in fo] == [("burden_outside_tolerance", True, "burden:r")],
        f"BV6 a group outside tolerance is one declarable finding: {fo}")
+    # BV44 (PR 20.2): severe (>2x or <0.5x) outside rows mark decision_bearing + lead_blocks_provisional + owner remedy,
+    # whereas a mild outside row (e.g. ratio=1.4 outside a tight [0.8, 1.25] band) does NOT block lead provisional accept.
+    tight = dict(ref, id="t", tolerance={"type": "ratio", "ratio_band": [0.8, 1.25]})
+    fo_mild = findings(sec, {"references": [compare(tight, 140.0, [135.0, 145.0])]}, [tight])
+    fo_low = findings(sec, {"references": [compare(ref, 30.0, [25.0, 35.0])]}, [ref])
+    ok(
+        fo[0].get("decision_bearing") is True and fo[0].get("lead_blocks_provisional") is True
+        and str(fo[0].get("fix_requires") or "").startswith("Owner amendment:")
+        and fo_low[0].get("decision_bearing") is True and fo_low[0].get("lead_blocks_provisional") is True
+        and len(fo_mild) == 1 and not fo_mild[0].get("lead_blocks_provisional")
+        and not fo_mild[0].get("decision_bearing"),
+        f"BV44 severe >2x/<0.5x burden_outside_tolerance flags decision_bearing + lead_blocks_provisional while mild "
+        f"outside tolerance does not (hi={fo[0].get('ratio')}, lo={fo_low[0].get('ratio')}, mild={fo_mild[0].get('ratio')})",
+    )
     got = {x["kind"]: x["scope_declarable"] for x in findings(sec, {"references": [compare(ref, None, None)]}, [ref])}
     ok(got == {"burden_reference_unmatched": False}, f"BV7 an unmatched reference fails closed: {got}")
     wref = dict(ref, id="w", tolerance={"type": "ratio", "ratio_band": [0.01, 100.0]})

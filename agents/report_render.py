@@ -324,11 +324,17 @@ def _status_line(run_dir: str, status: str | None) -> str:
 
 
 def _lead_may_accept(item: dict, ledger: dict | None = None) -> bool:
-    """Under --signoff lead, lead may provisionally accept harness/non-HIGH items, never open critic HIGH findings."""
+    """Under --signoff lead, lead may provisionally accept harness/non-HIGH items, never open critic HIGH findings,
+    findings flagged `lead_blocks_provisional` (e.g. >2x external burden discrepancies), or severe calibration
+    misfit kinds (`FL.LEAD_PROVISIONAL_BLOCK_KINDS`)."""
     fid = item.get("finding")
     f = (ledger or {}).get(fid) if fid else None
     kind = item.get("kind") or (getattr(f, "kind", None) if f is not None else None)
     src = item.get("source") or (getattr(f, "source", None) if f is not None else None)
+    if (item.get("lead_blocks_provisional") is True
+            or (f is not None and bool(getattr(f, "lead_blocks_provisional", False)))
+            or kind in FL.LEAD_PROVISIONAL_BLOCK_KINDS):
+        return False
     is_critic = (kind == FL.CRITIC_KIND) or (isinstance(src, str) and src.startswith("critique"))
     if not is_critic:
         return True
