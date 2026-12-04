@@ -863,13 +863,51 @@ def run_switching_tests(A, out0: Mapping, *, life_table=None) -> list[dict]:
                 "changes": changed,
                 "evaluations": len(cases),
             }
-        return {"test_id": tid, "input": inp, "range": None, "nmb_span": float(max_nmb_span), "thresholds": th_map}
+        return {
+            "test_id": tid, "input": inp, "range": None, "nmb_span": float(max_nmb_span),
+            "scenarios": [str(lbl) for lbl, _ in cases], "thresholds": th_map,
+        }
 
-    # 1. Discount rate tests (0% both; 0% health only)
-    rows.append(_discrete_row("discount_rate", "discount_rate", [
+    # 1. Discount rate tests (0% both; 5% both; 0% health only) with uniform-cancellation audit
+    dr_cases = [
         ("zero_both", {"discount_overrides": {"costs": 0.0, "health": 0.0}}),
+        ("five_both", {"discount_overrides": {"costs": 0.05, "health": 0.05}}),
         ("zero_health_only", {"discount_overrides": {"health": 0.0}}),
-    ]))
+    ]
+    dr_row = _discrete_row("discount_rate", "discount_rate", dr_cases)
+    # Detect mathematical uniform_accrual cancellation where shifting both rates identically leaves every ICER invariant
+    ce_0b = compose_perspective_totals(A.spec, units, evs0, prog0, life_table=life_table,
+                                       discount_overrides={"costs": 0.0, "health": 0.0})[first_p]["strategies_ce"]
+    ce_5b = compose_perspective_totals(A.spec, units, evs0, prog0, life_table=life_table,
+                                       discount_overrides={"costs": 0.05, "health": 0.05})[first_p]["strategies_ce"]
+    max_icer_shift = 0.0
+    n_icers_checked = 0
+    r_c0, r_h0 = base_tot[ref]
+    for s_k in ce["strategies"]:
+        if s_k == ref:
+            continue
+        dh_b = float(base_tot[s_k][1] - r_h0)
+        if abs(dh_b) <= 1e-12:
+            continue
+        ic_b = float(base_tot[s_k][0] - r_c0) / dh_b
+        for ce_alt in (ce_0b, ce_5b):
+            dh_a = float(ce_alt[s_k][1] - ce_alt[ref][1])
+            if abs(dh_a) <= 1e-12:
+                continue
+            ic_a = float(ce_alt[s_k][0] - ce_alt[ref][0]) / dh_a
+            rel_s = abs(ic_a - ic_b) / max(1.0, abs(ic_b))
+            max_icer_shift = max(max_icer_shift, rel_s)
+            n_icers_checked += 1
+    if n_icers_checked > 0 and max_icer_shift <= 1e-9:
+        dr_row["uniform_rate_invariant"] = True
+        dr_row["note"] = (
+            "equal-rate cost and health discounting (0%/5% both) cancels identically under uniform_accrual "
+            "without lifetime YLLs or time-resolved flows; use deaths: lifetime (with life_table) or annual "
+            "windows to test equal-rate discount sensitivity"
+        )
+    else:
+        dr_row["uniform_rate_invariant"] = False
+    rows.append(dr_row)
 
     # 2. Timing bounds when uniform_accrual
     if (ce.get("discounting") or {}).get("timing", "uniform_accrual") == "uniform_accrual":
@@ -1280,8 +1318,12 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
     def _extract_spend(bi_s_row: Mapping) -> float:
         if basis == "net_health_system":
             return float(bi_s_row["net_annual_vs_ref"] if period == "annual" else bi_s_row["net_total_vs_ref"])
+        if basis == "incremental_program":
+            gd = float(bi_s_row["gross_delta_vs_ref"])
+            return float(gd / h_len) if period == "annual" else gd
         return float(bi_s_row["gross_program_annual"] if period == "annual" else bi_s_row["gross_program_total"])
 
+    ref_spend = _extract_spend(bi_by_s[ref]) if ref in bi_by_s else 0.0
     z0 = {i: v[0] for i, v in A.calibrate(A.theta0).items()} if uc_map else {}
     ce_base = tot_u0[first_p]["strategies_ce"]
     ref_c0, ref_h0 = ce_base[ref]
@@ -1320,6 +1362,7 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
     for env in be_cfg["envelopes"]:
         eid = str(env["id"])
         cap_usd = float(env["usd"])
+        headroom_usd = float(cap_usd - ref_spend)
         strat_res: dict[str, dict] = {}
         for s_name in non_ref:
             full_spend = _extract_spend(bi_by_s[s_name])
@@ -1327,6 +1370,7 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
             dh_full = float(ce_base[s_name][1] - ref_h0)
             fits = full_spend <= cap_usd + 1e-9
             gap = float(full_spend - cap_usd)
+            extra_meta: dict[str, float] = {}
             if fits:
                 scale = 1.0
                 spend_eff, dc_eff, dh_eff = full_spend, dc_full, dh_full
@@ -1340,20 +1384,39 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
                 if sp_hi <= cap_usd + 1e-9:
                     scale, spend_eff, dc_eff, dh_eff, mode = hi, sp_hi, dc_hi, dh_hi, "mechanistic_fits_at_hi"
                 elif sp_lo >= cap_usd - 1e-9:
-                    scale, spend_eff, dc_eff, dh_eff, mode = lo, sp_lo, dc_lo, dh_lo, "mechanistic_above_cap_at_lo"
+                    # The declared uptake_control parameter alone cannot bring spend under cap (e.g. a base
+                    # component or status-quo baseline remains active at u=lo). Apply transparent fractional
+                    # population scaling on incremental spend when headroom > 0, else mark infeasible at cap.
+                    extra_meta["mechanistic_floor_spend_usd"] = float(sp_lo)
+                    extra_meta["mechanistic_u_lo"] = float(lo)
+                    inc_lo = float(sp_lo - ref_spend) if basis == "gross_program" else float(sp_lo)
+                    if headroom_usd > 1e-6 and inc_lo > 1e-6:
+                        alpha = max(0.0, min(1.0, headroom_usd / inc_lo))
+                        spend_eff = float(ref_spend + alpha * inc_lo) if basis == "gross_program" else float(alpha * sp_lo)
+                        dc_eff, dh_eff = float(alpha * dc_lo), float(alpha * dh_lo)
+                        scale = float(alpha)
+                        mode = "linear_proportional_below_mech_floor"
+                    else:
+                        scale, spend_eff, dc_eff, dh_eff, mode = lo, sp_lo, dc_lo, dh_lo, "mechanistic_above_cap_at_lo"
                 else:
                     try:
                         u_star = float(brentq(lambda u_: _eval_mech_strategy(s_name, pm, u_)[0] - cap_usd, lo, hi, xtol=1e-4, maxiter=24))
                         spend_eff, dc_eff, dh_eff = _eval_mech_strategy(s_name, pm, u_star)
                         scale, mode = u_star, "mechanistic_brentq"
                     except ValueError:
-                        scale = max(0.0, min(1.0, cap_usd / max(full_spend, 1e-12)))
-                        spend_eff, dc_eff, dh_eff = scale * full_spend, scale * dc_full, scale * dh_full
-                        mode = "linear_proportional"
+                        inc_f = float(full_spend - ref_spend) if basis == "gross_program" else float(full_spend)
+                        alpha = max(0.0, min(1.0, headroom_usd / max(inc_f, 1e-12))) if headroom_usd > 0.0 else 0.0
+                        spend_eff = float(ref_spend + alpha * inc_f) if basis == "gross_program" else float(alpha * full_spend)
+                        scale, dc_eff, dh_eff, mode = alpha, alpha * dc_full, alpha * dh_full, "linear_proportional"
             else:
-                scale = max(0.0, min(1.0, cap_usd / max(full_spend, 1e-12))) if full_spend > 0.0 else 1.0
-                spend_eff, dc_eff, dh_eff = scale * full_spend, scale * dc_full, scale * dh_full
-                mode = "linear_proportional"
+                inc_f = float(full_spend - ref_spend) if basis == "gross_program" else float(full_spend)
+                if basis == "gross_program" and headroom_usd <= 1e-6 and full_spend > cap_usd + 1e-9:
+                    scale, spend_eff, dc_eff, dh_eff, mode = 0.0, full_spend, dc_full, dh_full, "infeasible_below_ref_spend"
+                else:
+                    scale = max(0.0, min(1.0, headroom_usd / max(inc_f, 1e-12))) if inc_f > 0.0 else 1.0
+                    spend_eff = float(ref_spend + scale * inc_f) if basis == "gross_program" else float(scale * full_spend)
+                    dc_eff, dh_eff, mode = scale * dc_full, scale * dh_full, "linear_proportional"
+            feasible_at_cap = bool(spend_eff <= cap_usd * 1.01 + 1e-6)
             icer_eff = (dc_eff / dh_eff) if dh_eff > 1e-12 else None
             nmb_by_t = {
                 str(t["id"]): float((t["lambda"] if "lambda" in t else t["usd_per_unit"]) * dh_eff - dc_eff)
@@ -1362,6 +1425,7 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
             strat_res[s_name] = {
                 "full_scale_spend": float(full_spend),
                 "fits_envelope": bool(fits),
+                "feasible_at_cap": feasible_at_cap,
                 "budget_gap_usd": float(gap),
                 "scaling_mode": mode,
                 "scale": float(scale),
@@ -1370,9 +1434,10 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
                 "delta_health_vs_ref": float(dh_eff),
                 "icer_vs_ref": float(icer_eff) if icer_eff is not None else None,
                 "nmb_by_threshold": nmb_by_t,
+                **extra_meta,
             }
-        # Rank strategies at equal budget B (only those with spend <= cap + 1% or best available)
-        feasible = [s for s in non_ref if strat_res[s]["spend"] <= cap_usd * 1.01 + 1e-6]
+        # Rank strategies strictly among feasible-at-cap arms (never letting an above-cap arm win or pollute ranking)
+        feasible = [s for s in non_ref if strat_res[s]["feasible_at_cap"]]
         best_h = max(feasible, key=lambda s: strat_res[s]["delta_health_vs_ref"]) if feasible else ref
         best_by_t = {}
         for t in thresholds:
@@ -1382,6 +1447,8 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
         env_results[eid] = {
             "id": eid,
             "usd": cap_usd,
+            "reference_spend": float(ref_spend),
+            "headroom_over_ref_usd": headroom_usd,
             **({"source": str(env["source"])} if env.get("source") else {}),
             "best_strategy": best_h,
             "best_by_threshold": best_by_t,
@@ -1393,6 +1460,7 @@ def _run_budget_envelopes(A, out0: Mapping, evs0: Mapping, prog0: Mapping, tot0:
         "perspective": first_p,
         "horizon_id": hid,
         "horizon_years": float(h_len),
+        "reference_spend": float(ref_spend),
         "envelopes": env_results,
     }
 
@@ -2373,6 +2441,9 @@ def results_lines(cea_data: dict, spec) -> list[str]:
                 else:
                     cells.append(f"[CLAIM:cea.dt.{sw_id}.{tc}.verdict]")
             L.append(f"| {sw['input']} | " + " | ".join(cells) + " |")
+        for sw in cea_data["switching"]:
+            if sw.get("note"):
+                L.append(f"- Note ({sw['input']}): {sw['note']}")
     ot = cea_data.get("outcome_tables") or {}
     if ot.get("by_strategy"):
         L += ["", "### Disaggregated outcomes by strategy", "",
@@ -2431,8 +2502,11 @@ def results_lines(cea_data: dict, spec) -> list[str]:
             ec = _cid(eid)
             for s_e, srow in (edoc.get("strategies") or {}).items():
                 sc_e = _cid(s_e)
+                mode_lbl = str(srow.get("scaling_mode") or "")
+                if srow.get("feasible_at_cap") is False:
+                    mode_lbl = f"{mode_lbl} (infeasible > cap)" if mode_lbl else "infeasible (> cap)"
                 L.append(
-                    f"| `{eid}` | {float(edoc['usd']):,.0f} | {s_e} | {srow.get('scaling_mode')} | "
+                    f"| `{eid}` | {float(edoc['usd']):,.0f} | {s_e} | {mode_lbl} | "
                     f"[CLAIM:cea.envelope.{ec}.{sc_e}.scale] | [CLAIM:cea.envelope.{ec}.{sc_e}.spend] | "
                     f"[CLAIM:cea.envelope.{ec}.{sc_e}.delta_health] | [CLAIM:cea.envelope.{ec}.best_strategy] |"
                 )
@@ -2566,6 +2640,7 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             rows_v = []
             ident_flags: list[bool] = []
             ben_delta = {str(k): 0.0 for k in A.pk}
+            max_cost_delta = 0.0
             changed_any = False
             active_changed_any = False
             for val in vals:
@@ -2586,11 +2661,21 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 for k_d, d_val in _pkg_benefit_delta(ce_v, out_v).items():
                     if d_val > ben_delta[k_d]:
                         ben_delta[k_d] = d_val
+                for k_c in ce_v:
+                    if k_c in base_ce:
+                        max_cost_delta = max(max_cost_delta, abs(float(ce_v[k_c][0]) - float(base_ce[k_c][0])))
                 ev = _eval_choices(ce_v)
                 changed_any = changed_any or ev["changed"]
                 active_changed_any = active_changed_any or ev["active_ranking_changed"]
                 rows_v.append({"value": v_f, **ev})
+            max_ben_d = max((float(v) for v in ben_delta.values()), default=0.0)
+            no_effect = bool(any(not fl for fl in ident_flags) and max_ben_d <= 1e-12 and max_cost_delta <= 1e-12)
             pnote = _policy_note(changed_any, active_changed_any)
+            if no_effect:
+                pnote = (
+                    f"uninformative test: varying {pname!r} produced zero change in strategy outcomes or costs "
+                    "(observation-only or uncoupled parameter; NO_CHANGE does not establish policy robustness)"
+                )
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
                 "status": "run",
@@ -2598,6 +2683,9 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
                 "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
                 "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
+                "no_effect": no_effect,
+                "max_benefit_delta": float(max_ben_d),
+                "max_cost_delta": float(max_cost_delta),
                 **({"policy_note": pnote} if pnote else {}),
                 **({"with": companions} if companions else {}),
                 "perturbation_identity": ident_flags,
@@ -2611,7 +2699,9 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             out_rows.append({
                 "test_id": tid, "path": rel, "status": "ok",
                 "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
-                "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+                "can_move_plan": not no_effect, "no_effect": no_effect,
+                "max_benefit_delta": float(max_ben_d), "max_cost_delta": float(max_cost_delta),
+                "statement": stmt, "decision_changes": bool(changed_any),
                 "active_ranking_changes": bool(active_changed_any),
             })
         elif ttype == "cost_items":
@@ -2663,6 +2753,7 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             rows_v = []
             ident_flags = []
             ben_delta = {str(k): 0.0 for k in A.pk}
+            max_cost_delta = 0.0
             changed_any = False
             active_changed_any = False
             for pt in pl.get("perturbations") or []:
@@ -2676,11 +2767,21 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 for k_d, d_val in _pkg_benefit_delta(ce_v, out_v).items():
                     if d_val > ben_delta[k_d]:
                         ben_delta[k_d] = d_val
+                for k_c in ce_v:
+                    if k_c in base_ce:
+                        max_cost_delta = max(max_cost_delta, abs(float(ce_v[k_c][0]) - float(base_ce[k_c][0])))
                 ev = _eval_choices(ce_v)
                 changed_any = changed_any or ev["changed"]
                 active_changed_any = active_changed_any or ev["active_ranking_changed"]
                 rows_v.append({"value": pt.get("value"), **ev})
+            max_ben_d = max((float(v) for v in ben_delta.values()), default=0.0)
+            no_effect = bool(any(not fl for fl in ident_flags) and max_ben_d <= 1e-12 and max_cost_delta <= 1e-12)
             pnote = _policy_note(changed_any, active_changed_any)
+            if no_effect:
+                pnote = (
+                    "uninformative test: varying unit_attribute produced zero change in strategy outcomes or costs "
+                    "(NO_CHANGE does not establish policy robustness)"
+                )
             doc = {
                 "produced_by": "harness", "producer": PRODUCER, "test_id": tid, "type": ttype,
                 "status": "run",
@@ -2688,6 +2789,9 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
                 "criterion": f"NMB-optimal strategy ({first_p} perspective) across declared thresholds",
                 "baseline_chosen": base_chosen, "baseline_active_ranking": base_active_rank,
                 "decision_changes": bool(changed_any), "active_ranking_changes": bool(active_changed_any),
+                "no_effect": no_effect,
+                "max_benefit_delta": float(max_ben_d),
+                "max_cost_delta": float(max_cost_delta),
                 **({"policy_note": pnote} if pnote else {}),
                 "perturbation_identity": ident_flags,
                 "missing_subtraction": [],
@@ -2700,7 +2804,9 @@ def _run_spec_decision_tests(A, z0: Mapping, out0: Mapping, life_table, run_dir:
             out_rows.append({
                 "test_id": tid, "path": rel, "status": "ok",
                 "verdict": "CHANGES_PLAN" if changed_any else "NO_CHANGE",
-                "can_move_plan": True, "statement": stmt, "decision_changes": bool(changed_any),
+                "can_move_plan": not no_effect, "no_effect": no_effect,
+                "max_benefit_delta": float(max_ben_d), "max_cost_delta": float(max_cost_delta),
+                "statement": stmt, "decision_changes": bool(changed_any),
                 "active_ranking_changes": bool(active_changed_any),
             })
         else:
@@ -2980,7 +3086,10 @@ def run_standalone(
     if dts:
         md_lines += ["", "## Decision tests", "", "| Test | Verdict | Statement |", "|---|---|---|"]
         for drow in dts:
-            md_lines.append(f"| {drow['test_id']} | [CLAIM:dt.{_cid(drow['test_id'])}.verdict] | {drow['statement']} |")
+            stmt_d = str(drow["statement"])
+            if drow.get("no_effect") is True:
+                stmt_d += " *(no_effect: zero outcome & cost delta)*"
+            md_lines.append(f"| {drow['test_id']} | [CLAIM:dt.{_cid(drow['test_id'])}.verdict] | {stmt_d} |")
         md_lines.append("")
     if tb is not None:
         md_lines += CL.trial_benchmark_markdown(tb)
@@ -3746,6 +3855,75 @@ def _self_test() -> int:
                 "p_a" in hz_p23b and hz_p23b["p_a"].get("strategy") != "pkg_a"
                 and bool((r23b["cost_effectiveness"]["perspectives"]["health_system"]).get("price_surfaces")),
                 f"CE23b priced item shared with ref avoids target_s==ref crash in reporting_horizons & price_surfaces ({hz_p23b.get('p_a')})",
+            )
+
+        # CE24 (PR 21): incremental_program budget basis, proportional fallback below mechanistic floor,
+        # feasible_at_cap enforcement, discount_rate 5% + uniform_rate_invariant audit, and no_effect decision test.
+        with tempfile.TemporaryDirectory() as d24:
+            raw24 = CEASPEC.toy_cea_spec(d24, standalone=True)
+            raw24["horizon"] = {"start": 2026.0, "stop": 2036.0}
+            raw24["objective"]["horizon"] = [2026.0, 2036.0]
+            raw24["cost_effectiveness"]["time_horizon"] = {"start": 2026.0, "stop": 2036.0, "deaths": "window"}
+            raw24["cost_effectiveness"]["budget_envelopes"] = {
+                "basis": "incremental_program",
+                "period": "annual",
+                "envelopes": [{"id": "cap_small", "usd": 1000.0}],
+                "uptake_control": {"pkg_a": {"parameter": "eff_a", "bounds": [0.1, 0.8]}},
+            }
+            raw24.setdefault("analysis", {})["decision_tests"] = [
+                {
+                    "id": "dt_inert_synergy",
+                    "type": "parameter_value",
+                    "parameter": "synergy",
+                    "values": [0.0, 0.5],
+                    "text": "varying synergy (unused when packages have only single components) is inert",
+                    "finding": "synergy is inert for single-component packages",
+                },
+            ]
+            yaml.safe_dump(raw24, open(os.path.join(d24, "decision_spec.yaml"), "w"), sort_keys=False)
+            sp24 = schema.load(os.path.join(d24, "decision_spec.yaml"))
+            errs24 = schema.validate(sp24)
+            r24 = ARUN.run(d24, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+            ce24 = r24["cost_effectiveness"]
+            be24 = ce24.get("budget_envelopes") or {}
+            env24 = (be24.get("envelopes") or {}).get("cap_small") or {}
+            st24 = (env24.get("strategies") or {}).get("pkg_a") or {}
+            dr24 = next((sw for sw in (ce24.get("switching") or []) if sw.get("test_id") == "discount_rate"), {})
+            dt24_rows = r24.get("decision_tests") or []
+            dt24_inert = next((x for x in dt24_rows if x.get("test_id") == "dt_inert_synergy"), {})
+            # Second check: per_outcome cost items + deaths: window under uniform_accrual -> uniform_rate_invariant=True
+            with tempfile.TemporaryDirectory() as d24b:
+                raw24b = CEASPEC.toy_cea_spec(d24b, standalone=True)
+                raw24b["horizon"] = {"start": 2026.0, "stop": 2036.0}
+                raw24b["objective"]["horizon"] = [2026.0, 2036.0]
+                raw24b["cost_effectiveness"]["time_horizon"] = {"start": 2026.0, "stop": 2036.0, "deaths": "window"}
+                raw24b.setdefault("analysis", {})["cost_outputs"] = {
+                    "a_doses": {"cost_driver": "a_doses"}, "b_doses": {"cost_driver": "b_doses"},
+                }
+                for it_b in raw24b["options"]["cost_items"]:
+                    it_b["basis"] = "per_outcome"
+                    it_b["outcome"] = "a_doses" if it_b["id"] == "cost_a" else "b_doses"
+                yaml.safe_dump(raw24b, open(os.path.join(d24b, "decision_spec.yaml"), "w"), sort_keys=False)
+                r24b = ARUN.run(d24b, "decision_spec.yaml", draws=4, unsigned=True, log=lambda *_: None)
+                dr24b = next(
+                    (sw for sw in (r24b["cost_effectiveness"].get("switching") or []) if sw.get("test_id") == "discount_rate"),
+                    {},
+                )
+            ok(
+                errs24 == []
+                and be24.get("basis") == "incremental_program"
+                and st24.get("scaling_mode") == "linear_proportional_below_mech_floor"
+                and st24.get("feasible_at_cap") is True
+                and float(st24.get("spend", 1e18)) <= 1010.0
+                and "five_both" in (dr24.get("scenarios") or {})
+                and dr24.get("uniform_rate_invariant") is False
+                and dr24b.get("uniform_rate_invariant") is True
+                and "uniform_accrual" in str(dr24b.get("note") or "")
+                and dt24_inert.get("no_effect") is True
+                and dt24_inert.get("can_move_plan") is False,
+                f"CE24 incremental_program + feasible_at_cap + five_both + uniform_rate_invariant + no_effect dt "
+                f"(errs={errs24}, mode={st24.get('scaling_mode')}, spend={st24.get('spend')}, "
+                f"dr_inv={dr24.get('uniform_rate_invariant')}/{dr24b.get('uniform_rate_invariant')}, dt={dt24_inert})",
             )
 
     if fails:

@@ -1630,6 +1630,80 @@ def check_a6(cand: BADAPT.BuiltEngine, build_decl: Mapping, spec_raw: Mapping,
                         st_rec["max_rel"] = max(st_rec["max_rel"], mrel)
                         st_rec["moved_outputs"].update(mouts)
 
+        # Pass 2c (historical calibration-window fallback): a historical-only calibration parameter (e.g. a
+        # pre-decision reporting/ascertainment anchor active only over calibration.targets.csv windows prior to
+        # the decision horizon) cannot move future decision-window outputs. Evaluate still-short parameters over
+        # up to 3 representative calibration windows when historical target windows precede/differ from hor.window.
+        still_short_cal = [
+            (iname, ikind, pts)
+            for iname, ikind, pts, _ in fallback_items
+            if ikind == "parameter" and input_state[(ikind, iname)]["moved_bases"] < need_moving
+        ]
+        if still_short_cal:
+            cal_wins: list[tuple[float, float]] = []
+            cal_sec_a6 = spec_raw.get("calibration") if isinstance(spec_raw, Mapping) else None
+            tgt_sec_a6 = cal_sec_a6.get("targets") if isinstance(cal_sec_a6, Mapping) else None
+            csv_rel_a6 = tgt_sec_a6.get("csv") if isinstance(tgt_sec_a6, Mapping) else None
+            rd_a6 = getattr(cand, "run_dir", None)
+            if isinstance(csv_rel_a6, str) and csv_rel_a6.strip():
+                csv_p_a6 = csv_rel_a6 if os.path.isabs(csv_rel_a6) else (
+                    os.path.join(str(rd_a6), csv_rel_a6) if rd_a6 else csv_rel_a6
+                )
+                if os.path.isfile(csv_p_a6):
+                    import csv as _csv_a6
+                    s_col = str(tgt_sec_a6.get("start") or "start")
+                    e_col = str(tgt_sec_a6.get("stop") or "stop")
+                    raw_w: list[tuple[float, float]] = []
+                    try:
+                        with open(csv_p_a6, newline="", encoding="utf-8") as _f_a6:
+                            for _r_a6 in _csv_a6.DictReader(_f_a6):
+                                try:
+                                    w0 = float(_r_a6[s_col])
+                                    w1 = float(_r_a6[e_col])
+                                except (KeyError, TypeError, ValueError):
+                                    continue
+                                if math.isfinite(w0) and math.isfinite(w1) and w1 > w0:
+                                    if abs(w0 - hor.window[0]) > 1e-6 or abs(w1 - hor.window[1]) > 1e-6:
+                                        raw_w.append((w0, w1))
+                    except (OSError, _csv_a6.Error):
+                        raw_w = []
+                    uniq_w = sorted(set(raw_w))
+                    if len(uniq_w) <= 3:
+                        cal_wins = uniq_w
+                    else:
+                        cal_wins = [uniq_w[0], uniq_w[len(uniq_w) // 2], uniq_w[-1]]
+            if not cal_wins and hor.start + 1e-6 < hor.window[0]:
+                cal_wins.append((float(hor.start), min(float(hor.window[0]), float(hor.start) + 1.0)))
+            if cal_wins:
+                cal_units = (list(ref_units[:2]) if ref_units else list(base_units[:min(2, len(base_units))]))
+                cal_cases: list[tuple[dict, UnitSpec, Package, Horizon, int]] = []
+                cal_plan: list[tuple[str, list, list[tuple[float, float]], int, int]] = []
+                for iname, _ikind, pts in still_short_cal:
+                    st_idx = len(cal_cases)
+                    for w0, w1 in cal_wins:
+                        h_cal = Horizon(
+                            min(float(hor.start), w0),
+                            max(float(hor.stop), w1),
+                            (w0, w1),
+                            dict(hor.windows or {}),
+                        )
+                        for bi, cu in enumerate(cal_units):
+                            for pt in pts:
+                                for s in seeds:
+                                    cal_cases.append(({iname: float(pt)}, cu, Package(f"pcal_{bi}", dict(absent_pkg)), h_cal, s))
+                    cal_plan.append((iname, pts, cal_wins, st_idx, len(cal_cases)))
+                if cal_cases:
+                    cal_outs = _run_chunked(cal_cases)
+                    for iname, pts, cws, st_idx, en_idx in cal_plan:
+                        in_outs = cal_outs[st_idx:en_idx]
+                        stride = len(cal_units) * len(pts) * n_seeds
+                        st_rec = input_state[("parameter", iname)]
+                        for wi in range(len(cws)):
+                            mb, mrel, mouts = _eval_mode(in_outs[wi * stride:(wi + 1) * stride], len(pts), n_u=len(cal_units))
+                            st_rec["moved_bases"] = max(st_rec["moved_bases"], min(mb, n_bases))
+                            st_rec["max_rel"] = max(st_rec["max_rel"], mrel)
+                            st_rec["moved_outputs"].update(mouts)
+
     a6_probs: list[str] = []
     wiring_rows: list[dict] = []
     n_total, n_pass = 0, 0
@@ -3390,6 +3464,58 @@ def _self_test() -> int:
         and r_fd_bad["status"] == "fail" and any("windows.cal.prev" in p for p in r_fd_bad.get("problems") or []),
         f"BE_A6_FLAT_DIAG allows saturated diagnostic-only window output while still failing flat cal window "
         f"(ok={r_fd_ok['status']}, flat={r_fd_ok.get('flat_diagnostic_outputs')}, bad={r_fd_bad.get('problems')})",
+    )
+
+    # BE_A6_HIST_CAL_PARAM: a historical-only calibration parameter (moves outputs only during pre-decision
+    # calibration windows, zero effect on future decision window) passes A6 via Pass 2c, while a truly dead
+    # parameter still fails A6.
+    b_hc = copy.deepcopy(b_ma)
+    b_hc["request"]["parameters"] = [
+        {"name": "eff_1", "kind": "fitted", "units": "ratio", "lo": 0.1, "hi": 0.9, "value": 0.5, "source": "t"},
+        {"name": "hist_anchor", "kind": "fitted", "units": "ratio", "lo": 0.2, "hi": 0.8, "value": 0.5, "source": "t"},
+    ]
+    b_hc["request"]["components"] = {"arm": {"values": [0, 1], "absent": 0}}
+    b_hc["request"]["outputs"]["windows"] = {}
+    _hc_card = (
+        "name: built:hc_cf\nversion: '0.1'\nmechanisms: ['t']\n"
+        "components: {arm: [0, 1]}\noutputs: {per_capita: [cases], windows: [], cost_drivers: []}\nage_groups: [g0]\n"
+    ).encode("utf-8")
+    _hc_py_ok = (
+        "from toolkit.engines.contract import EngineCard, ParamSpec, Outcomes\n"
+        "class Model:\n"
+        "    def describe(self):\n"
+        "        return EngineCard(name='built:hc_cf', version='0.1', mechanisms=['t'], "
+        "components={'arm': [0, 1]}, unit_attributes={'x': 'rate'}, "
+        "outputs={'per_capita': ['cases'], 'windows': [], 'cost_drivers': []}, age_groups=['g0'], "
+        "valid_ranges={'x': [0.1, 0.9]}, fitted={}, benchmarks=[], notes=[])\n"
+        "    def parameters(self):\n"
+        "        return [\n"
+        "            ParamSpec(name='eff_1', value=0.5, kind='fitted', units='ratio', lo=0.1, hi=0.9, source='t'),\n"
+        "            ParamSpec(name='hist_anchor', value=0.5, kind='fitted', units='ratio', lo=0.2, hi=0.8, source='t'),\n"
+        "        ]\n"
+        "    def evaluate(self, params, unit, package, horizon):\n"
+        "        x = float(unit.attributes['x'])\n"
+        "        ha = float(params['hist_anchor'])\n"
+        "        v = max(0.0, x * (1.0 - int(package.components.get('arm', 0)) * float(params['eff_1'])))\n"
+        "        if horizon.window[0] < 2010.0:\n"
+        "            v = v * ha\n"
+        "        return Outcomes(per_capita={'cases': {'g0': v}}, windows={}, cost_drivers={}, meta={'age_shares': {'g0': 1.0}})\n"
+    ).encode("utf-8")
+    _hc_py_dead = _hc_py_ok.replace(b"v = v * ha", b"v = v * 1.0")
+    c_hc_ok = BADAPT.BuiltEngine.from_verified({"engine.py": _hc_py_ok, "card.yaml": _hc_card}, b_hc, unsandboxed_ok=dev_un)
+    c_hc_dead = BADAPT.BuiltEngine.from_verified({"engine.py": _hc_py_dead, "card.yaml": _hc_card}, b_hc, unsandboxed_ok=dev_un)
+    sp_hc = {
+        "horizon": {"start": 2000.0, "stop": 2040.0, "decision_window": [2027.0, 2040.0]},
+        "options": {"engine_map": {"a1": {"arm": 1}}, "packages": {"none": [], "p1": ["a1"]}},
+    }
+    r_hc_ok = check_a6(c_hc_ok, b_hc, sp_hc, np.random.default_rng(13), n_bases=3, min_moving=2, th=load_thresholds())
+    r_hc_dead = check_a6(c_hc_dead, b_hc, sp_hc, np.random.default_rng(13), n_bases=3, min_moving=2, th=load_thresholds())
+    ok(
+        r_hc_ok["status"] == "pass"
+        and r_hc_dead["status"] == "fail"
+        and any("hist_anchor" in p for p in r_hc_dead.get("problems") or []),
+        f"BE_A6_HIST_CAL_PARAM passes historical-only cal parameter via Pass 2c while still rejecting truly dead param "
+        f"(ok={r_hc_ok['status']}, dead={r_hc_dead.get('problems')})",
     )
 
     if fails:

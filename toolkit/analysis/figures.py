@@ -2948,13 +2948,26 @@ def _cea_budget_frontier(R, t):
         rows: list[dict] = []
         for s in strats:
             st = styles[s]
-            ys = [float(((e.get("strategies") or {}).get(s) or {}).get("delta_health_vs_ref", 0.0)) for e in envs]
-            ax.plot(caps, ys, color=st["color"], marker=st["marker"], linestyle=st["linestyle"], lw=1.8, markersize=6, label=_clip(s, 30))
-            for e, yv in zip(envs, ys):
+            xs_ok, ys_ok = [], []
+            for e in envs:
                 srow = (e.get("strategies") or {}).get(s) or {}
-                rows.append({"envelope": e["id"], "cap_usd": float(e["usd"]), "strategy": s,
-                             "scale": srow.get("scale"), "spend": srow.get("spend"),
-                             "delta_health_vs_ref": yv, "mode": srow.get("scaling_mode")})
+                cap_v = float(e["usd"])
+                sp_v = srow.get("spend")
+                feas_v = srow.get("feasible_at_cap")
+                if feas_v is None:
+                    feas_v = (sp_v is None) or (float(sp_v) <= cap_v * 1.01 + 1e-6)
+                yv = float(srow.get("delta_health_vs_ref", 0.0))
+                rows.append({"envelope": e["id"], "cap_usd": cap_v, "strategy": s,
+                             "scale": srow.get("scale"), "spend": sp_v,
+                             "feasible_at_cap": bool(feas_v),
+                             "delta_health_vs_ref": yv if feas_v else None,
+                             "mode": srow.get("scaling_mode")})
+                if feas_v:
+                    xs_ok.append(cap_v)
+                    ys_ok.append(yv)
+            if xs_ok:
+                ax.plot(xs_ok, ys_ok, color=st["color"], marker=st["marker"], linestyle=st["linestyle"],
+                        lw=1.8, markersize=6, label=_clip(s, 30))
         for e in envs:
             ax.axvline(float(e["usd"]), color=t["grid"], lw=0.8, ls=":", zorder=1)
         ax.set_xlabel(f"Budget envelope ({be.get('basis')}, {be.get('period')}, USD)")

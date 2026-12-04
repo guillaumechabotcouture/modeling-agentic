@@ -233,9 +233,13 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
 - Whenever the question asks for cost-effectiveness, ICERs, WTP thresholds, DALYs/QALYs, budget impact, or threshold
   prices, declare a complete `cost_effectiveness` section: wire averted treatment/lifetime consequence cost offsets
   (`cost_drivers` / `cost_effectiveness.consequence_costs`), match prices to the decision-maker's payer tier, keep
-  background/backup care symmetric across arms, mark `death: true` on mortality events inside `health_measure.events`
-  whenever modeling deaths with DALYs/QALYs (so YLLs are never silently zero), and include standalone single-component
-  packages alongside combined packages when contrasting mechanisms.
+  background/backup clinical care symmetric across arms (diagnostic or delivery-switch arms preserve the funded
+  clinical backbone unless the question explicitly varies both), mark `death: true` on mortality events inside
+  `health_measure.events` whenever modeling deaths with DALYs/QALYs (so YLLs are never silently zero), set
+  `time_horizon.deaths: lifetime` with a sourced `health_measure.life_table` whenever mortality drives DALYs/QALYs or
+  discount-rate sensitivity is asked (preventing exact `df_c / df_h` cancellation under `uniform_accrual`), anchor
+  empirical mortality or severe-outcome totals in `calibration.targets.csv` or `validation.burden`, and include
+  standalone single-component packages alongside combined packages when contrasting mechanisms.
 - Multi-horizon, 2D price surfaces, and fixed-budget comparisons (standalone CEA):
   - When the question requests both a short-term fiscal horizon and a longer epidemiological/lifetime horizon, declare
     `cost_effectiveness.reporting_horizons: [{{id, start, stop, deaths?, discounting?, budget_impact?}}]` so all horizons
@@ -244,10 +248,11 @@ Task: draft decision_spec.yaml for the question, and analysis_settings.yaml with
     harness automatically computes the 2D bivariate NMB-optimal surface, `cea_price_surfaces.csv`, and `price_surface.png`;
     add explicit `cost_effectiveness.price_surfaces: [{{id, x_price, y_price}}]` to specify custom pairs).
   - When the question compares strategies under fixed annual or horizon spending caps, declare
-    `cost_effectiveness.budget_envelopes: {{horizon_id?, basis: gross_program | net_health_system, period: annual | horizon,
-    envelopes: [{{id, usd}}], uptake_control?: {{<arm>: {{parameter: <param>, bounds: [lo, hi]}}}}}}`
-    (supply `uptake_control` for nonlinear/transmission engines so the harness solves exact mechanistic uptake via
-    `brentq` at each cap and renders `budget_frontier.png`).
+    `cost_effectiveness.budget_envelopes: {{horizon_id?, basis: gross_program | incremental_program | net_health_system,
+    period: annual | horizon, envelopes: [{{id, usd}}], uptake_control?: {{<arm>: {{parameter: <param>, bounds: [lo, hi]}}}}}}`
+    (use `basis: incremental_program` when caps represent incremental budgets above status quo rather than total gross
+    programme spend, and ensure `uptake_control` scales ALL incremental components of each constrained arm over `[lo, hi]`
+    so the harness solves exact mechanistic uptake via `brentq` at each cap and renders `budget_frontier.png`).
 
 5. Uncertainty & Pre-Sign Verification
 - For count-derived unit rates with sampling error, enable per-unit sampling (`baseline.sampling`, `baseline_events`,
@@ -309,20 +314,26 @@ Audit these 6 decision-design checks rigorously:
    `calibration.targets.csv` (`outcome`, `age_group`, `likelihood`, `se`, `weight`) or multi-source `calibration.sources`.
    Also flag any saturated calibration (`n_units + n_parameters >= n_train_rows` with per-unit `attribute` set) and
    ask to omit `calibration.attribute`/`range` (global parameters only) or add multi-stream/multi-period rows.
-2. **Comparator symmetry & funded status quo**: Every strategy arm must share symmetric background/backup care
-   (no confounded arm that retains a costly legacy backup while rival arms switch to a cheaper backup); check
-   whether the currently funded status quo is represented (or explicitly declared as a principle-2 departure).
+2. **Comparator symmetry & funded status quo**: Every strategy arm must share symmetric background/backup clinical
+   care (no confounded arm that retains a costly legacy backup while rival arms switch to a cheaper backup; diagnostic
+   or delivery-switch arms preserve the funded clinical backbone unless deliberately varying both); verify no two
+   distinct strategy arms collapse onto identical package wiring; check whether the currently funded status quo is
+   represented (or explicitly declared as a principle-2 departure).
 3. **Complete economic accounting, question-endpoint wiring & payer price basis**: Check that averted
    treatment/medical consequence costs (including lifetime consequence cost offsets when the question specifies
    lifetime accounting or lifetime horizon) are wired into `cost_effectiveness.consequence_costs` / `options.cost_items`
-   rather than declared in the engine and left unwired in CEA, verify `time_horizon.deaths` matches the requested
-   mortality horizon (`lifetime` vs `window`), and confirm commodity prices match the decision-maker's payer tier
+   rather than declared in the engine and left unwired in CEA; verify `time_horizon.deaths: lifetime` with a sourced
+   `life_table` whenever mortality drives DALYs/QALYs or discount-rate sensitivity is asked (avoiding algebraic
+   cancellation under `uniform_accrual`); confirm mortality/severe-outcome streams are anchored in
+   `calibration.targets.csv` or `validation.burden`; and confirm commodity prices match the decision-maker's payer tier
    (e.g. public-sector contract vs private list price).
 4. **Question deliverables, multi-horizon & budget/price surfaces**: Check that every comparator, horizon
    (`cost_effectiveness.reporting_horizons` whenever multiple fiscal/epidemiological horizons are requested),
-   perspective, subgroup, fixed-budget comparison (`cost_effectiveness.budget_envelopes` with optional `uptake_control`),
-   and 1-way/2D price surface (`cost_effectiveness.prices` / `price_surfaces`) asked by the question is declared in
-   `options`, `cost_effectiveness`, or `analysis.decision_tests`.
+   perspective, subgroup, fixed-budget comparison (`cost_effectiveness.budget_envelopes` with `basis: incremental_program`
+   when caps are incremental over status quo and `uptake_control` scaling all incremental arm components), 1-way/2D
+   price surface (`cost_effectiveness.prices` / `price_surfaces`), and decision test (each perturbing a decision-active
+   parameter rather than an observation-only/uncoupled parameter) asked by the question is declared in `options`,
+   `cost_effectiveness`, or `analysis.decision_tests`.
 5. **Evidence currency & missing confirmatory trials/data**: Check whether major confirmatory trials or primary
    surveillance streams needed for the decision inputs are missing from `evidence_dossier.yaml` /
    `evidence/acquired_manifest.json` (strictly honoring every blinding/exclusion rule stated in the question!).
@@ -383,6 +394,8 @@ Built-engine A8 `engine_departures` schema (whenever fixing `engine_admit_amendm
 - `"component": "<name>"` entries ONLY cover components with NO benchmark (`components_without_benchmark`) and do NOT clear out-of-band benchmarks.
 Calibration method-switch checklist (whenever changing `calibration.method` or fixing burden/calibration findings):
 - Fixing `burden_outside_tolerance` (>2x external burden/mortality discrepancy): NEVER try to scope-declare away a >2x burden mismatch; add the external burden/mortality stream to `calibration.targets.csv` (or fix the engine equations) and jointly calibrate its governing baseline/natural-history/mortality parameters under `calibration.method: posterior` (batched Laplace-IS + affine-invariant ensemble MCMC handles curved/correlated `d <= 16` posteriors).
+- Fixing `wall_clock` calibration refusal: narrow `calibration.parameters` to the minimal identifiable set (typically `<= 6-8` parameters), drop redundant per-unit attributes, tighten unphysical wide bounds, or simplify slow engine dynamics so calibration completes well inside the wall budget.
+- Fixing policy-integrity findings (`policy_arm_collapsed`, `budget_envelope_degenerate`, `decision_test_no_effect`): wire distinct intervention effects/costs for collapsed arms; switch `budget_envelopes.basis` to `incremental_program` when caps are incremental over status quo and ensure `uptake_control` scales all incremental arm components; replace any zero-effect decision test with a decision-active parameter or cost/outcome lever.
 - Fixing `prior_calibration_coupled` (`... does not condition on prior draws`): prefer moving key baseline-coupled natural-history/mortality parameters INTO `calibration.parameters` with sourced `calibration.priors` (so their uncertainty stays jointly propagated in PSA) rather than excluding many baseline parameters in `uncertainty.excluded`; exclude by name only truly nuisance/fixed parameters. NEVER switch `posterior` to `likelihood` (both require baseline-coupled priors to be calibrated or excluded, and multi-parameter `likelihood` causes `calibration_ridge`).
 - `likelihood`: requires `calibration.parameters` and/or optional per-unit `calibration.attribute` (with explicit `calibration.scale: linear | log` matching `calibration.range` when `attribute` is set; omit `attribute`/`range` for global-only fits to avoid saturated `n_params >= n_train_rows` panels) and `calibration.targets.csv` (which supports optional `outcome`, `age_group`, `likelihood`, `se`, `weight`, `exposure`).
 - `posterior`: requires explicit sourced `calibration.priors` for every calibrated parameter (and `calibration.attribute` if set), plus `calibration.observation: {{model: poisson | negbin | binomial | betabinomial | normal | lognormal | mixed}}`.
@@ -504,8 +517,8 @@ deliverables_audit.json if present, figure_manifest.json if present, cross_check
 lists), results.md, uncertainty_report.yaml, the deliverable file the spec names, engine_choice.json,
 decision_spec.yaml, impact_ledger.jsonl and the draft (manuscript.md) if it exists. Conduct a single
 thorough adversarial audit covering:
-(1) Domain, epidemiology, calibration/holdout plausibility, comparator symmetry, and economic accounting against the question;
-(2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, and code-vs-claim integrity; and
+(1) Domain, epidemiology, calibration/holdout plausibility, comparator-backbone symmetry (verifying diagnostic or delivery-switch arms preserve the funded clinical backbone unless deliberately varying both), and economic accounting against the question;
+(2) Red-team structural skepticism, hidden assumptions, omitted uncertainty/sensitivity tests, policy-surface integrity (flagging collapsed strategy arms, infeasible/degenerate budget envelopes, zero-effect `no_effect: true` decision tests, and `uniform_rate_invariant: true` on `discount_rate` switching whenever the question requests discount-rate sensitivity or lifetime mortality horizons), and code-vs-claim integrity; and
 (3) 3-Tier Visual Figure Inspection (whenever PNGs are listed in `analysis/figure_manifest.json` or `figures/*.png`): visually inspect ALL produced PNGs via `Read` in three focused tier batches — Tier 1 `data_model` (calibration fit, residuals, bound-pinned posteriors, burden validation) → Tier 2 `simulation` (trajectories, burn-in transients, seasonality, kinks/discontinuities) → Tier 3 `decision` (frontiers, CEAC/EVPI, price surfaces, clipped CIs/labels). Raise a HIGH blocker for any genuine visual anomaly (scale/unit mismatch, unphysical kink/spike, negative/clipped mass, inverted frontier, or empty/corrupt chart).
 Write the critique YAML file named in the user message in the critique-blockers schema:
 reviewer (literal value from user message), round (integer from user message), verdict (PASS | REVISE),

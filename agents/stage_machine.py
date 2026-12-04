@@ -1059,6 +1059,7 @@ class Machine(EngineBuildMixin):
             out += P.derivation_findings(self.run_dir, spec, required=self.st.derived_inputs)
         out += self._geometry_findings()
         out += self._calibration_fit_findings()
+        out += self._policy_integrity_findings()
         from toolkit.analysis import cross_check as XC
         out += XC.gate_findings(self.run_dir)
         import built_engine_gate as BEG
@@ -1241,6 +1242,143 @@ class Machine(EngineBuildMixin):
                           f"({'; '.join(wrong_dir[:4])}); inspect trend/forcing parameters and baseline dynamics"),
                 "fix_requires": "correct baseline trend direction, calibration.scale, or forcing parameters so modeled trajectory aligns with observed series",
             })
+        return out
+
+    def _policy_integrity_findings(self) -> list[dict]:
+        """Deterministic policy-surface integrity checks (PR 21): collapsed strategy arms, degenerate budget
+        envelopes, and zero-effect decision tests. Disease-agnostic; blocks silent provisional acceptance."""
+        import yaml
+        out: list[dict] = []
+        cea_p = os.path.join(self.run_dir, "analysis", "cost_effectiveness.yaml")
+        if os.path.isfile(cea_p):
+            try:
+                raw_c = yaml.safe_load(open(cea_p, encoding="utf-8")) or {}
+                doc = raw_c.get("data") if isinstance(raw_c, dict) else None
+            except Exception:  # noqa: BLE001
+                doc = None
+            if isinstance(doc, dict):
+                persp = doc.get("perspectives") if isinstance(doc.get("perspectives"), dict) else {}
+                first_p = next(iter(persp.values()), None) if persp else None
+                strats = first_p.get("strategies") if isinstance(first_p, dict) else None
+                if isinstance(strats, dict) and len(strats) >= 2:
+                    items_s: list[tuple[str, float, float]] = []
+                    for s_name, s_row in strats.items():
+                        if not isinstance(s_row, dict):
+                            continue
+                        c_v, h_v = s_row.get("cost"), s_row.get("health")
+                        if isinstance(c_v, (int, float)) and isinstance(h_v, (int, float)):
+                            items_s.append((str(s_name), float(c_v), float(h_v)))
+                    collapsed: list[str] = []
+                    for i_a in range(len(items_s)):
+                        s1, c1, h1 = items_s[i_a]
+                        for i_b in range(i_a + 1, len(items_s)):
+                            s2, c2, h2 = items_s[i_b]
+                            c_tol = 1e-6 * max(1.0, abs(c1), abs(c2))
+                            h_tol = 1e-6 * max(1.0, abs(h1), abs(h2))
+                            if abs(c1 - c2) <= c_tol and abs(h1 - h2) <= h_tol:
+                                collapsed.append(f"{s1} == {s2} (cost={c1:.4g}, health={h1:.4g})")
+                    if collapsed:
+                        out.append({
+                            "kind": "policy_arm_collapsed",
+                            "severity": "HIGH",
+                            "stage": "PLAN",
+                            "target_stage": "PLAN",
+                            "key": "policy_integrity:arm_collapsed",
+                            "scope_declarable": True,
+                            "decision_bearing": True,
+                            "lead_blocks_provisional": True,
+                            "claim": (
+                                f"distinct policy strategy arm(s) collapsed to identical cost and health "
+                                f"({'; '.join(collapsed[:4])}); verify options.packages, options.engine_map, "
+                                "and cost_items wiring"
+                            ),
+                            "fix_requires": (
+                                "Owner amendment: wire distinct intervention effects and/or cost items for each "
+                                "collapsed strategy arm in options.packages / options.engine_map / engine parameters "
+                                "so every modeled arm is operationally distinct."
+                            ),
+                        })
+                be = doc.get("budget_envelopes") if isinstance(doc.get("budget_envelopes"), dict) else None
+                if isinstance(be, dict) and isinstance(be.get("envelopes"), dict):
+                    degen_envs: list[str] = []
+                    be_basis = str(be.get("basis") or "gross_program")
+                    for eid, edoc in be["envelopes"].items():
+                        if not isinstance(edoc, dict):
+                            continue
+                        s_map = edoc.get("strategies") if isinstance(edoc.get("strategies"), dict) else {}
+                        if not s_map:
+                            continue
+                        infeas = [
+                            str(s) for s, r in s_map.items()
+                            if isinstance(r, dict) and r.get("feasible_at_cap") is False
+                        ]
+                        all_zero = len(s_map) >= 2 and all(
+                            isinstance(r, dict)
+                            and abs(float(r.get("scale") or 0.0)) <= 1e-12
+                            and abs(float(r.get("delta_health_vs_ref") or 0.0)) <= 1e-12
+                            for r in s_map.values()
+                        )
+                        if infeas or all_zero:
+                            cap_v = edoc.get("usd")
+                            ref_v = edoc.get("reference_spend")
+                            why_e = f"infeasible arms={infeas}" if infeas else "all arms scaled to zero"
+                            degen_envs.append(
+                                f"{eid} (basis={be_basis}, cap={cap_v}, ref_spend={ref_v}: {why_e})"
+                            )
+                    if degen_envs:
+                        out.append({
+                            "kind": "budget_envelope_degenerate",
+                            "severity": "HIGH",
+                            "stage": "PLAN",
+                            "target_stage": "PLAN",
+                            "key": "policy_integrity:budget_envelope",
+                            "scope_declarable": True,
+                            "decision_bearing": True,
+                            "lead_blocks_provisional": True,
+                            "claim": (
+                                f"budget-constrained strategy comparison is degenerate ({'; '.join(degen_envs[:4])}); "
+                                "check whether caps are incremental over status quo (basis: incremental_program) "
+                                "and whether uptake_control scales all incremental arm components"
+                            ),
+                            "fix_requires": (
+                                "Owner amendment: set cost_effectiveness.budget_envelopes.basis to incremental_program "
+                                "when budgets are incremental over status quo, and ensure uptake_control scales all "
+                                "incremental components of each constrained arm so arms can be compared at equal spend."
+                            ),
+                        })
+        dt_p = os.path.join(self.run_dir, "analysis", "decision_tests.yaml")
+        if os.path.isfile(dt_p):
+            try:
+                raw_d = yaml.safe_load(open(dt_p, encoding="utf-8")) or {}
+                dt_doc = raw_d.get("data") if isinstance(raw_d, dict) else None
+            except Exception:  # noqa: BLE001
+                dt_doc = None
+            if isinstance(dt_doc, dict) and isinstance(dt_doc.get("tests"), list):
+                inert_ids = [
+                    str(t.get("test_id")) for t in dt_doc["tests"]
+                    if isinstance(t, dict) and t.get("status") == "ok" and t.get("no_effect") is True
+                ]
+                if inert_ids:
+                    out.append({
+                        "kind": "decision_test_no_effect",
+                        "severity": "HIGH",
+                        "stage": "PLAN",
+                        "target_stage": "PLAN",
+                        "key": "policy_integrity:decision_test_no_effect",
+                        "scope_declarable": True,
+                        "decision_bearing": True,
+                        "lead_blocks_provisional": True,
+                        "claim": (
+                            f"declared decision test(s) {', '.join(inert_ids[:6])} produced zero change in strategy "
+                            "outcomes and costs across non-identity perturbations (uninformative NO_CHANGE; "
+                            "parameter appears observation-only or uncoupled from decision strategies)"
+                        ),
+                        "fix_requires": (
+                            "Owner amendment: replace or rewire the zero-effect decision test(s) so each test "
+                            "perturbs a decision-active model parameter or cost/outcome lever rather than an "
+                            "observation-only/uncoupled parameter."
+                        ),
+                    })
         return out
 
     def _geometry_problems(self, rd: str | None = None) -> list[str]:
@@ -2958,11 +3096,16 @@ class Machine(EngineBuildMixin):
             cause = analysis_failure_cause(rep, self.run_dir)
             why = f"analysis failed: {_rep_error(rep)}" + ("; resumable with --resume" if cause else "")
             ref = None if cause else calibration_refusal(rep, self.run_dir)
-            if ref is not None and ref.get("code") != "wall_clock" and not conflicts_policy_stop(self.run_dir):
-                # eval baseline: a refused calibration (a ridge, a fit pinned at its bounds) is a finding about the
-                # spec's calibration, not the end of the run: it goes to the spec revision with the refusal reason and
-                # the parameters at a bound, at most MAX_CALIBRATION_REFUSALS times (an unsigned spec is redrafted
-                # with it; a signed one is the owner's to amend: h_SPEC). conflicts.policy: stop keeps the old stop.
+            if (
+                ref is not None
+                and (ref.get("code") != "wall_clock" or not self._wall_reserve_exceeded())
+                and not conflicts_policy_stop(self.run_dir)
+            ):
+                # eval baseline: a refused calibration (a ridge, a fit pinned at its bounds, or a wall_clock cap while
+                # global wall reserve remains) is a finding about the spec's calibration, not the end of the run: it
+                # goes to the spec revision with the refusal reason and the parameters at a bound, at most
+                # MAX_CALIBRATION_REFUSALS times (an unsigned spec is redrafted with it; a signed one is the owner's to
+                # amend: h_SPEC). conflicts.policy: stop keeps the old stop.
                 n = int(self.st.tries.get(CALIBRATION_REFUSED, 0) or 0)
                 if n < MAX_CALIBRATION_REFUSALS:
                     self.st.tries[CALIBRATION_REFUSED] = n + 1
@@ -3832,9 +3975,16 @@ def record_calibration_refusal(run_dir: str, ref: dict, round_n) -> None:
                                                     source="harness-calibration", first_seen_round=round_n)
     f.severity, f.owner_state, f.target_stage, f.status, f.blocking = "HIGH", "SPEC", "PLAN", "open", True
     f.scope_declarable, f.last_seen_round, f.claim = False, round_n, claim[:2000]
-    f.fix_requires = ("revise the spec's calibration: check calibration.scale (explicit linear vs log) and "
-                      "calibration.range against the attribute's native values, then reparameterise (e.g. a reference "
-                      "package) or use method posterior only on fast low-dimensional engines")
+    if ref.get("code") == "wall_clock":
+        f.fix_requires = (
+            "reduce calibration cost or dimensionality so posterior/likelihood calibration finishes within the "
+            "wall budget: narrow calibration.parameters to the minimal identifiable set (<=6-8 key parameters), "
+            "drop redundant per-unit attributes, simplify/speed up the engine step, or tighten bounds/priors"
+        )
+    else:
+        f.fix_requires = ("revise the spec's calibration: check calibration.scale (explicit linear vs log) and "
+                          "calibration.range against the attribute's native values, then reparameterise (e.g. a reference "
+                          "package) or use method posterior only on fast low-dimensional engines")
     FL._event(f, round_n, "open", "harness-calibration", "calibration refused at ANALYZE")
     led[CALIBRATION_REFUSED] = f
     FL.save(run_dir, led)
