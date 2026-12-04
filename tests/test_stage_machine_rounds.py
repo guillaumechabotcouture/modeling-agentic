@@ -2977,6 +2977,160 @@ def _self_test() -> int:
                 f"PR20_2 severe >2x burden_outside_tolerance and calibration_poor_fit block provisional lead accept "
                 f"across _lead_may_accept, FL.lead_answer_allowed, and scope_signoff (ss_sev={ss_refused_sev}, ss_cal={ss_refused_cal})",
             )
+
+            # PR21_1: wall_clock calibration refusal routes ANALYZE -> SPEC when wall reserve remains,
+            # and fails closed to FINAL(run_failed) when MA_WALL_DEADLINE_EPOCH reserve is exceeded.
+            import time as _t21, yaml as _yaml21
+            d_wc1, T_wc1, st_wc1 = new_run("pr21_wc_route", {}, signoff="lead")
+            st_wc1.state = "ANALYZE"
+            save_state(d_wc1, st_wc1)
+            _yaml21.safe_dump({"schema_version": 1, "conflicts": {"policy": "declare_and_test"}},
+                              open(os.path.join(d_wc1, AB.SPEC_FILE), "w"))
+            os.makedirs(os.path.join(d_wc1, "analysis"), exist_ok=True)
+            _yaml21.safe_dump(
+                {"data": {"refused": True, "code": "wall_clock", "reason": "calibration wall-clock cap reached"}},
+                open(os.path.join(d_wc1, "analysis", "calibration.yaml"), "w"),
+            )
+            class _NoValBackend:
+                def __getattr__(self, name):
+                    return getattr(fast_toy, name)
+                def validate(self, _path):
+                    return []
+            m_wc1 = Machine(d_wc1, T_wc1, st_wc1, backend=_NoValBackend(), log=lambda *_: None, cross_engine_check=False)
+            m_wc1._write_pipeline = lambda: None
+            m_wc1.rebuild = lambda rd: {"ok": False, "steps": [{"id": "analysis", "ok": False, "error": "calibration refused: wall_clock"}]}
+            _orig_cal_ref = sm.calibration_refusal
+            _orig_afc = sm.analysis_failure_cause
+            _orig_dl_env = os.environ.get("MA_WALL_DEADLINE_EPOCH")
+            sm.analysis_failure_cause = lambda rep, rd=None: None
+            sm.calibration_refusal = lambda rep, rd=None: {"code": "wall_clock", "reason": "wall-clock cap hit", "at_bound": []}
+            try:
+                os.environ["MA_WALL_DEADLINE_EPOCH"] = str(_t21.time() + 7200.0)
+                nxt_wc1 = m_wc1.h_ANALYZE()
+                led_wc1 = FL.load(d_wc1).get(sm.CALIBRATION_REFUSED)
+                # Case B: wall reserve exceeded -> fail closed to FINAL(run_failed)
+                d_wc2, T_wc2, st_wc2 = new_run("pr21_wc_failclosed", {}, signoff="lead")
+                st_wc2.state = "ANALYZE"
+                save_state(d_wc2, st_wc2)
+                _yaml21.safe_dump({"schema_version": 1, "conflicts": {"policy": "declare_and_test"}},
+                                  open(os.path.join(d_wc2, AB.SPEC_FILE), "w"))
+                m_wc2 = Machine(d_wc2, T_wc2, st_wc2, backend=_NoValBackend(), log=lambda *_: None, cross_engine_check=False)
+                m_wc2._write_pipeline = lambda: None
+                m_wc2.rebuild = lambda rd: {"ok": False, "steps": [{"id": "analysis", "ok": False, "error": "calibration refused: wall_clock"}]}
+                os.environ["MA_WALL_DEADLINE_EPOCH"] = str(_t21.time() + 60.0)
+                nxt_wc2 = m_wc2.h_ANALYZE()
+            finally:
+                sm.calibration_refusal = _orig_cal_ref
+                sm.analysis_failure_cause = _orig_afc
+                if _orig_dl_env is None:
+                    os.environ.pop("MA_WALL_DEADLINE_EPOCH", None)
+                else:
+                    os.environ["MA_WALL_DEADLINE_EPOCH"] = _orig_dl_env
+            ok(
+                nxt_wc1 == "SPEC"
+                and led_wc1 is not None and "wall_clock" in led_wc1.claim and "dimensionality" in str(led_wc1.fix_requires or "")
+                and nxt_wc2 == "FINAL" and m_wc2.st.status == "run_failed",
+                f"PR21_1 wall_clock calibration refusal routes ANALYZE->SPEC when wall reserve ok and fails closed when reserve exceeded "
+                f"(nxt1={nxt_wc1}, nxt2={nxt_wc2}/{m_wc2.st.status})",
+            )
+
+            # PR21_2: _policy_integrity_findings detects collapsed arms, degenerate budget envelopes, and zero-effect
+            # decision tests (all HIGH + lead_blocks_provisional=True) while emitting zero findings on healthy CEA outputs.
+            d_pi, T_pi, st_pi = new_run("pr21_policy_integrity", {}, signoff="lead")
+            os.makedirs(os.path.join(d_pi, "analysis"), exist_ok=True)
+            _yaml21.safe_dump(
+                {
+                    "data": {
+                        "headline": {"reference": "sq"},
+                        "perspectives": {
+                            "health_system": {
+                                "strategies": {
+                                    "sq": {"cost": 1000.0, "health": 0.0},
+                                    "arm_a": {"cost": 1000.0, "health": 0.0},  # collapsed onto sq!
+                                    "arm_b": {"cost": 2500.0, "health": 50.0},
+                                }
+                            }
+                        },
+                        "budget_envelopes": {
+                            "basis": "gross_program",
+                            "envelopes": {
+                                "cap_50m": {
+                                    "usd": 50e6,
+                                    "reference_spend": 68e6,
+                                    "strategies": {
+                                        "arm_b": {"feasible_at_cap": False, "scale": 0.0, "spend": 120e6, "delta_health_vs_ref": 50.0},
+                                    },
+                                }
+                            },
+                        },
+                    }
+                },
+                open(os.path.join(d_pi, "analysis", "cost_effectiveness.yaml"), "w"),
+            )
+            _yaml21.safe_dump(
+                {
+                    "data": {
+                        "tests": [
+                            {"test_id": "dt_obs_only", "status": "ok", "no_effect": True},
+                            {"test_id": "dt_live", "status": "ok", "no_effect": False},
+                        ]
+                    }
+                },
+                open(os.path.join(d_pi, "analysis", "decision_tests.yaml"), "w"),
+            )
+            m_pi = Machine(d_pi, T_pi, st_pi, backend=fast_toy, log=lambda *_: None, cross_engine_check=False)
+            pi_findings = m_pi._policy_integrity_findings()
+            pi_kinds = {f["kind"] for f in pi_findings}
+            pi_all_block = all(
+                f.get("severity") == "HIGH"
+                and f.get("scope_declarable") is True
+                and f.get("lead_blocks_provisional") is True
+                and not _lead_may_accept(f, {})
+                for f in pi_findings
+            )
+            # Healthy CEA outputs -> zero findings
+            _yaml21.safe_dump(
+                {
+                    "data": {
+                        "headline": {"reference": "sq"},
+                        "perspectives": {
+                            "health_system": {
+                                "strategies": {
+                                    "sq": {"cost": 1000.0, "health": 0.0},
+                                    "arm_a": {"cost": 1500.0, "health": 20.0},
+                                    "arm_b": {"cost": 2500.0, "health": 50.0},
+                                }
+                            }
+                        },
+                        "budget_envelopes": {
+                            "basis": "incremental_program",
+                            "envelopes": {
+                                "cap_50m": {
+                                    "usd": 50e6,
+                                    "reference_spend": 0.0,
+                                    "strategies": {
+                                        "arm_a": {"feasible_at_cap": True, "scale": 0.8, "spend": 40e6, "delta_health_vs_ref": 16.0},
+                                        "arm_b": {"feasible_at_cap": True, "scale": 0.5, "spend": 50e6, "delta_health_vs_ref": 25.0},
+                                    },
+                                }
+                            },
+                        },
+                    }
+                },
+                open(os.path.join(d_pi, "analysis", "cost_effectiveness.yaml"), "w"),
+            )
+            _yaml21.safe_dump(
+                {"data": {"tests": [{"test_id": "dt_live", "status": "ok", "no_effect": False}]}},
+                open(os.path.join(d_pi, "analysis", "decision_tests.yaml"), "w"),
+            )
+            pi_clean = m_pi._policy_integrity_findings()
+            ok(
+                pi_kinds == {"policy_arm_collapsed", "budget_envelope_degenerate", "decision_test_no_effect"}
+                and pi_all_block
+                and pi_clean == [],
+                f"PR21_2 _policy_integrity_findings flags collapsed arm + degenerate envelope + no_effect dt with "
+                f"lead_blocks_provisional and emits 0 false positives on healthy CEA (kinds={sorted(pi_kinds)}, clean={pi_clean})",
+            )
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             ok(False, f"W10 guards: {type(e).__name__}: {e}")

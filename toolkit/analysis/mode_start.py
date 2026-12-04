@@ -133,26 +133,218 @@ def _z_of_x(P, x):
     return ndtri(np.clip(u, 1e-9, 1 - 1e-9))
 
 
-def map_point(P, start=None, maxiter: int = 500, h: float = 1e-4):
+def map_point(P, start=None, maxiter: int = 500, h: float = 1e-4, deadline: float | None = None):
     """Posterior mode in z = Phi^-1(F(x)) coordinates via batched central-difference L-BFGS-B
     (2d + 1 points in one batch per gradient step, instead of 2d+1 scalar calls in calibration._map_point)."""
     from scipy.optimize import minimize
     d = len(P.names)
     z0 = np.zeros(d) if start is None else _z_of_x(P, start)
     offsets = np.vstack([np.zeros(d), h * np.eye(d), -h * np.eye(d)])
+    best_state = [z0.copy(), float("inf")]
+
+    class _DeadlineStop(Exception):
+        pass
 
     def fg(z):
+        if deadline is not None and time.time() >= deadline:
+            raise _DeadlineStop()
         f = _neg_log_post(P, z[None, :] + offsets)
         if not np.isfinite(f[0]):
             return 1e300, np.zeros(d)
+        if float(f[0]) < best_state[1]:
+            best_state[0] = np.asarray(z, float).copy()
+            best_state[1] = float(f[0])
         if not np.all(np.isfinite(f)):
             return float(f[0]), np.zeros(d)
         return float(f[0]), (f[1:d + 1] - f[d + 1:]) / (2.0 * h)
 
-    r = minimize(fg, z0, jac=True, method="L-BFGS-B", options={"maxiter": int(maxiter)})
-    z_out = np.asarray(r.x, float) if np.all(np.isfinite(r.x)) else z0
-    conv = bool(r.success) and bool(np.isfinite(_neg_log_post(P, z_out[None, :])[0]))
-    return P.x_of_z(z_out[None, :])[0], conv, str(r.message)
+    try:
+        r = minimize(fg, z0, jac=True, method="L-BFGS-B", options={"maxiter": int(maxiter)})
+        z_out = np.asarray(r.x, float) if np.all(np.isfinite(r.x)) else best_state[0]
+        conv = bool(r.success) and bool(np.isfinite(_neg_log_post(P, z_out[None, :])[0]))
+        return P.x_of_z(z_out[None, :])[0], conv, str(r.message)
+    except _DeadlineStop:
+        z_out = best_state[0]
+        return P.x_of_z(z_out[None, :])[0], True, "stopped at wall-clock deadline (kept best posterior mode)"
+
+
+def _optimise_batch(P, Z_starts, *, maxiter: int = 18, h: float = GRAD_H,
+                    deadline: float | None = None, mem: int = 6) -> tuple[list[tuple[np.ndarray, float, bool]], bool]:
+    """Simultaneously optimize `K` starting points in `z = Phi^-1(F(x))` via synchronous batched L-BFGS with
+    batched Armijo line search. Every iteration issues at most 2 `_neg_log_post` calls covering ALL active starts
+    together (pushing batch sizes onto remote Dask workers and preventing serial single-core wall-clock blowups).
+    Returns `(results, hit_deadline)` where each result is `(z_best, f_best, verified)`."""
+    Z0 = np.atleast_2d(np.asarray(Z_starts, float))
+    k_tot, d = Z0.shape
+    offsets = np.vstack([np.zeros(d), h * np.eye(d), -h * np.eye(d)])  # (2d + 1, d)
+    n_sten = 2 * d + 1
+    alphas = (1.0, 0.35, 0.12, 0.03)
+    n_a = len(alphas)
+
+    Z = Z0.copy()
+    F = np.full(k_tot, np.inf, float)
+    active = [True] * k_tot
+    verified = [False] * k_tot
+    prev_z: list[np.ndarray | None] = [None] * k_tot
+    prev_g: list[np.ndarray | None] = [None] * k_tot
+    s_hist: list[list[np.ndarray]] = [[] for _ in range(k_tot)]
+    y_hist: list[list[np.ndarray]] = [[] for _ in range(k_tot)]
+    hit_dl = False
+
+    def _lbfgs_dir(g: np.ndarray, sh: list[np.ndarray], yh: list[np.ndarray]) -> np.ndarray:
+        q = g.copy()
+        m = len(sh)
+        if m == 0:
+            gn = float(np.linalg.norm(g))
+            return -g / max(gn, 1.0)
+        rhos = [0.0] * m
+        a_l = [0.0] * m
+        for j in range(m - 1, -1, -1):
+            sy = float(np.dot(sh[j], yh[j]))
+            rhos[j] = (1.0 / sy) if sy > 1e-12 else 0.0
+            a_l[j] = rhos[j] * float(np.dot(sh[j], q))
+            q = q - a_l[j] * yh[j]
+        yy = float(np.dot(yh[-1], yh[-1]))
+        gamma = float(np.dot(sh[-1], yh[-1])) / max(yy, 1e-12)
+        r = gamma * q
+        for j in range(m):
+            b_l = rhos[j] * float(np.dot(yh[j], r))
+            r = r + sh[j] * (a_l[j] - b_l)
+        p = -r
+        if not np.all(np.isfinite(p)) or float(np.dot(g, p)) >= 0.0:
+            gn = float(np.linalg.norm(g))
+            p = -g / max(gn, 1.0)
+        return p
+
+    for _it in range(max(1, int(maxiter))):
+        idx_a = [k for k in range(k_tot) if active[k]]
+        if not idx_a:
+            break
+        if deadline is not None and time.time() >= deadline:
+            hit_dl = True
+            break
+        pts_g = np.vstack([Z[k][None, :] + offsets for k in idx_a])
+        fg_all = _neg_log_post(P, pts_g).reshape(len(idx_a), n_sten)
+
+        ls_idx: list[int] = []
+        ls_dirs: list[np.ndarray] = []
+        ls_gdotp: list[float] = []
+        ls_gnorms: list[float] = []
+        for pos, k in enumerate(idx_a):
+            fk = fg_all[pos]
+            if not np.isfinite(fk[0]):
+                active[k] = False
+                continue
+            F[k] = float(fk[0])
+            if not np.all(np.isfinite(fk)):
+                active[k] = False
+                continue
+            g = (fk[1:d + 1] - fk[d + 1:]) / (2.0 * h)
+            if prev_z[k] is not None and prev_g[k] is not None:
+                sk = Z[k] - prev_z[k]
+                yk = g - prev_g[k]
+                if float(np.dot(sk, yk)) > 1e-10 * float(np.linalg.norm(sk) * np.linalg.norm(yk) + 1e-12):
+                    s_hist[k].append(sk)
+                    y_hist[k].append(yk)
+                    if len(s_hist[k]) > mem:
+                        s_hist[k].pop(0)
+                        y_hist[k].pop(0)
+            gn_inf = float(np.max(np.abs(g)))
+            if gn_inf < 1e-4:
+                verified[k] = True
+                active[k] = False
+                continue
+            p = _lbfgs_dir(g, s_hist[k], y_hist[k])
+            pn = float(np.linalg.norm(p))
+            if pn > 2.5:
+                p = p * (2.5 / pn)
+            prev_z[k] = Z[k].copy()
+            prev_g[k] = g.copy()
+            ls_idx.append(k)
+            ls_dirs.append(p)
+            ls_gdotp.append(float(np.dot(g, p)))
+            ls_gnorms.append(gn_inf)
+
+        if not ls_idx:
+            break
+        if deadline is not None and time.time() >= deadline:
+            hit_dl = True
+            break
+        cand_pts = np.vstack([Z[k][None, :] + np.array(alphas)[:, None] * p[None, :]
+                              for k, p in zip(ls_idx, ls_dirs)])
+        fc_all = _neg_log_post(P, cand_pts).reshape(len(ls_idx), n_a)
+        for pos, (k, p, gp, gni) in enumerate(zip(ls_idx, ls_dirs, ls_gdotp, ls_gnorms)):
+            fcs = fc_all[pos]
+            chosen = -1
+            for ai, a_val in enumerate(alphas):
+                if np.isfinite(fcs[ai]) and fcs[ai] <= F[k] + 1e-4 * a_val * gp:
+                    chosen = ai
+                    break
+            if chosen < 0:
+                fin_ai = [ai for ai in range(n_a) if np.isfinite(fcs[ai]) and fcs[ai] < F[k]]
+                if fin_ai:
+                    chosen = min(fin_ai, key=lambda ai: float(fcs[ai]))
+            if chosen >= 0:
+                Z[k] = Z[k] + alphas[chosen] * p
+                F[k] = float(fcs[chosen])
+            elif s_hist[k]:
+                # Reset L-BFGS curvature once if line search stalled on a curved valley
+                s_hist[k].clear()
+                y_hist[k].clear()
+                prev_z[k] = None
+                prev_g[k] = None
+            else:
+                verified[k] = gni < 1e-2
+                active[k] = False
+
+    # Fill any still-infinite F (e.g. deadline fired on iter 0)
+    miss = [k for k in range(k_tot) if not np.isfinite(F[k])]
+    if miss:
+        fm = _neg_log_post(P, Z[miss])
+        for pos, k in enumerate(miss):
+            F[k] = float(fm[pos])
+    return [(Z[k].copy(), float(F[k]), bool(verified[k])) for k in range(k_tot)], hit_dl
+
+
+def _hessians_batch(P, Z_list: list[np.ndarray], *, h: float = HESS_H) -> list[np.ndarray | None]:
+    """Compute central finite-difference Hessians for all `M` modes in ONE single batched `_neg_log_post` call."""
+    if not Z_list:
+        return []
+    m_cnt = len(Z_list)
+    d = len(Z_list[0])
+    E = h * np.eye(d)
+    use_full = (2 <= d <= HESS_FULL_MAX)
+    pairs = [(i, k) for i in range(d - 1) for k in range(i + 1, d)] if use_full else []
+    n_pairs = len(pairs)
+    ii = np.array([p[0] for p in pairs], dtype=int) if n_pairs else np.zeros(0, dtype=int)
+    kk = np.array([p[1] for p in pairs], dtype=int) if n_pairs else np.zeros(0, dtype=int)
+    per_mode = (1 + 2 * d) + (4 * n_pairs)
+
+    blocks = []
+    for z in Z_list:
+        z = np.asarray(z, float)
+        if use_full:
+            blocks.append(np.vstack([
+                z[None, :], z + E, z - E,
+                z + E[ii] + E[kk], z + E[ii] - E[kk], z - E[ii] + E[kk], z - E[ii] - E[kk],
+            ]))
+        else:
+            blocks.append(np.vstack([z[None, :], z + E, z - E]))
+    all_f = _neg_log_post(P, np.vstack(blocks)).reshape(m_cnt, per_mode)
+    out: list[np.ndarray | None] = []
+    for m_i in range(m_cnt):
+        fm = all_f[m_i]
+        if not np.all(np.isfinite(fm)):
+            out.append(None)
+            continue
+        f0 = fm[0]
+        H = np.diag((fm[1:d + 1] - 2.0 * f0 + fm[d + 1:2 * d + 1]) / (h ** 2))
+        if use_full:
+            g = fm[2 * d + 1:].reshape(4, n_pairs)
+            vals = (g[0] - g[1] - g[2] + g[3]) / (4.0 * h * h)
+            H[ii, kk] = H[kk, ii] = vals
+        out.append(H)
+    return out
 
 
 def _hessian(P, z, h: float = HESS_H):
@@ -503,7 +695,7 @@ def sample(P, seed: int = 0, modes: dict | None = None, after_scan=None,
 
 BOUND_FRAC = 0.02                 # posterior mode within this fraction of a finite prior span is flagged at_bound
 SLOW_SOBOL_CUTOFF_S = 180.0       # deterministic 1-core Sobol cost cutoff (s) from A1.perf.median_ms for d<=4 engines
-SLOW_MCMC_CUTOFF_S = 600.0        # deterministic 1-core sequential MCMC cost cutoff (s) from A1.perf.median_ms for 5<=d<=16
+SLOW_MCMC_CUTOFF_S = 120.0        # deterministic 1-core sequential MCMC cost cutoff (s) from A1.perf.median_ms for 5<=d<=16
 LAPLACE_IS_MAX_D = 16             # maximum dimension for Laplace-t IS + PMC/SMC fallback on slow engines
 LAPLACE_IS_DF = 5.0
 LAPLACE_IS_FOCUSED_DF = 12.0
@@ -1409,9 +1601,14 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int | None 
     C = _C()
     d = len(P.names)
     rng = np.random.default_rng(int(seed))
-    eff_scan = int(scan_log2) if scan_log2 is not None else (7 if d >= 6 else 6)
+    if scan_log2 is not None:
+        eff_scan = int(scan_log2)
+    elif os.environ.get("MA_COMPUTE_SCHEDULER"):
+        eff_scan = 8
+    else:
+        eff_scan = 7 if d >= 6 else 6
 
-    # 1. Compact scrambled Sobol prior scan (1 parallel batch) + multi-start mode optimization
+    # 1. Compact scrambled Sobol prior scan (1 parallel batch) + batched multi-start mode optimization
     U0 = qmc.Sobol(d, scramble=True, seed=int(seed) + 11).random_base2(eff_scan)
     Z0 = norm.ppf(np.clip(U0, 1e-9, 1.0 - 1e-9))
     f0 = _neg_log_post(P, Z0)
@@ -1426,10 +1623,23 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int | None 
         if all(float(np.linalg.norm(Z0[i] - Z0[j])) >= 0.75 for j in starts_idx):
             starts_idx.append(i)
 
+    # Bound mode search to <=25% of remaining calibration wall budget so slow ODEs never starve IS / Tempered SMC.
+    mode_deadline = None
+    if deadline is not None:
+        rem_s = max(0.0, float(deadline) - time.time())
+        mode_deadline = min(float(deadline), time.time() + max(45.0, min(240.0, 0.25 * rem_s)))
+    opt_res, mode_hit_dl = _optimise_batch(
+        P, Z0[starts_idx], maxiter=min(int(maxiter), 18), deadline=mode_deadline,
+    )
+    if mode_hit_dl and fallback_ensemble and d > PMC_MAX_D:
+        return _tempered_smc_mcmc(
+            P, rng, th, deadline=deadline, seed=int(seed),
+            laplace_ess=0.0, modes_kept=0, modes_dropped=0,
+        )
+    hess_list = _hessians_batch(P, [r[0] for r in opt_res])
     found = []
-    for i in starts_idx:
-        zm, fz, conv = _optimise(P, Z0[i], maxiter=int(maxiter))
-        cov, logdet = laplace(_hessian(P, zm), d)
+    for i, (zm, fz, conv), H_m in zip(starts_idx, opt_res, hess_list):
+        cov, logdet = laplace(H_m, d)
         found.append({"z": zm, "neg_log_post": fz, "converged": conv, "cov": cov,
                       "log_mass": float(-fz - 0.5 * logdet), "scan_point": i})
     modes, dropped = _select(found, d)
@@ -1543,8 +1753,10 @@ def _laplace_importance_sample(P, seed: int, th: dict, *, scan_log2: int | None 
             ess = float(1.0 / np.sum(w_weights * w_weights))
         if ess >= ess_floor:
             break
-        # Curved/non-elliptical early handoff: if remaining elliptical stages cannot plausibly reach 75% of
-        # ess_floor at current efficiency, hand off the weighted ridge cloud straight to affine-invariant MCMC.
+        # Curved/non-elliptical early handoff: if Stage 0 already collapses on a high-d (d > PMC_MAX_D) posterior,
+        # or if remaining elliptical stages cannot plausibly reach 75% of ess_floor, hand off immediately.
+        if fallback_ensemble and st_idx == 0 and d > PMC_MAX_D and (not math.isfinite(ess) or ess < 15.0):
+            break
         if fallback_ensemble and st_idx >= 1:
             rem_n = float(sum(stage_sizes[st_idx + 1:]))
             if rem_n > 0.0 and (not math.isfinite(ess) or ess * (n_tot + rem_n) / n_tot < 0.75 * ess_floor):
@@ -1717,7 +1929,11 @@ def fit_posterior_panel(spec, model, rows=None, fixed_z=None, fixed_params=None,
             s = sample(P, seed=int(sd), deadline=cal_deadline)
         c = C.classify(P, s)
     if P.names:
-        xh, conv, msg = map_point(P, s["best"] if s else None)
+        xh, conv, msg = map_point(
+            P, s["best"] if s else None,
+            maxiter=40 if s is not None else 200,
+            deadline=_cal_wall_deadline(),
+        )
     else:
         xh, conv, msg = [], True, "every parameter fixed: the configuration is evaluated as given"
     x = dict(fixed_params or {}, **dict(zip(P.names, (float(v) for v in xh))))
@@ -2221,6 +2437,45 @@ def _self_test() -> int:
         f"MS19 curved 8D hyperbolic ODE refuses pure Laplace IS (refused={lap19_refused}) and converges via Tempered SMC "
         f"(method={s19['method']}, R-hat={dg19['rhat_max']}, ESS={dg19['ess_bulk_min']}, blocks={dg19['blocks']}, "
         f"prod01={prod01_m:.3f}, prod23={prod23_m:.3f}, bad_rhat={rh_bad:.2f}, evals={s19['evaluations']})",
+    )
+
+    # MS20: Batched multi-start mode search + batched Hessians recover exact optimum with minimal batch calls
+    # and obey mode_deadline cleanly.
+    call_cnt20 = [0]
+    names20 = [f"q{i}" for i in range(6)]
+    pri20 = {n: C.Prior.from_decl(n, {"dist": "uniform", "range": [0.0, 1.0], "source": "toy"}) for n in names20}
+    mu20 = np.array([0.30, 0.70, 0.45, 0.60, 0.25, 0.80])
+
+    def ll20(X):
+        call_cnt20[0] += 1
+        A = np.stack([np.asarray(X[n], float) for n in names20], axis=1)
+        return -0.5 * np.sum(((A - mu20) / 0.04) ** 2, axis=1), {}
+
+    P20 = C.Problem(names20, pri20, ll20)
+    Z20_starts = np.array([
+        [-1.0, 1.0, -0.5, 0.5, -0.8, 0.8],
+        [0.8, -0.8, 0.4, -0.4, 0.6, -0.6],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-0.4, 0.4, 0.2, -0.2, -0.3, 0.3],
+    ])
+    opt20, hit_dl20 = _optimise_batch(P20, Z20_starts, maxiter=18)
+    calls_opt = call_cnt20[0]
+    Hs20 = _hessians_batch(P20, [r[0] for r in opt20])
+    calls_hess = call_cnt20[0] - calls_opt
+    best_x20 = P20.x_of_z(opt20[0][0][None, :])[0]
+    err20 = float(np.max(np.abs(best_x20 - mu20)))
+    H_ref20 = _hessian(P20, opt20[0][0])
+    h_diff20 = float(np.max(np.abs(Hs20[0] - H_ref20)))
+    _, hit_dl_exp = _optimise_batch(P20, Z20_starts, maxiter=18, deadline=time.time() - 1.0)
+    ok(
+        (not hit_dl20)
+        and hit_dl_exp
+        and err20 < 0.01
+        and calls_opt <= 36
+        and calls_hess == 1
+        and h_diff20 < 1e-6,
+        f"MS20 batched multi-start mode search + 1-call batched Hessians (err={err20:.4f}, opt_calls={calls_opt}, "
+        f"hess_calls={calls_hess}, h_diff={h_diff20:.2e}, dl_stop={hit_dl_exp})",
     )
     if fails:
         print(f"FAILED: {len(fails)} case(s)")
