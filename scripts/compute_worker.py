@@ -47,7 +47,7 @@ def load_fn(run_dir: str, fn_spec: str):
     if not name:
         raise ValueError(f"--fn must be <path.py>::<function>, got {fn_spec!r}")
     full = path if os.path.isabs(path) else os.path.join(run_dir, path)
-    for p in (run_dir, os.path.dirname(full), os.path.join(REPO, "scripts")):
+    for p in (run_dir, os.path.dirname(full), REPO, os.path.join(REPO, "scripts")):
         if p not in sys.path:
             sys.path.insert(0, p)
     key = "ma_compute_" + hashlib.sha1(full.encode()).hexdigest()[:12]

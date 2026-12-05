@@ -30,8 +30,10 @@ from typing import Any, Callable
 
 from v3 import publish, verifier
 from v3.adapters import run_claude, run_codex
+from v3.lib.compute import compute_status
 from v3.prompts import (
     CAL_VISUAL_CRITIC_PROMPT,
+    CLOUD_BURST_ADDENDUM,
     CRITIC_SIGNOFF_PROMPT,
     DEEP_STAGE1_ADDENDUM,
     DEEP_STAGE2A5_ADDENDUM,
@@ -224,6 +226,8 @@ class V3Config:
     critic: str = "codex"
     critic_model: str = "gpt-6.2-sol"
     mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
+    compute_mode: str = "auto"  # "local", "auto", or "coiled"
+    compute_cap_core_hours: float | None = None
     max_verify_repairs: int = 2
     enable_stage2a5_mech_gate: bool = True
     export_docx: bool = False
@@ -392,7 +396,52 @@ class V3Orchestrator:
         t_start = time.monotonic()
         is_deep = str(self.cfg.mode).lower() == "deep"
         budget_scale = 1.6 if is_deep else 1.0
+        comp_mode = str(self.cfg.compute_mode or "auto").strip().lower()
+        comp_st = compute_status(mode=comp_mode)
+        if comp_mode in ("coiled", "dask") and not comp_st["cloud_available"]:
+            raise RuntimeError(
+                f"compute_mode='{comp_mode}' requested, but neither MA_COMPUTE_SCHEDULER nor "
+                "MA_COMPUTE_RESOURCE is configured. Start/attach a cluster via cloud/run_cluster.py "
+                "or cloud/vm_job.py, or run with --compute auto/local."
+            )
+        prev_v3_mode = os.environ.get("V3_COMPUTE_MODE")
+        prev_core_cap = os.environ.get("MA_COMPUTE_MAX_CORE_HOURS")
+        os.environ["V3_COMPUTE_MODE"] = comp_mode
+        if self.cfg.compute_cap_core_hours is not None:
+            os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
+            comp_st = compute_status(mode=comp_mode)
+        cloud_addendum = CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else ""
 
+        try:
+            return self._run_stages(
+                instruction,
+                t_start=t_start,
+                is_deep=is_deep,
+                budget_scale=budget_scale,
+                comp_st=comp_st,
+                cloud_addendum=cloud_addendum,
+            )
+        finally:
+            if prev_v3_mode is None:
+                os.environ.pop("V3_COMPUTE_MODE", None)
+            else:
+                os.environ["V3_COMPUTE_MODE"] = prev_v3_mode
+            if prev_core_cap is None:
+                if self.cfg.compute_cap_core_hours is not None:
+                    os.environ.pop("MA_COMPUTE_MAX_CORE_HOURS", None)
+            else:
+                os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = prev_core_cap
+
+    def _run_stages(
+        self,
+        instruction: str,
+        *,
+        t_start: float,
+        is_deep: bool,
+        budget_scale: float,
+        comp_st: dict[str, Any],
+        cloud_addendum: str,
+    ) -> dict[str, Any]:
         # Stage 1: Primary Data Acquisition + Interactive Forensics + Scope Contract
         s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
         if is_deep:
@@ -406,7 +455,7 @@ class V3Orchestrator:
         )
 
         # Stage 2a: Mechanistic Model(s) + Calibration + Identifiability + Trial Replay + Plot
-        s2a_prompt = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "")
+        s2a_prompt = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + cloud_addendum
         self._call_builder(
             "stage2a_model_calibrate",
             s2a_prompt,
@@ -499,7 +548,7 @@ class V3Orchestrator:
             cal_rep = self._run_verify(stage="cal")
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
-        s2b_prompt = STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "")
+        s2b_prompt = STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + cloud_addendum
         self._call_builder(
             "stage2b_policy_report",
             s2b_prompt,
@@ -675,6 +724,7 @@ class V3Orchestrator:
         meta = {
             "version": "3.1.0" if is_deep else "3.0.0",
             "mode": self.cfg.mode,
+            "compute": comp_st,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
             "total_seconds": round(time.monotonic() - t_start, 1),

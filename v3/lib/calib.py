@@ -239,7 +239,7 @@ def laplace_map_init(
 
 
 def amis_imis(
-    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray],
+    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None,
     priors: list[PriorSpec],
     *,
     n_init: int = 8000,
@@ -248,19 +248,64 @@ def amis_imis(
     n_post: int = 500,
     ess_target: float = 600.0,
     seed: int = 42,
+    loglik_fn_spec: str | None = None,
+    run_dir: str | Path | None = None,
+    compute_mode: str = "env",
+    chunk_size: int = 256,
+    cpu_seconds_threshold: float = 120.0,
+    max_core_hours: float | None = None,
+    _compute_module: Any | None = None,
 ) -> dict[str, Any]:
     """Vectorized Adaptive Mixture Importance Sampling (IMIS) with full convergence diagnostics.
 
     `loglik_fn(params_dict)` accepts `{name: np.ndarray(N,)}` and returns `loglik: np.ndarray(N,)`.
+    For heavy simulators (ABMs/microsimulations), supply a worker-importable `loglik_fn_spec`
+    (e.g. `"model/sim.py::eval_loglik_chunk"`) and `run_dir` to automatically fan out parameter
+    chunks across Coiled/Dask workers via `v3.lib.compute.burst_map` when configured.
     """
+    if loglik_fn is None and not (loglik_fn_spec and run_dir is not None):
+        raise ValueError("amis_imis requires either loglik_fn or (loglik_fn_spec + run_dir)")
     rng = np.random.default_rng(seed)
     d = len(priors)
     names = [p.name for p in priors]
+    compute_batches: list[dict[str, Any]] = []
+
+    def _eval_loglik(params_dict: dict[str, np.ndarray], tag: str) -> np.ndarray:
+        if loglik_fn_spec and run_dir is not None:
+            from v3.lib.compute import burst_map
+
+            n_pts = len(next(iter(params_dict.values())))
+            cs = max(1, int(chunk_size))
+            chunks = [
+                {k: np.asarray(v[i : i + cs], dtype=float).tolist() for k, v in params_dict.items()}
+                for i in range(0, n_pts, cs)
+            ]
+            pilot_adapter = (
+                (lambda ch: np.asarray(loglik_fn({k: np.asarray(val, dtype=float) for k, val in ch.items()}), dtype=float).tolist())
+                if loglik_fn is not None
+                else None
+            )
+            res_chunks, cmeta = burst_map(
+                loglik_fn_spec,
+                chunks,
+                run_dir=run_dir,
+                mode=compute_mode,
+                pilot_fn=pilot_adapter,
+                cpu_seconds_threshold=cpu_seconds_threshold,
+                min_burst_items=4,
+                max_core_hours=max_core_hours,
+                purpose=f"amis_imis:{tag}",
+                _compute_module=_compute_module,
+            )
+            compute_batches.append({"stage": tag, **cmeta})
+            return np.concatenate([np.asarray(r, dtype=float).ravel() for r in res_chunks])
+        assert loglik_fn is not None
+        return np.asarray(loglik_fn(params_dict), dtype=float)
 
     # Step 0: draw from exact truncated prior
     X0 = np.column_stack([p.sample(n_init, rng) for p in priors])
     prior_draws = {names[j]: X0[:, j].copy() for j in range(d)}
-    ll0 = np.asarray(loglik_fn(prior_draws), dtype=float)
+    ll0 = _eval_loglik(prior_draws, "init")
     lp0 = sum(priors[j].logpdf(X0[:, j]) for j in range(d))
 
     # Standardize coordinates by prior mean/SD for stable mixture proposals
@@ -318,7 +363,7 @@ def amis_imis(
         ll_new = np.full(n_batch, -np.inf, dtype=float)
         if np.any(valid):
             p_valid = {names[j]: X_new[valid, j] for j in range(d)}
-            ll_new[valid] = np.asarray(loglik_fn(p_valid), dtype=float)
+            ll_new[valid] = _eval_loglik(p_valid, f"step_{_step + 1}")
 
         comps.append((mu_new, cov_new, n_batch))
         n_total += n_batch
@@ -334,7 +379,7 @@ def amis_imis(
     post_draws = {names[j]: X_all[idx, j].copy() for j in range(d)}
     rhats = _split_batch_rhat(X_all, w)
 
-    return {
+    out = {
         "posterior_draws": post_draws,
         "prior_draws": prior_draws,
         "all_draws": {names[j]: X_all[:, j] for j in range(d)},
@@ -347,6 +392,9 @@ def amis_imis(
         "rhat_max": round(float(np.max(rhats)), 4),
         "rhat_by_param": {names[j]: round(float(rhats[j]), 4) for j in range(d)},
     }
+    if compute_batches:
+        out["compute_telemetry"] = compute_batches
+    return out
 
 
 def identifiability_report(

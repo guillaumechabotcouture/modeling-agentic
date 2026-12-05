@@ -19,6 +19,10 @@ def main() -> int:
     ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
     ap.add_argument("--critic-model", default="gpt-6.2-sol")
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
+    ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto",
+                    help="Compute routing: local ($0 cloud), auto (burst heavy batches if Coiled cluster active), or coiled (require cluster)")
+    ap.add_argument("--compute-cap-core-hours", type=float, default=None,
+                    help="Optional core-hour cap override (sets MA_COMPUTE_MAX_CORE_HOURS)")
     ap.add_argument("--max-verify-repairs", type=int, default=2)
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
@@ -34,6 +38,8 @@ def main() -> int:
         critic=args.critic,
         critic_model=args.critic_model,
         mode=args.mode,
+        compute_mode=args.compute,
+        compute_cap_core_hours=args.compute_cap_core_hours,
         max_verify_repairs=args.max_verify_repairs,
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
         export_docx=args.export_docx,

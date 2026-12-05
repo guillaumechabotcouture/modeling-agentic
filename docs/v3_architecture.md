@@ -24,7 +24,7 @@ flowchart LR
 | `v3/lib/cea.py` | Strict + extended dominance `efficiency_frontier`, `paired_psa_summary` (CEAC/CEAF/EVPI/quadrants), chance-constrained `budget_feasible_strategies`, 1D/2D price surfaces |
 | `v3/lib/acquire.py` | Primary-source fetchers (WHO GHO, World Bank, DHS, Europe PMC + JATS `<table-wrap>` extractor, PDF extractor), in-memory zero-mention blinding filter, SHA-256 `manifest.json`, `write_bibliography` |
 | `v3/lib/plots.py` | Colorblind-safe Okabe-Ito publication styling & multi-panel calibration / CE-plane + CEAC helpers |
-| `v3/lib/compute.py` | Local-first `parallel_map` with optional Dask/Coiled offload when pilot latency exceeds threshold |
+| `v3/lib/compute.py` | Local-first `parallel_map` & durable `burst_map` bridging straight to `scripts/compute.py::map_fn()` (Coiled/Dask auto-burst when `MA_COMPUTE_SCHEDULER`/`MA_COMPUTE_RESOURCE` active and projected CPU exceeds threshold) |
 | `v3/lib/ensemble.py` | Deep Research Mode (`--mode deep`): Yao-Vehtari Bayesian stacking on pre-holdout rolling-origin folds, Law-of-Total-Variance structural vs parametric decomposition, `EVPI_structure`, and per-hypothesis concordance / minimax-regret |
 | `v3/verifier.py` | Deterministic exit verifier: clean-room zero-cache offline `reproduce.py`, non-negative burden invariants, 8-slot typed `model_spec.yaml`, cross-file posterior parity, recursive >=90% `answer.json <-> report.md` traceability |
 | `v3/orchestrator.py` | 5-stage + Stage 2a.5 state machine, monotonic snapshot rollback, SHA-256 read-only Stage 5 enforcement, non-double-counted cumulative cost accounting |
@@ -35,15 +35,21 @@ flowchart LR
 
 ## Usage
 
-### Local CLI
+### Local CLI (with optional Deep Mode & Coiled Cloud Burst)
 ```bash
 python -m v3.cli \
   --instruction-file /path/to/commission.md \
   --app-dir /path/to/workspace \
+  --mode standard \
+  --compute auto \
   --builder claude --builder-model claude-fable-5-2 \
   --critic codex --critic-model gpt-6.2-sol \
   --export-docx
 ```
+
+### Cloud Compute Burst (Coiled/Dask)
+- Defaults to `$0` local execution when no cluster is attached or when vectorized ODE evaluations are fast (`pilot_s * n_items < 120s`).
+- When a Coiled/Dask cluster is started/attached via `cloud/run_cluster.py` or `cloud/vm_job.py` (`MA_COMPUTE_SCHEDULER` / `MA_COMPUTE_RESOURCE`), `--compute auto` (or `--compute coiled`, which fails closed if unconfigured) injects burst instructions into Stages 2a & 2b and automatically fans out heavy `v3.lib.compute.burst_map(...)` and `v3.lib.calib.amis_imis(..., loglik_fn_spec=...)` workloads through `scripts/compute.py::map_fn()` — shipping `model/`, `data_collected/`, and `v3/` with durable progress ledgers, worker-loss resubmission, and core-hour caps (`--compute-cap-core-hours`).
 
 ### Harbor Benchmark Config Snippet
 ```json
