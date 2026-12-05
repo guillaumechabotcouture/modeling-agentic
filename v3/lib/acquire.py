@@ -310,8 +310,30 @@ class EvidenceStore:
             except ValueError:
                 pass
 
-    def _is_blocked(self, text: str) -> bool:
-        return bool(self._exclude_re and text and self._exclude_re.search(text))
+    def _is_blocked(self, *parts: Any) -> bool:
+        if self._exclude_re is None:
+            return False
+        joined = " ".join(str(p or "") for p in parts if p)
+        return bool(joined and self._exclude_re.search(joined))
+
+    def _confine_path(self, filename: str) -> Path:
+        if not filename or filename.strip() != filename:
+            raise ValueError(f"Invalid filename: {filename!r}")
+        p = Path(filename)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Filename must be relative to data_dir without '..': {filename!r}")
+        root = self.data_dir.resolve()
+        target = (root / p)
+        # Refuse symlinks along any existing prefix or final path
+        cur = root
+        for part in p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink inside data_dir: {cur}")
+        resolved = target.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError(f"Path escapes data_dir: {filename!r}")
+        return resolved
 
     def save_bytes(
         self,
@@ -322,11 +344,14 @@ class EvidenceStore:
         url: str,
         description: str,
     ) -> Path:
-        fp = self.data_dir / filename
+        if self._is_blocked(filename, url, description):
+            raise ValueError(f"Refused saving blinded/excluded source: {filename!r}")
+        fp = self._confine_path(filename)
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_bytes(content)
+        rel_name = str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/")
         rec = {
-            "filename": filename,
+            "filename": rel_name,
             "source": source,
             "source_url": url,
             "url": url,
@@ -335,7 +360,7 @@ class EvidenceStore:
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
             "description": description,
         }
-        self._files[filename] = rec
+        self._files[rel_name] = rec
         self._flush_manifest()
         return fp
 
@@ -358,7 +383,11 @@ class EvidenceStore:
         description: str,
         params: dict[str, Any] | None = None,
     ) -> Path:
+        if self._is_blocked(url, description, filename):
+            raise ValueError(f"Refused fetching blinded/excluded URL: {filename!r}")
         r = _http_get(url, params=params)
+        if self._is_blocked(r.url):
+            raise ValueError(f"Refused redirected blinded/excluded URL: {filename!r}")
         return self.save_bytes(filename, r.content, source=source, url=r.url, description=description)
 
     def who_gho_search(self, keyword: str, top: int = 25) -> list[dict[str, str]]:
@@ -484,15 +513,16 @@ class EvidenceStore:
         cleaned: list[dict[str, Any]] = []
         for item in raw_results:
             title = _clean_text(item.get("title"))
+            authors = _clean_text(item.get("authorString"))
             abstract = _clean_text(item.get("abstractText"))
-            if self._is_blocked(f"{title} {item.get('pmid') or ''} {item.get('doi') or ''}"):
+            if self._is_blocked(title, authors, item.get("pmid"), item.get("pmcid"), item.get("doi")):
                 continue
             cleaned.append({
                 "pmid": str(item.get("pmid") or ""),
                 "pmcid": str(item.get("pmcid") or ""),
                 "doi": str(item.get("doi") or ""),
                 "title": title,
-                "authors": _clean_text(item.get("authorString")),
+                "authors": authors,
                 "year": item.get("pubYear"),
                 "journal": _clean_text(
                     (item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle")
@@ -503,12 +533,15 @@ class EvidenceStore:
             })
 
         if save_filename:
-            payload = json.dumps({"query": q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+            # Scrub query/URL provenance before saving if exclusion regex matches
+            safe_q = "[redacted-query]" if self._is_blocked(q) else q
+            safe_url = url if self._is_blocked(r.url) else r.url
+            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
             self.save_bytes(
                 save_filename,
                 payload,
                 source="Europe PMC REST API (filtered primary literature)",
-                url=r.url,
+                url=safe_url,
                 description=f"Europe PMC primary search ({len(cleaned)} records)",
             )
         return cleaned
@@ -524,6 +557,8 @@ class EvidenceStore:
         pmcid = pmcid.strip().upper()
         if not pmcid.startswith("PMC"):
             pmcid = "PMC" + pmcid
+        if self._is_blocked(pmcid):
+            return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
         url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
         try:
             r = _http_get(url, timeout=15, retries=1)
@@ -534,7 +569,9 @@ class EvidenceStore:
         xml_text = r.text
         m_title = re.search(r"<article-title[^>]*>(.*?)</article-title>", xml_text, re.S | re.I)
         art_title = _clean_text(m_title.group(1)) if m_title else ""
-        if self._is_blocked(f"{art_title} {pmcid}"):
+        art_ids = [_clean_text(m) for m in re.findall(r"<article-id[^>]*>(.*?)</article-id>", xml_text, re.S | re.I)]
+        surnames = [_clean_text(m) for m in re.findall(r"<surname[^>]*>(.*?)</surname>", xml_text[:25000], re.S | re.I)]
+        if self._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames)):
             return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
 
         pfx = _safe_filename(prefix or f"epmc_ft_{pmcid}")
@@ -576,11 +613,14 @@ class EvidenceStore:
 
     def crossref_verify_doi(self, doi: str) -> dict[str, Any]:
         doi = doi.strip()
+        if self._is_blocked(doi):
+            return {"doi": doi, "blocked": True}
         url = f"https://api.crossref.org/works/{doi}"
         r = _http_get(url)
         msg = (r.json() or {}).get("message") or {}
         title = _clean_text((msg.get("title") or [""])[0])
-        if self._is_blocked(title):
+        authors = " ".join(str(a.get("family") or "") for a in (msg.get("author") or []) if isinstance(a, dict))
+        if self._is_blocked(doi, title, authors):
             return {"doi": doi, "blocked": True}
         year = None
         for k in ("published-print", "published-online", "issued"):
@@ -603,10 +643,21 @@ def write_bibliography(
     papers: list[dict[str, Any]],
     parameters: list[dict[str, Any]],
     datasets: list[dict[str, Any]] | None = None,
+    exclude_regex: str | None = None,
 ) -> Path:
-    """Write schema-valid bibliography.json ('papers' + numeric 'parameters', zero excluded IDs)."""
+    """Write schema-valid bibliography.json ('papers' + numeric 'parameters', filtering any excluded IDs)."""
+    excl = re.compile(exclude_regex, re.I) if exclude_regex else None
+
+    def _keep(rec: dict[str, Any]) -> bool:
+        if excl is None:
+            return True
+        return not bool(excl.search(json.dumps(rec, ensure_ascii=False)))
+
+    clean_papers = [p for p in papers if isinstance(p, dict) and _keep(p)]
     clean_params = []
     for p in parameters:
+        if not isinstance(p, dict) or not _keep(p):
+            continue
         rec = dict(p)
         if rec.get("value") is None:
             for alt in ("point", "median", "mean", "estimate"):
@@ -615,11 +666,11 @@ def write_bibliography(
                     break
         clean_params.append(rec)
     doc: dict[str, Any] = {
-        "papers": papers,
+        "papers": clean_papers,
         "parameters": clean_params,
     }
     if datasets is not None:
-        doc["datasets"] = datasets
+        doc["datasets"] = [d for d in datasets if isinstance(d, dict) and _keep(d)]
     op = Path(out_path)
     op.parent.mkdir(parents=True, exist_ok=True)
     op.write_text(json.dumps(doc, indent=2), encoding="utf-8")

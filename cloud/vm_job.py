@@ -216,7 +216,7 @@ def job_pipeline(cmd) -> str | None:
     try:
         return pipeline_id.from_command(cmd)
     except pipeline_id.PipelineError as e:
-        hint = "" if str(e) == pipeline_id.RETIRED_MESSAGE else " (add --v2 to main.py's arguments)"
+        hint = "" if str(e) == pipeline_id.RETIRED_MESSAGE else " (add --v3 / --instruction-file or --v2 to main.py's arguments)"
         raise SystemExit(f"{e}{hint}: refusing") from None
 
 

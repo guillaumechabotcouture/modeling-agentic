@@ -100,11 +100,20 @@ def plot_calibration_panel(
                 x[is_ho], obs[is_ho], facecolors="white", edgecolors="#111111", linewidths=1.3, s=30, zorder=5,
                 label="Observed (holdout)",
             )
-            first_ho = int(np.argmax(is_ho))
-            if first_ho > 0:
-                div = first_ho - 0.5
-                ax.axvline(div, color="#666666", linestyle="--", linewidth=1.0)
-                ax.axvspan(div, x[-1] + 0.5, color="#FDEBD0", alpha=0.25, zorder=0)
+            # Shade each actual contiguous holdout span (never shading training rows in between)
+            in_span = False
+            span_start = 0
+            for idx_h, flag in enumerate(is_ho):
+                if flag and not in_span:
+                    span_start = idx_h
+                    in_span = True
+                    if idx_h > 0:
+                        ax.axvline(idx_h - 0.5, color="#666666", linestyle="--", linewidth=1.0)
+                elif not flag and in_span:
+                    ax.axvspan(span_start - 0.5, idx_h - 0.5, color="#FDEBD0", alpha=0.25, zorder=0)
+                    in_span = False
+            if in_span:
+                ax.axvspan(span_start - 0.5, x[-1] + 0.5, color="#FDEBD0", alpha=0.25, zorder=0)
     else:
         ax.scatter(x, obs, color="#111111", s=26, zorder=4, label="Observed")
 
@@ -176,11 +185,13 @@ def plot_ce_plane_and_ceac(
     ax1.legend(loc="best")
 
     # Right panel: CEAC
-    ceac = psa_summary["ceac"]
+    ceac = psa_summary.get("ceac") or []
     wtps = [row["wtp"] for row in ceac]
+    if not wtps:
+        raise ValueError("psa_summary['ceac'] must contain at least one WTP threshold")
     for nm in strat_names:
         probs = [row["p_optimal"][nm] for row in ceac]
-        if max(probs) >= 0.01:
+        if probs and max(probs) >= 0.01:
             col = "#111111" if nm == ref_name else cmap[nm]
             ax2.plot(wtps, probs, color=col, linewidth=2.0, label=nm)
     ax2.set_ylim(-0.02, 1.05)

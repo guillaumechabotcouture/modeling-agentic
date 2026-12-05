@@ -170,15 +170,19 @@ def _write_valid_workspace(root: Path, *, use_cache_shortcut: bool = False) -> N
             "import os, pathlib, csv\n"
             "data_p = pathlib.Path(os.environ['DMB_DATA_DIR']) / 'series.csv'\n"
             "assert data_p.is_file()\n"
+            "with data_p.open(newline='', encoding='utf-8') as f:\n"
+            "  obs_rows = list(csv.DictReader(f))\n"
+            "base = sum(float(r['observed']) for r in obs_rows)\n"
+            "scale = round(base * (50000.0 / 840.0))  # 840 * (50000/840) = 50000 computed from input CSV\n"
             "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
             "out.mkdir(parents=True, exist_ok=True)\n"
             "rows = [\n"
-            "  {'scenario': 'SOC', 'metric': 'total_cases', 'perspective': 'health_system', 'point': 50000, 'ci_low': 42000, 'ci_high': 58000},\n"
-            "  {'scenario': 'SOC', 'metric': 'total_deaths', 'perspective': 'health_system', 'point': 500, 'ci_low': 400, 'ci_high': 620},\n"
-            "  {'scenario': 'SOC', 'metric': 'total_cost_usd', 'perspective': 'health_system', 'point': 10000000, 'ci_low': 8500000, 'ci_high': 11500000},\n"
-            "  {'scenario': 'StrategyA', 'metric': 'total_cases', 'perspective': 'health_system', 'point': 35000, 'ci_low': 29000, 'ci_high': 41000},\n"
-            "  {'scenario': 'StrategyA', 'metric': 'total_deaths', 'perspective': 'health_system', 'point': 340, 'ci_low': 270, 'ci_high': 420},\n"
-            "  {'scenario': 'StrategyA', 'metric': 'total_cost_usd', 'perspective': 'health_system', 'point': 14500000, 'ci_low': 12000000, 'ci_high': 17000000},\n"
+            "  {'scenario': 'SOC', 'metric': 'total_cases', 'perspective': 'health_system', 'point': scale, 'ci_low': round(scale*0.84), 'ci_high': round(scale*1.16)},\n"
+            "  {'scenario': 'SOC', 'metric': 'total_deaths', 'perspective': 'health_system', 'point': round(scale*0.01), 'ci_low': round(scale*0.008), 'ci_high': round(scale*0.0124)},\n"
+            "  {'scenario': 'SOC', 'metric': 'total_cost_usd', 'perspective': 'health_system', 'point': round(scale*200), 'ci_low': round(scale*170), 'ci_high': round(scale*230)},\n"
+            "  {'scenario': 'StrategyA', 'metric': 'total_cases', 'perspective': 'health_system', 'point': round(scale*0.70), 'ci_low': round(scale*0.58), 'ci_high': round(scale*0.82)},\n"
+            "  {'scenario': 'StrategyA', 'metric': 'total_deaths', 'perspective': 'health_system', 'point': round(scale*0.0068), 'ci_low': round(scale*0.0054), 'ci_high': round(scale*0.0084)},\n"
+            "  {'scenario': 'StrategyA', 'metric': 'total_cost_usd', 'perspective': 'health_system', 'point': round(scale*290), 'ci_low': round(scale*240), 'ci_high': round(scale*340)},\n"
             "  {'scenario': 'StrategyA', 'metric': 'icer_usd_per_daly', 'perspective': 'health_system', 'point': 1250, 'ci_low': 900, 'ci_high': 1800},\n"
             "]\n"
             "with (out / 'scenarios.csv').open('w', newline='', encoding='utf-8') as f:\n"
@@ -213,16 +217,25 @@ def test_p0_fix1_recursive_answer_json_traceability() -> None:
 
 
 def test_p0_fix2_negative_burden_and_ambiguous_signed_naming() -> None:
-    """P0 #2: Negative ci_low on unsigned burden OR burden-named averted metric MUST hard-fail."""
+    """P0 #2: Signed impact metrics (*_averted) crossing zero PASS; negative unsigned burden or logistics cost MUST hard-fail."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         _write_valid_workspace(root)
+        # 1. Legitimate averted metric whose 95% UI crosses zero MUST PASS
         with (root / "output" / "scenarios.csv").open("a", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["StrategyA", "hospitalizations_averted", "health_system", -120, -400, 150])
+            w.writerow(["StrategyA", "dalys_averted", "health_system", 250, -120, 600])
+            w.writerow(["StrategyA", "inc_cases", "health_system", -15000, -21000, -9000])
+        rep_ok = verifier.verify_workspace(root, stage="full", run_repro=False)
+        assert rep_ok["ok"], f"Signed impact metrics falsely rejected: {rep_ok['hard_failures']}"
+
+        # 2. Negative total_program_logistics_cost ('log' substring must NOT exempt 'logistics'!) MUST hard-fail
+        with (root / "output" / "scenarios.csv").open("a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["StrategyA", "total_program_logistics_cost", "health_system", -50, -80, -10])
         rep = verifier.verify_workspace(root, stage="full", run_repro=False)
         assert not rep["ok"]
-        assert any("burden-named" in f for f in rep["hard_failures"]), rep["hard_failures"]
+        assert any("non-negative metric" in f for f in rep["hard_failures"]), rep["hard_failures"]
 
 
 def test_p0_fix3_cleanroom_blocks_cached_pickle_shortcut() -> None:

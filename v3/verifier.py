@@ -22,6 +22,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -32,19 +33,26 @@ from typing import Any
 
 import yaml
 
-SIGNED_METRIC_TOKENS = (
-    "incremental", "delta", "net", "nmb", "averted", "diff", "change", "saving",
-    "icer", "return", "roi", "margin", "gap", "surplus", "deficit", "reduction",
-    "benefit", "loss", "excess", "growth", "trend", "slope", "log", "bias",
-    "residual", "error", "avoided", "prevented", "shift", "gain", "balance",
-)
-BURDEN_COUNT_TOKENS = (
+SIGNED_METRIC_TOKENS = {
+    "incremental", "inc", "delta", "net", "nmb", "inmb", "averted", "diff", "change", "saving",
+    "savings", "saved", "icer", "return", "roi", "margin", "gap", "surplus", "deficit", "reduction",
+    "benefit", "loss", "excess", "growth", "trend", "slope", "log", "log10", "log2", "bias",
+    "residual", "error", "avoided", "prevented", "shift", "gain", "balance", "elasticity",
+}
+BURDEN_COUNT_TOKENS = {
     "cases", "deaths", "dalys", "qalys", "hospitalizations", "admissions",
     "infections", "incidence", "prevalence", "burden", "doses", "visits", "episodes",
-)
-EXPLICIT_SIGNED_PREFIXES = (
-    "net_", "incremental_", "inc_", "delta_", "diff_", "change_",
-)
+}
+EXPLICIT_SIGNED_TOKENS = {
+    "net", "incremental", "inc", "delta", "diff", "change",
+    "averted", "prevented", "avoided", "reduction", "saved", "savings",
+    "nmb", "inmb", "icer", "roi", "gain", "excess", "shift", "bias", "residual", "error",
+}
+_SCEN_VALUE_COLS = {
+    "point", "value", "median", "mean", "ci_low", "ci_high",
+    "lower", "upper", "q025", "q975", "p025", "p975", "sd", "std", "se",
+}
+_FORBIDDEN_CACHE_EXTS = {".pkl", ".pickle", ".npz", ".npy", ".joblib", ".h5", ".hdf5", ".rds", ".rdata"}
 ANSWER_METADATA_KEYS = {
     "seed", "n_draws", "n_psa", "n_post", "n_init", "n_steps", "n_samples",
     "schema_version", "version", "year", "start_year", "end_year", "horizon_years",
@@ -78,19 +86,18 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _metric_tokens(metric: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", metric.lower()) if t}
+
+
 def _is_signed_metric(metric: str) -> bool:
-    low = metric.lower()
-    return any(tok in low for tok in SIGNED_METRIC_TOKENS)
+    return bool(_metric_tokens(metric) & SIGNED_METRIC_TOKENS)
 
 
 def _is_ambiguous_burden_metric(metric: str) -> bool:
-    """True if metric contains burden/count words without an explicit signed prefix (net_/inc_/delta_)."""
-    low = metric.lower()
-    has_burden = any(tok in low for tok in BURDEN_COUNT_TOKENS)
-    has_explicit_prefix = low.startswith(EXPLICIT_SIGNED_PREFIXES) or any(
-        t in low for t in ("_delta", "_diff", "_change", "_net", "incremental_", "nmb", "icer")
-    )
-    return has_burden and not has_explicit_prefix
+    """True if metric contains burden/count words without an explicit signed/impact token."""
+    toks = _metric_tokens(metric)
+    return bool(toks & BURDEN_COUNT_TOKENS) and not bool(toks & EXPLICIT_SIGNED_TOKENS)
 
 
 def _load_csv_rows(path: Path) -> list[dict[str, str]]:
@@ -98,9 +105,16 @@ def _load_csv_rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+_LABEL_REF_RE = re.compile(
+    r"\b(?:table|figure|fig\.?|section|sec\.?|stage|step|appendix|box|panel|eq\.?|equation)\s+\d+(?:\.\d+)*\b",
+    re.I,
+)
+
+
 def _extract_report_numbers(txt: str) -> list[float]:
+    cleaned = _LABEL_REF_RE.sub(" ", txt)
     rep_nums: list[float] = []
-    for m in re.finditer(r"[-+]?\d[\d,]*(?:\.\d+)?(?:\s*(?:thousand|million|billion|[kKmMbB%]))?", txt, re.I):
+    for m in re.finditer(r"[-+]?\d[\d,]*(?:\.\d+)?(?:\s*(?:thousand|million|billion|[kKmMbB%]))?", cleaned, re.I):
         raw = m.group(0).replace(",", "").strip()
         low = raw.lower()
         mult = 1.0
@@ -145,23 +159,29 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
     """Recursively collect substantive headline numeric scalars across answer.json."""
     found: list[tuple[str, float]] = []
     if isinstance(obj, dict):
-        # Structured scalar dict {"point": ..., "ci_low": ..., "ci_high": ...}
-        if any(k in obj for k in ("point", "value", "median", "mean")) and not any(
-            isinstance(v, (dict, list)) for k, v in obj.items() if k in ("point", "value", "median", "mean")
+        # Structured scalar dict {"point": ..., "ci_low": ..., "ci_high": ...}: capture primary scalar
+        # AND continue traversing any non-metadata sibling dicts/lists!
+        emitted_primary = False
+        primary_keys = ("point", "value", "median", "mean")
+        if any(k in obj for k in primary_keys) and not any(
+            isinstance(obj.get(k), (dict, list)) for k in primary_keys if k in obj
         ):
-            for pk in ("point", "value", "median", "mean"):
+            for pk in primary_keys:
                 fv = _to_float(obj.get(pk))
                 if fv is not None and math.isfinite(fv):
                     found.append((prefix or pk, fv))
-                    return found
+                    emitted_primary = True
+                    break
         for k, v in obj.items():
             kl = str(k).lower()
+            if emitted_primary and kl in primary_keys:
+                continue
             if kl in ANSWER_METADATA_KEYS or kl.startswith(("meta", "provenance", "timestamp", "hash")):
                 continue
             path = f"{prefix}.{k}" if prefix else str(k)
             if isinstance(v, (dict, list)):
                 found.extend(_collect_answer_scalars(v, path))
-            else:
+            elif not emitted_primary:
                 fv = _to_float(v)
                 if fv is not None and math.isfinite(fv):
                     found.append((path, fv))
@@ -203,12 +223,19 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
     except Exception as e:
         hard.append(f"data_collected/manifest.json invalid JSON: {e}")
         return
-    entries = man.get("datasets") or man.get("files") or (man if isinstance(man, list) else [])
+    if isinstance(man, list):
+        entries = man
+    elif isinstance(man, dict):
+        entries = man.get("datasets") or man.get("files") or []
+    else:
+        hard.append("data_collected/manifest.json must be a JSON object or list")
+        return
     if isinstance(entries, dict):
         entries = [{"filename": k, **(v if isinstance(v, dict) else {})} for k, v in entries.items()]
-    if not entries:
+    if not isinstance(entries, list) or not entries:
         hard.append("data_collected/manifest.json lists 0 primary datasets")
         return
+    data_root = data_dir.resolve()
     verified = 0
     with_url = 0
     for item in entries:
@@ -217,21 +244,40 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
         fn = item.get("filename") or item.get("path") or item.get("file")
         if not fn:
             continue
-        fp = Path(fn) if os.path.isabs(str(fn)) else (data_dir / str(fn))
-        if not fp.is_file() and (app_dir / str(fn)).is_file():
-            fp = app_dir / str(fn)
-        if not fp.is_file():
-            hard.append(f"manifest dataset missing on disk: {fn}")
+        fn_str = str(fn).strip()
+        fn_p = Path(fn_str)
+        if fn_p.is_absolute() or ".." in fn_p.parts:
+            hard.append(f"manifest dataset path must be relative to data_collected/ without '..': {fn_str}")
             continue
-        if fp.stat().st_size == 0:
-            hard.append(f"manifest dataset is empty (0 bytes): {fn}")
+        # Normalize optional leading 'data_collected/' prefix
+        if fn_p.parts and fn_p.parts[0] == "data_collected":
+            fn_p = Path(*fn_p.parts[1:])
+        fp = data_root / fn_p
+        if fp.is_symlink():
+            hard.append(f"manifest dataset must not be a symlink: {fn_str}")
+            continue
+        try:
+            fp_res = fp.resolve()
+        except OSError:
+            hard.append(f"manifest dataset unresolvable: {fn_str}")
+            continue
+        if fp_res != data_root and data_root not in fp_res.parents:
+            hard.append(f"manifest dataset escapes data_collected/: {fn_str}")
+            continue
+        if not fp_res.is_file():
+            hard.append(f"manifest dataset missing on disk: {fn_str}")
+            continue
+        if fp_res.stat().st_size == 0:
+            hard.append(f"manifest dataset is empty (0 bytes): {fn_str}")
             continue
         exp_sha = str(item.get("sha256") or "").strip().lower()
-        if exp_sha and len(exp_sha) == 64:
-            got_sha = _sha256(fp)
-            if got_sha != exp_sha:
-                hard.append(f"SHA-256 mismatch for {fn} (manifest={exp_sha[:12]}, disk={got_sha[:12]})")
-                continue
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+            hard.append(f"manifest entry missing valid 64-hex sha256 for {fn_str}")
+            continue
+        got_sha = _sha256(fp_res)
+        if got_sha != exp_sha:
+            hard.append(f"SHA-256 mismatch for {fn_str} (manifest={exp_sha[:12]}, disk={got_sha[:12]})")
+            continue
         if str(item.get("source_url") or item.get("url") or "").strip().startswith(("http://", "https://")):
             with_url += 1
         verified += 1
@@ -304,7 +350,7 @@ def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics:
                             break
                     if not found_slot:
                         missing_slots.append(slot_name)
-                    elif not isinstance(matched_val, allowed_types):
+                    elif isinstance(matched_val, bool) or not isinstance(matched_val, allowed_types):
                         exp_t = "/".join(t.__name__ for t in allowed_types)
                         bad_type_slots.append(f"{slot_name} (got {type(matched_val).__name__}, expected {exp_t})")
 
@@ -354,18 +400,19 @@ def check_offline_reproduction(
         pass
 
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
-        tmp_root = Path(td)
+        tmp_root = Path(td).resolve()
         tmp_data = tmp_root / "data_collected"
         tmp_model = tmp_root / "model"
         tmp_out = tmp_root / "output"
         tmp_out.mkdir(parents=True, exist_ok=True)
         tmp_model.mkdir(parents=True, exist_ok=True)
+        tmp_data.mkdir(parents=True, exist_ok=True)
 
-        # P0 Fix #3: Copy ONLY Python source code (.py) into clean-room tmp_model (ZERO .pkl/.npz/.csv/.json caches!)
-        src_model = app_dir / "model"
+        # P0 Fix #3 (hardened): Copy ONLY regular .py source files (no symlinks, no caches!)
+        src_model = (app_dir / "model").resolve()
         copied_py = 0
         for src_p in src_model.rglob("*.py"):
-            if "__pycache__" in src_p.parts:
+            if "__pycache__" in src_p.parts or src_p.is_symlink():
                 continue
             rel = src_p.relative_to(src_model)
             dst = tmp_model / rel
@@ -374,25 +421,82 @@ def check_offline_reproduction(
             copied_py += 1
         metrics["repro_cleanroom_py_files"] = copied_py
 
-        src_data = app_dir / "data_collected"
-        if src_data.is_dir():
-            shutil.copytree(src_data, tmp_data)
-        else:
-            tmp_data.mkdir(parents=True, exist_ok=True)
+        # Copy ONLY manifest.json + SHA-256 verified manifest-listed regular data files (ZERO cache blobs!)
+        src_data = (app_dir / "data_collected").resolve()
+        man_src = src_data / "manifest.json"
+        copied_data = 0
+        if man_src.is_file() and not man_src.is_symlink():
+            shutil.copy2(man_src, tmp_data / "manifest.json")
+            try:
+                man = json.loads(man_src.read_text(encoding="utf-8"))
+                entries = man if isinstance(man, list) else (
+                    (man.get("datasets") or man.get("files") or []) if isinstance(man, dict) else []
+                )
+                if isinstance(entries, dict):
+                    entries = [{"filename": k, **(v if isinstance(v, dict) else {})} for k, v in entries.items()]
+                for item in (entries if isinstance(entries, list) else []):
+                    if not isinstance(item, dict):
+                        continue
+                    fn = str(item.get("filename") or item.get("path") or item.get("file") or "").strip()
+                    if not fn:
+                        continue
+                    fn_p = Path(fn)
+                    if fn_p.is_absolute() or ".." in fn_p.parts:
+                        continue
+                    if fn_p.parts and fn_p.parts[0] == "data_collected":
+                        fn_p = Path(*fn_p.parts[1:])
+                    if fn_p.suffix.lower() in _FORBIDDEN_CACHE_EXTS:
+                        continue
+                    src_f = src_data / fn_p
+                    if src_f.is_symlink() or not src_f.is_file():
+                        continue
+                    src_f_res = src_f.resolve()
+                    if src_f_res != src_data and src_data not in src_f_res.parents:
+                        continue
+                    exp_sha = str(item.get("sha256") or "").strip().lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", exp_sha) and _sha256(src_f_res) != exp_sha:
+                        continue
+                    dst_f = tmp_data / fn_p
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f_res, dst_f)
+                    copied_data += 1
+            except Exception:
+                pass
+        metrics["repro_cleanroom_data_files"] = copied_data
 
-        # Also copy ma_lib or v3 if present directly inside app_dir
+        # Copy decision_contract.yaml if present (read-only contract metadata, never caches)
+        dc_src = app_dir / "decision_contract.yaml"
+        if dc_src.is_file() and not dc_src.is_symlink():
+            shutil.copy2(dc_src, tmp_root / "decision_contract.yaml")
+
+        # Copy pure-.py local packages (ma_lib or v3) if present directly inside app_dir
         for pkg_name in ("ma_lib", "v3"):
             pkg_src = app_dir / pkg_name
-            if pkg_src.is_dir():
-                shutil.copytree(pkg_src, tmp_root / pkg_name)
+            if pkg_src.is_dir() and not pkg_src.is_symlink():
+                for pyf in pkg_src.rglob("*.py"):
+                    if "__pycache__" in pyf.parts or pyf.is_symlink():
+                        continue
+                    dst_p = tmp_root / pkg_name / pyf.relative_to(pkg_src)
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(pyf, dst_p)
 
-        env = dict(os.environ)
+        # P0-1/P0-2 Fix: Strict allowlist env — ZERO API keys, ZERO MA_COMPUTE_SCHEDULER, forced local mode!
         pp_parts = [str(tmp_root), str(tmp_model)]
         if extra_pythonpath:
             pp_parts.append(extra_pythonpath)
-        if env.get("PYTHONPATH"):
-            pp_parts.append(env["PYTHONPATH"])
-        env.update({
+        env: dict[str, str] = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_root),
+            "TMPDIR": str(tmp_root),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "OMP_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "NUMEXPR_NUM_THREADS": "2",
+            "MPLCONFIGDIR": str(tmp_root / ".mpl"),
+            "V3_COMPUTE_MODE": "local",
+            "MA_COMPUTE_BACKEND": "local",
             "DMB_DATA_DIR": str(tmp_data),
             "DMB_OUT_DIR": str(tmp_out),
             "PYTHONPATH": os.pathsep.join(pp_parts),
@@ -402,29 +506,66 @@ def check_offline_reproduction(
             "HTTPS_PROXY": "http://127.0.0.1:9",
             "NO_PROXY": "",
             "PYTHONUNBUFFERED": "1",
-        })
+        }
+        # Enforce offline network blocking AND refuse absolute reads back into src app_dir via Python audit hook
+        src_root_str = str(app_dir.resolve())
+        tmp_root_str = str(tmp_root)
+        launcher_code = (
+            "import os, runpy, sys\n"
+            f"_SRC = os.path.realpath({src_root_str!r})\n"
+            f"_TMP = os.path.realpath({tmp_root_str!r})\n"
+            "def _audit(ev, args):\n"
+            "    if ev in ('socket.connect', 'socket.create_connection', 'urllib.Request'):\n"
+            "        raise PermissionError(f'clean-room offline violation: {ev} blocked')\n"
+            "    if ev == 'open' and args:\n"
+            "        p = args[0]\n"
+            "        if isinstance(p, (str, bytes)):\n"
+            "            ps = os.fsdecode(p)\n"
+            "            if os.path.isabs(ps):\n"
+            "                rp = os.path.realpath(ps)\n"
+            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
+            "                    raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
+            "sys.addaudithook(_audit)\n"
+            f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
+            f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
+        )
         t0 = time.monotonic()
+        proc_obj = subprocess.Popen(
+            [sys.executable, "-c", launcher_code],
+            cwd=str(tmp_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                [sys.executable, str(tmp_model / "reproduce.py")],
-                cwd=str(tmp_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
+            out_s, err_s = proc_obj.communicate(timeout=timeout_s)
+            rc = proc_obj.returncode
             elapsed = round(time.monotonic() - t0, 2)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc_obj.pid, signal.SIGKILL)
+            except OSError:
+                proc_obj.kill()
+            proc_obj.communicate()
             hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
             metrics["repro_seconds"] = timeout_s
             return
+        finally:
+            if proc_obj.poll() is None:
+                try:
+                    os.killpg(proc_obj.pid, signal.SIGKILL)
+                except OSError:
+                    proc_obj.kill()
+                proc_obj.wait()
 
         metrics["repro_seconds"] = elapsed
-        if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout or "")[-600:].strip()
+        if rc != 0:
+            tail = (err_s or out_s or "")[-600:].strip()
             hard.append(
-                f"clean-room offline reproduce.py failed (rc={proc.returncode} in {elapsed}s — "
-                f"must run from .py sources + DMB_DATA_DIR with no pre-saved .pkl/.npz caches): {tail}"
+                f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s — "
+                f"must run from .py sources + DMB_DATA_DIR with no pre-saved caches or network): {tail}"
             )
             return
 
@@ -439,35 +580,63 @@ def check_offline_reproduction(
             hard.append(f"scenarios.csv empty (orig={len(orig_rows)}, repro={len(repro_rows)})")
             return
 
-        def _row_key(r: dict[str, str]) -> tuple[str, ...]:
-            if {"scenario", "metric", "perspective"}.issubset(r.keys()):
-                return (str(r["scenario"]).strip(), str(r["metric"]).strip(), str(r["perspective"]).strip())
-            ks = list(r.keys())[:3]
-            return tuple(str(r.get(k, "")).strip() for k in ks)
+        # P0-3 Fix: Key on ALL non-value columns (scenario, metric, perspective, year, horizon, stratum, age, ...)
+        key_cols = [c for c in orig_rows[0].keys() if c and c.strip().lower() not in _SCEN_VALUE_COLS]
+        if not key_cols:
+            key_cols = list(orig_rows[0].keys())[:3]
 
-        def _row_val(r: dict[str, str]) -> float | None:
+        def _row_key(r: dict[str, str]) -> tuple[str, ...]:
+            return tuple(str(r.get(c, "")).strip() for c in key_cols)
+
+        def _row_vals(r: dict[str, str]) -> tuple[float | None, float | None, float | None]:
+            pt = None
             for col in ("point", "value", "median", "mean"):
                 if col in r:
                     v = _to_float(r[col])
                     if v is not None:
-                        return v
-            return None
+                        pt = v
+                        break
+            lo = _to_float(r.get("ci_low") if "ci_low" in r else r.get("lower"))
+            hi = _to_float(r.get("ci_high") if "ci_high" in r else r.get("upper"))
+            return pt, lo, hi
 
-        orig_map = {_row_key(r): _row_val(r) for r in orig_rows}
-        repro_map = {_row_key(r): _row_val(r) for r in repro_rows}
+        orig_map: dict[tuple[str, ...], tuple[float | None, float | None, float | None]] = {}
+        repro_map: dict[tuple[str, ...], tuple[float | None, float | None, float | None]] = {}
+        dup_orig = 0
+        for r in orig_rows:
+            k = _row_key(r)
+            if k in orig_map:
+                dup_orig += 1
+            orig_map[k] = _row_vals(r)
+        for r in repro_rows:
+            repro_map[_row_key(r)] = _row_vals(r)
+        if dup_orig > 0:
+            warn.append(f"scenarios.csv has {dup_orig} duplicate dimension key(s) across {key_cols}")
+
         matched = 0
-        mismatches = []
-        for k, v0 in orig_map.items():
+        mismatches: list[str] = []
+        for k, (v0, lo0, hi0) in orig_map.items():
             if v0 is None:
                 continue
-            if k not in repro_map or repro_map[k] is None:
+            if k not in repro_map or repro_map[k][0] is None:
                 mismatches.append(f"missing key {k}")
                 continue
-            v1 = repro_map[k]
+            v1, lo1, hi1 = repro_map[k]
+            assert v1 is not None
             matched += 1
             denom = max(abs(v0), abs(v1), 1e-9)
             if abs(v0 - v1) > max(1e-6, 0.05 * denom):
-                mismatches.append(f"{k}: orig={v0:.6g} vs repro={v1:.6g}")
+                mismatches.append(f"{k}(point): orig={v0:.6g} vs repro={v1:.6g}")
+                continue
+            for lbl, b0, b1 in (("ci_low", lo0, lo1), ("ci_high", hi0, hi1)):
+                if b0 is not None and b1 is not None:
+                    bd = max(abs(b0), abs(b1), 1e-9)
+                    if abs(b0 - b1) > max(1e-5, 0.08 * bd):
+                        mismatches.append(f"{k}({lbl}): orig={b0:.6g} vs repro={b1:.6g}")
+                        break
+        extra_keys = [k for k in repro_map if k not in orig_map]
+        if extra_keys:
+            mismatches.append(f"{len(extra_keys)} unexpected extra key(s) in reproduced scenarios.csv")
         metrics["repro_matched_rows"] = matched
         metrics["repro_mismatches"] = len(mismatches)
         if matched == 0:
@@ -492,29 +661,38 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         return
 
     n_nan = 0
+    missing_points: list[str] = []
+    unpaired_bounds: list[str] = []
     neg_counts: list[str] = []
     ambig_neg_burden: list[str] = []
     bad_ci_order: list[str] = []
     pt_outside_ci: list[str] = []
     zero_binary_ci: list[str] = []
-    by_scen: dict[str, dict[tuple[str, str], float]] = {}
+    dim_cols = [
+        c for c in rows[0].keys()
+        if c and c.strip().lower() not in _SCEN_VALUE_COLS and c.strip().lower() not in ("scenario", "strategy")
+    ]
+    by_scen: dict[str, dict[tuple[str, ...], float]] = {}
 
     for r in rows:
         scen = str(r.get("scenario") or r.get("strategy") or "").strip()
         met = str(r.get("metric") or "").strip()
-        persp = str(r.get("perspective") or "all").strip()
         pt = _to_float(r.get("point") if "point" in r else r.get("value"))
         lo = _to_float(r.get("ci_low"))
         hi = _to_float(r.get("ci_high"))
         for raw_c in ("point", "value", "ci_low", "ci_high"):
             if raw_c in r and str(r[raw_c]).strip().lower() in ("nan", "inf", "-inf", "infinity"):
                 n_nan += 1
-        if pt is not None:
-            if not math.isfinite(pt):
-                n_nan += 1
-            else:
-                if scen and met:
-                    by_scen.setdefault(scen, {})[(met, persp)] = pt
+        if pt is None:
+            missing_points.append(f"{scen}/{met}")
+        elif not math.isfinite(pt):
+            n_nan += 1
+        else:
+            if scen and met:
+                dim_k = tuple(str(r.get(c, "")).strip() for c in dim_cols) if dim_cols else (met,)
+                by_scen.setdefault(scen, {})[dim_k] = pt
+        if (lo is None) != (hi is None):
+            unpaired_bounds.append(f"{scen}/{met}")
 
         # P0 Fix #2: Check non-negativity on point, ci_low, AND ci_high for unsigned burden/count metrics
         vals_to_check = [(lbl, v) for lbl, v in (("point", pt), ("ci_low", lo), ("ci_high", hi)) if v is not None and math.isfinite(v)]
@@ -538,6 +716,10 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
 
     if n_nan > 0:
         hard.append(f"scenarios.csv contains {n_nan} NaN/Inf numeric value(s)")
+    if missing_points:
+        hard.append(f"scenarios.csv has {len(missing_points)} missing/non-numeric point estimate(s): {'; '.join(missing_points[:5])}")
+    if unpaired_bounds:
+        hard.append(f"scenarios.csv has {len(unpaired_bounds)} row(s) with unpaired ci_low/ci_high: {'; '.join(unpaired_bounds[:5])}")
     if neg_counts:
         hard.append(f"negative value(s) on non-negative metric(s) in scenarios.csv: {'; '.join(neg_counts[:5])}")
     if ambig_neg_burden:
@@ -566,14 +748,13 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         for j in range(i + 1, len(snames)):
             s2 = snames[j]
             m2 = by_scen[s2]
-            shared = [k for k in m1 if k in m2]
-            if len(shared) >= 3:
+            if len(m1) >= 3 and set(m1.keys()) == set(m2.keys()):
                 all_same = all(
                     abs(m1[k] - m2[k]) <= 1e-7 * max(1.0, abs(m1[k]), abs(m2[k]))
-                    for k in shared
+                    for k in m1
                 )
                 if all_same:
-                    collapsed.append(f"{s1} == {s2} ({len(shared)} shared metrics)")
+                    collapsed.append(f"{s1} == {s2} ({len(m1)} identical endpoints)")
     if collapsed:
         hard.append(f"collapsed/duplicate policy strategy arm(s) in scenarios.csv: {'; '.join(collapsed[:4])}")
     metrics["n_scenarios"] = len(snames)
@@ -604,11 +785,24 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         except Exception:
             cal_doc = {}
 
-    if not ho_rows and not (isinstance(cal_doc, dict) and cal_doc.get("holdout")):
+    def _usable_row(r: dict[str, str]) -> bool:
+        obs = _to_float(r.get("observed"))
+        mod = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+        return obs is not None and mod is not None and math.isfinite(obs) and math.isfinite(mod)
+
+    ho_usable = [r for r in ho_rows if _usable_row(r)]
+    tr_usable = [r for r in tr_rows if _usable_row(r)]
+    metrics["n_train_usable_rows"] = len(tr_usable)
+    metrics["n_holdout_usable_rows"] = len(ho_usable)
+
+    has_struct_ho = isinstance(cal_doc, dict) and isinstance(cal_doc.get("holdout"), dict) and bool(cal_doc.get("holdout"))
+    if not ho_usable and not has_struct_ho:
         hard.append(
-            "no out-of-sample holdout rows found in calibration_fit.csv (split='holdout') or calibration.json['holdout']; "
-            "fit on an explicit training slice and evaluate strictly out-of-sample holdout predictions"
+            "no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') "
+            "or structured calibration.json['holdout']; fit on an explicit training slice and evaluate strictly out-of-sample holdout predictions"
         )
+    if not tr_usable:
+        hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 
     def _wape(rlist: list[dict[str, str]]) -> float | None:
         num = den = 0.0
@@ -763,19 +957,52 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         metrics["holdout_ci_coverage_pct"] = round(100.0 * ho_cov_in / ho_cov_tot, 2)
 
     if isinstance(cal_doc, dict):
-        flat = json.dumps(cal_doc)
-        m_ess = re.search(r'"ess"\s*:\s*([0-9.]+)', flat, re.I)
-        if m_ess:
-            ess_v = float(m_ess.group(1))
+        if cal_doc.get("degenerate") is True:
+            hard.append("calibration.json reports degenerate=True (zero posterior mass)")
+
+        def _find_cal_metric(obj: Any, target_keys: tuple[str, ...]) -> tuple[bool, float | None]:
+            if isinstance(obj, dict):
+                for tk in target_keys:
+                    if tk in obj:
+                        raw = obj[tk]
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                            fv = float(raw)
+                            return True, (fv if math.isfinite(fv) else fv)
+                        fv = _to_float(raw)
+                        return True, fv
+                for k, v in obj.items():
+                    if str(k).lower() in ("compute_telemetry", "pilot", "stages", "parameters"):
+                        continue
+                    if isinstance(v, dict):
+                        found_k, val_k = _find_cal_metric(v, target_keys)
+                        if found_k:
+                            return True, val_k
+            return False, None
+
+        found_ess, ess_v = _find_cal_metric(cal_doc, ("ess", "posterior_ess", "effective_sample_size"))
+        if not found_ess or ess_v is None or not math.isfinite(ess_v):
+            hard.append("calibration.json missing finite posterior ESS ('ess')")
+        else:
             metrics["posterior_ess"] = ess_v
             if ess_v < 200:
                 hard.append(f"low posterior ESS={ess_v:.1f} (<200); increase sampling budget or improve proposal")
-        m_rh = re.search(r'"r_?hat(?:_max)?"\s*:\s*([0-9.]+)', flat, re.I)
-        if m_rh:
-            rh_v = float(m_rh.group(1))
-            metrics["posterior_rhat"] = rh_v
-            if rh_v > 1.05:
-                warn.append(f"elevated R-hat={rh_v:.4f} (>1.05); check chain convergence")
+
+        found_rh, rh_v = _find_cal_metric(cal_doc, ("rhat_max", "r_hat_max", "rhat", "r_hat"))
+        if found_rh:
+            if rh_v is None or not math.isfinite(rh_v):
+                hard.append(f"calibration.json reports non-finite R-hat ({rh_v})")
+            else:
+                metrics["posterior_rhat"] = rh_v
+                if rh_v > 1.05:
+                    warn.append(f"elevated R-hat={rh_v:.4f} (>1.05); check chain convergence")
+
+        found_pk, pk_v = _find_cal_metric(cal_doc, ("pareto_k", "pareto_k_max"))
+        if found_pk and pk_v is not None and math.isfinite(pk_v):
+            metrics["posterior_pareto_k"] = pk_v
+            if pk_v > 1.0:
+                hard.append(f"unreliable importance sampling tail: pareto_k={pk_v:.3f} (>1.0)")
+            elif pk_v > 0.7:
+                warn.append(f"elevated importance-sampling pareto_k={pk_v:.3f} (>0.7)")
 
         ident = cal_doc.get("identifiability")
         if isinstance(ident, dict):
@@ -856,20 +1083,33 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
     if not isinstance(cal_params, dict) or not cal_params:
         return
 
-    # Flatten numeric parameter dicts inside model_spec.yaml
-    ms_vals: dict[str, float] = {}
+    # Flatten numeric posterior parameter dicts inside model_spec.yaml (skipping prior* subtrees!)
+    ms_vals: dict[str, tuple[int, float]] = {}  # name -> (priority: 2=explicit post_median, 1=generic, value)
+
+    def _record_ms(name: str, prio: int, val: float) -> None:
+        if not math.isfinite(val):
+            return
+        prev = ms_vals.get(name)
+        if prev is None or prio > prev[0]:
+            ms_vals[name] = (prio, val)
 
     def _walk_ms(obj: Any) -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
+                kl = str(k).lower()
+                if kl.startswith("prior"):
+                    continue
                 if k in cal_params:
-                    if isinstance(v, (int, float)):
-                        ms_vals[k] = float(v)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        _record_ms(k, 1, float(v))
                     elif isinstance(v, dict):
-                        for vk in ("post_median", "posterior_median", "median", "value", "point"):
+                        for prio, vk in (
+                            (2, "post_median"), (2, "posterior_median"),
+                            (1, "median"), (1, "value"), (1, "point"),
+                        ):
                             fv = _to_float(v.get(vk))
                             if fv is not None:
-                                ms_vals[k] = fv
+                                _record_ms(k, prio, fv)
                                 break
                 elif isinstance(v, (dict, list)):
                     _walk_ms(v)
@@ -878,16 +1118,19 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
                 if isinstance(item, dict):
                     nm = str(item.get("name") or "")
                     if nm in cal_params:
-                        for vk in ("post_median", "posterior_median", "median", "value", "point"):
+                        for prio, vk in (
+                            (2, "post_median"), (2, "posterior_median"),
+                            (1, "median"), (1, "value"), (1, "point"),
+                        ):
                             fv = _to_float(item.get(vk))
                             if fv is not None:
-                                ms_vals[nm] = fv
+                                _record_ms(nm, prio, fv)
                                 break
                     _walk_ms(item)
 
     _walk_ms(ms_doc)
     drifts: list[str] = []
-    for pname, ms_v in ms_vals.items():
+    for pname, (_prio, ms_v) in ms_vals.items():
         cal_v = _to_float((cal_params.get(pname) or {}).get("post_median"))
         if cal_v is None or not math.isfinite(cal_v):
             continue
@@ -895,6 +1138,10 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
         if abs(ms_v - cal_v) > max(1e-4, 0.05 * denom):
             drifts.append(f"{pname}: model_spec={ms_v:.4g} vs calibration.json={cal_v:.4g}")
     metrics["cross_file_param_checked"] = len(ms_vals)
+    if len(ms_vals) == 0:
+        warn.append(
+            f"0/{len(cal_params)} calibrated parameter(s) from calibration.json matched by name in model_spec.yaml"
+        )
     if drifts:
         hard.append(
             f"cross-file posterior mismatch between model_spec.yaml and calibration.json: {'; '.join(drifts[:5])}"

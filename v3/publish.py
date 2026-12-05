@@ -9,17 +9,33 @@ import re
 from pathlib import Path
 
 
+_ALLOWED_IMG_EXTS = {".png", ".jpg", ".jpeg"}
+
+
 def _resolve_img(img_ref: str, base_dir: Path) -> Path | None:
-    p = Path(img_ref)
-    if p.is_file():
-        return p
+    """Resolve a Markdown image reference strictly inside `base_dir` (no path traversal or external symlinks)."""
+    ref = (img_ref or "").strip()
+    if not ref:
+        return None
+    root = base_dir.resolve()
+    p = Path(ref)
+    if p.is_absolute() or ".." in p.parts:
+        return None
     for cand in (
-        base_dir / img_ref,
-        base_dir / p.name,
-        base_dir / "figures" / p.name,
+        root / ref,
+        root / p.name,
+        root / "figures" / p.name,
     ):
-        if cand.is_file():
-            return cand
+        try:
+            if cand.is_symlink():
+                continue
+            res = cand.resolve()
+            if res != root and root not in res.parents:
+                continue
+            if res.is_file() and res.suffix.lower() in _ALLOWED_IMG_EXTS:
+                return res
+        except OSError:
+            continue
     return None
 
 
@@ -149,13 +165,16 @@ def convert_md_to_docx(md_path: str | Path, out_docx: str | Path) -> dict[str, i
             cap, ref = m_img.group(1), m_img.group(2).strip()
             img_p = _resolve_img(ref, base_dir)
             if img_p:
-                p_img = doc.add_paragraph()
-                p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_img.paragraph_format.space_before = Pt(6)
-                p_img.paragraph_format.space_after = Pt(2)
-                p_img.add_run().add_picture(str(img_p), width=Inches(6.6))
-                n_imgs += 1
-                if cap:
+                try:
+                    p_img = doc.add_paragraph()
+                    p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_img.paragraph_format.space_before = Pt(6)
+                    p_img.paragraph_format.space_after = Pt(2)
+                    p_img.add_run().add_picture(str(img_p), width=Inches(6.6))
+                    n_imgs += 1
+                except Exception:
+                    img_p = None
+                if img_p and cap:
                     p_cap = doc.add_paragraph()
                     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     p_cap.paragraph_format.space_before = Pt(0)

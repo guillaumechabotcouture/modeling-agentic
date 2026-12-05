@@ -19,6 +19,15 @@ def estimate_openai_cost(model: str, inp: int, cached: int, out: int) -> float:
     return round((uncached * in_rate + cached * cache_rate + out * out_rate) / 1_000_000.0, 4)
 
 
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    """Create a 0600 file atomically without any world-readable window."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(payload).encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 def run_codex(
     prompt: str,
     *,
@@ -30,25 +39,31 @@ def run_codex(
     read_only: bool = False,
     images: list[str] | None = None,
     timeout_s: int = 3600,
+    extra_env: dict[str, str] | None = None,
     popen_fn: Callable[..., tuple[int, list[str], bool]] = stream_popen,
 ) -> dict[str, Any]:
     """Run OpenAI Codex CLI (optionally attaching up to 6 PNG images for multimodal figure audit)."""
-    os.makedirs(str(codex_home), exist_ok=True)
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    auth_p = Path(codex_home) / "auth.json"
-    auth_p.write_text(json.dumps({"OPENAI_API_KEY": api_key}), encoding="utf-8")
-    os.chmod(auth_p, 0o600)
-
+    os.makedirs(str(codex_home), mode=0o700, exist_ok=True)
     env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    api_key = env.get("OPENAI_API_KEY", "").strip()
+    auth_p = Path(codex_home) / "auth.json"
+    wrote_auth = False
+    if api_key:
+        _write_private_json(auth_p, {"OPENAI_API_KEY": api_key})
+        wrote_auth = True
+
     env.update({
         "CODEX_HOME": str(codex_home),
-        "OPENAI_API_KEY": api_key,
         "OMP_NUM_THREADS": "2",
         "OPENBLAS_NUM_THREADS": "2",
         "MKL_NUM_THREADS": "2",
         "NUMEXPR_NUM_THREADS": "2",
         "PATH": f"/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}",
     })
+    if api_key:
+        env["OPENAI_API_KEY"] = api_key
     cmd = ["codex", "exec"]
     if resume:
         cmd += ["resume", "--last"]
@@ -71,9 +86,16 @@ def run_codex(
         f"[v3] running codex ({model}, resume={resume}, ro={read_only}, imgs={len(valid_imgs)}, tmo={timeout_s}s)...",
         flush=True,
     )
-    rc, lines, timed_out = popen_fn(
-        cmd, cwd=str(cwd), env=env, log_path=log_path, stdin_text=None, timeout_s=timeout_s
-    )
+    try:
+        rc, lines, timed_out = popen_fn(
+            cmd, cwd=str(cwd), env=env, log_path=log_path, stdin_text=None, timeout_s=timeout_s
+        )
+    finally:
+        if wrote_auth:
+            try:
+                auth_p.unlink(missing_ok=True)
+            except OSError:
+                pass
     elapsed = round(time.monotonic() - t0, 1)
 
     in_tok = cache_tok = out_tok = 0
@@ -109,6 +131,7 @@ def run_codex(
         "timed_out": timed_out,
         "seconds": elapsed,
         "cost_usd": cost_usd,
+        "cost_estimated": True,
         "input_tokens": in_tok,
         "cached_tokens": cache_tok,
         "output_tokens": out_tok,

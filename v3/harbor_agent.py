@@ -172,8 +172,14 @@ if _HARBOR_AVAILABLE:
                 v = self._extra_env.get(k) or os.environ.get(k) or env_keys.get(k)
                 if v:
                     run_env[k] = v
-            if not run_env.get("ANTHROPIC_API_KEY") or not run_env.get("OPENAI_API_KEY"):
-                raise RuntimeError("V3Agent requires both ANTHROPIC_API_KEY and OPENAI_API_KEY")
+            needed_providers = {opts.builder, opts.critic}
+            missing_keys: list[str] = []
+            if "claude" in needed_providers and not run_env.get("ANTHROPIC_API_KEY"):
+                missing_keys.append("ANTHROPIC_API_KEY")
+            if "codex" in needed_providers and not run_env.get("OPENAI_API_KEY"):
+                missing_keys.append("OPENAI_API_KEY")
+            if missing_keys:
+                raise RuntimeError(f"V3Agent missing required API key(s) for {sorted(needed_providers)}: {', '.join(missing_keys)}")
 
             log_dir = f"{self.environment_logs_dir}/v3_logs"
             log_path = f"{self.environment_logs_dir}/v3_run.log"

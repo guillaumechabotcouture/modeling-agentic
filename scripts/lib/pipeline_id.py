@@ -32,7 +32,7 @@ import shlex
 import subprocess
 import sys
 
-PIPELINES = ("v1", "v2")               # what a run record may say; v1 records are old runs
+PIPELINES = ("v1", "v2", "v3")         # what a run record may say; v1 records are old runs
 RETIRED = ("v1",)                      # never started or resumed again
 RETIRED_MESSAGE = "pipeline v1 is retired (owner, 2026-11-20); use v2"
 DEFAULT = "v2"
@@ -45,32 +45,35 @@ class PipelineError(ValueError):
     """The arguments do not name one pipeline."""
 
 
-def select(v1: bool = False, v2: bool = False) -> str:
-    """main.py's pipeline for its --v1 / --v2 flags."""
+def select(v1: bool = False, v2: bool = False, v3: bool = False) -> str:
+    """main.py's pipeline for its --v1 / --v2 / --v3 flags."""
     if v1:
         raise PipelineError(RETIRED_MESSAGE)
+    if v3:
+        return "v3"
     return DEFAULT
 
 
-def _flag_tokens(flags) -> tuple[bool, bool]:
+def _flag_tokens(flags) -> tuple[bool, bool, bool]:
     toks = list(flags or ())
     if "--" in toks:                     # main.py takes no `--`; nothing after it is a flag
         toks = toks[:toks.index("--")]
-    return "--v1" in toks, "--v2" in toks
+    is_v3 = "--v3" in toks or any(t == "--instruction-file" or t.startswith("--instruction-file=") for t in toks)
+    return "--v1" in toks, "--v2" in toks, is_v3
 
 
 def from_flags(flags) -> str:
     """The pipeline main.py runs with these arguments (main.py's argparse has no `--v`
     abbreviation that could reach either flag: `--v` is ambiguous there and refused)."""
-    v1, v2 = _flag_tokens(flags)
-    return select(v1, v2)
+    v1, v2, v3 = _flag_tokens(flags)
+    return select(v1, v2, v3)
 
 
 def explicit(flags) -> str | None:
     """The pipeline these arguments state explicitly, or None when they rely on the default."""
-    v1, v2 = _flag_tokens(flags)
-    if v1 or v2:
-        return select(v1, v2)
+    v1, v2, v3 = _flag_tokens(flags)
+    if v1 or v2 or v3:
+        return select(v1, v2, v3)
     return None
 
 
@@ -465,10 +468,11 @@ def _self_test() -> int:
         ok((m.get("run_label"), m.get("launch_id")) == ("R2", "L2"),
            f"PI19b a resumed cloud replicate's metadata.json takes this invocation's label and launch ({m.get('run_label')})")
         try:
-            identity("v3", td)
+            identity("v99", td)
             ok(False, "PI20 an unknown pipeline is refused")
         except PipelineError:
             ok(True, "PI20 an unknown pipeline is refused")
+        ok(identity("v3", td)["pipeline"] == "v3", "PI20b v3 pipeline identity is accepted")
     ok(label({}) == (UNKNOWN, UNKNOWN), "PI21 an old run with no fields reads unknown/unknown")
     ok(label({"pipeline": "V2", "commit": ""}) == (UNKNOWN, UNKNOWN), "PI22 unrecognised values read unknown")
     ok(label(None) == (UNKNOWN, UNKNOWN), "PI23 no record reads unknown")
