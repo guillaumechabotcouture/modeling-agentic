@@ -8,6 +8,6 @@ Modules are optional, transparent, and domain-agnostic:
 """
 from __future__ import annotations
 
-from v3.lib import acquire, calib, cea, plots
+from v3.lib import acquire, calib, cea, compute, plots
 
-__all__ = ["acquire", "calib", "cea", "plots"]
+__all__ = ["acquire", "calib", "cea", "compute", "plots"]
