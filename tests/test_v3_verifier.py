@@ -300,4 +300,7 @@ def run_self_tests() -> None:
 
 
 if __name__ == "__main__":
-    run_self_tests()
+    if "--self-test" in sys.argv:
+        run_self_tests()
+    else:
+        run_self_tests()
