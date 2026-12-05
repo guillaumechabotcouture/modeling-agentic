@@ -15,7 +15,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy import optimize, special
+from scipy import optimize, special, stats
 
 from v3.lib import cea
 
@@ -28,12 +28,15 @@ def log_pred_from_intervals(
     *,
     log_scale: bool = False,
     min_sd: float = 1e-6,
+    df: float | None = None,
 ) -> np.ndarray:
     """Compute per-observation proper predictive log-density from 95% predictive intervals.
 
-    Uses Gaussian approximation `sd = (hi - lo) / (2 * 1.959964)` (on natural or log scale for positive
-    epidemiological counts/rates) — strictly proper scoring rule that penalizes both bias AND
-    over-inflated noise-sponge predictive intervals.
+    When `df=None` (default), uses Gaussian approximation `sd = (hi - lo) / (2 * 1.959964)`.
+    When `df` is a positive float (e.g., `df=5.0`), uses a heavy-tailed Student-t predictive
+    density matched to the same central 95% interval (`scale = (hi - lo) / (2 * t_{0.975, df})`),
+    which remains a strictly proper scoring rule that penalizes noise-sponge intervals while
+    preventing 1-2 extreme outlier strata from collapsing Bayesian stacking weights to 1.0/0.0.
     """
     obs = np.asarray(observed, dtype=float)
     med = np.asarray(modeled_median, dtype=float)
@@ -45,8 +48,15 @@ def log_pred_from_intervals(
         raise ValueError("log_pred_from_intervals requires finite inputs")
     if np.any(hi < lo - 1e-12):
         raise ValueError("ci_high must be >= ci_low for every observation")
+    if df is not None:
+        df_f = float(df)
+        if not (math.isfinite(df_f) and df_f > 0.0):
+            raise ValueError(f"df must be finite and > 0 when provided, got {df!r}")
+        z95 = 2.0 * float(stats.t.ppf(0.975, df_f))
+    else:
+        df_f = None
+        z95 = 2.0 * 1.959963984540054
 
-    z95 = 2.0 * 1.959963984540054
     if log_scale:
         if np.any(obs <= 0) or np.any(med <= 0) or np.any(lo <= 0) or np.any(hi <= 0):
             raise ValueError(
@@ -57,10 +67,16 @@ def log_pred_from_intervals(
         mu = np.log(med)
         sd = np.maximum((np.log(hi) - np.log(lo)) / z95, min_sd)
         # Include Jacobian -log(obs) so log-scale scores are comparable on observation scale
-        lp = -0.5 * math.log(2.0 * math.pi) - np.log(sd) - 0.5 * ((y - mu) / sd) ** 2 - y
+        if df_f is not None:
+            lp = np.asarray(stats.t.logpdf(y, df=df_f, loc=mu, scale=sd), dtype=float) - y
+        else:
+            lp = -0.5 * math.log(2.0 * math.pi) - np.log(sd) - 0.5 * ((y - mu) / sd) ** 2 - y
     else:
         sd = np.maximum((hi - lo) / z95, min_sd)
-        lp = -0.5 * math.log(2.0 * math.pi) - np.log(sd) - 0.5 * ((obs - med) / sd) ** 2
+        if df_f is not None:
+            lp = np.asarray(stats.t.logpdf(obs, df=df_f, loc=med, scale=sd), dtype=float)
+        else:
+            lp = -0.5 * math.log(2.0 * math.pi) - np.log(sd) - 0.5 * ((obs - med) / sd) ** 2
     return lp
 
 
