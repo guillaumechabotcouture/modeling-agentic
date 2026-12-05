@@ -48,7 +48,7 @@ from compute_worker import (  # noqa: F401 — re-exported for callers & tests
     _task_seen, load_fn, recycle_every,
 )
 
-REPO_CODE_DIRS = ("scripts", "toolkit")
+REPO_CODE_DIRS = ("scripts", "v3", "toolkit")
 DEFAULT_MAX_TASKS = 20000
 RUN_CAP_CORE_HOURS = "200"         # MA_COMPUTE_MAX_CORE_HOURS when unset: the run-wide cap
 CORES_PER_WORKER = 8               # MA_COMPUTE_CORES_PER_WORKER when unset and no worker reports its cores

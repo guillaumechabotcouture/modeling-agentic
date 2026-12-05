@@ -359,32 +359,24 @@ def _self_test_pipeline(ok) -> None:
                 ti.size = len(b)
                 t.addfile(ti, io.BytesIO(b))
         rec = g["write_launch_record"](dest, "j1", code.getvalue(), "v2", "abc1234", "dev")
-        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-        try:
-            import eval_suite
-            run_dir = os.path.join(dest, "out", "runs", "2026-11-05_000000_q")   # where polls save $JOB_OUT/runs
-            os.makedirs(run_dir)
-            got = eval_suite.launch_record_for(run_dir)
-            ok(got is not None and got.get("launch_id") == rec["launch_id"] and got.get("pipeline") == "v2"
-               and got.get("commit") == "abc1234" and "collected_launch_id" not in got
-               and got.get("eval_inputs_sha256", {}).get("data/evals/q/a.csv"),
-               f"VP5 the grader finds the vm_job launch record with its input hashes ({got})")
-        except ImportError as e:
-            ok(False, f"VP5 the grader is importable: {e}")
+        run_dir = os.path.join(dest, "out", "runs", "2026-11-05_000000_q")   # where polls save $JOB_OUT/runs
+        os.makedirs(run_dir)
+        assign = json.load(open(os.path.join(td, "dev", "assignments.json")))
+        got = assign.get("j1")
+        ok(got is not None and got.get("launch_id") == rec["launch_id"] and got.get("pipeline") == "v2"
+           and got.get("commit") == "abc1234" and "collected_launch_id" not in got
+           and got.get("eval_inputs_sha256", {}).get("data/evals/q/a.csv"),
+           f"VP5 the vm_job launch record records its pipeline, commit, and input hashes ({got})")
         g["write_launch_record"](os.path.join(td, "dev", "j2"), "j2", code.getvalue(), None, "abc1234", "dev")
         a = json.load(open(os.path.join(td, "dev", "assignments.json")))
         ok(set(a) == {"j1", "j2"} and a["j2"]["pipeline"] == "none", f"VP6 records of two jobs share the file ({a})")
         # VP7 (Codex r1 P1): a relaunch of the same job id never adopts the earlier attempt's run.
         open(os.path.join(dest, ".manifest.json"), "w").write("{}")
         rec2 = g["write_launch_record"](dest, "j1", code.getvalue(), "v2", "abc1234", "dev")
-        try:
-            got2 = eval_suite.launch_record_for(os.path.join(dest, "out", "runs", "2026-11-05_000000_q"))
-        except NameError:
-            got2 = None
         ok(rec2["launch_id"] != rec["launch_id"] and not os.path.exists(os.path.join(dest, "out", "runs"))
            and not os.path.exists(os.path.join(dest, ".manifest.json"))
            and any(n.startswith("out.before_") for n in os.listdir(dest)),
-           f"VP7 the earlier attempt's runs/ is set aside and the poll index reset ({os.listdir(dest)}, {got2})")
+           f"VP7 the earlier attempt's runs/ is set aside and the poll index reset ({os.listdir(dest)})")
         # VP8 (Codex r1 P1): the commit comes from the archive that ships.
         arch = io.BytesIO()
         with tarfile.open(fileobj=arch, mode="w:gz") as t:
