@@ -347,3 +347,46 @@ Transform the locked evidence bundle into a crisp, authoritative, human-readable
 
 Every single number in `output/publication_brief.md` MUST trace strictly to the locked artifacts.
 """
+
+DEEP_STAGE1_ADDENDUM = """
+
+## Deep Research Mode Addendum — Competing Structural Hypotheses (`competing_hypotheses`)
+In `decision_contract.yaml`, explicitly declare a `competing_hypotheses` list of **2 genuinely distinct mechanistic model architectures (`H1` and `H2`, optionally `H3`)** that test the biggest structural uncertainty in the commission (for example: exogenous forcing vs endogenous transmission/reservoir feedback; aggregate cohort vs fine age/network/spatial resolution; alternative waning, rebound, or behavioral-feedback physics).
+- Also declare a **strictly pre-holdout rolling-origin validation plan** (`rolling_origin_folds`) so stacking weights are learned ONLY on pre-holdout folds + external trial benchmarks — NEVER on the untouched final holdout split!
+"""
+
+DEEP_STAGE2A_ADDENDUM = """
+
+## Deep Research Mode Addendum — Multi-Hypothesis Bake-Off & Bayesian Stacking
+1. Implement **BOTH competing hypotheses** as clean, modular engines (`model/hyp_1.py` and `model/hyp_2.py`, sharing common data loaders and trial-replay checks).
+2. Calibrate EACH hypothesis independently with high ESS (`>= 1000`, `rhat_max <= 1.05`) on BOTH the strictly pre-holdout rolling-origin validation folds AND the full training slice, and replay EVERY declared clinical trial / real-world benchmark through BOTH engines.
+3. Compute **Yao-Vehtari Bayesian stacking weights** using `v3.lib.ensemble.log_pred_from_intervals(...)` and `v3.lib.ensemble.bayesian_stacking_weights(...)` strictly from the pre-holdout rolling-origin predictive log-densities (NEVER peeking at the final holdout!), and record `ensemble_stacking` (weights, member LPDs, stacked LPD, effective_n_models, per-hypothesis trial benchmark replay) inside `output/calibration.json`.
+4. Evaluate BOTH individual hypotheses AND the stacked structural ensemble on the untouched final holdout split (recording the stacked ensemble predictions in `output/calibration_fit.csv` and plotting H1, H2, and the stacked ensemble side-by-side in `output/fig1_calibration_holdout.png`).
+"""
+
+DEEP_STAGE2A5_ADDENDUM = """
+
+## Deep Research Mode Check (Competing Hypotheses & Stacking Integrity)
+Also verify:
+- Are `H1` and `H2` genuinely distinct structural mechanisms (not cosmetic parameter tweaks)?
+- Were Bayesian stacking weights computed strictly on pre-holdout rolling-origin folds (zero final-holdout leakage)?
+- Did BOTH hypotheses replay the external clinical/real-world benchmarks cleanly through their own simulation engines?
+"""
+
+DEEP_STAGE2B_ADDENDUM = """
+
+## Deep Research Mode Addendum — Structural-Ensemble Policy Surface & Structural EVPI
+1. Run paired PSA (`>= 400` draws per model) through EVERY hypothesis with positive stacking weight (`w_k >= 0.05`).
+2. Combine the hypotheses using `v3.lib.ensemble.combine_ensemble_psa(...)` to produce:
+   - The **stacked-ensemble** primary efficiency frontier, CEAC/CEAF, EVPI, budget-constrained allocations, and break-even price surfaces (saved as the primary rows in `output/scenarios.csv`);
+   - Exact **Structural vs Parametric Variance Decomposition** (`structural_variance_share` vs `parametric_variance_share`) and **Value of Resolving Structural Uncertainty (`EVPI_structure`)**;
+   - **Per-Hypothesis Decision Concordance & Minimax-Regret Strategy** (explicitly showing whether `H1` and `H2` agree or flip the optimal policy, saved in `output/sensitivity.json` under `"structural_ensemble"` and reported clearly in `output/report.md`).
+3. Ensure clean-room `model/reproduce.py` regenerates the complete multi-hypothesis ensemble offline without cached pickles within the time budget.
+"""
+
+DEEP_STAGE5_ADDENDUM = """
+
+## Deep Research Mode Publication Note
+Include a concise, plain-English **Structural Uncertainty & Competing-Model Comparison** subsection in Results/Discussion (with one compact table comparing `H1`, `H2`, and the Stacked Ensemble on pre-holdout stacking weight, final holdout accuracy, optimal strategy, structural variance share, structural EVPI, and minimax-regret choice).
+"""
+
