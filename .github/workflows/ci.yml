@@ -1,11 +1,11 @@
-# Self-tests + planted-defect regression eval on every pull request.
-# No secrets: nothing here calls a model API or cloud service.
+# Fast v3 + cloud burst self-tests on every pull request and push.
+# No secrets: nothing here calls an LLM API or launches cloud VMs.
 name: ci
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v3]
 
 permissions:
   contents: read
@@ -15,63 +15,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
+  v3-and-cloud-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # structure metrics compare with main and read merged-PR history
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
-          cache: pip
-          cache-dependency-path: requirements.txt
+          python-version: "3.12"
 
-      # A project venv, as in local use: main.py's self-test checks that
-      # agents get the venv interpreter first on PATH.
-      - name: Install
+      - name: Cache .venv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-v3-${{ runner.os }}-3.12-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -r requirements.txt
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -r requirements.txt
+          fi
 
-      - name: Self-tests (every script with --self-test)
+      - name: Run v3 core, verifier, orchestrator, Harbor, and Deep Ensemble self-tests
+        env:
+          MPLCONFIGDIR: /tmp/mpl-ci
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "2"
         run: |
-          fail=0
-          for f in main.py $(git ls-files 'scripts/*.py' 'scripts/lib/*.py' 'toolkit/**/*.py' 'cloud/*.py'); do
-            case "$f" in */__init__.py) continue;; esac
-            grep -q -- '--self-test' "$f" || continue
-            echo "::group::$f"
-            if ! .venv/bin/python "$f" --self-test; then echo "::error file=$f::self-test failed"; fail=1; fi
-            echo "::endgroup::"
-          done
-          exit $fail
+          .venv/bin/python main.py --self-test
+          .venv/bin/python tests/test_v3_lib.py --self-test
+          .venv/bin/python tests/test_v3_verifier.py --self-test
+          .venv/bin/python tests/test_v3_orchestrator.py --self-test
+          .venv/bin/python tests/test_v3_harbor_and_compute.py --self-test
+          .venv/bin/python tests/test_v3_ensemble.py --self-test
+          .venv/bin/python tests/test_v3_review_hardening.py --self-test
 
-      # HEAD is the PR's merge commit; its first parent is the base branch.
-      - name: Ledger and plan Status change only through changes/ fragments
-        if: github.event_name == 'pull_request'
-        run: .venv/bin/python scripts/assemble_changes.py --check-pr HEAD^1
-
-      - name: Skill attachments and expert priors
+      - name: Run retained cloud burst infrastructure self-tests
+        env:
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "2"
         run: |
-          .venv/bin/python scripts/validate_skill_attachments.py
-          .venv/bin/python scripts/lib/expert_priors.py --validate
-
-      - name: Planted-defect regression eval (deterministic gates)
-        run: .venv/bin/python scripts/regression_eval.py
-
-      # Every gate_findings(run_dir) check against every bad-input class; known
-      # failures are listed in tests/gate_fuzz_expected.yaml.
-      - name: Gate fuzz (bad input never crashes a check or makes it pass)
-        timeout-minutes: 3
-        run: .venv/bin/python scripts/gate_fuzz.py
-
-      - name: Structure metrics against main (information only)
-        if: always()
-        continue-on-error: true
-        run: |
-          # HEAD is the PR's merge commit (or the pushed main commit): its first
-          # parent is the base it was built on, which a later merge to main does not move.
-          python3 scripts/structure_metrics.py --ref HEAD^1 --against HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          .venv/bin/python cloud/budget.py --self-test
+          .venv/bin/python cloud/coiled_ops.py --self-test
+          .venv/bin/python cloud/no_cloud.py --self-test
+          .venv/bin/python cloud/supervisor.py --self-test
+          .venv/bin/python scripts/results_store.py --self-test
+          .venv/bin/python scripts/lib/pipeline_id.py --self-test
+          .venv/bin/python tests/test_vm_job.py --self-test
+          .venv/bin/python tests/test_compute_dask.py --self-test

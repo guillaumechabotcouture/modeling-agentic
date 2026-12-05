@@ -182,6 +182,36 @@ Domain knowledge reaches the model only as prose, and a self-graded severity dec
 | F5 | **Replicate count:** 3 replicates on two questions to size the noise, so F4's "beyond the spread" rule has a basis. | Spread per question; a recommended replicate count. | Planned, with F3 |
 | F6 | Optional: a small real-data subset question with a rubric for expert scoring (no synthetic truth). | Owner-scored rubric beside the deterministic score. | Not started |
 
+## Determinism roadmap (after the F5 Nigeria run)
+
+The owner approved these four items on 2026-11-03 and deferred them until the F5 run is done end to end.
+
+| # | Item | Status |
+|---|---|---|
+| R1 | Every parameter value comes from a registered prior, with its source and table cited, never from free text typed into a spec. Calibration is a harness procedure (`fit_joint`) over declared targets. | Partly done: spec values now need a structured `basis`, and a value fitted to or justified by a held-out benchmark cannot be signed (`toolkit/spec/engine_parameters.py`; changes/spec-values-held-out.md) |
+| R2 | A literature reference for each engine part: for each mechanism, the standard published model the engine uses, or why it departs from it. A missing entry blocks engine release. | Not started |
+| R3 | A direct measure of determinism: the same signed spec run on different seeds and engine stamps, reporting how much the decision changes. In the eval suite, each question runs twice. | Not started |
+| R4 | Freeze the harness's operations code, so that review effort goes into the engine and the evidence. | Not started |
+
+## F6 plan (owner approval to start Stage 1, 2026-11-08)
+
+`f6-plan.md` turns the F5 outcome and an independent GPT-6.1 Sol critique (eight P1 findings, two verified) into a launch checklist, a result checklist, owner inputs O1–O4, Stage 1 harness fixes S1-1 to S1-8 and Stage 2 model and evidence work S2-1 to S2-5. Each later PR updates its row there.
+
+## Model library (owner approval, 2026-11-05)
+
+The layers (core, engine families, domain packs, questions and runs), the promotion rule (a lesson becomes core only once it has appeared in two disease areas), the parallel tracks and the acceptance criteria for core changes are in `model-library.md`. Its §5 "F6 factory package" is the work before the next Nigeria run, F6; it is not item F6 of workstream F above.
+
+| # | Item | Status |
+|---|---|---|
+| L1 | Canary pipeline: every question with an engine, nightly on Coiled and on every core PR (`model-library.md` §5.1) | Not started |
+| L2 | Data contract tests at pre-sign, with the dynamics review in the same job (§5.2) | Not started; geometry check merged |
+| L3 | Joint calibration across all targets, literature priors with their spread, no unit clamped at its range edge (§5.3) | In review: history matching in `toolkit/calibration/` behind the spec field `calibration.joint`, run before the outcome batch; clamped inversions block at the calibration step (changes/jcal-joint-calibration.md). Not yet: held-out benchmarks reported at region draws, benchmark targets through the compute backend |
+| L4 | Incremental rebuilds from a content-addressed step cache (§5.4) | Not started |
+| L5 | One golden launch path, tested nightly on a real cluster; orchestration on a cloud VM (§5.5) | Not started |
+| L6 | Layer-tagged lessons and delivery metrics, extending `run_autopsy.py` and the lessons ledger (§5.6) | Autopsy and ledger merged; tags and metrics not started |
+| L7 | Repository-wide disease-term scan of `toolkit/` and `scripts/` (§4, AC1) | Not started |
+| L8 | Track B engines: age-structured compartmental (graded v2 runs, published benchmark, notes, hooks), then renewal (with the estimate-only deliverable), then TB (§3.2) | Compartmental and renewal work started 2026-11-05 |
+
 ## Order and checkpoints
 
 1. A1, A2, A3 (in progress), then A4 with a smoke run.

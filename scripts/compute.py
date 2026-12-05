@@ -2,88 +2,25 @@
 """
 Phase 24 α — compute service: run a model function over many parameter sets.
 
-E7 measured where a full run's wall time goes: 55-61% was the modeler waiting
-on its own simulations (calibration grids, UQ draws, scenario sweeps) that ran
-serially on one VM, polled in 10-minute sleep loops. Those batches are
-embarrassingly parallel. This service fans them out.
-
-    python3 scripts/compute.py map {run_dir} --fn models/outcome_fn.py::outcome_fn \\
+    python3 scripts/compute.py map {run_dir} --fn models/outcome_fn.py::outcome_fn \
         --inputs models/grid_points.jsonl --out models/grid_results.jsonl
 
   --inputs   JSONL, one parameter dict per line (or a JSON list)
-  --out      JSONL, one row per input, in input order:
-             {"i": 0, "ok": true, "result": {...}, "seconds": 3.1}
-             {"i": 1, "ok": false, "error": "ValueError: ...", "seconds": 0.2}
+  --out      JSONL, one row per input, in input order
   a summary is printed and written next to --out (`<out>.summary.json`)
-
-Python API (used by scripts/propagate_uncertainty.py):
-
-    from compute import map_fn
-    rows = map_fn(run_dir, "models/outcome_fn.py::outcome_fn", list_of_params)
 
 Backends (auto-selected):
   dask   when MA_COMPUTE_SCHEDULER is set (the launcher sets it on Coiled).
-         Tasks go to the cluster's workers except those listed in
-         MA_COMPUTE_EXCLUDE_WORKERS (the run VMs, whose single thread is busy
-         with the run). Each chunk is pinned to a free compute worker, so VMs
-         that join mid-batch get work at once (Phase 45 δ). The run's
-         `models/`, `data/` and the repo's `scripts/` and `toolkit/` are bundled once and unpacked on each worker at the SAME absolute
-         paths, so model code with absolute paths works unchanged.
   local  otherwise: a process pool on this machine (cores - 1).
 
-Guardrails: --max-tasks (default 20,000) per call; a per-call allowance
-(--max-core-hours, default MA_COMPUTE_CALL_CORE_HOURS = 50) and a run-wide
-cap (MA_COMPUTE_MAX_CORE_HOURS, default 200), both in core-hours and tracked
-in `{run_dir}/models/compute_ledger.json`. A batch stops when its allowance
-is used; --timeout-s stops it at a wall-clock limit.
-
-Phase 35, failures handled by the service (no agent troubleshooting):
-memory is measured per process and concurrency lowered to fit; a process
-death (out of memory) or a lost VM reruns the affected inputs at lower
-concurrency; a model error repeating on most rows stops the batch early.
-Failed rows carry `kind`: model | infra | stopped. The CLI reuses rows of an
-earlier run of the same command (same function, code, data and params), so
-rerunning completes a stopped or partly failed batch (`--fresh` disables).
-`gate_findings(run_dir)` reports results files with rows that have no result.
-
-Phase 42 α, charging for work done: each ledgered call keeps a progress
-record (`{run_dir}/.compute_progress/`: core-seconds accounted for, chunks in
-flight with their share and start). A caller that dies without settling (an
-agent's tool timeout kills it; a defunct/zombie pid counts as dead) is
-charged that work plus a bound on its chunks still in flight, not its whole
-reservation; no readable record charges the reservation, and the ledger row
-says which. An interrupted call is charged what its stopped chunks reported.
-Rows are appended to `<out>.partial.jsonl` as they finish, so rerunning a
-killed batch keeps them. `map --detach` runs the batch in its own session
-and returns at once; `compute.py status <out>` / `wait <out> --timeout-s S`
-follow it (exit 0 finished, 1 finished with failed rows, 3 still running,
-4 died or no job).
-A recorded pid (pool process, registered chunk) is signalled only while its
-current start token equals the saved one; otherwise it is left alone and the
-call charged in full. Start tokens come from /proc, else psutil, else `ps` (run
-in UTC and the C locale). Known limit: on a machine with neither /proc nor
-psutil, tokens saved by a build before this normalisation differ from the new
-ones for the same process, so a caller of that build still running across the
-upgrade may be taken for dead. Linux VMs read /proc and are unaffected.
-
-Known limits: a process the model starts in its own session (setsid,
-daemonizing) escapes the kill on a stop. Work redone by dask after a worker
-dies is not seen directly; a worker that vanishes during a call is charged as
-busy for the whole call instead. Remote chunks the client cannot confirm
-stopped are charged the call's whole allowance. A function that raises fails only its
-own row. Files over --max-file-mb (default 100) are left out of the bundle
-and listed in the summary.
-
 Usage:
-    python3 scripts/compute.py map ... [--detach]
-    python3 scripts/compute.py status|wait <out> [--timeout-s S]
-    python3 scripts/compute.py --self-test
+    python3 scripts/compute.py map ...
+    python3 scripts/compute.py reuse-check <run_dir> [--expect-all]
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
-from concurrent.futures.process import BrokenProcessPool
 import hashlib
 import importlib.util
 import io
@@ -91,483 +28,197 @@ import json
 import os
 import sys
 import tarfile
+import threading
 import time
-import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-# Repo code a run's model may import (Phase 42 ε: toolkit/, e.g. toolkit/alloc).
-REPO_CODE_DIRS = ("scripts", "toolkit")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import compute_worker
+from compute_worker import (  # noqa: F401 — re-exported for callers & tests
+    BREAKER_MIN, CAP_STOP, INFRA, MEM_HEADROOM, MEM_USABLE, MODEL, STOPPED, TAIL,
+    _CALLS_DIR, _CHILD_EVENTS, _FP_HASH_MB, _FP_REPO_SKIP, _OBSERVED,
+    _audit, _avail_mb, _breaker, _budget_deadline, _call, _cancel_call, _chunks, _claim,
+    _digest, _err_key, _file_digest, _group_alive, _guard_registration, _had_child,
+    _jsonable, _kill_chunk_group_others, _kill_groups, _killpg, _known_core_s,
+    _local_chunk, _local_init, _map_local, _mem_slots, _no_symlink_path, _observe,
+    _observed_files, _peak_mb, _pid_alive, _pid_start, _proc_stat, _ps_start,
+    _read_inputs, _remote_task, _revoke_chunk, _rows_done, _same_process, _stop_chunk,
+    _task_seen, load_fn, recycle_every,
+)
+
+REPO_CODE_DIRS = ("scripts", "v3", "toolkit")
 DEFAULT_MAX_TASKS = 20000
+RUN_CAP_CORE_HOURS = "200"         # MA_COMPUTE_MAX_CORE_HOURS when unset: the run-wide cap
+CORES_PER_WORKER = 8               # MA_COMPUTE_CORES_PER_WORKER when unset and no worker reports its cores
 DEFAULT_MAX_FILE_MB = 100
 LEDGER_REL = os.path.join("models", "compute_ledger.json")
 
-
-# --------------------------------------------------------------------------- #
-# Loading the function (same rules locally and on workers)
-# --------------------------------------------------------------------------- #
-
-def load_fn(run_dir: str, fn_spec: str):
-    """`models/outcome_fn.py::outcome_fn` → callable. The run root and its
-    models/ dir are put on sys.path so sibling imports work."""
-    path, _, name = fn_spec.partition("::")
-    if not name:
-        raise ValueError(f"--fn must be <path.py>::<function>, got {fn_spec!r}")
-    full = path if os.path.isabs(path) else os.path.join(run_dir, path)
-    for p in (run_dir, os.path.dirname(full), os.path.join(REPO, "scripts")):
-        if p not in sys.path:
-            sys.path.insert(0, p)
-    key = "ma_compute_" + hashlib.sha1(full.encode()).hexdigest()[:12]
-    spec = importlib.util.spec_from_file_location(key, full)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[key] = mod
-    spec.loader.exec_module(mod)
-    fn = getattr(mod, name, None)
-    if not callable(fn):
-        raise ValueError(f"{fn_spec}: {name!r} is not a callable in {path}")
-    return fn
+RETIRED_EVENTS = 500       # scheduler events read for workers removed on purpose (_sched_view)
+SCALEDOWN_RETRIES = 8      # resubmissions per input after a scale-down retired its worker, before they count as losses
+INFRA_RETRIES = 3          # MA_COMPUTE_INFRA_RETRIES when unset: resubmissions per input after its chunk was lost
+INFRA_BACKOFF_S = 10.0     # MA_COMPUTE_INFRA_BACKOFF_S when unset: wait before the first resubmission, doubled after
+NO_WORKER_WAIT_S = 1800    # MA_COMPUTE_NO_WORKER_WAIT_S when unset: how long a call waits with no compute worker
+COMM_RETRIES = 5           # MA_COMPUTE_COMM_RETRIES when unset: further tries of a scheduler call whose connection dropped
+COMM_WAIT_S = 120.0        # MA_COMPUTE_COMM_WAIT_S when unset: the (doubling) waits before those tries add up to this
 
 
-def _jsonable(x):
-    try:
-        json.dumps(x)
-        return x
-    except (TypeError, ValueError):
-        if isinstance(x, dict):
-            return {str(k): _jsonable(v) for k, v in x.items()}
-        if isinstance(x, (list, tuple)):
-            return [_jsonable(v) for v in x]
-        try:
-            return float(x)
-        except (TypeError, ValueError):
-            return str(x)
+# v2 (Nigeria full run, 2026-11-02): scripts/pipeline.py's fixed 1-h limit killed an engine batch at 184 of 256
+# design points. A pipeline step that runs the run's batches gets its wall-clock limit from the run cap instead.
+STEP_WALL_MARGIN = 2.0              # workers join late, tasks do not pack perfectly, a lost VM reruns its inputs
+STEP_WALL_OWN_S = 3600.0            # the step's own work besides the batches (what the fixed limit allowed)
+STEP_WALL_CEILING_S = 24 * 3600.0
 
 
-def _call(fn, i: int, params: dict) -> dict:
-    t0 = time.time()
-    try:
-        return {"i": i, "ok": True, "result": _jsonable(fn(params)), "seconds": round(time.time() - t0, 3)}
-    except Exception as e:  # noqa: BLE001 — one failing row must not kill the batch
-        return {"i": i, "ok": False, "kind": MODEL, "error": f"{type(e).__name__}: {e}"[:500],
-                "trace": traceback.format_exc()[-1500:], "seconds": round(time.time() - t0, 3)}
-
-
-# --------------------------------------------------------------------------- #
-# Phase 35: failures the service handles itself
-# --------------------------------------------------------------------------- #
-# E7 attempt 7: a VM running 8 simulations at once ran out of memory; one dead
-# process broke the whole process pool, so every simulation queued on that VM
-# failed with it (1,544 of 1,920 rows, 2.9 h, 305 core-hours), and nothing
-# stopped the batch. Failed rows now carry a kind:
-#   model   the model raised, or its process died running that input ALONE
-#           (needs more memory than the VM has, or crashes in native code):
-#           only the model's author can fix these
-#   infra   the machine failed (a pool broken by another process, a lost VM):
-#           retried here at lower concurrency, never left to the agent
-#   stopped cap, timeout, cancel, or the repeated-error breaker
-# Memory is measured per process (peak RSS) and concurrency is lowered so the
-# measured peak fits the VM; after a broken pool the in-flight inputs are rerun
-# with half as many processes. A batch whose rows keep failing with the SAME
-# model error stops early instead of running to the end.
-MODEL, INFRA, STOPPED = "model", "infra", "stopped"
-TAIL = 2                   # attempt marker: a chunk's breaker-stopped inputs rerun without the chunk breaker
-BREAKER_MIN = 8            # same model error at least this often, and on half the finished rows
-MEM_HEADROOM = 1.2         # a process may grow 20% past the largest peak seen
-MEM_USABLE = 0.85          # share of the memory available at start that the pool may use
-
-
-def _peak_mb() -> float:
-    """Peak resident memory of this process plus its largest finished child, in MB."""
-    import resource
-    unit = 1 / 2**20 if sys.platform == "darwin" else 1 / 1024     # ru_maxrss: bytes on macOS, KiB on Linux
-    return round((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-                  + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * unit, 1)
-
-
-def _avail_mb() -> float | None:
-    """Memory available to new processes now (Linux MemAvailable; elsewhere half of RAM)."""
-    try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) / 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**20 / 2
-    except (ValueError, OSError, AttributeError):
+def step_wall_s(environ=None) -> float | None:
+    """Soft deadline for a pipeline step that runs the run's engine batches (scripts/pipeline.py warns past it and
+    kills only at its backstop, BACKSTOP_MULTIPLE x it or BACKSTOP_FLOOR_S): the time the cluster's target pool
+    (MA_COMPUTE_TARGET_WORKERS x MA_COMPUTE_PROCS_PER_WORKER or MA_COMPUTE_CORES_PER_WORKER cores) takes to use
+    the whole run cap (MA_COMPUTE_MAX_CORE_HOURS), times STEP_WALL_MARGIN, plus STEP_WALL_OWN_S, at most
+    STEP_WALL_CEILING_S. The ledger holds every call in the step to the run cap, so this limit is a backstop that
+    the cap reaches first on a busy pool. None without a cluster (none of MA_COMPUTE_SCHEDULER, MA_COMPUTE_RESOURCE,
+    MA_COMPUTE_TARGET_WORKERS): the runner's default applies. A value that is not a finite number of the right
+    kind raises ValueError (fail closed: the run must not start on a budget nobody can read)."""
+    env = os.environ if environ is None else environ
+    if not any(env.get(k) for k in ("MA_COMPUTE_SCHEDULER", "MA_COMPUTE_RESOURCE", "MA_COMPUTE_TARGET_WORKERS")):
         return None
 
-
-def _mem_slots(peak_mb, avail_mb, cap: int) -> int:
-    """Processes that fit: the measured peak (with headroom) into the usable memory, at most `cap`."""
-    if not peak_mb or not avail_mb:
-        return cap
-    return max(1, min(cap, int(MEM_USABLE * avail_mb / (peak_mb * MEM_HEADROOM))))
-
-
-def _kill_chunk_group_others() -> None:
-    """Inside a remote chunk (one process group for the chunk, its pool and
-    whatever the models started): kill every member except this process.
-    Called between pools, so only what the dead pool left behind is hit."""
-    if not os.environ.get("MA_COMPUTE_IN_CHUNK"):
-        return                                    # locally each pool process leads its own group
-    try:
-        import psutil
-    except ImportError:
-        return
-    import signal
-    me, grp = os.getpid(), os.getpgrp()
-    for proc in psutil.process_iter():
+    def num(key, default, kind):
+        raw = env.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
         try:
-            if proc.pid != me and os.getpgid(proc.pid) == grp:
-                os.kill(proc.pid, signal.SIGKILL)
-        except (psutil.Error, OSError):
-            pass
-
-
-def _err_key(row) -> str:
-    import re
-    return re.sub(r"\d+", "N", str(row.get("error") or ""))[:80]
-
-
-def _breaker(rows, min_n: int | None = None, prior_ok: int = 0) -> str | None:
-    """A stop reason when one model error repeats: at least `min_n` rows and at
-    least half of the finished rows (ok or model-failed, plus `prior_ok`
-    successes the caller saw elsewhere in the batch). Otherwise None."""
-    min_n = int(os.environ.get("MA_COMPUTE_BREAKER_MIN", BREAKER_MIN)) if min_n is None else min_n
-    if min_n <= 0:
-        return None
-    finished = [r for r in rows if r.get("ok") or r.get("kind") == MODEL]
-    counts = {}
-    for r in finished:
-        if not r.get("ok"):
-            counts[_err_key(r)] = counts.get(_err_key(r), 0) + 1
-    if not counts:
-        return None
-    key, c = max(counts.items(), key=lambda kv: kv[1])
-    if c >= min_n and 2 * c >= len(finished) + prior_ok:
-        err = next(r["error"] for r in finished if not r.get("ok") and _err_key(r) == key)
-        return f"stopped: the same model error on {c} of {len(finished) + prior_ok} finished rows: {err[:300]}"
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Local backend
-# --------------------------------------------------------------------------- #
-
-_LOCAL_FN = None
-
-
-def _local_init(run_dir: str, fn_spec: str, init_dir: str | None = None):
-    """Pool initializer. Each process records its model load time in
-    `init_dir`, so loads are charged even in processes that get no chunk; a
-    load that raises is recorded there too (`<pid>.err`), so a pool that breaks
-    at start is reported as the model's load error, not as a crash."""
-    global _LOCAL_FN
-    t0 = time.time()
-    # Own process group: whatever the model spawns (an external simulator)
-    # is killed with this process. A child that starts its own session escapes.
-    # Inside a remote chunk the whole chunk is already one group (killed as one).
-    if not os.environ.get("MA_COMPUTE_IN_CHUNK"):
-        os.setpgrp()
-    os.chdir(run_dir)
-    try:
-        _LOCAL_FN = load_fn(run_dir, fn_spec)
-    except BaseException as e:
-        if init_dir:
-            open(os.path.join(init_dir, f"{os.getpid()}.err"), "w").write(f"{type(e).__name__}: {e}"[:500])
-        raise
-    finally:
-        if init_dir:
-            open(os.path.join(init_dir, str(os.getpid())), "w").write(str(time.time() - t0))
-
-
-def _local_chunk(chunk):
-    out = []
-    for i, params in chunk:
-        row = _call(_LOCAL_FN, i, params)
-        row["peak_mb"] = _peak_mb()
-        out.append(row)
-    return out
-
-
-def _chunks(items: list, n_chunks: int) -> list:
-    size = -(-len(items) // max(1, n_chunks))
-    return [items[k:k + size] for k in range(0, len(items), size)] if items else []
-
-
-CAP_STOP = "stopped: compute cap reached"
-
-
-def _budget_deadline(deadline, allowance_s, cores):
-    """(deadline, reason): the earlier of the caller's deadline and the time
-    at which `cores` busy cores would use up the core-second allowance."""
-    if allowance_s is None:
-        return deadline, "timed out"
-    b = time.time() + allowance_s / max(1, cores)
-    return (b, CAP_STOP) if deadline is None or b < deadline else (deadline, "timed out")
-
-
-def _killpg(pgid, sig, direct=False):
-    """Signal the group; with direct=True also the process itself (a pool
-    worker stopped before _local_init has not made its group yet). Only pass
-    direct=True for a process not yet reaped: a reaped pid can be reused."""
-    for kill in (os.killpg, os.kill) if direct else (os.killpg,):
-        try:
-            kill(pgid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-
-def _kill_groups(pids, grace_s=2.0, direct=True):
-    """SIGTERM every pool process group, then SIGKILL whatever is left once
-    one shared grace period ends (a model may trap SIGTERM)."""
-    import signal
-    for pid in pids:
-        _killpg(pid, signal.SIGTERM, direct)
-    end = time.time() + grace_s
-    while time.time() < end and any(_group_alive(p, direct) for p in pids):
-        time.sleep(0.05)
-    for pid in pids:
-        _killpg(pid, signal.SIGKILL, direct)
-
-
-def _group_alive(pgid, direct=False) -> bool:
-    for probe in (os.killpg, os.kill) if direct else (os.killpg,):
-        try:
-            probe(pgid, 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            pass
-    return False
-
-
-def _map_local(run_dir, fn_spec, inputs, max_workers, deadline=None, allowance_s=None, progress=None,
-               peak_mb=None, prior_ok=0):
-    """Always a fresh spawn pool, even for one worker: the model's sibling
-    modules and its chdir never leak into the caller or across runs.
-
-    Phase 35: one input per submission, at most `cap` in flight, so the inputs
-    running when a process dies are known. A broken pool is rebuilt with half
-    as many processes and those inputs are rerun (not failed). `cap` also falls
-    to what the measured peak memory per process (or the `peak_mb` hint)
-    allows, and never rises again within the call (the allowance's wall-clock
-    stop moves with it). An input whose process dies when the pool has one
-    process is retried once; a second death fails it as a model error."""
-    import multiprocessing as mp
-    import tempfile
-    progress = {} if progress is None else progress
-    n = max(1, min(max_workers or max(1, (os.cpu_count() or 2) - 1), len(inputs) or 1))
-    progress.update(slots=n, cores_per_slot=1, core_s=0.0)
-    user_deadline = deadline
-    avail = _avail_mb()
-    peak = float(peak_mb or os.environ.get("MA_COMPUTE_PEAK_MB") or 0) or None
-    cap = _mem_slots(peak, avail, n)
-    deadline, why = _budget_deadline(user_deadline, allowance_s, cap)
-    init_dir = tempfile.TemporaryDirectory(prefix="ma_compute_init_")
-
-    def new_pool(k):
-        return cf.ProcessPoolExecutor(max_workers=k, mp_context=mp.get_context("spawn"),
-                                      initializer=_local_init, initargs=(run_dir, fn_spec, init_dir.name))
-
-    def load_error():
-        for name in os.listdir(init_dir.name):
-            if name.endswith(".err"):
-                try:
-                    return open(os.path.join(init_dir.name, name)).read()
-                except OSError:
-                    return "unreadable"
-        return None
-
-    todo = list(enumerate(inputs))
-    running, rows, stop, lost, pids, breaks, seen_peak = {}, [], None, 0, set(), 0, 0.0
-    alone = {}                                     # input -> times its process died with the pool at one process
-    toks = {}                                      # pool pid -> start token (Phase 42 α: killed if its caller dies)
-    shrink = False
-    # successes elsewhere in the batch (other dask chunks, rows reused on resume)
-    prior_ok = int(prior_ok or 0) + int(os.environ.get("MA_COMPUTE_PRIOR_OK") or 0)
-
-    def init_core_s():
-        # Model load time already spent by pool processes (added to core_s at the end).
-        t = 0.0
-        for name in os.listdir(init_dir.name):
-            if not name.endswith(".err"):
-                try:
-                    t += float(open(os.path.join(init_dir.name, name)).read())
-                except (OSError, ValueError):
-                    pass
-        return t
-
-    def rebudget():
-        # Fewer processes burn the allowance more slowly: move the cap's wall-clock stop.
-        nonlocal deadline, why
-        if allowance_s is not None:
-            busy = max(cap, len(running))     # a shrinking pool still runs its in-flight inputs
-            now = time.time()
-            used = progress["core_s"] + init_core_s() + sum(now - t for _, t in running.values())   # in flight, loads
-            deadline, why = _budget_deadline(user_deadline, max(0.0, allowance_s - used), busy)
-    ex = new_pool(cap)
-    try:
-        while todo or running:
-            broke = False
-            if shrink and not running:            # idle processes keep their memory: rebuild at the new size
-                ex.shutdown(wait=True)
-                _kill_groups(pids, grace_s=0, direct=False)
-                ex, shrink = new_pool(cap), False
-                rebudget()
-            now = time.time()
-            k = 0 if shrink else max(0, min(len(todo), cap - len(running)))
-
-            def note(complete):
-                for pid in set((getattr(ex, "_processes", None) or {}).keys()) - set(toks):
-                    toks[pid] = _pid_start(pid)
-                _note(progress, [{"n": 1, "started": t, "cores": 1} for _, t in running.values()]
-                      + ([] if complete else [{"n": 1, "started": now, "cores": 1}] * k),
-                      extra_core_s=init_core_s() + progress.get("unreturned_s", 0.0), pids=[[p_, t_] for p_, t_ in toks.items()],
-                      pids_complete=complete)
-            # Recorded before submitting, so a caller killed right after is charged for these
-            # too; the pool may start processes for them, so their pids are not yet known.
-            note(k == 0)
-            try:
-                while todo and len(running) < cap and not shrink:
-                    f = ex.submit(_local_chunk, [todo[0]])
-                    running[f] = (todo.pop(0), time.time())
-            except BrokenProcessPool:             # a process died between a result and the next submission
-                broke = True
-            if k:
-                note(True)
-            pids |= set((getattr(ex, "_processes", None) or {}).keys())
-            crashed = []
-            if not broke:
-                left = None if deadline is None else max(0.0, deadline - time.time())
-                done, _ = cf.wait(set(running), timeout=left, return_when=cf.FIRST_COMPLETED)
-                if not done:
-                    stop = why
-                    break
-                for f in done:
-                    # Stays in `running` until charged: an interrupt (or a BaseException
-                    # from the result) leaves it to the in-flight charge in `finally`.
-                    item, t_sub = running[f]
-                    try:
-                        got = f.result()
-                    except BrokenProcessPool:
-                        running.pop(f)
-                        crashed.append((item, t_sub))
-                        broke = True
-                        continue
-                    except Exception as e:  # noqa: BLE001 — e.g. an unpicklable result fails only its row
-                        running.pop(f)
-                        lost += 1
-                        if progress.get("_file"):      # its time, in case this call never returns normally
-                            progress["unreturned_s"] = progress.get("unreturned_s", 0.0) + time.time() - t_sub
-                        rows.append({"i": item[0], "ok": False, "kind": INFRA,
-                                     "error": f"chunk failed: {type(e).__name__}: {e}"[:500]})
-                        continue
-                    rows += got
-                    progress["core_s"] += _known_core_s(got)
-                    running.pop(f)
-                    _rows_done(progress, got)
-                    seen_peak = max([seen_peak] + [r.get("peak_mb") or 0 for r in got])
-            if broke:
-                # Every input still in flight dies with the pool: collect them all.
-                cf.wait(set(running), timeout=30)
-                for f, (item, t_sub) in list(running.items()):
-                    try:
-                        got = f.result(timeout=0)
-                        rows += got
-                        progress["core_s"] += _known_core_s(got)
-                        _rows_done(progress, got)
-                    except Exception:  # noqa: BLE001 — broken with the pool
-                        crashed.append((item, t_sub))
-                running.clear()
-                breaks += 1
-                now = time.time()
-                live = set((getattr(ex, "_processes", None) or {}).keys())
-                # Their partial work is charged in full, not lost. It may overlap load time
-                # also counted from init_dir: the ledger may overcharge, never undercharge.
-                progress["core_s"] += sum(now - t for _, t in crashed)
-                pids |= live
-                _kill_groups(live, grace_s=0.5)
-                ex.shutdown(wait=True, cancel_futures=True)
-                _kill_groups(pids, grace_s=0, direct=False)
-                _kill_chunk_group_others()        # what the dead pool's models started (inside a remote chunk)
-                err = load_error()
-                if err:
-                    stop = f"stopped: the model failed to load: {err}"
-                    rows += [{"i": it[0], "ok": False, "kind": MODEL, "error": f"the model failed to load: {err}"[:500]}
-                             for it, _ in crashed]
-                    break
-                crashed.sort(key=lambda c: c[0][0])
-                if cap == 1 and len(crashed) == 1:
-                    i = crashed[0][0][0]
-                    alone[i] = alone.get(i, 0) + 1
-                    if alone[i] >= 2:
-                        rows.append({"i": i, "ok": False, "kind": MODEL,
-                                     "error": ("the process died twice running this input alone (out of memory or a "
-                                               f"crash in native code); about {avail or 0:.0f} MB was available to the "
-                                               f"pool, the largest process peak seen was {seen_peak:.0f} MB")})
-                    else:
-                        todo.insert(0, crashed[0][0])     # once could be the machine: one retry, still alone
-                else:
-                    todo = [it for it, _ in crashed] + todo
-                    cap = max(1, cap // 2)
-                rebudget()
-                ex, shrink = new_pool(cap), False
-            if seen_peak and _mem_slots(seen_peak, avail, n) < cap:
-                cap = _mem_slots(seen_peak, avail, n)
-                shrink = True                     # drain, then rebuild the pool at `cap` processes
-                rebudget()
-            if todo or running:
-                reason = _breaker(rows, prior_ok=prior_ok)
-                if reason:
-                    stop = reason
-                    break
-            if (todo or running) and allowance_s is not None and progress["core_s"] + init_core_s() >= allowance_s:
-                stop = CAP_STOP
-                break
-    finally:
-        live = set((getattr(ex, "_processes", None) or {}).keys())   # not yet reaped
-        pids |= live
-        # Phase 42 α: if this call is being interrupted, what it used is known:
-        # rows finished, model loads, and the inputs in flight (killed now).
-        in_flight = list(running.values())
-        if running:
-            _kill_groups(live)
-            _kill_groups(pids - live, grace_s=0, direct=False)
-        ex.shutdown(wait=True, cancel_futures=True)
-        _kill_groups(pids, grace_s=0, direct=False)   # leftovers the model spawned (pool already reaped)
-        t_end = time.time()                           # after the stop: its grace period counts
-        extra = sum(t_end - t for _, t in in_flight) + init_core_s() + progress.get("unreturned_s", 0.0)
-        progress.update(settled=True, settled_extra_s=extra)
-    # Model load time of every pool process (a process still loading when it
-    # was killed is covered by the unfinished-chunk estimate).
-    for name in os.listdir(init_dir.name):
-        if name.endswith(".err"):
-            continue
-        try:
-            progress["core_s"] += float(open(os.path.join(init_dir.name, name)).read())
-        except (OSError, ValueError):
-            pass
-    init_dir.cleanup()
-    return rows, {"backend": "local", "workers": n, "slots": n, "cores_per_slot": 1, "core_s": progress["core_s"],
-                  "stopped": stop, "unknown_chunks": lost + len(running), "breaks": breaks, "procs_final": cap,
-                  "peak_mb": round(seen_peak, 1) or None}
+            v = kind(str(raw).strip())
+        except ValueError:
+            raise ValueError(f"{key}={raw!r} is not {'an integer' if kind is int else 'a number'}") from None
+        if v != v or v in (float("inf"), float("-inf")) or v < 0:
+            raise ValueError(f"{key}={raw!r} must be a finite number >= 0")
+        return v
+    cap_h = num("MA_COMPUTE_MAX_CORE_HOURS", float(RUN_CAP_CORE_HOURS), float)
+    workers = max(1, num("MA_COMPUTE_TARGET_WORKERS", 1, int))      # 0 or unset: no target, count one
+    cores = num("MA_COMPUTE_PROCS_PER_WORKER", None, int)
+    if cores is None:
+        cores = num("MA_COMPUTE_CORES_PER_WORKER", CORES_PER_WORKER, int)
+    if cores < 1:
+        raise ValueError(f"cores per worker must be >= 1, got {cores}")
+    return min(STEP_WALL_CEILING_S, STEP_WALL_MARGIN * cap_h * 3600 / (workers * cores) + STEP_WALL_OWN_S)
 
 
 # --------------------------------------------------------------------------- #
 # Dask backend
 # --------------------------------------------------------------------------- #
 
+def _built_engine_prod_files(run_dir: str, *, confined: bool = False) -> list[str]:
+    """Production subset of `engine_build/` shipped to Coiled workers and fingerprinted (docs/design/
+    agent-built-engines.md §5.1, BE34): `admission.json`, `admission_sheet.md`, `signoff.json`, `request.json`,
+    the signed snapshot (`snapshots/<sha>.json` + `snapshots/<sha>/*`), and `bench/*`. Never includes `.hidden/`,
+    `reference/`, `try/`, `hidden_reveal.json`, or working copies under `models/ext/engine_*`.
+    Refuses symlinked parent directories and reads metadata through no-follow fds (`lib.safe_io`)."""
+    from lib import safe_io as SIO
+
+    eb = os.path.join(run_dir, "engine_build")
+    if os.path.islink(eb):
+        if confined:
+            raise ValueError("engine_build/ is a link: not fingerprinted (confined)")
+        return []
+    if not os.path.isdir(eb):
+        return []
+
+    def _reject_or_skip(rel_p: str) -> None:
+        if confined:
+            raise ValueError(f"{rel_p} is a link: not fingerprinted (confined)")
+
+    out: list[str] = []
+    for name in ("admission.json", "admission_sheet.md", "signoff.json", "request.json"):
+        p = os.path.join(eb, name)
+        if os.path.islink(p):
+            _reject_or_skip(f"engine_build/{name}")
+            continue
+        if os.path.isfile(p):
+            out.append(p)
+    # Identify the signed snapshot sha256 via no-follow reads (from signoff.json, else admission.json)
+    snap_sha = None
+    for cand in ("signoff.json", "admission.json"):
+        try:
+            raw, _ = SIO.read_nofollow(run_dir, f"engine_build/{cand}")
+        except SIO.LinkRefused:
+            _reject_or_skip(f"engine_build/{cand}")
+            continue
+        except (FileNotFoundError, OSError):
+            continue
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        s = doc.get("snapshot_sha256") if isinstance(doc, dict) else None
+        if isinstance(s, str) and len(s) == 64 and all(c in "0123456789abcdef" for c in s):
+            snap_sha = s
+            break
+    if snap_sha:
+        snaps = os.path.join(eb, "snapshots")
+        if os.path.islink(snaps):
+            _reject_or_skip("engine_build/snapshots")
+        elif os.path.isdir(snaps):
+            man = os.path.join(snaps, f"{snap_sha}.json")
+            if os.path.islink(man):
+                _reject_or_skip(f"engine_build/snapshots/{snap_sha}.json")
+            elif os.path.isfile(man):
+                out.append(man)
+            sdir = os.path.join(snaps, snap_sha)
+            if os.path.islink(sdir):
+                _reject_or_skip(f"engine_build/snapshots/{snap_sha}")
+            elif os.path.isdir(sdir):
+                for fn in sorted(os.listdir(sdir)):
+                    fp = os.path.join(sdir, fn)
+                    if os.path.islink(fp):
+                        _reject_or_skip(f"engine_build/snapshots/{snap_sha}/{fn}")
+                    elif os.path.isfile(fp):
+                        out.append(fp)
+    bench = os.path.join(eb, "bench")
+    if os.path.islink(bench):
+        _reject_or_skip("engine_build/bench")
+    elif os.path.isdir(bench):
+        for fn in sorted(os.listdir(bench)):
+            fp = os.path.join(bench, fn)
+            if os.path.islink(fp):
+                _reject_or_skip(f"engine_build/bench/{fn}")
+            elif os.path.isfile(fp):
+                out.append(fp)
+    return sorted(set(out))
+
+
+def _built_engine_bundle_extras(run_dir: str) -> list[str]:
+    """Top-level run files that `BuiltEngine.__init__` verifies on a fresh Coiled worker
+    (`run_state.json`, `decision_spec.yaml`, and spec sign-off record). Shipped in `make_bundle`
+    when `engine_build/` production files exist; never hashed into `_run_files_digest` so RS1 holds."""
+    out: list[str] = []
+    for name in ("run_state.json", "decision_spec.yaml", "engine_choice.json",
+                 "decision_spec.signoff.json"):
+        p = os.path.join(run_dir, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            out.append(p)
+    return out
+
+
 def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple[bytes, dict]:
-    """tar.gz of the run's models/ and data/ and the repo's scripts/ and toolkit/, with
-    ABSOLUTE member paths so workers recreate the same layout."""
+    """tar.gz of the run's models/ and data/, the repo's scripts/ and toolkit/, and the declared data set
+    (FP_DATA_SET: repo data/ excluding eval dirs, and non-Python files of toolkit/), with
+    ABSOLUTE member paths so workers recreate the same layout. The data set is exactly the files the reuse key's
+    data_set part hashes (_data_set_files), shipped whatever their size: a worker that reads one computes with
+    the launcher's copy, the one the key names (BD1-BD4). Logs and the records this module keeps beside a batch
+    are left out (`_bundle_skips`; a long run's logs and partial rows were shipped to every VM), except a file of
+    the data set, which always ships (CD6c)."""
     run_dir = os.path.realpath(run_dir)
-    skipped, n = [], 0
+    skipped, n, n_out = [], 0, 0
+    data_set = {os.path.join(REPO, r) for r in _data_set_files(FP_DATA_SET, skip=run_dir)}
+    added, unreadable = set(), []
     buf = io.BytesIO()
     # dereference: symlinked inputs are stored as files (workers extract with
     # the "data" filter, which rejects absolute links).
     with tarfile.open(fileobj=buf, mode="w:gz", dereference=True) as t:
-        for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "data"),
+        for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"),
+                 os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"),
                  *(os.path.join(REPO, x) for x in REPO_CODE_DIRS)):
             # Follow symlinked dirs; stop only at a loop (a dir that is its own
             # ancestor). Two names for one dir are both bundled: models use either.
@@ -578,311 +229,73 @@ def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple
                 if real in anc:
                     dirs[:] = []
                     continue
-                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "_truth")]
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git") and not d.startswith("_truth")
+                           and not (root == os.path.join(run_dir, "data")
+                                    and os.path.realpath(dp) == os.path.realpath(os.path.join(run_dir, "data"))
+                                    and d == "derive")
+                           and not (root == os.path.join(run_dir, "models")
+                                    and os.path.realpath(dp) == os.path.realpath(os.path.join(run_dir, "models", "ext"))
+                                    and d.startswith("engine_"))]
                 for d in dirs:
                     ancestors[os.path.join(dp, d)] = anc | {real}
+                names, in_data = set(files), root in (os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"))
+                is_model_root = dp in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"))
                 for fn in files:
                     p = os.path.join(dp, fn)
+                    if p not in data_set and _bundle_skips(fn, names, in_data, is_model_root):
+                        n_out += 1
+                        continue
                     try:
                         size = os.path.getsize(p)
                     except OSError:
                         continue
-                    if size > max_file_mb * 2**20:
+                    if size > max_file_mb * 2**20 and p not in data_set:
                         skipped.append((os.path.relpath(p, run_dir), round(size / 2**20, 1)))
                         continue
+                    if p in added:
+                        continue
                     t.add(p, arcname=p.lstrip("/"))
+                    added.add(p)
                     n += 1
+        be_prod = _built_engine_prod_files(run_dir)
+        for p in be_prod + (_built_engine_bundle_extras(run_dir) if be_prod else []):
+            if p in added:
+                continue
+            try:
+                t.add(p, arcname=p.lstrip("/"))
+            except OSError:
+                continue
+            added.add(p)
+            n += 1
+        for m in FP_DEP_MANIFESTS:
+            p = os.path.join(REPO, m)
+            if p in added or not os.path.isfile(p):
+                continue
+            try:
+                t.add(p, arcname=p.lstrip("/"))
+            except OSError:
+                continue
+            added.add(p)
+            n += 1
+        for p in sorted(data_set - added):     # repo data/ (toolkit/ is above)
+            try:
+                t.add(p, arcname=p.lstrip("/"))
+            except OSError:                    # a dangling link: the key hashes it as unreadable; no worker has it
+                unreadable.append(os.path.relpath(p, REPO))
+                continue
+            added.add(p)
+            n += 1
     data = buf.getvalue()
     return data, {"files": n, "bundle_mb": round(len(data) / 2**20, 1), "skipped_large": skipped,
+                  "skipped_outputs": n_out,
+                  "data_set_files": len(data_set & added), "data_set_unreadable": unreadable,
                   "sha256": hashlib.sha256(data).hexdigest()}
 
 
-_CALLS_DIR = "ma_compute_calls"     # under the temp dir: running-chunk pids and cancel marks per call
-
-
-def _no_symlink_path(path: str) -> bool:
-    """True if no existing component of `path` is a symlink (so writing or
-    deleting there cannot be redirected into another directory)."""
-    p = os.path.normpath(path)
-    while p not in ("/", ""):
-        if os.path.islink(p):
-            return False
-        p = os.path.dirname(p)
-    return True
-
-
-def _remote_task(bundle: bytes, sha: str, run_dir: str, fn_spec: str, chunk: list,
-                 deadline: float | None = None, procs: int | None = None,
-                 chunk_allowance_s: float | None = None, call_id: str | None = None, repo: str | None = None,
-                 peak_mb: float | None = None, prior_ok: int = 0, chunk_breaker: bool = True,
-                 token: str | None = None):
-    """Runs on a dask worker. Under a machine-wide lock: make sure the files on
-    disk are exactly THIS bundle (another call's bundle may have replaced them:
-    its extra files are removed and no stale bytecode survives), then evaluate
-    the chunk. The live run directory (has metadata.json) is never touched:
-    there the model runs against the run's own files, and no path through a
-    symlink is written or deleted. The chunk stops at `deadline` (wall clock)
-    or once it has used `chunk_allowance_s` core-seconds, counted from when it
-    starts running, not while it queues. Returns the rows and the core-seconds
-    used, including work in crashed processes.
-
-    Phase 45 δ: `token` names this submission. Under the lock, the chunk
-    claims it (an O_EXCL file) before any work; if `_revoke_chunk` claimed it
-    first, the chunk returns at once with no work done ("revoked")."""
-    import fcntl, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, time  # noqa: E401 — pickled by value
-    try:
-        from distributed import get_worker
-        waddr = get_worker().address
-    except Exception:  # noqa: BLE001 — also called outside a worker (self-test)
-        waddr = None
-    # One machine-wide lock: one chunk at a time per VM (each chunk already uses
-    # its cores), and no bundle is replaced while a chunk is reading it.
-    lock = os.path.join(tempfile.gettempdir(), "ma_compute.lock")
-    procs = procs or int(os.environ.get("MA_COMPUTE_PROCS_PER_WORKER") or os.cpu_count() or 1)
-    calls = os.path.join(tempfile.gettempdir(), _CALLS_DIR, call_id or "none")
-    os.makedirs(calls, exist_ok=True)
-
-    def rows_with(msg, kind="stopped"):
-        return [{"i": i, "ok": False, "kind": kind, "error": msg[:500], "worker": waddr} for i, _ in chunk]
-
-    with open(lock, "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        t0 = time.time()
-
-        def failed(msg, kind="stopped"):
-            return {"rows": rows_with(msg, kind), "core_s": round((time.time() - t0) * procs, 3)}
-        if os.path.exists(os.path.join(calls, "cancel")):
-            return {"rows": rows_with("cancelled"), "core_s": 0.0}
-        if token:
-            won, owner = _claim(calls, token, "start")
-            if not won and owner == "revoke":
-                return {"rows": rows_with("revoked: moved to another worker"), "core_s": 0.0, "revoked": True}
-            if not won:
-                # An earlier attempt of this submission claimed its start (dask
-                # replayed the task after a worker restart): that work is unknown,
-                # so the caller treats the chunk as lost (charged, resubmitted once).
-                return {"rows": rows_with("an earlier attempt of this chunk started; its work is unconfirmed",
-                                          "infra"), "core_s": 0.0, "unconfirmed": True}
-        live = os.path.exists(os.path.join(run_dir, "metadata.json"))
-        if not live:
-            tf = tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz")
-            members = [m.name for m in tf.getmembers() if m.isfile()]
-            dirs = {os.path.dirname("/" + m) for m in members} | {run_dir}
-            if not all(_no_symlink_path(d) for d in dirs):
-                return failed("refusing to stage the bundle: a target directory is a symlink", "model")
-            if any(os.path.exists(os.path.join(d, "metadata.json")) for d in dirs if d.startswith(run_dir)):
-                return failed("refusing to stage the bundle over a live run directory", "model")
-            current = os.path.join(run_dir, ".ma_compute_bundle")
-            try:
-                prev = json.load(open(current))
-            except (OSError, ValueError):
-                prev = {}
-            if prev.get("sha") != sha:
-                for old in set(prev.get("members") or []) - set(members):
-                    path = "/" + old
-                    if _no_symlink_path(os.path.dirname(path)) and not os.path.islink(path):
-                        try:
-                            os.unlink(path)
-                        except OSError:
-                            pass
-                for d in dirs:
-                    pyc = os.path.join(d, "__pycache__")
-                    if not os.path.islink(pyc):
-                        shutil.rmtree(pyc, ignore_errors=True)
-                for m in members:
-                    if os.path.islink("/" + m):      # extraction would write through it
-                        os.unlink("/" + m)
-                tf.extractall("/", filter="data")
-                os.makedirs(run_dir, exist_ok=True)
-                json.dump({"sha": sha, "members": members}, open(current, "w"))
-        # dask workers are daemonic (no multiprocessing children), so the chunk
-        # runs in a subprocess using this module's local backend across the VM's
-        # cores. MA_COMPUTE_PROCS_PER_WORKER caps processes for memory-heavy models.
-        with tempfile.TemporaryDirectory() as td:
-            inp, out = os.path.join(td, "in.json"), os.path.join(td, "out.jsonl")
-            json.dump([p for _, p in chunk], open(inp, "w"))
-            # The caller's repo (the bundle unpacks its scripts/ there); this
-            # module's own location on a worker is wherever dask uploaded it.
-            script = os.path.join(repo or REPO, "scripts", "compute.py")
-            # Model code gets no credentials the worker may hold (cloud, model
-            # APIs, the cluster's TLS files): same rule as agents/enforcement.py.
-            env = {k: v for k, v in os.environ.items()
-                   if not k.startswith(("MA_COMPUTE_SCHEDULER", "MA_COMPUTE_TLS", "AZ_", "AZURE_", "AWS_", "GOOGLE_",
-                                        "GCP_", "OPENAI_", "ANTHROPIC_", "CLAUDE", "COILED_", "DASK_"))}
-            env["PYTHONDONTWRITEBYTECODE"] = "1"     # bytecode never outlives its bundle
-            env["MA_COMPUTE_IN_CHUNK"] = "1"
-            if peak_mb:
-                env["MA_COMPUTE_PEAK_MB"] = str(peak_mb)    # Phase 35: start at a concurrency that fits
-            env["MA_COMPUTE_PRIOR_OK"] = str(int(prior_ok or 0))   # the chunk's breaker sees the batch's successes
-            if not chunk_breaker:
-                env["MA_COMPUTE_BREAKER_MIN"] = "0"     # a rerun tail: only the batch-wide breaker applies
-            cancel_mark = os.path.join(calls, "cancel")
-            cmd = [sys.executable, script, "map", run_dir, "--fn", fn_spec, "--inputs", inp,
-                   "--out", out, "--backend", "local", "--max-workers", str(procs), "--no-ledger",
-                   "--max-tasks", str(max(1, len(chunk)))]   # the caller already enforced its limit
-            if chunk_allowance_s is not None:
-                cmd += ["--max-core-hours", f"{chunk_allowance_s / 3600:.6f}"]
-            left = None
-            if deadline is not None:
-                left = deadline - time.time()
-                if left <= 0:
-                    return {"rows": rows_with("timed out"), "core_s": 0.0}
-                cmd += ["--timeout-s", f"{left:.1f}"]
-            hard = None if left is None else left + 60
-            if chunk_allowance_s is not None:
-                b = chunk_allowance_s + 60     # backstop only: memory may leave a single process running
-                hard = b if hard is None else min(hard, b)
-            # Own session: on a hard stop or a cancel the chunk is signalled as a
-            # group; its SIGTERM handler kills its pool's groups.
-            # Output to a file, not a pipe: a stray grandchild holding the pipe
-            # open must not keep this wait from returning.
-            errf = open(os.path.join(td, "chunk.err"), "w+")
-            # The chunk does no work until it is registered (MA_COMPUTE_GATE) and
-            # then re-checks the cancel mark itself, so once _cancel_call returns
-            # no chunk of that call can start working.
-            env["MA_COMPUTE_GATE"] = os.path.join(calls, "{pid}")
-            env["MA_COMPUTE_CANCEL"] = cancel_mark
-            proc = subprocess.Popen(cmd, cwd=run_dir, env=env, stdout=subprocess.DEVNULL, stderr=errf,
-                                    start_new_session=True)
-            pidf = os.path.join(calls, str(proc.pid))
-            # pid and start token: _cancel_call signals it only while both still match
-            open(pidf + ".tmp", "w").write(f"{proc.pid} {_pid_start(proc.pid) or ''}")
-            os.replace(pidf + ".tmp", pidf)
-            # _cancel_call writes its mark, then scans pids; this side writes its
-            # pid, then checks the mark: one of the two always sees the other.
-            if os.path.exists(os.path.join(calls, "cancel")):
-                _stop_chunk(proc.pid, grace_s=0)
-            try:
-                proc.wait(timeout=hard)
-            except subprocess.TimeoutExpired:
-                _stop_chunk(proc.pid)
-                proc.wait()
-                return failed("timed out (chunk subprocess killed)")
-            finally:
-                _killpg(proc.pid, signal.SIGKILL)   # anything left in the chunk's group
-                try:
-                    os.unlink(pidf)
-                except OSError:
-                    pass
-            errf.seek(0)
-            err = errf.read()
-            if not os.path.exists(out):
-                if os.path.exists(cancel_mark):
-                    return failed("cancelled")
-                return failed(f"chunk subprocess failed (rc {proc.returncode}): {(err or '')[-800:]}", "infra")
-            rows = [json.loads(l) for l in open(out) if l.strip()]
-            csum = None
-            try:
-                csum = json.load(open(out + ".summary.json"))
-                core_s = float(csum["task_core_s"])
-            except (OSError, ValueError, KeyError, TypeError):
-                core_s = (time.time() - t0) * procs    # no summary: charge the chunk as fully busy
-    return {"rows": [{**row, "i": chunk[k][0], "worker": waddr} for k, row in enumerate(rows)], "core_s": core_s,
-            "summary": csum if isinstance(csum, dict) else None, "stderr_tail": (err or "")[-300:]}
-
-
-def _claim(calls: str, token: str, who: str) -> tuple[bool, str]:
-    """Claim a submission's start for `who` ("start" or "revoke"). Returns
-    (won, owner): owner is whoever holds the claim, as recorded in the claim
-    file. The file is written whole and then hard-linked into place, so the
-    link succeeds for exactly one side and a reader never sees it half written."""
-    import os, time  # noqa: E401 — pickled by value
-    os.makedirs(calls, exist_ok=True)
-    path = os.path.join(calls, f"claim-{token}")
-    tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    with open(tmp, "w") as fh:
-        fh.write(who)
-    try:
-        os.link(tmp, path)
-        return True, who
-    except FileExistsError:
-        with open(path) as fh:
-            return False, fh.read()
-    finally:
-        os.unlink(tmp)
-
-
-def _revoke_chunk(call_id: str, token: str) -> bool:
-    """Runs on a worker (Phase 45 δ): claim a chunk's start so that it never
-    starts. True: revoked, it does no work (asked again after a lost reply,
-    the answer is the same). False: the chunk claimed its start first and is
-    left alone. The claim is a file on the worker's disk; exactly one side wins."""
-    import os, tempfile  # noqa: E401 — pickled by value
-    calls = os.path.join(tempfile.gettempdir(), _CALLS_DIR, call_id)
-    won, owner = _claim(calls, token, "revoke")
-    return won or owner == "revoke"
-
-
-def _same_process(pid: int, token: str | None) -> bool:
-    """Is `pid` still the process recorded with start `token`? Only when its
-    current token is read and equal; unknown on either side is not."""
-    cur = _pid_start(pid)
-    return bool(token and cur and cur == token)
-
-
-def _stop_chunk(pid: int, grace_s: float = 5.0, token: str | None = None) -> bool:
-    """SIGTERM a chunk subprocess's group (its handler kills its pool), then
-    SIGKILL the group after the grace period. Returns whether it is stopped.
-
-    `token`: a pid read from a registration (not our own unreaped child) is
-    signalled only while its current start token still equals this one,
-    checked before EVERY signal; once it no longer verifies, nothing more is
-    sent and a group still alive counts as not stopped (unconfirmed)."""
-    import signal
-    if token is not None and not _same_process(pid, token):
-        return not (_pid_alive(pid) or _group_alive(pid))
-    _killpg(pid, signal.SIGTERM)       # group only: the chunk is its session leader
-    end = time.time() + grace_s
-    while time.time() < end and _group_alive(pid):
-        time.sleep(0.1)
-    if not _group_alive(pid):
-        return True
-    if token is not None and not _same_process(pid, token):
-        return False                   # identity lost during the grace period: not signalled again
-    _killpg(pid, signal.SIGKILL)
-    end = time.time() + 5
-    while time.time() < end and _group_alive(pid):   # SIGKILL is not instant; confirm
-        time.sleep(0.05)
-    return not _group_alive(pid)
-
-
-def _cancel_call(call_id: str) -> int:
-    """On a worker (client.run): stop this call's running chunks and keep its
-    queued ones from starting. Returns how many chunks were stopped, or -1 if
-    a registered chunk that may still run could not be identified (its start
-    token unknown or unreadable): it is not signalled, and the caller treats
-    the stop as unconfirmed."""
-    import tempfile
-    calls = os.path.join(tempfile.gettempdir(), _CALLS_DIR, call_id)
-    os.makedirs(calls, exist_ok=True)
-    open(os.path.join(calls, "cancel"), "w").write(str(time.time()))
-    n, unverified = 0, False
-    for name in os.listdir(calls):
-        if name.isdigit():
-            pid = int(name)
-            try:
-                _, _, tok = open(os.path.join(calls, name)).read().partition(" ")
-            except FileNotFoundError:
-                continue                          # unregistered as we looked: the chunk has ended
-            except OSError:
-                unverified = True                 # cannot read who it is: not signalled
-                continue
-            tok, cur = tok.strip(), _pid_start(pid)
-            if tok and cur and cur == tok:
-                if not _stop_chunk(pid, token=tok):
-                    unverified = True
-                n += 1
-            elif tok and cur and cur.split(":")[0] == tok.split(":")[0]:
-                continue                          # read the same way, different: pid reused, ours ended
-            elif _pid_alive(pid) or _group_alive(pid):
-                unverified = True                 # no token, unreadable, or read another way
-    return -1 if unverified else n
-
-
 try:
-    from distributed.diagnostics.plugin import WorkerPlugin as _WorkerPlugin
+    from distributed.diagnostics.plugin import SchedulerPlugin as _SchedulerPlugin, WorkerPlugin as _WorkerPlugin
 except ImportError:          # local backend only
-    _WorkerPlugin = object
+    _SchedulerPlugin = _WorkerPlugin = object
 
 
 class ComputeTagPlugin(_WorkerPlugin):
@@ -903,6 +316,26 @@ class ComputeTagPlugin(_WorkerPlugin):
         return None
 
 
+class BusyWorkerGuard(_SchedulerPlugin):
+    """2026-11-02 (Nigeria v2 full run F3): the autoscaler never retires a
+    worker that is running a task. Adaptive scaling (dask's, and Coiled's on
+    top of it) asks `Scheduler.workers_to_close(target=n)`; given a target, it
+    takes idle workers first and then busy ones, and `retire_workers` does not
+    wait for a running task. A pinned chunk there can run nowhere else, so its
+    work was lost (F3: 2 chunks, then their 2 resubmissions). Every caller of
+    workers_to_close filters its candidates through `valid_workers_downscaling`,
+    so this holds whichever process runs adapt (the keeper, client-side). It
+    also keeps the run VM's worker (busy with the run) from being chosen.
+    Registered by the launcher (`register_compute_tags`) and by every dask
+    call (idempotent: a cluster started before this gets it on its next batch)."""
+
+    name = "ma-compute-busy-guard"
+    idempotent = True
+
+    def valid_workers_downscaling(self, scheduler, workers):
+        return [ws for ws in workers if not ws.processing]
+
+
 # Launcher settings for an autoscaling pool (Coiled check, Phase 30). Coiled's
 # adapt adds VMs only when queued work exceeds `target_duration` (default 3 min),
 # and dask counts each worker thread as a parallel slot although a compute VM
@@ -920,7 +353,34 @@ WORKER_VM_TYPES = ["Standard_E8s_v5", "Standard_E8as_v5", "Standard_E8ds_v5"]
 # Phase 42 β: an idle VM is retired after interval x wait_count = 10 min (dask's default is
 # 5 s x 24 = 2 min), so consecutive batches reuse VMs; attempt 8 created 734 VMs in 18 h.
 # cloud/run_cluster.py derives these from RunConfig.scale_down_after / adapt_interval.
+# Whatever the target, a worker running a chunk is never the one retired (BusyWorkerGuard).
 ADAPT_OPTIONS = {"target_duration": "20s", "interval": "15s", "wait_count": 40}
+
+
+def _upload_compute(c) -> None:
+    """Ship compute_worker.py then compute.py to remote nodes without reloading an in-process scheduler."""
+    import uuid
+    cw_path = os.path.abspath(compute_worker.__file__)
+    c_path = os.path.abspath(__file__)
+    has_sched = False
+    if hasattr(c, "run_on_scheduler"):
+        try:
+            has_sched = bool(c.run_on_scheduler(
+                lambda: "compute" in sys.modules and "compute_worker" in sys.modules
+            ))
+        except Exception:  # noqa: BLE001
+            has_sched = False
+    if not has_sched:
+        c.upload_file(cw_path)
+        c.upload_file(c_path)
+        return
+    try:
+        from distributed.diagnostics.plugin import UploadFile
+        c.register_plugin(UploadFile(cw_path, load=True), name=f"{cw_path}{uuid.uuid4()}")
+        c.register_plugin(UploadFile(c_path, load=True), name=f"{c_path}{uuid.uuid4()}")
+    except Exception:  # noqa: BLE001
+        c.upload_file(cw_path)
+        c.upload_file(c_path)
 
 
 def register_compute_tags(client, exclude: list[str] | tuple = (), resource: str = "compute") -> None:
@@ -928,8 +388,9 @@ def register_compute_tags(client, exclude: list[str] | tuple = (), resource: str
     (as a worker plugin, so workers that join later get it too): the plugin is
     pickled by reference to `compute`, which cluster workers cannot otherwise
     import (Coiled check, Phase 30; same class of bug as PR #20)."""
-    client.upload_file(os.path.abspath(__file__))
+    _upload_compute(client)
     client.register_plugin(ComputeTagPlugin(resource, exclude=list(exclude)), name=ComputeTagPlugin.name)
+    client.register_plugin(BusyWorkerGuard(), name=BusyWorkerGuard.name)
 
 
 def export_worker_env(tls_dir: str, worker=None) -> dict:
@@ -1037,12 +498,69 @@ def _demand_marker():
 def _sched_view(res=None, key=None, dask_scheduler=None) -> dict:
     """Runs on the scheduler (Phase 45 δ): {"workers": {address: [carries the
     resource tag, tasks processing there, accepting work]}, "held": whether
-    some worker still holds `key` (the scattered bundle)}."""
+    some worker still holds `key` (the scattered bundle), "retired": the
+    recently removed workers whose removal the scheduler records as expected
+    (a scale-down or retire, not a crash)}."""
     ts = dask_scheduler.tasks.get(key) if key is not None else None
+    retired = set()
+    try:
+        for _t, e in tuple(dask_scheduler.get_events("all"))[-RETIRED_EVENTS:]:
+            if isinstance(e, dict) and e.get("action") == "remove-worker" and e.get("worker"):
+                (retired.add if e.get("expected") else retired.discard)(e["worker"])
+    except Exception:  # noqa: BLE001 — unknown: every departure counts as a loss
+        retired = set()
     return {"workers": {a: [res is None or res in (ws.resources or {}), len(ws.processing),
                             getattr(ws.status, "name", str(ws.status)) == "running"]
                         for a, ws in dask_scheduler.workers.items()},
-            "held": bool(ts is not None and ts.who_has)}
+            "held": bool(ts is not None and ts.who_has), "retired": sorted(retired)}
+
+
+def _say(msg: str) -> None:
+    """A notice on stderr that can never end the call (a closed pipe under it is ignored)."""
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _comm_retry(call, what: str, progress: dict | None = None, deadline: float | None = None):
+    """`call()`, tried again when the scheduler connection drops under it (an OSError; distributed's
+    CommClosedError is one): up to MA_COMPUTE_COMM_RETRIES more times, after doubling waits that add up to
+    MA_COMPUTE_COMM_WAIT_S, while the dask client reconnects by itself. After that the error is raised, as it
+    was at once before. A TimeoutError is the caller's own time limit and is never retried. No new client is
+    made: one that has closed for good fails each try, and the call ends as it did. No wait goes past
+    `deadline` (the batch's own)."""
+    n = max(0, int(os.environ.get("MA_COMPUTE_COMM_RETRIES") or COMM_RETRIES))
+    total = float(os.environ.get("MA_COMPUTE_COMM_WAIT_S") or COMM_WAIT_S)
+    for k in range(n + 1):
+        try:
+            return call()
+        except TimeoutError:
+            raise
+        except OSError as e:
+            if k == n:
+                raise
+            wait_s = total * 2 ** k / (2 ** n - 1)
+            if progress is not None:
+                progress["comm_retries"] = progress.get("comm_retries", 0) + 1
+            if deadline is not None:
+                wait_s = min(wait_s, max(0.0, deadline - time.time()))
+            _say(f"compute: scheduler connection lost under {what} ({type(e).__name__}: {str(e)[:120]}); "
+                 f"try {k + 2} of {n + 1} in {wait_s:.3g} s")
+            time.sleep(wait_s)
+
+
+def _retired_on_purpose(exc, worker, read_view, last_retired=()) -> bool:
+    """Whether a chunk whose result raised `exc` lost its worker to a scale-down. dask reports such a loss on
+    the future (KilledWorker, CancelledError), and that can arrive before the dispatch loop's next scheduler
+    view shows the worker gone. A fresh view (`read_view`) must show the worker absent and its removal recorded
+    as expected; with the view unread, the last view's retired set decides. Any other error is a loss."""
+    if not {k.__name__ for k in type(exc).__mro__} & {"KilledWorker", "CancelledError"}:
+        return False
+    got = read_view()
+    if got is None:
+        return worker in last_retired
+    return worker not in got[1] and worker in got[3]
 
 
 def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadline=None, allowance_s=None,
@@ -1054,9 +572,13 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
 
     Phase 35: what one chunk learns about memory (its pool broke, or its
     measured peak allowed fewer processes) sets the processes for every chunk
-    submitted after it. A chunk lost with its VM, or whose subprocess died, is
-    resubmitted once with half the processes. A model error repeating across
-    chunks stops the call (`_breaker`).
+    submitted after it. A chunk whose subprocess died is resubmitted once with
+    half the processes. A chunk lost with its VM (left, died, unconfirmed) is
+    resubmitted up to MA_COMPUTE_INFRA_RETRIES times per input (the first time
+    with half the processes), each lost attempt charged; with no compute worker
+    taking work, the call waits MA_COMPUTE_NO_WORKER_WAIT_S for the pool, then
+    its queued inputs fail as infra. A model error is never resubmitted; one
+    repeating across chunks stops the call (`_breaker`).
 
     Phase 45 δ (A16): this loop places every chunk itself. Each chunk is
     pinned to a compute worker that has nothing processing, and the worker
@@ -1076,6 +598,7 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
     from dask.utils import funcname
     from distributed import Client, wait
     cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    cloudpickle.register_pickle_by_value(compute_worker)
     addr = os.environ["MA_COMPUTE_SCHEDULER"]
     exclude = {w.strip() for w in os.environ.get("MA_COMPUTE_EXCLUDE_WORKERS", "").split(",") if w.strip()}
     bundle, binfo = make_bundle(run_dir)
@@ -1085,7 +608,20 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
     with Client(addr, timeout="60s", security=_security()) as c:
         # Dask pickles functions by reference when it can, so the scheduler and
         # workers must be able to import this module: ship it to them.
-        c.upload_file(os.path.abspath(__file__))
+        _upload_compute(c)
+        # The autoscaler must not retire a worker under a running chunk. Not installed
+        # (the scheduler refuses it): the call goes on, recovery below still applies,
+        # and the summary says why.
+        try:
+            c.register_plugin(BusyWorkerGuard(), name=BusyWorkerGuard.name)
+            guard = True
+        except Exception as e:  # noqa: BLE001
+            guard = f"not installed: {type(e).__name__}: {e}"[:200]
+            print(f"compute: busy-worker guard {guard}", file=sys.stderr, flush=True)
+        retries = int(os.environ.get("MA_COMPUTE_INFRA_RETRIES") or INFRA_RETRIES)
+        backoff0 = float(os.environ.get("MA_COMPUTE_INFRA_BACKOFF_S") or INFRA_BACKOFF_S)
+        not_before = {}                             # id(chunk) -> earliest resubmission time (the backoff)
+        no_worker_wait = float(os.environ.get("MA_COMPUTE_NO_WORKER_WAIT_S") or NO_WORKER_WAIT_S)
         winfo = _sched_workers(c)
         # Phase 30: on an autoscaling pool, compute workers carry a resource tag
         # (ComputeTagPlugin) and tasks ask for it, so VMs that join mid-batch get
@@ -1103,15 +639,23 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
         env_procs = os.environ.get("MA_COMPUTE_PROCS_PER_WORKER")
         cpus = c.run(os.cpu_count, workers=workers) if workers else {}
         procs = {w: int(env_procs) if env_procs else (cpus.get(w) or 1) for w in workers}   # compute VMs run nothing else
-        cores_per_slot = max(procs.values()) if procs else int(env_procs or os.environ.get("MA_COMPUTE_CORES_PER_WORKER") or 8)
+        cores_per_slot = max(procs.values()) if procs else int(env_procs or os.environ.get("MA_COMPUTE_CORES_PER_WORKER") or CORES_PER_WORKER)
         pool = max(len(workers), target if res else 0, 1)        # the pool the batch may grow into
         chunks = _chunks(list(enumerate(inputs)), pool * chunks_per_worker)
         slots = max(1, min(pool, len(chunks)))   # _remote_task runs one chunk at a time per VM
         progress.update(slots=slots, cores_per_slot=cores_per_slot, core_s=0.0)
         # The bundle is scattered once; a worker that runs a chunk fetches it
         # from a peer as a task dependency (no re-scatter per chunk).
-        bfut = (c.scatter(bundle, broadcast=False, hash=False) if res
-                else c.scatter(bundle, workers=workers, broadcast=True))
+        # On a tagged pool it goes to compute workers only, never the run's own VM; with none up yet it is
+        # scattered in the loop below when the first one takes work (no chunk is placed before that).
+        bfut = None
+        if not res:
+            bfut = c.scatter(bundle, workers=workers, broadcast=True)
+        elif workers:
+            try:
+                bfut = c.scatter(bundle, workers=workers, broadcast=False, hash=False)
+            except Exception:  # noqa: BLE001 — a worker left since the table was read: scattered in the loop
+                bfut = None
         # Phase 45 δ: chunks are pinned to one free worker each (submit's `worker`).
         # The resource is still asked for, so a chunk never shares a VM with
         # another call's chunk that dask placed there.
@@ -1149,23 +693,34 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
             # A lost chunk is resubmitted once here (and the lost attempt
             # charged), rather than through dask retries, which would hide it.
             tok_ = uuid.uuid4().hex                 # this submission's start claim
-            f = c.submit(_remote_task, bfut, binfo["sha256"], run_dir, fn_spec, ch, deadline,
-                         procs_for(override), share, call_id, REPO, learned["peak"],
-                         prior_ok + sum(1 for r in rows if r.get("ok")), attempt != TAIL, tok_,
-                         pure=False, workers=[worker], allow_other_workers=False, **restrict)
+            # The key is fixed before the first try: a submission tried again after a dropped connection is
+            # the same task for the scheduler, so nothing is placed twice.
+            key_, n_ok = f"{funcname(_remote_task)}-{tok_}", prior_ok + sum(1 for r in rows if r.get("ok"))
+            f = _comm_retry(lambda: c.submit(
+                _remote_task, bfut, binfo["sha256"], run_dir, fn_spec, ch, deadline,
+                procs_for(override), share, call_id, REPO, learned["peak"], n_ok, attempt != TAIL, tok_,
+                key=key_, pure=False, workers=[worker], allow_other_workers=False, **restrict),
+                "submit", progress, deadline)
             futs[f] = (ch, attempt, procs_for(override))
             pinned[f], toks[f] = worker, tok_
             held[f] = share or 0.0
             started[f] = time.time()
             return f
         futs, queue, started, errors = {}, [(ch, 0, None) for ch in chunks], {}, {}
+        losses = {}                                 # input -> times its chunk was lost (chunk_lost)
+        scaledowns = {}                             # input -> times a scale-down retired its chunk's worker
 
         def halved(used, worker=None):
             return max(1, int(used or cpus.get(worker) or cores_per_slot) // 2)
 
-        def chunk_lost(f, ch, attempt, used, f_share, msg):
+        def chunk_lost(f, ch, attempt, used, f_share, msg, scaled_down=False):
             """A chunk whose result is lost (its worker died or left, or the task
-            failed): charge it, then resubmit it once with half the processes."""
+            failed): charge it, then resubmit it on the remaining or new workers,
+            up to `retries` times per input, the first time with half the processes.
+            A worker the scheduler removed on purpose (`scaled_down`: an autoscaler
+            scale-down) says nothing about memory or a failing VM: the chunk goes
+            back with the processes it had, without a backoff, and uses none of its
+            infra retries, up to SCALEDOWN_RETRIES times per input (2026-11-12, P6)."""
             nonlocal lost
             # Its work is unknown: charge the share it was allowed
             # (chunks enforce their share), or estimate it at the end.
@@ -1175,13 +730,40 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                 progress["core_s"] += min(f_share, busy)
             else:
                 lost += 1
+            n_scaled = 1 + max(scaledowns.get(i, 0) for i, _ in ch)
+            if scaled_down and n_scaled <= SCALEDOWN_RETRIES and (deadline is None or time.time() < deadline):
+                scaledowns.update({i: n_scaled for i, _ in ch})
+                progress.setdefault("chunks", []).append(
+                    {"n": len(ch), "attempt": attempt, "losses": max(losses.get(i, 0) for i, _ in ch),
+                     "scaled_down": True, "error": msg[:200], "worker": pinned.get(f), "procs": used,
+                     "retried_with_procs": used, "requeued_attempt": attempt,
+                     "core_s": round(min(f_share, busy), 1) if f_share else None,
+                     "wall_s": round(time.time() - started.get(f, time.time()), 1)})
+                print(f"compute: {len(ch)} input(s) back in the queue: a scale-down retired their worker "
+                      f"({n_scaled} of {SCALEDOWN_RETRIES})", file=sys.stderr, flush=True)
+                # The attempt is kept: a first out-of-memory death after this still reruns with half
+                # the processes (that path needs attempt 0; Codex review of #204).
+                queue.insert(0, (ch, attempt, used))
+                progress["resubmitted"] = progress.get("resubmitted", 0) + 1
+                progress["scaled_down"] = progress.get("scaled_down", 0) + 1
+                return
+            n_lost = 1 + max(losses.get(i, 0) for i, _ in ch)
+            losses.update({i: n_lost for i, _ in ch})
             progress.setdefault("chunks", []).append(
-                {"n": len(ch), "attempt": attempt, "error": msg[:200], "worker": pinned.get(f),
-                 "core_s": round(min(f_share, busy), 1) if f_share else None,
+                {"n": len(ch), "attempt": attempt, "losses": n_lost, "error": msg[:200], "worker": pinned.get(f),
+                 "procs": used, "core_s": round(min(f_share, busy), 1) if f_share else None,
                  "wall_s": round(time.time() - started.get(f, time.time()), 1)})
             errors.update({i: msg for i, _ in ch})
-            if attempt == 0 and (deadline is None or time.time() < deadline):
-                queue.insert(0, (ch, 1, halved(used)))
+            if n_lost <= retries and (deadline is None or time.time() < deadline):
+                # A rerun tail stays one (no chunk breaker); a lost VM says nothing more about memory. Each
+                # resubmission waits a doubling backoff (infra only: a model error never comes here).
+                wait_s = round(backoff0 * 2 ** (n_lost - 1), 3)
+                progress["chunks"][-1]["backoff_s"] = wait_s
+                not_before[id(ch)] = time.time() + wait_s
+                print(f"compute: {len(ch)} input(s) lost with their chunk ({msg[:120]}); resubmission {n_lost} of "
+                      f"{retries} in {wait_s:g} s", file=sys.stderr, flush=True)
+                queue.insert(0, (ch, TAIL if attempt == TAIL else 1, halved(used) if n_lost == 1 else used))
+                progress["resubmitted"] = progress.get("resubmitted", 0) + 1
                 return
             rows.extend({"i": i, "ok": False, "kind": INFRA, "error": errors[i]} for i, _ in ch)
 
@@ -1190,13 +772,13 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
             may go to, every worker the scheduler knows, whether the bundle is
             still held), or None if unread."""
             try:
-                v = c.run_on_scheduler(_sched_view, res, bfut.key)
+                v = c.run_on_scheduler(_sched_view, res, bfut.key if bfut is not None else None)
                 allw = v["workers"]
             except Exception:  # noqa: BLE001 — keep going on the last state; nothing is declared lost
                 return None
             ok_w = {a: s for a, s in allw.items()
                     if a not in exclude and (s[0] if res else a in fixed)}
-            return ok_w, allw, v["held"]
+            return ok_w, allw, v["held"], set(v.get("retired") or ())
 
         def demand(n):
             """Keep `n` demand markers queued: the autoscaler counts them as tasks
@@ -1211,12 +793,16 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                 markers.append(c.submit(_demand_marker, key=f"{funcname(_remote_task)}-{uuid.uuid4().hex}",
                                         resources={res: 1, DEMAND_RESOURCE: 1}, pure=False))
         pending, rows, stop, lost = set(), [], None, 0
+        n_compute = len(workers)                    # compute workers in the last scheduler view
+        no_w = None                                 # since when no compute worker has been taking work
+        blind, retired_w = None, set()              # since when nothing could be placed (view unread, no bundle)
         try:
             while queue or pending:
                 _note(progress, inflight(), call_id=call_id)
-                got_v, free = view(), []
+                got_v, free, unplaced = view(), [], False
                 if got_v is not None:
-                    ok_w, allw, held_b = got_v
+                    ok_w, allw, held_b, retired_w = got_v
+                    n_compute = len(ok_w)
                     for a in [a for a in ok_w if a not in seen_w]:       # joined since the call started
                         seen_w.add(a)
                         try:
@@ -1235,7 +821,8 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                         ch, attempt, used = futs[f]
                         f.cancel()
                         chunk_lost(f, ch, attempt, used, held.pop(f, None),
-                                   f"chunk failed: its worker {pinned[f]} left the cluster")
+                                   f"chunk failed: its worker {pinned[f]} left the cluster",
+                                   scaled_down=pinned[f] in retired_w)
                     # A chunk that has not started on a worker that has stopped taking
                     # work (closing, paused) or that runs something else (another call
                     # picked the same idle worker from the same snapshot) is revoked
@@ -1260,6 +847,18 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                     if not res and not ok_w and not pending:
                         stop = "no compute workers left"      # a fixed list cannot grow back
                         break
+                    # A pool with no compute worker taking work (none joined, or all are
+                    # closing): wait for it to grow back, within a bound. The queued inputs
+                    # then fail as infra (the machine's shortfall), so a rerun completes them.
+                    if res and queue and not pending and not any(s_[2] for s_ in ok_w.values()):
+                        no_w = no_w or time.time()
+                        if time.time() - no_w >= no_worker_wait:
+                            stop = f"no compute worker for {no_worker_wait:g} s"
+                            errors.update({i: f"{stop}: the pool did not grow back" for ch, _, _ in queue
+                                           for i, _ in ch if i not in errors})
+                            break
+                    else:
+                        no_w = None
                     busy = {pinned[f] for f in pending}
                     free = [a for a, v in ok_w.items() if v[2] and not v[1] and a not in busy]
                     random.shuffle(free)                    # two calls seldom pick the same worker
@@ -1269,10 +868,26 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                         # scheduler's view is used, not the client's, which may not
                         # have heard of the loss yet.
                         try:
-                            bfut = c.scatter(bundle, workers=list(ok_w), broadcast=not res, hash=False)
-                            progress["bundle_rescatters"] = progress.get("bundle_rescatters", 0) + 1
-                        except Exception:  # noqa: BLE001 — chunks then fail and are charged as lost
-                            pass
+                            first = bfut is None    # not scattered yet: no compute worker was up at the start
+                            bfut = c.scatter(bundle, workers=list(free if first else ok_w),
+                                             broadcast=not res, hash=False)
+                            progress["bundle_rescatters"] = progress.get("bundle_rescatters", 0) + (not first)
+                        except Exception:  # noqa: BLE001 — tried again at the next view; until then no
+                            bfut = None    # chunk is placed on a bundle that no worker holds
+                    if bfut is None:                # no chunk is placed without the bundle
+                        unplaced, free = bool(free), []
+                # Nothing out and nothing can be placed (the scheduler's view unread, or the bundle on no
+                # worker): waited for within the bound of a pool with no worker, then the queued inputs fail
+                # as infra. Without this the loop spun until the deadline, or for good with none.
+                if (got_v is None or unplaced) and not pending:
+                    blind = blind or time.time()
+                    if time.time() - blind >= no_worker_wait:
+                        stop = f"scheduler not answering for {no_worker_wait:g} s"
+                        errors.update({i: f"{stop}: nothing could be placed" for ch, _, _ in queue
+                                       for i, _ in ch if i not in errors})
+                        break
+                elif got_v is not None:
+                    blind = None
                 # A loss above may have used the rest of the allowance: stop now
                 # rather than wait for a worker with demand still shown.
                 if (queue or pending) and allowance_s is not None and progress["core_s"] >= allowance_s:
@@ -1280,14 +895,24 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                     break
                 starved = allowance_s is not None and allowance_s - progress["core_s"] - sum(held.values()) <= 0
                 while queue and free and len(pending) < slots and not starved:
-                    f = submit(*queue[0], worker=free.pop(0))
+                    k_q = next((k for k, q in enumerate(queue) if not_before.get(id(q[0]), 0.0) <= time.time()), None)
+                    if k_q is None:                 # every queued chunk is waiting out its backoff
+                        break
+                    f = submit(*queue[k_q], worker=free.pop(0))
                     if f is None:
                         starved = True
                         break
-                    queue.pop(0)
+                    not_before.pop(id(queue[k_q][0]), None)
+                    queue.pop(k_q)
                     pending.add(f)
                 if res:
-                    demand(0 if starved else min(len(queue), max(0, pool - len(pending))))
+                    # One marker stays while chunks wait with the pool full (2026-11-12, P6): with
+                    # none, the autoscaler saw no waiting work and shrank the pool as chunks finished.
+                    # The held marker counts as more work, so it stays only while the pool is at most its
+                    # target: past it, the pool may shrink back (Codex review of #204).
+                    n_dem = 0 if starved or not queue else min(len(queue), max(1 if n_compute <= pool else 0,
+                                                                               pool - len(pending)))
+                    _comm_retry(lambda: demand(n_dem), "demand markers", progress, deadline)
                 left = None if deadline is None else max(0.0, deadline - time.time())
                 if not pending:
                     if starved and queue:
@@ -1301,8 +926,9 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                     time.sleep(poll_s if left is None else min(poll_s, left))
                     continue
                 try:
-                    done, pending = wait(pending, timeout=poll_s if left is None else min(poll_s, left),
-                                         return_when="FIRST_COMPLETED")
+                    done, pending = _comm_retry(lambda: wait(
+                        pending, timeout=poll_s if left is None else min(poll_s, left),
+                        return_when="FIRST_COMPLETED"), "wait", progress, deadline)
                 except cf.CancelledError:
                     # dask cancelled a chunk (e.g. its bundle copy was lost): its
                     # result() raises below and it goes through the lost-chunk path.
@@ -1366,7 +992,10 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                              "chunk_summary": {k: v for k, v in (got.get("summary") or {}).items() if k != "bundle"},
                              "stderr_tail": got.get("stderr_tail") or ""})
                     except Exception as e:  # noqa: BLE001 — a lost worker fails only its chunk
-                        chunk_lost(f, ch, attempt, used, f_share, f"chunk failed: {type(e).__name__}: {e}"[:500])
+                        # A scale-down can show first as this future's failure: then it uses no infra retry
+                        # and keeps its processes, as when the view shows it first.
+                        chunk_lost(f, ch, attempt, used, f_share, f"chunk failed: {type(e).__name__}: {e}"[:500],
+                                   scaled_down=_retired_on_purpose(e, pinned.get(f), view, retired_w))
                 cur[0] = None
                 if (pending or queue) and not stop:
                     stop = _breaker(rows, prior_ok=prior_ok)
@@ -1396,7 +1025,7 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                     progress["remote_unconfirmed"] = True
                 try:
                     wait(pending, timeout=float(os.environ.get("MA_COMPUTE_SETTLE_S", "120")))
-                except (TimeoutError, cf.CancelledError):
+                except (OSError, cf.CancelledError):     # a time-out, or the connection is down: bounded below
                     pass
                 for f in list(pending):
                     if f.done():
@@ -1428,7 +1057,8 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
             # The scheduler silently reruns tasks from a worker that died; that
             # attempt's work is invisible here, so a vanished worker is charged
             # as busy for the whole call.
-            # On an autoscaling pool, scale-down only retires idle workers: no lost work.
+            # On an autoscaling pool, scale-down retires only idle workers (BusyWorkerGuard);
+            # a chunk lost in the race between that choice and a placement is seen above.
             try:
                 gone = [] if res else _gone_workers(c, workers)
             except Exception:  # noqa: BLE001 — table unreadable: every worker charged as busy
@@ -1451,30 +1081,27 @@ def _map_dask(run_dir, fn_spec, inputs, max_workers, chunks_per_worker=4, deadli
                   "core_s": progress["core_s"], "stopped": stop,
                   "unknown_chunks": lost + len(pending) + len(gone), "bundle": binfo,
                   "bundle_rescatters": progress.get("bundle_rescatters", 0), "moved": progress.get("moved", 0),
+                  "comm_retries": progress.get("comm_retries", 0),
                   "invariant_violation": (f"{len(absent)} inputs returned no row" if absent else None),
                   "chunks": progress.get("chunks", []), "procs_final": learned["procs"],
-                  "peak_mb": learned["peak"]}
+                  "peak_mb": learned["peak"], "busy_guard": guard, "resubmitted": progress.get("resubmitted", 0)}
 
 
 # --------------------------------------------------------------------------- #
-# Public entry
-# --------------------------------------------------------------------------- #
-
-def _known_core_s(rows) -> float:
-    return sum(r.get("seconds") or 0 for r in rows)
-
-
 class _LedgerLock:
     """Exclusive lock on the run's compute ledger (POSIX advisory lock)."""
 
     def __init__(self, run_dir):
-        os.makedirs(os.path.join(run_dir, "models"), exist_ok=True)
+        self.run_dir = os.path.realpath(run_dir)
         self.path = os.path.join(run_dir, LEDGER_REL)
-        self.lock = self.path + ".lock"
+        self.rel = LEDGER_REL.replace(os.sep, "/")
 
     def __enter__(self):
         import fcntl
-        self.f = open(self.lock, "w")
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from lib.safe_io import open_append_nofollow
+        self.f = open_append_nofollow(self.run_dir, self.rel + ".lock")     # never truncated, no link followed
         fcntl.flock(self.f, fcntl.LOCK_EX)
         # Only a missing ledger starts at zero: an unreadable one must not
         # hand out a fresh budget (writes are atomic, so this is not a torn write).
@@ -1495,97 +1122,63 @@ class _LedgerLock:
         return self.led
 
     def __exit__(self, *exc):
-        tmp = self.path + ".tmp"
-        json.dump(self.led, open(tmp, "w"), indent=1)
-        os.replace(tmp, self.path)
-        self.f.close()
-        return False
-
-
-def _proc_stat(pid: int) -> list | None:
-    """Fields of /proc/<pid>/stat after the command name (Linux), or None."""
-    try:
-        with open(f"/proc/{int(pid)}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()
-    except (OSError, IndexError, ValueError):
-        return None
-
-
-def _pid_start(pid: int) -> str | None:
-    """When process `pid` started, as a token (None if unknown): a pid reused
-    by a later process has a different token."""
-    st = _proc_stat(pid)
-    if st and len(st) > 19:
-        return "proc:" + st[19]                   # field 22, starttime in clock ticks
-    try:
-        import psutil
-        return f"psutil:{psutil.Process(int(pid)).create_time():.2f}"
-    except ImportError:
-        pass
-    except Exception:  # noqa: BLE001 — the process is gone
-        return None
-    return _ps_start(pid)
-
-
-def _ps_start(pid: int) -> str | None:
-    """Start time from `ps` in a fixed environment (UTC, C locale), so callers
-    with different TZ or locale settings get the same token for one process."""
-    import subprocess
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TZ": "UTC", "LC_ALL": "C", "LANG": "C"}
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True,
-                             timeout=10, env=env).stdout.strip()
-        return "ps:" + " ".join(out.split()) if out else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def _pid_alive(pid, start: str | None = None) -> bool:
-    """Phase 42 α: is `pid` a running process? False when it is gone, when it
-    is defunct (a zombie: `os.kill(pid, 0)` succeeds on one; E7 attempt 8 held
-    a 400 core-hour reservation for 7+ hours on a zombie caller), or when its
-    start token differs from `start` (the pid was reused)."""
-    try:
-        pid = int(pid)
-        os.kill(pid, 0)
-    except PermissionError:
-        pass                                      # exists, owned by another user
-    except (OSError, ValueError, TypeError, OverflowError):
-        return False
-    st = _proc_stat(pid)
-    if st is not None:
-        state = st[0] if st else None
-    else:
-        state = None
+        from lib.safe_io import write_nofollow
         try:
-            import psutil
-            try:
-                state = "Z" if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE else "R"
-            except psutil.NoSuchProcess:
-                return False
-            except psutil.Error:
-                state = None
-        except ImportError:
-            import subprocess
-            try:
-                out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-                                     timeout=10).stdout.strip()
-                if not out:
-                    return False
-                state = out[:1]
-            except (OSError, subprocess.SubprocessError):
-                state = None                      # cannot tell: os.kill said it exists
-    if state in ("Z", "X", "x"):
+            write_nofollow(self.run_dir, self.rel, json.dumps(self.led, indent=1).encode(), atomic=True)
+        finally:
+            self.f.close()
         return False
-    if start:
-        now = _pid_start(pid)
-        if now is not None and now.split(":")[0] == start.split(":")[0] and now != start:
-            return False
-    return True
 
 
 SHARE_STOP_GRACE_S = 15.0            # a chunk's overrun past its share while it is stopped (grace periods)
 PROGRESS_DIR = ".compute_progress"   # under the run dir, outside models/ and data/ (not fingerprinted or bundled)
+# A ledgered call rewrites its record's `t` at least every PROGRESS_HEARTBEAT_S
+# (its own thread, also while one task runs for hours). Its pid cannot be read
+# from another host, so a reservation made there is taken as dead when its
+# record has not been refreshed for PROGRESS_STALE_S (ten heartbeats: also
+# covers clock skew between hosts). With no heartbeat to read (a record from
+# before it, or none at all), only an age past the longest step limit counts.
+PROGRESS_HEARTBEAT_S = 30.0
+PROGRESS_STALE_S = 300.0
+PROGRESS_STALE_LEGACY_S = 24 * 3600.0
+
+
+CAP_OUTLOOK_MIN_TASKS = 8  # finished tasks before a call's own task time is used to project its total
+
+
+def _cap_history(led: dict, fn_spec: str, n: int, allow: float) -> dict | None:
+    """Before launch: the call's projected core-seconds from the ledger's last call of the same function that
+    finished a task (its charge per finished task x `n` inputs), against its allowance; None with no history."""
+    for k in reversed(led.get("calls") or []):
+        try:
+            n_done = int(k.get("n") or 0) - int(k["n_failed"])       # a settlement record has none: not history
+            per = float(k["task_core_s"]) / n_done if k.get("fn") == fn_spec and n_done > 0 else 0.0
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if per > 0:
+            return {"projected_core_s": round(per * n, 1), "allowance_core_s": round(allow, 1),
+                    "over": per * n > allow, "basis": f"ledger: the last call of this function ({n_done} tasks done)"}
+    return None
+
+
+def _cap_outlook(progress: dict, extra_core_s: float = 0.0) -> None:
+    """While the call runs: project its total from its own finished tasks (charged core-seconds per task x its
+    inputs). When that passes the allowance it is recorded (`cap_outlook`, in the summary and the ledger record)
+    and said once on stderr. A notice only: the allowance stops the call exactly where it did. (The ledger's
+    `estimated_core_s` is not a projection: it is the charge estimated for chunks whose work is unknown.)"""
+    n, allow, done = progress.get("_n"), progress.get("_allow"), int(progress.get("done_tasks") or 0)
+    if not n or not allow or done < min(n, CAP_OUTLOOK_MIN_TASKS):
+        return
+    proj = (float(progress.get("core_s") or 0) + extra_core_s) / done * n
+    if proj <= allow:
+        return
+    progress["cap_outlook"] = {"projected_core_s": round(proj, 1), "allowance_core_s": round(allow, 1),
+                               "over": True, "basis": f"this call: {done} of {n} tasks done"}
+    if not progress.get("_cap_warned"):
+        progress["_cap_warned"] = True
+        _say(f"[compute] WARNING: this call is projected to need {proj / 3600:.3g} core-hours, over its allowance "
+             f"of {allow / 3600:.3g} ({done} of {n} tasks done): the tasks past the allowance will be stopped. "
+             "Raise the call's allowance or reduce the batch.")
 
 
 def _note(progress: dict, out: list, extra_core_s: float = 0.0, **more) -> None:
@@ -1595,22 +1188,48 @@ def _note(progress: dict, out: list, extra_core_s: float = 0.0, **more) -> None:
     timeout, SIGKILL) is charged for work done, not its whole reservation.
     Written before new work is submitted. If a write fails the record is
     removed, so settlement falls back to charging the reservation."""
-    path = progress.get("_file")
-    if not path:
+    if progress.get("_beat_err"):
+        raise progress["_beat_err"]
+    _cap_outlook(progress, extra_core_s)
+    if not progress.get("_file"):
         return
     rec = {"t": time.time(), "core_s": round(float(progress.get("core_s") or 0) + extra_core_s, 1),
            "done_tasks": int(progress.get("done_tasks") or 0),
            "max_task_core_s": round(float(progress.get("max_task_core_s") or 0), 2),
            "remote_unconfirmed": bool(progress.get("remote_unconfirmed")), "out": out, **more}
+    if progress.get("_hb"):
+        rec["hb_s"] = progress["_hb"]        # its heartbeat: another host judges the caller by it
+    _write_note(progress, rec)
+
+
+def _write_note(progress: dict, rec: dict | None) -> None:
+    """Write `rec` as the call's progress record, or (None) the last one again
+    with a new `t` (the heartbeat). One writer at a time."""
+    lock = progress.get("_lock")
+    if lock is None:
+        return _write_note_locked(progress, rec)
+    with lock:
+        return _write_note_locked(progress, rec)
+
+
+def _write_note_locked(progress: dict, rec: dict | None) -> None:
+    path = progress.get("_file")
+    if not path:
+        return
+    if rec is None:
+        if progress.get("_last") is None:
+            return
+        rec = dict(progress["_last"], t=time.time())
+    progress["_last"] = rec
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from lib.safe_io import publish, remove_path
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(rec, f)
-        os.replace(tmp, path)
+        publish(path, json.dumps(rec), progress.get("_root"))
     except (OSError, TypeError, ValueError):
         progress["_file"] = None
         try:
-            os.remove(path)
+            remove_path(path, progress.get("_root"))
         except FileNotFoundError:
             pass
         except OSError:
@@ -1626,32 +1245,7 @@ def _note(progress: dict, out: list, extra_core_s: float = 0.0, **more) -> None:
                                    f"({type(e).__name__}); stopping the batch") from e
 
 
-def _task_seen(progress: dict, n: int, core_s: float) -> None:
-    """Record `n` finished tasks that took `core_s` (the per-task bound for work in flight)."""
-    if n > 0:
-        progress["done_tasks"] = int(progress.get("done_tasks") or 0) + n
-        progress["max_task_core_s"] = max(float(progress.get("max_task_core_s") or 0), float(core_s) / n)
-
-
-def _rows_done(progress: dict, rows: list, core_s: float | None = None) -> None:
-    """Finished rows: update the per-task bound and hand them to the row sink
-    (`<out>.partial.jsonl`). A failing sink is switched off, never the batch."""
-    timed = [r for r in rows if isinstance(r.get("seconds"), (int, float))]
-    if core_s is None:
-        _task_seen(progress, len(timed), _known_core_s(timed))
-    else:                                         # a chunk's total (overheads included) over the rows that ran
-        _task_seen(progress, len(timed) or len(rows), core_s)
-    sink = progress.get("_rows")
-    if sink and rows:
-        try:
-            sink(rows)
-        except Exception as e:  # noqa: BLE001
-            progress["_rows"] = None
-            print(f"[compute] partial results not written ({type(e).__name__}: {e}); the batch continues",
-                  file=sys.stderr, flush=True)
-
-
-def _settle_dead(led, r, now=None) -> tuple[float, str, dict]:
+def _settle_dead(led, r, now=None, run_dir=None, foreign=False) -> tuple[float, str, dict]:
     """Phase 42 α: what a caller that died without settling is charged, and why.
 
     From its progress record: the core-seconds it had accounted for, plus an
@@ -1664,22 +1258,36 @@ def _settle_dead(led, r, now=None) -> tuple[float, str, dict]:
     alone, and work with no share (local) charges the reservation. Never more
     than the reservation; no readable record charges it in full. The largest
     per-task core time seen is recorded as an estimate only: it is not a bound
-    (a long task after short ones), so it is never what is charged."""
+    (a long task after short ones), so it is never what is charged.
+
+    A caller on another host (`foreign`): nothing is signalled from here (its
+    pids are that host's; its scheduler may be gone), so its remote chunks are
+    bounded by their shares and local work in flight charges the reservation.
+    When its record carries a heartbeat, a remote chunk is charged its cores x
+    the time from its start to the caller's last heartbeat (plus one interval
+    and the stop grace), at most its share: a run resumed from a checkpoint on
+    another host was charged every chunk's whole share for work its old
+    cluster never did. This is an estimate, not a bound: a chunk on a cluster
+    that outlived its caller can run on to its share (`inflight_basis`)."""
     now = time.time() if now is None else now
     held = float(r.get("core_s") or 0)
-    path = r.get("progress")
+    path, _ = _progress_path(r.get("progress"), run_dir)
     if not path:
         return held, "caller died; no progress record (reserved before Phase 42, or it could not be kept); charged its reservation", {}
     try:
         p = json.load(open(path))
         done = float(p["core_s"])
         out = list(p.get("out") or [])
-        float(p["t"])
+        t_rec, hb = float(p["t"]), float(p.get("hb_s") or 0)
     except (OSError, ValueError, KeyError, TypeError) as e:
         return held, f"caller died; progress record unreadable ({type(e).__name__}); charged its reservation", {}
+    by_hb = bool(foreign and hb > 0)
     if p.get("remote_unconfirmed"):
         return held, "caller died; remote chunks not confirmed stopped; charged its reservation", {}
-    if out:
+    if foreign:
+        stopped, how = (False, "on another host: not stopped from here"
+                        + ("; charged up to its last heartbeat" if by_hb else "")) if out else (True, "nothing in flight")
+    elif out:
         stopped, how = _stop_orphans(p, r.get("backend"))
     else:
         stopped, how = True, "nothing in flight"
@@ -1695,7 +1303,7 @@ def _settle_dead(led, r, now=None) -> tuple[float, str, dict]:
             if stopped:
                 bound += min(cores * max(0.0, now - started), share if share is not None else float("inf"))
             elif share is not None:
-                bound += share
+                bound += min(share, cores * (max(0.0, t_rec + hb - started) + SHARE_STOP_GRACE_S)) if by_hb else share
             else:
                 return held, f"caller died; work in flight not stopped ({how}); charged its reservation", {}
     except (KeyError, TypeError, ValueError) as e:
@@ -1704,10 +1312,12 @@ def _settle_dead(led, r, now=None) -> tuple[float, str, dict]:
     est = sum(int(c.get("n") or 1) for c in out) * per if per else None
     charge = min(held, done + bound)
     why = (f"caller died; charged work done ({done:.0f} core-s) + in flight ({len(out)} chunks, "
-           f"<= {bound:.0f} core-s; {how}), not its reservation ({held:.0f} core-s)")
+           f"<= {bound:.0f} core-s; {how}), " + ("not its reservation" if charge < held else "capped at its reservation")
+           + f" ({held:.0f} core-s)")
     return charge, why, {"done_core_s": round(done, 1), "inflight_bound_core_s": round(bound, 1),
                          "inflight_estimate_core_s": None if est is None else round(est, 1),
-                         "reserved_core_s": round(held, 1)}
+                         "reserved_core_s": round(held, 1),
+                         **({"inflight_basis": "last_heartbeat"} if by_hb and out else {})}
 
 
 def _group_live(pgid: int) -> bool:
@@ -1794,6 +1404,7 @@ def _stop_orphans(p: dict, backend: str | None) -> tuple[bool, str]:
         import cloudpickle
         from distributed import Client
         cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        cloudpickle.register_pickle_by_value(compute_worker)
         exclude = {w.strip() for w in os.environ.get("MA_COMPUTE_EXCLUDE_WORKERS", "").split(",") if w.strip()}
         with Client(addr, timeout="30s", security=_security()) as c:
             got = _cancel_remote(c, call_id, exclude)
@@ -1804,39 +1415,128 @@ def _stop_orphans(p: dict, backend: str | None) -> tuple[bool, str]:
         return False, f"remote cancel failed ({type(e).__name__}{': ' + str(e)[:200] if str(e) else ''})"
 
 
-def _drop_progress(progress: dict) -> None:
-    path, progress["_file"] = progress.get("_file"), None
-    if path:
+def _start_heartbeat(progress: dict):
+    """Refresh the call's progress record every `progress["_hb"]` seconds until
+    the returned stop() is called. A record that can be neither refreshed nor
+    removed stops the batch at its next `_note`, as a failed write does."""
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(progress["_hb"]):
+            try:
+                _write_note(progress, None)
+            except Exception as e:  # noqa: BLE001 -- raised in the batch's own thread
+                progress["_beat_err"] = e
+                return
+    th = threading.Thread(target=beat, name="compute-progress-heartbeat", daemon=True)
+    th.start()
+
+    def end():
+        stop.set()
+        th.join()
+    return end
+
+
+def _progress_path(ref: str | None, run_dir: str | None) -> tuple[str | None, str | None]:
+    """Where a reservation's progress record is read, and the run dir it was
+    recorded under when that is not this one (None otherwise). Records are kept
+    relative to the run dir; an absolute one (before that) into another run dir
+    (moved, or resumed in another checkout) is found by its
+    `.compute_progress/<name>` suffix in this one."""
+    if not ref or run_dir is None:
+        return ref or None, None
+    if not os.path.isabs(ref):
+        return os.path.join(run_dir, ref), None
+    parent = os.path.dirname(ref)
+    if os.path.basename(parent) != PROGRESS_DIR:
+        return ref, None                          # not placed by map_fn: read as recorded
+    old = os.path.dirname(parent)
+    if os.path.realpath(old) == os.path.realpath(run_dir):
+        return ref, None
+    return os.path.join(run_dir, PROGRESS_DIR, os.path.basename(ref)), old
+
+
+def _foreign_dead(r: dict, run_dir: str | None, now: float) -> str | None:
+    """Why a reservation made on another host is taken as dead (its pid cannot
+    be read from here), or None: still held. Dead when its record carries a
+    heartbeat not refreshed for PROGRESS_STALE_S; or its record was kept in
+    another run dir (this ledger is a copy its caller can no longer settle) and
+    is as old; or, with nothing better to read (no heartbeat; no readable
+    record: the reservation's time), it is older than PROGRESS_STALE_LEGACY_S.
+    Until then it is held; never forever."""
+    path, moved = _progress_path(r.get("progress"), run_dir)
+    t = hb = None
+    try:
+        p = json.load(open(path))
+        t, hb = float(p["t"]), float(p.get("hb_s") or 0)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        t = None
+    if t is not None:
+        age = now - t
+        if hb and age > PROGRESS_STALE_S:
+            return f"has not refreshed its progress record for {age:.0f} s (every {hb:g} s while it runs)"
+        if moved and age > PROGRESS_STALE_S:
+            return f"kept its progress record under {moved}, not this run dir, {age:.0f} s ago"
+    else:
         try:
-            os.remove(path)
+            t = float(r["started"])
+        except (KeyError, TypeError, ValueError):
+            return "recorded no time"
+    age = now - t
+    if age > PROGRESS_STALE_LEGACY_S:
+        return f"last recorded {age / 3600:.1f} h ago (over {PROGRESS_STALE_LEGACY_S / 3600:g} h, the longest step limit)"
+    return None
+
+
+def _drop_progress(progress: dict) -> None:
+    lock = progress.get("_lock")
+    if lock is not None:
+        with lock:
+            path, progress["_file"] = progress.get("_file"), None
+    else:
+        path, progress["_file"] = progress.get("_file"), None
+    if path:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from lib.safe_io import remove_path
+        try:
+            remove_path(path, progress.get("_root"))
         except OSError:
             pass
 
 
-def _live_reservations(led) -> float:
-    """Core-seconds held by calls still running on this host. A call whose
-    process is gone (or defunct) without settling is charged for its work
-    done and a bound on its chunks still in flight (`_settle_dead`)."""
+def _live_reservations(led, run_dir=None, now=None) -> float:
+    """Core-seconds held by calls still running. A call whose process is gone
+    (or defunct) without settling is charged for its work done and a bound on
+    its chunks still in flight (`_settle_dead`). A call made on another host is
+    judged by its progress record's heartbeat (`_foreign_dead`)."""
     host, total = os.uname().nodename, 0.0
     for rid, r in list(led["reservations"].items()):
-        alive = r.get("host") != host
+        gone = None
         if r.get("host") == host:
             try:
                 alive = _pid_alive(int(r["pid"]), r.get("pid_start"))
             except (ValueError, KeyError, TypeError):
                 alive = False
+        else:
+            gone = _foreign_dead(r, run_dir, time.time() if now is None else now)
+            alive = gone is None
         if alive:
             total += float(r.get("core_s") or 0)
         else:
-            charge, why, parts = _settle_dead(led, r)
+            charge, why, parts = _settle_dead(led, r, now=now, run_dir=run_dir, foreign=gone is not None)
+            if gone:
+                why = f"caller on another host ({r.get('host')}) {gone}; {why}"
             del led["reservations"][rid]
             led["core_seconds"] = round(led["core_seconds"] + charge, 1)
             led["calls"].append({"fn": r.get("fn"), "backend": r.get("backend"), "n": r.get("n"),
                                  "purpose": r.get("purpose"), "out": r.get("out"), "stopped": why,
                                  "task_core_s": round(charge, 1), **parts, "ts": time.strftime("%FT%T")})
-            if r.get("progress"):
+            path, _ = _progress_path(r.get("progress"), run_dir)
+            if path:
+                from lib.safe_io import remove_path
                 try:
-                    os.remove(r["progress"])
+                    remove_path(path, run_dir)
                 except OSError:
                     pass
     return total
@@ -1867,11 +1567,12 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
     allowance_s, rid, hint = (None if max_core_hours is None else max_core_hours * 3600), None, None
     if backend == "auto":
         backend = "dask" if os.environ.get("MA_COMPUTE_SCHEDULER") else "local"
-    progress = {"_rows": on_rows}
+    progress = {"_rows": on_rows, "_lock": threading.Lock()}
+    end_beat = None
     if ledger:
-        cap_s = float(os.environ.get("MA_COMPUTE_MAX_CORE_HOURS", "200")) * 3600
+        cap_s = float(os.environ.get("MA_COMPUTE_MAX_CORE_HOURS", RUN_CAP_CORE_HOURS)) * 3600
         with _LedgerLock(run_dir) as led:
-            held = _live_reservations(led)
+            held = _live_reservations(led, run_dir)
             remaining = cap_s - led["core_seconds"] - held
             if remaining <= 0:
                 raise RuntimeError(
@@ -1884,11 +1585,20 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
             per_call = max_core_hours if max_core_hours is not None else \
                 float(os.environ.get("MA_COMPUTE_CALL_CORE_HOURS", "50"))
             allowance_s = min(remaining, per_call * 3600)
+            # No hard limit is added: the ledger's history says before launch whether the call fits.
+            look = _cap_history(led, fn_spec, len(inputs), allowance_s)
+            progress.update(_n=len(inputs), _allow=allowance_s, cap_outlook=look, _cap_warned=bool(look and look["over"]))
+            if look and look["over"]:
+                _say(f"[compute] WARNING: {len(inputs)} tasks are projected to need "
+                     f"{look['projected_core_s'] / 3600:.3g} core-hours ({look['basis']}), over this call's "
+                     f"allowance of {allowance_s / 3600:.3g}: the tasks past it will be stopped. Raise the call's "
+                     "allowance or reduce the batch.")
             rid = f"{os.uname().nodename}:{os.getpid()}:{time.time():.6f}"
             pfile = os.path.join(run_dir, PROGRESS_DIR, hashlib.sha1(rid.encode()).hexdigest()[:16] + ".json")
             try:
                 os.makedirs(os.path.dirname(pfile), exist_ok=True)
-                progress["_file"] = pfile
+                progress["_file"], progress["_hb"] = pfile, PROGRESS_HEARTBEAT_S
+                progress["_root"] = os.path.realpath(run_dir)
                 _note(progress, [])
             except OSError:
                 progress["_file"] = None
@@ -1896,7 +1606,11 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
                                         "pid_start": _pid_start(os.getpid()),
                                         "host": os.uname().nodename, "fn": fn_spec, "backend": backend,
                                         "n": len(inputs), "purpose": purpose, "out": out,
-                                        "progress": progress.get("_file"), "started": round(time.time(), 1)}
+                                        # relative: a moved or resumed run dir still finds it
+                                        "progress": progress["_file"] and os.path.relpath(progress["_file"], run_dir),
+                                        "started": round(time.time(), 1)}
+            if progress["_file"]:
+                end_beat = _start_heartbeat(progress)
             # Phase 35: the last measured peak memory of this function starts the
             # call at a concurrency that fits, instead of rediscovering it by crashing.
             hint = ((led.get("mem_profile") or {}).get(fn_spec) or {}).get("peak_mb")
@@ -1909,12 +1623,17 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
     t0 = time.time()
     deadline = t0 + timeout_s if timeout_s else None
     try:
-        if backend == "dask":
-            rows, info = _map_dask(run_dir, fn_spec, inputs, max_workers, deadline=deadline,
-                                   allowance_s=allowance_s, progress=progress, peak_mb=hint, prior_ok=prior_ok)
-        else:
-            rows, info = _map_local(run_dir, fn_spec, inputs, max_workers, deadline=deadline,
-                                    allowance_s=allowance_s, progress=progress, peak_mb=hint, prior_ok=prior_ok)
+        try:
+            if backend == "dask":
+                rows, info = _map_dask(run_dir, fn_spec, inputs, max_workers, deadline=deadline,
+                                       allowance_s=allowance_s, progress=progress, peak_mb=hint, prior_ok=prior_ok)
+            else:
+                rows, info = _map_local(run_dir, fn_spec, inputs, max_workers, deadline=deadline,
+                                        allowance_s=allowance_s, progress=progress, peak_mb=hint,
+                                        prior_ok=prior_ok, on_note=_note, repo=REPO)
+        finally:
+            if end_beat:
+                end_beat()                        # stopped before the ledger lock is taken to settle
         done = {r["i"] for r in rows}
         why = info.get("stopped") or "timed out"
         rows += [{"i": i, "ok": False, "kind": STOPPED, "error": why} for i in range(len(inputs)) if i not in done]
@@ -1960,6 +1679,7 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
                "n": len(rows), "n_ok": sum(r["ok"] for r in rows),
                "n_failed": sum(not r["ok"] for r in rows), "failed_by_kind": failed_by, "wall_s": round(wall, 1),
                "task_core_s": round(core_s, 1), "estimated_core_s": round(est, 1),
+               "cap_outlook": progress.get("cap_outlook"),     # projected need against the allowance, if known
                # what the model calls themselves took: a charge far above it points at
                # retried or unconfirmed chunks (see "chunks")
                "model_s": round(_known_core_s(rows), 1)}
@@ -1971,6 +1691,7 @@ def map_fn(run_dir: str, fn_spec: str, inputs: list, backend: str = "auto",
         led["core_seconds"] = round(led["core_seconds"] + core_s, 1)
         led["calls"].append({k: summary.get(k) for k in ("backend", "workers", "n", "n_failed", "failed_by_kind",
                                                          "wall_s", "task_core_s", "estimated_core_s", "model_s",
+                                                         "cap_outlook",
                                                          "stopped", "breaks", "procs_final", "peak_mb")}
                             | {"fn": fn_spec, "purpose": purpose, "out": out, "ts": time.strftime("%FT%T")})
         if summary.get("peak_mb"):
@@ -1984,25 +1705,193 @@ def input_key(params) -> str:
 
 
 _FP_SKIP_EXT = (".log", ".out", ".err", ".png", ".pdf", ".svg", ".jpg", ".jpeg", ".tmp", ".lock", ".pyc")
-_FP_HASH_MB = 64           # files up to this size are fingerprinted by content, larger ones by size and mtime
+# scripts/pipeline.py's definition and records (models/pipeline.yaml, pipeline_state.json, pipeline_report.json):
+# no model reads them, and the runner rewrites them when a step fails or its limit changes, which would discard the
+# partial rows of the batch that step was running (Nigeria v2 full run, 2026-11-02).
+_FP_RUNNER_FILES = ("pipeline.yaml", "pipeline_state.json", "pipeline_report.json")
+# 2026-11-12 (owner): the top-level definitions of this module that only place, retry, account for or watch
+# chunks. No row a reuse takes comes from them (only ok rows are reused, and a chunk's rows come from
+# _remote_task / _call, which stay hashed), so code_fingerprint hashes this file with each of them replaced by
+# a placeholder: PR #204 changed only these and still changed the fingerprint of every stored batch. A name
+# not found is hashed whole (never fewer bytes); FPX1 checks every name exists. Add a definition here only if
+# no row value can depend on it.
+def _fp_ignored(fn: str, names, in_data: bool, runner: bool) -> bool:
+    """Whether code_fingerprint leaves out file `fn` (`names`: the files of its directory; `in_data`: under the
+    run's data/, where nothing is left out; `runner`: directly in the run's models/): logs, figures, summaries,
+    the ledger, a batch's partial rows or detached-job record, the pipeline runner's own files. Another call's
+    results file (its `.summary.json` is beside it) is never left out, whatever its extension."""
+    if in_data or fn + ".summary.json" in names:
+        return False
+    return (fn.endswith(_FP_SKIP_EXT) or fn.endswith(".summary.json") or fn.endswith((PARTIAL_EXT, JOB_EXT))
+            or fn.startswith("compute_ledger.json") or (runner and fn in _FP_RUNNER_FILES))
 
 
-def code_fingerprint(run_dir: str, fn_spec: str, exclude=()) -> str:
-    """What a result depends on besides its params: every file under the run's
-    models/ and data/ (following symlinked directories) and the repo's
-    scripts/ and toolkit/, except (outside data/) logs, figures, summaries, the ledger, and
-    this call's own results file (`exclude`), and any batch's partial rows or
+def _bundle_skips(fn: str, names, in_data: bool, runner: bool) -> bool:
+    """Whether make_bundle leaves out file `fn` (arguments as `_fp_ignored`): only a file the fingerprint
+    ignores, and of those only logs and the records this module writes beside a batch (summaries, partial
+    rows, job records, the ledger). The other ignored files (figures, `.out`, `.err`, `.tmp`, the pipeline
+    runner's files) are still shipped: a model that reads one found it on the workers before."""
+    return _fp_ignored(fn, names, in_data, runner) and (
+        fn.endswith((".log", ".summary.json", PARTIAL_EXT, JOB_EXT))
+        or (runner and fn.startswith("compute_ledger.json")))     # the run's own ledger, where it is kept
+
+
+# The fixed-name analysis outputs the v2 harness writes under models/ after its engine batch (toolkit/analysis run.py,
+# stability.py, claims.py, estimates.py); with them a resume after ANALYZE looked stale (F5). Exact paths, skipped only
+# in a v2 run (its spec, decision_spec.yaml, at the run root): a v1 run hashes everything, and every other file
+# (decision_tests/<id>.yaml included: its names are not fixed) is hashed (Codex P2-9 on #161).
+FP_HARNESS_OUTPUTS = ("models/allocation_robustness.yaml", "models/claims_spec.yaml", "models/claims_ledger.yaml")
+# F6 Stage 2: sign-off records under data/, skipped in a v2 run (as FP_HARNESS_OUTPUTS). Exact paths, one reason each.
+# A lead-signed preview and the owner-signed final run of one spec differ only in these, so the final run recomputed
+# every stored batch. Everything a batch reads is still hashed; the self-test (RS4) fails if an engine-batch job
+# module (toolkit/engines/**, toolkit/analysis/batch.py, trajectories.py) names one of them.
+FP_SIGNOFF_RECORDS = (
+    # toolkit/spec/geometry.py ARTIFACT, written by geometry.run() (stage_machine SIGN refreshes it): the geometry
+    # check report, which copies the sign-off's signed_by / at and the owner's approvals (Codex r1 P2-1). Its other
+    # content derives from the boundary, crosswalk and units files, which stay hashed; only the gate and the sign-off
+    # sheet read it.
+    "data/input_checks.json",
+)
+# Dependency manifests at the repo root: a pin change changes what the code computes (Codex P2-8).
+FP_DEP_MANIFESTS = ("requirements.txt", "requirements-cloud.txt", "requirements-agent.txt")
+
+
+def _v2_run(run_dir: str) -> bool:
+    """A v2 run: a decision spec at the root and metadata.json recording pipeline v2 (Codex r1 P2-2: v1 can hold a
+    spec too). A missing or unreadable record is not v2, so everything is hashed (fail closed)."""
+    if not os.path.isfile(os.path.join(run_dir, "decision_spec.yaml")):
+        return False
+    try:
+        return json.load(open(os.path.join(run_dir, "metadata.json"))).get("pipeline") == "v2"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _harness_output(run_dir: str, rel: str) -> bool:
+    return rel.replace(os.sep, "/") in FP_HARNESS_OUTPUTS + FP_SIGNOFF_RECORDS and _v2_run(run_dir)
+
+
+def runtime_versions() -> dict:
+    """The orchestrating interpreter and the numerical packages it has, recorded with each batch (provenance)."""
+    import platform
+    from importlib import metadata
+    got = {"python": platform.python_version()}
+    for pkg in ("numpy", "scipy", "starsim", "sciris", "pandas"):
+        try:
+            got[pkg] = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            pass
+    return got
+
+
+def fn_id(run_dir: str, fn_spec: str) -> str:
+    """A function's identity across trees: run-relative for a function in the run dir, `repo:<path>` for one in the
+    repo, else the spec as given. Each cloud launch extracts the code to a new temporary directory, so an absolute
+    path never matched twice."""
+    path, sep, name = fn_spec.partition("::")
+    real = os.path.realpath(path if os.path.isabs(path) else os.path.join(run_dir, path))
+    for base, tag in ((os.path.realpath(run_dir), ""), (os.path.realpath(REPO), "repo:")):
+        if real.startswith(base + os.sep):
+            return tag + os.path.relpath(real, base).replace(os.sep, "/") + sep + name
+    return fn_spec
+
+
+def code_fingerprint(run_dir: str, fn_spec: str, exclude=(), confined: bool = False, extra=None,
+                     record: dict | None = None, extra_digest: str | None = None) -> str:
+    """The reuse key of a batch's rows besides their params (W0-A), a hash of parts recorded with the batch
+    (`record` gets key_parts): run_files, the run's models/ and data/ and the function's file (_run_files_digest);
+    deps, the dependency manifests; data_set, the repo data read by path (FP_DATA_SET); extra, the caller's part
+    (batch.py: the engine identity), or `extra_digest` as recorded (reuse_report, the run console). The repo code is
+    not in it: it is the observed closure, recorded when the rows are computed and re-hashed when they are reused
+    (_observed_check). The spec reaches a job through its params, the row's own key (input_key)."""
+    run_dir = os.path.realpath(run_dir)
+    parts = {"version": FP_KEY_VERSION, "run_files": _run_files_digest(run_dir, fn_spec, exclude, confined),
+             "deps": _digest({m: _file_digest(os.path.join(REPO, m)) for m in FP_DEP_MANIFESTS
+                              if os.path.isfile(os.path.join(REPO, m))}),
+             "data_set": _files_digest(FP_DATA_SET, skip=run_dir)}
+    if extra is not None or extra_digest:
+        parts["extra"] = extra_digest or _digest(extra)
+    if record is not None:
+        record["key_parts"] = parts
+    return "k3-" + _digest(parts)[:20]
+
+
+FP_KEY_VERSION = 3
+# W0-A: the repo data a batch can read by path, hashed whole into every key (the one list). "all": every file;
+# "data": every file but code and docs (.py, .pyc, .md); the Python a job imports is its observed closure.
+FP_DATA_SET = {"data": "all", "toolkit": "data"}
+_FP_DATA_EXCLUDES = ("data/evals",)
+_FP_CODE_EXT = (".py", ".pyc", ".md")
+
+
+def _files_digest(spec: dict, skip: str | None = None) -> str:
+    """sha256 over {repo-relative path: sha256} of the files `spec` names (_data_set_files)."""
+    got = {}
+    for rel in _data_set_files(spec, skip):
+        try:
+            got[rel] = _file_digest(os.path.join(REPO, rel))
+        except OSError:
+            got[rel] = "unreadable"
+    return _digest(got)
+
+
+def _data_set_files(spec: dict, skip: str | None = None) -> list[str]:
+    """The repo-relative paths of the files `spec` names ({dir: "all" | "data"}), sorted; __pycache__, .git,
+    _FP_DATA_EXCLUDES, and any `_truth*` component (eval_paths' hidden-material rule, also where a link leads)
+    left out, linked directories followed (a loop stops), the launch stamp (_FP_REPO_SKIP) and the directory
+    `skip` (the run dir, when it lies under one of them) skipped. The key hashes these files and make_bundle ships them."""
+    got = []
+    for root, kind in sorted(spec.items()):
+        top = os.path.join(REPO, root)
+        anc = {top: {os.path.realpath(top)}}
+        for dp, dirs, fns in os.walk(top, followlinks=True):
+            dirs[:] = sorted(
+                d for d in dirs if d not in ("__pycache__", ".git") and not _hidden_path(os.path.join(dp, d))
+                and os.path.relpath(os.path.join(dp, d), REPO).replace(os.sep, "/") not in _FP_DATA_EXCLUDES
+                and os.path.realpath(os.path.join(dp, d)) not in anc[dp]
+                and os.path.realpath(os.path.join(dp, d)) != (skip and os.path.realpath(skip)))
+            for d in dirs:
+                anc[os.path.join(dp, d)] = anc[dp] | {os.path.realpath(os.path.join(dp, d))}
+            for f in fns:
+                rel = os.path.relpath(os.path.join(dp, f), REPO).replace(os.sep, "/")
+                if rel in _FP_REPO_SKIP or (kind == "data" and f.endswith(_FP_CODE_EXT)) \
+                        or any(rel == ex or rel.startswith(ex + "/") for ex in _FP_DATA_EXCLUDES) \
+                        or _hidden_path(os.path.join(dp, f)):
+                    continue
+                got.append(rel)
+    return sorted(set(got))
+
+
+def _hidden_path(path: str) -> bool:
+    """A `_truth*` component in the path or in where it leads (eval_paths: hidden eval-suite material)."""
+    return any(c.startswith("_truth") for p in (path, os.path.realpath(path)) for c in p.split(os.sep))
+
+
+def _run_files_digest(run_dir: str, fn_spec: str, exclude=(), confined: bool = False) -> str:
+    """Every file under the run's
+    models/ and data/ (following symlinked directories) and the batch function's file, except a v2 run's fixed-name analysis outputs (FP_HARNESS_OUTPUTS) and sign-off records
+    (FP_SIGNOFF_RECORDS) and (outside data/) logs,
+    figures, summaries, the ledger, the
+    pipeline runner's own files in models/ (_FP_RUNNER_FILES), and this call's own results file (`exclude`), and any batch's partial rows or
     detached-job record; files up to 64 MB by content, larger ones by
-    size and mtime. Any change and earlier rows are not reused."""
+    size and mtime. Any change and earlier rows are not reused. The spec is not in it: what a spec sets reaches a
+    job through its params, which are the row's own key (input_key).
+
+    `confined` (the run console, which treats run artifacts as hostile; review round 3, P1-3): the run's files are
+    read through no-follow directory and file fds (lib.safe_io), a link anywhere under models/ or data/ (the entries
+    themselves included) or a function file outside the run dir and the repo raises ValueError, and nothing outside
+    the run dir is read. On a tree with no links the result is byte-identical to the default, which is unchanged."""
     run_dir = os.path.realpath(run_dir)
     h = hashlib.sha256()
     path = fn_spec.partition("::")[0]
     fn_file = path if os.path.isabs(path) else os.path.join(run_dir, path)
+    if confined:
+        _confined_check(run_dir, path)
     skip = {os.path.realpath(x) for x in exclude}
     files = {fn_file}
     links = []
-    for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "data"),
-                 *(os.path.join(REPO, x) for x in REPO_CODE_DIRS)):
+    for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"),
+                 os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected")):
         # Every path a model can use is walked, aliases included (each under its
         # own name); only a loop (a dir that is its own ancestor) stops the walk.
         ancestors = {root: frozenset()}
@@ -2012,25 +1901,40 @@ def code_fingerprint(run_dir: str, fn_spec: str, exclude=()) -> str:
             if real in anc:
                 dirs[:] = []
                 continue
-            dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", "_truth"))
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in ("__pycache__", ".git", "_truth")
+                and not (root == os.path.join(run_dir, "models")
+                         and os.path.realpath(dp) == os.path.realpath(os.path.join(run_dir, "models", "ext"))
+                         and d.startswith("engine_"))
+            )
             for d in dirs:
                 ancestors[os.path.join(dp, d)] = anc | {real}
             for x in dirs + sorted(fns):
                 if os.path.islink(os.path.join(dp, x)):
                     links.append(f"{os.path.join(dp, x)}->{os.readlink(os.path.join(dp, x))}")
             names = set(fns)
-            in_data = root == os.path.join(run_dir, "data")
+            in_data = root in (os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"))
+            runner = dp in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"))
+            in_run = root.startswith(run_dir + os.sep)
             for fn in fns:
-                is_output = fn + ".summary.json" in names     # another call's results file, any extension
-                if not in_data and not is_output and (fn.endswith(_FP_SKIP_EXT) or fn.endswith(".summary.json")
-                                                      or fn.endswith((PARTIAL_EXT, JOB_EXT))
-                                                      or fn.startswith("compute_ledger.json")):
+                p = os.path.join(dp, fn)      # S1-8: harness-written analysis outputs (explicit list); the stamp
+                if (_harness_output(run_dir, os.path.relpath(p, run_dir)) if in_run else
+                        os.path.relpath(p, REPO).replace(os.sep, "/") in _FP_REPO_SKIP):
+                    continue
+                if _fp_ignored(fn, names, in_data, runner):
                     continue          # logs, figures, summaries, the ledger (never skipped under data/)
                 files.add(os.path.join(dp, fn))
+    for p in _built_engine_prod_files(run_dir, confined=confined):
+        files.add(p)
     for ln in sorted(links):
         h.update(b"link:" + ln.encode() + b"\0")
     for f in sorted(files):
         if os.path.realpath(f) in skip:
+            continue
+        in_run = f.startswith(run_dir + os.sep)
+        if confined and in_run:
+            _hash_confined(h, run_dir, os.path.relpath(f, run_dir))
             continue
         try:
             st = os.stat(f)
@@ -2048,6 +1952,52 @@ def code_fingerprint(run_dir: str, fn_spec: str, exclude=()) -> str:
     return h.hexdigest()[:20]
 
 
+def _confined_check(run_dir: str, fn_path: str) -> None:
+    """code_fingerprint(confined=True): no link under the run's models/ or data/ (the entries themselves included),
+    and the function file inside the run dir (relative, no "..") or inside the repo."""
+    for sub in ("models", "model", "data", "data_collected"):
+        top = os.path.join(run_dir, sub)
+        if os.path.islink(top):
+            raise ValueError(f"{sub}/ is a link: not fingerprinted (confined)")
+        for dp, dirs, fns in os.walk(top):
+            for x in dirs + fns:
+                if os.path.islink(os.path.join(dp, x)):
+                    raise ValueError(f"{os.path.relpath(os.path.join(dp, x), run_dir)} is a link: not fingerprinted "
+                                     "(confined)")
+    if os.path.isabs(fn_path):
+        if not os.path.realpath(fn_path).startswith(os.path.realpath(REPO) + os.sep):
+            raise ValueError("the batch function's file is outside the run dir and the repo (confined)")
+    elif not fn_path or ".." in fn_path.replace("\\", "/").split("/"):
+        raise ValueError("the batch function's path leaves the run dir (confined)")
+
+
+def _hash_confined(h, run_dir: str, rel: str) -> None:
+    """The default loop's update for one run file, read through no-follow fds (a link raises ValueError)."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from lib.safe_io import open_nofollow, LinkRefused
+    try:
+        fd = open_nofollow(run_dir, rel)
+    except FileNotFoundError:
+        return
+    except (LinkRefused, OSError) as e:
+        raise ValueError(f"{rel}: {e} (confined)") from None
+    try:
+        st = os.fstat(fd)
+        h.update(rel.encode() + b"\0")
+        if st.st_size <= _FP_HASH_MB * 2**20:
+            while True:
+                block = os.read(fd, 2**20)
+                if not block:
+                    break
+                h.update(block)
+        else:
+            h.update(f"{st.st_size}:{st.st_mtime_ns}".encode())
+        h.update(b"\0")
+    finally:
+        os.close(fd)
+
+
 def input_keys(inputs) -> list[str]:
     """One key per input: its params' hash and its occurrence among equal
     params, so repeated identical params (independent stochastic draws) stay
@@ -2063,32 +2013,245 @@ def input_keys(inputs) -> list[str]:
 PARTIAL_EXT, JOB_EXT = ".partial.jsonl", ".job.json"
 
 
-def _reusable(out: str, fn_spec: str, fp: str) -> dict:
+def _out_files(out: str) -> tuple:
+    """A batch's own files: never part of its code fingerprint."""
+    return (out, out + ".tmp", out + ".summary.json", out + ".summary.json.tmp", out + PARTIAL_EXT, out + JOB_EXT,
+            out + ".log")
+
+
+def _same_fn(rec: dict, fn_spec: str, fid: str | None) -> bool:
+    """The recorded function is this one: the same spec, or (S1-8) the same identity from another tree."""
+    return rec.get("fn") == fn_spec or bool(fid and rec.get("fn_id") == fid)
+
+
+def _reusable(out: str, fn_spec: str, fp: str, fid: str | None = None, run_dir: str | None = None,
+              why: list | None = None, acc: dict | None = None, here: dict | None = None, confined: bool = False,
+              trust: bool = False) -> dict:
     """key -> ok row from an earlier --out of the same function and code, and
     (Phase 42 α) from the rows an interrupted or killed run of it had written
-    to `<out>.partial.jsonl` (its first line names the function and code)."""
+    to `<out>.partial.jsonl` (its first line names the function and code). W0-A: a record is used only with the same
+    key and an observed closure that still holds here (_observed_check); a row only when its observed set is one
+    the record holds. Each refusal's reason goes to `why`, the observed record of what is kept to `acc`; `here`
+    (this key's parts) names the parts that differ. `trust`: every ok row of the same function (reuse_report's count)."""
     got = {}
+    why = [] if why is None else why
+
+    def admit(rec, rows):
+        ok_rows = {r["key"]: r for r in rows if isinstance(r, dict) and r.get("ok") and r.get("key")}
+        if trust or not ok_rows:
+            return ok_rows
+        reason, a = record_check(rec, fp, run_dir, here, confined, rows)
+        if reason:
+            why.append(reason)
+            return {}
+        if acc is not None:
+            _merge_acc(acc, a)
+        return {k: r for k, r in ok_rows.items() if r.get("observed_id") in a["sets"]}
     try:
         prev = json.load(open(out + ".summary.json"))
-        if prev.get("fn") == fn_spec and prev.get("code_fp") == fp:
-            got.update({r["key"]: r for r in (json.loads(l) for l in open(out) if l.strip())
-                        if isinstance(r, dict) and r.get("ok") and r.get("key")})
+        if _same_fn(prev, fn_spec, fid):
+            body = open(out, "rb").read()
+            rows = [json.loads(l) for l in body.decode().splitlines() if l.strip()]
+            # Codex round 1 P1-1: a results file and a summary from two different writes (a torn snapshot) are
+            # never trusted. A summary from before out_sha256 must at least count the rows it describes.
+            want = prev.get("out_sha256")
+            if (hashlib.sha256(body).hexdigest() != want) if want else (len(rows) != prev.get("n")):
+                print(f"compute: {out}: results file does not match its summary ("
+                      f"{'sha256' if want else 'row count'}): its rows are not reused", file=sys.stderr)
+                rows = []
+            got.update(admit(prev, rows))
     except (OSError, ValueError):
         pass
     try:
         with open(out + PARTIAL_EXT) as f:
             head = json.loads(f.readline() or "{}").get("_partial") or {}
-            if head.get("fn") == fn_spec and head.get("code_fp") == fp:
+            if _same_fn(head, fn_spec, fid):
+                rows = []
                 for line in f:
                     try:
-                        r = json.loads(line)
+                        rows.append(json.loads(line))
                     except ValueError:
                         continue                  # a line torn by a kill mid-write
-                    if isinstance(r, dict) and r.get("ok") and r.get("key"):
-                        got.setdefault(r["key"], r)
+                for k, r in admit(head, rows).items():
+                    got.setdefault(k, r)
     except (OSError, ValueError, AttributeError):
         pass
     return got
+
+
+# W0-A: the key parts code_fp hashes; the other key_parts entries are the observed record (not hashed: checked).
+FP_BASE_PARTS = ("version", "run_files", "deps", "data_set", "extra")
+
+
+def record_check(rec: dict, fp: str, run_dir: str | None, here: dict | None = None, confined: bool = False,
+                 rows=()) -> tuple[str | None, dict]:
+    """(why a stored batch record's rows are not reusable here or None, its observed record): it must hold an
+    observed closure (else `no_observed_closure`), carry this key `fp` (else the parts that differ from `here`),
+    and its closure must still hold (_observed_check). `rows`: a journal's rows, which carry their observed sets."""
+    a, kp = _new_acc(), rec.get("key_parts") if isinstance(rec.get("key_parts"), dict) else {}
+    _merge_parts(a, kp)
+    _gather(a, rows)
+    if not a["sets"]:
+        return "no_observed_closure", a
+    if rec.get("code_fp") != fp:
+        here = here or {}
+        return "key differs: " + ", ".join(sorted(k for k in FP_BASE_PARTS if here.get(k) != kp.get(k))), a
+    return _observed_check(a, run_dir, confined), a
+
+
+def _new_acc() -> dict:
+    return {"files": {}, "sets": set(), "conflict": False, "child": False, "tree": None}
+
+
+def _add_files(a: dict, files: dict) -> None:
+    for k, v in files.items():
+        if a["files"].setdefault(k, v) != v:
+            a["conflict"] = True              # one path, two contents: edited while the batch ran
+
+
+def _gather(a: dict, rows) -> None:
+    """Add the observed sets rows carry (_observe); a set whose id is not its digest is left out."""
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        obs = r.get("observed")
+        if isinstance(obs, dict) and r.get("observed_id") == _digest(obs):
+            _add_files(a, obs)
+            a["sets"].add(r["observed_id"])
+        a["child"] = a["child"] or bool(r.get("observed_child"))
+
+
+def _merge_parts(a: dict, kp: dict) -> None:
+    """Add a stored record's observed parts (_observed_parts)."""
+    if isinstance(kp.get("observed"), dict) and isinstance(kp.get("observed_sets"), list):
+        _add_files(a, kp["observed"])
+        a["sets"].update(x for x in kp["observed_sets"] if isinstance(x, str))
+    a["child"] = a["child"] or bool(kp.get("observed_child"))
+    a["conflict"] = a["conflict"] or bool(kp.get("observed_conflict"))
+    a["tree"] = a["tree"] or kp.get("tree")
+
+
+def _merge_acc(a: dict, b: dict) -> None:
+    _add_files(a, b["files"])
+    a["sets"] |= b["sets"]
+    a["child"], a["conflict"], a["tree"] = a["child"] or b["child"], a["conflict"] or b["conflict"], a["tree"] or b["tree"]
+
+
+def _observed_parts(a: dict, tree: str) -> dict:
+    """The observed record stored in key_parts: the union of the sets (files with sha256), their ids, and the
+    whole-tree hash (checked only when a job had a child process)."""
+    return {"observed": dict(sorted(a["files"].items())), "observed_sets": sorted(a["sets"]),
+            "observed_child": a["child"], "observed_conflict": a["conflict"], "tree": tree}
+
+
+def _here_digest(rel: str, run_dir: str | None, confined: bool) -> str | None:
+    """sha256 here of a recorded observed path ("run:<rel>" under the run dir, else under the repo); None when it
+    is missing, unreadable or not a plain relative path. `confined`: run files read with no link followed."""
+    in_run = rel.startswith("run:")
+    r = rel[4:] if in_run else rel
+    if not r or os.path.isabs(r) or ".." in r.split("/") or (in_run and not run_dir):
+        return None
+    try:
+        if in_run and confined:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            from lib.safe_io import open_nofollow
+            fd = open_nofollow(run_dir, r)
+            with os.fdopen(fd, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+        return _file_digest(os.path.join(run_dir if in_run else REPO, r))
+    except (OSError, ValueError):
+        return None
+
+
+def _observed_check(a: dict, run_dir: str | None, confined: bool = False) -> str | None:
+    """Why a stored observed closure does not hold here, or None: every recorded file re-hashes the same, and when
+    a job had a child process the whole tree is unchanged."""
+    if a["conflict"]:
+        return "observed_conflict: a file had two contents while the batch ran"
+    for rel, sha in sorted(a["files"].items()):
+        now = _here_digest(rel, run_dir, confined)
+        if now != sha:
+            return f"observed file {'missing or unreadable' if now is None else 'changed'}: {rel}"
+    if a["child"] and (not a["tree"] or a["tree"] != _tree_digest()):
+        return "a job started a child process, and scripts/ or toolkit/ changed (whole-tree key)"
+    return None
+
+
+def _tree_digest() -> str:
+    return _files_digest({x: "all" for x in REPO_CODE_DIRS})
+
+
+def _stored_heads(out: str) -> list[dict]:
+    """The function and code records of a stored batch: its summary, and the journal an interrupted run left."""
+    heads = []
+    try:
+        heads.append(json.load(open(out + ".summary.json")))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(out + PARTIAL_EXT) as f:
+            heads.append(json.loads(f.readline() or "{}").get("_partial"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return [h for h in heads if isinstance(h, dict) and h.get("fn") and h.get("code_fp")]
+
+
+def _here_spec(rec: dict) -> str:
+    """A recorded function as a spec in this tree: from its identity (S1-8) when recorded, else as recorded."""
+    fid = rec.get("fn_id") or ""
+    if fid.startswith("repo:"):
+        path, _, name = fid[len("repo:"):].partition("::")
+        return os.path.join(REPO, path) + "::" + name
+    return fid or rec["fn"]
+
+
+REUSE_NOTE = ("cache eligibility, conditional on identical inputs: a stored row is reused only for the same params, "
+              "and this check does not generate the next run's inputs; runtime_differs_here compares this "
+              "interpreter's packages with the one that recorded the batch, not the workers'; an engine identity "
+              "recorded in key_parts.extra is compared when the batch runs, not here (engine_checked)")
+
+
+def reuse_report(run_dir: str) -> dict:
+    """Would the code here reuse the stored rows under `run_dir`? For every stored batch (a `<out>.summary.json`, or
+    the `<out>.partial.jsonl` an interrupted batch left): the ok rows stored, the rows run_map would keep (same
+    function, same code fingerprint), and why not. Read-only and local: what a launcher runs from the tree it would
+    ship, before launching (`compute.py reuse-check`, `cloud/run_cluster.py <config> reuse-check`)."""
+    run_dir = os.path.realpath(run_dir)
+    outs = set()
+    for dp, dirs, fns in os.walk(run_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", "_truth"))
+        for f in fns:
+            for ext in (".summary.json", PARTIAL_EXT):
+                if f.endswith(ext):
+                    outs.add(os.path.join(dp, f[:-len(ext)]))
+    batches = []
+    for out in sorted(outs):
+        heads = _stored_heads(out)
+        if not heads:
+            continue                     # not a compute batch: no function and code record
+        stored = {}
+        for h in heads:
+            stored.update(_reusable(out, h["fn"], h["code_fp"], trust=True))
+        spec = _here_spec(heads[0])
+        path = spec.partition("::")[0]
+        if not os.path.exists(path if os.path.isabs(path) else os.path.join(run_dir, path)):
+            n, why = 0, f"function file not found here: {spec}"
+        else:
+            rec, why_l = {}, []
+            kp = next((h["key_parts"] for h in heads if isinstance(h.get("key_parts"), dict)), {})
+            # the caller's part (an engine identity) is taken as recorded: it is compared when the batch runs
+            fp = code_fingerprint(run_dir, spec, exclude=_out_files(out), record=rec, extra_digest=kp.get("extra"))
+            n = len(_reusable(out, spec, fp, fn_id(run_dir, spec), run_dir=run_dir, why=why_l,
+                              here=rec.get("key_parts")))
+            why = "" if n >= len(stored) else "; ".join(dict.fromkeys(why_l)) or "recorded under another function"
+        rt = heads[0].get("runtime")
+        batches.append({"out": os.path.relpath(out, run_dir), "fn": heads[0].get("fn_id") or heads[0]["fn"],
+                        "stored": len(stored), "eligible": n, "why": why,
+                        "engine_checked": "at run time" if "extra" in (heads[0].get("key_parts") or {}) else None,
+                        "runtime_recorded": rt, "runtime_differs_here": bool(rt) and rt != runtime_versions()})
+    return {"run_dir": run_dir, "stored": sum(b["stored"] for b in batches),
+            "eligible": sum(b["eligible"] for b in batches), "note": REUSE_NOTE, "batches": batches}
 
 
 def run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dict], dict]:
@@ -2097,7 +2260,7 @@ def run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dict
     computed, so rerunning a stopped or partly failed batch completes it.
     Writes --out and its summary; returns (rows, summary). Phase 42 α: one
     batch at a time per --out (`<out>.lock`); a second is refused."""
-    lock = _out_lock(out)
+    lock = _out_lock(out, run_dir=run_dir)
     if lock is None:
         raise RuntimeError(f"another batch is writing {out}; wait for it (compute.py wait {out}) "
                            "or choose another --out")
@@ -2107,10 +2270,28 @@ def run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dict
         lock.close()
 
 
-def _out_lock(out: str, block: bool = False, suffix: str = ".lock"):
-    """An exclusive lock on `out` (an open file; closing releases it), or None if another process holds it."""
+def _out_base(out: str, run_dir: str) -> tuple[int, str]:
+    """(root fd, rel) for no-follow writes of `out` and its sidecars, anchored at the trusted run dir (`out` must lie
+    in it): every component below the run dir is traversed with no link followed, so a planted analysis/batch link
+    is refused, not resolved (lib.safe_io.anchored; no parent fallback). The caller closes the fd."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from lib.safe_io import anchored
+    return anchored(out, run_dir)
+
+
+def _out_lock(out: str, block: bool = False, suffix: str = ".lock", run_dir: str | None = None):
+    """An exclusive lock on `out` (an open file; closing releases it), or None if another process holds it. The lock
+    file is opened for append with no link followed (never truncated)."""
     import fcntl
-    f = open(out + suffix, "w")
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from lib.safe_io import open_append_nofollow
+    base, name = _out_base(out, run_dir)
+    try:
+        f = open_append_nofollow(base, name + suffix)
+    finally:
+        os.close(base)
     try:
         fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
     except OSError:
@@ -2121,25 +2302,31 @@ def _out_lock(out: str, block: bool = False, suffix: str = ".lock"):
 
 def _run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dict], dict]:
     rel_out =os.path.relpath(os.path.realpath(out), os.path.realpath(run_dir))
-    fp = code_fingerprint(run_dir, fn_spec, exclude=(out, out + ".tmp", out + ".summary.json",
-                                                     out + ".summary.json.tmp", out + PARTIAL_EXT,
-                                                     out + JOB_EXT, out + ".log"))
+    rec, extra = {}, kw.pop("key_extra", None)        # W0-A: the caller's key part (batch.py: the engine identity)
+    fp = code_fingerprint(run_dir, fn_spec, exclude=_out_files(out), extra=extra, record=rec)
+    fid = fn_id(run_dir, fn_spec)
     keys = input_keys(inputs)
-    old = {} if fresh else _reusable(out, fn_spec, fp)
+    acc, why, tree = _new_acc(), [], _tree_digest()
+    old = {} if fresh else _reusable(out, fn_spec, fp, fid, run_dir=run_dir, why=why, acc=acc,
+                                     here=rec["key_parts"])
+    if why:
+        print(f"compute: {out}: stored rows not reused: {'; '.join(dict.fromkeys(why))}", file=sys.stderr)
     todo = [k for k, key in enumerate(keys) if key not in old]
     if todo:
         # Phase 42 α: rows are appended to <out>.partial.jsonl as they finish, so
         # an interrupted or killed batch keeps them (rerunning reuses them).
         # The rows kept so far are copied to a new journal that replaces the old
         # one only once complete (a kill during the copy loses nothing).
-        with open(out + PARTIAL_EXT + ".tmp", "w") as f:
-            f.write(json.dumps({"_partial": {"fn": fn_spec, "code_fp": fp, "n": len(inputs)}}) + "\n")
-            for key, r in old.items():
-                f.write(json.dumps({**r, "key": key}) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(out + PARTIAL_EXT + ".tmp", out + PARTIAL_EXT)
-        part = open(out + PARTIAL_EXT, "a")
+        from lib.safe_io import open_append_nofollow, write_nofollow
+        base, name = _out_base(out, run_dir)
+        journal = json.dumps({"_partial": {"fn": fn_spec, "fn_id": fid, "code_fp": fp, "n": len(inputs), "key_parts": {
+            **rec["key_parts"], **_observed_parts(acc, tree)}}}) + "\n" + "".join(
+            json.dumps({**r, "key": key}) + "\n" for key, r in old.items())
+        try:
+            write_nofollow(base, name + PARTIAL_EXT, journal.encode(), atomic=True)
+            part = open_append_nofollow(base, name + PARTIAL_EXT)
+        finally:
+            os.close(base)
 
         def sink(got):
             for r in got:
@@ -2155,6 +2342,7 @@ def _run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dic
         new_rows, summary = [], {"n": 0, "n_ok": 0, "n_failed": 0, "failed_by_kind": {}, "wall_s": 0.0,
                                  "task_core_s": 0.0, "stopped": None}
     by_pos = dict(zip(todo, new_rows))
+    _gather(acc, new_rows)
     rows = []
     for k, key in enumerate(keys):
         r = dict(by_pos[k]) if k in by_pos else {**old[key], "reused": True}
@@ -2167,1892 +2355,38 @@ def _run_map(run_dir, fn_spec, inputs, out, fresh=False, **kw) -> tuple[list[dic
     summary = {**summary, "n": len(rows), "n_ok": sum(r["ok"] for r in rows),
                "n_failed": sum(not r["ok"] for r in rows), "failed_by_kind": failed_by,
                "computed": len(todo), "reused": len(rows) - len(todo),
-               "fn": fn_spec, "code_fp": fp, "out": rel_out, "purpose": kw.get("purpose")}
-    tmp = out + ".tmp"
-    with open(tmp, "w") as f:
-        for r in rows:
-            f.write(json.dumps(r) + "\n")
-    os.replace(tmp, out)
-    json.dump(summary, open(out + ".summary.json.tmp", "w"), indent=1)
-    os.replace(out + ".summary.json.tmp", out + ".summary.json")
+               "fn": fn_spec, "fn_id": fid, "code_fp": fp, "out": rel_out, "purpose": kw.get("purpose"),
+               "runtime": runtime_versions(), "key_parts": {**rec["key_parts"], **_observed_parts(acc, tree)}}
+    if why:
+        summary["reuse_refused"] = list(dict.fromkeys(why))
+    body = "".join(json.dumps(r) + "\n" for r in rows).encode()
+    summary["out_sha256"] = hashlib.sha256(body).hexdigest()     # Codex round 1 P1-1: which results it describes
+    if os.environ.get("MA_PIPELINE_RUN"):        # the pipeline run that computed it (scripts/pipeline.py)
+        summary["pipeline_run"] = os.environ["MA_PIPELINE_RUN"]
+    if os.environ.get("MA_COMPUTE_LAUNCH"):
+        summary["launch"] = os.environ["MA_COMPUTE_LAUNCH"]
+    from lib.safe_io import remove_nofollow, write_nofollow
+    base, name = _out_base(out, run_dir)
     try:
-        os.remove(out + PARTIAL_EXT)
-    except OSError:
-        pass
+        write_nofollow(base, name, body, atomic=True)
+        write_nofollow(base, name + ".summary.json", json.dumps(summary, indent=1).encode(), atomic=True)
+        try:
+            remove_nofollow(base, name + PARTIAL_EXT)
+        except OSError:
+            pass
+    finally:
+        os.close(base)
     return rows, summary
 
 
-def gate_findings(run_dir: str) -> list[dict]:
-    """Phase 35: results files under models/ with rows that have no result
-    (failed, or missing from the file against its summary's count). A file
-    is left out when a newer results file of the same function has ok rows
-    for all of its params (it was redone in full). Rows are never recovered
-    piecemeal from other files: rerunning the same command completes a file
-    in place. HIGH when more than 5% of a file's rows have no result (or the
-    file is missing or unreadable), MEDIUM otherwise."""
-    import collections
-    import glob as _glob
-    found = []
-    for sp in _glob.glob(os.path.join(run_dir, "models", "**", "*.summary.json"), recursive=True):
-        try:
-            s = json.load(open(sp))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(s, dict) or "n_failed" not in s or "task_core_s" not in s:
-            continue                       # not a compute summary
-        out = sp[: -len(".summary.json")]
-        if not os.path.exists(out):
-            found.append((out, s, None, "missing (its summary is there)"))
-            continue
-        try:
-            rows = [json.loads(l) for l in open(out) if l.strip()]
-        except (OSError, ValueError) as e:
-            found.append((out, s, None, f"unreadable ({e})"))
-            continue
-        found.append((out, s, rows, None))
-    files = [(out, s.get("fn"), os.path.getmtime(out), {r.get("key") for r in rows if r.get("ok") and r.get("key")})
-             for out, s, rows, _ in found if rows is not None]
-    findings = []
-    for out, s, rows, bad in sorted(found, key=lambda x: x[0]):
-        rel = os.path.relpath(out, run_dir)
-        if bad:
-            findings.append({"kind": "compute_results_incomplete", "severity": "HIGH", "stage": "MODEL",
-                             "target_stage": "MODEL", "scope_declarable": True,
-                             "claim": f"{rel}: results file is {bad}; its rows cannot be checked."})
-            continue
-        mt = os.path.getmtime(out)
-        n = max(len(rows), int(s.get("n") or 0))
-        mine = {r.get("key") for r in rows if r.get("key")}
-        if mine and len(mine) == len(rows) == n and any(
-                o != out and fn == s.get("fn") and t >= mt and mine <= ok for o, fn, t, ok in files):
-            continue                      # redone in full by a newer file
-        left = [r for r in rows if not r.get("ok")]
-        absent = n - len(rows)
-        if not left and not absent:
-            continue
-        kinds = collections.Counter(r.get("kind") or MODEL for r in left)
-        if absent:
-            kinds["absent from the file"] = absent
-        eg = ""
-        if left:
-            top_key = collections.Counter(_err_key(r) for r in left).most_common(1)[0][0]
-            eg = "; e.g. " + str(next(r.get("error") for r in left if _err_key(r) == top_key))[:160]
-        u = len(left) + absent
-        findings.append({
-            "kind": "compute_results_incomplete", "severity": "HIGH" if u / max(1, n) > 0.05 else "MEDIUM",
-            "stage": "MODEL", "target_stage": "MODEL", "scope_declarable": True,
-            "claim": (f"{rel}: {u} of {n} rows have no result "
-                      f"({', '.join(f'{v} {k}' for k, v in sorted(kinds.items()))}{eg}). "
-                      "Rerun the same compute.py map command: it computes only the missing rows, and machine "
-                      "failures are retried automatically. Rows failing in the model itself need a model fix, or "
-                      "an explicit exclusion justified in the write-up.")})
-    return findings
-
-
-def _read_inputs(path: str) -> list:
-    txt = open(path).read().strip()
-    if txt.startswith("["):
-        return json.loads(txt)
-    return [json.loads(l) for l in txt.splitlines() if l.strip()]
-
-
-# --------------------------------------------------------------------------- #
-# Self-test
-# --------------------------------------------------------------------------- #
-
-def _self_test() -> int:
-    import shutil
-    import subprocess as _sp
-    import tempfile
-    fails = []
-
-    def ok(c, m):
-        if not c:
-            fails.append(m)
-
-    with tempfile.TemporaryDirectory() as d:
-        os.makedirs(os.path.join(d, "models"))
-        os.makedirs(os.path.join(d, "data"))
-        open(os.path.join(d, "data", "scale.txt"), "w").write("3\n")
-        open(os.path.join(d, "models", "helper.py"), "w").write("def scale():\n    return float(open('data/scale.txt').read())\n")
-        open(os.path.join(d, "models", "fn.py"), "w").write(
-            "from helper import scale\n"
-            "def f(p):\n"
-            "    if p.get('boom'):\n        raise ValueError('bad draw')\n"
-            "    return {'y': p['x'] * scale()}\n")
-        inputs = [{"x": k} for k in range(40)] + [{"x": 0, "boom": True}]
-        for workers in (1, 3):
-            rows, s = map_fn(d, "models/fn.py::f", inputs, backend="local", max_workers=workers)
-            ok([r["i"] for r in rows] == list(range(41)), f"C1 order kept (workers={workers})")
-            ok(rows[5]["ok"] and rows[5]["result"] == {"y": 15.0}, f"C2 relative paths + sibling import (workers={workers}): {rows[5]}")
-            ok(not rows[40]["ok"] and "bad draw" in rows[40]["error"] and s["n_failed"] == 1,
-               f"C3 a failing row fails alone (workers={workers}): {rows[40]}")
-        led = json.load(open(os.path.join(d, LEDGER_REL)))
-        ok(len(led["calls"]) == 2, f"C4 ledger records each call: {led}")
-        os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = "0"
-        try:
-            map_fn(d, "models/fn.py::f", inputs[:2], backend="local")
-            ok(False, "C5 core-hour cap must refuse")
-        except RuntimeError:
-            pass
-        finally:
-            del os.environ["MA_COMPUTE_MAX_CORE_HOURS"]
-        try:
-            map_fn(d, "models/fn.py::f", inputs, backend="local", max_tasks=10)
-            ok(False, "C6 max-tasks must refuse")
-        except ValueError:
-            pass
-        os.symlink(os.path.join(d, "data", "scale.txt"), os.path.join(d, "data", "link.txt"))
-        b, info = make_bundle(d)
-        lk = [m for m in tarfile.open(fileobj=io.BytesIO(b)).getmembers() if m.name.endswith("data/link.txt")]
-        ok(lk and lk[0].isfile(), "C7b a symlinked input is bundled as a file")
-        os.remove(os.path.join(d, "data", "link.txt"))
-        names = tarfile.open(fileobj=io.BytesIO(b)).getnames()
-        ok(any(n.endswith("models/fn.py") and not n.startswith("/") for n in names)
-           and any(n.endswith("scripts/compute.py") for n in names)
-           and any(n.endswith("toolkit/alloc/costs.py") for n in names),
-           f"C7 bundle has models/, scripts/ and toolkit/ (a run model may import toolkit.alloc): {info}")
-        open(os.path.join(d, "models", "slow.py"), "w").write(
-            "import os, time\n"
-            "def sleep(p):\n    time.sleep(p['s']); return {'ok': 1}\n"
-            "def burn(p):\n    t = time.time()\n    while time.time() - t < p['s']: pass\n    return {'ok': 1}\n"
-            "def die(p):\n    os._exit(3)\n")
-        t0 = time.time()
-        rows, s = map_fn(d, "models/fn.py::f", [], backend="local")
-        ok(rows == [] and s["n"] == 0, f"C10 an empty batch is a no-op: {s}")
-        rows, s = map_fn(d, "models/slow.py::sleep", [{"s": 5}] * 4, backend="local", max_workers=2, timeout_s=1.0)
-        ok(time.time() - t0 < 4.5 and all(r["error"] == "timed out" for r in rows) and s["stopped"] == "timed out",
-           f"C10 local timeout bounds the call ({time.time() - t0:.1f}s): {s}")
-        t0 = time.time()
-        rows, s = map_fn(d, "models/slow.py::sleep", [{"s": 3}] * 2, backend="local", max_workers=2, timeout_s=1e-6)
-        ok(time.time() - t0 < 2.5 and all(not r["ok"] for r in rows),
-           f"C10b a stop during pool startup does not wait for the model ({time.time() - t0:.2f}s)")
-        cwd = os.getcwd()
-        try:
-            os.chdir(os.path.dirname(d))
-            rows, _ = map_fn(os.path.basename(d), "models/fn.py::f", [{"x": 2}], backend="local")
-            ok(rows[0].get("result") == {"y": 6.0} and os.path.realpath(os.getcwd()) == os.path.realpath(os.path.dirname(d)),
-               f"C11 relative run_dir resolves; caller cwd unchanged: {rows[0]}")
-        finally:
-            os.chdir(cwd)
-        ys = []
-        for v in (1, 2):
-            rd = os.path.join(d, f"iso{v}")
-            os.makedirs(os.path.join(rd, "models"))
-            open(os.path.join(rd, "models", "helper.py"), "w").write(f"V = {v}\n")
-            open(os.path.join(rd, "models", "g.py"), "w").write("import helper\ndef g(p):\n    return helper.V\n")
-            ys.append(map_fn(rd, "models/g.py::g", [{}], backend="local", max_workers=1)[0][0].get("result"))
-        ok(ys == [1, 2], f"C12 each run gets its own sibling modules: {ys}")
-        import threading
-        rd = os.path.join(d, "led"); os.makedirs(os.path.join(rd, "models"))
-        open(os.path.join(rd, "models", "slow.py"), "w").write(open(os.path.join(d, "models", "slow.py")).read())
-        out = {}
-
-        def call(tag, fn="models/slow.py::sleep", params=None, **kw):
-            try:
-                out[tag] = map_fn(rd, fn, [params or {"s": 1.0}], backend="local", **kw)[1]
-            except RuntimeError as e:
-                out[tag] = str(e)
-        # a's task waits on a gate the test holds, so a's reservation is held
-        # for certain while b is checked (not for "about a second").
-        open(os.path.join(rd, "models", "gated13.py"), "w").write(
-            "import os, time\ndef f(p):\n    end = time.time() + 300\n"
-            "    while os.path.exists(p['gate']) and time.time() < end:\n        time.sleep(0.02)\n"
-            "    time.sleep(1.0)\n    return {'ok': 1}\n")     # 1 s of work after release, as before
-        gate13 = os.path.join(d, "gate13")
-        open(gate13, "w").close()
-        os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = "1"
-        try:
-            ta = threading.Thread(target=call, args=("a", "models/gated13.py::f", {"gate": gate13})); ta.start()
-            end = time.time() + 60                # a's reservation is in the ledger
-            while time.time() < end:
-                try:
-                    if json.load(open(os.path.join(rd, LEDGER_REL))).get("reservations"):
-                        break
-                except (OSError, ValueError):
-                    pass
-                time.sleep(0.01)
-            call("b")
-            os.remove(gate13)                     # release a only after b's check
-            ta.join()
-            ok(isinstance(out["a"], dict) and "held by running calls" in str(out["b"]),
-               f"C13 a running call's reservation blocks a concurrent call: {out}")
-            ts = [threading.Thread(target=call, args=(k,), kwargs={"max_core_hours": 0.1}) for k in ("c", "e")]
-            [t.start() for t in ts]; [t.join() for t in ts]
-            led = json.load(open(os.path.join(rd, LEDGER_REL)))
-            ok(all(isinstance(out[k], dict) for k in "ce") and len(led["calls"]) == 3 and not led["reservations"]
-               and led["core_seconds"] >= 2.9, f"C13 concurrent calls both charged, no lost update: {led}")
-            os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = str(1.5 / 3600)
-            os.remove(os.path.join(rd, LEDGER_REL))
-            t0 = time.time()
-            rows, s = map_fn(rd, "models/slow.py::burn", [{"s": 0.4}] * 30, backend="local", max_workers=1)
-            ok(s["stopped"] == CAP_STOP and s["n_ok"] < 30 and time.time() - t0 < 6
-               and any(r.get("error") == CAP_STOP for r in rows), f"C14 the cap stops a batch midway: {s}")
-            os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = "200"
-            rows, s = map_fn(rd, "models/slow.py::die", [{}] * 2, backend="local", max_workers=1)
-            ok(s["n_failed"] == 2 and s["task_core_s"] > 0 and s["failed_by_kind"] == {"model": 2},
-               f"C15 a crashed process is still charged, and an input that kills its process alone is a model error: {s}")
-        finally:
-            del os.environ["MA_COMPUTE_MAX_CORE_HOURS"]
-        bad = os.path.join(d, "badled"); os.makedirs(os.path.join(bad, "models"))
-        open(os.path.join(bad, LEDGER_REL), "w").write('{"core_seconds": 7')
-        try:
-            map_fn(bad, "models/fn.py::f", [{"x": 1}], backend="local")
-            ok(False, "C15b a truncated ledger must refuse, not reset the budget")
-        except RuntimeError:
-            pass
-        vd = os.path.realpath(os.path.join(d, "ver")); os.makedirs(os.path.join(vd, "models"))
-        vfile, hfile = os.path.join(vd, "models", "v.py"), os.path.join(vd, "models", "oldhelper.py")
-
-        def stage(body, helper):
-            # same length, same mtime: only a fresh compile tells A from B
-            open(vfile, "w").write(body); os.utime(vfile, (1_700_000_000, 1_700_000_000))
-            if helper:
-                open(hfile, "w").write("X = 73\n")
-            elif os.path.exists(hfile):
-                os.remove(hfile)
-            return make_bundle(vd)
-        ba, ia = stage("def v(p):\n    return 'A'\n", True)
-        bb, ib = stage("def v(p):\n    return 'B'\n", False)
-        bc, ic = stage("def v(p):\n    import oldhelper\n    return oldhelper.X\n", False)
-
-        def remote(b_, i_):
-            return _remote_task(b_, i_["sha256"], vd, "models/v.py::v", [(0, {})], procs=1)
-        got = [remote(b_, i_)["rows"][0].get("result") for b_, i_ in ((ba, ia), (bb, ib), (ba, ia), (bb, ib))]
-        ok(got == ["A", "B", "A", "B"], f"C16 a chunk runs its own bundle's code (same size+mtime): {got}")
-        remote(ba, ia)
-        r = remote(bc, ic)["rows"][0]
-        ok(not r["ok"] and "oldhelper" in r.get("error", ""),
-           f"C16b a file absent from the bundle is gone, not left over from an earlier one: {r}")
-        open(vfile, "w").write("import os\ndef v(p):\n    os._exit(3)\n")
-        bd, id_ = make_bundle(vd)
-        r = remote(bd, id_)
-        ok(not r["rows"][0]["ok"] and r["core_s"] > 0, f"C21 a remote chunk whose process crashed is charged: {r}")
-        open(os.path.join(d, "models", "stubborn.py"), "w").write(
-            "import signal, time\ndef f(p):\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "    t = time.time()\n    while time.time() - t < 60: pass\n")
-        t0 = time.time()
-        rows, s = map_fn(d, "models/stubborn.py::f", [{}] * 2, backend="local", max_workers=2, timeout_s=1.0)
-        ok(time.time() - t0 < 10 and all(r["error"] == "timed out" for r in rows),
-           f"C18 a model ignoring SIGTERM still stops at the timeout ({time.time() - t0:.1f}s)")
-        rd2 = os.path.join(d, "abort"); os.makedirs(os.path.join(rd2, "models"))
-        real = globals()["_map_local"]
-
-        def boom(*a, progress=None, **k):
-            progress.update(slots=2, cores_per_slot=1, core_s=1.0)
-            time.sleep(0.5)
-            raise KeyboardInterrupt
-        globals()["_map_local"] = boom
-        try:
-            map_fn(rd2, "models/fn.py::f", [{"x": 1}], backend="local")
-            ok(False, "C19 interrupt must propagate")
-        except KeyboardInterrupt:
-            pass
-        finally:
-            globals()["_map_local"] = real
-        led = json.load(open(os.path.join(rd2, LEDGER_REL)))
-        ok(led["core_seconds"] >= 1.9 and not led["reservations"] and "interrupted" in led["calls"][-1]["stopped"],
-           f"C19 an interrupted call is charged an upper bound, not zero: {led}")
-        import subprocess as _sp
-        dead = _sp.Popen([sys.executable, "-c", "pass"]); dead.wait()
-        led["reservations"] = {"x": {"core_s": 500.0, "pid": dead.pid, "host": os.uname().nodename, "fn": "f"}}
-        json.dump(led, open(os.path.join(rd2, LEDGER_REL), "w"))
-        before = led["core_seconds"]
-        map_fn(rd2, "models/fn.py::f", [], backend="local")
-        led = json.load(open(os.path.join(rd2, LEDGER_REL)))
-        ok(led["core_seconds"] >= before + 500 and not led["reservations"],
-           f"C20 a dead caller's reservation is charged, not dropped: {led['core_seconds']} vs {before}")
-        class _Sec:
-            tls_ca_file = os.path.join(d, "w_ca.pem"); tls_client_cert = None; tls_client_key = None
-            tls_worker_cert = os.path.join(d, "w_cert.pem"); tls_worker_key = os.path.join(d, "w_key.pem")
-        class _W:
-            security = _Sec()
-            class scheduler:
-                address = "tls://10.0.0.1:8786"
-        for fn_ in ("w_ca.pem", "w_cert.pem", "w_key.pem"):
-            open(os.path.join(d, fn_), "w").write("-----BEGIN X-----\n" + fn_ + "\n")
-        tdir = os.path.join(d, "tls"); os.makedirs(tdir, mode=0o755); os.chmod(tdir, 0o755)
-        open(os.path.join(tdir, "key.pem"), "w").write("old"); os.chmod(os.path.join(tdir, "key.pem"), 0o644)
-        env = export_worker_env(tdir, worker=_W())
-        mode = lambda p: os.stat(p).st_mode & 0o777  # noqa: E731
-        ok(env["MA_COMPUTE_TLS_DIR"] == tdir and mode(tdir) == 0o700 and mode(os.path.join(tdir, "key.pem")) == 0o600
-           and "w_key.pem" in open(os.path.join(tdir, "key.pem")).read()
-           and "w_cert.pem" in open(os.path.join(tdir, "cert.pem")).read(),
-           "C17 worker credentials exported 0600 in a 0700 dir, replacing an existing world-readable key")
-        t0 = time.time()
-        rows, s = map_fn(d, "models/stubborn.py::f", [{}] * 4, backend="local", max_workers=4, timeout_s=1.0)
-        ok(time.time() - t0 < 5, f"C22 stubborn processes are killed together, not one by one ({time.time() - t0:.1f}s)")
-        open(os.path.join(d, "models", "spawner.py"), "w").write(
-            "import subprocess\ndef f(p):\n    return subprocess.Popen(['sleep', '60']).pid\n")
-        rows, _ = map_fn(d, "models/spawner.py::f", [{}], backend="local")
-        end = time.time() + 10                    # a SIGKILL lands asynchronously: wait for it, bounded
-        while time.time() < end and _pid_alive(rows[0]["result"]):
-            time.sleep(0.02)
-        try:
-            os.kill(rows[0]["result"], 0)
-            alive = not open(f"/proc/{rows[0]['result']}/stat").read().split()[2] == "Z" if os.path.exists("/proc") else \
-                _sp.run(["ps", "-o", "stat=", "-p", str(rows[0]["result"])], capture_output=True, text=True).stdout.strip()[:1] not in ("", "Z")
-        except ProcessLookupError:
-            alive = False
-        ok(rows[0]["ok"] and not alive, f"C23 a process the model left running is killed with the batch: {rows[0]}")
-        sd = os.path.realpath(os.path.join(d, "stage")); os.makedirs(os.path.join(sd, "models")); os.makedirs(os.path.join(sd, "data"))
-        open(os.path.join(sd, "models", "v.py"), "w").write("def v(p):\n    return 1\n")
-        open(os.path.join(sd, "data", "source.csv"), "w").write("a\n")
-        b1, i1 = make_bundle(sd)
-        os.remove(os.path.join(sd, "data", "source.csv"))
-        b2, i2 = make_bundle(sd)
-        _remote_task(b1, i1["sha256"], sd, "models/v.py::v", [(0, {})], procs=1)
-        livedir = os.path.join(d, "live_run"); os.makedirs(os.path.join(livedir, "data"))
-        open(os.path.join(livedir, "metadata.json"), "w").write("{}")
-        open(os.path.join(livedir, "data", "source.csv"), "w").write("live\n")
-        shutil.rmtree(os.path.join(sd, "data")); os.symlink(os.path.join(livedir, "data"), os.path.join(sd, "data"))
-        r = _remote_task(b2, i2["sha256"], sd, "models/v.py::v", [(0, {})], procs=1)
-        ok(os.path.exists(os.path.join(livedir, "data", "source.csv")),
-           f"C24 staging never deletes through a symlink: {r['rows'][0]}")
-        bl, il = make_bundle(livedir)   # a bundle whose target dirs run through the symlink
-        os.makedirs(os.path.join(sd, "data", "x"), exist_ok=True)
-        open(os.path.join(sd, "data", "x", "f.txt"), "w").write("1")
-        b3, i3 = make_bundle(sd)
-        r = _remote_task(b3, i3["sha256"], sd, "models/v.py::v", [(0, {})], procs=1)
-        ok(not r["rows"][0]["ok"] and "symlink" in r["rows"][0]["error"],
-           f"C24b staging refuses to write through a symlinked directory: {r['rows'][0]}")
-        cdir = os.path.realpath(os.path.join(d, "cap")); os.makedirs(os.path.join(cdir, "models"))
-        open(os.path.join(cdir, "models", "slow.py"), "w").write(open(os.path.join(d, "models", "slow.py")).read())
-        bc_, ic_ = make_bundle(cdir)
-        t0 = time.time()
-        r = _remote_task(bc_, ic_["sha256"], cdir, "models/slow.py::burn", [(k, {"s": 0.4}) for k in range(20)],
-                         procs=1, chunk_allowance_s=1.0)
-        # core_s and the cap-stopped rows show the share is enforced; the wall-clock
-        # limit only catches a hang (it was 8 s and failed on a loaded machine).
-        ok(time.time() - t0 < 30 and any(x.get("error") == CAP_STOP for x in r["rows"]) and r["core_s"] < 3,
-           f"C25 a remote chunk enforces its allowance share: core_s={r['core_s']}")
-        import threading as _th
-        import uuid as _uuid
-        res, cid = {}, "selftest-" + _uuid.uuid4().hex
-        th = _th.Thread(target=lambda: res.update(r=_remote_task(bc_, ic_["sha256"], cdir, "models/slow.py::sleep",
-                                                                 [(0, {"s": 60})], procs=1, call_id=cid)))
-        th.start()
-        # Readiness, not a fixed sleep (a loaded machine registered the chunk after 1.5 s):
-        # wait until the chunk has registered its pid for this call.
-        cdir_ = os.path.join(tempfile.gettempdir(), _CALLS_DIR, cid)
-        end = time.time() + 60
-        while time.time() < end and not any(n.isdigit() for n in (os.listdir(cdir_) if os.path.isdir(cdir_) else [])):
-            time.sleep(0.02)
-        t0 = time.time(); n_stopped = _cancel_call(cid); th.join(15)
-        later = _remote_task(bc_, ic_["sha256"], cdir, "models/slow.py::sleep", [(0, {"s": 60})], procs=1, call_id=cid)
-        ok(n_stopped == 1 and not th.is_alive() and not res["r"]["rows"][0]["ok"]
-           and later["rows"][0]["error"] == "cancelled", f"C26 cancel stops running and queued chunks: {n_stopped}, {res}")
-        open(os.path.join(d, "models", "heavy.py"), "w").write("import time\ntime.sleep(1.0)\ndef f(p):\n    return 1\n")
-        rows, s = map_fn(d, "models/heavy.py::f", [{}] * 2, backend="local", max_workers=1)
-        ok(rows[0]["ok"] and s["task_core_s"] >= 0.9, f"C28 model load time is charged: {s}")
-        rows, s = map_fn(d, "models/heavy.py::f", [{}] * 3, backend="local", max_workers=3)
-        ok(s["task_core_s"] >= 2.7, f"C28b every process's model load is charged, chunk or not: {s}")
-        ev = os.path.realpath(os.path.join(d, "envf")); os.makedirs(os.path.join(ev, "models"))
-        open(os.path.join(ev, "models", "e.py"), "w").write(
-            "import os\ndef f(p):\n    return [os.environ.get(k) for k in ('AZURE_SELFTEST', 'ANTHROPIC_API_KEY', 'OK_VAR')]\n")
-        be_, ie_ = make_bundle(ev)
-        saved = {k: os.environ.get(k) for k in ("AZURE_SELFTEST", "ANTHROPIC_API_KEY", "OK_VAR")}
-        os.environ.update(AZURE_SELFTEST="secret-a", ANTHROPIC_API_KEY="secret-b", OK_VAR="kept")
-        try:
-            r = _remote_task(be_, ie_["sha256"], ev, "models/e.py::f", [(0, {})], procs=1)["rows"][0]
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-        ok(r.get("result") == [None, None, "kept"], f"C32 model code on a worker gets no credentials: {r}")
-        dl = os.path.join(d, "dlink"); os.makedirs(os.path.join(dl, "models"))
-        ext = os.path.join(d, "ext_data"); os.makedirs(ext); open(os.path.join(ext, "t.csv"), "w").write("1\n")
-        os.symlink(ext, os.path.join(dl, "data"))
-        os.symlink(os.path.join(dl, "data"), os.path.join(ext, "loop"))      # a cycle
-        bd_, idd = make_bundle(dl)
-        names_ = tarfile.open(fileobj=io.BytesIO(bd_)).getnames()
-        ok(any(n.endswith("dlink/data/t.csv") for n in names_), f"C7c a symlinked data dir is bundled (cycle-safe): {idd}")
-        al = os.path.join(d, "alias"); os.makedirs(os.path.join(al, "data", "real")); os.makedirs(os.path.join(al, "models"))
-        open(os.path.join(al, "data", "real", "value.txt"), "w").write("73\n")
-        os.symlink(os.path.join(al, "data", "real"), os.path.join(al, "data", "a_alias"))
-        na = tarfile.open(fileobj=io.BytesIO(make_bundle(al)[0])).getnames()
-        ok(any(n.endswith("data/real/value.txt") for n in na) and any(n.endswith("data/a_alias/value.txt") for n in na),
-           f"C7d both names of an aliased dir are bundled: {[n for n in na if 'value' in n]}")
-        ld = os.path.realpath(os.path.join(d, "leaf")); os.makedirs(os.path.join(ld, "models")); os.makedirs(os.path.join(ld, "data"))
-        open(os.path.join(ld, "models", "v.py"), "w").write("def v(p):\n    return 1\n")
-        open(os.path.join(ld, "data", "input.csv"), "w").write("bundle\n")
-        bl_, il_ = make_bundle(ld)
-        victim = os.path.join(d, "victim_run"); os.makedirs(os.path.join(victim, "data"))
-        open(os.path.join(victim, "metadata.json"), "w").write("{}")
-        open(os.path.join(victim, "data", "input.csv"), "w").write("live\n")
-        os.remove(os.path.join(ld, "data", "input.csv"))
-        os.symlink(os.path.join(victim, "data", "input.csv"), os.path.join(ld, "data", "input.csv"))
-        _remote_task(bl_, il_["sha256"], ld, "models/v.py::v", [(0, {})], procs=1)
-        ok(open(os.path.join(victim, "data", "input.csv")).read() == "live\n"
-           and not os.path.islink(os.path.join(ld, "data", "input.csv")),
-           "C30 staging never writes through a symlinked file")
-        open(os.path.join(d, "models", "envq.py"), "w").write(
-            "import os\ndef f(p):\n    return [os.environ.get('MA_COMPUTE_GATE'), os.environ.get('MA_COMPUTE_CANCEL')]\n")
-        ed = os.path.join(d, "envgate"); os.makedirs(ed)
-        inp = os.path.join(ed, "in.json"); json.dump([{}], open(inp, "w")); out = os.path.join(ed, "out.jsonl")
-        pe = _sp.Popen([sys.executable, os.path.abspath(__file__), "map", d, "--fn", "models/envq.py::f", "--inputs", inp,
-                        "--out", out, "--backend", "local", "--no-ledger"],
-                       env=dict(os.environ, MA_COMPUTE_GATE=os.path.join(ed, "{pid}"), MA_COMPUTE_CANCEL=os.path.join(ed, "cancel")))
-        open(os.path.join(ed, str(pe.pid)), "w").write("1")
-        pe.wait(60)
-        got = json.loads(open(out).readline())["result"] if os.path.exists(out) else "no output"
-        ok(got == [None, None], f"C31 the registration gate is not inherited by the model: {got}")
-        gdir = os.path.join(d, "gate"); os.makedirs(gdir)
-        open(os.path.join(gdir, "cancel"), "w").write("1")
-        inp = os.path.join(gdir, "in.json"); json.dump([{"x": 1}], open(inp, "w"))
-        out = os.path.join(gdir, "out.jsonl")
-        envg = dict(os.environ, MA_COMPUTE_GATE=os.path.join(gdir, "{pid}"), MA_COMPUTE_CANCEL=os.path.join(gdir, "cancel"))
-        pg = _sp.Popen([sys.executable, os.path.abspath(__file__), "map", d, "--fn", "models/fn.py::f", "--inputs", inp,
-                        "--out", out, "--backend", "local", "--no-ledger"], env=envg)
-        time.sleep(0.5)
-        ok(pg.poll() is None and not os.path.exists(out), "C29 a chunk does no work before it is registered")
-        open(os.path.join(gdir, str(pg.pid)), "w").write(str(pg.pid))
-        ok(pg.wait(30) == 3 and not os.path.exists(out), "C29 a chunk registered after a cancel exits without working")
-        # C8: dask backend against a local cluster, when distributed is installed
-        try:
-            from distributed import LocalCluster
-        except ImportError:
-            print("  (C8 skipped: distributed not installed)")
-        else:
-            with LocalCluster(n_workers=2, threads_per_worker=1, processes=True, dashboard_address=None) as lc:
-                os.environ["MA_COMPUTE_SCHEDULER"] = lc.scheduler_address
-                try:
-                    rows, s = map_fn(d, "models/fn.py::f", inputs)
-                    ok(s["backend"] == "dask" and rows[7]["result"] == {"y": 21.0} and s["n_failed"] == 1
-                       and [r["i"] for r in rows] == list(range(41)), f"C8 dask backend: {s}")
-                    w0 = list(lc.scheduler_info["workers"])[0]
-                    os.environ["MA_COMPUTE_EXCLUDE_WORKERS"] = w0
-                    rows, s = map_fn(d, "models/fn.py::f", inputs[:8])
-                    used = {r.get("worker") for r in rows}
-                    ok(s["workers"] == 1 and all(r["ok"] for r in rows) and w0 not in used and None not in used,
-                       f"C9 no task ran on the excluded run worker: {used}")
-                    os.environ["MA_COMPUTE_PROCS_PER_WORKER"] = "1"
-                    rows, s = map_fn(d, "models/slow.py::sleep", [{"s": 1.5}] * 4, max_core_hours=2.0 / 3600)
-                    # Not "exactly 1 done": model load time is charged too (Phase 29), so
-                    # timing varies; the property is that the batch stops at the cap.
-                    ok(s["n_ok"] < 4 and s["task_core_s"] <= 2.6 and s["stopped"] == CAP_STOP,
-                       f"C27 later chunks get only what is left of the allowance: {s}")
-                    # C35 (Phase 30): a timed-out batch is charged what actually ran, not the pool.
-                    os.environ["MA_COMPUTE_PROCS_PER_WORKER"] = "1"
-                    os.environ["MA_COMPUTE_EXCLUDE_WORKERS"] = w0
-                    t0c = time.time()
-                    rows3, s3 = map_fn(d, "models/slow.py::sleep", [{"s": 1.0}] * 40, timeout_s=2.5, ledger=False)
-                    wall3 = time.time() - t0c
-                    ok(s3["stopped"] == "timed out" and s3["estimated_core_s"] == 0
-                       and s3["task_core_s"] <= 1 * wall3 + 1.0 and sum(r["ok"] for r in rows3) < 40,
-                       f"C35 stopped chunks report their real use, queued ones nothing (no whole-pool estimate): {s3} wall {wall3:.1f}")
-                    os.environ.pop("MA_COMPUTE_EXCLUDE_WORKERS", None)
-                    # C34 (Phase 30): autoscaling pool. Untagged run worker; a worker
-                    # added mid-batch must get work through the resource tag.
-                    os.environ.pop("MA_COMPUTE_EXCLUDE_WORKERS", None)
-                    from distributed import Client as _C2
-                    import threading as _th2
-                    with _C2(lc.scheduler_address) as _cc:
-                        _cc.register_plugin(ComputeTagPlugin("compute", exclude=[w0]))
-                    os.environ.update(MA_COMPUTE_RESOURCE="compute", MA_COMPUTE_TARGET_WORKERS="3",
-                                      MA_COMPUTE_PROCS_PER_WORKER="1")
-                    open(os.path.join(d, "models", "slowf.py"), "w").write(
-                        "import time\ndef f(p):\n    time.sleep(0.4)\n    return p['x']\n")
-                    box = {}
-                    th = _th2.Thread(target=lambda: box.update(r=map_fn(d, "models/slowf.py::f",
-                                                                         [{"x": k} for k in range(60)], ledger=False)))
-                    th.start()
-                    time.sleep(2.0)
-                    lc.scale(3)                       # a new worker joins mid-batch
-                    th.join(120)
-                    rows2, s2 = box.get("r", ([], {}))
-                    used2 = {r.get("worker") for r in rows2}
-                    new_ws = set(lc.scheduler_info["workers"]) - {w0} - set(list(lc.scheduler_info["workers"])[:2])
-                    ok(len(rows2) == 60 and all(r["ok"] for r in rows2) and w0 not in used2,
-                       f"C34 tagged pool: every task done, none on the untagged run worker: {used2} {s2}")
-                    ok(len(used2) >= 2 and s2.get("pool_target") == 3,
-                       f"C34 a worker that joined mid-batch got work (pool target 3): {used2} {s2.get('pool_target')}")
-                    for k in ("MA_COMPUTE_RESOURCE", "MA_COMPUTE_TARGET_WORKERS"):
-                        os.environ.pop(k, None)
-                finally:
-                    os.environ.pop("MA_COMPUTE_SCHEDULER", None)
-                    os.environ.pop("MA_COMPUTE_EXCLUDE_WORKERS", None)
-                    os.environ.pop("MA_COMPUTE_PROCS_PER_WORKER", None)
-        # C33: a scheduler and worker started outside this repo cannot import
-        # this module (as on Coiled); the task must still run.
-        try:
-            import distributed  # noqa: F401
-        except ImportError:
-            pass
-        else:
-            iso = tempfile.mkdtemp(prefix="ma_iso_")
-            sf = os.path.join(iso, "sched.json")
-            envi = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH",)}
-            dask_cli = os.path.join(os.path.dirname(sys.executable), "dask")
-            procs_ = [_sp.Popen([dask_cli, "scheduler", "--scheduler-file", sf,
-                                 "--host", "127.0.0.1", "--port", "0", "--no-dashboard"], cwd=iso, env=envi,
-                                stdout=_sp.DEVNULL, stderr=open(os.path.join(iso, "sched.err"), "w"))]
-            try:
-                end = time.time() + 60
-                while not os.path.exists(sf) and time.time() < end:
-                    time.sleep(0.2)
-                time.sleep(1.0)       # the file is written just before the scheduler listens
-                procs_.append(_sp.Popen([dask_cli, "worker", "--scheduler-file", sf,
-                                         "--nthreads", "1", "--no-dashboard"], cwd=iso, env=envi,
-                                        stdout=_sp.DEVNULL, stderr=_sp.DEVNULL))
-                os.environ["MA_COMPUTE_SCHEDULER"] = json.load(open(sf))["address"]
-                from distributed import Client as _C
-                with _C(os.environ["MA_COMPUTE_SCHEDULER"]) as cc:
-                    cc.wait_for_workers(1, timeout=60)
-                # Imported as a module, as propagate_uncertainty.py does (run as
-                # __main__, dask would ship the functions by value and hide this).
-                code = ("import json, sys; sys.path.insert(0, %r); import compute; "
-                        "rows, s = compute.map_fn(%r, 'models/fn.py::f', [{'x': 0}, {'x': 1}, {'x': 2}], ledger=False); "
-                        "print(json.dumps([r.get('result') or r.get('error') for r in rows]))") % (HERE, d)
-                code_tag = ("import json, os, sys; sys.path.insert(0, %r); import compute; "
-                            "from distributed import Client; "
-                            "c = Client(os.environ['MA_COMPUTE_SCHEDULER']); compute.register_compute_tags(c, exclude=[]); "
-                            "os.environ.update(MA_COMPUTE_RESOURCE='compute', MA_COMPUTE_TARGET_WORKERS='1'); "
-                            "rows, s = compute.map_fn(%r, 'models/fn.py::f', [{'x': 0}, {'x': 1}], ledger=False); "
-                            "print(json.dumps([r.get('result') or r.get('error') for r in rows]))") % (HERE, d)
-                # C33b first, on a worker that has never received this module
-                r2 = _sp.run([sys.executable, "-c", code_tag], capture_output=True, text=True, timeout=300,
-                             env=dict(os.environ, PYTHONPATH=""))
-                got2 = r2.stdout.strip().splitlines()[-1] if r2.stdout.strip() else r2.stderr[-400:]
-                ok(got2 == json.dumps([{"y": 0.0}, {"y": 3.0}]),
-                   f"C33b the compute-tag plugin works on a cluster that cannot import this module: {got2}")
-                r = _sp.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300,
-                            env=dict(os.environ, PYTHONPATH=""))
-                got = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:]
-                ok(got == json.dumps([{"y": 0.0}, {"y": 3.0}, {"y": 6.0}]),
-                   f"C33 runs on a cluster that cannot import this module: {got}")
-                # P35-D: on the dask path a pool broken inside a chunk heals there, and
-                # a repeated model error stops the whole call.
-                open(os.path.join(d, "models", "p35d.py"), "w").write(
-                    "import os, time\n"
-                    "def f(p):\n"
-                    "    if p.get('crash') and os.environ.get('MA_COMPUTE_SELFTEST_ONCE') is None:\n"
-                    "        flag = os.path.join(p['dir'], str(p['x']))\n"
-                    "        if not os.path.exists(flag):\n"
-                    "            open(flag, 'w').close(); os._exit(9)\n"
-                    "    time.sleep(0.2)\n"
-                    "    return {'x': p['x']}\n"
-                    "def raises(p):\n    raise ValueError('diverged')\n")
-                flags = tempfile.mkdtemp(prefix="ma_p35d_")
-                code_d = ("import json, sys; sys.path.insert(0, %r); import compute; "
-                          "ins = [{'x': k, 'dir': %r, 'crash': k in (2, 9)} for k in range(12)]; "
-                          "rows, s = compute.map_fn(%r, 'models/p35d.py::f', ins, ledger=False, max_workers=1); "
-                          "r2, s2 = compute.map_fn(%r, 'models/p35d.py::raises', [{}] * 40, ledger=False, max_workers=1); "
-                          "print(json.dumps([s['n_failed'], [r['result']['x'] for r in rows if r['ok']], "
-                          "s2['stopped'] or '', s2['failed_by_kind']]))") % (HERE, flags, d, d)
-                r3 = _sp.run([sys.executable, "-c", code_d], capture_output=True, text=True, timeout=300,
-                             env=dict(os.environ, PYTHONPATH="", MA_COMPUTE_PROCS_PER_WORKER="2"))
-                try:
-                    nf, xs, stop2, kinds2 = json.loads(r3.stdout.strip().splitlines()[-1])
-                except (ValueError, IndexError):
-                    nf, xs, stop2, kinds2 = None, None, "", {}
-                ok(nf == 0 and xs == list(range(12)),
-                   f"P35-D1 a process death inside a dask chunk is healed in the chunk: {r3.stdout[-300:]} {r3.stderr[-300:]}")
-                ok("same model error" in stop2 and kinds2.get("stopped", 0) > 0,
-                   f"P35-D2 a repeated model error stops a dask call: {stop2} {kinds2}")
-
-            except Exception:
-                print(open(os.path.join(iso, "sched.err")).read()[-3000:])
-                raise
-            finally:
-                os.environ.pop("MA_COMPUTE_SCHEDULER", None)
-                for pr in procs_:
-                    pr.terminate()
-                for pr in procs_:
-                    pr.wait(10)
-    _self_test_p35(ok)
-    _self_test_p37(ok)
-    _self_test_p42(ok)
-    _self_test_p45d(ok)
-    _self_test_sched(ok)
-    if fails:
-        print("SELF-TEST FAILURES:", *fails, sep="\n  - ")
-        return 1
-    print("OK: all self-test cases passed.")
-    return 0
-
-
-def _self_test_sched(ok) -> None:
-    """Scheduler reads (PR #99's race, carried to compute.py; no network). distributed's
-    Client.scheduler_info() returns {} (no "workers" key) whenever the client is not
-    connected: before its first identity reply, while it reconnects, after a failed
-    reconnect. Every read of the worker table here goes through worker_side's bounded
-    reader: an unpopulated identity is waited out, and past the bound the call fails
-    with SchedulerInfoUnavailable. It is never read as "no workers"."""
-    import tempfile
-    from unittest import mock
-
-    class Stop(Exception):
-        pass
-
-    class FakeClient:
-        def __init__(self, infos, status="running", stop_at_run=True):
-            self.infos, self.status, self.ran, self.stop_at_run = list(infos), status, [], stop_at_run
-
-        def __call__(self, *a, **kw):           # distributed.Client(addr, ...) returns this fake
-            return self
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def scheduler_info(self):
-            return self.infos.pop(0) if len(self.infos) > 1 else self.infos[0]
-
-        def upload_file(self, *a, **kw):
-            pass
-
-        def run(self, fn, *a, workers=None, **kw):
-            self.ran.append(list(workers or []))
-            if self.stop_at_run:
-                raise Stop()
-            return {w: 1 for w in workers or []}
-
-    table = {"tls://10.0.0.5:1": {"resources": {}}, "tls://10.0.0.6:1": {"resources": {}},
-             "tls://10.0.0.9:1": {"resources": {}}}
-    two = ["tls://10.0.0.5:1", "tls://10.0.0.6:1"]
-    wsm = _worker_side()
-    sleeps = []
-    env = {"MA_COMPUTE_SCHEDULER": "tls://sched:8786", "MA_COMPUTE_EXCLUDE_WORKERS": "tls://10.0.0.9:1"}
-    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), \
-            mock.patch.object(time, "sleep", sleeps.append):
-        os.environ.pop("MA_COMPUTE_RESOURCE", None)
-        for sub in ("models", "data"):
-            os.makedirs(os.path.join(d, sub))
-        # SR1 dispatch: two empty identities, then the table; the call goes on to the
-        # table's workers (less the excluded run worker), after a doubling backoff.
-        c = FakeClient([{}, {"id": "s"}, {"workers": table}])
-        with mock.patch("distributed.Client", c):
-            try:
-                _map_dask(d, "models/fn.py::f", [{"x": 1}], 0)
-                ok(False, "SR1 dispatch waits out an unpopulated scheduler identity")
-            except Stop:
-                ok(c.ran == [two] and len(sleeps) == 2 and sleeps[1] == 2 * sleeps[0],
-                   f"SR1 dispatch waits out an unpopulated identity, then uses the table's workers: {c.ran} {sleeps}")
-            except Exception as e:  # noqa: BLE001
-                ok(False, f"SR1 dispatch waits out an unpopulated scheduler identity: {type(e).__name__}: {e}")
-        # SR2 an identity that never populates fails the call, naming why; nothing is dispatched.
-        sleeps.clear()
-        c = FakeClient([{}], status="connecting")
-        with mock.patch("distributed.Client", c):
-            try:
-                _map_dask(d, "models/fn.py::f", [{"x": 1}], 0)
-                ok(False, "SR2 an identity that never populates fails the call")
-            except wsm.SchedulerInfoUnavailable as e:
-                ok(not c.ran and len(sleeps) == SCHED_ATTEMPTS - 1 and "no worker table" in str(e),
-                   f"SR2 an identity that never populates fails the call after the bound, naming why: {e} {sleeps}")
-            except Exception as e:  # noqa: BLE001
-                ok(False, f"SR2 an unpopulated identity raises SchedulerInfoUnavailable, not {type(e).__name__}: {e}")
-        # SR3 an empty table read from a connected scheduler is a real "no workers": refused as before.
-        c = FakeClient([{"workers": {}}])
-        with mock.patch("distributed.Client", c):
-            try:
-                _map_dask(d, "models/fn.py::f", [{"x": 1}], 0)
-                ok(False, "SR3 a connected scheduler with no compute worker is refused")
-            except RuntimeError as e:
-                ok("no compute workers" in str(e) and not isinstance(e, wsm.SchedulerInfoUnavailable),
-                   f"SR3 a connected scheduler with no compute worker is refused as before: {e}")
-        # SR4 the remote cancel (settle and orphan paths) reads the table the same way.
-        sleeps.clear()
-        c = FakeClient([{}, {"workers": table}], stop_at_run=False)
-        try:
-            got = _cancel_remote(c, "call1", {"tls://10.0.0.9:1"})
-        except Exception as e:  # noqa: BLE001
-            got = f"{type(e).__name__}: {e}"
-        ok(c.ran == [two] and got == {w: 1 for w in two} and len(sleeps) == 1,
-           f"SR4 the remote cancel waits out an unpopulated identity, then reaches every worker: {c.ran} {got}")
-        c = FakeClient([{}], stop_at_run=False)
-        try:
-            _cancel_remote(c, "call1", set())
-            ok(False, "SR4b a cancel with no worker table raises instead of reaching no worker")
-        except wsm.SchedulerInfoUnavailable:
-            ok(not c.ran, "SR4b a cancel with no worker table raises instead of reaching no worker")
-        except Exception as e:  # noqa: BLE001
-            ok(False, f"SR4b a cancel with no worker table raises SchedulerInfoUnavailable, not {type(e).__name__}")
-        p = {"call_id": "call1"}
-        c = FakeClient([{}], stop_at_run=False)
-        with mock.patch("distributed.Client", c):
-            done, how = _stop_orphans(p, "dask")
-        ok(not done and "SchedulerInfoUnavailable" in how and not c.ran,
-           f"SR5 an orphan's cancel with no worker table is unconfirmed, naming why: {how}")
-        c = FakeClient([{}, {"workers": table}], stop_at_run=False)
-        with mock.patch("distributed.Client", c):
-            done, how = _stop_orphans(p, "dask")
-        ok(done and c.ran == [two], f"SR5b an orphan's cancel recovers once the table appears: {how} {c.ran}")
-        # SR6 the vanished-worker check: an unpopulated identity is not "every worker
-        # vanished"; past the bound it raises (the caller then charges every worker as busy).
-        try:
-            gone = _gone_workers(FakeClient([{}, {"workers": {"tls://10.0.0.5:1": {}}}]), two)
-        except Exception as e:  # noqa: BLE001
-            gone = f"{type(e).__name__}"
-        ok(gone == ["tls://10.0.0.6:1"], f"SR6 the vanished-worker check waits out an unpopulated identity: {gone}")
-        try:
-            _gone_workers(FakeClient([{}]), two)
-            ok(False, "SR6b a vanished-worker check with no table raises")
-        except wsm.SchedulerInfoUnavailable:
-            ok(True, "SR6b a vanished-worker check with no table raises")
-        except Exception as e:  # noqa: BLE001
-            ok(False, f"SR6b a vanished-worker check with no table raises SchedulerInfoUnavailable, not {type(e).__name__}")
-    ok(_worker_side() is wsm and os.path.samefile(wsm.__file__, os.path.join(REPO, "cloud", "worker_side.py")),
-       "SR7 the reader is the repo's cloud/worker_side.py, loaded once by path (a models/worker_side.py cannot shadow it)")
-
-
-def _self_test_p45d(ok) -> None:
-    """Phase 45 δ (A16): the chunk loop places chunks on free workers itself.
-
-    E7 attempt 8 is emulated on a LocalCluster: an untagged run worker holds a
-    task the scheduler expects to take 68 hours (set through
-    `default-task-durations`, as the measured average of attempt 8's 34-hour
-    pipeline task did), so the cluster's mean occupancy dwarfs any compute
-    worker's queue and work stealing never moves chunks. Every wait is on an
-    event (a file the model writes, a scheduler state), never a fixed sleep."""
-    global _remote_task
-    import tempfile
-    try:
-        import dask
-        from distributed import Client, LocalCluster, WorkerPlugin
-    except ImportError:
-        print("  (P45D skipped: distributed not installed)")
-        return
-
-    class OwnTmp(WorkerPlugin):
-        """_remote_task holds one machine-wide lock (one chunk per VM). Local
-        workers share a machine, so each gets its own temp dir, as a VM has."""
-        name = "ma-selftest-own-tmp"
-
-        def __init__(self, base):
-            self.base = base
-
-        def setup(self, worker):
-            import tempfile as tf_
-            d_ = os.path.join(self.base, worker.address.rsplit(":", 1)[-1])
-            os.makedirs(d_, exist_ok=True)
-            os.environ["TMPDIR"] = d_
-            tf_.tempdir = d_
-
-    def state(dask_scheduler=None):
-        s_ = dask_scheduler
-        return {"unrunnable": sum(1 for ts in s_.unrunnable if ts.prefix.name == "remote_task"),
-                "proc": {a: sum(1 for ts in ws.processing if ts.prefix.name == "remote_task")
-                         for a, ws in s_.workers.items()},
-                "target": s_.adaptive_target("20s"), "occ": s_.total_occupancy,
-                "bundle": sorted({ws.address for ts in s_.tasks.values() if ts.prefix.name == "bytes"
-                                  for ws in (ts.who_has or ())}),
-                "running": {a: getattr(ws.status, "name", "") == "running" for a, ws in s_.workers.items()},
-                "tagged": sorted(a for a, ws in s_.workers.items() if "compute" in (ws.resources or {})),
-                "nproc": {a: len(ws.processing) for a, ws in s_.workers.items()},
-                "bundle_keys": sorted(k for k, ts in s_.tasks.items() if ts.prefix.name == "bytes" and ts.who_has)}
-
-    def idle_thread(dask_worker=None):
-        return not dask_worker.state.executing
-
-    def pause(dask_worker=None):
-        """The worker stops taking new tasks, as a VM being retired does
-        (closing_gracefully: unlike `paused`, the memory monitor does not undo it)."""
-        from distributed.core import Status
-        dask_worker.status = Status.closing_gracefully
-
-    def unpause(dask_worker=None):
-        from distributed.core import Status
-        dask_worker.status = Status.running
-
-    def die():                                     # after replying: the worker process exits
-        import os as os_
-        import threading as th_
-        th_.Timer(0.2, os_._exit, (1,)).start()
-
-    def kill(cc_, addrs):
-        """Stop the workers taking work first, so no retry lands on a worker
-        about to die; then end their processes."""
-        cc_.run(pause, workers=sorted(addrs))
-        until(lambda: not any(cc_.run_on_scheduler(state)["running"].get(a) for a in addrs), 30)
-        cc_.run(die, workers=sorted(addrs))
-        until(lambda: not set(addrs) & set(cc_.run_on_scheduler(state)["proc"]), 30)
-
-    def until(pred, limit=60.0):
-        end = time.time() + limit
-        while time.time() < end:
-            v = pred()
-            if v:
-                return v
-            time.sleep(0.05)
-        return None
-
-    keys = ("MA_COMPUTE_SCHEDULER", "MA_COMPUTE_RESOURCE", "MA_COMPUTE_TARGET_WORKERS", "MA_COMPUTE_PROCS_PER_WORKER",
-            "MA_COMPUTE_EXCLUDE_WORKERS", "MA_COMPUTE_DISPATCH_S")
-    saved = {k: os.environ.get(k) for k in keys}
-    import threading
-    with tempfile.TemporaryDirectory() as rd, tempfile.TemporaryDirectory() as tmpb, \
-            dask.config.set({"distributed.scheduler.default-task-durations": {"hog": "68h"},
-                             "distributed.scheduler.active-memory-manager.start": False}):
-        rd = os.path.realpath(rd)
-        os.makedirs(os.path.join(rd, "models"))
-        # A live run directory (metadata.json): chunks run against its files, so
-        # the local "VMs" never stage one bundle into one shared path at once.
-        open(os.path.join(rd, "metadata.json"), "w").write("{}")
-        open(os.path.join(rd, "models", "a16.py"), "w").write(
-            "import os, time\n"
-            "def f(p):\n"
-            "    d = p['dir']\n"
-            "    if p.get('wait'):\n"
-            "        open(os.path.join(d, 'started_%s_%d' % (p['tag'], p['k'])), 'w').close()\n"
-            "        while not os.path.exists(os.path.join(d, p['wait'])):\n"
-            "            time.sleep(0.02)\n"
-            "    t0 = time.time()\n"
-            "    time.sleep(p.get('s', 0))\n"
-            "    open(os.path.join(d, 'span_%s_%d' % (p['tag'], p['k'])), 'w').write('%f %f' % (t0, time.time()))\n"
-            "    return p['k']\n")
-        with LocalCluster(n_workers=1, threads_per_worker=1, processes=True, dashboard_address=None) as lc, \
-                Client(lc.scheduler_address) as cc:
-            w_run = list(lc.scheduler_info["workers"])[0]
-            try:
-                hog = cc.submit(time.sleep, 600, key=f"hog-{os.urandom(8).hex()}", workers=[w_run], pure=False)
-                cc.register_plugin(OwnTmp(tmpb))
-                cc.register_plugin(ComputeTagPlugin("compute", exclude=[w_run]))
-                lc.scale(2)
-                cc.wait_for_workers(2, timeout=60)
-                os.environ.update(MA_COMPUTE_SCHEDULER=lc.scheduler_address, MA_COMPUTE_RESOURCE="compute",
-                                  MA_COMPUTE_TARGET_WORKERS="4", MA_COMPUTE_PROCS_PER_WORKER="1",
-                                  MA_COMPUTE_EXCLUDE_WORKERS=w_run, MA_COMPUTE_DISPATCH_S="0.2")
-                # 8 chunks of one input each, 1.5 s each; all wait for `go`.
-                s_task = 1.5
-                ins = [{"k": k, "dir": rd, "tag": "a", "wait": "go", "s": s_task} for k in range(8)]
-                box, box2 = {}, {}
-
-                def call(b, ins_):
-                    try:
-                        b["r"] = map_fn(rd, "models/a16.py::f", ins_, ledger=False)
-                    except Exception as e:  # noqa: BLE001 — reported in the case's message
-                        b["r"] = ([], {"error": f"{type(e).__name__}: {e}"})
-                th = threading.Thread(target=call, args=(box, ins))
-                th.start()
-                started0 = until(lambda: os.path.exists(os.path.join(rd, "started_a_0")))
-                # One chunk runs on the one compute worker; the other 3 slots of the
-                # target show as unrunnable demand under the chunks' own prefix.
-                st = until(lambda: (lambda v: v if v["unrunnable"] == 3 else None)(cc.run_on_scheduler(state)), 30)
-                ok(started0 and st and st["target"] >= 4 and st["occ"] > 1e5
-                   and sum(st["proc"].values()) == 1,
-                   f"P45D-1 one chunk runs, 3 demand markers are visible to the autoscaler (target >= 4) under "
-                   f"inflated occupancy: {st}")
-                lc.scale(5)                        # 3 tagged workers join mid-batch
-                cc.wait_for_workers(5, timeout=60)
-                st2 = until(lambda: (lambda v: v if sum(1 for n in v["proc"].values() if n == 1) == 4
-                                     and v["unrunnable"] == 0 else None)(cc.run_on_scheduler(state)), 30)
-                ok(st2 is not None and not st2["proc"].get(w_run),
-                   f"P45D-2 each joining worker got a chunk at once and the demand markers were withdrawn: {st2}")
-                open(os.path.join(rd, "go"), "w").close()
-                th.join(120)
-                rows, s = box.get("r", ([], {}))
-                used = {r.get("worker") for r in rows}
-                spans = []
-                for k in range(8):
-                    try:
-                        spans.append(tuple(map(float, open(os.path.join(rd, f"span_a_{k}")).read().split())))
-                    except (OSError, ValueError):
-                        pass
-                wall = (max(e for _, e in spans) - min(b for b, _ in spans)) if len(spans) == 8 else None
-                serial = 8 * s_task
-                ok(len(rows) == 8 and all(r["ok"] for r in rows) and [r["result"] for r in rows] == list(range(8))
-                   and w_run not in used and len(used) >= 4 and s.get("workers") == len(used)
-                   and s.get("workers_seen") == 4,
-                   f"P45D-3 every chunk done on {len(used)} compute workers, none on the run worker, "
-                   f"and the ledger's worker count is the workers used: {used} {s}")
-                ok(wall is not None and wall < 0.6 * serial,
-                   f"P45D-4 the batch ran in parallel: {wall} s against {serial} s serial")
-                left = cc.run_on_scheduler(state)
-                ok(left["unrunnable"] == 0 and not any(left["proc"].values()),
-                   f"P45D-5 no demand marker or chunk outlives the call: {left}")
-                # A worker that dies under its pinned chunk: the chunk cannot run
-                # anywhere else, so the loop sees the worker gone, charges the chunk,
-                # and resubmits it once to another worker. The compute workers that
-                # hold the scattered bundle die too: when no copy is left (dask cannot
-                # recompute scattered data and cancels the chunk), it is scattered again.
-                ins2 = [{"k": 0, "dir": rd, "tag": "b", "wait": "go2", "s": 0.1}]
-                th2 = threading.Thread(target=call, args=(box2, ins2))
-                th2.start()
-                until(lambda: os.path.exists(os.path.join(rd, "started_b_0")))
-                victim = until(lambda: next((a for a, n in cc.run_on_scheduler(state)["proc"].items() if n), None), 30)
-                holders = set(cc.run_on_scheduler(state)["bundle"])
-                dying = ({victim} | holders) - {w_run}
-                kill(cc, dying)
-                open(os.path.join(rd, "go2"), "w").close()
-                th2.join(120)
-                rows2, s2 = box2.get("r", ([], {}))
-                lost = [ch for ch in s2.get("chunks", []) if ch.get("error")]
-                ok(len(rows2) == 1 and rows2[0]["ok"] and rows2[0].get("worker") not in dying
-                   and len(lost) == 1 and lost[0]["attempt"] == 0 and lost[0]["worker"] == victim
-                   and s2.get("estimated_core_s", 0) > 0,
-                   f"P45D-6 a chunk whose worker left is charged and resubmitted once elsewhere: {rows2} {s2}")
-                ok(s2.get("bundle_rescatters") == (0 if w_run in holders else 1),
-                   f"P45D-7 a bundle whose every copy was lost is scattered again (once): holders {holders}, "
-                   f"run worker {w_run}, {s2.get('bundle_rescatters')}")
-                # The same with the bundle kept: a second chunk runs on another worker
-                # first, which then holds a copy (the active memory manager is off
-                # here, so the copy stays); only the blocked chunk's worker dies, and
-                # the loop finds it gone from the scheduler.
-                ins3 = [{"k": 0, "dir": rd, "tag": "c", "wait": "go3", "s": 0.1},
-                        {"k": 1, "dir": rd, "tag": "c", "s": 0.1}]
-                box3 = {}
-                th3 = threading.Thread(target=call, args=(box3, ins3))
-                th3.start()
-                until(lambda: os.path.exists(os.path.join(rd, "started_c_0"))
-                      and os.path.exists(os.path.join(rd, "span_c_1")))
-                victim3 = until(lambda: (lambda pr: next(a for a, n in pr.items() if n) if sum(pr.values()) == 1
-                                         and len(box3) == 0 else None)(cc.run_on_scheduler(state)["proc"]), 30)
-                kept = until(lambda: (lambda b: b if set(b) - {victim3} else None)(cc.run_on_scheduler(state)["bundle"]),
-                             30)
-                ok(kept is not None, f"P45D-8 setup: the bundle has a copy off the victim: {kept}")
-                kill(cc, {victim3})
-                open(os.path.join(rd, "go3"), "w").close()
-                th3.join(120)
-                rows3, s3 = box3.get("r", ([], {}))
-                lost3 = [ch for ch in s3.get("chunks", []) if ch.get("error")]
-                ok(len(rows3) == 2 and all(r["ok"] for r in rows3) and rows3[0].get("worker") != victim3
-                   and len(lost3) == 1
-                   and "left the cluster" in lost3[0]["error"] and lost3[0]["worker"] == victim3
-                   and s3.get("bundle_rescatters") == 0,
-                   f"P45D-8 a pinned chunk whose worker left the scheduler is resubmitted elsewhere: {rows3} {s3}")
-                # P45D-9/10: a chunk pinned to a worker it cannot start on moves, and
-                # only while it has not started. Every compute worker's one-chunk lock
-                # is held by the test, so the chunk is submitted but cannot claim its
-                # start; then the others are released and its worker either gets a
-                # second task (another call picked it from the same snapshot) or stops
-                # taking work (closing gracefully).
-                import fcntl
-
-                def hold_locks():
-                    fs = {}
-                    for a in cc.run_on_scheduler(state)["tagged"]:
-                        d_ = os.path.join(tmpb, a.rsplit(":", 1)[-1])
-                        os.makedirs(d_, exist_ok=True)
-                        fh = open(os.path.join(d_, "ma_compute.lock"), "w")
-                        fcntl.flock(fh, fcntl.LOCK_EX)
-                        fs[a] = fh
-                    return fs
-
-                def blocker(path):
-                    import os as os_
-                    import time as t_
-                    while not os_.path.exists(path):
-                        t_.sleep(0.02)
-                    return 1
-                for tag, how in (("d", "collision"), ("e", "closing")):
-                    until(lambda: len(cc.run_on_scheduler(state)["tagged"]) >= 3, 60)
-                    locks = hold_locks()
-                    bx = {}
-                    thx = threading.Thread(target=call, args=(bx, [{"k": 0, "dir": rd, "tag": tag, "s": 0.1}]))
-                    thx.start()
-                    w_x = until(lambda: next((a for a, n in cc.run_on_scheduler(state)["proc"].items() if n), None), 30)
-                    for a, fh in locks.items():
-                        if a != w_x:
-                            fh.close()             # every other worker can run it now
-                    foreign = None
-                    if how == "collision":
-                        foreign = cc.submit(blocker, os.path.join(rd, f"release_{tag}"), workers=[w_x],
-                                            allow_other_workers=False, pure=False)
-                    else:
-                        cc.run(pause, workers=[w_x])
-                    thx.join(120)
-                    locks[w_x].close()
-                    open(os.path.join(rd, f"release_{tag}"), "w").close()
-                    if foreign is not None:
-                        foreign.result(timeout=60)
-                    else:
-                        cc.run(unpause, workers=[w_x])
-                    # the revoked submission has returned (its thread is free)
-                    until(lambda: cc.run(idle_thread, workers=[w_x]).get(w_x), 30)
-                    rx, sx = bx.get("r", ([], {}))
-                    ran = [f_ for f_ in os.listdir(rd) if f_.startswith(f"span_{tag}_")]
-                    ok(not thx.is_alive() and len(rx) == 1 and rx[0]["ok"] and rx[0].get("worker") != w_x
-                       and sx.get("moved", 0) >= 1 and len(ran) == 1 and not [c_ for c_ in sx.get("chunks", [])
-                                                                             if c_.get("error")],
-                       f"P45D-{9 if how == 'collision' else 10} an unstarted chunk on a worker it cannot start on "
-                       f"({how}) moves to another, and runs once: {rx} {sx}")
-                    # The revoked first submission, released now, does no work.
-                    ok(len([f_ for f_ in os.listdir(rd) if f_.startswith(f"span_{tag}_")]) == 1,
-                       f"P45D-{9 if how == 'collision' else 10}b the revoked submission did no work")
-                # P45D-12/13: the start claim records who holds it. A revoke asked
-                # again gives the same answer; a replayed submission finds its own
-                # earlier start claim and reports unconfirmed work, never "revoked".
-                import uuid as uuid_
-                cid = uuid_.uuid4().hex
-                cdir = os.path.join(tempfile.gettempdir(), _CALLS_DIR, cid)
-                r1, r2 = _revoke_chunk(cid, "x"), _revoke_chunk(cid, "x")
-                c1 = _claim(cdir, "x", "start")
-                c2 = _claim(cdir, "y", "start")
-                r3, r4 = _revoke_chunk(cid, "y"), _revoke_chunk(cid, "y")
-                ok(r1 and r2 and c1 == (False, "revoke") and c2 == (True, "start") and not r3 and not r4,
-                   f"P45D-12 claim owner recorded; a repeated revoke keeps its answer: {r1, r2, c1, c2, r3, r4}")
-                b13, i13 = make_bundle(rd)
-                one = [(0, {"k": 0, "dir": rd, "tag": "g", "s": 0})]
-                _claim(cdir, "z", "start")              # an earlier attempt of submission z
-                g1 = _remote_task(b13, i13["sha256"], rd, "models/a16.py::f", one, procs=1, call_id=cid, token="z")
-                g2 = _remote_task(b13, i13["sha256"], rd, "models/a16.py::f", one, procs=1, call_id=cid, token="x")
-                ok(g1.get("unconfirmed") and not g1.get("revoked") and g2.get("revoked") and not g2.get("unconfirmed")
-                   and not os.path.exists(os.path.join(rd, "span_g_0")),
-                   f"P45D-13 a replay reports unconfirmed work, only a revoke claim reports revoked: {g1} {g2}")
-                # P45D-14..16: the client side, with a stand-in chunk task whose first
-                # call returns (14) "revoked" for a chunk the client never revoked (the
-                # revoke's reply was lost), (15) "unconfirmed", (16) no rows at all.
-                real_task = _remote_task
-
-                def first_then_real(kind, flag):
-                    def _remote_task_stub(bundle, sha, run_dir, fn_spec, chunk, *a, **k):
-                        import os as os_
-                        try:
-                            os_.close(os_.open(flag, os_.O_CREAT | os_.O_EXCL | os_.O_WRONLY))
-                        except FileExistsError:
-                            return real_task(bundle, sha, run_dir, fn_spec, chunk, *a, **k)
-                        if kind == "norows":
-                            return {"rows": [], "core_s": 0.0}
-                        return {"rows": [{"i": i, "ok": False, "kind": "infra", "error": kind} for i, _ in chunk],
-                                "core_s": 0.0, kind: True}
-                    return _remote_task_stub
-                outs = {}
-                try:
-                    for kind in ("revoked", "unconfirmed", "norows"):
-                        _remote_task = first_then_real(kind, os.path.join(rd, f"stub_{kind}"))
-                        outs[kind] = map_fn(rd, "models/a16.py::f",
-                                            [{"k": k, "dir": rd, "tag": f"h{kind}", "s": 0} for k in range(2)],
-                                            ledger=False)
-                finally:
-                    _remote_task = real_task
-                rv, sv = outs.get("revoked", ([], {}))
-                ok(len(rv) == 2 and all(r["ok"] for r in rv) and sv.get("moved") == 1 and not sv.get("invariant_violation"),
-                   f"P45D-14 a revoked result with no replacement is placed again, not dropped: {rv} {sv}")
-                ru, su = outs.get("unconfirmed", ([], {}))
-                lost_u = [c_ for c_ in su.get("chunks", []) if "unconfirmed" in str(c_.get("error"))]
-                ok(len(ru) == 2 and all(r["ok"] for r in ru) and len(lost_u) == 1 and lost_u[0]["attempt"] == 0
-                   and su.get("estimated_core_s", 0) > 0,
-                   f"P45D-15 unconfirmed work is a lost chunk: charged, resubmitted once: {ru} {su}")
-                rn, sn = outs.get("norows", ([], {}))
-                ok(len(rn) == 2 and sum(r["ok"] for r in rn) == 1 and sn.get("invariant_violation")
-                   and [r for r in rn if not r["ok"]][0]["kind"] == INFRA,
-                   f"P45D-16 an input that returned no row fails loudly: {rn} {sn}")
-                hog.cancel()
-                # P45D-11: a loss that uses the rest of the allowance ends the call at once
-                # (no worker free, so before this the loop slept with demand shown).
-                # Every compute worker but one runs a blocker; the chunk's worker then
-                # dies, and no new compute worker can join (the tag plugin is removed).
-                until(lambda: len(cc.run_on_scheduler(state)["tagged"]) >= 3, 60)
-                tagged = cc.run_on_scheduler(state)["tagged"]
-                stop_b = os.path.join(rd, "release_f")
-                blockers = [cc.submit(blocker, stop_b, workers=[a], allow_other_workers=False, pure=False,
-                                      resources={"compute": 1}) for a in tagged[1:]]
-                until(lambda: all(cc.run_on_scheduler(state)["nproc"].get(a) for a in tagged[1:]), 30)
-                os.environ["MA_COMPUTE_PROCS_PER_WORKER"] = "64"   # a loss is charged 64 cores x its time
-                bf = {}
-                thf = threading.Thread(target=lambda: bf.update(r=map_fn(
-                    rd, "models/a16.py::f", [{"k": 0, "dir": rd, "tag": "f", "wait": "go_f", "s": 0.1}],
-                    ledger=False, max_core_hours=30.0 / 3600)))
-                thf.start()
-                until(lambda: os.path.exists(os.path.join(rd, "started_f_0")))
-                # The run worker fetches a copy of the bundle, so the loss below is seen
-                # as the worker leaving (the path that skipped the allowance check),
-                # not as a cancelled chunk.
-                from distributed import Future
-                keep = [cc.submit(len, Future(k, client=cc), workers=[w_run], pure=False)
-                        for k in cc.run_on_scheduler(state)["bundle_keys"]]
-                until(lambda: w_run in cc.run_on_scheduler(state)["bundle"], 30)
-                # Share 30 core-s: the chunk itself would stop at 30 s; charged as a loss
-                # it is 64 cores x its time since submission, over 30 after 1 s.
-                t_f = time.time()
-                until(lambda: time.time() - t_f > 1.0, 5)
-                cc.unregister_worker_plugin(ComputeTagPlugin.name)
-                kill(cc, {tagged[0]})
-                thf.join(60)
-                os.environ["MA_COMPUTE_PROCS_PER_WORKER"] = "1"
-                rf, sf = bf.get("r", ([], {}))
-                left_f = cc.run_on_scheduler(state)
-                open(stop_b, "w").close()
-                open(os.path.join(rd, "go_f"), "w").close()
-                ok(not thf.is_alive() and sf.get("stopped") == CAP_STOP and left_f["unrunnable"] == 0,
-                   f"P45D-11 a loss that uses the allowance stops the call, with no demand left: "
-                   f"alive={thf.is_alive()} {sf.get('stopped')} {left_f['unrunnable']}")
-                ok(any("left the cluster" in str(c_.get("error")) for c_ in sf.get("chunks", [])),
-                   f"P45D-11b the loss was seen as the worker leaving: {sf.get('chunks')}")
-                for b_ in blockers + keep:
-                    b_.cancel()
-            finally:
-                for k, v in saved.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
-
-
-def _self_test_p42(ok) -> None:
-    """Phase 42 α: callers that die or are interrupted are charged for work
-    done; zombies are dead; detached batches outlive their caller."""
-    import signal
-    import subprocess as _sp
-    import tempfile
-    env = {k: v for k, v in os.environ.items() if not k.startswith("MA_COMPUTE_")}
-    host = os.uname().nodename
-
-    def ledger(d):
-        return json.load(open(os.path.join(d, LEDGER_REL)))
-
-    def wait_rows(path, k, limit=60):
-        end = time.time() + limit
-        while time.time() < end:
-            try:
-                if sum(1 for _ in open(path)) - 1 >= k:
-                    return True
-            except OSError:
-                pass
-            time.sleep(0.05)
-        return False
-
-    def gone(pid, limit=30):
-        """A SIGKILL is delivered asynchronously: wait until the process is dead
-        or defunct (not reaped: the settling call must see a zombie)."""
-        end = time.time() + limit
-        while _pid_alive(pid) and time.time() < end:
-            time.sleep(0.01)
-
-    def wait_ready(run_dir, done, limit=60, pids=True, gate=None, blocked=0):
-        """A state the test controls, not timing: the call's progress record
-        shows `done` finished tasks, work in flight and (`pids`) its pool pids
-        recorded; with a `gate`, also `blocked` tasks waiting on it. Gated tasks
-        cannot finish, so nothing more is submitted or recorded: the state is
-        frozen while the test kills."""
-        import glob as _g
-        end, last = time.time() + limit, None
-        while time.time() < end:
-            held_n = len(_g.glob(gate + ".started.*")) if gate else 0
-            for f in _g.glob(os.path.join(run_dir, PROGRESS_DIR, "*.json")):
-                try:
-                    rec = json.load(open(f))
-                except (OSError, ValueError):
-                    continue
-                last = rec
-                seen_pids.extend(rec.get("pids") or [])
-                if (int(rec.get("done_tasks") or 0) >= done and rec.get("out") and held_n >= blocked
-                        and (rec.get("pids_complete") or not pids)):
-                    return True, rec
-            time.sleep(0.01)
-        return False, last
-
-    GATED = ("import os, time\n"
-             "def f(p):\n"
-             "    if p.get('gate') and p['k'] >= p.get('free', 0):\n"
-             "        open(p['gate'] + '.started.%d' % p['k'], 'w').close()\n"
-             "        end = time.time() + 300\n"
-             "        while os.path.exists(p['gate']) and time.time() < end:\n"
-             "            time.sleep(0.02)\n"
-             "    time.sleep(p['s'])\n"
-             "    return {'k': p['k']}\n")
-
-    def gated_inputs(path, gate, n, free, s):
-        """Inputs k < free run freely; the rest wait while `gate` exists (it is created here)."""
-        open(gate, "w").close()
-        gates.append(gate)
-        open(path, "w").write("".join(json.dumps({"s": s, "k": k, "free": free, "gate": gate}) + "\n"
-                                      for k in range(n)))
-
-    # Everything these tests start is stopped on the way out, pass or fail:
-    # callers (`procs`), the pool processes their records named, detached jobs.
-    procs, seen_pids, gates = [], [], []
-
-    def track(p):
-        procs.append(p)
-        return p
-
-    def cleanup(run_dir):
-        import glob as _g
-        for g in gates:                           # gated tasks return
-            try:
-                os.remove(g)
-            except OSError:
-                pass
-        gates.clear()
-        for f in _g.glob(os.path.join(run_dir, "models", "*" + JOB_EXT)):
-            try:
-                job = json.load(open(f))
-                tok, cur = job.get("pid_start"), _pid_start(int(job["pid"]))
-                if tok and cur and tok == cur:    # signalled only when identified (pid reuse)
-                    _killpg(int(job["pid"]), signal.SIGKILL, direct=True)
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-        for f in _g.glob(os.path.join(run_dir, PROGRESS_DIR, "*.json")):
-            try:
-                seen_pids.extend(json.load(open(f)).get("pids") or [])
-            except (OSError, ValueError, AttributeError):
-                pass
-        if seen_pids:
-            _stop_orphans({"pids": [list(x) for x in {tuple(x) for x in seen_pids}], "pids_complete": True}, "local")
-        for p in procs:
-            if p.poll() is None:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL) if os.getpgid(p.pid) == p.pid else p.kill()
-                except OSError:
-                    pass
-            try:
-                p.wait(10)
-            except _sp.TimeoutExpired:
-                pass
-        procs.clear()
-        seen_pids.clear()
-
-    import contextlib
-
-    @contextlib.contextmanager
-    def run_dir_cleaned():
-        with tempfile.TemporaryDirectory() as dd:
-            try:
-                yield dd
-            finally:
-                cleanup(dd)
-
-    with run_dir_cleaned() as d:
-        os.makedirs(os.path.join(d, "models"))
-        open(os.path.join(d, "models", "slow.py"), "w").write(
-            "import time\ndef sleep(p):\n    time.sleep(p['s']); return {'k': p['k']}\n")
-        inp = os.path.join(d, "models", "in.jsonl")
-        open(inp, "w").write("".join(json.dumps({"s": 1.0, "k": k}) + "\n" for k in range(8)))
-        out = os.path.join(d, "models", "out.jsonl")
-        cmd = [sys.executable, os.path.abspath(__file__), "map", d, "--fn", "models/slow.py::sleep", "--inputs", inp,
-               "--out", out, "--backend", "local", "--max-workers", "2", "--max-core-hours", "1", "--purpose", "P42"]
-
-        # P42-1 (bug: os.kill(pid, 0) succeeds on a defunct process, so a zombie
-        # caller's reservation was held forever): a real zombie child is dead.
-        z = _sp.Popen([sys.executable, "-c", "pass"])
-        end = time.time() + 30                    # until it has exited (not reaped: a zombie)
-        while time.time() < end and (_proc_stat(z.pid) or ["?"])[0] != "Z" and _sp.run(
-                ["ps", "-o", "stat=", "-p", str(z.pid)], capture_output=True, text=True).stdout.strip()[:1] != "Z":
-            time.sleep(0.02)
-        try:
-            os.kill(z.pid, 0)
-            kill_ok = True
-        except OSError:
-            kill_ok = False
-        ok(kill_ok and not _pid_alive(z.pid) and _pid_alive(os.getpid(), _pid_start(os.getpid())),
-           f"P42-1 a zombie is dead though os.kill(pid, 0) succeeds on it ({kill_ok}); this process is alive")
-        tok = _pid_start(os.getpid())
-        if tok:
-            ok(not _pid_alive(os.getpid(), tok + "9"), "P42-1b a reused pid (start token differs) is dead")
-        # P42-1c (bug: `ps lstart` depends on TZ and locale, so a caller with another
-        # TZ saw a live caller's token differ and settled it): the ps token is the
-        # same whatever the caller's TZ.
-        toks_tz = set()
-        for tz in ("UTC", "America/Los_Angeles", "Asia/Kolkata"):
-            r = _sp.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import compute; "
-                         "print(compute._ps_start(%d))" % (HERE, os.getpid())],
-                        env=dict(env, TZ=tz, LC_ALL="fr_FR.UTF-8"), capture_output=True, text=True, timeout=60)
-            toks_tz.add(r.stdout.strip())
-        ok(len(toks_tz) == 1 and next(iter(toks_tz)).startswith("ps:") and next(iter(toks_tz)) == _ps_start(os.getpid()),
-           f"P42-1c the ps start token does not depend on the caller's TZ or locale: {toks_tz}")
-        # P42-3d (bug: a pid whose identity cannot be verified was signalled): a live
-        # process recorded with a different or no start token is never signalled,
-        # and the stop is unconfirmed (charged in full).
-        bystander = track(_sp.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True))
-        end = time.time() + 30
-        while _pid_start(bystander.pid) is None and time.time() < end:
-            time.sleep(0.02)
-        for saved in ("psutil:1.00", "proc:1", "ps:Thu Jan  1 00:00:00 1970", None):
-            stopped3d, how3d = _stop_orphans({"pids": [[bystander.pid, saved]], "pids_complete": True}, "local")
-            ok(bystander.poll() is None and (saved is not None or not stopped3d),
-               f"P42-3d a pid recorded with token {saved!r} is not signalled ({stopped3d}, {how3d})")
-        bystander.kill()
-        bystander.wait()
-
-        # P42-3e (bug: _stop_chunk sent SIGKILL after the SIGTERM wait without
-        # re-checking identity): a chunk ignoring SIGTERM whose identity no longer
-        # verifies after the grace period is not SIGKILLed, and is reported unstopped.
-        stub = track(_sp.Popen([sys.executable, "-c", "import signal, time; "
-                                "signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); "
-                                "time.sleep(120)"], start_new_session=True, stdout=_sp.PIPE, text=True))
-        stub.stdout.readline()                    # its SIGTERM handler is installed
-        tok3e = _pid_start(stub.pid)
-        real_start, calls3e = _pid_start, []
-
-        def flaky_start(pid):                     # identity verifies once, then reads as another process
-            calls3e.append(pid)
-            return real_start(pid) if len(calls3e) == 1 else (tok3e or "x:") + "-reused"
-        globals()["_pid_start"] = flaky_start
-        try:
-            res3e = _stop_chunk(stub.pid, grace_s=0.3, token=tok3e)
-        finally:
-            globals()["_pid_start"] = real_start
-        ok(tok3e and res3e is False and stub.poll() is None,
-           f"P42-3e no SIGKILL once identity is lost during the grace period ({res3e}, alive {stub.poll() is None})")
-        # P42-3f (bug: _cancel_call skipped unreadable registrations and tokens read
-        # another way, reporting the call cancelled): both are unconfirmed (-1), not signalled.
-        import uuid as _uuid
-        for what in ("other kind", "unreadable"):
-            cid = "selftest-p42-" + _uuid.uuid4().hex
-            cdir_ = os.path.join(tempfile.gettempdir(), _CALLS_DIR, cid)
-            os.makedirs(cdir_)
-            reg = os.path.join(cdir_, str(stub.pid))
-            cur = _pid_start(stub.pid) or ""
-            other = "proc:1" if not cur.startswith("proc:") else "psutil:1.00"
-            open(reg, "w").write(f"{stub.pid} {other}")
-            if what == "unreadable":
-                os.chmod(reg, 0)
-            try:
-                got3f = _cancel_call(cid)
-            finally:
-                os.chmod(reg, 0o600)
-                import shutil as _sh
-                _sh.rmtree(cdir_, ignore_errors=True)
-            readable = what != "unreadable" or os.geteuid() != 0     # root reads a 000 file
-            ok(not readable or (got3f == -1 and stub.poll() is None),
-               f"P42-3f a registration with {what} token is unconfirmed and not signalled: {got3f}")
-        stub.kill()
-        stub.wait()
-
-        # P42-2 (bug: a dead caller was charged its whole reservation): a zombie
-        # caller with a progress record is charged its work, and released.
-        pf = os.path.join(d, "rec.json")
-        json.dump({"t": time.time(), "core_s": 100.0, "done_tasks": 10, "max_task_core_s": 10.0, "out": []}, open(pf, "w"))
-        os.makedirs(os.path.join(d, "models"), exist_ok=True)
-        json.dump({"core_seconds": 0.0, "calls": [], "reservations": {"z": {
-            "core_s": 1440000.0, "pid": z.pid, "host": host, "fn": "f", "progress": pf}}},
-            open(os.path.join(d, LEDGER_REL), "w"))
-        map_fn(d, "models/slow.py::sleep", [], backend="local")
-        led = ledger(d)
-        ok(not led["reservations"] and abs(led["core_seconds"] - 100.0) < 1e-6
-           and "charged work done" in led["calls"][0]["stopped"] and not os.path.exists(pf),
-           f"P42-2 a zombie caller is settled for its 100 core-s of work, not 1,440,000: {led}")
-        z.wait()
-        # P42-3 (bug: in-flight chunks were charged the allowance): remote chunks
-        # whose stop cannot be confirmed (no scheduler) are bounded by their shares,
-        # which they enforce; not by observed task times (not an upper bound).
-        now = time.time()
-        rec = {"t": now - 30, "core_s": 100.0, "done_tasks": 20, "max_task_core_s": 3.0, "call_id": "c1",
-               "out": [{"n": 10, "share": 5000.0, "started": now - 50, "cores": 4},
-                       {"n": 2, "share": 20.0, "started": now - 40, "cores": 4}]}
-        json.dump(rec, open(pf, "w"))
-        hist = {"calls": []}
-        os.environ.pop("MA_COMPUTE_SCHEDULER", None)
-        charge, why, parts = _settle_dead(hist, {"core_s": 9000.0, "progress": pf, "fn": "f", "backend": "dask"},
-                                          now=now)
-        ok(abs(charge - 5240.0) < 1e-6 and "no scheduler" in why and parts.get("inflight_estimate_core_s") == 36.0,
-           f"P42-3 unconfirmed remote chunks are charged their shares, the task-time estimate is only recorded: "
-           f"{charge} ({why}) {parts}")
-        # P42-3b a dead local caller's leftover pool process is killed, then bounded by its time out.
-        orphan = track(_sp.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True))
-        time.sleep(0.3)
-        rec = {"t": now, "core_s": 100.0, "out": [{"n": 1, "started": time.time() - 10, "cores": 1}],
-               "pids": [[orphan.pid, _pid_start(orphan.pid)]], "pids_complete": True}
-        json.dump(rec, open(pf, "w"))
-        charge, why, _ = _settle_dead(hist, {"core_s": 9000.0, "progress": pf, "fn": "f", "backend": "local"})
-        dead_after = orphan.poll() is not None or orphan.wait(5) is not None
-        ok(dead_after and 110.0 <= charge <= 120.0 and "pool processes stopped" in why,
-           f"P42-3b the orphaned pool process is killed and charged its time out (~10 s): {charge} ({why})")
-        # P42-3c killed while the pool was starting processes (pids unknown): local work
-        # in flight cannot be stopped or bounded, so the reservation is charged.
-        rec["pids_complete"] = False
-        json.dump(rec, open(pf, "w"))
-        charge, why, _ = _settle_dead(hist, {"core_s": 9000.0, "progress": pf, "fn": "f", "backend": "local"})
-        ok(charge == 9000.0 and "not stopped" in why, f"P42-3c pids not recorded: reservation charged: {charge} {why}")
-        # P42-4 fail closed (bug: an unreadable record must not hand out a discount).
-        for content, what in ((None, "no record"), ("{not json", "unreadable"),
-                              (json.dumps({**rec, "remote_unconfirmed": True}), "not confirmed")):
-            r = {"core_s": 9000.0, "fn": "f"}
-            if content is not None:
-                open(pf, "w").write(content)
-                r["progress"] = pf
-            charge, why, _ = _settle_dead(hist, r, now=now)
-            ok(charge == 9000.0 and "charged its reservation" in why,
-               f"P42-4 fail closed ({what}): the reservation is charged and the row says why: {charge} {why}")
-
-        # P42-5..7 use gated tasks: tasks k >= free wait on a gate file the test
-        # holds, so the batch's state is frozen (nothing finishes, nothing more is
-        # submitted or recorded) while the test kills, interrupts or checks it.
-        open(os.path.join(d, "models", "gated.py"), "w").write(GATED)
-
-        def gcmd(inputs, *extra):
-            return [sys.executable, os.path.abspath(__file__), "map", d, "--fn", "models/gated.py::f",
-                    "--inputs", inputs, "--out", out, "--backend", "local", "--max-workers", "2",
-                    "--max-core-hours", "1", "--purpose", "P42", *extra]
-
-        # P42-5 a caller killed mid-batch (SIGKILL to its group, as a tool timeout
-        # does), left a zombie: the next call charges its work, not 3,600 core-s;
-        # rerunning the command keeps the rows it had finished.
-        os.remove(os.path.join(d, LEDGER_REL))
-        g5, in5 = os.path.join(d, "gate5"), os.path.join(d, "models", "in5.jsonl")
-        gated_inputs(in5, g5, 8, free=4, s=0.3)
-        t0 = time.time()
-        p = track(_sp.Popen(gcmd(in5), env=env, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, start_new_session=True))
-        got, rec5 = wait_ready(d, 4, gate=g5, blocked=2)
-        os.killpg(p.pid, signal.SIGKILL)
-        el = time.time() - t0
-        gone(p.pid)
-        map_fn(d, "models/slow.py::sleep", [], backend="local")
-        led = ledger(d)
-        c = (led["calls"] or [{}])[0]
-        ok(got, f"P42-5 setup: 4 tasks done and 2 held at the gate before the kill (last record {rec5})")
-        ok(got and not led["reservations"] and "caller died; charged work done" in str(c.get("stopped"))
-           and 1.0 <= c["task_core_s"] <= 2 * el + 15 and c.get("purpose") == "P42",
-           f"P42-5 a killed caller is charged its work ({c.get('task_core_s')} core-s in {el:.1f}s), not 3,600: {c}")
-        p.wait()
-        os.remove(g5)
-        r = _sp.run(gcmd(in5), env=env, capture_output=True, text=True, timeout=120)
-        s = json.load(open(out + ".summary.json")) if os.path.exists(out + ".summary.json") else {}
-        ok(r.returncode == 0 and s.get("reused", 0) >= 4 and s.get("n_ok") == 8 and not os.path.exists(out + PARTIAL_EXT),
-           f"P42-5b rerunning after the kill keeps the rows finished before it: {s} {r.stderr[-300:]}")
-
-        # P42-5c only the caller is killed: its pool processes live on (held at the
-        # gate), and the settling call stops them before bounding their work by time.
-        os.remove(os.path.join(d, LEDGER_REL))
-        g5c, in5c = os.path.join(d, "gate5c"), os.path.join(d, "models", "in5c.jsonl")
-        gated_inputs(in5c, g5c, 8, free=2, s=0.3)
-        t0 = time.time()
-        p = track(_sp.Popen(gcmd(in5c), env=env, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL))
-        got, rec5c = wait_ready(d, 2, gate=g5c, blocked=2)
-        p.kill()
-        gone(p.pid)
-        map_fn(d, "models/slow.py::sleep", [], backend="local")
-        el = time.time() - t0
-        c = ledger(d)["calls"][0]
-        p.wait()
-        ok(got, f"P42-5c setup: 2 tasks done and 2 held at the gate before the kill (last record {rec5c})")
-        ok("pool processes stopped" in str(c.get("stopped")) and 0.5 <= c["task_core_s"] <= 2 * el + 15,
-           f"P42-5c a killed caller's surviving pool is stopped and its work bounded ({el:.1f}s): {c}")
-
-        # P42-6 an interrupted call (SIGTERM) is charged what ran, settled by the backend.
-        os.remove(os.path.join(d, LEDGER_REL))
-        g6, in6 = os.path.join(d, "gate6"), os.path.join(d, "models", "in6.jsonl")
-        gated_inputs(in6, g6, 8, free=2, s=0.3)
-        t0 = time.time()
-        p = track(_sp.Popen(gcmd(in6), env=env, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL))
-        got, rec6 = wait_ready(d, 2, gate=g6, blocked=2)
-        p.send_signal(signal.SIGTERM)
-        p.wait(60)
-        el = time.time() - t0
-        c = ledger(d)["calls"][-1]
-        ok(got, f"P42-6 setup: 2 tasks done and 2 held at the gate before the interrupt (last record {rec6})")
-        ok("interrupted: KeyboardInterrupt; charged work done" in c["stopped"] and 0.5 <= c["task_core_s"] <= 2 * el + 15,
-           f"P42-6 an interrupted call is charged what ran ({c['task_core_s']} core-s in {el:.1f}s): {c}")
-
-        # P42-7 a detached batch outlives its caller (killed with its whole group);
-        # status reports it running and a second batch is refused while every
-        # task is held at the gate; once released, wait reports it finished.
-        for f in (out, out + ".summary.json"):
-            if os.path.exists(f):
-                os.remove(f)
-        g7, in7 = os.path.join(d, "gate7"), os.path.join(d, "models", "in7.jsonl")
-        gated_inputs(in7, g7, 8, free=0, s=0.2)
-        cmd7 = gcmd(in7)
-        wrapper = _sp.Popen(["/bin/sh", "-c", " ".join(_sp.list2cmdline([x]) for x in cmd7 + ["--detach"]) + "; sleep 60"],
-                            env=env, stdout=_sp.PIPE, text=True, start_new_session=True)
-        track(wrapper)
-        line = wrapper.stdout.readline()
-        os.killpg(wrapper.pid, signal.SIGKILL)
-        wrapper.wait()
-        try:
-            det = json.loads(line)
-        except ValueError:
-            det = {}
-        st = _sp.run([sys.executable, os.path.abspath(__file__), "status", out], env=env, capture_output=True, text=True)
-        second = _sp.run(cmd7 + ["--detach"], env=env, capture_output=True, text=True, timeout=60)
-        os.remove(g7)                              # release the batch only after both checks ran
-        ok(second.returncode == 4 and '"detached": false' in second.stdout,
-           f"P42-7d a second batch on the same --out is refused while the first runs: {second.stdout[-200:]}")
-        w = _sp.run([sys.executable, os.path.abspath(__file__), "wait", out, "--timeout-s", "90"], env=env,
-                    capture_output=True, text=True, timeout=150)
-        try:
-            ws = json.loads(w.stdout)
-        except ValueError:
-            ws = {}
-        ok(det.get("detached") and st.returncode == 3 and '"running"' in st.stdout,
-           f"P42-7 --detach returns at once and status reports the batch running: {line!r} {st.stdout[-200:]}")
-        ok(w.returncode == 0 and ws.get("state") == FINISHED and (ws.get("summary") or {}).get("n_ok") == 8,
-           f"P42-7b the detached batch finished after its caller's group was killed: {w.stdout[-300:]} {w.stderr[-200:]}")
-        ok(_sp.run([sys.executable, os.path.abspath(__file__), "status", os.path.join(d, "none.jsonl")],
-                   env=env, capture_output=True).returncode == 4, "P42-7c status of an unknown batch exits 4")
-
-    # P42-8 (dask): an interrupted call on a pool still scaling up is charged its
-    # chunks' reports, not every target slot as busy since the start.
-    try:
-        from distributed import LocalCluster
-    except ImportError:
-        print("  (P42-8 skipped: distributed not installed)")
-        return
-    with run_dir_cleaned() as d, \
-            LocalCluster(n_workers=1, threads_per_worker=1, processes=True, dashboard_address=None) as lc:
-        os.makedirs(os.path.join(d, "models"))
-        open(os.path.join(d, "models", "slow.py"), "w").write(
-            "import time\ndef sleep(p):\n    time.sleep(p['s']); return {'k': p['k']}\n")
-        # SIGINT is restored to raise KeyboardInterrupt: a child of a background job
-        # (`cmd &`) inherits SIGINT ignored, and the interrupt was then lost.
-        code = ("import json, os, signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); "
-                "sys.path.insert(0, %r); import compute; "
-                "from distributed import Client; c = Client(os.environ['MA_COMPUTE_SCHEDULER']); "
-                "compute.register_compute_tags(c, exclude=[]); c.close(); "
-                "compute.map_fn(%r, 'models/slow.py::sleep', [{'s': 1.0, 'k': k} for k in range(80)], "
-                "max_core_hours=1.0, purpose='P42-8')") % (HERE, d)
-        envd = dict(env, MA_COMPUTE_SCHEDULER=lc.scheduler_address, MA_COMPUTE_RESOURCE="compute",
-                    MA_COMPUTE_TARGET_WORKERS="6", MA_COMPUTE_PROCS_PER_WORKER="1", MA_COMPUTE_SETTLE_S="30")
-        t0 = time.time()
-        p = track(_sp.Popen([sys.executable, "-c", code], env=envd, stdout=_sp.DEVNULL, stderr=_sp.PIPE, text=True))
-        # State, not timing: a chunk has finished and others are in flight.
-        got8, rec8 = wait_ready(d, 1, limit=120, pids=False)
-        p.send_signal(signal.SIGINT)
-        err = p.communicate(timeout=120)[1]
-        el = time.time() - t0
-        try:
-            c = ledger(d)["calls"][-1]
-        except (OSError, ValueError, IndexError):
-            c = {}
-        ok(got8, f"P42-8 setup: a dask chunk finished before the interrupt (last record {rec8}) {err[-300:]}")
-        ok("charged work done" in str(c.get("stopped")) and 0 < c.get("task_core_s", 0) <= el + 5,
-           f"P42-8 an interrupted dask call on 1 of 6 target workers is charged ~1 worker's time "
-           f"({c.get('task_core_s')} core-s in {el:.1f}s; before: about 6 x elapsed): {c} {err[-300:]}")
-
-
-def _self_test_p37(ok) -> None:
-    """Phase 37: each batch records what it is for."""
-    import subprocess as _sp
-    import tempfile
-    global _map_local
-    with tempfile.TemporaryDirectory() as d:
-        os.makedirs(os.path.join(d, "models"))
-        open(os.path.join(d, "models", "fn.py"), "w").write("def f(p):\n    return {'y': p['x'] * 2}\n")
-        inp = os.path.join(d, "models", "in.jsonl")
-        open(inp, "w").write("".join(json.dumps({"x": k}) + "\n" for k in range(3)))
-        out = os.path.join(d, "models", "out.jsonl")
-        base = [sys.executable, os.path.abspath(__file__), "map", d, "--fn", "models/fn.py::f", "--inputs", inp,
-                "--out", out, "--backend", "local", "--max-workers", "1"]
-        env = {k: v for k, v in os.environ.items() if k != "MA_COMPUTE_SCHEDULER"}
-        r = _sp.run(base + ["--purpose", "  "], capture_output=True, text=True, env=env, timeout=120)
-        ok(r.returncode == 2 and "--purpose is required" in r.stderr and not os.path.exists(out)
-           and not os.path.exists(os.path.join(d, LEDGER_REL)),
-           f"P37-1 a batch without a purpose is refused before any work: {r.returncode} {r.stderr[-200:]}")
-        r = _sp.run(base + ["--purpose", "D-019, R-021"], capture_output=True, text=True, env=env, timeout=120)
-        led = json.load(open(os.path.join(d, LEDGER_REL))) if os.path.exists(os.path.join(d, LEDGER_REL)) else {}
-        call = (led.get("calls") or [{}])[-1]
-        summ = json.load(open(out + ".summary.json")) if os.path.exists(out + ".summary.json") else {}
-        ok(r.returncode == 0 and call.get("purpose") == "D-019, R-021" and call.get("out") == "models/out.jsonl"
-           and summ.get("purpose") == "D-019, R-021",
-           f"P37-2 the purpose and results file are recorded with the call and its summary: {call} {r.stderr[-300:]}")
-        saved = _map_local
-
-        def _boom(*a, **k):
-            raise KeyboardInterrupt
-        _map_local = _boom
-        try:
-            map_fn(d, "models/fn.py::f", [{"x": 1}, {"x": 2}], backend="local", purpose="P-009", out="models/o2.jsonl")
-        except KeyboardInterrupt:
-            pass
-        finally:
-            _map_local = saved
-        call = json.load(open(os.path.join(d, LEDGER_REL)))["calls"][-1]
-        ok(call.get("purpose") == "P-009" and call.get("n") == 2 and call.get("n_failed") == 2
-           and str(call.get("stopped", "")).startswith("interrupted"),
-           f"P37-3 an interrupted call keeps its purpose and counts its rows as failed: {call}")
-
-
-def _self_test_p35(ok) -> None:
-    """Phase 35: a broken pool heals, memory sets concurrency, repeated model
-    errors stop a batch, reruns complete only missing rows, the gate sees gaps."""
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        d = os.path.realpath(d)
-        os.makedirs(os.path.join(d, "models"))
-        # "oom": an input with crash=True kills its process when 2+ run at once
-        # (a file per running input stands in for memory pressure); alone it is fine.
-        # It waits up to 5 s for a neighbour before deciding it is alone: on a slow
-        # runner the pool's processes start one by one, and a fixed 0.3 s check let
-        # the input run alone, so no pool broke (CI failures, 2026-10-27).
-        open(os.path.join(d, "models", "oom.py"), "w").write(
-            "import os, time, glob\n"
-            "def f(p):\n"
-            "    me = os.path.join(p['dir'], str(os.getpid()))\n"
-            "    open(me, 'w').close()\n"
-            "    try:\n"
-            "        def alive(f):\n"
-            "            try:\n                os.kill(int(os.path.basename(f)), 0); return True\n"
-            "            except OSError:\n                return False\n"
-            "        end = time.time() + (5.0 if p.get('crash') else 0.3)\n"
-            "        while time.time() < end:\n"
-            "            if p.get('crash') and sum(map(alive, glob.glob(os.path.join(p['dir'], '*')))) > 1:\n"
-            "                os._exit(9)\n"
-            "            time.sleep(0.02)\n"
-            "        return {'x': p['x']}\n"
-            "    finally:\n"
-            "        os.path.exists(me) and os.remove(me)\n"
-            "def always(p):\n    os._exit(9)\n"
-            "def raises(p):\n    raise ValueError(f\"no convergence at x={p['x']}\")\n"
-            "def some(p):\n    if p['x'] % 10 == 0:\n        raise ValueError('bad draw')\n    return {'x': p['x']}\n"
-            "def big(p):\n    b = bytearray(p['mb'] * 2**20)\n    return {'n': len(b)}\n")
-        busy = os.path.join(d, "busy"); os.makedirs(busy)
-        inputs = [{"x": k, "dir": busy, "crash": k in (3, 11)} for k in range(16)]
-        rows, s = map_fn(d, "models/oom.py::f", inputs, backend="local", max_workers=4)
-        ok(s["n_failed"] == 0 and [r["result"]["x"] for r in rows] == list(range(16)) and s["breaks"] >= 1
-           and s["procs_final"] < 4,
-           f"P35-1 a pool broken by one process reruns its in-flight inputs at lower concurrency, none lost: {s}")
-        rows, s = map_fn(d, "models/oom.py::always", [{"x": k} for k in range(3)], backend="local", max_workers=2)
-        ok(s["failed_by_kind"] == {"model": 3} and all("alone" in r["error"] for r in rows),
-           f"P35-2 an input that kills its process alone fails as a model error: {s}")
-        t0 = time.time()
-        rows, s = map_fn(d, "models/oom.py::raises", [{"x": k} for k in range(200)], backend="local", max_workers=2)
-        ok(s["stopped"] and "same model error" in s["stopped"] and s["failed_by_kind"].get("model", 0) < 40
-           and s["failed_by_kind"].get("stopped", 0) > 150 and time.time() - t0 < 30,
-           f"P35-3 a repeated model error stops the batch early: {s.get('stopped')} {s['failed_by_kind']}")
-        rows, s = map_fn(d, "models/oom.py::some", [{"x": k} for k in range(60)], backend="local", max_workers=2)
-        ok(not s["stopped"] and s["n_failed"] == 6, f"P35-4 a minority of failing draws does not trip the breaker: {s}")
-        rows, s = map_fn(d, "models/oom.py::big", [{"mb": 200}] * 4, backend="local", max_workers=4)
-        ok(s["peak_mb"] and s["peak_mb"] >= 200, f"P35-5 peak memory per process is measured: {s}")
-        ok(_mem_slots(5000, 64000, 8) == 8, "P35-6a ample memory keeps every core")
-        ok(_mem_slots(9000, 64000, 8) == 5 and _mem_slots(60000, 64000, 8) == 1 and _mem_slots(None, 64000, 8) == 8,
-           f"P35-6 concurrency fits the measured peak: {_mem_slots(9000, 64000, 8)}")
-        led = json.load(open(os.path.join(d, LEDGER_REL)))
-        ok((led.get("mem_profile") or {}).get("models/oom.py::big", {}).get("peak_mb", 0) >= 200,
-           f"P35-7 the ledger keeps each function's last peak as the next call's starting point: {led.get('mem_profile')}")
-        # resume: a partly failed batch rerun computes only the missing rows
-        open(os.path.join(d, "models", "flaky.py"), "w").write(
-            "import os\n"
-            "def f(p):\n"
-            "    if p['x'] in (2, 5) and os.path.exists(os.path.join(os.path.dirname(__file__), '..', 'ctl', 'FAIL')):\n"
-            "        raise RuntimeError('transient')\n"
-            "    return {'y': p['x'] * 2}\n")
-        os.makedirs(os.path.join(d, "ctl"))      # outside models/ and data/: not part of the fingerprint
-        FAIL = os.path.join(d, "ctl", "FAIL")
-        open(FAIL, "w").close()
-        out = os.path.join(d, "models", "flaky_results.jsonl")
-        ins = [{"x": k} for k in range(8)]
-        rows, s = run_map(d, "models/flaky.py::f", ins, out, backend="local", max_workers=2)
-        ok(s["n_failed"] == 2 and s["computed"] == 8, f"P35-8 first run: two rows fail: {s}")
-        g = gate_findings(d)
-        ok(len(g) == 1 and g[0]["severity"] == "HIGH" and "2 of 8" in g[0]["claim"],
-           f"P35-9 the gate reports a results file with missing rows: {g}")
-        os.remove(FAIL)
-        rows, s = run_map(d, "models/flaky.py::f", ins, out, backend="local", max_workers=2)
-        ok(s["n_failed"] == 0 and s["computed"] == 2 and s["reused"] == 6 and [r["result"]["y"] for r in rows]
-           == [0, 2, 4, 6, 8, 10, 12, 14], f"P35-10 a rerun computes only the missing rows: {s}")
-        ok(gate_findings(d) == [], f"P35-11 a completed file clears the gate: {gate_findings(d)}")
-        open(os.path.join(d, "models", "flaky.py"), "a").write("# changed\n")
-        rows, s = run_map(d, "models/flaky.py::f", ins, out, backend="local", max_workers=2)
-        ok(s["computed"] == 8, f"P35-12 changed model code: nothing is reused: {s}")
-        rows, s = run_map(d, "models/flaky.py::f", ins[::-1] + [{"x": 99}], out, backend="local", max_workers=2)
-        ok(s["computed"] == 1 and rows[0]["result"] == {"y": 14} and rows[0]["i"] == 0,
-           f"P35-13 reuse is by params, not position: {s}")
-        rows, s = run_map(d, "models/flaky.py::f", ins, out, fresh=True, backend="local", max_workers=2)
-        ok(s["computed"] == 8, f"P35-14 --fresh recomputes everything: {s}")
-        # a failed attempt file covered by a newer file of the same function
-        open(FAIL, "w").close()
-        a1 = os.path.join(d, "models", "lib_attempt1.jsonl")
-        run_map(d, "models/flaky.py::f", ins, a1, backend="local", max_workers=2)
-        ok(any("lib_attempt1" in f["claim"] for f in gate_findings(d)), "P35-15 an attempt file with gaps is reported")
-        os.remove(FAIL)
-        time.sleep(0.05)
-        run_map(d, "models/flaky.py::f", [ins[2], ins[5]], os.path.join(d, "models", "lib_retry.jsonl"),
-                backend="local", max_workers=2)
-        ok(any("lib_attempt1" in f["claim"] for f in gate_findings(d)),
-           "P35-16a rows are not recovered piecemeal from another file")
-        run_map(d, "models/flaky.py::f", ins, os.path.join(d, "models", "lib_full.jsonl"), backend="local", max_workers=2)
-        ok(not any("lib_attempt1" in f["claim"] for f in gate_findings(d)),
-           f"P35-16 a file redone in full by a newer file is not reported: {gate_findings(d)}")
-        open(os.path.join(d, "models", "x.jsonl"), "w").write("{not json\n")
-        json.dump({"n_failed": 0, "task_core_s": 1}, open(os.path.join(d, "models", "x.jsonl.summary.json"), "w"))
-        ok(any("x.jsonl" in f["claim"] and f["severity"] == "HIGH" for f in gate_findings(d)),
-           "P35-17 an unreadable results file fails closed")
-        ok(_breaker([{"ok": False, "kind": INFRA, "error": "e"}] * 20) is None,
-           "P35-18 machine failures never trip the model-error breaker")
-        errs = [{"ok": False, "kind": MODEL, "error": "ValueError: x"}] * 8
-        ok(_breaker(errs) and _breaker(errs, prior_ok=300) is None,
-           "P35-19 a chunk's breaker counts the batch's successes elsewhere")
-        open(os.path.join(d, "models", "draw.py"), "w").write(
-            "import random\ndef f(p):\n    return {'u': random.random()}\n")
-        dout = os.path.join(d, "models", "draws.jsonl")
-        rows, s = run_map(d, "models/draw.py::f", [{}] * 5, dout, backend="local", max_workers=2)
-        rows2, s2 = run_map(d, "models/draw.py::f", [{}] * 6, dout, backend="local", max_workers=2)
-        us = [r["result"]["u"] for r in rows2]
-        ok(len(set(us)) == 6 and s2["computed"] == 1 and us[:5] == [r["result"]["u"] for r in rows],
-           f"P35-20 identical params are separate draws, kept and reused one for one: {s2.get('computed')}")
-        os.makedirs(os.path.join(d, "data"), exist_ok=True)
-        dfile = os.path.join(d, "data", "tbl.csv")
-        open(dfile, "w").write("a\n1\n"); os.utime(dfile, (1_700_000_000, 1_700_000_000))
-        fp1 = code_fingerprint(d, "models/draw.py::f")
-        open(dfile, "w").write("a\n2\n"); os.utime(dfile, (1_700_000_000, 1_700_000_000))
-        ok(code_fingerprint(d, "models/draw.py::f") != fp1,
-           "P35-21 same-size data with the same mtime but new content changes the fingerprint")
-        open(os.path.join(d, "models", "run.log"), "w").write("progress\n")
-        fp2 = code_fingerprint(d, "models/draw.py::f")
-        open(os.path.join(d, "models", "run.log"), "a").write("more\n")
-        ok(code_fingerprint(d, "models/draw.py::f") == fp2, "P35-22 logs do not change the fingerprint")
-        tr = os.path.join(d, "models", "trunc.jsonl")
-        open(tr, "w").write(json.dumps({"i": 0, "ok": True, "key": "a#0", "result": 1}) + "\n")
-        json.dump({"n": 100, "n_failed": 0, "task_core_s": 1, "fn": "models/t.py::f"}, open(tr + ".summary.json", "w"))
-        ok(any("trunc.jsonl" in f["claim"] and "99 of 100" in f["claim"] and f["severity"] == "HIGH"
-               for f in gate_findings(d)), f"P35-23 rows absent from a file count: {gate_findings(d)}")
-        os.remove(tr)
-        ok(any("trunc.jsonl" in f["claim"] and "missing" in f["claim"] for f in gate_findings(d)),
-           "P35-24 a results file missing behind its summary is reported")
-        os.remove(tr + ".summary.json")
-        dup = os.path.join(d, "models", "dup.jsonl")
-        with open(dup, "w") as f:
-            f.write(json.dumps({"i": 0, "ok": True, "key": "z#0", "result": 1}) + "\n")
-            f.write(json.dumps({"i": 1, "ok": False, "key": "z#1", "kind": "model", "error": "x"}) + "\n")
-        json.dump({"n": 2, "n_failed": 1, "task_core_s": 1, "fn": "models/t.py::f"},
-                  open(dup + ".summary.json", "w"))
-        ok(any("dup.jsonl" in f["claim"] for f in gate_findings(d)),
-           "P35-25 a file's own ok rows never hide its failed rows")
-        fpa = code_fingerprint(d, "models/draw.py::f", exclude=(dout,))
-        fpb = code_fingerprint(d, "models/draw.py::f")
-        ok(fpa != fpb, "P35-26 another call's results file is part of the fingerprint (a model may read it)")
-        uo = os.path.join(d, "models", "upstream.out")
-        open(uo, "w").write("1\n"); json.dump({"n_failed": 0, "task_core_s": 0}, open(uo + ".summary.json", "w"))
-        fpc = code_fingerprint(d, "models/draw.py::f")
-        open(uo, "w").write("2\n")
-        ok(code_fingerprint(d, "models/draw.py::f") != fpc, "P35-26b a results file counts whatever its extension")
-        os.remove(uo); os.remove(uo + ".summary.json")
-        big = os.path.join(d, "models", "bigfail.jsonl")
-        with open(big, "w") as f:
-            for k in range(20000):
-                f.write(json.dumps({"i": k, "ok": False, "key": f"b#{k}", "kind": "stopped", "error": f"stopped {k}"}) + "\n")
-        json.dump({"n": 20000, "n_failed": 20000, "task_core_s": 1, "fn": "models/b.py::f"}, open(big + ".summary.json", "w"))
-        t0 = time.time()
-        g = gate_findings(d)
-        ok(time.time() - t0 < 5 and any("bigfail" in f["claim"] for f in g),
-           f"P35-30 a large failed file is reported quickly ({time.time() - t0:.1f}s)")
-        os.remove(big); os.remove(big + ".summary.json")
-        open(os.path.join(d, "models", "brk.py"), "w").write(
-            "def f(p):\n    if p['x'] >= 100:\n        raise ValueError('persistent')\n    return {'x': p['x']}\n")
-        bo = os.path.join(d, "models", "brk.jsonl")
-        run_map(d, "models/brk.py::f", [{"x": k} for k in range(100)], bo, backend="local", max_workers=1)
-        rows, s = run_map(d, "models/brk.py::f", [{"x": k} for k in range(110)], bo, backend="local", max_workers=1)
-        ok(not s.get("stopped") and s["failed_by_kind"] == {"model": 10},
-           f"P35-27 rows reused on resume count as successes for the breaker: {s.get('stopped')} {s['failed_by_kind']}")
-        tr2 = os.path.join(d, "models", "partial.jsonl")
-        open(tr2, "w").write(json.dumps({"i": 0, "ok": True, "key": "q#0", "result": 1}) + "\n")
-        json.dump({"n": 100, "n_failed": 0, "task_core_s": 1, "fn": "models/q.py::f"}, open(tr2 + ".summary.json", "w"))
-        time.sleep(0.05)
-        nw = os.path.join(d, "models", "partial_new.jsonl")
-        open(nw, "w").write(json.dumps({"i": 0, "ok": True, "key": "q#0", "result": 1}) + "\n")
-        json.dump({"n": 1, "n_failed": 0, "task_core_s": 1, "fn": "models/q.py::f"}, open(nw + ".summary.json", "w"))
-        ok(any("partial.jsonl" in f["claim"] and "99 of 100" in f["claim"] for f in gate_findings(d)),
-           "P35-28 a truncated file is not superseded by a newer file holding only its few rows")
-        rows, s = map_fn(d, "models/oom.py::big", [{"mb": 300}] * 6, backend="local", max_workers=4)
-        os.environ["MA_COMPUTE_PEAK_MB"] = "1"
-        try:
-            import unittest.mock as _m
-            with _m.patch(__name__ + "._avail_mb", return_value=900.0):
-                rows, s = map_fn(d, "models/oom.py::big", [{"mb": 300}] * 6, backend="local", max_workers=4,
-                                 ledger=False)
-        finally:
-            del os.environ["MA_COMPUTE_PEAK_MB"]
-        ok(s["n_failed"] == 0 and s["procs_final"] < 4,
-           f"P35-29 concurrency falls to what measured memory allows, the pool shrinks with it: {s}")
-        open(os.path.join(d, "models", "var.py"), "w").write(
-            "import time\ndef f(p):\n    t = time.time()\n    while time.time() - t < p['s']: pass\n    return {}\n")
-        try:
-            with _m.patch(__name__ + "._avail_mb", return_value=60.0):   # one ~70 MB process: no hint, 4 at start
-                t0 = time.time()
-                rows, s = map_fn(d, "models/var.py::f", [{"s": 0.2}] + [{"s": 8.0}] * 3 + [{"s": 8.0}] * 4,
-                                 backend="local", max_workers=4, max_core_hours=4 / 3600)
-                el = time.time() - t0
-        finally:
-            pass
-        bo2 = os.path.join(d, "data", "baseline.out")
-        open(bo2, "w").write("1")
-        fpo = code_fingerprint(d, "models/draw.py::f")
-        open(bo2, "w").write("2")
-        ok(code_fingerprint(d, "models/draw.py::f") != fpo, "P35-34 every file under data/ counts, whatever its extension")
-        dres = os.path.join(d, "data", "res.jsonl")
-        run_map(d, "models/brk.py::f", [{"x": k} for k in range(5)], dres, backend="local", max_workers=1)
-        _r, s35 = run_map(d, "models/brk.py::f", [{"x": k} for k in range(5)], dres, backend="local", max_workers=1)
-        ok(s35["computed"] == 0, f"P35-35 a results file under data/ resumes (its own summary is not a dependency): {s35}")
-        sd2 = os.path.join(d, "data", "sl")
-        for nm, v in (("a", "1"), ("b", "2")):
-            os.makedirs(os.path.join(sd2, nm), exist_ok=True)
-            open(os.path.join(sd2, nm, "value.csv"), "w").write(v)
-        os.symlink("a", os.path.join(sd2, "current"))
-        fps = code_fingerprint(d, "models/draw.py::f")
-        os.remove(os.path.join(sd2, "current")); os.symlink("b", os.path.join(sd2, "current"))
-        ok(code_fingerprint(d, "models/draw.py::f") != fps, "P35-32 retargeting a symlinked data dir changes the fingerprint")
-        ok(s["stopped"] == CAP_STOP and el < 5.0,   # without the fix: about 8 s
-           f"P35-31 a shrinking pool's allowance stop counts the inputs still running ({el:.1f}s): {s.get('stopped')}")
-
-
-RUNNING, FINISHED, DIED, NO_JOB = "running", "finished", "died", "no detached job"
-_STATUS_EXIT = {FINISHED: 0, RUNNING: 3, DIED: 4, NO_JOB: 4}
-
-
-def job_status(out: str) -> dict:
-    """Phase 42 α: state of the detached batch writing `out`: running,
-    finished (its summary was written after it started), died (gone without
-    a summary: rerun the same command; finished rows are kept), or no
-    detached job. Rows done are counted from `<out>.partial.jsonl`."""
-    try:
-        job = json.load(open(out + JOB_EXT))
-        pid, t0 = int(job["pid"]), float(job["started"])
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        return {"state": NO_JOB, "out": out, "error": f"{out + JOB_EXT}: {type(e).__name__}"}
-    st = {"out": out, "pid": pid, "n": job.get("n"), "elapsed_s": round(time.time() - t0, 1), "log": job.get("log")}
-    if _pid_alive(pid, job.get("pid_start")):
-        rows = 0
-        try:
-            with open(out + PARTIAL_EXT) as f:
-                rows = max(0, sum(1 for _ in f) - 1)
-        except OSError:
-            pass
-        return {"state": RUNNING, "rows_done": rows, **st}
-    try:
-        fresh = os.path.getmtime(out + ".summary.json") >= t0 - 1
-        summ = json.load(open(out + ".summary.json")) if fresh else None
-    except (OSError, ValueError):
-        summ = None
-    if isinstance(summ, dict):
-        return {"state": FINISHED, **st, "summary": {k: v for k, v in summ.items() if k not in ("bundle", "chunks")}}
-    tail = ""
-    try:
-        tail = open(job.get("log") or "").read()[-1500:]
-    except OSError:
-        pass
-    return {"state": DIED, **st, "log_tail": tail,
-            "next": "the batch stopped without finishing; read the log, then rerun the same map command "
-                    "(rows already finished are kept)"}
-
-
-def _detach(argv: list, out: str, n: int) -> int:
-    """Start this same `map` command in its own session (an agent's tool
-    timeout or a killed shell does not reach it) and return at once."""
-    import subprocess
-    launch = _out_lock(out, block=True, suffix=".launch.lock")    # one launch at a time per --out
-    try:
-        return _detach_locked(argv, out, n, subprocess)
-    finally:
-        launch.close()
-
-
-def _detach_locked(argv, out, n, subprocess) -> int:
-    st = job_status(out)
-    busy = _out_lock(out)
-    if busy is not None:
-        busy.close()
-    if st["state"] == RUNNING or busy is None:
-        print(json.dumps({"detached": False, "error": "a batch is already writing this --out", **st}))
-        return 4
-    log = out + ".log"
-    t0 = time.time()
-    with open(log, "w") as lf:
-        p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdin=subprocess.DEVNULL,
-                             stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
-    job = {"pid": p.pid, "pid_start": _pid_start(p.pid), "started": t0, "n": n, "log": log, "argv": argv}
-    tmp = out + JOB_EXT + ".tmp"
-    json.dump(job, open(tmp, "w"), indent=1)
-    os.replace(tmp, out + JOB_EXT)
-    print(json.dumps({"detached": True, "pid": p.pid, "out": out, "log": log,
-                      "next": f"python3 scripts/compute.py wait {out} --timeout-s 540  "
-                              "(repeat while it exits 3 = still running)"}))
-    return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run a model function over many parameter sets")
-    ap.add_argument("cmd", nargs="?", choices=["map", "status", "wait"])
-    ap.add_argument("run_dir", nargs="?", help="map: the run directory; status/wait: the batch's --out file")
-    ap.add_argument("--detach", action="store_true",
-                    help="run the batch in its own session and return at once; follow it with "
-                         "`compute.py wait <out>` (an agent tool timeout cannot kill it)")
+    ap.add_argument("cmd", nargs="?", choices=["map", "reuse-check"])
+    ap.add_argument("run_dir", nargs="?", help="map, reuse-check: the run directory")
+    ap.add_argument("--expect-all", action="store_true",
+                    help="reuse-check: exit 1 unless every stored row would be reused")
     ap.add_argument("--fn")
     ap.add_argument("--inputs")
     ap.add_argument("--out")
@@ -4068,23 +2402,18 @@ def main() -> int:
     ap.add_argument("--fresh", action="store_true",
                     help="recompute every row (default: keep rows of an earlier run of the same command and code)")
     ap.add_argument("--no-ledger", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--out-root", help=argparse.SUPPRESS)   # a remote chunk: the call dir its worker made for --out
     a = ap.parse_args()
-    if a.self_test:
-        return _self_test()
-    if a.cmd in ("status", "wait"):
+    if a.cmd == "reuse-check":
         if not a.run_dir:
-            ap.error(f"usage: compute.py {a.cmd} <out.jsonl> [--timeout-s S]")
-        end = time.time() + (a.timeout_s if a.timeout_s is not None else 540)
-        st = job_status(a.run_dir)
-        while a.cmd == "wait" and st["state"] == RUNNING and time.time() < end:
-            time.sleep(min(5.0, max(0.1, end - time.time())))
-            st = job_status(a.run_dir)
-        print(json.dumps(st))
-        code = _STATUS_EXIT[st["state"]]
-        if st["state"] == FINISHED and (st.get("summary") or {}).get("n_failed"):
-            code = 1
-        return code
+            ap.error("usage: compute.py reuse-check <run_dir> [--expect-all]")
+        r = reuse_report(a.run_dir)
+        for b in r["batches"]:
+            print(f"{b['out']}: {b['eligible']} of {b['stored']} stored rows eligible for reuse"
+                  + (f" ({b['why']})" if b["why"] else ""), file=sys.stderr)
+        print(f"({REUSE_NOTE})", file=sys.stderr)
+        print(json.dumps(r))
+        return 1 if a.expect_all and r["eligible"] < r["stored"] else 0
     import signal
 
     def _on_term(*_):
@@ -4108,17 +2437,13 @@ def main() -> int:
         ap.error("--purpose is required: name the finding IDs this batch addresses (e.g. --purpose 'D-019') "
                  "or the plan item it serves (e.g. --purpose 'plan: impact library'). It is recorded with the "
                  "batch's core-hours in models/compute_ledger.json.")
-    if a.detach:
-        if a.no_ledger:
-            ap.error("--detach is for ledgered batches")
-        return _detach([x for x in sys.argv[1:] if x != "--detach"], a.out, len(_read_inputs(a.inputs)))
-    if a.no_ledger:   # a remote chunk: plain map, no reuse (the caller already chose the rows)
+    if a.no_ledger:   # plain map, no reuse
         rows, summary = map_fn(a.run_dir, a.fn, _read_inputs(a.inputs), a.backend, a.max_workers,
                                a.max_tasks, a.timeout_s, ledger=False, max_core_hours=a.max_core_hours)
-        with open(a.out, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
-        json.dump(summary, open(a.out + ".summary.json", "w"), indent=1)
+        from lib.safe_io import publish
+        root = a.out_root or a.run_dir
+        publish(a.out, "".join(json.dumps(r) + "\n" for r in rows), root)
+        publish(a.out + ".summary.json", json.dumps(summary, indent=1), root)
     else:
         rows, summary = run_map(a.run_dir, a.fn, _read_inputs(a.inputs), a.out, fresh=a.fresh,
                                 backend=a.backend, max_workers=a.max_workers, max_tasks=a.max_tasks,
