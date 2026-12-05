@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Self-tests for v3/lib/ (calib, cea, acquire, plots) + zero-domain-literal guard.
+
+Run directly with `--self-test` (CI discovery via scripts/self_tests.py) or via pytest.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from scipy import integrate
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v3.lib import acquire, calib, cea, plots
+
+
+def test_truncated_prior_exact_normalization() -> None:
+    """Verify exact inverse-CDF sample() and normalized logpdf() integrate to 1.0000 with zero pileup."""
+    rng = np.random.default_rng(123)
+    specs = [
+        calib.PriorSpec("u", "uniform", 2.0, 5.0),
+        calib.PriorSpec("n_trunc", "normal", 0.0, 1.0, lo=-0.5, hi=1.5),
+        calib.PriorSpec("ln_trunc", "lognormal", 1.0, 0.8, lo=0.4, hi=2.5),
+        calib.PriorSpec("b_trunc", "beta", 2.0, 5.0, lo=0.1, hi=0.6),
+        calib.PriorSpec("g_trunc", "gamma", 10.0, 0.5, lo=4.0, hi=16.0),
+    ]
+    for p in specs:
+        lo, hi = p._bounds()
+        integral, _ = integrate.quad(lambda z: float(np.exp(p.logpdf(np.array([z]))[0])), lo, hi, limit=100)
+        assert abs(integral - 1.0) < 1e-4, f"{p.name} integral={integral}"
+        s = p.sample(5000, rng)
+        assert np.all((s >= lo) & (s <= hi)), f"{p.name} sample outside bounds"
+        # Zero boundary point-mass pileup: no duplicate values pinned at exact lo/hi
+        assert float(np.mean(np.isclose(s, lo, atol=1e-12))) < 0.002, f"{p.name} pinned at lo"
+        assert float(np.mean(np.isclose(s, hi, atol=1e-12))) < 0.002, f"{p.name} pinned at hi"
+        # Out-of-bounds logpdf must be -inf
+        assert math.isinf(float(p.logpdf(np.array([lo - 1.0]))[0]))
+        assert math.isinf(float(p.logpdf(np.array([hi + 1.0]))[0]))
+
+
+def test_amis_imis_and_identifiability() -> None:
+    """Verify AMIS/IMIS recovers conjugate Normal posterior + identifiability flags prior-dominated params."""
+    priors = [
+        calib.PriorSpec("theta_informed", "normal", 0.0, 2.0, lo=-5.0, hi=5.0, source="synthetic"),
+        calib.PriorSpec("theta_nuisance", "uniform", 0.0, 1.0, source="synthetic"),
+    ]
+    # Exact conjugate target: data mean=1.8, obs_sd=0.4 -> posterior mean ~1.731, sd ~0.392
+    y_obs, s_obs = 1.8, 0.4
+
+    def loglik(d: dict[str, np.ndarray]) -> np.ndarray:
+        return -0.5 * ((d["theta_informed"] - y_obs) / s_obs) ** 2
+
+    res = calib.amis_imis(loglik, priors, n_init=4000, n_steps=4, n_batch=1500, n_post=500, ess_target=1000, seed=7)
+    assert res["ess"] >= 800, f"Low ESS: {res['ess']}"
+    assert res["rhat_max"] < 1.05, f"High R-hat: {res['rhat_max']}"
+    post_mean = float(np.mean(res["posterior_draws"]["theta_informed"]))
+    post_sd = float(np.std(res["posterior_draws"]["theta_informed"]))
+    exact_var = 1.0 / (1.0 / 4.0 + 1.0 / (s_obs ** 2))
+    exact_mean = exact_var * (y_obs / (s_obs ** 2))
+    assert abs(post_mean - exact_mean) < 0.05, f"mean {post_mean} vs {exact_mean}"
+    assert abs(post_sd - math.sqrt(exact_var)) < 0.05, f"sd {post_sd} vs {math.sqrt(exact_var)}"
+
+    # MAP init sanity check
+    mp = calib.laplace_map_init(loglik, priors, n_starts=4, maxiter=200, seed=7)
+    assert abs(mp["map_params"]["theta_informed"] - exact_mean) < 0.08
+
+    ident = calib.identifiability_report(
+        priors, res["prior_draws"], res["all_draws"], res["weights"], n_train_obs=10, n_effective_streams=1
+    )
+    assert "theta_informed" in ident["data_constrained_params"]
+    assert "theta_nuisance" in ident["prior_dominated_params"]
+    assert ident["obs_per_param"] == 5.0
+
+
+def test_score_holdout_and_ratio_persistence() -> None:
+    """Verify holdout trend-reversal detection, naive comparison, and ratio persistence baseline."""
+    rows = [
+        {"period": 2021, "stratum": "national", "metric": "cases", "split": "holdout", "observed": 100, "modeled": 95, "ci_low": 80, "ci_high": 120},
+        {"period": 2022, "stratum": "national", "metric": "cases", "split": "holdout", "observed": 150, "modeled": 80, "ci_low": 60, "ci_high": 110},
+        {"period": 2023, "stratum": "national", "metric": "cases", "split": "holdout", "observed": 200, "modeled": 65, "ci_low": 50, "ci_high": 90},
+    ]
+    naive = {(2021, "national", "cases"): 100.0, (2022, "national", "cases"): 100.0, (2023, "national", "cases"): 100.0}
+    with tempfile.TemporaryDirectory() as td:
+        csv_p = Path(td) / "cal.csv"
+        out = calib.score_holdout(rows, naive_by_key=naive, write_csv_path=csv_p)
+        assert csv_p.is_file()
+    assert out["streams"]["cases"]["trend_reversed"] is True
+    assert out["streams"]["cases"]["beats_naive"] is False
+    assert out["ci_coverage"] == "1/3"
+
+    pred = calib.ratio_persistence_baseline(np.array([10.0, 20.0, 30.0]), np.array([5.0, 10.0, 15.0]), np.array([4.0, 8.0]))
+    assert np.allclose(pred, np.array([8.0, 16.0]))
+
+
+def test_cea_frontier_psa_budget_and_prices() -> None:
+    """Verify strict + extended dominance, non-negative EVPI, chance-constrained caps, and 1D/2D price surfaces."""
+    # Classic extended dominance example:
+    # A=(0, 0), B=(100, 1) [strictly dominated by C=(90, 2)], D=(250, 3) [extendedly dominated by A & E], E=(300, 4)
+    # Wait: slope A->C = 45, slope C->D = (250-90)/(3-2)=160, slope D->E = (300-250)/(4-3)=50 -> D extendedly dominated!
+    rows = cea.efficiency_frontier(
+        ["A", "B", "C", "D", "E"],
+        [0.0, 100.0, 90.0, 250.0, 300.0],
+        [0.0, 1.0, 2.0, 3.0, 4.0],
+    )
+    by_name = {r["strategy"]: r for r in rows}
+    assert by_name["A"]["status"] == "frontier"
+    assert by_name["B"]["status"] == "strictly_dominated"
+    assert by_name["C"]["status"] == "frontier" and abs(by_name["C"]["icer"] - 45.0) < 1e-9
+    assert by_name["D"]["status"] == "extendedly_dominated"
+    assert by_name["E"]["status"] == "frontier" and by_name["E"]["comparator"] == "C"
+    assert abs(by_name["E"]["icer"] - 105.0) < 1e-9
+
+    # Paired PSA: EVPI >= 0, CEAC rows sum to 1, quadrants sum to 1
+    rng = np.random.default_rng(99)
+    D = 400
+    c_ref = np.zeros(D)
+    e_ref = np.zeros(D)
+    c_mid = rng.normal(1000.0, 150.0, D)
+    e_mid = rng.normal(2.0, 0.4, D)
+    c_hi = rng.normal(2200.0, 250.0, D)
+    e_hi = rng.normal(3.5, 0.8, D)
+    psa = cea.paired_psa_summary(
+        ["SOC", "Mid", "High"],
+        np.column_stack([c_ref, c_mid, c_hi]),
+        np.column_stack([e_ref, e_mid, e_hi]),
+        wtp_grid=[0.0, 500.0, 1000.0, 2000.0],
+        reference_index=0,
+    )
+    for row in psa["ceac"]:
+        assert abs(sum(row["p_optimal"].values()) - 1.0) < 1e-9
+    for row in psa["evpi"]:
+        assert row["evpi"] >= 0.0
+    for nm, rec in psa["increments_vs_ref"].items():
+        if nm != "SOC":
+            assert abs(sum(rec["quadrants"].values()) - 1.0) < 1e-3
+
+    # Chance-constrained budget caps: strategy High fits median cap ($500) in 50% of draws but fails 95% joint cap
+    spend = np.zeros((200, 2, 3))
+    spend[:, 0, :] = 200.0  # Low: always <= 500
+    spend[:120, 1, :] = 450.0  # High: 60% draws <= 500, 40% exceed 500
+    spend[120:, 1, :] = 650.0
+    nmb = np.column_stack([np.full(200, 100.0), np.full(200, 500.0)])
+    caps = cea.budget_feasible_strategies(["Low", "High"], spend, nmb, [500.0], prob_threshold=0.95)
+    assert caps[0]["best_median_feasible"] == "High"
+    assert caps[0]["best_chance_constrained"] == "Low"
+
+    # 1D price ceiling & 2D surface
+    pt = cea.price_threshold_1d(
+        inc_non_product_cost=100.0, inc_effect=10.0, inc_doses=20.0, wtp=50.0,
+        peak_non_product_spend=50.0, peak_doses=10.0, annual_budget_cap=200.0,
+    )
+    assert abs(pt["ce_price_ceiling"] - 20.0) < 1e-9
+    assert abs(pt["budget_price_ceiling"] - 15.0) < 1e-9
+    assert abs(pt["joint_price_ceiling"] - 15.0) < 1e-9
+
+    grid = cea.optimal_strategy_grid_2d(
+        ["SOC", "ProdA", "ProdB"],
+        base_non_product_cost=[0.0, 0.0, 0.0],
+        effect=[0.0, 1.0, 1.0],
+        doses_product_a=[0.0, 1.0, 0.0],
+        doses_product_b=[0.0, 0.0, 1.0],
+        price_a_grid=[10.0, 100.0],
+        price_b_grid=[10.0, 100.0],
+        wtp=50.0,
+    )
+    assert grid["winner_index"][0, 1] == 1  # ProdA cheap, ProdB expensive
+    assert grid["winner_index"][1, 0] == 2  # ProdB cheap, ProdA expensive
+    assert grid["winner_index"][1, 1] == 0  # Both above WTP -> SOC
+
+
+def test_acquire_jats_blinding_manifest_and_bib() -> None:
+    """Verify JATS table colspan/rowspan parsing, blinding filter, SHA-256 manifest, and bibliography."""
+    xml = """<article><front><article-meta><abstract><p>Rate &lt; 0.05 in group A.</p></abstract></article-meta></front>
+    <body><sec sec-type="results"><title>Results</title><p>Primary endpoint met.</p>
+    <table-wrap id="t1"><label>Table 1</label><caption><p>Outcomes</p></caption>
+    <table><thead><tr><th rowspan="2">Arm</th><th colspan="2">Events</th></tr><tr><th>N</th><th>Pct</th></tr></thead>
+    <tbody><tr><td>A</td><td>10</td><td>5.0</td></tr></tbody></table></table-wrap></sec></body></article>"""
+    tbls = acquire.parse_jats_tables(xml)
+    assert len(tbls) == 1 and tbls[0]["n_cols"] == 3 and tbls[0]["rows"][0] == ["A", "10", "5.0"]
+    secs = acquire.parse_jats_sections(xml)
+    assert "< 0.05" in secs["abstract"] and "Primary endpoint met." in secs["Results"]
+
+    with tempfile.TemporaryDirectory() as td:
+        store = acquire.EvidenceStore(td, exclude_title_regex=r"secret_excluded_study")
+        assert store._is_blocked("A SECRET_EXCLUDED_STUDY paper") is True
+        assert store._is_blocked("Primary surveillance report") is False
+        fp = store.save_bytes("data.csv", b"a,b\n1,2\n", source="Test", url="https://example.org/data.csv", description="x")
+        assert fp.is_file()
+        man = json.loads((Path(td) / "manifest.json").read_text(encoding="utf-8"))
+        assert man["n_files"] == 1 and man["files"][0]["source_url"] == "https://example.org/data.csv"
+
+        bib_p = acquire.write_bibliography(
+            Path(td) / "bibliography.json",
+            papers=[{"id": "p1", "title": "Trial"}],
+            parameters=[{"name": "eff", "median": 0.75}],
+        )
+        bib = json.loads(bib_p.read_text(encoding="utf-8"))
+        assert bib["parameters"][0]["value"] == 0.75
+
+
+def test_plots_renders_clean_png() -> None:
+    """Verify plotting helper renders non-empty PNG cleanly under Agg."""
+    rng = np.random.default_rng(1)
+    psa = cea.paired_psa_summary(
+        ["SOC", "IntA"],
+        np.column_stack([np.zeros(50), rng.normal(500, 50, 50)]),
+        np.column_stack([np.zeros(50), rng.normal(2.0, 0.3, 50)]),
+        wtp_grid=[0.0, 250.0, 500.0],
+    )
+    with tempfile.TemporaryDirectory() as td:
+        out = plots.plot_ce_plane_and_ceac(psa, out_path=Path(td) / "ce.png")
+        assert out.is_file() and out.stat().st_size > 5000
+
+
+def test_zero_domain_literals_in_v3_lib() -> None:
+    """Guardrail: v3/lib/ must contain zero disease, pathogen, country, or product literals."""
+    forbidden = re.compile(
+        r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|lenacapavir|"
+        r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil)\b",
+        re.I,
+    )
+    lib_dir = REPO_ROOT / "v3" / "lib"
+    for py in sorted(lib_dir.glob("*.py")):
+        txt = py.read_text(encoding="utf-8")
+        m = forbidden.search(txt)
+        assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {py.name}"
+
+
+def run_self_tests() -> None:
+    tests = [
+        test_truncated_prior_exact_normalization,
+        test_amis_imis_and_identifiability,
+        test_score_holdout_and_ratio_persistence,
+        test_cea_frontier_psa_budget_and_prices,
+        test_acquire_jats_blinding_manifest_and_bib,
+        test_plots_renders_clean_png,
+        test_zero_domain_literals_in_v3_lib,
+    ]
+    for fn in tests:
+        fn()
+    print(f"test_v3_lib: {len(tests)}/{len(tests)} PASS")
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        run_self_tests()
+    else:
+        run_self_tests()
