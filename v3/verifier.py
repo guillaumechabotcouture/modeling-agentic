@@ -330,12 +330,12 @@ def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics:
                 k_map = {str(k).lower(): v for k, v in ms.items()}
                 spec_slots: list[tuple[str, tuple[str, ...], tuple[type, ...]]] = [
                     ("model_type", ("model_type", "paradigm", "type", "architecture"), (str,)),
-                    ("population", ("population", "demographics", "cohort"), (dict, str)),
+                    ("population", ("population", "target_population", "demographics", "cohort"), (dict, str)),
                     ("compartments", ("compartments", "states", "health_states"), (list,)),
                     ("parameters", ("parameters", "calibrated_parameters", "fixed_parameters"), (dict, list)),
                     ("interventions", ("interventions", "strategies", "comparators"), (list, dict)),
                     ("time_horizon", ("time_horizon", "horizon", "time_step", "simulation_period"), (dict, str, int, float)),
-                    ("outcomes", ("outcomes", "endpoints", "metrics"), (list,)),
+                    ("outcomes", ("outcomes", "primary_outcomes", "endpoints", "metrics"), (list,)),
                     ("calibration", ("calibration", "calibration_targets", "inference"), (dict, str)),
                 ]
                 missing_slots: list[str] = []
@@ -740,6 +740,16 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
             f"{'; '.join(zero_binary_ci[:4])}"
         )
 
+    _subvariant_re = re.compile(r"^(.+?)(?:__(?:h\d+|hyp\w*|sens_\w*|tier_\w*|base|ref))$", re.I)
+
+    def _base_arm(name: str) -> str:
+        cur = name
+        while True:
+            m = _subvariant_re.match(cur)
+            if not m:
+                return cur
+            cur = m.group(1)
+
     snames = sorted(by_scen.keys())
     collapsed: list[str] = []
     for i in range(len(snames)):
@@ -747,6 +757,9 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         m1 = by_scen[s1]
         for j in range(i + 1, len(snames)):
             s2 = snames[j]
+            # Do not flag parent vs explicit hypothesis/sensitivity/tier sub-variants (e.g., S1 == S1__H1 when w_H1=1.0)
+            if _base_arm(s1) == _base_arm(s2):
+                continue
             m2 = by_scen[s2]
             if len(m1) >= 3 and set(m1.keys()) == set(m2.keys()):
                 all_same = all(
@@ -1083,15 +1096,15 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
     if not isinstance(cal_params, dict) or not cal_params:
         return
 
-    # Flatten numeric posterior parameter dicts inside model_spec.yaml (skipping prior* subtrees!)
-    ms_vals: dict[str, tuple[int, float]] = {}  # name -> (priority: 2=explicit post_median, 1=generic, value)
+    # Flatten numeric posterior parameter dicts inside model_spec.yaml (skipping prior* subtrees!).
+    # Preserve ALL entries per parameter name so multi-hypothesis specs (H1 & H2 sharing parameter names)
+    # do not overwrite each other; pass if calibration.json matches any listed entry at highest priority.
+    ms_vals: dict[str, list[tuple[int, float]]] = {}  # name -> [(priority: 2=explicit post_median, 1=generic, value)]
 
     def _record_ms(name: str, prio: int, val: float) -> None:
         if not math.isfinite(val):
             return
-        prev = ms_vals.get(name)
-        if prev is None or prio > prev[0]:
-            ms_vals[name] = (prio, val)
+        ms_vals.setdefault(name, []).append((prio, val))
 
     def _walk_ms(obj: Any) -> None:
         if isinstance(obj, dict):
@@ -1130,13 +1143,19 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
 
     _walk_ms(ms_doc)
     drifts: list[str] = []
-    for pname, (_prio, ms_v) in ms_vals.items():
+    for pname, entries in ms_vals.items():
         cal_v = _to_float((cal_params.get(pname) or {}).get("post_median"))
         if cal_v is None or not math.isfinite(cal_v):
             continue
-        denom = max(abs(cal_v), abs(ms_v), 1e-9)
-        if abs(ms_v - cal_v) > max(1e-4, 0.05 * denom):
-            drifts.append(f"{pname}: model_spec={ms_v:.4g} vs calibration.json={cal_v:.4g}")
+        max_prio = max(p for p, _ in entries)
+        cands = [v for p, v in entries if p == max_prio]
+        matched_any = any(
+            abs(ms_v - cal_v) <= max(1e-4, 0.05 * max(abs(cal_v), abs(ms_v), 1e-9))
+            for ms_v in cands
+        )
+        if not matched_any:
+            closest = min(cands, key=lambda v: abs(v - cal_v))
+            drifts.append(f"{pname}: model_spec={closest:.4g} vs calibration.json={cal_v:.4g}")
     metrics["cross_file_param_checked"] = len(ms_vals)
     if len(ms_vals) == 0:
         warn.append(

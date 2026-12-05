@@ -293,7 +293,17 @@ class V3Orchestrator:
         self._critic_runner = critic_runner
         self._verify_runner = verify_runner
         self._stage_extra_env: dict[str, str] = {}
+        self._builder_cum_cost_usd: float = 0.0
+        self._builder_last_cap_usd: float = 0.0
         self.stages: list[dict[str, Any]] = []
+
+    def _builder_cap(self, base_usd: float, budget_scale: float, *, min_headroom: float = 4.0) -> float:
+        """Return a monotonic, cumulative-spend-aware builder cap so repair stages never stall at 0 turns."""
+        scaled = round(base_usd * budget_scale, 2)
+        floor_cap = round(max(self._builder_cum_cost_usd + min_headroom, self._builder_last_cap_usd), 2)
+        cap = max(scaled, floor_cap)
+        self._builder_last_cap_usd = cap
+        return cap
 
     def _find_output_pngs(self, cal_only: bool = False) -> list[str]:
         out_d = self.app_dir / "output"
@@ -393,6 +403,12 @@ class V3Orchestrator:
                 extra_env=self._stage_extra_env or None,
             )
         self.stages.append({"stage": tag, **{k: v for k, v in res.items() if k != "final_text"}})
+        c_val = _to_float_safe(res.get("cost_usd"))
+        if c_val is not None and c_val > 0.0:
+            if self.cfg.builder == "claude":
+                self._builder_cum_cost_usd = max(self._builder_cum_cost_usd, c_val)
+            else:
+                self._builder_cum_cost_usd += c_val
         return res
 
     def _call_critic(
@@ -500,6 +516,8 @@ class V3Orchestrator:
         comp_st: dict[str, Any],
         cloud_addendum: str,
     ) -> dict[str, Any]:
+        self._builder_cum_cost_usd = 0.0
+        self._builder_last_cap_usd = 0.0
         # Stage 1: Primary Data Acquisition + Interactive Forensics + Scope Contract
         s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
         if is_deep:
@@ -508,7 +526,7 @@ class V3Orchestrator:
             "stage1_acquire_eda",
             s1_prompt,
             resume=False,
-            budget=round(6.0 * budget_scale, 2),
+            budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0),
             timeout_s=1800 if is_deep else 1500,
         )
 
@@ -518,7 +536,7 @@ class V3Orchestrator:
             "stage2a_model_calibrate",
             s2a_prompt,
             resume=True,
-            budget=round(13.0 * budget_scale, 2),
+            budget=self._builder_cap(13.0, budget_scale, min_headroom=6.0),
             timeout_s=3600 if is_deep else 2400,
         )
         cal_rep = self._run_verify(stage="cal")
@@ -529,7 +547,7 @@ class V3Orchestrator:
                 f"stage2a_cal_repair_{cal_i}",
                 STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2)),
                 resume=True,
-                budget=15.0 + 2.5 * cal_i,
+                budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
                 timeout_s=1200,
             )
             cal_rep = self._run_verify(stage="cal")
@@ -600,7 +618,7 @@ class V3Orchestrator:
                     }, indent=2)
                 ),
                 resume=True,
-                budget=22.0,
+                budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
                 timeout_s=1500,
             )
             cal_rep = self._run_verify(stage="cal")
@@ -611,7 +629,7 @@ class V3Orchestrator:
             "stage2b_policy_report",
             s2b_prompt,
             resume=True,
-            budget=round(28.0 * budget_scale, 2),
+            budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0),
             timeout_s=3600 if is_deep else 2400,
         )
 
@@ -624,7 +642,7 @@ class V3Orchestrator:
                 f"stage3_verify_repair_{rep_i}",
                 STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
                 resume=True,
-                budget=30.0 + 3.0 * rep_i,
+                budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0),
                 timeout_s=1500,
             )
             vrep = self._run_verify(stage="full")
@@ -692,7 +710,7 @@ class V3Orchestrator:
                     critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2)
                 ),
                 resume=True,
-                budget=38.0,
+                budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0),
                 timeout_s=1800,
             )
             vrep = self._run_verify(stage="full")
@@ -701,7 +719,7 @@ class V3Orchestrator:
                     "stage4a_post_repair_verify_fix",
                     STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
                     resume=True,
-                    budget=41.0,
+                    budget=self._builder_cap(41.0, budget_scale, min_headroom=4.0),
                     timeout_s=900,
                 )
                 vrep = self._run_verify(stage="full")
@@ -735,7 +753,7 @@ class V3Orchestrator:
                         signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:3]}, indent=2)
                     ),
                     resume=True,
-                    budget=44.0,
+                    budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0),
                     timeout_s=900,
                 )
                 vrep = self._run_verify(stage="full")
@@ -744,7 +762,7 @@ class V3Orchestrator:
                         "stage4b_post_sync_verify_fix",
                         STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
                         resume=True,
-                        budget=46.0,
+                        budget=self._builder_cap(46.0, budget_scale, min_headroom=3.0),
                         timeout_s=600,
                     )
                     vrep = self._run_verify(stage="full")
@@ -764,7 +782,13 @@ class V3Orchestrator:
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
-            self._call_builder("stage5_publish_imrad", s5_prompt, resume=True, budget=round(49.0 * budget_scale, 2), timeout_s=600)
+            self._call_builder(
+                "stage5_publish_imrad",
+                s5_prompt,
+                resume=True,
+                budget=self._builder_cap(49.0, budget_scale, min_headroom=4.0),
+                timeout_s=600,
+            )
             post_hashes = self._hash_locked_files()
             mutated_files = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
             pub_p = self.app_dir / "output" / "publication_brief.md"
