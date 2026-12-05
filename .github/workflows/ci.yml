@@ -1,13 +1,11 @@
-# Self-tests + planted-defect regression eval on every pull request.
-# No secrets: nothing here calls a model API or cloud service.
+# Fast v3 + cloud burst self-tests on every pull request and push.
+# No secrets: nothing here calls an LLM API or launches cloud VMs.
 name: ci
 
 on:
   pull_request:
   push:
-    branches: [main, v2]
-  schedule:
-    - cron: "0 4 * * *"
+    branches: [main, v3]
 
 permissions:
   contents: read
@@ -17,205 +15,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    if: github.event_name == 'pull_request'
+  v3-and-cloud-tests:
     runs-on: ubuntu-latest
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-      ledger: ${{ steps.filter.outputs.ledger }}
-      malaria_engine: ${{ steps.filter.outputs.malaria_engine }}
-      tools: ${{ steps.filter.outputs.tools }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
-      - name: Detect changed path prefixes
-        id: filter
-        run: |
-          changed="$(git diff --name-only HEAD^1 HEAD)"
-          if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -qvE '^(LICENSE.*|CITATION\.cff|[^/]*\.md|docs/.*|changes/.*|\.gitignore)$'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "$changed" | grep -qE '^(CHANGELOG\.md|docs/design/improvement-plan\.md|changes/)'; then
-            echo "ledger=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ledger=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "$changed" | grep -qE '^toolkit/engines/(malaria/|contract\.py$)'; then
-            echo "malaria_engine=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "malaria_engine=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "$changed" | grep -q '^tools/'; then
-            echo "tools=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "tools=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  self-tests:
-    needs: changes
-    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false     # one failing shard must not hide another's failures
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    # A guard against a hung job, not a duration budget: 8 shards keep each job fast.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # structure metrics compare with main and read merged-PR history
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.12"
 
       - name: Cache .venv
         id: cache-venv
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ runner.os }}-3.14-${{ hashFiles('requirements.txt') }}
+          key: venv-v3-${{ runner.os }}-3.12-${{ hashFiles('requirements.txt') }}
 
-      # A project venv, as in local use: main.py's self-test checks that
-      # agents get the venv interpreter first on PATH.
-      - name: Install
+      - name: Install dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
             python -m venv .venv
             .venv/bin/pip install --upgrade pip
             .venv/bin/pip install -r requirements.txt
           fi
 
-      # One discovery rule, shared with CLAUDE.md: every tracked module under scripts/, toolkit/,
-      # cloud/, tools/, and tests/, main.py and the v2 harness modules named in scripts/self_tests.py.
-      # --shard: each self-test runs in exactly one of the 8 shards, balanced by measured CI time.
-      - name: Self-tests, shard ${{ matrix.shard }} of 8 (every module with --self-test, found by scripts/self_tests.py)
+      - name: Run v3 core, verifier, orchestrator, Harbor, and Deep Ensemble self-tests
+        env:
+          MPLCONFIGDIR: /tmp/mpl-ci
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "2"
         run: |
-          EXCLUDES=""
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if [ "${{ needs.changes.outputs.malaria_engine }}" != "true" ]; then
-              EXCLUDES="$EXCLUDES --exclude-prefix toolkit/engines/malaria/"
-            fi
-            if [ "${{ needs.changes.outputs.tools }}" != "true" ]; then
-              EXCLUDES="$EXCLUDES --exclude-prefix tools/"
-            fi
-          fi
-          .venv/bin/python scripts/self_tests.py --python .venv/bin/python --jobs 2 --per-test-timeout 1800 $EXCLUDES --shard ${{ matrix.shard }}/8
+          .venv/bin/python main.py --self-test
+          .venv/bin/python tests/test_v3_lib.py --self-test
+          .venv/bin/python tests/test_v3_verifier.py --self-test
+          .venv/bin/python tests/test_v3_orchestrator.py --self-test
+          .venv/bin/python tests/test_v3_harbor_and_compute.py --self-test
+          .venv/bin/python tests/test_v3_ensemble.py --self-test
+
+      - name: Run retained cloud burst infrastructure self-tests
         env:
           OPENBLAS_NUM_THREADS: "2"
           OMP_NUM_THREADS: "2"
-          MA_REQUIRE_SANDBOX: "1"
-
-  slow-engine-tests:
-    needs: changes
-    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (github.event_name != 'pull_request' || needs.changes.outputs.malaria_engine == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-
-      - name: Cache .venv
-        id: cache-venv
-        uses: actions/cache@v4
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-3.14-${{ hashFiles('requirements.txt') }}
-
-      - name: Install
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
-            python -m venv .venv
-            .venv/bin/pip install --upgrade pip
-            .venv/bin/pip install -r requirements.txt
-          fi
-
-      - name: Slow engine self-tests (malaria engine + selftest_late)
-        run: |
-          .venv/bin/python toolkit/engines/malaria/engine.py --self-test
-          .venv/bin/python toolkit/engines/malaria/selftest_late.py --self-test
-        env:
-          OPENBLAS_NUM_THREADS: "2"
-          OMP_NUM_THREADS: "2"
-          MA_REQUIRE_SANDBOX: "1"
-
-  checks:
-    needs: changes
-    if: always() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' || needs.changes.outputs.ledger == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # structure metrics compare with main and read merged-PR history
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-
-      - name: Cache .venv
-        id: cache-venv
-        uses: actions/cache@v4
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-3.14-${{ hashFiles('requirements.txt') }}
-
-      # A project venv, as in local use: main.py's self-test checks that
-      # agents get the venv interpreter first on PATH.
-      - name: Install
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
-            python -m venv .venv
-            .venv/bin/pip install --upgrade pip
-            .venv/bin/pip install -r requirements.txt
-          fi
-
-      # HEAD is the PR's merge commit; its first parent is the base branch. --upstream:
-      # a PR into a long-lived branch (v2) that merges main brings main's checked rows.
-      - name: Ledger and plan Status change only through changes/ fragments
-        if: github.event_name == 'pull_request'
-        run: .venv/bin/python scripts/assemble_changes.py --check-pr HEAD^1 --upstream origin/main
-
-      - name: Skill attachments
-        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-        run: .venv/bin/python scripts/validate_skill_attachments.py
-
-      - name: Pre-flight environment & combinatorial matrix (bwrap + $0 StubTasks)
-        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-        timeout-minutes: 5
-        run: .venv/bin/python scripts/preflight.py --require-sandbox
-
-      - name: Planted-defect regression eval (deterministic gates)
-        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-        run: .venv/bin/python scripts/regression_eval.py
-
-      # Every gate_findings(run_dir) check against every bad-input class; known
-      # failures are listed in tests/gate_fuzz_expected.yaml.
-      - name: Gate fuzz (bad input never crashes a check or makes it pass)
-        if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
-        timeout-minutes: 3
-        run: .venv/bin/python scripts/gate_fuzz.py
-
-      - name: Structure metrics against main (information only)
-        if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
-        continue-on-error: true
-        run: |
-          # HEAD is the PR's merge commit (or the pushed main commit): its first
-          # parent is the base it was built on, which a later merge to main does not move.
-          python3 scripts/structure_metrics.py --ref HEAD^1 --against HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          .venv/bin/python cloud/budget.py --self-test
+          .venv/bin/python cloud/coiled_ops.py --self-test
+          .venv/bin/python cloud/no_cloud.py --self-test
+          .venv/bin/python cloud/supervisor.py --self-test
+          .venv/bin/python tests/test_vm_job.py --self-test
+          .venv/bin/python tests/test_compute_dask.py --self-test
