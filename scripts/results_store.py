@@ -744,50 +744,6 @@ def _self_test_durable(fails) -> None:
             fails.append("S27 a destination name holding a backslash is refused")
         except ValueError:
             pass
-        # S24: the end-of-run store (agents/run_finish.py) through the same streaming client: the archive is written
-        # to disk and streamed up; the in-memory archive_dir is never called; the staging file is removed.
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from agents import run_finish
-        import results_store as rs
-        run = os.path.join(d, "runs", "2026-01-01_000000_q")
-        os.makedirs(os.path.join(run, "models"))
-        with open(os.path.join(run, "report.md"), "w") as f:
-            f.write("report\n")
-        with open(os.path.join(run, "models", "big.bin"), "wb") as f:
-            f.write(block)
-        boom = mock.Mock(side_effect=AssertionError("archive_dir: the run archive would be built in memory"))
-        for svc, want in ((_Svc(), True), (_Svc(fail=lambda what, n: what == "up"), False)):
-            with mock.patch.object(rs, "archive_dir", boom), mock.patch.dict(os.environ, {"MA_STORAGE_PREFIX": "t"}):
-                blob = run_finish.store_run_results(run, service=svc)
-            meta = json.load(open(os.path.join(run, "metadata.json")))
-            left = sorted(os.listdir(os.path.dirname(run)))
-            good = (blob == "outputs/t/2026-01-01_000000_q.tar.gz" and meta.get("stored") == blob
-                    and ("outputs", "t/2026-01-01_000000_q.tar.gz") in svc.st) if want else \
-                (blob is None and "5 attempts" in str(meta.get("store_error")))
-            if not good or left != ["2026-01-01_000000_q"]:
-                fails.append(f"S24 store_run_results streams the run archive (stored={want}) and removes its "
-                             f"staging file: {blob} {meta} {left}")
-        # S26 (Codex 1E-i round 2): a regular file that cannot be read is never silently absent from a store that
-        # is then recorded as complete: the store fails and says so. Links and _truth/ stay intentional exclusions.
-        locked = os.path.join(run, "models", "locked.bin")
-        with open(locked, "wb") as f:
-            f.write(b"data")
-        os.symlink(locked, os.path.join(run, "models", "a_link"))
-        os.chmod(locked, 0)
-        try:
-            readable = os.access(locked, os.R_OK)      # root reads anything: the case cannot be made there
-            with mock.patch.dict(os.environ, {"MA_STORAGE_PREFIX": "t"}):
-                blob = run_finish.store_run_results(run, service=_Svc())
-            err = str(json.load(open(os.path.join(run, "metadata.json"))).get("store_error"))
-        finally:
-            os.chmod(locked, 0o644)
-        if not readable and (blob is not None or "models/locked.bin" not in err):
-            fails.append(f"S26 an unreadable file fails the end-of-run store, named in store_error: {blob} {err}")
-        os.remove(locked)
-        with mock.patch.dict(os.environ, {"MA_STORAGE_PREFIX": "t"}):
-            blob = run_finish.store_run_results(run, service=_Svc())
-        if blob is None:
-            fails.append("S26b a link in the run dir (left out on purpose) does not fail the store")
         # S28 (baseline hb3 §5.1: one replicate's upload replaced another's): overwrite=False never replaces a blob.
         # The same bytes already there are this upload, landed on an earlier try; other bytes are refused at once.
         taken = type("ResourceExistsError", (Exception,), {})

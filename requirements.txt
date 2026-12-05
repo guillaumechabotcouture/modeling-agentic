@@ -1,41 +1,23 @@
-# Pinned to the versions validated in the project .venv (Python 3.14.3)
-# on 2026-10-20 (Phase 21 ε). Bump deliberately and re-run every
-# --self-test (python3 scripts/self_tests.py, or see CLAUDE.md) plus a
-# live retro before merging a bump.
-# This file holds what the harness and the v2 toolkit import (main.py,
-# agents/, scripts/, toolkit/, cloud/). Libraries only agent-written model
-# code and skill scripts import are in requirements-agent.txt, included
-# below so `pip install -r requirements.txt` still gives a working run
-# environment (the v1 preflight imports laser.core and laser.generic).
-# Cloud execution extras live in requirements-cloud.txt.
+# Core runtime dependencies for modeling-agentic v3 + cloud burst compute.
+# Cloud VM/Coiled extras live in requirements-cloud.txt.
 
-# --- Harness (main.py, agents/, scripts/) ---
-claude-agent-sdk==0.2.189   # bundles latest Claude Code CLI knowing claude-opus-5-5 / claude-fable-5-2 / claude-sonnet-5-5 (agents/enforcement.py)
-python-dotenv==1.2.2
-anthropic==2.3.0        # tools/run_console/run_console.py chat only (official SDK, imported on the first chat message)
+# --- v3 Core & Scientific Exoskeleton ---
+numpy==2.4.4
+scipy==1.17.1
+pandas==3.0.2
+matplotlib==3.10.8
 PyYAML==6.0.3
-Pillow==12.2.0          # agents/hooks.py figure checks
-psutil==7.2.2           # orphan-process cleanup, compute.py worker checks
-requests==2.33.1        # scripts/cloud_batch.py (legacy Azure Batch)
-dask==2026.8.0          # scripts/compute.py (Phase 24 compute service; matches the Coiled env)
+Pillow==12.2.0
+requests==2.33.1
+python-dotenv==1.2.2
+
+# --- Cloud Burst & Signed Budget Guard (cloud/, scripts/compute.py) ---
+psutil==7.2.2
+cryptography==46.0.6
+dask==2026.8.0
 distributed==2026.8.0
 cloudpickle==3.1.2
-numpy==2.4.4
-scipy==1.17.1           # scripts/identifiability.py, toolkit/analysis/
-cryptography==46.0.6    # scripts/eval_private.py (Fernet); already in the venv via azure-identity
 
-# --- v2 toolkit (toolkit/) ---
-pandas==3.0.2           # toolkit/engines/malaria/engine.py, cloud/nigeria_gf13_inputs.py
-matplotlib==3.10.8      # toolkit/analysis/figures.py
-scikit-learn==1.8.0     # toolkit/analysis/model.py (emulator)
-PuLP==3.3.0             # toolkit/alloc/optimize.py (ILP)
-starsim==3.3.2          # toolkit/engines/malaria/, toolkit/engines/compartmental/
-
-# --- Agent-written model code and skill scripts ---
--r requirements-agent.txt
-
-# Removed in Phase 21 ε: openai (never imported), prophet (never
-# imported by the harness or any run; statsmodels covers the time-series
-# cases the modeler prompt lists).
-# Removed in v2 debt B: rasterio (imported nowhere: no harness file, no
-# skill script, no skill or prompt mention, no stored run).
+# --- Optional Document Extraction & IMRaD Word Export ---
+# pypdf
+# python-docx
