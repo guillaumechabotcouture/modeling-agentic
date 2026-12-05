@@ -1,0 +1,349 @@
+"""Disease-agnostic prompt templates for the 5-stage v3 pipeline (+ Stage 2a.5 pre-policy gate)."""
+from __future__ import annotations
+
+STAGE1_PROMPT = """You are executing **Stage 1 (Primary Data Acquisition, Interactive Python Forensics & Scope Contract)** of a rigorous, reproducible quantitative policy modeling study.
+
+## Policy Commission
+{instruction}
+
+## Stage 1 Mandate (Complete ALL 4 Steps in workspace `{app_dir}`)
+1. **Primary Data, Subnational Survey & Full-Text Paper Table Extraction (`data_collected/`)**:
+   - Strictly obey EVERY blinding, cutoff, or exclusion rule in the commission (NEVER query, fetch, save, cite, OR mention by title, author, DOI, or PMID any excluded/blocked modeling or cost-effectiveness study anywhere in the workspace).
+   - Use the pre-installed pure-Python library `v3.lib.acquire` (`EvidenceStore`, `extract_pdf_text_and_tables`, `write_bibliography`):
+     - Initialize `store = EvidenceStore("data_collected", exclude_title_regex=...)` so blocked modeling studies are filtered **in memory** before touching disk.
+     - Pull multi-portal primary data beyond national aggregates: WHO GHO (`who_gho_search`, `who_gho_fetch`), DHS Program subnational/age/sex surveys (`dhs_search_indicators`, `dhs_fetch`), World Bank WDI (`world_bank_fetch`), and primary survey PDFs (`extract_pdf_text_and_tables`).
+     - Use `store.epmc_search(..., open_access_only=True)` + `store.epmc_fetch_fulltext_tables(pmcid)` to extract actual Methods & Results `<table-wrap>` CSV tables from primary trials, cohort/cascade studies, and local empirical costing papers.
+   - Ensure `data_collected/manifest.json` lists every saved dataset with `filename`, `source`, `source_url`, `url`, `sha256`, and `description`.
+2. **Interactive Python Data Forensics (`data_collected/data_forensics.md`)**:
+   - Inspect EVERY downloaded table in Python BEFORE designing any model.
+   - Audit and quantify overlapping surveillance vs estimated series, denominator reconciliations, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, era breaks, and empirical trial ranges.
+   - Record verified forensic findings with exact counts, ratios, and anomalies in `data_collected/data_forensics.md`.
+3. **Concise Scope Contract (`decision_contract.yaml`)**:
+   - Write a clean 40-70 line YAML file `decision_contract.yaml` locking: `question`, `comparators` (explicitly documenting the symmetric funded clinical backbone), `primary_datasets`, `train_holdout_split` (zero leakage), `heldout_benchmarks` (published trial/real-world effect targets & 95% CIs), `perspectives`, `horizons`, `budget_caps`, and `blinding_rules` (general rule only; NEVER list excluded study IDs/titles!).
+4. **Stop after Stage 1** once `data_collected/manifest.json`, `data_collected/data_forensics.md`, and `decision_contract.yaml` are verified on disk. Do NOT write the final report yet.
+"""
+
+STAGE2A_PROMPT = """Now execute **Stage 2a (Mechanistic Model, Empirical Calibration, Identifiability Audit, External Benchmark Replay & Calibration Plot)**, building directly on your verified Stage-1 forensics and `decision_contract.yaml`.
+
+**Stop after Stage 2a** once calibration, holdout, external trial/real-world benchmark replay, identifiability, and `output/fig1_calibration_holdout.png` pass visual, mechanistic, and statistical scrutiny — do NOT build final policy arms or `report.md` yet!
+
+## Stage 2a Requirements
+1. **Clean, Vectorized Mechanistic Code (`model/`)**:
+   - Implement the mechanistic epidemiological/clinical model directly in clean, self-contained Python (`numpy`, `scipy`, `pandas`, `matplotlib`, or `starsim` where appropriate), faithful to the transmission/feedback, progression, age/risk, waning, rebound, and capacity dynamics required by the commission.
+   - Choose temporal and spatial/age resolution appropriate to the intervention schedule (e.g., sub-monthly or fine age bins when catch-up/waning timing drives policy outcomes).
+   - Vectorize inner loops so calibration and clean-room reproduction run fast on local CPU (`OMP_NUM_THREADS=2`).
+2. **Parsimonious, Zero-Leakage Empirical Calibration & Fit Fidelity (`output/calibration.json`, `output/calibration_fit.csv`)**:
+   - Anchor well-measured biological/clinical/cost parameters from extracted primary tables and keep free calibrated parameters parsimonious (`n_train_obs / n_free_params >= 2` wherever data permit).
+   - Jointly anchor ALL relevant empirical streams (including cause-specific mortality/severity and subnational/stratum surveys when targeting is a policy lever).
+   - Use `v3.lib.calib` (`PriorSpec`, `amis_imis`, `identifiability_report`, `score_holdout`, `ratio_persistence_baseline`) — write the full `"identifiability"` block into `output/calibration.json`, ensuring `ess >= 250` and `rhat_max <= 1.05`.
+   - Fit FIRST on the declared training split ONLY, evaluate strictly out-of-sample predictions on the declared holdout split, and compare holdout WAPE/MAPE/RMSE against an explicit **naive persistence baseline** (plus `ratio_persistence_baseline` when conditioning on an exogenous index).
+   - **No flat-line, wall-pinned, or noise-padded fits**: training series must track empirical waves/peaks (`train WAPE <= 0.45`, realistic PI width, zero `>= 80%` prior-bound pileup, and biological parameters staying within established empirical ranges).
+   - Record both `train` and `holdout` rows in `output/calibration_fit.csv` (`period,stratum,metric,split,observed,modeled,ci_low,ci_high`), keeping train-only holdout predictions distinct from any full-period projection refit.
+3. **Same-Engine External Benchmark & Trial Replay (`output/calibration.json`)**:
+   - Replay EVERY declared clinical trial and real-world benchmark in `decision_contract.yaml` **through the actual simulation engine** (not algebraic approximations!) — verifying short-term, long-term waning, high-exposure rebound, and mortality endpoints against published 95% CIs, and explicitly separating trial-anchored parameters from independent held-out checks.
+4. **Diagnostic Calibration Figure (`output/fig1_calibration_holdout.png`)**:
+   - Use `v3.lib.plots.apply_pub_style()` for crisp typography and zero overlapping labels across primary calibration, subnational/age parity, and holdout panels.
+   - **Stop after Stage 2a** so the deterministic calibration gate AND dual pre-policy critics (Visual + Mechanistic/Benchmark) can audit your physics and fit before Stage 2b policy runs.
+"""
+
+STAGE2A_REPAIR_PROMPT = """The Stage-2a pre-policy verification and dual mechanistic/visual audit flagged critical model-structure, benchmark-replay, calibration-fit, amplitude-collapse, or wall-pinning defects BEFORE policy runs:
+
+```json
+{verify_json}
+```
+
+Fix the underlying mechanistic equations, transmission/waning/rebound physics, temporal/spatial resolution, historical forcing, observation scaling, or prior/likelihood formulation in `model/` — do NOT merely widen noise or paper over benchmark misses!
+Re-run calibration and trial replay, overwrite `output/calibration.json`, `output/calibration_fit.csv`, and regenerate `output/fig1_calibration_holdout.png` so the physics, external benchmarks, and visual fit are all credible before Stage 2b.
+"""
+
+CAL_VISUAL_CRITIC_PROMPT = """You are an independent, cross-family **Multimodal Calibration & Visual Fit Auditor** inspecting a completed Stage-2a calibration. You are strictly **READ-ONLY** — do NOT edit any files.
+
+## Original Policy Commission
+{instruction}
+
+## Automated Calibration Gate Summary
+```json
+{verify_json}
+```
+
+## Your Audit Mandate (Visual + Quantitative)
+1. **LOOK DIRECTLY at the attached calibration plot image(s)** (`output/fig1_calibration_holdout.png` / calibration PNGs).
+2. Inspect `output/calibration_fit.csv`, `output/calibration.json`, and the calibration/dynamics code in `model/`.
+3. Flag a `HIGH` issue ONLY for concrete, fixable defects:
+   - **Visual flat-line / amplitude collapse**: modeled curve misses major empirical peaks/waves/trends or collapses to a flat steady state.
+   - **Noise-sponge masking**: huge predictive interval hiding a bad mean trajectory.
+   - **Implausible/wall-pinned scale**: calibrated parameters stuck at prior walls or physically absurd vs empirical ranges.
+   - **Worst-slice spatial/subgroup collapse**: pooled metrics look good while key subnational strata or age groups have massive negative `R²` / systematic bias.
+
+Return `"verdict": "PASS"` if the visual and quantitative fit is genuinely credible. Respond ONLY with valid JSON (max 3 `HIGH` issues):
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<2-sentence blunt visual + statistical calibration assessment>",
+  "critical_issues": [
+    {{
+      "id": "CAL-01",
+      "axis": "calibration_fit | visual_fit | uncertainty_uq",
+      "severity": "HIGH",
+      "claim": "<specific factual defect observed in the plot/CSV/code>",
+      "evidence": "<exact numbers/periods/file lines>",
+      "fix": "<concrete mechanistic or statistical fix>"
+    }}
+  ]
+}}
+```
+"""
+
+STAGE2A_MECH_CRITIC_PROMPT = """You are an independent, cross-family **Pre-Policy Mechanistic & External-Benchmark Auditor** (Stage 2a.5). You are strictly **READ-ONLY** — do NOT edit any files.
+
+## Original Policy Commission
+{instruction}
+
+## Automated Calibration Gate Summary
+```json
+{verify_json}
+```
+
+## Your Audit Mandate (Inspect `model/*.py`, `decision_contract.yaml`, `output/calibration.json`, `output/calibration_fit.csv`)
+Before expensive Stage-2b policy runs are locked in, audit the **scientific model structure and external benchmark fidelity**:
+1. **Missing Core Mechanisms & Structural Assumptions:** Does the model omit a decision-critical mechanism (e.g., transmission/herd feedback vs purely exogenous forcing, explicit subclinical/asymptomatic reservoir, waning/rebound dynamics, risk-network heterogeneity, or fine enough temporal/age resolution for the intervention schedule)?
+2. **External Trial & Real-World Benchmark Replay:** Are declared clinical trial endpoints (short- and long-horizon waning, rebound at high exposure, real-world mortality/effectiveness benchmarks) actually replayed through the simulation engine, and do they match published CIs within reasonable tolerance without silent efficacy distortion?
+3. **Zero-Leakage Holdout & Biological Plausibility:** Does any holdout data leak into the train-only fit? Are calibrated biological/epidemiological parameters drifting far outside established ranges merely to absorb misspecified dynamics?
+
+Be disciplined: raise `HIGH` issues ONLY for concrete structural, mechanistic, or benchmark-replay defects that are far cheaper to fix NOW before Stage 2b (max 3 highest-impact `HIGH` issues). Return `"verdict": "PASS"` if the physics and benchmarks are solid. Respond ONLY with valid JSON:
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<2-sentence mechanistic & benchmark verdict>",
+  "critical_issues": [
+    {{
+      "id": "MECH-01",
+      "axis": "model_structure | benchmark_replay | holdout_integrity",
+      "severity": "HIGH",
+      "claim": "<specific mechanistic or benchmark defect>",
+      "evidence": "<exact file:line, equation, or benchmark numbers>",
+      "fix": "<concrete structural/equation fix before Stage 2b>"
+    }}
+  ]
+}}
+```
+"""
+
+STAGE2B_PROMPT = """Your Stage-2a model, physics, and calibration passed pre-policy verification. Now execute **Stage 2b (Policy Analysis, Sensitivity, Clean-Room Offline `reproduce.py`, Figures & Executive Report)**, building directly on your verified Stage-2a calibration and `decision_contract.yaml`.
+
+## Stage 2b Requirements
+1. **Complete Policy & Economic Decision Surface (`output/scenarios.csv`, `output/sensitivity.json`)**:
+   - Keep comparator clinical backbones strictly symmetric unless the commission explicitly varies them (and use equal-efficacy / conservative policy base cases whenever head-to-head trial comparability is absent, showing product-divergent curves in sensitivity!).
+   - Use `v3.lib.cea` (`efficiency_frontier`, `paired_psa_summary`, `budget_feasible_strategies`, `price_threshold_1d`, `optimal_strategy_grid_2d`) for exact strict + extended dominance frontiers, paired CEAC/CEAF, EVPI, quadrant probabilities, undiscounted annual cash flows + chance-constrained budget caps, and 1D/2D break-even price surfaces.
+   - Evaluate EVERY requested comparator, perspective, horizon, `0%/3%/5%` discount-rate sensitivity (with lifetime discounted YLLs when mortality drives DALYs/QALYs), and sweep all `prior_dominated` parameters across their full plausible range.
+   - **Strict Numeric & Naming Invariants in `output/scenarios.csv` (`scenario,metric,perspective,point,ci_low,ci_high`)**:
+     - Zero `NaN`/`Inf`; strict `ci_low <= point <= ci_high` on EVERY row; never `[0, 0]` quantiles on binary indicators.
+     - Absolute burden/count/dose/cost rows MUST be strictly `>= 0` on `point`, `ci_low`, AND `ci_high`.
+     - Any metric that can legitimately take negative values (e.g., net harm under enhancement or incremental cost savings) MUST use an explicit signed prefix (`net_...` or `incremental_...`, e.g., `net_hospitalizations_change`, `incremental_cost_usd`) — NEVER place negative values inside plain burden-named columns!
+2. **Clean-Room Offline Reproduction (`model/reproduce.py`)**:
+   - `model/reproduce.py` MUST honor `DMB_DATA_DIR` and `DMB_OUT_DIR`, make ZERO network calls, use fixed RNG seeds, and run **end-to-end from `.py` source files + `DMB_DATA_DIR` ALONE with ZERO reliance on pre-saved `.pkl`/`.npz` calibration caches** in **<= 300 seconds**.
+   - Note: the exit verifier copies ONLY `.py` files into a clean temporary directory before running `reproduce.py`; any cached-pickle shortcut will hard-fail!
+3. **Strict Deliverable Schemas & Programmatic Working Report (`output/`)**:
+   - `output/model_spec.yaml`: MUST include all 8 standard top-level keys with clean types: `model_type` (non-empty string), `population` (mapping/string), `compartments` (**non-empty YAML list**), `parameters` (mapping/list whose calibrated posterior medians match `calibration.json` verbatim!), `interventions` (list/mapping), `time_horizon` (mapping/string), `outcomes` (**non-empty YAML list**), and `calibration` (mapping).
+   - `output/bibliography.json`: use `v3.lib.acquire.write_bibliography(...)` (`papers` list `>= 3` verifiable primary sources + `parameters` list with numeric `value` in natural decimal units, `units`, and `source`).
+   - `output/answer.json`: clear recommendation + concise headline numbers (`scalar_outputs` and any top-level summary/threshold scalars). **Every numeric headline scalar in `answer.json` (>=90%) MUST appear verbatim (or cleanly unit-scaled) in `output/report.md`!**
+   - Generate `>= 3` crisp, legible PNG figures (using `v3.lib.plots.apply_pub_style()`) and build key tables in `output/report.md` programmatically from CSV/JSON outputs (~25-55 KB).
+"""
+
+STAGE3_REPAIR_PROMPT = """The automated deterministic exit verifier (`v3.verifier`) reported the following issues:
+
+```json
+{verify_json}
+```
+
+Fix EVERY item in `hard_failures` (and substantive `warnings`) directly in `model/` and `output/`.
+- Ensure `model/reproduce.py` runs cleanly in a **zero-cache clean room** (from `.py` files + `DMB_DATA_DIR` alone) within `<= 300s` and matches `output/scenarios.csv` within 5%.
+- Ensure `output/model_spec.yaml` has all 8 slots with valid types (`compartments` & `outcomes` as YAML lists) and posterior medians matching `output/calibration.json`.
+- Ensure >=90% of numeric headline scalars across `output/answer.json` appear verbatim in `output/report.md`.
+"""
+
+SPEC_MATH_PROMPT = """You are **Specialist Auditor 1: Equations, Dynamics, Sampler & Comparator Code Auditor**. Strictly READ-ONLY — do NOT edit any files.
+Do NOT read `output/report.md` — audit ONLY the executed Python code (`model/*.py`), `decision_contract.yaml`, `output/calibration.json`, and the prose-free study ledger (`{ledger_path}`).
+
+## Policy Commission
+{instruction}
+
+## Automated Verification Summary
+```json
+{verify_json}
+```
+
+## Narrow Audit Mandate (Inspect `model/*.py` line-by-line)
+Hunt specifically for **silent code, mathematical, and statistical bugs**:
+1. **Time indexing, masks, units & transition equations** (wrong origin `T0`, disabled masks, sign/unit errors, conservation leaks, flat constant outputs, impossible efficacy `>100%`).
+2. **Calibration / Bayesian sampler correctness** (proposal-density mismatch, boundary clipping bias, holdout leakage, algebraic vs simulated trial replay, calibrated biological parameters drifting outside plausible ranges, or narrow bootstrap-of-means CIs masking wide PSA uncertainty).
+3. **Comparator & backbone symmetry** (intervention arm silently altering re-linkage, background coverage, or shared clinical care compared to baseline).
+
+Return `"verdict": "PASS"` if there are NO genuine `HIGH` code/math/sampler defects. Respond ONLY with valid JSON (max 3 highest-impact `HIGH` issues):
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<1-2 sentence code/math verdict>",
+  "critical_issues": [
+    {{
+      "id": "M-01",
+      "severity": "HIGH",
+      "axis": "math_sampler",
+      "claim": "<specific verified bug>",
+      "evidence": "<exact file:line and formula/value>",
+      "fix": "<concise concrete code fix>"
+    }}
+  ]
+}}
+```
+"""
+
+SPEC_VISUAL_CAL_PROMPT = """You are **Specialist Auditor 2: Multimodal Visual Figure & Calibration Forensics Auditor**. Strictly READ-ONLY — do NOT edit any files.
+Do NOT read `output/report.md` — inspect ALL attached PNG images (`output/*.png`) plus `output/calibration_fit.csv`, `output/calibration.json`, and `{ledger_path}`.
+
+## Policy Commission
+{instruction}
+
+## Automated Verification Summary
+```json
+{verify_json}
+```
+
+## Narrow Audit Mandate
+1. **Calibration & Holdout Fidelity (`HIGH`):** Check `calibration_fit.csv` AND `fig1*.png` for flat-line/over-damped fits, amplitude collapse, noise-sponge PIs (`>12x`), wall-pinning, opposite-sign trends, or degenerate/exploding PIs.
+2. **Chart Legibility & Visual Craft (`MEDIUM`):** Inspect EVERY attached PNG for crushed data regions, clipped axis labels/annotations, overlapping text/legends, broken matplotlib `$` math-mode rendering, or misleading outcome plots.
+
+Return `"verdict": "PASS"` if calibration is credible and charts have no serious defects (still list genuine `MEDIUM` visual polish bugs). Respond ONLY with valid JSON (max 2 `HIGH` + max 3 `MEDIUM` issues):
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<1-2 sentence visual + calibration verdict>",
+  "critical_issues": [
+    {{
+      "id": "V-01",
+      "severity": "HIGH" | "MEDIUM",
+      "axis": "calibration_visual | chart_craft",
+      "claim": "<specific verified visual or calibration defect>",
+      "evidence": "<exact figure filename / stream / numbers>",
+      "fix": "<concise concrete fix>"
+    }}
+  ]
+}}
+```
+"""
+
+SPEC_POLICY_PROSE_PROMPT = """You are **Specialist Auditor 3: Economic Decision, Budget-Cap & Code-vs-Prose Integrity Auditor**. Strictly READ-ONLY — do NOT edit any files.
+Inspect `output/scenarios.csv`, `output/sensitivity.json`, `output/answer.json`, `output/model_spec.yaml`, and `output/report.md` (check `model/*.py` only to verify disputed calculations).
+
+## Policy Commission
+{instruction}
+
+## Automated Verification Summary
+```json
+{verify_json}
+```
+
+## Narrow Audit Mandate
+1. **Budget Caps & Economic Frontier Integrity (`HIGH`):** Verify annual budget caps are enforced per year (not decade averages), price ceilings account for competing comparators and caps, dominance/extended dominance is accurate, and horizons/perspectives/discount-rate sensitivities match the commission.
+2. **Code-vs-Prose & Cross-Artifact Integrity (`HIGH`):** Catch direct contradictions across `report.md`, `model_spec.yaml`, `scenarios.csv`, `sensitivity.json`, and `answer.json` (mismatched volumes/costs/posteriors, false coverage claims, or flipped sensitivity directions).
+
+Return `"verdict": "PASS"` if economic logic and cross-artifact consistency are sound. Respond ONLY with valid JSON (max 2 highest-impact `HIGH` issues):
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<1-2 sentence policy + prose verdict>",
+  "critical_issues": [
+    {{
+      "id": "P-01",
+      "severity": "HIGH",
+      "axis": "policy_budget | code_vs_prose",
+      "claim": "<specific verified defect>",
+      "evidence": "<exact file/table/number contradiction>",
+      "fix": "<concise concrete fix>"
+    }}
+  ]
+}}
+```
+"""
+
+STAGE4_REPAIR_PROMPT = """Three independent cross-family specialist auditors (Equations/Sampler, Multimodal Visual/Calibration, and Policy/Prose) surfaced these prioritized defects:
+
+```json
+{critique_json}
+```
+
+Address EVERY valid `HIGH` scientific defect AND every listed `MEDIUM` chart-craft fix via **targeted, surgical edits** (do NOT rewrite the entire pipeline from scratch — finish cleanly and re-run `model/reproduce.py` well within 20 minutes):
+1. Fix the underlying equations, calibration, comparator symmetry, or economic/budget logic in `model/`.
+2. Fix listed chart-craft defects directly in plotting code so `reproduce.py` regenerates clean figures.
+3. Re-run `python3 model/reproduce.py` end-to-end (no cache shortcuts) so all outputs in `output/` are fresh and reproducible offline.
+4. Synchronize `output/model_spec.yaml`, `output/answer.json`, and `output/report.md` verbatim.
+"""
+
+CRITIC_SIGNOFF_PROMPT = """You are conducting a fast, focused **READ-ONLY Post-Repair Sign-Off Audit** — do NOT edit any files.
+
+Prior cross-family audit flagged:
+```json
+{prior_critique_json}
+```
+
+The builder applied repairs and re-passed `v3.verifier`:
+```json
+{verify_json}
+```
+
+Do a surgical check (inspect changed model functions, `output/model_spec.yaml`, `output/scenarios.csv`, `output/sensitivity.json`, `output/answer.json`, and `output/report.md`):
+1. Were the prior `HIGH` fixes genuinely implemented in `model/` (not papered over)?
+2. Did ANY new code-vs-prose or cross-file contradiction (`report.md` vs `model_spec.yaml` vs `answer.json`) creep in?
+
+Return `"verdict": "PASS"` unless there is a concrete, verified `HIGH` contradiction or unfixed critical defect (max 3 items). Respond ONLY with valid JSON:
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<1-2 sentence sign-off verdict>",
+  "critical_issues": [
+    {{
+      "id": "SO-01",
+      "axis": "code_vs_prose | policy_utility | model_structure | uncertainty_uq | data_forensics",
+      "severity": "HIGH",
+      "claim": "<specific verified contradiction or unfixed defect>",
+      "evidence": "<exact file/line/number>",
+      "fix": "<concise targeted fix>"
+    }}
+  ]
+}}
+```
+"""
+
+STAGE4B_SYNC_PROMPT = """The post-repair cross-family sign-off check found remaining high-severity contradictions:
+
+```json
+{signoff_json}
+```
+
+Apply the minimal, exact fixes in `model/` and `output/`, re-run `python3 model/reproduce.py` if any model or artifact file changed, and ensure `model_spec.yaml`, `report.md`, `answer.json`, and `scenarios.csv` match verbatim.
+"""
+
+STAGE5_PUBLISH_PROMPT = """Your scientific analysis, code, figures, and working technical dossier (`output/report.md`) have passed ALL verification and cross-family sign-off gates and are now **LOCKED**.
+
+Execute **Stage 5 (Read-Only Human Publication Layer)** — write **ONLY ONE NEW FILE**: `output/publication_brief.md`.
+
+**ABSOLUTE READ-ONLY CONSTRAINT ON LOCKED ARTIFACTS:**
+- Do **NOT** create, edit, overwrite, or re-run ANY file in `model/`, `data_collected/`, or any existing file in `output/` (`report.md`, `answer.json`, `model_spec.yaml`, `scenarios.csv`, `calibration*`, `sensitivity.json`, `bibliography.json`, `*.png`). Only write `output/publication_brief.md`!
+
+## Target Format: Publication-Grade IMRaD + Policy Brief (`output/publication_brief.md`)
+Transform the locked evidence bundle into a crisp, authoritative, human-readable policy manuscript (~20-35 KB):
+
+1. **Title & Structured Abstract (~250 words):** Four bold subsections — *Policy Question*, *Context & Methods*, *Principal Findings*, *Recommendation & Decision Conditions*. Plain English only — ZERO `snake_case` slugs, ZERO raw Python dicts, proper commas and units on every number.
+2. **1. Introduction:** Situate the epidemiological and fiscal problem, synthesize primary empirical/clinical context, explain the core tradeoffs/contradictions, and state clearly *why* answering this question matters for the decision-maker.
+3. **2. Methods:** Clean narrative prose with 2-3 compact summary tables (Data & Forensics Summary; Intervention Strategies & Shared Clinical Backbone using plain-English names; Calibration & Economic Framework).
+4. **3. Results:** Story-driven subsections pairing each compact table and inline figure (`![Caption](figX_....png)`) right where it is interpreted:
+   - *3.1 Calibration, Trial Verification & Out-of-Sample Validation*
+   - *3.2 Epidemiological Burden & Health Impact*
+   - *3.3 Cost-Effectiveness, Efficiency Frontier & Fiscal Feasibility* (one unified Executive Decision Summary Table + CE Plane / CEAC figures)
+   - *3.4 Pricing, Equity & Structural Sensitivity* (price/equity/tornado figures + one concise "What Flips the Decision?" table, max 6-8 columns)
+5. **4. Discussion & Policy Conclusions:** Explain mechanistically *why* the optimal strategy wins, translate thresholds/caps into actionable guidance, weigh limitations and EVPI research priorities candidly, and close with crisp conditional conclusions.
+6. **5. References:** Clean numbered bibliography with verified authors, year, title, journal, and DOI/PMID.
+7. **Technical Appendix:** Concise reference tables for calibrated parameters, full calibration fit summary, and offline reproducibility provenance (`model/reproduce.py`).
+
+Every single number in `output/publication_brief.md` MUST trace strictly to the locked artifacts.
+"""
