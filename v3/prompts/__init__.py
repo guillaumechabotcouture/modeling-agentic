@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from v3.prompts.templates import (
     CAL_VISUAL_CRITIC_PROMPT,
+    CLOUD_BURST_ADDENDUM,
     CRITIC_SIGNOFF_PROMPT,
     DEEP_STAGE1_ADDENDUM,
     DEEP_STAGE2A5_ADDENDUM,
@@ -25,6 +26,7 @@ from v3.prompts.templates import (
 
 __all__ = [
     "CAL_VISUAL_CRITIC_PROMPT",
+    "CLOUD_BURST_ADDENDUM",
     "CRITIC_SIGNOFF_PROMPT",
     "DEEP_STAGE1_ADDENDUM",
     "DEEP_STAGE2A5_ADDENDUM",

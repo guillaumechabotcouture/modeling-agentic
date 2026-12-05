@@ -390,3 +390,14 @@ DEEP_STAGE5_ADDENDUM = """
 Include a concise, plain-English **Structural Uncertainty & Competing-Model Comparison** subsection in Results/Discussion (with one compact table comparing `H1`, `H2`, and the Stacked Ensemble on pre-holdout stacking weight, final holdout accuracy, optimal strategy, structural variance share, structural EVPI, and minimax-regret choice).
 """
 
+CLOUD_BURST_ADDENDUM = """
+
+## Cloud Compute Burst (Active Coiled/Dask Cluster Detected)
+A Coiled/Dask burst cluster is configured in your environment (`MA_COMPUTE_SCHEDULER` / `MA_COMPUTE_RESOURCE`).
+- **Keep fast vectorized ODE models local** (do not burst sub-millisecond evaluations).
+- **For compute-heavy simulations** (agent-based / microsimulation models, large spatial/age metapopulations, or heavy multi-hypothesis PSA/calibration sweeps where projected CPU time exceeds ~2 minutes):
+  - Put a top-level worker function in `model/` (e.g., `model/sim.py::eval_batch(chunk)` returning JSON-serializable numbers/lists) and call `v3.lib.compute.burst_map("model/sim.py::eval_batch", chunks, run_dir=".", mode="auto")`.
+  - For AMIS/IMIS calibration on heavy simulators, pass `loglik_fn_spec="model/sim.py::eval_loglik_chunk", run_dir="."` to `v3.lib.calib.amis_imis(...)` to fan out chunks across cluster workers automatically under the core-hour budget ledger.
+  - Because `mode="auto"` falls back cleanly to local CPU when no cluster is attached, your `model/reproduce.py` will still execute cleanly offline.
+"""
+

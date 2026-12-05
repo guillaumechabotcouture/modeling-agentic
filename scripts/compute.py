@@ -217,7 +217,8 @@ def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple
     # dereference: symlinked inputs are stored as files (workers extract with
     # the "data" filter, which rejects absolute links).
     with tarfile.open(fileobj=buf, mode="w:gz", dereference=True) as t:
-        for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "data"),
+        for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"),
+                 os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"),
                  *(os.path.join(REPO, x) for x in REPO_CODE_DIRS)):
             # Follow symlinked dirs; stop only at a loop (a dir that is its own
             # ancestor). Two names for one dir are both bundled: models use either.
@@ -237,10 +238,11 @@ def make_bundle(run_dir: str, max_file_mb: float = DEFAULT_MAX_FILE_MB) -> tuple
                                     and d.startswith("engine_"))]
                 for d in dirs:
                     ancestors[os.path.join(dp, d)] = anc | {real}
-                names, in_data = set(files), root == os.path.join(run_dir, "data")
+                names, in_data = set(files), root in (os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"))
+                is_model_root = dp in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"))
                 for fn in files:
                     p = os.path.join(dp, fn)
-                    if p not in data_set and _bundle_skips(fn, names, in_data, dp == os.path.join(run_dir, "models")):
+                    if p not in data_set and _bundle_skips(fn, names, in_data, is_model_root):
                         n_out += 1
                         continue
                     try:
@@ -1888,7 +1890,8 @@ def _run_files_digest(run_dir: str, fn_spec: str, exclude=(), confined: bool = F
     skip = {os.path.realpath(x) for x in exclude}
     files = {fn_file}
     links = []
-    for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "data")):
+    for root in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"),
+                 os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected")):
         # Every path a model can use is walked, aliases included (each under its
         # own name); only a loop (a dir that is its own ancestor) stops the walk.
         ancestors = {root: frozenset()}
@@ -1911,8 +1914,8 @@ def _run_files_digest(run_dir: str, fn_spec: str, exclude=(), confined: bool = F
                 if os.path.islink(os.path.join(dp, x)):
                     links.append(f"{os.path.join(dp, x)}->{os.readlink(os.path.join(dp, x))}")
             names = set(fns)
-            in_data = root == os.path.join(run_dir, "data")
-            runner = dp == os.path.join(run_dir, "models")
+            in_data = root in (os.path.join(run_dir, "data"), os.path.join(run_dir, "data_collected"))
+            runner = dp in (os.path.join(run_dir, "models"), os.path.join(run_dir, "model"))
             in_run = root.startswith(run_dir + os.sep)
             for fn in fns:
                 p = os.path.join(dp, fn)      # S1-8: harness-written analysis outputs (explicit list); the stamp
@@ -1952,7 +1955,7 @@ def _run_files_digest(run_dir: str, fn_spec: str, exclude=(), confined: bool = F
 def _confined_check(run_dir: str, fn_path: str) -> None:
     """code_fingerprint(confined=True): no link under the run's models/ or data/ (the entries themselves included),
     and the function file inside the run dir (relative, no "..") or inside the repo."""
-    for sub in ("models", "data"):
+    for sub in ("models", "model", "data", "data_collected"):
         top = os.path.join(run_dir, sub)
         if os.path.islink(top):
             raise ValueError(f"{sub}/ is a link: not fingerprinted (confined)")
