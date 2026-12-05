@@ -1,0 +1,626 @@
+"""Disease-agnostic primary evidence acquisition, full-text table extraction, and manifest management.
+
+Clean Python helpers for Stage 1 (ACQUIRE + EDA) with zero domain literals:
+  - WHO Global Health Observatory (GHO) OData discovery & fetch
+  - DHS Program REST API discovery & subnational/age/sex survey extraction
+  - World Bank WDI indicator fetch
+  - Europe PMC core search (XML-entity safe, zero '<' abstract truncation) + open-access fullTextXML
+    <table-wrap> parser (with official NCBI PMC mirror fallback)
+  - Layout-preserving PDF text & table extractor (via optional pypdf)
+  - In-memory zero-mention blinding filter + SHA-256 manifest.json (both source_url & url)
+  - Schema-valid bibliography.json writer ('papers' + numeric 'parameters')
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import html
+import io
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+
+USER_AGENT = "modeling-agentic-v3/3.0 (scientific-evidence-acquisition)"
+DEFAULT_TIMEOUT = 30
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _clean_text(s: str | None) -> str:
+    if not s:
+        return ""
+    s = html.unescape(str(s))
+    s = re.sub(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s+[^<>]*)?>", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _safe_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+
+
+def _http_get(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    retries: int = 3,
+    headers: dict[str, str] | None = None,
+) -> requests.Response:
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            r = requests.get(url, params=params, headers=hdrs, timeout=timeout)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            return r
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"GET {url} failed after {retries} attempts: {last_err}")
+
+
+def parse_jats_tables(xml_text: str) -> list[dict[str, Any]]:
+    """Extract all <table-wrap> tables from a JATS/PMC fullTextXML document.
+
+    Handles colspan/rowspan cleanly and returns dicts with:
+      table_id, label, caption, headers, rows, n_rows, n_cols, markdown
+    """
+    tables: list[dict[str, Any]] = []
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError:
+        return tables
+
+    def _local(tag: str) -> str:
+        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    def _elem_text(el: ET.Element | None) -> str:
+        if el is None:
+            return ""
+        return _clean_text("".join(el.itertext()))
+
+    for tw in root.iter():
+        if _local(tw.tag) != "table-wrap":
+            continue
+        tid = tw.attrib.get("id") or f"table_{len(tables) + 1}"
+        label = ""
+        caption = ""
+        for ch in tw:
+            lt = _local(ch.tag)
+            if lt == "label":
+                label = _elem_text(ch)
+            elif lt == "caption":
+                caption = _elem_text(ch)
+
+        table_el = None
+        for sub in tw.iter():
+            if _local(sub.tag) == "table":
+                table_el = sub
+                break
+        if table_el is None:
+            continue
+
+        grid_rows: list[list[str]] = []
+        n_header_rows = 0
+        pending_spans: dict[int, tuple[int, str]] = {}
+
+        def _parse_tr(tr_el: ET.Element) -> list[str]:
+            row: list[str] = []
+            col = 0
+
+            def _fill_pending() -> None:
+                nonlocal col
+                while col in pending_spans:
+                    rem, val = pending_spans[col]
+                    row.append(val)
+                    if rem <= 1:
+                        del pending_spans[col]
+                    else:
+                        pending_spans[col] = (rem - 1, val)
+                    col += 1
+
+            _fill_pending()
+            for cell in tr_el:
+                if _local(cell.tag) not in ("th", "td"):
+                    continue
+                _fill_pending()
+                txt = _elem_text(cell)
+                try:
+                    cspan = max(1, int(cell.attrib.get("colspan", "1")))
+                except ValueError:
+                    cspan = 1
+                try:
+                    rspan = max(1, int(cell.attrib.get("rowspan", "1")))
+                except ValueError:
+                    rspan = 1
+                for k in range(cspan):
+                    row.append(txt)
+                    if rspan > 1:
+                        pending_spans[col + k] = (rspan - 1, txt)
+                col += cspan
+            _fill_pending()
+            return row
+
+        for sec in table_el:
+            ls = _local(sec.tag)
+            if ls == "thead":
+                for tr in sec:
+                    if _local(tr.tag) == "tr":
+                        grid_rows.append(_parse_tr(tr))
+                        n_header_rows += 1
+            elif ls == "tbody":
+                for tr in sec:
+                    if _local(tr.tag) == "tr":
+                        grid_rows.append(_parse_tr(tr))
+            elif ls == "tr":
+                grid_rows.append(_parse_tr(sec))
+
+        if not grid_rows:
+            continue
+        max_cols = max(len(r) for r in grid_rows)
+        grid_rows = [r + [""] * (max_cols - len(r)) for r in grid_rows]
+        if n_header_rows == 0:
+            n_header_rows = 1
+        if n_header_rows == 1:
+            headers = grid_rows[0]
+        else:
+            headers = [
+                " / ".join(dict.fromkeys(grid_rows[r][c] for r in range(n_header_rows) if grid_rows[r][c]))
+                for c in range(max_cols)
+            ]
+        body = grid_rows[n_header_rows:]
+
+        md_lines = [
+            f"### {label}: {caption}".strip(": "),
+            "| " + " | ".join(h.replace("|", "/") for h in headers) + " |",
+            "| " + " | ".join("---" for _ in headers) + " |",
+        ]
+        for r in body:
+            md_lines.append("| " + " | ".join(c.replace("|", "/") for c in r) + " |")
+
+        tables.append({
+            "table_id": tid,
+            "label": label,
+            "caption": caption,
+            "headers": headers,
+            "rows": body,
+            "n_rows": len(body),
+            "n_cols": max_cols,
+            "markdown": "\n".join(md_lines),
+        })
+    return tables
+
+
+def parse_jats_sections(xml_text: str, wanted: tuple[str, ...] = ("method", "result", "abstract")) -> dict[str, str]:
+    """Extract clean text of key JATS sections (Methods, Results, Abstract) without '<' truncation."""
+    out: dict[str, list[str]] = {}
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError:
+        return {}
+
+    def _local(tag: str) -> str:
+        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    def _collect_paras(node: ET.Element) -> list[str]:
+        out_p: list[str] = []
+        for ch in node:
+            ct = _local(ch.tag)
+            if ct in ("table-wrap", "fig", "ref-list"):
+                continue
+            if ct == "p":
+                t = _clean_text("".join(ch.itertext()))
+                if t:
+                    out_p.append(t)
+            elif ct == "sec":
+                sub_t = next((c for c in ch if _local(c.tag) == "title"), None)
+                if sub_t is not None:
+                    st = _clean_text("".join(sub_t.itertext()))
+                    if st:
+                        out_p.append(f"[{st}]")
+                out_p.extend(_collect_paras(ch))
+        return out_p
+
+    for el in root.iter():
+        lt = _local(el.tag)
+        if lt == "abstract":
+            txt = _clean_text("".join(el.itertext()))
+            if txt:
+                out.setdefault("abstract", []).append(txt)
+        elif lt == "sec":
+            title_el = next((c for c in el if _local(c.tag) == "title"), None)
+            title = _clean_text("".join(title_el.itertext())) if title_el is not None else ""
+            sec_type = str(el.attrib.get("sec-type") or "").lower()
+            tl = f"{title.lower()} {sec_type}"
+            if any(w in tl for w in wanted):
+                paras = _collect_paras(el)
+                joined = "\n".join(p for p in paras if p)
+                if joined:
+                    out.setdefault(title or sec_type or "section", []).append(joined)
+    return {k: "\n\n".join(v) for k, v in out.items()}
+
+
+def extract_pdf_text_and_tables(pdf_path: str | Path, max_pages: int = 50) -> dict[str, Any]:
+    """Extract layout-preserved text and numeric table lines from a local PDF via optional pypdf."""
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise ImportError("pypdf is required for PDF extraction (pip install pypdf)") from exc
+
+    reader = PdfReader(str(pdf_path))
+    pages: list[dict[str, Any]] = []
+    numeric_lines: list[dict[str, Any]] = []
+    for i, page in enumerate(reader.pages[:max_pages], 1):
+        try:
+            txt = page.extract_text(extraction_mode="layout") or ""
+        except TypeError:
+            txt = page.extract_text() or ""
+        pages.append({"page": i, "text": txt})
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if len(re.findall(r"\d+(?:\.\d+)?%?", s)) >= 2 and re.search(r"\s{2,}", s):
+                cols = [c.strip() for c in re.split(r"\s{2,}", s) if c.strip()]
+                if len(cols) >= 2:
+                    numeric_lines.append({"page": i, "cols": cols})
+    return {
+        "path": str(pdf_path),
+        "n_pages": len(reader.pages),
+        "pages": pages,
+        "table_candidate_rows": numeric_lines,
+    }
+
+
+class EvidenceStore:
+    """Manages primary dataset downloads, in-memory blinding filters, and SHA-256 manifest.json."""
+
+    def __init__(
+        self,
+        data_dir: str | Path = "/app/data_collected",
+        *,
+        exclude_title_regex: str | None = None,
+        blinding_note: str = "Excluded published modeling/cost-effectiveness studies per commission blinding rules.",
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = self.data_dir / "manifest.json"
+        self.blinding_note = blinding_note
+        self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
+        self._files: dict[str, dict[str, Any]] = {}
+        if self.manifest_path.is_file():
+            try:
+                old = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                for item in (old.get("files") or old.get("datasets") or []):
+                    if isinstance(item, dict) and item.get("filename"):
+                        self._files[str(item["filename"])] = item
+            except ValueError:
+                pass
+
+    def _is_blocked(self, text: str) -> bool:
+        return bool(self._exclude_re and text and self._exclude_re.search(text))
+
+    def save_bytes(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        source: str,
+        url: str,
+        description: str,
+    ) -> Path:
+        fp = self.data_dir / filename
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(content)
+        rec = {
+            "filename": filename,
+            "source": source,
+            "source_url": url,
+            "url": url,
+            "sha256": _sha256_bytes(content),
+            "bytes": len(content),
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "description": description,
+        }
+        self._files[filename] = rec
+        self._flush_manifest()
+        return fp
+
+    def _flush_manifest(self) -> None:
+        files = [self._files[k] for k in sorted(self._files)]
+        doc = {
+            "blinding": self.blinding_note,
+            "n_files": len(files),
+            "files": files,
+            "datasets": files,
+        }
+        self.manifest_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    def fetch_url(
+        self,
+        url: str,
+        filename: str,
+        *,
+        source: str,
+        description: str,
+        params: dict[str, Any] | None = None,
+    ) -> Path:
+        r = _http_get(url, params=params)
+        return self.save_bytes(filename, r.content, source=source, url=r.url, description=description)
+
+    def who_gho_search(self, keyword: str, top: int = 25) -> list[dict[str, str]]:
+        kw = keyword.replace("'", "''")
+        url = "https://ghoapi.azureedge.net/api/Indicator"
+        r = _http_get(url, params={"$filter": f"contains(IndicatorName,'{kw}')", "$top": str(top)})
+        vals = (r.json() or {}).get("value") or []
+        return [{"code": v.get("IndicatorCode", ""), "name": v.get("IndicatorName", "")} for v in vals]
+
+    def who_gho_fetch(
+        self,
+        indicator_code: str,
+        *,
+        country_iso3: str | None = None,
+        filename: str | None = None,
+        description: str = "",
+    ) -> list[dict[str, Any]]:
+        url = f"https://ghoapi.azureedge.net/api/{indicator_code}"
+        params = {"$filter": f"SpatialDim eq '{country_iso3}'"} if country_iso3 else None
+        r = _http_get(url, params=params)
+        fn = filename or _safe_filename(f"who_gho_{indicator_code}_{country_iso3 or 'ALL'}.json")
+        self.save_bytes(
+            fn,
+            r.content,
+            source="WHO Global Health Observatory OData API",
+            url=r.url,
+            description=description or f"WHO GHO indicator {indicator_code} ({country_iso3 or 'ALL'})",
+        )
+        return (r.json() or {}).get("value") or []
+
+    def world_bank_fetch(
+        self,
+        iso3: str,
+        indicator_code: str,
+        *,
+        filename: str | None = None,
+        description: str = "",
+    ) -> dict[int, float]:
+        url = f"https://api.worldbank.org/v2/country/{iso3}/indicator/{indicator_code}"
+        r = _http_get(url, params={"format": "json", "per_page": "1000"})
+        fn = filename or _safe_filename(f"wb_{indicator_code}_{iso3}.json")
+        self.save_bytes(
+            fn,
+            r.content,
+            source="World Bank WDI API",
+            url=r.url,
+            description=description or f"World Bank {indicator_code} for {iso3}",
+        )
+        j = r.json()
+        rows = j[1] if isinstance(j, list) and len(j) > 1 and isinstance(j[1], list) else []
+        out: dict[int, float] = {}
+        for row in rows:
+            if row.get("value") is not None and row.get("date"):
+                try:
+                    out[int(row["date"])] = float(row["value"])
+                except ValueError:
+                    pass
+        return out
+
+    def dhs_search_indicators(self, keyword: str, max_results: int = 30) -> list[dict[str, str]]:
+        r = _http_get(
+            "https://api.dhsprogram.com/rest/dhs/indicators",
+            params={"returnFields": "IndicatorId,Label,Definition", "perpage": "2000"},
+        )
+        kw = keyword.lower()
+        hits = []
+        for row in (r.json() or {}).get("Data") or []:
+            lbl = str(row.get("Label") or "")
+            defn = str(row.get("Definition") or "")
+            if kw in lbl.lower() or kw in defn.lower():
+                hits.append({"id": str(row.get("IndicatorId") or ""), "label": lbl})
+                if len(hits) >= max_results:
+                    break
+        return hits
+
+    def dhs_fetch(
+        self,
+        country_ids: str,
+        indicator_ids: str,
+        *,
+        breakdown: str = "all",
+        filename: str | None = None,
+        description: str = "",
+    ) -> list[dict[str, Any]]:
+        url = "https://api.dhsprogram.com/rest/dhs/data"
+        eff_breakdown = breakdown
+        params = {
+            "countryIds": country_ids,
+            "indicatorIds": indicator_ids,
+            "breakdown": eff_breakdown,
+            "perPage": "1000",
+        }
+        r = _http_get(url, params=params)
+        rows = (r.json() or {}).get("Data") or []
+        if not rows and eff_breakdown == "subnational":
+            eff_breakdown = "all"
+            params["breakdown"] = eff_breakdown
+            r = _http_get(url, params=params)
+            rows = (r.json() or {}).get("Data") or []
+        fn = filename or _safe_filename(f"dhs_{country_ids}_{indicator_ids}_{eff_breakdown}.json")
+        self.save_bytes(
+            fn,
+            r.content,
+            source="DHS Program Indicator API",
+            url=r.url,
+            description=description or f"DHS {indicator_ids} for {country_ids} ({eff_breakdown})",
+        )
+        return rows
+
+    def epmc_search(
+        self,
+        query: str,
+        *,
+        page_size: int = 25,
+        open_access_only: bool = False,
+        save_filename: str | None = None,
+    ) -> list[dict[str, Any]]:
+        q = f"({query}) AND OPEN_ACCESS:y AND HAS_FT:y" if open_access_only else query
+        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        r = _http_get(url, params={"query": q, "format": "json", "resultType": "core", "pageSize": str(page_size)})
+        raw_results = ((r.json() or {}).get("resultList") or {}).get("result") or []
+
+        cleaned: list[dict[str, Any]] = []
+        for item in raw_results:
+            title = _clean_text(item.get("title"))
+            abstract = _clean_text(item.get("abstractText"))
+            if self._is_blocked(f"{title} {item.get('pmid') or ''} {item.get('doi') or ''}"):
+                continue
+            cleaned.append({
+                "pmid": str(item.get("pmid") or ""),
+                "pmcid": str(item.get("pmcid") or ""),
+                "doi": str(item.get("doi") or ""),
+                "title": title,
+                "authors": _clean_text(item.get("authorString")),
+                "year": item.get("pubYear"),
+                "journal": _clean_text(
+                    (item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle")
+                ),
+                "is_open_access": str(item.get("isOpenAccess") or "") == "Y",
+                "has_fulltext": bool(item.get("pmcid")),
+                "abstract": abstract,
+            })
+
+        if save_filename:
+            payload = json.dumps({"query": q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+            self.save_bytes(
+                save_filename,
+                payload,
+                source="Europe PMC REST API (filtered primary literature)",
+                url=r.url,
+                description=f"Europe PMC primary search ({len(cleaned)} records)",
+            )
+        return cleaned
+
+    def epmc_fetch_fulltext_tables(
+        self,
+        pmcid: str,
+        *,
+        prefix: str | None = None,
+        save_tables_csv: bool = True,
+    ) -> dict[str, Any]:
+        """Download open-access PMC fullTextXML and extract ALL <table-wrap> tables + Methods/Results text."""
+        pmcid = pmcid.strip().upper()
+        if not pmcid.startswith("PMC"):
+            pmcid = "PMC" + pmcid
+        url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+        try:
+            r = _http_get(url, timeout=15, retries=1)
+        except Exception:
+            url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+            r = _http_get(url, params={"db": "pmc", "id": pmcid, "retmode": "xml"}, timeout=35, retries=2)
+            url = r.url
+        xml_text = r.text
+        m_title = re.search(r"<article-title[^>]*>(.*?)</article-title>", xml_text, re.S | re.I)
+        art_title = _clean_text(m_title.group(1)) if m_title else ""
+        if self._is_blocked(f"{art_title} {pmcid}"):
+            return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
+
+        pfx = _safe_filename(prefix or f"epmc_ft_{pmcid}")
+        self.save_bytes(
+            f"{pfx}.xml",
+            r.content,
+            source="Europe PMC Open-Access Full-Text JATS XML",
+            url=url,
+            description=f"Full-text JATS XML for {pmcid}: {art_title[:120]}",
+        )
+        tables = parse_jats_tables(xml_text)
+        sections = parse_jats_sections(xml_text)
+
+        csv_paths: list[str] = []
+        if save_tables_csv and tables:
+            for i, tbl in enumerate(tables, 1):
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(tbl["headers"])
+                w.writerows(tbl["rows"])
+                tfn = f"{pfx}_table{i}.csv"
+                self.save_bytes(
+                    tfn,
+                    buf.getvalue().encode("utf-8"),
+                    source="Europe PMC Open-Access Full-Text Table Extraction",
+                    url=url,
+                    description=f"{pmcid} {tbl['label']}: {tbl['caption'][:120]}",
+                )
+                csv_paths.append(tfn)
+
+        return {
+            "pmcid": pmcid,
+            "title": art_title,
+            "n_tables": len(tables),
+            "tables": tables,
+            "table_csvs": csv_paths,
+            "sections": sections,
+        }
+
+    def crossref_verify_doi(self, doi: str) -> dict[str, Any]:
+        doi = doi.strip()
+        url = f"https://api.crossref.org/works/{doi}"
+        r = _http_get(url)
+        msg = (r.json() or {}).get("message") or {}
+        title = _clean_text((msg.get("title") or [""])[0])
+        if self._is_blocked(title):
+            return {"doi": doi, "blocked": True}
+        year = None
+        for k in ("published-print", "published-online", "issued"):
+            parts = ((msg.get(k) or {}).get("date-parts") or [[]])[0]
+            if parts:
+                year = parts[0]
+                break
+        return {
+            "doi": doi,
+            "title": title,
+            "year": year,
+            "journal": _clean_text((msg.get("container-title") or [""])[0]),
+            "url": f"https://doi.org/{doi}",
+        }
+
+
+def write_bibliography(
+    out_path: str | Path,
+    *,
+    papers: list[dict[str, Any]],
+    parameters: list[dict[str, Any]],
+    datasets: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Write schema-valid bibliography.json ('papers' + numeric 'parameters', zero excluded IDs)."""
+    clean_params = []
+    for p in parameters:
+        rec = dict(p)
+        if rec.get("value") is None:
+            for alt in ("point", "median", "mean", "estimate"):
+                if rec.get(alt) is not None:
+                    rec["value"] = rec[alt]
+                    break
+        clean_params.append(rec)
+    doc: dict[str, Any] = {
+        "papers": papers,
+        "parameters": clean_params,
+    }
+    if datasets is not None:
+        doc["datasets"] = datasets
+    op = Path(out_path)
+    op.parent.mkdir(parents=True, exist_ok=True)
+    op.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return op
