@@ -74,6 +74,7 @@ if _HARBOR_AVAILABLE:
         builder_model: str = "claude-fable-5-2"
         critic: str = "codex"
         critic_model: str = "gpt-6.2-sol"
+        mode: str = "standard"
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
@@ -134,7 +135,7 @@ if _HARBOR_AVAILABLE:
                 "  npm install -g @openai/codex@latest --no-audit --no-fund; "
                 "fi; "
                 f"python3 -c \"import site, pathlib; [pathlib.Path(d, 'modeling_agentic_v3.pth').write_text('{CONTAINER_V3_ROOT}\\n') for d in site.getsitepackages() if pathlib.Path(d).is_dir()]\" && "
-                "python3 -c \"import v3.lib.acquire, v3.lib.calib, v3.lib.cea, v3.lib.plots, v3.verifier; print('v3 OK')\" && "
+                "python3 -c \"import v3.lib.acquire, v3.lib.calib, v3.lib.cea, v3.lib.ensemble, v3.lib.plots, v3.verifier; print('v3 OK')\" && "
                 "claude --version && codex --version"
             )
             res = await environment.exec(command=install_cmd, timeout_sec=600)
@@ -191,6 +192,7 @@ if _HARBOR_AVAILABLE:
                 f"--builder-model {shlex.quote(opts.builder_model)} "
                 f"--critic {shlex.quote(opts.critic)} "
                 f"--critic-model {shlex.quote(opts.critic_model)} "
+                f"--mode {shlex.quote(opts.mode)} "
                 f"--max-verify-repairs {int(opts.max_verify_repairs)} "
                 f"--log-dir {shlex.quote(log_dir)}"
                 f"{extra_flags} "

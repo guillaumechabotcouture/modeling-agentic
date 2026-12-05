@@ -18,6 +18,7 @@ def main() -> int:
     ap.add_argument("--builder-model", default="claude-fable-5-2")
     ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
     ap.add_argument("--critic-model", default="gpt-6.2-sol")
+    ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     ap.add_argument("--max-verify-repairs", type=int, default=2)
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
@@ -32,6 +33,7 @@ def main() -> int:
         builder_model=args.builder_model,
         critic=args.critic,
         critic_model=args.critic_model,
+        mode=args.mode,
         max_verify_repairs=args.max_verify_repairs,
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
         export_docx=args.export_docx,

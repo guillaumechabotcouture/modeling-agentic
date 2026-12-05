@@ -33,6 +33,11 @@ from v3.adapters import run_claude, run_codex
 from v3.prompts import (
     CAL_VISUAL_CRITIC_PROMPT,
     CRITIC_SIGNOFF_PROMPT,
+    DEEP_STAGE1_ADDENDUM,
+    DEEP_STAGE2A5_ADDENDUM,
+    DEEP_STAGE2A_ADDENDUM,
+    DEEP_STAGE2B_ADDENDUM,
+    DEEP_STAGE5_ADDENDUM,
     SPEC_MATH_PROMPT,
     SPEC_POLICY_PROSE_PROMPT,
     SPEC_VISUAL_CAL_PROMPT,
@@ -218,6 +223,7 @@ class V3Config:
     builder_model: str = "claude-fable-5-2"
     critic: str = "codex"
     critic_model: str = "gpt-6.2-sol"
+    mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
     max_verify_repairs: int = 2
     enable_stage2a5_mech_gate: bool = True
     export_docx: bool = False
@@ -384,18 +390,30 @@ class V3Orchestrator:
             (self.app_dir / sub).mkdir(parents=True, exist_ok=True)
 
         t_start = time.monotonic()
+        is_deep = str(self.cfg.mode).lower() == "deep"
+        budget_scale = 1.6 if is_deep else 1.0
 
         # Stage 1: Primary Data Acquisition + Interactive Forensics + Scope Contract
+        s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
+        if is_deep:
+            s1_prompt += DEEP_STAGE1_ADDENDUM
         self._call_builder(
             "stage1_acquire_eda",
-            STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir)),
+            s1_prompt,
             resume=False,
-            budget=6.0,
-            timeout_s=1500,
+            budget=round(6.0 * budget_scale, 2),
+            timeout_s=1800 if is_deep else 1500,
         )
 
-        # Stage 2a: Mechanistic Model + Calibration + Identifiability + Trial Replay + Plot
-        self._call_builder("stage2a_model_calibrate", STAGE2A_PROMPT, resume=True, budget=13.0, timeout_s=2400)
+        # Stage 2a: Mechanistic Model(s) + Calibration + Identifiability + Trial Replay + Plot
+        s2a_prompt = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "")
+        self._call_builder(
+            "stage2a_model_calibrate",
+            s2a_prompt,
+            resume=True,
+            budget=round(13.0 * budget_scale, 2),
+            timeout_s=3600 if is_deep else 2400,
+        )
         cal_rep = self._run_verify(stage="cal")
         for cal_i in range(1, 3):
             if cal_rep.get("ok"):
@@ -426,10 +444,11 @@ class V3Orchestrator:
                 ex.submit(
                     self._call_critic,
                     "stage2a5_mech_benchmark_critic",
-                    STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson),
+                    STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson)
+                    + (DEEP_STAGE2A5_ADDENDUM if is_deep else ""),
                     images=[],
-                    timeout_s=360,
-                    budget=2.0,
+                    timeout_s=420 if is_deep else 360,
+                    budget=2.5 if is_deep else 2.0,
                     home_suffix="_cal_mech",
                 )
                 if self.cfg.enable_stage2a5_mech_gate
@@ -480,7 +499,14 @@ class V3Orchestrator:
             cal_rep = self._run_verify(stage="cal")
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
-        self._call_builder("stage2b_policy_report", STAGE2B_PROMPT, resume=True, budget=28.0, timeout_s=2400)
+        s2b_prompt = STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "")
+        self._call_builder(
+            "stage2b_policy_report",
+            s2b_prompt,
+            resume=True,
+            budget=round(28.0 * budget_scale, 2),
+            timeout_s=3600 if is_deep else 2400,
+        )
 
         # Stage 3: Full Deterministic Exit Verifier + up to N fast repairs + Monotonic Snapshot
         vrep = self._run_verify(stage="full")
@@ -627,7 +653,8 @@ class V3Orchestrator:
         docx_info: dict[str, int] | None = None
         if vrep.get("ok") or (self.app_dir / "output" / "report.md").is_file():
             pre_hashes = self._hash_locked_files()
-            self._call_builder("stage5_publish_imrad", STAGE5_PUBLISH_PROMPT, resume=True, budget=49.0, timeout_s=600)
+            s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
+            self._call_builder("stage5_publish_imrad", s5_prompt, resume=True, budget=round(49.0 * budget_scale, 2), timeout_s=600)
             post_hashes = self._hash_locked_files()
             mutated_files = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
             pub_p = self.app_dir / "output" / "publication_brief.md"
@@ -646,7 +673,8 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.0.0",
+            "version": "3.1.0" if is_deep else "3.0.0",
+            "mode": self.cfg.mode,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
             "total_seconds": round(time.monotonic() - t_start, 1),

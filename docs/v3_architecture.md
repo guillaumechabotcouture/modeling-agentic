@@ -25,6 +25,7 @@ flowchart LR
 | `v3/lib/acquire.py` | Primary-source fetchers (WHO GHO, World Bank, DHS, Europe PMC + JATS `<table-wrap>` extractor, PDF extractor), in-memory zero-mention blinding filter, SHA-256 `manifest.json`, `write_bibliography` |
 | `v3/lib/plots.py` | Colorblind-safe Okabe-Ito publication styling & multi-panel calibration / CE-plane + CEAC helpers |
 | `v3/lib/compute.py` | Local-first `parallel_map` with optional Dask/Coiled offload when pilot latency exceeds threshold |
+| `v3/lib/ensemble.py` | Deep Research Mode (`--mode deep`): Yao-Vehtari Bayesian stacking on pre-holdout rolling-origin folds, Law-of-Total-Variance structural vs parametric decomposition, `EVPI_structure`, and per-hypothesis concordance / minimax-regret |
 | `v3/verifier.py` | Deterministic exit verifier: clean-room zero-cache offline `reproduce.py`, non-negative burden invariants, 8-slot typed `model_spec.yaml`, cross-file posterior parity, recursive >=90% `answer.json <-> report.md` traceability |
 | `v3/orchestrator.py` | 5-stage + Stage 2a.5 state machine, monotonic snapshot rollback, SHA-256 read-only Stage 5 enforcement, non-double-counted cumulative cost accounting |
 | `v3/adapters/` | Claude Code (`--continue` with 3x exponential-backoff retry on transient zero-turn drops) & OpenAI Codex (`--sandbox read-only` + multimodal PNG attachment) CLI adapters |
