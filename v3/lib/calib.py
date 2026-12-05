@@ -43,93 +43,142 @@ class PriorSpec:
 
     def _bounds(self) -> tuple[float, float]:
         if self.dist == "uniform":
-            return (self.a, self.b)
+            lo = self.a if self.lo is None else max(self.a, self.lo)
+            hi = self.b if self.hi is None else min(self.b, self.hi)
+            if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+                raise ValueError(f"Uniform prior {self.name} requires finite lo < hi, got [{lo}, {hi}]")
+            return (lo, hi)
         if self.dist == "beta":
-            return (
-                0.0 if self.lo is None else max(0.0, self.lo),
-                1.0 if self.hi is None else min(1.0, self.hi),
-            )
+            lo = 0.0 if self.lo is None else max(0.0, self.lo)
+            hi = 1.0 if self.hi is None else min(1.0, self.hi)
+            if not (self.a > 0 and self.b > 0 and hi > lo):
+                raise ValueError(f"Beta prior {self.name} requires a>0, b>0, lo<hi")
+            return (lo, hi)
         if self.dist in ("lognormal", "gamma"):
-            return (
-                0.0 if self.lo is None else max(0.0, self.lo),
-                float("inf") if self.hi is None else self.hi,
-            )
-        return (
-            float("-inf") if self.lo is None else self.lo,
-            float("inf") if self.hi is None else self.hi,
-        )
-
-    def _cdf(self, x: float) -> float:
-        if not math.isfinite(x):
-            return 0.0 if x < 0 else 1.0
-        if self.dist == "uniform":
-            return float(np.clip((x - self.a) / max(self.b - self.a, 1e-30), 0.0, 1.0))
+            lo = 0.0 if self.lo is None else max(0.0, self.lo)
+            hi = float("inf") if self.hi is None else self.hi
+            if not (self.a > 0 and self.b > 0 and hi > lo):
+                raise ValueError(f"{self.dist} prior {self.name} requires a>0, b>0, lo<hi")
+            return (lo, hi)
         if self.dist == "normal":
-            return float(stats.norm.cdf(x, loc=self.a, scale=self.b))
-        if self.dist == "lognormal":
-            return 0.0 if x <= 0 else float(stats.lognorm.cdf(x, s=self.b, scale=self.a))
-        if self.dist == "beta":
-            return float(stats.beta.cdf(np.clip(x, 0.0, 1.0), self.a, self.b))
-        if self.dist == "gamma":
-            if x <= 0:
-                return 0.0
-            k = 1.0 / (self.b ** 2)
-            return float(stats.gamma.cdf(x, a=k, scale=self.a / k))
+            lo = float("-inf") if self.lo is None else self.lo
+            hi = float("inf") if self.hi is None else self.hi
+            if not (self.b > 0 and hi > lo):
+                raise ValueError(f"Normal prior {self.name} requires sd>0 and lo<hi")
+            return (lo, hi)
         raise ValueError(f"Unsupported prior dist: {self.dist}")
 
-    def _ppf(self, u: np.ndarray) -> np.ndarray:
-        u = np.clip(u, 1e-12, 1.0 - 1e-12)
-        if self.dist == "uniform":
-            return self.a + u * (self.b - self.a)
-        if self.dist == "normal":
-            return stats.norm.ppf(u, loc=self.a, scale=self.b)
-        if self.dist == "lognormal":
-            return stats.lognorm.ppf(u, s=self.b, scale=self.a)
-        if self.dist == "beta":
-            return stats.beta.ppf(u, self.a, self.b)
-        if self.dist == "gamma":
-            k = 1.0 / (self.b ** 2)
-            return stats.gamma.ppf(u, a=k, scale=self.a / k)
-        raise ValueError(f"Unsupported prior dist: {self.dist}")
-
-    def _trunc_mass(self) -> tuple[float, float, float]:
+    def _log_trunc_mass(self) -> float:
         lo, hi = self._bounds()
-        c_lo = self._cdf(lo)
-        c_hi = self._cdf(hi)
-        mass = max(c_hi - c_lo, 1e-15)
-        return c_lo, c_hi, mass
+        if self.dist == "uniform":
+            return 0.0
+        if self.dist == "normal":
+            a_z = (lo - self.a) / self.b if math.isfinite(lo) else -np.inf
+            b_z = (hi - self.a) / self.b if math.isfinite(hi) else np.inf
+            # Compute log(Phi(b_z) - Phi(a_z)) stably in either tail
+            if a_z > 0:
+                ls_lo = float(stats.norm.logsf(a_z))
+                ls_hi = float(stats.norm.logsf(b_z)) if math.isfinite(b_z) else -np.inf
+                return ls_lo + float(np.log1p(-math.exp(ls_hi - ls_lo))) if ls_hi > -np.inf else ls_lo
+            lc_hi = float(stats.norm.logcdf(b_z)) if math.isfinite(b_z) else 0.0
+            lc_lo = float(stats.norm.logcdf(a_z)) if math.isfinite(a_z) else -np.inf
+            return lc_hi + float(np.log1p(-math.exp(lc_lo - lc_hi))) if lc_lo > -np.inf else lc_hi
+        if self.dist == "lognormal":
+            mu = math.log(self.a)
+            a_z = (math.log(lo) - mu) / self.b if (lo > 0 and math.isfinite(lo)) else -np.inf
+            b_z = (math.log(hi) - mu) / self.b if math.isfinite(hi) else np.inf
+            if a_z > 0:
+                ls_lo = float(stats.norm.logsf(a_z))
+                ls_hi = float(stats.norm.logsf(b_z)) if math.isfinite(b_z) else -np.inf
+                return ls_lo + float(np.log1p(-math.exp(ls_hi - ls_lo))) if ls_hi > -np.inf else ls_lo
+            lc_hi = float(stats.norm.logcdf(b_z)) if math.isfinite(b_z) else 0.0
+            lc_lo = float(stats.norm.logcdf(a_z)) if math.isfinite(a_z) else -np.inf
+            return lc_hi + float(np.log1p(-math.exp(lc_lo - lc_hi))) if lc_lo > -np.inf else lc_hi
+        if self.dist == "beta":
+            if lo > 0.5:
+                ls_lo = float(stats.beta.logsf(lo, self.a, self.b))
+                ls_hi = float(stats.beta.logsf(hi, self.a, self.b)) if hi < 1.0 else -np.inf
+                return ls_lo + float(np.log1p(-math.exp(ls_hi - ls_lo))) if ls_hi > -np.inf else ls_lo
+            lc_hi = float(stats.beta.logcdf(hi, self.a, self.b)) if hi < 1.0 else 0.0
+            lc_lo = float(stats.beta.logcdf(lo, self.a, self.b)) if lo > 0.0 else -np.inf
+            return lc_hi + float(np.log1p(-math.exp(lc_lo - lc_hi))) if lc_lo > -np.inf else lc_hi
+        if self.dist == "gamma":
+            k = 1.0 / (self.b ** 2)
+            sc = self.a / k
+            if lo > self.a:
+                ls_lo = float(stats.gamma.logsf(lo, a=k, scale=sc))
+                ls_hi = float(stats.gamma.logsf(hi, a=k, scale=sc)) if math.isfinite(hi) else -np.inf
+                return ls_lo + float(np.log1p(-math.exp(ls_hi - ls_lo))) if ls_hi > -np.inf else ls_lo
+            lc_hi = float(stats.gamma.logcdf(hi, a=k, scale=sc)) if math.isfinite(hi) else 0.0
+            lc_lo = float(stats.gamma.logcdf(lo, a=k, scale=sc)) if lo > 0.0 else -np.inf
+            return lc_hi + float(np.log1p(-math.exp(lc_lo - lc_hi))) if lc_lo > -np.inf else lc_hi
+        raise ValueError(f"Unsupported prior dist: {self.dist}")
 
     def sample(self, n: int, rng: np.random.Generator) -> np.ndarray:
-        """Exact truncated inverse-CDF sampling (zero boundary point masses)."""
-        c_lo, c_hi, mass = self._trunc_mass()
-        if mass <= 1e-12:
-            lo, hi = self._bounds()
+        """Exact truncated inverse-CDF sampling (stable even in extreme tails, zero boundary point masses)."""
+        lo, hi = self._bounds()
+        if self.dist == "uniform":
             return rng.uniform(lo, hi, n)
-        u = rng.uniform(c_lo, c_hi, n)
-        return np.asarray(self._ppf(u), dtype=float)
+        if self.dist == "normal":
+            a_z = (lo - self.a) / self.b if math.isfinite(lo) else -np.inf
+            b_z = (hi - self.a) / self.b if math.isfinite(hi) else np.inf
+            return np.asarray(stats.truncnorm.rvs(a_z, b_z, loc=self.a, scale=self.b, size=n, random_state=rng), dtype=float)
+        if self.dist == "lognormal":
+            mu = math.log(self.a)
+            a_z = (math.log(lo) - mu) / self.b if (lo > 0 and math.isfinite(lo)) else -np.inf
+            b_z = (math.log(hi) - mu) / self.b if math.isfinite(hi) else np.inf
+            z = stats.truncnorm.rvs(a_z, b_z, loc=mu, scale=self.b, size=n, random_state=rng)
+            return np.asarray(np.exp(z), dtype=float)
+        u = rng.uniform(0.0, 1.0, n)
+        if self.dist == "beta":
+            if lo > 0.5:
+                s_lo = float(stats.beta.sf(lo, self.a, self.b))
+                s_hi = float(stats.beta.sf(hi, self.a, self.b)) if hi < 1.0 else 0.0
+                if s_lo - s_hi > 1e-15:
+                    s_draw = np.clip(s_hi + u * (s_lo - s_hi), 1e-300, 1.0)
+                    return np.asarray(stats.beta.isf(s_draw, self.a, self.b), dtype=float)
+            c_lo = float(stats.beta.cdf(lo, self.a, self.b)) if lo > 0.0 else 0.0
+            c_hi = float(stats.beta.cdf(hi, self.a, self.b)) if hi < 1.0 else 1.0
+            if c_hi - c_lo <= 1e-15:
+                raise ValueError(f"Beta prior {self.name} truncation [{lo}, {hi}] has negligible probability mass")
+            return np.asarray(stats.beta.ppf(np.clip(c_lo + u * (c_hi - c_lo), 1e-15, 1.0 - 1e-15), self.a, self.b), dtype=float)
+        if self.dist == "gamma":
+            k = 1.0 / (self.b ** 2)
+            sc = self.a / k
+            if lo > self.a:
+                s_lo = float(stats.gamma.sf(lo, a=k, scale=sc))
+                s_hi = float(stats.gamma.sf(hi, a=k, scale=sc)) if math.isfinite(hi) else 0.0
+                if s_lo - s_hi > 1e-15:
+                    s_draw = np.clip(s_hi + u * (s_lo - s_hi), 1e-300, 1.0)
+                    return np.asarray(stats.gamma.isf(s_draw, a=k, scale=sc), dtype=float)
+            c_lo = float(stats.gamma.cdf(lo, a=k, scale=sc)) if lo > 0.0 else 0.0
+            c_hi = float(stats.gamma.cdf(hi, a=k, scale=sc)) if math.isfinite(hi) else 1.0
+            if c_hi - c_lo <= 1e-15:
+                raise ValueError(f"Gamma prior {self.name} truncation [{lo}, {hi}] has negligible probability mass")
+            return np.asarray(stats.gamma.ppf(np.clip(c_lo + u * (c_hi - c_lo), 1e-15, 1.0 - 1e-15), a=k, scale=sc), dtype=float)
+        raise ValueError(f"Unsupported prior dist: {self.dist}")
 
     def logpdf(self, x: np.ndarray) -> np.ndarray:
         """Exact normalized truncated log-density matching `sample()` with zero point masses."""
         x = np.asarray(x, dtype=float)
         lo, hi = self._bounds()
-        inb = (x >= lo) & (x <= hi)
+        inb = np.isfinite(x) & (x >= lo) & (x <= hi)
         lp = np.full(x.shape, -np.inf, dtype=float)
         xv = x[inb]
         if xv.size == 0:
             return lp
-        _, _, mass = self._trunc_mass()
-        if mass <= 1e-12 and math.isfinite(lo) and math.isfinite(hi):
-            lp[inb] = -math.log(max(hi - lo, 1e-30))
-            return lp
-        log_z = math.log(mass)
         if self.dist == "uniform":
-            lp[inb] = -math.log(max(self.b - self.a, 1e-30))
-        elif self.dist == "normal":
+            lp[inb] = -math.log(max(hi - lo, 1e-300))
+            return lp
+        log_z = self._log_trunc_mass()
+        if not math.isfinite(log_z):
+            raise ValueError(f"Prior {self.name} truncation [{lo}, {hi}] has zero normalizing mass")
+        if self.dist == "normal":
             lp[inb] = stats.norm.logpdf(xv, loc=self.a, scale=self.b) - log_z
         elif self.dist == "lognormal":
             lp[inb] = stats.lognorm.logpdf(np.maximum(xv, 1e-300), s=self.b, scale=self.a) - log_z
         elif self.dist == "beta":
-            lp[inb] = stats.beta.logpdf(np.clip(xv, 1e-12, 1.0 - 1e-12), self.a, self.b) - log_z
+            lp[inb] = stats.beta.logpdf(np.clip(xv, 1e-15, 1.0 - 1e-15), self.a, self.b) - log_z
         elif self.dist == "gamma":
             k = 1.0 / (self.b ** 2)
             lp[inb] = stats.gamma.logpdf(np.maximum(xv, 1e-300), a=k, scale=self.a / k) - log_z
@@ -147,20 +196,30 @@ def _pareto_khat(log_w: np.ndarray) -> float:
     tail = np.sort(w)[-m:]
     thresh = tail[0]
     excess = tail[tail > thresh] - thresh
-    if excess.size < 10:
-        return 0.0
+    # Degenerate tails (fewer than 10 distinct exceedances or single dominating weight) are unavailable, not 0.0
+    if excess.size < 10 or np.unique(excess).size < 5:
+        return float("nan")
     try:
         c, _, _ = stats.genpareto.fit(excess, floc=0.0)
-        return round(float(c), 3)
+        return round(float(c), 3) if math.isfinite(float(c)) else float("nan")
     except Exception:
         return float("nan")
 
 
-def _split_batch_rhat(X: np.ndarray, w: np.ndarray, n_batches: int = 4) -> np.ndarray:
-    """Split importance sample into independent batches and compute Gelman-Rubin-style R-hat."""
+def _split_batch_rhat(
+    X: np.ndarray,
+    w: np.ndarray,
+    n_batches: int = 4,
+    *,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Split importance sample into exchangeable random batches and compute Gelman-Rubin-style R-hat."""
     n, d = X.shape
-    splits = np.array_split(np.arange(n), n_batches)
-    rhats = np.ones(d, dtype=float)
+    if n < n_batches or not np.any(w > 0):
+        return np.full(d, float("nan"), dtype=float)
+    perm = rng.permutation(n) if rng is not None else np.random.default_rng(0).permutation(n)
+    splits = np.array_split(perm, n_batches)
+    rhats = np.full(d, float("nan"), dtype=float)
     for j in range(d):
         bm, bv = [], []
         for idx in splits:
@@ -177,7 +236,12 @@ def _split_batch_rhat(X: np.ndarray, w: np.ndarray, n_batches: int = 4) -> np.nd
         if len(bm) >= 2:
             W = float(np.mean(bv))
             B = float(np.var(bm, ddof=1))
-            rhats[j] = math.sqrt((W + B) / W) if W > 1e-24 else 1.0
+            if W > 1e-24:
+                rhats[j] = math.sqrt((W + B) / W)
+            elif B > 1e-24:
+                rhats[j] = float("inf")
+            else:
+                rhats[j] = 1.0
     return rhats
 
 
@@ -271,26 +335,28 @@ def amis_imis(
     compute_batches: list[dict[str, Any]] = []
 
     def _eval_loglik(params_dict: dict[str, np.ndarray], tag: str) -> np.ndarray:
+        n_pts = len(next(iter(params_dict.values())))
         if loglik_fn_spec and run_dir is not None:
             from v3.lib.compute import burst_map
 
-            n_pts = len(next(iter(params_dict.values())))
             cs = max(1, int(chunk_size))
-            chunks = [
-                {k: np.asarray(v[i : i + cs], dtype=float).tolist() for k, v in params_dict.items()}
-                for i in range(0, n_pts, cs)
+            # Use a tiny pilot chunk (<=4 points) evaluated via loglik_fn_spec itself so workers
+            # and pilot always execute identical code and heavy simulators never run 256 points locally.
+            pilot_n = min(4, cs, n_pts)
+            chunks: list[dict[str, list[float]]] = [
+                {k: np.asarray(v[:pilot_n], dtype=float).tolist() for k, v in params_dict.items()}
             ]
-            pilot_adapter = (
-                (lambda ch: np.asarray(loglik_fn({k: np.asarray(val, dtype=float) for k, val in ch.items()}), dtype=float).tolist())
-                if loglik_fn is not None
-                else None
-            )
+            expected_lens = [pilot_n]
+            for i in range(pilot_n, n_pts, cs):
+                end = min(i + cs, n_pts)
+                chunks.append({k: np.asarray(v[i:end], dtype=float).tolist() for k, v in params_dict.items()})
+                expected_lens.append(end - i)
             res_chunks, cmeta = burst_map(
                 loglik_fn_spec,
                 chunks,
                 run_dir=run_dir,
                 mode=compute_mode,
-                pilot_fn=pilot_adapter,
+                pilot_fn=None,
                 cpu_seconds_threshold=cpu_seconds_threshold,
                 min_burst_items=4,
                 max_core_hours=max_core_hours,
@@ -298,9 +364,20 @@ def amis_imis(
                 _compute_module=_compute_module,
             )
             compute_batches.append({"stage": tag, **cmeta})
-            return np.concatenate([np.asarray(r, dtype=float).ravel() for r in res_chunks])
+            parsed: list[np.ndarray] = []
+            for idx_c, (raw_r, exp_len) in enumerate(zip(res_chunks, expected_lens)):
+                arr = np.asarray(raw_r, dtype=float)
+                if arr.ndim != 1 or arr.shape[0] != exp_len:
+                    raise ValueError(
+                        f"amis_imis chunk {idx_c} returned shape {arr.shape}, expected ({exp_len},)"
+                    )
+                parsed.append(arr)
+            return np.concatenate(parsed)
         assert loglik_fn is not None
-        return np.asarray(loglik_fn(params_dict), dtype=float)
+        arr = np.asarray(loglik_fn(params_dict), dtype=float)
+        if arr.ndim != 1 or arr.shape[0] != n_pts:
+            raise ValueError(f"loglik_fn returned shape {arr.shape}, expected ({n_pts},)")
+        return arr
 
     # Step 0: draw from exact truncated prior
     X0 = np.column_stack([p.sample(n_init, rng) for p in priors])
@@ -334,23 +411,27 @@ def amis_imis(
         log_w = np.where(np.isfinite(ll_all) & np.isfinite(lp_all), lp_all + ll_all - log_q, -np.inf)
         lw_max = float(np.max(log_w))
         if not math.isfinite(lw_max):
-            w = np.full(len(log_w), 1.0 / max(len(log_w), 1))
+            # Never assign positive weight to rejected/out-of-support draws!
+            w = np.zeros(len(log_w), dtype=float)
             return w, log_w, 0.0
         w = np.exp(log_w - lw_max)
         w_sum = float(w.sum())
-        w = w / w_sum if w_sum > 0 else np.full(len(w), 1.0 / len(w))
+        if not (math.isfinite(w_sum) and w_sum > 0.0):
+            return np.zeros(len(log_w), dtype=float), log_w, 0.0
+        w = w / w_sum
         ess = float(1.0 / np.sum(w ** 2))
         return w, log_w, ess
 
     w, log_w, ess = _compute_weights()
 
     for _step in range(n_steps):
-        if ess >= ess_target:
+        if ess >= ess_target or float(w.sum()) <= 0.0:
             break
         Z = (X_all - scale_mu) / scale_sd
         top_idx = int(np.argmax(w))
         center = Z[top_idx]
         w_mean = np.sum(w[:, None] * Z, axis=0)
+        diff = Z - w_mean
         mu_new = 0.5 * center + 0.5 * w_mean
         diff = Z - mu_new
         cov_new = (diff.T * w) @ diff + 0.05 * np.eye(d)
@@ -372,25 +453,39 @@ def amis_imis(
         lp_all = np.concatenate([lp_all, lp_new])
         w, log_w, ess = _compute_weights()
 
-    # Systematic resampling of n_post posterior draws
-    u = (rng.random() + np.arange(n_post)) / n_post
-    idx = np.searchsorted(np.cumsum(w), u)
-    idx = np.minimum(idx, len(w) - 1)
-    post_draws = {names[j]: X_all[idx, j].copy() for j in range(d)}
-    rhats = _split_batch_rhat(X_all, w)
+    degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
+    if degenerate:
+        post_draws = {names[j]: np.array([], dtype=float) for j in range(d)}
+        rhats = np.full(d, float("nan"), dtype=float)
+        n_unique_post = 0
+    else:
+        # Systematic resampling of n_post posterior draws strictly from positive-weight support
+        u = (rng.random() + np.arange(n_post)) / n_post
+        idx = np.searchsorted(np.cumsum(w), u)
+        idx = np.minimum(idx, len(w) - 1)
+        post_draws = {names[j]: X_all[idx, j].copy() for j in range(d)}
+        rhats = _split_batch_rhat(X_all, w, rng=rng)
+        n_unique_post = int(len(np.unique(idx)))
 
+    rhat_max_val = float(np.nanmax(rhats)) if np.any(np.isfinite(rhats)) else (
+        float("inf") if np.any(np.isposinf(rhats)) else float("nan")
+    )
     out = {
+        "degenerate": degenerate,
         "posterior_draws": post_draws,
         "prior_draws": prior_draws,
         "all_draws": {names[j]: X_all[:, j] for j in range(d)},
         "weights": w,
         "ess": round(ess, 2),
         "n_total_evals": int(n_total),
-        "n_post": int(n_post),
-        "n_unique_post": int(len(np.unique(idx))),
+        "n_post": int(0 if degenerate else n_post),
+        "n_unique_post": n_unique_post,
         "pareto_k": _pareto_khat(log_w),
-        "rhat_max": round(float(np.max(rhats)), 4),
-        "rhat_by_param": {names[j]: round(float(rhats[j]), 4) for j in range(d)},
+        "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
+        "rhat_by_param": {
+            names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j]))
+            for j in range(d)
+        },
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
@@ -414,7 +509,9 @@ def identifiability_report(
       - prior_dominated:      contraction < 0.20
     """
     w = np.asarray(weights, dtype=float)
-    w = w / np.sum(w)
+    if w.ndim != 1 or w.size == 0 or not np.all(np.isfinite(w)) or np.any(w < 0) or float(np.sum(w)) <= 0.0:
+        raise ValueError("identifiability_report requires finite, non-negative weights with positive total mass")
+    w = w / float(np.sum(w))
     per_param: dict[str, dict[str, Any]] = {}
     constrained: list[str] = []
     partial: list[str] = []
@@ -536,69 +633,80 @@ def score_holdout(
         by_stream.setdefault(sk, []).append(r)
 
     streams_out: dict[str, dict[str, Any]] = {}
-    tot_abs_err = tot_obs = tot_naive_err = 0.0
-    n_in_ci = n_tot = 0
+    tot_abs_err = tot_obs = tot_naive_err = tot_naive_obs = tot_matched_mod_err = 0.0
+    n_in_ci = n_tot = n_naive_rows = 0
     n_beats_naive = n_with_naive = 0
+    norm_naive: dict[tuple[str, str, str], float] = {}
+    if naive_by_key:
+        for (kp, ks, km), val in naive_by_key.items():
+            norm_naive[(str(kp), str(ks or "national"), str(km))] = float(val)
 
     for sk, rlist in sorted(by_stream.items()):
         obs = np.array([float(r["observed"]) for r in rlist], float)
         mod = np.array([float(r["modeled"]) for r in rlist], float)
         lo = np.array([float(r["ci_low"]) for r in rlist], float)
         hi = np.array([float(r["ci_high"]) for r in rlist], float)
-        wape = float(np.sum(np.abs(mod - obs)) / max(np.sum(np.abs(obs)), 1e-12))
-        mape = float(np.mean(np.abs(mod - obs) / np.maximum(np.abs(obs), 1e-12)))
-        rmse = float(np.sqrt(np.mean((mod - obs) ** 2)))
-        bias = float(np.mean((mod - obs) / np.maximum(np.abs(obs), 1e-12)))
+        obs_sum = float(np.sum(np.abs(obs)))
+        wape = float(np.sum(np.abs(mod - obs)) / obs_sum) if obs_sum > 1e-12 else None
+        mape = float(np.mean(np.abs(mod - obs) / np.maximum(np.abs(obs), 1e-12))) if obs.size > 0 else None
+        rmse = float(np.sqrt(np.mean((mod - obs) ** 2))) if obs.size > 0 else None
+        bias = float(np.mean((mod - obs) / np.maximum(np.abs(obs), 1e-12))) if obs.size > 0 else None
         cov = int(np.sum((obs >= lo - 1e-9) & (obs <= hi + 1e-9)))
         n_in_ci += cov
         n_tot += len(obs)
         tot_abs_err += float(np.sum(np.abs(mod - obs)))
-        tot_obs += float(np.sum(np.abs(obs)))
+        tot_obs += obs_sum
 
         rec: dict[str, Any] = {
             "n": len(obs),
-            "wape": round(wape, 4),
-            "mape": round(mape, 4),
-            "rmse": round(rmse, 4),
-            "bias": round(bias, 4),
+            "wape": round(wape, 4) if wape is not None else None,
+            "mape": round(mape, 4) if mape is not None else None,
+            "rmse": round(rmse, 4) if rmse is not None else None,
+            "bias": round(bias, 4) if bias is not None else None,
             "ci_coverage": f"{cov}/{len(obs)}",
         }
-        try:
-            ord_idx = np.argsort([float(r["period"]) for r in rlist])
-            if len(ord_idx) >= 3 and abs(obs[ord_idx[0]]) > 1e-12 and abs(mod[ord_idx[0]]) > 1e-12:
+        if len(rlist) >= 3:
+            try:
+                ord_idx = np.argsort([float(r["period"]) for r in rlist])
+            except (ValueError, TypeError):
+                ord_idx = np.argsort([str(r["period"]) for r in rlist])
+            if abs(obs[ord_idx[0]]) > 1e-12 and abs(mod[ord_idx[0]]) > 1e-12:
                 oc = float((obs[ord_idx[-1]] - obs[ord_idx[0]]) / abs(obs[ord_idx[0]]))
                 mc = float((mod[ord_idx[-1]] - mod[ord_idx[0]]) / abs(mod[ord_idx[0]]))
                 rec["obs_trend_pct"] = round(100.0 * oc, 1)
                 rec["mod_trend_pct"] = round(100.0 * mc, 1)
                 rec["trend_reversed"] = bool((oc > 0.05 and mc < -0.05) or (oc < -0.05 and mc > 0.05))
-        except (ValueError, TypeError):
-            pass
 
-        if naive_by_key:
+        if norm_naive:
             nvs = []
             for r in rlist:
-                k = (r["period"], str(r.get("stratum") or "national"), str(r["metric"]))
-                if k in naive_by_key:
-                    nvs.append(float(naive_by_key[k]))
-            if len(nvs) == len(obs):
+                k = (str(r["period"]), str(r.get("stratum") or "national"), str(r["metric"]))
+                if k in norm_naive:
+                    nvs.append(norm_naive[k])
+            if len(nvs) == len(obs) and obs_sum > 1e-12:
                 nv = np.array(nvs, float)
-                nwape = float(np.sum(np.abs(nv - obs)) / max(np.sum(np.abs(obs)), 1e-12))
+                nwape = float(np.sum(np.abs(nv - obs)) / obs_sum)
                 tot_naive_err += float(np.sum(np.abs(nv - obs)))
+                tot_matched_mod_err += float(np.sum(np.abs(mod - obs)))
+                tot_naive_obs += obs_sum
+                n_naive_rows += len(obs)
                 rec["naive_wape"] = round(nwape, 4)
-                rec["beats_naive"] = bool(wape < nwape)
+                rec["beats_naive"] = bool(wape is not None and wape < nwape)
                 n_with_naive += 1
-                if wape < nwape:
+                if wape is not None and wape < nwape:
                     n_beats_naive += 1
         streams_out[sk] = rec
 
     summary: dict[str, Any] = {
         "n_holdout_rows": n_tot,
-        "pooled_wape": round(tot_abs_err / max(tot_obs, 1e-12), 4),
+        "pooled_wape": round(tot_abs_err / tot_obs, 4) if (n_tot > 0 and tot_obs > 1e-12) else None,
         "ci_coverage": f"{n_in_ci}/{n_tot}",
-        "ci_coverage_pct": round(100.0 * n_in_ci / max(n_tot, 1), 1),
+        "ci_coverage_pct": round(100.0 * n_in_ci / n_tot, 1) if n_tot > 0 else None,
         "streams": streams_out,
     }
-    if n_with_naive > 0:
-        summary["naive_pooled_wape"] = round(tot_naive_err / max(tot_obs, 1e-12), 4)
+    if n_with_naive > 0 and tot_naive_obs > 1e-12:
+        summary["naive_pooled_wape"] = round(tot_naive_err / tot_naive_obs, 4)
+        summary["matched_model_pooled_wape"] = round(tot_matched_mod_err / tot_naive_obs, 4)
+        summary["naive_matched_rows"] = f"{n_naive_rows}/{n_tot}"
         summary["streams_beating_naive"] = f"{n_beats_naive}/{n_with_naive}"
     return summary

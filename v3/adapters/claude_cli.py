@@ -3,11 +3,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from v3.adapters._proc import stream_popen
+
+_SECRET_RE = re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,})\b")
+
+
+def _redact_secrets(text: str) -> str:
+    return _SECRET_RE.sub("[REDACTED_KEY]", text or "")
 
 
 def _parse_claude_stream(lines: list[str]) -> tuple[float, int, int, int, int, str]:
@@ -60,12 +67,15 @@ def run_claude(
     timeout_s: int = 3600,
     max_transient_retries: int = 3,
     backoff_schedule_s: tuple[float, ...] = (5.0, 15.0, 30.0),
+    extra_env: dict[str, str] | None = None,
     popen_fn: Callable[..., tuple[int, list[str], bool]] = stream_popen,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run Claude Code CLI with automatic exponential-backoff retry on transient zero-turn exits."""
-    os.makedirs(str(cfg_dir), exist_ok=True)
+    os.makedirs(str(cfg_dir), mode=0o700, exist_ok=True)
     env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     env.update({
         "IS_SANDBOX": "1",
         "ANTHROPIC_MODEL": model,
@@ -116,10 +126,18 @@ def run_claude(
         )
 
         # P2 Fix #6: Exponential-backoff retry on transient zero-turn non-timeout CLI drops
-        if rc != 0 and not timed_out and num_turns == 0 and attempt < max_transient_retries:
-            tail = "".join(lines[-8:])[-400:].strip()
+        # Skip permanent CLI usage errors (rc == 2) and redact any secrets in logged error tails.
+        if rc not in (0, 2) and not timed_out and num_turns == 0 and attempt < max_transient_retries:
+            tail = _redact_secrets("".join(lines[-8:])[-400:].strip())
             delay = backoff_schedule_s[min(attempt, len(backoff_schedule_s) - 1)]
-            retry_events.append({"attempt": attempt + 1, "rc": rc, "seconds": elapsed, "tail": tail, "backoff_s": delay})
+            retry_events.append({
+                "attempt": attempt + 1,
+                "rc": rc,
+                "seconds": elapsed,
+                "cost_usd": cost_usd,
+                "tail": tail,
+                "backoff_s": delay,
+            })
             print(
                 f"[v3] transient zero-turn exit (rc={rc}, {elapsed}s); retrying in {delay:.0f}s "
                 f"({attempt + 1}/{max_transient_retries})...",

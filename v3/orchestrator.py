@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import statistics
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,37 +57,64 @@ from v3.prompts import (
 
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
-    """Extract the best matching JSON verdict object from raw LLM text."""
+    """Extract the best matching verdict JSON object from raw LLM text (never fooled by quoted snippets)."""
     if not text:
         return None
     text = text.strip()
+    # 1. Inspect fenced JSON blocks, requiring a verdict/critical_issues key and preferring the LAST match
+    fenced_hits: list[dict[str, Any]] = []
     for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
         try:
             obj = json.loads(m.group(1))
-            if isinstance(obj, dict):
-                return obj
+            if isinstance(obj, dict) and ("verdict" in obj or "critical_issues" in obj):
+                fenced_hits.append(obj)
         except ValueError:
             pass
-    end = text.rfind("}")
-    while end != -1:
-        start = text.rfind("{", 0, end)
-        while start != -1:
-            cand = text[start : end + 1]
-            try:
-                obj = json.loads(cand)
-                if isinstance(obj, dict) and ("verdict" in obj or "critical_issues" in obj):
-                    return obj
-            except ValueError:
-                pass
-            start = text.rfind("{", 0, start)
-        end = text.rfind("}", 0, end)
+    if fenced_hits:
+        return fenced_hits[-1]
+    # 2. Linear raw_decode scan over the trailing 16 KB (avoids O(n^2) rescans on long text)
+    tail = text[-16384:]
+    dec = json.JSONDecoder()
+    hits: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = tail.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(tail, idx)
+            if isinstance(obj, dict) and ("verdict" in obj or "critical_issues" in obj):
+                hits.append(obj)
+            pos = max(idx + 1, end)
+        except ValueError:
+            pos = idx + 1
+    if hits:
+        return hits[-1]
     try:
         obj = json.loads(text)
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and ("verdict" in obj or "critical_issues" in obj):
             return obj
     except ValueError:
         pass
     return None
+
+
+def _parse_critic_verdict(res: dict[str, Any], label: str) -> dict[str, Any]:
+    """Fail-closed critic verdict parser: crashed, timed-out, or unparseable output returns ERROR (never PASS)."""
+    if res.get("timed_out") or int(res.get("rc") or 0) != 0:
+        return {
+            "verdict": "ERROR",
+            "summary": f"{label} critic failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})",
+            "critical_issues": [],
+        }
+    obj = extract_json_object(res.get("final_text") or "")
+    if obj is None or str(obj.get("verdict") or "").upper() not in ("PASS", "REVISE"):
+        return {
+            "verdict": "ERROR",
+            "summary": f"{label} critic returned non-JSON or missing PASS/REVISE verdict",
+            "critical_issues": [],
+        }
+    return obj
 
 
 def _to_float_safe(x: Any) -> float | None:
@@ -235,6 +263,7 @@ class V3Config:
     extra_pythonpath: str | None = None
     snapshot_dir: Path | None = None
     state_dir: Path | None = None
+    launcher: str | None = None
 
 
 class V3Orchestrator:
@@ -251,11 +280,19 @@ class V3Orchestrator:
         self.cfg = config
         self.app_dir = config.app_dir.resolve()
         self.log_dir = config.log_dir.resolve()
-        self.state_dir = (config.state_dir or (self.log_dir / "_state")).resolve()
+        # P0-1 Fix: Default state_dir lives in an ephemeral 0700 temp dir OUTSIDE log_dir so
+        # credential files (e.g. Codex auth.json) never land in collected log trees or leak across runs!
+        self._ephemeral_state = config.state_dir is None
+        if config.state_dir is not None:
+            self.state_dir = config.state_dir.resolve()
+        else:
+            self.state_dir = Path(tempfile.mkdtemp(prefix="v3_state_")).resolve()
+            os.chmod(self.state_dir, 0o700)
         self.snap_dir = (config.snapshot_dir or (self.state_dir / "verified_snapshot")).resolve()
         self._builder_runner = builder_runner
         self._critic_runner = critic_runner
         self._verify_runner = verify_runner
+        self._stage_extra_env: dict[str, str] = {}
         self.stages: list[dict[str, Any]] = []
 
     def _find_output_pngs(self, cal_only: bool = False) -> list[str]:
@@ -269,40 +306,61 @@ class V3Orchestrator:
         return [str(p) for p in pngs[:6]]
 
     def _hash_locked_files(self) -> dict[str, str]:
-        locked = [
-            self.app_dir / "output" / "report.md",
-            self.app_dir / "output" / "answer.json",
-            self.app_dir / "output" / "model_spec.yaml",
-            self.app_dir / "output" / "scenarios.csv",
-            self.app_dir / "output" / "calibration.json",
-            self.app_dir / "output" / "calibration_fit.csv",
-            self.app_dir / "model" / "reproduce.py",
-        ]
+        """Hash ALL verified files under model/, output/ (excluding publication_brief.*), data_collected/, and contract."""
         hashes: dict[str, str] = {}
-        for p in locked:
-            if p.is_file():
-                hashes[str(p.relative_to(self.app_dir))] = hashlib.sha256(p.read_bytes()).hexdigest()
+        dc = self.app_dir / "decision_contract.yaml"
+        if dc.is_file() and not dc.is_symlink():
+            hashes["decision_contract.yaml"] = hashlib.sha256(dc.read_bytes()).hexdigest()
+        for sub in ("model", "output", "data_collected"):
+            base = self.app_dir / sub
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*")):
+                if not p.is_file() or p.is_symlink() or "__pycache__" in p.parts:
+                    continue
+                if sub == "output" and p.name in ("publication_brief.md", "publication_brief.docx"):
+                    continue
+                rel = str(p.relative_to(self.app_dir)).replace("\\", "/")
+                hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
         return hashes
 
     def _save_snapshot(self) -> None:
-        if self.snap_dir.exists():
-            shutil.rmtree(self.snap_dir, ignore_errors=True)
-        self.snap_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("model", "output"):
-            src = self.app_dir / sub
-            if src.is_dir():
-                shutil.copytree(src, self.snap_dir / sub)
+        """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml."""
+        self.snap_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix="v3_snap_tmp_", dir=str(self.snap_dir.parent)))
+        try:
+            for sub in ("model", "output", "data_collected"):
+                src = self.app_dir / sub
+                if src.is_dir():
+                    shutil.copytree(src, staging / sub, symlinks=False)
+            dc = self.app_dir / "decision_contract.yaml"
+            if dc.is_file() and not dc.is_symlink():
+                shutil.copy2(dc, staging / "decision_contract.yaml")
+            old_snap = self.snap_dir.with_name(self.snap_dir.name + ".old")
+            if old_snap.exists():
+                shutil.rmtree(old_snap, ignore_errors=True)
+            if self.snap_dir.exists():
+                self.snap_dir.rename(old_snap)
+            staging.rename(self.snap_dir)
+            if old_snap.exists():
+                shutil.rmtree(old_snap, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     def _restore_snapshot(self) -> bool:
         if not self.snap_dir.is_dir():
             return False
-        for sub in ("model", "output"):
+        for sub in ("model", "output", "data_collected"):
             src = self.snap_dir / sub
             dst = self.app_dir / sub
             if src.is_dir():
                 if dst.exists():
                     shutil.rmtree(dst, ignore_errors=True)
-                shutil.copytree(src, dst)
+                shutil.copytree(src, dst, symlinks=False)
+        dc = self.snap_dir / "decision_contract.yaml"
+        if dc.is_file():
+            shutil.copy2(dc, self.app_dir / "decision_contract.yaml")
         return True
 
     def _call_builder(self, tag: str, prompt: str, *, resume: bool, budget: float = 12.0, timeout_s: int = 2400) -> dict[str, Any]:
@@ -320,6 +378,7 @@ class V3Orchestrator:
                 read_only=False,
                 max_budget_usd=budget,
                 timeout_s=timeout_s,
+                extra_env=self._stage_extra_env or None,
             )
         else:
             res = run_codex(
@@ -331,6 +390,7 @@ class V3Orchestrator:
                 resume=resume,
                 read_only=False,
                 timeout_s=timeout_s,
+                extra_env=self._stage_extra_env or None,
             )
         self.stages.append({"stage": tag, **{k: v for k, v in res.items() if k != "final_text"}})
         return res
@@ -397,19 +457,23 @@ class V3Orchestrator:
         is_deep = str(self.cfg.mode).lower() == "deep"
         budget_scale = 1.6 if is_deep else 1.0
         comp_mode = str(self.cfg.compute_mode or "auto").strip().lower()
-        comp_st = compute_status(mode=comp_mode)
+        if self.cfg.compute_cap_core_hours is not None:
+            cap_v = self.cfg.compute_cap_core_hours
+            if isinstance(cap_v, bool) or not (math.isfinite(float(cap_v)) and float(cap_v) > 0.0):
+                raise ValueError(f"compute_cap_core_hours must be finite and > 0, got {cap_v!r}")
+        stage_env = dict(os.environ)
+        stage_env["V3_COMPUTE_MODE"] = comp_mode
+        if self.cfg.compute_cap_core_hours is not None:
+            stage_env["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
+        comp_st = compute_status(mode=comp_mode, environ=stage_env)
         if comp_mode in ("coiled", "dask") and not comp_st["cloud_available"]:
             raise RuntimeError(
-                f"compute_mode='{comp_mode}' requested, but neither MA_COMPUTE_SCHEDULER nor "
-                "MA_COMPUTE_RESOURCE is configured. Start/attach a cluster via cloud/run_cluster.py "
-                "or cloud/vm_job.py, or run with --compute auto/local."
+                f"compute_mode='{comp_mode}' requested, but MA_COMPUTE_SCHEDULER is not configured. "
+                "Start/attach a cluster via cloud/run_cluster.py or cloud/vm_job.py, or run with --compute auto/local."
             )
-        prev_v3_mode = os.environ.get("V3_COMPUTE_MODE")
-        prev_core_cap = os.environ.get("MA_COMPUTE_MAX_CORE_HOURS")
-        os.environ["V3_COMPUTE_MODE"] = comp_mode
+        self._stage_extra_env = {"V3_COMPUTE_MODE": comp_mode}
         if self.cfg.compute_cap_core_hours is not None:
-            os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
-            comp_st = compute_status(mode=comp_mode)
+            self._stage_extra_env["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
         cloud_addendum = CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else ""
 
         try:
@@ -422,15 +486,9 @@ class V3Orchestrator:
                 cloud_addendum=cloud_addendum,
             )
         finally:
-            if prev_v3_mode is None:
-                os.environ.pop("V3_COMPUTE_MODE", None)
-            else:
-                os.environ["V3_COMPUTE_MODE"] = prev_v3_mode
-            if prev_core_cap is None:
-                if self.cfg.compute_cap_core_hours is not None:
-                    os.environ.pop("MA_COMPUTE_MAX_CORE_HOURS", None)
-            else:
-                os.environ["MA_COMPUTE_MAX_CORE_HOURS"] = prev_core_cap
+            self._stage_extra_env = {}
+            if self._ephemeral_state and self.state_dir.exists():
+                shutil.rmtree(self.state_dir, ignore_errors=True)
 
     def _run_stages(
         self,
@@ -506,12 +564,12 @@ class V3Orchestrator:
             cal_vis_res = f_vis.result()
             cal_mech_res = f_mech.result() if f_mech is not None else {"final_text": ""}
 
-        cal_vis_obj = extract_json_object(cal_vis_res.get("final_text") or "") or {
-            "verdict": "PASS", "summary": "non-JSON visual critic output", "critical_issues": []
-        }
-        cal_mech_obj = extract_json_object(cal_mech_res.get("final_text") or "") or {
-            "verdict": "PASS", "summary": "skipped or non-JSON mech critic output", "critical_issues": []
-        }
+        cal_vis_obj = _parse_critic_verdict(cal_vis_res, "cal_visual")
+        cal_mech_obj = (
+            _parse_critic_verdict(cal_mech_res, "cal_mech")
+            if self.cfg.enable_stage2a5_mech_gate
+            else {"verdict": "SKIPPED", "summary": "Stage 2a.5 mech gate disabled", "critical_issues": []}
+        )
         pre_policy_high: list[dict[str, Any]] = []
         for src_tag, obj, cap in (("visual", cal_vis_obj, 2), ("mech", cal_mech_obj, 2)):
             added = 0
@@ -608,15 +666,17 @@ class V3Orchestrator:
 
         spec_objs: dict[str, dict[str, Any]] = {}
         for skey, sres in (("math", r_math), ("visual_cal", r_vis), ("policy_prose", r_pol)):
-            spec_objs[skey] = extract_json_object(sres.get("final_text") or "") or {
-                "verdict": "PASS", "summary": f"{skey} specialist returned non-JSON", "critical_issues": []
-            }
+            spec_objs[skey] = _parse_critic_verdict(sres, skey)
 
         high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
+        any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)
+        overall_crit_verdict = (
+            "REVISE" if (any_revise and merged_issues) else ("ERROR" if any_error else "PASS")
+        )
         crit_obj = {
-            "verdict": "REVISE" if (any_revise and merged_issues) else "PASS",
+            "verdict": overall_crit_verdict,
             "summary": " | ".join(f"{k}: {spec_objs[k].get('summary', '')}" for k in ("math", "visual_cal", "policy_prose")),
             "specialist_verdicts": {k: spec_objs[k].get("verdict") for k in spec_objs},
             "critical_issues": merged_issues,
@@ -662,9 +722,7 @@ class V3Orchestrator:
                 budget=2.0,
                 home_suffix="_signoff",
             )
-            signoff_obj = extract_json_object(so_res.get("final_text") or "") or {
-                "verdict": "PASS", "summary": "non-JSON signoff; keeping verified artifacts", "critical_issues": []
-            }
+            signoff_obj = _parse_critic_verdict(so_res, "signoff")
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [
                 it for it in (signoff_obj.get("critical_issues") or [])
@@ -695,12 +753,15 @@ class V3Orchestrator:
                 elif self._restore_snapshot():
                     vrep = self._run_verify(stage="full")
 
-        # Stage 5: Strictly Read-Only Human Publication Layer (IMRaD brief + SHA-256 lock)
+        # Stage 5: Strictly Read-Only Human Publication Layer (IMRaD brief + full SHA-256 lock)
+        # Gate publication strictly on verify_ok=True; unconditionally snapshot right before Stage 5!
         pub_brief_ok = False
         pub_brief_bytes = 0
         mutated_files: list[str] = []
+        stage5_rejected_mutated = False
         docx_info: dict[str, int] | None = None
-        if vrep.get("ok") or (self.app_dir / "output" / "report.md").is_file():
+        if vrep.get("ok"):
+            self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
             self._call_builder("stage5_publish_imrad", s5_prompt, resume=True, budget=round(49.0 * budget_scale, 2), timeout_s=600)
@@ -708,22 +769,29 @@ class V3Orchestrator:
             mutated_files = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
             pub_p = self.app_dir / "output" / "publication_brief.md"
             if mutated_files:
-                pub_tmp = pub_p.read_text(encoding="utf-8") if pub_p.is_file() else ""
-                if self._restore_snapshot() and pub_tmp:
-                    pub_p.write_text(pub_tmp, encoding="utf-8")
-            if pub_p.is_file():
+                # P0-4 Fix: Restore full verified snapshot, reject tainted brief, and re-verify integrity!
+                self._restore_snapshot()
+                if pub_p.is_file():
+                    try:
+                        pub_p.unlink()
+                    except OSError:
+                        pass
+                stage5_rejected_mutated = True
+                vrep = self._run_verify(stage="full")
+            elif pub_p.is_file():
                 pub_brief_bytes = int(pub_p.stat().st_size)
                 pub_brief_ok = pub_brief_bytes > 4000
                 if pub_brief_ok and self.cfg.export_docx:
                     try:
                         docx_info = publish.convert_md_to_docx(pub_p, self.app_dir / "output" / "publication_brief.docx")
-                    except ImportError:
+                    except Exception:
                         docx_info = None
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
             "version": "3.1.0" if is_deep else "3.0.0",
             "mode": self.cfg.mode,
+            "launcher": self.cfg.launcher,
             "compute": comp_st,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
@@ -750,6 +818,7 @@ class V3Orchestrator:
             "stage5_pub_brief_ok": pub_brief_ok,
             "stage5_pub_brief_bytes": pub_brief_bytes,
             "stage5_mutated_files": mutated_files,
+            "stage5_rejected_mutated": stage5_rejected_mutated,
             "stage5_docx": docx_info,
             "stages": self.stages,
         }

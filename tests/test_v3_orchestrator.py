@@ -129,7 +129,7 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
 
 
 def test_stage5_sha256_lock_restores_mutated_working_files() -> None:
-    """If Stage 5 illegally edits a locked working file, orchestrator MUST log it, restore snapshot, and keep brief."""
+    """If Stage 5 illegally edits a locked working file, orchestrator MUST log it, restore snapshot, and reject brief."""
     with tempfile.TemporaryDirectory() as td:
         app = Path(td) / "app"
         logs = Path(td) / "logs"
@@ -155,7 +155,9 @@ def test_stage5_sha256_lock_restores_mutated_working_files() -> None:
         meta = V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Lock test")
         assert "output/report.md" in meta["stage5_mutated_files"]
         assert (app / "output" / "report.md").read_text(encoding="utf-8") == "LOCKED_ORIGINAL_REPORT"
-        assert meta["stage5_pub_brief_ok"] is True
+        assert meta["stage5_pub_brief_ok"] is False
+        assert meta["stage5_rejected_mutated"] is True
+        assert not (app / "output" / "publication_brief.md").exists()
 
 
 def test_claude_adapter_exponential_backoff_retry() -> None:

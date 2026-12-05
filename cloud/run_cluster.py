@@ -578,7 +578,11 @@ def pipeline_preflight(cfg, code: bytes, python: str = sys.executable) -> str:
         raise SystemExit(f"{cfg.name}: the code to launch has no {want}, so it cannot state which pipeline main.py "
                          "runs (a tree from before 2026-11-05 runs v1 by default): refusing")
     main_src = (_archive_member(code, "main.py") or b"").decode("utf-8", "replace")
-    if not all(k in main_src for k in ("pipeline_id.select(", '"--v1"', '"--v2"', '"--launcher"')):
+    if cfg.pipeline == "v3":
+        if "v3.cli" not in main_src or _archive_member(code, "v3/cli.py") is None:
+            raise SystemExit(f"{cfg.name}: the shipped archive declares pipeline='v3' but main.py/v3/cli.py "
+                             "is missing: refusing")
+    elif not all(k in main_src for k in ("pipeline_id.select(", '"--v1"', '"--v2"', '"--launcher"')):
         raise SystemExit(f"{cfg.name}: the shipped main.py does not take --v1/--v2/--launcher or does not choose its "
                          "pipeline through pipeline_id.select (a mixed or older tree): refusing")
     with tempfile.TemporaryDirectory(prefix="pipeline-preflight-") as td:

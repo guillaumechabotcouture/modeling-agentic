@@ -52,6 +52,7 @@ jobs:
           .venv/bin/python tests/test_v3_orchestrator.py --self-test
           .venv/bin/python tests/test_v3_harbor_and_compute.py --self-test
           .venv/bin/python tests/test_v3_ensemble.py --self-test
+          .venv/bin/python tests/test_v3_review_hardening.py --self-test
 
       - name: Run retained cloud burst infrastructure self-tests
         env:
@@ -62,5 +63,7 @@ jobs:
           .venv/bin/python cloud/coiled_ops.py --self-test
           .venv/bin/python cloud/no_cloud.py --self-test
           .venv/bin/python cloud/supervisor.py --self-test
+          .venv/bin/python scripts/results_store.py --self-test
+          .venv/bin/python scripts/lib/pipeline_id.py --self-test
           .venv/bin/python tests/test_vm_job.py --self-test
           .venv/bin/python tests/test_compute_dask.py --self-test

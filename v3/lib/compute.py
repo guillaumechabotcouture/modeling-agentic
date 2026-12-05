@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import importlib.util
+import math
 import os
 import sys
 import time
@@ -23,16 +24,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def cloud_burst_available(environ: Mapping[str, str] | None = None) -> bool:
-    """Return True when a Coiled/Dask scheduler or resource is configured and not forced local."""
+    """Return True when a Coiled/Dask scheduler is configured and compute is not forced local.
+
+    `MA_COMPUTE_RESOURCE` alone is a worker-pool selector and cannot dispatch without `MA_COMPUTE_SCHEDULER`.
+    """
     env = os.environ if environ is None else environ
     if str(env.get("V3_COMPUTE_MODE") or "").strip().lower() == "local":
         return False
     if str(env.get("MA_COMPUTE_BACKEND") or "").strip().lower() == "local":
         return False
-    return bool(
-        str(env.get("MA_COMPUTE_SCHEDULER") or "").strip()
-        or str(env.get("MA_COMPUTE_RESOURCE") or "").strip()
-    )
+    return bool(str(env.get("MA_COMPUTE_SCHEDULER") or "").strip())
 
 
 def compute_status(
@@ -47,7 +48,7 @@ def compute_status(
         eff_mode = "auto"
     scheduler = str(env.get("MA_COMPUTE_SCHEDULER") or "").strip() or None
     resource = str(env.get("MA_COMPUTE_RESOURCE") or "").strip() or None
-    has_cluster = bool(scheduler or resource) and str(env.get("MA_COMPUTE_BACKEND") or "").strip().lower() != "local"
+    has_cluster = bool(scheduler) and str(env.get("MA_COMPUTE_BACKEND") or "").strip().lower() != "local"
     cloud_active = has_cluster and eff_mode != "local"
     return {
         "mode": eff_mode,
@@ -92,10 +93,13 @@ def _load_local_fn(run_dir: Path, fn_spec: str) -> Callable[[Any], Any]:
     for sp in (str(run_dir), str(full.parent), str(_REPO_ROOT)):
         if sp not in sys.path:
             sys.path.insert(0, sp)
-    spec = importlib.util.spec_from_file_location(f"v3_burst_pilot_{abs(hash(str(full)))}", str(full))
+    mod_name = f"v3_burst_pilot_{abs(hash(str(full)))}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(full))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load module for fn_spec={fn_spec!r}")
     mod = importlib.util.module_from_spec(spec)
+    # Register in sys.modules BEFORE exec_module so @dataclass with postponed annotations resolves cleanly
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     fn = getattr(mod, fn_name, None)
     if not callable(fn):
@@ -138,6 +142,10 @@ def burst_map(
          AND `len(items) >= min_burst_items` AND `projected_cpu_s >= cpu_seconds_threshold`.
     4. Otherwise evaluates locally with zero cloud spend.
     """
+    if max_core_hours is not None:
+        if not (isinstance(max_core_hours, (int, float)) and not isinstance(max_core_hours, bool)
+                and math.isfinite(float(max_core_hours)) and float(max_core_hours) > 0.0):
+            raise ValueError(f"max_core_hours must be a finite positive number, got {max_core_hours!r}")
     env = os.environ if environ is None else environ
     eff_mode = (str(env.get("V3_COMPUTE_MODE") or "auto") if mode == "env" else mode).strip().lower()
     if eff_mode not in ("local", "auto", "coiled", "dask"):
@@ -205,12 +213,14 @@ def burst_map(
             max_core_hours=max_core_hours,
             purpose=purpose or f"v3_burst:{fn_spec}",
         )
-        rows_sorted = sorted(rows, key=lambda r: int(r.get("i", 0)))
+        rows_sorted = sorted(rows, key=lambda r: int(r.get("i", -1)))
+        indices = [int(r.get("i", -1)) for r in rows_sorted]
         failed = [r for r in rows_sorted if not r.get("ok")]
-        if failed or len(rows_sorted) != len(rest):
+        if failed or indices != list(range(len(rest))):
             sample = [f"i={r.get('i')}: {r.get('error', 'unknown')}" for r in failed[:5]]
             raise RuntimeError(
-                f"Coiled/Dask burst_map failed ({len(failed)} failed, {len(rows_sorted)}/{len(rest)} returned): "
+                f"Coiled/Dask burst_map failed ({len(failed)} failed, {len(rows_sorted)}/{len(rest)} returned, "
+                f"indices_ok={indices == list(range(len(rest)))}): "
                 + "; ".join(sample)
             )
         rest_res = [r["result"] for r in rows_sorted]

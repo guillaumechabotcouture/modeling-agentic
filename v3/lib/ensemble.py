@@ -41,13 +41,21 @@ def log_pred_from_intervals(
     hi = np.asarray(ci_high, dtype=float)
     if not (obs.shape == med.shape == lo.shape == hi.shape):
         raise ValueError("observed, modeled_median, ci_low, ci_high must have identical shapes")
+    if not (np.all(np.isfinite(obs)) and np.all(np.isfinite(med)) and np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+        raise ValueError("log_pred_from_intervals requires finite inputs")
+    if np.any(hi < lo - 1e-12):
+        raise ValueError("ci_high must be >= ci_low for every observation")
 
     z95 = 2.0 * 1.959963984540054
     if log_scale:
-        eps = 1e-9
-        y = np.log(np.maximum(obs, eps))
-        mu = np.log(np.maximum(med, eps))
-        sd = np.maximum((np.log(np.maximum(hi, eps)) - np.log(np.maximum(lo, eps))) / z95, min_sd)
+        if np.any(obs <= 0) or np.any(med <= 0) or np.any(lo <= 0) or np.any(hi <= 0):
+            raise ValueError(
+                "log_scale=True requires strictly positive observed, modeled_median, ci_low, and ci_high "
+                "(use log_scale=False or a count-scale predictive density when zeros occur)"
+            )
+        y = np.log(obs)
+        mu = np.log(med)
+        sd = np.maximum((np.log(hi) - np.log(lo)) / z95, min_sd)
         # Include Jacobian -log(obs) so log-scale scores are comparable on observation scale
         lp = -0.5 * math.log(2.0 * math.pi) - np.log(sd) - 0.5 * ((y - mu) / sd) ** 2 - y
     else:
@@ -77,10 +85,14 @@ def bayesian_stacking_weights(
     L = np.asarray(log_pred_matrix, dtype=float)
     if L.ndim != 2 or L.shape[0] < 1 or L.shape[1] < 1:
         raise ValueError(f"log_pred_matrix must be 2D (N, K) with N>=1, K>=1, got {L.shape}")
+    if np.any(np.isnan(L)) or np.any(np.isposinf(L)):
+        raise ValueError("log_pred_matrix must not contain NaN or +inf")
+    if np.any(np.all(np.isneginf(L), axis=1)):
+        raise ValueError("log_pred_matrix has row(s) where every model has -inf predictive density")
     N, K = L.shape
     names = [str(m) for m in model_names] if model_names is not None else [f"H{k + 1}" for k in range(K)]
-    if len(names) != K:
-        raise ValueError("len(model_names) must match K")
+    if len(names) != K or len(set(names)) != K:
+        raise ValueError("model_names must be unique and match K")
 
     if K == 1:
         return {
@@ -92,21 +104,25 @@ def bayesian_stacking_weights(
             "converged": True,
         }
 
-    # Shift each row by its max for numerical stability without changing the maximizer
+    # Shift each row by its finite max; preserve exact 0.0 likelihood for -inf entries!
     row_max = np.max(L, axis=1, keepdims=True)
-    P = np.exp(np.clip(L - row_max, -700.0, 0.0))  # (N, K), entries in (0, 1]
+    diff = L - row_max
+    P = np.where(np.isneginf(L), 0.0, np.exp(np.clip(diff, -700.0, 0.0)))  # (N, K), entries in [0, 1]
 
     def _neg_obj_and_grad(w: np.ndarray) -> tuple[float, np.ndarray]:
-        w_safe = np.clip(w, 1e-12, 1.0)
+        w_safe = np.clip(w, 0.0, 1.0)
         mix = P @ w_safe  # (N,)
-        val = -float(np.sum(np.log(np.maximum(mix, 1e-300))))
-        grad = -(P.T @ (1.0 / np.maximum(mix, 1e-300)))
+        mix_safe = np.maximum(mix, 1e-300)
+        val = -float(np.sum(np.log(mix_safe)))
+        grad = -(P.T @ (1.0 / mix_safe))
         if dirichlet_reg > 0.0:
-            val -= dirichlet_reg * float(np.sum(np.log(w_safe)))
-            grad -= dirichlet_reg / w_safe
+            w_reg = np.maximum(w_safe, 1e-12)
+            val -= dirichlet_reg * float(np.sum(np.log(w_reg)))
+            grad -= dirichlet_reg / w_reg
         return val, grad
 
     w0 = np.full(K, 1.0 / K, dtype=float)
+    init_obj = _neg_obj_and_grad(w0)[0]
     bounds = [(0.0, 1.0)] * K
     constraints = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(K)}]
     res = optimize.minimize(
@@ -120,16 +136,21 @@ def bayesian_stacking_weights(
     )
     w_opt = np.clip(res.x, 0.0, 1.0)
     w_sum = float(np.sum(w_opt))
-    w_opt = (w_opt / w_sum) if w_sum > 0 else w0
+    w_opt = (w_opt / w_sum) if (w_sum > 0 and _neg_obj_and_grad(w_opt / w_sum)[0] <= init_obj + 1e-9) else w0
 
     # Exact stacked log predictive density on original scale
-    stacked_row_lpd = row_max[:, 0] + np.log(np.maximum(P @ w_opt, 1e-300))
+    mix_opt = P @ w_opt
+    stacked_row_lpd = np.where(mix_opt > 0.0, row_max[:, 0] + np.log(np.maximum(mix_opt, 1e-300)), -np.inf)
     stacked_lpd = float(np.sum(stacked_row_lpd))
     eff_k = float(1.0 / max(np.sum(w_opt ** 2), 1e-12))
 
-    # Also compute pseudo-BMA weights for diagnostic transparency
+    # Also compute pseudo-BMA weights safely even if some column sums are -inf
     col_sums = np.sum(L, axis=0)
-    pbma = np.exp(col_sums - special.logsumexp(col_sums))
+    if np.any(np.isfinite(col_sums)):
+        finite_lse = float(special.logsumexp(col_sums[np.isfinite(col_sums)]))
+        pbma = np.where(np.isfinite(col_sums), np.exp(col_sums - finite_lse), 0.0)
+    else:
+        pbma = np.full(K, 1.0 / K, dtype=float)
 
     return {
         "weights": {names[k]: round(float(w_opt[k]), 4) for k in range(K)},
@@ -192,61 +213,57 @@ def combine_ensemble_psa(
       3. Per-hypothesis optimal strategy concordance & Minimax-Regret strategy across hypotheses
       4. Structural vs parametric variance share on incremental NMB at `headline_wtp`
     """
-    keys = [k for k in weights if float(weights[k]) > 1e-9 and k in member_costs and k in member_effects]
+    pos_weight_keys = [k for k in weights if float(weights[k]) > 1e-9]
+    missing_models = [k for k in pos_weight_keys if k not in member_costs or k not in member_effects]
+    if missing_models:
+        raise ValueError(f"Positive-weight models missing from member_costs/member_effects: {missing_models}")
+    keys = pos_weight_keys
     if not keys:
-        raise ValueError("No matching positive-weight models in member_costs/member_effects")
+        raise ValueError("No positive-weight models supplied")
     w = np.array([float(weights[k]) for k in keys], dtype=float)
-    w = w / np.sum(w)
+    if not np.all(np.isfinite(w)) or np.any(w < 0) or float(np.sum(w)) <= 0.0:
+        raise ValueError("weights must be finite and non-negative with positive sum")
+    w = w / float(np.sum(w))
     wtps = np.asarray(wtp_grid, dtype=float)
+    if wtps.ndim != 1 or wtps.size == 0 or not np.all(np.isfinite(wtps)):
+        raise ValueError("wtp_grid must be non-empty finite 1D")
     n_strat = len(strategy_names)
 
-    rng = np.random.default_rng(seed)
-    # Stratified exact-count draw allocation across models to eliminate multinomial weight jitter
-    raw_counts = w * n_ensemble_draws
-    counts = np.floor(raw_counts).astype(int)
-    rem = int(n_ensemble_draws - np.sum(counts))
-    if rem > 0:
-        frac = raw_counts - counts
-        top_rem = np.argsort(frac)[::-1][:rem]
-        counts[top_rem] += 1
-
+    # Exact weighted mixture over all member draws: zero resampling noise, exact identity between
+    # headline optimal strategy, CEAF optimal strategy, EVPI_total, EVPI_structure, and variance decomposition!
     ens_c_parts: list[np.ndarray] = []
     ens_e_parts: list[np.ndarray] = []
+    ens_w_parts: list[np.ndarray] = []
     per_model_mean_c: dict[str, np.ndarray] = {}
     per_model_mean_e: dict[str, np.ndarray] = {}
     for idx_m, mname in enumerate(keys):
         Cm = np.asarray(member_costs[mname], dtype=float)
         Em = np.asarray(member_effects[mname], dtype=float)
-        if Cm.ndim != 2 or Em.shape != Cm.shape or Cm.shape[1] != n_strat:
-            raise ValueError(f"Model {mname} shape mismatch: {Cm.shape} vs {Em.shape} (expected (*, {n_strat}))")
-        cnt = int(counts[idx_m])
-        if cnt > 0:
-            take = rng.integers(0, Cm.shape[0], size=cnt)
-            c_sub = Cm[take]
-            e_sub = Em[take]
-            ens_c_parts.append(c_sub)
-            ens_e_parts.append(e_sub)
-            per_model_mean_c[mname] = np.mean(c_sub, axis=0)
-            per_model_mean_e[mname] = np.mean(e_sub, axis=0)
-        else:
-            per_model_mean_c[mname] = np.mean(Cm, axis=0)
-            per_model_mean_e[mname] = np.mean(Em, axis=0)
-    w_eff = counts / max(float(np.sum(counts)), 1.0)
+        if Cm.ndim != 2 or Em.shape != Cm.shape or Cm.shape[0] == 0 or Cm.shape[1] != n_strat:
+            raise ValueError(f"Model {mname} shape mismatch: {Cm.shape} vs {Em.shape} (expected (D>0, {n_strat}))")
+        if not (np.all(np.isfinite(Cm)) and np.all(np.isfinite(Em))):
+            raise ValueError(f"Model {mname} contains non-finite cost or effect draws")
+        ens_c_parts.append(Cm)
+        ens_e_parts.append(Em)
+        ens_w_parts.append(np.full(Cm.shape[0], float(w[idx_m]) / Cm.shape[0], dtype=float))
+        per_model_mean_c[mname] = np.mean(Cm, axis=0)
+        per_model_mean_e[mname] = np.mean(Em, axis=0)
 
     C_ens = np.vstack(ens_c_parts)
     E_ens = np.vstack(ens_e_parts)
+    W_ens = np.concatenate(ens_w_parts)
     ens_psa = cea.paired_psa_summary(
-        strategy_names, C_ens, E_ens, wtps, reference_index=reference_index
+        strategy_names, C_ens, E_ens, wtps, reference_index=reference_index, draw_weights=W_ens
     )
 
-    # Value of Resolving Structural Uncertainty (EVPI_structure) across WTP grid:
+    # Exact Value of Resolving Structural Uncertainty (EVPI_structure) across WTP grid:
     # EVPI_structure(lam) = sum_k w_k * max_s E[NMB_s | M_k] - max_s (sum_k w_k * E[NMB_s | M_k])
     evpi_structure: list[dict[str, Any]] = []
     for row_evpi, lam in zip(ens_psa["evpi"], wtps):
         lam_f = float(lam)
         mean_nmb_by_m = np.vstack([lam_f * per_model_mean_e[m] - per_model_mean_c[m] for m in keys])  # (K, S)
-        e_max_given_m = float(np.sum(w_eff * np.max(mean_nmb_by_m, axis=1)))
-        max_ens_mean = float(np.max(w_eff @ mean_nmb_by_m))
+        e_max_given_m = float(np.sum(w * np.max(mean_nmb_by_m, axis=1)))
+        max_ens_mean = float(np.max(w @ mean_nmb_by_m))
         evpi_struct = max(0.0, e_max_given_m - max_ens_mean)
         tot_evpi = float(row_evpi["evpi"])
         evpi_structure.append({
