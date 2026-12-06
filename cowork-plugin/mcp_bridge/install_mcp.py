@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -77,7 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     env_p = Path(args.env_file).expanduser().resolve() if args.env_file else None
-    entry = _server_entry(str(Path(args.python).resolve()), env_p)
+    py_abs = os.path.abspath(os.path.expanduser(args.python))
+    entry = _server_entry(py_abs, env_p)
 
     if args.target == "claude-desktop":
         cfg = Path(args.config_path).expanduser() if args.config_path else _default_claude_desktop_cfg()

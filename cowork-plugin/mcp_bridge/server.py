@@ -223,8 +223,9 @@ class ModelingAgenticMCPServer:
             return None
         try:
             if method == "initialize":
+                req_proto = str((req.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION)
                 res: Any = {
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": req_proto,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
                 }
@@ -234,11 +235,17 @@ class ModelingAgenticMCPServer:
                 res = {"tools": TOOLS_SPEC}
             elif method == "tools/call":
                 params = req.get("params") or {}
-                out = self.call_tool(str(params.get("name") or ""), dict(params.get("arguments") or {}))
-                res = {
-                    "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
-                    "isError": False,
-                }
+                try:
+                    out = self.call_tool(str(params.get("name") or ""), dict(params.get("arguments") or {}))
+                    res = {
+                        "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
+                        "isError": False,
+                    }
+                except Exception as tool_exc:
+                    res = {
+                        "content": [{"type": "text", "text": json.dumps({"error": str(tool_exc)})}],
+                        "isError": True,
+                    }
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
             return {"jsonrpc": "2.0", "id": req_id, "result": res}

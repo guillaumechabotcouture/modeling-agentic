@@ -225,7 +225,7 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         ws = Path(td)
         _make_synthetic_workspace(ws)
         reqs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "build_interactive_dashboard", "arguments": {"workspace_dir": str(ws)}}},
@@ -239,6 +239,7 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
         assert len(lines) == 4, lines
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
+        assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         assert {"run_cross_family_critique", "run_cross_family_signoff", "run_cleanroom_verifier", "build_interactive_dashboard", "export_imrad_brief"} <= tool_names
         dash_res = json.loads(lines[2]["result"]["content"][0]["text"])
@@ -263,6 +264,13 @@ def test_install_mcp_all_targets() -> None:
         assert "modeling-agentic" in json.loads(cc_cfg.read_text())["mcpServers"]
         toml_txt = cx_cfg.read_text()
         assert toml_txt.count("[mcp_servers.modeling-agentic]") == 1
+
+        # Verify virtualenv python symlinks are NOT dereferenced (preserves pyvenv.cfg site-packages)
+        venv_py = tmp / "fake_venv_python"
+        venv_py.symlink_to(sys.executable)
+        venv_cfg = tmp / "venv_claude.json"
+        assert install_mcp.main(["--target", "claude-desktop", "--python", str(venv_py), "--config-path", str(venv_cfg)]) == 0
+        assert json.loads(venv_cfg.read_text())["mcpServers"]["modeling-agentic"]["command"] == str(venv_py)
 
 
 def run_self_tests() -> None:
