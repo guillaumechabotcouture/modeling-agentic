@@ -13,20 +13,22 @@ Execute **ONLY Stage 2a / 2a.5** and **STOP at Human Gate 2 — do NOT lock fina
 1. **Build Clean, Vectorized Mechanistic Code (`model/`):**
    - Implement clean, fast, vectorized Python directly (`numpy`, `scipy`, `matplotlib`) faithful to the transmission/feedback, progression, age/risk, waning, rebound, and capacity dynamics required by `decision_contract.yaml`.
    - Keep core dynamics and calibration likelihood transparent and self-auditable (when assembling `model/reproduce.py` in Stage 2b, core equations will remain directly inspectable inside `model/reproduce.py`).
-   - If `mode: deep` in `decision_contract.yaml`, implement **both genuinely distinct competing hypotheses (`H1` and `H2`)**.
+   - If `mode: deep` in `decision_contract.yaml`, implement **both genuinely distinct competing hypotheses (`H1` and `H2`)**, ensuring BOTH retain core commission-required heterogeneity/stochastic mechanisms (never a stripped-down homogeneous null).
 2. **Parsimonious, Zero-Leakage Calibration & Identifiability (`output/calibration.json`, `output/calibration_fit.csv`):**
-   - Anchor causal intervention efficacies and well-measured biological/cost parameters to randomized trials and primary tables rather than fitting them freely to confounded observational panel correlations.
-   - Use `v3.lib.calib` (`PriorSpec`, `amis_imis`, `identifiability_report`, `score_holdout`, `ratio_persistence_baseline`).
-   - **CRITICAL:** Always pass the **original pre-data `PriorSpec`** (never a MAP-centered sampling proposal) to `identifiability_report()`. Target `ess >= 250` (`>= 1000` in Deep Mode) and `rhat_max <= 1.05` with zero `>=80%` prior-bound wall-pinning.
-   - Fit FIRST on the declared training split ONLY, then evaluate raw mechanistic out-of-sample predictions on the declared holdout split and benchmark WAPE/MAPE/RMSE against an explicit naive persistence baseline. (If an auxiliary damped/hybrid forecast predictor is also tested, record it under a separate metric name rather than replacing raw mechanistic holdout rows.)
-   - If `mode: deep`: compute pre-holdout rolling-origin Yao-Vehtari Bayesian stacking weights using heavy-tailed Student-t **`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)`** and `bayesian_stacking_weights(...)` (NEVER peeking at the final holdout!), and save `ensemble_stacking` into `output/calibration.json`.
+   - Anchor causal intervention efficacies and well-measured biological/cost parameters to randomized trials and primary tables rather than fitting them freely to confounded observational panel correlations; avoid free retroactive period-specific transmissibility multipliers that turn off at the holdout boundary.
+   - Use `v3.lib.calib` (`PriorSpec`, `amis_imis(..., max_wall_s=...)`, `identifiability_report`, `score_holdout`, `ratio_persistence_baseline`).
+   - **CRITICAL:** Always pass the **original pre-data `PriorSpec`** (never a MAP-centered sampling proposal) to `identifiability_report()`. Target `ess >= 250` (`>= 1000` full train, `>= 100` rolling folds in Deep Mode) and `rhat_max <= 1.05` with zero `>=80%` prior-bound wall-pinning.
+   - Fit FIRST on the declared training split ONLY, then evaluate raw mechanistic out-of-sample predictions on the declared holdout split and benchmark WAPE/MAPE/RMSE against an explicit naive persistence baseline. (If holdout is ever inspected during debugging, log every look in `model/holdout_evaluations_log.json` and never call it "untouched"!)
+   - If `mode: deep`: compute fold-ESS-gated pre-holdout rolling-origin Yao-Vehtari Bayesian stacking weights using heavy-tailed Student-t **`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)`** and `bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)`, saving `ensemble_stacking` into `output/calibration.json`.
 3. **Same-Engine External Benchmark & Trial Replay:**
    - Replay EVERY declared trial/real-world benchmark in `decision_contract.yaml` through the **actual simulation engine** (never algebraic shortcuts) and record modeled vs. published 95% CIs in `output/calibration.json`.
-4. **Generate Crisp Diagnostic Plot + Calibration Gate + Interactive Dashboard:**
-   - Use `v3.lib.plots.apply_pub_style()` to generate `output/fig1_calibration_holdout.png` (and additional diagnostic PNGs if multi-stratum or `H1`/`H2` comparison).
+4. **Generate Two Clean Diagnostic Figures + Calibration Gate + Interactive Dashboard:**
+   - Use `v3.lib.plots.apply_pub_style()` and `humanize_label()` (**zero raw `snake_case` labels!**) to generate:
+     - `output/fig1_data_and_fit.png` (clean temporal + spatial + secondary-surveillance fits vs observed data)
+     - `output/fig2_model_credibility.png` (rolling-origin stress test + prior→posterior contraction + plain-English benchmark forest plot)
    - Run the automated Stage-2a verification gate:
      `python3 <plugin_scripts>/run_verifier.py --workspace . --stage cal`
-     Fix any hard failures (amplitude collapse, wall-pinning, poor train fit, missing holdout) before presenting to the user.
+     Fix any hard failures (amplitude collapse, rolling-origin zero-collapse, degenerate fold ESS, wall-pinning, poor train fit, missing holdout) before presenting to the user.
    - Update `output/study_status.json` (`"current_stage": "stage2a_complete"`, `"completed": ["stage1", "stage2a"]`).
    - Run `python3 <plugin_scripts>/build_dashboard.py --workspace . --out output/interactive_dashboard.html`.
 

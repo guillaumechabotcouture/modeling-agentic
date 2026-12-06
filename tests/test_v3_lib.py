@@ -207,7 +207,11 @@ def test_acquire_jats_blinding_manifest_and_bib() -> None:
 
 
 def test_plots_renders_clean_png() -> None:
-    """Verify plotting helper renders non-empty PNG cleanly under Agg."""
+    """Verify plotting helpers (CE plane/CEAC, benchmark forest, contraction bars, humanize_label) render cleanly."""
+    assert plots.humanize_label("vaccine_efficacy_pct") == "Vaccine efficacy (%)"
+    assert plots.humanize_label("incremental_cost_usd") == "Incremental cost (US$)"
+    assert plots.humanize_label("rct_daly_rate") == "RCT DALY rate"
+
     rng = np.random.default_rng(1)
     psa = cea.paired_psa_summary(
         ["SOC", "IntA"],
@@ -215,9 +219,23 @@ def test_plots_renders_clean_png() -> None:
         np.column_stack([np.zeros(50), rng.normal(2.0, 0.3, 50)]),
         wtp_grid=[0.0, 250.0, 500.0],
     )
+    benchmarks = [
+        {"name": "seroconversion_rate_pct", "engine": 0.48, "target": 0.50, "ci": [0.42, 0.58], "passed": True, "role": "anchored"},
+        {"name": "duration_shedding_days", "engine": 21.0, "target": 19.5, "ci": [15.0, 24.0], "passed": True, "role": "independent"},
+        {"name": "household_attack_ratio", "engine": 0.80, "target": 0.45, "ci": [0.35, 0.55], "passed": False, "role": "independent"},
+    ]
+    ident_params = {
+        "transmission_rate": {"contraction_pct": 82.0, "classification": "data_constrained"},
+        "reporting_fraction": {"contraction_pct": 44.0, "classification": "weakly_identified"},
+        "waning_rate": {"contraction_pct": 8.0, "classification": "prior_dominated"},
+    }
     with tempfile.TemporaryDirectory() as td:
         out = plots.plot_ce_plane_and_ceac(psa, out_path=Path(td) / "ce.png")
         assert out.is_file() and out.stat().st_size > 5000
+        out_b = plots.plot_benchmark_forest(benchmarks, out_path=Path(td) / "bench.png")
+        assert out_b.is_file() and out_b.stat().st_size > 5000
+        out_c = plots.plot_prior_posterior_contraction(ident_params, out_path=Path(td) / "contraction.png")
+        assert out_c.is_file() and out_c.stat().st_size > 5000
 
 
 def test_amis_imis_max_wall_s_and_html_table_extractor() -> None:

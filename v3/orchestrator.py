@@ -311,7 +311,7 @@ class V3Orchestrator:
             return []
         pngs = sorted(out_d.glob("*.png"))
         if cal_only:
-            cals = [p for p in pngs if re.search(r"cal|fit|holdout|fig1", p.name, re.I)]
+            cals = [p for p in pngs if re.search(r"cal|fit|holdout|credib|bench|fig1|fig2", p.name, re.I)]
             pngs = cals or pngs[:2]
         return [str(p) for p in pngs[:6]]
 

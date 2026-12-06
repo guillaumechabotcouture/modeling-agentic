@@ -15,18 +15,15 @@ argument-hint: "[optional: target audience or journal/ministry tone]"
    - `output/publication_brief.docx` (generated programmatically via `export_brief.py`)
    - `output/interactive_dashboard.html` (final Executive Review Deck refreshed read-only)
 
-## Target Manuscript Structure (`output/publication_brief.md`, ~20–35 KB)
-Transform the locked evidence bundle into a crisp, authoritative IMRaD + policy manuscript tailored to `$ARGUMENTS` (if provided):
-1. **Title & Structured Abstract (~250 words):** Four bold subsections — *Policy Question*, *Context & Methods*, *Principal Findings*, *Recommendation & Decision Conditions*. Plain English ONLY — zero `snake_case` slugs, zero raw Python dicts, proper commas and units on every number.
-2. **1. Introduction:** Situate the epidemiological/policy problem, empirical context, and core decision tradeoffs.
-3. **2. Methods:** Narrative prose + 2–3 compact summary tables (Data & Forensics; Strategies & Shared Clinical Backbone; Calibration & Economic Framework).
-4. **3. Results:** Pair compact tables and inline figures (`![Caption](figX_....png)`) right where interpreted:
-   - *3.1 Calibration, Trial Verification & Out-of-Sample Validation*
-   - *3.2 Epidemiological Burden & Health Impact*
-   - *3.3 Cost-Effectiveness, Efficiency Frontier & Fiscal Feasibility*
-   - *3.4 Pricing, Equity, Structural Uncertainty & Decision-Flip Conditions* (if Deep Mode: include a compact `H1` vs `H2` vs Stacked Ensemble table with stacking weights, structural variance share, `EVPI_structure`, and minimax regret)
-5. **4. Discussion & Policy Conclusions:** Mechanistic interpretation, actionable procurement/allocation thresholds, candid limitations & EVPI research priorities.
-6. **5. References & Technical Appendix:** Numbered verified citations (authors, year, title, journal, DOI/PMID) + concise parameter & offline reproducibility provenance.
+## Target Manuscript Structure (`output/publication_brief.md`, ~20–35 KB — Progressive 5-Step Confidence Ladder)
+Transform the locked evidence bundle into a crisp, authoritative manuscript tailored to `$ARGUMENTS` (if provided) that builds reviewer trust layer by layer (**Reality → Biology → Calibration Trust → Epidemiology → Economics**):
+1. **Title & Concise Executive Summary (~200–250 words):** Four bold subsections — *Policy Question*, *Credibility Scope* (explicitly separating High-Confidence findings from Indicative/Low-Confidence estimates), *Principal Findings*, and *Recommendation & Binding Conditions*. Plain English ONLY — zero `snake_case` slugs, zero raw Python dicts, proper commas and units.
+2. **1. The Empirical Reality & Data Forensics (Reality First):** Verified historical data, anomalies/truncations resolved, spatial/temporal structure, and held-out test set — *before* any model curves.
+3. **2. Model Mechanism & Biological Grounding:** Plain-English compartments/heterogeneity/levers, Anchored vs Fitted vs Assumed parameter table, and external trial/biological benchmark replays (`fig2_model_credibility.png`).
+4. **3. Calibration, Out-of-Sample Stress Test & Credibility Verdict:** Historical + spatial + secondary-stream fit (`fig1_data_and_fit.png`), rolling-origin & holdout performance, prior→posterior identifiability, and a **mandatory Credibility Gate Box** (*What this fit justifies with High Confidence* vs *What remains Indicative*) before any counterfactual tables.
+5. **4. Epidemiological Counterfactuals (Impact Before Dollars):** Mechanistic health impact across strategies and competing hypotheses (`fig3_...png`) before attaching costs.
+6. **5. Economic Decision, Fiscal Feasibility & What Flips the Recommendation:** Compact Executive Decision Table (max 6–7 columns), annual cash-flow caps, CE plane/CEAC figures, structural EVPI (`H1` vs `H2` vs Stacked if Deep Mode), and **"What Flips the Decision?"** table.
+7. **6. Limitations, Research Priorities, Verified References & Technical Appendix:** Binding uncertainties, EVPI priorities, numbered verified citations, full parameter table, and offline reproducibility provenance.
 
 ## Final Lock Verification & Export
 3. Run:

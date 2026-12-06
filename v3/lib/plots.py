@@ -6,7 +6,8 @@ despined axes, readable font sizes, and non-overlapping legends.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Sequence
+import re
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -201,5 +202,147 @@ def plot_ce_plane_and_ceac(
     ax2.legend(loc="best")
 
     fig.suptitle(title, fontsize=12.5, fontweight="bold", y=1.02)
+    fig.tight_layout()
+    return save_pub_fig(fig, out_path)
+
+
+_UNIT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (r"_pct$", " (%)"),
+    (r"_percent$", " (%)"),
+    (r"_usd$", " (US$)"),
+    (r"_days$", " (days)"),
+    (r"_months$", " (months)"),
+    (r"_years$", " (years)"),
+    (r"_or$", " (OR)"),
+    (r"_rr$", " (RR)"),
+    (r"_rate$", " rate"),
+    (r"_ratio$", " ratio"),
+)
+_ACRONYMS: set[str] = {"ci", "pi", "ui", "ceac", "ceaf", "evpi", "nmb", "icer", "daly", "qaly", "wtp", "who", "dhs", "rct", "psa", "ess", "od", "or", "rr", "ve", "wape", "mape", "rmse"}
+
+
+def humanize_label(slug: str) -> str:
+    """Convert raw snake_case metric/benchmark identifiers into clean plain-English chart labels."""
+    s = str(slug or "").strip()
+    if not s:
+        return ""
+    suffix = ""
+    low = s.lower()
+    for pat, repl in _UNIT_SUFFIXES:
+        if re.search(pat, low):
+            s = re.sub(pat, "", s, flags=re.I)
+            suffix = repl
+            break
+    tokens = [t for t in re.split(r"[_\s]+", s) if t]
+    out_words: list[str] = []
+    for i, tok in enumerate(tokens):
+        tl = tok.lower()
+        if tl in _ACRONYMS:
+            out_words.append(tl.upper())
+        elif re.fullmatch(r"\d+[a-z]+", tl):
+            out_words.append(tok)
+        elif i == 0:
+            out_words.append(tok.capitalize())
+        else:
+            out_words.append(tok.lower())
+    return (" ".join(out_words) + suffix).strip()
+
+
+def plot_benchmark_forest(
+    benchmarks: Sequence[Mapping[str, Any]],
+    *,
+    out_path: str | Path,
+    title: str = "External Biological & Empirical Benchmark Verification",
+) -> Path:
+    """Render a clean, plain-English forest plot of model vs target benchmark ratios (zero snake_case)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    apply_pub_style()
+    rows = [b for b in benchmarks if isinstance(b, Mapping)]
+    if not rows:
+        raise ValueError("plot_benchmark_forest requires at least one benchmark record")
+
+    fig_h = max(3.6, 0.42 * len(rows) + 1.4)
+    fig, ax = plt.subplots(figsize=(9.2, fig_h))
+    y_pos = np.arange(len(rows), dtype=float)
+    labels: list[str] = []
+    for idx, b in enumerate(rows):
+        raw_name = str(b.get("label") or b.get("name") or f"Benchmark {idx + 1}")
+        kind = str(b.get("kind") or b.get("role") or "").strip().lower()
+        tag = " [Independent]" if "indep" in kind else (" [Anchored]" if "anchor" in kind else "")
+        labels.append(humanize_label(raw_name) + tag)
+
+        target = float(b.get("target") or 1.0)
+        mod = float(b.get("modeled") if b.get("modeled") is not None else b.get("engine", target))
+        ci = b.get("target_ci") or b.get("ci") or b.get("tolerance")
+        denom = abs(target) if abs(target) > 1e-12 else 1.0
+        ratio = mod / denom
+        passed = bool(b.get("passed", True))
+        if isinstance(ci, (list, tuple)) and len(ci) == 2:
+            lo_r, hi_r = float(ci[0]) / denom, float(ci[1]) / denom
+            ax.plot([min(lo_r, hi_r), max(lo_r, hi_r)], [idx, idx], color="#CBD5E1", linewidth=6.0, solid_capstyle="round", zorder=1)
+        ax.scatter(
+            [ratio], [idx],
+            color=OKABE_ITO[2] if passed else OKABE_ITO[1],
+            marker="o" if passed else "X",
+            s=58 if passed else 74,
+            zorder=3,
+        )
+
+    ax.axvline(1.0, color="#334155", linestyle="--", linewidth=1.1, zorder=2)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
+    ax.invert_yaxis()
+    ax.set_xlabel("Model / Published Target Ratio (1.0 = exact match; grey bar = published 95% CI)")
+    ax.set_title(title)
+    fig.tight_layout()
+    return save_pub_fig(fig, out_path)
+
+
+def plot_prior_posterior_contraction(
+    ident_params: Mapping[str, Mapping[str, Any]],
+    *,
+    out_path: str | Path,
+    title: str = "Parameter Identifiability (Prior-to-Posterior Variance Contraction)",
+) -> Path:
+    """Render a clean horizontal bar chart of variance contraction (%) with status coloring."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    apply_pub_style()
+    items = [(str(k), v) for k, v in ident_params.items() if isinstance(v, Mapping)]
+    if not items:
+        raise ValueError("plot_prior_posterior_contraction requires non-empty ident_params")
+    items.sort(key=lambda kv: float(kv[1].get("contraction_pct") or kv[1].get("sd_contraction_pct") or 0.0), reverse=True)
+
+    fig_h = max(3.4, 0.42 * len(items) + 1.4)
+    fig, ax = plt.subplots(figsize=(8.6, fig_h))
+    y_pos = np.arange(len(items), dtype=float)
+    labels = [humanize_label(k) for k, _ in items]
+    vals = [float(v.get("contraction_pct") or v.get("sd_contraction_pct") or 0.0) for _, v in items]
+    colors = []
+    for _, v in items:
+        cls = str(v.get("classification") or v.get("status") or "").lower()
+        if "constrain" in cls:
+            colors.append(OKABE_ITO[2])
+        elif "prior" in cls:
+            colors.append(OKABE_ITO[1])
+        else:
+            colors.append(OKABE_ITO[3])
+
+    ax.barh(y_pos, vals, color=colors, alpha=0.88, height=0.62)
+    ax.axvline(20.0, color="#D55E00", linestyle=":", linewidth=1.0)
+    ax.axvline(50.0, color="#009E73", linestyle="--", linewidth=1.0)
+    for i, val in enumerate(vals):
+        ax.text(min(val + 1.5, 96.0), i, f"{val:.0f}%", va="center", fontsize=8.5, color="#1E293B")
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
+    ax.invert_yaxis()
+    ax.set_xlim(0.0, 108.0)
+    ax.set_xlabel("Variance Contraction from Prior to Posterior (%)")
+    ax.set_title(title)
     fig.tight_layout()
     return save_pub_fig(fig, out_path)
