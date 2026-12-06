@@ -8,13 +8,14 @@ Import with `PYTHONPATH="<skill_dir>/scripts"`:
 - `store.dhs_search_indicators(query)` / `store.dhs_fetch(country_code, indicator_ids, breakdown="subnational", filename=...)`
 - `store.world_bank_fetch(country_iso, indicator, date_range="2010:2025", filename=...)`
 - `store.epmc_search(query, open_access_only=True)` / `store.epmc_fetch_fulltext_tables(pmcid)`
+- `store.fetch_html_tables(url, prefix=...)` → direct HTML `<table>` + text extractor for recent-year open public-health bulletins not yet indexed on Europe PMC (with blinding filter & manifest provenance)
 - `extract_pdf_text_and_tables(pdf_path)`
 - `write_bibliography(out_path, papers=[...], parameters=[...])`
 
 ## 2. Bayesian Calibration & Identifiability (`v3.lib.calib`)
-- `PriorSpec(name, dist="truncnorm"|"uniform"|"lognormal"|"beta", params=(...), lo=..., hi=...)`
-- `amis_imis(priors, loglik_fn, n_init=..., n_rounds=..., n_per_round=..., seed=42)` → returns posterior draws, weights, `ess`, `rhat_max`, `pareto_k`, `post_median`, `post_ci95`.
-- `identifiability_report(original_priors, posterior_draws, weights=...)` → **ALWAYS pass the original pre-data `PriorSpec` list!** Classifies each parameter as `data_constrained` vs `prior_dominated` and flags boundary pileup (`>=80%` near bound).
+- `PriorSpec(name, dist="uniform"|"normal"|"lognormal"|"beta", a=..., b=..., lo=..., hi=...)`
+- `amis_imis(loglik_fn, priors, n_init=8000, n_steps=5, n_batch=2000, n_post=500, ess_target=600.0, max_wall_s=None, seed=42)` → returns posterior draws, weights, `ess`, `rhat_max`, `pareto_k`, `stopped_reason`, `wall_seconds`.
+- `identifiability_report(original_priors, prior_draws, all_draws, weights, n_train_obs=...)` → **ALWAYS pass the original pre-data `PriorSpec` list!** Classifies each parameter as `data_constrained` vs `prior_dominated` and flags boundary pileup (`>=80%` near bound).
 - `score_holdout(observed, modeled, ci_low, ci_high)` & `ratio_persistence_baseline(...)` → WAPE, MAPE, RMSE, 95% PI coverage vs. naive persistence.
 
 ## 3. Economic Frontier & PSA (`v3.lib.cea`)
@@ -25,7 +26,7 @@ Import with `PYTHONPATH="<skill_dir>/scripts"`:
 
 ## 4. Competing-Hypothesis Structural Ensembles (`v3.lib.ensemble`)
 - `log_pred_from_intervals(observed, modeled_median, ci_low, ci_high, log_scale=False, df=5.0)` → strictly proper Student-t (`df=5.0`, outlier-robust) or Gaussian (`df=None`) predictive log-density.
-- `bayesian_stacking_weights(log_pred_matrix, model_names=["H1", "H2"])` → Yao-Vehtari convex stacking weights, member LPDs, stacked LPD, `effective_n_models`.
+- `bayesian_stacking_weights(log_pred_matrix, model_names=["H1", "H2"], fold_ess=None, min_fold_ess=50.0, min_weight_floor=0.0, benchmark_pass_rates=None)` → fold-ESS-gated Yao-Vehtari convex stacking weights, `regularized_weights`, member LPDs, stacked LPD, `effective_n_models`, `stacking_reliability`.
 - `structural_variance_decomposition(member_draws, weights)` → exact Law of Total Variance (`structural_variance_share` vs `parametric_variance_share`).
 - `combine_ensemble_psa(strategies, cost_draws_by_hyp, effect_draws_by_hyp, weights, wtp_grid=..., headline_wtp=...)` → ensemble frontier/CEAC/CEAF, `EVPI_structure`, `per_hypothesis_optimal`, `unanimous_structural_concordance`, and `minimax_regret_strategy`.
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -311,6 +312,7 @@ def amis_imis(
     n_batch: int = 2000,
     n_post: int = 500,
     ess_target: float = 600.0,
+    max_wall_s: float | None = None,
     seed: int = 42,
     loglik_fn_spec: str | None = None,
     run_dir: str | Path | None = None,
@@ -330,6 +332,7 @@ def amis_imis(
     if loglik_fn is None and not (loglik_fn_spec and run_dir is not None):
         raise ValueError("amis_imis requires either loglik_fn or (loglik_fn_spec + run_dir)")
     rng = np.random.default_rng(seed)
+    t_start = time.monotonic()
     d = len(priors)
     names = [p.name for p in priors]
     compute_batches: list[dict[str, Any]] = []
@@ -423,9 +426,21 @@ def amis_imis(
         return w, log_w, ess
 
     w, log_w, ess = _compute_weights()
+    stopped_reason = "max_steps"
+    if float(w.sum()) <= 0.0:
+        stopped_reason = "zero_mass"
+    elif ess >= ess_target:
+        stopped_reason = "ess_target"
 
     for _step in range(n_steps):
-        if ess >= ess_target or float(w.sum()) <= 0.0:
+        if ess >= ess_target:
+            stopped_reason = "ess_target"
+            break
+        if float(w.sum()) <= 0.0:
+            stopped_reason = "zero_mass"
+            break
+        if max_wall_s is not None and (time.monotonic() - t_start) >= float(max_wall_s):
+            stopped_reason = "max_wall_s"
             break
         Z = (X_all - scale_mu) / scale_sd
         top_idx = int(np.argmax(w))
@@ -452,6 +467,10 @@ def amis_imis(
         ll_all = np.concatenate([ll_all, ll_new])
         lp_all = np.concatenate([lp_all, lp_new])
         w, log_w, ess = _compute_weights()
+    if ess >= ess_target:
+        stopped_reason = "ess_target"
+    elif float(w.sum()) <= 0.0:
+        stopped_reason = "zero_mass"
 
     degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
     if degenerate:
@@ -486,6 +505,8 @@ def amis_imis(
             names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j]))
             for j in range(d)
         },
+        "stopped_reason": stopped_reason,
+        "wall_seconds": round(time.monotonic() - t_start, 3),
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches

@@ -817,6 +817,28 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 
+    # De-duplicate companion per-hypothesis streams (e.g. metric_h1, metric_h2) whenever a primary
+    # stacked stream (metric) is present in the same split so identical stacked/H2 rows are not double-counted.
+    _hyp_metric_re = re.compile(r"(__?h\d+|__?hyp_?\d+)$", re.I)
+
+    def _primary_rows(rlist: list[dict[str, str]]) -> tuple[list[dict[str, str]], int]:
+        all_mets = {str(r.get("metric") or "").strip() for r in rlist}
+        kept: list[dict[str, str]] = []
+        skipped_mets: set[str] = set()
+        for r in rlist:
+            m_name = str(r.get("metric") or "").strip()
+            base_m = _hyp_metric_re.sub("", m_name)
+            if base_m != m_name and base_m in all_mets:
+                skipped_mets.add(m_name)
+                continue
+            kept.append(r)
+        return (kept if kept else rlist), len(skipped_mets)
+
+    tr_primary, n_tr_comp = _primary_rows(tr_rows)
+    ho_primary, n_ho_comp = _primary_rows(ho_rows)
+    if n_tr_comp or n_ho_comp:
+        metrics["n_companion_hypothesis_streams_deduped"] = max(n_tr_comp, n_ho_comp)
+
     def _wape(rlist: list[dict[str, str]]) -> float | None:
         num = den = 0.0
         for r in rlist:
@@ -827,8 +849,8 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                 den += abs(obs)
         return (num / den) if den > 1e-12 else None
 
-    ho_wape = _wape(ho_rows)
-    tr_wape = _wape(tr_rows)
+    ho_wape = _wape(ho_primary)
+    tr_wape = _wape(tr_primary)
     if tr_wape is not None:
         metrics["train_wape"] = round(tr_wape, 4)
     if ho_wape is not None:
@@ -836,9 +858,9 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         if ho_wape > 0.50:
             warn.append(f"high holdout WAPE={ho_wape:.3f} (>0.50); check model structure, baseline scale, or era shifts")
 
-    # In-sample calibration fidelity, amplitude-collapse & gated noise-sponge audit
+    # In-sample calibration fidelity, amplitude-collapse & gated noise-sponge audit (primary streams)
     tr_by_stream: dict[str, list[tuple[float | None, float, float, float | None, float | None]]] = {}
-    for r in tr_rows:
+    for r in tr_primary:
         obs = _to_float(r.get("observed"))
         mod = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
         if obs is None or mod is None or not (math.isfinite(obs) and math.isfinite(mod)):
@@ -910,9 +932,9 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     if train_stream_summary:
         metrics["train_stream_summary"] = train_stream_summary
 
-    # Per-stream holdout bias & trend-reversal audit
+    # Per-stream holdout bias & trend-reversal audit (primary streams)
     by_stream: dict[str, list[tuple[float | None, float, float]]] = {}
-    for r in ho_rows:
+    for r in ho_primary:
         obs = _to_float(r.get("observed"))
         mod = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
         if obs is None or mod is None or not (math.isfinite(obs) and math.isfinite(mod)):
@@ -957,7 +979,7 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         warn.append(f"severe holdout stream bias (>35%) on {len(severe_streams)} stream(s): {'; '.join(severe_streams[:4])}")
 
     ho_cov_tot = ho_cov_in = 0
-    for r in ho_rows:
+    for r in ho_primary:
         obs = _to_float(r.get("observed"))
         lo = _to_float(r.get("ci_low") or r.get("modeled_low") or r.get("lower"))
         hi = _to_float(r.get("ci_high") or r.get("modeled_high") or r.get("upper"))
@@ -1078,6 +1100,60 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                 "to audit data-constrained vs prior-dominated parameters"
             )
 
+        # Deep-Mode rolling-origin fold ESS & stacking-collapse audit
+        est = cal_doc.get("ensemble_stacking")
+        if isinstance(est, dict):
+            w_map = est.get("weights") if isinstance(est.get("weights"), dict) else {}
+            eff_n = _to_float(est.get("effective_n_models"))
+            min_f_ess = _to_float(est.get("min_fold_ess_observed"))
+            if min_f_ess is None:
+                # Also scan nested rolling_origin / folds diagnostics for per-fold ESS values
+                fold_ess_vals: list[float] = []
+
+                def _collect_fold_ess(obj: Any, in_fold: bool = False) -> None:
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            kl = str(k).lower()
+                            if in_fold and kl in ("ess", "min_ess", "fold_ess", "posterior_ess"):
+                                fv = _to_float(v)
+                                if fv is not None and math.isfinite(fv):
+                                    fold_ess_vals.append(fv)
+                            elif isinstance(v, (dict, list)):
+                                _collect_fold_ess(v, in_fold or ("fold" in kl or "rolling" in kl))
+                    elif isinstance(obj, list):
+                        for item in obj:
+                            _collect_fold_ess(item, in_fold)
+
+                _collect_fold_ess(cal_doc)
+                if fold_ess_vals:
+                    min_f_ess = min(fold_ess_vals)
+
+            metrics["ensemble_stacking_audit"] = {
+                "n_models": len(w_map),
+                "effective_n_models": eff_n,
+                "min_fold_ess": round(min_f_ess, 2) if min_f_ess is not None else None,
+                "stacking_reliability": est.get("stacking_reliability"),
+            }
+            if len(w_map) >= 2:
+                if min_f_ess is not None and min_f_ess < 25.0 and eff_n is not None and eff_n <= 1.05:
+                    hard.append(
+                        f"degenerate rolling-origin stacking collapse: min fold ESS={min_f_ess:.1f} (<25) "
+                        f"produced 1.0/0.0 weights (effective_n_models={eff_n:.2f}); fix fold proposals or pass "
+                        f"fold_ess to bayesian_stacking_weights(..., min_fold_ess=50.0)"
+                    )
+                elif min_f_ess is not None and min_f_ess < 50.0:
+                    warn.append(
+                        f"low rolling-origin fold ESS={min_f_ess:.1f} (<50) in ensemble_stacking; "
+                        f"verify stacking weights are not driven by degenerate fold posteriors"
+                    )
+                if est.get("stacking_collapse_warning"):
+                    warn.append(str(est["stacking_collapse_warning"]))
+                elif eff_n is not None and eff_n <= 1.05:
+                    warn.append(
+                        f"ensemble_stacking collapsed to single model (effective_n_models={eff_n:.2f}, weights={w_map}); "
+                        f"confirm regularized & per-hypothesis policy sensitivity are prominently reported"
+                    )
+
 
 def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     """P0 Fix #4b: Verify calibrated posterior medians in model_spec.yaml agree with calibration.json."""
@@ -1188,6 +1264,58 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
                 f"report.md claims 100% holdout coverage, contradicting calibration_fit.csv "
                 f"({metrics.get('holdout_ci_coverage')}, {cov_pct:.1f}%)"
             )
+
+    # Holdout-honesty audit: if holdout_evaluations_log records >=2 looks during development,
+    # prose must NOT claim the holdout was "untouched" or "strictly unseen".
+    n_ho_looks = 0
+    for lp in (app_dir / "model" / "holdout_evaluations_log.json", app_dir / "output" / "holdout_evaluations_log.json"):
+        if lp.is_file():
+            try:
+                log_obj = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(log_obj, list):
+                    n_ho_looks = max(n_ho_looks, len(log_obj))
+                elif isinstance(log_obj, dict):
+                    for k in ("evaluations", "entries", "looks", "history"):
+                        if isinstance(log_obj.get(k), list):
+                            n_ho_looks = max(n_ho_looks, len(log_obj[k]))
+                    nl = _to_float(log_obj.get("n_looks") or log_obj.get("count"))
+                    if nl is not None:
+                        n_ho_looks = max(n_ho_looks, int(nl))
+            except Exception:
+                pass
+    if n_ho_looks:
+        metrics["holdout_eval_looks_logged"] = n_ho_looks
+    if n_ho_looks >= 2:
+        if re.search(r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen)\s+(?:\S+\s+){0,3}holdout\b", txt, re.I):
+            hard.append(
+                f"report.md describes the holdout as 'untouched/unseen' despite holdout_evaluations_log.json "
+                f"recording {n_ho_looks} development evaluations; disclose development looks honestly"
+            )
+
+    # Commissioned deliverable completeness audit (decision_contract.yaml::required_deliverables + explicit omission phrases)
+    dc_p = app_dir / "decision_contract.yaml"
+    if dc_p.is_file():
+        try:
+            dc_doc = yaml.safe_load(dc_p.read_text(encoding="utf-8")) or {}
+            req_dels = dc_doc.get("required_deliverables") if isinstance(dc_doc, dict) else None
+            if isinstance(req_dels, list):
+                missing_del_files: list[str] = []
+                for item in req_dels:
+                    if isinstance(item, dict) and isinstance(item.get("artifact"), str):
+                        art = item["artifact"].strip()
+                        if art and not (app_dir / art).is_file():
+                            missing_del_files.append(f"{item.get('id', art)} ({art})")
+                if missing_del_files:
+                    hard.append(
+                        f"decision_contract.yaml required_deliverables artifact(s) missing: {', '.join(missing_del_files[:5])}"
+                    )
+        except Exception:
+            pass
+    if re.search(r"\b(?:not\s+implemented|left\s+unimplemented|omitted\s+from\s+(?:the\s+)?(?:code|model|reproduce\.py))\b", txt, re.I):
+        warn.append(
+            "report.md notes a requested mechanism or deliverable was 'not implemented / omitted from code'; "
+            "verify no commissioned sensitivity fork or surveillance window was silently dropped"
+        )
 
     if bib_p.is_file():
         try:

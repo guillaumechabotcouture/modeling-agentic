@@ -21,6 +21,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -611,6 +612,67 @@ class EvidenceStore:
             "sections": sections,
         }
 
+    def fetch_html_tables(
+        self,
+        url: str,
+        *,
+        prefix: str,
+        source: str = "Open Public-Health HTML Report",
+        save_tables_csv: bool = True,
+        save_text: bool = True,
+        max_text_chars: int = 80000,
+    ) -> dict[str, Any]:
+        """Fetch an open HTML report/bulletin (e.g., recent-year surveillance pages not yet indexed on PMC),
+        apply in-memory blinding filters, and extract all structured HTML <table> elements into CSVs.
+        """
+        url = str(url).strip()
+        if self._is_blocked(url):
+            return {"url": url, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
+        r = _http_get(url)
+        html_text = r.text
+        title, tables, body_text = parse_html_tables(html_text)
+        if self._is_blocked(url, title):
+            return {"url": url, "title": title, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
+
+        pfx = _safe_filename(prefix)
+        csv_paths: list[str] = []
+        if save_tables_csv and tables:
+            for i, tbl in enumerate(tables, 1):
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(tbl["headers"])
+                w.writerows(tbl["rows"])
+                tfn = f"{pfx}_table{i}.csv"
+                self.save_bytes(
+                    tfn,
+                    buf.getvalue().encode("utf-8"),
+                    source=f"{source} (HTML Table Extraction)",
+                    url=url,
+                    description=f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}",
+                )
+                csv_paths.append(tfn)
+
+        text_path: str | None = None
+        if save_text and body_text:
+            tfn = f"{pfx}_text.txt"
+            self.save_bytes(
+                tfn,
+                body_text[:max_text_chars].encode("utf-8"),
+                source=source,
+                url=url,
+                description=f"Extracted text for {title[:120]}",
+            )
+            text_path = tfn
+
+        return {
+            "url": url,
+            "title": title,
+            "n_tables": len(tables),
+            "tables": tables,
+            "table_csvs": csv_paths,
+            "text_file": text_path,
+        }
+
     def crossref_verify_doi(self, doi: str) -> dict[str, Any]:
         doi = doi.strip()
         if self._is_blocked(doi):
@@ -635,6 +697,140 @@ class EvidenceStore:
             "journal": _clean_text((msg.get("container-title") or [""])[0]),
             "url": f"https://doi.org/{doi}",
         }
+
+
+class _HTMLTableAndTextParser(HTMLParser):
+    """Stdlib HTML parser extracting structured <table> grids (with colspan) and clean article text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[dict[str, Any]] = []
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+        self._skip_depth = 0
+        self._in_title = False
+        self._in_table = 0
+        self._in_caption = False
+        self._in_thead = False
+        self._in_cell = False
+        self._cell_is_th = False
+        self._cell_colspan = 1
+        self._cell_buf: list[str] = []
+        self._caption_buf: list[str] = []
+        self._cur_rows: list[tuple[bool, list[str]]] = []
+        self._cur_row: list[str] = []
+        self._cur_row_all_th = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "table":
+            self._in_table += 1
+            if self._in_table == 1:
+                self._caption_buf = []
+                self._cur_rows = []
+        elif self._in_table == 1:
+            if t == "caption":
+                self._in_caption = True
+            elif t == "thead":
+                self._in_thead = True
+            elif t == "tr":
+                self._cur_row = []
+                self._cur_row_all_th = True
+            elif t in ("th", "td"):
+                self._in_cell = True
+                self._cell_is_th = (t == "th")
+                if t == "td":
+                    self._cur_row_all_th = False
+                self._cell_buf = []
+                ad = dict(attrs)
+                try:
+                    self._cell_colspan = max(1, min(int(ad.get("colspan") or 1), 20))
+                except ValueError:
+                    self._cell_colspan = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == "table" and self._in_table > 0:
+            if self._in_table == 1 and self._cur_rows:
+                cap = re.sub(r"\s+", " ", " ".join(self._caption_buf)).strip()
+                hdr_rows = [r for is_h, r in self._cur_rows if is_h]
+                body_rows = [r for is_h, r in self._cur_rows if not is_h]
+                if not hdr_rows and body_rows:
+                    hdr_rows, body_rows = [body_rows[0]], body_rows[1:]
+                if hdr_rows and body_rows:
+                    ncols = max(len(r) for r in hdr_rows + body_rows)
+                    if ncols >= 2:
+                        headers = [
+                            " / ".join(
+                                dict.fromkeys(
+                                    r[c] for r in hdr_rows if c < len(r) and r[c]
+                                )
+                            ) or f"col_{c + 1}"
+                            for c in range(ncols)
+                        ]
+                        norm_body = [r + [""] * (ncols - len(r)) for r in body_rows if any(x for x in r)]
+                        if norm_body:
+                            idx = len(self.tables) + 1
+                            self.tables.append({
+                                "label": f"Table {idx}",
+                                "caption": cap,
+                                "headers": headers,
+                                "rows": norm_body,
+                            })
+            self._in_table -= 1
+            self._in_thead = False
+            self._in_caption = False
+        elif self._in_table == 1:
+            if t == "caption":
+                self._in_caption = False
+            elif t == "thead":
+                self._in_thead = False
+            elif t in ("th", "td") and self._in_cell:
+                cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()
+                self._cur_row.extend([cell_txt] * self._cell_colspan)
+                self._in_cell = False
+            elif t == "tr" and self._cur_row:
+                is_hdr = self._in_thead or self._cur_row_all_th
+                self._cur_rows.append((is_hdr, self._cur_row))
+                self._cur_row = []
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._in_table == 1 and self._in_caption:
+            self._caption_buf.append(data)
+        elif self._in_table == 1 and self._in_cell:
+            self._cell_buf.append(data)
+        elif self._in_table == 0:
+            s = data.strip()
+            if s:
+                self.text_parts.append(s)
+
+
+def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
+    """Parse an open HTML report into `(title, tables, clean_text)` using stdlib HTMLParser."""
+    p = _HTMLTableAndTextParser()
+    p.feed(html_text)
+    p.close()
+    title = re.sub(r"\s+", " ", "".join(p.title_parts)).strip()
+    body = re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
+    return title, p.tables, body
 
 
 def write_bibliography(
