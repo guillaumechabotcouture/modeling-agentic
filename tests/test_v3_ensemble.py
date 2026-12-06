@@ -459,6 +459,72 @@ def test_v32_verifier_gates_and_timeout_guard() -> None:
         assert "IMPORTANT RUNTIME GUARD" in seen_prompts["stage2a_cal_repair_2"]
 
 
+def test_rolling_origin_collapse_and_credibility_figure_discovery() -> None:
+    """v3.2.1 regression: rolling-origin zero-collapse & high WAPE hard-fail; Stage 2a.5 critic sees fig1 + fig2."""
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td) / "app"
+        out = app / "output"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "calibration.json").write_text(
+            json.dumps({
+                "ess": 900.0,
+                "rhat_max": 1.01,
+                "identifiability": {"n_free_params": 2, "n_train_obs": 6, "obs_per_param": 3.0, "parameters": {}},
+            }),
+            encoding="utf-8",
+        )
+        # 1. Collapsed rolling-origin forecasts (4/5 non-zero rows <= 10% of obs, rolling WAPE > 0.75) -> HARD FAIL!
+        bad_rows = [
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high",
+            "2016,ALL,cases,train,100,98,80,120",
+            "2017,ALL,cases,train,110,108,85,130",
+            "2018,ALL,cases,train,95,97,75,118",
+            "2019,ALL,cases,train,120,118,95,142",
+            "2020,ALL,cases,train,85,88,68,108",
+            "2023,ALL,cases,holdout,100,95,75,120",
+            "2019,ALL,cases,rolling_origin,120,2,0,12",
+            "2020,ALL,cases,rolling_origin,85,1,0,9",
+            "2021,ALL,cases,rolling_origin,90,3,0,15",
+            "2022,ALL,cases,rolling_origin,110,4,0,18",
+            "2023,ALL,cases,rolling_origin,100,80,55,115",
+        ]
+        (out / "calibration_fit.csv").write_text("\n".join(bad_rows) + "\n", encoding="utf-8")
+        hard_b: list[str] = []
+        warn_b: list[str] = []
+        met_b: dict[str, Any] = {}
+        verifier.check_calibration_and_holdout(app, hard_b, warn_b, met_b)
+        assert met_b.get("rolling_origin_zero_collapse_frac", 0.0) >= 0.79, met_b
+        assert met_b.get("rolling_origin_wape", 0.0) > 0.75, met_b
+        assert any("rolling-origin forecast collapse" in h for h in hard_b), hard_b
+        assert any("poor rolling-origin out-of-sample calibration" in h for h in hard_b), hard_b
+
+        # 2. Well-calibrated rolling-origin forecasts -> ZERO rolling-origin hard failures or warnings!
+        good_rows = bad_rows[:7] + [
+            "2019,ALL,cases,rolling_origin,120,112,85,140",
+            "2020,ALL,cases,rolling_origin,85,90,65,115",
+            "2021,ALL,cases,rolling_origin,90,84,62,110",
+            "2022,ALL,cases,rolling_origin,110,104,80,132",
+            "2023,ALL,cases,rolling_origin,100,96,74,122",
+        ]
+        (out / "calibration_fit.csv").write_text("\n".join(good_rows) + "\n", encoding="utf-8")
+        hard_g: list[str] = []
+        warn_g: list[str] = []
+        met_g: dict[str, Any] = {}
+        verifier.check_calibration_and_holdout(app, hard_g, warn_g, met_g)
+        assert not any("rolling-origin" in h for h in hard_g), hard_g
+        assert not any("rolling-origin" in w for w in warn_g), warn_g
+        assert met_g.get("rolling_origin_zero_collapse_frac") == 0.0
+        assert met_g.get("rolling_origin_wape", 1.0) < 0.15
+
+        # 3. Stage 2a.5 visual critic helper discovers BOTH fig1_data_and_fit.png and fig2_model_credibility.png
+        for fn in ("fig1_data_and_fit.png", "fig2_model_credibility.png", "fig4_ce_frontier.png"):
+            (out / fn).write_bytes(b"\x89PNG\r\n\x1a\n")
+        orch = V3Orchestrator(V3Config(app_dir=app, log_dir=Path(td) / "logs", mode="deep"))
+        cal_pngs = [Path(p).name for p in orch._find_output_pngs(cal_only=True)]
+        assert "fig1_data_and_fit.png" in cal_pngs and "fig2_model_credibility.png" in cal_pngs, cal_pngs
+        assert "fig4_ce_frontier.png" not in cal_pngs, cal_pngs
+
+
 def test_zero_domain_literals_in_ensemble() -> None:
     forbidden = re.compile(
         r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|polio|wpv1|cvdpv2|bopv|fipv|"
@@ -482,6 +548,7 @@ def run_self_tests() -> None:
         test_deep_mode_monotonic_scaled_repair_caps,
         test_verifier_multi_hypothesis_parity_and_subvariant_arms,
         test_v32_verifier_gates_and_timeout_guard,
+        test_rolling_origin_collapse_and_credibility_figure_discovery,
         test_zero_domain_literals_in_ensemble,
     ]
     for fn in tests:

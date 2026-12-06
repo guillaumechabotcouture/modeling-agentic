@@ -787,9 +787,12 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     splits = {str(r.get("split") or "").strip().lower() for r in rows if r.get("split")}
     ho_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("holdout", "test", "validation", "oos")]
     tr_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample")]
+    ro_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("rolling_origin", "rolling", "cv", "backtest")]
     metrics["cal_splits"] = sorted(splits)
     metrics["n_train_rows"] = len(tr_rows)
     metrics["n_holdout_rows"] = len(ho_rows)
+    if ro_rows:
+        metrics["n_rolling_origin_rows"] = len(ro_rows)
 
     cal_doc: dict[str, Any] = {}
     if cal_p.is_file():
@@ -836,6 +839,7 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
 
     tr_primary, n_tr_comp = _primary_rows(tr_rows)
     ho_primary, n_ho_comp = _primary_rows(ho_rows)
+    ro_primary, _ = _primary_rows(ro_rows)
     if n_tr_comp or n_ho_comp:
         metrics["n_companion_hypothesis_streams_deduped"] = max(n_tr_comp, n_ho_comp)
 
@@ -851,12 +855,46 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
 
     ho_wape = _wape(ho_primary)
     tr_wape = _wape(tr_primary)
+    ro_wape = _wape(ro_primary)
     if tr_wape is not None:
         metrics["train_wape"] = round(tr_wape, 4)
     if ho_wape is not None:
         metrics["holdout_wape"] = round(ho_wape, 4)
         if ho_wape > 0.50:
             warn.append(f"high holdout WAPE={ho_wape:.3f} (>0.50); check model structure, baseline scale, or era shifts")
+
+    # Rolling-origin out-of-sample collapse audit: prevent retroactive in-sample era-switch fits
+    # whose rolling forecasts crash toward zero or fail catastrophically out of sample!
+    ro_usable = [r for r in ro_primary if _usable_row(r)]
+    if len(ro_usable) >= 4:
+        if ro_wape is not None:
+            metrics["rolling_origin_wape"] = round(ro_wape, 4)
+        nz_ro = [
+            (_to_float(r.get("observed")), _to_float(r.get("modeled") if "modeled" in r else r.get("predicted")))
+            for r in ro_usable
+        ]
+        nz_ro_pos = [(o, m) for o, m in nz_ro if o is not None and m is not None and o > 2.0]
+        if len(nz_ro_pos) >= 3:
+            n_zero_col = sum(1 for o, m in nz_ro_pos if m <= 0.10 * o)
+            col_frac = n_zero_col / len(nz_ro_pos)
+            metrics["rolling_origin_zero_collapse_frac"] = round(col_frac, 3)
+            if col_frac >= 0.40:
+                hard.append(
+                    f"rolling-origin forecast collapse: {n_zero_col}/{len(nz_ro_pos)} ({100.0*col_frac:.0f}%) "
+                    f"non-zero out-of-sample rolling forecasts collapsed to <=10% of observed (rolling WAPE={ro_wape if ro_wape is not None else -1:.3f}); "
+                    f"replace retroactive era-switch overfitting with genuine endogenous dynamics"
+                )
+            elif col_frac >= 0.25:
+                warn.append(
+                    f"rolling-origin under-prediction collapse on {n_zero_col}/{len(nz_ro_pos)} non-zero fold points"
+                )
+        if ro_wape is not None and ro_wape > 0.75:
+            hard.append(
+                f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows); "
+                f"model overfits in-sample shocks without out-of-sample predictive skill"
+            )
+        elif ro_wape is not None and ro_wape > 0.50:
+            warn.append(f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.50 across {len(ro_usable)} rows)")
 
     # In-sample calibration fidelity, amplitude-collapse & gated noise-sponge audit (primary streams)
     tr_by_stream: dict[str, list[tuple[float | None, float, float, float | None, float | None]]] = {}

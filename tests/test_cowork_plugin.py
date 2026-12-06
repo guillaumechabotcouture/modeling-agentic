@@ -45,7 +45,7 @@ def _parse_frontmatter(path: Path) -> dict:
 def test_plugin_manifest_and_frontmatter() -> None:
     man = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert man["name"] == "modeling-agentic"
-    assert man["version"] == "3.1.0"
+    assert man["version"] == "3.2.1"
     assert len(man["description"]) > 40
 
     cmds = sorted((PLUGIN_SRC / "commands").glob("*.md"))
@@ -94,17 +94,32 @@ def _make_synthetic_workspace(ws: Path) -> None:
         "period,stratum,metric,observed,modeled,ci_low,ci_high,split\n"
         "2020,region_a,incidence,100,98,85,112,train\n"
         "2021,region_a,incidence,110,108,94,122,train\n"
-        "2022,region_a,incidence,120,118,102,134,holdout\n",
+        "2022,region_a,incidence,120,118,102,134,holdout\n"
+        "2022,region_a,incidence_h1,120,124,105,144,holdout\n"
+        "2022,region_a,incidence_h2,120,112,96,128,holdout\n",
+        encoding="utf-8",
+    )
+    (ws / "output" / "model_spec.yaml").write_text(
+        "geography: Test Region\nparadigm: Compartmental ensemble\ncompartments: [S, I, R]\ncomparators: [S0, S1]\nprimary_outcomes: [dalys_averted]\n",
         encoding="utf-8",
     )
     (ws / "output" / "calibration.json").write_text(
         json.dumps({
             "method": "AMIS",
+            "benchmark_replay": {
+                "h1": [{"name": "seroconversion_rate_pct", "engine": 0.49, "target": 0.50, "ci": [0.42, 0.58], "passed": True, "role": "anchored"}],
+                "h2": [{"name": "seroconversion_rate_pct", "engine": 0.47, "target": 0.50, "ci": [0.42, 0.58], "passed": True, "role": "anchored"}],
+            },
             "identifiability": {
                 "ess": 1200, "rhat_max": 1.01,
-                "parameters": {
-                    "beta": {"post_median": 0.42, "contraction_pct": 88.5, "classification": "data_constrained", "boundary_hit": False},
-                    "waning": {"post_median": 0.15, "contraction_pct": 12.0, "classification": "prior_dominated", "boundary_hit": False},
+                "per_hypothesis": {
+                    "h1": {"parameters": {
+                        "beta": {"post_median": 0.42, "contraction_pct": 88.5, "classification": "data_constrained", "boundary_hit": False},
+                        "waning": {"post_median": 0.15, "contraction_pct": 12.0, "classification": "prior_dominated", "boundary_hit": False},
+                    }},
+                    "h2": {"parameters": {
+                        "beta": {"post_median": 0.39, "contraction_pct": 81.0, "classification": "data_constrained", "boundary_hit": False},
+                    }},
                 },
             },
             "ensemble_stacking": {"weights": {"H1": 0.65, "H2": 0.35}, "stacked_lpd": -12.4, "effective_n_models": 1.83},
@@ -180,11 +195,27 @@ def test_build_package_and_isolated_execution() -> None:
             capture_output=True, text=True, check=True,
         )
         dstats = json.loads(r_dash.stdout)
-        assert dstats["n_cal_rows"] == 3 and dstats["n_figures"] == 1
+        assert dstats["n_cal_rows"] == 5 and dstats["n_figures"] == 1
+        assert dstats["credibility_tier"] == "high", dstats
         html_txt = Path(dstats["out_html"]).read_text(encoding="utf-8")
         assert "<script src=" not in html_txt.lower(), "Dashboard must be 100% zero-CDN!"
         assert "</script><script>alert(1)" not in html_txt, "Unsafe unescaped </script> inside embedded JSON!"
         assert "data:image/png;base64," in html_txt
+        assert "Empirical Reality" in html_txt and "Calibration &amp; Trust" in html_txt
+        assert "Seroconversion rate (%)" in html_txt
+        # Verify nested per_hypothesis identifiability was extracted cleanly into payload
+        payload_check = build_dashboard.collect_workspace_payload(ws)
+        assert set(payload_check["calibration_meta"]["identifiability"]["by_model"].keys()) == {"h1", "h2"}
+        assert set(payload_check["benchmarks"].keys()) == {"h1", "h2"}
+        # Syntax-check the generated <script> block with Node if installed
+        import shutil
+        if shutil.which("node"):
+            m_js = re.search(r"<script>(.*)</script>", html_txt, re.S)
+            assert m_js is not None
+            js_file = tmp / "dash_check.js"
+            js_file.write_text(m_js.group(1), encoding="utf-8")
+            r_js = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+            assert r_js.returncode == 0, f"Dashboard JS syntax error:\n{r_js.stderr}"
 
         # Verify Stage 5 SHA-256 lock snapshot & mutation detection from unpacked plugin!
         subprocess.run([sys.executable, str(sc / "export_brief.py"), "--workspace", str(ws), "--snapshot-hashes"], check=True, capture_output=True)

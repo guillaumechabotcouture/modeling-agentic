@@ -144,9 +144,12 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
     p_vis = (
         "You are Specialist Auditor 2: Multimodal Visual Figure & Calibration Forensics Auditor (PROSE-FREE).\n"
         "Inspect ALL attached PNG figure images alongside calibration_fit.csv and the study ledger:\n"
-        "1. Calibration & Holdout Fidelity (HIGH): flat-line fits, amplitude collapse, >12x noise-sponge PIs, "
-        "wall-pinning, opposite-sign holdout trends, post-processed predictors replacing raw mechanistic holdout, or 1.0/0.0 stacking collapse.\n"
-        "2. Chart Legibility & Visual Craft (MEDIUM): crushed axes, clipped labels, overlapping legends/text, broken math rendering.\n"
+        "1. Calibration, Holdout & Rolling-Origin Credibility (HIGH): rolling-origin near-zero forecast collapse, "
+        "free retroactive era-switch multipliers exploding or flat-lining at the train/holdout split, amplitude collapse, "
+        ">12x noise-sponge PIs, wall-pinning, opposite-sign holdout trends, post-processed predictors replacing raw "
+        "mechanistic holdout, or degenerate 1.0/0.0 stacking collapse.\n"
+        "2. Chart Legibility & Visual Craft (MEDIUM): crowded >4-panel eye-charts, raw snake_case chart labels, "
+        "crushed axes, clipped labels, overlapping legends/text, broken math rendering.\n"
         "Respond ONLY with valid JSON (max 2 HIGH + max 3 MEDIUM):\n"
         '{"verdict": "PASS"|"REVISE", "summary": "<1-2 sentences>", "critical_issues": [{"id": "V-01", "severity": "HIGH"|"MEDIUM", "axis": "calibration_visual|chart_craft", "claim": "...", "evidence": "figure/metric", "fix": "..."}]}\n\n'
         f"## Study Ledger\n```json\n{ledger_json}\n```\n\n## calibration_fit.csv\n```csv\n{cal_csv}\n```"

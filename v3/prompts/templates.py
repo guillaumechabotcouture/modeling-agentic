@@ -38,12 +38,14 @@ STAGE2A_PROMPT = """Now execute **Stage 2a (Mechanistic Model, Empirical Calibra
    - Jointly anchor ALL relevant empirical streams (including cause-specific mortality/severity and subnational/stratum surveys when targeting is a policy lever).
    - Use `v3.lib.calib` (`PriorSpec`, `amis_imis`, `identifiability_report`, `score_holdout`, `ratio_persistence_baseline`) — ALWAYS pass the original pre-data `PriorSpec` (never a MAP-centered sampling proposal) to `identifiability_report()`, write the full `"identifiability"` block into `output/calibration.json`, and ensure `ess >= 250` and `rhat_max <= 1.05`.
    - Fit FIRST on the declared training split ONLY, evaluate strictly out-of-sample raw mechanistic predictions on the declared holdout split, and compare holdout WAPE/MAPE/RMSE against an explicit **naive persistence baseline** (plus `ratio_persistence_baseline` when conditioning on an exogenous index). If an auxiliary damped/persistence-nested statistical predictor is also evaluated, log it under a separate metric name rather than replacing raw mechanistic holdout rows. If holdout is ever inspected during iterative model debugging, record every look honestly in `model/holdout_evaluations_log.json` and NEVER describe the holdout as "untouched" or "strictly unseen" in prose!
-   - **No flat-line, wall-pinned, or noise-padded fits**: training series must track empirical waves/peaks (`train WAPE <= 0.45`, realistic PI width, zero `>= 80%` prior-bound pileup, and biological parameters staying within established empirical ranges).
+   - **No flat-line, wall-pinned, noise-padded, or retroactive era-switch fits**: training series must track empirical waves/peaks (`train WAPE <= 0.45`, realistic PI width, zero `>= 80%` prior-bound pileup, and biological parameters staying within established empirical ranges). Do **NOT** achieve a slick in-sample fit by piling on free retroactive period-specific transmissibility multipliers that switch off at the holdout boundary — reserve dated shocks strictly for independently documented exogenous disruptions with observed magnitudes/timing, and verify that **rolling-origin out-of-sample forecasts do NOT collapse toward zero** (`rolling WAPE <= 0.75`, `< 40%` zero-collapse).
    - Record both `train` and `holdout` rows in `output/calibration_fit.csv` (`period,stratum,metric,split,observed,modeled,ci_low,ci_high`), keeping train-only holdout predictions distinct from any full-period projection refit.
 3. **Same-Engine External Benchmark & Trial Replay (`output/calibration.json`)**:
    - Replay EVERY declared clinical trial and real-world benchmark in `decision_contract.yaml` **through the actual simulation engine** (not algebraic approximations!) — verifying short-term, long-term waning, high-exposure rebound, and mortality endpoints against published 95% CIs, and explicitly separating trial-anchored parameters from independent held-out checks.
-4. **Diagnostic Calibration Figure (`output/fig1_calibration_holdout.png`)**:
-   - Use `v3.lib.plots.apply_pub_style()` for crisp typography and zero overlapping labels across primary calibration, subnational/age parity, and holdout panels.
+4. **Two Clean, Focused Diagnostic Figures (NO Overcrowded 5-Panel Eye-Charts!)**:
+   - Use `v3.lib.plots.apply_pub_style()` and `humanize_label()` — **plain-English axis/legend/benchmark labels ONLY (ZERO raw `snake_case` slugs anywhere in any figure!)**:
+     - `output/fig1_data_and_fit.png`: Clean multi-stream temporal & spatial empirical trajectories vs modeled fit + 95% PI + holdout shading (including key secondary surveillance streams alongside primary burden streams).
+     - `output/fig2_model_credibility.png`: Rolling-origin out-of-sample stress test + prior-to-posterior variance contraction + plain-English external biological/trial benchmark forest plot.
    - **Stop after Stage 2a** so the deterministic calibration gate AND dual pre-policy critics (Visual + Mechanistic/Benchmark) can audit your physics and fit before Stage 2b policy runs.
 """
 
@@ -71,10 +73,10 @@ CAL_VISUAL_CRITIC_PROMPT = """You are an independent, cross-family **Multimodal 
 1. **LOOK DIRECTLY at the attached calibration plot image(s)** (`output/fig1_calibration_holdout.png` / calibration PNGs).
 2. Inspect `output/calibration_fit.csv`, `output/calibration.json`, and the calibration/dynamics code in `model/`.
 3. Flag a `HIGH` issue ONLY for concrete, fixable defects:
-   - **Visual flat-line / amplitude collapse**: modeled curve misses major empirical peaks/waves/trends or collapses to a flat steady state.
+   - **Visual flat-line, rolling-origin zero-collapse, or boundary explosion**: modeled curve misses major empirical peaks/waves, rolling-origin forecasts collapse toward zero (`<=10%` of observed) or explode `>100x`, or predictions flat-line/explode abruptly at the train/holdout split (sign of retroactive era-switch overfitting).
    - **Noise-sponge masking**: huge predictive interval hiding a bad mean trajectory.
    - **Implausible/wall-pinned scale**: calibrated parameters stuck at prior walls or physically absurd vs empirical ranges.
-   - **Worst-slice spatial/subgroup collapse**: pooled metrics look good while key subnational strata or age groups have massive negative `R²` / systematic bias.
+   - **Worst-slice spatial/subgroup collapse or illegible eye-chart**: pooled metrics look good while key subnational strata, secondary surveillance streams, or age groups fail badly, or >4 dense panels / raw `snake_case` slugs obscure visual verification.
 
 Return `"verdict": "PASS"` if the visual and quantitative fit is genuinely credible. Respond ONLY with valid JSON (max 3 `HIGH` issues):
 ```json
@@ -335,20 +337,26 @@ Execute **Stage 5 (Read-Only Human Publication Layer)** — write **ONLY ONE NEW
 **ABSOLUTE READ-ONLY CONSTRAINT ON LOCKED ARTIFACTS:**
 - Do **NOT** create, edit, overwrite, or re-run ANY file in `model/`, `data_collected/`, or any existing file in `output/` (`report.md`, `answer.json`, `model_spec.yaml`, `scenarios.csv`, `calibration*`, `sensitivity.json`, `bibliography.json`, `*.png`). Only write `output/publication_brief.md`!
 
-## Target Format: Publication-Grade IMRaD + Policy Brief (`output/publication_brief.md`)
-Transform the locked evidence bundle into a crisp, authoritative, human-readable policy manuscript (~20-35 KB):
+## Target Format: Progressive-Confidence IMRaD & Policy Brief (`output/publication_brief.md`)
+Transform the locked evidence bundle into a crisp, authoritative, human-readable manuscript (~20-35 KB) organized as a **Progressive 5-Step Confidence Ladder** so a skeptical scientific decision-maker builds understanding and trust layer-by-layer (Reality → Biology → Calibration Trust → Epidemiology → Economics):
 
-1. **Title & Structured Abstract (~250 words):** Four bold subsections — *Policy Question*, *Context & Methods*, *Principal Findings*, *Recommendation & Decision Conditions*. Plain English only — ZERO `snake_case` slugs, ZERO raw Python dicts, proper commas and units on every number.
-2. **1. Introduction:** Situate the epidemiological and fiscal problem, synthesize primary empirical/clinical context, explain the core tradeoffs/contradictions, and state clearly *why* answering this question matters for the decision-maker.
-3. **2. Methods:** Clean narrative prose with 2-3 compact summary tables (Data & Forensics Summary; Intervention Strategies & Shared Clinical Backbone using plain-English names; Calibration & Economic Framework).
-4. **3. Results:** Story-driven subsections pairing each compact table and inline figure (`![Caption](figX_....png)`) right where it is interpreted:
-   - *3.1 Calibration, Trial Verification & Out-of-Sample Validation*
-   - *3.2 Epidemiological Burden & Health Impact*
-   - *3.3 Cost-Effectiveness, Efficiency Frontier & Fiscal Feasibility* (one unified Executive Decision Summary Table + CE Plane / CEAC figures)
-   - *3.4 Pricing, Equity & Structural Sensitivity* (price/equity/tornado figures + one concise "What Flips the Decision?" table, max 6-8 columns)
-5. **4. Discussion & Policy Conclusions:** Explain mechanistically *why* the optimal strategy wins, translate thresholds/caps into actionable guidance, weigh limitations and EVPI research priorities candidly, and close with crisp conditional conclusions.
-6. **5. References:** Clean numbered bibliography with verified authors, year, title, journal, and DOI/PMID.
-7. **Technical Appendix:** Concise reference tables for calibrated parameters, full calibration fit summary, and offline reproducibility provenance (`model/reproduce.py`).
+1. **Title & Concise Executive Summary (~200-250 words):** Four bold subsections — *Policy Question*, *Credibility Scope* (1-2 blunt sentences separating what the model supports with **High Confidence** vs what remains **Indicative / Low Confidence**), *Principal Findings*, and *Recommendation & Binding Conditions*. Plain English ONLY — ZERO `snake_case` slugs, ZERO raw Python dicts, proper commas and units on every number.
+2. **1. The Empirical Reality & Data Forensics (Reality First — Before Any Model Curve):**
+   - Present the verified historical surveillance, demographic, spatial, and programmatic record FIRST so the reader understands the real-world tension before seeing a single model line.
+   - Include one compact **Data & Forensics Summary Table** showing primary streams, anomalies/truncations resolved, and what data were strictly held out for out-of-sample testing.
+3. **2. Model Mechanism & Biological Grounding (Prove the Engine Obeys Known Biology):**
+   - Plain-English explanation of the model compartments, heterogeneity, transmission/progression feedback, and intervention levers (keeping shared clinical backbones explicit).
+   - One compact **Parameter Provenance Table** clearly separating *Anchored Biology/Trials*, *Fitted Parameters*, and *Assumed Intervention Effect Sizes*.
+   - Summarize out-of-fit clinical/empirical benchmark replays (`![Caption](fig2_model_credibility.png)` or benchmark panel), stating clearly where the engine passes vs misses known biology.
+4. **3. Calibration, Out-of-Sample Stress Test & Credibility Verdict (Earn — or Bound — Trust Explicitly):**
+   - Walk step-by-step from in-sample historical fit (`![Caption](fig1_data_and_fit.png)`) → spatial/secondary-stream fit → rolling-origin out-of-sample stress test → final holdout test → prior-to-posterior identifiability.
+   - **Mandatory Credibility Gate Box (before any counterfactual table!):** Close Section 3 with a concise 2-column summary table explicitly stating: *(a) What this calibration justifies with High Confidence* (e.g., mechanistic direction, comparative lever ranking) vs *(b) What remains Indicative / Sensitive* (e.g., absolute future case/probability levels if holdout/rebound errors are large).
+5. **4. Epidemiological Counterfactuals (Mechanisms & Health Impact Before Dollars):**
+   - Present how each strategy moves transmission, cases, deaths, and elimination/target endpoints across competing hypotheses (`![Caption](fig3_....png)`), explaining *mechanistically why* the leading lever outperforms alternatives before introducing costs or discounting.
+6. **5. Economic Decision, Fiscal Feasibility & What Flips the Recommendation:**
+   - Now translate health impact into efficiency frontier, 1 compact **Executive Decision Table** (max 6-7 crisp columns), annual cash-flow feasibility against budget caps, CE Plane / CEAC / cash-flow figures, structural EVPI, and a concise **"What Flips the Decision?"** table.
+7. **6. Limitations, Research Priorities & Verified References:** Candid appraisal of binding uncertainties, highest-value empirical studies (EVPI), and clean numbered bibliography with verified authors, year, title, journal, and DOI/PMID.
+8. **Technical Appendix:** Full calibrated parameter table (prior vs posterior median/95% CrI + contraction), full calibration fit summary, and clean-room offline reproducibility provenance (`model/reproduce.py`).
 
 Every single number in `output/publication_brief.md` MUST trace strictly to the locked artifacts.
 """
