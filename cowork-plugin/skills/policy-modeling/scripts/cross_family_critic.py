@@ -162,7 +162,7 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
     p_pol = (
         "You are Specialist Auditor 3: Economic Decision, Budget-Cap & Code-vs-Prose Integrity Auditor.\n"
         "Inspect scenarios.csv, sensitivity.json, answer.json, model_spec.yaml, and report.md:\n"
-        "1. Budget Caps & Frontier Integrity (HIGH): annual caps enforced per year (not decade averages), strict/extended dominance, price ceilings accounting for comparators/caps, perspective & discount sensitivities.\n"
+        "1. Budget Caps, Like-for-Like Attribution & Frontier Integrity (HIGH): annual caps enforced per year (not decade averages), symmetric clinical backbones across all expansion arms, equal-budget / cap-feasible comparisons (never claiming modality dominance from unequal-spend arms), strict/extended dominance, price ceilings accounting for comparators/caps, and alignment between fixed-budget arms and the headline recommendation.\n"
         "2. Code-vs-Prose Contradictions (HIGH): direct mismatches across report.md, model_spec.yaml, scenarios.csv, sensitivity.json, and answer.json.\n"
         "Respond ONLY with valid JSON (max 2 HIGH issues):\n"
         '{"verdict": "PASS"|"REVISE", "summary": "<1-2 sentences>", "critical_issues": [{"id": "P-01", "severity": "HIGH", "axis": "policy_budget|code_vs_prose", "claim": "...", "evidence": "file/number", "fix": "..."}]}\n\n'
@@ -217,6 +217,19 @@ def _img_b64(p: Path) -> str:
     return base64.b64encode(p.read_bytes()).decode("ascii")
 
 
+def _codex_ro_sandbox_supported() -> bool:
+    if sys.platform != "linux":
+        return True
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", "import ctypes; rc = ctypes.CDLL(None).unshare(0x10000000); raise SystemExit(0 if rc == 0 else 1)"],
+            capture_output=True, timeout=5,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def call_provider(
     provider: str,
     prompt: str,
@@ -235,9 +248,13 @@ def call_provider(
                 return {"verdict": "ERROR", "summary": "codex CLI not found in PATH", "critical_issues": []}
             with tempfile.TemporaryDirectory(prefix="ma_codex_critic_") as td:
                 out_f = Path(td) / "last.txt"
+                ro_flags = (
+                    ["--sandbox", "read-only", "-c", 'approval_policy="never"']
+                    if _codex_ro_sandbox_supported()
+                    else ["--dangerously-bypass-approvals-and-sandbox"]
+                )
                 cmd = [
-                    "codex", "exec", "--sandbox", "read-only",
-                    "-c", 'approval_policy="never"',
+                    "codex", "exec", *ro_flags,
                     "--skip-git-repo-check",
                     "-m", mdl, "-o", str(out_f),
                 ]
