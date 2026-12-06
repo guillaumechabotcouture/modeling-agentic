@@ -304,15 +304,171 @@ def test_verifier_multi_hypothesis_parity_and_subvariant_arms() -> None:
         assert any("collapsed/duplicate" in h for h in hard_bad), hard_bad
 
 
+def test_fold_ess_gated_stacking_and_collapse_protection() -> None:
+    """v3.2 regression: degenerate rolling-origin folds (ESS < 50) must NOT collapse stacking to 1.0/0.0."""
+    # Rows 0-3 are degenerate folds (ESS=2) favoring H2; rows 4-9 are well-sampled folds (ESS=200) favoring H1/H2 mix
+    L = np.array([
+        [-30.0, -2.0],
+        [-28.0, -2.1],
+        [-31.0, -1.9],
+        [-29.0, -2.0],
+        [-2.0, -4.0],
+        [-2.1, -3.8],
+        [-3.5, -2.2],
+        [-2.0, -3.9],
+        [-3.4, -2.3],
+        [-2.2, -3.7],
+    ])
+    fold_ess = np.array([
+        [2.0, 200.0],
+        [3.5, 180.0],
+        [4.0, 210.0],
+        [1.8, 190.0],
+        [180.0, 220.0],
+        [170.0, 210.0],
+        [195.0, 205.0],
+        [160.0, 190.0],
+        [185.0, 215.0],
+        [175.0, 200.0],
+    ])
+    # Without fold_ess filtering, the 4 degenerate rows distort stacking heavily toward H2
+    st_raw = ensemble.bayesian_stacking_weights(L, model_names=["H1", "H2"])
+    # With fold_ess filtering (min_fold_ess=50), the 4 degenerate rows are excluded -> H1 gets >0.55 weight!
+    st_filt = ensemble.bayesian_stacking_weights(L, model_names=["H1", "H2"], fold_ess=fold_ess, min_fold_ess=50.0)
+    assert st_filt["n_degenerate_rows_excluded"] == 4
+    assert st_filt["n_rows_used"] == 6
+    assert st_filt["min_fold_ess_observed"] == 1.8
+    assert st_filt["weights"]["H1"] > 0.55 and st_filt["weights"]["H1"] > st_raw["weights"]["H1"] + 0.25
+
+    # When ALL folds are degenerate (ESS=2), fall back to benchmark_pass_rates instead of 1.0/0.0 collapse!
+    st_all_deg = ensemble.bayesian_stacking_weights(
+        L[:4],
+        model_names=["H1", "H2"],
+        fold_ess=fold_ess[:4],
+        min_fold_ess=50.0,
+        benchmark_pass_rates={"H1": 12 / 13, "H2": 11 / 13},
+    )
+    assert st_all_deg["stacking_reliability"] == "degraded_low_fold_ess"
+    assert st_all_deg["weights"]["H1"] > 0.50 and st_all_deg["effective_n_models"] > 1.9
+
+    # min_weight_floor enforces simplex lower bound cleanly
+    st_fl = ensemble.bayesian_stacking_weights(L[:4], model_names=["H1", "H2"], min_weight_floor=0.15)
+    assert st_fl["weights"]["H1"] >= 0.1499 and abs(sum(st_fl["weights"].values()) - 1.0) < 1e-3
+
+    # Collapse warning fires when 1.0 weight goes to a mechanistically weaker model
+    st_warn = ensemble.bayesian_stacking_weights(
+        L[:4], model_names=["H1", "H2"], benchmark_pass_rates={"H1": 0.95, "H2": 0.75}
+    )
+    assert "stacking_collapse_warning" in st_warn
+    assert st_warn["regularized_weights"]["H1"] > 0.04
+
+
+def test_v32_verifier_gates_and_timeout_guard() -> None:
+    """v3.2 regression: companion _h1/_h2 dedup, degenerate fold-ESS gate, holdout-honesty, deliverables & timeout guard."""
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td) / "app"
+        out = app / "output"
+        mod = app / "model"
+        out.mkdir(parents=True, exist_ok=True)
+        mod.mkdir(parents=True, exist_ok=True)
+
+        # 1. Companion _h1/_h2 streams deduplicated when primary stacked stream exists; degenerate fold ESS < 25 hard-fails
+        cal_csv = [
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high",
+            "2016,ALL,cases,train,100,102,80,125",
+            "2017,ALL,cases,train,110,108,85,130",
+            "2018,ALL,cases,train,90,92,70,115",
+            "2019,ALL,cases,train,130,126,95,155",
+            "2020,ALL,cases,train,80,82,60,105",
+            "2023,ALL,cases,holdout,100,98,75,125",
+            # Companion H1 stream with terrible holdout should NOT distort primary stacked holdout_wape!
+            "2023,ALL,cases_h1,holdout,100,900,500,1400",
+        ]
+        (out / "calibration_fit.csv").write_text("\n".join(cal_csv) + "\n", encoding="utf-8")
+        (out / "calibration.json").write_text(
+            json.dumps({
+                "ess": 850.0,
+                "rhat_max": 1.01,
+                "identifiability": {"n_free_params": 2, "n_train_obs": 5, "obs_per_param": 2.5, "parameters": {}},
+                "ensemble_stacking": {
+                    "weights": {"h1": 0.0, "h2": 1.0},
+                    "effective_n_models": 1.0,
+                    "min_fold_ess_observed": 2.0,
+                },
+            }),
+            encoding="utf-8",
+        )
+        hard_c: list[str] = []
+        warn_c: list[str] = []
+        met_c: dict[str, Any] = {}
+        verifier.check_calibration_and_holdout(app, hard_c, warn_c, met_c)
+        assert met_c["holdout_wape"] < 0.05, f"Companion _h1 contaminated primary holdout WAPE: {met_c}"
+        assert met_c.get("n_companion_hypothesis_streams_deduped") == 1
+        assert any("degenerate rolling-origin stacking collapse" in h for h in hard_c), hard_c
+
+        # 2. Holdout honesty + required_deliverables checks in check_report_audit
+        (mod / "holdout_evaluations_log.json").write_text(json.dumps([{"look": 1}, {"look": 2}, {"look": 3}]), encoding="utf-8")
+        (app / "decision_contract.yaml").write_text(
+            "required_deliverables:\n  - id: fork_a\n    artifact: output/missing_fork.csv\n",
+            encoding="utf-8",
+        )
+        (out / "report.md").write_text(
+            ("# Report\n" + ("Detailed quantitative analysis text. " * 250) +
+             "\nThe model was evaluated on a strictly untouched holdout set. Secondary fork was not implemented.\n"),
+            encoding="utf-8",
+        )
+        (out / "bibliography.json").write_text(
+            json.dumps({"papers": [{"id": "p1"}, {"id": "p2"}, {"id": "p3"}], "parameters": [{"value": 1, "source": "s"}] * 4}),
+            encoding="utf-8",
+        )
+        (out / "answer.json").write_text(json.dumps({"headline": 1}), encoding="utf-8")
+        hard_r: list[str] = []
+        warn_r: list[str] = []
+        verifier.check_report_audit(app, hard_r, warn_r, {})
+        assert any("untouched/unseen" in h for h in hard_r), hard_r
+        assert any("required_deliverables artifact(s) missing" in h for h in hard_r), hard_r
+        assert any("not implemented / omitted from code" in w for w in warn_r), warn_r
+
+        # 3. Orchestrator Deep Mode timeout guard & 1800s cal repair timeout
+        logs = Path(td) / "logs"
+        seen_prompts: dict[str, str] = {}
+        seen_tmo: dict[str, int] = {}
+
+        def mock_builder(*, tag: str, prompt: str, resume: bool, budget: float, timeout_s: int) -> dict[str, Any]:
+            seen_prompts[tag] = prompt
+            seen_tmo[tag] = timeout_s
+            timed_out = (tag == "stage2a_cal_repair_1")
+            if tag == "stage5_publish_imrad":
+                (out / "publication_brief.md").write_text("# Brief\n" + ("Summary. " * 450), encoding="utf-8")
+            return {"rc": 143 if timed_out else 0, "timed_out": timed_out, "seconds": 0.1, "turns": 0 if timed_out else 2, "cost_usd": 0.0 if timed_out else 5.0, "final_text": "ok"}
+
+        def mock_critic(*, tag: str, prompt: str, images: list[str], timeout_s: int, budget: float) -> dict[str, Any]:
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []})}
+
+        cal_v = {"n": 0}
+
+        def mock_verify(*, app_dir: Path, stage: str) -> dict[str, Any]:
+            if stage == "cal":
+                cal_v["n"] += 1
+                return {"stage": "cal", "ok": cal_v["n"] >= 3, "hard_failures": [] if cal_v["n"] >= 3 else ["cal_err"], "warnings": [], "metrics": {}}
+            return {"stage": stage, "ok": True, "hard_failures": [], "warnings": [], "metrics": {}}
+
+        cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", max_verify_repairs=1)
+        V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Timeout guard test")
+        assert seen_tmo["stage2a_cal_repair_1"] == 1800
+        assert "IMPORTANT RUNTIME GUARD" in seen_prompts["stage2a_cal_repair_2"]
+
+
 def test_zero_domain_literals_in_ensemble() -> None:
     forbidden = re.compile(
-        r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|lenacapavir|"
-        r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil)\b",
+        r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|polio|wpv1|cvdpv2|bopv|fipv|"
+        r"lenacapavir|nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|afghanistan|brazil)\b",
         re.I,
     )
-    txt = (REPO_ROOT / "v3" / "lib" / "ensemble.py").read_text(encoding="utf-8")
-    m = forbidden.search(txt)
-    assert m is None, f"Forbidden domain literal {m.group(0)!r} found in v3/lib/ensemble.py"
+    for rel in ("v3/lib/ensemble.py", "v3/lib/acquire.py", "v3/lib/calib.py", "v3/verifier.py", "v3/orchestrator.py", "v3/prompts/templates.py"):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        m = forbidden.search(txt)
+        assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"
 
 
 def run_self_tests() -> None:
@@ -320,10 +476,12 @@ def run_self_tests() -> None:
         test_bayesian_stacking_Recovers_optimal_mixture,
         test_stacking_penalizes_noise_sponge,
         test_student_t_log_pred_resists_outlier_collapse,
+        test_fold_ess_gated_stacking_and_collapse_protection,
         test_structural_variance_decomposition_and_ensemble_psa,
         test_deep_mode_orchestrator_wiring,
         test_deep_mode_monotonic_scaled_repair_caps,
         test_verifier_multi_hypothesis_parity_and_subvariant_arms,
+        test_v32_verifier_gates_and_timeout_guard,
         test_zero_domain_literals_in_ensemble,
     ]
     for fn in tests:

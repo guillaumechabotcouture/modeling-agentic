@@ -80,53 +80,19 @@ def log_pred_from_intervals(
     return lp
 
 
-def bayesian_stacking_weights(
-    log_pred_matrix: np.ndarray,
+def _solve_stacking_simplex(
+    P: np.ndarray,
     *,
-    model_names: Sequence[str] | None = None,
     dirichlet_reg: float = 0.0,
-) -> dict[str, Any]:
-    """Compute Yao-Vehtari-Simpson-Gelman (2018) Bayesian stacking weights over the K-simplex.
-
-    Parameters
-    ----------
-    log_pred_matrix : ndarray of shape (N, K)
-        Out-of-sample (strictly pre-holdout rolling-origin / CV!) predictive log-densities
-        `log p(y_i | y_{-i}, M_k)` for N validation points across K competing hypotheses.
-    model_names : optional sequence of str, length K
-    dirichlet_reg : float >= 0
-        Optional weak symmetric Dirichlet log-prior regularization (`alpha = 1 + dirichlet_reg`)
-        for numerical smoothing when N is small (0.0 = exact unregularized stacking).
-    """
-    L = np.asarray(log_pred_matrix, dtype=float)
-    if L.ndim != 2 or L.shape[0] < 1 or L.shape[1] < 1:
-        raise ValueError(f"log_pred_matrix must be 2D (N, K) with N>=1, K>=1, got {L.shape}")
-    if np.any(np.isnan(L)) or np.any(np.isposinf(L)):
-        raise ValueError("log_pred_matrix must not contain NaN or +inf")
-    if np.any(np.all(np.isneginf(L), axis=1)):
-        raise ValueError("log_pred_matrix has row(s) where every model has -inf predictive density")
-    N, K = L.shape
-    names = [str(m) for m in model_names] if model_names is not None else [f"H{k + 1}" for k in range(K)]
-    if len(names) != K or len(set(names)) != K:
-        raise ValueError("model_names must be unique and match K")
-
-    if K == 1:
-        return {
-            "weights": {names[0]: 1.0},
-            "weight_vector": [1.0],
-            "stacked_lpd": float(np.sum(L[:, 0])),
-            "member_lpd": {names[0]: float(np.sum(L[:, 0]))},
-            "effective_n_models": 1.0,
-            "converged": True,
-        }
-
-    # Shift each row by its finite max; preserve exact 0.0 likelihood for -inf entries!
-    row_max = np.max(L, axis=1, keepdims=True)
-    diff = L - row_max
-    P = np.where(np.isneginf(L), 0.0, np.exp(np.clip(diff, -700.0, 0.0)))  # (N, K), entries in [0, 1]
+    min_weight_floor: float = 0.0,
+) -> tuple[np.ndarray, bool]:
+    _, K = P.shape
+    floor = max(0.0, float(min_weight_floor))
+    if floor * K >= 1.0 - 1e-9:
+        return np.full(K, 1.0 / K, dtype=float), True
 
     def _neg_obj_and_grad(w: np.ndarray) -> tuple[float, np.ndarray]:
-        w_safe = np.clip(w, 0.0, 1.0)
+        w_safe = np.clip(w, floor, 1.0)
         mix = P @ w_safe  # (N,)
         mix_safe = np.maximum(mix, 1e-300)
         val = -float(np.sum(np.log(mix_safe)))
@@ -139,7 +105,7 @@ def bayesian_stacking_weights(
 
     w0 = np.full(K, 1.0 / K, dtype=float)
     init_obj = _neg_obj_and_grad(w0)[0]
-    bounds = [(0.0, 1.0)] * K
+    bounds = [(floor, 1.0 - floor * (K - 1))] * K
     constraints = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(K)}]
     res = optimize.minimize(
         lambda w: _neg_obj_and_grad(w)[0],
@@ -150,9 +116,127 @@ def bayesian_stacking_weights(
         constraints=constraints,
         options={"ftol": 1e-10, "maxiter": 500},
     )
-    w_opt = np.clip(res.x, 0.0, 1.0)
+    w_opt = np.clip(res.x, floor, 1.0)
     w_sum = float(np.sum(w_opt))
-    w_opt = (w_opt / w_sum) if (w_sum > 0 and _neg_obj_and_grad(w_opt / w_sum)[0] <= init_obj + 1e-9) else w0
+    if w_sum > 0:
+        w_cand = w_opt / w_sum
+        if floor > 0.0:
+            # Project onto simplex with exact lower bound `floor`
+            rem = 1.0 - floor * K
+            excess = np.maximum(w_cand - floor, 0.0)
+            esum = float(np.sum(excess))
+            w_cand = floor + (rem * excess / esum if esum > 0 else np.full(K, rem / K))
+        if _neg_obj_and_grad(w_cand)[0] <= init_obj + 1e-9:
+            return w_cand, bool(res.success)
+    return w0, bool(res.success)
+
+
+def bayesian_stacking_weights(
+    log_pred_matrix: np.ndarray,
+    *,
+    model_names: Sequence[str] | None = None,
+    dirichlet_reg: float = 0.0,
+    fold_ess: np.ndarray | Sequence[Any] | None = None,
+    min_fold_ess: float = 50.0,
+    min_weight_floor: float = 0.0,
+    benchmark_pass_rates: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Compute Yao-Vehtari-Simpson-Gelman (2018) Bayesian stacking weights over the K-simplex.
+
+    Parameters
+    ----------
+    log_pred_matrix : ndarray of shape (N, K)
+        Out-of-sample (strictly pre-holdout rolling-origin / CV!) predictive log-densities
+        `log p(y_i | y_{-i}, M_k)` for N validation points across K competing hypotheses.
+    model_names : optional sequence of str, length K
+    dirichlet_reg : float >= 0
+        Optional weak symmetric Dirichlet log-prior regularization (`alpha = 1 + dirichlet_reg`)
+        for numerical smoothing when N is small (0.0 = exact unregularized stacking).
+    fold_ess : optional ndarray of shape (N,) or (N, K)
+        Posterior ESS of the rolling-origin fold producing each row/model. Rows where any
+        model has `ESS < min_fold_ess` are excluded from unregularized stacking so degenerate
+        folds (e.g., ESS=2) cannot collapse stacking weights to 1.0/0.0 on noise.
+    min_fold_ess : float
+        Minimum rolling-origin fold ESS required to trust a fold row (default 50.0).
+    min_weight_floor : float
+        Optional lower bound per mechanistically admissible hypothesis (`0 <= floor < 1/K`).
+    benchmark_pass_rates : optional mapping `{model_name: pass_fraction}`
+        External mechanistic trial/benchmark replay pass rates (`0..1`). Used to flag when
+        small-N stacking collapses weight away from a more mechanistically plausible model.
+    """
+    L_full = np.asarray(log_pred_matrix, dtype=float)
+    if L_full.ndim != 2 or L_full.shape[0] < 1 or L_full.shape[1] < 1:
+        raise ValueError(f"log_pred_matrix must be 2D (N, K) with N>=1, K>=1, got {L_full.shape}")
+    if np.any(np.isnan(L_full)) or np.any(np.isposinf(L_full)):
+        raise ValueError("log_pred_matrix must not contain NaN or +inf")
+    if np.any(np.all(np.isneginf(L_full), axis=1)):
+        raise ValueError("log_pred_matrix has row(s) where every model has -inf predictive density")
+    N_total, K = L_full.shape
+    names = [str(m) for m in model_names] if model_names is not None else [f"H{k + 1}" for k in range(K)]
+    if len(names) != K or len(set(names)) != K:
+        raise ValueError("model_names must be unique and match K")
+    if min_weight_floor < 0.0 or (K > 1 and min_weight_floor >= 1.0 / K):
+        raise ValueError(f"min_weight_floor must be in [0, 1/K), got {min_weight_floor!r} for K={K}")
+
+    if K == 1:
+        return {
+            "weights": {names[0]: 1.0},
+            "weight_vector": [1.0],
+            "stacked_lpd": float(np.sum(L_full[:, 0])),
+            "member_lpd": {names[0]: float(np.sum(L_full[:, 0]))},
+            "effective_n_models": 1.0,
+            "converged": True,
+            "n_rows_total": N_total,
+            "n_rows_used": N_total,
+            "n_degenerate_rows_excluded": 0,
+            "stacking_reliability": "ok",
+        }
+
+    # Optional rolling-origin fold ESS quality filter: prevent degenerate (e.g. ESS=2) folds
+    # from forcing a 1.0/0.0 collapse onto one model on pure Monte Carlo noise!
+    valid_mask = np.ones(N_total, dtype=bool)
+    min_ess_obs: float | None = None
+    if fold_ess is not None:
+        fe = np.asarray(fold_ess, dtype=float)
+        if fe.ndim == 1 and fe.shape[0] == N_total:
+            row_min_ess = fe
+        elif fe.ndim == 2 and fe.shape == (N_total, K):
+            row_min_ess = np.min(fe, axis=1)
+        else:
+            raise ValueError(f"fold_ess must have shape ({N_total},) or ({N_total}, {K}), got {fe.shape}")
+        if np.any(np.isfinite(row_min_ess)):
+            min_ess_obs = float(np.nanmin(row_min_ess))
+        valid_mask = np.isfinite(row_min_ess) & (row_min_ess >= float(min_fold_ess))
+
+    n_valid = int(np.sum(valid_mask))
+    n_excl = int(N_total - n_valid)
+    eff_reg = float(dirichlet_reg)
+    reliability = "ok"
+
+    if n_valid == 0:
+        # Every rolling-origin fold was degenerate -> never trust 1.0/0.0 fold collapse;
+        # fall back to benchmark-plausibility weights (if provided) or uniform weights!
+        reliability = "degraded_low_fold_ess"
+        L = L_full
+        row_max = np.max(L, axis=1, keepdims=True)
+        diff = L - row_max
+        P = np.where(np.isneginf(L), 0.0, np.exp(np.clip(diff, -700.0, 0.0)))
+        if benchmark_pass_rates and any(float(benchmark_pass_rates.get(nm, 0.0)) > 0 for nm in names):
+            raw_b = np.array([max(0.05, float(benchmark_pass_rates.get(nm, 0.0))) for nm in names], dtype=float)
+            w_opt = raw_b / float(np.sum(raw_b))
+        else:
+            w_opt = np.full(K, 1.0 / K, dtype=float)
+        converged = True
+    else:
+        L = L_full[valid_mask]
+        if n_excl > 0 and (n_valid < 2 or (n_valid / N_total) < 0.5):
+            # Majority of rolling-origin folds failed ESS -> apply stabilizing Dirichlet prior
+            reliability = "degraded_low_fold_ess"
+            eff_reg = max(eff_reg, 1.0)
+        row_max = np.max(L, axis=1, keepdims=True)
+        diff = L - row_max
+        P = np.where(np.isneginf(L), 0.0, np.exp(np.clip(diff, -700.0, 0.0)))  # (N_used, K)
+        w_opt, converged = _solve_stacking_simplex(P, dirichlet_reg=eff_reg, min_weight_floor=min_weight_floor)
 
     # Exact stacked log predictive density on original scale
     mix_opt = P @ w_opt
@@ -168,15 +252,47 @@ def bayesian_stacking_weights(
     else:
         pbma = np.full(K, 1.0 / K, dtype=float)
 
-    return {
+    # Regularized sensitivity weights & mechanistic-collapse warning when one model absorbs >=95% weight
+    w_reg, _ = _solve_stacking_simplex(P, dirichlet_reg=max(eff_reg, 1.0), min_weight_floor=max(min_weight_floor, 0.05 if K <= 4 else 0.0))
+    collapse_warning: str | None = None
+    if eff_k <= 1.05 and n_valid > 0:
+        dom_idx = int(np.argmax(w_opt))
+        dom_name = names[dom_idx]
+        if benchmark_pass_rates and dom_name in benchmark_pass_rates:
+            dom_bp = float(benchmark_pass_rates[dom_name])
+            better = [
+                nm for k, nm in enumerate(names)
+                if k != dom_idx and w_opt[k] < 0.05 and float(benchmark_pass_rates.get(nm, -1.0)) > dom_bp + 1e-9
+            ]
+            if better:
+                collapse_warning = (
+                    f"stacking assigned {w_opt[dom_idx]:.2f} weight to '{dom_name}' (benchmark_pass={dom_bp:.2f}) "
+                    f"and <0.05 to mechanistically stronger model(s) {better}; report regularized_weights and per-hypothesis decisions"
+                )
+                if reliability == "ok":
+                    reliability = "small_n_collapsed"
+        elif L.shape[0] <= 16 and reliability == "ok":
+            reliability = "small_n_collapsed"
+
+    out: dict[str, Any] = {
         "weights": {names[k]: round(float(w_opt[k]), 4) for k in range(K)},
         "weight_vector": [float(x) for x in w_opt],
+        "regularized_weights": {names[k]: round(float(w_reg[k]), 4) for k in range(K)},
         "pseudo_bma_weights": {names[k]: round(float(pbma[k]), 4) for k in range(K)},
         "stacked_lpd": round(stacked_lpd, 4),
         "member_lpd": {names[k]: round(float(col_sums[k]), 4) for k in range(K)},
         "effective_n_models": round(eff_k, 3),
-        "converged": bool(res.success),
+        "converged": bool(converged),
+        "n_rows_total": N_total,
+        "n_rows_used": int(L.shape[0]) if n_valid > 0 else 0,
+        "n_degenerate_rows_excluded": n_excl,
+        "stacking_reliability": reliability,
     }
+    if min_ess_obs is not None:
+        out["min_fold_ess_observed"] = round(min_ess_obs, 2)
+    if collapse_warning:
+        out["stacking_collapse_warning"] = collapse_warning
+    return out
 
 
 def structural_variance_decomposition(

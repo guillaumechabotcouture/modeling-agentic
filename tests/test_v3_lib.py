@@ -220,6 +220,34 @@ def test_plots_renders_clean_png() -> None:
         assert out.is_file() and out.stat().st_size > 5000
 
 
+def test_amis_imis_max_wall_s_and_html_table_extractor() -> None:
+    """v3.2 regression: amis_imis honors max_wall_s cleanly & parse_html_tables extracts colspan grids."""
+    priors = [calib.PriorSpec("mu", "uniform", -5.0, 5.0)]
+
+    def ll(th: dict[str, np.ndarray]) -> np.ndarray:
+        return -0.5 * ((th["mu"] - 1.5) / 0.4) ** 2
+
+    res = calib.amis_imis(ll, priors, n_init=800, n_steps=50, n_batch=200, ess_target=999999.0, max_wall_s=0.0, seed=7)
+    assert res["stopped_reason"] == "max_wall_s", res["stopped_reason"]
+    assert res["n_total_evals"] == 800 and res["ess"] > 20.0 and len(res["posterior_draws"]["mu"]) == 500
+
+    sample_html = """<!doctype html><html><head><title>Annual Surveillance Bulletin 2025</title>
+    <style>body{color:#000}</style><script>var x=1;</script></head><body>
+    <h1>Summary</h1><p>Key surveillance counts updated.</p>
+    <table><caption>Table 1. Regional counts by period</caption>
+    <thead><tr><th>Region</th><th colspan="2">2024–2025</th></tr>
+    <tr><th>Region</th><th>2024</th><th>2025</th></tr></thead>
+    <tbody><tr><td>North</td><td>18</td><td>9</td></tr><tr><td>South</td><td>44</td><td>21</td></tr></tbody>
+    </table></body></html>"""
+    title, tables, body = acquire.parse_html_tables(sample_html)
+    assert title == "Annual Surveillance Bulletin 2025"
+    assert "var x=1" not in body and "Key surveillance counts" in body
+    assert len(tables) == 1
+    assert tables[0]["caption"] == "Table 1. Regional counts by period"
+    assert tables[0]["headers"] == ["Region", "2024–2025 / 2024", "2024–2025 / 2025"]
+    assert tables[0]["rows"] == [["North", "18", "9"], ["South", "44", "21"]]
+
+
 def test_zero_domain_literals_in_v3_lib() -> None:
     """Guardrail: v3/lib/ must contain zero disease, pathogen, country, or product literals."""
     forbidden = re.compile(
@@ -241,6 +269,7 @@ def run_self_tests() -> None:
         test_score_holdout_and_ratio_persistence,
         test_cea_frontier_psa_budget_and_prices,
         test_acquire_jats_blinding_manifest_and_bib,
+        test_amis_imis_max_wall_s_and_html_table_extractor,
         test_plots_renders_clean_png,
         test_zero_domain_literals_in_v3_lib,
     ]

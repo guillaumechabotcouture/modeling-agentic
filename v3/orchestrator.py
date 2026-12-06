@@ -540,16 +540,26 @@ class V3Orchestrator:
             timeout_s=3600 if is_deep else 2400,
         )
         cal_rep = self._run_verify(stage="cal")
+        prev_cal_timed_out = False
         for cal_i in range(1, 3):
             if cal_rep.get("ok"):
                 break
-            self._call_builder(
+            cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
+            if prev_cal_timed_out:
+                cal_fix_prompt = (
+                    "IMPORTANT RUNTIME GUARD: Your previous Stage-2a calibration repair TIMED OUT before finishing. "
+                    "Immediately profile 1 likelihood batch and bound `amis_imis(..., max_wall_s=...)` (plus lighter "
+                    "rolling-origin fold budgets) so the ENTIRE calibration script completes in <= 5 minutes before exiting!\n\n"
+                    + cal_fix_prompt
+                )
+            cal_res = self._call_builder(
                 f"stage2a_cal_repair_{cal_i}",
-                STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2)),
+                cal_fix_prompt,
                 resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
-                timeout_s=1200,
+                timeout_s=1800 if is_deep else 1200,
             )
+            prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
 
         # Stage 2a.5 (P1 Fix #5): Parallel Dual Pre-Policy Gate (Visual-Cal + Mechanistic/Benchmark)
@@ -608,18 +618,25 @@ class V3Orchestrator:
             )
         )
         if need_pre_repair:
+            pre_prompt = STAGE2A_REPAIR_PROMPT.format(
+                verify_json=json.dumps({
+                    "visual_summary": cal_vis_obj.get("summary"),
+                    "mechanistic_summary": cal_mech_obj.get("summary"),
+                    "critical_issues": pre_policy_high[:4],
+                }, indent=2)
+            )
+            if prev_cal_timed_out:
+                pre_prompt = (
+                    "IMPORTANT RUNTIME GUARD: An earlier calibration repair timed out. "
+                    "Keep `calibrate.py` runtime <= 5 minutes using `amis_imis(..., max_wall_s=...)`.\n\n"
+                    + pre_prompt
+                )
             self._call_builder(
                 "stage2a5_pre_policy_repair",
-                STAGE2A_REPAIR_PROMPT.format(
-                    verify_json=json.dumps({
-                        "visual_summary": cal_vis_obj.get("summary"),
-                        "mechanistic_summary": cal_mech_obj.get("summary"),
-                        "critical_issues": pre_policy_high[:4],
-                    }, indent=2)
-                ),
+                pre_prompt,
                 resume=True,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
-                timeout_s=1500,
+                timeout_s=1800 if is_deep else 1500,
             )
             cal_rep = self._run_verify(stage="cal")
 
