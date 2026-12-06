@@ -235,7 +235,12 @@ def call_provider(
                 return {"verdict": "ERROR", "summary": "codex CLI not found in PATH", "critical_issues": []}
             with tempfile.TemporaryDirectory(prefix="ma_codex_critic_") as td:
                 out_f = Path(td) / "last.txt"
-                cmd = ["codex", "exec", "--sandbox", "read-only", "-m", mdl, "-o", str(out_f)]
+                cmd = [
+                    "codex", "exec", "--sandbox", "read-only",
+                    "-c", 'approval_policy="never"',
+                    "--skip-git-repo-check",
+                    "-m", mdl, "-o", str(out_f),
+                ]
                 for img in images[:4]:
                     cmd += ["--image", str(img)]
                 cmd.append("-")

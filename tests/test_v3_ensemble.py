@@ -525,6 +525,95 @@ def test_rolling_origin_collapse_and_credibility_figure_discovery() -> None:
         assert "fig4_ce_frontier.png" not in cal_pngs, cal_pngs
 
 
+def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
+    """v3.2.2 regression: Codex approval_policy=never, Claude Bash timeout env, rolling_fold* splits, lag-1 autocorr, & LOP."""
+    from v3.adapters import claude_cli, codex_cli
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        seen_cmd: list[str] = []
+        seen_env: dict[str, str] = {}
+
+        def fake_codex_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+            seen_cmd[:] = list(cmd)
+            return 0, ['Rejected("approval request failed")', '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'], False
+
+        r_cx = codex_cli.run_codex(
+            "audit", model="gpt-5.4", cwd=tmp, codex_home=tmp / "cx", log_path=tmp / "cx.log",
+            read_only=True, popen_fn=fake_codex_popen,
+        )
+        assert "--sandbox" in seen_cmd and "read-only" in seen_cmd
+        assert "-c" in seen_cmd and 'approval_policy="never"' in seen_cmd, seen_cmd
+        assert r_cx["tool_rejections"] == 1, r_cx
+
+        def fake_claude_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+            seen_env.update(env)
+            return 0, ['{"type":"result","result":"done","num_turns":1,"total_cost_usd":0.1}'], False
+
+        claude_cli.run_claude(
+            "work", model="claude-sonnet-4-6", cwd=tmp, cfg_dir=tmp / "cl_cfg", log_path=tmp / "cl.log",
+            popen_fn=fake_claude_popen,
+        )
+        assert seen_env.get("BASH_DEFAULT_TIMEOUT_MS") == "240000"
+        assert seen_env.get("BASH_MAX_TIMEOUT_MS") == "600000"
+
+        # Rolling-fold split naming (rolling_fold1/rolling_fold2) + high training residual autocorr warning
+        app = tmp / "app"
+        out = app / "output"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "calibration.json").write_text(
+            json.dumps({
+                "ess": 600.0, "rhat_max": 1.01,
+                "identifiability": {"n_free_params": 2, "n_train_obs": 6, "obs_per_param": 3.0, "parameters": {}},
+            }),
+            encoding="utf-8",
+        )
+        cal_rows = [
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high",
+            "2016,ALL,cases,train,100,60,45,80",
+            "2017,ALL,cases,train,120,65,50,85",
+            "2018,ALL,cases,train,140,70,55,90",
+            "2019,ALL,cases,train,160,75,60,95",
+            "2020,ALL,cases,train,180,80,65,100",
+            "2021,ALL,cases,train,200,85,70,105",
+            "2022,ALL,cases,holdout,210,195,160,235",
+            "2019,ALL,cases,rolling_fold1,160,2,0,10",
+            "2020,ALL,cases,rolling_fold1,180,3,0,12",
+            "2021,ALL,cases,rolling_fold2,200,4,0,14",
+            "2022,ALL,cases,rolling_fold2,210,5,0,16",
+        ]
+        (out / "calibration_fit.csv").write_text("\n".join(cal_rows) + "\n", encoding="utf-8")
+        hard_v: list[str] = []
+        warn_v: list[str] = []
+        met_v: dict[str, Any] = {}
+        verifier.check_calibration_and_holdout(app, hard_v, warn_v, met_v)
+        assert met_v.get("rolling_origin_zero_collapse_frac") == 1.0, met_v
+        assert any("rolling-origin forecast collapse" in h for h in hard_v), hard_v
+        assert met_v.get("train_max_abs_lag1_autocorr", 0.0) >= 0.80, met_v
+        assert any("autocorrelation" in w for w in warn_v), warn_v
+
+    # Equal-weight LOP concordance in combine_ensemble_psa: skewed 0.90/0.10 stacked weights diverge from 50/50 LOP!
+    D = 200
+    c_h1 = np.column_stack([np.zeros(D), np.full(D, 100.0), np.full(D, 100.0)])
+    e_h1 = np.column_stack([np.zeros(D), np.full(D, 3.0), np.full(D, 2.0)])  # H1 prefers S1 (+1000)
+    c_h2 = np.column_stack([np.zeros(D), np.full(D, 100.0), np.full(D, 100.0)])
+    e_h2 = np.column_stack([np.zeros(D), np.full(D, 0.5), np.full(D, 4.0)])  # H2 strongly prefers S2 (+3500)
+    comb_div = ensemble.combine_ensemble_psa(
+        ["SOC", "S1", "S2"], {"H1": c_h1, "H2": c_h2}, {"H1": e_h1, "H2": e_h2},
+        {"H1": 0.90, "H2": 0.10}, wtp_grid=[1000.0], headline_wtp=1000.0,
+    )
+    assert comb_div["ensemble_optimal_strategy"] == "S1", comb_div
+    assert comb_div["equal_weight_lop_optimal_strategy"] == "S2", comb_div
+    assert comb_div["lop_agrees_with_stacked"] is False
+    assert comb_div["lop_regret_of_stacked_opt"] > 1000.0
+
+    comb_same = ensemble.combine_ensemble_psa(
+        ["SOC", "S1", "S2"], {"H1": c_h1, "H2": c_h2}, {"H1": e_h1, "H2": e_h2},
+        {"H1": 0.50, "H2": 0.50}, wtp_grid=[1000.0], headline_wtp=1000.0,
+    )
+    assert comb_same["lop_agrees_with_stacked"] is True and comb_same["lop_regret_of_stacked_opt"] == 0.0
+
+
 def test_zero_domain_literals_in_ensemble() -> None:
     forbidden = re.compile(
         r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|polio|wpv1|cvdpv2|bopv|fipv|"
@@ -549,6 +638,7 @@ def run_self_tests() -> None:
         test_verifier_multi_hypothesis_parity_and_subvariant_arms,
         test_v32_verifier_gates_and_timeout_guard,
         test_rolling_origin_collapse_and_credibility_figure_discovery,
+        test_v322_fixes_codex_timeout_splits_autocorr_and_lop,
         test_zero_domain_literals_in_ensemble,
     ]
     for fn in tests:

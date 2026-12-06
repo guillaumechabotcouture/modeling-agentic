@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import requests
 
@@ -294,6 +294,7 @@ class EvidenceStore:
         data_dir: str | Path = "/app/data_collected",
         *,
         exclude_title_regex: str | None = None,
+        exclude_ids: Sequence[str] | None = None,
         blinding_note: str = "Excluded published modeling/cost-effectiveness studies per commission blinding rules.",
     ) -> None:
         self.data_dir = Path(data_dir)
@@ -301,6 +302,7 @@ class EvidenceStore:
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
+        self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())
         self._files: dict[str, dict[str, Any]] = {}
         if self.manifest_path.is_file():
             try:
@@ -312,10 +314,18 @@ class EvidenceStore:
                 pass
 
     def _is_blocked(self, *parts: Any) -> bool:
-        if self._exclude_re is None:
+        if self._exclude_re is None and not self._exclude_ids:
             return False
         joined = " ".join(str(p or "") for p in parts if p)
-        return bool(joined and self._exclude_re.search(joined))
+        if not joined:
+            return False
+        if self._exclude_re is not None and self._exclude_re.search(joined):
+            return True
+        if self._exclude_ids:
+            low = joined.lower()
+            if any(eid in low for eid in self._exclude_ids):
+                return True
+        return False
 
     def _confine_path(self, filename: str) -> Path:
         if not filename or filename.strip() != filename:
@@ -516,7 +526,13 @@ class EvidenceStore:
             title = _clean_text(item.get("title"))
             authors = _clean_text(item.get("authorString"))
             abstract = _clean_text(item.get("abstractText"))
-            if self._is_blocked(title, authors, item.get("pmid"), item.get("pmcid"), item.get("doi")):
+            journal = _clean_text(
+                (item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle")
+            )
+            if self._is_blocked(
+                title, authors, journal, abstract, item.get("pubYear"),
+                item.get("pmid"), item.get("pmcid"), item.get("doi"),
+            ):
                 continue
             cleaned.append({
                 "pmid": str(item.get("pmid") or ""),
@@ -525,9 +541,7 @@ class EvidenceStore:
                 "title": title,
                 "authors": authors,
                 "year": item.get("pubYear"),
-                "journal": _clean_text(
-                    (item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle")
-                ),
+                "journal": journal,
                 "is_open_access": str(item.get("isOpenAccess") or "") == "Y",
                 "has_fulltext": bool(item.get("pmcid")),
                 "abstract": abstract,

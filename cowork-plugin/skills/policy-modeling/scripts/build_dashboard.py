@@ -366,11 +366,47 @@ def _compute_credibility_assessment(
 
     tr_r = _primary([r for r in cal_rows if r["split"] in ("train", "fit", "calibration", "in_sample")])
     ho_r = _primary([r for r in cal_rows if r["split"] in ("holdout", "test", "validation", "oos")])
-    ro_r = _primary([r for r in cal_rows if r["split"] in ("rolling_origin", "rolling", "cv", "backtest")])
+    ro_r = _primary([
+        r for r in cal_rows
+        if r["split"] in ("rolling_origin", "rolling", "cv", "backtest")
+        or str(r["split"]).startswith(("rolling_", "ro_", "backtest_", "cv_"))
+    ])
 
     tr_wape = _wape(tr_r)
     ho_wape = _wape(ho_r)
     ro_wape = _wape(ro_r)
+
+    def _wis_rows(rows: list[dict[str, Any]], log_scale: bool = False) -> float | None:
+        scores: list[float] = []
+        alpha = 0.05
+        for r in rows:
+            o, m, lo, hi = r.get("observed"), r.get("modeled"), r.get("ci_low"), r.get("ci_high")
+            if o is None or m is None or lo is None or hi is None:
+                continue
+            if log_scale:
+                if o < 0 or m < 0 or lo < 0 or hi < 0:
+                    continue
+                o_t, m_t = math.log1p(o), math.log1p(m)
+                lo_t, hi_t = math.log1p(min(lo, hi)), math.log1p(max(lo, hi))
+            else:
+                o_t, m_t = float(o), float(m)
+                lo_t, hi_t = float(min(lo, hi)), float(max(lo, hi))
+            is_a = (hi_t - lo_t) + (2.0 / alpha) * max(0.0, lo_t - o_t) + (2.0 / alpha) * max(0.0, o_t - hi_t)
+            scores.append((0.5 * abs(o_t - m_t) + (alpha / 2.0) * is_a) / 1.5)
+        return (sum(scores) / len(scores)) if scores else None
+
+    hv = (cal_doc.get("holdout_validation") or {}) if isinstance(cal_doc, dict) else {}
+    ho_wis = _safe_float(hv.get("wis")) if isinstance(hv, dict) else None
+    if ho_wis is None:
+        ho_wis = _wis_rows(ho_r, log_scale=False)
+    ho_log_wis = _safe_float(hv.get("log_wis")) if isinstance(hv, dict) else None
+    if ho_log_wis is None:
+        ho_log_wis = _wis_rows(ho_r, log_scale=True)
+    lag1_ac = _safe_float(hv.get("lag1_resid_autocorr")) if isinstance(hv, dict) else None
+    if lag1_ac is None and isinstance(vrep, dict):
+        lag1_ac = _safe_float((vrep.get("metrics") or {}).get("train_max_abs_lag1_autocorr"))
+
+    pre_cal = (cal_doc.get("pre_calibration") or {}) if isinstance(cal_doc, dict) else {}
 
     ho_cov_tot = sum(1 for r in ho_r if r["observed"] is not None and r["ci_low"] is not None and r["ci_high"] is not None)
     ho_cov_in = sum(
@@ -422,6 +458,15 @@ def _compute_credibility_assessment(
         )
     if len(weights) >= 2 and eff_n is not None and eff_n <= 1.05:
         cautions.append(f"Bayesian stacking collapsed onto a single hypothesis (effective N = {eff_n:.2f}); inspect both H1 and H2 via the structural weight slider.")
+    if isinstance(pre_cal, dict):
+        ppc = pre_cal.get("prior_predictive") or pre_cal.get("prior_predictive_check")
+        src = pre_cal.get("synthetic_recovery") or pre_cal.get("synthetic_recovery_check")
+        if isinstance(ppc, dict) and (ppc.get("ok") is False or ppc.get("status") == "prior_mismatch"):
+            cautions.append("Pre-calibration prior predictive check flagged poor empirical envelope coverage — inspect priors in Step 2.")
+        if isinstance(src, dict) and (src.get("ok") is False or src.get("recovery_ok") is False):
+            cautions.append("Pre-calibration synthetic parameter recovery flagged bias/poor shrinkage — verify likelihood implementation.")
+    if lag1_ac is not None and abs(lag1_ac) >= 0.80 and (tr_wape is not None and tr_wape > 0.25):
+        cautions.append(f"High training residual autocorrelation (|lag-1 r| = {abs(lag1_ac):.2f}) with elevated train error — suggests structural misspecification.")
     if isinstance(vrep, dict) and vrep.get("ok"):
         supports.append("Clean-room offline reproduction, scenario invariants, and numeric traceability passed deterministic verification.")
     elif isinstance(vrep, dict) and (vrep.get("hard_failures") or []):
@@ -450,6 +495,9 @@ def _compute_credibility_assessment(
         "headline": headline,
         "train_wape": round(tr_wape, 4) if tr_wape is not None else None,
         "holdout_wape": round(ho_wape, 4) if ho_wape is not None else None,
+        "holdout_wis": round(ho_wis, 4) if ho_wis is not None else None,
+        "holdout_log_wis": round(ho_log_wis, 4) if ho_log_wis is not None else None,
+        "lag1_resid_autocorr": round(lag1_ac, 3) if lag1_ac is not None else None,
         "rolling_origin_wape": round(ro_wape, 4) if ro_wape is not None else None,
         "rolling_origin_zero_collapse_frac": round(ro_zero_col, 3) if ro_zero_col is not None else None,
         "holdout_ci_coverage": f"{ho_cov_in}/{ho_cov_tot}" if ho_cov_tot else None,
@@ -538,6 +586,7 @@ def collect_workspace_payload(ws: Path) -> dict[str, Any]:
         "calibration_meta": {
             "method": cal_doc.get("method") if isinstance(cal_doc, dict) else None,
             "hypotheses": cal_doc.get("hypotheses") if isinstance(cal_doc, dict) else None,
+            "pre_calibration": cal_doc.get("pre_calibration") if isinstance(cal_doc, dict) else None,
             "holdout_validation": cal_doc.get("holdout_validation") if isinstance(cal_doc, dict) else None,
             "ensemble_stacking": cal_doc.get("ensemble_stacking") if isinstance(cal_doc, dict) else None,
             "identifiability": ident_norm,
@@ -958,6 +1007,7 @@ const primaryCalMetrics = allCalMetrics.filter(m => {
 const trainSplits = new Set(["train", "fit", "calibration", "in_sample"]);
 const holdSplits = new Set(["holdout", "test", "validation", "oos"]);
 const rollSplits = new Set(["rolling_origin", "rolling", "cv", "backtest"]);
+const isRollSplit = s => rollSplits.has(s) || /^(rolling_|ro_|backtest_|cv_)/i.test(String(s || ""));
 
 const ds = D.data_summary || {};
 const dataKpis = [
@@ -1058,6 +1108,29 @@ function renderArchitecture() {
         return `<div class="kpi"><div class="kpi-lbl">${esc(k.toUpperCase())}</div><div class="kpi-sub">${esc(txt)}</div></div>`;
       }).join("") + `</div></div>`;
   }
+  const preCal = (D.calibration_meta && D.calibration_meta.pre_calibration) || null;
+  if (preCal && typeof preCal === "object") {
+    const ppc = preCal.prior_predictive || preCal.prior_predictive_check || null;
+    const src = preCal.synthetic_recovery || preCal.synthetic_recovery_check || null;
+    const pills = [];
+    if (ppc && typeof ppc === "object") {
+      const cov = ppc.coverage_frac ?? ppc.coverage_95 ?? ppc.coverage_rate ?? null;
+      const ok = ppc.ok !== false && ppc.status !== "prior_mismatch";
+      pills.push(`<span class="pill ${ok?'ok':'warn'}">Prior Predictive: ${ok?'PASS':'CHECK'}${cov!==null?' ('+(Number(cov)*100).toFixed(0)+'% cov)':''}</span>`);
+    }
+    if (src && typeof src === "object") {
+      const ok = src.ok !== false && src.recovery_ok !== false;
+      let sh = src.mean_shrinkage ?? null;
+      if (sh === null && src.parameters && typeof src.parameters === "object") {
+        const vals = Object.values(src.parameters).map(x => Number(x && x.mean_shrinkage)).filter(v => isFinite(v));
+        if (vals.length) sh = vals.reduce((a,b) => a + b, 0) / vals.length;
+      }
+      pills.push(`<span class="pill ${ok?'ok':'warn'}">Synthetic Recovery: ${ok?'PASS':'CHECK'}${sh!==null?' (shrinkage '+(Number(sh)*100).toFixed(0)+'%)':''}</span>`);
+    }
+    if (pills.length) {
+      h += `<div style="margin-top:12px;"><div class="kpi-lbl">Pre-Calibration Sanity Gate</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:5px;">` + pills.join("") + `</div></div>`;
+    }
+  }
   $("#arch-box").innerHTML = h || `<div class="muted">Model architecture summary will appear once <code>model_spec.yaml</code> is generated.</div>`;
 }
 renderArchitecture();
@@ -1148,8 +1221,10 @@ function renderCredibilityBox() {
   const kpiStr = [
     c.train_wape !== null ? `Train WAPE: <b>${(c.train_wape*100).toFixed(1)}%</b>` : null,
     c.holdout_wape !== null ? `Holdout WAPE: <b>${(c.holdout_wape*100).toFixed(1)}%</b>` : null,
+    c.holdout_wis !== null && c.holdout_wis !== undefined ? `Holdout WIS: <b>${fmt(c.holdout_wis, 2)}</b>${c.holdout_log_wis!=null?' (log '+fmt(c.holdout_log_wis,2)+')':''}` : null,
     c.rolling_origin_wape !== null ? `Rolling-Origin WAPE: <b>${(c.rolling_origin_wape*100).toFixed(1)}%</b>` : null,
     c.holdout_ci_coverage ? `Holdout 95% PI Cov: <b>${esc(c.holdout_ci_coverage)}</b>` : null,
+    c.lag1_resid_autocorr !== null && c.lag1_resid_autocorr !== undefined ? `Lag-1 Resid r: <b>${fmt(c.lag1_resid_autocorr, 2)}</b>` : null,
     c.benchmark_pass ? `Benchmarks: <b>${esc(c.benchmark_pass)}</b>` : null,
   ].filter(Boolean).join(" &middot; ");
   box.innerHTML = `
@@ -1170,12 +1245,12 @@ function renderCalSmallMultiples() {
   const view = $("#cal-view").value;
   const isLog = $("#cal-scale").value === "log";
   const showOverlay = $("#cal-overlay").value === "all";
-  const splitSet = view === "rolling" ? rollSplits : new Set([...trainSplits, ...holdSplits]);
-  let baseRows = calRows.filter(r => r.metric === m && splitSet.has(r.split));
+  const matchSplit = s => view === "rolling" ? isRollSplit(s) : (trainSplits.has(s) || holdSplits.has(s));
+  let baseRows = calRows.filter(r => r.metric === m && matchSplit(r.split));
   let isFoldGrouped = false;
   if (view === "rolling" && !baseRows.length) {
     // Match rolling-origin fold metrics like `<base>_ro_fit2015_2018` (excluding companion _h1/_h2 streams)
-    baseRows = calRows.filter(r => rollSplits.has(r.split) && r.metric.startsWith(m + "_ro") && !/_h\d+_ro/i.test(r.metric));
+    baseRows = calRows.filter(r => isRollSplit(r.split) && r.metric.startsWith(m + "_ro") && !/_h\d+_ro/i.test(r.metric));
     isFoldGrouped = baseRows.length > 0;
   }
   if (!baseRows.length) {
@@ -1205,8 +1280,8 @@ function renderCalSmallMultiples() {
     cardRowsList.push(pts);
     const h1Met = findHypMetric(curM, "h1");
     const h2Met = findHypMetric(curM, "h2");
-    const h1Map = new Map((showOverlay && h1Met ? calRows.filter(r => r.metric === h1Met && r.stratum === st && splitSet.has(r.split)) : []).map(r => [r.period + "|" + r.split, r]));
-    const h2Map = new Map((showOverlay && h2Met ? calRows.filter(r => r.metric === h2Met && r.stratum === st && splitSet.has(r.split)) : []).map(r => [r.period + "|" + r.split, r]));
+    const h1Map = new Map((showOverlay && h1Met ? calRows.filter(r => r.metric === h1Met && r.stratum === st && matchSplit(r.split)) : []).map(r => [r.period + "|" + r.split, r]));
+    const h2Map = new Map((showOverlay && h2Met ? calRows.filter(r => r.metric === h2Met && r.stratum === st && matchSplit(r.split)) : []).map(r => [r.period + "|" + r.split, r]));
     const cardTitle = isFoldGrouped ? `${st} · ${humanize(curM.slice(m.length + 1))}` : st;
     const tr = pts.filter(p => trainSplits.has(p.split)), ho = pts.filter(p => holdSplits.has(p.split));
     const wTr = wapeOf(tr), wHo = wapeOf(view === "rolling" ? pts : ho);
@@ -1431,12 +1506,15 @@ function renderPolicy() {
   const feas = arms.filter(a => a.feasible).sort((a,b) => b.nmb - a.nmb);
   const best = feas[0] || arms[0];
   const se = D.structural_ensemble || {};
+  const lopHtml = se.lop_agrees_with_stacked !== undefined
+    ? ` <span class="pill ${se.lop_agrees_with_stacked?'ok':'warn'}">${se.lop_agrees_with_stacked ? 'Equal-Wt LOP Agrees' : ('LOP Diverges: ' + esc(humanize(se.equal_weight_lop_optimal_strategy || '')))}</span>`
+    : "";
   $("#pol-kpis").innerHTML = [
-    ["Optimal Feasible Strategy", best ? best.label : "None"],
-    ["Incremental NMB vs Baseline", best ? `$${fmt(best.nmb)}` : "—"],
-    ["Feasible Arms", `${feas.length} / ${arms.length}`],
-    ["Structural EVPI / Minimax", se.evpi_structure !== undefined ? `$${fmt(se.evpi_structure)} · ${humanize(se.minimax_regret_strategy||"")}` : (mode==="deep"?"See sensitivity.json":"Standard mode")],
-  ].map(([l,v]) => `<div class="kpi"><div class="kpi-lbl">${esc(l)}</div><div class="kpi-val" style="font-size:15.5px;">${esc(v)}</div></div>`).join("");
+    ["Optimal Feasible Strategy", esc(best ? best.label : "None") + lopHtml],
+    ["Incremental NMB vs Baseline", esc(best ? `$${fmt(best.nmb)}` : "—")],
+    ["Feasible Arms", esc(`${feas.length} / ${arms.length}`)],
+    ["Structural EVPI / Minimax", esc(se.evpi_structure !== undefined ? `$${fmt(se.evpi_structure)} · ${humanize(se.minimax_regret_strategy||"")}` : (mode==="deep"?"See sensitivity.json":"Standard mode"))],
+  ].map(([l,vHtml]) => `<div class="kpi"><div class="kpi-lbl">${esc(l)}</div><div class="kpi-val" style="font-size:15.5px;">${vHtml}</div></div>`).join("");
 
   const W = 500, H = 300, P = {l:62, r:20, t:20, b:42};
   const xs = arms.map(a => a.de), ys = arms.map(a => a.dc);

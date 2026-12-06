@@ -418,6 +418,18 @@ def combine_ensemble_psa(
     max_regret_per_strat = np.max(regret, axis=0)
     minimax_idx = int(np.argmin(max_regret_per_strat))
 
+    # Equal-weight Linear Opinion Pool (LOP) decision concordance (US Scenario Modeling Hub / VIMC standard)
+    all_member_keys = [k for k in member_costs if k in member_effects]
+    if all_member_keys:
+        lop_nmb = np.vstack([h_wtp * np.mean(np.asarray(member_effects[m], dtype=float), axis=0) - np.mean(np.asarray(member_costs[m], dtype=float), axis=0) for m in all_member_keys])
+        lop_mean_nmb = np.mean(lop_nmb, axis=0)
+        lop_opt_idx = int(np.argmax(lop_mean_nmb))
+        lop_opt_name = str(strategy_names[lop_opt_idx])
+        lop_regret_vs_stacked = max(0.0, float(lop_mean_nmb[lop_opt_idx] - lop_mean_nmb[ens_opt_idx]))
+    else:
+        lop_opt_name = ens_opt_name
+        lop_regret_vs_stacked = 0.0
+
     # Structural vs parametric variance decomposition on incremental NMB of ensemble-optimal strategy vs reference
     inc_nmb_by_m = {}
     for m in keys:
@@ -431,6 +443,9 @@ def combine_ensemble_psa(
         "weights": {keys[i]: round(float(w[i]), 4) for i in range(len(keys))},
         "headline_wtp": h_wtp,
         "ensemble_optimal_strategy": ens_opt_name,
+        "equal_weight_lop_optimal_strategy": lop_opt_name,
+        "lop_agrees_with_stacked": bool(lop_opt_name == ens_opt_name),
+        "lop_regret_of_stacked_opt": round(lop_regret_vs_stacked, 2),
         "per_hypothesis_optimal": opt_per_model,
         "unanimous_structural_concordance": unanimous_concordance,
         "minimax_regret_strategy": str(strategy_names[minimax_idx]),
