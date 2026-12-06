@@ -22,11 +22,22 @@ def _default_claude_desktop_cfg() -> Path:
     return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
 
 
+def _default_path() -> str:
+    parts = [
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    return os.pathsep.join(dict.fromkeys(p for p in parts if p))
+
+
 def _server_entry(python_bin: str, env_file: Path | None) -> dict[str, object]:
     args = [str(SERVER_PY)]
     if env_file is not None:
         args += ["--env-file", str(env_file.resolve())]
-    return {"command": python_bin, "args": args}
+    return {"command": python_bin, "args": args, "env": {"PATH": _default_path()}}
 
 
 def _install_json(cfg_path: Path, entry: dict[str, object], dry_run: bool) -> str:
@@ -48,10 +59,16 @@ def _install_json(cfg_path: Path, entry: dict[str, object], dry_run: bool) -> st
 def _install_codex_toml(cfg_path: Path, entry: dict[str, object], dry_run: bool) -> str:
     existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
     args_toml = ", ".join(json.dumps(a) for a in entry["args"])
+    env_dict = entry.get("env") or {}
+    env_line = ""
+    if isinstance(env_dict, dict) and env_dict:
+        pairs = ", ".join(f"{k} = {json.dumps(str(v))}" for k, v in env_dict.items())
+        env_line = f"env = {{ {pairs} }}\n"
     block = (
         "[mcp_servers.modeling-agentic]\n"
         f'command = {json.dumps(entry["command"])}\n'
         f"args = [{args_toml}]\n"
+        f"{env_line}"
     )
     pattern = re.compile(r"(?ms)^\[mcp_servers\.modeling-agentic\]\n.*?(?=^\[|\Z)")
     if pattern.search(existing):
