@@ -8,11 +8,17 @@ Interactive quantitative policy modeling exoskeleton for **Claude Desktop Cowork
 3. **Bundled `v3` Pure-Python Exoskeleton:** Direct access to `v3.lib.{acquire,calib,cea,ensemble,plots}`, clean-room `v3.verifier`, and IMRaD `.docx` `v3.publish` using only standard scientific Python (`numpy`, `scipy`, `pyyaml`, `matplotlib`).
 4. **Symmetric Cross-Family Multi-LLM Critique:** Pairs cleanly with the optional zero-dependency host `stdio` MCP server (`mcp_bridge/server.py`) so Claude Desktop can call **OpenAI (`codex` CLI / OpenAI API) + Google Gemini** for 3-way parallel specialist critique (and Codex can symmetrically call **Anthropic Claude + Gemini**), with graceful native subagent + pasteable review-packet fallback when offline.
 
-## 30-Second Install in Claude Desktop (Cowork)
-1. **Install the plugin:** Open **Claude Desktop → Customize → Plugins → Upload custom plugin** and select `modeling-agentic.plugin` (or drag-and-drop `modeling-agentic.plugin` into a Cowork chat and click **Install / Save plugin**).
+## 30-Second Install in Claude Desktop (Cowork / Code)
+1. **Install via local marketplace (works even on Enterprise/Team org accounts without an Upload Plugin button):**
+   ```bash
+   python3 scripts/build_cowork_plugin.py --out-dir ~/Documents/Claude/Plugins/modeling-agentic
+   claude plugin marketplace add ~/Documents/Claude/Plugins/modeling-agentic
+   claude plugin install modeling-agentic@modeling-agentic
+   ```
+   *(Or inside a Cowork/Code session run `/plugin marketplace add <path>` then `/plugin install modeling-agentic@modeling-agentic` and `/reload-plugins`. On personal plans with Upload enabled, you can alternatively upload `modeling-agentic.plugin` under **Customize → Plugins**, or upload `policy-modeling-skill.zip` under **Customize → Skills**.)*
 2. *(Optional — unlocks OpenAI/Gemini cross-family critique directly inside Cowork)* Register the local host MCP server once:
    ```bash
-   python3 cowork-plugin/mcp_bridge/install_mcp.py --target claude-desktop --env-file .env
+   python3 ~/Documents/Claude/Plugins/modeling-agentic/plugins/modeling-agentic/mcp_bridge/install_mcp.py --target claude-desktop --env-file .env
    ```
    *(For OpenAI Codex CLI/App, run `--target codex` instead; add `--dry-run` first to preview changes.)*
 
