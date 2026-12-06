@@ -33,7 +33,7 @@ import export_brief  # noqa: E402
 from v3 import verifier  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "modeling-agentic", "version": "3.1.0"}
+SERVER_INFO = {"name": "modeling-agentic", "version": "3.2.1"}
 DEFAULT_TELEMETRY_FILE = Path.home() / ".modeling-agentic" / "telemetry" / "mcp_events.jsonl"
 _SECRET_KEY_RE = re.compile(r"(token|secret|key|password|auth)", re.IGNORECASE)
 _COWORK_MNT_RE = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(?:/(.*))?$")
@@ -168,6 +168,7 @@ def summarize_tool_outcome(tool: str, out: Any) -> dict[str, Any]:
             "n_scenario_rows": out.get("n_scenario_rows"),
             "n_figures": out.get("n_figures"),
             "bytes": out.get("bytes"),
+            "credibility_tier": out.get("credibility_tier"),
         }
     if tool == "export_imrad_brief":
         return {
@@ -266,8 +267,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "run_cleanroom_verifier",
         "description": (
             "Run the v3 deterministic clean-room exit verifier (offline reproduce.py from .py source "
-            "only, scenarios.csv invariants, holdout/calibration fidelity, 8-slot model_spec parity, "
-            "and >=90% answer.json <-> report.md numeric scalar traceability)."
+            "only, scenarios.csv invariants, holdout & rolling-origin collapse trust gates, 8-slot "
+            "model_spec parity, and >=90% answer.json <-> report.md numeric scalar traceability)."
         ),
         "inputSchema": {
             "type": "object",
@@ -283,9 +284,10 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "build_interactive_dashboard",
         "description": (
-            "Generate a self-contained zero-CDN interactive HTML5 + SVG/JS Modeling Workbench "
-            "(output/interactive_dashboard.html) with verification gate, calibration explorer, "
-            "live WTP/budget/H1-H2 decision-flip sliders, and lightbox PNG figure gallery."
+            "Generate a self-contained zero-CDN Progressive 5-Step Confidence HTML5 + SVG/JS Workbench "
+            "(output/interactive_dashboard.html): Empirical Reality -> Model & Biology (benchmark forest "
+            "+ identifiability) -> Calibration & Trust Gate -> Policy Impact (epi before dollars + live "
+            "WTP/budget/H1-H2 sliders) -> High-DPI Lightbox Figures & Audit."
         ),
         "inputSchema": {
             "type": "object",
