@@ -86,6 +86,23 @@ def _load_scenarios(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _load_jsonl_tail(path: Path, max_rows: int = 80) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except ValueError:
+            continue
+    return rows[-max_rows:]
+
+
 def _load_figures(out_dir: Path, max_figs: int = 12, max_bytes_each: int = 1_500_000) -> list[dict[str, str]]:
     if not out_dir.is_dir():
         return []
@@ -187,6 +204,10 @@ def collect_workspace_payload(ws: Path) -> dict[str, Any]:
         },
         "decision_contract_yaml": _load_text(ws / "decision_contract.yaml", 8000),
         "steering_log_md": _load_text(ws / "steering_log.md", 8000),
+        "telemetry_events": (
+            _load_jsonl_tail(out / "mcp_telemetry.jsonl", 60)
+            + _load_jsonl_tail(out / "workflow_events.jsonl", 60)
+        )[-80:],
     }
 
 
@@ -294,6 +315,10 @@ HTML_TEMPLATE = r"""<!doctype html>
     <div class="grid">
       <div class="card"><h2>Decision Contract (`decision_contract.yaml`)</h2><pre class="codebox" id="contract-box"></pre></div>
       <div class="card"><h2>Human Steering Log (`steering_log.md`)</h2><pre class="codebox" id="steer-box"></pre></div>
+    </div>
+    <div class="card">
+      <h2>MCP &amp; Workflow Telemetry Log</h2>
+      <div id="tel-wrap"></div>
     </div>
   </section>
 
@@ -448,6 +473,18 @@ $("#copy-steer-btn").onclick = () => {
 };
 $("#contract-box").textContent = D.decision_contract_yaml || "(decision_contract.yaml not yet created)";
 $("#steer-box").textContent = D.steering_log_md || "(steering_log.md empty — steer anytime in chat)";
+const telEvs = (D.telemetry_events || []).filter(e => e.event !== "tool_start");
+if (telEvs.length) {
+  $("#tel-wrap").innerHTML = `<div style="max-height:240px;overflow:auto;"><table><thead><tr><th>UTC Time</th><th>Event / Tool</th><th>Client</th><th>Status</th><th>Wall</th><th>Summary</th></tr></thead><tbody>` +
+    telEvs.slice().reverse().map(e => {
+      const st = String(e.status || "");
+      const cls = st === "ok" ? "ok" : (st === "error" ? "err" : "warn");
+      const summary = e.error ? e.error : (e.outcome ? JSON.stringify(e.outcome) : (e.summary || ""));
+      return `<tr><td class="mono">${esc(e.ts_utc || "")}</td><td class="mono">${esc(e.tool || e.event || "")}</td><td>${esc(e.client_name || "")}</td><td><span class="pill ${cls}">${esc(st || "info")}</span></td><td class="mono">${e.wall_s !== undefined ? esc(e.wall_s + "s") : "—"}</td><td style="font-size:11.5px;">${esc(String(summary).slice(0, 140))}</td></tr>`;
+    }).join("") + `</tbody></table></div>`;
+} else {
+  $("#tel-wrap").innerHTML = `<div class="muted">No MCP or workflow telemetry recorded for this workspace yet.</div>`;
+}
 
 // Tooltip helper
 const tip = $("#tooltip");

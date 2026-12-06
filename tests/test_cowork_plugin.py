@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -222,30 +223,63 @@ def test_cross_family_critic_routing_and_consensus() -> None:
 
 def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as td:
-        ws = Path(td)
+        tmp = Path(td)
+        ws = tmp / "demo_study"
         _make_synthetic_workspace(ws)
+        tel_file = tmp / "telemetry" / "mcp_events.jsonl"
+        vm_ws_path = f"/sessions/mock-cowork-session/mnt/{ws.name}"
         reqs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "claude-desktop-test", "version": "1.0"}}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "build_interactive_dashboard", "arguments": {"workspace_dir": str(ws)}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "export_imrad_brief", "arguments": {"workspace_dir": str(ws), "action": "snapshot"}}},
+            # Exercise automatic Cowork VM mount path -> host path translation!
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "export_imrad_brief", "arguments": {"workspace_dir": vm_ws_path, "action": "snapshot"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "build_interactive_dashboard", "arguments": {"workspace_dir": str(ws)}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_mcp_telemetry", "arguments": {"limit": 20}}},
         ]
         stdin_txt = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        env = dict(os.environ)
+        env["MA_MCP_TELEMETRY_FILE"] = str(tel_file)
+        env["MA_HOST_SEARCH_ROOTS"] = str(tmp)
         r = subprocess.run(
             [sys.executable, str(MCP_DIR / "server.py")],
-            input=stdin_txt, capture_output=True, text=True, check=True, timeout=30,
+            input=stdin_txt, capture_output=True, text=True, check=True, timeout=30, env=env,
         )
         lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
-        assert len(lines) == 4, lines
+        assert len(lines) == 5, lines
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
         assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
-        assert {"run_cross_family_critique", "run_cross_family_signoff", "run_cleanroom_verifier", "build_interactive_dashboard", "export_imrad_brief"} <= tool_names
-        dash_res = json.loads(lines[2]["result"]["content"][0]["text"])
-        assert Path(dash_res["out_html"]).is_file()
-        snap_res = json.loads(lines[3]["result"]["content"][0]["text"])
+        assert {
+            "run_cross_family_critique",
+            "run_cross_family_signoff",
+            "run_cleanroom_verifier",
+            "build_interactive_dashboard",
+            "export_imrad_brief",
+            "get_mcp_telemetry",
+        } <= tool_names
+        snap_res = json.loads(lines[2]["result"]["content"][0]["text"])
         assert snap_res["snapshot_files"] >= 4
+        dash_res = json.loads(lines[3]["result"]["content"][0]["text"])
+        assert Path(dash_res["out_html"]).is_file()
+        tel_res = json.loads(lines[4]["result"]["content"][0]["text"])
+        assert tel_res["total_events"] >= 5
+        assert tel_res["sessions_by_client"].get("claude-desktop-test") == 1
+        assert tel_res["completed_calls_by_tool"].get("export_imrad_brief") == 1
+        assert tel_res["completed_calls_by_tool"].get("build_interactive_dashboard") == 1
+        assert any(ev.get("vm_path_translated") is True for ev in tel_res["recent_events"])
+        assert "[modeling-agentic-mcp]" in r.stderr
+        assert (ws / "output" / "mcp_telemetry.jsonl").is_file()
+        # Verify dashboard rendered telemetry entries cleanly
+        html_txt = Path(dash_res["out_html"]).read_text(encoding="utf-8")
+        assert "export_imrad_brief" in html_txt
+        # Verify CLI --tail-telemetry helper
+        r_cli = subprocess.run(
+            [sys.executable, str(MCP_DIR / "server.py"), "--telemetry-file", str(tel_file), "--tail-telemetry", "5"],
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        cli_json = json.loads(r_cli.stdout)
+        assert cli_json["total_events"] >= 5
 
 
 def test_install_mcp_all_targets() -> None:
