@@ -47,3 +47,6 @@ bundle.enc
 
 # Local trials: run data stays local
 /trials/
+
+# Packaged Cowork plugin distribution builds
+/dist/

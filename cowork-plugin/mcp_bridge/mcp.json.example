@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "modeling-agentic": {
+      "command": "/path/to/modeling-agentic/.venv/bin/python",
+      "args": [
+        "/path/to/modeling-agentic/cowork-plugin/mcp_bridge/server.py",
+        "--env-file",
+        "/path/to/modeling-agentic/.env"
+      ]
+    }
+  }
+}

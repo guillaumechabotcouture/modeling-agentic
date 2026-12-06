@@ -1,0 +1,39 @@
+---
+description: "Stage 2b: Run policy counterfactuals, paired PSA, efficiency frontier, budget caps, clean-room reproduce.py, interactive decision-flip dashboard, and pause at Human Gate 3."
+argument-hint: "[optional steering for new scenarios, WTP thresholds, budget caps, or sensitivity sweeps]"
+---
+
+# Stage 2b — Policy Counterfactuals, Paired PSA, Economic Frontier & Interactive Workbench
+
+Read `decision_contract.yaml`, `steering_log.md`, and `output/calibration.json` first. Record any new user directives from `$ARGUMENTS` in `decision_contract.yaml` and `steering_log.md`.
+
+Execute **Stage 2b** and **STOP at Human Gate 3** with the live interactive Decision-Flip Workbench!
+
+## Execution Steps
+1. **Policy & Economic Decision Surface (`output/scenarios.csv`, `output/sensitivity.json`):**
+   - Keep comparator clinical backbones strictly symmetric unless explicitly varied in `decision_contract.yaml`.
+   - Use `v3.lib.cea` (`efficiency_frontier`, `paired_psa_summary`, `budget_feasible_strategies`, `price_threshold_1d`, `optimal_strategy_grid_2d`) for exact strict + extended dominance frontiers, paired CEAC/CEAF, EVPI, undiscounted annual cash flows + chance-constrained annual budget caps, and 1D/2D break-even price surfaces.
+   - If `mode: deep`, combine positive-weight hypotheses (`w_k >= 0.05`) using `v3.lib.ensemble.combine_ensemble_psa(...)` to report stacked-ensemble headline results, `structural_variance_share` vs `parametric_variance_share`, `EVPI_structure`, per-hypothesis concordance, and minimax-regret strategy in `output/sensitivity.json["structural_ensemble"]`.
+   - Evaluate every requested perspective (`health_system`, `societal`), horizon, `0%/3%/5%` discount-rate sensitivity, and sweep all `prior_dominated` parameters across their full plausible range.
+   - **Strict `scenarios.csv` Invariants (`scenario,metric,perspective,point,ci_low,ci_high,units`):** zero `NaN`/`Inf`; `ci_low <= point <= ci_high` everywhere; unsigned burden/count/cost rows strictly `>= 0`; any metric that can take negative values MUST use an explicit signed prefix (`net_` or `incremental_`).
+2. **Self-Auditable, Clean-Room Offline `model/reproduce.py`:**
+   - Honors `DMB_DATA_DIR` and `DMB_OUT_DIR`, zero network calls, fixed RNG seeds, runs end-to-end from `.py` source + `DMB_DATA_DIR` ALONE (zero cached `.pkl`/`.npz` shortcuts!) within `<= 300s`.
+   - Keep core mechanistic dynamics, calibration likelihood, and health-system/societal costing directly inspectable inside `model/reproduce.py` so any human or AI auditor can trace every equation end-to-end.
+3. **Strict Schemas, Figures & Working Report (`output/`):**
+   - `output/model_spec.yaml`: include all commission-requested keys (`geography`, `target_population`, `time_horizon`, `paradigm`, `comparators`, `primary_outcomes`, `assumptions`, `limitations`) AND structured `compartments` (YAML list), `parameters` (matching `calibration.json` posterior medians verbatim), `outcomes` (YAML list), and `calibration`.
+   - `output/bibliography.json`: built via `v3.lib.acquire.write_bibliography(...)` (`>=3` verified primary papers + `>=4` sourced numeric parameters).
+   - `output/answer.json`: headline `scalar_outputs`, `decisions`, and `scope_declarations`. Ensure `>=90%` of numeric headline scalars appear verbatim in `output/report.md`.
+   - Generate `>=3` crisp publication PNGs (`v3.lib.plots.apply_pub_style()`) and programmatic tables in `output/report.md`.
+4. **Refresh Interactive HTML5 Workbench:**
+   - Update `output/study_status.json` (`"current_stage": "stage2b_complete"`, `"completed": ["stage1", "stage2a", "stage2b"]`).
+   - Run `python3 <plugin_scripts>/build_dashboard.py --workspace . --out output/interactive_dashboard.html`.
+
+## Mandatory Human Gate 3 — Interactive Policy Explorer & Steering Card
+- Present `output/interactive_dashboard.html` (especially **Tab 3: Policy Frontier & Live WTP/Budget/H1-H2 Sliders** and **Tab 4: Figures Gallery**) right in the Artifact/Preview pane!
+- Print a compact **Stage 2b Checkpoint Card**:
+  - **Progress Rail:** `[✓ Stage 1] → [✓ Stage 2a] → [✓ Stage 2b: Policy] → [○ Stage 3: Verify] → [○ Stage 4: Critique] → [○ Stage 5: Publish]`
+  - **Headline Decision & Flip Conditions:** Optimal strategy, ICERs (95% UI), annual peak budget feasibility, break-even price threshold(s), and (if Deep Mode) `H1`/`H2` concordance + `EVPI_structure`.
+  - **Steering Menu (Ask the user before proceeding):**
+    1. **Run deterministic clean-room verifier** → `/modeling-agentic:verify`
+    2. **Run cross-family red-team critique** → `/modeling-agentic:critique`
+    3. **Add/modify a scenario, budget cap, or sensitivity sweep** (iterate right here in Stage 2b!)
