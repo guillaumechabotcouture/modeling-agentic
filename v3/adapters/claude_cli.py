@@ -85,6 +85,8 @@ def run_claude(
         "OPENBLAS_NUM_THREADS": "2",
         "MKL_NUM_THREADS": "2",
         "NUMEXPR_NUM_THREADS": "2",
+        "BASH_DEFAULT_TIMEOUT_MS": "240000",
+        "BASH_MAX_TIMEOUT_MS": "600000",
         "PATH": f"{os.path.expanduser('~')}/.local/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}",
     })
     cmd = [

@@ -787,7 +787,13 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     splits = {str(r.get("split") or "").strip().lower() for r in rows if r.get("split")}
     ho_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("holdout", "test", "validation", "oos")]
     tr_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample")]
-    ro_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("rolling_origin", "rolling", "cv", "backtest")]
+    ro_rows = [
+        r for r in rows
+        if (
+            str(r.get("split") or "").strip().lower() in ("rolling_origin", "rolling", "cv", "backtest")
+            or str(r.get("split") or "").strip().lower().startswith(("rolling_", "ro_", "backtest_", "cv_"))
+        )
+    ]
     metrics["cal_splits"] = sorted(splits)
     metrics["n_train_rows"] = len(tr_rows)
     metrics["n_holdout_rows"] = len(ho_rows)
@@ -943,6 +949,20 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         }
         if med_pi_ratio is not None:
             rec["median_pi_ratio"] = round(med_pi_ratio, 2)
+        if len(ordered) >= 6:
+            res_tr = [m - o for o, m in zip(obs_vals, mod_vals)]
+            r0, r1 = res_tr[:-1], res_tr[1:]
+            sd0 = statistics.pstdev(r0)
+            sd1 = statistics.pstdev(r1)
+            if sd0 > 1e-12 and sd1 > 1e-12:
+                m0, m1 = statistics.fmean(r0), statistics.fmean(r1)
+                ac1 = sum((a - m0) * (b - m1) for a, b in zip(r0, r1)) / (len(r0) * sd0 * sd1)
+                rec["lag1_resid_autocorr"] = round(ac1, 3)
+                if abs(ac1) >= 0.80 and wape_tr > 0.25:
+                    warn.append(
+                        f"strong systematic residual autocorrelation on '{sk}' (lag-1 r={ac1:.2f}, train WAPE={wape_tr:.3f}); "
+                        f"check for missing seasonality, trend drift, or unmodeled feedback"
+                    )
         train_stream_summary[sk] = rec
 
         if wape_tr > 0.45:
@@ -969,6 +989,9 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                 )
     if train_stream_summary:
         metrics["train_stream_summary"] = train_stream_summary
+        ac_vals = [abs(v["lag1_resid_autocorr"]) for v in train_stream_summary.values() if "lag1_resid_autocorr" in v]
+        if ac_vals:
+            metrics["train_max_abs_lag1_autocorr"] = round(max(ac_vals), 3)
 
     # Per-stream holdout bias & trend-reversal audit (primary streams)
     by_stream: dict[str, list[tuple[float | None, float, float]]] = {}

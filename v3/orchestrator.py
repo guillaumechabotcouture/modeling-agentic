@@ -552,12 +552,13 @@ class V3Orchestrator:
                     "rolling-origin fold budgets) so the ENTIRE calibration script completes in <= 5 minutes before exiting!\n\n"
                     + cal_fix_prompt
                 )
+            cal_tmo = 1000 if (prev_cal_timed_out and cal_i >= 2) else (1800 if is_deep else 1200)
             cal_res = self._call_builder(
                 f"stage2a_cal_repair_{cal_i}",
                 cal_fix_prompt,
                 resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
-                timeout_s=1800 if is_deep else 1200,
+                timeout_s=cal_tmo,
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
@@ -652,16 +653,25 @@ class V3Orchestrator:
 
         # Stage 3: Full Deterministic Exit Verifier + up to N fast repairs + Monotonic Snapshot
         vrep = self._run_verify(stage="full")
+        prev_v3_timed_out = False
         for rep_i in range(1, self.cfg.max_verify_repairs + 1):
             if vrep.get("ok"):
                 break
-            self._call_builder(
+            v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
+            if prev_v3_timed_out:
+                v3_prompt = (
+                    "IMPORTANT RUNTIME GUARD: Your previous verification repair timed out. "
+                    "Vectorize slow loops, pass `max_wall_s=180` to `amis_imis`, and ensure `reproduce.py` finishes in <= 240s.\n\n"
+                    + v3_prompt
+                )
+            v3_res = self._call_builder(
                 f"stage3_verify_repair_{rep_i}",
-                STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
+                v3_prompt,
                 resume=True,
                 budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0),
-                timeout_s=1500,
+                timeout_s=900 if prev_v3_timed_out else 1500,
             )
+            prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
 
         if vrep.get("ok"):

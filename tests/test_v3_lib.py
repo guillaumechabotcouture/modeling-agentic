@@ -266,6 +266,217 @@ def test_amis_imis_max_wall_s_and_html_table_extractor() -> None:
     assert tables[0]["rows"] == [["North", "18", "9"], ["South", "44", "21"]]
 
 
+def test_wis_decomposition_and_residual_autocorr() -> None:
+    """v3.2.2: exact WIS decomposition, noise-sponge penalty, log-scale WIS, and lag-1 residual autocorrelation."""
+    obs = np.array([100.0, 120.0, 80.0, 150.0, 90.0])
+    med = np.array([102.0, 115.0, 85.0, 140.0, 95.0])
+    w_sharp = calib.weighted_interval_score(obs, med, med - 15.0, med + 15.0, ci50_low=med - 6.0, ci50_high=med + 6.0)
+    w_sponge = calib.weighted_interval_score(obs, med, med - 300.0, med + 300.0, ci50_low=med - 120.0, ci50_high=med + 120.0)
+    assert abs(w_sharp["wis"] - (w_sharp["dispersion"] + w_sharp["underprediction"] + w_sharp["overprediction"])) < 1e-5
+    assert w_sponge["wis"] > w_sharp["wis"] * 2.5, (w_sharp, w_sponge)
+    assert w_sponge["dispersion"] > w_sharp["dispersion"] * 10.0
+
+    # Underprediction vs overprediction decomposition
+    w_low = calib.weighted_interval_score([200.0], [100.0], [90.0], [110.0])
+    assert w_low["underprediction"] > 0.0 and w_low["overprediction"] == 0.0
+    w_hi = calib.weighted_interval_score([50.0], [100.0], [90.0], [110.0])
+    assert w_hi["overprediction"] > 0.0 and w_hi["underprediction"] == 0.0
+
+    # Log-scale WIS handles multi-order-of-magnitude counts cleanly
+    w_log = calib.weighted_interval_score([0.0, 10.0, 10000.0], [1.0, 12.0, 9500.0], [0.0, 6.0, 7000.0], [4.0, 20.0, 12000.0], log_scale=True)
+    assert 0.0 < w_log["wis"] < 1.0, w_log
+
+    # Lag-1 autocorrelation: monotonic systematic drift (>0.8) vs alternating residuals (<0)
+    ac_drift = calib.residual_autocorr_lag1([10, 20, 30, 40, 50, 60], [10, 15, 20, 25, 30, 35])
+    ac_alt = calib.residual_autocorr_lag1([10, 10, 10, 10, 10, 10], [12, 8, 12, 8, 12, 8])
+    assert ac_drift is not None and ac_drift > 0.80, ac_drift
+    assert ac_alt is not None and ac_alt < -0.80, ac_alt
+
+    # score_holdout integrates WIS, log_wis, relative_wis_vs_naive, and lag1_resid_autocorr
+    rows = [
+        {"period": 2020, "stratum": "ALL", "metric": "cases", "split": "holdout", "observed": 100, "modeled": 96, "ci_low": 80, "ci_high": 115},
+        {"period": 2021, "stratum": "ALL", "metric": "cases", "split": "holdout", "observed": 120, "modeled": 118, "ci_low": 98, "ci_high": 138},
+        {"period": 2022, "stratum": "ALL", "metric": "cases", "split": "holdout", "observed": 140, "modeled": 135, "ci_low": 115, "ci_high": 158},
+        {"period": 2023, "stratum": "ALL", "metric": "cases", "split": "holdout", "observed": 160, "modeled": 154, "ci_low": 130, "ci_high": 180},
+    ]
+    naive = {(2020, "ALL", "cases"): 100.0, (2021, "ALL", "cases"): 100.0, (2022, "ALL", "cases"): 100.0, (2023, "ALL", "cases"): 100.0}
+    sc = calib.score_holdout(rows, naive_by_key=naive)["streams"]["cases"]
+    assert sc["wis"] > 0 and sc["log_wis"] > 0 and sc["relative_wis_vs_naive"] < 0.5
+    assert "lag1_resid_autocorr" in sc
+
+
+def test_prior_predictive_and_synthetic_recovery_gates() -> None:
+    """v3.2.2: PRE-CISE prior predictive coverage check + Grinsztajn/Betancourt synthetic parameter recovery."""
+    priors_good = [
+        calib.PriorSpec("alpha", "normal", 2.0, 0.8, lo=0.2, hi=5.0),
+        calib.PriorSpec("beta", "uniform", 0.5, 2.5),
+    ]
+    t_grid = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    obs_y = 2.2 + 1.4 * t_grid
+
+    def sim_batch(d: dict[str, np.ndarray]) -> np.ndarray:
+        return d["alpha"][:, None] + d["beta"][:, None] * t_grid[None, :]
+
+    ppc_ok = calib.prior_predictive_check(sim_batch, priors_good, obs_y, n_draws=300, seed=11)
+    assert ppc_ok["status"] == "ok" and ppc_ok["coverage_frac"] == 1.0, ppc_ok
+
+    priors_bad = [
+        calib.PriorSpec("alpha", "uniform", 50.0, 60.0),
+        calib.PriorSpec("beta", "uniform", 10.0, 12.0),
+    ]
+    ppc_bad = calib.prior_predictive_check(sim_batch, priors_bad, obs_y, n_draws=200, seed=11)
+    assert ppc_bad["status"] == "prior_mismatch" and ppc_bad["coverage_frac"] == 0.0, ppc_bad
+
+    # Clean synthetic recovery passes with strong shrinkage
+    def sim_single(th: dict[str, float], rng: np.random.Generator) -> np.ndarray:
+        return th["alpha"] + th["beta"] * t_grid + rng.normal(0.0, 0.25, size=t_grid.size)
+
+    def make_ll_clean(y_syn: np.ndarray):
+        def _ll(d: dict[str, np.ndarray]) -> np.ndarray:
+            pred = d["alpha"][:, None] + d["beta"][:, None] * t_grid[None, :]
+            return -0.5 * np.sum(((pred - y_syn[None, :]) / 0.25) ** 2, axis=1)
+        return _ll
+
+    rec_ok = calib.synthetic_recovery_check(sim_single, make_ll_clean, priors_good, n_reps=2, n_init=1200, n_steps=2, n_batch=400, seed=21)
+    assert rec_ok["recovery_ok"] is True, rec_ok
+    assert rec_ok["parameters"]["beta"]["mean_shrinkage"] > 0.70, rec_ok
+
+    # Planted unit/scale bug (likelihood uses 2.5*beta instead of beta) MUST be caught by synthetic_recovery_check!
+    def make_ll_buggy(y_syn: np.ndarray):
+        def _ll(d: dict[str, np.ndarray]) -> np.ndarray:
+            pred = d["alpha"][:, None] + (2.5 * d["beta"])[:, None] * t_grid[None, :]
+            return -0.5 * np.sum(((pred - y_syn[None, :]) / 0.25) ** 2, axis=1)
+        return _ll
+
+    rec_bad = calib.synthetic_recovery_check(sim_single, make_ll_buggy, priors_good, n_reps=2, n_init=1200, n_steps=2, n_batch=400, seed=21)
+    assert rec_bad["recovery_ok"] is False and "beta" in rec_bad["flagged_biased_params"], rec_bad
+
+
+def test_acquire_exclude_ids_and_epmc_abstract_filtering() -> None:
+    """v3.2.2: EvidenceStore exclude_ids + journal/abstract screening strips blocked hits BEFORE touching disk."""
+    with tempfile.TemporaryDirectory() as td:
+        store = acquire.EvidenceStore(
+            td,
+            exclude_title_regex=r"blocked_model_journal",
+            exclude_ids=["32762991", "10.1016/j.blocked.2020"],
+        )
+        assert store._is_blocked("Neutral title", "PMID 32762991") is True
+        assert store._is_blocked("Neutral title", "https://doi.org/10.1016/j.blocked.2020") is True
+        assert store._is_blocked("Neutral title", "Published in Blocked_Model_Journal") is True
+        assert store._is_blocked("Primary surveillance data", "PMID 99999999") is False
+
+        # Mock EPMC response with 2 blocked studies (one by PMID only, one by abstract/journal only) + 1 clean study
+        fake_payload = {
+            "resultList": {
+                "result": [
+                    {"pmid": "32762991", "pmcid": "PMC111", "title": "Clean looking title", "authorString": "Smith J", "journalTitle": "Lancet", "pubYear": "2020", "doi": "10.1/a", "abstractText": "Normal abstract."},
+                    {"pmid": "44444444", "pmcid": "PMC222", "title": "Another title", "authorString": "Lee K", "journalTitle": "Blocked_Model_Journal", "pubYear": "2021", "doi": "10.1/b", "abstractText": "Model analysis."},
+                    {"pmid": "55555555", "pmcid": "PMC333", "title": "Primary clinical trial", "authorString": "Patel R", "journalTitle": "NEJM", "pubYear": "2023", "doi": "10.1/c", "abstractText": "Randomized trial."},
+                ]
+            }
+        }
+
+        class _FakeResp:
+            url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=test"
+            def json(self):
+                return fake_payload
+
+        orig_get = acquire._http_get
+        acquire._http_get = lambda url, params=None, **kw: _FakeResp()
+        try:
+            hits = store.epmc_search("test", save_filename="epmc_hits.json")
+        finally:
+            acquire._http_get = orig_get
+
+        assert len(hits) == 1 and hits[0]["pmid"] == "55555555", hits
+        raw_disk = (Path(td) / "epmc_hits.json").read_text(encoding="utf-8")
+        assert "32762991" not in raw_disk and "Blocked_Model_Journal" not in raw_disk
+
+
+def test_controlled_synthetic_granularity_ground_truth_ab() -> None:
+    """Empirical A/B proof: fitting fine (patch x half-year) incidence strictly beats coarse (national annual) aggregation."""
+    # Ground-truth 2-patch x 2-season (half-year) synthetic epidemic:
+    # Patch A (hotspot): high baseline rate beta_A=120, strong seasonality alpha=0.55
+    # Patch B (sink):    low baseline rate  beta_B=25,  strong seasonality alpha=0.55
+    # Exogenous trend g(t) = exp(0.08 * year_idx) across 6 train years + 2 holdout years
+    rng = np.random.default_rng(2026)
+    true_bA, true_bB, true_alpha = 120.0, 25.0, 0.55
+    years_all = np.arange(8)  # 0..5 train (6 yrs = 24 fine obs), 6..7 holdout (2 yrs = 8 fine obs)
+    seasons = np.array([+1.0, -1.0])  # H1 peak, H2 trough
+
+    def forward_fine(bA: np.ndarray, bB: np.ndarray, alpha: np.ndarray, yrs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # Returns (N_draws, len(yrs), 2_seasons) for Patch A and Patch B
+        trend = np.exp(0.08 * yrs)[None, :, None]
+        seas = (1.0 + alpha[:, None, None] * seasons[None, None, :])
+        muA = bA[:, None, None] * trend * seas
+        muB = bB[:, None, None] * trend * seas
+        return muA, muB
+
+    tA, tB = forward_fine(np.array([true_bA]), np.array([true_bB]), np.array([true_alpha]), years_all)
+    # Generate noisy observed counts (CV ~ 8%)
+    obsA = np.maximum(1.0, rng.normal(tA[0], 0.08 * tA[0]))
+    obsB = np.maximum(1.0, rng.normal(tB[0], 0.08 * tB[0]))
+    trA, trB = obsA[:6], obsB[:6]  # (6, 2)
+    hoA, hoB = obsA[6:], obsB[6:]  # (2, 2)
+    # Coarse national annual totals (summing both patches and both half-years -> 6 annual obs)
+    tr_nat_ann = np.sum(trA + trB, axis=1)
+
+    priors = [
+        calib.PriorSpec("bA", "uniform", 10.0, 220.0),
+        calib.PriorSpec("bB", "uniform", 10.0, 220.0),
+        calib.PriorSpec("alpha", "uniform", 0.0, 0.9),
+    ]
+
+    def ll_fine(d: dict[str, np.ndarray]) -> np.ndarray:
+        mA, mB = forward_fine(d["bA"], d["bB"], d["alpha"], years_all[:6])
+        sdA = np.maximum(0.08 * mA, 1.0)
+        sdB = np.maximum(0.08 * mB, 1.0)
+        return -0.5 * np.sum(((mA - trA[None, :, :]) / sdA) ** 2 + ((mB - trB[None, :, :]) / sdB) ** 2, axis=(1, 2))
+
+    def ll_coarse(d: dict[str, np.ndarray]) -> np.ndarray:
+        mA, mB = forward_fine(d["bA"], d["bB"], d["alpha"], years_all[:6])
+        m_nat = np.sum(mA + mB, axis=2)  # (N, 6)
+        sd_nat = np.maximum(0.08 * m_nat, 2.0)
+        return -0.5 * np.sum(((m_nat - tr_nat_ann[None, :]) / sd_nat) ** 2, axis=1)
+
+    res_fine = calib.amis_imis(ll_fine, priors, n_init=2500, n_steps=3, n_batch=800, n_post=400, ess_target=500, seed=31)
+    res_coarse = calib.amis_imis(ll_coarse, priors, n_init=2500, n_steps=3, n_batch=800, n_post=400, ess_target=500, seed=31)
+
+    # 1. True parameter recovery & variance contraction
+    id_fine = calib.identifiability_report(priors, res_fine["prior_draws"], res_fine["all_draws"], res_fine["weights"], n_train_obs=24)
+    id_coarse = calib.identifiability_report(priors, res_coarse["prior_draws"], res_coarse["all_draws"], res_coarse["weights"], n_train_obs=6)
+    assert id_fine["n_data_constrained"] == 3, id_fine
+    assert "alpha" in id_coarse["prior_dominated_params"], id_coarse
+    assert id_fine["parameters"]["bA"]["post_sd"] < id_coarse["parameters"]["bA"]["post_sd"] * 0.25, (id_fine, id_coarse)
+    err_bA_fine = abs(id_fine["parameters"]["bA"]["post_median"] - true_bA)
+    err_bA_coarse = abs(id_coarse["parameters"]["bA"]["post_median"] - true_bA)
+    assert err_bA_fine < 12.0 and err_bA_fine < err_bA_coarse * 0.4, (err_bA_fine, err_bA_coarse)
+
+    # 2. Out-of-sample fine holdout WIS strictly better for fine calibration
+    ho_true_vec = np.concatenate([hoA.ravel(), hoB.ravel()])
+    def _eval_ho_wis(res: dict) -> float:
+        pd = res["posterior_draws"]
+        pA, pB = forward_fine(pd["bA"], pd["bB"], pd["alpha"], years_all[6:])
+        comb = np.concatenate([pA.reshape(pA.shape[0], -1), pB.reshape(pB.shape[0], -1)], axis=1)
+        med = np.median(comb, axis=0)
+        lo = np.quantile(comb, 0.025, axis=0)
+        hi = np.quantile(comb, 0.975, axis=0)
+        return calib.weighted_interval_score(ho_true_vec, med, lo, hi)["wis"]
+
+    wis_fine = _eval_ho_wis(res_fine)
+    wis_coarse = _eval_ho_wis(res_coarse)
+    assert wis_fine < wis_coarse * 0.35, (wis_fine, wis_coarse)
+
+    # 3. Counterfactual Policy Accuracy: Targeted Patch-A intervention (-40% beta_A over 5 future years)
+    fut_yrs = np.arange(8, 13)
+    true_averted = float(np.sum(0.40 * forward_fine(np.array([true_bA]), np.array([true_bB]), np.array([true_alpha]), fut_yrs)[0]))
+    fine_averted = float(np.median(np.sum(0.40 * forward_fine(res_fine["posterior_draws"]["bA"], res_fine["posterior_draws"]["bB"], res_fine["posterior_draws"]["alpha"], fut_yrs)[0], axis=(1, 2))))
+    coarse_averted = float(np.median(np.sum(0.40 * forward_fine(res_coarse["posterior_draws"]["bA"], res_coarse["posterior_draws"]["bB"], res_coarse["posterior_draws"]["alpha"], fut_yrs)[0], axis=(1, 2))))
+    rel_err_fine = abs(fine_averted - true_averted) / true_averted
+    rel_err_coarse = abs(coarse_averted - true_averted) / true_averted
+    assert rel_err_fine < 0.12 and rel_err_coarse > 0.25, (rel_err_fine, rel_err_coarse)
+
+
 def test_zero_domain_literals_in_v3_lib() -> None:
     """Guardrail: v3/lib/ must contain zero disease, pathogen, country, or product literals."""
     forbidden = re.compile(
@@ -288,6 +499,10 @@ def run_self_tests() -> None:
         test_cea_frontier_psa_budget_and_prices,
         test_acquire_jats_blinding_manifest_and_bib,
         test_amis_imis_max_wall_s_and_html_table_extractor,
+        test_wis_decomposition_and_residual_autocorr,
+        test_prior_predictive_and_synthetic_recovery_gates,
+        test_acquire_exclude_ids_and_epmc_abstract_filtering,
+        test_controlled_synthetic_granularity_ground_truth_ab,
         test_plots_renders_clean_png,
         test_zero_domain_literals_in_v3_lib,
     ]

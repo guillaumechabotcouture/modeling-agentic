@@ -606,6 +606,247 @@ def identifiability_report(
     }
 
 
+def weighted_interval_score(
+    observed: np.ndarray | list[float],
+    median: np.ndarray | list[float],
+    ci95_low: np.ndarray | list[float],
+    ci95_high: np.ndarray | list[float],
+    *,
+    ci50_low: np.ndarray | list[float] | None = None,
+    ci50_high: np.ndarray | list[float] | None = None,
+    log_scale: bool = False,
+) -> dict[str, float]:
+    """Proper Weighted Interval Score (Bracher et al., PLoS Comp Bio 2021) with exact decomposition.
+
+    Decomposes WIS = dispersion (sharpness) + underprediction + overprediction.
+    Set `log_scale=True` for `log(1 + max(x, 0))` scoring on multi-order-of-magnitude epidemic counts.
+    """
+    y = np.asarray(observed, dtype=float)
+    m = np.asarray(median, dtype=float)
+    l95 = np.asarray(ci95_low, dtype=float)
+    u95 = np.asarray(ci95_high, dtype=float)
+    if log_scale:
+        y = np.log1p(np.maximum(y, 0.0))
+        m = np.log1p(np.maximum(m, 0.0))
+        l95 = np.log1p(np.maximum(l95, 0.0))
+        u95 = np.log1p(np.maximum(u95, 0.0))
+    l95, u95 = np.minimum(l95, u95), np.maximum(l95, u95)
+
+    intervals: list[tuple[float, np.ndarray, np.ndarray]] = [(0.05, l95, u95)]
+    if ci50_low is not None and ci50_high is not None:
+        l50 = np.asarray(ci50_low, dtype=float)
+        u50 = np.asarray(ci50_high, dtype=float)
+        if log_scale:
+            l50 = np.log1p(np.maximum(l50, 0.0))
+            u50 = np.log1p(np.maximum(u50, 0.0))
+        l50, u50 = np.minimum(l50, u50), np.maximum(l50, u50)
+        intervals.append((0.50, l50, u50))
+
+    K = len(intervals)
+    denom = K + 0.5
+    disp = np.zeros_like(y, dtype=float)
+    under = 0.5 * np.maximum(y - m, 0.0)
+    over = 0.5 * np.maximum(m - y, 0.0)
+    for alpha, lo, hi in intervals:
+        disp = disp + (alpha / 2.0) * (hi - lo)
+        under = under + np.maximum(y - hi, 0.0)
+        over = over + np.maximum(lo - y, 0.0)
+
+    disp_m = float(np.mean(disp / denom)) if y.size else 0.0
+    under_m = float(np.mean(under / denom)) if y.size else 0.0
+    over_m = float(np.mean(over / denom)) if y.size else 0.0
+    return {
+        "wis": round(disp_m + under_m + over_m, 6),
+        "dispersion": round(disp_m, 6),
+        "underprediction": round(under_m, 6),
+        "overprediction": round(over_m, 6),
+    }
+
+
+def residual_autocorr_lag1(observed: np.ndarray | list[float], modeled: np.ndarray | list[float]) -> float | None:
+    """Lag-1 autocorrelation of ordered residuals (modeled - observed); flags systematic trend/phase misspecification."""
+    y = np.asarray(observed, dtype=float)
+    m = np.asarray(modeled, dtype=float)
+    if y.size < 4:
+        return None
+    res = m - y
+    r0, r1 = res[:-1], res[1:]
+    sd0, sd1 = float(np.std(r0)), float(np.std(r1))
+    if sd0 <= 1e-12 or sd1 <= 1e-12:
+        return 0.0
+    corr = float(np.corrcoef(r0, r1)[0, 1])
+    return round(corr, 4) if math.isfinite(corr) else None
+
+
+def prior_predictive_check(
+    sim_fn: Callable[[dict[str, np.ndarray]], np.ndarray | dict[str, np.ndarray]],
+    priors: list[PriorSpec],
+    observed_targets: np.ndarray | dict[str, float | np.ndarray],
+    *,
+    n_draws: int = 250,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """PRE-CISE / Betancourt prior pushforward check: verify priors bracket observed targets BEFORE running AMIS.
+
+    `sim_fn(prior_draws)` returns either:
+      - 2D ndarray `(n_draws, M)` matching 1D `observed_targets` of length `M`, OR
+      - `dict[str, ndarray(n_draws, ...)]` matching `dict[str, float | ndarray]`.
+    """
+    rng = np.random.default_rng(seed)
+    draws = {p.name: p.sample(n_draws, rng) for p in priors}
+    sim_out = sim_fn(draws)
+
+    per_target: dict[str, dict[str, Any]] = {}
+    unreached: list[str] = []
+    n_tot = 0
+    n_cov = 0
+    finite_fracs: list[float] = []
+
+    def _eval_vec(name: str, sim_col: np.ndarray, obs_val: float) -> None:
+        nonlocal n_tot, n_cov
+        arr = np.asarray(sim_col, dtype=float).ravel()
+        fin = arr[np.isfinite(arr)]
+        ff = float(fin.size / max(arr.size, 1))
+        finite_fracs.append(ff)
+        n_tot += 1
+        if fin.size < 5:
+            unreached.append(name)
+            per_target[name] = {"observed": float(obs_val), "finite_frac": round(ff, 3), "covered": False}
+            return
+        q025, q50, q975 = [float(x) for x in np.quantile(fin, [0.025, 0.5, 0.975])]
+        cov = bool(q025 - 1e-9 <= obs_val <= q975 + 1e-9)
+        if cov:
+            n_cov += 1
+        else:
+            unreached.append(name)
+        per_target[name] = {
+            "observed": round(float(obs_val), 6),
+            "prior_q025": round(q025, 6),
+            "prior_median": round(q50, 6),
+            "prior_q975": round(q975, 6),
+            "finite_frac": round(ff, 3),
+            "covered": cov,
+        }
+
+    if isinstance(sim_out, dict) and isinstance(observed_targets, dict):
+        for k, obs_v in observed_targets.items():
+            if k not in sim_out:
+                continue
+            sv = np.asarray(sim_out[k], dtype=float)
+            ov = np.asarray(obs_v, dtype=float)
+            if ov.ndim == 0:
+                _eval_vec(str(k), sv, float(ov))
+            else:
+                for idx in range(ov.size):
+                    _eval_vec(f"{k}[{idx}]", sv[:, idx], float(ov.ravel()[idx]))
+    else:
+        sv = np.asarray(sim_out, dtype=float)
+        ov = np.asarray(observed_targets, dtype=float).ravel()
+        if sv.ndim == 1:
+            sv = sv[:, None]
+        for idx in range(ov.size):
+            _eval_vec(f"target_{idx}", sv[:, idx], float(ov[idx]))
+
+    cov_frac = (n_cov / n_tot) if n_tot > 0 else 0.0
+    min_fin = min(finite_fracs) if finite_fracs else 1.0
+    status = "ok" if (cov_frac >= 0.70 and min_fin >= 0.90) else "prior_mismatch"
+    return {
+        "status": status,
+        "n_draws": int(n_draws),
+        "n_targets": n_tot,
+        "n_covered": n_cov,
+        "coverage_frac": round(cov_frac, 3),
+        "min_finite_frac": round(min_fin, 3),
+        "unreached_targets": unreached[:20],
+        "targets": per_target,
+    }
+
+
+def synthetic_recovery_check(
+    sim_single_fn: Callable[[dict[str, float], np.random.Generator], Any],
+    make_loglik_fn: Callable[[Any], Callable[[dict[str, np.ndarray]], np.ndarray]],
+    priors: list[PriorSpec],
+    *,
+    n_reps: int = 2,
+    n_init: int = 1500,
+    n_steps: int = 2,
+    n_batch: int = 500,
+    seed: int = 101,
+) -> dict[str, Any]:
+    """Fast synthetic-data parameter recovery (Grinsztajn et al. 2021 / Betancourt Shrinkage vs. Z-Score).
+
+    Draws known synthetic truth from the interior [15%, 85%] of `priors`, generates synthetic observations via
+    `sim_single_fn(theta_true, rng)`, runs lightweight `amis_imis`, and computes posterior shrinkage & z-score.
+    Catches broken likelihood scaling, sign errors, and severe non-identifiability BEFORE fitting real data.
+    """
+    rng = np.random.default_rng(seed)
+    names = [p.name for p in priors]
+    prior_ref = {p.name: p.sample(4000, rng) for p in priors}
+    prior_var = {nm: max(float(np.var(prior_ref[nm])), 1e-12) for nm in names}
+    q_lo = {nm: float(np.quantile(prior_ref[nm], 0.15)) for nm in names}
+    q_hi = {nm: float(np.quantile(prior_ref[nm], 0.85)) for nm in names}
+
+    per_param_reps: dict[str, list[dict[str, float]]] = {nm: [] for nm in names}
+    rep_ess: list[float] = []
+    for rep in range(max(1, int(n_reps))):
+        theta_true = {nm: float(rng.uniform(q_lo[nm], q_hi[nm])) for nm in names}
+        y_syn = sim_single_fn(theta_true, rng)
+        ll_fn = make_loglik_fn(y_syn)
+        res = amis_imis(
+            ll_fn, priors,
+            n_init=n_init, n_steps=n_steps, n_batch=n_batch, n_post=300, ess_target=300.0,
+            seed=seed + 17 * (rep + 1),
+        )
+        rep_ess.append(float(res["ess"]))
+        w = res["weights"]
+        for nm in names:
+            vals = res["all_draws"][nm]
+            mu = float(np.sum(w * vals))
+            var = max(float(np.sum(w * (vals - mu) ** 2)), 1e-12)
+            shrink = max(0.0, min(1.0, 1.0 - var / prior_var[nm]))
+            z = (mu - theta_true[nm]) / math.sqrt(var)
+            per_param_reps[nm].append({
+                "truth": round(theta_true[nm], 6),
+                "post_mean": round(mu, 6),
+                "shrinkage": round(shrink, 3),
+                "z_score": round(z, 3),
+            })
+
+    summary: dict[str, dict[str, Any]] = {}
+    flagged_bias: list[str] = []
+    poorly_id: list[str] = []
+    for nm in names:
+        rs = per_param_reps[nm]
+        mean_s = float(np.mean([r["shrinkage"] for r in rs]))
+        max_abs_z = float(np.max([abs(r["z_score"]) for r in rs]))
+        if mean_s >= 0.35 and max_abs_z > 3.0:
+            cls = "overfit_or_biased"
+            flagged_bias.append(nm)
+        elif mean_s < 0.25 and max_abs_z > 3.0:
+            cls = "prior_likelihood_conflict"
+            flagged_bias.append(nm)
+        elif mean_s < 0.25:
+            cls = "poorly_identified"
+            poorly_id.append(nm)
+        else:
+            cls = "well_recovered"
+        summary[nm] = {
+            "mean_shrinkage": round(mean_s, 3),
+            "max_abs_z": round(max_abs_z, 3),
+            "status": cls,
+            "replicates": rs,
+        }
+
+    return {
+        "recovery_ok": len(flagged_bias) == 0,
+        "n_reps": int(max(1, n_reps)),
+        "min_rep_ess": round(min(rep_ess), 1) if rep_ess else 0.0,
+        "flagged_biased_params": flagged_bias,
+        "poorly_identified_params": poorly_id,
+        "parameters": summary,
+    }
+
+
 def ratio_persistence_baseline(
     train_target: np.ndarray,
     train_index: np.ndarray,
@@ -678,6 +919,8 @@ def score_holdout(
         tot_abs_err += float(np.sum(np.abs(mod - obs)))
         tot_obs += obs_sum
 
+        wis_lin = weighted_interval_score(obs, mod, lo, hi, log_scale=False)
+        wis_log = weighted_interval_score(obs, mod, lo, hi, log_scale=True)
         rec: dict[str, Any] = {
             "n": len(obs),
             "wape": round(wape, 4) if wape is not None else None,
@@ -685,6 +928,11 @@ def score_holdout(
             "rmse": round(rmse, 4) if rmse is not None else None,
             "bias": round(bias, 4) if bias is not None else None,
             "ci_coverage": f"{cov}/{len(obs)}",
+            "wis": wis_lin["wis"],
+            "wis_dispersion": wis_lin["dispersion"],
+            "wis_underprediction": wis_lin["underprediction"],
+            "wis_overprediction": wis_lin["overprediction"],
+            "log_wis": wis_log["wis"],
         }
         if len(rlist) >= 3:
             try:
@@ -697,6 +945,10 @@ def score_holdout(
                 rec["obs_trend_pct"] = round(100.0 * oc, 1)
                 rec["mod_trend_pct"] = round(100.0 * mc, 1)
                 rec["trend_reversed"] = bool((oc > 0.05 and mc < -0.05) or (oc < -0.05 and mc > 0.05))
+            if len(rlist) >= 4:
+                ac1 = residual_autocorr_lag1(obs[ord_idx], mod[ord_idx])
+                if ac1 is not None:
+                    rec["lag1_resid_autocorr"] = ac1
 
         if norm_naive:
             nvs = []
@@ -707,12 +959,15 @@ def score_holdout(
             if len(nvs) == len(obs) and obs_sum > 1e-12:
                 nv = np.array(nvs, float)
                 nwape = float(np.sum(np.abs(nv - obs)) / obs_sum)
+                nwis = weighted_interval_score(obs, nv, nv, nv, log_scale=False)["wis"]
                 tot_naive_err += float(np.sum(np.abs(nv - obs)))
                 tot_matched_mod_err += float(np.sum(np.abs(mod - obs)))
                 tot_naive_obs += obs_sum
                 n_naive_rows += len(obs)
                 rec["naive_wape"] = round(nwape, 4)
                 rec["beats_naive"] = bool(wape is not None and wape < nwape)
+                if nwis > 1e-12:
+                    rec["relative_wis_vs_naive"] = round(wis_lin["wis"] / nwis, 4)
                 n_with_naive += 1
                 if wape is not None and wape < nwape:
                     n_beats_naive += 1

@@ -45,7 +45,7 @@ def _parse_frontmatter(path: Path) -> dict:
 def test_plugin_manifest_and_frontmatter() -> None:
     man = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert man["name"] == "modeling-agentic"
-    assert man["version"] == "3.2.1"
+    assert man["version"] == "3.2.2"
     assert len(man["description"]) > 40
 
     cmds = sorted((PLUGIN_SRC / "commands").glob("*.md"))
@@ -96,7 +96,8 @@ def _make_synthetic_workspace(ws: Path) -> None:
         "2021,region_a,incidence,110,108,94,122,train\n"
         "2022,region_a,incidence,120,118,102,134,holdout\n"
         "2022,region_a,incidence_h1,120,124,105,144,holdout\n"
-        "2022,region_a,incidence_h2,120,112,96,128,holdout\n",
+        "2022,region_a,incidence_h2,120,112,96,128,holdout\n"
+        "2021,region_a,incidence,110,106,92,121,rolling_fold1\n",
         encoding="utf-8",
     )
     (ws / "output" / "model_spec.yaml").write_text(
@@ -106,6 +107,10 @@ def _make_synthetic_workspace(ws: Path) -> None:
     (ws / "output" / "calibration.json").write_text(
         json.dumps({
             "method": "AMIS",
+            "pre_calibration": {
+                "prior_predictive": {"status": "ok", "coverage_frac": 0.92},
+                "synthetic_recovery": {"recovery_ok": True, "parameters": {"beta": {"mean_shrinkage": 0.84}}},
+            },
             "benchmark_replay": {
                 "h1": [{"name": "seroconversion_rate_pct", "engine": 0.49, "target": 0.50, "ci": [0.42, 0.58], "passed": True, "role": "anchored"}],
                 "h2": [{"name": "seroconversion_rate_pct", "engine": 0.47, "target": 0.50, "ci": [0.42, 0.58], "passed": True, "role": "anchored"}],
@@ -142,6 +147,18 @@ def _make_synthetic_workspace(ws: Path) -> None:
         json.dumps({
             "scalar_outputs": {"s1_dalys_averted": 400.0, "s1_icer_usd_per_daly": 250.0},
             "decisions": {"primary_recommendation": "Adopt S1 </script><script>alert(1)</script> safe escape check."},
+        }),
+        encoding="utf-8",
+    )
+    (ws / "output" / "sensitivity.json").write_text(
+        json.dumps({
+            "structural_ensemble": {
+                "evpi_structure": 12000.0,
+                "minimax_regret_strategy": "S1",
+                "equal_weight_lop_optimal_strategy": "S1",
+                "lop_agrees_with_stacked": True,
+                "lop_regret_of_stacked_opt": 0.0,
+            }
         }),
         encoding="utf-8",
     )
@@ -195,7 +212,7 @@ def test_build_package_and_isolated_execution() -> None:
             capture_output=True, text=True, check=True,
         )
         dstats = json.loads(r_dash.stdout)
-        assert dstats["n_cal_rows"] == 5 and dstats["n_figures"] == 1
+        assert dstats["n_cal_rows"] == 6 and dstats["n_figures"] == 1
         assert dstats["credibility_tier"] == "high", dstats
         html_txt = Path(dstats["out_html"]).read_text(encoding="utf-8")
         assert "<script src=" not in html_txt.lower(), "Dashboard must be 100% zero-CDN!"
@@ -203,9 +220,13 @@ def test_build_package_and_isolated_execution() -> None:
         assert "data:image/png;base64," in html_txt
         assert "Empirical Reality" in html_txt and "Calibration &amp; Trust" in html_txt
         assert "Seroconversion rate (%)" in html_txt
-        # Verify nested per_hypothesis identifiability was extracted cleanly into payload
+        assert "Pre-Calibration Sanity Gate" in html_txt and "Holdout WIS" in html_txt and "Equal-Wt LOP Agrees" in html_txt
+        # Verify nested per_hypothesis identifiability, pre_calibration, rolling_fold1, & holdout_wis extracted cleanly
         payload_check = build_dashboard.collect_workspace_payload(ws)
         assert set(payload_check["calibration_meta"]["identifiability"]["by_model"].keys()) == {"h1", "h2"}
+        assert payload_check["calibration_meta"]["pre_calibration"]["prior_predictive"]["status"] == "ok"
+        assert payload_check["credibility"]["rolling_origin_wape"] is not None
+        assert payload_check["credibility"]["holdout_wis"] is not None and payload_check["credibility"]["holdout_wis"] > 0
         assert set(payload_check["benchmarks"].keys()) == {"h1", "h2"}
         # Syntax-check the generated <script> block with Node if installed
         import shutil
@@ -279,6 +300,7 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
         assert len(lines) == 5, lines
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
+        assert lines[0]["result"]["serverInfo"]["version"] == "3.2.2"
         assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         assert {

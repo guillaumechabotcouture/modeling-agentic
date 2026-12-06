@@ -11,12 +11,12 @@ Follow the bundled `policy-modeling` skill (`skills/policy-modeling/SKILL.md`) a
 1. **Locate the bundled `v3` exoskeleton** inside this plugin (`skills/policy-modeling/scripts/`) and prepend it to `PYTHONPATH` when running Python scripts in the workspace (`data_collected/`, `model/`, `output/`).
 2. **Acquire Primary Data & Inspect User Local Files (`data_collected/`):**
    - Strictly honor any blinding, exclusion, or cutoff constraints stated by the user.
-   - Use `v3.lib.acquire.EvidenceStore("data_collected", exclude_title_regex=...)` to fetch primary public datasets (WHO GHO, DHS subnational surveys, World Bank WDI, Europe PMC open-access full-text `<table-wrap>` CSVs) alongside any local CSV/Excel/PDF files provided by the user.
+   - Use `v3.lib.acquire.EvidenceStore("data_collected", exclude_title_regex=..., exclude_ids=...)` (passing blocked study keywords AND exact excluded DOIs/PMIDs/surnames in memory so raw search JSONs never retain excluded studies) to fetch primary public datasets (WHO GHO, DHS subnational surveys, World Bank WDI, Europe PMC open-access full-text `<table-wrap>` CSVs) alongside any local CSV/Excel/PDF files provided by the user.
    - When subnational/spatial allocation or volume scaling matters, retrieve official census/UN/statistical-agency subnational population tables rather than substituting survey sample counts.
    - Record every file in `data_collected/manifest.json` with `filename`, `source`, `source_url`, `url`, `sha256`, and `description`.
 3. **Interactive Python Data Forensics (`data_collected/data_forensics.md`):**
    - Inspect EVERY acquired dataset in Python BEFORE proposing a model.
-   - Diagnose overlapping surveillance vs. estimated series, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, era breaks, denominator reconciliations, and empirical trial ranges.
+   - Diagnose overlapping surveillance vs. estimated series, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, era breaks, denominator reconciliations, empirical trial ranges, AND explicitly inventory the **finest retrievable spatial × temporal granularity** (plus any interactive-portal limits) in `data_collected/data_forensics.md`.
    - Summarize verified forensic anomalies with exact counts and ratios in `data_collected/data_forensics.md`.
 4. **Draft 50-Line Scope Contract (`decision_contract.yaml`) & Steering Log (`steering_log.md`):**
    - Lock: `question`, `mode` (`standard` or `deep`), `comparators` (with symmetric shared clinical backbone), `primary_datasets`, `train_holdout_split` (strict zero-leakage temporal or geographic split), `heldout_benchmarks` (published trial/real-world effect targets & 95% CIs), `perspectives`, `horizons`, `budget_caps`, and (if `mode: deep`) `competing_hypotheses` (`H1` vs `H2` testing distinct structural mechanisms + `rolling_origin_folds`).

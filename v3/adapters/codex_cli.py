@@ -68,7 +68,7 @@ def run_codex(
     if resume:
         cmd += ["resume", "--last"]
     if read_only:
-        cmd += ["--sandbox", "read-only"]
+        cmd += ["--sandbox", "read-only", "-c", 'approval_policy="never"']
     else:
         cmd += ["--dangerously-bypass-approvals-and-sandbox"]
     cmd += [
@@ -99,9 +99,12 @@ def run_codex(
     elapsed = round(time.monotonic() - t0, 1)
 
     in_tok = cache_tok = out_tok = 0
+    tool_rejections = 0
     final_text = ""
     for line in lines:
         s = line.strip()
+        if "approval request failed" in s:
+            tool_rejections += 1
         if not s.startswith("{"):
             continue
         try:
@@ -135,5 +138,6 @@ def run_codex(
         "input_tokens": in_tok,
         "cached_tokens": cache_tok,
         "output_tokens": out_tok,
+        "tool_rejections": tool_rejections,
         "final_text": final_text,
     }
