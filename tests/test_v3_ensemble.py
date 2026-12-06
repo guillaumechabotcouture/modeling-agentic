@@ -536,15 +536,53 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
 
         def fake_codex_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
             seen_cmd[:] = list(cmd)
-            return 0, ['Rejected("approval request failed")', '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'], False
+            return 0, [
+                'Rejected("approval request failed")',
+                '{"type":"item.completed","item":{"type":"command_execution","exit_code":1,"aggregated_output":"bwrap: No permissions to create a new namespace"}}',
+                '{"type":"item.completed","item":{"type":"command_execution","exit_code":0,"aggregated_output":"ok"}}',
+                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}',
+            ], False
 
-        r_cx = codex_cli.run_codex(
-            "audit", model="gpt-5.4", cwd=tmp, codex_home=tmp / "cx", log_path=tmp / "cx.log",
-            read_only=True, popen_fn=fake_codex_popen,
-        )
-        assert "--sandbox" in seen_cmd and "read-only" in seen_cmd
-        assert "-c" in seen_cmd and 'approval_policy="never"' in seen_cmd, seen_cmd
-        assert r_cx["tool_rejections"] == 1, r_cx
+        orig_ro_sup = codex_cli._read_only_sandbox_supported
+        try:
+            codex_cli._read_only_sandbox_supported = lambda: True
+            r_cx = codex_cli.run_codex(
+                "audit", model="gpt-5.4", cwd=tmp, codex_home=tmp / "cx", log_path=tmp / "cx.log",
+                read_only=True, popen_fn=fake_codex_popen,
+            )
+            assert "--sandbox" in seen_cmd and "read-only" in seen_cmd
+            assert "-c" in seen_cmd and 'approval_policy="never"' in seen_cmd, seen_cmd
+            assert r_cx["tool_rejections"] == 2, r_cx
+            assert r_cx["commands_executed"] == 2 and r_cx["commands_failed"] == 1, r_cx
+
+            # Unprivileged Linux container fallback: bypasses bwrap and enforces SHA-256 read-only guard!
+            ws_ro = tmp / "ws_ro"
+            ws_ro.mkdir()
+            (ws_ro / "model.py").write_text("x = 1\n", encoding="utf-8")
+
+            def fake_codex_container_clean(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+                seen_cmd[:] = list(cmd)
+                return 0, ['{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}'], False
+
+            codex_cli._read_only_sandbox_supported = lambda: False
+            r_ct = codex_cli.run_codex(
+                "audit", model="gpt-5.4", cwd=ws_ro, codex_home=tmp / "cx2", log_path=tmp / "cx2.log",
+                read_only=True, popen_fn=fake_codex_container_clean,
+            )
+            assert "--dangerously-bypass-approvals-and-sandbox" in seen_cmd and "--sandbox" not in seen_cmd, seen_cmd
+            assert r_ct["read_only_mutations"] == [] and r_ct["commands_executed"] == 1 and r_ct["commands_failed"] == 0
+
+            def fake_codex_container_mutates(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+                (Path(cwd) / "model.py").write_text("x = 999\n", encoding="utf-8")
+                return 0, [], False
+
+            r_mut = codex_cli.run_codex(
+                "audit", model="gpt-5.4", cwd=ws_ro, codex_home=tmp / "cx3", log_path=tmp / "cx3.log",
+                read_only=True, popen_fn=fake_codex_container_mutates,
+            )
+            assert r_mut["read_only_mutations"] == ["model.py"], r_mut
+        finally:
+            codex_cli._read_only_sandbox_supported = orig_ro_sup
 
         def fake_claude_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
             seen_env.update(env)
