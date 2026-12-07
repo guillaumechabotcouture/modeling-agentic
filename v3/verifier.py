@@ -574,6 +574,33 @@ def check_offline_reproduction(
             hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR (must honor DMB_OUT_DIR env var)")
             return
 
+        # v3.3.0 Lesson 4a: Verify clean-room empty-dir regeneration of ALL core shipped analytic artifacts
+        # (prevents reproduce.py from silently skipping calibration.json / calibration_fit.csv / sensitivity.json / answer.json).
+        regen_missing: list[str] = []
+        for req_name in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json"):
+            shipped_p = app_dir / "output" / req_name
+            regen_p = tmp_out / req_name
+            if shipped_p.is_file() and shipped_p.stat().st_size > 0:
+                if not regen_p.is_file() or regen_p.stat().st_size == 0:
+                    regen_missing.append(req_name)
+        metrics["repro_missing_artifacts"] = regen_missing
+        if regen_missing:
+            hard.append(
+                f"offline reproduce.py into an empty DMB_OUT_DIR failed to regenerate shipped artifact(s): "
+                f"{', '.join(regen_missing)} (must regenerate calibration & policy outputs cleanly from .py + DMB_DATA_DIR)"
+            )
+        shipped_cal_csv = app_dir / "output" / "calibration_fit.csv"
+        regen_cal_csv = tmp_out / "calibration_fit.csv"
+        if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
+            n_ship_cal = len(_load_csv_rows(shipped_cal_csv))
+            n_regen_cal = len(_load_csv_rows(regen_cal_csv))
+            metrics["repro_cal_fit_rows"] = f"{n_regen_cal}/{n_ship_cal}"
+            if n_ship_cal >= 5 and n_regen_cal < int(0.90 * n_ship_cal):
+                hard.append(
+                    f"offline reproduce.py regenerated only {n_regen_cal}/{n_ship_cal} rows of calibration_fit.csv "
+                    f"in an empty DMB_OUT_DIR (do not rely on pre-existing output files or drop holdout/validation rows)"
+                )
+
         orig_rows = _load_csv_rows(orig_scen)
         repro_rows = _load_csv_rows(repro_scen)
         if not orig_rows or not repro_rows:

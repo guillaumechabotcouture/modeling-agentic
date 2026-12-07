@@ -491,6 +491,26 @@ def test_zero_domain_literals_in_v3_lib() -> None:
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {py.name}"
 
 
+def test_free_run_vs_filtered_audit() -> None:
+    """v3.3.0 Lesson 1: Free-run audit flags masked damping when one-step filtering inflates R^2."""
+    t = np.arange(36, dtype=float)
+    obs = 100.0 + 70.0 * np.sin(2.0 * np.pi * t / 12.0)
+    rng = np.random.default_rng(7)
+    # True cyclical free-run draws track waves closely
+    fr_good = obs[None, :] + rng.normal(0.0, 8.0, size=(40, obs.size))
+    res_good = calib.free_run_vs_filtered_audit(obs, fr_good)
+    assert res_good["free_run"]["r2"] > 0.90 and res_good["damping_masked"] is False
+
+    # Over-damped free-run (flat near mean) masked by one-step-ahead filtering
+    fr_damped = np.full((40, obs.size), 100.0) + rng.normal(0.0, 12.0, size=(40, obs.size))
+    fl_masked = (0.85 * obs + 0.15 * 100.0)[None, :] + rng.normal(0.0, 8.0, size=(40, obs.size))
+    res_bad = calib.free_run_vs_filtered_audit(obs, fr_damped, filtered_draws=fl_masked)
+    assert res_bad["filtered"]["r2"] > 0.80
+    assert res_bad["free_run"]["r2"] < 0.10
+    assert res_bad["filtering_r2_inflation"] > 0.70
+    assert res_bad["damping_masked"] is True
+
+
 def run_self_tests() -> None:
     tests = [
         test_truncated_prior_exact_normalization,
@@ -503,6 +523,7 @@ def run_self_tests() -> None:
         test_prior_predictive_and_synthetic_recovery_gates,
         test_acquire_exclude_ids_and_epmc_abstract_filtering,
         test_controlled_synthetic_granularity_ground_truth_ab,
+        test_free_run_vs_filtered_audit,
         test_plots_renders_clean_png,
         test_zero_domain_literals_in_v3_lib,
     ]
