@@ -10,6 +10,9 @@ Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `steering
 Execute **ONLY Stage 2a / 2a.5** and **STOP at Human Gate 2 — do NOT lock final policy counterfactuals or `report.md` yet.**
 
 ## Execution Steps
+0. **Pre-Code Physics Memo & Adversarial Box's Loop (`model/physics_memo.md`, strongly recommended in `mode: deep`):**
+   - BEFORE writing model code, draft a concise **`model/physics_memo.md`** locking the **Dynamical Signature Contract** on training data ONLY (empirical amplitude/peak-to-trough ratio, periodicity, exogenous shock dates, spatial/age dispersion, trial/waning benchmarks, and non-collapsing regime contrasts) plus 2 orthogonal structural charters (`Charter A` & `Charter B`, both retaining core required heterogeneity/stochasticity).
+   - Prototype and stress-test competing formulations strictly on **unconditioned free-run training + pre-holdout rolling-origin fits** (zero holdout peeking!), diagnose any equation, variance/overdispersion, damping, or regime-contrast collapse flaws via a blunt Mechanism Autopsy (`model/mechanism_autopsy.md`), and synthesize an improved `Model v2` that clears the pre-holdout free-run acceptance gates before evaluating the final holdout split!
 1. **Build Clean, Vectorized Mechanistic Code (`model/`):**
    - Implement clean, fast, vectorized Python directly (`numpy`, `scipy`, `matplotlib`) faithful to the transmission/feedback, progression, age/risk, waning, rebound, and capacity dynamics required by `decision_contract.yaml`.
    - Keep core dynamics and calibration likelihood transparent and self-auditable (when assembling `model/reproduce.py` in Stage 2b, core equations will remain directly inspectable inside `model/reproduce.py`).

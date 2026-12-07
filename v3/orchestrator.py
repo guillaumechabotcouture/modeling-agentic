@@ -1,8 +1,12 @@
-"""Core 5-stage (+ Stage 2a.5 pre-policy gate) scientific orchestrator for modeling-agentic v3.
+"""Core 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5 pre-policy gate) orchestrator for modeling-agentic v3.
 
 Stages:
   - Stage 1: Primary data acquisition, interactive Python forensics, and 50-line scope contract
-  - Stage 2a: Mechanistic model, Bayesian calibration, identifiability, trial replay & calibration plot
+  - Stage 1.5 (v3.4.0 Consortium): Pre-code Physics & Formulation Memo + cross-family pre-code physics critique
+  - Stage 2a-Parallel (v3.4.0 Consortium): Isolated cross-family prototype exploration (Charter A || Charter B)
+      -> deterministic pre-holdout free-run bake-off -> multimodal cross-family Mechanism Autopsy
+  - Stage 2a: Mechanistic model (fresh-context Adversarial Box's Loop Model v2 when consortium active),
+      Bayesian calibration, identifiability, trial replay & calibration plots
   - Stage 2a.5 (Dual Pre-Policy Gate): Parallel multimodal visual-cal critic + mechanistic/benchmark critic
   - Stage 2b: Policy counterfactuals, paired PSA, fiscal caps, clean-room reproduce.py & working report
   - Stage 3: Deterministic exit verifier (v3.verifier) + up to N fast repairs + monotonic snapshot
@@ -17,6 +21,7 @@ from __future__ import annotations
 import concurrent.futures
 import csv
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -24,6 +29,7 @@ import re
 import shutil
 import statistics
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +50,12 @@ from v3.prompts import (
     SPEC_MATH_PROMPT,
     SPEC_POLICY_PROSE_PROMPT,
     SPEC_VISUAL_CAL_PROMPT,
+    STAGE15_PHYSICS_CRITIQUE_PROMPT,
+    STAGE15_PHYSICS_MEMO_PROMPT,
     STAGE1_PROMPT,
+    STAGE2A_AUTOPSY_PROMPT,
+    STAGE2A_BOXLOOP_V2_PROMPT,
+    STAGE2A_CONSORTIUM_CHARTER_PROMPT,
     STAGE2A_MECH_CRITIC_PROMPT,
     STAGE2A_PROMPT,
     STAGE2A_REPAIR_PROMPT,
@@ -232,16 +243,144 @@ def merge_specialist_issues(
     return high_issues, med_chart_issues
 
 
+def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
+    """Deterministically score a single isolated consortium prototype strictly on pre-holdout rows (zero holdout access)."""
+    out_d = work_dir / "output"
+    model_d = work_dir / "model"
+    entry: dict[str, Any] = {
+        "charter": label,
+        "work_dir": str(work_dir),
+        "model_py_files": sorted(p.name for p in model_d.glob("*.py")) if model_d.is_dir() else [],
+        "diagnostics_present": False,
+        "fit_csv_present": False,
+        "diagnostic_png": None,
+        "pre_holdout_metrics": {},
+        "reported_diagnostics": {},
+    }
+    diag_p = out_d / "prototype_diagnostics.json"
+    if diag_p.is_file():
+        try:
+            entry["reported_diagnostics"] = json.loads(diag_p.read_text(encoding="utf-8", errors="replace"))
+            entry["diagnostics_present"] = True
+        except Exception:
+            pass
+    png_p = out_d / "fit_diagnostic.png"
+    if not png_p.is_file() and out_d.is_dir():
+        cands = sorted(out_d.glob("*.png"))
+        png_p = cands[0] if cands else png_p
+    if png_p.is_file():
+        entry["diagnostic_png"] = str(png_p)
+
+    fit_p = out_d / "prototype_fit.csv"
+    if fit_p.is_file():
+        entry["fit_csv_present"] = True
+        train_pairs: list[tuple[float, float]] = []
+        roll_pairs: list[tuple[float, float]] = []
+        in_ci = 0
+        tot_ci = 0
+        skipped_holdout = 0
+        try:
+            with fit_p.open(encoding="utf-8", errors="replace") as f:
+                for row in csv.DictReader(f):
+                    sp = (row.get("split") or "").strip().lower()
+                    # Hard structural zero-leakage guard: never score holdout/test rows during bake-off
+                    if "holdout" in sp or "test" in sp:
+                        skipped_holdout += 1
+                        continue
+                    obs = _to_float_safe(row.get("observed"))
+                    mod = _to_float_safe(row.get("modeled"))
+                    if obs is None or mod is None:
+                        continue
+                    lo = _to_float_safe(row.get("ci_low") or row.get("modeled_low"))
+                    hi = _to_float_safe(row.get("ci_high") or row.get("modeled_high"))
+                    if "roll" in sp or "fold" in sp or "oos" in sp:
+                        roll_pairs.append((obs, mod))
+                    else:
+                        train_pairs.append((obs, mod))
+                        if lo is not None and hi is not None:
+                            tot_ci += 1
+                            if lo <= obs <= hi:
+                                in_ci += 1
+        except Exception:
+            pass
+
+        pm: dict[str, Any] = {
+            "n_train_rows": len(train_pairs),
+            "n_rolling_rows": len(roll_pairs),
+            "skipped_holdout_rows": skipped_holdout,
+        }
+        if train_pairs:
+            ov = [o for o, _ in train_pairs]
+            mv = [m for _, m in train_pairs]
+            s_obs = sum(abs(o) for o in ov)
+            pm["train_wape"] = round(sum(abs(m - o) for o, m in train_pairs) / s_obs, 4) if s_obs > 0 else None
+            mean_o = statistics.mean(ov)
+            ss_tot = sum((o - mean_o) ** 2 for o in ov)
+            ss_res = sum((o - m) ** 2 for o, m in train_pairs)
+            pm["train_r2"] = round(1.0 - ss_res / ss_tot, 4) if ss_tot > 1e-12 else None
+            if max(ov) > 0:
+                pm["train_peak_ratio"] = round(max(mv) / max(ov), 3)
+            pos_o = [o for o in ov if o > 0]
+            pos_m = [m for m in mv if m > 0]
+            if pos_o:
+                pm["obs_amplitude_ratio"] = round(max(pos_o) / max(min(pos_o), 1e-9), 2)
+            if pos_m:
+                pm["mod_amplitude_ratio"] = round(max(pos_m) / max(min(pos_m), 1e-9), 2)
+            if tot_ci > 0:
+                pm["train_ci_cov"] = round(in_ci / tot_ci, 3)
+        if roll_pairs:
+            s_ro = sum(abs(o) for o, _ in roll_pairs)
+            pm["rolling_wape"] = round(sum(abs(m - o) for o, m in roll_pairs) / s_ro, 4) if s_ro > 0 else None
+        entry["pre_holdout_metrics"] = pm
+    return entry
+
+
+def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
+    """Compile a deterministic, strictly pre-holdout free-run bake-off scoreboard for Team A vs Team B."""
+    sa = _score_single_prototype(work_a, "A")
+    sb = _score_single_prototype(work_b, "B")
+    imgs = [p for p in (sa.get("diagnostic_png"), sb.get("diagnostic_png")) if p]
+    return {"A": sa, "B": sb, "diagnostic_images": imgs}
+
+
 def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str) -> tuple[float, float, float]:
-    """Non-double-counted cost accounting: Claude --continue reports cumulative session cost,
-    whereas standalone critics and Codex steps report per-call incremental cost."""
-    builder_stages = [s for s in stages if "critic" not in str(s.get("stage", "")) or "repair" in str(s.get("stage", ""))]
-    critic_stages = [s for s in stages if s not in builder_stages]
-    if builder_provider == "claude":
-        builder_cost = max((float(s.get("cost_usd") or 0.0) for s in builder_stages), default=0.0)
-    else:
-        builder_cost = sum(float(s.get("cost_usd") or 0.0) for s in builder_stages)
-    critic_cost = sum(float(s.get("cost_usd") or 0.0) for s in critic_stages)
+    """Non-double-counted, multi-session-aware cost accounting:
+    - Claude `--continue` reports cumulative cost per session_id -> take max(cost_usd) per distinct
+      cumulative session_id and sum across distinct sessions (e.g. Stage 1, Thread A, Box's Loop v2).
+    - Standalone critics and incremental/Codex calls report per-call cost -> sum directly.
+    - Fully backward-compatible when legacy stage dicts omit `session_id`/`role`."""
+    has_session_meta = any("session_id" in s or "role" in s for s in stages)
+    if not has_session_meta:
+        builder_stages = [
+            s for s in stages
+            if ("critic" not in str(s.get("stage", "")) and "autopsy" not in str(s.get("stage", "")))
+            or "repair" in str(s.get("stage", ""))
+        ]
+        critic_stages = [s for s in stages if s not in builder_stages]
+        if builder_provider == "claude":
+            builder_cost = max((float(s.get("cost_usd") or 0.0) for s in builder_stages), default=0.0)
+        else:
+            builder_cost = sum(float(s.get("cost_usd") or 0.0) for s in builder_stages)
+        critic_cost = sum(float(s.get("cost_usd") or 0.0) for s in critic_stages)
+        return round(builder_cost, 4), round(critic_cost, 4), round(builder_cost + critic_cost, 4)
+
+    cum_max: dict[tuple[str, str], float] = {}
+    inc_sum: dict[str, float] = {"builder": 0.0, "critic": 0.0}
+    for s in stages:
+        st_name = str(s.get("stage", ""))
+        role = str(s.get("role") or (
+            "critic" if (("critic" in st_name or "autopsy" in st_name) and "repair" not in st_name) else "builder"
+        ))
+        if role not in ("builder", "critic"):
+            role = "builder"
+        cost = float(s.get("cost_usd") or 0.0)
+        if s.get("cumulative_session") and s.get("session_id"):
+            key = (role, str(s["session_id"]))
+            cum_max[key] = max(cum_max.get(key, 0.0), cost)
+        else:
+            inc_sum[role] += cost
+    builder_cost = inc_sum["builder"] + sum(v for (r, _), v in cum_max.items() if r == "builder")
+    critic_cost = inc_sum["critic"] + sum(v for (r, _), v in cum_max.items() if r == "critic")
     return round(builder_cost, 4), round(critic_cost, 4), round(builder_cost + critic_cost, 4)
 
 
@@ -254,6 +393,8 @@ class V3Config:
     critic: str = "codex"
     critic_model: str = "gpt-6.2-sol"
     mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
+    consortium_boxloop: bool | None = None  # None -> auto-enabled in mode="deep", off in "standard"
+    consortium_timeout_s: int = 1500
     compute_mode: str = "auto"  # "local", "auto", or "coiled"
     compute_cap_core_hours: float | None = None
     max_verify_repairs: int = 2
@@ -267,7 +408,7 @@ class V3Config:
 
 
 class V3Orchestrator:
-    """Executes the full 5-stage (+ Stage 2a.5) v3 pipeline with pluggable adapters for unit testing."""
+    """Executes the full 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5) v3 pipeline."""
 
     def __init__(
         self,
@@ -275,6 +416,7 @@ class V3Orchestrator:
         *,
         builder_runner: Callable[..., dict[str, Any]] | None = None,
         critic_runner: Callable[..., dict[str, Any]] | None = None,
+        peer_runner: Callable[..., dict[str, Any]] | None = None,
         verify_runner: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.cfg = config
@@ -291,10 +433,12 @@ class V3Orchestrator:
         self.snap_dir = (config.snapshot_dir or (self.state_dir / "verified_snapshot")).resolve()
         self._builder_runner = builder_runner
         self._critic_runner = critic_runner
+        self._peer_runner = peer_runner
         self._verify_runner = verify_runner
         self._stage_extra_env: dict[str, str] = {}
         self._builder_cum_cost_usd: float = 0.0
         self._builder_last_cap_usd: float = 0.0
+        self._stages_lock = threading.Lock()
         self.stages: list[dict[str, Any]] = []
 
     def _builder_cap(self, base_usd: float, budget_scale: float, *, min_headroom: float = 4.0) -> float:
@@ -373,16 +517,67 @@ class V3Orchestrator:
             shutil.copy2(dc, self.app_dir / "decision_contract.yaml")
         return True
 
-    def _call_builder(self, tag: str, prompt: str, *, resume: bool, budget: float = 12.0, timeout_s: int = 2400) -> dict[str, Any]:
+    def _record_stage(
+        self,
+        tag: str,
+        res: dict[str, Any],
+        *,
+        role: str,
+        session_id: str | None = None,
+        cumulative_session: bool = False,
+    ) -> None:
+        rec = {
+            "stage": tag,
+            "role": role,
+            "session_id": session_id,
+            "cumulative_session": cumulative_session,
+            **{k: v for k, v in res.items() if k != "final_text"},
+        }
+        with self._stages_lock:
+            self.stages.append(rec)
+
+    @staticmethod
+    def _runner_accepts_kw(fn: Callable[..., Any], kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            if kw in sig.parameters:
+                return True
+            return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        except (TypeError, ValueError):
+            return False
+
+    def _call_builder(
+        self,
+        tag: str,
+        prompt: str,
+        *,
+        resume: bool,
+        budget: float = 12.0,
+        timeout_s: int = 2400,
+        cwd: Path | None = None,
+        cfg_dir_override: Path | None = None,
+        session_id: str = "builder_main",
+        track_main_cap: bool = True,
+    ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
+        run_cwd = (cwd or self.app_dir).resolve()
         if self._builder_runner is not None:
-            res = self._builder_runner(tag=tag, prompt=prompt, resume=resume, budget=budget, timeout_s=timeout_s)
+            kw: dict[str, Any] = {
+                "tag": tag,
+                "prompt": prompt,
+                "resume": resume,
+                "budget": budget,
+                "timeout_s": timeout_s,
+            }
+            if cwd is not None and self._runner_accepts_kw(self._builder_runner, "cwd"):
+                kw["cwd"] = run_cwd
+            res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
             res = run_claude(
                 prompt,
                 model=self.cfg.builder_model,
-                cwd=self.app_dir,
-                cfg_dir=self.state_dir / "claude_builder",
+                cwd=run_cwd,
+                cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
                 log_path=lp,
                 resume=resume,
                 read_only=False,
@@ -394,21 +589,87 @@ class V3Orchestrator:
             res = run_codex(
                 prompt,
                 model=self.cfg.builder_model,
-                cwd=self.app_dir,
-                codex_home=self.state_dir / "codex_builder",
+                cwd=run_cwd,
+                codex_home=cfg_dir_override or (self.state_dir / "codex_builder"),
                 log_path=lp,
                 resume=resume,
                 read_only=False,
                 timeout_s=timeout_s,
                 extra_env=self._stage_extra_env or None,
             )
-        self.stages.append({"stage": tag, **{k: v for k, v in res.items() if k != "final_text"}})
-        c_val = _to_float_safe(res.get("cost_usd"))
-        if c_val is not None and c_val > 0.0:
-            if self.cfg.builder == "claude":
-                self._builder_cum_cost_usd = max(self._builder_cum_cost_usd, c_val)
-            else:
-                self._builder_cum_cost_usd += c_val
+        self._record_stage(
+            tag,
+            res,
+            role="builder",
+            session_id=session_id,
+            cumulative_session=(self.cfg.builder == "claude"),
+        )
+        if track_main_cap:
+            c_val = _to_float_safe(res.get("cost_usd"))
+            if c_val is not None and c_val > 0.0:
+                if self.cfg.builder == "claude":
+                    self._builder_cum_cost_usd = max(self._builder_cum_cost_usd, c_val)
+                else:
+                    self._builder_cum_cost_usd += c_val
+        return res
+
+    def _call_peer_builder(
+        self,
+        tag: str,
+        prompt: str,
+        *,
+        cwd: Path,
+        budget: float = 8.0,
+        timeout_s: int = 1500,
+        session_id: str = "consortium_B",
+    ) -> dict[str, Any]:
+        """Run an isolated opposite-family (critic-provider) builder thread with write access in `cwd`."""
+        lp = self.log_dir / f"{tag}.log"
+        run_cwd = cwd.resolve()
+        peer_provider = self.cfg.critic
+        if self._peer_runner is not None:
+            kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": timeout_s}
+            if self._runner_accepts_kw(self._peer_runner, "cwd"):
+                kw["cwd"] = run_cwd
+            res = self._peer_runner(**kw)
+        elif self._builder_runner is not None:
+            # Test safety: when only builder_runner is mocked, never shell out to live external CLIs
+            kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": timeout_s}
+            if self._runner_accepts_kw(self._builder_runner, "cwd"):
+                kw["cwd"] = run_cwd
+            res = self._builder_runner(**kw)
+        elif peer_provider == "codex":
+            res = run_codex(
+                prompt,
+                model=self.cfg.critic_model,
+                cwd=run_cwd,
+                codex_home=self.state_dir / f"codex_{session_id}",
+                log_path=lp,
+                resume=False,
+                read_only=False,
+                timeout_s=timeout_s,
+                extra_env=self._stage_extra_env or None,
+            )
+        else:
+            res = run_claude(
+                prompt,
+                model=self.cfg.critic_model,
+                cwd=run_cwd,
+                cfg_dir=self.state_dir / f"claude_{session_id}",
+                log_path=lp,
+                resume=False,
+                read_only=False,
+                max_budget_usd=budget,
+                timeout_s=timeout_s,
+                extra_env=self._stage_extra_env or None,
+            )
+        self._record_stage(
+            tag,
+            res,
+            role="builder",
+            session_id=session_id,
+            cumulative_session=(peer_provider == "claude" and self._peer_runner is None and self._builder_runner is None),
+        )
         return res
 
     def _call_critic(
@@ -448,8 +709,172 @@ class V3Orchestrator:
                 max_budget_usd=budget,
                 timeout_s=timeout_s,
             )
-        self.stages.append({"stage": tag, **{k: v for k, v in res.items() if k != "final_text"}})
+        self._record_stage(
+            tag,
+            res,
+            role="critic",
+            session_id=f"critic_{tag}",
+            cumulative_session=False,
+        )
         return res
+
+    def _prepare_consortium_workspace(self, work_dir: Path) -> None:
+        """Create an isolated prototype sandbox copying frozen Stage 1 inputs (zero cross-thread visibility)."""
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+        (work_dir / "model").mkdir(parents=True, exist_ok=True)
+        (work_dir / "output").mkdir(parents=True, exist_ok=True)
+        src_data = self.app_dir / "data_collected"
+        if src_data.is_dir():
+            shutil.copytree(src_data, work_dir / "data_collected", symlinks=False)
+        else:
+            (work_dir / "data_collected").mkdir(parents=True, exist_ok=True)
+        dc = self.app_dir / "decision_contract.yaml"
+        if dc.is_file() and not dc.is_symlink():
+            shutil.copy2(dc, work_dir / "decision_contract.yaml")
+        memo_c = self.app_dir / "model" / "physics_memo_critiqued.md"
+        if memo_c.is_file() and not memo_c.is_symlink():
+            shutil.copy2(memo_c, work_dir / "model" / "physics_memo_critiqued.md")
+
+    def _run_consortium_and_autopsy(
+        self,
+        instruction: str,
+        *,
+        is_deep: bool,
+        budget_scale: float,
+    ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], int]:
+        """Execute Stage 1.5 (Physics Memo + Cross-Family Critique) -> Stage 2a-Parallel (Charter A || Charter B)
+        -> Pre-Holdout Free-Run Bake-Off -> Multimodal Cross-Family Mechanism Autopsy."""
+        # Stage 1.5a: Pre-Code Physics & Formulation Memo (resumes Stage 1 builder session)
+        self._call_builder(
+            "stage15_physics_memo",
+            STAGE15_PHYSICS_MEMO_PROMPT,
+            resume=True,
+            budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
+            timeout_s=600,
+            session_id="builder_s1",
+            track_main_cap=True,
+        )
+
+        # Stage 1.5b: Read-Only Cross-Family Pre-Code Physics Critique
+        phys_res = self._call_critic(
+            "stage15_physics_critic",
+            STAGE15_PHYSICS_CRITIQUE_PROMPT.format(instruction=instruction),
+            images=[],
+            timeout_s=360,
+            budget=2.0,
+            home_suffix="_phys",
+        )
+        phys_obj = _parse_critic_verdict(phys_res, "physics_memo")
+        (self.app_dir / "model" / "physics_critique.json").write_text(
+            json.dumps(phys_obj, indent=2), encoding="utf-8"
+        )
+        raw_memo_p = self.app_dir / "model" / "physics_memo.md"
+        raw_memo_txt = (
+            raw_memo_p.read_text(encoding="utf-8", errors="replace")
+            if raw_memo_p.is_file()
+            else "# Pre-Code Physics Memo\n(No physics_memo.md emitted; follow decision_contract.yaml and data_forensics.md.)\n"
+        )
+        critiqued_memo = (
+            raw_memo_txt.rstrip()
+            + "\n\n---\n\n## Independent Cross-Family Pre-Code Physics Critique\n"
+            + f"**Verdict:** `{phys_obj.get('verdict', 'UNKNOWN')}`\n\n"
+            + f"**Summary:** {phys_obj.get('summary', '')}\n\n"
+            + "```json\n"
+            + json.dumps(phys_obj, indent=2)
+            + "\n```\n"
+        )
+        (self.app_dir / "model" / "physics_memo_critiqued.md").write_text(critiqued_memo, encoding="utf-8")
+
+        # Stage 2a-Parallel: Isolated Cross-Family Prototype Exploration (Team A || Team B)
+        cons_root = self.state_dir / "consortium"
+        work_a = cons_root / "work_A"
+        work_b = cons_root / "work_B"
+        self._prepare_consortium_workspace(work_a)
+        self._prepare_consortium_workspace(work_b)
+
+        prompt_a = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(
+            charter_label="A",
+            charter_name="Charter A",
+            work_dir=str(work_a),
+            instruction=instruction,
+        )
+        prompt_b = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(
+            charter_label="B",
+            charter_name="Charter B",
+            work_dir=str(work_b),
+            instruction=instruction,
+        )
+        cons_tmo = max(300, int(self.cfg.consortium_timeout_s))
+        proto_budget = round(6.5 * budget_scale, 2)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f_a = ex.submit(
+                self._call_builder,
+                "stage2a_consortium_A",
+                prompt_a,
+                resume=False,
+                budget=proto_budget,
+                timeout_s=cons_tmo,
+                cwd=work_a,
+                cfg_dir_override=self.state_dir / f"{self.cfg.builder}_consortium_A",
+                session_id="consortium_A",
+                track_main_cap=False,
+            )
+            f_b = ex.submit(
+                self._call_peer_builder,
+                "stage2a_consortium_B",
+                prompt_b,
+                cwd=work_b,
+                budget=proto_budget,
+                timeout_s=cons_tmo,
+                session_id="consortium_B",
+            )
+            f_a.result()
+            f_b.result()
+
+        # Deterministic Pre-Holdout Free-Run Bake-Off
+        bakeoff = score_consortium_prototypes(work_a, work_b)
+        bakeoff_txt = json.dumps(bakeoff, indent=2)
+        (self.app_dir / "model" / "consortium_bakeoff.json").write_text(bakeoff_txt, encoding="utf-8")
+
+        # Archive bake-off diagnostics & images into log_dir/consortium/ (never auth files!)
+        arch_dir = self.log_dir / "consortium"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        (arch_dir / "consortium_bakeoff.json").write_text(bakeoff_txt, encoding="utf-8")
+        (arch_dir / "physics_memo_critiqued.md").write_text(critiqued_memo, encoding="utf-8")
+        for lbl, wd in (("A", work_a), ("B", work_b)):
+            png_s = bakeoff.get(lbl, {}).get("diagnostic_png")
+            if png_s and Path(png_s).is_file():
+                try:
+                    shutil.copy2(png_s, arch_dir / f"prototype_{lbl}_fit_diagnostic.png")
+                except OSError:
+                    pass
+
+        # Multimodal Cross-Family Mechanism Autopsy
+        autopsy_imgs = [p for p in (bakeoff.get("diagnostic_images") or []) if Path(p).is_file()][:4]
+        autopsy_res = self._call_critic(
+            "stage2a_mechanism_autopsy",
+            STAGE2A_AUTOPSY_PROMPT.format(
+                instruction=instruction,
+                bakeoff_json=bakeoff_txt,
+                work_a_dir=str(work_a),
+                work_b_dir=str(work_b),
+            ),
+            images=autopsy_imgs,
+            timeout_s=480,
+            budget=2.5,
+            home_suffix="_autopsy",
+        )
+        autopsy_md = (autopsy_res.get("final_text") or "").strip()
+        if not autopsy_md:
+            autopsy_md = (
+                "# Mechanism Autopsy (Fallback)\n"
+                "Cross-family autopsy returned empty output; synthesize the strongest pre-holdout free-run "
+                "physics from Team A and Team B while honoring `model/physics_memo_critiqued.md`.\n"
+            )
+        (self.app_dir / "model" / "mechanism_autopsy.md").write_text(autopsy_md + "\n", encoding="utf-8")
+        (arch_dir / "mechanism_autopsy.md").write_text(autopsy_md + "\n", encoding="utf-8")
+        return work_a, work_b, phys_obj, bakeoff, len(autopsy_md.encode("utf-8"))
 
     def _run_verify(self, stage: str = "full") -> dict[str, Any]:
         if self._verify_runner is not None:
@@ -518,6 +943,14 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         self._builder_cum_cost_usd = 0.0
         self._builder_last_cap_usd = 0.0
+        use_consortium = (
+            bool(self.cfg.consortium_boxloop)
+            if self.cfg.consortium_boxloop is not None
+            else is_deep
+        )
+        s1_session = "builder_s1" if use_consortium else "builder_main"
+        s2_session = "builder_s2" if use_consortium else "builder_main"
+
         # Stage 1: Primary Data Acquisition + Interactive Forensics + Scope Contract
         s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
         if is_deep:
@@ -528,16 +961,44 @@ class V3Orchestrator:
             resume=False,
             budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0),
             timeout_s=1800 if is_deep else 1500,
+            session_id=s1_session,
         )
 
-        # Stage 2a: Mechanistic Model(s) + Calibration + Identifiability + Trial Replay + Plot
-        s2a_prompt = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + cloud_addendum
+        # Optional Stage 1.5 + Stage 2a-Parallel Consortium & Multimodal Mechanism Autopsy (v3.4.0)
+        phys_crit_obj: dict[str, Any] = {"verdict": "SKIPPED"}
+        consortium_bakeoff: dict[str, Any] | None = None
+        autopsy_bytes = 0
+        s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + cloud_addendum
+        if use_consortium:
+            work_a, work_b, phys_crit_obj, consortium_bakeoff, autopsy_bytes = self._run_consortium_and_autopsy(
+                instruction,
+                is_deep=is_deep,
+                budget_scale=budget_scale,
+            )
+            # Start a FRESH context session (resume=False) for Adversarial Box's Loop Model v2
+            # so Model v2 has zero sunk-cost anchoring to Stage 1 chatter or Team A's prototype!
+            self._builder_cum_cost_usd = 0.0
+            self._builder_last_cap_usd = 0.0
+            s2a_prompt = STAGE2A_BOXLOOP_V2_PROMPT.format(
+                app_dir=str(self.app_dir),
+                instruction=instruction,
+                work_a_dir=str(work_a),
+                work_b_dir=str(work_b),
+                stage2a_core_requirements=s2a_core,
+            )
+            s2a_resume = False
+        else:
+            s2a_prompt = s2a_core
+            s2a_resume = True
+
+        # Stage 2a: Mechanistic Model(s) (or Box's Loop Model v2) + Calibration + Identifiability + Trial Replay + Plot
         self._call_builder(
             "stage2a_model_calibrate",
             s2a_prompt,
-            resume=True,
+            resume=s2a_resume,
             budget=self._builder_cap(13.0, budget_scale, min_headroom=6.0),
             timeout_s=3600 if is_deep else 2400,
+            session_id=s2_session,
         )
         cal_rep = self._run_verify(stage="cal")
         prev_cal_timed_out = False
@@ -559,6 +1020,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
                 timeout_s=cal_tmo,
+                session_id=s2_session,
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
@@ -638,6 +1100,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
                 timeout_s=1800 if is_deep else 1500,
+                session_id=s2_session,
             )
             cal_rep = self._run_verify(stage="cal")
 
@@ -649,6 +1112,7 @@ class V3Orchestrator:
             resume=True,
             budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0),
             timeout_s=3600 if is_deep else 2400,
+            session_id=s2_session,
         )
 
         # Stage 3: Full Deterministic Exit Verifier + up to N fast repairs + Monotonic Snapshot
@@ -670,6 +1134,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0),
                 timeout_s=900 if prev_v3_timed_out else 1500,
+                session_id=s2_session,
             )
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
@@ -739,6 +1204,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0),
                 timeout_s=1800,
+                session_id=s2_session,
             )
             vrep = self._run_verify(stage="full")
             if not vrep.get("ok"):
@@ -748,6 +1214,7 @@ class V3Orchestrator:
                     resume=True,
                     budget=self._builder_cap(41.0, budget_scale, min_headroom=4.0),
                     timeout_s=900,
+                    session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
             if vrep.get("ok"):
@@ -782,6 +1249,7 @@ class V3Orchestrator:
                     resume=True,
                     budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0),
                     timeout_s=900,
+                    session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
                 if not vrep.get("ok"):
@@ -791,6 +1259,7 @@ class V3Orchestrator:
                         resume=True,
                         budget=self._builder_cap(46.0, budget_scale, min_headroom=3.0),
                         timeout_s=600,
+                        session_id=s2_session,
                     )
                     vrep = self._run_verify(stage="full")
                 if vrep.get("ok"):
@@ -815,6 +1284,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(49.0, budget_scale, min_headroom=4.0),
                 timeout_s=600,
+                session_id=s2_session,
             )
             post_hashes = self._hash_locked_files()
             mutated_files = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
@@ -840,8 +1310,12 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.1.0" if is_deep else "3.0.0",
+            "version": "3.4.0",
             "mode": self.cfg.mode,
+            "consortium_enabled": use_consortium,
+            "physics_critic_verdict": phys_crit_obj.get("verdict"),
+            "consortium_autopsy_bytes": autopsy_bytes,
+            "consortium_bakeoff": consortium_bakeoff,
             "launcher": self.cfg.launcher,
             "compute": comp_st,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",

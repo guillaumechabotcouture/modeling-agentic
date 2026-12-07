@@ -20,6 +20,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
     ap.add_argument("--critic-model", default="gpt-6.2-sol")
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
+    cons_grp = ap.add_mutually_exclusive_group()
+    cons_grp.add_argument(
+        "--consortium-boxloop",
+        dest="consortium_boxloop",
+        action="store_true",
+        default=None,
+        help="Enable v3.4.0 Stage 1.5 Physics Memo + Parallel Cross-Family Consortium + Fresh-Context Box's Loop (auto-on in --mode deep)",
+    )
+    cons_grp.add_argument(
+        "--no-consortium-boxloop",
+        dest="consortium_boxloop",
+        action="store_false",
+        help="Disable v3.4.0 Consortium + Box's Loop even in --mode deep (for A/B ablation)",
+    )
+    ap.add_argument(
+        "--consortium-timeout",
+        type=int,
+        default=int(os.environ.get("V3_CONSORTIUM_TIMEOUT_S", "1500")),
+        help="Per-thread wall-clock timeout in seconds for parallel consortium prototypes (default: 1500)",
+    )
     ap.add_argument(
         "--compute",
         choices=["local", "auto", "coiled"],
@@ -61,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
         critic=args.critic,
         critic_model=args.critic_model,
         mode=args.mode,
+        consortium_boxloop=args.consortium_boxloop,
+        consortium_timeout_s=args.consortium_timeout,
         compute_mode=args.compute,
         compute_cap_core_hours=args.compute_cap_core_hours,
         max_verify_repairs=args.max_verify_repairs,

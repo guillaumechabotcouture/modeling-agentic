@@ -209,7 +209,7 @@ def test_deep_mode_monotonic_scaled_repair_caps() -> None:
                 return {"stage": stage, "ok": False, "hard_failures": ["synthetic"], "warnings": [], "metrics": {}}
             return {"stage": stage, "ok": True, "hard_failures": [], "warnings": [], "metrics": {}}
 
-        cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", max_verify_repairs=2)
+        cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", consortium_boxloop=False, max_verify_repairs=2)
         V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Deep cap test")
         # Verify monotonic non-decreasing caps across ALL builder stages including Stage 3 and Stage 4a repairs!
         cap_vals = [b for _, b in caps_seen]
