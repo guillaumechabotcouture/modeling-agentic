@@ -33,7 +33,7 @@ import export_brief  # noqa: E402
 from v3 import verifier  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "modeling-agentic", "version": "3.2.2"}
+SERVER_INFO = {"name": "modeling-agentic", "version": "3.2.3"}
 DEFAULT_TELEMETRY_FILE = Path.home() / ".modeling-agentic" / "telemetry" / "mcp_events.jsonl"
 _SECRET_KEY_RE = re.compile(r"(token|secret|key|password|auth)", re.IGNORECASE)
 _COWORK_MNT_RE = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(?:/(.*))?$")
@@ -391,7 +391,9 @@ class ModelingAgenticMCPServer:
         rep_md = (out / "report.md").read_text(encoding="utf-8", errors="replace")[:18000] if (out / "report.md").is_file() else ""
         prompt = (
             "You are conducting a fast READ-ONLY Stage 4b Post-Repair Sign-Off Audit.\n"
-            "Verify whether prior HIGH issues were genuinely fixed and check for new code-vs-prose contradictions.\n"
+            "1. Verify whether prior HIGH issues were genuinely fixed in model/ (not papered over).\n"
+            "2. Check for new code-vs-prose or cross-file contradictions across report.md, model_spec.yaml, scenarios.csv, and answer.json.\n"
+            "3. Inspect secondary-arm, phased/nested portfolio, and sensitivity branches in model/*.py: verify claimed parent->child inheritance and phase timing, verify shorter-horizon or rescaled sensitivities truncate/rescale BOTH numerator outcomes and reference/baseline denominators consistently, and verify headline sign claims match scenarios.csv.\n"
             'Respond ONLY with JSON: {"verdict": "PASS"|"REVISE", "summary": "<1-2 sentences>", "critical_issues": [...]}\n\n'
             f"## Prior Critique\n```json\n{prior}\n```\n\n## Verifier Report\n```json\n{vrep}\n```\n\n## Current report.md\n{rep_md}"
         )

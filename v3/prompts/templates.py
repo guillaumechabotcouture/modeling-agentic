@@ -17,7 +17,7 @@ STAGE1_PROMPT = """You are executing **Stage 1 (Primary Data Acquisition, Intera
    - Ensure `data_collected/manifest.json` lists every saved dataset with `filename`, `source`, `source_url`, `url`, `sha256`, and `description`.
 2. **Interactive Python Data Forensics (`data_collected/data_forensics.md`)**:
    - Inspect EVERY downloaded table in Python BEFORE designing any model.
-   - Audit and quantify overlapping surveillance vs estimated series, denominator reconciliations, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, era breaks, empirical trial ranges, and the **finest spatial × temporal granularity** available for primary incidence/surveillance streams in `data_collected/`.
+   - Audit and quantify overlapping surveillance vs estimated series, denominator reconciliations, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, abrupt exogenous regime/disruption breaks (e.g., pandemic lockdown periods, conflict/suspension intervals, reporting-system shifts — explicitly documenting whether to mask or model regime-specific disruptions rather than silently pooling them into stationary baselines), empirical trial ranges, and the **finest spatial × temporal granularity** available for primary incidence/surveillance streams in `data_collected/`.
    - Record verified forensic findings with exact counts, ratios, and anomalies in `data_collected/data_forensics.md`.
 3. **Concise Scope Contract (`decision_contract.yaml`)**:
    - Write a clean 45-80 line YAML file `decision_contract.yaml` locking: `question`, `comparators` (explicitly documenting the symmetric funded clinical backbone), `required_deliverables` (explicit checklist of EVERY primary AND secondary commissioned ask — all intervention portfolios, secondary sensitivity forks/co-circulating variants, post-elimination/confirmation surveillance windows, and perspectives/horizons), `primary_datasets`, `train_holdout_split` (zero leakage), `heldout_benchmarks` (published trial/real-world effect targets & 95% CIs), `perspectives`, `horizons`, `budget_caps`, and `blinding_rules` (general rule only; NEVER list excluded study IDs/titles!).
@@ -187,7 +187,7 @@ Do NOT read `output/report.md` — audit ONLY the executed Python code (`model/*
 Hunt specifically for **silent code, mathematical, and statistical bugs**:
 1. **Time indexing, masks, units & transition equations** (wrong origin `T0`, disabled masks, sign/unit errors, conservation leaks, flat constant outputs, impossible efficacy `>100%`).
 2. **Calibration / Bayesian sampler correctness** (proposal-density mismatch, boundary clipping bias, holdout leakage, algebraic vs simulated trial replay, calibrated biological parameters drifting outside plausible ranges, or narrow bootstrap-of-means CIs masking wide PSA uncertainty).
-3. **Comparator & backbone symmetry** (intervention arm silently altering re-linkage, background coverage, or shared clinical care compared to baseline).
+3. **Comparator, Portfolio-Nesting & Sensitivity-Branch Symmetry** (intervention arm silently altering re-linkage, background coverage, or shared clinical care compared to baseline; nested/phased portfolios failing to inherit parent levers or toggling phase flags on the wrong period; secondary/sensitivity branches failing to truncate horizons or rescale reference denominators consistently with numerator outputs).
 
 Return `"verdict": "PASS"` if there are NO genuine `HIGH` code/math/sampler defects. Respond ONLY with valid JSON (max 3 highest-impact `HIGH` issues):
 ```json
@@ -304,6 +304,10 @@ The builder applied repairs and re-passed `v3.verifier`:
 Do a surgical check (inspect changed model functions, `output/model_spec.yaml`, `output/scenarios.csv`, `output/sensitivity.json`, `output/answer.json`, and `output/report.md`):
 1. Were the prior `HIGH` fixes genuinely implemented in `model/` (not papered over)?
 2. Did ANY new code-vs-prose or cross-file contradiction (`report.md` vs `model_spec.yaml` vs `answer.json`) creep in?
+3. **Secondary-Arm, Portfolio-Nesting & Sensitivity-Code Parity (CRITICAL):** Explicitly inspect the code branches in `model/*.py` for EVERY secondary arm, phased/nested portfolio, standalone sensitivity hypothesis, and horizon/scale sensitivity against how `output/report.md` describes them:
+   - *Portfolio nesting & phase timing:* verify claimed parent→child arm inheritance and phase onset flags actually hold in code (no dropped parent levers or mis-timed phase triggers).
+   - *Horizon truncation & scale/reference parity:* verify shorter-horizon or rescaled sensitivities truncate or rescale **both** numerator outcomes AND reference/baseline denominators consistently (never comparing a rescaled projection against an unscaled latent baseline, or exporting full-horizon totals inside a short-horizon sensitivity).
+   - *Headline sign parity:* verify summary statements ("all alternatives positive NMB", "cost-saving") match the exact signs of EVERY arm in `output/scenarios.csv`.
 
 Return `"verdict": "PASS"` unless there is a concrete, verified `HIGH` contradiction or unfixed critical defect (max 3 items). Respond ONLY with valid JSON:
 ```json

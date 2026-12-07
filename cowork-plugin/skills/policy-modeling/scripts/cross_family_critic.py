@@ -132,7 +132,7 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
         "1. Time indexing, masks, units, conservation, impossible efficacy (>100%), or flat constant outputs.\n"
         "2. Calibration/Bayesian sampler correctness, holdout leakage, algebraic vs same-engine trial replay, "
         "MAP-centered priors passed to identifiability_report, or biological parameters drifting out of empirical range.\n"
-        "3. Comparator/backbone symmetry.\n"
+        "3. Comparator/backbone symmetry, nested/phased portfolio inheritance, and secondary/sensitivity branch truncation or reference-denominator parity.\n"
         "Respond ONLY with valid JSON (max 3 HIGH issues):\n"
         '{"verdict": "PASS"|"REVISE", "summary": "<1-2 sentences>", "critical_issues": [{"id": "M-01", "severity": "HIGH", "axis": "math_sampler", "claim": "...", "evidence": "file:line/value", "fix": "..."}]}\n\n'
         f"## Study Ledger\n```json\n{ledger_json}\n```\n\n## Model Source Files\n" + "\n\n".join(py_chunks)
