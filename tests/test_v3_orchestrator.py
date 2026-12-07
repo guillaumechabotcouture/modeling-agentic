@@ -14,7 +14,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v3.adapters.claude_cli import run_claude
-from v3.orchestrator import V3Config, V3Orchestrator, compute_exact_total_cost, merge_specialist_issues
+from v3.orchestrator import (
+    V3Config,
+    V3Orchestrator,
+    compute_exact_total_cost,
+    merge_specialist_issues,
+    score_consortium_prototypes,
+)
 
 
 def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
@@ -190,11 +196,181 @@ def test_claude_adapter_exponential_backoff_retry() -> None:
     assert len(res["retry_events"]) == 2 and res["retry_events"][0]["rc"] == 143
 
 
+def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> None:
+    """Verify v3.4.0 Stage 1.5 -> isolated parallel A||B -> zero-leakage bake-off -> multimodal autopsy
+    -> fresh-context Box's Loop Model v2 -> exact multi-session cost accounting & Session 2 cap monotonicity."""
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td) / "app"
+        logs = Path(td) / "logs"
+        seen_stages: list[str] = []
+        seen_resume: dict[str, bool] = {}
+        seen_cwds: dict[str, Path] = {}
+        seen_autopsy_imgs: list[str] = []
+        s2_caps: list[float] = []
+        s2_cum = {"usd": 0.0}
+        tiny_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+        def mock_builder(
+            *, tag: str, prompt: str, resume: bool, budget: float, timeout_s: int, cwd: Path | None = None
+        ) -> dict[str, Any]:
+            seen_stages.append(tag)
+            seen_resume[tag] = resume
+            work = cwd or app
+            seen_cwds[tag] = work
+            (work / "output").mkdir(parents=True, exist_ok=True)
+            (work / "model").mkdir(parents=True, exist_ok=True)
+            (work / "data_collected").mkdir(parents=True, exist_ok=True)
+            if tag == "stage1_acquire_eda":
+                (work / "data_collected" / "raw.csv").write_text("t,y\n1,10\n", encoding="utf-8")
+                (work / "decision_contract.yaml").write_text("question: Test\n", encoding="utf-8")
+                return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 2, "cost_usd": 4.0, "final_text": "s1"}
+            if tag == "stage15_physics_memo":
+                (work / "model" / "physics_memo.md").write_text("# Physics Memo\nCharter A vs Charter B\n", encoding="utf-8")
+                # Cumulative Session 1 Claude cost increases from 4.0 -> 5.5
+                return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 1, "cost_usd": 5.5, "final_text": "memo"}
+            if tag == "stage2a_consortium_A":
+                # Isolated workspace A: write pre-holdout rows + a sneaky holdout row that MUST be ignored!
+                (work / "model" / "prototype_engine.py").write_text("# Charter A\n", encoding="utf-8")
+                (work / "output" / "fit_diagnostic.png").write_bytes(tiny_png)
+                (work / "output" / "prototype_diagnostics.json").write_text(
+                    json.dumps({"charter": "A", "model_family": "StateSpace", "free_run_train_wape": 0.22}),
+                    encoding="utf-8",
+                )
+                (work / "output" / "prototype_fit.csv").write_text(
+                    "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n"
+                    "2015,ALL,cases,train,100,90,70,120\n"
+                    "2016,ALL,cases,train,200,180,140,230\n"
+                    "2017,ALL,cases,rolling_fold1,150,135,100,180\n"
+                    "2022,ALL,cases,holdout,9999,1,0,2\n",
+                    encoding="utf-8",
+                )
+                return {"rc": 0, "timed_out": False, "seconds": 0.3, "turns": 3, "cost_usd": 3.25, "final_text": "A"}
+            # Session 2 stages (fresh context starting at stage2a_model_calibrate -> Stage 5)
+            s2_caps.append(budget)
+            if tag == "stage2a_model_calibrate":
+                assert "mechanism_autopsy.md" in prompt
+                assert "FRESH-CONTEXT Adversarial Box's Loop" in prompt
+                s2_cum["usd"] = 11.0
+            elif tag == "stage2b_policy_report":
+                (work / "output" / "report.md").write_text("BoxLoop Model v2 report", encoding="utf-8")
+                (work / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
+                s2_cum["usd"] = 24.0
+            elif tag == "stage5_publish_imrad":
+                (work / "output" / "publication_brief.md").write_text("# IMRaD\n" + ("Verified prose. " * 450), encoding="utf-8")
+                s2_cum["usd"] = 27.5
+            else:
+                s2_cum["usd"] += 1.0
+            return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 2, "cost_usd": s2_cum["usd"], "final_text": "ok"}
+
+        def mock_peer(*, tag: str, prompt: str, cwd: Path, budget: float, timeout_s: int) -> dict[str, Any]:
+            seen_stages.append(tag)
+            seen_cwds[tag] = cwd
+            assert (cwd / "data_collected" / "raw.csv").is_file()
+            assert (cwd / "model" / "physics_memo_critiqued.md").is_file()
+            (cwd / "model" / "prototype_engine.py").write_text("# Charter B\n", encoding="utf-8")
+            (cwd / "output" / "fit_diagnostic.png").write_bytes(tiny_png)
+            (cwd / "output" / "prototype_diagnostics.json").write_text(
+                json.dumps({"charter": "B", "model_family": "Renewal", "free_run_train_wape": 0.31}),
+                encoding="utf-8",
+            )
+            (cwd / "output" / "prototype_fit.csv").write_text(
+                "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n"
+                "2015,ALL,cases,train,100,75,50,120\n"
+                "2016,ALL,cases,train,200,140,100,210\n",
+                encoding="utf-8",
+            )
+            return {"rc": 0, "timed_out": False, "seconds": 0.4, "cost_usd": 1.75, "final_text": "B"}
+
+        def mock_critic(*, tag: str, prompt: str, images: list[str], timeout_s: int, budget: float) -> dict[str, Any]:
+            seen_stages.append(tag)
+            if tag == "stage15_physics_critic":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.2, "cost_usd": 0.20,
+                    "final_text": json.dumps({
+                        "verdict": "PASS",
+                        "summary": "Equations sound; keep overdispersion distinct from process noise.",
+                        "critical_issues": [],
+                        "charter_a_directives": ["Check amplitude ratio"],
+                        "charter_b_directives": ["Avoid narrow dispersion clipping"],
+                    }),
+                }
+            if tag == "stage2a_mechanism_autopsy":
+                seen_autopsy_imgs.extend(images)
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.3, "cost_usd": 0.45,
+                    "final_text": "## 1. Visual & Quantitative Comparison (A vs B)\nSynthesize Model v2 equations.",
+                }
+            return {
+                "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.10,
+                "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []}),
+            }
+
+        def mock_verify(*, app_dir: Path, stage: str) -> dict[str, Any]:
+            return {"stage": stage, "ok": True, "hard_failures": [], "warnings": [], "metrics": {}}
+
+        cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", builder="claude", critic="codex")
+        meta = V3Orchestrator(
+            cfg,
+            builder_runner=mock_builder,
+            critic_runner=mock_critic,
+            peer_runner=mock_peer,
+            verify_runner=mock_verify,
+        ).run("Consortium test commission")
+
+        assert meta["version"] == "3.4.0"
+        assert meta["consortium_enabled"] is True
+        assert meta["physics_critic_verdict"] == "PASS"
+        assert meta["consortium_autopsy_bytes"] > 40
+
+        # Verify stage order & fresh-context Box's Loop reset (resume=False!)
+        assert seen_resume["stage1_acquire_eda"] is False
+        assert seen_resume["stage15_physics_memo"] is True
+        assert seen_resume["stage2a_consortium_A"] is False
+        assert seen_resume["stage2a_model_calibrate"] is False  # Fresh context anti-anchoring!
+        assert seen_resume["stage2b_policy_report"] is True
+        assert seen_stages.index("stage15_physics_critic") < seen_stages.index("stage2a_mechanism_autopsy")
+        assert seen_stages.index("stage2a_mechanism_autopsy") < seen_stages.index("stage2a_model_calibrate")
+
+        # Verify Team A and Team B ran in strictly isolated directories outside app_dir
+        assert seen_cwds["stage2a_consortium_A"] != seen_cwds["stage2a_consortium_B"]
+        assert seen_cwds["stage2a_consortium_A"] != app.resolve()
+        assert seen_cwds["stage2a_consortium_B"] != app.resolve()
+        # Verify multimodal autopsy received BOTH prototype PNGs
+        assert len(seen_autopsy_imgs) == 2
+
+        # Verify zero-leakage bake-off skipped the sneaky holdout row in Team A!
+        bake_a = meta["consortium_bakeoff"]["A"]["pre_holdout_metrics"]
+        assert bake_a["skipped_holdout_rows"] == 1
+        assert bake_a["n_train_rows"] == 2 and bake_a["n_rolling_rows"] == 1
+        assert abs(bake_a["train_wape"] - 0.1) < 1e-4
+        assert (app / "model" / "mechanism_autopsy.md").is_file()
+        assert (logs / "consortium" / "prototype_A_fit_diagnostic.png").is_file()
+        assert (logs / "consortium" / "prototype_B_fit_diagnostic.png").is_file()
+
+        # Verify Session 2 caps are monotonically non-decreasing
+        assert s2_caps == sorted(s2_caps), s2_caps
+
+        # Verify EXACT multi-session cost accounting:
+        # Builder = max(S1: 4.0, 5.5) + Thread A (3.25) + Thread B (1.75) + max(S2: 11.0, 24.0, 27.5) = 38.00
+        # Critic  = phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) = 1.15
+        assert abs(meta["builder_cost_usd"] - 38.00) < 1e-4, meta["builder_cost_usd"]
+        assert abs(meta["critic_cost_usd"] - 1.15) < 1e-4, meta["critic_cost_usd"]
+        assert abs(meta["total_cost_usd"] - 39.15) < 1e-4, meta["total_cost_usd"]
+
+        # Verify backward-compatible legacy cost accounting (no session_id keys)
+        lb, lc, lt = compute_exact_total_cost(
+            [{"stage": "stage1", "cost_usd": 3.0}, {"stage": "stage2a", "cost_usd": 9.0}, {"stage": "stage4a_critic_math", "cost_usd": 0.4}],
+            "claude",
+        )
+        assert (lb, lc, lt) == (9.0, 0.4, 9.4)
+
+
 def test_zero_domain_literals_across_all_v3() -> None:
     """Guardrail: entire v3/ package must contain zero disease, pathogen, country, or product literals."""
     forbidden = re.compile(
         r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|lenacapavir|"
-        r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil)\b",
+        r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil|"
+        r"typhoid|cholera|rabies|chlamydia|mpox|lassa|pertussis|hpv|kerala|colombia|china|sweden)\b",
         re.I,
     )
     for py in sorted((REPO_ROOT / "v3").rglob("*.py")):
@@ -208,6 +384,7 @@ def run_self_tests() -> None:
         test_full_pipeline_stage2a5_cap_and_cost_accounting,
         test_stage5_sha256_lock_restores_mutated_working_files,
         test_claude_adapter_exponential_backoff_retry,
+        test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost,
         test_zero_domain_literals_across_all_v3,
     ]
     for fn in tests:

@@ -114,7 +114,7 @@ Before expensive Stage-2b policy runs are locked in, audit the **scientific mode
 1. **Missing Core Mechanisms & Structural Assumptions:** Does the model omit a decision-critical mechanism (e.g., transmission/herd feedback vs purely exogenous forcing, explicit subclinical/asymptomatic reservoir, waning/rebound dynamics, risk-network heterogeneity, or fine enough temporal/age resolution for the intervention schedule)?
 2. **External Trial & Real-World Benchmark Replay:** Are declared clinical trial endpoints (short- and long-horizon waning, rebound at high exposure, real-world mortality/effectiveness benchmarks) actually replayed through the simulation engine, and do they match published CIs within reasonable tolerance without silent efficacy distortion?
 3. **Zero-Leakage Holdout & Biological Plausibility:** Does any holdout data leak into the train-only fit? Are calibrated biological/epidemiological parameters drifting far outside established ranges merely to absorb misspecified dynamics?
-4. **Likelihood Granularity, Pre-Calibration & Process Noise:** Did the model needlessly aggregate fine subnational/seasonal raw incidence available in `data_collected/` into coarse national/annual totals, calibrate to cumulative counts instead of raw incidence, ignore strong training residual autocorrelation (`|lag1_r| >= 0.80`), or skip `prior_predictive_check` / `synthetic_recovery_check`?
+4. **Likelihood Granularity, Pre-Calibration, Process Noise & Regime-Contrast Collapse:** Did the model needlessly aggregate fine subnational/seasonal raw incidence available in `data_collected/` into coarse national/annual totals, calibrate to cumulative counts instead of raw incidence, ignore strong training residual autocorrelation (`|lag1_r| >= 0.80`), skip `prior_predictive_check` / `synthetic_recovery_check`, or let declared contrasting regimes / competing hypotheses (e.g., fast vs slow waning, contrasting modes of action, or structural alternatives) silently collapse onto nearly indistinguishable curves/half-lives?
 
 Be disciplined: raise `HIGH` issues ONLY for concrete structural, mechanistic, or benchmark-replay defects that are far cheaper to fix NOW before Stage 2b (max 3 highest-impact `HIGH` issues). Return `"verdict": "PASS"` if the physics and benchmarks are solid. Respond ONLY with valid JSON:
 ```json
@@ -155,7 +155,7 @@ STAGE2B_PROMPT = """Your Stage-2a model, physics, and calibration passed pre-pol
    - Note: the exit verifier copies ONLY `.py` files into a clean temporary directory and runs `reproduce.py` into an **empty** `DMB_OUT_DIR`; any cached-pickle shortcut or skipped calibration regeneration will hard-fail!
 3. **Strict Deliverable Schemas & Programmatic Working Report (`output/`)**:
    - **Upfront Compact Data Forensics Ledger in `output/report.md`:** Immediately after the Executive Summary (Section 1.5 / early Section 2, inside the first ~6,000 characters), include a **tight, high-density `1.5–2.0 KB` Data Forensics, Contradictions & Vintage Reconciliation Table** distilled verbatim from Stage 1's `data_collected/data_forensics.md` (covering overlapping stream gaps, expansion/denominator ratios, abrupt disruption/trough decisions, source vintages, and exact empirical trial ranges) — keeping it concise so later calibration/policy sections stay prominent!
-   - `output/model_spec.yaml`: MUST include all commission-requested top-level fields (e.g., `geography`, `target_population`, `time_horizon`, `paradigm`, `comparators`, `primary_outcomes`, `assumptions`, `limitations`) AND all 8 structured slots with clean types: `model_type`/`paradigm` (non-empty string), `population`/`target_population` (mapping/string), `compartments` (**non-empty YAML list**), `parameters` (mapping/list whose calibrated posterior medians match `calibration.json` verbatim!), `interventions`/`comparators` (list/mapping), `time_horizon` (mapping/string), `outcomes`/`primary_outcomes` (**non-empty YAML list**), and `calibration` (mapping).
+   - `output/model_spec.yaml`: MUST include all commission-requested top-level fields (e.g., `geography`, `target_population`, `time_horizon`, `paradigm`, `comparators`, `primary_outcomes`, `assumptions`, `limitations`) AND all 8 structured slots with clean types: `model_type`/`paradigm` (non-empty string), `population`/`target_population` (mapping/string), `compartments` (**non-empty YAML list**), `parameters` (mapping/list whose calibrated posterior medians match `calibration.json` verbatim!), `interventions`/`comparators` (list/mapping), `time_horizon` (mapping/string), `outcomes`/`primary_outcomes` (**non-empty YAML list**), and `calibration` (mapping). Quote any ISO date strings (e.g., `"2025-12-31"`) so strict JSON serializers never encounter bare YAML date objects.
    - `output/bibliography.json`: use `v3.lib.acquire.write_bibliography(...)` (`papers` list `>= 3` verifiable primary sources including BOTH recent surveillance/cost studies AND foundational trial/biological anchor papers + `parameters` list with numeric `value` in natural decimal units, `units`, and `source`), and cite key bibliography entries inline in `output/report.md`.
    - `output/answer.json`: clear recommendation + concise headline numbers (`scalar_outputs` and any top-level summary/threshold scalars). **Every numeric headline scalar in `answer.json` (>=90%) MUST appear verbatim (or cleanly unit-scaled) in `output/report.md`!**
    - Generate `>= 3` crisp, legible PNG figures (using `v3.lib.plots.apply_pub_style()`) and build key tables in `output/report.md` programmatically from CSV/JSON outputs (~25-55 KB).
@@ -256,7 +256,7 @@ Inspect `output/scenarios.csv`, `output/sensitivity.json`, `output/answer.json`,
 
 ## Narrow Audit Mandate
 1. **Budget Caps, Like-for-Like Attribution & Economic Frontier Integrity (`HIGH`):** Verify annual budget caps are enforced per year (not decade averages), every expansion arm shares the exact same clinical backbone (no asymmetric backbone switches confounding arm comparisons), modality rankings are tested at comparable/cap-feasible budgets (not unequal-spend distortions), the headline recommendation matches the cap-feasible optimal arm, price ceilings account for competing comparators and caps, dominance/extended dominance is accurate (`v3.lib.cea.efficiency_frontier`), and horizons/perspectives/discount-rate sensitivities match the commission.
-2. **Code-vs-Prose, Deliverable Completeness & Cross-Artifact Integrity (`HIGH`):** Catch direct contradictions across `report.md`, `model_spec.yaml`, `scenarios.csv`, `sensitivity.json`, and `answer.json` (mismatched volumes/costs/posteriors, false coverage or false "untouched holdout" claims when development looks occurred, silently omitted secondary forks/deliverables from `decision_contract.yaml::required_deliverables`, or confounded one-way sweeps that co-vary costs with efficacy).
+2. **Code-vs-Prose, Arm-Eligibility Parity, Deliverable Completeness & Cross-Artifact Integrity (`HIGH`):** Catch direct contradictions across `report.md`, `model_spec.yaml`, `scenarios.csv`, `sensitivity.json`, `answer.json`, and `model/*.py` (mismatched volumes/costs/posteriors, **arm target-age / catch-up-band / dosing-schedule descriptions in report tables contradicting the actual arm specification code**, false coverage or false "untouched holdout" claims when development looks occurred, silently omitted secondary forks/deliverables from `decision_contract.yaml::required_deliverables`, or confounded one-way sweeps that co-vary costs with efficacy).
 
 Return `"verdict": "PASS"` if economic logic and cross-artifact consistency are sound. Respond ONLY with valid JSON (max 2 highest-impact `HIGH` issues):
 ```json
@@ -308,6 +308,7 @@ Do a surgical check (inspect changed model functions, `output/model_spec.yaml`, 
 3. **Secondary-Arm, Portfolio-Nesting & Sensitivity-Code Parity (CRITICAL):** Explicitly inspect the code branches in `model/*.py` for EVERY secondary arm, phased/nested portfolio, standalone sensitivity hypothesis, and horizon/scale sensitivity against how `output/report.md` describes them:
    - *Portfolio nesting & phase timing:* verify claimed parent→child arm inheritance and phase onset flags actually hold in code (no dropped parent levers or mis-timed phase triggers).
    - *Horizon truncation & scale/reference parity:* verify shorter-horizon or rescaled sensitivities truncate or rescale **both** numerator outcomes AND reference/baseline denominators consistently (never comparing a rescaled projection against an unscaled latent baseline, or exporting full-horizon totals inside a short-horizon sensitivity).
+   - *Arm-eligibility & schedule table parity:* verify EVERY arm's target age/group eligibility, catch-up age band, dosing interval, and delivery timing stated in `output/report.md` tables/prose matches the exact arm specification code in `model/*.py`.
    - *Headline sign parity:* verify summary statements ("all alternatives positive NMB", "cost-saving") match the exact signs of EVERY arm in `output/scenarios.csv`.
 
 Return `"verdict": "PASS"` unless there is a concrete, verified `HIGH` contradiction or unfixed critical defect (max 3 items). Respond ONLY with valid JSON:
@@ -423,4 +424,151 @@ A Coiled/Dask burst cluster is configured in your environment (`MA_COMPUTE_SCHED
   - For AMIS/IMIS calibration on heavy simulators, pass `loglik_fn_spec="model/sim.py::eval_loglik_chunk", run_dir="."` to `v3.lib.calib.amis_imis(...)` to fan out chunks across cluster workers automatically under the core-hour budget ledger.
   - Because `mode="auto"` falls back cleanly to local CPU when no cluster is attached, your `model/reproduce.py` will still execute cleanly offline.
 """
+
+STAGE15_PHYSICS_MEMO_PROMPT = """Now execute **Stage 1.5 (Pre-Code Physics & Formulation Memo)** BEFORE writing any simulation code.
+
+You have completed Stage 1 data acquisition, forensics (`data_collected/data_forensics.md`), and `decision_contract.yaml`. Do **NOT** write model code or evaluate holdout periods yet! Instead, think like a senior dynamical-systems epidemiologist and write a crisp, quantitative **`model/physics_memo.md`** (~120-200 lines) containing:
+
+1. **Dynamical Signature Contract (Strictly on TRAINING Data ONLY — ZERO Holdout Peeking!):**
+   - Quantify the exact empirical signatures any credible mechanistic engine MUST reproduce in **unconditioned free-run simulation** (NOT merely one-step-ahead filtered!):
+     - Peak-to-trough amplitude ratio, periodicity/seasonality, wave timing, and active-wave variance;
+     - Spatial, age, risk, or severity stratification signatures that drive policy targeting;
+     - Documented exogenous disruptions/shocks (with observed dates/magnitudes — distinguishing real external shocks from endogenous susceptibility cycles);
+     - External clinical trial, waning, rebound, or real-world effectiveness benchmarks and any **declared regime contrasts** (e.g., distinct waning speeds or modes of action — explicitly specifying how regimes will stay anchored and distinguishable rather than collapsing onto identical curves).
+2. **Mathematical Failure Modes to Avoid:**
+   - Explicitly diagnose the top 3 structural traps for this dataset (e.g., over-damped nonlinear transmission exponents that flatten free-run peaks while one-step filtering hides it; absorbing process stochasticity into inflated observation noise; dropping demographic/birth/immunity replenishment; or conflating reporting changes with true incidence).
+   - You MAY consult general methodological/mathematical modeling literature (compartmental, renewal, stochastic, or observation-process formulations) while strictly honoring EVERY blinding, cutoff, and exclusion rule in `decision_contract.yaml`.
+3. **Two Orthogonal Structural Modeling Charters (`Charter A` and `Charter B`):**
+   - Specify TWO genuinely distinct mechanistic architectures (`Charter A` and `Charter B`) to be built and stress-tested independently by two isolated modeling teams:
+     - Write explicit state variables, transition/transmission equations, observation & process-noise likelihoods, and free vs anchored parameter lists for BOTH charters.
+     - **Structural Admissibility Rule:** BOTH `Charter A` and `Charter B` MUST retain every core structural requirement of the commission (spatial/age/risk heterogeneity, stochasticity, trial-anchored intervention levers). NEVER make one charter a stripped-down homogeneous null!
+4. **Non-Negotiable Pre-Holdout Free-Run Acceptance Gates:**
+   - Define quantitative pre-holdout gates (training free-run WAPE, free-run $R^2$ & peak/amplitude fidelity, pre-holdout rolling-origin WAPE without zero-collapse, external benchmark replay coverage, and regime-contrast separation) that an engine must pass before downstream policy runs.
+
+Write ONLY `model/physics_memo.md` and stop cleanly.
+"""
+
+STAGE15_PHYSICS_CRITIQUE_PROMPT = """You are an independent, cross-family **Pre-Code Physics & Formulation Critic** (Stage 1.5). You are strictly **READ-ONLY** — do NOT edit any files.
+
+## Original Policy Commission
+{instruction}
+
+## Your Pre-Code Audit Mandate
+Inspect `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/physics_memo.md` BEFORE any model code is written.
+Critique the mathematical physics and structural design sharply:
+1. **Dynamical Signature Gaps:** Did `model/physics_memo.md` miss a crucial empirical wave, amplitude, denominator, disruption, spatial/age dispersion, or trial/waning signature visible in `data_collected/data_forensics.md`?
+2. **Equation & Process-Noise Traps:** Spot subtle mathematical flaws BEFORE coding (e.g., wrong time step / generation-interval scaling, over-damped mixing exponent, under-specified process noise vs observation overdispersion, non-conservative demographic replenishment, or unidentifiable confounded parameters).
+3. **Charter Orthogonality & Admissibility:** Are `Charter A` and `Charter B` genuinely orthogonal mechanistic hypotheses that BOTH preserve core commission requirements (not a full model vs a toy null), and will declared regime contrasts stay cleanly separated instead of collapsing?
+4. **Concrete Tightening Directives:** Give 3-5 crisp, equation-level refinements that BOTH isolated prototype teams must honor during Stage 2a exploration.
+
+Respond ONLY with valid JSON:
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<2-3 sentence blunt physics & formulation critique>",
+  "critical_issues": [
+    {{
+      "id": "PHYS-01",
+      "severity": "HIGH" | "MEDIUM",
+      "axis": "physics_formulation | charter_design | likelihood_process",
+      "claim": "<specific mathematical or structural gap>",
+      "evidence": "<exact section/equation from physics_memo.md or data_forensics.md>",
+      "fix": "<concrete equation-level refinement>"
+    }}
+  ],
+  "charter_a_directives": ["<concise directive for Charter A>"],
+  "charter_b_directives": ["<concise directive for Charter B>"]
+}}
+```
+"""
+
+STAGE2A_CONSORTIUM_CHARTER_PROMPT = """You are **Independent Modeling Team {charter_label}** executing a focused, isolated **Mechanistic Prototype Bake-Off** in workspace `{work_dir}`.
+
+## Original Policy Commission
+{instruction}
+
+## Your Strict Mandate — Implement ONLY `{charter_name}` (Lean Engine + Pre-Holdout Free-Run Diagnostics)
+Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/physics_memo_critiqued.md` first.
+1. **Build ONLY `{charter_name}`** cleanly in `model/prototype_engine.py` following the equations, constraints, and cross-family critique directives for `{charter_name}` in `model/physics_memo_critiqued.md`.
+   - Do **NOT** build policy counterfactuals, economic CEA, `scenarios.csv`, or `report.md` yet! Focus 100% of your compute and scientific depth on **mechanistic fidelity and unconditioned free-run dynamics**.
+2. **ZERO Holdout Leakage (Strictly Enforced):**
+   - Fit and evaluate **STRICTLY on the training split and pre-holdout rolling-origin folds** (plus external clinical trial / biological benchmarks). Do **NOT** fit to, score on, or tune against the declared final holdout period!
+3. **Unconditioned Free-Run First:**
+   - Benchmark 1 likelihood batch first so your full prototype fit + rolling-origin test finishes cleanly within **<= 8-12 minutes** (`OMP_NUM_THREADS=2`).
+   - Run **100% unconditioned free-run posterior predictive trajectories** across the entire training window (NOT merely one-step-ahead filtered predictions!). If you use one-step filtering during estimation, explicitly report BOTH filtered and unconditioned free-run metrics via `v3.lib.calib.free_run_vs_filtered_audit(...)`.
+   - Replay external trial/real-world benchmarks through your actual prototype engine and verify declared regime contrasts do not silently collapse.
+4. **Required Prototype Deliverables (Write ALL 3 Before Exiting):**
+   - `output/prototype_fit.csv`: strictly pre-holdout rows (`period,stratum,metric,split,observed,modeled,ci_low,ci_high`) where `split` is `train` (unconditioned free-run!) and `rolling_fold*` (pre-holdout rolling-origin out-of-sample). Never include final `holdout` rows.
+   - `output/prototype_diagnostics.json`: JSON summary containing:
+     - `charter`: `"{charter_label}"`
+     - `model_family`: concise structural name
+     - `free_run_train_wape`, `free_run_train_r2`, `free_run_peak_ratio`, `free_run_amplitude_ratio`, `obs_amplitude_ratio`
+     - `filtered_train_r2` (null if not filtered), `rolling_origin_wape`
+     - `benchmark_pass_rate`, `regime_contrast_collapsed` (boolean)
+     - `key_equations` (short list of core equations implemented)
+     - `known_limitations` (honest list of exact dynamical residuals or failure modes you observed!)
+   - `output/fit_diagnostic.png`: clean, high-legibility 2-to-3 panel figure (`v3.lib.plots.apply_pub_style()`, plain-English labels) showing:
+     - Panel A: Empirical training trajectory vs **unconditioned free-run** median & 95% PI (plus sample individual stochastic trajectories so peak amplitude is visually unmistakable!);
+     - Panel B: Pre-holdout rolling-origin out-of-sample trajectories and/or standardized residuals across time/strata;
+     - Panel C (if relevant): Spatial/age/secondary-stream fit or external trial benchmark replay.
+
+Finish cleanly well within your wall-clock budget and stop immediately once all 3 deliverables are written and verified on disk.
+"""
+
+STAGE2A_AUTOPSY_PROMPT = """You are an independent, cross-family **Multimodal Mechanism Autopsy & Box's Loop Architect** (Stage 2a Consortium Gate). You are strictly **READ-ONLY** — do NOT edit any files.
+
+## Original Policy Commission
+{instruction}
+
+## Pre-Holdout Free-Run Prototype Bake-Off Summary (Zero Holdout Data!)
+```json
+{bakeoff_json}
+```
+
+## Prototype Workspaces to Inspect
+- **Team A (`Charter A`) workspace:** `{work_a_dir}` (inspect `{work_a_dir}/model/`, `{work_a_dir}/output/prototype_diagnostics.json`, and its attached `fit_diagnostic.png`)
+- **Team B (`Charter B`) workspace:** `{work_b_dir}` (inspect `{work_b_dir}/model/`, `{work_b_dir}/output/prototype_diagnostics.json`, and its attached `fit_diagnostic.png`)
+- **Audited Physics Memo & Contract:** `model/physics_memo_critiqued.md`, `decision_contract.yaml`, `data_collected/data_forensics.md`
+
+## Your Mechanism Autopsy Mandate (Visual + Equation-Level!)
+1. **LOOK DIRECTLY at BOTH attached `fit_diagnostic.png` images** (Team A and Team B) AND inspect both `prototype_engine.py` codebases line-by-line.
+2. **Diagnose Mechanistic Root Causes (Not Symptoms!):**
+   - For **Team A**: Where did its unconditioned free-run physics succeed vs fail? Pinpoint exact equation, variance/overdispersion, mixing/damping exponent, clipping bound, seasonality, or coupling flaws.
+   - For **Team B**: Same ruthless equation-level autopsy.
+   - **Regime-Contrast & Structural Degeneracy Check:** Did any declared competing hypothesis or regime contrast (e.g., distinct waning speeds, risk strata, or modes of action) collapse onto nearly identical curves or pin at prior boundaries?
+3. **Write the Exact `Model v2` Box's Loop Synthesis Blueprint:**
+   - Explicitly decide whether `Model v2` should **(i) synthesize the winning physics from A and B into a stronger unified engine (plus a genuinely orthogonal competing hypothesis `H2` when `mode: deep`)**, or **(ii) adopt the winning architecture while fixing its exact diagnosed equation/likelihood flaw**.
+   - Provide **exact equations** (state transitions, transmission/forcing, process vs observation noise, boundary/clipping fixes, parameter anchoring) AND **3-5 quantitative pre-holdout free-run acceptance gates** (e.g., unconditioned free-run WAPE, free-run $R^2$ & peak-amplitude preservation, rolling-origin stability, external benchmark replay, and regime-contrast separation) that `Model v2` MUST satisfy before Stage 2b!
+
+Write a sharp, technical, self-contained **Markdown Mechanism Autopsy** (directly in your response, ~80-160 lines) with clear sections:
+`## 1. Visual & Quantitative Comparison (A vs B)`,
+`## 2. Root-Cause Equation Autopsy (Team A & Team B)`,
+`## 3. Regime-Contrast & Identifiability Traps`,
+`## 4. Exact Model v2 Synthesis Specification`, and
+`## 5. Non-Negotiable Pre-Holdout Acceptance Gates`.
+"""
+
+STAGE2A_BOXLOOP_V2_PROMPT = """You are starting a **FRESH-CONTEXT Adversarial Box's Loop (`Stage 2a — Model v2 Synthesis & Production Calibration`)** inside `{app_dir}`.
+
+You have ZERO sunk-cost attachment to earlier prototype attempts. Two independent cross-family modeling teams (`Charter A` and `Charter B`) already built and stress-tested orthogonal prototypes on training data, and an independent multimodal cross-family Mechanism Autopsy diagnosed EVERY equation-level flaw in both prototypes.
+
+## Original Policy Commission
+{instruction}
+
+## Required Reading Before Writing Production Code
+1. `decision_contract.yaml` and `data_collected/data_forensics.md`
+2. `model/physics_memo_critiqued.md` (Dynamical Signature Contract & audited physics blueprint)
+3. `model/consortium_bakeoff.json` (deterministic pre-holdout free-run scoreboard of Team A vs Team B)
+4. `model/mechanism_autopsy.md` (**READ CAREFULLY:** exact root-cause diagnosis of A & B + exact `Model v2` equation blueprint and pre-holdout acceptance gates!)
+5. Optionally inspect winning/reusable helper code in `{work_a_dir}/model/` and `{work_b_dir}/model/` (read-only reference — write ALL production code cleanly inside `{app_dir}/model/`).
+
+## Box's Loop `Model v2` Mandate
+1. **Implement the Synthesized `Model v2` Directly in `{app_dir}/model/`:**
+   - Directly fix EVERY equation, variance/overdispersion, damping/clipping, coupling, or regime-contrast defect identified in `model/mechanism_autopsy.md`.
+   - **Beat Both Prototypes on Pre-Holdout Unconditioned Free-Run Physics:** Verify in Python that `Model v2` clears the pre-holdout free-run acceptance gates from `model/mechanism_autopsy.md` (and improves on the prototype bake-off) BEFORE evaluating the final holdout split!
+   - Record a concise `"consortium_boxloop"` summary inside `output/calibration.json` comparing `prototype_a`, `prototype_b`, and `model_v2` on pre-holdout unconditioned free-run metrics (zero holdout tuning!).
+2. **Complete ALL Production Stage-2a Deliverables:**
+{stage2a_core_requirements}
+"""
+
 

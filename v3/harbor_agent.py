@@ -75,6 +75,8 @@ if _HARBOR_AVAILABLE:
         critic: str = "codex"
         critic_model: str = "gpt-6.2-sol"
         mode: str = "standard"
+        consortium_boxloop: bool | None = None
+        consortium_timeout_s: int = 1500
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
@@ -107,7 +109,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.0.0"
+            return "3.4.0"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
@@ -184,6 +186,12 @@ if _HARBOR_AVAILABLE:
             log_dir = f"{self.environment_logs_dir}/v3_logs"
             log_path = f"{self.environment_logs_dir}/v3_run.log"
             extra_flags = ""
+            if opts.consortium_boxloop is True:
+                extra_flags += " --consortium-boxloop"
+            elif opts.consortium_boxloop is False:
+                extra_flags += " --no-consortium-boxloop"
+            if int(opts.consortium_timeout_s) != 1500:
+                extra_flags += f" --consortium-timeout {int(opts.consortium_timeout_s)}"
             if not opts.enable_stage2a5_mech_gate:
                 extra_flags += " --disable-stage2a5-mech-gate"
             if opts.export_docx:

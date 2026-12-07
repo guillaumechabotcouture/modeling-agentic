@@ -1,9 +1,9 @@
 ---
 name: policy-modeling
-description: "Interactive quantitative epidemiological and health-policy modeling exoskeleton (`modeling-agentic v3.1.0`) with progressive human checkpoints, Bayesian calibration (AMIS/IMIS), competing-hypothesis structural ensembles, clean-room offline verification, zero-CDN interactive HTML5 dashboards, and cross-family multi-LLM critique. Use whenever the user asks to build, calibrate, verify, critique, visualize, or publish a mechanistic disease, health-economics, or policy counterfactual model."
+description: "Interactive quantitative epidemiological and health-policy modeling exoskeleton (`modeling-agentic v3.4.0`) with pre-code physics memos, Adversarial Box's Loop, progressive human checkpoints, Bayesian calibration (AMIS/IMIS), competing-hypothesis structural ensembles, clean-room offline verification, zero-CDN interactive HTML5 dashboards, and cross-family multi-LLM critique. Use whenever the user asks to build, calibrate, verify, critique, visualize, or publish a mechanistic disease, health-economics, or policy counterfactual model."
 ---
 
-# `modeling-agentic v3.1.0` Interactive Policy Modeling Skill
+# `modeling-agentic v3.4.0` Interactive Policy Modeling Skill
 
 You are collaborating directly with a human modeler / decision-maker in an interactive desktop workspace. Combine rapid Python scientific iteration with strict reproducibility, progressive human steering gates, visual transparency, and cross-family adversarial critique.
 
@@ -14,7 +14,7 @@ You are collaborating directly with a human modeler / decision-maker in an inter
 4. **Scientific Integrity Guardrails:**
    - **Data & Denominators:** Audit every dataset in Python before modeling; use official subnational census/UN population projections rather than survey sample counts for spatial allocation/volumes.
    - **Causal Anchoring & Honest Priors:** Anchor causal intervention efficacies to RCTs/clinical trials rather than confounded observational panel trends; ALWAYS pass the original pre-data `PriorSpec` (never a MAP-centered proposal) to `identifiability_report()`.
-   - **Zero-Leakage Holdout:** Fit strictly on the training split; report raw mechanistic holdout rows in `calibration_fit.csv` (log any damped/hybrid predictor separately); benchmark against naive persistence.
+   - **Zero-Leakage Holdout & Pre-Holdout Free-Run Box's Loop:** Lock dynamical signatures in `model/physics_memo.md` before coding, diagnose free-run equation/variance flaws strictly on training + rolling-origin folds (never filtering-only!), fit strictly on the training split, report raw mechanistic holdout rows in `calibration_fit.csv` (log any damped/hybrid predictor separately), and benchmark against naive persistence.
    - **Self-Auditable Clean-Room `model/reproduce.py`:** Must run offline (`DMB_DATA_DIR` -> `DMB_OUT_DIR`, fixed RNG seeds, zero `.pkl`/`.npz` caches, `<=300s`) AND keep core mechanistic equations, calibration likelihood, and costing directly inspectable inside `model/reproduce.py`.
    - **Cross-Family Critique:** Prefer opposite-family critics (`OpenAI/Codex` + `Google Gemini` when Claude is driving; `Anthropic Claude` + `Google Gemini` when Codex is driving) via the host MCP server (`run_cross_family_critique`) or `scripts/cross_family_critic.py`, pausing for human triage before editing code.
 
