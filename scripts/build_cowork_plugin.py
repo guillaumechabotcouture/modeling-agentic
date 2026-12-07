@@ -61,7 +61,7 @@ def build_plugin(out_dir: str | Path | None = None, *, include_mcp_bridge: bool 
     v3_dst = unpacked / "skills" / "policy-modeling" / "scripts" / "v3"
     v3_dst.mkdir(parents=True, exist_ok=True)
     (v3_dst / "__init__.py").write_text(
-        '"""Bundled modeling-agentic v3 pure-Python exoskeleton for Claude Cowork."""\n__version__ = "3.2.2"\n',
+        '"""Bundled modeling-agentic v3 pure-Python exoskeleton for Claude Cowork."""\n__version__ = "3.2.3"\n',
         encoding="utf-8",
     )
     n_lib = _copy_py_tree(V3_SRC / "lib", v3_dst / "lib")

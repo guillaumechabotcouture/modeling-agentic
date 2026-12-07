@@ -651,6 +651,12 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
     )
     assert comb_same["lop_agrees_with_stacked"] is True and comb_same["lop_regret_of_stacked_opt"] == 0.0
 
+    # v3.2.3 Stage 4b secondary-arm, portfolio-nesting & sensitivity parity checks present in signoff prompt
+    from v3.prompts import templates
+    assert "Secondary-Arm, Portfolio-Nesting & Sensitivity-Code Parity" in templates.CRITIC_SIGNOFF_PROMPT
+    assert "Horizon truncation & scale/reference parity" in templates.CRITIC_SIGNOFF_PROMPT
+    assert "abrupt exogenous regime/disruption breaks" in templates.STAGE1_PROMPT
+
 
 def test_zero_domain_literals_in_ensemble() -> None:
     forbidden = re.compile(
