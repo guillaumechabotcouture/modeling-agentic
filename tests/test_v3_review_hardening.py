@@ -68,7 +68,7 @@ def test_p0_2_cleanroom_blocks_env_cloud_cache_escape_and_sockets() -> None:
 
         # 1. Verify env scrub + unlisted cache absent inside clean room
         (root / "model" / "reproduce.py").write_text(
-            "import os, pathlib, csv\n"
+            "import os, pathlib, csv, json\n"
             "assert 'OPENAI_API_KEY' not in os.environ\n"
             "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
             "assert 'MA_COMPUTE_SCHEDULER' not in os.environ\n"
@@ -77,7 +77,6 @@ def test_p0_2_cleanroom_blocks_env_cloud_cache_escape_and_sockets() -> None:
             "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
             "rows = list(csv.DictReader((pathlib.Path(os.environ['DMB_DATA_DIR']) / 'series.csv').open()))\n"
             "assert len(rows) > 0\n"
-            "import shutil\n"
             "with (out / 'scenarios.csv').open('w', newline='') as f:\n"
             "  w = csv.writer(f)\n"
             "  w.writerow(['scenario','metric','perspective','point','ci_low','ci_high'])\n"
@@ -87,7 +86,15 @@ def test_p0_2_cleanroom_blocks_env_cloud_cache_escape_and_sockets() -> None:
             "  w.writerow(['StrategyA','total_cases','health_system',35000,29000,41000])\n"
             "  w.writerow(['StrategyA','total_deaths','health_system',340,270,420])\n"
             "  w.writerow(['StrategyA','total_cost_usd','health_system',14500000,12000000,17000000])\n"
-            "  w.writerow(['StrategyA','icer_usd_per_daly','health_system',1250,900,1800])\n",
+            "  w.writerow(['StrategyA','icer_usd_per_daly','health_system',1250,900,1800])\n"
+            "(out / 'calibration.json').write_text(json.dumps({'ess': 850.0, 'rhat_max': 1.01}))\n"
+            "with (out / 'calibration_fit.csv').open('w', newline='') as f:\n"
+            "  w = csv.writer(f)\n"
+            "  w.writerow(['period','stratum','metric','split','observed','modeled','ci_low','ci_high'])\n"
+            "  for yr, sp in [(2015,'train'),(2016,'train'),(2017,'train'),(2018,'train'),(2019,'train'),(2020,'holdout'),(2021,'holdout'),(2022,'holdout')]:\n"
+            "    w.writerow([yr,'national','cases',sp,100,101,80,125])\n"
+            "(out / 'sensitivity.json').write_text(json.dumps({'tornado': [{'param': 'beta', 'spread': 250}]}))\n"
+            "(out / 'answer.json').write_text(json.dumps({'recommended_strategy': 'StrategyA'}))\n",
             encoding="utf-8",
         )
         with mock.patch.dict(

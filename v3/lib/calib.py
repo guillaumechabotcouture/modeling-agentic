@@ -986,3 +986,52 @@ def score_holdout(
         summary["naive_matched_rows"] = f"{n_naive_rows}/{n_tot}"
         summary["streams_beating_naive"] = f"{n_beats_naive}/{n_with_naive}"
     return summary
+
+
+def free_run_vs_filtered_audit(
+    observed: np.ndarray | list[float],
+    free_run_draws: np.ndarray,
+    filtered_draws: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Audit unconditioned free-run trajectory skill separately from one-step-ahead filtered fits.
+
+    One-step-ahead state rescaling can yield high filtered training R^2 even when the underlying
+    dynamical model is over-damped and collapses in unconditioned free-run or multi-step holdout.
+    Always evaluate and report unconditioned free-run R^2, WAPE, and WIS alongside any filtered fit.
+    """
+    obs = np.asarray(observed, dtype=float)
+    fr = np.asarray(free_run_draws, dtype=float)
+    if fr.ndim == 1:
+        fr = fr[None, :]
+    if obs.ndim != 1 or fr.shape[1] != obs.shape[0] or obs.size < 2:
+        raise ValueError("observed must be 1D (T>=2) and free_run_draws must have shape (D, T)")
+
+    def _score(draws: np.ndarray) -> dict[str, float]:
+        med = np.median(draws, axis=0)
+        q025, q25, q75, q975 = np.percentile(draws, [2.5, 25.0, 75.0, 97.5], axis=0)
+        ss_res = float(np.sum((obs - med) ** 2))
+        ss_tot = float(np.sum((obs - float(np.mean(obs))) ** 2))
+        r2 = 1.0 - ss_res / max(ss_tot, 1e-12)
+        wape = float(np.sum(np.abs(obs - med)) / max(float(np.sum(np.abs(obs))), 1e-12))
+        wis = weighted_interval_score(obs, med, q025, q975, ci50_low=q25, ci50_high=q75)["wis"]
+        wis_log = weighted_interval_score(obs, med, q025, q975, ci50_low=q25, ci50_high=q75, log_scale=True)["wis"]
+        return {"r2": round(r2, 4), "wape": round(wape, 4), "wis": round(wis, 4), "wis_log": round(wis_log, 4)}
+
+    fr_m = _score(fr)
+    out: dict[str, Any] = {
+        "n_periods": int(obs.size),
+        "free_run": fr_m,
+        "damping_masked": False,
+    }
+    if filtered_draws is not None:
+        fl = np.asarray(filtered_draws, dtype=float)
+        if fl.ndim == 1:
+            fl = fl[None, :]
+        if fl.shape[1] != obs.shape[0]:
+            raise ValueError("filtered_draws must match observed length")
+        fl_m = _score(fl)
+        gap_r2 = round(fl_m["r2"] - fr_m["r2"], 4)
+        out["filtered"] = fl_m
+        out["filtering_r2_inflation"] = gap_r2
+        out["damping_masked"] = bool(gap_r2 >= 0.30 and fr_m["r2"] < 0.25)
+    return out

@@ -454,3 +454,61 @@ def combine_ensemble_psa(
         "headline_inmb_variance_decomposition": var_decomp,
         "ensemble_psa": ens_psa,
     }
+
+
+def decoupled_mechanism_fork_summary(
+    strategy_names: Sequence[str],
+    fork_costs: Mapping[str, np.ndarray],
+    fork_effects: Mapping[str, np.ndarray],
+    *,
+    headline_wtp: float,
+    reference_index: int = 0,
+) -> dict[str, Any]:
+    """Evaluate unobserved intervention-mechanism or clinical-evidence forks orthogonally.
+
+    Historical pre-introduction surveillance stacking weights carry no information about
+    unobserved post-introduction intervention mechanisms (e.g., infection-blocking vs disease-
+    modifying action, or unresolved clinical trial disputes). This helper scores each fork
+    independently and summarizes equal-weight expected NMB and minimax regret strictly across
+    the unobserved mechanism axis without transferring surveillance stacking weights.
+    """
+    keys = [str(k) for k in fork_costs if k in fork_effects]
+    if len(keys) < 2:
+        raise ValueError("decoupled_mechanism_fork_summary requires >= 2 matching forks")
+    n_strat = len(strategy_names)
+    wtp = float(headline_wtp)
+    if not (math.isfinite(wtp) and wtp >= 0.0):
+        raise ValueError(f"headline_wtp must be finite and >= 0, got {headline_wtp!r}")
+
+    mean_inmb_rows = []
+    per_fork_opt: dict[str, str] = {}
+    per_fork_inmb: dict[str, dict[str, float]] = {}
+    for fk in keys:
+        Cf = np.asarray(fork_costs[fk], dtype=float)
+        Ef = np.asarray(fork_effects[fk], dtype=float)
+        if Cf.ndim != 2 or Ef.shape != Cf.shape or Cf.shape[1] != n_strat or Cf.shape[0] == 0:
+            raise ValueError(f"Fork {fk} shape mismatch: {Cf.shape} vs {Ef.shape}")
+        inmb = wtp * (Ef - Ef[:, [reference_index]]) - (Cf - Cf[:, [reference_index]])
+        mean_inmb = np.mean(inmb, axis=0)
+        mean_inmb_rows.append(mean_inmb)
+        per_fork_opt[fk] = str(strategy_names[int(np.argmax(mean_inmb))])
+        per_fork_inmb[fk] = {str(strategy_names[j]): round(float(mean_inmb[j]), 2) for j in range(n_strat)}
+
+    M = np.vstack(mean_inmb_rows)  # (F, S)
+    eq_mean = np.mean(M, axis=0)
+    eq_opt_idx = int(np.argmax(eq_mean))
+    regret = np.max(M, axis=1, keepdims=True) - M
+    max_regret = np.max(regret, axis=0)
+    minimax_idx = int(np.argmin(max_regret))
+
+    return {
+        "forks": keys,
+        "weighting_policy": "orthogonal_equal_weight_no_surveillance_transfer",
+        "headline_wtp": wtp,
+        "per_fork_optimal": per_fork_opt,
+        "per_fork_mean_inmb": per_fork_inmb,
+        "unanimous_fork_concordance": len(set(per_fork_opt.values())) == 1,
+        "equal_weight_optimal_strategy": str(strategy_names[eq_opt_idx]),
+        "minimax_regret_strategy": str(strategy_names[minimax_idx]),
+        "max_regret_by_strategy": {str(strategy_names[j]): round(float(max_regret[j]), 2) for j in range(n_strat)},
+    }

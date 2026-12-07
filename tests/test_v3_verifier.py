@@ -189,6 +189,16 @@ def _write_valid_workspace(root: Path, *, use_cache_shortcut: bool = False) -> N
             "  w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))\n"
             "  w.writeheader()\n"
             "  w.writerows(rows)\n"
+            "import json\n"
+            "(out / 'calibration.json').write_text(json.dumps({'ess': 850.0, 'rhat_max': 1.01}), encoding='utf-8')\n"
+            "cal_r = [{'period': r['period'], 'stratum': 'national', 'metric': 'cases', 'split': 'train' if int(r['period']) < 2020 else 'holdout', 'observed': r['observed'], 'modeled': r['observed'], 'ci_low': float(r['observed'])*0.8, 'ci_high': float(r['observed'])*1.2} for r in obs_rows]\n"
+            "cal_r += [{'period': 2021, 'stratum': 'national', 'metric': 'cases', 'split': 'holdout', 'observed': 185, 'modeled': 180, 'ci_low': 150, 'ci_high': 215}, {'period': 2022, 'stratum': 'national', 'metric': 'cases', 'split': 'holdout', 'observed': 195, 'modeled': 192, 'ci_low': 160, 'ci_high': 230}]\n"
+            "with (out / 'calibration_fit.csv').open('w', newline='', encoding='utf-8') as f:\n"
+            "  w = csv.DictWriter(f, fieldnames=list(cal_r[0].keys()))\n"
+            "  w.writeheader()\n"
+            "  w.writerows(cal_r)\n"
+            "(out / 'sensitivity.json').write_text(json.dumps({'tornado': [{'param': 'beta', 'spread': 250}]}), encoding='utf-8')\n"
+            "(out / 'answer.json').write_text(json.dumps({'recommended_strategy': 'StrategyA'}), encoding='utf-8')\n"
         )
     (root / "model" / "reproduce.py").write_text(repro_code, encoding="utf-8")
 
@@ -286,6 +296,22 @@ def test_gated_pi_ratio_and_amplitude_collapse() -> None:
         assert any("flat-line / amplitude-collapse" in f for f in rep["hard_failures"]), rep["hard_failures"]
 
 
+def test_v330_empty_dir_repro_catches_skipped_calibration() -> None:
+    """v3.3.0 Lesson 4a: reproduce.py skipping calibration.json/calibration_fit.csv in empty DMB_OUT_DIR MUST hard-fail."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write_valid_workspace(root)
+        src = (root / "model" / "reproduce.py").read_text(encoding="utf-8")
+        # Strip calibration regeneration lines so only scenarios.csv/sensitivity.json/answer.json get written
+        stripped = src.split("(out / 'calibration.json')")[0] + "(out / 'sensitivity.json').write_text('{}')\n(out / 'answer.json').write_text('{}')\n"
+        (root / "model" / "reproduce.py").write_text(stripped, encoding="utf-8")
+        rep = verifier.verify_workspace(root, stage="full", run_repro=True)
+        assert not rep["ok"]
+        assert any("empty DMB_OUT_DIR failed to regenerate" in f for f in rep["hard_failures"]), rep["hard_failures"]
+        assert "calibration.json" in rep["metrics"]["repro_missing_artifacts"]
+        assert "calibration_fit.csv" in rep["metrics"]["repro_missing_artifacts"]
+
+
 def test_zero_domain_literals_in_v3_verifier() -> None:
     forbidden = re.compile(
         r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|lenacapavir|"
@@ -305,6 +331,7 @@ def run_self_tests() -> None:
         test_p0_fix3_cleanroom_blocks_cached_pickle_shortcut,
         test_p0_fix4_model_spec_type_and_cross_file_parity,
         test_gated_pi_ratio_and_amplitude_collapse,
+        test_v330_empty_dir_repro_catches_skipped_calibration,
         test_zero_domain_literals_in_v3_verifier,
     ]
     for fn in tests:

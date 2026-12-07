@@ -657,6 +657,28 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
     assert "Horizon truncation & scale/reference parity" in templates.CRITIC_SIGNOFF_PROMPT
     assert "abrupt exogenous regime/disruption breaks" in templates.STAGE1_PROMPT
 
+    # v3.3.0 Lesson 2: decoupled_mechanism_fork_summary prevents surveillance stacking transfer onto unobserved MoA
+    fk_c = {
+        "disease_modifying": np.tile([0.0, 10.0, 50.0], (20, 1)),
+        "infection_blocking": np.tile([0.0, 10.0, 50.0], (20, 1)),
+    }
+    fk_e = {
+        "disease_modifying": np.tile([0.0, 0.022, 0.022], (20, 1)),   # NMB at 1000: [0, +12, -28] -> opt S1
+        "infection_blocking": np.tile([0.0, 0.032, 0.095], (20, 1)),  # NMB at 1000: [0, +22, +45] -> opt S2
+    }
+    dm = ensemble.decoupled_mechanism_fork_summary(
+        ["SOC", "S1_targeted", "S2_universal"], fk_c, fk_e, headline_wtp=1000.0
+    )
+    assert dm["weighting_policy"] == "orthogonal_equal_weight_no_surveillance_transfer"
+    assert dm["unanimous_fork_concordance"] is False
+    assert dm["minimax_regret_strategy"] == "S1_targeted", dm
+    assert dm["equal_weight_optimal_strategy"] == "S1_targeted", dm
+    # v3.3.0 prompt invariants
+    assert "free_run_vs_filtered_audit" in templates.STAGE2A_PROMPT
+    assert "decoupled_mechanism_fork_summary" in templates.DEEP_STAGE2B_ADDENDUM
+    assert "Data Forensics, Contradictions & Vintage Reconciliation Table" in templates.STAGE2B_PROMPT
+    assert "compartment/lineage scope" in templates.SPEC_MATH_PROMPT
+
 
 def test_zero_domain_literals_in_ensemble() -> None:
     forbidden = re.compile(

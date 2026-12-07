@@ -129,7 +129,7 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
     p_math = (
         "You are Specialist Auditor 1: Equations, Dynamics, Sampler & Comparator Code Auditor (PROSE-FREE).\n"
         "Audit ONLY the Python model code and structured ledger below for silent bugs:\n"
-        "1. Time indexing, masks, units, conservation, impossible efficacy (>100%), or flat constant outputs.\n"
+        "1. Time indexing, masks, compartment/lineage scope, units, conservative mass transfer (no non-conservative mass creation before normalization), impossible efficacy (>100%), or flat constant outputs; verify every risk-group, age-band, geographic, serotype, or resistant/imported-lineage modifier targets ONLY its exact documented compartment/subgroup/lineage.\n"
         "2. Calibration/Bayesian sampler correctness, holdout leakage, algebraic vs same-engine trial replay, "
         "MAP-centered priors passed to identifiability_report, or biological parameters drifting out of empirical range.\n"
         "3. Comparator/backbone symmetry, nested/phased portfolio inheritance, and secondary/sensitivity branch truncation or reference-denominator parity.\n"
@@ -144,7 +144,7 @@ def build_specialist_prompts(ws: Path, ledger: dict[str, Any]) -> dict[str, tupl
     p_vis = (
         "You are Specialist Auditor 2: Multimodal Visual Figure & Calibration Forensics Auditor (PROSE-FREE).\n"
         "Inspect ALL attached PNG figure images alongside calibration_fit.csv and the study ledger:\n"
-        "1. Calibration, Holdout & Rolling-Origin Credibility (HIGH): rolling-origin near-zero forecast collapse, "
+        "1. Calibration, Holdout & Rolling-Origin Credibility (HIGH): one-step-ahead filtered curves masking over-damped free-run trajectories, rolling-origin near-zero forecast collapse, "
         "free retroactive era-switch multipliers exploding or flat-lining at the train/holdout split, amplitude collapse, "
         ">12x noise-sponge PIs, wall-pinning, opposite-sign holdout trends, post-processed predictors replacing raw "
         "mechanistic holdout, or degenerate 1.0/0.0 stacking collapse.\n"
