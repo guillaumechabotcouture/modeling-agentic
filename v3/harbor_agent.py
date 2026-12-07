@@ -77,6 +77,7 @@ if _HARBOR_AVAILABLE:
         mode: str = "standard"
         consortium_boxloop: bool | None = None
         consortium_timeout_s: int = 1500
+        exec_timeout_sec: int = 18000
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
@@ -212,7 +213,7 @@ if _HARBOR_AVAILABLE:
                 f"{extra_flags} "
                 f"> {shlex.quote(log_path)} 2>&1"
             )
-            exec_res = await environment.exec(command=cmd, env=run_env, timeout_sec=14400)
+            exec_res = await environment.exec(command=cmd, env=run_env, timeout_sec=max(300, int(opts.exec_timeout_sec)))
 
             meta: dict[str, Any] = {}
             host_meta = self.logs_dir / "v3_logs" / "v3_run_meta.json"
