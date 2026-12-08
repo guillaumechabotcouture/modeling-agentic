@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,26 +24,39 @@ LOCK_EXCLUDED_OUTPUTS = {
     "study_status.json",
     "stage5_lock_hashes.json",
     "external_critic_packet.md",
+    "mcp_telemetry.jsonl",
 }
 
 
 def compute_locked_hashes(ws: Path) -> dict[str, str]:
-    """Hash all locked working files under model/, output/, data_collected/, and decision_contract.yaml."""
+    """Hash all locked working files under model/, output/, data_collected/, and decision_contract.yaml.
+
+    Symlinks inside locked trees are recorded with a distinct sentinel marker so replacing a file with a
+    symlink (or mutating a symlinked deliverable) is always flagged instead of silently skipped.
+    """
     hashes: dict[str, str] = {}
     dc = ws / "decision_contract.yaml"
-    if dc.is_file() and not dc.is_symlink():
+    if dc.is_symlink():
+        hashes["decision_contract.yaml"] = f"SYMLINK:{os.readlink(dc)}"
+    elif dc.is_file():
         hashes["decision_contract.yaml"] = hashlib.sha256(dc.read_bytes()).hexdigest()
     for sub in ("model", "output", "data_collected"):
         base = ws / sub
+        if base.is_symlink():
+            hashes[sub] = f"SYMLINK:{os.readlink(base)}"
+            continue
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*")):
-            if not p.is_file() or p.is_symlink() or "__pycache__" in p.parts:
+            if "__pycache__" in p.parts:
                 continue
             if sub == "output" and p.name in LOCK_EXCLUDED_OUTPUTS:
                 continue
             rel = str(p.relative_to(ws)).replace("\\", "/")
-            hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            if p.is_symlink():
+                hashes[rel] = f"SYMLINK:{os.readlink(p)}"
+            elif p.is_file():
+                hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return hashes
 
 

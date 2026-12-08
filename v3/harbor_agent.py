@@ -80,8 +80,10 @@ if _HARBOR_AVAILABLE:
         mode: str = "standard"
         consortium_boxloop: bool | None = None
         consortium_timeout_s: int = 1200
+        idle_timeout_s: int = 480
         exec_timeout_sec: int = 21600
-        max_verify_repairs: int = 2
+        max_cal_repairs: int = 4
+        max_verify_repairs: int = 3
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
         env_files: list[str] = []
@@ -113,7 +115,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.4.2"
+            return "3.5.0"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
@@ -196,8 +198,12 @@ if _HARBOR_AVAILABLE:
                 extra_flags += " --no-consortium-boxloop"
             if int(opts.consortium_timeout_s) != 1200:
                 extra_flags += f" --consortium-timeout {int(opts.consortium_timeout_s)}"
-            if opts.critic_fallback_model:
-                extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model)}"
+            # P2-2 Fix: Always pass --critic-fallback-model (even when empty "") so fallback can be explicitly disabled
+            extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model or '')}"
+            extra_flags += f" --idle-timeout {int(opts.idle_timeout_s)}"
+            extra_flags += f" --max-cal-repairs {int(opts.max_cal_repairs)}"
+            run_deadline_s = max(300, int(opts.exec_timeout_sec) - 600)
+            extra_flags += f" --run-deadline {run_deadline_s}"
             if not opts.enable_stage2a5_mech_gate:
                 extra_flags += " --disable-stage2a5-mech-gate"
             if opts.export_docx:

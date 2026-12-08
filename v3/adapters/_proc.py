@@ -1,41 +1,98 @@
-"""Non-blocking subprocess streaming with graceful process-group termination."""
+"""Non-blocking subprocess streaming with idle-stall watchdog and full process-group cleanup."""
 from __future__ import annotations
 
+import codecs
+import inspect
 import os
 import selectors
 import signal
 import subprocess
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 
-def _terminate_pg(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate an entire process group cleanly, escalating SIGTERM -> SIGKILL."""
-    if proc.poll() is not None:
+def _pg_alive(pgid: int) -> bool:
+    """Return True if any process in process group `pgid` is still alive."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pg(proc: subprocess.Popen[bytes], *, grace_s: float = 5.0) -> None:
+    """Terminate an entire process group cleanly, escalating SIGTERM -> SIGKILL even if leader exits early."""
+    pgid = proc.pid
+    if proc.poll() is not None and not _pg_alive(pgid):
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
         pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    # Wait up to grace_s for BOTH leader and all descendants in pgid to exit cleanly
+    t_end = time.monotonic() + max(0.2, float(grace_s))
+    while time.monotonic() < t_end:
+        leader_done = proc.poll() is not None
+        if leader_done and not _pg_alive(pgid):
+            return
+        if not leader_done:
+            try:
+                proc.wait(timeout=min(0.1, max(0.01, t_end - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(min(0.05, max(0.01, t_end - time.monotonic())))
+
+    # Escalate SIGKILL to the entire process group if leader OR any descendant survived SIGTERM
+    if proc.poll() is None or _pg_alive(pgid):
         try:
-            proc.kill()
-        except OSError:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if `fn` accepts keyword argument `name` (or **kwargs)."""
     try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
+        sig = inspect.signature(fn)
+        if name in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def detect_timeout_reason(lines: list[str], timed_out: bool) -> str | None:
+    """Classify timeout reason from stream markers ('idle_stall' vs 'hard_timeout')."""
+    if not timed_out:
+        return None
+    for ln in reversed(lines[-6:]):
+        if "[v3] IDLE STALL TIMEOUT" in ln:
+            return "idle_stall"
+    return "hard_timeout"
 
 
 def stream_popen(
@@ -46,10 +103,20 @@ def stream_popen(
     log_path: Path,
     stdin_text: str | None = None,
     timeout_s: float = 3600,
+    idle_timeout_s: float | None = None,
 ) -> tuple[int, list[str], bool]:
-    """Run a CLI subprocess streaming stdout+stderr non-blockingly to log_path with strict timeout."""
+    """Run a CLI subprocess streaming stdout+stderr non-blockingly to log_path.
+
+    Supports both:
+      - `idle_timeout_s`: true stall/freeze watchdog (kills only when zero output arrives for N seconds)
+      - `timeout_s`: hard wall-clock safety fuse
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + float(timeout_s)
+    now0 = time.monotonic()
+    deadline = now0 + float(timeout_s)
+    idle_limit = float(idle_timeout_s) if (idle_timeout_s is not None and float(idle_timeout_s) > 0) else None
+    last_activity = now0
+
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
@@ -78,7 +145,9 @@ def stream_popen(
 
     lines: list[str] = []
     buf = ""
+    utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
     timed_out = False
+    idle_stalled = False
     seen_result_at: float | None = None
     sel = selectors.DefaultSelector()
     sel.register(out_fd, selectors.EVENT_READ, data="out")
@@ -90,13 +159,19 @@ def stream_popen(
             eof = False
             while not eof:
                 now = time.monotonic()
-                rem = deadline - now
-                if rem <= 0:
+                rem_hard = deadline - now
+                rem_idle = (last_activity + idle_limit - now) if idle_limit is not None else rem_hard
+                if rem_hard <= 0:
                     timed_out = True
+                    break
+                if idle_limit is not None and rem_idle <= 0:
+                    timed_out = True
+                    idle_stalled = True
                     break
                 if seen_result_at is not None and (now - seen_result_at) > 15.0:
                     break
-                events = sel.select(timeout=min(0.25, rem))
+                wait_s = min(0.25, rem_hard, rem_idle)
+                events = sel.select(timeout=max(0.01, wait_s))
                 for key, _mask in events:
                     if key.data == "in" and in_fd is not None and proc.stdin is not None:
                         try:
@@ -124,7 +199,8 @@ def stream_popen(
                         if not chunk:
                             eof = True
                             break
-                        text = chunk.decode("utf-8", errors="replace")
+                        last_activity = time.monotonic()
+                        text = utf8_dec.decode(chunk, final=False)
                         buf += text
                         while "\n" in buf:
                             ln, buf = buf.split("\n", 1)
@@ -140,15 +216,27 @@ def stream_popen(
                     except (BlockingIOError, OSError):
                         chunk = b""
                     if chunk:
-                        buf += chunk.decode("utf-8", errors="replace")
+                        last_activity = time.monotonic()
+                        buf += utf8_dec.decode(chunk, final=False)
                     else:
                         break
+            tail_txt = utf8_dec.decode(b"", final=True)
+            if tail_txt:
+                buf += tail_txt
             if buf:
                 lf.write(buf)
                 lines.append(buf)
             if timed_out:
-                lf.write(f"\n[v3] TIMEOUT after {timeout_s}s; terminating process group gracefully\n")
-            if timed_out or proc.poll() is None:
+                if idle_stalled:
+                    marker = (
+                        f"\n[v3] IDLE STALL TIMEOUT after {idle_limit:.0f}s without output; "
+                        f"terminating process group gracefully\n"
+                    )
+                else:
+                    marker = f"\n[v3] TIMEOUT after {timeout_s}s; terminating process group gracefully\n"
+                lf.write(marker)
+                lines.append(marker)
+            if timed_out or proc.poll() is None or _pg_alive(proc.pid):
                 _terminate_pg(proc)
     finally:
         sel.close()

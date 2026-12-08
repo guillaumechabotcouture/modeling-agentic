@@ -129,15 +129,27 @@ def _load_scenarios(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
+    std_cols = {
+        "scenario", "strategy", "metric", "outcome", "perspective",
+        "point", "value", "median", "mean", "ci_low", "ci_high", "lower", "upper", "units",
+    }
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         for r in csv.DictReader(fh):
-            pt = _safe_float(r.get("point"))
+            pt = _safe_float(r.get("point") if "point" in r else r.get("value"))
             if pt is None:
                 continue
+            extra_dims = {
+                str(c).strip(): str(v).strip()
+                for c, v in r.items()
+                if c and str(c).strip().lower() not in std_cols and str(v or "").strip()
+            }
+            dim_slice = " | ".join(f"{k}={extra_dims[k]}" for k in sorted(extra_dims))
             rows.append({
                 "scenario": str(r.get("scenario") or r.get("strategy") or "").strip(),
                 "metric": str(r.get("metric") or r.get("outcome") or "").strip(),
                 "perspective": str(r.get("perspective") or "health_system").strip() or "health_system",
+                "dim_slice": dim_slice,
+                "dims": extra_dims,
                 "point": pt,
                 "ci_low": _safe_float(r.get("ci_low")),
                 "ci_high": _safe_float(r.get("ci_high")),
@@ -1467,7 +1479,18 @@ function renderPolicy() {
   $("#hyp-val").textContent = `${Math.round(wH1*100)}% H1 / ${Math.round((1-wH1)*100)}% H2`;
 
   const wantedMets = new Set([cMet, eMet, cMet + "_h1", cMet + "_h2", eMet + "_h1", eMet + "_h2"]);
-  const sub = scens.filter(r => r.perspective === persp && wantedMets.has(r.metric) && !/^ensemble_decision$/i.test(r.scenario));
+  const rawSub = scens.filter(r => r.perspective === persp && wantedMets.has(r.metric) && !/^ensemble_decision$/i.test(r.scenario));
+  // P1-12b Fix: Never mix or overwrite rows across different horizon/year/stratum slices!
+  const sliceCounts = {};
+  rawSub.forEach(r => { const sl = r.dim_slice || ""; sliceCounts[sl] = (sliceCounts[sl] || 0) + 1; });
+  const slices = Object.keys(sliceCounts);
+  let activeSlice = "";
+  if (slices.length > 1) {
+    activeSlice = slices.includes("") ? "" : slices.sort((a, b) => (sliceCounts[b] - sliceCounts[a]) || a.localeCompare(b))[0];
+  } else if (slices.length === 1) {
+    activeSlice = slices[0];
+  }
+  const sub = rawSub.filter(r => (r.dim_slice || "") === activeSlice);
   const byBase = {};
   sub.forEach(r => {
     let base = r.scenario, hyp = "main", met = r.metric;
@@ -1477,7 +1500,7 @@ function renderPolicy() {
     else if (/_h2$/i.test(met)) { met = met.replace(/_h2$/i, ""); hyp = "H2"; }
     else if (/__sens_|__tier_|__dr\d/i.test(base)) return;
     byBase[base] = byBase[base] || {main:{}, H1:{}, H2:{}};
-    byBase[base][hyp][met] = r.point;
+    if (byBase[base][hyp][met] === undefined) byBase[base][hyp][met] = r.point;
   });
   const arms = [];
   for (const [nm, g] of Object.entries(byBase)) {

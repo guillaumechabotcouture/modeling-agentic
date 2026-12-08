@@ -58,7 +58,20 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional finite positive core-hour cap override (sets MA_COMPUTE_MAX_CORE_HOURS)",
     )
-    ap.add_argument("--max-verify-repairs", type=int, default=2)
+    ap.add_argument("--max-cal-repairs", type=int, default=4)
+    ap.add_argument("--max-verify-repairs", type=int, default=3)
+    ap.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=int(os.environ.get("V3_IDLE_TIMEOUT_S", "480")),
+        help="True stall/freeze watchdog in seconds of zero output (default: 480)",
+    )
+    ap.add_argument(
+        "--run-deadline",
+        type=int,
+        default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None,
+        help="Optional overall run wall-clock deadline in seconds (clamps per-stage ceilings cleanly)",
+    )
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
@@ -92,7 +105,10 @@ def main(argv: list[str] | None = None) -> int:
         consortium_timeout_s=args.consortium_timeout,
         compute_mode=args.compute,
         compute_cap_core_hours=args.compute_cap_core_hours,
+        max_cal_repairs=args.max_cal_repairs,
         max_verify_repairs=args.max_verify_repairs,
+        idle_timeout_s=args.idle_timeout,
+        run_deadline_s=args.run_deadline,
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
         export_docx=args.export_docx,
         repro_timeout_s=args.repro_timeout,

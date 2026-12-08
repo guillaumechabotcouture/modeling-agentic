@@ -1005,6 +1005,8 @@ def free_run_vs_filtered_audit(
         fr = fr[None, :]
     if obs.ndim != 1 or fr.shape[1] != obs.shape[0] or obs.size < 2:
         raise ValueError("observed must be 1D (T>=2) and free_run_draws must have shape (D, T)")
+    if not (np.all(np.isfinite(obs)) and np.all(np.isfinite(fr))):
+        raise ValueError("observed and free_run_draws must contain only finite numeric values")
 
     def _score(draws: np.ndarray) -> dict[str, float]:
         med = np.median(draws, axis=0)
@@ -1029,6 +1031,8 @@ def free_run_vs_filtered_audit(
             fl = fl[None, :]
         if fl.shape[1] != obs.shape[0]:
             raise ValueError("filtered_draws must match observed length")
+        if not np.all(np.isfinite(fl)):
+            raise ValueError("filtered_draws must contain only finite numeric values")
         fl_m = _score(fl)
         gap_r2 = round(fl_m["r2"] - fr_m["r2"], 4)
         out["filtered"] = fl_m

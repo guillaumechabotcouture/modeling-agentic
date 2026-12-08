@@ -399,7 +399,7 @@ Also verify:
 DEEP_STAGE2B_ADDENDUM = """
 
 ## Deep Research Mode Addendum — Structural-Ensemble Policy Surface & Structural EVPI
-1. Run paired PSA (`>= 400` draws per model) through EVERY hypothesis with positive stacking weight (`w_k >= 0.05`).
+1. Run paired PSA (`>= 400` draws per model) through EVERY positive-weight / admissible hypothesis (`w_k > 0`, so both `combine_ensemble_psa(...)` and equal-weight LOP concordance have complete member draw matrices; never omit a positive-weight hypothesis).
 2. Combine the hypotheses using `v3.lib.ensemble.combine_ensemble_psa(...)` to produce:
    - The **stacked-ensemble** primary efficiency frontier, CEAC/CEAF, EVPI, budget-constrained allocations, and break-even price surfaces (saved as the primary rows in `output/scenarios.csv`);
    - Exact **Structural vs Parametric Variance Decomposition** (`structural_variance_share` vs `parametric_variance_share`) and **Value of Resolving Structural Uncertainty (`EVPI_structure`)**;
