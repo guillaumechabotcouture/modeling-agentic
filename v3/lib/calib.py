@@ -1039,3 +1039,115 @@ def free_run_vs_filtered_audit(
         out["filtering_r2_inflation"] = gap_r2
         out["damping_masked"] = bool(gap_r2 >= 0.30 and fr_m["r2"] < 0.25)
     return out
+
+
+def check_step_halving_convergence(
+    eval_fn: Callable[[float], dict[str, float]] | None = None,
+    dt_base: float | None = None,
+    *,
+    time_discretization: str = "fixed_dt",
+    rtol: float = 0.10,
+    atol: float = 1e-6,
+    margin_tol: float = 0.20,
+    decision_margin: float | None = None,
+    mcse_by_metric: dict[str, float] | None = None,
+    mcse_z: float = 3.0,
+    note: str = "",
+) -> dict[str, Any]:
+    """Host-verifiable numerical discretization / solver-tolerance convergence check.
+
+    Emits the exact `calibration.json['numerical_integrity']` structure verified by `v3.verifier`:
+      - `time_discretization='fixed_dt'`: invokes `eval_fn(dt_base)` and `eval_fn(dt_base / 2.0)`
+        and records both raw metric vectors so the host can recompute every relative/absolute diff.
+      - `time_discretization='adaptive'`: compares `eval_fn(rtol_base)` vs `eval_fn(rtol_base * 0.1)`
+        when `eval_fn` and `dt_base` (tolerance) are supplied, or records adaptive solver metadata.
+      - `time_discretization='structural'` / `'exact_discrete'`: records that the time step is
+        structurally fixed by the domain process (e.g., annual cohort transition matrix) and exempt
+        from `dt/2` subdivision.
+    """
+    td_mode = str(time_discretization or "fixed_dt").strip().lower()
+    if td_mode in ("structural", "exact_discrete"):
+        return {
+            "time_discretization": td_mode,
+            "applicable": False,
+            "passed": True,
+            "note": note or f"Time discretization '{td_mode}' is structurally defined; dt/2 halving not applicable.",
+        }
+    if eval_fn is None or dt_base is None:
+        if td_mode == "adaptive":
+            return {
+                "time_discretization": "adaptive",
+                "applicable": False,
+                "passed": True,
+                "note": note or "Adaptive ODE error-controlled solver used.",
+            }
+        raise ValueError("eval_fn and dt_base are required for fixed_dt convergence checking")
+
+    dt_b = float(dt_base)
+    if not (math.isfinite(dt_b) and dt_b > 0.0):
+        raise ValueError(f"dt_base must be finite and > 0, got {dt_base!r}")
+    dt_h = dt_b * (0.1 if td_mode == "adaptive" else 0.5)
+    vals_b = {str(k): float(v) for k, v in eval_fn(dt_b).items()}
+    vals_h = {str(k): float(v) for k, v in eval_fn(dt_h).items()}
+    common = sorted(set(vals_b) & set(vals_h))
+    if not common:
+        raise ValueError("eval_fn(dt_base) and eval_fn(dt_half) returned no overlapping metric keys")
+
+    per_metric: dict[str, dict[str, Any]] = {}
+    max_rel = 0.0
+    max_margin_frac: float | None = None
+    all_ok = True
+    for k in common:
+        vb = vals_b[k]
+        vh = vals_h[k]
+        if not (math.isfinite(vb) and math.isfinite(vh)):
+            all_ok = False
+            per_metric[k] = {"base": vb, "half": vh, "abs_diff": float("inf"), "rel_diff": float("inf"), "passed": False}
+            max_rel = float("inf")
+            continue
+        adiff = abs(vh - vb)
+        scale = max(abs(vb), abs(vh))
+        rdiff = (adiff / scale) if scale > atol else 0.0
+        max_rel = max(max_rel, rdiff)
+        mcse = float((mcse_by_metric or {}).get(k, 0.0))
+        tol_bound = float(atol) + float(rtol) * scale + max(0.0, float(mcse_z) * mcse)
+        passed_k = adiff <= tol_bound
+        if not passed_k and decision_margin is not None and math.isfinite(float(decision_margin)) and abs(float(decision_margin)) > atol:
+            mfrac = adiff / abs(float(decision_margin))
+            max_margin_frac = mfrac if max_margin_frac is None else max(max_margin_frac, mfrac)
+            if mfrac <= float(margin_tol):
+                passed_k = True
+        if not passed_k:
+            all_ok = False
+        per_metric[k] = {
+            "base": round(vb, 8),
+            "half": round(vh, 8),
+            "abs_diff": round(adiff, 8),
+            "rel_diff": round(rdiff, 6),
+            "passed": passed_k,
+        }
+
+    out: dict[str, Any] = {
+        "time_discretization": td_mode,
+        "applicable": True,
+        "dt_base": dt_b,
+        "dt_half": dt_h,
+        "rtol": float(rtol),
+        "atol": float(atol),
+        "compared_metrics": common,
+        "values_base": {k: per_metric[k]["base"] for k in common},
+        "values_half": {k: per_metric[k]["half"] for k in common},
+        "per_metric": per_metric,
+        "max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else float("inf"),
+        "passed": bool(all_ok),
+    }
+    if decision_margin is not None and math.isfinite(float(decision_margin)):
+        out["decision_margin"] = float(decision_margin)
+        if max_margin_frac is not None:
+            out["max_decision_margin_frac"] = round(max_margin_frac, 4)
+    if mcse_by_metric:
+        out["mcse_by_metric"] = {str(k): float(v) for k, v in mcse_by_metric.items() if math.isfinite(float(v))}
+        out["mcse_z"] = float(mcse_z)
+    if note:
+        out["note"] = note
+    return out

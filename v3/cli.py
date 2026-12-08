@@ -72,6 +72,14 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None,
         help="Optional overall run wall-clock deadline in seconds (clamps per-stage ceilings cleanly)",
     )
+    ap.add_argument(
+        "--max-budget-usd",
+        type=float,
+        default=None,
+        help="Optional explicit per-call USD budget cap for Claude CLI (default: None = uncapped; stall/run-deadline guards remain active)",
+    )
+    ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
+    ap.add_argument("--disable-g1-autopsy", action="store_true", help="Disable automatic G0->G1 cross-model structural repair pass")
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
@@ -88,6 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         math.isfinite(args.compute_cap_core_hours) and args.compute_cap_core_hours > 0
     ):
         ap.error("--compute-cap-core-hours must be a finite positive number")
+    if args.max_budget_usd is not None and not (
+        math.isfinite(args.max_budget_usd) and args.max_budget_usd > 0
+    ):
+        ap.error("--max-budget-usd must be a finite positive number")
 
     app_dir = Path(args.app_dir)
     log_dir = Path(args.log_dir) if args.log_dir else (app_dir / "v3_logs")
@@ -109,6 +121,9 @@ def main(argv: list[str] | None = None) -> int:
         max_verify_repairs=args.max_verify_repairs,
         idle_timeout_s=args.idle_timeout,
         run_deadline_s=args.run_deadline,
+        max_budget_usd=args.max_budget_usd,
+        enable_holdout_seal=not args.disable_holdout_seal,
+        enable_g1_structural_autopsy=not args.disable_g1_autopsy,
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
         export_docx=args.export_docx,
         repro_timeout_s=args.repro_timeout,

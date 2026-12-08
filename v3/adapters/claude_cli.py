@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from v3.adapters._proc import accepts_kwarg, detect_timeout_reason, stream_popen
 
@@ -126,9 +127,10 @@ def run_claude(
     log_path: Path,
     resume: bool = False,
     read_only: bool = False,
-    max_budget_usd: float = 12.0,
+    max_budget_usd: float | None = None,
     timeout_s: int = 3600,
     idle_timeout_s: int | None = None,
+    disallowed_tools: Sequence[str] | None = None,
     max_transient_retries: int = 3,
     backoff_schedule_s: tuple[float, ...] = (5.0, 15.0, 30.0),
     extra_env: dict[str, str] | None = None,
@@ -136,6 +138,10 @@ def run_claude(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run Claude Code CLI with automatic exponential-backoff retry on transient zero-turn exits."""
+    if max_budget_usd is not None:
+        if isinstance(max_budget_usd, bool) or not (math.isfinite(float(max_budget_usd)) and float(max_budget_usd) > 0.0):
+            raise ValueError(f"max_budget_usd must be None or a finite positive number, got {max_budget_usd!r}")
+        max_budget_usd = float(max_budget_usd)
     os.makedirs(str(cfg_dir), mode=0o700, exist_ok=True)
     env = dict(os.environ)
     if extra_env:
@@ -157,16 +163,26 @@ def run_claude(
         "claude",
         "--verbose",
         "--output-format=stream-json",
-        f"--max-budget-usd={max_budget_usd:.2f}",
     ]
+    if max_budget_usd is not None:
+        cmd.append(f"--max-budget-usd={max_budget_usd:.2f}")
     if read_only:
+        dis_list = ["Write", "Edit", "Bash", "WebFetch", "WebSearch"]
+        if disallowed_tools:
+            for t in disallowed_tools:
+                if t and t not in dis_list:
+                    dis_list.append(str(t))
         cmd += [
             "--permission-mode=bypassPermissions",
             "--allowedTools=Read,Glob,Grep",
-            "--disallowedTools=Write,Edit,Bash,WebFetch,WebSearch",
+            f"--disallowedTools={','.join(dis_list)}",
         ]
     else:
         cmd += ["--permission-mode=bypassPermissions"]
+        if disallowed_tools:
+            dis_clean = [str(t).strip() for t in disallowed_tools if str(t).strip()]
+            if dis_clean:
+                cmd.append(f"--disallowedTools={','.join(dis_clean)}")
     if resume:
         cmd.append("--continue")
     cmd.append("--print")
@@ -183,9 +199,10 @@ def run_claude(
         lp = log_path if attempt == 0 else log_path.with_name(f"{log_path.stem}_retry{attempt}{log_path.suffix}")
         t0 = time.monotonic()
         idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
+        cap_str = f"cap=${max_budget_usd:.2f}" if max_budget_usd is not None else "cap=uncapped"
         print(
             f"[v3] running claude ({model}, resume={resume}, ro={read_only}, "
-            f"cap=${max_budget_usd:.2f}, tmo={attempt_tmo}s{idle_str}, attempt={attempt + 1})...",
+            f"{cap_str}, tmo={attempt_tmo}s{idle_str}, attempt={attempt + 1})...",
             flush=True,
         )
         pkw: dict[str, Any] = {

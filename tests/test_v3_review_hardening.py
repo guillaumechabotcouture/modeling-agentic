@@ -749,7 +749,7 @@ def test_v351_wave1_regressions() -> None:
         w_cal: list[str] = []
         m_cal: dict[str, Any] = {}
         verifier.check_calibration_and_holdout(vws, h_cal, w_cal, m_cal)
-        assert any("R-hat=2.1900 (>1.20)" in x for x in h_cal), h_cal
+        assert any("R-hat=2.1900 (>1.10)" in x for x in h_cal), h_cal
         assert not any("over-inflated predictive noise band" in x for x in h_cal), h_cal
         assert not any("cases_h1_only" in x or "cases_unconditioned_free_run" in x for x in h_cal), h_cal
         assert not any("poor in-sample training fit" in x for x in h_cal), h_cal

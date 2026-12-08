@@ -179,18 +179,37 @@ def bayesian_stacking_weights(
         raise ValueError(f"min_weight_floor must be in [0, 1/K), got {min_weight_floor!r} for K={K}")
 
     if K == 1:
-        return {
+        n_valid_1 = N_total
+        n_excl_1 = 0
+        min_ess_1: float | None = None
+        rel_1 = "ok"
+        if fold_ess is not None:
+            fe1 = np.asarray(fold_ess, dtype=float).reshape(-1)
+            if fe1.size != N_total:
+                raise ValueError(f"fold_ess must have length {N_total} for K=1, got shape {np.asarray(fold_ess).shape}")
+            if np.any(np.isfinite(fe1)):
+                min_ess_1 = float(np.nanmin(fe1))
+            valid_1 = np.isfinite(fe1) & (fe1 >= float(min_fold_ess))
+            n_valid_1 = int(np.sum(valid_1))
+            n_excl_1 = int(N_total - n_valid_1)
+            if n_valid_1 == 0 or (n_excl_1 > 0 and (n_valid_1 / N_total) < 0.5):
+                rel_1 = "degraded_low_fold_ess"
+        out_1: dict[str, Any] = {
             "weights": {names[0]: 1.0},
             "weight_vector": [1.0],
             "stacked_lpd": float(np.sum(L_full[:, 0])),
             "member_lpd": {names[0]: float(np.sum(L_full[:, 0]))},
             "effective_n_models": 1.0,
+            "ensemble_mode": "single_survivor_k1",
             "converged": True,
             "n_rows_total": N_total,
-            "n_rows_used": N_total,
-            "n_degenerate_rows_excluded": 0,
-            "stacking_reliability": "ok",
+            "n_rows_used": n_valid_1 if n_valid_1 > 0 else N_total,
+            "n_degenerate_rows_excluded": n_excl_1,
+            "stacking_reliability": rel_1,
         }
+        if min_ess_1 is not None:
+            out_1["min_fold_ess_observed"] = round(min_ess_1, 2)
+        return out_1
 
     # Optional rolling-origin fold ESS quality filter: prevent degenerate (e.g. ESS=2) folds
     # from forcing a 1.0/0.0 collapse onto one model on pure Monte Carlo noise!
@@ -292,6 +311,13 @@ def bayesian_stacking_weights(
         out["min_fold_ess_observed"] = round(min_ess_obs, 2)
     if collapse_warning:
         out["stacking_collapse_warning"] = collapse_warning
+    n_nonzero = int(np.sum(w_opt > 1e-6))
+    if n_nonzero <= 1:
+        out["ensemble_mode"] = "single_survivor_k1"
+    elif eff_k <= 1.05:
+        out["ensemble_mode"] = "dominant_single_member"
+    else:
+        out["ensemble_mode"] = "multi_model_ensemble"
     return out
 
 
@@ -515,4 +541,88 @@ def decoupled_mechanism_fork_summary(
         "equal_weight_optimal_strategy": str(strategy_names[eq_opt_idx]),
         "minimax_regret_strategy": str(strategy_names[minimax_idx]),
         "max_regret_by_strategy": {str(strategy_names[j]): round(float(max_regret[j]), 2) for j in range(n_strat)},
+    }
+
+
+def residual_alignment_summary(
+    member_residuals: Mapping[str, Sequence[float] | np.ndarray],
+) -> dict[str, Any]:
+    """Advisory pre-holdout residual correlation & effective-diversity diagnostic across ensemble members.
+
+    Aligns strictly on common finite entries across all members; returns `status='insufficient_information'`
+    when fewer than 4 common finite rows or constant residuals prevent stable correlation estimation.
+    """
+    names = sorted(str(k) for k in member_residuals)
+    if len(names) < 2:
+        return {"status": "single_member", "member_names": names, "effective_diverse_k": float(len(names))}
+    arrs = [np.asarray(member_residuals[k], dtype=float).reshape(-1) for k in names]
+    n_min = min(a.size for a in arrs)
+    if any(a.size != n_min for a in arrs) or n_min < 4:
+        return {"status": "insufficient_information", "member_names": names, "n_common_rows": int(n_min)}
+    M = np.vstack(arrs)
+    mask = np.all(np.isfinite(M), axis=0)
+    M = M[:, mask]
+    if M.shape[1] < 4:
+        return {"status": "insufficient_information", "member_names": names, "n_common_rows": int(M.shape[1])}
+    sds = np.std(M, axis=1)
+    if np.any(sds <= 1e-12):
+        return {"status": "insufficient_information", "member_names": names, "n_common_rows": int(M.shape[1]), "note": "constant residual vector"}
+    corr = np.clip(np.corrcoef(M), -1.0, 1.0)
+    eigvals = np.maximum(np.linalg.eigvalsh(corr), 0.0)
+    denom = float(np.sum(eigvals ** 2))
+    k_eff = float((np.sum(eigvals) ** 2) / denom) if denom > 1e-12 else 1.0
+    pairs: dict[str, float] = {}
+    max_pair = -1.0
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            r = float(corr[i, j])
+            pairs[f"{names[i]}__{names[j]}"] = round(r, 4)
+            max_pair = max(max_pair, r)
+    return {
+        "status": "ok",
+        "member_names": names,
+        "n_common_rows": int(M.shape[1]),
+        "pairwise_corr": pairs,
+        "max_pairwise_corr": round(max_pair, 4),
+        "effective_diverse_k": round(k_eff, 3),
+    }
+
+
+def scale_concordance_summary(
+    member_draws: Mapping[str, Sequence[float] | np.ndarray],
+    weights: Mapping[str, float],
+    *,
+    ratio_flag: float = 1.8,
+) -> dict[str, Any]:
+    """Advisory between-member scale concordance diagnostic (never a hard failure gate)."""
+    names = [str(k) for k in member_draws if k in weights]
+    if not names:
+        raise ValueError("member_draws and weights share no common model keys")
+    per_member: dict[str, dict[str, float]] = {}
+    pos_meds: list[float] = []
+    for k in names:
+        arr = np.asarray(member_draws[k], dtype=float).reshape(-1)
+        arr = arr[np.isfinite(arr)]
+        if arr.size == 0:
+            raise ValueError(f"member '{k}' has 0 finite draws")
+        med = float(np.median(arr))
+        lo, hi = (float(x) for x in np.percentile(arr, [2.5, 97.5]))
+        per_member[k] = {"weight": round(float(weights[k]), 4), "median": round(med, 4), "ci_low": round(lo, 4), "ci_high": round(hi, 4)}
+        if med > 0.0:
+            pos_meds.append(med)
+    ratio: float | None = None
+    divergent = False
+    if len(pos_meds) == len(names) and len(pos_meds) >= 2 and min(pos_meds) > 1e-12:
+        ratio = round(max(pos_meds) / min(pos_meds), 3)
+        divergent = bool(ratio >= float(ratio_flag))
+    return {
+        "per_member": per_member,
+        "max_over_min_positive_median_ratio": ratio,
+        "scale_divergence_flagged": divergent,
+        "note": (
+            "Members differ markedly on absolute scale; lead with scale-invariant relative contrasts and "
+            "report stacked alongside equal-weight LOP as a sensitivity envelope."
+            if divergent
+            else "Member scale medians are broadly concordant."
+        ),
     }

@@ -1,6 +1,6 @@
 {
   "name": "modeling-agentic",
-  "version": "3.5.1",
+  "version": "3.5.2",
   "description": "Interactive quantitative policy and epidemiological modeling exoskeleton with pre-code physics memos, parallel cross-family prototyping, Adversarial Box's Loop, progressive human-in-the-loop checkpoints, Bayesian calibration, competing-hypothesis structural ensembles, clean-room verification, zero-CDN interactive HTML5 dashboards, and cross-family multi-LLM critique.",
   "author": {
     "name": "modeling-agentic"

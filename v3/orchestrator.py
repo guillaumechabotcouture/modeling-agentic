@@ -38,6 +38,7 @@ from typing import Any, Callable
 from v3 import publish, verifier
 from v3.adapters import run_claude, run_codex
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
+from v3.holdout_seal import HoldoutSealManager
 from v3.lib.compute import compute_status
 from v3.prompts import (
     CAL_VISUAL_CRITIC_PROMPT,
@@ -57,6 +58,8 @@ from v3.prompts import (
     STAGE2A_AUTOPSY_PROMPT,
     STAGE2A_BOXLOOP_V2_PROMPT,
     STAGE2A_CONSORTIUM_CHARTER_PROMPT,
+    STAGE2A_G1_AUTOPSY_PROMPT,
+    STAGE2A_G1_REPAIR_PROMPT,
     STAGE2A_MECH_CRITIC_PROMPT,
     STAGE2A_PROMPT,
     STAGE2A_REPAIR_PROMPT,
@@ -518,6 +521,10 @@ class V3Config:
     max_verify_repairs: int = 3
     idle_timeout_s: int = 480  # True stall/freeze watchdog (seconds without output)
     run_deadline_s: int | None = None  # Optional outer run deadline (Harbor passes exec_timeout_sec - 600)
+    max_budget_usd: float | None = None  # Default None = uncapped Claude CLI calls (no tight dollar cutoffs!)
+    enforce_budget_caps: bool = False  # Opt-in legacy per-stage CLI dollar caps (telemetry budgets always tracked)
+    enable_holdout_seal: bool = True  # Host-managed transactional pre-holdout seal when declared in contract
+    enable_g1_structural_autopsy: bool = True  # One pre-holdout G0->G1 cross-model repair on structural failures
     diminishing_returns_rel_tol: float = 0.05  # Stop repair loops when relative gain < 5% & no hard fail cleared
     allow_unreviewed_publish: bool = False  # Block Stage 5 if all mandatory Stage 4a/4b critics returned ERROR
     enable_stage2a5_mech_gate: bool = True
@@ -566,6 +573,10 @@ class V3Orchestrator:
         self._final_meta_written: bool = False
         self._critic_mutations: list[dict[str, Any]] = []
         self._repair_progress_log: list[dict[str, Any]] = []
+        self._seal_mgr = HoldoutSealManager(self.app_dir, self.state_dir)
+        self._seal_active: bool = False
+        self._g1_repair_status: str = "not_needed"
+        self._publication_status: str = "pending"
         self._stages_lock = threading.Lock()
         self._meta_lock = threading.Lock()
         self.stages: list[dict[str, Any]] = []
@@ -607,11 +618,16 @@ class V3Orchestrator:
         with self._stages_lock:
             stages_copy = list(self.stages)
         b_cost, c_cost, t_cost = compute_exact_total_cost(stages_copy, self.cfg.builder)
+        seal_led = self._seal_mgr.load_ledger()
         partial = {
-            "version": "3.5.1",
+            "version": "3.5.2",
             "status": status,
             "mode": self.cfg.mode,
             "launcher": self.cfg.launcher,
+            "seal_status": seal_led.get("seal_status", "not_configured"),
+            "holdout_looks": int(seal_led.get("holdout_looks", 0)),
+            "g1_repair_status": self._g1_repair_status,
+            "publication_status": self._publication_status,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
             "critic_fallback_model": self.cfg.critic_fallback_model,
@@ -783,18 +799,17 @@ class V3Orchestrator:
         )
         if not all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in req):
             return False
-        hfs = [str(x).lower() for x in (vrep.get("hard_failures") or [])]
+        hfs = [str(x) for x in (vrep.get("hard_failures") or [])]
         if not hfs:
             return True
-        # Only allow caveat-disclosed publication if EVERY remaining failure is a soft calibration-fit threshold
-        fit_only_tokens = (
-            "poor in-sample training fit",
-            "poor pooled primary training fit",
-            "poor rolling-origin out-of-sample calibration",
-            "flat-line / amplitude-collapse",
-            "over-inflated predictive noise band",
-        )
-        return all(any(tok in hf for tok in fit_only_tokens) for hf in hfs)
+        # v3.5.2 Typed-Code Whitelist: ONLY allow caveat-disclosed publication when EVERY remaining
+        # hard failure is a soft calibration-fit code (NEVER convergence, dt, coupling, baseline, or schema bugs!)
+        raw_codes = vrep.get("hard_codes")
+        if isinstance(raw_codes, list) and len(raw_codes) == len(hfs):
+            codes = [str(c) for c in raw_codes]
+        else:
+            codes = [verifier.classify_hard_failure_code(hf) for hf in hfs]
+        return all(c in verifier.CAVEAT_PUBLISHABLE_CODES for c in codes)
 
     def _save_snapshot(self, target_dir: Path | None = None) -> None:
         """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml (symlink-safe)."""
@@ -853,6 +868,9 @@ class V3Orchestrator:
             if dst_dc.is_symlink():
                 dst_dc.unlink()
             shutil.copy2(dc, dst_dc)
+        # v3.5.2 Snapshot-Safe Seal Invariant: never let a rollback re-strip unlocked holdout data or erase audit history!
+        if self.cfg.enable_holdout_seal:
+            self._seal_mgr.enforce_seal_state()
         return True
 
     def _record_stage(
@@ -946,6 +964,8 @@ class V3Orchestrator:
                 kw["extra_env"] = stage_env
             res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
+            cli_cap = self._resolve_cli_budget(budget)
+            dis_tools = ("WebFetch", "WebSearch") if self._seal_active else None
             res = run_claude(
                 clocked_prompt,
                 model=self.cfg.builder_model,
@@ -954,9 +974,10 @@ class V3Orchestrator:
                 log_path=lp,
                 resume=resume,
                 read_only=False,
-                max_budget_usd=budget,
+                max_budget_usd=cli_cap,
                 timeout_s=eff_timeout_s,
                 idle_timeout_s=self.cfg.idle_timeout_s,
+                disallowed_tools=dis_tools,
                 extra_env=stage_env,
             )
         else:
@@ -1047,6 +1068,8 @@ class V3Orchestrator:
                 extra_env=stage_env,
             )
         else:
+            cli_cap = self._resolve_cli_budget(budget)
+            dis_tools = ("WebFetch", "WebSearch") if self._seal_active else None
             res = run_claude(
                 clocked_prompt,
                 model=self.cfg.critic_model,
@@ -1055,9 +1078,10 @@ class V3Orchestrator:
                 log_path=lp,
                 resume=False,
                 read_only=False,
-                max_budget_usd=budget,
+                max_budget_usd=cli_cap,
                 timeout_s=eff_timeout_s,
                 idle_timeout_s=self.cfg.idle_timeout_s,
+                disallowed_tools=dis_tools,
                 extra_env=stage_env,
             )
         self._record_stage(
@@ -1099,6 +1123,7 @@ class V3Orchestrator:
                 idle_timeout_s=critic_idle,
             )
         else:
+            cli_cap = self._resolve_cli_budget(budget)
             res = run_claude(
                 prompt,
                 model=self.cfg.critic_model,
@@ -1107,7 +1132,7 @@ class V3Orchestrator:
                 log_path=lp,
                 resume=False,
                 read_only=True,
-                max_budget_usd=budget,
+                max_budget_usd=cli_cap,
                 timeout_s=eff_timeout_s,
                 idle_timeout_s=critic_idle,
             )
@@ -1321,7 +1346,17 @@ class V3Orchestrator:
         (arch_dir / "mechanism_autopsy.md").write_text(autopsy_md + "\n", encoding="utf-8")
         return work_a, work_b, phys_obj, bakeoff, len(autopsy_md.encode("utf-8")), consortium_b_fallback_used
 
+    def _resolve_cli_budget(self, stage_budget: float) -> float | None:
+        """Return None (uncapped) by default so live Claude runs never abort on cumulative cap drift."""
+        if self.cfg.max_budget_usd is not None:
+            return float(self.cfg.max_budget_usd)
+        if self.cfg.enforce_budget_caps:
+            return float(stage_budget)
+        return None
+
     def _run_verify(self, stage: str = "full") -> dict[str, Any]:
+        if stage == "full" and self.cfg.enable_holdout_seal and not self._seal_active:
+            self._seal_mgr.record_post_unlock_evaluation(label="verify_full")
         if self._verify_runner is not None:
             return self._verify_runner(app_dir=self.app_dir, stage=stage)
         return verifier.verify_workspace(
@@ -1330,6 +1365,8 @@ class V3Orchestrator:
             run_repro=(stage == "full"),
             repro_timeout_s=self.cfg.repro_timeout_s,
             extra_pythonpath=self.cfg.extra_pythonpath,
+            sealed_preholdout=self._seal_active,
+            forbidden_roots=[self.state_dir],
         )
 
     def run(self, instruction: str) -> dict[str, Any]:
@@ -1420,6 +1457,20 @@ class V3Orchestrator:
             session_id=s1_session,
         )
 
+        # v3.5.2 Transactional Host-Managed Pre-Holdout Seal (if declared in decision_contract.yaml)
+        self._seal_active = False
+        self._g1_repair_status = "not_needed"
+        self._publication_status = "pending"
+        if self.cfg.enable_holdout_seal:
+            seal_led = self._seal_mgr.seal_from_contract()
+            self._seal_active = bool(seal_led.get("currently_sealed"))
+            if self._seal_active and not use_consortium:
+                # Fresh builder session so Stage 2a never carries Stage 1 EDA holdout values in memory!
+                s2_session = "builder_s2_sealed"
+                self._builder_cum_cost_usd = 0.0
+                self._builder_reported_cum_usd = 0.0
+                self._builder_last_cap_usd = 0.0
+
         # Optional Stage 1.5 + Stage 2a-Parallel Consortium & Multimodal Mechanism Autopsy (v3.4)
         phys_crit_obj: dict[str, Any] = {"verdict": "SKIPPED"}
         consortium_bakeoff: dict[str, Any] | None = None
@@ -1454,7 +1505,14 @@ class V3Orchestrator:
             s2a_resume = False
         else:
             s2a_prompt = s2a_core
-            s2a_resume = True
+            s2a_resume = not self._seal_active
+            if self._seal_active:
+                s2a_prompt = (
+                    "[HOST PRE-HOLDOUT SEAL ACTIVE: Holdout rows/columns have been stripped from `data_collected/` "
+                    "for Stage 2a. Fit and validate strictly on pre-holdout data (rolling-origin / external benchmarks). "
+                    "Holdout will be unlocked once at Stage 2b after your model is frozen.]\n\n"
+                    + s2a_prompt
+                )
 
         # Stage 2a: Mechanistic Model(s) (or Box's Loop Model v2) + Calibration + Identifiability + Trial Replay + Plot
         s2a_res = self._call_builder(
@@ -1535,6 +1593,85 @@ class V3Orchestrator:
             else:
                 cal_stop_reason = f"diminishing_returns:{reason}"
                 break
+
+        # v3.5.2 Targeted Cross-Family Pre-Holdout Structural Autopsy -> G1 Fresh-Session Repair
+        cal_hfs = list(cal_rep.get("hard_failures") or [])
+        cal_codes = set(
+            cal_rep.get("hard_codes")
+            if isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep.get("hard_codes") or []) == len(cal_hfs)
+            else [verifier.classify_hard_failure_code(h) for h in cal_hfs]
+        )
+        rem_for_g1 = self._remaining_run_s()
+        if (
+            self.cfg.enable_g1_structural_autopsy
+            and not cal_rep.get("ok")
+            and bool(cal_codes & verifier.STRUCTURAL_REPAIR_CODES)
+            and (rem_for_g1 is None or rem_for_g1 >= 2400)
+        ):
+            # Ensure pre-G1 snapshot exists so a regressive G1 attempt can roll back cleanly!
+            if not cal_best_snap.is_dir():
+                self._save_snapshot(target_dir=cal_best_snap)
+            g1_autopsy_res = self._call_critic(
+                "stage2a_g1_structural_autopsy",
+                STAGE2A_G1_AUTOPSY_PROMPT.format(
+                    instruction=instruction,
+                    verify_json=json.dumps(cal_rep, indent=2),
+                ),
+                images=self._find_output_pngs(cal_only=True),
+                timeout_s=420,
+                budget=2.5,
+                home_suffix="_g1_autopsy",
+            )
+            self._handle_critic_mutations(
+                [("stage2a_g1_structural_autopsy", g1_autopsy_res)],
+                stage_label="stage2a_g1_autopsy",
+                restore_from_snapshot=False,
+            )
+            g1_md = (g1_autopsy_res.get("final_text") or "").strip() or (
+                "Resolve every structural, convergence, discretization, or coupling hard failure in model/."
+            )
+            (self.log_dir / "stage2a_g1_structural_autopsy.md").write_text(g1_md + "\n", encoding="utf-8")
+            # Fresh session for G1 repair, and advance s2_session so Stage 2b resumes the repaired context!
+            s2_session = f"{s2_session}_g1"
+            self._builder_cum_cost_usd = 0.0
+            self._builder_reported_cum_usd = 0.0
+            self._builder_last_cap_usd = 0.0
+            g1_res = self._call_builder(
+                "stage2a_g1_structural_repair",
+                STAGE2A_G1_REPAIR_PROMPT.format(
+                    app_dir=str(self.app_dir),
+                    verify_json=json.dumps(cal_rep, indent=2),
+                    autopsy_md=g1_md,
+                ),
+                resume=False,
+                budget=self._builder_cap(16.0, budget_scale, min_headroom=6.0),
+                timeout_s=1800 if is_deep else 1200,
+                session_id=s2_session,
+            )
+            prev_cal_timed_out = bool(g1_res.get("timed_out"))
+            cal_rep = self._run_verify(stage="cal")
+            curr_g1_score = self._score_workspace_state(cal_rep)
+            if cal_rep.get("ok"):
+                cal_best_score = curr_g1_score
+                cal_stop_reason = "g1_structural_resolved"
+                self._g1_repair_status = "resolved"
+                self._save_snapshot(target_dir=cal_best_snap)
+            else:
+                g1_action, g1_reason = evaluate_repair_progress(
+                    cal_best_score, curr_g1_score, rel_tol=self.cfg.diminishing_returns_rel_tol
+                )
+                self._repair_progress_log.append(
+                    {"loop": "stage2a_g1_structural", "iter": 1, "action": g1_action, "reason": g1_reason, "score": curr_g1_score}
+                )
+                if g1_action == "rollback_stop":
+                    self._restore_snapshot(source_dir=cal_best_snap)
+                    cal_rep = self._run_verify(stage="cal")
+                    self._g1_repair_status = f"regressed_rolled_back:{g1_reason}"
+                else:
+                    if g1_action == "continue_improved":
+                        cal_best_score = curr_g1_score
+                        self._save_snapshot(target_dir=cal_best_snap)
+                    self._g1_repair_status = "residual_failures"
 
         # Stage 2a.5 (P1 Fix #5): Parallel Dual Pre-Policy Gate (Visual-Cal + Mechanistic/Benchmark)
         cal_imgs = self._find_output_pngs(cal_only=True)
@@ -1624,8 +1761,21 @@ class V3Orchestrator:
             prev_cal_timed_out = bool(pre_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
 
+        # v3.5.2 Atomic Pre-Holdout Unlock at Stage 2a -> Stage 2b boundary (freezes model/ hashes & restores raw vault)
+        unlock_header = ""
+        if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
+            ul_led = self._seal_mgr.unlock_for_holdout()
+            self._seal_active = False
+            unlock_header = (
+                f"[HOST HOLDOUT UNLOCKED: Pre-holdout `model/` SHA-256 frozen "
+                f"(`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`), raw `data_collected/` restored, "
+                f"`output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
+                f"`seal_status={ul_led.get('seal_status')}`). Score the frozen pre-holdout model cleanly on the "
+                f"unlocked holdout WITHOUT re-tuning calibration parameters on holdout rows.]\n\n"
+            )
+
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
-        s2b_prompt = STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + cloud_addendum
+        s2b_prompt = unlock_header + STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + cloud_addendum
         if prev_cal_timed_out:
             s2b_prompt = (
                 "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your Stage-2a.5 pre-policy calibration repair "
@@ -1883,6 +2033,9 @@ class V3Orchestrator:
         docx_info: dict[str, int] | None = None
         can_publish = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
         if can_publish and (critic_review_complete or self.cfg.allow_unreviewed_publish):
+            # Export authoritative holdout_seal_audit.json strictly BEFORE Stage 5 SHA-256 lock!
+            if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
+                self._seal_mgr.export_audit_json()
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
@@ -1925,11 +2078,31 @@ class V3Orchestrator:
                     except Exception:
                         docx_info = None
 
+        if pub_brief_ok:
+            self._publication_status = "published_with_caveats" if not vrep.get("ok") else "published"
+        elif stage5_rejected_mutated:
+            self._publication_status = "rejected_mutated_files"
+        else:
+            self._publication_status = "skipped_or_blocked"
+
+        seal_led_final = self._seal_mgr.load_ledger()
+        if self.cfg.enable_holdout_seal and seal_led_final.get("configured"):
+            try:
+                (self.log_dir / "holdout_seal_ledger.json").write_text(
+                    json.dumps(seal_led_final, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.5.1",
+            "version": "3.5.2",
             "status": "completed",
             "mode": self.cfg.mode,
+            "seal_status": seal_led_final.get("seal_status", "not_configured"),
+            "holdout_looks": int(seal_led_final.get("holdout_looks", 0)),
+            "g1_repair_status": self._g1_repair_status,
+            "publication_status": self._publication_status,
             "consortium_enabled": use_consortium,
             "consortium_b_fallback_used": consortium_b_fallback_used,
             "physics_critic_verdict": phys_crit_obj.get("verdict"),
