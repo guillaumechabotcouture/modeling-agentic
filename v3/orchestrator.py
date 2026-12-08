@@ -549,6 +549,25 @@ class V3Orchestrator:
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _with_stage_clock_header(tag: str, prompt: str, *, timeout_s: int, deadline_epoch: int) -> str:
+        """Prepend explicit wall-clock budget awareness so builder stages wrap up cleanly before SIGTERM."""
+        if timeout_s < 300:
+            return prompt
+        tmo_min = max(1, int(round(timeout_s / 60.0)))
+        is_repair = "repair" in tag or "fix" in tag
+        extra = (
+            " Cap this repair pass at <= 2 focused edit-then-run cycles so updated outputs are written before exit."
+            if is_repair
+            else ""
+        )
+        hdr = (
+            f"[STAGE CLOCK BUDGET: {tmo_min} min hard limit (`V3_STAGE_DEADLINE_EPOCH={deadline_epoch}`, "
+            f"`V3_STAGE_TIMEOUT_S={timeout_s}`). Check remaining seconds before starting any heavy script; "
+            f"stop exploratory tweaks with >= 5 min left so your final script finishes and writes outputs cleanly before SIGTERM.{extra}]\n\n"
+        )
+        return hdr + prompt
+
     def _call_builder(
         self,
         tag: str,
@@ -564,20 +583,32 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = (cwd or self.app_dir).resolve()
+        deadline_epoch = int(time.time() + timeout_s)
+        stage_env = dict(self._stage_extra_env)
+        stage_env.update({
+            "V3_STAGE_TAG": tag,
+            "V3_STAGE_TIMEOUT_S": str(int(timeout_s)),
+            "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
+        })
+        clocked_prompt = self._with_stage_clock_header(
+            tag, prompt, timeout_s=int(timeout_s), deadline_epoch=deadline_epoch
+        )
         if self._builder_runner is not None:
             kw: dict[str, Any] = {
                 "tag": tag,
-                "prompt": prompt,
+                "prompt": clocked_prompt,
                 "resume": resume,
                 "budget": budget,
                 "timeout_s": timeout_s,
             }
             if cwd is not None and self._runner_accepts_kw(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
+            if self._runner_accepts_kw(self._builder_runner, "extra_env"):
+                kw["extra_env"] = stage_env
             res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
             res = run_claude(
-                prompt,
+                clocked_prompt,
                 model=self.cfg.builder_model,
                 cwd=run_cwd,
                 cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
@@ -586,11 +617,11 @@ class V3Orchestrator:
                 read_only=False,
                 max_budget_usd=budget,
                 timeout_s=timeout_s,
-                extra_env=self._stage_extra_env or None,
+                extra_env=stage_env,
             )
         else:
             res = run_codex(
-                prompt,
+                clocked_prompt,
                 model=self.cfg.builder_model,
                 fallback_model=self.cfg.critic_fallback_model if self.cfg.builder == "codex" else None,
                 cwd=run_cwd,
@@ -599,7 +630,7 @@ class V3Orchestrator:
                 resume=resume,
                 read_only=False,
                 timeout_s=timeout_s,
-                extra_env=self._stage_extra_env or None,
+                extra_env=stage_env,
             )
         self._record_stage(
             tag,
@@ -631,20 +662,32 @@ class V3Orchestrator:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = cwd.resolve()
         peer_provider = self.cfg.critic
+        deadline_epoch = int(time.time() + timeout_s)
+        stage_env = dict(self._stage_extra_env)
+        stage_env.update({
+            "V3_STAGE_TAG": tag,
+            "V3_STAGE_TIMEOUT_S": str(int(timeout_s)),
+            "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
+        })
+        clocked_prompt = self._with_stage_clock_header(
+            tag, prompt, timeout_s=int(timeout_s), deadline_epoch=deadline_epoch
+        )
         if self._peer_runner is not None:
-            kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": timeout_s}
+            kw: dict[str, Any] = {"tag": tag, "prompt": clocked_prompt, "budget": budget, "timeout_s": timeout_s}
             if self._runner_accepts_kw(self._peer_runner, "cwd"):
                 kw["cwd"] = run_cwd
+            if self._runner_accepts_kw(self._peer_runner, "extra_env"):
+                kw["extra_env"] = stage_env
             res = self._peer_runner(**kw)
         elif self._builder_runner is not None:
             # Test safety: when only builder_runner is mocked, never shell out to live external CLIs
-            kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": timeout_s}
+            kw = {"tag": tag, "prompt": clocked_prompt, "resume": False, "budget": budget, "timeout_s": timeout_s}
             if self._runner_accepts_kw(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
             res = self._builder_runner(**kw)
         elif peer_provider == "codex":
             res = run_codex(
-                prompt,
+                clocked_prompt,
                 model=self.cfg.critic_model,
                 fallback_model=self.cfg.critic_fallback_model,
                 cwd=run_cwd,
@@ -653,11 +696,11 @@ class V3Orchestrator:
                 resume=False,
                 read_only=False,
                 timeout_s=timeout_s,
-                extra_env=self._stage_extra_env or None,
+                extra_env=stage_env,
             )
         else:
             res = run_claude(
-                prompt,
+                clocked_prompt,
                 model=self.cfg.critic_model,
                 cwd=run_cwd,
                 cfg_dir=self.state_dir / f"claude_{session_id}",
@@ -666,7 +709,7 @@ class V3Orchestrator:
                 read_only=False,
                 max_budget_usd=budget,
                 timeout_s=timeout_s,
-                extra_env=self._stage_extra_env or None,
+                extra_env=stage_env,
             )
         self._record_stage(
             tag,
@@ -1033,7 +1076,7 @@ class V3Orchestrator:
             s2a_resume = True
 
         # Stage 2a: Mechanistic Model(s) (or Box's Loop Model v2) + Calibration + Identifiability + Trial Replay + Plot
-        self._call_builder(
+        s2a_res = self._call_builder(
             "stage2a_model_calibrate",
             s2a_prompt,
             resume=s2a_resume,
@@ -1042,19 +1085,20 @@ class V3Orchestrator:
             session_id=s2_session,
         )
         cal_rep = self._run_verify(stage="cal")
-        prev_cal_timed_out = False
+        prev_cal_timed_out = bool(s2a_res.get("timed_out"))
         for cal_i in range(1, 3):
             if cal_rep.get("ok"):
                 break
             cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
             if prev_cal_timed_out:
                 cal_fix_prompt = (
-                    "IMPORTANT RUNTIME GUARD: Your previous Stage-2a calibration repair TIMED OUT before finishing. "
-                    "Immediately profile 1 likelihood batch and bound `amis_imis(..., max_wall_s=...)` (plus lighter "
-                    "rolling-origin fold budgets) so the ENTIRE calibration script completes in <= 5 minutes before exiting!\n\n"
+                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous Stage-2a pass TIMED OUT mid-flight "
+                    "after editing files on disk. Inspect the edits you ALREADY made in `model/` first, run the calibration "
+                    "script immediately (bounding `amis_imis(..., max_wall_s=120)` and rolling-origin folds so the ENTIRE "
+                    "script finishes in <= 4 minutes), and do NOT start a fresh redesign!\n\n"
                     + cal_fix_prompt
                 )
-            cal_tmo = 720 if (prev_cal_timed_out and cal_i >= 2) else (1200 if is_deep else 900)
+            cal_tmo = 900 if (prev_cal_timed_out and cal_i >= 2) else (1500 if is_deep else 1200)
             cal_res = self._call_builder(
                 f"stage2a_cal_repair_{cal_i}",
                 cal_fix_prompt,
@@ -1131,18 +1175,20 @@ class V3Orchestrator:
             )
             if prev_cal_timed_out:
                 pre_prompt = (
-                    "IMPORTANT RUNTIME GUARD: An earlier calibration repair timed out. "
-                    "Keep `calibrate.py` runtime <= 5 minutes using `amis_imis(..., max_wall_s=...)`.\n\n"
+                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: An earlier calibration pass timed out mid-flight. "
+                    "Inspect existing `model/` edits first, bound `amis_imis(..., max_wall_s=120)` so `calibrate.py` "
+                    "completes in <= 4 minutes, and cap this repair at <= 2 focused edit-run cycles.\n\n"
                     + pre_prompt
                 )
-            self._call_builder(
+            pre_res = self._call_builder(
                 "stage2a5_pre_policy_repair",
                 pre_prompt,
                 resume=True,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
-                timeout_s=1200 if is_deep else 900,
+                timeout_s=1500 if is_deep else 1200,
                 session_id=s2_session,
             )
+            prev_cal_timed_out = bool(pre_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
@@ -1165,8 +1211,9 @@ class V3Orchestrator:
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
                 v3_prompt = (
-                    "IMPORTANT RUNTIME GUARD: Your previous verification repair timed out. "
-                    "Vectorize slow loops, pass `max_wall_s=180` to `amis_imis`, and ensure `reproduce.py` finishes in <= 240s.\n\n"
+                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous verification repair TIMED OUT mid-flight "
+                    "after editing files on disk. Inspect the edits you ALREADY made first, bound `amis_imis(..., max_wall_s=120)`, "
+                    "and run `model/reproduce.py` immediately (<= 240s) rather than restarting a fresh redesign.\n\n"
                     + v3_prompt
                 )
             v3_res = self._call_builder(
@@ -1351,7 +1398,7 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.4.1",
+            "version": "3.4.2",
             "mode": self.cfg.mode,
             "consortium_enabled": use_consortium,
             "consortium_b_fallback_used": consortium_b_fallback_used,

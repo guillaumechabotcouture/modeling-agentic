@@ -80,7 +80,7 @@ if _HARBOR_AVAILABLE:
         mode: str = "standard"
         consortium_boxloop: bool | None = None
         consortium_timeout_s: int = 900
-        exec_timeout_sec: int = 18000
+        exec_timeout_sec: int = 21600
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
@@ -113,7 +113,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.4.1"
+            return "3.4.2"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)

@@ -317,7 +317,7 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
             verify_runner=mock_verify,
         ).run("Consortium test commission")
 
-        assert meta["version"] == "3.4.1"
+        assert meta["version"] == "3.4.2"
         assert meta["consortium_enabled"] is True
         assert meta["consortium_b_fallback_used"] is False
         assert meta["critic_fallback_model"] == "gpt-6.2-sol-healthcare"
@@ -540,6 +540,43 @@ def test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fa
             assert meta["consortium_b_fallback_used"] is True
             assert len(autopsy_imgs) == 2
             assert meta["consortium_bakeoff"]["B"]["fit_csv_present"] is True
+
+            # 4. v3.4.2 Stage clock awareness (V3_STAGE_DEADLINE_EPOCH + prompt header) & continuation handoff
+            seen_envs: dict[str, dict[str, str]] = {}
+            seen_hdrs: dict[str, str] = {}
+            call_n = {"cal_rep": 0}
+
+            def clock_builder(*, tag: str, prompt: str, resume: bool, budget: float, timeout_s: int, cwd: Path | None = None, extra_env: dict[str, str] | None = None):
+                seen_envs[tag] = dict(extra_env or {})
+                seen_hdrs[tag] = prompt
+                w = cwd or (root / "app_clk")
+                (w / "output").mkdir(parents=True, exist_ok=True)
+                if tag == "stage2a_cal_repair_1":
+                    call_n["cal_rep"] += 1
+                    return {"rc": 143, "timed_out": True, "seconds": 1.0, "turns": 5, "cost_usd": 2.0, "final_text": ""}
+                if tag == "stage5_publish_imrad":
+                    (w / "output" / "publication_brief.md").write_text("# Brief\n" + "ok " * 2000, encoding="utf-8")
+                return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 1.0, "final_text": "ok"}
+
+            cal_checks = {"n": 0}
+
+            def clock_verify(*, app_dir: Path, stage: str):
+                if stage == "cal":
+                    cal_checks["n"] += 1
+                    return {"stage": "cal", "ok": cal_checks["n"] >= 3, "hard_failures": [] if cal_checks["n"] >= 3 else ["err"], "warnings": [], "metrics": {}}
+                return {"stage": stage, "ok": True, "hard_failures": [], "warnings": [], "metrics": {}}
+
+            V3Orchestrator(
+                V3Config(app_dir=root / "app_clk", log_dir=root / "logs_clk", mode="standard", max_verify_repairs=0),
+                builder_runner=clock_builder,
+                critic_runner=crit_fn,
+                verify_runner=clock_verify,
+            ).run("Clock test")
+            assert "V3_STAGE_DEADLINE_EPOCH" in seen_envs["stage1_acquire_eda"]
+            assert seen_envs["stage1_acquire_eda"]["V3_STAGE_TAG"] == "stage1_acquire_eda"
+            assert "[STAGE CLOCK BUDGET:" in seen_hdrs["stage1_acquire_eda"]
+            assert "Cap this repair pass at <= 2 focused edit-then-run cycles" in seen_hdrs["stage2a_cal_repair_1"]
+            assert "CONTINUATION HANDOFF" in seen_hdrs["stage2a_cal_repair_2"]
     finally:
         codex_cli.reset_unavailable_models()
 

@@ -455,8 +455,8 @@ def test_v32_verifier_gates_and_timeout_guard() -> None:
 
         cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", max_verify_repairs=1)
         V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Timeout guard test")
-        assert seen_tmo["stage2a_cal_repair_1"] == 1200
-        assert seen_tmo["stage2a_cal_repair_2"] == 720
+        assert seen_tmo["stage2a_cal_repair_1"] == 1500
+        assert seen_tmo["stage2a_cal_repair_2"] == 900
         assert "IMPORTANT RUNTIME GUARD" in seen_prompts["stage2a_cal_repair_2"]
 
 

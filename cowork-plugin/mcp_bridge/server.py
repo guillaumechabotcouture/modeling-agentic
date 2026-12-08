@@ -33,7 +33,7 @@ import export_brief  # noqa: E402
 from v3 import verifier  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "modeling-agentic", "version": "3.4.1"}
+SERVER_INFO = {"name": "modeling-agentic", "version": "3.4.2"}
 DEFAULT_TELEMETRY_FILE = Path.home() / ".modeling-agentic" / "telemetry" / "mcp_events.jsonl"
 _SECRET_KEY_RE = re.compile(r"(token|secret|key|password|auth)", re.IGNORECASE)
 _COWORK_MNT_RE = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(?:/(.*))?$")
