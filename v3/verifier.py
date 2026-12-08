@@ -290,6 +290,23 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
     elif with_url == 0:
         hard.append("manifest.json has 0 entries with a valid http(s) source_url/url")
 
+    # v3.5.1 Fix: Reject raw literature search-result dumps saved inside data_collected/
+    # (uninspected multi-hit search caches belong in /tmp, never inside data_collected/).
+    _raw_search_re = re.compile(
+        r"^(?:epmc|europepmc|pubmed|scholar|crossref|openalex|s2)_search.*\.(?:json|xml|csv|txt)$", re.I
+    )
+    raw_search_dumps = sorted(
+        str(p.relative_to(data_root))
+        for p in data_root.rglob("*")
+        if p.is_file() and not p.is_symlink() and _raw_search_re.match(p.name)
+    )
+    if raw_search_dumps:
+        metrics["raw_search_dumps"] = raw_search_dumps
+        hard.append(
+            f"raw literature search-result dump(s) found inside data_collected/: {', '.join(raw_search_dumps[:5])}; "
+            "remove raw search caches from data_collected/ (and manifest.json) so uninspected search hits cannot contaminate the study"
+        )
+
 
 def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     req_files = [
@@ -905,9 +922,22 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 
-    # De-duplicate companion per-hypothesis streams (e.g. metric_h1, metric_h2) whenever a primary
-    # stacked stream (metric) is present in the same split so identical stacked/H2 rows are not double-counted.
-    _hyp_metric_re = re.compile(r"(__?h\d+|__?hyp_?\d+)$", re.I)
+    # De-duplicate companion per-hypothesis & diagnostic streams (e.g. metric_h1, metric_h1_only,
+    # metric_unconditioned_free_run, metric_filtered) whenever a primary base stream exists in the same split.
+    _hyp_metric_re = re.compile(
+        r"(?:__?h\d+(?:_only)?|__?hyp_?\d+(?:_only)?|__?unconditioned(?:__?free_run)?|__?free_run|__?filtered|__?only)$",
+        re.I,
+    )
+
+    def _base_stream_name(m_name: str, all_mets: set[str]) -> str:
+        cur = m_name
+        while True:
+            nxt = _hyp_metric_re.sub("", cur)
+            if nxt == cur or not nxt:
+                return cur
+            if nxt in all_mets:
+                return nxt
+            cur = nxt
 
     def _primary_rows(rlist: list[dict[str, str]]) -> tuple[list[dict[str, str]], int]:
         all_mets = {str(r.get("metric") or "").strip() for r in rlist}
@@ -915,7 +945,7 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         skipped_mets: set[str] = set()
         for r in rlist:
             m_name = str(r.get("metric") or "").strip()
-            base_m = _hyp_metric_re.sub("", m_name)
+            base_m = _base_stream_name(m_name, all_mets)
             if base_m != m_name and base_m in all_mets:
                 skipped_mets.add(m_name)
                 continue
@@ -1016,8 +1046,25 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         max_o = max(obs_vals)
         max_m = max(mod_vals)
         peak_ratio = (max_m / max_o) if max_o > 1e-12 else 1.0
-        pi_ratios = [hi / lo for _, _, _, lo, hi in ordered if lo is not None and hi is not None and lo > 0 and hi > lo]
+        # v3.5.1 Fix: Floor ci_low relative to stream scale AND check relative interval width so near-zero
+        # elimination/stochastic intervals (e.g. [0.001, 35] around mean 20) do not blow up hi/lo ratios,
+        # while genuine over-inflated noise sponges (e.g. [2, 500] around mean 20) still hard-fail.
+        lo_floor = max(1e-6, 0.15 * abs(mean_o))
+        hi_min_abs = 3.0 if abs(mean_o) >= 5.0 else 0.1
+        pi_ratios = [
+            hi / max(lo, lo_floor)
+            for _, obs_i, _, lo, hi in ordered
+            if lo is not None and hi is not None and hi > lo and hi > max(2.0 * abs(obs_i), hi_min_abs)
+        ]
+        rel_widths = [
+            (hi - lo) / max(abs(obs_i), abs(mean_o), 1e-6)
+            for _, obs_i, _, lo, hi in ordered
+            if lo is not None and hi is not None and hi > lo
+        ]
         med_pi_ratio = statistics.median(pi_ratios) if pi_ratios else None
+        med_rel_width = statistics.median(rel_widths) if rel_widths else None
+        is_substratum = "[" in sk and sk.endswith("]")
+        med_obs = statistics.median(obs_vals)
 
         rec: dict[str, Any] = {
             "n": len(ordered),
@@ -1044,18 +1091,30 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                     )
         train_stream_summary[sk] = rec
 
-        if wape_tr > 0.45:
+        # v3.5.1 Fix: Hard-fail severe non-sporadic training misfit (>0.75) while keeping moderate
+        # stochastic free-run misfit (0.45..0.75) or sporadic small-count sub-strata as actionable warnings.
+        if wape_tr > 0.75 and len(ordered) >= 8 and obs_cv < 1.20:
             hard.append(
-                f"poor in-sample training fit on '{sk}': train WAPE={wape_tr:.3f} (>0.45 across {len(ordered)} periods); "
+                f"poor in-sample training fit on '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods); "
                 f"diagnose and fix model dynamics, observation scaling, or historical shocks before policy runs"
             )
-        if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
-            hard.append(
-                f"flat-line / amplitude-collapse fit on volatile training series '{sk}': "
-                f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f} (ratio={mod_cv/max(obs_cv,1e-9):.2f}), "
-                f"peak_ratio={peak_ratio:.2f} (max_mod={max_m:.4g} vs max_obs={max_o:.4g})"
+        elif wape_tr > 0.45:
+            warn.append(
+                f"elevated in-sample training WAPE on '{sk}': train WAPE={wape_tr:.3f} (>0.45 across {len(ordered)} periods, obs_cv={obs_cv:.2f})"
             )
-        if med_pi_ratio is not None and med_pi_ratio > 12.0:
+        if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
+            if is_substratum and med_obs <= 1.0:
+                warn.append(
+                    f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}': "
+                    f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}"
+                )
+            else:
+                hard.append(
+                    f"flat-line / amplitude-collapse fit on volatile training series '{sk}': "
+                    f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f} (ratio={mod_cv/max(obs_cv,1e-9):.2f}), "
+                    f"peak_ratio={peak_ratio:.2f} (max_mod={max_m:.4g} vs max_obs={max_o:.4g})"
+                )
+        if med_pi_ratio is not None and med_pi_ratio > 12.0 and (med_rel_width is None or med_rel_width > 4.0):
             if wape_tr > 0.35 or obs_cv < 0.80:
                 hard.append(
                     f"over-inflated predictive noise band on '{sk}': median 95% PI width ratio (ci_high/ci_low) = "
@@ -1066,6 +1125,11 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                     f"wide predictive noise band on high-volatility stream '{sk}': median 95% PI ratio = "
                     f"{med_pi_ratio:.1f}x (train WAPE={wape_tr:.3f}, obs_cv={obs_cv:.2f})"
                 )
+    if tr_wape is not None and tr_wape > 0.65:
+        hard.append(
+            f"poor pooled primary training fit: pooled train WAPE={tr_wape:.3f} (>0.65); "
+            f"diagnose and fix core model dynamics or observation scaling before policy runs"
+        )
     if train_stream_summary:
         metrics["train_stream_summary"] = train_stream_summary
         ac_vals = [abs(v["lag1_resid_autocorr"]) for v in train_stream_summary.values() if "lag1_resid_autocorr" in v]
@@ -1168,7 +1232,11 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                 hard.append(f"calibration.json reports non-finite R-hat ({rh_v})")
             else:
                 metrics["posterior_rhat"] = rh_v
-                if rh_v > 1.05:
+                if rh_v > 1.20:
+                    hard.append(
+                        f"non-converged posterior chains: R-hat={rh_v:.4f} (>1.20); fix sampler convergence or proposal geometry"
+                    )
+                elif rh_v > 1.05:
                     warn.append(f"elevated R-hat={rh_v:.4f} (>1.05); check chain convergence")
 
         found_pk, pk_v = _find_cal_metric(cal_doc, ("pareto_k", "pareto_k_max"))

@@ -385,11 +385,17 @@ def test_acquire_exclude_ids_and_epmc_abstract_filtering() -> None:
         acquire._http_get = lambda url, params=None, **kw: _FakeResp()
         try:
             hits = store.epmc_search("test", save_filename="epmc_hits.json")
+            # v3.5.1: default save_filename writes outside data_dir into search_cache_dir
+            assert not (Path(td) / "epmc_hits.json").exists(), "raw search dump must not land in data_dir by default"
+            cache_disk = (store.search_cache_dir / "epmc_hits.json").read_text(encoding="utf-8")
+            assert "32762991" not in cache_disk and "Blocked_Model_Journal" not in cache_disk
+            hits_explicit = store.epmc_search("test", save_filename="epmc_hits_explicit.json", allow_data_dir_save=True)
         finally:
             acquire._http_get = orig_get
 
         assert len(hits) == 1 and hits[0]["pmid"] == "55555555", hits
-        raw_disk = (Path(td) / "epmc_hits.json").read_text(encoding="utf-8")
+        assert len(hits_explicit) == 1 and hits_explicit[0]["pmid"] == "55555555", hits_explicit
+        raw_disk = (Path(td) / "epmc_hits_explicit.json").read_text(encoding="utf-8")
         assert "32762991" not in raw_disk and "Blocked_Model_Journal" not in raw_disk
 
 

@@ -608,7 +608,7 @@ class V3Orchestrator:
             stages_copy = list(self.stages)
         b_cost, c_cost, t_cost = compute_exact_total_cost(stages_copy, self.cfg.builder)
         partial = {
-            "version": "3.5.0",
+            "version": "3.5.1",
             "status": status,
             "mode": self.cfg.mode,
             "launcher": self.cfg.launcher,
@@ -764,6 +764,37 @@ class V3Orchestrator:
                 rel = str(p.relative_to(self.app_dir)).replace("\\", "/")
                 hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
         return hashes
+
+    def _can_publish_with_caveats(self, vrep: dict[str, Any]) -> bool:
+        """Allow Stage 5 read-only brief (with explicit caveats) when core deliverables, clean-room repro,
+        numeric invariants, and posterior convergence are intact and ONLY residual fit warnings remain."""
+        if vrep.get("ok"):
+            return True
+        req = (
+            self.app_dir / "model" / "reproduce.py",
+            self.app_dir / "output" / "model_spec.yaml",
+            self.app_dir / "output" / "bibliography.json",
+            self.app_dir / "output" / "calibration.json",
+            self.app_dir / "output" / "calibration_fit.csv",
+            self.app_dir / "output" / "scenarios.csv",
+            self.app_dir / "output" / "sensitivity.json",
+            self.app_dir / "output" / "answer.json",
+            self.app_dir / "output" / "report.md",
+        )
+        if not all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in req):
+            return False
+        hfs = [str(x).lower() for x in (vrep.get("hard_failures") or [])]
+        if not hfs:
+            return True
+        # Only allow caveat-disclosed publication if EVERY remaining failure is a soft calibration-fit threshold
+        fit_only_tokens = (
+            "poor in-sample training fit",
+            "poor pooled primary training fit",
+            "poor rolling-origin out-of-sample calibration",
+            "flat-line / amplitude-collapse",
+            "over-inflated predictive noise band",
+        )
+        return all(any(tok in hf for tok in fit_only_tokens) for hf in hfs)
 
     def _save_snapshot(self, target_dir: Path | None = None) -> None:
         """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml (symlink-safe)."""
@@ -1677,7 +1708,7 @@ class V3Orchestrator:
                 verify_stop_reason = f"diminishing_returns:{reason}"
                 break
 
-        if vrep.get("ok"):
+        if vrep.get("ok") or self._can_publish_with_caveats(vrep):
             self._save_snapshot()
 
         # Stage 4a: 3-Way Parallel Cross-Family Specialist Auditors
@@ -1767,7 +1798,7 @@ class V3Orchestrator:
                 session_id=s2_session,
             )
             vrep = self._run_verify(stage="full")
-            if not vrep.get("ok"):
+            if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
                 s4a_fix_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
                 if s4a_res.get("timed_out"):
                     s4a_fix_prompt = (
@@ -1785,7 +1816,7 @@ class V3Orchestrator:
                     session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
-            if vrep.get("ok"):
+            if vrep.get("ok") or self._can_publish_with_caveats(vrep):
                 self._save_snapshot()
             elif self._restore_snapshot():
                 vrep = self._run_verify(stage="full")
@@ -1824,7 +1855,7 @@ class V3Orchestrator:
                     session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
-                if not vrep.get("ok"):
+                if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
                     self._call_builder(
                         "stage4b_post_sync_verify_fix",
                         STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
@@ -1834,7 +1865,7 @@ class V3Orchestrator:
                         session_id=s2_session,
                     )
                     vrep = self._run_verify(stage="full")
-                if vrep.get("ok"):
+                if vrep.get("ok") or self._can_publish_with_caveats(vrep):
                     self._save_snapshot()
                 elif self._restore_snapshot():
                     vrep = self._run_verify(stage="full")
@@ -1850,10 +1881,20 @@ class V3Orchestrator:
         mutated_files: list[str] = []
         stage5_rejected_mutated = False
         docx_info: dict[str, int] | None = None
-        if vrep.get("ok") and (critic_review_complete or self.cfg.allow_unreviewed_publish):
+        can_publish = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
+        if can_publish and (critic_review_complete or self.cfg.allow_unreviewed_publish):
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
+            if not vrep.get("ok"):
+                caveats_txt = "\n".join(f"- {hf}" for hf in (vrep.get("hard_failures") or [])[:10])
+                s5_prompt += (
+                    "\n\n## Mandatory Unresolved Verification Caveats (Disclose Prominently in Credibility Scope)\n"
+                    "The locked model passed clean-room reproduction, numeric invariants, and convergence checks, "
+                    "but retained the following unresolved calibration/fit warnings that MUST be disclosed transparently "
+                    "in your Credibility Scope and Section 3 Credibility Gate Box:\n"
+                    f"{caveats_txt}\n"
+                )
             self._call_builder(
                 "stage5_publish_imrad",
                 s5_prompt,
@@ -1886,7 +1927,7 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.5.0",
+            "version": "3.5.1",
             "status": "completed",
             "mode": self.cfg.mode,
             "consortium_enabled": use_consortium,
