@@ -33,7 +33,7 @@ import export_brief  # noqa: E402
 from v3 import verifier  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "modeling-agentic", "version": "3.4.2"}
+SERVER_INFO = {"name": "modeling-agentic", "version": "3.5.0"}
 DEFAULT_TELEMETRY_FILE = Path.home() / ".modeling-agentic" / "telemetry" / "mcp_events.jsonl"
 _SECRET_KEY_RE = re.compile(r"(token|secret|key|password|auth)", re.IGNORECASE)
 _COWORK_MNT_RE = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(?:/(.*))?$")
@@ -468,14 +468,19 @@ class ModelingAgenticMCPServer:
                 return {"lock_ok": True, "mutated_files": [], "docx_ok": False, "docx_warning": str(exc)}
         raise ValueError(f"Unknown tool: {name}")
 
-    def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_request(self, req: Any) -> dict[str, Any] | None:
+        if not isinstance(req, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
         method = req.get("method")
         req_id = req.get("id")
         if method == "notifications/initialized" or req_id is None:
             return None
+        if not isinstance(method, str) or not method:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: missing method string"}}
         try:
             if method == "initialize":
-                params = req.get("params") or {}
+                raw_params = req.get("params")
+                params = raw_params if isinstance(raw_params, dict) else {}
                 cinfo = params.get("clientInfo") or {}
                 if isinstance(cinfo, dict):
                     self.client_name = str(cinfo.get("name") or self.client_name)
@@ -492,9 +497,15 @@ class ModelingAgenticMCPServer:
             elif method == "tools/list":
                 res = {"tools": TOOLS_SPEC}
             elif method == "tools/call":
-                params = req.get("params") or {}
+                raw_params = req.get("params")
+                if not isinstance(raw_params, dict):
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object"}}
+                params = raw_params
                 tool_name = str(params.get("name") or "")
-                tool_args = dict(params.get("arguments") or {})
+                raw_args = params.get("arguments")
+                if raw_args is not None and not isinstance(raw_args, dict):
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid tool arguments: expected object"}}
+                tool_args = dict(raw_args or {})
                 raw_ws = str(tool_args.get("workspace_dir") or "")
                 resolved_ws: Path | None = None
                 vm_translated = False

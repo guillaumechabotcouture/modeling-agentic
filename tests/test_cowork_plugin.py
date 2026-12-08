@@ -45,7 +45,7 @@ def _parse_frontmatter(path: Path) -> dict:
 def test_plugin_manifest_and_frontmatter() -> None:
     man = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert man["name"] == "modeling-agentic"
-    assert man["version"] == "3.4.2"
+    assert man["version"] == "3.5.0"
     assert len(man["description"]) > 40
 
     cmds = sorted((PLUGIN_SRC / "commands").glob("*.md"))
@@ -198,7 +198,7 @@ def test_build_package_and_isolated_execution() -> None:
             assert "skills/policy-modeling/scripts/build_dashboard.py" in names
             assert "skills/policy-modeling/scripts/v3/verifier.py" in names
             assert "skills/policy-modeling/scripts/v3/lib/ensemble.py" in names
-            assert "'3.4.2'" in zf.read("skills/policy-modeling/scripts/v3/__init__.py").decode("utf-8")
+            assert "'3.5.0'" in zf.read("skills/policy-modeling/scripts/v3/__init__.py").decode("utf-8")
 
         # Unpack into completely separate directory and verify bundled dashboard + export scripts run standalone!
         unpack = tmp / "unpacked_plugin"
@@ -289,8 +289,11 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "export_imrad_brief", "arguments": {"workspace_dir": vm_ws_path, "action": "snapshot"}}},
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "build_interactive_dashboard", "arguments": {"workspace_dir": str(ws)}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_mcp_telemetry", "arguments": {"limit": 20}}},
+            # P0-3 Fix: verify_and_export MUST succeed cleanly even after mcp_telemetry.jsonl was written!
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "export_imrad_brief", "arguments": {"workspace_dir": str(ws), "action": "verify_and_export"}}},
         ]
-        stdin_txt = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        # P2-4 Fix: non-object JSON lines (null / []) return -32600 without crashing subsequent requests
+        stdin_txt = "null\n[]\n" + "\n".join(json.dumps(r) for r in reqs) + "\n"
         env = dict(os.environ)
         env["MA_MCP_TELEMETRY_FILE"] = str(tel_file)
         env["MA_HOST_SEARCH_ROOTS"] = str(tmp)
@@ -298,10 +301,12 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
             [sys.executable, str(MCP_DIR / "server.py")],
             input=stdin_txt, capture_output=True, text=True, check=True, timeout=30, env=env,
         )
-        lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
-        assert len(lines) == 5, lines
+        all_lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+        assert len(all_lines) == 8, all_lines
+        assert all_lines[0]["error"]["code"] == -32600 and all_lines[1]["error"]["code"] == -32600
+        lines = all_lines[2:]
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
-        assert lines[0]["result"]["serverInfo"]["version"] == "3.4.2"
+        assert lines[0]["result"]["serverInfo"]["version"] == "3.5.0"
         assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         assert {
@@ -324,6 +329,8 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         assert any(ev.get("vm_path_translated") is True for ev in tel_res["recent_events"])
         assert "[modeling-agentic-mcp]" in r.stderr
         assert (ws / "output" / "mcp_telemetry.jsonl").is_file()
+        exp_res = json.loads(lines[5]["result"]["content"][0]["text"])
+        assert exp_res["lock_ok"] is True, f"MCP snapshot->export lock broken by telemetry: {exp_res}"
         # Verify dashboard rendered telemetry entries cleanly
         html_txt = Path(dash_res["out_html"]).read_text(encoding="utf-8")
         assert "export_imrad_brief" in html_txt
@@ -375,29 +382,87 @@ def test_cross_family_critic_rosalind_default_and_fallback() -> None:
         provs = cross_family_critic.resolve_providers(["auto"], "claude", {})
         assert provs == ["codex"], provs
 
-    # Automatic fallback from gpt-rosalind-astra to gpt-6.2-sol-healthcare on model access error
-    seen_models: list[tuple[str, bool]] = []
+    # P0-1 / P0-2 / P1-4 / P2-9 Fix: Exercise REAL _run_codex_critic_once (only subprocess.run mocked!)
+    seen_calls: list[tuple[str, bool]] = []
 
-    def fake_once(mdl, prompt, images, *, ws, env, timeout_s, use_host_login):
-        seen_models.append((mdl, use_host_login))
+    def fake_subproc(cmd, *, input, text, capture_output, cwd, env, timeout):
+        mdl = cmd[cmd.index("-m") + 1]
+        out_f = Path(cmd[cmd.index("-o") + 1])
+        used_host = "OPENAI_API_KEY" not in env
+        seen_calls.append((mdl, used_host))
         if mdl == "gpt-rosalind-astra":
-            return 1, "", "Error: model gpt-rosalind-astra does not exist or you do not have access"
-        return 0, '{"verdict":"PASS","summary":"clean fallback","critical_issues":[]}', ""
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="Error: model gpt-rosalind-astra does not exist or you do not have access"
+            )
+        out_f.write_text('{"verdict":"PASS","summary":"clean fallback","critical_issues":[]}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with (
         tempfile.TemporaryDirectory() as td,
         mock.patch.object(cross_family_critic.shutil, "which", return_value="/usr/local/bin/codex"),
         mock.patch.object(cross_family_critic, "_codex_host_auth_exists", return_value=True),
-        mock.patch.object(cross_family_critic, "_run_codex_critic_once", side_effect=fake_once),
+        mock.patch.object(cross_family_critic.subprocess, "run", side_effect=fake_subproc),
     ):
         out = cross_family_critic.call_provider(
             "codex", "audit", [], env={"OPENAI_API_KEY": "sk-test"}, ws=Path(td), timeout_s=30
         )
-        assert seen_models == [("gpt-rosalind-astra", True), ("gpt-6.2-sol-healthcare", False)], seen_models
+        assert seen_calls == [("gpt-rosalind-astra", True), ("gpt-6.2-sol-healthcare", False)], seen_calls
         assert out["verdict"] == "PASS"
         assert out["model"] == "gpt-6.2-sol-healthcare"
         assert out["requested_model"] == "gpt-rosalind-astra"
         assert out["fallback_triggered"] is True
+
+    # P1-4: Ordinary tool output error (non-model) must NOT falsely trigger fallback
+    assert cross_family_critic._codex_model_access_error(1, "FileNotFoundError: foo.csv does not exist") is False
+    assert cross_family_critic._codex_model_access_error(1, "Error: model xyz does not exist") is True
+
+    # P0-2: Under Linux container fallback (_codex_ro_sandbox_supported=False), Cowork detects workspace mutations
+    with (
+        tempfile.TemporaryDirectory() as td,
+        mock.patch.object(cross_family_critic.shutil, "which", return_value="/usr/local/bin/codex"),
+        mock.patch.object(cross_family_critic, "_codex_ro_sandbox_supported", return_value=False),
+        mock.patch.object(cross_family_critic, "_codex_host_auth_exists", return_value=False),
+    ):
+        ws_mut = Path(td)
+        (ws_mut / "data.txt").write_text("orig", encoding="utf-8")
+
+        def mutating_subproc(cmd, **kw):
+            (ws_mut / "data.txt").write_text("tampered", encoding="utf-8")
+            Path(cmd[cmd.index("-o") + 1]).write_text('{"verdict":"PASS","summary":"ok","critical_issues":[]}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(cross_family_critic.subprocess, "run", side_effect=mutating_subproc):
+            out_m = cross_family_critic.call_provider("codex", "audit", [], env={"OPENAI_API_KEY": "sk-test"}, ws=ws_mut)
+            assert out_m.get("read_only_mutations") == ["data.txt"], out_m
+
+    # P2-9: Gemini API key sent in x-goog-api-key header, NEVER in URL query string
+    seen_gem: dict[str, object] = {}
+
+    def fake_post(url, payload, headers, timeout_s=180):
+        seen_gem["url"] = url
+        seen_gem["headers"] = headers
+        return {"candidates": [{"content": {"parts": [{"text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}]}}]}
+
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(cross_family_critic, "_http_post_json", side_effect=fake_post):
+        gres = cross_family_critic.call_provider("gemini", "audit", [], env={"GEMINI_API_KEY": "gm-secret-999"}, ws=Path(td))
+        assert gres["verdict"] == "PASS"
+        assert "gm-secret-999" not in str(seen_gem["url"]) and "?key=" not in str(seen_gem["url"])
+        assert seen_gem["headers"].get("x-goog-api-key") == "gm-secret-999"  # type: ignore[union-attr]
+
+    # P1-12b: Dashboard preserves multi-horizon dimension slices without silent overwrite
+    with tempfile.TemporaryDirectory() as td:
+        ws_h = Path(td)
+        _make_synthetic_workspace(ws_h)
+        (ws_h / "output" / "scenarios.csv").write_text(
+            "scenario,metric,perspective,horizon,point,ci_low,ci_high,units\n"
+            "S0,incremental_cost_usd,health_system,5y,0,0,0,USD\n"
+            "S1,incremental_cost_usd,health_system,5y,50000,40000,60000,USD\n"
+            "S1,incremental_cost_usd,health_system,20y,200000,170000,230000,USD\n",
+            encoding="utf-8",
+        )
+        pl = build_dashboard.collect_workspace_payload(ws_h)
+        slices = {r["dim_slice"] for r in pl["scenarios"]}
+        assert slices == {"horizon=5y", "horizon=20y"}, slices
 
 
 def run_self_tests() -> None:

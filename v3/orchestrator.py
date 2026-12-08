@@ -229,11 +229,21 @@ def merge_specialist_issues(
         for it in (spec_objs.get(skey, {}).get("critical_issues") or []):
             if not isinstance(it, dict):
                 continue
-            sig = re.sub(r"\W+", " ", str(it.get("claim") or "").lower()).strip()[:60]
+            raw_claim = (
+                it.get("claim")
+                or it.get("issue")
+                or it.get("description")
+                or it.get("summary")
+                or it.get("title")
+                or json.dumps(it, sort_keys=True)
+            )
+            sig = re.sub(r"\W+", " ", str(raw_claim).lower()).strip()[:60]
             if not sig or sig in seen_claims:
                 continue
             sev = str(it.get("severity") or "HIGH").upper()
             entry = {**it, "specialist": skey}
+            if not entry.get("claim"):
+                entry["claim"] = str(raw_claim)[:240]
             if sev == "HIGH" and added_h < cap_h and len(high_issues) < max_total_high:
                 seen_claims.add(sig)
                 high_issues.append(entry)
@@ -284,8 +294,8 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
             with fit_p.open(encoding="utf-8", errors="replace") as f:
                 for row in csv.DictReader(f):
                     sp = (row.get("split") or "").strip().lower()
-                    # Hard structural zero-leakage guard: never score holdout/test rows during bake-off
-                    if "holdout" in sp or "test" in sp:
+                    # P1-8 Fix: Hard structural zero-leakage guard using canonical verifier holdout aliases/tokens
+                    if sp in verifier.HOLDOUT_SPLIT_ALIASES or any(tok in sp for tok in verifier.HOLDOUT_SPLIT_TOKENS):
                         skipped_holdout += 1
                         continue
                     obs = _to_float_safe(row.get("observed"))
@@ -294,7 +304,7 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                         continue
                     lo = _to_float_safe(row.get("ci_low") or row.get("modeled_low"))
                     hi = _to_float_safe(row.get("ci_high") or row.get("modeled_high"))
-                    if "roll" in sp or "fold" in sp or "oos" in sp:
+                    if "roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"):
                         roll_pairs.append((obs, mod))
                     else:
                         train_pairs.append((obs, mod))
@@ -365,7 +375,11 @@ def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str
         critic_cost = sum(float(s.get("cost_usd") or 0.0) for s in critic_stages)
         return round(builder_cost, 4), round(critic_cost, 4), round(builder_cost + critic_cost, 4)
 
-    cum_max: dict[tuple[str, str], float] = {}
+    # P1-1 Fix: Reconcile incremental timeout cost estimates (cost_estimated=True) with cumulative session totals.
+    # For each cumulative session, a reported (non-estimated) total supersedes prior estimates in that session,
+    # while any trailing estimated calls after the last reported total are added cleanly instead of dropped by max().
+    reported_max: dict[tuple[str, str], float] = {}
+    est_tail: dict[tuple[str, str], float] = {}
     inc_sum: dict[str, float] = {"builder": 0.0, "critic": 0.0}
     for s in stages:
         st_name = str(s.get("stage", ""))
@@ -377,12 +391,112 @@ def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str
         cost = float(s.get("cost_usd") or 0.0)
         if s.get("cumulative_session") and s.get("session_id"):
             key = (role, str(s["session_id"]))
-            cum_max[key] = max(cum_max.get(key, 0.0), cost)
+            if s.get("cost_estimated"):
+                est_tail[key] = est_tail.get(key, 0.0) + cost
+            else:
+                reported_max[key] = max(reported_max.get(key, 0.0), cost)
+                est_tail[key] = 0.0
         else:
             inc_sum[role] += cost
-    builder_cost = inc_sum["builder"] + sum(v for (r, _), v in cum_max.items() if r == "builder")
-    critic_cost = inc_sum["critic"] + sum(v for (r, _), v in cum_max.items() if r == "critic")
+    all_keys = set(reported_max) | set(est_tail)
+    builder_cost = inc_sum["builder"] + sum(
+        reported_max.get(k, 0.0) + est_tail.get(k, 0.0) for k in all_keys if k[0] == "builder"
+    )
+    critic_cost = inc_sum["critic"] + sum(
+        reported_max.get(k, 0.0) + est_tail.get(k, 0.0) for k in all_keys if k[0] == "critic"
+    )
     return round(builder_cost, 4), round(critic_cost, 4), round(builder_cost + critic_cost, 4)
+
+
+def evaluate_repair_progress(
+    prev_best: dict[str, Any],
+    curr: dict[str, Any],
+    *,
+    rel_tol: float = 0.05,
+) -> tuple[str, str]:
+    """Progress-based stopping & diminishing-returns decision rule for repair loops.
+
+    Returns `(action, reason)` where `action` is one of:
+      - `"stop_done"`        : logically complete (`ok=True` and `n_high==0`)
+      - `"continue_improved"`: meaningful progress (cleared hard failure / HIGH critique, improved
+                               benchmarks >=5%, cut primary WAPE >= rel_tol, or shifted policy ranking)
+      - `"rollback_stop"`    : regressed on hard failures, benchmarks, or WAPE -> restore best snapshot & stop
+      - `"stop_diminishing"` : marginal or zero improvement (< rel_tol) -> stop instead of churning
+    """
+    if curr.get("ok") and int(curr.get("n_high") or 0) == 0:
+        return "stop_done", "verified_ok"
+
+    p_hard = int(prev_best.get("n_hard") or 0)
+    c_hard = int(curr.get("n_hard") or 0)
+    if c_hard > p_hard:
+        return "rollback_stop", f"regressed_hard_failures:{p_hard}->{c_hard}"
+    if c_hard < p_hard:
+        return "continue_improved", f"cleared_hard_failures:{p_hard}->{c_hard}"
+
+    p_high = int(prev_best.get("n_high") or 0)
+    c_high = int(curr.get("n_high") or 0)
+    if c_high > p_high:
+        return "rollback_stop", f"regressed_high_critiques:{p_high}->{c_high}"
+    if c_high < p_high:
+        return "continue_improved", f"resolved_high_critiques:{p_high}->{c_high}"
+
+    p_b = _to_float_safe(prev_best.get("bench_pass_frac"))
+    c_b = _to_float_safe(curr.get("bench_pass_frac"))
+    if p_b is not None and c_b is not None:
+        if c_b - p_b >= 0.05:
+            return "continue_improved", f"benchmarks_improved:{p_b:.2f}->{c_b:.2f}"
+        if p_b - c_b >= 0.05:
+            return "rollback_stop", f"benchmarks_regressed:{p_b:.2f}->{c_b:.2f}"
+
+    p_w = _to_float_safe(prev_best.get("primary_wape"))
+    c_w = _to_float_safe(curr.get("primary_wape"))
+    if p_w is not None and c_w is not None and p_w > 1e-6:
+        rel_gain = (p_w - c_w) / p_w
+        if rel_gain >= float(rel_tol):
+            return "continue_improved", f"wape_improved:{rel_gain:.1%}"
+        if rel_gain <= -float(rel_tol):
+            return "rollback_stop", f"wape_regressed:{-rel_gain:.1%}"
+
+    p_strat = str(prev_best.get("headline_strategy") or "").strip()
+    c_strat = str(curr.get("headline_strategy") or "").strip()
+    if p_strat and c_strat and p_strat != c_strat:
+        return "continue_improved", "policy_ranking_changed"
+
+    return "stop_diminishing", "marginal_gain_below_threshold"
+
+
+def _ignore_symlinks(src: str, names: list[str]) -> list[str]:
+    """shutil.copytree ignore filter that skips symlinks (including dangling ones) cleanly."""
+    return [n for n in names if os.path.islink(os.path.join(src, n))]
+
+
+def _prototype_has_usable_artifacts(work_dir: Path) -> bool:
+    """Return True only when a consortium thread emitted usable prototype fit/diagnostic data (not an empty stub)."""
+    fit_p = work_dir / "output" / "prototype_fit.csv"
+    if fit_p.is_file() and fit_p.stat().st_size > 20:
+        n_valid = 0
+        try:
+            with fit_p.open(encoding="utf-8", errors="replace") as fh:
+                for row in csv.DictReader(fh):
+                    if _to_float_safe(row.get("observed")) is not None and _to_float_safe(row.get("modeled")) is not None:
+                        n_valid += 1
+                        if n_valid >= 2:
+                            return True
+        except OSError:
+            pass
+    diag_p = work_dir / "output" / "prototype_diagnostics.json"
+    model_d = work_dir / "model"
+    has_nonempty_py = model_d.is_dir() and any(
+        p.is_file() and not p.is_symlink() and p.stat().st_size >= 200 for p in model_d.glob("*.py")
+    )
+    if has_nonempty_py and diag_p.is_file() and diag_p.stat().st_size > 10:
+        try:
+            obj = json.loads(diag_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, dict) and obj:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 @dataclass
@@ -400,7 +514,12 @@ class V3Config:
     enable_consortium_b_fallback: bool = True
     compute_mode: str = "auto"  # "local", "auto", or "coiled"
     compute_cap_core_hours: float | None = None
-    max_verify_repairs: int = 2
+    max_cal_repairs: int = 4
+    max_verify_repairs: int = 3
+    idle_timeout_s: int = 480  # True stall/freeze watchdog (seconds without output)
+    run_deadline_s: int | None = None  # Optional outer run deadline (Harbor passes exec_timeout_sec - 600)
+    diminishing_returns_rel_tol: float = 0.05  # Stop repair loops when relative gain < 5% & no hard fail cleared
+    allow_unreviewed_publish: bool = False  # Block Stage 5 if all mandatory Stage 4a/4b critics returned ERROR
     enable_stage2a5_mech_gate: bool = True
     export_docx: bool = False
     repro_timeout_s: int = 420
@@ -440,9 +559,174 @@ class V3Orchestrator:
         self._verify_runner = verify_runner
         self._stage_extra_env: dict[str, str] = {}
         self._builder_cum_cost_usd: float = 0.0
+        self._builder_reported_cum_usd: float = 0.0
         self._builder_last_cap_usd: float = 0.0
+        self._run_t0: float = 0.0
+        self._run_deadline_mono: float | None = None
+        self._final_meta_written: bool = False
+        self._critic_mutations: list[dict[str, Any]] = []
+        self._repair_progress_log: list[dict[str, Any]] = []
         self._stages_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
         self.stages: list[dict[str, Any]] = []
+
+    def _remaining_run_s(self) -> float | None:
+        if self._run_deadline_mono is None:
+            return None
+        return max(0.0, self._run_deadline_mono - time.monotonic())
+
+    def _clamp_stage_timeout(self, requested_s: int, *, reserve_s: int = 120, min_s: int = 60) -> int:
+        rem = self._remaining_run_s()
+        if rem is None:
+            return int(requested_s)
+        avail = int(max(min_s, rem - reserve_s))
+        return max(min_s, min(int(requested_s), avail))
+
+    def _write_meta_atomic(self, meta: dict[str, Any]) -> None:
+        """Atomically write v3_run_meta.json to app_dir and log_dir so external kills never corrupt telemetry."""
+        payload = json.dumps(meta, indent=2)
+        with self._meta_lock:
+            for dst_dir in (self.app_dir, self.log_dir):
+                try:
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    fd, tmp_name = tempfile.mkstemp(prefix=".v3_meta_", suffix=".tmp", dir=str(dst_dir))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(payload)
+                        os.replace(tmp_name, dst_dir / "v3_run_meta.json")
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+
+    def _flush_partial_meta(self, *, status: str = "in_progress") -> None:
+        """Flush incremental cost, token, and stage metadata after every stage or unexpected abort."""
+        with self._stages_lock:
+            stages_copy = list(self.stages)
+        b_cost, c_cost, t_cost = compute_exact_total_cost(stages_copy, self.cfg.builder)
+        partial = {
+            "version": "3.5.0",
+            "status": status,
+            "mode": self.cfg.mode,
+            "launcher": self.cfg.launcher,
+            "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
+            "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
+            "critic_fallback_model": self.cfg.critic_fallback_model,
+            "total_seconds": round(time.monotonic() - self._run_t0, 1) if self._run_t0 > 0 else 0.0,
+            "builder_cost_usd": b_cost,
+            "critic_cost_usd": c_cost,
+            "total_cost_usd": t_cost,
+            "total_input_tokens": sum(int(s.get("input_tokens") or 0) for s in stages_copy),
+            "total_cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in stages_copy),
+            "total_output_tokens": sum(int(s.get("output_tokens") or 0) for s in stages_copy),
+            "critic_mutations": list(self._critic_mutations),
+            "repair_progress_log": list(self._repair_progress_log),
+            "stages": stages_copy,
+        }
+        self._write_meta_atomic(partial)
+
+    def _score_workspace_state(self, vrep: dict[str, Any], *, n_high_critiques: int = 0) -> dict[str, Any]:
+        """Compute deterministic lexicographic progress score for diminishing-returns stopping & rollback."""
+        met = vrep.get("metrics") if isinstance(vrep.get("metrics"), dict) else {}
+        primary_wape: float | None = None
+        for k in ("rolling_origin_wape", "free_run_wape", "train_wape"):
+            v = _to_float_safe(met.get(k))
+            if v is not None:
+                primary_wape = v
+                break
+        if primary_wape is None:
+            fit_p = self.app_dir / "output" / "calibration_fit.csv"
+            if fit_p.is_file():
+                pairs: list[tuple[float, float]] = []
+                try:
+                    with fit_p.open(encoding="utf-8", errors="replace") as fh:
+                        for r in csv.DictReader(fh):
+                            sp = (r.get("split") or "").strip().lower()
+                            if sp in verifier.HOLDOUT_SPLIT_ALIASES or any(tok in sp for tok in verifier.HOLDOUT_SPLIT_TOKENS):
+                                continue
+                            obs = _to_float_safe(r.get("observed"))
+                            mod = _to_float_safe(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                            if obs is not None and mod is not None:
+                                pairs.append((obs, mod))
+                except OSError:
+                    pass
+                if pairs:
+                    den = sum(abs(o) for o, _ in pairs)
+                    if den > 1e-12:
+                        primary_wape = round(sum(abs(m - o) for o, m in pairs) / den, 4)
+
+        bench_frac: float | None = None
+        cal_p = self.app_dir / "output" / "calibration.json"
+        if cal_p.is_file():
+            try:
+                cdoc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
+                brep = cdoc.get("benchmark_replay") if isinstance(cdoc, dict) else None
+                items: list[dict[str, Any]] = []
+                if isinstance(brep, list):
+                    items = [x for x in brep if isinstance(x, dict)]
+                elif isinstance(brep, dict):
+                    for v in brep.values():
+                        if isinstance(v, list):
+                            items.extend(x for x in v if isinstance(x, dict))
+                if items:
+                    n_pass = sum(1 for x in items if x.get("passed") is True)
+                    bench_frac = round(n_pass / len(items), 4)
+            except Exception:
+                pass
+
+        headline_strategy = ""
+        ans_p = self.app_dir / "output" / "answer.json"
+        if ans_p.is_file():
+            try:
+                adoc = json.loads(ans_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(adoc, dict):
+                    dec = adoc.get("decisions") if isinstance(adoc.get("decisions"), dict) else {}
+                    headline_strategy = str(
+                        adoc.get("recommended_strategy")
+                        or dec.get("primary_recommendation")
+                        or adoc.get("optimal_strategy")
+                        or ""
+                    ).strip()[:120]
+            except Exception:
+                pass
+
+        return {
+            "ok": bool(vrep.get("ok")),
+            "n_hard": len(vrep.get("hard_failures") or []),
+            "n_high": int(n_high_critiques),
+            "bench_pass_frac": bench_frac,
+            "primary_wape": primary_wape,
+            "headline_strategy": headline_strategy,
+        }
+
+    def _handle_critic_mutations(
+        self,
+        critic_results: list[tuple[str, dict[str, Any]]],
+        *,
+        stage_label: str,
+        restore_from_snapshot: bool,
+    ) -> list[str]:
+        """P0-2 Fix: Detect, log, and roll back any files mutated by a read-only critic."""
+        mutated: list[str] = []
+        for cname, res in critic_results:
+            files = [str(f) for f in (res.get("read_only_mutations") or []) if f]
+            if files:
+                mutated.extend(files)
+                self._critic_mutations.append({"stage": stage_label, "critic": cname, "files": files})
+        if not mutated:
+            return []
+        uniq = sorted(set(mutated))
+        print(
+            f"[v3] SECURITY/INTEGRITY: read-only critic mutated {len(uniq)} file(s) during {stage_label}: "
+            f"{uniq[:5]}; restoring verified state & re-verifying...",
+            flush=True,
+        )
+        if restore_from_snapshot:
+            self._restore_snapshot()
+        return uniq
 
     def _builder_cap(self, base_usd: float, budget_scale: float, *, min_headroom: float = 4.0) -> float:
         """Return a monotonic, cumulative-spend-aware builder cap so repair stages never stall at 0 turns."""
@@ -481,43 +765,63 @@ class V3Orchestrator:
                 hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
         return hashes
 
-    def _save_snapshot(self) -> None:
-        """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml."""
-        self.snap_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix="v3_snap_tmp_", dir=str(self.snap_dir.parent)))
+    def _save_snapshot(self, target_dir: Path | None = None) -> None:
+        """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml (symlink-safe)."""
+        dst_snap = (target_dir or self.snap_dir).resolve()
+        dst_snap.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix="v3_snap_tmp_", dir=str(dst_snap.parent)))
         try:
             for sub in ("model", "output", "data_collected"):
                 src = self.app_dir / sub
-                if src.is_dir():
-                    shutil.copytree(src, staging / sub, symlinks=False)
+                if src.is_dir() and not src.is_symlink():
+                    shutil.copytree(
+                        src,
+                        staging / sub,
+                        symlinks=False,
+                        ignore_dangling_symlinks=True,
+                        ignore=_ignore_symlinks,
+                    )
             dc = self.app_dir / "decision_contract.yaml"
             if dc.is_file() and not dc.is_symlink():
                 shutil.copy2(dc, staging / "decision_contract.yaml")
-            old_snap = self.snap_dir.with_name(self.snap_dir.name + ".old")
+            old_snap = dst_snap.with_name(dst_snap.name + ".old")
             if old_snap.exists():
                 shutil.rmtree(old_snap, ignore_errors=True)
-            if self.snap_dir.exists():
-                self.snap_dir.rename(old_snap)
-            staging.rename(self.snap_dir)
+            if dst_snap.exists():
+                dst_snap.rename(old_snap)
+            staging.rename(dst_snap)
             if old_snap.exists():
                 shutil.rmtree(old_snap, ignore_errors=True)
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
 
-    def _restore_snapshot(self) -> bool:
-        if not self.snap_dir.is_dir():
+    def _restore_snapshot(self, source_dir: Path | None = None) -> bool:
+        src_snap = (source_dir or self.snap_dir).resolve()
+        if not src_snap.is_dir():
             return False
         for sub in ("model", "output", "data_collected"):
-            src = self.snap_dir / sub
+            src = src_snap / sub
             dst = self.app_dir / sub
             if src.is_dir():
-                if dst.exists():
+                if dst.is_symlink():
+                    dst.unlink()
+                elif dst.exists():
                     shutil.rmtree(dst, ignore_errors=True)
-                shutil.copytree(src, dst, symlinks=False)
-        dc = self.snap_dir / "decision_contract.yaml"
-        if dc.is_file():
-            shutil.copy2(dc, self.app_dir / "decision_contract.yaml")
+                shutil.copytree(
+                    src,
+                    dst,
+                    symlinks=False,
+                    ignore_dangling_symlinks=True,
+                    ignore=_ignore_symlinks,
+                    dirs_exist_ok=True,
+                )
+        dc = src_snap / "decision_contract.yaml"
+        if dc.is_file() and not dc.is_symlink():
+            dst_dc = self.app_dir / "decision_contract.yaml"
+            if dst_dc.is_symlink():
+                dst_dc.unlink()
+            shutil.copy2(dc, dst_dc)
         return True
 
     def _record_stage(
@@ -538,6 +842,8 @@ class V3Orchestrator:
         }
         with self._stages_lock:
             self.stages.append(rec)
+        if self._run_t0 > 0:
+            self._flush_partial_meta(status="in_progress")
 
     @staticmethod
     def _runner_accepts_kw(fn: Callable[..., Any], kw: str) -> bool:
@@ -557,14 +863,15 @@ class V3Orchestrator:
         tmo_min = max(1, int(round(timeout_s / 60.0)))
         is_repair = "repair" in tag or "fix" in tag
         extra = (
-            " Cap this repair pass at <= 2 focused edit-then-run cycles so updated outputs are written before exit."
+            " Cap this repair pass at <= 2 focused edit-then-run cycles, commit updated outputs to disk after each cycle, "
+            "and stop early as soon as checks pass or marginal improvement drops below 5%."
             if is_repair
-            else ""
+            else " Commit outputs cleanly once acceptance criteria are satisfied instead of churning on marginal (<5%) tweaks."
         )
         hdr = (
-            f"[STAGE CLOCK BUDGET: {tmo_min} min hard limit (`V3_STAGE_DEADLINE_EPOCH={deadline_epoch}`, "
-            f"`V3_STAGE_TIMEOUT_S={timeout_s}`). Check remaining seconds before starting any heavy script; "
-            f"stop exploratory tweaks with >= 5 min left so your final script finishes and writes outputs cleanly before SIGTERM.{extra}]\n\n"
+            f"[STAGE CLOCK BUDGET: {tmo_min} min safety ceiling (`V3_STAGE_DEADLINE_EPOCH={deadline_epoch}`, "
+            f"`V3_STAGE_TIMEOUT_S={timeout_s}`); stall watchdog fires only on prolonged inactivity. "
+            f"Check remaining seconds before heavy scripts and finalize cleanly with >= 5 min left.{extra}]\n\n"
         )
         return hdr + prompt
 
@@ -583,15 +890,16 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = (cwd or self.app_dir).resolve()
-        deadline_epoch = int(time.time() + timeout_s)
+        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s))
+        deadline_epoch = int(time.time() + eff_timeout_s)
         stage_env = dict(self._stage_extra_env)
         stage_env.update({
             "V3_STAGE_TAG": tag,
-            "V3_STAGE_TIMEOUT_S": str(int(timeout_s)),
+            "V3_STAGE_TIMEOUT_S": str(eff_timeout_s),
             "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
         })
         clocked_prompt = self._with_stage_clock_header(
-            tag, prompt, timeout_s=int(timeout_s), deadline_epoch=deadline_epoch
+            tag, prompt, timeout_s=eff_timeout_s, deadline_epoch=deadline_epoch
         )
         if self._builder_runner is not None:
             kw: dict[str, Any] = {
@@ -599,7 +907,7 @@ class V3Orchestrator:
                 "prompt": clocked_prompt,
                 "resume": resume,
                 "budget": budget,
-                "timeout_s": timeout_s,
+                "timeout_s": eff_timeout_s,
             }
             if cwd is not None and self._runner_accepts_kw(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
@@ -616,7 +924,8 @@ class V3Orchestrator:
                 resume=resume,
                 read_only=False,
                 max_budget_usd=budget,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=self.cfg.idle_timeout_s,
                 extra_env=stage_env,
             )
         else:
@@ -629,7 +938,8 @@ class V3Orchestrator:
                 log_path=lp,
                 resume=resume,
                 read_only=False,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=self.cfg.idle_timeout_s,
                 extra_env=stage_env,
             )
         self._record_stage(
@@ -643,9 +953,14 @@ class V3Orchestrator:
             c_val = _to_float_safe(res.get("cost_usd"))
             if c_val is not None and c_val > 0.0:
                 if self.cfg.builder == "claude":
-                    self._builder_cum_cost_usd = max(self._builder_cum_cost_usd, c_val)
+                    if res.get("cost_estimated"):
+                        # P1-1 Fix: Timeout estimate is an incremental delta for this invocation; add to cumulative cap tracker
+                        self._builder_cum_cost_usd = round(self._builder_cum_cost_usd + c_val, 4)
+                    else:
+                        self._builder_reported_cum_usd = max(self._builder_reported_cum_usd, c_val)
+                        self._builder_cum_cost_usd = max(self._builder_reported_cum_usd, c_val)
                 else:
-                    self._builder_cum_cost_usd += c_val
+                    self._builder_cum_cost_usd = round(self._builder_cum_cost_usd + c_val, 4)
         return res
 
     def _call_peer_builder(
@@ -662,18 +977,19 @@ class V3Orchestrator:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = cwd.resolve()
         peer_provider = self.cfg.critic
-        deadline_epoch = int(time.time() + timeout_s)
+        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s))
+        deadline_epoch = int(time.time() + eff_timeout_s)
         stage_env = dict(self._stage_extra_env)
         stage_env.update({
             "V3_STAGE_TAG": tag,
-            "V3_STAGE_TIMEOUT_S": str(int(timeout_s)),
+            "V3_STAGE_TIMEOUT_S": str(eff_timeout_s),
             "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
         })
         clocked_prompt = self._with_stage_clock_header(
-            tag, prompt, timeout_s=int(timeout_s), deadline_epoch=deadline_epoch
+            tag, prompt, timeout_s=eff_timeout_s, deadline_epoch=deadline_epoch
         )
         if self._peer_runner is not None:
-            kw: dict[str, Any] = {"tag": tag, "prompt": clocked_prompt, "budget": budget, "timeout_s": timeout_s}
+            kw: dict[str, Any] = {"tag": tag, "prompt": clocked_prompt, "budget": budget, "timeout_s": eff_timeout_s}
             if self._runner_accepts_kw(self._peer_runner, "cwd"):
                 kw["cwd"] = run_cwd
             if self._runner_accepts_kw(self._peer_runner, "extra_env"):
@@ -681,7 +997,7 @@ class V3Orchestrator:
             res = self._peer_runner(**kw)
         elif self._builder_runner is not None:
             # Test safety: when only builder_runner is mocked, never shell out to live external CLIs
-            kw = {"tag": tag, "prompt": clocked_prompt, "resume": False, "budget": budget, "timeout_s": timeout_s}
+            kw = {"tag": tag, "prompt": clocked_prompt, "resume": False, "budget": budget, "timeout_s": eff_timeout_s}
             if self._runner_accepts_kw(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
             res = self._builder_runner(**kw)
@@ -695,7 +1011,8 @@ class V3Orchestrator:
                 log_path=lp,
                 resume=False,
                 read_only=False,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=self.cfg.idle_timeout_s,
                 extra_env=stage_env,
             )
         else:
@@ -708,7 +1025,8 @@ class V3Orchestrator:
                 resume=False,
                 read_only=False,
                 max_budget_usd=budget,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=self.cfg.idle_timeout_s,
                 extra_env=stage_env,
             )
         self._record_stage(
@@ -731,8 +1049,10 @@ class V3Orchestrator:
         home_suffix: str = "",
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
+        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s), reserve_s=60, min_s=45)
+        critic_idle = min(int(self.cfg.idle_timeout_s), 300) if self.cfg.idle_timeout_s else None
         if self._critic_runner is not None:
-            res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=timeout_s, budget=budget)
+            res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=eff_timeout_s, budget=budget)
         elif self.cfg.critic == "codex":
             res = run_codex(
                 prompt,
@@ -744,7 +1064,8 @@ class V3Orchestrator:
                 resume=False,
                 read_only=True,
                 images=images,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=critic_idle,
             )
         else:
             res = run_claude(
@@ -756,7 +1077,8 @@ class V3Orchestrator:
                 resume=False,
                 read_only=True,
                 max_budget_usd=budget,
-                timeout_s=timeout_s,
+                timeout_s=eff_timeout_s,
+                idle_timeout_s=critic_idle,
             )
         self._record_stage(
             tag,
@@ -774,8 +1096,14 @@ class V3Orchestrator:
         (work_dir / "model").mkdir(parents=True, exist_ok=True)
         (work_dir / "output").mkdir(parents=True, exist_ok=True)
         src_data = self.app_dir / "data_collected"
-        if src_data.is_dir():
-            shutil.copytree(src_data, work_dir / "data_collected", symlinks=False)
+        if src_data.is_dir() and not src_data.is_symlink():
+            shutil.copytree(
+                src_data,
+                work_dir / "data_collected",
+                symlinks=False,
+                ignore_dangling_symlinks=True,
+                ignore=_ignore_symlinks,
+            )
         else:
             (work_dir / "data_collected").mkdir(parents=True, exist_ok=True)
         dc = self.app_dir / "decision_contract.yaml"
@@ -813,6 +1141,9 @@ class V3Orchestrator:
             timeout_s=360,
             budget=2.0,
             home_suffix="_phys",
+        )
+        self._handle_critic_mutations(
+            [("stage15_physics_critic", phys_res)], stage_label="stage15_physics", restore_from_snapshot=False
         )
         phys_obj = _parse_critic_verdict(phys_res, "physics_memo")
         (self.app_dir / "model" / "physics_critique.json").write_text(
@@ -878,18 +1209,25 @@ class V3Orchestrator:
                 timeout_s=cons_tmo,
                 session_id="consortium_B",
             )
-            f_a.result()
-            f_b.result()
+            for tag_w, fut, sid_w in (("stage2a_consortium_A", f_a, "consortium_A"), ("stage2a_consortium_B", f_b, "consortium_B")):
+                try:
+                    fut.result()
+                except Exception as exc:
+                    print(f"[v3] WARNING: consortium worker {tag_w} raised {type(exc).__name__}: {exc}", flush=True)
+                    self._record_stage(
+                        tag_w,
+                        {"rc": -1, "timed_out": False, "seconds": 0.0, "cost_usd": 0.0, "error": f"{type(exc).__name__}: {exc}"},
+                        role="builder",
+                        session_id=sid_w,
+                        cumulative_session=False,
+                    )
 
-        # Automatic fresh-context builder fallback if external Team B emitted zero prototype artifacts
-        b_has_artifacts = bool(
-            (work_b / "output" / "prototype_fit.csv").is_file()
-            or ((work_b / "model").is_dir() and any((work_b / "model").glob("*.py")))
-        )
+        # P2-2 Fix: Require usable prototype artifacts (not an empty stub .py) before skipping Charter-B fallback
+        b_has_artifacts = _prototype_has_usable_artifacts(work_b)
         consortium_b_fallback_used = False
         if not b_has_artifacts and self.cfg.enable_consortium_b_fallback:
             print(
-                "[v3] consortium Team B emitted 0 prototype files; running isolated fresh-context "
+                "[v3] consortium Team B emitted no usable prototype artifacts; running isolated fresh-context "
                 f"{self.cfg.builder} Charter B fallback...",
                 flush=True,
             )
@@ -993,6 +1331,15 @@ class V3Orchestrator:
             self._stage_extra_env["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
         cloud_addendum = CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else ""
 
+        self._run_t0 = t_start
+        self._run_deadline_mono = (
+            t_start + float(self.cfg.run_deadline_s)
+            if (self.cfg.run_deadline_s is not None and float(self.cfg.run_deadline_s) > 0)
+            else None
+        )
+        self._final_meta_written = False
+        self._critic_mutations = []
+        self._repair_progress_log = []
         try:
             return self._run_stages(
                 instruction,
@@ -1003,6 +1350,8 @@ class V3Orchestrator:
                 cloud_addendum=cloud_addendum,
             )
         finally:
+            if not self._final_meta_written:
+                self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
             if self._ephemeral_state and self.state_dir.exists():
                 shutil.rmtree(self.state_dir, ignore_errors=True)
@@ -1062,6 +1411,7 @@ class V3Orchestrator:
             # Start a FRESH context session (resume=False) for Adversarial Box's Loop Model v2
             # so Model v2 has zero sunk-cost anchoring to Stage 1 chatter or Team A's prototype!
             self._builder_cum_cost_usd = 0.0
+            self._builder_reported_cum_usd = 0.0
             self._builder_last_cap_usd = 0.0
             s2a_prompt = STAGE2A_BOXLOOP_V2_PROMPT.format(
                 app_dir=str(self.app_dir),
@@ -1086,8 +1436,19 @@ class V3Orchestrator:
         )
         cal_rep = self._run_verify(stage="cal")
         prev_cal_timed_out = bool(s2a_res.get("timed_out"))
-        for cal_i in range(1, 3):
+        cal_best_snap = self.state_dir / "cal_best_snapshot"
+        cal_best_score = self._score_workspace_state(cal_rep)
+        cal_stop_reason = "verified_ok" if cal_rep.get("ok") else "not_run"
+        if not cal_rep.get("ok"):
+            self._save_snapshot(target_dir=cal_best_snap)
+        max_cal = max(0, int(self.cfg.max_cal_repairs))
+        for cal_i in range(1, max_cal + 1):
             if cal_rep.get("ok"):
+                cal_stop_reason = "verified_ok"
+                break
+            rem_run = self._remaining_run_s()
+            if rem_run is not None and rem_run < 600:
+                cal_stop_reason = "run_deadline_reserve"
                 break
             cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
             if prev_cal_timed_out:
@@ -1109,6 +1470,40 @@ class V3Orchestrator:
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
+            curr_cal_score = self._score_workspace_state(cal_rep)
+            if cal_rep.get("ok"):
+                cal_best_score = curr_cal_score
+                self._save_snapshot(target_dir=cal_best_snap)
+                cal_stop_reason = "verified_ok"
+                self._repair_progress_log.append(
+                    {"loop": "stage2a_cal", "iter": cal_i, "action": "stop_done", "reason": "verified_ok", "score": curr_cal_score}
+                )
+                break
+            if prev_cal_timed_out:
+                # Allow continuation handoff pass when interrupted mid-edit rather than triggering diminishing-returns early
+                self._repair_progress_log.append(
+                    {"loop": "stage2a_cal", "iter": cal_i, "action": "continue_handoff", "reason": cal_res.get("timeout_reason") or "timed_out", "score": curr_cal_score}
+                )
+                cal_stop_reason = "max_repairs_after_timeout"
+                continue
+            action, reason = evaluate_repair_progress(
+                cal_best_score, curr_cal_score, rel_tol=self.cfg.diminishing_returns_rel_tol
+            )
+            self._repair_progress_log.append(
+                {"loop": "stage2a_cal", "iter": cal_i, "action": action, "reason": reason, "score": curr_cal_score}
+            )
+            if action == "continue_improved":
+                cal_best_score = curr_cal_score
+                self._save_snapshot(target_dir=cal_best_snap)
+                cal_stop_reason = "max_repairs_reached"
+            elif action == "rollback_stop":
+                self._restore_snapshot(source_dir=cal_best_snap)
+                cal_rep = self._run_verify(stage="cal")
+                cal_stop_reason = f"regressed_rolled_back:{reason}"
+                break
+            else:
+                cal_stop_reason = f"diminishing_returns:{reason}"
+                break
 
         # Stage 2a.5 (P1 Fix #5): Parallel Dual Pre-Policy Gate (Visual-Cal + Mechanistic/Benchmark)
         cal_imgs = self._find_output_pngs(cal_only=True)
@@ -1139,6 +1534,13 @@ class V3Orchestrator:
             )
             cal_vis_res = f_vis.result()
             cal_mech_res = f_mech.result() if f_mech is not None else {"final_text": ""}
+
+        if self._handle_critic_mutations(
+            [("stage2a_visual_cal_critic", cal_vis_res), ("stage2a5_mech_benchmark_critic", cal_mech_res)],
+            stage_label="stage2a5",
+            restore_from_snapshot=False,
+        ):
+            cal_rep = self._run_verify(stage="cal")
 
         cal_vis_obj = _parse_critic_verdict(cal_vis_res, "cal_visual")
         cal_mech_obj = (
@@ -1193,7 +1595,14 @@ class V3Orchestrator:
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
         s2b_prompt = STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + cloud_addendum
-        self._call_builder(
+        if prev_cal_timed_out:
+            s2b_prompt = (
+                "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your Stage-2a.5 pre-policy calibration repair "
+                "TIMED OUT mid-flight. Inspect existing edits in `model/` first and verify `output/calibration.json` "
+                "before running policy counterfactuals and `model/reproduce.py`.\n\n"
+                + s2b_prompt
+            )
+        s2b_res = self._call_builder(
             "stage2b_policy_report",
             s2b_prompt,
             resume=True,
@@ -1202,16 +1611,26 @@ class V3Orchestrator:
             session_id=s2_session,
         )
 
-        # Stage 3: Full Deterministic Exit Verifier + up to N fast repairs + Monotonic Snapshot
+        # Stage 3: Full Deterministic Exit Verifier + Diminishing-Returns Ratchet Repairs + Monotonic Snapshot
         vrep = self._run_verify(stage="full")
-        prev_v3_timed_out = False
-        for rep_i in range(1, self.cfg.max_verify_repairs + 1):
+        prev_v3_timed_out = bool(s2b_res.get("timed_out"))
+        v3_best_snap = self.state_dir / "v3_best_snapshot"
+        v3_best_score = self._score_workspace_state(vrep)
+        verify_stop_reason = "verified_ok" if vrep.get("ok") else "not_run"
+        if not vrep.get("ok"):
+            self._save_snapshot(target_dir=v3_best_snap)
+        for rep_i in range(1, max(0, int(self.cfg.max_verify_repairs)) + 1):
             if vrep.get("ok"):
+                verify_stop_reason = "verified_ok"
+                break
+            rem_run = self._remaining_run_s()
+            if rem_run is not None and rem_run < 480:
+                verify_stop_reason = "run_deadline_reserve"
                 break
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
                 v3_prompt = (
-                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous verification repair TIMED OUT mid-flight "
+                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass TIMED OUT mid-flight "
                     "after editing files on disk. Inspect the edits you ALREADY made first, bound `amis_imis(..., max_wall_s=120)`, "
                     "and run `model/reproduce.py` immediately (<= 240s) rather than restarting a fresh redesign.\n\n"
                     + v3_prompt
@@ -1226,6 +1645,37 @@ class V3Orchestrator:
             )
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
+            curr_v3_score = self._score_workspace_state(vrep)
+            if vrep.get("ok"):
+                verify_stop_reason = "verified_ok"
+                self._repair_progress_log.append(
+                    {"loop": "stage3_verify", "iter": rep_i, "action": "stop_done", "reason": "verified_ok", "score": curr_v3_score}
+                )
+                break
+            if prev_v3_timed_out:
+                self._repair_progress_log.append(
+                    {"loop": "stage3_verify", "iter": rep_i, "action": "continue_handoff", "reason": v3_res.get("timeout_reason") or "timed_out", "score": curr_v3_score}
+                )
+                verify_stop_reason = "max_repairs_after_timeout"
+                continue
+            action, reason = evaluate_repair_progress(
+                v3_best_score, curr_v3_score, rel_tol=self.cfg.diminishing_returns_rel_tol
+            )
+            self._repair_progress_log.append(
+                {"loop": "stage3_verify", "iter": rep_i, "action": action, "reason": reason, "score": curr_v3_score}
+            )
+            if action == "continue_improved":
+                v3_best_score = curr_v3_score
+                self._save_snapshot(target_dir=v3_best_snap)
+                verify_stop_reason = "max_repairs_reached"
+            elif action == "rollback_stop":
+                self._restore_snapshot(source_dir=v3_best_snap)
+                vrep = self._run_verify(stage="full")
+                verify_stop_reason = f"regressed_rolled_back:{reason}"
+                break
+            else:
+                verify_stop_reason = f"diminishing_returns:{reason}"
+                break
 
         if vrep.get("ok"):
             self._save_snapshot()
@@ -1235,43 +1685,65 @@ class V3Orchestrator:
         write_study_ledger(self.app_dir, ledger_p)
         all_imgs = self._find_output_pngs(cal_only=False)
         vjson = json.dumps(vrep, indent=2)
+        s4a_specs = (
+            ("math", "stage4a_critic_math", SPEC_MATH_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), [], "_math"),
+            ("visual_cal", "stage4a_critic_visual_cal", SPEC_VISUAL_CAL_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), all_imgs, "_vis"),
+            ("policy_prose", "stage4a_critic_policy_prose", SPEC_POLICY_PROSE_PROMPT.format(instruction=instruction, verify_json=vjson), [], "_pol"),
+        )
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            f_math = ex.submit(
-                self._call_critic,
-                "stage4a_critic_math",
-                SPEC_MATH_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)),
-                images=[],
-                timeout_s=480,
-                home_suffix="_math",
-            )
-            f_vis = ex.submit(
-                self._call_critic,
-                "stage4a_critic_visual_cal",
-                SPEC_VISUAL_CAL_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)),
-                images=all_imgs,
-                timeout_s=480,
-                home_suffix="_vis",
-            )
-            f_pol = ex.submit(
-                self._call_critic,
-                "stage4a_critic_policy_prose",
-                SPEC_POLICY_PROSE_PROMPT.format(instruction=instruction, verify_json=vjson),
-                images=[],
-                timeout_s=480,
-                home_suffix="_pol",
-            )
-            r_math, r_vis, r_pol = f_math.result(), f_vis.result(), f_pol.result()
+            futs = {
+                skey: ex.submit(self._call_critic, stag, sprompt, images=simgs, timeout_s=480, home_suffix=ssuf)
+                for skey, stag, sprompt, simgs, ssuf in s4a_specs
+            }
+            s4a_res_map = {skey: fut.result() for skey, fut in futs.items()}
 
-        spec_objs: dict[str, dict[str, Any]] = {}
-        for skey, sres in (("math", r_math), ("visual_cal", r_vis), ("policy_prose", r_pol)):
-            spec_objs[skey] = _parse_critic_verdict(sres, skey)
+        # P0-2 Fix: Roll back and re-verify immediately if any read-only Stage 4a critic mutated workspace files
+        if self._handle_critic_mutations(
+            [(f"stage4a_critic_{k}", r) for k, r in s4a_res_map.items()],
+            stage_label="stage4a",
+            restore_from_snapshot=True,
+        ):
+            vrep = self._run_verify(stage="full")
+
+        spec_objs: dict[str, dict[str, Any]] = {
+            skey: _parse_critic_verdict(s4a_res_map[skey], skey) for skey in ("math", "visual_cal", "policy_prose")
+        }
+        # P1-3 Fix: Retry any errored mandatory Stage 4a specialist critic once (if run deadline allows)
+        rem_for_retry = self._remaining_run_s()
+        if rem_for_retry is None or rem_for_retry > 360:
+            for skey, stag, sprompt, simgs, ssuf in s4a_specs:
+                if str(spec_objs[skey].get("verdict") or "").upper() == "ERROR":
+                    retry_res = self._call_critic(
+                        f"{stag}_retry", sprompt, images=simgs, timeout_s=360, home_suffix=f"{ssuf}_r"
+                    )
+                    if self._handle_critic_mutations(
+                        [(f"{stag}_retry", retry_res)], stage_label="stage4a_retry", restore_from_snapshot=True
+                    ):
+                        vrep = self._run_verify(stage="full")
+                    retry_obj = _parse_critic_verdict(retry_res, skey)
+                    if str(retry_obj.get("verdict") or "").upper() != "ERROR":
+                        spec_objs[skey] = retry_obj
 
         high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
         any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)
+        # P1-3 Fix: Never collapse a REVISE verdict with missing/empty issue entries into PASS
+        if any_revise and not merged_issues:
+            for skey in ("math", "visual_cal", "policy_prose"):
+                if str(spec_objs[skey].get("verdict") or "").upper() == "REVISE":
+                    synthesized = {
+                        "id": f"{skey.upper()}-01",
+                        "severity": "HIGH",
+                        "specialist": skey,
+                        "claim": str(spec_objs[skey].get("summary") or f"{skey} specialist requested revision")[:240],
+                        "evidence": f"stage4a_critic_{skey}",
+                        "fix": "Address specialist revision summary and re-run model/reproduce.py",
+                    }
+                    high_issues.append(synthesized)
+                    merged_issues.append(synthesized)
         overall_crit_verdict = (
-            "REVISE" if (any_revise and merged_issues) else ("ERROR" if any_error else "PASS")
+            "REVISE" if any_revise else ("ERROR" if any_error else "PASS")
         )
         crit_obj = {
             "verdict": overall_crit_verdict,
@@ -1330,6 +1802,10 @@ class V3Orchestrator:
                 budget=2.0,
                 home_suffix="_signoff",
             )
+            if self._handle_critic_mutations(
+                [("stage4b_critic_signoff", so_res)], stage_label="stage4b", restore_from_snapshot=True
+            ):
+                vrep = self._run_verify(stage="full")
             signoff_obj = _parse_critic_verdict(so_res, "signoff")
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [
@@ -1364,13 +1840,17 @@ class V3Orchestrator:
                     vrep = self._run_verify(stage="full")
 
         # Stage 5: Strictly Read-Only Human Publication Layer (IMRaD brief + full SHA-256 lock)
-        # Gate publication strictly on verify_ok=True; unconditionally snapshot right before Stage 5!
+        # Gate publication on verify_ok=True AND accepted critic state (P1-3 Fix); snapshot right before Stage 5!
+        critic_review_complete = bool(
+            str(crit_obj.get("verdict") or "").upper() != "ERROR"
+            and str(signoff_obj.get("verdict") or "").upper() != "ERROR"
+        )
         pub_brief_ok = False
         pub_brief_bytes = 0
         mutated_files: list[str] = []
         stage5_rejected_mutated = False
         docx_info: dict[str, int] | None = None
-        if vrep.get("ok"):
+        if vrep.get("ok") and (critic_review_complete or self.cfg.allow_unreviewed_publish):
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if is_deep else "")
@@ -1406,7 +1886,8 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.4.2",
+            "version": "3.5.0",
+            "status": "completed",
             "mode": self.cfg.mode,
             "consortium_enabled": use_consortium,
             "consortium_b_fallback_used": consortium_b_fallback_used,
@@ -1418,6 +1899,8 @@ class V3Orchestrator:
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
             "critic_fallback_model": self.cfg.critic_fallback_model,
+            "idle_timeout_s": self.cfg.idle_timeout_s,
+            "run_deadline_s": self.cfg.run_deadline_s,
             "total_seconds": round(time.monotonic() - t_start, 1),
             "builder_cost_usd": builder_cost,
             "critic_cost_usd": critic_cost,
@@ -1426,18 +1909,23 @@ class V3Orchestrator:
             "total_cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in self.stages),
             "total_output_tokens": sum(int(s.get("output_tokens") or 0) for s in self.stages),
             "cal_verify_ok": bool(cal_rep.get("ok")),
+            "cal_stop_reason": cal_stop_reason,
             "cal_visual_verdict": cal_vis_obj.get("verdict"),
             "cal_mech_verdict": cal_mech_obj.get("verdict"),
             "cal_pre_policy_n_high": len(pre_policy_high),
             "verify_ok": bool(vrep.get("ok")),
+            "verify_stop_reason": verify_stop_reason,
             "verify_hard_failures": vrep.get("hard_failures") or [],
             "verify_metrics": vrep.get("metrics") or {},
             "critic_verdict": crit_obj.get("verdict"),
+            "critic_review_complete": critic_review_complete,
+            "critic_mutations": list(self._critic_mutations),
             "critic_n_high": len(high_issues),
             "critic_n_med_chart": len(med_chart_issues),
             "critic_specialists": crit_obj.get("specialist_verdicts"),
             "signoff_verdict": signoff_obj.get("verdict"),
             "signoff_n_high": len(signoff_obj.get("critical_issues") or []),
+            "repair_progress_log": list(self._repair_progress_log),
             "stage5_pub_brief_ok": pub_brief_ok,
             "stage5_pub_brief_bytes": pub_brief_bytes,
             "stage5_mutated_files": mutated_files,
@@ -1445,7 +1933,6 @@ class V3Orchestrator:
             "stage5_docx": docx_info,
             "stages": self.stages,
         }
-        meta_txt = json.dumps(meta, indent=2)
-        (self.app_dir / "v3_run_meta.json").write_text(meta_txt, encoding="utf-8")
-        (self.log_dir / "v3_run_meta.json").write_text(meta_txt, encoding="utf-8")
+        self._write_meta_atomic(meta)
+        self._final_meta_written = True
         return meta

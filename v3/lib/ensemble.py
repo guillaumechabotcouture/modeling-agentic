@@ -476,6 +476,8 @@ def decoupled_mechanism_fork_summary(
     if len(keys) < 2:
         raise ValueError("decoupled_mechanism_fork_summary requires >= 2 matching forks")
     n_strat = len(strategy_names)
+    if not (0 <= reference_index < n_strat):
+        raise ValueError(f"reference_index {reference_index} out of range for {n_strat} strategies")
     wtp = float(headline_wtp)
     if not (math.isfinite(wtp) and wtp >= 0.0):
         raise ValueError(f"headline_wtp must be finite and >= 0, got {headline_wtp!r}")
@@ -488,6 +490,8 @@ def decoupled_mechanism_fork_summary(
         Ef = np.asarray(fork_effects[fk], dtype=float)
         if Cf.ndim != 2 or Ef.shape != Cf.shape or Cf.shape[1] != n_strat or Cf.shape[0] == 0:
             raise ValueError(f"Fork {fk} shape mismatch: {Cf.shape} vs {Ef.shape}")
+        if not (np.all(np.isfinite(Cf)) and np.all(np.isfinite(Ef))):
+            raise ValueError(f"Fork {fk} contains non-finite cost or effect draws")
         inmb = wtp * (Ef - Ef[:, [reference_index]]) - (Cf - Cf[:, [reference_index]])
         mean_inmb = np.mean(inmb, axis=0)
         mean_inmb_rows.append(mean_inmb)

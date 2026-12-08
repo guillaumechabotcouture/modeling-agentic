@@ -21,12 +21,14 @@ import argparse
 import base64
 import concurrent.futures
 import csv
+import hashlib
 import json
 import os
 import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -238,23 +240,58 @@ def _codex_host_auth_exists() -> bool:
         return False
 
 
+_MODEL_PROXIMITY_RE = re.compile(
+    r"(?:\bmodel\b.{0,48}\b(?:does not exist|is not supported|not supported)\b"
+    r"|\b(?:does not exist|is not supported|not supported)\b.{0,48}\bmodel\b)",
+    re.I,
+)
+
+
+def _snapshot_ro_hashes(root: Path, *, max_files: int = 2000, max_bytes: int = 5_000_000) -> dict[str, str]:
+    """Fast SHA-256 snapshot of workspace files to detect read-only Codex mutations under Linux container fallback."""
+    snap: dict[str, str] = {}
+    if not root.is_dir():
+        return snap
+    skip_dirs = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache"}
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fn in filenames:
+            if count >= max_files:
+                return snap
+            p = Path(dirpath) / fn
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                st = p.stat()
+                rel = str(p.relative_to(root))
+                if st.st_size > max_bytes:
+                    snap[rel] = f"size:{st.st_size}:mtime:{int(st.st_mtime)}"
+                else:
+                    snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+                count += 1
+            except OSError:
+                continue
+    return snap
+
+
 def _codex_model_access_error(rc: int, text: str) -> bool:
     if rc == 0:
         return False
     low = (text or "").lower()
-    return any(
-        m in low
-        for m in (
-            "model_not_found",
-            "does not exist",
-            "do not have access",
-            "not supported when using codex with a chatgpt account",
-            "unsupported_model",
-            "model is not available",
-            "is not supported",
-            "invalid model",
-        )
+    markers = (
+        "model_not_found",
+        "do not have access",
+        "not supported when using codex with a chatgpt account",
+        "unsupported_model",
+        "model is not available",
+        "invalid model",
+        "unknown model",
+        "access denied to model",
     )
+    if any(m in low for m in markers):
+        return True
+    return bool(_MODEL_PROXIMITY_RE.search(low))
 
 
 def _run_codex_critic_once(
@@ -266,15 +303,17 @@ def _run_codex_critic_once(
     env: dict[str, str],
     timeout_s: int,
     use_host_login: bool,
-) -> tuple[int, str, str]:
+) -> tuple[int, str, str, list[str]]:
     sub_env = dict(env)
     if use_host_login:
         sub_env.pop("OPENAI_API_KEY", None)
+    ro_sandbox = _codex_ro_sandbox_supported()
+    pre_snap = _snapshot_ro_hashes(ws) if not ro_sandbox else {}
     with tempfile.TemporaryDirectory(prefix="ma_codex_critic_") as td:
         out_f = Path(td) / "last.txt"
         ro_flags = (
             ["--sandbox", "read-only", "-c", 'approval_policy="never"']
-            if _codex_ro_sandbox_supported()
+            if ro_sandbox
             else ["--dangerously-bypass-approvals-and-sandbox"]
         )
         cmd = [
@@ -287,7 +326,11 @@ def _run_codex_critic_once(
         cmd.append("-")
         r = subprocess.run(cmd, input=prompt, text=True, capture_output=True, cwd=str(ws), env=sub_env, timeout=timeout_s)
         raw = out_f.read_text(encoding="utf-8", errors="replace") if out_f.is_file() else r.stdout
-        return r.returncode, raw, (r.stderr or "") + "\n" + (r.stdout or "")
+        mutations: list[str] = []
+        if not ro_sandbox:
+            post_snap = _snapshot_ro_hashes(ws)
+            mutations = sorted(k for k in set(pre_snap) | set(post_snap) if pre_snap.get(k) != post_snap.get(k))
+        return r.returncode, raw, (r.stderr or "") + "\n" + (r.stdout or ""), mutations
 
 
 def call_provider(
@@ -309,7 +352,7 @@ def call_provider(
             host_login = _codex_host_auth_exists() and (
                 mdl.lower().startswith("gpt-rosalind") or not env.get("OPENAI_API_KEY")
             )
-            rc, raw, diag = _run_codex_critic_once(
+            rc, raw, diag, mutations = _run_codex_critic_once(
                 mdl, prompt, images, ws=ws, env=env, timeout_s=timeout_s, use_host_login=host_login
             )
             parsed = extract_json_verdict(raw)
@@ -317,9 +360,9 @@ def call_provider(
                 parsed.get("verdict") == "ERROR"
                 and CODEX_FALLBACK_MODEL
                 and CODEX_FALLBACK_MODEL != mdl
-                and (_codex_model_access_error(rc, diag) or rc != 0)
+                and _codex_model_access_error(rc, diag)
             ):
-                rc2, raw2, _ = _run_codex_critic_once(
+                rc2, raw2, _, mutations2 = _run_codex_critic_once(
                     CODEX_FALLBACK_MODEL,
                     prompt,
                     images,
@@ -332,9 +375,14 @@ def call_provider(
                 parsed2["model"] = CODEX_FALLBACK_MODEL
                 parsed2["requested_model"] = mdl
                 parsed2["fallback_triggered"] = True
+                all_muts = sorted(set(mutations) | set(mutations2))
+                if all_muts:
+                    parsed2["read_only_mutations"] = all_muts
                 return parsed2
             parsed["model"] = mdl
             parsed["fallback_triggered"] = False
+            if mutations:
+                parsed["read_only_mutations"] = mutations
             return parsed
 
         if prov == "openai":
@@ -360,8 +408,8 @@ def call_provider(
             parts: list[dict[str, Any]] = [{"text": prompt}]
             for img in images[:4]:
                 parts.append({"inlineData": {"mimeType": "image/png", "data": _img_b64(img)}})
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={key}"
-            data = _http_post_json(url, {"contents": [{"parts": parts}]}, {}, timeout_s=timeout_s)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+            data = _http_post_json(url, {"contents": [{"parts": parts}]}, {"x-goog-api-key": key}, timeout_s=timeout_s)
             cand_parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
             txt = "\n".join(str(p.get("text") or "") for p in cand_parts)
             return extract_json_verdict(txt)

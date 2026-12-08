@@ -17,7 +17,10 @@ import hashlib
 import html
 import io
 import json
+import os
 import re
+import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -303,6 +306,7 @@ class EvidenceStore:
         self.blinding_note = blinding_note
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
         self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())
+        self._lock = threading.Lock()
         self._files: dict[str, dict[str, Any]] = {}
         if self.manifest_path.is_file():
             try:
@@ -371,8 +375,9 @@ class EvidenceStore:
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
             "description": description,
         }
-        self._files[rel_name] = rec
-        self._flush_manifest()
+        with self._lock:
+            self._files[rel_name] = rec
+            self._flush_manifest()
         return fp
 
     def _flush_manifest(self) -> None:
@@ -383,7 +388,19 @@ class EvidenceStore:
             "files": files,
             "datasets": files,
         }
-        self.manifest_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        payload = json.dumps(doc, indent=2)
+        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".manifest_", suffix=".tmp", dir=str(self.manifest_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, self.manifest_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def fetch_url(
         self,

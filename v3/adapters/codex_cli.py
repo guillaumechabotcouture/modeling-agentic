@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,14 +13,19 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from v3.adapters._proc import stream_popen
+from v3.adapters._proc import accepts_kwarg, detect_timeout_reason, stream_popen
 
 DEFAULT_CODEX_MODEL = "gpt-rosalind-astra"
 DEFAULT_CODEX_FALLBACK_MODEL = "gpt-6.2-sol-healthcare"
 
 _RO_SANDBOX_CACHE: bool | None = None
 _UNAVAILABLE_MODELS_LOCK = threading.Lock()
-_UNAVAILABLE_MODELS: set[str] = set()
+_UNAVAILABLE_MODELS: set[tuple[str, str]] = set()
+_MODEL_PROXIMITY_RE = re.compile(
+    r"(?:\bmodel\b.{0,48}\b(?:does not exist|is not supported|not supported)\b"
+    r"|\b(?:does not exist|is not supported|not supported)\b.{0,48}\bmodel\b)",
+    re.I,
+)
 
 
 def reset_unavailable_models() -> None:
@@ -28,24 +34,71 @@ def reset_unavailable_models() -> None:
         _UNAVAILABLE_MODELS.clear()
 
 
-def _is_model_access_error(rc: int, lines: list[str], in_tok: int, out_tok: int) -> bool:
-    """Return True when Codex exited non-zero because the requested model is unavailable/unauthorized."""
-    if rc == 0 or out_tok > 0:
+def _auth_cache_fingerprint(env: dict[str, str]) -> str:
+    """Compute a non-secret fingerprint scoping unavailable-model cache entries to auth identity + endpoint."""
+    api_key = env.get("OPENAI_API_KEY", "").strip()
+    force_key = bool(env.get("V3_FORCE_API_KEY_AUTH"))
+    base_url = env.get("OPENAI_BASE_URL", "").strip()
+    host_auth = _host_codex_auth_path()
+    host_tag = "none"
+    if host_auth is not None:
+        try:
+            st = host_auth.stat()
+            host_tag = f"{st.st_size}:{int(st.st_mtime)}:{hashlib.sha256(host_auth.read_bytes()).hexdigest()[:12]}"
+        except OSError:
+            host_tag = "err"
+    key_tag = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else "none"
+    return hashlib.sha256(f"{key_tag}|{host_tag}|{int(force_key)}|{base_url}".encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_codex_error_text(lines: list[str]) -> str:
+    """Extract only stderr/non-JSON lines and explicit JSON error/turn.failed payloads (ignore tool stdout)."""
+    parts: list[str] = []
+    for raw in lines[-60:]:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("{"):
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                parts.append(s)
+                continue
+            if isinstance(ev, dict):
+                etype = str(ev.get("type") or "")
+                if etype in ("error", "turn.failed") or ("error" in ev and etype != "item.completed"):
+                    parts.append(json.dumps(ev))
+            continue
+        parts.append(s)
+    return "\n".join(parts).lower()
+
+
+def _is_model_access_error(
+    rc: int,
+    lines: list[str],
+    in_tok: int,
+    out_tok: int,
+    commands_executed: int = 0,
+) -> bool:
+    """Return True when Codex exited non-zero BEFORE doing work because the requested model is unavailable."""
+    if rc == 0 or out_tok > 0 or commands_executed > 0:
         return False
-    blob = "\n".join(lines[-40:]).lower()
+    blob = _extract_codex_error_text(lines)
+    if not blob:
+        return False
     markers = (
         "model_not_found",
-        "does not exist",
         "do not have access",
         "not supported when using codex with a chatgpt account",
         "unsupported_model",
         "model is not available",
-        "is not supported",
         "invalid model",
         "unknown model",
         "access denied to model",
     )
-    return any(m in blob for m in markers)
+    if any(m in blob for m in markers):
+        return True
+    return bool(_MODEL_PROXIMITY_RE.search(blob))
 
 
 def _host_codex_auth_path() -> Path | None:
@@ -154,6 +207,7 @@ def _run_codex_once(
     read_only: bool,
     images: list[str] | None,
     timeout_s: int,
+    idle_timeout_s: int | None,
     extra_env: dict[str, str] | None,
     prefer_host_login: bool,
     popen_fn: Callable[..., tuple[int, list[str], bool]],
@@ -165,6 +219,7 @@ def _run_codex_once(
         env.update(extra_env)
     api_key = env.get("OPENAI_API_KEY", "").strip()
     auth_p = Path(codex_home) / "auth.json"
+    dst_cfg = Path(codex_home) / "config.toml"
     host_auth = _host_codex_auth_path() if prefer_host_login else None
     use_host_login = bool(
         host_auth is not None
@@ -173,16 +228,18 @@ def _run_codex_once(
         and not env.get("V3_FORCE_API_KEY_AUTH")
     )
     wrote_auth = False
+    wrote_cfg = False
     if use_host_login and host_auth is not None:
         _copy_private_file(host_auth, auth_p)
         wrote_auth = True
         env.pop("OPENAI_API_KEY", None)
-        # Copy non-secret config.toml if present so host Codex profile/enterprise settings stay aligned
+        # Copy non-secret config.toml if present so host Codex profile/enterprise settings stay aligned;
+        # cleaned up in finally: so subsequent API-key invocations do not inherit host profile settings.
         host_cfg = host_auth.parent / "config.toml"
-        dst_cfg = Path(codex_home) / "config.toml"
-        if host_cfg.is_file() and not dst_cfg.exists():
+        if host_cfg.is_file() and not host_cfg.is_symlink() and not dst_cfg.exists():
             try:
                 shutil.copy2(host_cfg, dst_cfg)
+                wrote_cfg = True
             except OSError:
                 pass
     elif api_key:
@@ -234,19 +291,32 @@ def _run_codex_once(
     pre_snap = _snapshot_dir_hashes(Path(cwd)) if use_ro_hash_guard else {}
     t0 = time.monotonic()
     auth_mode = "host_login" if use_host_login else ("api_key" if api_key else "existing_home")
+    idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
     print(
         f"[v3] running codex ({model}, auth={auth_mode}, resume={resume}, ro={read_only}, "
-        f"ro_guard={use_ro_hash_guard}, imgs={len(valid_imgs)}, tmo={timeout_s}s)...",
+        f"ro_guard={use_ro_hash_guard}, imgs={len(valid_imgs)}, tmo={timeout_s}s{idle_str})...",
         flush=True,
     )
+    pkw: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "log_path": log_path,
+        "stdin_text": None,
+        "timeout_s": timeout_s,
+    }
+    if idle_timeout_s is not None and accepts_kwarg(popen_fn, "idle_timeout_s"):
+        pkw["idle_timeout_s"] = idle_timeout_s
     try:
-        rc, lines, timed_out = popen_fn(
-            cmd, cwd=str(cwd), env=env, log_path=log_path, stdin_text=None, timeout_s=timeout_s
-        )
+        rc, lines, timed_out = popen_fn(cmd, **pkw)
     finally:
         if wrote_auth:
             try:
                 auth_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if wrote_cfg:
+            try:
+                dst_cfg.unlink(missing_ok=True)
             except OSError:
                 pass
     elapsed = round(time.monotonic() - t0, 1)
@@ -299,8 +369,10 @@ def _run_codex_once(
                     commands_failed += 1
 
     cost_usd = estimate_openai_cost(model, in_tok, cache_tok, out_tok)
+    tmo_reason = detect_timeout_reason(lines, timed_out)
+    tmo_tag = f" ({tmo_reason})" if tmo_reason else ""
     print(
-        f"[v3] codex done rc={rc} timed_out={timed_out} {elapsed}s "
+        f"[v3] codex done rc={rc} timed_out={timed_out}{tmo_tag} {elapsed}s "
         f"cmds={commands_executed} failed={commands_failed} rej={tool_rejections} "
         f"in={in_tok} cache={cache_tok} out={out_tok} est_cost=${cost_usd:.3f}",
         flush=True,
@@ -310,6 +382,7 @@ def _run_codex_once(
         "model": model,
         "rc": rc,
         "timed_out": timed_out,
+        "timeout_reason": tmo_reason,
         "seconds": elapsed,
         "cost_usd": cost_usd,
         "cost_estimated": True,
@@ -337,14 +410,25 @@ def run_codex(
     read_only: bool = False,
     images: list[str] | None = None,
     timeout_s: int = 3600,
+    idle_timeout_s: int | None = None,
     extra_env: dict[str, str] | None = None,
     popen_fn: Callable[..., tuple[int, list[str], bool]] = stream_popen,
 ) -> dict[str, Any]:
     """Run OpenAI Codex CLI (multimodal up to 6 PNGs) with automatic fallback when primary model is unavailable."""
+    stage_deadline = time.monotonic() + float(timeout_s)
     req_model = model
     fb = (fallback_model or "").strip() or None
+    eff_env = dict(os.environ)
+    if extra_env:
+        eff_env.update(extra_env)
+    eff_api_key = eff_env.get("OPENAI_API_KEY", "").strip()
+    auth_fp = _auth_cache_fingerprint(eff_env)
+    cache_key = (req_model, auth_fp)
+    # P1-2 Fix: Retain host login on fallback when no OPENAI_API_KEY is configured (ChatGPT-login-only users)
+    fb_prefer_host = not bool(eff_api_key)
+
     with _UNAVAILABLE_MODELS_LOCK:
-        cached_unavail = req_model in _UNAVAILABLE_MODELS
+        cached_unavail = cache_key in _UNAVAILABLE_MODELS
 
     if cached_unavail and fb and fb != req_model:
         res, _ = _run_codex_once(
@@ -357,8 +441,9 @@ def run_codex(
             read_only=read_only,
             images=images,
             timeout_s=timeout_s,
+            idle_timeout_s=idle_timeout_s,
             extra_env=extra_env,
-            prefer_host_login=False,
+            prefer_host_login=fb_prefer_host,
             popen_fn=popen_fn,
         )
         res["requested_model"] = req_model
@@ -376,6 +461,7 @@ def run_codex(
         read_only=read_only,
         images=images,
         timeout_s=timeout_s,
+        idle_timeout_s=idle_timeout_s,
         extra_env=extra_env,
         prefer_host_login=True,
         popen_fn=popen_fn,
@@ -384,28 +470,44 @@ def run_codex(
         fb
         and fb != req_model
         and not res["timed_out"]
-        and _is_model_access_error(res["rc"], lines, res["input_tokens"], res["output_tokens"])
+        and _is_model_access_error(
+            res["rc"], lines, res["input_tokens"], res["output_tokens"], int(res.get("commands_executed") or 0)
+        )
     ):
         with _UNAVAILABLE_MODELS_LOCK:
-            _UNAVAILABLE_MODELS.add(req_model)
+            _UNAVAILABLE_MODELS.add(cache_key)
+        rem_s = int(round(stage_deadline - time.monotonic()))
+        if rem_s < 15:
+            res["requested_model"] = req_model
+            res["fallback_triggered"] = False
+            res["fallback_reason"] = "deadline_exhausted"
+            return res
         print(
             f"[v3] codex model '{req_model}' unavailable for current auth (rc={res['rc']}); "
-            f"falling back to '{fb}'...",
+            f"falling back to '{fb}' (rem={rem_s}s)...",
             flush=True,
         )
         fb_log = log_path.with_name(f"{log_path.stem}_fallback{log_path.suffix}")
+        # If resuming failed on primary model, avoid resuming the failed attempt's session on fallback
+        fb_resume = False if resume else False
+        fb_prompt = (
+            "NOTE: Continuing cleanly from existing workspace files on disk after model fallback.\n\n" + prompt
+            if resume
+            else prompt
+        )
         fb_res, _ = _run_codex_once(
-            prompt,
+            fb_prompt,
             model=fb,
             cwd=cwd,
             codex_home=codex_home,
             log_path=fb_log,
-            resume=resume,
+            resume=fb_resume,
             read_only=read_only,
             images=images,
-            timeout_s=timeout_s,
+            timeout_s=rem_s,
+            idle_timeout_s=idle_timeout_s,
             extra_env=extra_env,
-            prefer_host_login=False,
+            prefer_host_login=fb_prefer_host,
             popen_fn=popen_fn,
         )
         fb_res["requested_model"] = req_model

@@ -13,6 +13,6 @@ Use Deep Research Mode when structural model uncertainty (not merely parameter u
    - Compute fold-ESS-gated stacking weights with `v3.lib.ensemble.bayesian_stacking_weights(L, model_names=["H1", "H2"], fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)` so degenerate low-ESS folds never collapse weights to `1.0 / 0.0`, and save the full `ensemble_stacking` summary inside `output/calibration.json`.
    - Evaluate `H1`, `H2`, and the stacked ensemble on the final holdout split and compare side-by-side in `fig1_calibration_holdout.png`.
 3. **Structural-Ensemble PSA & `EVPI_structure` in Stage 2b:**
-   - Run paired PSA (`>=400` draws per hypothesis) through every hypothesis with `w_k >= 0.05`.
+   - Run paired PSA (`>=400` draws per hypothesis) through EVERY positive-weight / admissible hypothesis (`w_k > 0`, so both `combine_ensemble_psa(...)` and equal-weight LOP concordance have complete member draw matrices).
    - Combine using `v3.lib.ensemble.combine_ensemble_psa(...)`, storing `structural_variance_share`, `parametric_variance_share`, `evpi_structure`, `per_hypothesis_optimal`, `unanimous_structural_concordance`, and `minimax_regret_strategy` in `output/sensitivity.json["structural_ensemble"]`.
    - In the interactive HTML dashboard (`Tab 3`), users can drag the live `H1 ↔ H2` structural-weight slider to see whether structural assumptions flip the recommended strategy!

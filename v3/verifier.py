@@ -62,6 +62,8 @@ ANSWER_METADATA_KEYS = {
 }
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 PMID_RE = re.compile(r"\bPMID[:\s#]*(\d{6,9})\b", re.IGNORECASE)
+HOLDOUT_SPLIT_ALIASES = frozenset({"holdout", "test", "validation", "oos"})
+HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecast")
 
 
 def _to_float(val: Any) -> float | None:
@@ -302,10 +304,34 @@ def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics:
         app_dir / "output" / "report.md",
     ]
     for fp in req_files:
-        if not fp.is_file():
+        if fp.is_symlink():
+            hard.append(f"symlinked required deliverable rejected (Stage 5 lock integrity): {fp.relative_to(app_dir)}")
+        elif not fp.is_file():
             hard.append(f"missing required deliverable: {fp.relative_to(app_dir)}")
         elif fp.stat().st_size == 0:
             hard.append(f"empty required deliverable: {fp.relative_to(app_dir)}")
+
+    # P1-10 Fix: Reject symlinks anywhere in locked workspace trees so Stage 5 SHA-256 lock cannot be bypassed
+    symlink_hits: list[str] = []
+    dc_p = app_dir / "decision_contract.yaml"
+    if dc_p.is_symlink():
+        symlink_hits.append("decision_contract.yaml")
+    for sub in ("model", "output", "data_collected"):
+        base = app_dir / sub
+        if base.is_symlink():
+            symlink_hits.append(sub)
+            continue
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if "__pycache__" in p.parts:
+                continue
+            if p.is_symlink():
+                symlink_hits.append(str(p.relative_to(app_dir)))
+    if symlink_hits:
+        hard.append(
+            f"symlinked file/directory rejected inside locked workspace tree: {', '.join(symlink_hits[:5])}"
+        )
 
     for jp in (
         app_dir / "output" / "bibliography.json",
@@ -480,8 +506,43 @@ def check_offline_reproduction(
                     dst_p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(pyf, dst_p)
 
-        # P0-1/P0-2 Fix: Strict allowlist env — ZERO API keys, ZERO MA_COMPUTE_SCHEDULER, forced local mode!
-        pp_parts = [str(tmp_root), str(tmp_model)]
+        # P0-1/P0-2 + P1-12c Fix: Strict allowlist env — ZERO API keys, ZERO MA_COMPUTE_SCHEDULER, forced local mode!
+        # Install clean-room audit hook via sitecustomize.py prepended to PYTHONPATH so BOTH reproduce.py AND
+        # any spawned child Python subprocess inherit offline network blocking + workspace confinement (including relative reads).
+        src_root_str = str(app_dir.resolve())
+        tmp_root_str = str(tmp_root)
+        hook_dir = tmp_root / "_v3_cleanroom_hook"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        hook_code = (
+            "import os, sys\n"
+            f"_SRC = os.path.realpath({src_root_str!r})\n"
+            f"_TMP = os.path.realpath({tmp_root_str!r})\n"
+            "def _v3_cleanroom_audit(ev, args):\n"
+            "    if ev in ('socket.connect', 'socket.create_connection', 'urllib.Request'):\n"
+            "        raise PermissionError(f'clean-room offline violation: {ev} blocked')\n"
+            "    if ev == 'os.chdir' and args:\n"
+            "        p = args[0]\n"
+            "        if isinstance(p, (str, bytes)):\n"
+            "            ps = os.fsdecode(p)\n"
+            "            if ps:\n"
+            "                rp = os.path.realpath(ps)\n"
+            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
+            "                    raise PermissionError(f'clean-room chdir escape blocked: {ps}')\n"
+            "    if ev == 'open' and args:\n"
+            "        p = args[0]\n"
+            "        if isinstance(p, (str, bytes)):\n"
+            "            ps = os.fsdecode(p)\n"
+            "            if ps:\n"
+            "                rp = os.path.realpath(ps)\n"
+            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
+            "                    raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
+            "if not getattr(sys, '_v3_cleanroom_audit_installed', False):\n"
+            "    sys._v3_cleanroom_audit_installed = True\n"
+            "    sys.addaudithook(_v3_cleanroom_audit)\n"
+        )
+        (hook_dir / "sitecustomize.py").write_text(hook_code, encoding="utf-8")
+
+        pp_parts = [str(hook_dir), str(tmp_root), str(tmp_model)]
         if extra_pythonpath:
             pp_parts.append(extra_pythonpath)
         env: dict[str, str] = {
@@ -507,25 +568,9 @@ def check_offline_reproduction(
             "NO_PROXY": "",
             "PYTHONUNBUFFERED": "1",
         }
-        # Enforce offline network blocking AND refuse absolute reads back into src app_dir via Python audit hook
-        src_root_str = str(app_dir.resolve())
-        tmp_root_str = str(tmp_root)
         launcher_code = (
-            "import os, runpy, sys\n"
-            f"_SRC = os.path.realpath({src_root_str!r})\n"
-            f"_TMP = os.path.realpath({tmp_root_str!r})\n"
-            "def _audit(ev, args):\n"
-            "    if ev in ('socket.connect', 'socket.create_connection', 'urllib.Request'):\n"
-            "        raise PermissionError(f'clean-room offline violation: {ev} blocked')\n"
-            "    if ev == 'open' and args:\n"
-            "        p = args[0]\n"
-            "        if isinstance(p, (str, bytes)):\n"
-            "            ps = os.fsdecode(p)\n"
-            "            if os.path.isabs(ps):\n"
-            "                rp = os.path.realpath(ps)\n"
-            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
-            "                    raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
-            "sys.addaudithook(_audit)\n"
+            "import runpy, sys\n"
+            "import sitecustomize  # noqa: F401\n"
             f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
             f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
         )
@@ -651,12 +696,19 @@ def check_offline_reproduction(
             v1, lo1, hi1 = repro_map[k]
             assert v1 is not None
             matched += 1
+            # P1-11 Fix: Reject non-finite values explicitly (inf > inf would otherwise evaluate False!)
+            if not (math.isfinite(v0) and math.isfinite(v1)):
+                mismatches.append(f"{k}(point): non-finite orig={v0!r} vs repro={v1!r}")
+                continue
             denom = max(abs(v0), abs(v1), 1e-9)
             if abs(v0 - v1) > max(1e-6, 0.05 * denom):
                 mismatches.append(f"{k}(point): orig={v0:.6g} vs repro={v1:.6g}")
                 continue
             for lbl, b0, b1 in (("ci_low", lo0, lo1), ("ci_high", hi0, hi1)):
                 if b0 is not None and b1 is not None:
+                    if not (math.isfinite(b0) and math.isfinite(b1)):
+                        mismatches.append(f"{k}({lbl}): non-finite orig={b0!r} vs repro={b1!r}")
+                        break
                     bd = max(abs(b0), abs(b1), 1e-9)
                     if abs(b0 - b1) > max(1e-5, 0.08 * bd):
                         mismatches.append(f"{k}({lbl}): orig={b0:.6g} vs repro={b1:.6g}")
@@ -812,7 +864,7 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         return
 
     splits = {str(r.get("split") or "").strip().lower() for r in rows if r.get("split")}
-    ho_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("holdout", "test", "validation", "oos")]
+    ho_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in HOLDOUT_SPLIT_ALIASES]
     tr_rows = [r for r in rows if str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample")]
     ro_rows = [
         r for r in rows
@@ -1374,7 +1426,12 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
     if n_ho_looks:
         metrics["holdout_eval_looks_logged"] = n_ho_looks
     if n_ho_looks >= 2:
-        if re.search(r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen)\s+(?:\S+\s+){0,3}holdout\b", txt, re.I):
+        if re.search(
+            r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen)\s+(?:\S+\s+){0,3}holdout\b"
+            r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b",
+            txt,
+            re.I,
+        ):
             hard.append(
                 f"report.md describes the holdout as 'untouched/unseen' despite holdout_evaluations_log.json "
                 f"recording {n_ho_looks} development evaluations; disclose development looks honestly"
