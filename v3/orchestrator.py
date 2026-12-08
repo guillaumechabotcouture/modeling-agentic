@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 from v3 import publish, verifier
 from v3.adapters import run_claude, run_codex
+from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.lib.compute import compute_status
 from v3.prompts import (
     CAL_VISUAL_CRITIC_PROMPT,
@@ -391,10 +392,12 @@ class V3Config:
     builder: str = "claude"
     builder_model: str = "claude-fable-5-2"
     critic: str = "codex"
-    critic_model: str = "gpt-6.2-sol"
+    critic_model: str = DEFAULT_CODEX_MODEL
+    critic_fallback_model: str | None = DEFAULT_CODEX_FALLBACK_MODEL
     mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
     consortium_boxloop: bool | None = None  # None -> auto-enabled in mode="deep", off in "standard"
-    consortium_timeout_s: int = 1500
+    consortium_timeout_s: int = 900
+    enable_consortium_b_fallback: bool = True
     compute_mode: str = "auto"  # "local", "auto", or "coiled"
     compute_cap_core_hours: float | None = None
     max_verify_repairs: int = 2
@@ -589,6 +592,7 @@ class V3Orchestrator:
             res = run_codex(
                 prompt,
                 model=self.cfg.builder_model,
+                fallback_model=self.cfg.critic_fallback_model if self.cfg.builder == "codex" else None,
                 cwd=run_cwd,
                 codex_home=cfg_dir_override or (self.state_dir / "codex_builder"),
                 log_path=lp,
@@ -642,6 +646,7 @@ class V3Orchestrator:
             res = run_codex(
                 prompt,
                 model=self.cfg.critic_model,
+                fallback_model=self.cfg.critic_fallback_model,
                 cwd=run_cwd,
                 codex_home=self.state_dir / f"codex_{session_id}",
                 log_path=lp,
@@ -689,6 +694,7 @@ class V3Orchestrator:
             res = run_codex(
                 prompt,
                 model=self.cfg.critic_model,
+                fallback_model=self.cfg.critic_fallback_model,
                 cwd=self.app_dir,
                 codex_home=self.state_dir / f"codex_critic{home_suffix}",
                 log_path=lp,
@@ -742,7 +748,7 @@ class V3Orchestrator:
         *,
         is_deep: bool,
         budget_scale: float,
-    ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], int]:
+    ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], int, bool]:
         """Execute Stage 1.5 (Physics Memo + Cross-Family Critique) -> Stage 2a-Parallel (Charter A || Charter B)
         -> Pre-Holdout Free-Run Bake-Off -> Multimodal Cross-Family Mechanism Autopsy."""
         # Stage 1.5a: Pre-Code Physics & Formulation Memo (resumes Stage 1 builder session)
@@ -832,6 +838,33 @@ class V3Orchestrator:
             f_a.result()
             f_b.result()
 
+        # Automatic fresh-context builder fallback if external Team B emitted zero prototype artifacts
+        b_has_artifacts = bool(
+            (work_b / "output" / "prototype_fit.csv").is_file()
+            or ((work_b / "model").is_dir() and any((work_b / "model").glob("*.py")))
+        )
+        consortium_b_fallback_used = False
+        if not b_has_artifacts and self.cfg.enable_consortium_b_fallback:
+            print(
+                "[v3] consortium Team B emitted 0 prototype files; running isolated fresh-context "
+                f"{self.cfg.builder} Charter B fallback...",
+                flush=True,
+            )
+            consortium_b_fallback_used = True
+            self._call_builder(
+                "stage2a_consortium_B_fallback",
+                prompt_b
+                + "\n\nIMPORTANT: Build Charter B cleanly from scratch as a genuinely distinct mechanistic "
+                "alternative to Charter A (isolated workspace; zero shared state with Charter A).",
+                resume=False,
+                budget=proto_budget,
+                timeout_s=cons_tmo,
+                cwd=work_b,
+                cfg_dir_override=self.state_dir / f"{self.cfg.builder}_consortium_B_fallback",
+                session_id="consortium_B_fallback",
+                track_main_cap=False,
+            )
+
         # Deterministic Pre-Holdout Free-Run Bake-Off
         bakeoff = score_consortium_prototypes(work_a, work_b)
         bakeoff_txt = json.dumps(bakeoff, indent=2)
@@ -874,7 +907,7 @@ class V3Orchestrator:
             )
         (self.app_dir / "model" / "mechanism_autopsy.md").write_text(autopsy_md + "\n", encoding="utf-8")
         (arch_dir / "mechanism_autopsy.md").write_text(autopsy_md + "\n", encoding="utf-8")
-        return work_a, work_b, phys_obj, bakeoff, len(autopsy_md.encode("utf-8"))
+        return work_a, work_b, phys_obj, bakeoff, len(autopsy_md.encode("utf-8")), consortium_b_fallback_used
 
     def _run_verify(self, stage: str = "full") -> dict[str, Any]:
         if self._verify_runner is not None:
@@ -964,13 +997,21 @@ class V3Orchestrator:
             session_id=s1_session,
         )
 
-        # Optional Stage 1.5 + Stage 2a-Parallel Consortium & Multimodal Mechanism Autopsy (v3.4.0)
+        # Optional Stage 1.5 + Stage 2a-Parallel Consortium & Multimodal Mechanism Autopsy (v3.4)
         phys_crit_obj: dict[str, Any] = {"verdict": "SKIPPED"}
         consortium_bakeoff: dict[str, Any] | None = None
         autopsy_bytes = 0
+        consortium_b_fallback_used = False
         s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + cloud_addendum
         if use_consortium:
-            work_a, work_b, phys_crit_obj, consortium_bakeoff, autopsy_bytes = self._run_consortium_and_autopsy(
+            (
+                work_a,
+                work_b,
+                phys_crit_obj,
+                consortium_bakeoff,
+                autopsy_bytes,
+                consortium_b_fallback_used,
+            ) = self._run_consortium_and_autopsy(
                 instruction,
                 is_deep=is_deep,
                 budget_scale=budget_scale,
@@ -1013,7 +1054,7 @@ class V3Orchestrator:
                     "rolling-origin fold budgets) so the ENTIRE calibration script completes in <= 5 minutes before exiting!\n\n"
                     + cal_fix_prompt
                 )
-            cal_tmo = 1000 if (prev_cal_timed_out and cal_i >= 2) else (1800 if is_deep else 1200)
+            cal_tmo = 720 if (prev_cal_timed_out and cal_i >= 2) else (1200 if is_deep else 900)
             cal_res = self._call_builder(
                 f"stage2a_cal_repair_{cal_i}",
                 cal_fix_prompt,
@@ -1099,7 +1140,7 @@ class V3Orchestrator:
                 pre_prompt,
                 resume=True,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
-                timeout_s=1800 if is_deep else 1500,
+                timeout_s=1200 if is_deep else 900,
                 session_id=s2_session,
             )
             cal_rep = self._run_verify(stage="cal")
@@ -1203,7 +1244,7 @@ class V3Orchestrator:
                 ),
                 resume=True,
                 budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0),
-                timeout_s=1800,
+                timeout_s=1500,
                 session_id=s2_session,
             )
             vrep = self._run_verify(stage="full")
@@ -1310,9 +1351,10 @@ class V3Orchestrator:
 
         builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
         meta = {
-            "version": "3.4.0",
+            "version": "3.4.1",
             "mode": self.cfg.mode,
             "consortium_enabled": use_consortium,
+            "consortium_b_fallback_used": consortium_b_fallback_used,
             "physics_critic_verdict": phys_crit_obj.get("verdict"),
             "consortium_autopsy_bytes": autopsy_bytes,
             "consortium_bakeoff": consortium_bakeoff,
@@ -1320,6 +1362,7 @@ class V3Orchestrator:
             "compute": comp_st,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
+            "critic_fallback_model": self.cfg.critic_fallback_model,
             "total_seconds": round(time.monotonic() - t_start, 1),
             "builder_cost_usd": builder_cost,
             "critic_cost_usd": critic_cost,

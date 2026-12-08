@@ -17,11 +17,39 @@ def _redact_secrets(text: str) -> str:
     return _SECRET_RE.sub("[REDACTED_KEY]", text or "")
 
 
-def _parse_claude_stream(lines: list[str]) -> tuple[float, int, int, int, int, str]:
+def estimate_anthropic_cost(
+    model: str,
+    uncached_in: int,
+    cache_create: int,
+    cache_read: int,
+    out_tok: int,
+) -> float:
+    """Fallback USD estimate when Claude CLI exits before emitting its final `result` event (e.g., timeout)."""
+    m = (model or "").lower()
+    if "haiku" in m:
+        in_r, cr_r, rd_r, out_r = (0.8, 1.0, 0.08, 4.0)
+    elif "opus" in m:
+        in_r, cr_r, rd_r, out_r = (5.0, 6.25, 0.50, 25.0)
+    else:
+        in_r, cr_r, rd_r, out_r = (3.0, 3.75, 0.30, 15.0)
+    return round(
+        (uncached_in * in_r + cache_create * cr_r + cache_read * rd_r + out_tok * out_r) / 1_000_000.0,
+        4,
+    )
+
+
+def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, int, int, int, int, str, bool]:
+    """Parse Claude stream-json output, falling back to per-message assistant usage if killed on timeout."""
     cost_usd = 0.0
     in_tok = cache_tok = out_tok = 0
     num_turns = 0
     final_text = ""
+    saw_result = False
+
+    # Deduplicated fallback accumulator over streamed `assistant` message objects
+    msg_usage: dict[str, tuple[int, int, int, int]] = {}
+    anon_seq = 0
+
     for line in lines:
         s = line.strip()
         if not s.startswith("{"):
@@ -31,6 +59,7 @@ def _parse_claude_stream(lines: list[str]) -> tuple[float, int, int, int, int, s
         except ValueError:
             continue
         if ev.get("type") == "result":
+            saw_result = True
             if isinstance(ev.get("total_cost_usd"), (int, float)):
                 cost_usd = float(ev["total_cost_usd"])
             if isinstance(ev.get("result"), str):
@@ -51,7 +80,41 @@ def _parse_claude_stream(lines: list[str]) -> tuple[float, int, int, int, int, s
             txts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
             if txts:
                 final_text = "\n".join(txts)
-    return cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text
+            u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+            if u:
+                mid = str(msg.get("id") or "")
+                if not mid:
+                    anon_seq += 1
+                    mid = f"anon_{anon_seq}"
+                u_in = int(u.get("input_tokens") or 0)
+                u_cr = int(u.get("cache_creation_input_tokens") or 0)
+                u_rd = int(u.get("cache_read_input_tokens") or 0)
+                u_out = int(u.get("output_tokens") or 0)
+                prev = msg_usage.get(mid)
+                if prev is None:
+                    msg_usage[mid] = (u_in, u_cr, u_rd, u_out)
+                else:
+                    msg_usage[mid] = (
+                        max(prev[0], u_in),
+                        max(prev[1], u_cr),
+                        max(prev[2], u_rd),
+                        max(prev[3], u_out),
+                    )
+
+    cost_estimated = False
+    if not saw_result and msg_usage:
+        uncached_sum = sum(v[0] for v in msg_usage.values())
+        create_sum = sum(v[1] for v in msg_usage.values())
+        read_sum = sum(v[2] for v in msg_usage.values())
+        out_sum = sum(v[3] for v in msg_usage.values())
+        in_tok = uncached_sum + create_sum + read_sum
+        cache_tok = read_sum
+        out_tok = out_sum
+        num_turns = len(msg_usage)
+        cost_usd = estimate_anthropic_cost(model, uncached_sum, create_sum, read_sum, out_sum)
+        cost_estimated = True
+
+    return cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated
 
 
 def run_claude(
@@ -121,9 +184,12 @@ def run_claude(
             cmd, cwd=str(cwd), env=env, log_path=lp, stdin_text=prompt, timeout_s=timeout_s
         )
         elapsed = round(time.monotonic() - t0, 1)
-        cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text = _parse_claude_stream(lines)
+        cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated = _parse_claude_stream(
+            lines, model=model
+        )
+        est_tag = " est_cost" if cost_estimated else " cost"
         print(
-            f"[v3] claude done rc={rc} timed_out={timed_out} {elapsed}s turns={num_turns} cost=${cost_usd:.3f}",
+            f"[v3] claude done rc={rc} timed_out={timed_out} {elapsed}s turns={num_turns}{est_tag}=${cost_usd:.3f}",
             flush=True,
         )
 
@@ -157,6 +223,7 @@ def run_claude(
             "seconds": elapsed,
             "turns": num_turns,
             "cost_usd": cost_usd,
+            "cost_estimated": cost_estimated,
             "input_tokens": in_tok,
             "cached_tokens": cache_tok,
             "output_tokens": out_tok,

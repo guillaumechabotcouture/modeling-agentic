@@ -45,7 +45,7 @@ def _parse_frontmatter(path: Path) -> dict:
 def test_plugin_manifest_and_frontmatter() -> None:
     man = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert man["name"] == "modeling-agentic"
-    assert man["version"] == "3.4.0"
+    assert man["version"] == "3.4.1"
     assert len(man["description"]) > 40
 
     cmds = sorted((PLUGIN_SRC / "commands").glob("*.md"))
@@ -300,7 +300,7 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
         assert len(lines) == 5, lines
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
-        assert lines[0]["result"]["serverInfo"]["version"] == "3.4.0"
+        assert lines[0]["result"]["serverInfo"]["version"] == "3.4.1"
         assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         assert {
@@ -360,12 +360,52 @@ def test_install_mcp_all_targets() -> None:
         assert json.loads(venv_cfg.read_text())["mcpServers"]["modeling-agentic"]["command"] == str(venv_py)
 
 
+def test_cross_family_critic_rosalind_default_and_fallback() -> None:
+    from unittest import mock
+
+    assert cross_family_critic.DEFAULT_MODELS["codex"] == "gpt-rosalind-astra"
+    assert cross_family_critic.CODEX_FALLBACK_MODEL == "gpt-6.2-sol-healthcare"
+
+    # Host ~/.codex/auth.json enables codex provider even without OPENAI_API_KEY
+    with (
+        mock.patch.object(cross_family_critic.shutil, "which", return_value="/usr/local/bin/codex"),
+        mock.patch.object(cross_family_critic, "_codex_host_auth_exists", return_value=True),
+    ):
+        provs = cross_family_critic.resolve_providers(["auto"], "claude", {})
+        assert provs == ["codex"], provs
+
+    # Automatic fallback from gpt-rosalind-astra to gpt-6.2-sol-healthcare on model access error
+    seen_models: list[tuple[str, bool]] = []
+
+    def fake_once(mdl, prompt, images, *, ws, env, timeout_s, use_host_login):
+        seen_models.append((mdl, use_host_login))
+        if mdl == "gpt-rosalind-astra":
+            return 1, "", "Error: model gpt-rosalind-astra does not exist or you do not have access"
+        return 0, '{"verdict":"PASS","summary":"clean fallback","critical_issues":[]}', ""
+
+    with (
+        tempfile.TemporaryDirectory() as td,
+        mock.patch.object(cross_family_critic.shutil, "which", return_value="/usr/local/bin/codex"),
+        mock.patch.object(cross_family_critic, "_codex_host_auth_exists", return_value=True),
+        mock.patch.object(cross_family_critic, "_run_codex_critic_once", side_effect=fake_once),
+    ):
+        out = cross_family_critic.call_provider(
+            "codex", "audit", [], env={"OPENAI_API_KEY": "sk-test"}, ws=Path(td), timeout_s=30
+        )
+        assert seen_models == [("gpt-rosalind-astra", True), ("gpt-6.2-sol-healthcare", False)], seen_models
+        assert out["verdict"] == "PASS"
+        assert out["model"] == "gpt-6.2-sol-healthcare"
+        assert out["requested_model"] == "gpt-rosalind-astra"
+        assert out["fallback_triggered"] is True
+
+
 def run_self_tests() -> None:
     tests = [
         test_plugin_manifest_and_frontmatter,
         test_zero_domain_literals_in_cowork_plugin,
         test_build_package_and_isolated_execution,
         test_cross_family_critic_routing_and_consensus,
+        test_cross_family_critic_rosalind_default_and_fallback,
         test_mcp_server_stdio_jsonrpc_roundtrip,
         test_install_mcp_all_targets,
     ]

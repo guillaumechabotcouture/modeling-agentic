@@ -12,7 +12,7 @@ Conduct an independent, read-only, 3-way specialist scientific audit covering:
 
 ## 3-Tier Cross-Family Execution Chain (Always Prefer Opposite-Family Models!)
 1. **Tier 1 (Preferred — Host MCP Server Connected):**
-   - If MCP tool `run_cross_family_critique` is available, call it directly (`workspace_dir="."`, `providers` from `$ARGUMENTS` or `"auto"` which selects **OpenAI `gpt-6.2-sol`/Codex + Google Gemini** when called from Claude, or **Anthropic Claude + Google Gemini** when called from Codex!).
+   - If MCP tool `run_cross_family_critique` is available, call it directly (`workspace_dir="."`, `providers` from `$ARGUMENTS` or `"auto"` which selects **OpenAI `gpt-rosalind-astra` (fallback `gpt-6.2-sol-healthcare`)/Codex + Google Gemini** when called from Claude, or **Anthropic Claude + Google Gemini** when called from Codex!).
    - If `$ARGUMENTS` requests `signoff`, call MCP tool `run_cross_family_signoff` instead — which verifies not only that Stage 4a fixes landed cleanly in code, but also audits **secondary and sensitivity arms** (parent→child phased/nested portfolio inheritance flags, short-horizon truncation parity, rescaled reference-denominator consistency, and headline net-benefit sign consistency against `output/scenarios.csv`).
 2. **Tier 2 (Direct HTTPS / CLI Script — Claude Code or Egress-Enabled Environment):**
    - Otherwise, run `python3 <plugin_scripts>/cross_family_critic.py --workspace . --providers auto` (uses `codex` CLI, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `ANTHROPIC_API_KEY` automatically via pure stdlib HTTP with multimodal base64 PNGs).

@@ -34,11 +34,12 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MODELS = {
-    "codex": os.environ.get("MA_CRITIC_CODEX_MODEL", "gpt-6.2-sol"),
-    "openai": os.environ.get("MA_CRITIC_OPENAI_MODEL", "gpt-5.4"),
+    "codex": os.environ.get("MA_CRITIC_CODEX_MODEL", "gpt-rosalind-astra"),
+    "openai": os.environ.get("MA_CRITIC_OPENAI_MODEL", "gpt-6.2-sol-healthcare"),
     "gemini": os.environ.get("MA_CRITIC_GEMINI_MODEL", "gemini-2.5-pro"),
     "claude": os.environ.get("MA_CRITIC_CLAUDE_MODEL", "claude-fable-5-2"),
 }
+CODEX_FALLBACK_MODEL = os.environ.get("MA_CRITIC_CODEX_FALLBACK_MODEL", "gpt-6.2-sol-healthcare")
 
 
 def load_env_file(path: Path | None) -> dict[str, str]:
@@ -230,6 +231,65 @@ def _codex_ro_sandbox_supported() -> bool:
         return False
 
 
+def _codex_host_auth_exists() -> bool:
+    try:
+        return (Path.home() / ".codex" / "auth.json").is_file()
+    except OSError:
+        return False
+
+
+def _codex_model_access_error(rc: int, text: str) -> bool:
+    if rc == 0:
+        return False
+    low = (text or "").lower()
+    return any(
+        m in low
+        for m in (
+            "model_not_found",
+            "does not exist",
+            "do not have access",
+            "not supported when using codex with a chatgpt account",
+            "unsupported_model",
+            "model is not available",
+            "is not supported",
+            "invalid model",
+        )
+    )
+
+
+def _run_codex_critic_once(
+    mdl: str,
+    prompt: str,
+    images: list[Path],
+    *,
+    ws: Path,
+    env: dict[str, str],
+    timeout_s: int,
+    use_host_login: bool,
+) -> tuple[int, str, str]:
+    sub_env = dict(env)
+    if use_host_login:
+        sub_env.pop("OPENAI_API_KEY", None)
+    with tempfile.TemporaryDirectory(prefix="ma_codex_critic_") as td:
+        out_f = Path(td) / "last.txt"
+        ro_flags = (
+            ["--sandbox", "read-only", "-c", 'approval_policy="never"']
+            if _codex_ro_sandbox_supported()
+            else ["--dangerously-bypass-approvals-and-sandbox"]
+        )
+        cmd = [
+            "codex", "exec", *ro_flags,
+            "--skip-git-repo-check",
+            "-m", mdl, "-o", str(out_f),
+        ]
+        for img in images[:4]:
+            cmd += ["--image", str(img)]
+        cmd.append("-")
+        r = subprocess.run(cmd, input=prompt, text=True, capture_output=True, cwd=str(ws), env=sub_env, timeout=timeout_s)
+        raw = out_f.read_text(encoding="utf-8", errors="replace") if out_f.is_file() else r.stdout
+        return r.returncode, raw, (r.stderr or "") + "\n" + (r.stdout or "")
+
+
 def call_provider(
     provider: str,
     prompt: str,
@@ -246,24 +306,36 @@ def call_provider(
         if prov == "codex":
             if not shutil.which("codex"):
                 return {"verdict": "ERROR", "summary": "codex CLI not found in PATH", "critical_issues": []}
-            with tempfile.TemporaryDirectory(prefix="ma_codex_critic_") as td:
-                out_f = Path(td) / "last.txt"
-                ro_flags = (
-                    ["--sandbox", "read-only", "-c", 'approval_policy="never"']
-                    if _codex_ro_sandbox_supported()
-                    else ["--dangerously-bypass-approvals-and-sandbox"]
+            host_login = _codex_host_auth_exists() and (
+                mdl.lower().startswith("gpt-rosalind") or not env.get("OPENAI_API_KEY")
+            )
+            rc, raw, diag = _run_codex_critic_once(
+                mdl, prompt, images, ws=ws, env=env, timeout_s=timeout_s, use_host_login=host_login
+            )
+            parsed = extract_json_verdict(raw)
+            if (
+                parsed.get("verdict") == "ERROR"
+                and CODEX_FALLBACK_MODEL
+                and CODEX_FALLBACK_MODEL != mdl
+                and (_codex_model_access_error(rc, diag) or rc != 0)
+            ):
+                rc2, raw2, _ = _run_codex_critic_once(
+                    CODEX_FALLBACK_MODEL,
+                    prompt,
+                    images,
+                    ws=ws,
+                    env=env,
+                    timeout_s=timeout_s,
+                    use_host_login=not bool(env.get("OPENAI_API_KEY")),
                 )
-                cmd = [
-                    "codex", "exec", *ro_flags,
-                    "--skip-git-repo-check",
-                    "-m", mdl, "-o", str(out_f),
-                ]
-                for img in images[:4]:
-                    cmd += ["--image", str(img)]
-                cmd.append("-")
-                r = subprocess.run(cmd, input=prompt, text=True, capture_output=True, cwd=str(ws), env=env, timeout=timeout_s)
-                raw = out_f.read_text(encoding="utf-8", errors="replace") if out_f.is_file() else r.stdout
-                return extract_json_verdict(raw)
+                parsed2 = extract_json_verdict(raw2)
+                parsed2["model"] = CODEX_FALLBACK_MODEL
+                parsed2["requested_model"] = mdl
+                parsed2["fallback_triggered"] = True
+                return parsed2
+            parsed["model"] = mdl
+            parsed["fallback_triggered"] = False
+            return parsed
 
         if prov == "openai":
             key = env.get("OPENAI_API_KEY", "")
@@ -324,7 +396,7 @@ def resolve_providers(requested: list[str], caller_family: str, env: dict[str, s
     if not requested or requested == ["auto"]:
         cands: list[str] = []
         if cf != "openai":
-            if shutil.which("codex") and env.get("OPENAI_API_KEY"):
+            if shutil.which("codex") and (env.get("OPENAI_API_KEY") or _codex_host_auth_exists()):
                 cands.append("codex")
             elif env.get("OPENAI_API_KEY"):
                 cands.append("openai")
