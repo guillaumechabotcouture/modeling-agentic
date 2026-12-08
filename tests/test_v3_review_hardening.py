@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import math
 import os
@@ -25,6 +26,7 @@ from v3 import publish, verifier
 from v3.adapters._proc import detect_timeout_reason, stream_popen
 from v3.adapters.claude_cli import run_claude
 from v3.adapters.codex_cli import _is_model_access_error, reset_unavailable_models, run_codex
+from v3.holdout_seal import HoldoutSealManager, _atomic_swap_dir
 from v3.lib import acquire, calib, cea, compute, ensemble
 from v3.orchestrator import (
     V3Config,
@@ -801,6 +803,69 @@ def test_v351_wave1_regressions() -> None:
         assert meta_blk["stage5_pub_brief_ok"] is False
 
 
+def test_holdout_seal_and_restore_on_overlayfs() -> None:
+    """The old directory can reject rename even when the staging path is beside it."""
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td).resolve() / "app"
+        data = app / "data_collected"
+        data.mkdir(parents=True)
+        series = data / "series.csv"
+        original = "year,observed\n2020,10\n2021,20\n"
+        series.write_text(original, encoding="utf-8")
+        (app / "decision_contract.yaml").write_text(
+            "holdout_seal:\n"
+            "  mode: tabular_filter\n"
+            '  rules: [{glob: series.csv, column: year, op: ">=", value: 2021}]\n',
+            encoding="utf-8",
+        )
+        manager = HoldoutSealManager(app, Path(td) / "state")
+        rename = Path.rename
+
+        def overlay_rename(path: Path, target: Path) -> Path:
+            if path == data:
+                raise OSError(errno.EXDEV, "lower-layer directory")
+            return rename(path, target)
+
+        with mock.patch.object(Path, "rename", overlay_rename):
+            assert manager.seal_from_contract()["seal_status"] == "sealed"
+            assert series.read_text(encoding="utf-8") == "year,observed\n2020,10\n"
+            assert not list(app.glob(".data_collected_stage_*"))
+            assert manager.unlock_for_holdout()["holdout_looks"] == 1
+        assert series.read_text(encoding="utf-8") == original
+        assert not list(app.glob(".data_collected_stage_*"))
+
+
+def test_overlayfs_swap_restores_backup_if_install_fails() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        source = root / "filtered"
+        data = root / "data_collected"
+        source.mkdir()
+        data.mkdir()
+        (source / "train.csv").write_text("filtered\n", encoding="utf-8")
+        original = data / "raw.csv"
+        original.write_text("raw\n", encoding="utf-8")
+        rename = Path.rename
+
+        def failed_install(path: Path, target: Path) -> Path:
+            if path == data:
+                raise OSError(errno.EXDEV, "lower-layer directory")
+            if target == data and path.name == "replacement":
+                raise OSError(errno.EACCES, "replacement refused")
+            return rename(path, target)
+
+        with mock.patch.object(Path, "rename", failed_install):
+            try:
+                _atomic_swap_dir(source, data)
+            except OSError as exc:
+                assert exc.errno == errno.EACCES
+            else:
+                raise AssertionError("The replacement should have failed")
+        assert original.read_text(encoding="utf-8") == "raw\n"
+        assert not (data / "train.csv").exists()
+        assert not list(root.glob(".data_collected_stage_*"))
+
+
 def run_self_tests() -> None:
     tests = [
         test_p0_1_codex_auth_never_in_log_dir_and_cleaned_up,
@@ -811,6 +876,8 @@ def run_self_tests() -> None:
         test_p1_compute_acquire_publish_proc_and_v3_launchers,
         test_v350_review_hardening_and_progress_stopping,
         test_v351_wave1_regressions,
+        test_holdout_seal_and_restore_on_overlayfs,
+        test_overlayfs_swap_restores_backup_if_install_fails,
     ]
     for fn in tests:
         fn()
