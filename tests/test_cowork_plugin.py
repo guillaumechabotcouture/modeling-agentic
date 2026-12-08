@@ -198,6 +198,7 @@ def test_build_package_and_isolated_execution() -> None:
             assert "skills/policy-modeling/scripts/build_dashboard.py" in names
             assert "skills/policy-modeling/scripts/v3/verifier.py" in names
             assert "skills/policy-modeling/scripts/v3/lib/ensemble.py" in names
+            assert "'3.4.2'" in zf.read("skills/policy-modeling/scripts/v3/__init__.py").decode("utf-8")
 
         # Unpack into completely separate directory and verify bundled dashboard + export scripts run standalone!
         unpack = tmp / "unpacked_plugin"

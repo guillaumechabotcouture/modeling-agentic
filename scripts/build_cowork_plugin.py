@@ -58,10 +58,11 @@ def build_plugin(out_dir: str | Path | None = None, *, include_mcp_bridge: bool 
         shutil.copy2(lic, unpacked / "LICENSE")
 
     # 2. Bundle live v3 scientific exoskeleton cleanly inside skills/policy-modeling/scripts/v3/
+    pmeta = json.loads((unpacked / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     v3_dst = unpacked / "skills" / "policy-modeling" / "scripts" / "v3"
     v3_dst.mkdir(parents=True, exist_ok=True)
     (v3_dst / "__init__.py").write_text(
-        '"""Bundled modeling-agentic v3 pure-Python exoskeleton for Claude Cowork."""\n__version__ = "3.2.3"\n',
+        f'"""Bundled modeling-agentic v3 pure-Python exoskeleton for Claude Cowork."""\n__version__ = {pmeta["version"]!r}\n',
         encoding="utf-8",
     )
     n_lib = _copy_py_tree(V3_SRC / "lib", v3_dst / "lib")
@@ -71,7 +72,6 @@ def build_plugin(out_dir: str | Path | None = None, *, include_mcp_bridge: bool 
     # 3. Write local Claude marketplace manifest so `claude plugin marketplace add <dist>` works cleanly
     mp_dir = dist / ".claude-plugin"
     mp_dir.mkdir(parents=True, exist_ok=True)
-    pmeta = json.loads((unpacked / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     marketplace = {
         "name": "modeling-agentic",
         "description": "Local marketplace for the modeling-agentic v3 quantitative policy modeling Cowork plugin.",

@@ -396,7 +396,7 @@ class V3Config:
     critic_fallback_model: str | None = DEFAULT_CODEX_FALLBACK_MODEL
     mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
     consortium_boxloop: bool | None = None  # None -> auto-enabled in mode="deep", off in "standard"
-    consortium_timeout_s: int = 900
+    consortium_timeout_s: int = 1200
     enable_consortium_b_fallback: bool = True
     compute_mode: str = "auto"  # "local", "auto", or "coiled"
     compute_cap_core_hours: float | None = None
@@ -1284,7 +1284,7 @@ class V3Orchestrator:
 
         signoff_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
         if crit_obj["verdict"] == "REVISE" and merged_issues:
-            self._call_builder(
+            s4a_res = self._call_builder(
                 "stage4a_critic_repair",
                 STAGE4_REPAIR_PROMPT.format(
                     critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2)
@@ -1296,9 +1296,17 @@ class V3Orchestrator:
             )
             vrep = self._run_verify(stage="full")
             if not vrep.get("ok"):
+                s4a_fix_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
+                if s4a_res.get("timed_out"):
+                    s4a_fix_prompt = (
+                        "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your Stage-4a critic repair TIMED OUT "
+                        "mid-flight after editing files on disk. Inspect the edits you ALREADY made first, finish "
+                        "running `model/reproduce.py` cleanly, and do NOT restart a fresh redesign.\n\n"
+                        + s4a_fix_prompt
+                    )
                 self._call_builder(
                     "stage4a_post_repair_verify_fix",
-                    STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
+                    s4a_fix_prompt,
                     resume=True,
                     budget=self._builder_cap(41.0, budget_scale, min_headroom=4.0),
                     timeout_s=900,
