@@ -43,8 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--consortium-timeout",
         type=int,
-        default=int(os.environ.get("V3_CONSORTIUM_TIMEOUT_S", "900")),
-        help="Per-thread wall-clock timeout in seconds for parallel consortium prototypes (default: 900)",
+        default=int(os.environ.get("V3_CONSORTIUM_TIMEOUT_S", "1200")),
+        help="Per-thread wall-clock timeout in seconds for parallel consortium prototypes (default: 1200)",
     )
     ap.add_argument(
         "--compute",

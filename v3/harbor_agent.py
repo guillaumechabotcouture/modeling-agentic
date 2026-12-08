@@ -79,8 +79,8 @@ if _HARBOR_AVAILABLE:
         critic_fallback_model: str = DEFAULT_CODEX_FALLBACK_MODEL
         mode: str = "standard"
         consortium_boxloop: bool | None = None
-        consortium_timeout_s: int = 900
-        exec_timeout_sec: int = 18000
+        consortium_timeout_s: int = 1200
+        exec_timeout_sec: int = 21600
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
@@ -113,7 +113,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.4.1"
+            return "3.4.2"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
@@ -194,7 +194,7 @@ if _HARBOR_AVAILABLE:
                 extra_flags += " --consortium-boxloop"
             elif opts.consortium_boxloop is False:
                 extra_flags += " --no-consortium-boxloop"
-            if int(opts.consortium_timeout_s) != 900:
+            if int(opts.consortium_timeout_s) != 1200:
                 extra_flags += f" --consortium-timeout {int(opts.consortium_timeout_s)}"
             if opts.critic_fallback_model:
                 extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model)}"
