@@ -146,10 +146,14 @@ def _snapshot_dir_hashes(root: Path, *, max_files: int = 2000, max_bytes: int = 
     if not root.is_dir():
         return snap
     skip_dirs = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache"}
+    # Exclude orchestrator checkpoint / MCP telemetry files flushed concurrently by parent threads
+    skip_files = {"v3_run_meta.json", "mcp_telemetry.jsonl"}
     count = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for fn in filenames:
+            if fn in skip_files or (fn.startswith(".v3_meta_") and fn.endswith(".tmp")):
+                continue
             if count >= max_files:
                 return snap
             p = Path(dirpath) / fn

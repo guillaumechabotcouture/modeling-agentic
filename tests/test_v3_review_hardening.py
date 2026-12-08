@@ -680,6 +680,127 @@ def test_v350_review_hardening_and_progress_stopping() -> None:
         assert saved_meta["status"] == "interrupted" and abs(saved_meta["total_cost_usd"] - 2.25) < 1e-6, saved_meta
 
 
+def test_v351_wave1_regressions() -> None:
+    """Verify all 4 v3.5.1 fixes derived from Wave 1 canary forensics."""
+    import csv
+    from v3.adapters.codex_cli import _snapshot_dir_hashes
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Parallel-critic read-only snapshot ignores v3_run_meta.json, .v3_meta_*.tmp, and mcp_telemetry.jsonl
+        ws = root / "ws_ro"
+        ws.mkdir()
+        (ws / "model.py").write_text("x = 1\n", encoding="utf-8")
+        (ws / "v3_run_meta.json").write_text('{"step": 1}', encoding="utf-8")
+        pre = _snapshot_dir_hashes(ws)
+        (ws / "v3_run_meta.json").write_text('{"step": 2}', encoding="utf-8")
+        (ws / ".v3_meta_abc.tmp").write_text("tmp", encoding="utf-8")
+        (ws / "mcp_telemetry.jsonl").write_text("{}\n", encoding="utf-8")
+        post = _snapshot_dir_hashes(ws)
+        assert pre == post, f"Orchestrator checkpoint tripped RO guard: {pre} vs {post}"
+        (ws / "model.py").write_text("x = 2\n", encoding="utf-8")
+        assert _snapshot_dir_hashes(ws) != pre
+
+        # 2. Verifier: raw search dumps hard-fail; _h1_only / _unconditioned_free_run deduplicated;
+        #    near-zero ci_low does not blow up PI ratio; moderate stochastic WAPE=0.48 warns; R-hat=2.19 hard-fails!
+        vws = root / "ws_ver"
+        (vws / "data_collected").mkdir(parents=True)
+        (vws / "model").mkdir(parents=True)
+        (vws / "output").mkdir(parents=True)
+        (vws / "decision_contract.yaml").write_text("question: Test\n", encoding="utf-8")
+        raw_csv = vws / "data_collected" / "series.csv"
+        raw_csv.write_text("period,obs\n2015,10\n", encoding="utf-8")
+        import hashlib
+        sha = hashlib.sha256(raw_csv.read_bytes()).hexdigest()
+        (vws / "data_collected" / "manifest.json").write_text(
+            json.dumps({"files": [{"filename": "series.csv", "sha256": sha, "source_url": "https://example.org/s.csv"}]}),
+            encoding="utf-8",
+        )
+        # Raw search dump inside data_collected/ MUST hard-fail
+        (vws / "data_collected" / "epmc_search_topic.json").write_text('{"results": []}', encoding="utf-8")
+        h_data: list[str] = []
+        w_data: list[str] = []
+        m_data: dict[str, Any] = {}
+        verifier.check_data_and_contract(vws, h_data, w_data, m_data)
+        assert any("raw literature search-result dump" in x for x in h_data), h_data
+        (vws / "data_collected" / "epmc_search_topic.json").unlink()
+
+        # Calibration checks: primary stream with moderate stochastic WAPE ~0.48 + near-zero ci_low [0.001, 2.0]
+        # + companion _h1_only & _unconditioned_free_run streams + R-hat=2.19
+        rows = [
+            {"period": 2015 + i, "stratum": "national", "metric": "cases", "split": "train", "observed": obs, "modeled": mod, "ci_low": lo, "ci_high": hi}
+            for i, (obs, mod, lo, hi) in enumerate([
+                (20, 11, 0.001, 28), (15, 22, 0.001, 30), (30, 16, 0.001, 45), (12, 18, 0.001, 26),
+                (25, 13, 0.001, 40), (18, 26, 0.001, 35), (22, 12, 0.001, 38), (16, 24, 0.001, 32),
+            ])
+        ]
+        # Companion diagnostic streams that would fail badly if NOT deduplicated
+        for i in range(8):
+            rows.append({"period": 2015 + i, "stratum": "national", "metric": "cases_h1_only", "split": "train", "observed": 20, "modeled": 100, "ci_low": 0.001, "ci_high": 500})
+            rows.append({"period": 2015 + i, "stratum": "national", "metric": "cases_unconditioned_free_run", "split": "train", "observed": 20, "modeled": 90, "ci_low": 0.001, "ci_high": 500})
+        rows.append({"period": 2023, "stratum": "national", "metric": "cases", "split": "holdout", "observed": 20, "modeled": 18, "ci_low": 5, "ci_high": 35})
+        with (vws / "output" / "calibration_fit.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        (vws / "output" / "calibration.json").write_text(json.dumps({"ess": 600.0, "rhat_max": 2.19}), encoding="utf-8")
+        h_cal: list[str] = []
+        w_cal: list[str] = []
+        m_cal: dict[str, Any] = {}
+        verifier.check_calibration_and_holdout(vws, h_cal, w_cal, m_cal)
+        assert any("R-hat=2.1900 (>1.20)" in x for x in h_cal), h_cal
+        assert not any("over-inflated predictive noise band" in x for x in h_cal), h_cal
+        assert not any("cases_h1_only" in x or "cases_unconditioned_free_run" in x for x in h_cal), h_cal
+        assert not any("poor in-sample training fit" in x for x in h_cal), h_cal
+        assert any("elevated in-sample training WAPE" in x for x in w_cal), w_cal
+
+        # 3. Stage 5 caveat-disclosed publish: runs on fit-only hard failure when core artifacts exist,
+        #    blocks on non-converged R-hat/ESS/repro hard failure!
+        app_c = root / "app_caveat"
+        logs_c = root / "logs_caveat"
+        seen_s5_prompt: list[str] = []
+
+        def _seed_core(a: Path) -> None:
+            (a / "model").mkdir(parents=True, exist_ok=True)
+            (a / "output").mkdir(parents=True, exist_ok=True)
+            for rel in (
+                "model/reproduce.py", "output/model_spec.yaml", "output/bibliography.json",
+                "output/calibration.json", "output/calibration_fit.csv", "output/scenarios.csv",
+                "output/sensitivity.json", "output/answer.json", "output/report.md",
+            ):
+                p = a / rel
+                if not p.exists():
+                    p.write_text("ok\n", encoding="utf-8")
+
+        def b_cav(**kw):
+            _seed_core(app_c)
+            if kw["tag"] == "stage5_publish_imrad":
+                seen_s5_prompt.append(kw["prompt"])
+                (app_c / "output" / "publication_brief.md").write_text("# Brief\n" + ("Caveated prose. " * 400), encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "cost_usd": 0.5, "final_text": "ok"}
+
+        meta_cav = V3Orchestrator(
+            V3Config(app_dir=app_c, log_dir=logs_c, max_cal_repairs=0, max_verify_repairs=0),
+            builder_runner=b_cav,
+            critic_runner=lambda **kw: {"rc": 0, "cost_usd": 0.0, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+            verify_runner=lambda **kw: {"ok": False, "hard_failures": ["poor rolling-origin out-of-sample calibration: rolling WAPE=1.60"], "metrics": {}},
+        ).run("Caveat publish test")
+        assert meta_cav["stage5_pub_brief_ok"] is True
+        assert seen_s5_prompt and "Mandatory Unresolved Verification Caveats" in seen_s5_prompt[0]
+
+        # Non-fit failure (low ESS / R-hat) MUST still block Stage 5!
+        app_blk = root / "app_blk"
+        _seed_core(app_blk)
+        meta_blk = V3Orchestrator(
+            V3Config(app_dir=app_blk, log_dir=root / "logs_blk", max_cal_repairs=0, max_verify_repairs=0),
+            builder_runner=lambda **kw: {"rc": 0, "timed_out": False, "cost_usd": 0.5, "final_text": "ok"},
+            critic_runner=lambda **kw: {"rc": 0, "cost_usd": 0.0, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+            verify_runner=lambda **kw: {"ok": False, "hard_failures": ["low posterior ESS=1.3 (<200)"], "metrics": {}},
+        ).run("Block ESS publish test")
+        assert meta_blk["stage5_pub_brief_ok"] is False
+
+
 def run_self_tests() -> None:
     tests = [
         test_p0_1_codex_auth_never_in_log_dir_and_cleaned_up,
@@ -689,6 +810,7 @@ def run_self_tests() -> None:
         test_p0_6_and_p1_scientific_counterexamples,
         test_p1_compute_acquire_publish_proc_and_v3_launchers,
         test_v350_review_hardening_and_progress_stopping,
+        test_v351_wave1_regressions,
     ]
     for fn in tests:
         fn()

@@ -299,9 +299,15 @@ class EvidenceStore:
         exclude_title_regex: str | None = None,
         exclude_ids: Sequence[str] | None = None,
         blinding_note: str = "Excluded published modeling/cost-effectiveness studies per commission blinding rules.",
+        search_cache_dir: str | Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.search_cache_dir = (
+            Path(search_cache_dir)
+            if search_cache_dir is not None
+            else (Path(tempfile.gettempdir()) / "v3_search_cache")
+        )
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
@@ -532,6 +538,7 @@ class EvidenceStore:
         page_size: int = 25,
         open_access_only: bool = False,
         save_filename: str | None = None,
+        allow_data_dir_save: bool = False,
     ) -> list[dict[str, Any]]:
         q = f"({query}) AND OPEN_ACCESS:y AND HAS_FT:y" if open_access_only else query
         url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -569,13 +576,20 @@ class EvidenceStore:
             safe_q = "[redacted-query]" if self._is_blocked(q) else q
             safe_url = url if self._is_blocked(r.url) else r.url
             payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
-            self.save_bytes(
-                save_filename,
-                payload,
-                source="Europe PMC REST API (filtered primary literature)",
-                url=safe_url,
-                description=f"Europe PMC primary search ({len(cleaned)} records)",
-            )
+            if allow_data_dir_save:
+                self.save_bytes(
+                    save_filename,
+                    payload,
+                    source="Europe PMC REST API (filtered primary literature)",
+                    url=safe_url,
+                    description=f"Europe PMC primary search ({len(cleaned)} records)",
+                )
+            else:
+                # v3.5.1 Fix: Keep raw multi-hit search listings OUTSIDE data_collected/ (in search_cache_dir)
+                # so uninspected search hits cannot pollute data_collected/ or trip blinding audits.
+                self.search_cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_path = self.search_cache_dir / _safe_filename(Path(save_filename).name)
+                cache_path.write_bytes(payload)
         return cleaned
 
     def epmc_fetch_fulltext_tables(
