@@ -317,8 +317,10 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
             verify_runner=mock_verify,
         ).run("Consortium test commission")
 
-        assert meta["version"] == "3.4.0"
+        assert meta["version"] == "3.4.1"
         assert meta["consortium_enabled"] is True
+        assert meta["consortium_b_fallback_used"] is False
+        assert meta["critic_fallback_model"] == "gpt-6.2-sol-healthcare"
         assert meta["physics_critic_verdict"] == "PASS"
         assert meta["consortium_autopsy_bytes"] > 40
 
@@ -365,6 +367,183 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
         assert (lb, lc, lt) == (9.0, 0.4, 9.4)
 
 
+def test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fallback() -> None:
+    """Verify v3.4.1:
+    1. Codex uses `--sandbox workspace-write` on host when read_only=False & falls back
+       `gpt-rosalind-astra -> gpt-6.2-sol-healthcare` on model-access error (with process cache).
+    2. Host ~/.codex/auth.json copy for gpt-rosalind-astra is 0600, strips OPENAI_API_KEY, and cleans up.
+    3. Claude stream parser recovers turns/tokens/estimated cost from `assistant` events on timeout.
+    4. Consortium automatically runs isolated fresh-context Charter B fallback if external Team B emits 0 files.
+    """
+    import os
+    from unittest import mock
+    from v3.adapters import codex_cli
+
+    codex_cli.reset_unavailable_models()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".codex" / "auth.json").write_text('{"tokens": {"access": "host"}}', encoding="utf-8")
+
+            # 1. Host login + workspace-write + fallback to gpt-6.2-sol-healthcare on model access error
+            calls: list[tuple[list[str], dict[str, str], bool]] = []
+
+            def fake_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+                auth_p = Path(env["CODEX_HOME"]) / "auth.json"
+                calls.append((list(cmd), dict(env), auth_p.is_file()))
+                mdl = cmd[cmd.index("--model") + 1]
+                if mdl == "gpt-rosalind-astra":
+                    return 1, ['{"error": "The model gpt-rosalind-astra does not exist or you do not have access"}'], False
+                return (
+                    0,
+                    [
+                        '{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":2000,"output_tokens":500}}',
+                        '{"type":"item.completed","item":{"type":"agent_message","text":"fallback ok"}}',
+                    ],
+                    False,
+                )
+
+            with (
+                mock.patch.object(codex_cli, "_read_only_sandbox_supported", return_value=True),
+                mock.patch.object(codex_cli, "_host_codex_auth_path", return_value=fake_home / ".codex" / "auth.json"),
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-api-key-test"}, clear=False),
+            ):
+                ch = root / "cx_home"
+                res1 = codex_cli.run_codex(
+                    "build",
+                    cwd=root,
+                    codex_home=ch,
+                    log_path=root / "cx1.log",
+                    read_only=False,
+                    popen_fn=fake_popen,
+                )
+                assert len(calls) == 2
+                # First call used gpt-rosalind-astra with workspace-write & host login (OPENAI_API_KEY stripped)
+                assert "--sandbox" in calls[0][0] and "workspace-write" in calls[0][0]
+                assert "OPENAI_API_KEY" not in calls[0][1]
+                assert calls[0][2] is True
+                # Second call fell back to gpt-6.2-sol-healthcare with OPENAI_API_KEY restored
+                assert calls[1][0][calls[1][0].index("--model") + 1] == "gpt-6.2-sol-healthcare"
+                assert calls[1][1].get("OPENAI_API_KEY") == "sk-api-key-test"
+                assert res1["model"] == "gpt-6.2-sol-healthcare"
+                assert res1["requested_model"] == "gpt-rosalind-astra"
+                assert res1["fallback_triggered"] is True
+                assert res1["final_text"] == "fallback ok"
+                assert not (ch / "auth.json").exists(), "ephemeral auth.json leaked"
+
+                # Cached unavailability skips redundant primary probe on subsequent call
+                calls.clear()
+                res2 = codex_cli.run_codex(
+                    "audit",
+                    cwd=root,
+                    codex_home=ch,
+                    log_path=root / "cx2.log",
+                    read_only=True,
+                    popen_fn=fake_popen,
+                )
+                assert len(calls) == 1
+                assert res2["model"] == "gpt-6.2-sol-healthcare"
+                assert res2["fallback_reason"] == "cached_model_unavailable"
+
+            # 2. Claude timeout fallback parses deduplicated assistant usage & estimates non-zero cost
+            timeout_lines = [
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_1",
+                        "content": [{"type": "text", "text": "working"}],
+                        "usage": {"input_tokens": 5000, "cache_creation_input_tokens": 10000, "cache_read_input_tokens": 100000, "output_tokens": 400},
+                    },
+                }),
+                # Same msg_1 streamed again with larger output_tokens -> must take max, not double-count
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_1",
+                        "content": [{"type": "text", "text": "working more"}],
+                        "usage": {"input_tokens": 5000, "cache_creation_input_tokens": 10000, "cache_read_input_tokens": 100000, "output_tokens": 1200},
+                    },
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_2",
+                        "content": [{"type": "text", "text": "still running"}],
+                        "usage": {"input_tokens": 2000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 200000, "output_tokens": 800},
+                    },
+                }),
+            ]
+            cl_res = run_claude(
+                "proto",
+                model="claude-fable-5-2",
+                cwd=root,
+                cfg_dir=root / "cl_tmo",
+                log_path=root / "cl_tmo.log",
+                popen_fn=lambda *a, **k: (143, timeout_lines, True),
+            )
+            assert cl_res["timed_out"] is True
+            assert cl_res["turns"] == 2
+            assert cl_res["cost_estimated"] is True
+            assert cl_res["output_tokens"] == 2000
+            assert cl_res["cached_tokens"] == 300000
+            assert cl_res["input_tokens"] == 317000
+            assert cl_res["cost_usd"] > 0.1
+
+            # 3. Consortium Team B fallback triggers when external Team B emits 0 prototype files
+            app = root / "app_fb"
+            logs = root / "logs_fb"
+            tiny_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+            seen_tags: list[str] = []
+            autopsy_imgs: list[str] = []
+
+            def b_fn(*, tag: str, prompt: str, resume: bool, budget: float, timeout_s: int, cwd: Path | None = None):
+                seen_tags.append(tag)
+                w = cwd or app
+                (w / "model").mkdir(parents=True, exist_ok=True)
+                (w / "output").mkdir(parents=True, exist_ok=True)
+                (w / "data_collected").mkdir(parents=True, exist_ok=True)
+                if tag == "stage1_acquire_eda":
+                    (w / "decision_contract.yaml").write_text("question: Q\n", encoding="utf-8")
+                elif tag == "stage15_physics_memo":
+                    (w / "model" / "physics_memo.md").write_text("# Memo\n", encoding="utf-8")
+                elif tag in ("stage2a_consortium_A", "stage2a_consortium_B_fallback"):
+                    (w / "model" / "prototype_engine.py").write_text(f"# {tag}\n", encoding="utf-8")
+                    (w / "output" / "fit_diagnostic.png").write_bytes(tiny_png)
+                    (w / "output" / "prototype_fit.csv").write_text(
+                        "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2015,ALL,y,train,100,95,80,115\n",
+                        encoding="utf-8",
+                    )
+                elif tag == "stage5_publish_imrad":
+                    (w / "output" / "publication_brief.md").write_text("# Brief\n" + "ok " * 2000, encoding="utf-8")
+                return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 1.0, "final_text": "ok"}
+
+            def peer_declines(*, tag: str, prompt: str, cwd: Path, budget: float, timeout_s: int):
+                seen_tags.append(tag)
+                return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": "declined"}
+
+            def crit_fn(*, tag: str, prompt: str, images: list[str], timeout_s: int, budget: float):
+                if tag == "stage2a_mechanism_autopsy":
+                    autopsy_imgs.extend(images)
+                    return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": "## Autopsy\nOK"}
+                return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+            meta = V3Orchestrator(
+                V3Config(app_dir=app, log_dir=logs, mode="deep"),
+                builder_runner=b_fn,
+                peer_runner=peer_declines,
+                critic_runner=crit_fn,
+                verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "warnings": [], "metrics": {}},
+            ).run("Commission")
+            assert "stage2a_consortium_B_fallback" in seen_tags
+            assert meta["consortium_b_fallback_used"] is True
+            assert len(autopsy_imgs) == 2
+            assert meta["consortium_bakeoff"]["B"]["fit_csv_present"] is True
+    finally:
+        codex_cli.reset_unavailable_models()
+
+
 def test_zero_domain_literals_across_all_v3() -> None:
     """Guardrail: entire v3/ package must contain zero disease, pathogen, country, or product literals."""
     forbidden = re.compile(
@@ -385,6 +564,7 @@ def run_self_tests() -> None:
         test_stage5_sha256_lock_restores_mutated_working_files,
         test_claude_adapter_exponential_backoff_retry,
         test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost,
+        test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fallback,
         test_zero_domain_literals_across_all_v3,
     ]
     for fn in tests:

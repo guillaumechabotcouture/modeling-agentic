@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 
+from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.orchestrator import V3Config, V3Orchestrator
 
 
@@ -18,7 +19,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--builder", choices=["claude", "codex"], default="claude")
     ap.add_argument("--builder-model", default="claude-fable-5-2")
     ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
-    ap.add_argument("--critic-model", default="gpt-6.2-sol")
+    ap.add_argument("--critic-model", default=DEFAULT_CODEX_MODEL)
+    ap.add_argument(
+        "--critic-fallback-model",
+        default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL),
+        help=f"Automatic fallback critic/peer model when primary model is unavailable for current auth (default: {DEFAULT_CODEX_FALLBACK_MODEL})",
+    )
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     cons_grp = ap.add_mutually_exclusive_group()
     cons_grp.add_argument(
@@ -26,19 +32,19 @@ def main(argv: list[str] | None = None) -> int:
         dest="consortium_boxloop",
         action="store_true",
         default=None,
-        help="Enable v3.4.0 Stage 1.5 Physics Memo + Parallel Cross-Family Consortium + Fresh-Context Box's Loop (auto-on in --mode deep)",
+        help="Enable v3.4 Stage 1.5 Physics Memo + Parallel Cross-Family Consortium + Fresh-Context Box's Loop (auto-on in --mode deep)",
     )
     cons_grp.add_argument(
         "--no-consortium-boxloop",
         dest="consortium_boxloop",
         action="store_false",
-        help="Disable v3.4.0 Consortium + Box's Loop even in --mode deep (for A/B ablation)",
+        help="Disable v3.4 Consortium + Box's Loop even in --mode deep (for A/B ablation)",
     )
     ap.add_argument(
         "--consortium-timeout",
         type=int,
-        default=int(os.environ.get("V3_CONSORTIUM_TIMEOUT_S", "1500")),
-        help="Per-thread wall-clock timeout in seconds for parallel consortium prototypes (default: 1500)",
+        default=int(os.environ.get("V3_CONSORTIUM_TIMEOUT_S", "900")),
+        help="Per-thread wall-clock timeout in seconds for parallel consortium prototypes (default: 900)",
     )
     ap.add_argument(
         "--compute",
@@ -80,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         builder_model=args.builder_model,
         critic=args.critic,
         critic_model=args.critic_model,
+        critic_fallback_model=args.critic_fallback_model or None,
         mode=args.mode,
         consortium_boxloop=args.consortium_boxloop,
         consortium_timeout_s=args.consortium_timeout,

@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, ClassVar
 
+from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
+
 V3_PKG_DIR = Path(__file__).resolve().parent
 CONTAINER_V3_ROOT = "/opt/modeling-agentic-v3"
 
@@ -73,10 +75,11 @@ if _HARBOR_AVAILABLE:
         builder: str = "claude"
         builder_model: str = "claude-fable-5-2"
         critic: str = "codex"
-        critic_model: str = "gpt-6.2-sol"
+        critic_model: str = DEFAULT_CODEX_MODEL
+        critic_fallback_model: str = DEFAULT_CODEX_FALLBACK_MODEL
         mode: str = "standard"
         consortium_boxloop: bool | None = None
-        consortium_timeout_s: int = 1500
+        consortium_timeout_s: int = 900
         exec_timeout_sec: int = 18000
         max_verify_repairs: int = 2
         enable_stage2a5_mech_gate: bool = True
@@ -110,7 +113,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.4.0"
+            return "3.4.1"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
@@ -191,8 +194,10 @@ if _HARBOR_AVAILABLE:
                 extra_flags += " --consortium-boxloop"
             elif opts.consortium_boxloop is False:
                 extra_flags += " --no-consortium-boxloop"
-            if int(opts.consortium_timeout_s) != 1500:
+            if int(opts.consortium_timeout_s) != 900:
                 extra_flags += f" --consortium-timeout {int(opts.consortium_timeout_s)}"
+            if opts.critic_fallback_model:
+                extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model)}"
             if not opts.enable_stage2a5_mech_gate:
                 extra_flags += " --disable-stage2a5-mech-gate"
             if opts.export_docx:
