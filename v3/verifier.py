@@ -14,8 +14,10 @@ Disease-agnostic hard verification gate executed before handoff (and after Stage
 """
 from __future__ import annotations
 
+import ast
 import argparse
 import csv
+import datetime
 import hashlib
 import json
 import math
@@ -29,7 +31,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -64,6 +66,144 @@ DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 PMID_RE = re.compile(r"\bPMID[:\s#]*(\d{6,9})\b", re.IGNORECASE)
 HOLDOUT_SPLIT_ALIASES = frozenset({"holdout", "test", "validation", "oos"})
 HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecast")
+
+# Typed failure codes for deterministic caveat-publish & G1 structural-repair gating (v3.5.2)
+CAVEAT_PUBLISHABLE_CODES = frozenset({
+    "FIT_TRAIN_WAPE",
+    "FIT_POOLED_TRAIN_WAPE",
+    "FIT_ROLLING_WAPE",
+    "FIT_AMPLITUDE_COLLAPSE",
+    "FIT_NOISE_SPONGE",
+})
+STRUCTURAL_REPAIR_CODES = frozenset({
+    "CONV_RHAT",
+    "CONV_ESS",
+    "CONV_PARETO_K",
+    "NUM_STEP_HALVING",
+    "COUPLING_FAIL",
+    "SATURATION_RATIO",
+    "FIT_ROLLING_COLLAPSE",
+})
+_RHAT_KEYS = frozenset({"rhat", "rhat_max", "r_hat", "r_hat_max", "psrf", "split_rhat", "gelman_rubin"})
+_ESS_KEYS = frozenset({"ess", "posterior_ess", "effective_sample_size"})
+_FIXED_INPUT_METRIC_TOKENS = frozenset({
+    "price", "coverage", "uptake", "target", "discount", "wtp", "threshold", "population",
+    "doses_purchased", "program_cost", "procurement_cost", "delivery_cost", "unit_cost", "budget",
+})
+_PROB_SENS_TOKENS = ("psa", "paired_psa", "prcc", "evppi", "monte_carlo", "bootstrap", "structural_ensemble")
+_DET_SENS_TOKENS = ("tornado", "one_way", "grid", "threshold", "price_surface", "budget_cap", "wtp_grid")
+
+
+def _record_hard(hard: list[str], codes: list[str] | None, code: str, msg: str) -> None:
+    hard.append(msg)
+    if codes is not None:
+        codes.append(code)
+
+
+def classify_hard_failure_code(msg: str) -> str:
+    """Deterministic fallback code classifier for legacy hard_failures strings."""
+    ml = str(msg or "").lower()
+    if "poor pooled primary training fit" in ml:
+        return "FIT_POOLED_TRAIN_WAPE"
+    if "poor in-sample training fit" in ml:
+        return "FIT_TRAIN_WAPE"
+    if "poor rolling-origin out-of-sample calibration" in ml:
+        return "FIT_ROLLING_WAPE"
+    if "rolling-origin forecast collapse" in ml:
+        return "FIT_ROLLING_COLLAPSE"
+    if "flat-line / amplitude-collapse" in ml:
+        return "FIT_AMPLITUDE_COLLAPSE"
+    if "over-inflated predictive noise band" in ml:
+        return "FIT_NOISE_SPONGE"
+    if "r-hat" in ml or "rhat" in ml or "psrf" in ml or "non-converged posterior" in ml:
+        return "CONV_RHAT"
+    if "posterior ess" in ml or "low posterior ess" in ml or "fold ess" in ml:
+        return "CONV_ESS"
+    if "pareto_k" in ml:
+        return "CONV_PARETO_K"
+    if "step-halving" in ml or "numerical_integrity" in ml or "discretization" in ml:
+        return "NUM_STEP_HALVING"
+    if "coupling" in ml:
+        return "COUPLING_FAIL"
+    if "saturation" in ml:
+        return "SATURATION_RATIO"
+    if "not json-serializable" in ml or "non-json-serializable" in ml:
+        return "SPEC_NOT_JSON_SAFE"
+    if "ppp/usd" in ml or "conversion ratio" in ml:
+        return "ECON_RATIO_EXTREME"
+    if "physical bound" in ml or "exceeds comparator baseline" in ml:
+        return "PHYS_BOUND_VIOLATION"
+    if "degenerate" in ml and "ci" in ml:
+        return "UQ_DEGENERATE_INTERVAL"
+    if "sensitivity" in ml and "draw" in ml:
+        return "SENS_LOW_DRAWS"
+    if "single-survivor" in ml or "k=1" in ml or "ensemble_mode" in ml:
+        return "K1_ENSEMBLE_MISLABEL"
+    if "holdout_looks" in ml or "sealed holdout" in ml or "untouched/unseen" in ml:
+        return "HOLDOUT_LOOKS_MISMATCH"
+    if "reproduce.py" in ml:
+        return "REPRO_FAIL"
+    if "missing required deliverable" in ml or "missing decision_contract" in ml:
+        return "DELIVERABLE_MISSING"
+    return "OTHER_HARD_FAILURE"
+
+
+def _validate_json_safe_tree(obj: Any, *, _seen: set[int] | None = None, _path: str = "$") -> list[str]:
+    """Validate an acyclic JSON-compatible YAML tree with string keys, finite numbers, and no date objects."""
+    errs: list[str] = []
+    seen = _seen if _seen is not None else set()
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return errs
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            errs.append(f"{_path}: non-finite float {obj!r}")
+        return errs
+    if isinstance(obj, (datetime.date, datetime.datetime)):
+        errs.append(f"{_path}: unquoted YAML date/datetime {obj.isoformat()!r} (quote ISO dates as strings)")
+        return errs
+    oid = id(obj)
+    if oid in seen:
+        errs.append(f"{_path}: cyclic YAML alias detected")
+        return errs
+    if isinstance(obj, dict):
+        seen.add(oid)
+        try:
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    errs.append(f"{_path}: non-string mapping key {k!r} ({type(k).__name__})")
+                errs.extend(_validate_json_safe_tree(v, _seen=seen, _path=f"{_path}.{k}"))
+                if len(errs) >= 6:
+                    break
+        finally:
+            seen.discard(oid)
+        return errs
+    if isinstance(obj, (list, tuple)):
+        seen.add(oid)
+        try:
+            for idx, item in enumerate(obj):
+                errs.extend(_validate_json_safe_tree(item, _seen=seen, _path=f"{_path}[{idx}]"))
+                if len(errs) >= 6:
+                    break
+        finally:
+            seen.discard(oid)
+        return errs
+    errs.append(f"{_path}: non-JSON-serializable type {type(obj).__name__}")
+    return errs
+
+
+def _detect_workspace_v352(app_dir: Path) -> bool:
+    """True when workspace metadata explicitly declares v3.5.2+ schema (avoids retroactive false fails on archives)."""
+    for mp in (app_dir / "v3_run_meta.json", app_dir / "output" / "holdout_seal_audit.json"):
+        if mp.is_file():
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+                ver = str(doc.get("version") or doc.get("schema_version") or "").strip()
+                parts = [int(x) for x in re.findall(r"\d+", ver)[:3]]
+                if len(parts) >= 3 and tuple(parts) >= (3, 5, 2):
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def _to_float(val: Any) -> float | None:
@@ -307,6 +447,43 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
             "remove raw search caches from data_collected/ (and manifest.json) so uninspected search hits cannot contaminate the study"
         )
 
+    # v3.5.2 Advisory Input Audit: Flag >100x extreme dispersion in FX/PPP/conversion columns (e.g. hyperinflation rebasing)
+    fx_outliers: list[str] = []
+    for p in sorted(data_root.rglob("*.csv")):
+        if p.is_symlink() or not p.is_file() or p.stat().st_size > 20_000_000:
+            continue
+        try:
+            with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                rdr = csv.DictReader(fh)
+                if not rdr.fieldnames:
+                    continue
+                conv_cols = [
+                    c for c in rdr.fieldnames
+                    if c and re.search(r"(?:^|_)(?:fx|fcrf|ppp|exchange_?rate|conversion_?factor|price_?level)(?:$|_)", c.strip(), re.I)
+                ]
+                if not conv_cols:
+                    continue
+                vals_by_c: dict[str, list[float]] = {c: [] for c in conv_cols}
+                for row in rdr:
+                    for c in conv_cols:
+                        fv = _to_float(row.get(c))
+                        if fv is not None and math.isfinite(fv) and fv > 0.0:
+                            vals_by_c[c].append(fv)
+                for c, vs in vals_by_c.items():
+                    if len(vs) >= 4:
+                        med = statistics.median(vs)
+                        mx = max(vs)
+                        if med > 1e-12 and (mx / med) > 100.0:
+                            fx_outliers.append(f"{p.name}:{c} (max/med={mx/med:.1f}x)")
+        except OSError:
+            continue
+    if fx_outliers:
+        metrics["input_conversion_dispersion_flags"] = fx_outliers[:5]
+        warn.append(
+            f"extreme (>100x) conversion/FX factor dispersion in data_collected/: {', '.join(fx_outliers[:4])}; "
+            "verify winsorization or rebase handling before computing PPP/currency totals"
+        )
+
 
 def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     req_files = [
@@ -410,6 +587,17 @@ def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics:
                         f"output/model_spec.yaml field-type mismatch: {'; '.join(bad_type_slots)} "
                         f"(e.g. 'compartments' and 'outcomes' must be non-empty YAML lists)"
                     )
+                # v3.5.2 Hard Check: Strict acyclic JSON-serializable YAML (catches unquoted ISO dates & YAML .nan)
+                js_errs = _validate_json_safe_tree(ms)
+                if not js_errs:
+                    try:
+                        json.dumps(ms, allow_nan=False)
+                    except (TypeError, ValueError) as jexc:
+                        js_errs.append(str(jexc))
+                if js_errs:
+                    hard.append(
+                        f"output/model_spec.yaml is not JSON-serializable (breaks downstream graders): {'; '.join(js_errs[:3])}"
+                    )
         except Exception as e:
             hard.append(f"invalid YAML in output/model_spec.yaml: {e}")
 
@@ -426,6 +614,7 @@ def check_offline_reproduction(
     metrics: dict[str, Any],
     timeout_s: int = 420,
     extra_pythonpath: str | None = None,
+    forbidden_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """Clean-room offline reproduction check: copies ONLY .py source files + data_collected/ into an isolated
     temp directory with proxy-blocked network, physically preventing silent cached-posterior shortcuts."""
@@ -468,6 +657,7 @@ def check_offline_reproduction(
         src_data = (app_dir / "data_collected").resolve()
         man_src = src_data / "manifest.json"
         copied_data = 0
+        sha_mismatch_files: list[str] = []
         if man_src.is_file() and not man_src.is_symlink():
             shutil.copy2(man_src, tmp_data / "manifest.json")
             try:
@@ -498,6 +688,7 @@ def check_offline_reproduction(
                         continue
                     exp_sha = str(item.get("sha256") or "").strip().lower()
                     if re.fullmatch(r"[0-9a-f]{64}", exp_sha) and _sha256(src_f_res) != exp_sha:
+                        sha_mismatch_files.append(fn_p.as_posix())
                         continue
                     dst_f = tmp_data / fn_p
                     dst_f.parent.mkdir(parents=True, exist_ok=True)
@@ -506,6 +697,12 @@ def check_offline_reproduction(
             except Exception:
                 pass
         metrics["repro_cleanroom_data_files"] = copied_data
+        if sha_mismatch_files:
+            metrics["repro_sha_mismatch_files"] = sha_mismatch_files
+            warn.append(
+                f"clean-room skipped {len(sha_mismatch_files)} manifest file(s) due to SHA-256 mismatch: "
+                f"{', '.join(sha_mismatch_files[:5])}"
+            )
 
         # Copy decision_contract.yaml if present (read-only contract metadata, never caches)
         dc_src = app_dir / "decision_contract.yaml"
@@ -523,17 +720,30 @@ def check_offline_reproduction(
                     dst_p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(pyf, dst_p)
 
-        # P0-1/P0-2 + P1-12c Fix: Strict allowlist env — ZERO API keys, ZERO MA_COMPUTE_SCHEDULER, forced local mode!
-        # Install clean-room audit hook via sitecustomize.py prepended to PYTHONPATH so BOTH reproduce.py AND
-        # any spawned child Python subprocess inherit offline network blocking + workspace confinement (including relative reads).
-        src_root_str = str(app_dir.resolve())
+        # P0-1/P0-2 + P1-12c + v3.5.2 Fix: Strict allowlist env & multi-root confinement (blocks BOTH app_dir
+        # AND state_dir/sealed_vault/snapshots/consortium prototypes!).
+        forb_list = [os.path.realpath(str(app_dir.resolve()))]
+        for fr in (forbidden_roots or ()):
+            try:
+                rp_f = os.path.realpath(str(Path(fr).resolve()))
+                if rp_f and rp_f not in forb_list:
+                    forb_list.append(rp_f)
+            except OSError:
+                continue
         tmp_root_str = str(tmp_root)
         hook_dir = tmp_root / "_v3_cleanroom_hook"
         hook_dir.mkdir(parents=True, exist_ok=True)
         hook_code = (
             "import os, sys\n"
-            f"_SRC = os.path.realpath({src_root_str!r})\n"
+            f"_FORBIDDEN = {forb_list!r}\n"
             f"_TMP = os.path.realpath({tmp_root_str!r})\n"
+            "def _is_blocked(rp):\n"
+            "    if rp == _TMP or rp.startswith(_TMP + os.sep):\n"
+            "        return False\n"
+            "    for froot in _FORBIDDEN:\n"
+            "        if rp == froot or rp.startswith(froot + os.sep):\n"
+            "            return True\n"
+            "    return False\n"
             "def _v3_cleanroom_audit(ev, args):\n"
             "    if ev in ('socket.connect', 'socket.create_connection', 'urllib.Request'):\n"
             "        raise PermissionError(f'clean-room offline violation: {ev} blocked')\n"
@@ -541,18 +751,14 @@ def check_offline_reproduction(
             "        p = args[0]\n"
             "        if isinstance(p, (str, bytes)):\n"
             "            ps = os.fsdecode(p)\n"
-            "            if ps:\n"
-            "                rp = os.path.realpath(ps)\n"
-            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
-            "                    raise PermissionError(f'clean-room chdir escape blocked: {ps}')\n"
+            "            if ps and _is_blocked(os.path.realpath(ps)):\n"
+            "                raise PermissionError(f'clean-room chdir escape blocked: {ps}')\n"
             "    if ev == 'open' and args:\n"
             "        p = args[0]\n"
             "        if isinstance(p, (str, bytes)):\n"
             "            ps = os.fsdecode(p)\n"
-            "            if ps:\n"
-            "                rp = os.path.realpath(ps)\n"
-            "                if (rp == _SRC or rp.startswith(_SRC + os.sep)) and not (rp == _TMP or rp.startswith(_TMP + os.sep)):\n"
-            "                    raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
+            "            if ps and _is_blocked(os.path.realpath(ps)):\n"
+            "                raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
             "if not getattr(sys, '_v3_cleanroom_audit_installed', False):\n"
             "    sys._v3_cleanroom_audit_installed = True\n"
             "    sys.addaudithook(_v3_cleanroom_audit)\n"
@@ -745,6 +951,174 @@ def check_offline_reproduction(
         elif elapsed > 300:
             warn.append(f"offline reproduce.py took {elapsed}s (>300s); optimize if possible for headroom")
 
+        # v3.5.2 Host-Run Coupling Probe inside clean-room (catches fake shared-engine shims & self-reported booleans!)
+        probe_file: Path | None = None
+        for cand_name in ("engine_probe.py", "engine.py", "reproduce.py"):
+            cp = tmp_model / cand_name
+            if not cp.is_file():
+                continue
+            try:
+                tree = ast.parse(cp.read_text(encoding="utf-8", errors="replace"))
+                if any(isinstance(n, ast.FunctionDef) and n.name == "v3_coupling_probe" for n in tree.body):
+                    probe_file = cp
+                    break
+            except Exception:
+                continue
+
+        if probe_file is not None:
+            probe_runner = (
+                "import importlib.util, json, sys\n"
+                "import sitecustomize  # noqa: F401\n"
+                f"spec = importlib.util.spec_from_file_location('_v3_probe_mod', {str(probe_file)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                f"res = mod.v3_coupling_probe({str(tmp_data)!r})\n"
+                "print('__V3_PROBE_JSON__' + json.dumps(res))\n"
+            )
+            try:
+                p_res = subprocess.run(
+                    [sys.executable, "-c", probe_runner],
+                    cwd=str(tmp_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=min(120, max(30, int(timeout_s // 2))),
+                )
+                if p_res.returncode != 0:
+                    tail_p = (p_res.stderr or p_res.stdout or "")[-400:].strip()
+                    hard.append(f"host-run v3_coupling_probe() failed (rc={p_res.returncode}): {tail_p}")
+                else:
+                    marker = "__V3_PROBE_JSON__"
+                    jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+                    pobj = json.loads(jline) if jline else {}
+                    metrics["host_coupling_probe"] = {
+                        k: pobj.get(k)
+                        for k in ("same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed", "counterfactual_direction_ok")
+                        if k in pobj
+                    }
+                    if pobj.get("same_engine_verified") is False:
+                        hard.append("host-run v3_coupling_probe() reported same_engine_verified=False")
+                    if (
+                        pobj.get("historical_intervention_present") is True
+                        and pobj.get("expected_effect_within_window", True) is not False
+                        and pobj.get("counterfactual_direction_ok") is False
+                    ):
+                        hard.append("host-run v3_coupling_probe() failed counterfactual_direction_ok (check S0 vs S1 baseline anchoring)")
+                    if (
+                        pobj.get("historical_intervention_present") is True
+                        and pobj.get("expected_effect_within_window", True) is not False
+                        and _to_float(pobj.get("max_rel_diff_zero_vs_observed")) is not None
+                        and float(pobj["max_rel_diff_zero_vs_observed"]) < 0.01
+                    ):
+                        hard.append(
+                            f"host-run v3_coupling_probe() detected decoupled intervention engine: "
+                            f"max_rel_diff_zero_vs_observed={float(pobj['max_rel_diff_zero_vs_observed']):.4g} (<0.01)"
+                        )
+                    # Cross-check probe train predictions against clean-room calibration_fit.csv
+                    sq_train = pobj.get("status_quo_train_modeled")
+                    if isinstance(sq_train, dict) and sq_train and regen_cal_csv.is_file():
+                        regen_tr = {
+                            f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}": _to_float(
+                                r.get("modeled") if "modeled" in r else r.get("predicted")
+                            )
+                            for r in _load_csv_rows(regen_cal_csv)
+                            if str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample")
+                        }
+                        # Also allow matching by row_id if present
+                        for r in _load_csv_rows(regen_cal_csv):
+                            if r.get("row_id") and str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample"):
+                                regen_tr[str(r["row_id"])] = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                        tr_mism: list[str] = []
+                        tr_chk = 0
+                        for pk, pv in sq_train.items():
+                            pf = _to_float(pv)
+                            if pf is None or pk not in regen_tr or regen_tr[pk] is None:
+                                continue
+                            tr_chk += 1
+                            rv = float(regen_tr[pk])  # type: ignore[arg-type]
+                            if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
+                                tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}")
+                        metrics["host_coupling_train_checked"] = tr_chk
+                        if tr_chk == 0:
+                            warn.append(
+                                "host-run v3_coupling_probe() returned status_quo_train_modeled keys matching 0 rows in "
+                                "calibration_fit.csv (use 'metric|stratum|period' or 'row_id' keys)"
+                            )
+                        elif tr_mism:
+                            hard.append(
+                                f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv "
+                                f"({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}"
+                            )
+                    # Cross-check probe status-quo policy output against clean-room scenarios.csv
+                    # (Preserve all scenario dimensions so multi-horizon/perspective rows never clobber each other!)
+                    sq_scen = pobj.get("status_quo_scenarios")
+                    if isinstance(sq_scen, dict) and sq_scen:
+                        scen_multi: dict[str, list[float]] = {}
+                        scen_full: dict[str, float] = {}
+                        extra_dims = [
+                            c for c in (repro_rows[0].keys() if repro_rows else [])
+                            if c and c.strip().lower() not in _SCEN_VALUE_COLS
+                            and c.strip().lower() not in ("scenario", "strategy", "metric")
+                        ]
+                        for r in repro_rows:
+                            sc_n = str(r.get("scenario") or r.get("strategy") or "").strip()
+                            mt_n = str(r.get("metric") or "").strip()
+                            pt_v = _to_float(r.get("point") if "point" in r else r.get("value"))
+                            if sc_n and mt_n and pt_v is not None:
+                                scen_multi.setdefault(f"{sc_n}|{mt_n}", []).append(pt_v)
+                                if extra_dims:
+                                    dim_s = "|".join(str(r.get(c, "")).strip() for c in extra_dims)
+                                    scen_full[f"{sc_n}|{mt_n}|{dim_s}"] = pt_v
+                        sc_mism: list[str] = []
+                        sc_chk = 0
+                        for pk, pv in sq_scen.items():
+                            pf = _to_float(pv)
+                            if pf is None:
+                                continue
+                            if pk in scen_full:
+                                sc_chk += 1
+                                rv = scen_full[pk]
+                                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
+                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
+                            elif pk in scen_multi:
+                                vals = scen_multi[pk]
+                                sc_chk += 1
+                                # Match if single unambiguous row matches OR (multi-row) any identical-dimension value matches
+                                if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
+                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
+                        metrics["host_coupling_policy_checked"] = sc_chk
+                        if sc_chk == 0:
+                            warn.append(
+                                "host-run v3_coupling_probe() returned status_quo_scenarios keys matching 0 rows in "
+                                "scenarios.csv (use 'scenario|metric' or 'scenario|metric|<dims>' keys)"
+                            )
+                        elif sc_mism:
+                            hard.append(
+                                f"host-run v3_coupling_probe() policy output diverged from scenarios.csv "
+                                f"({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}"
+                            )
+            except Exception as exc:
+                hard.append(f"host-run v3_coupling_probe() error: {exc}")
+
+        # v3.5.2 Clean-room sensitivity.json n_draws parity check
+        ship_sens = app_dir / "output" / "sensitivity.json"
+        regen_sens = tmp_out / "sensitivity.json"
+        if ship_sens.is_file() and regen_sens.is_file():
+            try:
+                s0 = json.loads(ship_sens.read_text(encoding="utf-8"))
+                s1 = json.loads(regen_sens.read_text(encoding="utf-8"))
+                d0 = _collect_prob_draw_counts(s0)
+                d1 = _collect_prob_draw_counts(s1)
+                if d0 and d1:
+                    m0 = min(v for _, v in d0)
+                    m1 = min(v for _, v in d1)
+                    if abs(m0 - m1) > max(10, int(0.25 * max(m0, m1))):
+                        hard.append(
+                            f"sensitivity.json draw-count mismatch between shipped ({m0}) and clean-room reproduced ({m1})"
+                        )
+            except Exception:
+                pass
+
 
 def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     scen_p = app_dir / "output" / "scenarios.csv"
@@ -868,8 +1242,217 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         hard.append(f"collapsed/duplicate policy strategy arm(s) in scenarios.csv: {'; '.join(collapsed[:4])}")
     metrics["n_scenarios"] = len(snames)
 
+    # v3.5.2 Policy Surface & Economic Invariants (zero false positives on fixed costs, parallel FX, or rare-event tails!)
+    _curr_usd_re = re.compile(r"(?:^|_)(?:usd|us_?dollars?)(?:\d{4})?(?:_|$)", re.I)
+    _curr_ppp_re = re.compile(r"(?:^|_)(?:ppp|intd|intl|int_?dollars?|international_?dollars?)(?:\d{4})?(?:_|$)", re.I)
+    _per_unit_re = re.compile(r"(?:icer|per_daly|per_qaly|per_case|per_death|threshold|wtp|price|ratio)", re.I)
 
-def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+    def _strip_curr(m_name: str) -> str:
+        s = re.sub(r"(?:usd|us_?dollars?|ppp|intd|intl|int_?dollars?|international_?dollars?)(?:\d{4})?", "", m_name.lower())
+        return re.sub(r"_+", "_", s).strip("_")
+
+    usd_rows: dict[tuple[str, str, tuple[str, ...]], float] = {}
+    ppp_rows: dict[tuple[str, str, tuple[str, ...]], float] = {}
+    degen_stoch_ci: list[str] = []
+    heavy_tail_warns: list[str] = []
+    baseline_burdens: dict[tuple[str, tuple[str, ...]], float] = {}
+    averted_burdens: list[tuple[str, str, tuple[str, ...], float]] = []
+
+    for r in rows:
+        scen = str(r.get("scenario") or r.get("strategy") or "").strip()
+        met = str(r.get("metric") or "").strip()
+        pt = _to_float(r.get("point") if "point" in r else r.get("value"))
+        lo = _to_float(r.get("ci_low"))
+        hi = _to_float(r.get("ci_high"))
+        med_v = _to_float(r.get("median"))
+        mean_v = _to_float(r.get("mean"))
+        if not scen or not met or pt is None or not math.isfinite(pt):
+            continue
+        dim_rest = tuple(
+            str(r.get(c, "")).strip() for c in dim_cols
+            if c.strip().lower() not in ("metric", "unit", "units")
+        )
+        toks = _metric_tokens(met)
+
+        # 1. Degenerate zero-width CI on non-zero stochastic primary outcomes (catches [-0.046,-0.046] & 1e-9 fakes!)
+        if (
+            lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi)
+            and abs(pt) > 1e-9
+            and not (toks & _FIXED_INPUT_METRIC_TOKENS)
+            and not (abs(pt) <= 5.0 and abs(pt - round(pt)) < 1e-9)  # allow small discrete integer concentration
+            and (hi - lo) < 1e-6 * abs(pt)
+        ):
+            degen_stoch_ci.append(f"{scen}/{met}: pt={pt:.4g}, width={hi - lo:.2e}")
+
+        # 2. Heavy-tail advisory warning (WARN only when median > 0; never HARD on rare-outbreak zero medians!)
+        if mean_v is not None and med_v is not None and math.isfinite(mean_v) and math.isfinite(med_v) and med_v > 1e-9:
+            if (mean_v / med_v) > 5.0:
+                heavy_tail_warns.append(f"{scen}/{met} (mean/med={mean_v/med_v:.1f}x)")
+
+        # 3. Exact-stem PPP vs USD pairing
+        if not _per_unit_re.search(met) and pt > 0.0:
+            stem = _strip_curr(met)
+            if stem:
+                if _curr_usd_re.search(met) and not _curr_ppp_re.search(met):
+                    usd_rows[(scen, stem, dim_rest)] = pt
+                elif _curr_ppp_re.search(met) and not _curr_usd_re.search(met):
+                    ppp_rows[(scen, stem, dim_rest)] = pt
+
+        # 4. Physical bound pairing: averted burden cannot exceed comparator baseline burden on same dimension
+        scen_l = scen.lower()
+        is_base_scen = bool(re.match(r"^(?:s0(?:_|$)|no_?vacc|no_?int|baseline$|counterfactual_none|unvaccinated)", scen_l))
+        if is_base_scen and not _is_signed_metric(met) and (toks & BURDEN_COUNT_TOKENS) and pt > 0.0:
+            b_stem = "_".join(sorted(toks & BURDEN_COUNT_TOKENS))
+            baseline_burdens[(b_stem, dim_rest)] = max(baseline_burdens.get((b_stem, dim_rest), 0.0), pt)
+        elif ("averted" in toks or "prevented" in toks) and (toks & BURDEN_COUNT_TOKENS) and pt > 0.0:
+            if not (toks & {"incremental", "inc", "delta", "pct", "percent", "share", "rate", "per"}):
+                b_stem = "_".join(sorted(toks & BURDEN_COUNT_TOKENS))
+                averted_burdens.append((scen, met, (b_stem, dim_rest), pt))
+
+    if degen_stoch_ci:
+        warn.append(
+            f"near-zero CI width (<1e-6*|point|) on {len(degen_stoch_ci)} row(s) of scenarios.csv "
+            f"(verify whether anchored/censored baseline or collapsed UQ): {'; '.join(degen_stoch_ci[:4])}"
+        )
+    if heavy_tail_warns:
+        warn.append(
+            f"extreme heavy-tail skew (mean/median > 5x) on positive outcome(s): {'; '.join(heavy_tail_warns[:4])}; "
+            "verify physical population/burden bounds and report medians alongside tail drivers"
+        )
+
+    econ_hard: list[str] = []
+    econ_warn: list[str] = []
+    for k_pair, u_val in usd_rows.items():
+        if k_pair in ppp_rows:
+            p_val = ppp_rows[k_pair]
+            ratio = p_val / max(u_val, 1e-12)
+            if ratio > 50.0 or ratio < 0.2:
+                econ_hard.append(f"{k_pair[0]}/{k_pair[1]}: PPP/USD={ratio:.1f}x")
+            elif ratio > 15.0 or ratio < 0.4:
+                econ_warn.append(f"{k_pair[0]}/{k_pair[1]}: PPP/USD={ratio:.1f}x")
+    # Also scan answer.json exact-stem USD vs PPP pairs
+    ans_p = app_dir / "output" / "answer.json"
+    if ans_p.is_file():
+        try:
+            ans_doc = json.loads(ans_p.read_text(encoding="utf-8"))
+            ans_sc = _collect_answer_scalars(ans_doc)
+            a_usd: dict[str, float] = {}
+            a_ppp: dict[str, float] = {}
+            for kp, fv in ans_sc:
+                leaf = kp.split(".")[-1]
+                if fv <= 0.0 or _per_unit_re.search(leaf):
+                    continue
+                st = _strip_curr(leaf)
+                if not st:
+                    continue
+                if _curr_usd_re.search(leaf) and not _curr_ppp_re.search(leaf):
+                    a_usd[st] = fv
+                elif _curr_ppp_re.search(leaf) and not _curr_usd_re.search(leaf):
+                    a_ppp[st] = fv
+            for st, uv in a_usd.items():
+                if st in a_ppp:
+                    ratio = a_ppp[st] / max(uv, 1e-12)
+                    if ratio > 50.0 or ratio < 0.2:
+                        econ_hard.append(f"answer.{st}: PPP/USD={ratio:.1f}x")
+                    elif ratio > 15.0 or ratio < 0.4:
+                        econ_warn.append(f"answer.{st}: PPP/USD={ratio:.1f}x")
+        except Exception:
+            pass
+    if econ_hard:
+        hard.append(
+            f"implausible PPP/USD economic conversion ratio (>50x or <0.2x — audit FX/PPP table for rebase outliers): "
+            f"{'; '.join(econ_hard[:4])}"
+        )
+    if econ_warn:
+        warn.append(f"elevated PPP/USD conversion ratio (outside [0.4x, 15x]): {'; '.join(econ_warn[:4])}")
+
+    phys_viols: list[str] = []
+    for scen, met, bk, av_v in averted_burdens:
+        base_v = baseline_burdens.get(bk)
+        if base_v is not None and base_v > 0.0 and av_v > 1.02 * base_v:
+            phys_viols.append(f"{scen}/{met}={av_v:.4g} exceeds comparator baseline {base_v:.4g}")
+    if phys_viols:
+        hard.append(
+            f"physical bound violation (averted burden exceeds comparator baseline): {'; '.join(phys_viols[:4])}"
+        )
+
+
+def _collect_prob_draw_counts(sens_doc: Any) -> list[tuple[str, int]]:
+    """Collect (path, effective_unique_draws) strictly from probabilistic sensitivity blocks (never deterministic grids)."""
+    found: list[tuple[str, int]] = []
+
+    def _walk(obj: Any, path: str = "", in_prob: bool = False) -> None:
+        if isinstance(obj, dict):
+            meth = str(obj.get("method") or obj.get("type") or "").strip().lower()
+            if any(dt in meth for dt in ("deterministic", "tornado", "grid", "analytic", "one_way")):
+                return
+            is_prob_here = in_prob or any(pt in meth for pt in _PROB_SENS_TOKENS)
+            # Check explicit draw_ids / draw arrays for counterfeited repeats (e.g. 4 draws repeated 25x!)
+            if is_prob_here:
+                draw_ids = obj.get("draw_ids") or obj.get("posterior_draw_ids")
+                if isinstance(draw_ids, list) and len(draw_ids) > 0:
+                    n_uniq = len(set(draw_ids))
+                    found.append((f"{path}.draw_ids(unique)", n_uniq))
+                for dk in ("n_draws", "n_draws_per_hypothesis", "psa_draws", "psa_draws_per_hypothesis", "n_mc_draws"):
+                    if dk in obj:
+                        fv = _to_float(obj.get(dk))
+                        if fv is not None and math.isfinite(fv) and fv > 0:
+                            found.append((f"{path}.{dk}".lstrip("."), int(round(fv))))
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if any(dt in kl for dt in _DET_SENS_TOKENS) and not any(pt in kl for pt in _PROB_SENS_TOKENS):
+                    continue
+                child_prob = is_prob_here or any(pt in kl for pt in _PROB_SENS_TOKENS)
+                if isinstance(v, dict):
+                    _walk(v, f"{path}.{k}".lstrip("."), child_prob)
+                elif isinstance(v, list):
+                    for idx, it in enumerate(v[:20]):
+                        if isinstance(it, dict):
+                            _walk(it, f"{path}.{k}[{idx}]".lstrip("."), child_prob)
+
+    _walk(sens_doc)
+    return found
+
+
+def check_sensitivity_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+    """v3.5.2 Monte Carlo draw floor (>=100 unique draws in probabilistic blocks) & baseline parity audit."""
+    sens_p = app_dir / "output" / "sensitivity.json"
+    if not sens_p.is_file() or sens_p.stat().st_size == 0:
+        return
+    try:
+        sens_doc = json.loads(sens_p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(sens_doc, dict):
+        return
+    draw_entries = _collect_prob_draw_counts(sens_doc)
+    if draw_entries:
+        min_path, min_draws = min(draw_entries, key=lambda x: x[1])
+        metrics["sensitivity_min_prob_draws"] = min_draws
+        metrics["sensitivity_prob_blocks_checked"] = len(draw_entries)
+        low_hard = [(p, n) for p, n in draw_entries if n < 100 and "secondary" not in p.lower()]
+        low_warn = [(p, n) for p, n in draw_entries if 50 <= n < 100 and "secondary" in p.lower()]
+        if low_hard:
+            hard.append(
+                f"insufficient Monte Carlo sensitivity draws (<100 unique draws in probabilistic block): "
+                f"{', '.join(f'{p}={n}' for p, n in low_hard[:4])}"
+            )
+        elif low_warn:
+            warn.append(
+                f"moderate draw count (50-99) in secondary sensitivity block(s): "
+                f"{', '.join(f'{p}={n}' for p, n in low_warn[:4])}"
+            )
+
+
+def check_calibration_and_holdout(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    sealed_preholdout: bool = False,
+    stage: str = "full",
+) -> None:
     fit_p = app_dir / "output" / "calibration_fit.csv"
     cal_p = app_dir / "output" / "calibration.json"
     if not fit_p.is_file():
@@ -913,12 +1496,44 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
     metrics["n_train_usable_rows"] = len(tr_usable)
     metrics["n_holdout_usable_rows"] = len(ho_usable)
 
-    has_struct_ho = isinstance(cal_doc, dict) and isinstance(cal_doc.get("holdout"), dict) and bool(cal_doc.get("holdout"))
-    if not ho_usable and not has_struct_ho:
-        hard.append(
-            "no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') "
-            "or structured calibration.json['holdout']; fit on an explicit training slice and evaluate strictly out-of-sample holdout predictions"
-        )
+    def _has_numeric_holdout_struct(ho_obj: Any) -> bool:
+        if not isinstance(ho_obj, dict) or not ho_obj:
+            return False
+        if _to_float(ho_obj.get("observed")) is not None and _to_float(ho_obj.get("modeled") or ho_obj.get("predicted")) is not None:
+            return True
+        if any(_to_float(ho_obj.get(k)) is not None for k in ("wape", "rmse", "mape", "r2", "log_wis", "n_rows")):
+            if _to_float(ho_obj.get("n_rows")) == 0.0:
+                return False
+            return True
+        for v in ho_obj.values():
+            if isinstance(v, dict) and _has_numeric_holdout_struct(v):
+                return True
+            if isinstance(v, list) and any(isinstance(it, dict) and _has_numeric_holdout_struct(it) for it in v[:5]):
+                return True
+        return False
+
+    has_struct_ho = isinstance(cal_doc, dict) and _has_numeric_holdout_struct(cal_doc.get("holdout"))
+    ro_usable_pre = [r for r in ro_rows if _usable_row(r)]
+    has_non_temporal_pre = isinstance(cal_doc, dict) and any(
+        bool(cal_doc.get(k)) for k in ("cross_sectional_validation", "external_benchmarks", "benchmark_replay", "empirical_benchmarks")
+    )
+    if sealed_preholdout and stage == "cal":
+        # Pre-unlock Stage 2a: holdout is physically stripped! Require rolling-origin or external pre-holdout checks instead.
+        if not ro_usable_pre and not has_non_temporal_pre:
+            hard.append(
+                "sealed pre-holdout Stage 2a missing pre-holdout out-of-sample checks (rolling_origin rows in "
+                "calibration_fit.csv or external/benchmark validation in calibration.json)"
+            )
+        if ho_usable:
+            warn.append(
+                f"sealed pre-holdout Stage 2a unexpectedly emitted {len(ho_usable)} split='holdout' row(s) before unlock"
+            )
+    else:
+        if not ho_usable and not has_struct_ho:
+            hard.append(
+                "no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') "
+                "or structured calibration.json['holdout']; fit on an explicit training slice and evaluate strictly out-of-sample holdout predictions"
+            )
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 
@@ -1199,64 +1814,287 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
         if cal_doc.get("degenerate") is True:
             hard.append("calibration.json reports degenerate=True (zero posterior mass)")
 
-        def _find_cal_metric(obj: Any, target_keys: tuple[str, ...]) -> tuple[bool, float | None]:
-            if isinstance(obj, dict):
-                for tk in target_keys:
-                    if tk in obj:
-                        raw = obj[tk]
-                        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                            fv = float(raw)
-                            return True, (fv if math.isfinite(fv) else fv)
-                        fv = _to_float(raw)
-                        return True, fv
-                for k, v in obj.items():
-                    if str(k).lower() in ("compute_telemetry", "pilot", "stages", "parameters"):
-                        continue
-                    if isinstance(v, dict):
-                        found_k, val_k = _find_cal_metric(v, target_keys)
-                        if found_k:
-                            return True, val_k
-            return False, None
+        # v3.5.2 Complete Multi-Hypothesis Convergence Scanner (fixes v3.5.1 first-match bug that hid H2 R-hat!)
+        est_early = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
+        w_map_raw = est_early.get("weights") if isinstance(est_early.get("weights"), dict) else {}
+        w_map_norm = {str(k).lower(): float(v) for k, v in w_map_raw.items() if _to_float(v) is not None}
+        scen_names_lower: set[str] = set()
+        scen_p_chk = app_dir / "output" / "scenarios.csv"
+        if scen_p_chk.is_file():
+            try:
+                scen_names_lower = {
+                    str(r.get("scenario") or r.get("strategy") or "").strip().lower()
+                    for r in _load_csv_rows(scen_p_chk)
+                }
+            except Exception:
+                pass
+        seal_audit_doc: dict[str, Any] = {}
+        sa_p = app_dir / "output" / "holdout_seal_audit.json"
+        if sa_p.is_file():
+            try:
+                seal_audit_doc = json.loads(sa_p.read_text(encoding="utf-8"))
+            except Exception:
+                seal_audit_doc = {}
 
-        found_ess, ess_v = _find_cal_metric(cal_doc, ("ess", "posterior_ess", "effective_sample_size"))
-        if not found_ess or ess_v is None or not math.isfinite(ess_v):
+        def _is_legit_disqualified(key_l: str, sub: dict[str, Any]) -> bool:
+            # Always check active stacking weight FIRST so an active hypothesis cannot bypass convergence via status='excluded'!
+            has_active_weight = bool(w_map_norm and key_l in w_map_norm and w_map_norm[key_l] > 1e-6)
+            if has_active_weight:
+                return False
+            if sub.get("discarded") is True or str(sub.get("status") or "").strip().lower() in ("discarded", "warmup", "excluded"):
+                return True
+            if sub.get("disqualified") is True:
+                if sub.get("disqualified_after_unlock") is True:
+                    return False
+                if w_map_norm and not any(wk != key_l and wv > 0.05 for wk, wv in w_map_norm.items()):
+                    return False
+                return True
+            if w_map_norm and key_l in w_map_norm and w_map_norm[key_l] <= 1e-6:
+                if any(wk != key_l and wv > 0.05 for wk, wv in w_map_norm.items()):
+                    return True
+            return False
+
+        # Detect inference method (analytic/quadrature/deterministic exempt from chain R-hat)
+        sampler_obj = cal_doc.get("sampler") if isinstance(cal_doc.get("sampler"), dict) else {}
+        sampler_meth = str(
+            sampler_obj.get("method") or cal_doc.get("inference_method") or cal_doc.get("method") or ""
+        ).strip().lower()
+        rhat_exempt = any(tok in sampler_meth for tok in ("analytic", "quadrature", "deterministic", "exact_grid"))
+        is_mcmc = any(tok in sampler_meth for tok in ("mcmc", "nuts", "hmc", "metropolis", "gibbs", "emcee"))
+
+        ess_entries: list[tuple[str, float | None, bool]] = []   # (path, val, is_minor_weight)
+        rhat_entries: list[tuple[str, float | None, bool]] = []
+        pk_entries: list[tuple[str, float | None]] = []
+
+        def _scan_conv(obj: Any, path: str = "", in_fold: bool = False, minor_w: bool = False) -> None:
+            if isinstance(obj, dict):
+                leaf_l = path.split(".")[-1].lower() if path else ""
+                active_here = bool(w_map_norm and leaf_l in w_map_norm and w_map_norm[leaf_l] > 1e-6)
+                if not active_here:
+                    if in_fold and (obj.get("excluded") is True or str(obj.get("status") or "").lower() == "excluded"):
+                        return
+                    if obj.get("discarded") is True or str(obj.get("status") or "").strip().lower() in ("discarded", "warmup"):
+                        return
+                lbl_sw = obj.get("label_switching_handled") is True
+                id_rh = _to_float(obj.get("identified_rhat_max") or obj.get("summary_rhat_max"))
+                if lbl_sw and id_rh is not None:
+                    rhat_entries.append((f"{path}.identified_rhat_max".lstrip("."), id_rh, minor_w))
+                for k, v in obj.items():
+                    kl = str(k).lower()
+                    cur_p = f"{path}.{k}".lstrip(".")
+                    # Skip SMC tempering 'stages' (legitimately low intermediate ESS) & non-convergence metadata,
+                    # AND skip 'pilot' UNLESS it holds a named hypothesis (e.g. H2) not explicitly discarded!
+                    if kl in ("compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks"):
+                        continue
+                    if kl == "pilot" and isinstance(v, dict):
+                        has_named_hyp = any(
+                            re.fullmatch(r"h\d+|hyp_?\d+", str(pk_k), re.I) or str(pk_k).lower() in w_map_norm
+                            for pk_k in v.keys()
+                        )
+                        if not has_named_hyp:
+                            continue
+                    if isinstance(v, dict) and _is_legit_disqualified(kl, v):
+                        continue
+                    child_minor = minor_w or (kl in w_map_norm and 0.0 < w_map_norm[kl] <= 0.05)
+                    child_fold = in_fold or ("fold" in kl or "rolling" in kl)
+                    if not child_fold:
+                        if kl in _ESS_KEYS:
+                            raw_v = v
+                            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                                ess_entries.append((cur_p, float(raw_v), child_minor))
+                            else:
+                                ess_entries.append((cur_p, _to_float(raw_v), child_minor))
+                            continue
+                        if kl in _RHAT_KEYS and not (lbl_sw and id_rh is not None):
+                            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                rhat_entries.append((cur_p, float(v), child_minor))
+                            else:
+                                rhat_entries.append((cur_p, _to_float(v), child_minor))
+                            continue
+                        if kl == "rhat_by_param" and isinstance(v, dict) and not (lbl_sw and id_rh is not None):
+                            for pk_n, pv in v.items():
+                                fv = float(pv) if isinstance(pv, (int, float)) and not isinstance(pv, bool) else _to_float(pv)
+                                rhat_entries.append((f"{cur_p}.{pk_n}", fv, child_minor))
+                            continue
+                        if kl in ("pareto_k", "pareto_k_max"):
+                            fv = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else _to_float(v)
+                            pk_entries.append((cur_p, fv))
+                            continue
+                    if isinstance(v, dict):
+                        if kl == "parameters" and not any(rk in v for rk in _RHAT_KEYS):
+                            continue
+                        _scan_conv(v, cur_p, child_fold, child_minor)
+                    elif isinstance(v, list) and child_fold is False:
+                        for idx, it in enumerate(v[:30]):
+                            if isinstance(it, dict):
+                                _scan_conv(it, f"{cur_p}[{idx}]", child_fold, child_minor)
+
+        _scan_conv(cal_doc)
+
+        # Evaluate active posterior ESS (take min across active hypotheses)
+        active_ess = [(p, v) for p, v, mw in ess_entries if not mw]
+        minor_ess = [(p, v) for p, v, mw in ess_entries if mw]
+        if not ess_entries:
             hard.append("calibration.json missing finite posterior ESS ('ess')")
         else:
-            metrics["posterior_ess"] = ess_v
-            if ess_v < 200:
-                hard.append(f"low posterior ESS={ess_v:.1f} (<200); increase sampling budget or improve proposal")
+            bad_nan_ess = [p for p, v in active_ess if v is None or not math.isfinite(v)]
+            finite_active_ess = [(p, float(v)) for p, v in active_ess if v is not None and math.isfinite(v)]
+            if bad_nan_ess:
+                hard.append(f"calibration.json reports non-finite/malformed posterior ESS at {', '.join(bad_nan_ess[:3])}")
+            elif finite_active_ess:
+                min_p, min_e = min(finite_active_ess, key=lambda x: x[1])
+                metrics["posterior_ess"] = min_e
+                metrics["posterior_ess_min_path"] = min_p
+                if min_e < 200:
+                    hard.append(f"low posterior ESS={min_e:.1f} (<200) at {min_p}; increase sampling budget or improve proposal")
+            elif minor_ess:
+                fin_m = [(p, float(v)) for p, v in minor_ess if v is not None and math.isfinite(v)]
+                if fin_m:
+                    metrics["posterior_ess"] = min(v for _, v in fin_m)
+            for mp, mv in minor_ess:
+                if mv is not None and math.isfinite(mv) and mv < 200:
+                    warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
 
-        found_rh, rh_v = _find_cal_metric(cal_doc, ("rhat_max", "r_hat_max", "rhat", "r_hat"))
-        if found_rh:
-            if rh_v is None or not math.isfinite(rh_v):
-                hard.append(f"calibration.json reports non-finite R-hat ({rh_v})")
-            else:
-                metrics["posterior_rhat"] = rh_v
-                if rh_v > 1.20:
-                    hard.append(
-                        f"non-converged posterior chains: R-hat={rh_v:.4f} (>1.20); fix sampler convergence or proposal geometry"
-                    )
-                elif rh_v > 1.05:
-                    warn.append(f"elevated R-hat={rh_v:.4f} (>1.05); check chain convergence")
+        # Evaluate active posterior R-hat (take MAX across ALL active hypotheses — fixes v3.5.1 first-match bug!)
+        if not rhat_exempt:
+            active_rh = [(p, v) for p, v, mw in rhat_entries if not mw]
+            if active_rh:
+                bad_nan_rh = [p for p, v in active_rh if v is None or not math.isfinite(v)]
+                fin_rh = [(p, float(v)) for p, v in active_rh if v is not None and math.isfinite(v)]
+                if bad_nan_rh:
+                    hard.append(f"calibration.json reports non-finite R-hat at {', '.join(bad_nan_rh[:3])}")
+                if fin_rh:
+                    max_p, max_r = max(fin_rh, key=lambda x: x[1])
+                    metrics["posterior_rhat"] = max_r
+                    metrics["posterior_rhat_max_path"] = max_p
+                    rhat_hard_thr = 1.05 if stage == "cal" else 1.10
+                    if max_r > rhat_hard_thr:
+                        hard.append(
+                            f"non-converged posterior chains: max R-hat={max_r:.4f} (>{rhat_hard_thr:.2f}) at {max_p}; "
+                            f"fix sampler convergence or proposal geometry"
+                        )
+                    elif max_r > 1.05:
+                        warn.append(f"elevated R-hat={max_r:.4f} (>1.05) at {max_p}; check chain convergence")
+            elif is_mcmc:
+                warn.append(f"MCMC sampler ('{sampler_meth}') reported no R-hat/PSRF diagnostic in calibration.json")
 
-        found_pk, pk_v = _find_cal_metric(cal_doc, ("pareto_k", "pareto_k_max"))
-        if found_pk and pk_v is not None and math.isfinite(pk_v):
+        fin_pk = [(p, float(v)) for p, v in pk_entries if v is not None and math.isfinite(v)]
+        if fin_pk:
+            pk_p, pk_v = max(fin_pk, key=lambda x: x[1])
             metrics["posterior_pareto_k"] = pk_v
             if pk_v > 1.0:
-                hard.append(f"unreliable importance sampling tail: pareto_k={pk_v:.3f} (>1.0)")
+                hard.append(f"unreliable importance sampling tail: pareto_k={pk_v:.3f} (>1.0) at {pk_p}")
             elif pk_v > 0.7:
-                warn.append(f"elevated importance-sampling pareto_k={pk_v:.3f} (>0.7)")
+                warn.append(f"elevated importance-sampling pareto_k={pk_v:.3f} (>0.7) at {pk_p}")
 
+        # v3.5.2 Host-Recomputed Numerical Discretization / Step-Halving Integrity Check
+        num_block = (
+            cal_doc.get("numerical_integrity")
+            or cal_doc.get("step_halving")
+            or cal_doc.get("numerics")
+        )
+        s2a_st = cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}
+        for sk_n, sv_n in s2a_st.items():
+            if "numerical_gate_pass" in str(sk_n).lower():
+                if sv_n is False:
+                    hard.append(f"calibration.json reports failed numerical step-halving gate ({sk_n}=False)")
+                elif isinstance(sv_n, dict):
+                    failed_hyps = [
+                        hk for hk, hv in sv_n.items()
+                        if hv is False and not (w_map_norm and w_map_norm.get(str(hk).lower(), 1.0) <= 1e-6)
+                    ]
+                    if failed_hyps:
+                        hard.append(
+                            f"calibration.json reports failed numerical step-halving gate ({sk_n}) on {', '.join(failed_hyps)}"
+                        )
+        if isinstance(num_block, dict):
+            td_mode = str(num_block.get("time_discretization") or "fixed_dt").strip().lower()
+            exempt_td = td_mode in ("structural", "exact_discrete") or (td_mode == "adaptive" and num_block.get("applicable") is False)
+            if not exempt_td:
+                if num_block.get("passed") is False:
+                    hard.append("calibration.json numerical_integrity step-halving gate reported passed=False")
+                vb_map = num_block.get("values_base")
+                vh_map = num_block.get("values_half")
+                if isinstance(vb_map, dict) and isinstance(vh_map, dict) and (vb_map or vh_map):
+                    common_step_keys = sorted(set(vb_map) & set(vh_map))
+                    if not common_step_keys:
+                        hard.append(
+                            "invalid step-halving numerical_integrity: values_base and values_half share 0 overlapping metric keys"
+                        )
+                    dt_b = _to_float(num_block.get("dt_base"))
+                    dt_h = _to_float(num_block.get("dt_half"))
+                    if dt_b is None or dt_h is None or not (math.isfinite(dt_b) and math.isfinite(dt_h) and dt_b > 0 and dt_h > 0):
+                        if "dt_base" in num_block or "dt_half" in num_block:
+                            hard.append(
+                                f"invalid step-halving discretization: non-positive or non-finite dt_base={dt_b!r}, dt_half={dt_h!r}"
+                            )
+                    else:
+                        ratio_dt = dt_h / dt_b
+                        if td_mode == "fixed_dt" and not (0.45 <= ratio_dt <= 0.55):
+                            hard.append(
+                                f"invalid step-halving discretization: dt_half/dt_base={ratio_dt:.3f} (expected ~0.50)"
+                            )
+                        elif td_mode == "adaptive" and ratio_dt >= 0.90:
+                            hard.append(
+                                f"invalid adaptive solver tolerance check: dt_half/dt_base={ratio_dt:.3f} (expected strictly tighter tolerance)"
+                            )
+                    raw_rtol = _to_float(num_block.get("rtol"))
+                    raw_atol = _to_float(num_block.get("atol"))
+                    if (raw_rtol is not None and (not math.isfinite(raw_rtol) or raw_rtol < 0)) or (
+                        raw_atol is not None and (not math.isfinite(raw_atol) or raw_atol < 0 or raw_atol > 1.0)
+                    ):
+                        hard.append(
+                            f"invalid step-halving numerical_integrity tolerances: rtol={raw_rtol!r}, atol={raw_atol!r} (must be finite and bounded)"
+                        )
+                    rtol_n = min(raw_rtol, 0.10) if (raw_rtol is not None and math.isfinite(raw_rtol) and raw_rtol >= 0) else 0.10
+                    atol_n = min(raw_atol, 1.0) if (raw_atol is not None and math.isfinite(raw_atol) and raw_atol >= 0) else 1e-6
+                    d_margin = _to_float(num_block.get("decision_margin"))
+                    mcse_map = num_block.get("mcse_by_metric") if isinstance(num_block.get("mcse_by_metric"), dict) else {}
+                    bad_step: list[str] = []
+                    recomp_max = 0.0
+                    for mk in common_step_keys:
+                        v0 = _to_float(vb_map[mk])
+                        v1 = _to_float(vh_map[mk])
+                        if v0 is None or v1 is None or not (math.isfinite(v0) and math.isfinite(v1)):
+                            bad_step.append(f"{mk}=non-finite")
+                            continue
+                        adiff = abs(v1 - v0)
+                        scale = max(abs(v0), abs(v1))
+                        rdiff = (adiff / scale) if scale > atol_n else 0.0
+                        recomp_max = max(recomp_max, rdiff)
+                        mcse_k = max(0.0, _to_float(mcse_map.get(mk)) or 0.0)
+                        if not math.isfinite(mcse_k):
+                            mcse_k = 0.0
+                        ok_k = adiff <= (atol_n + rtol_n * scale + 3.0 * mcse_k)
+                        if not ok_k and d_margin is not None and math.isfinite(d_margin) and abs(d_margin) > atol_n:
+                            if (adiff / abs(d_margin)) <= 0.20:
+                                ok_k = True
+                        if not ok_k:
+                            bad_step.append(f"{mk} (rel={rdiff:.1%})")
+                    metrics["step_halving_recomputed_max_rel_diff"] = round(recomp_max, 4)
+                    if bad_step:
+                        hard.append(
+                            f"step-halving numerical discretization non-convergence (host-recomputed): {'; '.join(bad_step[:4])}"
+                        )
+        elif _detect_workspace_v352(app_dir):
+            warn.append("calibration.json missing 'numerical_integrity' step-halving/discretization record")
+
+        # v3.5.2 Ratio-Based Anti-Saturation Gate (catches df~n memorizers & 2.1% smoothing dodgers cleanly!)
         ident = cal_doc.get("identifiability")
         if isinstance(ident, dict):
+            params_dict = ident.get("parameters") if isinstance(ident.get("parameters"), dict) else {}
+            n_free_host = len(params_dict) if params_dict else ident.get("n_free_params")
             n_free = ident.get("n_free_params")
             n_obs = ident.get("n_train_obs")
             opp = ident.get("obs_per_param")
+            if isinstance(n_obs, (int, float)) and isinstance(n_free_host, int) and n_free_host > 0:
+                opp = round(float(n_obs) / n_free_host, 2)
             frac_pd = ident.get("fraction_prior_dominated")
             pd_list = ident.get("prior_dominated_params") or []
             b_hits = ident.get("boundary_hits") or []
             metrics["identifiability"] = {
                 "n_free_params": n_free,
+                "n_free_params_host_counted": n_free_host,
                 "n_train_obs": n_obs,
                 "obs_per_param": opp,
                 "n_data_constrained": ident.get("n_data_constrained"),
@@ -1267,9 +2105,9 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
             }
             if isinstance(opp, (int, float)) and opp < 1.5:
                 warn.append(
-                    f"under-determined calibration: only {n_obs} training obs for {n_free} free params (obs_per_param={opp:.2f} < 1.5)"
+                    f"under-determined calibration: only {n_obs} training obs for {n_free_host} free params (obs_per_param={opp:.2f} < 1.5)"
                 )
-            if isinstance(frac_pd, (int, float)) and frac_pd > 0.60 and pd_list:
+            if isinstance(frac_pd, (int, float)) and frac_pd > 0.40 and pd_list:
                 warn.append(
                     f"{100.0 * frac_pd:.0f}% of calibrated parameters are prior-dominated (<20% variance contraction): "
                     f"{', '.join(str(x) for x in pd_list[:6])}"
@@ -1308,18 +2146,56 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
                 "to audit data-constrained vs prior-dominated parameters"
             )
 
-        # Deep-Mode rolling-origin fold ESS & stacking-collapse audit
+        # Ratio-based anti-saturation check (only when >=10 train rows & rolling-origin present on non-tiny streams!)
+        if (
+            len(tr_usable) >= 10
+            and len(ro_usable) >= 4
+            and tr_wape is not None
+            and ro_wape is not None
+            and tr_wape < 0.05
+            and ro_wape > 0.35
+            and tr_wape < 0.25 * ro_wape
+        ):
+            tr_obs_vals = [_to_float(r.get("observed")) for r in tr_primary]
+            tr_obs_fin = [abs(x) for x in tr_obs_vals if x is not None and math.isfinite(x)]
+            if tr_obs_fin and statistics.fmean(tr_obs_fin) >= 1e-3:
+                hard.append(
+                    f"in-sample saturation detected: train WAPE={tr_wape:.4f} (<0.05 and <0.25x rolling WAPE={ro_wape:.3f}); "
+                    f"replace saturated per-observation latent intensities with a jointly calibrated mechanistic engine"
+                )
+
+        # Advisory self-reported coupling_audit check (explicit False -> HARD; missing without host probe -> WARN)
+        ca = cal_doc.get("coupling_audit")
+        if isinstance(ca, dict):
+            if ca.get("same_engine_verified") is False:
+                hard.append("calibration.json coupling_audit reports same_engine_verified=False")
+            if (
+                ca.get("historical_intervention_present") is True
+                and ca.get("expected_effect_within_window", True) is not False
+                and ca.get("counterfactual_direction_ok") is False
+            ):
+                hard.append("calibration.json coupling_audit reports counterfactual_direction_ok=False")
+        elif _detect_workspace_v352(app_dir) and "host_coupling_probe" not in metrics:
+            warn.append(
+                "no host-callable v3_coupling_probe() or coupling_audit block found; add v3_coupling_probe(data_dir) for verified engine coupling"
+            )
+
+        # Deep-Mode rolling-origin fold ESS & stacking-collapse audit (only on folds actually used in stacking!)
         est = cal_doc.get("ensemble_stacking")
         if isinstance(est, dict):
             w_map = est.get("weights") if isinstance(est.get("weights"), dict) else {}
-            eff_n = _to_float(est.get("effective_n_models"))
+            w_vals = [float(v) for v in w_map.values() if _to_float(v) is not None and float(v) > 0.0]
+            host_eff_n = round(1.0 / max(sum(v * v for v in w_vals), 1e-12), 3) if w_vals else _to_float(est.get("effective_n_models"))
+            eff_n = host_eff_n
             min_f_ess = _to_float(est.get("min_fold_ess_observed"))
-            if min_f_ess is None:
-                # Also scan nested rolling_origin / folds diagnostics for per-fold ESS values
+            n_excl_rows = int(_to_float(est.get("n_degenerate_rows_excluded")) or 0)
+            if min_f_ess is None and n_excl_rows == 0:
                 fold_ess_vals: list[float] = []
 
                 def _collect_fold_ess(obj: Any, in_fold: bool = False) -> None:
                     if isinstance(obj, dict):
+                        if obj.get("excluded") is True or str(obj.get("status") or "").lower() == "excluded":
+                            return
                         for k, v in obj.items():
                             kl = str(k).lower()
                             if in_fold and kl in ("ess", "min_ess", "fold_ess", "posterior_ess"):
@@ -1338,18 +2214,19 @@ def check_calibration_and_holdout(app_dir: Path, hard: list[str], warn: list[str
 
             metrics["ensemble_stacking_audit"] = {
                 "n_models": len(w_map),
+                "n_nonzero_weights": sum(1 for v in w_vals if v > 1e-6),
                 "effective_n_models": eff_n,
                 "min_fold_ess": round(min_f_ess, 2) if min_f_ess is not None else None,
                 "stacking_reliability": est.get("stacking_reliability"),
             }
             if len(w_map) >= 2:
-                if min_f_ess is not None and min_f_ess < 25.0 and eff_n is not None and eff_n <= 1.05:
+                if min_f_ess is not None and min_f_ess < 25.0 and eff_n is not None and eff_n <= 1.05 and n_excl_rows == 0:
                     hard.append(
                         f"degenerate rolling-origin stacking collapse: min fold ESS={min_f_ess:.1f} (<25) "
                         f"produced 1.0/0.0 weights (effective_n_models={eff_n:.2f}); fix fold proposals or pass "
                         f"fold_ess to bayesian_stacking_weights(..., min_fold_ess=50.0)"
                     )
-                elif min_f_ess is not None and min_f_ess < 50.0:
+                elif min_f_ess is not None and min_f_ess < 50.0 and n_excl_rows == 0:
                     warn.append(
                         f"low rolling-origin fold ESS={min_f_ess:.1f} (<50) in ensemble_stacking; "
                         f"verify stacking weights are not driven by degenerate fold posteriors"
@@ -1473,9 +2350,21 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
                 f"({metrics.get('holdout_ci_coverage')}, {cov_pct:.1f}%)"
             )
 
-    # Holdout-honesty audit: if holdout_evaluations_log records >=2 looks during development,
-    # prose must NOT claim the holdout was "untouched" or "strictly unseen".
+    # Holdout-honesty audit: check BOTH holdout_seal_audit.json (host-authoritative) AND holdout_evaluations_log.json
     n_ho_looks = 0
+    seal_status_aud = ""
+    seal_aud_p = app_dir / "output" / "holdout_seal_audit.json"
+    if seal_aud_p.is_file():
+        try:
+            sa = json.loads(seal_aud_p.read_text(encoding="utf-8"))
+            if isinstance(sa, dict):
+                hl_v = _to_float(sa.get("holdout_looks"))
+                if hl_v is not None:
+                    n_ho_looks = max(n_ho_looks, int(hl_v))
+                seal_status_aud = str(sa.get("seal_status") or "").strip().lower()
+                metrics["holdout_seal_status"] = seal_status_aud
+        except Exception:
+            pass
     for lp in (app_dir / "model" / "holdout_evaluations_log.json", app_dir / "output" / "holdout_evaluations_log.json"):
         if lp.is_file():
             try:
@@ -1486,24 +2375,74 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
                     for k in ("evaluations", "entries", "looks", "history"):
                         if isinstance(log_obj.get(k), list):
                             n_ho_looks = max(n_ho_looks, len(log_obj[k]))
-                    nl = _to_float(log_obj.get("n_looks") or log_obj.get("count"))
+                    nl = _to_float(log_obj.get("n_looks") or log_obj.get("count") or log_obj.get("holdout_looks"))
                     if nl is not None:
                         n_ho_looks = max(n_ho_looks, int(nl))
             except Exception:
                 pass
     if n_ho_looks:
         metrics["holdout_eval_looks_logged"] = n_ho_looks
-    if n_ho_looks >= 2:
-        if re.search(
-            r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen)\s+(?:\S+\s+){0,3}holdout\b"
-            r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b",
-            txt,
-            re.I,
-        ):
-            hard.append(
-                f"report.md describes the holdout as 'untouched/unseen' despite holdout_evaluations_log.json "
-                f"recording {n_ho_looks} development evaluations; disclose development looks honestly"
+    _untouched_re = re.compile(
+        r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
+        r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b",
+        re.I,
+    )
+    if seal_status_aud == "unsealed" and _untouched_re.search(txt):
+        hard.append(
+            "report.md claims a 'sealed/untouched/unseen' holdout despite holdout_seal_audit.json recording "
+            "seal_status='unsealed'; disclose unsealed holdout exposure honestly"
+        )
+    if n_ho_looks >= 2 and _untouched_re.search(txt):
+        hard.append(
+            f"report.md describes the holdout as 'untouched/unseen/single-look' despite audit log "
+            f"recording {n_ho_looks} holdout evaluations; disclose development looks honestly"
+        )
+    if ans_p.is_file():
+        try:
+            ans_aud = json.loads(ans_p.read_text(encoding="utf-8"))
+            scope_d = ans_aud.get("scope_declarations") if isinstance(ans_aud, dict) else None
+            if isinstance(scope_d, dict):
+                ans_looks = _to_float(scope_d.get("holdout_looks"))
+                if n_ho_looks >= 2 and ans_looks is not None and int(ans_looks) < n_ho_looks:
+                    hard.append(
+                        f"answer.json reports holdout_looks={int(ans_looks)} contradicting authoritative audit count {n_ho_looks}"
+                    )
+                if seal_status_aud == "unsealed" and scope_d.get("physically_sealed_holdout") is True:
+                    hard.append(
+                        "answer.json claims physically_sealed_holdout=True despite holdout_seal_audit.json seal_status='unsealed'"
+                    )
+        except Exception:
+            pass
+
+    # v3.5.2 Host-Computed K=1 Single-Survivor Honesty Check (guard against empty weights dicts!)
+    est_aud = metrics.get("ensemble_stacking_audit")
+    if isinstance(est_aud, dict):
+        n_mod_w = int(est_aud.get("n_models") or 0)
+        n_nz = est_aud.get("n_nonzero_weights")
+        eff_n_aud = est_aud.get("effective_n_models")
+        if n_mod_w >= 1 and n_nz is not None and int(n_nz) == 1:
+            is_v352 = _detect_workspace_v352(app_dir)
+            ans_mode = ""
+            if ans_p.is_file():
+                try:
+                    ad = json.loads(ans_p.read_text(encoding="utf-8"))
+                    ans_mode = str(ad.get("ensemble_mode") or (ad.get("scope_declarations") or {}).get("ensemble_mode") or "").strip().lower()
+                except Exception:
+                    pass
+            claims_multi = bool(re.search(r"\bmulti[- ]model\s+ensemble\b", txt[:3500], re.I))
+            discloses_single = bool(
+                re.search(r"\b(?:single[- ]survivor|k\s*=\s*1|effective_n_models\s*[=:]\s*1|1\.00\s*effective|one\s+(?:surviving|qualified|active)\s+model|single\s+model\s+carries\s+100%|weight\s*=\s*1\.0)\b", txt, re.I)
             )
+            if is_v352 and ans_mode != "single_survivor_k1":
+                hard.append(
+                    f"K=1 single-survivor model (n_nonzero_weights={n_nz}, eff_n={eff_n_aud}) must declare "
+                    f"answer.json['ensemble_mode'] = 'single_survivor_k1' (got {ans_mode!r})"
+                )
+            elif claims_multi and not discloses_single:
+                hard.append(
+                    f"report.md title/summary claims a 'multi-model ensemble' despite only K=1 active model "
+                    f"(n_nonzero_weights={n_nz}, eff_n={eff_n_aud}) without disclosing single-survivor downgrade"
+                )
 
     # Commissioned deliverable completeness audit (decision_contract.yaml::required_deliverables + explicit omission phrases)
     dc_p = app_dir / "decision_contract.yaml"
@@ -1638,6 +2577,8 @@ def verify_workspace(
     repro_timeout_s: int = 420,
     extra_pythonpath: str | None = None,
     write_report: bool = True,
+    sealed_preholdout: bool = False,
+    forbidden_roots: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic v3 verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -1648,24 +2589,33 @@ def verify_workspace(
     check_data_and_contract(root, hard, warn, metrics)
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
-        check_calibration_and_holdout(root, hard, warn, metrics)
+        check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal")
         out_p = root / "v3_verify_cal_report.json"
     else:
         check_deliverables(root, hard, warn, metrics)
         check_invariants_and_policy(root, hard, warn, metrics)
-        check_calibration_and_holdout(root, hard, warn, metrics)
-        check_cross_file_parity(root, hard, warn, metrics)
-        check_report_audit(root, hard, warn, metrics)
+        check_sensitivity_audit(root, hard, warn, metrics)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
             check_offline_reproduction(
-                root, hard, warn, metrics, timeout_s=repro_timeout_s, extra_pythonpath=extra_pythonpath
+                root,
+                hard,
+                warn,
+                metrics,
+                timeout_s=repro_timeout_s,
+                extra_pythonpath=extra_pythonpath,
+                forbidden_roots=forbidden_roots,
             )
+        check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full")
+        check_cross_file_parity(root, hard, warn, metrics)
+        check_report_audit(root, hard, warn, metrics)
         out_p = root / "v3_verify_report.json"
 
+    hard_codes = [classify_hard_failure_code(m) for m in hard]
     report = {
         "stage": stage,
         "ok": len(hard) == 0,
         "hard_failures": hard,
+        "hard_codes": hard_codes,
         "warnings": warn,
         "metrics": metrics,
     }
