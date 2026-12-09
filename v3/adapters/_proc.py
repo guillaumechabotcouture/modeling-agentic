@@ -50,8 +50,8 @@ def _parse_ps_cputime(raw: str) -> float | None:
         return None
 
 
-def _pg_cpu_seconds_procfs(pgid: int) -> float | None:
-    """Linux `/proc` reader: sum user+system CPU seconds across all live PIDs in process group `pgid`."""
+def _pg_cpu_map_procfs(pgid: int) -> dict[tuple[int, str], float] | None:
+    """Linux `/proc` reader: map `(pid, starttime)` -> user+system CPU seconds in process group `pgid`."""
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return None
@@ -61,8 +61,7 @@ def _pg_cpu_seconds_procfs(pgid: int) -> float | None:
         clk_tck = 100.0
     if clk_tck <= 0:
         clk_tck = 100.0
-    total_ticks = 0
-    found = False
+    out: dict[tuple[int, str], float] = {}
     target = int(pgid)
     try:
         entries = list(proc_root.iterdir())
@@ -79,20 +78,20 @@ def _pg_cpu_seconds_procfs(pgid: int) -> float | None:
         if rp < 0:
             continue
         fields = raw[rp + 2 :].split()
-        # After '(comm) ': fields[0]=state, [1]=ppid, [2]=pgrp, ..., [11]=utime, [12]=stime
-        if len(fields) < 13:
+        # After '(comm) ': fields[0]=state, [1]=ppid, [2]=pgrp, ..., [11]=utime, [12]=stime, ..., [19]=starttime
+        if len(fields) < 20:
             continue
         try:
             if int(fields[2]) != target:
                 continue
-            total_ticks += int(fields[11]) + int(fields[12])
-            found = True
+            cpu_s = (int(fields[11]) + int(fields[12])) / clk_tck
+            out[(int(entry.name), fields[19])] = cpu_s
         except ValueError:
             continue
-    return (total_ticks / clk_tck) if found else None
+    return out if out else None
 
 
-def _pg_cpu_seconds_darwin(pgid: int) -> float | None:
+def _pg_cpu_map_darwin(pgid: int) -> dict[tuple[int, str], float] | None:
     """macOS `libproc` fallback when `/bin/ps` is blocked (e.g., sandboxed runners)."""
     if sys.platform != "darwin":
         return None
@@ -152,44 +151,71 @@ def _pg_cpu_seconds_darwin(pgid: int) -> float | None:
                     if cpid > 0 and cpid not in seen:
                         queue.append(cpid)
 
-        total_ticks = 0
-        found = False
+        out: dict[tuple[int, str], float] = {}
         for pid in seen:
             info = _ProcTaskInfo()
             rc = lib.proc_pidinfo(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
             if rc > 0:
-                total_ticks += int(info.pti_total_user) + int(info.pti_total_system)
-                found = True
-        return (total_ticks * scale_s) if found else None
+                out[(pid, "")] = (int(info.pti_total_user) + int(info.pti_total_system)) * scale_s
+        return out if out else None
     except Exception:
         return None
 
 
-def _pg_cpu_seconds(pgid: int) -> float | None:
-    """Return total CPU seconds consumed across all live processes in process group `pgid` (Linux/macOS)."""
-    val = _pg_cpu_seconds_procfs(pgid)
-    if val is not None:
-        return val
+def _pg_cpu_map(pgid: int) -> dict[tuple[int, str], float] | None:
+    """Return per-process `(pid, starttime) -> CPU seconds` across live processes in process group `pgid`."""
+    cmap = _pg_cpu_map_procfs(pgid)
+    if cmap is not None:
+        return cmap
     try:
         out = subprocess.check_output(
-            ["ps", "-A", "-o", "pgid=,time="],
+            ["ps", "-A", "-o", "pgid=,pid=,time="],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=2.0,
         )
     except Exception:
-        return _pg_cpu_seconds_darwin(pgid)
-    total = 0.0
-    found = False
+        return _pg_cpu_map_darwin(pgid)
+    res: dict[tuple[int, str], float] = {}
     target = str(int(pgid))
     for line in out.splitlines():
         cols = line.split()
-        if len(cols) >= 2 and cols[0] == target:
-            val = _parse_ps_cputime(cols[1])
+        if len(cols) >= 3 and cols[0] == target:
+            try:
+                pid_i = int(cols[1])
+            except ValueError:
+                continue
+            val = _parse_ps_cputime(cols[2])
             if val is not None:
-                total += val
-                found = True
-    return total if found else _pg_cpu_seconds_darwin(pgid)
+                res[(pid_i, "")] = val
+    return res if res else _pg_cpu_map_darwin(pgid)
+
+
+def _cpu_delta_since(
+    prev: dict[tuple[int, str], float] | None,
+    curr: dict[tuple[int, str], float] | None,
+) -> float:
+    """Monotonic positive CPU delta across worker turnover (exiting workers never subtract from new workers)."""
+    if not curr:
+        return 0.0
+    prev_m = prev or {}
+    delta = 0.0
+    for key, cpu_s in curr.items():
+        old_s = prev_m.get(key)
+        if old_s is None:
+            delta += max(0.0, cpu_s)
+        elif cpu_s >= old_s:
+            delta += cpu_s - old_s
+        else:
+            # PID reuse when starttime tag is unavailable (ps/darwin): treat fresh counter as new CPU work.
+            delta += max(0.0, cpu_s)
+    return delta
+
+
+def _pg_cpu_seconds(pgid: int) -> float | None:
+    """Convenience total CPU seconds across live processes in process group `pgid`."""
+    cmap = _pg_cpu_map(pgid)
+    return sum(cmap.values()) if cmap is not None else None
 
 
 def _terminate_pg(proc: subprocess.Popen[bytes], *, grace_s: float = 5.0) -> None:
@@ -316,7 +342,8 @@ def stream_popen(
     timed_out = False
     idle_stalled = False
     seen_result_at: float | None = None
-    last_pg_cpu: float | None = _pg_cpu_seconds(proc.pid) if idle_limit is not None else None
+    last_pg_cpu_map: dict[tuple[int, str], float] | None = _pg_cpu_map(proc.pid) if idle_limit is not None else None
+    acc_cpu_delta: float = 0.0
     last_cpu_sample_at: float = now0
     sel = selectors.DefaultSelector()
     sel.register(out_fd, selectors.EVENT_READ, data="out")
@@ -334,12 +361,14 @@ def stream_popen(
                     timed_out = True
                     break
                 if rem_idle is not None and rem_idle <= 0:
-                    curr_cpu = _pg_cpu_seconds(proc.pid)
-                    prev_cpu = 0.0 if last_pg_cpu is None else last_pg_cpu
+                    curr_map = _pg_cpu_map(proc.pid)
+                    if curr_map is not None:
+                        acc_cpu_delta += _cpu_delta_since(last_pg_cpu_map, curr_map)
+                        last_pg_cpu_map = curr_map
                     min_cpu_delta = min(0.5, max(0.05, 0.20 * idle_limit))
-                    if curr_cpu is not None and (curr_cpu - prev_cpu) >= min_cpu_delta:
-                        # Process group is actively burning CPU (e.g., silent long-running calibration in Bash).
-                        last_pg_cpu = curr_cpu
+                    if curr_map is not None and acc_cpu_delta >= min_cpu_delta:
+                        # Process group is actively burning CPU (robust across worker pool exits/restarts).
+                        acc_cpu_delta = 0.0
                         last_cpu_sample_at = now
                         last_activity = now
                         rem_idle = idle_limit
@@ -347,6 +376,12 @@ def stream_popen(
                         timed_out = True
                         idle_stalled = True
                         break
+                elif idle_limit is not None and (now - last_cpu_sample_at) >= min(10.0, max(0.25, idle_limit / 3.0)):
+                    curr_map = _pg_cpu_map(proc.pid)
+                    if curr_map is not None:
+                        acc_cpu_delta += _cpu_delta_since(last_pg_cpu_map, curr_map)
+                        last_pg_cpu_map = curr_map
+                    last_cpu_sample_at = now
                 if seen_result_at is not None and (now - seen_result_at) > 15.0:
                     break
                 wait_candidates = [0.25]
@@ -384,10 +419,11 @@ def stream_popen(
                             eof = True
                             break
                         last_activity = time.monotonic()
+                        acc_cpu_delta = 0.0
                         if idle_limit is not None and (last_activity - last_cpu_sample_at) >= 10.0:
-                            c_now = _pg_cpu_seconds(proc.pid)
+                            c_now = _pg_cpu_map(proc.pid)
                             if c_now is not None:
-                                last_pg_cpu = c_now
+                                last_pg_cpu_map = c_now
                                 last_cpu_sample_at = last_activity
                         text = utf8_dec.decode(chunk, final=False)
                         buf += text
