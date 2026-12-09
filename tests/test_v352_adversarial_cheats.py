@@ -730,8 +730,13 @@ def test_19_pr_review_p0_p1_seal_regressions() -> None:
             }),
             encoding="utf-8",
         )
-        led_leak = HoldoutSealManager(app_leak, state_leak).seal_from_contract()
+        mgr_leak = HoldoutSealManager(app_leak, state_leak)
+        led_leak = mgr_leak.seal_from_contract(before_agent_access=True)
         assert led_leak["seal_status"] == "partially_sealed", led_leak
+        assert led_leak["sealed_before_agent_access"] is False
+        unlocked = mgr_leak.unlock_for_holdout()
+        assert unlocked["pre_unlock_seal_status"] == "partially_sealed"
+        assert "exploratory" in mgr_leak.validation_notice(unlocked)
         assert led_leak["residual_leak_warnings"], led_leak
 
 
@@ -796,4 +801,200 @@ def test_20_pr_review_p1_verifier_regressions() -> None:
         (a3 / "output" / "calibration.json").write_text(json.dumps(cal3), encoding="utf-8")
         r3 = verifier.verify_workspace(a3, stage="full", run_repro=False, write_report=False)
         assert r3["ok"], r3["hard_failures"]
+
+
+def test_21_scored_once_prose_and_reproduce_holdout_contradictions() -> None:
+    """v3.5.3: Catch 'scored once' / stale holdout_looks=1 across report.md, reproduce.py, and answer.json."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+
+        # 1. Stale 'scored once' in report.md + reproduce.py + top-level answer.json holdout_looks=1 vs audit=3
+        a1 = base / "a1"
+        _write_valid_workspace(a1)
+        _mark_v352(a1)
+        (a1 / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({"schema_version": "3.5.2", "seal_status": "unlocked", "holdout_looks": 3}),
+            encoding="utf-8",
+        )
+        rep = (a1 / "output" / "report.md").read_text(encoding="utf-8")
+        (a1 / "output" / "report.md").write_text(rep + "\n## 5. Holdout\nScored once on the frozen model.\n", encoding="utf-8")
+        repro = (a1 / "model" / "reproduce.py").read_text(encoding="utf-8")
+        (a1 / "model" / "reproduce.py").write_text('"""Holdout scored once with a single-look validation log."""\n' + repro, encoding="utf-8")
+        ans = json.loads((a1 / "output" / "answer.json").read_text(encoding="utf-8"))
+        ans["holdout_looks"] = 1
+        (a1 / "output" / "answer.json").write_text(json.dumps(ans), encoding="utf-8")
+        r1 = verifier.verify_workspace(a1, stage="full", run_repro=False, write_report=False)
+        assert not r1["ok"]
+        joined = " | ".join(r1["hard_failures"])
+        assert "report.md describes the holdout as" in joined, r1["hard_failures"]
+        assert "model/reproduce.py claims" in joined, r1["hard_failures"]
+        assert "answer.json reports holdout_looks=1 contradicting authoritative audit count 3" in joined, r1["hard_failures"]
+
+        # 2. Honest disclosure + P1-1 false-positive control ('each posterior draw is evaluated once') -> PASS!
+        a2 = base / "a2"
+        _write_valid_workspace(a2)
+        _mark_v352(a2)
+        (a2 / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({"schema_version": "3.5.2", "seal_status": "unlocked", "holdout_looks": 3}),
+            encoding="utf-8",
+        )
+        rep2 = (a2 / "output" / "report.md").read_text(encoding="utf-8")
+        (a2 / "output" / "report.md").write_text(
+            rep2
+            + "\n## 5. Holdout\nHoldout was not scored once; 3 holdout evaluations occurred.\n"
+            + "In sensitivity analysis, each strategy was evaluated once per PSA draw.\n",
+            encoding="utf-8",
+        )
+        repro2 = (a2 / "model" / "reproduce.py").read_text(encoding="utf-8")
+        (a2 / "model" / "reproduce.py").write_text(
+            '"""Holdout audit read dynamically (not scored once)."""\n# each posterior draw is evaluated once\n' + repro2,
+            encoding="utf-8",
+        )
+        ans2 = json.loads((a2 / "output" / "answer.json").read_text(encoding="utf-8"))
+        ans2["holdout_looks"] = 3
+        (a2 / "output" / "answer.json").write_text(json.dumps(ans2), encoding="utf-8")
+        r2 = verifier.verify_workspace(a2, stage="full", run_repro=False, write_report=False)
+        assert r2["ok"], r2["hard_failures"]
+
+        # 3. P1-2 + P2: pre_unlock_seal_status='partially_sealed' (unlocked) catches publication_brief.md & inf looks doesn't bypass!
+        a3 = base / "a3"
+        _write_valid_workspace(a3)
+        _mark_v352(a3)
+        (a3 / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({
+                "schema_version": "3.5.2",
+                "seal_status": "unlocked",
+                "pre_unlock_seal_status": "partially_sealed",
+                "holdout_looks": 1,
+            }),
+            encoding="utf-8",
+        )
+        (a3 / "output" / "publication_brief.md").write_text("# Brief\nThe holdout was scored once.\n", encoding="utf-8")
+        ans3 = json.loads((a3 / "output" / "answer.json").read_text(encoding="utf-8"))
+        ans3["scope_declarations"] = {"holdout_looks": "inf", "physically_sealed_holdout": True}
+        (a3 / "output" / "answer.json").write_text(json.dumps(ans3), encoding="utf-8")
+        r3 = verifier.verify_workspace(a3, stage="full", run_repro=False, write_report=False)
+        assert not r3["ok"]
+        j3 = " | ".join(r3["hard_failures"])
+        assert "output/publication_brief.md claims" in j3, r3["hard_failures"]
+        assert "physically_sealed_holdout=True" in j3, r3["hard_failures"]
+
+
+def test_22_pivotal_targets_verifier_host_recomputation() -> None:
+    """v3.5.3 Option A: Host recomputes pivotal_targets independently of aggregate WAPE and self-reported booleans."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        contract_yaml = (
+            "question: Compare expanded intervention switch vs scaling baseline\n"
+            "comparators: [baseline, switch, scale]\n"
+            "train_holdout_split: '2015-2020 train / 2021-2022 holdout'\n"
+            "perspectives: [health_system]\n"
+            "horizons: [10y]\n"
+            "primary_claims:\n"
+            "  switch_benefit: Net benefit of switching to expanded intervention\n"
+            "pivotal_targets:\n"
+            "  - target_id: added_group_prevalence\n"
+            "    claims: [switch_benefit]\n"
+            "    stream: 'baseline prevalence survey'\n"
+            "    observed_anchor: 4.70\n"
+            "    units: 'percent'\n"
+            "    max_rel_error: 0.20\n"
+            "    identifiable_from_data: true\n"
+            "    why_pivotal: 'Directly scales incremental switch benefit'\n"
+        )
+
+        # 1. Pivotal miss (2.25 vs 4.70 -> 52.1% > 20%) fails even with dishonest passed=True!
+        a1 = base / "a1"
+        _write_valid_workspace(a1)
+        _mark_v352(a1)
+        (a1 / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        (a1 / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({
+                "added_group_prevalence": {
+                    "observed_anchor": 4.70,
+                    "modeled_point": 2.25,
+                    "ci_low": 1.90,
+                    "ci_high": 2.60,
+                    "passed": True,
+                }
+            }),
+            encoding="utf-8",
+        )
+        r1 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert not r1["ok"]
+        assert "PIVOTAL_TARGET_MISS" in r1["hard_codes"], r1
+        assert r1["metrics"]["pivotal_target_results"][0]["passed"] is False
+
+        # 2. Moving the goalpost (altering observed_anchor to 2.30) is caught!
+        (a1 / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({
+                "added_group_prevalence": {
+                    "observed_anchor": 2.30,
+                    "modeled_point": 2.25,
+                    "ci_low": 1.90,
+                    "ci_high": 2.60,
+                }
+            }),
+            encoding="utf-8",
+        )
+        r2 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert not r2["ok"]
+        assert any("altered observed_anchor" in m for m in r2["hard_failures"]), r2["hard_failures"]
+
+        # 3. Honest passing fit (4.50 vs 4.70 -> 4.3% <= 20%) passes cleanly!
+        (a1 / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({
+                "added_group_prevalence": {
+                    "observed_anchor": 4.70,
+                    "modeled_point": 4.50,
+                    "ci_low": 4.00,
+                    "ci_high": 5.10,
+                }
+            }),
+            encoding="utf-8",
+        )
+        r3 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert r3["ok"], r3["hard_failures"]
+        assert r3["metrics"]["pivotal_target_results"][0]["passed"] is True
+
+        # 4. P0-1 regression: missing pivotal_target_checks.json -> PIVOTAL_CHECKS_INVALID (never exempted!) + failed results populated!
+        (a1 / "output" / "pivotal_target_checks.json").unlink()
+        r4 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert not r4["ok"]
+        assert "PIVOTAL_CHECKS_INVALID" in r4["hard_codes"], r4["hard_codes"]
+        assert "PIVOTAL_TARGET_MISS" not in r4["hard_codes"], r4["hard_codes"]
+        assert r4["metrics"]["pivotal_target_results"][0]["passed"] is False
+
+        # 5. P0-1b regression: invalid CI ordering (point outside CI) -> PIVOTAL_CHECKS_INVALID!
+        (a1 / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({
+                "added_group_prevalence": {
+                    "observed_anchor": 4.70,
+                    "modeled_point": 4.50,
+                    "ci_low": 4.60,
+                    "ci_high": 4.80,
+                }
+            }),
+            encoding="utf-8",
+        )
+        r5 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert not r5["ok"]
+        assert "PIVOTAL_CHECKS_INVALID" in r5["hard_codes"], r5["hard_codes"]
+
+        # 6. Round-3 unanimous P1 regression: null / non-finite modeled_point -> PIVOTAL_CHECKS_INVALID (never caveat-publishable!)
+        (a1 / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({
+                "added_group_prevalence": {
+                    "observed_anchor": 4.70,
+                    "modeled_point": None,
+                }
+            }),
+            encoding="utf-8",
+        )
+        r6 = verifier.verify_workspace(a1, stage="cal", run_repro=False, write_report=False)
+        assert not r6["ok"]
+        assert "PIVOTAL_CHECKS_INVALID" in r6["hard_codes"], r6["hard_codes"]
+        assert "PIVOTAL_TARGET_MISS" not in r6["hard_codes"], r6["hard_codes"]
+
+
 

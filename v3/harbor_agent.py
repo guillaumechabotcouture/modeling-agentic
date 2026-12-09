@@ -86,6 +86,9 @@ if _HARBOR_AVAILABLE:
         max_verify_repairs: int = 3
         enable_stage2a5_mech_gate: bool = True
         export_docx: bool = False
+        state_dir: str | None = None
+        resume_from: str | None = None
+        prepared_intake: bool = False
         env_files: list[str] = []
 
 
@@ -115,7 +118,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "3.5.2"
+            return "3.5.3"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
@@ -208,6 +211,12 @@ if _HARBOR_AVAILABLE:
                 extra_flags += " --disable-stage2a5-mech-gate"
             if opts.export_docx:
                 extra_flags += " --export-docx"
+            if opts.state_dir:
+                extra_flags += f" --state-dir {shlex.quote(opts.state_dir)}"
+            if opts.resume_from:
+                extra_flags += f" --resume-from {shlex.quote(opts.resume_from)}"
+            if opts.prepared_intake:
+                extra_flags += " --prepared-intake"
 
             cmd = (
                 f"mkdir -p {shlex.quote(log_dir)} /app/data_collected /app/model /app/output && "

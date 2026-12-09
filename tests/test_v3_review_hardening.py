@@ -187,7 +187,7 @@ def test_p0_4_p0_5_fail_closed_critics_stage5_gate_and_full_hash() -> None:
             V3Config(app_dir=root / "app1", log_dir=root / "logs1", max_verify_repairs=0),
             builder_runner=lambda **kw: (seen.append(kw["tag"]), {"rc": 0, "cost_usd": 0.0, "final_text": "ok"})[1],
             critic_runner=lambda **kw: {"rc": 1, "timed_out": False, "cost_usd": 0.0, "final_text": ""},
-            verify_runner=lambda **kw: {"ok": False, "hard_failures": ["broken"], "metrics": {}},
+            verify_runner=lambda **kw: {"ok": kw["stage"] == "cal", "hard_failures": ["broken"] if kw["stage"] == "full" else [], "metrics": {}},
         ).run("Commission")
         assert meta["cal_visual_verdict"] == "ERROR"
         assert meta["critic_verdict"] == "ERROR"
@@ -622,6 +622,11 @@ def test_v350_review_hardening_and_progress_stopping() -> None:
             return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 1.0, "final_text": "ok"}
 
         def c_mut(**kw):
+            if kw["tag"] == "stage2a5_mech_benchmark_critic":
+                return {
+                    "rc": 0, "cost_usd": 0.1,
+                    "final_text": '{"verdict":"REVISE","critical_issues":[{"claim":"Likelihood needs rescaling"}]}',
+                }
             if kw["tag"] == "stage4a_critic_math":
                 (app / "output" / "scenarios.csv").write_text("MUTATED_BY_CRITIC", encoding="utf-8")
                 return {
@@ -633,6 +638,8 @@ def test_v350_review_hardening_and_progress_stopping() -> None:
 
         def v_dr(*, app_dir, stage):
             if stage == "cal":
+                if "stage2a5_pre_policy_repair" in seen_tags:
+                    return {"ok": True, "hard_failures": [], "metrics": {}}
                 # Same hard failure + flat WAPE (0.40 -> 0.395, <5% gain) -> stops after cal_repair_1 on diminishing returns!
                 return {"ok": False, "hard_failures": ["wape_high"], "metrics": {"rolling_origin_wape": 0.395 if "stage2a_cal_repair_1" in seen_tags else 0.40}}
             v_full_count["n"] += 1
@@ -786,7 +793,10 @@ def test_v351_wave1_regressions() -> None:
             V3Config(app_dir=app_c, log_dir=logs_c, max_cal_repairs=0, max_verify_repairs=0),
             builder_runner=b_cav,
             critic_runner=lambda **kw: {"rc": 0, "cost_usd": 0.0, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
-            verify_runner=lambda **kw: {"ok": False, "hard_failures": ["poor rolling-origin out-of-sample calibration: rolling WAPE=1.60"], "metrics": {}},
+            verify_runner=lambda **kw: (
+                {"ok": True, "hard_failures": [], "metrics": {}} if kw["stage"] == "cal" else
+                {"ok": False, "hard_failures": ["poor rolling-origin out-of-sample calibration: rolling WAPE=1.60"], "metrics": {}}
+            ),
         ).run("Caveat publish test")
         assert meta_cav["stage5_pub_brief_ok"] is True
         assert seen_s5_prompt and "Mandatory Unresolved Verification Caveats" in seen_s5_prompt[0]
@@ -798,7 +808,10 @@ def test_v351_wave1_regressions() -> None:
             V3Config(app_dir=app_blk, log_dir=root / "logs_blk", max_cal_repairs=0, max_verify_repairs=0),
             builder_runner=lambda **kw: {"rc": 0, "timed_out": False, "cost_usd": 0.5, "final_text": "ok"},
             critic_runner=lambda **kw: {"rc": 0, "cost_usd": 0.0, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
-            verify_runner=lambda **kw: {"ok": False, "hard_failures": ["low posterior ESS=1.3 (<200)"], "metrics": {}},
+            verify_runner=lambda **kw: (
+                {"ok": True, "hard_failures": [], "metrics": {}} if kw["stage"] == "cal" else
+                {"ok": False, "hard_failures": ["low posterior ESS=1.3 (<200)"], "metrics": {}}
+            ),
         ).run("Block ESS publish test")
         assert meta_blk["stage5_pub_brief_ok"] is False
 
@@ -810,12 +823,16 @@ def test_holdout_seal_and_restore_on_overlayfs() -> None:
         data = app / "data_collected"
         data.mkdir(parents=True)
         series = data / "series.csv"
+        archive = data / "archive" / "raw.zip"
+        archive.parent.mkdir()
+        archive.write_bytes(b"unfiltered archive fixture")
         original = "year,observed\n2020,10\n2021,20\n"
         series.write_text(original, encoding="utf-8")
         (app / "decision_contract.yaml").write_text(
             "holdout_seal:\n"
             "  mode: tabular_filter\n"
-            '  rules: [{glob: series.csv, column: year, op: ">=", value: 2021}]\n',
+            '  rules: [{glob: data_collected/series.csv, column: year, op: ">=", value: 2021}]\n'
+            '  withhold_files: ["data_collected/archive/*.zip"]\n',
             encoding="utf-8",
         )
         manager = HoldoutSealManager(app, Path(td) / "state")
@@ -827,12 +844,39 @@ def test_holdout_seal_and_restore_on_overlayfs() -> None:
             return rename(path, target)
 
         with mock.patch.object(Path, "rename", overlay_rename):
-            assert manager.seal_from_contract()["seal_status"] == "sealed"
+            ledger = manager.seal_from_contract()
+            assert ledger["seal_status"] == "sealed"
+            assert ledger["quarantined_files"] == ["archive/raw.zip"]
+            assert not archive.exists()
             assert series.read_text(encoding="utf-8") == "year,observed\n2020,10\n"
             assert not list(app.glob(".data_collected_stage_*"))
             assert manager.unlock_for_holdout()["holdout_looks"] == 1
         assert series.read_text(encoding="utf-8") == original
+        assert archive.read_bytes() == b"unfiltered archive fixture"
         assert not list(app.glob(".data_collected_stage_*"))
+
+
+def test_holdout_withholds_archive_only_and_flags_missing_paths() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        for missing in (False, True):
+            root = Path(td).resolve() / str(missing)
+            app = root / "app"
+            data = app / "data_collected"
+            data.mkdir(parents=True)
+            raw = data / "raw.zip"
+            raw.write_bytes(b"archive fixture")
+            paths = '["raw.zip", "missing.zip"]' if missing else '["raw.zip"]'
+            (app / "decision_contract.yaml").write_text(f"holdout_seal:\n  withhold_files: {paths}\n", encoding="utf-8")
+            manager = HoldoutSealManager(app, root / "state")
+
+            ledger = manager.seal_from_contract()
+            assert ledger["seal_status"] == ("partially_sealed" if missing else "sealed")
+            assert ledger["quarantined_files"] == ["raw.zip"]
+            assert not raw.exists()
+            if missing:
+                assert "withhold_files pattern 'missing.zip' matched 0 files" in ledger["unsealed_files"]
+            manager.unlock_for_holdout()
+            assert raw.read_bytes() == b"archive fixture"
 
 
 def test_overlayfs_swap_restores_backup_if_install_fails() -> None:
@@ -877,6 +921,7 @@ def run_self_tests() -> None:
         test_v350_review_hardening_and_progress_stopping,
         test_v351_wave1_regressions,
         test_holdout_seal_and_restore_on_overlayfs,
+        test_holdout_withholds_archive_only_and_flags_missing_paths,
         test_overlayfs_swap_restores_backup_if_install_fails,
     ]
     for fn in tests:

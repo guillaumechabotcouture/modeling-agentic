@@ -74,6 +74,7 @@ CAVEAT_PUBLISHABLE_CODES = frozenset({
     "FIT_ROLLING_WAPE",
     "FIT_AMPLITUDE_COLLAPSE",
     "FIT_NOISE_SPONGE",
+    "PIVOTAL_TARGET_MISS",
 })
 STRUCTURAL_REPAIR_CODES = frozenset({
     "CONV_RHAT",
@@ -83,6 +84,7 @@ STRUCTURAL_REPAIR_CODES = frozenset({
     "COUPLING_FAIL",
     "SATURATION_RATIO",
     "FIT_ROLLING_COLLAPSE",
+    "PIVOTAL_TARGET_MISS",
 })
 _RHAT_KEYS = frozenset({"rhat", "rhat_max", "r_hat", "r_hat_max", "psrf", "split_rhat", "gelman_rubin"})
 _ESS_KEYS = frozenset({"ess", "posterior_ess", "effective_sample_size"})
@@ -139,7 +141,17 @@ def classify_hard_failure_code(msg: str) -> str:
         return "SENS_LOW_DRAWS"
     if "single-survivor" in ml or "k=1" in ml or "ensemble_mode" in ml:
         return "K1_ENSEMBLE_MISLABEL"
-    if "holdout_looks" in ml or "sealed holdout" in ml or "untouched/unseen" in ml:
+    if (
+        "pivotal_targets" in ml
+        or "pivotal_target_checks.json" in ml
+        or "altered observed_anchor" in ml
+        or "invalid ci ordering" in ml
+        or "non-finite modeled_point" in ml
+    ):
+        return "PIVOTAL_CHECKS_INVALID"
+    if "pivotal target" in ml:
+        return "PIVOTAL_TARGET_MISS"
+    if "holdout_looks" in ml or "sealed holdout" in ml or "untouched/unseen" in ml or "scored-once" in ml or "scored once" in ml:
         return "HOLDOUT_LOOKS_MISMATCH"
     if "reproduce.py" in ml:
         return "REPRO_FAIL"
@@ -338,6 +350,253 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
     return found
 
 
+_CLAIM_EVIDENCE_FIELDS = ("source", "population", "denominator", "estimand", "validation")
+
+
+def _evidence_contract_issues(doc: dict[str, Any]) -> list[str]:
+    """Check the optional source-to-claim contract while accepting older scopes."""
+    if "claim_evidence" not in doc:
+        return []
+    evidence = doc["claim_evidence"]
+    claims = doc.get("primary_claims")
+    if not isinstance(claims, dict) or not claims or not isinstance(evidence, dict):
+        return ["claim_evidence requires a mapping keyed by primary_claims IDs"]
+    if set(evidence) != set(claims):
+        return ["claim_evidence must cover exactly the primary_claims IDs"]
+    issues = []
+    for claim, entry in evidence.items():
+        if not isinstance(claim, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", claim):
+            issues.append(f"invalid primary claim ID {claim!r}")
+        missing = [field for field in _CLAIM_EVIDENCE_FIELDS if not isinstance(entry, dict)
+                   or not isinstance(entry.get(field), str) or not entry[field].strip()]
+        if missing:
+            issues.append(f"claim_evidence.{claim} missing non-empty text fields {missing}")
+    return issues
+
+
+def _pivotal_targets_contract_issues(doc: dict[str, Any]) -> list[str]:
+    """Validate optional decision_contract.yaml::pivotal_targets entries while staying backwards-compatible."""
+    if "pivotal_targets" not in doc:
+        return []
+    targets = doc["pivotal_targets"]
+    if not isinstance(targets, list) or not targets:
+        return ["pivotal_targets must be a non-empty list of target mappings"]
+    claims = doc.get("primary_claims") if isinstance(doc.get("primary_claims"), dict) else {}
+    issues: list[str] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(targets):
+        if not isinstance(entry, dict):
+            issues.append(f"pivotal_targets[{idx}] must be a mapping")
+            continue
+        tid = entry.get("target_id")
+        if not isinstance(tid, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", tid):
+            issues.append(f"pivotal_targets[{idx}] missing valid snake_case target_id")
+            continue
+        if tid in seen_ids:
+            issues.append(f"duplicate pivotal_targets target_id {tid!r}")
+        seen_ids.add(tid)
+        t_claims = entry.get("claims")
+        if not isinstance(t_claims, list) or not t_claims or not all(isinstance(c, str) and c.strip() for c in t_claims):
+            issues.append(f"pivotal_targets.{tid} requires a non-empty claims list")
+        elif claims:
+            unknown = [c for c in t_claims if c not in claims]
+            if unknown:
+                issues.append(f"pivotal_targets.{tid} references unknown primary_claims {unknown}")
+        for field in ("stream", "why_pivotal"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                issues.append(f"pivotal_targets.{tid} missing non-empty {field!r}")
+        obs = _to_float(entry.get("observed_anchor"))
+        if obs is None or not math.isfinite(obs):
+            issues.append(f"pivotal_targets.{tid} missing finite numeric observed_anchor")
+        if not isinstance(entry.get("identifiable_from_data"), bool):
+            issues.append(f"pivotal_targets.{tid} requires boolean identifiable_from_data")
+        max_rel = _to_float(entry.get("max_rel_error"))
+        max_abs = _to_float(entry.get("max_abs_error"))
+        ci_req = entry.get("ci_must_cover") is True
+        has_rel = max_rel is not None and math.isfinite(max_rel) and 0.0 < max_rel <= 5.0
+        has_abs = max_abs is not None and math.isfinite(max_abs) and max_abs > 0.0
+        if not (has_rel or has_abs or ci_req):
+            issues.append(
+                f"pivotal_targets.{tid} requires at least one quantitative criterion "
+                f"(0 < max_rel_error <= 5.0, max_abs_error > 0, or ci_must_cover: true)"
+            )
+    return issues
+
+
+def check_pivotal_targets(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str = "full"
+) -> None:
+    """Host-recomputed verification of decision-critical calibration targets declared in decision_contract.yaml."""
+    contract_p = app_dir / "decision_contract.yaml"
+    if not contract_p.is_file() or contract_p.is_symlink():
+        return
+    try:
+        doc = yaml.safe_load(contract_p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(doc, dict) or not isinstance(doc.get("pivotal_targets"), list) or not doc["pivotal_targets"]:
+        return
+
+    def _fail_all_declared(reason: str) -> None:
+        fallback_results: list[dict[str, Any]] = []
+        for entry in doc["pivotal_targets"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("target_id"), str):
+                continue
+            fallback_results.append({
+                "target_id": entry["target_id"],
+                "claims": [str(c) for c in (entry.get("claims") or []) if isinstance(c, str) and c.strip()],
+                "identifiable_from_data": bool(entry.get("identifiable_from_data", True)),
+                "observed_anchor": _to_float(entry.get("observed_anchor")),
+                "modeled_point": None,
+                "passed": False,
+                "reasons": [reason],
+                "why_pivotal": str(entry.get("why_pivotal") or "").strip(),
+            })
+        if fallback_results:
+            metrics["pivotal_target_results"] = fallback_results
+
+    checks_p = app_dir / "output" / "pivotal_target_checks.json"
+    if not checks_p.is_file() or checks_p.is_symlink():
+        _fail_all_declared("missing output/pivotal_target_checks.json")
+        hard.append(
+            "pivotal_targets declared in decision_contract.yaml but missing output/pivotal_target_checks.json "
+            "(must be emitted directly by model calibration)"
+        )
+        return
+    try:
+        raw_chk = json.loads(checks_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _fail_all_declared(f"invalid JSON: {exc}")
+        hard.append(f"output/pivotal_target_checks.json invalid JSON: {exc}")
+        return
+
+    by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_chk, dict):
+        if isinstance(raw_chk.get("targets"), list):
+            for item in raw_chk["targets"]:
+                if isinstance(item, dict) and isinstance(item.get("target_id"), str):
+                    by_id[item["target_id"]] = item
+        elif isinstance(raw_chk.get("targets"), dict):
+            for k, v in raw_chk["targets"].items():
+                if isinstance(v, dict):
+                    by_id[str(k)] = v
+        else:
+            for k, v in raw_chk.items():
+                if isinstance(v, dict):
+                    by_id[str(k)] = v
+    elif isinstance(raw_chk, list):
+        for item in raw_chk:
+            if isinstance(item, dict) and isinstance(item.get("target_id"), str):
+                by_id[item["target_id"]] = item
+
+    results: list[dict[str, Any]] = []
+    unidentifiable: list[str] = []
+    for entry in doc["pivotal_targets"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("target_id"), str):
+            continue
+        tid = entry["target_id"]
+        t_claims = [str(c) for c in (entry.get("claims") or []) if isinstance(c, str) and c.strip()]
+        obs = _to_float(entry.get("observed_anchor"))
+        ident = bool(entry.get("identifiable_from_data", True))
+        why = str(entry.get("why_pivotal") or "").strip()
+        if not ident:
+            unidentifiable.append(tid)
+        row = by_id.get(tid)
+        if row is None:
+            results.append({
+                "target_id": tid, "claims": t_claims, "identifiable_from_data": ident,
+                "observed_anchor": obs, "modeled_point": None, "passed": False, "why_pivotal": why,
+            })
+            if ident:
+                hard.append(f"pivotal target '{tid}' missing from output/pivotal_target_checks.json (claims={t_claims})")
+            else:
+                warn.append(f"unidentifiable pivotal target '{tid}' not listed in output/pivotal_target_checks.json")
+            continue
+
+        mod = _to_float(row.get("modeled_point") if row.get("modeled_point") is not None else row.get("modeled"))
+        ci_lo = _to_float(row.get("ci_low"))
+        ci_hi = _to_float(row.get("ci_high"))
+        rep_obs = _to_float(row.get("observed_anchor") if row.get("observed_anchor") is not None else row.get("observed"))
+        if obs is not None and rep_obs is not None and math.isfinite(obs) and math.isfinite(rep_obs):
+            if abs(rep_obs - obs) > max(1e-6, 0.01 * abs(obs)):
+                hard.append(
+                    f"pivotal target '{tid}' altered observed_anchor in pivotal_target_checks.json "
+                    f"({rep_obs} vs locked contract {obs})"
+                )
+        if mod is None or not math.isfinite(mod) or obs is None or not math.isfinite(obs):
+            results.append({
+                "target_id": tid, "claims": t_claims, "identifiable_from_data": ident,
+                "observed_anchor": obs, "modeled_point": mod, "passed": False, "why_pivotal": why,
+            })
+            if ident:
+                hard.append(
+                    f"pivotal target '{tid}' has missing or non-finite modeled_point ({mod!r}) in output/pivotal_target_checks.json"
+                )
+            continue
+        if ci_lo is not None and ci_hi is not None and (not math.isfinite(ci_lo) or not math.isfinite(ci_hi) or ci_lo > mod + 1e-9 or mod > ci_hi + 1e-9):
+            hard.append(f"pivotal target '{tid}' has invalid CI ordering ({ci_lo} <= {mod} <= {ci_hi})")
+
+        abs_err = abs(mod - obs)
+        rel_err = abs_err / max(abs(obs), 1e-12) if abs(obs) > 1e-12 else (0.0 if abs_err <= 1e-12 else float("inf"))
+        ci_covers = (ci_lo is not None and ci_hi is not None and ci_lo <= obs <= ci_hi)
+
+        checks_ok = True
+        reasons: list[str] = []
+        max_rel = _to_float(entry.get("max_rel_error"))
+        max_abs = _to_float(entry.get("max_abs_error"))
+        ci_req = entry.get("ci_must_cover") is True
+        if max_rel is not None and math.isfinite(max_rel) and max_rel > 0:
+            if rel_err > max_rel:
+                checks_ok = False
+                reasons.append(f"rel_error={100.0*rel_err:.1f}% > {100.0*max_rel:.1f}%")
+        if max_abs is not None and math.isfinite(max_abs) and max_abs > 0:
+            if abs_err > max_abs:
+                checks_ok = False
+                reasons.append(f"abs_error={abs_err:.4g} > {max_abs:.4g}")
+        if ci_req and not ci_covers:
+            checks_ok = False
+            reasons.append(f"observed={obs} outside CI [{ci_lo}, {ci_hi}]")
+
+        results.append({
+            "target_id": tid,
+            "claims": t_claims,
+            "identifiable_from_data": ident,
+            "observed_anchor": obs,
+            "modeled_point": mod,
+            "ci_low": ci_lo,
+            "ci_high": ci_hi,
+            "abs_error": round(abs_err, 6) if math.isfinite(abs_err) else None,
+            "rel_error": round(rel_err, 4) if math.isfinite(rel_err) else None,
+            "ci_covers": ci_covers,
+            "passed": checks_ok,
+            "reasons": reasons,
+            "why_pivotal": why,
+        })
+        if ident and not checks_ok:
+            hard.append(
+                f"pivotal target '{tid}' missed (claims={t_claims}): modeled={mod:.4g} vs observed={obs:.4g} "
+                f"({'; '.join(reasons)})"
+            )
+
+    metrics["pivotal_target_results"] = results
+    if unidentifiable:
+        metrics["pivotal_unidentifiable_targets"] = unidentifiable
+        if stage == "full":
+            sens_txt = ""
+            for sp in (app_dir / "output" / "sensitivity.json", app_dir / "output" / "scenarios.csv"):
+                if sp.is_file() and not sp.is_symlink():
+                    try:
+                        sens_txt += "\n" + sp.read_text(encoding="utf-8", errors="replace").lower()
+                    except OSError:
+                        pass
+            for tid in unidentifiable:
+                tokens = [t for t in tid.lower().split("_") if len(t) >= 3]
+                if not sens_txt or (tid.lower() not in sens_txt and not (tokens and all(tok in sens_txt for tok in tokens[:2]))):
+                    warn.append(
+                        f"unidentifiable pivotal target '{tid}' does not appear to be swept in sensitivity.json/scenarios.csv"
+                    )
+
+
 def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     contract_p = app_dir / "decision_contract.yaml"
     if not contract_p.is_file():
@@ -352,6 +611,8 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
                 if missing_k:
                     warn.append(f"decision_contract.yaml missing recommended keys: {missing_k}")
                 metrics["contract_keys"] = sorted(doc.keys())
+                hard.extend(_evidence_contract_issues(doc))
+                hard.extend(_pivotal_targets_contract_issues(doc))
         except Exception as e:
             hard.append(f"decision_contract.yaml parse error: {e}")
 
@@ -2353,16 +2614,20 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
     # Holdout-honesty audit: check BOTH holdout_seal_audit.json (host-authoritative) AND holdout_evaluations_log.json
     n_ho_looks = 0
     seal_status_aud = ""
+    pre_unlock_seal_aud = ""
     seal_aud_p = app_dir / "output" / "holdout_seal_audit.json"
     if seal_aud_p.is_file():
         try:
             sa = json.loads(seal_aud_p.read_text(encoding="utf-8"))
             if isinstance(sa, dict):
                 hl_v = _to_float(sa.get("holdout_looks"))
-                if hl_v is not None:
+                if hl_v is not None and math.isfinite(hl_v):
                     n_ho_looks = max(n_ho_looks, int(hl_v))
                 seal_status_aud = str(sa.get("seal_status") or "").strip().lower()
+                pre_unlock_seal_aud = str(sa.get("pre_unlock_seal_status") or "").strip().lower()
                 metrics["holdout_seal_status"] = seal_status_aud
+                if pre_unlock_seal_aud:
+                    metrics["holdout_pre_unlock_seal_status"] = pre_unlock_seal_aud
         except Exception:
             pass
     for lp in (app_dir / "model" / "holdout_evaluations_log.json", app_dir / "output" / "holdout_evaluations_log.json"):
@@ -2376,40 +2641,69 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
                         if isinstance(log_obj.get(k), list):
                             n_ho_looks = max(n_ho_looks, len(log_obj[k]))
                     nl = _to_float(log_obj.get("n_looks") or log_obj.get("count") or log_obj.get("holdout_looks"))
-                    if nl is not None:
+                    if nl is not None and math.isfinite(nl):
                         n_ho_looks = max(n_ho_looks, int(nl))
             except Exception:
                 pass
     if n_ho_looks:
         metrics["holdout_eval_looks_logged"] = n_ho_looks
+    exposed_seal = seal_status_aud == "unsealed" or pre_unlock_seal_aud in ("unsealed", "partially_sealed")
+    _ho_ctx = r"(?:holdout|held[- ]out|out[- ]of[- ]sample|validation|test[- ]set)"
+    _once_verb = r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:scored|evaluated|assessed|checked)\s+once\b"
     _untouched_re = re.compile(
-        r"(?<!not\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
-        r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b",
+        r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
+        r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b"
+        rf"|{_ho_ctx}[^.\n]{{0,80}}{_once_verb}"
+        rf"|#{{1,6}}[^\n]*{_ho_ctx}[^\n]*\n[^\n]{{0,60}}{_once_verb}"
+        rf"|{_once_verb}[^.\n]{{0,80}}{_ho_ctx}"
+        r"|(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:single|one)[- ]look\s+(?:holdout|validation|evaluation|scoring|log|audit)\b",
         re.I,
     )
-    if seal_status_aud == "unsealed" and _untouched_re.search(txt):
+    if exposed_seal and _untouched_re.search(txt):
         hard.append(
-            "report.md claims a 'sealed/untouched/unseen' holdout despite holdout_seal_audit.json recording "
-            "seal_status='unsealed'; disclose unsealed holdout exposure honestly"
+            f"report.md claims a 'sealed/untouched/unseen/scored-once' holdout despite holdout_seal_audit.json recording "
+            f"seal_status={seal_status_aud!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud!r}); disclose holdout exposure honestly"
         )
     if n_ho_looks >= 2 and _untouched_re.search(txt):
         hard.append(
-            f"report.md describes the holdout as 'untouched/unseen/single-look' despite audit log "
+            f"report.md describes the holdout as 'untouched/unseen/scored-once/single-look' despite audit log "
             f"recording {n_ho_looks} holdout evaluations; disclose development looks honestly"
         )
+    for aux_label, aux_p in (
+        ("model/reproduce.py", app_dir / "model" / "reproduce.py"),
+        ("output/publication_brief.md", app_dir / "output" / "publication_brief.md"),
+    ):
+        if aux_p.is_file() and not aux_p.is_symlink() and (n_ho_looks >= 2 or exposed_seal):
+            try:
+                aux_txt = aux_p.read_text(encoding="utf-8", errors="replace")
+                if _untouched_re.search(aux_txt):
+                    hard.append(
+                        f"{aux_label} claims 'scored once / untouched / single-look' holdout despite audit recording "
+                        f"seal_status={seal_status_aud or 'unknown'!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud or 'unknown'!r}) "
+                        f"and {n_ho_looks} holdout evaluation(s); read audit JSON dynamically"
+                    )
+            except OSError:
+                pass
     if ans_p.is_file():
         try:
             ans_aud = json.loads(ans_p.read_text(encoding="utf-8"))
-            scope_d = ans_aud.get("scope_declarations") if isinstance(ans_aud, dict) else None
-            if isinstance(scope_d, dict):
-                ans_looks = _to_float(scope_d.get("holdout_looks"))
-                if n_ho_looks >= 2 and ans_looks is not None and int(ans_looks) < n_ho_looks:
+            if isinstance(ans_aud, dict):
+                scope_d = ans_aud.get("scope_declarations") if isinstance(ans_aud.get("scope_declarations"), dict) else {}
+                ho_d = ans_aud.get("holdout") if isinstance(ans_aud.get("holdout"), dict) else {}
+                for src_lbl, cand_v in (
+                    ("answer.json", ans_aud.get("holdout_looks")),
+                    ("answer.json.holdout", ho_d.get("holdout_looks")),
+                    ("answer.json.scope_declarations", scope_d.get("holdout_looks")),
+                ):
+                    ans_looks = _to_float(cand_v)
+                    if n_ho_looks >= 2 and ans_looks is not None and math.isfinite(ans_looks) and int(ans_looks) < n_ho_looks:
+                        hard.append(
+                            f"{src_lbl} reports holdout_looks={int(ans_looks)} contradicting authoritative audit count {n_ho_looks}"
+                        )
+                if exposed_seal and scope_d.get("physically_sealed_holdout") is True:
                     hard.append(
-                        f"answer.json reports holdout_looks={int(ans_looks)} contradicting authoritative audit count {n_ho_looks}"
-                    )
-                if seal_status_aud == "unsealed" and scope_d.get("physically_sealed_holdout") is True:
-                    hard.append(
-                        "answer.json claims physically_sealed_holdout=True despite holdout_seal_audit.json seal_status='unsealed'"
+                        f"answer.json claims physically_sealed_holdout=True despite holdout_seal_audit.json "
+                        f"seal_status={seal_status_aud!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud!r})"
                     )
         except Exception:
             pass
@@ -2590,6 +2884,7 @@ def verify_workspace(
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal")
+        check_pivotal_targets(root, hard, warn, metrics, stage="cal")
         out_p = root / "v3_verify_cal_report.json"
     else:
         check_deliverables(root, hard, warn, metrics)
@@ -2606,6 +2901,7 @@ def verify_workspace(
                 forbidden_roots=forbidden_roots,
             )
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full")
+        check_pivotal_targets(root, hard, warn, metrics, stage="full")
         check_cross_file_parity(root, hard, warn, metrics)
         check_report_audit(root, hard, warn, metrics)
         out_p = root / "v3_verify_report.json"

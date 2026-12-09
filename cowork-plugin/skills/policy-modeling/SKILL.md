@@ -1,9 +1,9 @@
 ---
 name: policy-modeling
-description: "Interactive quantitative epidemiological and health-policy modeling exoskeleton (`modeling-agentic v3.5.2`) with pre-code physics memos, Adversarial Box's Loop, progressive human checkpoints, Bayesian calibration (AMIS/IMIS), competing-hypothesis structural ensembles, clean-room offline verification, zero-CDN interactive HTML5 dashboards, and cross-family multi-LLM critique. Use whenever the user asks to build, calibrate, verify, critique, visualize, or publish a mechanistic disease, health-economics, or policy counterfactual model."
+description: "Interactive quantitative epidemiological and health-policy modeling exoskeleton (`modeling-agentic v3.5.3`) with pre-code physics memos, Adversarial Box's Loop, progressive human checkpoints, Bayesian calibration (AMIS/IMIS), competing-hypothesis structural ensembles, clean-room offline verification, zero-CDN interactive HTML5 dashboards, and cross-family multi-LLM critique. Use whenever the user asks to build, calibrate, verify, critique, visualize, or publish a mechanistic disease, health-economics, or policy counterfactual model."
 ---
 
-# `modeling-agentic v3.5.2` Interactive Policy Modeling Skill
+# `modeling-agentic v3.5.3` Interactive Policy Modeling Skill
 
 You are collaborating directly with a human modeler / decision-maker in an interactive desktop workspace. Combine rapid Python scientific iteration with strict reproducibility, progressive human steering gates, visual transparency, and cross-family adversarial critique.
 

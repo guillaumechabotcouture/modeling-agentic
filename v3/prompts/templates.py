@@ -1,27 +1,94 @@
 """Disease-agnostic prompt templates for the 5-stage v3 pipeline (+ Stage 2a.5 pre-policy gate)."""
 from __future__ import annotations
 
-STAGE1_PROMPT = """You are executing **Stage 1 (Primary Data Acquisition, Interactive Python Forensics & Scope Contract)** of a rigorous, reproducible quantitative policy modeling study.
+STAGE1_PROMPT = """You are executing **Stage 1 (Claim-Driven Data Strategy, Primary Acquisition, Interactive Python Forensics & Scope Contract)** of a rigorous, reproducible quantitative policy modeling study.
 
 ## Policy Commission
 {instruction}
 
-## Stage 1 Mandate (Complete ALL 4 Steps in workspace `{app_dir}`)
-1. **Primary Data, Subnational Survey & Full-Text Paper Table Extraction (`data_collected/`)**:
+## Stage 1 Mandate (Execute in Strict Order in workspace `{app_dir}`)
+1. **Decompose the Policy Question into Primary Claims & an Empirical Shopping List (BEFORE downloading data!)**:
+   - First break the commission into distinct `primary_claims` (stable snake_case IDs, separating claims that rely on different evidence such as headline ranking, thresholds, subgroup targeting, or mechanism attribution).
+   - Map EVERY primary claim to the concrete empirical pillars required to answer it **without falling back to placeholder assumptions**:
+     - Primary burden / surveillance / incidence trajectories at the finest available subnational × temporal granularity;
+     - Official population / demographic denominators (NEVER substitute survey sample counts for census denominators when spatial allocation or volume matters);
+     - Subgroup / spatial / age-sex / risk-stratum empirical anchors (e.g., serosurveys, age/sex natural history, screening/cascade strata — covering ALL target subpopulations relevant to the comparators);
+     - Intervention efficacy, waning durability, and real-world effectiveness trials (both seminal foundational anchors and recent studies);
+     - Local empirical severity, hospitalization, case fatality, and healthcare/program unit costs (always check national registries, public health portals, WHO/World Bank/GHO, and peer-reviewed local costing studies before ever resorting to illustrative assumptions!);
+     - Clean pre-holdout vs holdout temporal/external validation splits chosen from source metadata (NEVER inspecting holdout outcome values to pick hypotheses!).
+2. **Targeted Multi-Portal Primary Data & Full-Text Paper Table Acquisition (`data_collected/`)**:
    - Strictly obey EVERY blinding, cutoff, or exclusion rule in the commission (NEVER query, fetch, save, cite, OR mention by title, author, DOI, or PMID any excluded/blocked modeling or cost-effectiveness study anywhere in the workspace).
-   - Use the pre-installed pure-Python library `v3.lib.acquire` (`EvidenceStore`, `extract_pdf_text_and_tables`, `write_bibliography`):
-     - Initialize `store = EvidenceStore("data_collected", exclude_title_regex=..., exclude_ids=...)` so blocked modeling studies (by title, author, journal, abstract, PMID, PMCID, or DOI) are filtered **in memory** before touching disk.
-     - Pull multi-portal primary data beyond national aggregates: WHO GHO (`who_gho_search`, `who_gho_fetch`), DHS Program subnational/age/sex surveys (`dhs_search_indicators`, `dhs_fetch`), World Bank WDI (`world_bank_fetch`), official subnational census/UN/statistical-agency population projections (NEVER substitute survey sample counts for census denominators when spatial allocation or dose volumes matter), and primary survey PDFs (`extract_pdf_text_and_tables`).
-     - Use `store.epmc_search(..., open_access_only=True)` + `store.epmc_fetch_fulltext_tables(pmcid)` to extract actual Methods & Results `<table-wrap>` CSV tables from primary trials, cohort/cascade studies, and local empirical costing papers (avoid overly narrow exact `JOURNAL:"..."` filters on recent years). **NEVER save raw multi-hit literature search-result JSON dumps inside `data_collected/`** (inspect `epmc_search` results in memory or `/tmp` and save ONLY verified empirical datasets and deliberately selected, non-excluded primary full-text tables inside `data_collected/`). When index APIs lag on recent-year public-health bulletins or ministry reports, use `store.fetch_html_tables(url, prefix=...)` to extract structured HTML tables directly with full provenance.
-     - Fetch independent queries in parallel (`ThreadPoolExecutor`) with focused result limits so Stage 1 finishes crisply well inside its wall-clock budget, retaining BOTH recent surveillance/cost evidence AND seminal/foundational trial/biological anchor papers for every key mechanism.
+   - Fetch specifically against **EVERY row of your shopping list** using the pre-installed pure-Python library `v3.lib.acquire` (`EvidenceStore`, `extract_pdf_text_and_tables`, `write_bibliography`):
+     - Initialize `store = EvidenceStore("data_collected", exclude_title_regex=..., exclude_ids=...)` so blocked studies (by title, author, journal, abstract, PMID, PMCID, or DOI) are filtered **in memory** before touching disk.
+     - Pull multi-portal primary data beyond national aggregates: WHO GHO (`who_gho_search`, `who_gho_fetch`), DHS Program subnational/age/sex surveys (`dhs_search_indicators`, `dhs_fetch`), World Bank WDI (`world_bank_fetch`), official subnational census/UN/statistical-agency population projections, and primary survey PDFs (`extract_pdf_text_and_tables`).
+     - Use `store.epmc_search(..., open_access_only=True)` + `store.epmc_fetch_fulltext_tables(pmcid)` to extract actual Methods & Results `<table-wrap>` CSV tables from primary trials, subgroup/natural-history cohorts, severity/hospitalization registries, and local empirical costing papers (avoid overly narrow exact `JOURNAL:"..."` filters on recent years). **NEVER save raw multi-hit literature search-result JSON dumps inside `data_collected/`** (inspect `epmc_search` results in memory or `/tmp` and save ONLY verified empirical datasets and deliberately selected, non-excluded primary full-text tables inside `data_collected/`). When index APIs lag on recent-year public-health bulletins or ministry reports, use `store.fetch_html_tables(url, prefix=...)` to extract structured HTML tables directly with full provenance.
+     - Fetch independent queries in parallel (`ThreadPoolExecutor`) with focused result limits so Stage 1 finishes crisply well inside its wall-clock budget.
+   - **CSV-First Holdout Hygiene:** Whenever a downloaded JSON, XML, HTML, or ZIP archive contains temporal series spanning both training and holdout periods, extract a clean UTF-8 tabular CSV (with explicit `year`/`period`/`date` column) into `data_collected/` AND list the raw non-CSV file/archive in `holdout_seal.withhold_files` so the host pre-holdout seal can cleanly strip holdout rows (`seal_status = "sealed"`).
    - Ensure `data_collected/manifest.json` lists every saved dataset with `filename`, `source`, `source_url`, `url`, `sha256`, and `description`.
-2. **Interactive Python Data Forensics (`data_collected/data_forensics.md`)**:
-   - Inspect EVERY downloaded table in Python BEFORE designing any model.
+3. **Interactive Python Data Forensics (`data_collected/data_forensics.md`)**:
+   - Inspect EVERY downloaded table in Python BEFORE designing any model — keeping exploratory inspection strictly to schemas, coverage, denominators, and pre-holdout training periods (NEVER mining holdout outcome values to tune hypotheses!).
    - Audit and quantify overlapping surveillance vs estimated series, denominator reconciliations, stock-flow identities (`dStock/dt = In - Out`), missingness/truncation/reporting lags, extreme external FX/PPP/conversion-factor dispersion (e.g., hyperinflation or currency-rebase outliers where `FX/PPP > 100x` — always check and winsorize/document!), abrupt exogenous regime/disruption breaks (e.g., pandemic lockdown periods, conflict/suspension intervals, reporting-system shifts — explicitly documenting whether to mask or model regime-specific disruptions rather than silently pooling them into stationary baselines), empirical trial ranges, and the **finest spatial × temporal granularity** available for primary incidence/surveillance streams in `data_collected/`.
+   - Include a concise **Claim-to-Data Sufficiency Table** mapping every primary claim's required pillars to either the exact saved file/table or a documented genuine empirical gap (explaining what queries were tried and why it is unfetchable).
    - Record verified forensic findings with exact counts, ratios, and anomalies in `data_collected/data_forensics.md`.
-3. **Concise Scope Contract (`decision_contract.yaml`)**:
-   - Write a clean 45-90 line YAML file `decision_contract.yaml` locking: `question`, `comparators` (explicitly documenting the symmetric funded clinical backbone, historical intervention status, and expected intervention effect direction per outcome), `required_deliverables` (explicit checklist of EVERY primary AND secondary commissioned ask — all intervention portfolios, secondary sensitivity forks/co-circulating variants, post-elimination/confirmation surveillance windows, and perspectives/horizons), `primary_datasets`, `train_holdout_split` (zero leakage), `holdout_seal` (machine-readable host seal spec: `mode: "tabular_filter"` with `rules: [{{glob, column, op, value}}]` and/or `drop_columns_matching`, OR `mode: "literature_only"` when holdout targets come from papers rather than CSVs), `heldout_benchmarks` (published trial/real-world effect targets & 95% CIs), `perspectives`, `horizons`, `budget_caps`, and `blinding_rules` (general rule only; NEVER list excluded study IDs/titles!).
-4. **Stop after Stage 1** once `data_collected/manifest.json`, `data_collected/data_forensics.md`, and `decision_contract.yaml` are verified on disk. Do NOT write the final report yet.
+4. **Concise Scope Contract (`decision_contract.yaml`)**:
+   - Write a clean YAML file `decision_contract.yaml` locking: `question`, `comparators` (explicitly documenting the symmetric funded clinical backbone, historical intervention status, and expected intervention effect direction per outcome), `required_deliverables` (explicit checklist of EVERY primary AND secondary commissioned ask — all intervention portfolios, secondary sensitivity forks/co-circulating variants, post-elimination/confirmation surveillance windows, and perspectives/horizons), `primary_datasets`, `train_holdout_split` (zero leakage), `holdout_seal` (machine-readable host seal spec: `mode: "tabular_filter"` with `rules: [{{glob, column, op, value}}]` targeting UTF-8 CSVs, `withhold_files` for raw JSON/ZIP/literature files containing holdout material, and/or `drop_columns_matching`; OR `mode: "literature_only"` when holdout targets come purely from papers rather than CSVs), `heldout_benchmarks` (published trial/real-world effect targets & 95% CIs), `perspectives`, `horizons`, `budget_caps`, and `blinding_rules` (general rule only; NEVER list excluded study IDs/titles!).
+   - Add `primary_claims` as a mapping from stable snake_case IDs to distinct questions the commission expects you to answer. Keep the IDs fixed after intake.
+   - Add `claim_evidence` keyed by those IDs, with non-empty text fields `source` (exact dataset or publication and table/fields), `population` (time, geography and eligibility), `denominator` (units and at-risk population), `estimand` (outcome and comparison), and `validation` (planned discriminating check and what remains unidentifiable). Explain any source-to-target mismatch before fitting.
+   - Add `pivotal_targets` as a concise list (1-4 entries) of the **decision-critical calibration targets** that directly govern your primary policy contrasts (i.e., quantities where a large calibration miss could flip the ranking, sign, threshold, or order-of-magnitude of a primary claim). Each entry MUST specify: `target_id` (snake_case), `claims` (list of impacted `primary_claims` IDs), `stream` (exact empirical source/table), `observed_anchor` (numeric value), `units`, quantitative tolerance (`max_rel_error` e.g. `0.20`, `max_abs_error`, and/or `ci_must_cover: true`), `identifiable_from_data` (`true` if available data can constrain it; `false` if structurally non-identifiable and must instead be swept across a mandatory Stage-2b sensitivity envelope), and `why_pivotal`.
+   - Use paths relative to `data_collected/` or prefixed with `data_collected/` in `holdout_seal` file lists and row rules.
+5. **Stop after Stage 1** once `data_collected/manifest.json`, `data_collected/data_forensics.md`, and `decision_contract.yaml` are verified on disk. Do NOT write the final report yet.
+"""
+
+STAGE125_DATA_CRITIC_PROMPT = """You are an independent, cross-family **Pre-Seal Data Sufficiency & Framing Auditor (Stage 1.25)**. You are strictly **READ-ONLY** — do NOT edit or create any files.
+
+## Original Policy Commission
+{instruction}
+
+## Automated Intake & Dry-Run Holdout Seal Check
+```json
+{intake_json}
+```
+
+## STRICT ANTI-LEAKAGE GUARDRAIL
+Inspect **ONLY** `decision_contract.yaml`, `data_collected/manifest.json`, `data_collected/data_forensics.md`, and (if needed) CSV column headers / row counts. **DO NOT inspect holdout-period outcome values** and DO NOT suggest modeling hypotheses tuned to holdout observations!
+
+## Your Audit Mandate (Before Holdout Sealing Locks Web Acquisition)
+Once Stage 2a begins, web acquisition is locked off and the holdout is sealed. Catch ONLY concrete, high-impact Stage-1 gaps that are trivial to fix NOW while web fetch is still open (max 3 `HIGH` issues):
+1. **Fetchable Primary Data Replaced by Placeholders/Assumptions:** Did Stage 1 leave pivotal empirical inputs (local healthcare/delivery/treatment unit costs, local hospitalization/severity/CFR registries, subnational/serosurvey anchors, or subgroup/sex-specific natural history) as "assumed/illustrative placeholders" when primary open data or peer-reviewed full-text tables are fetchable via WHO GHO, DHS, World Bank, Europe PMC, or national portals?
+2. **Claim-to-Data & Pivotal-Target Framing Gaps:** Is any `primary_claim` missing `claim_evidence`, missing its decision-critical `pivotal_targets`, or relying on a mismatched denominator/estimand (e.g., survey sample counts instead of census denominators, or pooled vs single-stratum mismatch) that was not reconciled?
+3. **Holdout-Seal Readiness:** Did `seal_dry_run` report `ok=false`, `unsealed`, `partially_sealed`, `unsealed_files`, or `residual_leak_warnings` (for example, pointing `holdout_seal` rules at non-CSV JSON/ZIP files instead of extracting clean UTF-8 CSVs + listing raw archives in `withhold_files`)?
+4. **Blinding & Granularity Hygiene:** Any raw search dumps inside `data_collected/`, omitted subnational/temporal resolution when finer primary streams exist, or missing mandatory comparators/deliverables in `decision_contract.yaml`.
+
+Return `"verdict": "PASS"` if the acquired data, `pivotal_targets`, and dry-run holdout seal are genuinely ready for modeling. Respond ONLY with valid JSON:
+```json
+{{
+  "verdict": "PASS" | "REVISE",
+  "summary": "<2-sentence blunt data-sufficiency and contract-readiness verdict>",
+  "critical_issues": [
+    {{
+      "id": "DATA-01",
+      "category": "missing_empirical_data | pivotal_framing | holdout_seal | denominator_or_blinding",
+      "severity": "HIGH",
+      "claim": "<specific missing fetchable dataset, placeholder shortcut, or contract/seal defect>",
+      "evidence": "<exact contract key, manifest gap, or dry-run seal error>",
+      "fix": "<concrete targeted fetch query, CSV extraction, or contract repair to execute NOW before sealing>"
+    }}
+  ]
+}}
+```
+"""
+
+STAGE125_TOPUP_PROMPT = """The Stage-1.25 pre-seal Data-Sufficiency & Dry-Run Holdout-Seal Gate flagged concrete data, framing, or holdout-seal gaps **while web acquisition is still open** (before sealing locks Stage 2a):
+
+```json
+{gate_json}
+```
+
+Execute ONE focused top-up pass (<= 10 minutes) to close these exact gaps before modeling starts:
+1. **Fetch ONLY the specific missing empirical datasets/tables flagged** (e.g., local costing studies, severity/hospitalization/CFR registries, subgroup/sex-specific anchors, or subnational surveys) via `v3.lib.acquire` (`EvidenceStore`), strictly obeying all blinding/exclusion rules and never saving raw search dumps in `data_collected/`.
+2. **Fix any dry-run holdout-seal errors:** If `seal_dry_run` reported `unsealed`, `partially_sealed`, `unsealed_files`, or `residual_leak_warnings`, extract clean UTF-8 CSVs for any temporal JSON/XML/ZIP sources, list the raw non-CSV files/archives under `holdout_seal.withhold_files`, and verify column names & glob paths match cleanly.
+3. **Repair any `decision_contract.yaml` `claim_evidence` or `pivotal_targets` schema/framing gaps**, update `data_collected/manifest.json` (with valid SHA-256 hashes for all new/updated files), and append the top-up provenance to `data_collected/data_forensics.md`.
+4. **Stop immediately once `manifest.json`, `data_forensics.md`, and `decision_contract.yaml` are updated** — do NOT begin Stage 2a modeling yet.
 """
 
 STAGE2A_PROMPT = """Now execute **Stage 2a (Mechanistic Model, Empirical Calibration, Identifiability Audit, External Benchmark Replay & Calibration Plot)**, building directly on your verified Stage-1 forensics and `decision_contract.yaml`.
@@ -47,6 +114,7 @@ STAGE2A_PROMPT = """Now execute **Stage 2a (Mechanistic Model, Empirical Calibra
    - Record `train` and `rolling_origin` rows (plus `holdout` rows only if unsealed) in `output/calibration_fit.csv` (`period,stratum,metric,split,observed,modeled,ci_low,ci_high`), keeping train-only holdout predictions distinct from any full-period projection refit. Never achieve a near-zero `train WAPE` via saturated `df ≈ n` per-observation latent intensities while rolling-origin forecasts collapse (`train_wape < 0.05` with `rolling_wape > 0.35` hard-fails!).
 3. **Same-Engine External Benchmark & Trial Replay (`output/calibration.json`)**:
    - Replay EVERY declared clinical trial and real-world benchmark in `decision_contract.yaml` **through the actual simulation engine** (not algebraic approximations!) — verifying short-term, long-term waning, high-exposure rebound, and mortality endpoints against published 95% CIs, and explicitly separating trial-anchored parameters from independent held-out checks.
+   - **Pivotal Decision-Critical Target Check (`output/pivotal_target_checks.json`):** For EVERY entry in `decision_contract.yaml::pivotal_targets`, compute the fitted model's posterior prediction directly inside `model/calibrate.py` and write `output/pivotal_target_checks.json` (keyed by `target_id` with `observed_anchor`, `modeled_point`, `ci_low`, `ci_high`, `units`, and `fit_row_ref`). Treat a miss on an identifiable pivotal target as a **framing/formulation blocker** to fix BEFORE Stage 2b — never rely on a passing aggregate WAPE to hide a pivotal miss!
 4. **Two Clean, Focused Diagnostic Figures (NO Overcrowded 5-Panel Eye-Charts!)**:
    - Use `v3.lib.plots.apply_pub_style()` and `humanize_label()` — **plain-English axis/legend/benchmark labels ONLY (ZERO raw `snake_case` slugs anywhere in any figure!)**:
      - `output/fig1_data_and_fit.png`: Clean multi-stream temporal & spatial empirical trajectories vs modeled fit + 95% PI + holdout shading (including key secondary surveillance streams alongside primary burden streams).
@@ -64,6 +132,22 @@ Fix the underlying mechanistic equations, transmission/waning/rebound physics, t
 Keep this repair pass disciplined (<= 2 focused edit→run cycles), re-run calibration and trial replay cleanly before your stage deadline, overwrite `output/calibration.json`, `output/calibration_fit.csv`, and regenerate `output/fig1_data_and_fit.png` and `output/fig2_model_credibility.png` so the physics, external benchmarks, and visual fit are all credible before Stage 2b.
 """
 
+STAGE2A5_PIVOTAL_BACKTRACK_PROMPT = """**PRE-HOLDOUT PIVOTAL FORMULATION & DATA-RECONCILIATION BACKTRACK (STAGE 2a.5)**
+
+Before unlocking the holdout or running Stage 2b policy counterfactuals, one or more **PIVOTAL decision-critical calibration targets or specialist findings** remain OPEN after standard parameter tuning:
+
+```json
+{pivotal_json}
+```
+
+**DO NOT merely re-run the same optimizer or widen observation noise.** If a quantity that directly drives the primary policy answer cannot be fitted by the current model, the modeling problem itself is mis-framed or missing an empirical anchor. While the holdout remains **physically sealed (`holdout_looks = 0`)**, diagnose and resolve the root cause across these three levels:
+1. **Observation Operator & Denominator Reconciliation:** Check whether the model output being compared against the empirical target uses the exact same definition, pooling rule (e.g., pooled vs single-stratum detection, crude vs adjusted rates, conditional vs marginal prevalence), population denominator, and observation window as the source table in `data_collected/`.
+2. **Dropped or Contradictory Empirical Anchors:** Check whether empirical surveys, age-stratified profiles, or trial arms already saved in `data_collected/` were withheld from the calibration likelihood and now contradict the fitted scale/FOI/attribution. Bring valid pre-holdout empirical anchors directly into the joint likelihood rather than leaving them outside to fail post-hoc.
+3. **Model Structure / Prior-Bound Bottleneck vs True Non-Identifiability:** Check whether a structural assumption, fixed parameter, or tight prior is preventing the engine from matching the pivotal target. Fix the equation/prior if fixable; if mathematically non-identifiable from all available training data, document a quantitative identifiability proof (likelihood profile / prior-to-posterior contraction) in `output/calibration.json` so the independent reviewer can verify `data_non_identifiable` (`evidence_limited`).
+
+Re-run calibration cleanly (<= 2 focused cycles), regenerate `output/calibration.json`, `output/calibration_fit.csv`, `output/pivotal_target_checks.json` (if declared), `output/fig1_data_and_fit.png`, and `output/fig2_model_credibility.png`, and verify that every closed finding is directly evidenced in the revised artifacts.
+"""
+
 CAL_VISUAL_CRITIC_PROMPT = """You are an independent, cross-family **Multimodal Calibration & Visual Fit Auditor** inspecting a completed Stage-2a calibration. You are strictly **READ-ONLY** — do NOT edit any files.
 
 ## Original Policy Commission
@@ -76,8 +160,8 @@ CAL_VISUAL_CRITIC_PROMPT = """You are an independent, cross-family **Multimodal 
 
 ## Your Audit Mandate (Visual + Quantitative)
 1. **LOOK DIRECTLY at the attached calibration plot image(s)** (`output/fig1_data_and_fit.png`, `output/fig2_model_credibility.png`, or calibration PNGs).
-2. Inspect `output/calibration_fit.csv`, `output/calibration.json`, and the calibration/dynamics code in `model/`.
-3. Flag a `HIGH` issue ONLY for concrete, fixable defects:
+2. Inspect `output/calibration_fit.csv`, `output/calibration.json`, `output/pivotal_target_checks.json` (if present), and the calibration/dynamics code in `model/`.
+3. Flag a `HIGH` issue ONLY for concrete, fixable defects — explicitly noting whether each defect is **`pivotal`** (could flip policy ranking, sign, threshold, or magnitude of a primary claim) vs **`non_pivotal`**, and whether its `root_cause` is **`fixable_formulation_or_data`** vs **`data_non_identifiable`**:
    - **Visual flat-line, filtered-vs-free-run masking, rolling-origin zero-collapse, or boundary explosion**: modeled curve misses major empirical peaks/waves, a one-step-ahead filtered curve masks an over-damped free-run trajectory, rolling-origin forecasts collapse toward zero (`<=10%` of observed) or explode `>100x`, or predictions flat-line/explode abruptly at the train/holdout split (sign of retroactive era-switch overfitting).
    - **Noise-sponge masking**: huge predictive interval hiding a bad mean trajectory.
    - **Implausible/wall-pinned scale**: calibrated parameters stuck at prior walls or physically absurd vs empirical ranges.
@@ -93,6 +177,8 @@ Return `"verdict": "PASS"` if the visual and quantitative fit is genuinely credi
       "id": "CAL-01",
       "axis": "calibration_fit | visual_fit | uncertainty_uq",
       "severity": "HIGH",
+      "decision_impact": "pivotal | non_pivotal",
+      "root_cause": "fixable_formulation_or_data | data_non_identifiable",
       "claim": "<specific factual defect observed in the plot/CSV/code>",
       "evidence": "<exact numbers/periods/file lines>",
       "fix": "<concrete mechanistic or statistical fix>"
@@ -118,6 +204,7 @@ Before expensive Stage-2b policy runs are locked in, audit the **scientific mode
 2. **External Trial & Real-World Benchmark Replay:** Are declared clinical trial endpoints (short- and long-horizon waning, rebound at high exposure, real-world mortality/effectiveness benchmarks) actually replayed through the simulation engine, and do they match published CIs within reasonable tolerance without silent efficacy distortion?
 3. **Zero-Leakage Holdout, Conservation & Biological Plausibility:** Does any holdout data leak into the train-only fit? Are calibrated biological/epidemiological parameters drifting far outside established ranges merely to absorb misspecified dynamics? Do long-run demographic/susceptible inflows conserve mass consistently with realistic baseline incidence and outbreak risk (never letting unprotected cohorts accumulate silently behind dormant pools so projected baseline burden or outbreak risk collapses implausibly low)?
 4. **Likelihood Granularity, Pre-Calibration, Process Noise & Regime-Contrast Collapse:** Did the model needlessly aggregate fine subnational/seasonal raw incidence available in `data_collected/` into coarse national/annual totals, calibrate to cumulative counts instead of raw incidence, ignore strong training residual autocorrelation (`|lag1_r| >= 0.80`), skip `prior_predictive_check` / `synthetic_recovery_check`, or let declared contrasting regimes / competing hypotheses (e.g., fast vs slow waning, contrasting modes of action, or structural alternatives) silently collapse onto nearly indistinguishable curves/half-lives?
+5. **Source-to-estimand alignment, pivotal targets, and identifiability:** Trace each relevant `claim_evidence` and `pivotal_targets` entry (and `output/pivotal_target_checks.json`, if present) from the source table and denominator to the actual likelihood or benchmark path. Flag any missed or distorted pivotal target as `decision_impact: "pivotal"`, identifying the exact `affected_claims` it could change and distinguishing `fixable_formulation_or_data` from `data_non_identifiable`.
 
 Be disciplined: raise `HIGH` issues ONLY for concrete structural, mechanistic, or benchmark-replay defects that are far cheaper to fix NOW before Stage 2b (max 3 highest-impact `HIGH` issues). Return `"verdict": "PASS"` if the physics and benchmarks are solid. Respond ONLY with valid JSON:
 ```json
@@ -129,6 +216,8 @@ Be disciplined: raise `HIGH` issues ONLY for concrete structural, mechanistic, o
       "id": "MECH-01",
       "axis": "model_structure | benchmark_replay | holdout_integrity",
       "severity": "HIGH",
+      "decision_impact": "pivotal | non_pivotal",
+      "root_cause": "fixable_formulation_or_data | data_non_identifiable",
       "claim": "<specific mechanistic or benchmark defect>",
       "evidence": "<exact file:line, equation, or benchmark numbers>",
       "fix": "<concrete structural/equation fix before Stage 2b>"
@@ -138,15 +227,19 @@ Be disciplined: raise `HIGH` issues ONLY for concrete structural, mechanistic, o
 ```
 """
 
-STAGE2B_PROMPT = """Your Stage-2a model, physics, and calibration passed pre-policy verification. Now execute **Stage 2b (Policy Analysis, Sensitivity, Clean-Room Offline `reproduce.py`, Figures & Executive Report)**, building directly on your verified Stage-2a calibration and `decision_contract.yaml`.
+STAGE2B_PROMPT = """Execute **Stage 2b (Policy Analysis, Sensitivity, Clean-Room Offline `reproduce.py`, Figures & Executive Report)** using the Stage-2a calibration and `decision_contract.yaml`. Honor the claim triage supplied by the harness:
+- For any primary claim marked **Insufficient fit**, keep its numbers strictly quarantined as exploratory sensitivity only and NEVER present them as a supported policy recommendation.
+- For any primary claim marked **Evidence-limited** (or any `pivotal_targets` item with `identifiable_from_data: false`), run a mandatory sensitivity / mechanism-fork envelope spanning the full plausible range of the unidentifiable quantity and report explicitly whether the policy ranking is invariant across that range or where it flips.
+- Deliver full supported policy analysis for all independent passing claims.
 
 ## Stage 2b Requirements
 1. **Complete Policy & Economic Decision Surface (`output/scenarios.csv`, `output/sensitivity.json`)**:
    - **Like-for-Like Policy Attribution & Common-Budget Discipline:** Keep comparator clinical backbones **100% symmetric** across EVERY expansion arm (NEVER mix a high-risk backbone switch into one expansion arm while keeping the old standard of care in a competing expansion arm!). NEVER claim one modality/strategy beats another solely by comparing programs at wildly different budgets or scales without an explicit **equal-budget / cap-feasible comparison**, and ensure your headline recommendation strictly matches the cap-feasible optimal strategy under every commissioned annual budget cap (never recommending "targeted" in prose while the cap-feasible fixed arm picks "universal"!). Reserve an **equal-efficacy base case** strictly for *same-class, same-mechanism* products lacking head-to-head trials; whenever comparators are distinct clinical modalities with separate Phase 3 efficacy trials (e.g., distinct delivery routes, target populations, or waning curves), model each modality using its own trial-anchored efficacy curve in the primary base case (and test equal-efficacy only as a sensitivity check!).
    - Call `v3.lib.cea` (`efficiency_frontier`, `paired_psa_summary`, `budget_feasible_strategies`, `price_threshold_1d`, `optimal_strategy_grid_2d`) directly (NEVER hand-roll custom dominance logic!) for exact strict + extended dominance frontiers, paired CEAC/CEAF, EVPI, quadrant probabilities, undiscounted annual cash flows + chance-constrained budget caps, and 1D/2D break-even price surfaces. Whenever an annual budget cap binds, report BOTH the unconstrained frontier AND the cap-feasible optimal strategy / phased portfolio (checking whether a lower-cost or sequentially targeted option beats status quo inside the cap rather than stopping at "infeasible").
    - Evaluate EVERY requested comparator, perspective, horizon, `0%/3%/5%` discount-rate sensitivity (with lifetime discounted YLLs when mortality drives DALYs/QALYs), **EVERY item in `decision_contract.yaml::required_deliverables`** (including every secondary sensitivity fork, co-circulating variant/sub-analysis, and surveillance confirmation window — NEVER silently omit or merely "disclose as not implemented" a commissioned ask!), and sweep all `prior_dominated` parameters across their full plausible range. Use **`>= 100` unique paired posterior draws** in EVERY probabilistic sensitivity / PSA / EVPPI block (NEVER 4-draw or 12-draw Monte Carlo sweeps or repeated-draw fakes!).
+   - For an affine unit-price sweep under a probabilistic annual budget cap, use `v3.lib.cea.annual_budget_price_ceiling` with paired draw-by-year spend and eligible units. Build the eligible units from the exact policy arm, keep them fixed across pricing evaluations, and label deterministic scenario stress tests separately from posterior probabilities.
    - **Honest Single-Survivor vs Multi-Model Reporting & Scale Concordance:** Check `ensemble_mode` from `v3.lib.ensemble.bayesian_stacking_weights` (`"single_survivor_k1"`, `"dominant_single_member"`, or `"multi_model_ensemble"`). Record `ensemble_mode` in `output/answer.json` and NEVER label a `K=1` single survivor as a "multi-model ensemble" without explicit disclosure of `effective_n_models`. When `K >= 2` qualified models diverge markedly on absolute scale (`v3.lib.ensemble.scale_concordance_summary`), lead with scale-invariant relative contrasts and show both stacked and equal-weight LOP envelopes explicitly. Verify currency/PPP conversion ratios are winsorized against hyperinflation/rebase outliers (`PPP/USD` must be economically coherent!) and averted burden never exceeds comparator baseline burden.
-   - **Locked Holdout Audit Honesty:** When `output/holdout_seal_audit.json` exists, read `holdout_looks` and `seal_status` dynamically (NEVER hardcode `holdout_looks = 1`!), score the frozen pre-holdout model cleanly on the unlocked holdout without post-holdout re-tuning, and ensure `model/reproduce.py`'s module docstring accurately matches `report.md` on which datasets entered calibration vs holdout.
+   - **Locked Holdout Audit Honesty:** When `output/holdout_seal_audit.json` exists, read `holdout_looks` and `seal_status` dynamically (NEVER hardcode `holdout_looks = 1`, NEVER hardcode `"scored once"` / `"single-look"` in `report.md`, `output/publication_brief.md`, or `model/reproduce.py` docstrings/logs when `holdout_looks > 1` or `pre_unlock_seal_status != "sealed"`!), score the frozen pre-holdout model cleanly on the unlocked holdout without post-holdout re-tuning, and ensure `model/reproduce.py`'s module docstring accurately matches `report.md` on which datasets entered calibration vs holdout.
    - **Absorbing-Endpoint & One-Way Sensitivity Guardrails:**
      - Whenever evaluating an elimination, interruption, or certification endpoint, NEVER convert a single zero-count or low-count period directly into permanent zero-burden tail savings — simulate the full multi-period confirmation/surveillance window (including silent-rebound / re-importation risk) through the dynamical engine.
      - In any one-way biological-efficacy sensitivity sweep, vary ONLY the efficacy parameter — never co-vary coverage, dose volume, or program costs in the same sweep.
@@ -344,7 +437,7 @@ STAGE4B_SYNC_PROMPT = """The post-repair cross-family sign-off check found remai
 Apply the minimal, exact fixes in `model/` and `output/`, re-run `python3 model/reproduce.py` if any model or artifact file changed, and ensure `model_spec.yaml`, `report.md`, `answer.json`, and `scenarios.csv` match verbatim.
 """
 
-STAGE5_PUBLISH_PROMPT = """Your scientific analysis, code, figures, and working technical dossier (`output/report.md`) have passed ALL verification and cross-family sign-off gates and are now **LOCKED**.
+STAGE5_PUBLISH_PROMPT = """Your scientific analysis, code, figures, and working technical dossier (`output/report.md`) are now **LOCKED**. Use the credibility and review scope supplied by the harness when stating conclusions.
 
 Execute **Stage 5 (Read-Only Human Publication Layer)** — write **ONLY ONE NEW FILE**: `output/publication_brief.md`.
 
@@ -372,7 +465,7 @@ Transform the locked evidence bundle into a crisp, authoritative, human-readable
 7. **6. Limitations, 12–24 Month Monitoring Triggers & Verified References:** Candid appraisal of binding uncertainties, highest-value empirical studies (EVPI), a concise **12–24 Month Prospective Monitoring & Decision-Pivot Table** (3–5 concrete observable indicators — e.g., surveillance incidence thresholds, coverage shortfalls, price or trial readouts — with explicit quantitative triggers that would revise or flip the recommended policy), and a clean numbered bibliography with verified authors, year, title, journal, and DOI/PMID.
 8. **Technical Appendix:** Full calibrated parameter table (prior vs posterior median/95% CrI + contraction), full calibration fit summary, and clean-room offline reproducibility provenance (`model/reproduce.py`).
 
-Every single number in `output/publication_brief.md` MUST trace strictly to the locked artifacts.
+Every single number in `output/publication_brief.md` MUST trace strictly to the locked artifacts. Report the exact `holdout_looks` and `seal_status` from `output/holdout_seal_audit.json` (if present) and NEVER write "scored once" or "single-look holdout" when `holdout_looks > 1` or `pre_unlock_seal_status != "sealed"`.
 """
 
 DEEP_STAGE1_ADDENDUM = """

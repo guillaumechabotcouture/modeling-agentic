@@ -161,6 +161,17 @@ def test_cea_frontier_psa_budget_and_prices() -> None:
     assert abs(pt["budget_price_ceiling"] - 15.0) < 1e-9
     assert abs(pt["joint_price_ceiling"] - 15.0) < 1e-9
 
+    # Each draw is bounded by its tightest year, followed by the lower-tail cutoff.
+    draws = np.array([[15, 20], [25, 20], [35, 40], [0, 50]], dtype=float)
+    units = np.array([[1, 2], [1, 2], [1, 2], [0, 0]], dtype=float)
+    chance = cea.annual_budget_price_ceiling(draws, units, 50, probability=0.75)
+    assert chance == {"feasible": True, "unbounded": False, "price_ceiling": 15.0}
+    assert np.mean(np.all(draws + chance["price_ceiling"] * units <= 50, axis=1)) == 0.75
+    assert np.mean(np.all(draws + 15.001 * units <= 50, axis=1)) < 0.75
+    assert cea.annual_budget_price_ceiling([[51]], [[0]], 50)["feasible"] is False
+    assert cea.annual_budget_price_ceiling([[50]], [[0]], 50)["unbounded"] is True
+    assert cea.annual_budget_price_ceiling([[50]], [[1]], 50)["price_ceiling"] == 0
+
     grid = cea.optimal_strategy_grid_2d(
         ["SOC", "ProdA", "ProdB"],
         base_non_product_cost=[0.0, 0.0, 0.0],
