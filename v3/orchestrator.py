@@ -1426,7 +1426,7 @@ class V3Orchestrator:
                     claims, findings, phase, verification=verification if stage == "cal" else None,
                 ),
                 images=self._find_output_pngs(cal_only=stage == "cal")[:4],
-                timeout_s=300, budget=2.0, home_suffix=f"_{tag}",
+                timeout_s=420, budget=2.0, home_suffix=f"_{tag}",
             )
             after = self._hash_locked_files(include_publication=True)
             changed = [key for key in before.keys() | after.keys() if before.get(key) != after.get(key)]
