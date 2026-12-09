@@ -55,11 +55,19 @@ def high_findings(source: str, review: dict[str, Any]) -> list[dict[str, Any]]:
     entries = [issue for issue in issues if isinstance(issue, dict)] if isinstance(issues, list) else []
     if not entries and str(review.get("verdict")).upper() == "REVISE":
         entries = [{"claim": review.get("summary") or "The reviewer requested a revision without a specific finding."}]
-    return [
-        {**issue, "review_id": f"{source}:{index}", "review_source": source}
-        for index, issue in enumerate(entries, start=1)
-        if str(issue.get("severity") or "HIGH").upper() == "HIGH"
-    ]
+    out: list[dict[str, Any]] = []
+    for index, issue in enumerate(entries, start=1):
+        if str(issue.get("severity") or "HIGH").upper() != "HIGH":
+            continue
+        item = {**issue, "review_id": f"{source}:{index}", "review_source": source}
+        if not str(item.get("claim") or "").strip():
+            for alt_key in ("issue", "title", "summary", "description"):
+                alt_val = str(item.get(alt_key) or "").strip()
+                if alt_val:
+                    item["claim"] = alt_val
+                    break
+        out.append(item)
+    return out
 
 
 def pivotal_target_findings(verification: dict[str, Any]) -> list[dict[str, Any]]:
@@ -120,8 +128,10 @@ def recheck_prompt(
         "For an open issue, include a repair string only if you can name a concrete change and a check for it. "
         "If calibration verification or pivotal_target_results failed, diagnose why the model or observation operator missed them. "
         "Propose testable repairs for the most consequential findings using only available training evidence. "
-        "Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings, "
-        "including affected_claims, decision_impact, and root_cause. Use the supplied IDs exactly.\n\n"
+        "Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings "
+        "(each with claim, severity, affected_claims, decision_impact, root_cause, evidence, and repair). "
+        "Keep shell inspection focused (<= 10 targeted read-only commands) so you finish cleanly within timeout. "
+        "Use the supplied IDs exactly.\n\n"
         + json.dumps(packet, indent=2)
     )
 

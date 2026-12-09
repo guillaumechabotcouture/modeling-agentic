@@ -317,14 +317,23 @@ def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quaranti
     return derived
 
 
-def _scan_residual_temporal_leaks(data_dir: Path, temporal_cutoffs: list[datetime.date]) -> list[str]:
+def _scan_residual_temporal_leaks(
+    data_dir: Path,
+    temporal_cutoffs: list[datetime.date],
+    *,
+    exempt_rels: set[str] | None = None,
+) -> list[str]:
     """Scan all CSVs in `data_dir` for year/date columns still containing values >= min temporal cutoff."""
     if not temporal_cutoffs:
         return []
     min_cut = min(temporal_cutoffs)
+    skip = exempt_rels or set()
     leaks: list[str] = []
     for p in sorted(data_dir.rglob("*.csv")):
         if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(data_dir).as_posix()
+        if rel in skip:
             continue
         try:
             with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
@@ -428,6 +437,7 @@ class HoldoutSealManager:
             "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
             "stripped_files": list(led.get("stripped_files") or []),
             "quarantined_files": list(led.get("quarantined_files") or []),
+            "exempt_files": list(led.get("exempt_files") or []),
             "unsealed_files": list(led.get("unsealed_files") or []),
             "residual_leak_warnings": list(led.get("residual_leak_warnings") or []),
             "events": list(led.get("events") or []),
@@ -472,6 +482,7 @@ class HoldoutSealManager:
         rules = seal_cfg.get("rules") if isinstance(seal_cfg.get("rules"), list) else []
         drop_cols_pats = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
         withhold_specs = seal_cfg.get("withhold_files", [])
+        exempt_specs = seal_cfg.get("exempt_files", [])
         data_dir = self.app_dir / "data_collected"
         if not data_dir.is_dir() or data_dir.is_symlink():
             return led
@@ -524,6 +535,19 @@ class HoldoutSealManager:
                         withhold_patterns[pattern.strip()] = False
                     else:
                         rule_errors.append(f"invalid withhold_files pattern {pattern!r}")
+            exempt_rels: set[str] = set()
+            if not isinstance(exempt_specs, list):
+                rule_errors.append("exempt_files must be a list of exact relative file paths")
+            else:
+                for raw_ex in exempt_specs:
+                    if not isinstance(raw_ex, str) or not raw_ex.strip():
+                        rule_errors.append(f"invalid exempt_files entry {raw_ex!r}")
+                        continue
+                    ex_norm = raw_ex.strip().removeprefix("./").removeprefix("data_collected/")
+                    if any(ch in ex_norm for ch in ("*", "?", "[")) or Path(ex_norm).is_absolute() or ".." in Path(ex_norm).parts:
+                        rule_errors.append(f"exempt_files entry must be an exact relative path (no wildcards): {raw_ex!r}")
+                        continue
+                    exempt_rels.add(ex_norm)
             temporal_cutoffs: list[datetime.date] = []
             indexed_rules: list[tuple[int, dict[str, Any]]] = [
                 (idx, r) for idx, r in enumerate(rules) if isinstance(r, dict)
@@ -536,9 +560,10 @@ class HoldoutSealManager:
                 if op_r in (">=", ">") and any(t in col_r for t in ("year", "yr", "date", "period")):
                     rk, rv = _parse_comparable(r.get("value"))
                     if rk == "date":
-                        temporal_cutoffs.append(rv)
+                        temporal_cutoffs.append(rv + datetime.timedelta(days=1) if op_r == ">" else rv)
                     elif rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer():
-                        temporal_cutoffs.append(datetime.date(int(rv), 1, 1))
+                        yr_cut = int(rv) + 1 if op_r == ">" else int(rv)
+                        temporal_cutoffs.append(datetime.date(yr_cut, 1, 1))
 
             for p in sorted(stage_data.rglob("*")):
                 if not p.is_file() or p.is_symlink():
@@ -663,7 +688,18 @@ class HoldoutSealManager:
                     rule_errors.append(f"withhold_files pattern {pattern!r} matched 0 files")
 
             _update_manifest_hashes(stage_data, raw_hashes, quarantined_files)
-            residual_leaks = _scan_residual_temporal_leaks(stage_data, temporal_cutoffs)
+            # An exempted exogenous file cannot overlap with stripped or quarantined outcome files.
+            valid_exempts: set[str] = set()
+            for ex_rel in sorted(exempt_rels):
+                if ex_rel in quarantined_files or ex_rel in stripped_files:
+                    rule_errors.append(f"exempt_files entry {ex_rel!r} overlaps a holdout rule or withhold_files target")
+                elif not (stage_data / ex_rel).is_file():
+                    rule_errors.append(f"exempt_files entry {ex_rel!r} matched 0 files")
+                else:
+                    valid_exempts.add(ex_rel)
+            residual_leaks = _scan_residual_temporal_leaks(
+                stage_data, temporal_cutoffs, exempt_rels=valid_exempts,
+            )
 
             if n_rows_stripped == 0 and n_cols_stripped == 0 and not quarantined_files:
                 led["seal_status"] = "unsealed"
@@ -695,6 +731,7 @@ class HoldoutSealManager:
             led["n_cols_stripped"] = n_cols_stripped
             led["stripped_files"] = sorted(stripped_files)
             led["quarantined_files"] = sorted(quarantined_files)
+            led["exempt_files"] = sorted(valid_exempts)
             led["unsealed_files"] = all_unsealed
             led["residual_leak_warnings"] = residual_leaks
             led["events"].append({
@@ -841,6 +878,7 @@ class HoldoutSealManager:
             "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
             "stripped_files": list(led.get("stripped_files") or []),
             "quarantined_files": list(led.get("quarantined_files") or []),
+            "exempt_files": list(led.get("exempt_files") or []),
             "unsealed_files": list(led.get("unsealed_files") or []),
             "residual_leak_warnings": list(led.get("residual_leak_warnings") or []),
             "ok": (not configured) or status in ("sealed", "literature_only"),

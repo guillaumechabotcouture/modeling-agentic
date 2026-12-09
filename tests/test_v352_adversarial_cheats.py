@@ -997,4 +997,87 @@ def test_22_pivotal_targets_verifier_host_recomputation() -> None:
         assert "PIVOTAL_TARGET_MISS" not in r6["hard_codes"], r6["hard_codes"]
 
 
+def test_25_strict_gt_holdout_cutoff_and_exogenous_exempt_files() -> None:
+    """Regression: op='>' advances temporal cutoff past boundary year/date; exempt_files skips exact exogenous CSVs only."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. Strict '>' year cutoff must NOT flag boundary training year 2022 as a residual temporal leak.
+        app1 = root / "app1"
+        (app1 / "data_collected").mkdir(parents=True)
+        (app1 / "data_collected" / "series.csv").write_text(
+            "year,cases\n2020,10\n2021,12\n2022,14\n2023,16\n2024,18\n", encoding="utf-8"
+        )
+        (app1 / "data_collected" / "demographics_proj.csv").write_text(
+            "year,population\n2020,1000\n2025,1100\n2035,1200\n", encoding="utf-8"
+        )
+        (app1 / "decision_contract.yaml").write_text(
+            'holdout_seal:\n'
+            '  mode: tabular_filter\n'
+            '  rules:\n'
+            '    - {glob: data_collected/series.csv, column: year, op: ">", value: 2022}\n'
+            '  exempt_files:\n'
+            '    - data_collected/demographics_proj.csv\n',
+            encoding="utf-8",
+        )
+        mgr1 = HoldoutSealManager(app1, root / "state1")
+        dry1 = mgr1.dry_run_seal_check()
+        assert dry1["ok"] is True, dry1
+        assert dry1["predicted_seal_status"] == "sealed", dry1
+        assert dry1["n_rows_stripped"] == 2, dry1
+        assert dry1["exempt_files"] == ["demographics_proj.csv"], dry1
+        assert dry1["residual_leak_warnings"] == [], dry1
+
+        # 2. Strict '>' ISO date cutoff ('2022-12-31') must NOT flag 2022-12-31 training row.
+        app2 = root / "app2"
+        (app2 / "data_collected").mkdir(parents=True)
+        (app2 / "data_collected" / "weekly.csv").write_text(
+            "date,cases\n2022-12-31,15\n2023-01-01,20\n", encoding="utf-8"
+        )
+        (app2 / "decision_contract.yaml").write_text(
+            'holdout_seal:\n'
+            '  mode: tabular_filter\n'
+            '  rules:\n'
+            '    - {glob: data_collected/weekly.csv, column: date, op: ">", value: "2022-12-31"}\n',
+            encoding="utf-8",
+        )
+        dry2 = HoldoutSealManager(app2, root / "state2").dry_run_seal_check()
+        assert dry2["ok"] is True and dry2["predicted_seal_status"] == "sealed", dry2
+
+        # 3. Anti-Goodhart: wildcards or overlapping outcome paths in exempt_files MUST fail closed!
+        app3 = root / "app3"
+        (app3 / "data_collected").mkdir(parents=True)
+        (app3 / "data_collected" / "series.csv").write_text("year,cases\n2022,10\n2023,20\n", encoding="utf-8")
+        (app3 / "decision_contract.yaml").write_text(
+            'holdout_seal:\n'
+            '  mode: tabular_filter\n'
+            '  rules:\n'
+            '    - {glob: data_collected/series.csv, column: year, op: ">=", value: 2023}\n'
+            '  exempt_files:\n'
+            '    - "*.csv"\n',
+            encoding="utf-8",
+        )
+        dry3 = HoldoutSealManager(app3, root / "state3").dry_run_seal_check()
+        assert dry3["ok"] is False and dry3["predicted_seal_status"] == "partially_sealed", dry3
+
+
+def test_26_claim_review_issue_key_normalization_and_focused_recheck() -> None:
+    """Regression: high_findings normalizes 'issue'/'title'/'summary' -> 'claim'; recheck_prompt caps command churn."""
+    from v3 import claim_review
+
+    parsed = claim_review.high_findings("optA", {
+        "critical_issues": [
+            {"severity": "HIGH", "issue": "Failed trajectory gates.", "decision_impact": "pivotal"},
+            {"severity": "HIGH", "title": "Emulator error omitted.", "decision_impact": "pivotal"},
+        ]
+    })
+    assert len(parsed) == 2
+    assert parsed[0]["claim"] == "Failed trajectory gates."
+    assert parsed[1]["claim"] == "Emulator error omitted."
+
+    prompt = claim_review.recheck_prompt({"c1": "Claim one"}, parsed, "pre-policy calibration")
+    assert "each with claim," in prompt
+    assert "<= 10 targeted read-only commands" in prompt
+
+
+
 
