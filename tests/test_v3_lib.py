@@ -528,6 +528,96 @@ def test_free_run_vs_filtered_audit() -> None:
     assert res_bad["damping_masked"] is True
 
 
+def test_hdx_and_zenodo_search_blinding_and_cache_isolation() -> None:
+    """Verify hdx_search and zenodo_search filter blocked hits and write search caches outside data_collected/."""
+    from unittest import mock
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        data_dir = root / "data_collected"
+        cache_dir = root / "search_cache"
+        store = acquire.EvidenceStore(
+            data_dir,
+            exclude_title_regex=r"blocked\s+modeling\s+study",
+            exclude_ids=["10.1234/blocked-doi"],
+            search_cache_dir=cache_dir,
+        )
+
+        hdx_payload = {
+            "result": {
+                "results": [
+                    {
+                        "id": "pkg-good",
+                        "name": "subnational-weekly-counts",
+                        "title": "Subnational Weekly Surveillance Counts 2015-2023",
+                        "organization": {"title": "Regional Health Office"},
+                        "dataset_date": "2015-01-01/2023-12-31",
+                        "notes": "Weekly admin-1 incidence counts.",
+                        "resources": [
+                            {"name": "weekly.csv", "format": "csv", "url": "https://data.humdata.org/dataset/x/weekly.csv"},
+                            {"name": "blocked modeling study appendix", "format": "pdf", "url": "https://example.org/b.pdf"},
+                        ],
+                    },
+                    {
+                        "id": "pkg-bad",
+                        "name": "blocked-study-mirror",
+                        "title": "Blocked Modeling Study Replication Dataset",
+                        "organization": {"title": "External"},
+                        "resources": [{"name": "out.csv", "format": "CSV", "url": "https://example.org/out.csv"}],
+                    },
+                ]
+            }
+        }
+        zenodo_payload = {
+            "hits": {
+                "hits": [
+                    {
+                        "id": 999001,
+                        "doi": "10.5281/zenodo.999001",
+                        "metadata": {
+                            "title": "Open Subnational Surveillance Archive v1",
+                            "description": "Public CSV archive of monthly notifications.",
+                            "publication_date": "2024-05-01",
+                            "creators": [{"name": "Open Surveillance Team"}],
+                            "license": {"id": "cc-by-4.0"},
+                        },
+                        "links": {"self_html": "https://zenodo.org/records/999001"},
+                        "files": [
+                            {"key": "monthly_counts.csv", "size": 12345, "checksum": "md5:abc", "links": {"self": "https://zenodo.org/api/records/999001/files/monthly_counts.csv/content"}},
+                        ],
+                    },
+                    {
+                        "id": 999002,
+                        "doi": "10.1234/blocked-doi",
+                        "metadata": {"title": "Excluded Paper Archive", "creators": []},
+                        "files": [],
+                    },
+                ]
+            }
+        }
+
+        with mock.patch.object(acquire, "_http_get", return_value=_FakeResp(hdx_payload)):
+            hdx_res = store.hdx_search("weekly surveillance", save_filename="hdx_hits.json")
+        assert len(hdx_res) == 1 and hdx_res[0]["id"] == "pkg-good"
+        assert len(hdx_res[0]["resources"]) == 1 and hdx_res[0]["resources"][0]["format"] == "CSV"
+        assert (cache_dir / "hdx_hits.json").is_file()
+        assert not (data_dir / "hdx_hits.json").exists()
+
+        with mock.patch.object(acquire, "_http_get", return_value=_FakeResp(zenodo_payload)):
+            zen_res = store.zenodo_search("surveillance archive", save_filename="zenodo_hits.json")
+        assert len(zen_res) == 1 and zen_res[0]["doi"] == "10.5281/zenodo.999001"
+        assert len(zen_res[0]["files"]) == 1 and zen_res[0]["files"][0]["filename"] == "monthly_counts.csv"
+        assert (cache_dir / "zenodo_hits.json").is_file()
+        assert not (data_dir / "zenodo_hits.json").exists()
+
+
 def run_self_tests() -> None:
     tests = [
         test_truncated_prior_exact_normalization,
@@ -541,6 +631,7 @@ def run_self_tests() -> None:
         test_acquire_exclude_ids_and_epmc_abstract_filtering,
         test_controlled_synthetic_granularity_ground_truth_ab,
         test_free_run_vs_filtered_audit,
+        test_hdx_and_zenodo_search_blinding_and_cache_isolation,
         test_plots_renders_clean_png,
         test_zero_domain_literals_in_v3_lib,
     ]

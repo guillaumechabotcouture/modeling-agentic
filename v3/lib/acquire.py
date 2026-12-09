@@ -531,6 +531,127 @@ class EvidenceStore:
         )
         return rows
 
+    def hdx_search(
+        self,
+        query: str,
+        *,
+        rows: int = 15,
+        save_filename: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query the Humanitarian Data Exchange (HDX) CKAN API for open tabular surveillance/operational datasets.
+
+        Results are filtered in memory through blinding rules; optional `save_filename` is written strictly
+        inside `search_cache_dir` (never inside `data_collected/`).
+        """
+        url = "https://data.humdata.org/api/3/action/package_search"
+        r = _http_get(url, params={"q": query, "rows": str(rows)})
+        raw_pkgs = ((r.json() or {}).get("result") or {}).get("results") or []
+        cleaned: list[dict[str, Any]] = []
+        for pkg in raw_pkgs:
+            if not isinstance(pkg, dict):
+                continue
+            title = _clean_text(pkg.get("title"))
+            notes = _clean_text(pkg.get("notes"))[:600]
+            org = _clean_text((pkg.get("organization") or {}).get("title"))
+            pkg_name = str(pkg.get("name") or "")
+            if self._is_blocked(title, notes, org, pkg_name, pkg.get("id")):
+                continue
+            resources: list[dict[str, Any]] = []
+            for res in (pkg.get("resources") or []):
+                if not isinstance(res, dict):
+                    continue
+                rurl = str(res.get("url") or res.get("download_url") or "").strip()
+                rname = _clean_text(res.get("name"))
+                if not rurl or self._is_blocked(rname, rurl, res.get("description")):
+                    continue
+                resources.append({
+                    "name": rname,
+                    "format": str(res.get("format") or "").upper(),
+                    "url": rurl,
+                    "last_modified": res.get("last_modified"),
+                    "size": res.get("size"),
+                })
+            cleaned.append({
+                "id": str(pkg.get("id") or ""),
+                "name": pkg_name,
+                "title": title,
+                "organization": org,
+                "dataset_date": str(pkg.get("dataset_date") or ""),
+                "last_modified": pkg.get("metadata_modified"),
+                "notes": notes,
+                "resources": resources,
+            })
+        if save_filename:
+            safe_q = "[redacted-query]" if self._is_blocked(query) else query
+            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+            self.search_cache_dir.mkdir(parents=True, exist_ok=True)
+            (self.search_cache_dir / _safe_filename(Path(save_filename).name)).write_bytes(payload)
+        return cleaned
+
+    def zenodo_search(
+        self,
+        query: str,
+        *,
+        size: int = 15,
+        record_type: str | None = "dataset",
+        save_filename: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query the Zenodo REST API for open peer-reviewed datasets and supplementary archives.
+
+        Results are filtered in memory through blinding rules; optional `save_filename` is written strictly
+        inside `search_cache_dir` (never inside `data_collected/`).
+        """
+        url = "https://zenodo.org/api/records"
+        params: dict[str, str] = {"q": query, "size": str(size)}
+        if record_type:
+            params["type"] = str(record_type)
+        r = _http_get(url, params=params)
+        raw_hits = ((r.json() or {}).get("hits") or {}).get("hits") or []
+        cleaned: list[dict[str, Any]] = []
+        for hit in raw_hits:
+            if not isinstance(hit, dict):
+                continue
+            meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+            title = _clean_text(meta.get("title"))
+            desc = _clean_text(meta.get("description"))[:600]
+            doi = str(hit.get("doi") or meta.get("doi") or "")
+            creators = "; ".join(
+                _clean_text(c.get("name")) for c in (meta.get("creators") or []) if isinstance(c, dict)
+            )
+            if self._is_blocked(title, desc, creators, doi, hit.get("id")):
+                continue
+            files: list[dict[str, Any]] = []
+            for fobj in (hit.get("files") or []):
+                if not isinstance(fobj, dict):
+                    continue
+                fkey = str(fobj.get("key") or "").strip()
+                dl_url = str(((fobj.get("links") or {}).get("self")) or "").strip()
+                if not dl_url or self._is_blocked(fkey, dl_url):
+                    continue
+                files.append({
+                    "filename": fkey,
+                    "size": fobj.get("size"),
+                    "checksum": fobj.get("checksum"),
+                    "url": dl_url,
+                })
+            cleaned.append({
+                "id": str(hit.get("id") or ""),
+                "doi": doi,
+                "title": title,
+                "creators": creators,
+                "publication_date": str(meta.get("publication_date") or ""),
+                "license": str(((meta.get("license") or {}).get("id")) or ""),
+                "html_url": str(((hit.get("links") or {}).get("self_html")) or ((hit.get("links") or {}).get("html")) or ""),
+                "description": desc,
+                "files": files,
+            })
+        if save_filename:
+            safe_q = "[redacted-query]" if self._is_blocked(query) else query
+            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+            self.search_cache_dir.mkdir(parents=True, exist_ok=True)
+            (self.search_cache_dir / _safe_filename(Path(save_filename).name)).write_bytes(payload)
+        return cleaned
+
     def epmc_search(
         self,
         query: str,
