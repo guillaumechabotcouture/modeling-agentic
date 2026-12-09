@@ -3,9 +3,8 @@
 Design invariants (hardened by v3.5.2 Goodhart + Pre-Merge Cross-Model PR Diff reviews):
   1. Raw Stage-1 `data_collected/` + raw `manifest.json` are archived once into
      `state_dir/sealed_vault/data_collected/` (never overwritten on resume!).
-  2. Atomic directory swaps ALWAYS stage on the DESTINATION parent filesystem (zero EXDEV
-     cross-device rename crashes in Docker containers where `/tmp` and `/app` are separate mounts!)
-     and check `is_symlink()` BEFORE resolving so symlinks never delete external referents.
+  2. Directory replacements stage beside the destination. If OverlayFS refuses a directory
+     rename, the old tree is copied before removal. Symlinks are never followed during replacement.
   3. Tabular CSV holdout stripping uses index-based `csv.reader`/`csv.writer` (preserving duplicate
      headers/columns cleanly), real chronological `datetime.date` parsing (`YYYY-M-D`, `YYYY/M/D`,
      ISO timestamps — zero lexicographic string-date leaks!), quarantines fully held-out files
@@ -21,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import errno
 import fnmatch
 import hashlib
 import json
@@ -96,20 +96,21 @@ def _ignore_symlinks(directory: str, entries: list[str]) -> set[str]:
 
 
 def _atomic_swap_dir(src_dir: Path, target: Path) -> None:
-    """Cross-filesystem-safe, symlink-safe atomic directory replacement.
+    """Stage replacements beside the target and retain a backup until installation.
 
-    Always stages on `target.parent` (same filesystem -> zero EXDEV errors in Docker!) and checks
-    `target.is_symlink()` BEFORE resolving so external symlink targets can never be deleted.
+    OverlayFS can refuse to rename a directory inherited from the image even
+    within one mount. In that case, copy the old tree before removing it.
+    Callers run this transition between stages, with no builder accessing it.
     """
     target_path = Path(target)
     parent = target_path.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
     dst_target = parent / target_path.name
 
-    # Stage a copy on destination filesystem (parent) so os.replace/rename is guaranteed same-FS!
     local_stage = Path(tempfile.mkdtemp(prefix=f".{target_path.name}_stage_", dir=str(parent)))
-    local_payload = local_stage / target_path.name
-    old_bak = parent / f".{target_path.name}_swap_old_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    local_payload = local_stage / "replacement"
+    old_bak = local_stage / "previous"
+    retain_backup = False
     try:
         shutil.copytree(
             src_dir,
@@ -118,30 +119,40 @@ def _atomic_swap_dir(src_dir: Path, target: Path) -> None:
             ignore_dangling_symlinks=True,
             ignore=_ignore_symlinks,
         )
-        if old_bak.exists() or old_bak.is_symlink():
-            if old_bak.is_symlink():
-                old_bak.unlink()
+        if dst_target.is_symlink() or dst_target.exists():
+            try:
+                dst_target.rename(old_bak)
+            except OSError as exc:
+                if (
+                    exc.errno != errno.EXDEV
+                    or dst_target.is_symlink()
+                    or not dst_target.is_dir()
+                    or dst_target.is_mount()
+                ):
+                    raise
+                shutil.copytree(dst_target, old_bak, symlinks=True)
+                retain_backup = True
+                shutil.rmtree(dst_target)
             else:
-                shutil.rmtree(old_bak, ignore_errors=True)
-
-        if dst_target.is_symlink():
-            # Never follow symlinks during swap — unlink the symlink itself without touching its referent!
-            dst_target.unlink()
-        elif dst_target.exists():
-            dst_target.rename(old_bak)
+                retain_backup = True
 
         local_payload.rename(dst_target)
-        if old_bak.exists():
-            shutil.rmtree(old_bak, ignore_errors=True)
-    except Exception:
-        if not dst_target.exists() and not dst_target.is_symlink() and old_bak.exists():
+    except Exception as exc:
+        if retain_backup and not dst_target.exists() and not dst_target.is_symlink():
             try:
                 old_bak.rename(dst_target)
             except OSError:
                 pass
+            else:
+                retain_backup = False
+        if retain_backup:
+            exc.add_note(f"Previous directory contents retained at {old_bak}")
+        else:
+            shutil.rmtree(local_stage, ignore_errors=True)
         raise
-    finally:
-        shutil.rmtree(local_stage, ignore_errors=True)
+    else:
+        # A seal must not continue with a raw backup still in the workspace.
+        shutil.rmtree(local_stage)
 
 
 def _parse_date_strict(s: str) -> datetime.date | None:
