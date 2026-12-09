@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
-from v3.orchestrator import V3Config, V3Orchestrator
+from v3.orchestrator import CHECKPOINTS, V3Config, V3Orchestrator
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -16,6 +16,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--instruction-file", required=True, help="Path to commission / task instruction markdown file")
     ap.add_argument("--app-dir", default=os.environ.get("V3_APP_DIR", "/app"), help="Workspace root directory")
     ap.add_argument("--log-dir", default="", help="Directory for stage logs and run metadata (default: <app-dir>/v3_logs)")
+    ap.add_argument("--state-dir", type=Path, help="Private directory outside workspace and logs for resume checkpoints")
+    ap.add_argument("--resume-from", choices=CHECKPOINTS)
+    ap.add_argument("--prepared-intake", action="store_true", help="Use staged inputs and seal them before any agent access")
     ap.add_argument("--builder", choices=["claude", "codex"], default="claude")
     ap.add_argument("--builder-model", default="claude-fable-5-2")
     ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
@@ -92,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    if (args.resume_from or args.prepared_intake) and args.state_dir is None:
+        ap.error("--resume-from and --prepared-intake require --state-dir")
+
     if args.compute_cap_core_hours is not None and not (
         math.isfinite(args.compute_cap_core_hours) and args.compute_cap_core_hours > 0
     ):
@@ -107,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = V3Config(
         app_dir=app_dir,
         log_dir=log_dir,
+        state_dir=args.state_dir,
+        resume_from=args.resume_from,
+        prepared_intake=args.prepared_intake,
         builder=args.builder,
         builder_model=args.builder_model,
         critic=args.critic,
@@ -132,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     meta = V3Orchestrator(cfg).run(instruction)
     print(
-        f"[v3] DONE total=${meta['total_cost_usd']:.2f} "
+        f"[v3] status={meta['status']} total=${meta['total_cost_usd']:.2f} "
         f"(builder=${meta['builder_cost_usd']:.2f}, critic=${meta['critic_cost_usd']:.2f}) "
         f"wall={meta['total_seconds']}s verify_ok={meta['verify_ok']} "
         f"pub_brief_ok={meta['stage5_pub_brief_ok']} ({meta['stage5_pub_brief_bytes']}B)",

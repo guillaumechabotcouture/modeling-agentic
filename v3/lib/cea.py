@@ -10,6 +10,7 @@ Provides exact, transparent NumPy implementations for Stage 2b policy evaluation
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from typing import Any, Sequence
 
 import numpy as np
@@ -411,6 +412,40 @@ def price_threshold_1d(
         "joint_feasible": joint_feasible,
         "joint_price_floor": _fin(joint_lo, joint_feasible),
         "joint_price_ceiling": _fin(joint_hi, joint_feasible),
+    }
+
+
+def annual_budget_price_ceiling(
+    non_product_spend: Sequence[Sequence[float]] | np.ndarray,
+    eligible_units: Sequence[Sequence[float]] | np.ndarray,
+    annual_budget_cap: float,
+    *,
+    probability: float = 0.95,
+) -> dict[str, float | bool | None]:
+    """Solve a chance constraint for one nonnegative product price across all years.
+
+    Inputs are paired (draw, year) matrices. A draw meets the cap only when every
+    year satisfies spend + price * eligible_units <= annual_budget_cap.
+    """
+    spend = np.asarray(non_product_spend, dtype=float)
+    units = np.asarray(eligible_units, dtype=float)
+    if spend.ndim != 2 or not spend.size or units.shape != spend.shape:
+        raise ValueError("spend and eligible units must be nonempty paired (draw, year) matrices")
+    if not (np.isfinite(spend).all() and np.isfinite(units).all() and np.all(units >= 0)):
+        raise ValueError("annual spend must be finite and eligible units must be finite and nonnegative")
+    if not (math.isfinite(annual_budget_cap) and 0 < probability <= 1):
+        raise ValueError("cap must be finite and probability must be in (0, 1]")
+    margins = annual_budget_cap - spend
+    year_ceilings = np.where(margins >= 0, np.inf, -np.inf)
+    np.divide(margins, units, out=year_ceilings, where=units > 0)
+    draw_ceilings = year_ceilings.min(axis=1)
+    required = math.ceil(Decimal(str(probability)) * len(draw_ceilings))
+    index = len(draw_ceilings) - required
+    ceiling = float(np.partition(draw_ceilings, index)[index])
+    return {
+        "feasible": ceiling >= 0,
+        "unbounded": ceiling == math.inf,
+        "price_ceiling": ceiling if 0 <= ceiling < math.inf else None,
     }
 
 

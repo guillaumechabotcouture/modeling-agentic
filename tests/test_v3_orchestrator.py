@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest import TestCase
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v3.adapters.claude_cli import run_claude
+from v3 import handoff
+from v3.claim_review import assess_claims, high_findings
 from v3.orchestrator import (
     V3Config,
     V3Orchestrator,
@@ -36,10 +41,18 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
             seen_stages.append(tag)
             (app / "output").mkdir(parents=True, exist_ok=True)
             (app / "model").mkdir(parents=True, exist_ok=True)
-            if tag == "stage2b_policy_report":
+            if tag == "stage1_acquire_eda":
+                (app / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  mechanism: Mechanism estimate\n  ranking: Reference-price ranking\n",
+                    encoding="utf-8",
+                )
+            elif tag == "stage2b_policy_report":
+                assert "Outstanding specialist findings" in prompt
                 (app / "output" / "report.md").write_text("Verified working report v1", encoding="utf-8")
                 (app / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
             elif tag == "stage5_publish_imrad":
+                assert "**Evidence-limited** · Mechanism estimate" in prompt
+                assert "**Exploratory** · Reference-price ranking" not in prompt
                 (app / "output" / "publication_brief.md").write_text("# IMRaD Brief\n" + ("Clean prose. " * 400), encoding="utf-8")
             # Simulate cumulative Claude --continue cost increasing monotonically across builder turns
             return {"rc": 0, "timed_out": False, "seconds": 1.0, "turns": 3, "cost_usd": 2.0 * len(seen_stages), "final_text": "ok"}
@@ -99,6 +112,23 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
                         "critical_issues": [{"id": "SO-1", "severity": "HIGH", "claim": "Update table number", "evidence": "r", "fix": "sync"}],
                     }),
                 }
+            if tag == "stage4b_finding_recheck":
+                packet = json.loads(prompt.split("\n\n", 1)[1])
+                ids = {item["review_id"] for item in packet["findings"]}
+                assert "math:3" in ids
+                assessments = [
+                    {"review_id": key, "status": "resolved", "evidence": "Recomputed from the final model.",
+                     "artifact": "model/reproduce.py"}
+                    for key in sorted(ids - {"pre_policy_mechanistic:1"})
+                ]
+                assessments.append({
+                    "review_id": "pre_policy_mechanistic:1", "status": "evidence_limited",
+                    "affected_claims": ["mechanism"], "evidence": "The observed endpoint does not distinguish the alternatives.",
+                })
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.2, "cost_usd": 0.20,
+                    "final_text": json.dumps({"verdict": "REVISE", "assessments": assessments, "critical_issues": []}),
+                }
             return {"rc": 0, "timed_out": False, "seconds": 0.2, "cost_usd": 0.10, "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []})}
 
         def mock_verify(*, app_dir: Path, stage: str) -> dict[str, Any]:
@@ -108,10 +138,13 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
         cfg = V3Config(app_dir=app, log_dir=logs, builder="claude", critic="codex")
         meta = V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Test commission")
 
-        # Verify Stage 2a.5 fired BEFORE Stage 2b
+        # Verify Stage 1.25 fired BEFORE Stage 2a, and Stage 2a.5 fired BEFORE Stage 2b
+        assert "stage125_data_sufficiency_critic" in seen_stages
+        assert seen_stages.index("stage125_data_sufficiency_critic") < seen_stages.index("stage2a_model_calibrate")
         assert "stage2a5_mech_benchmark_critic" in seen_stages
         assert "stage2a5_pre_policy_repair" in seen_stages
-        assert seen_stages.index("stage2a5_pre_policy_repair") < seen_stages.index("stage2b_policy_report")
+        assert seen_stages.index("stage2a5_pre_policy_repair") < seen_stages.index("stage2a5_finding_recheck")
+        assert seen_stages.index("stage2a5_finding_recheck") < seen_stages.index("stage2b_policy_report")
 
         # Verify Stage 4a priority cap: <= 4 HIGH and <= 2 MEDIUM
         assert meta["critic_n_high"] == 4
@@ -119,18 +152,23 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
 
         # Verify Stage 4b sync fix triggered post-sync verify re-gate
         assert "stage4b_sync_fix" in seen_stages
+        assert seen_stages.index("stage4b_sync_fix") < seen_stages.index("stage4b_finding_recheck")
         assert verify_calls.count("full") >= 3
 
         # Verify Stage 5 telemetry logged accurately (P2 Fix #7!)
         assert meta["stage5_pub_brief_ok"] is True
         assert meta["stage5_pub_brief_bytes"] > 4000
         assert meta["stage5_mutated_files"] == []
+        assert meta["publication_status"] == "published_with_caveats"
+        assert meta["claim_review"]["claims"]["mechanism"]["status"] == "evidence_limited"
+        assert meta["claim_review"]["claims"]["ranking"]["status"] == "no_open_findings"
+        assert "Outstanding specialist findings" in (app / "output" / "publication_brief.md").read_text(encoding="utf-8")
 
         # Verify non-double-counted cost accounting (max(builder) + sum(critic))
         b_cost, c_cost, t_cost = compute_exact_total_cost(meta["stages"], "claude")
         assert abs(meta["builder_cost_usd"] - b_cost) < 1e-6
         assert abs(meta["critic_cost_usd"] - c_cost) < 1e-6
-        assert abs(c_cost - (0.10 + 0.25 + 0.30 + 0.35 + 0.30 + 0.15)) < 1e-4
+        assert abs(c_cost - (0.10 + 0.10 + 0.25 + 0.10 + 0.30 + 0.35 + 0.30 + 0.15 + 0.20)) < 1e-4
         assert abs(meta["total_cost_usd"] - t_cost) < 1e-6
 
 
@@ -164,6 +202,32 @@ def test_stage5_sha256_lock_restores_mutated_working_files() -> None:
         assert meta["stage5_pub_brief_ok"] is False
         assert meta["stage5_rejected_mutated"] is True
         assert not (app / "output" / "publication_brief.md").exists()
+
+
+def test_missing_or_duplicate_assessments_preserve_open_findings() -> None:
+    claims = {"rank": "Strategy ranking", "threshold": "Threshold for the eligible strategy"}
+    findings = high_findings("signoff", {"verdict": "REVISE", "critical_issues": [
+        {"claim": "The threshold prices an ineligible arm", "affected_claims": ["threshold"]},
+        {"claim": "The ranking missed a comparator", "affected_claims": ["rank"]},
+    ]})
+    review = assess_claims(claims, findings, {
+        "verdict": "PASS",
+        "assessments": [
+            {"review_id": "signoff:1", "status": "resolved", "evidence": "Updated eligible-arm price sweep"},
+            {"review_id": "signoff:1", "status": "resolved", "evidence": "Second answer for the same finding"},
+        ],
+    })
+    assert review["has_unresolved_findings"]
+    assert review["claims"]["rank"]["status"] == "exploratory"
+    assert review["claims"]["threshold"]["status"] == "exploratory"
+    check = {"verdict": "PASS", "assessments": [
+        {"review_id": "signoff:1", "status": "resolved", "evidence": "Verifier passed"},
+        {"review_id": "signoff:2", "status": "resolved", "evidence": "Comparator present in output rows",
+         "artifact": "output/scenarios.csv"},
+    ]}
+    review = assess_claims(claims, findings, check, artifact_hashes={"output/scenarios.csv": "hash"})
+    assert review["claims"]["rank"]["status"] == "no_open_findings"
+    assert review["claims"]["threshold"]["status"] == "exploratory"
 
 
 def test_claude_adapter_exponential_backoff_retry() -> None:
@@ -317,7 +381,7 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
             verify_runner=mock_verify,
         ).run("Consortium test commission")
 
-        assert meta["version"] == "3.5.2"
+        assert meta["version"] == "3.5.3"
         assert meta["consortium_enabled"] is True
         assert meta["consortium_b_fallback_used"] is False
         assert meta["critic_fallback_model"] == "gpt-6.2-sol-healthcare"
@@ -354,10 +418,10 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
 
         # Verify EXACT multi-session cost accounting:
         # Builder = max(S1: 4.0, 5.5) + Thread A (3.25) + Thread B (1.75) + max(S2: 11.0, 24.0, 27.5) = 38.00
-        # Critic  = phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) = 1.15
+        # Critic  = stage125 (0.10) + phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) = 1.25
         assert abs(meta["builder_cost_usd"] - 38.00) < 1e-4, meta["builder_cost_usd"]
-        assert abs(meta["critic_cost_usd"] - 1.15) < 1e-4, meta["critic_cost_usd"]
-        assert abs(meta["total_cost_usd"] - 39.15) < 1e-4, meta["total_cost_usd"]
+        assert abs(meta["critic_cost_usd"] - 1.25) < 1e-4, meta["critic_cost_usd"]
+        assert abs(meta["total_cost_usd"] - 39.25) < 1e-4, meta["total_cost_usd"]
 
         # Verify backward-compatible legacy cost accounting (no session_id keys)
         lb, lc, lt = compute_exact_total_cost(
@@ -595,10 +659,459 @@ def test_zero_domain_literals_across_all_v3() -> None:
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {py.relative_to(REPO_ROOT)}"
 
 
+def test_prepared_checkpoint_resume_preserves_holdout_and_reuses_policy() -> None:
+    """Interrupt both boundaries, compare to a fresh run, and reject stale restores."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        def run_case(folder: Path, *, interrupt: bool) -> dict[str, Any]:
+            app = folder / "app"
+            data = app / "data_collected"
+            data.mkdir(parents=True)
+            raw = b"period,cases\n2020,40\n2021,60\n"
+            (data / "series.csv").write_bytes(raw)
+            (data / "manifest.json").write_text(json.dumps([{
+                "filename": "series.csv", "source_url": "https://example.org/table",
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }]))
+            (app / "decision_contract.yaml").write_text("""
+primary_claims:
+  ranking: Reference-price ranking
+claim_evidence:
+  ranking:
+    source: series.csv, cases column
+    population: registered residents
+    denominator: resident person-years
+    estimand: incidence difference at reference price
+    validation: hold out the final period
+holdout_seal:
+  mode: tabular_filter
+  rules:
+    - {glob: series.csv, column: period, op: '>=', value: 2021}
+""")
+            checkpoint = None
+            fail_at = "stage2a_visual_cal_critic" if interrupt else None
+            phases = []
+
+            def builder(*, tag: str, prompt: str, resume: bool, **_: Any) -> dict[str, Any]:
+                phases.append(tag)
+                assert tag != "stage1_acquire_eda"
+                if tag == "stage2a_model_calibrate":
+                    assert b"2021,60" not in (data / "series.csv").read_bytes()
+                    (app / "model" / "fit.py").write_text("parameter = 42\n")
+                if tag == "stage2b_policy_report":
+                    assert (data / "series.csv").read_bytes() == raw
+                    assert (app / "model" / "fit.py").read_text() == "parameter = 42\n"
+                    if checkpoint:
+                        assert not resume and "Checkpoint commission" in prompt
+                    if fail_at == tag:
+                        (app / "output" / "partial.csv").write_text("unfinished\n")
+                        raise RuntimeError("injected interruption")
+                    assert not (app / "output" / "partial.csv").exists()
+                    (app / "output" / "answer.json").write_text('{"ranking": "A"}')
+                return {"rc": 0, "cost_usd": 1.0, "final_text": "ok"}
+
+            def critic(*, tag: str, **_: Any) -> dict[str, Any]:
+                if fail_at == tag:
+                    raise RuntimeError("injected interruption")
+                return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS"}'}
+
+            def run(commission: str = "Checkpoint commission") -> dict[str, Any]:
+                cfg = V3Config(app_dir=app, log_dir=folder / "logs", state_dir=folder / "state",
+                               prepared_intake=True, resume_from=checkpoint, compute_mode="local", builder="codex")
+                return V3Orchestrator(
+                    cfg, builder_runner=builder, critic_runner=critic,
+                    verify_runner=lambda **_: {"ok": True},
+                ).run(commission)
+
+            if interrupt:
+                with TestCase().assertRaisesRegex(RuntimeError, "injected interruption"):
+                    run()
+                checkpoint = "calibration_review"
+                with TestCase().assertRaisesRegex(ValueError, "instruction_sha256"):
+                    run("A different commission")
+                fail_at = "stage2b_policy_report"
+                with TestCase().assertRaisesRegex(RuntimeError, "injected interruption"):
+                    run()
+                with TestCase().assertRaisesRegex(ValueError, "after holdout unlock"):
+                    run()
+                checkpoint = "policy"
+                stored_fit = folder / "state/checkpoints/policy/model/fit.py"
+                stored_fit.write_text("parameter = -1\n")
+                with TestCase().assertRaisesRegex(ValueError, "hashes do not match"):
+                    run()
+                stored_fit.write_text("parameter = 42\n")
+                fail_at = None
+            meta = run()
+            assert phases.count("stage2a_model_calibrate") == 1
+            assert meta["resumed_from"] == ("policy" if interrupt else None)
+            assert meta["holdout_looks"] == 1 and meta["verify_ok"]
+            audit = json.loads((app / "output" / "holdout_seal_audit.json").read_text())
+            assert audit["pre_unlock_seal_status"] == "sealed" and audit["sealed_before_agent_access"]
+            return {"claims": meta["claim_review"], "cost": meta["total_cost_usd"],
+                    "answer": (app / "output" / "answer.json").read_text()}
+
+        assert run_case(root / "fresh", interrupt=False) == run_case(root / "resume", interrupt=True)
+
+
+def test_standalone_handoff_grade_retries_without_reexecuting_modeling() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "app"
+        (app / "output").mkdir(parents=True)
+        answer = app / "output" / "answer.json"
+        answer.write_text('{"value": 42}')
+        handoff.write_handoff(app, verification={"ok": True}, publication="skipped_or_blocked")
+        tests = root / "tests"
+        tests.mkdir()
+        logs = root / "grade"
+
+        def grader(command: list[str], **_: Any) -> None:
+            workspace = Path(command[command.index("--workspace-dir") + 1])
+            assert (workspace / "output" / "answer.json").read_text() == '{"value": 42}'
+            (workspace / "output" / "answer.json").write_text("throwaway")
+            verifier_logs = Path(command[command.index("--logs-dir") + 1])
+            verifier_logs.mkdir()
+            (verifier_logs / "reward.json").write_text('{"reward": 0.75}')
+
+        with patch("v3.handoff.subprocess.run", side_effect=grader):
+            with TestCase().assertRaisesRegex(ValueError, "incomplete grade"):
+                handoff.grade_submission(app, tests, logs)
+        assert not logs.exists()
+
+        def complete_grader(command: list[str], **kw: Any) -> None:
+            grader(command, **kw)
+            (Path(command[command.index("--logs-dir") + 1]) / "dmb_report.json").write_text("{}")
+
+        with patch("v3.handoff.subprocess.run", side_effect=complete_grader):
+            assert json.loads(handoff.grade_submission(app, tests, logs).read_text()) == {"reward": 0.75}
+        assert answer.read_text() == '{"value": 42}'
+        answer.write_text('{"value": 10}')
+        with TestCase().assertRaisesRegex(ValueError, "does not match"):
+            handoff.grade_submission(app, tests, root / "altered")
+
+
+def test_second_pre_policy_repair_requires_verified_target_closure() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for initial_ok, proof, retry_ok in ((True, False, True), (True, True, True), (False, True, False), (False, True, True)):
+            app = root / f"{initial_ok}-{proof}-{retry_ok}"
+            model = app / "model" / "fit.py"
+            finding_id = "pre_policy_mechanistic:1"
+            # Under Option A, a single primary claim with an open pivotal fixable defect blocks policy even if generic cal passes.
+            policy_admitted = bool(proof and (initial_ok or retry_ok))
+            events = []
+            resume_flags: dict[str, bool] = {}
+
+            def builder(*, tag: str, prompt: str, resume: bool = False, **_: Any) -> dict[str, Any]:
+                events.append(tag)
+                resume_flags[tag] = resume
+                if tag == "stage1_acquire_eda":
+                    (app / "decision_contract.yaml").write_text("primary_claims:\n  effect: Policy effect\n")
+                if tag == "stage2a_model_calibrate":
+                    model.write_text("coefficient = 2\n")
+                if tag == "stage2a5_finding_repair":
+                    assert finding_id in prompt
+                    model.write_text("coefficient = 0.2\n")
+                if tag == "stage2a5_pivotal_backtrack":
+                    assert not resume  # fresh framing diagnosis on backtrack
+                    model.write_text("coefficient = 1.5\n")
+                if tag == "stage2b_policy_report":
+                    assert policy_admitted
+                    assert model.read_text() == "coefficient = 0.2\n"
+                    assert "Outstanding specialist findings" not in prompt
+                return {"rc": 0, "cost_usd": 1, "final_text": "ok"}
+
+            def critic(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+                events.append(tag)
+                result: dict[str, Any] = {"verdict": "PASS"}
+                if tag == "stage2a5_mech_benchmark_critic":
+                    result = {"verdict": "REVISE", "critical_issues": [
+                        {
+                            "claim": "The likelihood uses the wrong observation scale",
+                            "affected_claims": ["effect"],
+                            "decision_impact": "pivotal",
+                            "root_cause": "fixable_formulation_or_data",
+                        },
+                    ]}
+                if tag == "stage2a5_finding_recheck":
+                    assert json.loads(prompt.split("\n\n", 1)[1])["calibration_verification"]["ok"] == initial_ok
+                    result["assessments"] = [{"review_id": finding_id, "status": "open", "repair":
+                                              "Rescale the observation coefficient and check the fitted value"}]
+                if tag == "stage2a5_finding_recheck_retry" and proof:
+                    result["assessments"] = [{"review_id": finding_id, "status": "resolved",
+                                              "artifact": "model/fit.py", "evidence": "The coefficient is 0.2"}]
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps(result)}
+
+            def verify(*, stage: str, **_: Any) -> dict[str, Any]:
+                ok = stage == "full" or initial_ok or retry_ok and model.read_text() == "coefficient = 0.2\n"
+                return {"ok": ok, "hard_failures": [] if ok else ["The observation coefficient fails calibration."]}
+
+            meta = V3Orchestrator(
+                V3Config(app_dir=app, log_dir=app / "logs", builder="codex", compute_mode="local", max_cal_repairs=0),
+                builder_runner=builder, critic_runner=critic, verify_runner=verify,
+            ).run("Targeted repair control")
+            expected = "resolved" if proof and policy_admitted else "open"
+            assert meta["pre_policy_claim_review"]["findings"][0]["status"] == expected
+            if policy_admitted and proof:
+                assert meta["claim_review"]["findings"][0]["status"] == "resolved"
+                assert not meta["claim_review"]["has_unresolved_findings"]
+                assert "stage2a5_pivotal_backtrack" not in events
+            if not policy_admitted:
+                assert "stage2a5_pivotal_backtrack" in events
+                assert (app / handoff.HANDOFF).is_file()
+                assert json.loads((app / handoff.HANDOFF).read_text())["publication"] == "blocked_calibration"
+            assert ("stage2b_policy_report" in events) == policy_admitted
+            assert meta["status"] == ("completed" if policy_admitted else "blocked_calibration")
+            assert "stage2a5_finding_recheck_retry" in events
+
+
+def test_pivotal_triage_scoped_claims_and_p1_regressions() -> None:
+    """Option A + PR diff P1-3/P1-4/P1-5/P1-7 regressions."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Partial-claim pivotal miss: claim_a fails pivotal target after backtrack, claim_b passes -> scoped Stage 2b!
+        app1 = root / "scoped"
+        seen1: list[str] = []
+        s2b_prompts: list[str] = []
+
+        def b1(*, tag: str, prompt: str, resume: bool = False, **_: Any) -> dict[str, Any]:
+            seen1.append(tag)
+            if tag == "stage1_acquire_eda":
+                (app1 / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  claim_switch: Expanded intervention benefit\n  claim_base: Baseline ranking\n"
+                )
+            elif tag == "stage2a_model_calibrate":
+                (app1 / "model" / "fit.py").write_text("v = 1\n")
+            elif tag == "stage2b_policy_report":
+                assert not resume  # P1-7: fresh session after rolled-back backtrack!
+                s2b_prompts.append(prompt)
+            return {"rc": 0, "cost_usd": 1.0, "final_text": "ok"}
+
+        def c1(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen1.append(tag)
+            # Anti-Goodhart + P1-1 test: reviewer tries BOTH 'resolved' AND 'evidence_limited'+'non_pivotal'
+            # while deterministic pivotal_target still fails -> host override forces open/pivotal/fixable!
+            if tag == "stage2a5_finding_recheck":
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "PASS",
+                    "assessments": [{
+                        "review_id": "pivotal_target:inc_prev",
+                        "status": "evidence_limited",
+                        "decision_impact": "non_pivotal",
+                        "artifact": "model/fit.py",
+                        "evidence": "Claiming non-identifiable to bypass gate",
+                    }],
+                })}
+            if tag == "stage2a5_pivotal_backtrack_recheck":
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "PASS",
+                    "assessments": [{
+                        "review_id": "pivotal_target:inc_prev",
+                        "status": "resolved",
+                        "decision_impact": "non_pivotal",
+                        "artifact": "model/fit.py",
+                        "evidence": "Looks fine in prose",
+                    }],
+                })}
+            return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS"}'}
+
+        def v1(*, stage: str, **_: Any) -> dict[str, Any]:
+            return {
+                "ok": False if stage == "cal" else True,
+                "hard_failures": ["pivotal target 'inc_prev' missed (claims=['claim_switch']): modeled=2.25 vs observed=4.7"] if stage == "cal" else [],
+                "hard_codes": ["PIVOTAL_TARGET_MISS"] if stage == "cal" else [],
+                "metrics": {
+                    "pivotal_target_results": [{
+                        "target_id": "inc_prev",
+                        "claims": ["claim_switch"],
+                        "identifiable_from_data": True,
+                        "observed_anchor": 4.7,
+                        "modeled_point": 2.25,
+                        "rel_error": 0.521,
+                        "passed": False,
+                        "why_pivotal": "Scales expanded benefit",
+                    }],
+                },
+            }
+
+        m1 = V3Orchestrator(
+            V3Config(app_dir=app1, log_dir=app1 / "logs", builder="codex", compute_mode="local", max_cal_repairs=0),
+            builder_runner=b1, critic_runner=c1, verify_runner=v1,
+        ).run("Two-claim scoped test")
+        assert "stage2a5_pivotal_backtrack" in seen1
+        assert m1["status"] == "completed" and m1["policy_gate_reason"] == "scoped_partial_claims"
+        assert m1["pre_policy_claim_review"]["pivotal_blocked_claims"] == ["claim_switch"]
+        assert m1["pre_policy_claim_review"]["unblocked_claims"] == ["claim_base"]
+        assert "Insufficient fit" in s2b_prompts[0]
+
+        # 2. Data-non-identifiable (evidence_limited) skips backtrack; P1-3 rechecks mutated resolved artifact; P1-4 fail-closed on ERROR.
+        app2 = root / "ev_lim_and_p1"
+        seen2: list[str] = []
+        s4b_prompts: list[str] = []
+
+        def b2(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen2.append(tag)
+            if tag == "stage1_acquire_eda":
+                (app2 / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  c_ident: Identifiable claim\n  c_unident: Unidentifiable claim\n"
+                )
+            elif tag == "stage2a_model_calibrate":
+                (app2 / "model" / "fit.py").write_text("v = 1\n")
+            elif tag == "stage2b_policy_report":
+                # Mutate the artifact that closed pre_policy_mechanistic:1 -> P1-3 must force Stage 4b recheck!
+                (app2 / "model" / "fit.py").write_text("v = 999\n")
+            return {"rc": 0, "cost_usd": 1.0, "final_text": "ok"}
+
+        def c2(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen2.append(tag)
+            if tag == "stage2a_visual_cal_critic":
+                return {"rc": 1, "cost_usd": 0.0, "final_text": ""}  # P1-4 critic ERROR
+            if tag == "stage2a5_mech_benchmark_critic":
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "REVISE",
+                    "critical_issues": [
+                        {"claim": "Scale bug", "affected_claims": ["c_ident"], "decision_impact": "pivotal", "root_cause": "fixable_formulation_or_data"},
+                        {"claim": "Unidentifiable duration", "affected_claims": ["c_unident"], "decision_impact": "pivotal", "root_cause": "data_non_identifiable"},
+                    ],
+                })}
+            if tag == "stage2a5_finding_recheck":
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "PASS",
+                    "assessments": [
+                        {"review_id": "pre_policy_mechanistic:1", "status": "resolved", "artifact": "model/fit.py", "evidence": "Fixed v=1"},
+                        {"review_id": "pre_policy_mechanistic:2", "status": "evidence_limited", "evidence": "Zero pre-split doses"},
+                    ],
+                })}
+            if tag == "stage4b_finding_recheck":
+                s4b_prompts.append(prompt)
+            return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS"}'}
+
+        m2 = V3Orchestrator(
+            V3Config(app_dir=app2, log_dir=app2 / "logs", builder="codex", compute_mode="local", max_cal_repairs=0),
+            builder_runner=b2, critic_runner=c2, verify_runner=lambda **_: {"ok": True},
+        ).run("Evidence-limited and P1-3/P1-4 test")
+        assert "stage2a5_pivotal_backtrack" not in seen2  # no wasted backtrack when only evidence_limited/review_unavailable remain
+        assert any(f["review_id"] == "pre_policy_visual:error" for f in m2["pre_policy_claim_review"]["findings"])
+        assert s4b_prompts and "pre_policy_mechanistic:1" in s4b_prompts[0]  # P1-3 forced Stage 4b recheck after fit.py changed!
+
+
+def test_stage125_data_sufficiency_dry_run_seal_and_topup() -> None:
+    """Stage 1.25 catches non-CSV JSON holdout rules + missing empirical data BEFORE holdout seal locks Stage 2a."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "app"
+        logs = root / "logs"
+        seen: list[str] = []
+        topup_prompts: list[str] = []
+        s2a_saw_sealed = {"ok": False}
+
+        def builder(*, tag: str, prompt: str, resume: bool = False, **_: Any) -> dict[str, Any]:
+            seen.append(tag)
+            data = app / "data_collected"
+            data.mkdir(parents=True, exist_ok=True)
+            if tag == "stage1_acquire_eda":
+                # Initial Stage 1 saves only a JSON surveillance file (unfilterable!) and omits local costing
+                raw_json = b'[{"year": 2020, "cases": 100}, {"year": 2022, "cases": 250}]\n'
+                (data / "surveillance.json").write_bytes(raw_json)
+                (data / "manifest.json").write_text(json.dumps([{
+                    "filename": "surveillance.json",
+                    "source_url": "https://example.org/surv.json",
+                    "sha256": hashlib.sha256(raw_json).hexdigest(),
+                }]), encoding="utf-8")
+                (app / "decision_contract.yaml").write_text(
+                    "question: Evaluate intervention\n"
+                    "comparators: [status_quo, expanded]\n"
+                    "train_holdout_split: '2020 train / 2022 holdout'\n"
+                    "perspectives: [health_system]\n"
+                    "horizons: [10y]\n"
+                    "primary_claims:\n  ranking: Strategy ranking\n"
+                    "holdout_seal:\n"
+                    "  mode: tabular_filter\n"
+                    "  rules:\n"
+                    "    - {glob: surveillance.json, column: year, op: '>=', value: 2022}\n",
+                    encoding="utf-8",
+                )
+            elif tag == "stage125_data_topup":
+                assert resume  # resumes Stage 1 session while web fetch is still open
+                topup_prompts.append(prompt)
+                # Top-up extracts clean UTF-8 CSV, lists raw JSON under withhold_files, and fetches local unit costs
+                csv_bytes = b"year,cases\n2020,100\n2022,250\n"
+                cost_bytes = b"item,cost_usd\ndose,4.50\n"
+                (data / "surveillance.csv").write_bytes(csv_bytes)
+                (data / "local_costs.csv").write_bytes(cost_bytes)
+                raw_json = (data / "surveillance.json").read_bytes()
+                (data / "manifest.json").write_text(json.dumps([
+                    {"filename": "surveillance.json", "source_url": "https://example.org/surv.json", "sha256": hashlib.sha256(raw_json).hexdigest()},
+                    {"filename": "surveillance.csv", "source_url": "https://example.org/surv.json", "sha256": hashlib.sha256(csv_bytes).hexdigest()},
+                    {"filename": "local_costs.csv", "source_url": "https://example.org/costs.csv", "sha256": hashlib.sha256(cost_bytes).hexdigest()},
+                ]), encoding="utf-8")
+                (app / "decision_contract.yaml").write_text(
+                    "question: Evaluate intervention\n"
+                    "comparators: [status_quo, expanded]\n"
+                    "train_holdout_split: '2020 train / 2022 holdout'\n"
+                    "perspectives: [health_system]\n"
+                    "horizons: [10y]\n"
+                    "primary_claims:\n  ranking: Strategy ranking\n"
+                    "holdout_seal:\n"
+                    "  mode: tabular_filter\n"
+                    "  withhold_files: [surveillance.json]\n"
+                    "  rules:\n"
+                    "    - {glob: surveillance.csv, column: year, op: '>=', value: 2022}\n",
+                    encoding="utf-8",
+                )
+            elif tag == "stage2a_model_calibrate":
+                # Verify real host seal succeeded cleanly after Stage 1.25 top-up!
+                csv_txt = (data / "surveillance.csv").read_text(encoding="utf-8")
+                assert "2022,250" not in csv_txt and "2020,100" in csv_txt
+                assert not (data / "surveillance.json").exists()
+                assert (data / "local_costs.csv").is_file()
+                s2a_saw_sealed["ok"] = True
+            return {"rc": 0, "cost_usd": 1.0, "final_text": "ok"}
+
+        def critic(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen.append(tag)
+            if tag == "stage125_data_sufficiency_critic":
+                assert "unsealed" in prompt or "non-CSV" in prompt
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "REVISE",
+                    "summary": "Missing local unit costs and unfilterable JSON holdout.",
+                    "critical_issues": [{
+                        "id": "DATA-01",
+                        "category": "missing_empirical_data",
+                        "severity": "HIGH",
+                        "claim": "Unit costs left as placeholder instead of fetching empirical local costing table.",
+                        "evidence": "manifest.json has no costing table",
+                        "fix": "Fetch local unit costs and extract surveillance.csv",
+                    }],
+                })}
+            return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS"}'}
+
+        meta = V3Orchestrator(
+            V3Config(app_dir=app, log_dir=logs, builder="codex", compute_mode="local", max_cal_repairs=0),
+            builder_runner=builder, critic_runner=critic, verify_runner=lambda **_: {"ok": True},
+        ).run("Stage 1.25 dry-run seal and top-up test")
+        assert "stage125_data_sufficiency_critic" in seen
+        assert "stage125_data_topup" in seen
+        assert seen.index("stage125_data_topup") < seen.index("stage2a_model_calibrate")
+        assert s2a_saw_sealed["ok"] is True
+        assert meta["stage125_data_gate"]["topup_ran"] is True
+        assert meta["stage125_data_gate"]["post_gate_seal_dry_run"]["predicted_seal_status"] == "sealed"
+        assert meta["seal_status"] == "unlocked" and meta["holdout_looks"] == 1
+        assert topup_prompts and "DATA-01" in topup_prompts[0]
+
+
 def run_self_tests() -> None:
     tests = [
         test_full_pipeline_stage2a5_cap_and_cost_accounting,
         test_stage5_sha256_lock_restores_mutated_working_files,
+        test_missing_or_duplicate_assessments_preserve_open_findings,
+        test_prepared_checkpoint_resume_preserves_holdout_and_reuses_policy,
+        test_standalone_handoff_grade_retries_without_reexecuting_modeling,
+        test_second_pre_policy_repair_requires_verified_target_closure,
+        test_pivotal_triage_scoped_claims_and_p1_regressions,
+        test_stage125_data_sufficiency_dry_run_seal_and_topup,
         test_claude_adapter_exponential_backoff_retry,
         test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost,
         test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fallback,

@@ -2,6 +2,26 @@
 
 Status: draft for review, 2026-10-28. It complements `stage-machine.md` (the architecture and migration steps S1–S6, T0–T2, M0–M2). Each item below is one small PR, checked on its own against the metric stated for it, in the order given.
 
+## Next v3 improvement round
+
+**High priority. Require decision-critical calibration checks to pass before treating a policy claim as supported.**
+
+The Dec 8 HPV recovery reproduced the policy analysis and passed the generic verifier, but the fit for the five types added by the 9-valent vaccine remained at 2.25% prevalence versus 4.70% observed. Prevalence-block error was 29.6% against the run's 20% target. The sign-off reviewer flagged the product-switch benefit as high severity and requested a refit. The orchestrator ran one final repair, rechecked the generic verifier, and published without verifying that this issue had been closed.
+
+- Before fitting, use the decision contract to link each primary policy claim to the calibration or validation targets it depends on. Record the metric, threshold, validation split, and expected impact of failure. Recompute the checks from the fit artifacts.
+- Route a failed decision-critical target or an open high-severity finding linked to a primary claim back to data reconciliation, model design, or calibration. After repair, rerun the specific checks and have the reviewer reassess the finding. Regenerate dependent policy estimates when the model changes.
+- If the repair budget runs out while a critical target remains open, record insufficient fit for the affected claim. Preserve exploratory estimates and clearly identify the claims that passed their checks.
+- Replay the HPV checkpoint as a regression test. A generic verifier pass with the critical prevalence miss still present must route back to calibration or mark the product-switch claim insufficient when repairs are exhausted. A corrected target with verified closure must allow the claim to proceed. A miss on a target unrelated to the claim must leave its status unchanged.
+
+**High priority. Decide which claims the available data can support before modeling.**
+
+In the Dec 8 pertussis run, the Stage 1 forensics already flagged that separating transmission rebound from better detection depended heavily on an age-group contrast and that Tdap duration would require external evidence. The decision contract still required a quantitative attribution. The acquisition agent also used part of the later holdout to motivate the model. The national forecast underperformed persistence, which is a separate fit problem.
+
+- Choose validation splits from source metadata or the commission and withhold their outcome values before exploratory analysis. If an intended holdout was already inspected, record that exposure and use a fresh independent target when one is available.
+- At the end of Stage 1, record a feasibility decision for each primary claim in the decision contract. Identify the observations that distinguish the mechanisms, what can be estimated, what needs external assumptions, and what can only be bounded or explored. Carry that scope into modeling and reporting. Use the existing identifiability and synthetic recovery checks where applicable.
+- Carry competing models and parameter combinations with adequate predictive fit through the policy comparison. If they agree on the decision, report the stable conclusion and its limits. If they disagree on a decision-critical effect or ranking, report the range, flag the claim as evidence-limited, and record the observations that could distinguish the alternatives. Stop repeated refits when the missing information is the limiting factor. Route failure to beat a relevant predictive baseline back to modeling as a separate issue.
+- Test a synthetic case in which changing transmission and changing reporting produce indistinguishable observations. A claim that distinguishes those mechanisms must remain evidence-limited even when reproduction and aggregate fit pass. A policy ranking that is stable across both explanations should remain available with its assumptions.
+
 ## Status (2026-10-30)
 
 Merged to main:

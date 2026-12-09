@@ -40,6 +40,13 @@ _YM_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})$")
 _DMY_MDY_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](19\d{2}|20\d{2})$")
 
 
+def _matches_data_path(rel: str, pattern: str) -> bool:
+    pattern = pattern.removeprefix("./")
+    if pattern.startswith("data_collected/"):
+        return fnmatch.fnmatch(rel, pattern.removeprefix("data_collected/"))
+    return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(Path(rel).name, pattern)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -374,6 +381,8 @@ class HoldoutSealManager:
             "seal_status": "not_configured",  # not_configured | sealed | unlocked | unsealed | partially_sealed | literature_only
             "currently_sealed": False,
             "ever_unlocked": False,
+            "pre_unlock_seal_status": None,
+            "sealed_before_agent_access": False,
             "holdout_looks": 0,
             "seen_post_unlock_frozen_digests": [],
             "pre_holdout_freeze_digest": None,
@@ -410,6 +419,8 @@ class HoldoutSealManager:
             "schema_version": led.get("schema_version", "3.5.2"),
             "configured": bool(led.get("configured")),
             "seal_status": led.get("seal_status"),
+            "pre_unlock_seal_status": led.get("pre_unlock_seal_status"),
+            "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")),
             "currently_sealed": bool(led.get("currently_sealed")),
             "holdout_looks": int(led.get("holdout_looks", 0)),
             "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"),
@@ -424,7 +435,18 @@ class HoldoutSealManager:
         out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return out_p
 
-    def seal_from_contract(self) -> dict[str, Any]:
+    @staticmethod
+    def validation_notice(ledger: dict[str, Any]) -> str:
+        if not ledger.get("configured"):
+            return ""
+        status = ledger.get("pre_unlock_seal_status") or ledger.get("seal_status")
+        if status in ("unsealed", "partially_sealed"):
+            return "## Holdout validation\n\nThe declared data split was incompletely sealed. Treat these validation results as exploratory.\n\n"
+        if int(ledger.get("holdout_looks", 0)) > 1:
+            return "## Holdout validation\n\nMultiple frozen model versions were evaluated after unlock. Treat these validation results as exploratory.\n\n"
+        return ""
+
+    def seal_from_contract(self, *, before_agent_access: bool = False) -> dict[str, Any]:
         """Parse `decision_contract.yaml['holdout_seal']` and atomically seal `data_collected/`.
 
         Irreversible once unlocked: calling seal_from_contract() after unlock enforces the unlocked
@@ -449,6 +471,7 @@ class HoldoutSealManager:
         mode = str(seal_cfg.get("mode") or "tabular_filter").strip().lower()
         rules = seal_cfg.get("rules") if isinstance(seal_cfg.get("rules"), list) else []
         drop_cols_pats = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
+        withhold_specs = seal_cfg.get("withhold_files", [])
         data_dir = self.app_dir / "data_collected"
         if not data_dir.is_dir() or data_dir.is_symlink():
             return led
@@ -492,6 +515,15 @@ class HoldoutSealManager:
             quarantined_files: set[str] = set()
             unsealed_files: list[str] = []
             rule_errors: list[str] = []
+            withhold_patterns: dict[str, bool] = {}
+            if not isinstance(withhold_specs, list):
+                rule_errors.append("withhold_files must be a list of file patterns")
+            else:
+                for pattern in withhold_specs:
+                    if isinstance(pattern, str) and pattern.strip():
+                        withhold_patterns[pattern.strip()] = False
+                    else:
+                        rule_errors.append(f"invalid withhold_files pattern {pattern!r}")
             temporal_cutoffs: list[datetime.date] = []
             indexed_rules: list[tuple[int, dict[str, Any]]] = [
                 (idx, r) for idx, r in enumerate(rules) if isinstance(r, dict)
@@ -516,11 +548,19 @@ class HoldoutSealManager:
                     continue
                 matching_rules = [
                     (r_idx, r) for r_idx, r in indexed_rules
-                    if (
-                        fnmatch.fnmatch(rel, str(r.get("glob") or "*"))
-                        or fnmatch.fnmatch(p.name, str(r.get("glob") or "*"))
-                    )
+                    if _matches_data_path(rel, str(r.get("glob") or "*"))
                 ]
+                matching_withholds = [pattern for pattern in withhold_patterns if _matches_data_path(rel, pattern)]
+                if matching_withholds:
+                    for pattern in matching_withholds:
+                        withhold_patterns[pattern] = True
+                    for r_idx, r in matching_rules:
+                        g_raw = str(r.get("glob") or "*").strip().removeprefix("./")
+                        if g_raw not in ("*", "*.csv", "**/*", "data_collected/*", "data_collected/*.csv"):
+                            rule_matched_col_count[r_idx] += 1  # Explicitly named file is withheld in full.
+                    p.unlink()
+                    quarantined_files.add(rel)
+                    continue
                 if p.suffix.lower() != ".csv":
                     if matching_rules:
                         unsealed_files.append(f"{rel} (non-CSV format cannot be row-filtered)")
@@ -612,17 +652,20 @@ class HoldoutSealManager:
                         n_cols_stripped += len(drop_idxs)
                         stripped_files.append(rel)
 
-            # Any declared rule that matched 0 CSV columns across data_collected/ is a real rule error
+            # A rule must match a column or a file already withheld in full.
             for r_idx, r in indexed_rules:
                 if rule_matched_col_count.get(r_idx, 0) == 0:
                     rule_errors.append(
                         f"rule[{r_idx}] (glob={r.get('glob')!r}, col={r.get('column')!r}): matched 0 CSV columns"
                     )
+            for pattern, matched in withhold_patterns.items():
+                if not matched:
+                    rule_errors.append(f"withhold_files pattern {pattern!r} matched 0 files")
 
             _update_manifest_hashes(stage_data, raw_hashes, quarantined_files)
             residual_leaks = _scan_residual_temporal_leaks(stage_data, temporal_cutoffs)
 
-            if n_rows_stripped == 0 and n_cols_stripped == 0:
+            if n_rows_stripped == 0 and n_cols_stripped == 0 and not quarantined_files:
                 led["seal_status"] = "unsealed"
                 led["currently_sealed"] = False
                 led["unsealed_files"] = sorted(set(unsealed_files + rule_errors))
@@ -647,6 +690,7 @@ class HoldoutSealManager:
                 seal_st = "sealed"
             led["seal_status"] = seal_st
             led["currently_sealed"] = True
+            led["sealed_before_agent_access"] = before_agent_access and seal_st == "sealed"
             led["n_rows_stripped"] = n_rows_stripped
             led["n_cols_stripped"] = n_cols_stripped
             led["stripped_files"] = sorted(stripped_files)
@@ -685,6 +729,8 @@ class HoldoutSealManager:
             _atomic_swap_dir(self.vault_dir, self.app_dir / "data_collected")
 
         led["currently_sealed"] = False
+        if not led.get("ever_unlocked"):
+            led["pre_unlock_seal_status"] = led.get("seal_status")
         led["ever_unlocked"] = True
         if led.get("seal_status") in ("sealed", "partially_sealed"):
             led["seal_status"] = "unlocked"
@@ -748,3 +794,54 @@ class HoldoutSealManager:
         if not led.get("currently_sealed") and led.get("seal_status") in ("unlocked", "unsealed", "partially_sealed", "literature_only"):
             self.export_audit_json(led)
         return led
+
+    def dry_run_seal_check(self) -> dict[str, Any]:
+        """Read-only, zero-side-effect dry run of `seal_from_contract()` before sealing locks Stage 1.
+
+        Executes identical contract/rule/CSV/leak validation inside an isolated temp copy so broken
+        holdout rules (e.g. non-CSV JSON targets or unwithheld archives) are caught while Stage 1
+        can still extract CSVs and repair `decision_contract.yaml`.
+        """
+        contract_p = self.app_dir / "decision_contract.yaml"
+        data_dir = self.app_dir / "data_collected"
+        if not contract_p.is_file() or contract_p.is_symlink():
+            return {"configured": False, "predicted_seal_status": "not_configured", "ok": True}
+        try:
+            with tempfile.TemporaryDirectory(prefix="v3_seal_dryrun_") as td:
+                tmp_root = Path(td)
+                tmp_app = tmp_root / "app"
+                tmp_state = tmp_root / "state"
+                tmp_app.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(contract_p, tmp_app / "decision_contract.yaml")
+                if data_dir.is_dir() and not data_dir.is_symlink():
+                    shutil.copytree(
+                        data_dir,
+                        tmp_app / "data_collected",
+                        symlinks=False,
+                        ignore_dangling_symlinks=True,
+                        ignore=_ignore_symlinks,
+                    )
+                else:
+                    (tmp_app / "data_collected").mkdir(parents=True, exist_ok=True)
+                led = HoldoutSealManager(tmp_app, tmp_state).seal_from_contract()
+        except OSError as exc:
+            return {
+                "configured": True,
+                "predicted_seal_status": "dry_run_error",
+                "unsealed_files": [f"dry-run seal error: {exc}"],
+                "residual_leak_warnings": [],
+                "ok": False,
+            }
+        configured = bool(led.get("configured"))
+        status = str(led.get("seal_status") or "not_configured")
+        return {
+            "configured": configured,
+            "predicted_seal_status": status,
+            "n_rows_stripped": int(led.get("n_rows_stripped", 0)),
+            "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
+            "stripped_files": list(led.get("stripped_files") or []),
+            "quarantined_files": list(led.get("quarantined_files") or []),
+            "unsealed_files": list(led.get("unsealed_files") or []),
+            "residual_leak_warnings": list(led.get("residual_leak_warnings") or []),
+            "ok": (not configured) or status in ("sealed", "literature_only"),
+        }
