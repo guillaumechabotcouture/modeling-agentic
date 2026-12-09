@@ -2750,8 +2750,11 @@ class V3Orchestrator:
         pre_hashes = {
             k: v for k, v in self._hash_locked_files().items() if k not in allowed_outputs
         }
+        seal_led = self._seal_mgr.load_ledger()
+        seal_status = str(seal_led.get("seal_status") or "not_configured")
+        holdout_looks = int(seal_led.get("holdout_looks") or 0)
         review_notice = claim_review.publication_notice(calibration.review) + self._seal_mgr.validation_notice(
-            self._seal_mgr.load_ledger(),
+            seal_led,
         )
         v_summary = {
             "ok": bool(calibration.verification.get("ok")),
@@ -2761,6 +2764,8 @@ class V3Orchestrator:
         }
         prompt = STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(
             gate_reason=gate_reason,
+            seal_status=seal_status,
+            holdout_looks=holdout_looks,
             verify_json=json.dumps(v_summary, indent=2),
             review_notice=review_notice or "(No additional specialist notice.)",
         )
@@ -2790,10 +2795,15 @@ class V3Orchestrator:
                         pass
             return False, 0, mutated
 
+        seal_note = (
+            "the holdout remains physically sealed (`seal_status=sealed`, `holdout_looks=0`)"
+            if seal_status == "sealed" and holdout_looks == 0
+            else f"authoritative holdout ledger state is `seal_status={seal_status}`, `holdout_looks={holdout_looks}`"
+        )
         banner = (
             f"# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)\n\n"
             f"> **Host Gate Verdict:** `status=blocked_calibration` (`policy_gate_reason={gate_reason}`). "
-            f"Stage 2b policy counterfactuals were withheld and the holdout remains physically sealed (`holdout_looks=0`).\n\n"
+            f"Stage 2b policy counterfactuals were withheld; {seal_note}.\n\n"
         )
         for doc_p in (pub_p, rep_p):
             if doc_p.is_file() and not doc_p.is_symlink() and not doc_p.parent.is_symlink():
@@ -2815,6 +2825,8 @@ class V3Orchestrator:
                     ans_obj["decision_readiness"] = "blocked_calibration"
                     ans_obj["policy_gate_reason"] = gate_reason
                     ans_obj["policy_recommendation"] = None
+                    ans_obj["seal_status"] = seal_status
+                    ans_obj["holdout_looks"] = holdout_looks
                     ans_p.write_text(json.dumps(ans_obj, indent=2), encoding="utf-8")
             except Exception:
                 pass
@@ -2903,8 +2915,11 @@ class V3Orchestrator:
                         vrep = self._run_verify(stage="full")
                         pub_honesty_issues = []
                     else:
-                        pub_honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
-                if not stage5_rejected_mutated and pub_p.is_file():
+                        if pub_p.is_symlink() or pub_p.parent.is_symlink():
+                            pub_honesty_issues = ["output/publication_brief.md became a symlink after honesty fix"]
+                        else:
+                            pub_honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
+                if not stage5_rejected_mutated and pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
                     pub_brief_bytes = int(pub_p.stat().st_size)
                     pub_brief_ok = pub_brief_bytes > 4000 and not pub_honesty_issues
                     if pub_brief_ok and review_notice:

@@ -1551,6 +1551,112 @@ def test_30_canary_panel_calibration_evidence_fallback_and_blocked_diagnostic() 
         assert ans_blk["decision_readiness"] == "blocked_calibration" and ans_blk["policy_recommendation"] is None, ans_blk
 
 
+def test_31_pr503_diff_audit_five_p1_regressions() -> None:
+    """PR #504 regressions for all 5 P1 bugs found by the PR #503 diff audit:
+    1) CPU watchdog monotonic delta across worker exit/replacement (130s -> 70s => +70s, never -60s).
+    2) Continuous-rate 4-stratum panels (med_obs <= 1.0) remain eligible for panel-wide HARD gates (no 4-stratum bypass).
+    3) check_offline_reproduction verifies ci_low/ci_high parity in pivotal_target_checks.json (not just modeled_point).
+    4) Stage 5 honesty-fix symlink swap is rejected and never overwrites the symlink target.
+    5) Blocked diagnostic banner/JSON derives actual ledger seal_status rather than hardcoding 'physically sealed'."""
+    from v3.adapters._proc import _cpu_delta_since
+
+    # 1. Worker turnover: worker 10 exits after 130s, worker 11 runs 70s -> monotonic +70s delta.
+    assert abs(_cpu_delta_since({(10, "100"): 130.0}, {(11, "200"): 70.0}) - 70.0) < 1e-6
+    assert abs(_cpu_delta_since({(10, "100"): 130.0}, {(10, "100"): 130.0}) - 0.0) < 1e-6
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 2. Continuous-rate 4-stratum panel (obs=0.1, mod=0.16, ci=[0.001, 1.0]): MUST hard-fail noise sponge!
+        app_rate = root / "rate_panel"
+        _write_valid_workspace(app_rate)
+        rows = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        for s_idx in range(4):
+            for yr in range(2013, 2021):
+                rows.append(f"{yr},S{s_idx},rate,train,0.1,0.16,0.001,1.0")
+            rows.append(f"2021,S{s_idx},rate,rolling_origin,0.1,0.12,0.05,0.2")
+        (app_rate / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        h_r, w_r, m_r = [], [], {}
+        verifier.check_calibration_and_holdout(app_rate, h_r, w_r, m_r, stage="cal", sealed_preholdout=True)
+        assert any("panel-wide over-inflated predictive noise sponge" in x for x in h_r), (h_r, w_r)
+
+        # 3. Pivotal reproduction parity catches ci_low/ci_high tampering even when modeled_point matches.
+        app_piv = root / "piv_ci"
+        _write_valid_workspace(app_piv)
+        (app_piv / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({"targets": [{"target_id": "t1", "modeled_point": 80.0, "ci_low": 70.0, "ci_high": 110.0}]}),
+            encoding="utf-8",
+        )
+        repro_src = (app_piv / "model" / "reproduce.py").read_text(encoding="utf-8")
+        repro_src += (
+            "\nimport json as _j, pathlib as _p\n"
+            "_p.Path('output/pivotal_target_checks.json').write_text("
+            "_j.dumps({'targets':[{'target_id':'t1','modeled_point':80.0,'ci_low':75.0,'ci_high':85.0}]}), encoding='utf-8')\n"
+        )
+        (app_piv / "model" / "reproduce.py").write_text(repro_src, encoding="utf-8")
+        h_ci, w_ci, m_ci = [], [], {}
+        verifier.check_offline_reproduction(app_piv, h_ci, w_ci, m_ci, timeout_s=30)
+        assert any("pivotal_target_checks.json" in x and "t1.ci_" in x for x in h_ci), h_ci
+
+        # 4. Stage 5 honesty-fix symlink swap is rejected and does NOT overwrite report.md.
+        app_sym = root / "sym_stage5"
+        (app_sym / "output").mkdir(parents=True)
+        (app_sym / "model").mkdir(parents=True)
+        (app_sym / "output" / "report.md").write_text("PROTECTED_REPORT_ORIGINAL\n", encoding="utf-8")
+        (app_sym / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({"seal_status": "unlocked_for_final_scoring", "pre_unlock_seal_status": "sealed", "holdout_looks": 2}),
+            encoding="utf-8",
+        )
+
+        def b_sym(**kw):
+            tag = kw["tag"]
+            pub_p = app_sym / "output" / "publication_brief.md"
+            if tag == "stage5_publish_imrad":
+                pub_p.write_text("# Brief\nHoldout was scored once.\n" + ("word " * 900), encoding="utf-8")
+            elif tag == "stage5_publish_honesty_fix":
+                pub_p.unlink(missing_ok=True)
+                pub_p.symlink_to(app_sym / "output" / "report.md")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        orch_sym = V3Orchestrator(
+            V3Config(app_dir=app_sym, log_dir=root / "logs_sym", allow_unreviewed_publish=True, enable_holdout_seal=False),
+            builder_runner=b_sym,
+            critic_runner=lambda **kw: {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        )
+        from v3.orchestrator import _RunContext
+        ctx = _RunContext(instruction="test", t_start=0.0, is_deep=False, budget_scale=1.0, comp_st={}, cloud_addendum="")
+        _, pub_meta = orch_sym._publish(ctx, "s2", {"ok": True, "hard_failures": []}, "## Notice\n- caveat\n\n", True)
+        assert pub_meta["stage5_pub_brief_ok"] is False, pub_meta
+        assert (app_sym / "output" / "report.md").read_text(encoding="utf-8") == "PROTECTED_REPORT_ORIGINAL\n"
+
+        # 5. Blocked diagnostic report on unconfigured seal ledger MUST NOT claim 'physically sealed'.
+        app_unsealed = root / "blocked_unsealed"
+        (app_unsealed / "output").mkdir(parents=True)
+        (app_unsealed / "model").mkdir(parents=True)
+        (app_unsealed / "data_collected").mkdir(parents=True)
+        (app_unsealed / "data_collected" / "x.csv").write_text("year,cases\n2020,10\n", encoding="utf-8")
+
+        def b_unsealed(**kw):
+            if kw["tag"] == "stage5_blocked_diagnostic_report":
+                (app_unsealed / "output" / "publication_brief.md").write_text("Diagnostic body " * 50, encoding="utf-8")
+                (app_unsealed / "output" / "answer.json").write_text("{}", encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        meta_u = V3Orchestrator(
+            V3Config(app_dir=app_unsealed, log_dir=root / "logs_u", mode="fast", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False),
+            builder_runner=b_unsealed,
+            critic_runner=lambda **kw: {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": False, "hard_failures": ["broken"], "hard_codes": ["COUPLING_FAIL"], "warnings": [], "metrics": {}},
+        ).run("Unsealed blocked test")
+        brief_u = (app_unsealed / "output" / "publication_brief.md").read_text(encoding="utf-8")
+        assert "physically sealed" not in brief_u.lower(), brief_u[:300]
+        assert "seal_status=not_configured" in brief_u, brief_u[:300]
+        ans_u = json.loads((app_unsealed / "output" / "answer.json").read_text(encoding="utf-8"))
+        assert ans_u["seal_status"] == "not_configured" and ans_u["holdout_looks"] == 0, ans_u
+
+
+
 
 
 

@@ -1170,8 +1170,8 @@ def check_offline_reproduction(
             try:
                 sp_doc = json.loads(shipped_piv.read_text(encoding="utf-8"))
                 rp_doc = json.loads(regen_piv.read_text(encoding="utf-8"))
-                def _piv_points(raw_obj: Any) -> dict[str, float]:
-                    pts: dict[str, float] = {}
+                def _piv_records(raw_obj: Any) -> dict[str, dict[str, float | None]]:
+                    pts: dict[str, dict[str, float | None]] = {}
                     entries: list[tuple[str, dict[str, Any]]] = []
                     if isinstance(raw_obj, dict):
                         if isinstance(raw_obj.get("targets"), list):
@@ -1183,16 +1183,32 @@ def check_offline_reproduction(
                     elif isinstance(raw_obj, list):
                         entries = [(str(x.get("target_id")), x) for x in raw_obj if isinstance(x, dict) and x.get("target_id")]
                     for tid, row in entries:
-                        v = _to_float(row.get("modeled_point") if row.get("modeled_point") is not None else row.get("modeled"))
-                        if v is not None and math.isfinite(v):
-                            pts[tid] = v
+                        pt_v = _to_float(row.get("modeled_point") if row.get("modeled_point") is not None else row.get("modeled"))
+                        lo_v = _to_float(row.get("ci_low") if row.get("ci_low") is not None else row.get("modeled_low"))
+                        hi_v = _to_float(row.get("ci_high") if row.get("ci_high") is not None else row.get("modeled_high"))
+                        if pt_v is not None and math.isfinite(pt_v):
+                            pts[tid] = {
+                                "point": pt_v,
+                                "ci_low": lo_v if (lo_v is not None and math.isfinite(lo_v)) else None,
+                                "ci_high": hi_v if (hi_v is not None and math.isfinite(hi_v)) else None,
+                            }
                     return pts
-                sp_pts = _piv_points(sp_doc)
-                rp_pts = _piv_points(rp_doc)
-                mism = [
-                    tid for tid, sv in sp_pts.items()
-                    if tid not in rp_pts or abs(rp_pts[tid] - sv) > max(1e-4, 0.02 * abs(sv))
-                ]
+                sp_pts = _piv_records(sp_doc)
+                rp_pts = _piv_records(rp_doc)
+                mism: list[str] = []
+                for tid, srec in sp_pts.items():
+                    rrec = rp_pts.get(tid)
+                    if rrec is None:
+                        mism.append(tid)
+                        continue
+                    for fld in ("point", "ci_low", "ci_high"):
+                        sv = srec.get(fld)
+                        rv = rrec.get(fld)
+                        if sv is None:
+                            continue
+                        if rv is None or abs(rv - sv) > max(1e-4, 0.02 * abs(sv)):
+                            mism.append(f"{tid}.{fld}")
+                            break
                 if mism:
                     hard.append(
                         f"offline reproduce.py regenerated pivotal_target_checks.json values mismatching shipped file for: {mism[:5]}"
@@ -1990,7 +2006,6 @@ def check_calibration_and_holdout(
 
     # In-sample calibration fidelity, amplitude-collapse & gated noise-sponge audit (primary streams)
     tr_by_stream: dict[str, list[tuple[float | None, float, float, float | None, float | None]]] = {}
-    metric_strata: dict[str, set[str]] = {}
     for r in tr_primary:
         obs = _to_float(r.get("observed"))
         mod = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
@@ -2000,12 +2015,33 @@ def check_calibration_and_holdout(
         strat = str(r.get("stratum") or "").strip()
         is_sub = bool(strat and strat.lower() not in ("national", "all", "total"))
         key = f"{met}[{strat}]" if is_sub else met
-        if is_sub:
-            metric_strata.setdefault(met, set()).add(strat)
         per = _to_float(r.get("period") or r.get("year"))
         lo = _to_float(r.get("ci_low") or r.get("modeled_low") or r.get("lower"))
         hi = _to_float(r.get("ci_high") or r.get("modeled_high") or r.get("upper"))
         tr_by_stream.setdefault(key, []).append((per, obs, mod, lo, hi))
+
+    # Pre-compute which sub-strata actually participate in aggregate panel gates so we NEVER downgrade
+    # individual hard failures unless the stratum is genuinely covered by an aggregate panel gate (>=4 eligible strata).
+    panel_eligible_strata: dict[str, set[str]] = {}
+    for sk_pre, pts_pre in tr_by_stream.items():
+        if not ("[" in sk_pre and sk_pre.endswith("]")):
+            continue
+        ord_pre = sorted([(p, o, m, lo, hi) for p, o, m, lo, hi in pts_pre if p is not None], key=lambda x: x[0])
+        if len(ord_pre) < 5:
+            if len(pts_pre) < 5:
+                continue
+            ord_pre = pts_pre
+        obs_pre = [x[1] for x in ord_pre]
+        if sum(abs(o) for o in obs_pre) <= 1e-12:
+            continue
+        med_pre = statistics.median(obs_pre)
+        max_pre = max(obs_pre)
+        # Exclude only sporadic zero-median integer-count sub-strata (med == 0 and spikes >= 2); continuous rates
+        # (e.g., prevalence 0.05-0.20) remain fully eligible and gated!
+        if med_pre == 0.0 and max_pre >= 2.0:
+            continue
+        base_m_pre = sk_pre.split("[", 1)[0]
+        panel_eligible_strata.setdefault(base_m_pre, set()).add(sk_pre)
 
     train_stream_summary: dict[str, dict[str, Any]] = {}
     panel_tallies: dict[str, dict[str, int]] = {}
@@ -2047,7 +2083,8 @@ def check_calibration_and_holdout(
         med_rel_width = statistics.median(rel_widths) if rel_widths else None
         is_substratum = "[" in sk and sk.endswith("]")
         base_met = sk.split("[", 1)[0] if is_substratum else sk
-        is_panel_stratum = is_substratum and len(metric_strata.get(base_met) or set()) >= 4
+        eligible_set = panel_eligible_strata.get(base_met) or set()
+        is_panel_stratum = is_substratum and (sk in eligible_set) and (len(eligible_set) >= 4)
         med_obs = statistics.median(obs_vals)
 
         rec: dict[str, Any] = {
@@ -2075,7 +2112,7 @@ def check_calibration_and_holdout(
                     )
         train_stream_summary[sk] = rec
 
-        if is_panel_stratum and med_obs > 1.0:
+        if is_panel_stratum:
             pt = panel_tallies.setdefault(
                 base_met, {"total": 0, "high_wape": 0, "amp_collapse": 0, "noise_sponge": 0}
             )

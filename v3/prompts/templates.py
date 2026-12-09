@@ -705,12 +705,12 @@ STAGE2A_G1_REPAIR_PROMPT = """You are starting a **FRESH-CONTEXT `G1` Pre-Holdou
 STAGE5_BLOCKED_DIAGNOSTIC_PROMPT = """You are writing a **STRICTLY READ-ONLY Blocked Diagnostic & Abstention Report (`Stage 5 — Calibration Gate Not Passed`)**.
 
 ## Why Policy Counterfactuals Were Blocked
-The model did **NOT** pass the pre-policy calibration / pivotal-adequacy gate (`policy_gate_reason={gate_reason}`), so Stage 2b counterfactual policy rankings were intentionally withheld and the holdout remains **physically sealed (`holdout_looks=0`)**.
+The model did **NOT** pass the pre-policy calibration / pivotal-adequacy gate (`policy_gate_reason={gate_reason}`), so Stage 2b counterfactual policy rankings were intentionally withheld. Authoritative holdout-seal ledger state: `seal_status={seal_status}`, `holdout_looks={holdout_looks}`.
 
 ## STRICT ANTI-FABRICATION & SEAL RULES (HOST-ENFORCED VIA SHA-256 LOCK)
 1. **DO NOT edit, re-run, or touch** any file under `model/`, `data_collected/`, `decision_contract.yaml`, `output/calibration*`, `output/pivotal_target_checks.json`, or `output/model_spec.yaml`. Any mutation to locked calibration artifacts will be immediately rejected and rolled back.
 2. **DO NOT invent, extrapolate, or recommend policy rankings.** Explicitly abstain from ranking counterfactual policy options where calibration failed.
-3. **DO NOT claim the holdout was evaluated.** State accurately that the holdout stayed physically sealed (`holdout_looks=0`) because pre-policy calibration did not clear adequacy checks.
+3. **DO NOT misstate holdout-seal status.** Report the exact authoritative ledger state (`seal_status={seal_status}`, `holdout_looks={holdout_looks}`) honestly — never claim a physically sealed untouched holdout unless `seal_status=="sealed"` and `holdout_looks==0`.
 
 ## Required Diagnostic Deliverables (Write ONLY These 4 Files in `output/`)
 1. **`output/report.md`** (technical diagnostic report starting with `# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)`):
@@ -720,7 +720,7 @@ The model did **NOT** pass the pre-policy calibration / pivotal-adequacy gate (`
    - **Concrete Path to Decision-Readiness:** Actionable structural modeling fixes and/or primary data acquisitions required before re-running policy analysis.
 2. **`output/publication_brief.md`** (concise decision-maker abstention brief, starting with the same prominent `BLOCKED — DO NOT USE FOR POLICY DECISION` banner): plain-language summary of what the data already establish, why no policy recommendation is issued, and the top 3 concrete next steps.
 3. **`output/bibliography.json`**: Structured bibliography (`{{"papers": [...], "parameters": [...]}}`) of all verified primary literature and data sources collected during Stage 1 / Stage 1.25.
-4. **`output/answer.json`**: Machine-readable abstention object containing `"decision_readiness": "blocked_calibration"`, `"policy_gate_reason": "{gate_reason}"`, `"policy_recommendation": null`, `"holdout_looks": 0`, `"passing_pivotal_targets": [...]`, `"blocking_issues": [...]`, and strictly grounded empirical summary scalars from `data_collected/` / `output/calibration.json`.
+4. **`output/answer.json`**: Machine-readable abstention object containing `"decision_readiness": "blocked_calibration"`, `"policy_gate_reason": "{gate_reason}"`, `"policy_recommendation": null`, `"seal_status": "{seal_status}"`, `"holdout_looks": {holdout_looks}`, `"passing_pivotal_targets": [...]`, `"blocking_issues": [...]`, and strictly grounded empirical summary scalars from `data_collected/` / `output/calibration.json`.
 
 ## Unresolved Verification Failures
 ```json
