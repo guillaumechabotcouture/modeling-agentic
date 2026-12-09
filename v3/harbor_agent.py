@@ -8,10 +8,15 @@ Requires `harbor` only when instantiating `V3Agent` (pure helpers remain importa
 """
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import hashlib
 import json
 import os
+import re
 import shlex
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -19,6 +24,99 @@ from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MO
 
 V3_PKG_DIR = Path(__file__).resolve().parent
 CONTAINER_V3_ROOT = "/opt/modeling-agentic-v3"
+CLAUDE_RELEASES_BASE_URL = "https://downloads.claude.ai/claude-code-releases"
+_SAFE_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
+_SAFE_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?$")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_cached_claude_binary(
+    platform: str,
+    *,
+    cache_dir: Path | None = None,
+    base_url: str = CLAUDE_RELEASES_BASE_URL,
+    timeout_s: float = 15.0,
+    download_timeout_s: float = 900.0,
+) -> Path | None:
+    """Host-side SHA-256-verified cache of the Linux Claude CLI binary so concurrent containers never
+    re-download >300 MB over the network. Returns None cleanly on failure so container bootstrap can run."""
+    plat = str(platform or "").strip()
+    if not _SAFE_PLATFORM_RE.match(plat):
+        return None
+    root = Path(
+        cache_dir
+        or os.environ.get("V3_CLAUDE_BIN_CACHE_DIR")
+        or (Path.home() / ".cache" / "modeling-agentic-v3" / "claude_bins")
+    )
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+
+    def _newest_cached() -> Path | None:
+        cands = [
+            p for p in root.glob(f"claude-*-{plat}")
+            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0
+        ]
+        if not cands:
+            return None
+        return max(cands, key=lambda p: p.stat().st_mtime)
+
+    lock_p = root / f".claude_{plat}.lock"
+    try:
+        with lock_p.open("a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                with urllib.request.urlopen(f"{base_url}/latest", timeout=timeout_s) as r_ver:
+                    version = r_ver.read().decode("utf-8", errors="ignore").strip()
+                if not _SAFE_VERSION_RE.match(version):
+                    return _newest_cached()
+                with urllib.request.urlopen(f"{base_url}/{version}/manifest.json", timeout=timeout_s) as r_man:
+                    manifest = json.loads(r_man.read().decode("utf-8", errors="replace"))
+                plat_info = (manifest.get("platforms") or {}).get(plat) if isinstance(manifest, dict) else None
+                if not isinstance(plat_info, dict):
+                    return _newest_cached()
+                expected_sha = str(plat_info.get("checksum") or "").strip().lower()
+                if not re.match(r"^[a-f0-9]{64}$", expected_sha):
+                    return _newest_cached()
+                target = root / f"claude-{version}-{plat}"
+                if target.is_file() and not target.is_symlink():
+                    if _sha256_file(target) == expected_sha:
+                        return target
+                tmp_p = root / f".claude-{version}-{plat}.tmp.{os.getpid()}"
+                try:
+                    bin_name = Path(str(plat_info.get("binary") or "claude").strip()).name or "claude"
+                    with urllib.request.urlopen(
+                        f"{base_url}/{version}/{plat}/{bin_name}", timeout=download_timeout_s
+                    ) as r_bin, tmp_p.open("wb") as out_f:
+                        while True:
+                            blk = r_bin.read(1024 * 1024)
+                            if not blk:
+                                break
+                            out_f.write(blk)
+                    if _sha256_file(tmp_p) != expected_sha:
+                        tmp_p.unlink(missing_ok=True)
+                        return _newest_cached()
+                    os.chmod(tmp_p, 0o755)
+                    os.replace(tmp_p, target)
+                    return target
+                except Exception:
+                    tmp_p.unlink(missing_ok=True)
+                    return _newest_cached()
+            except Exception:
+                return _newest_cached()
+    except OSError:
+        return _newest_cached()
 
 
 def collect_v3_package_files(pkg_dir: Path = V3_PKG_DIR) -> list[tuple[Path, str]]:
@@ -136,6 +234,31 @@ if _HARBOR_AVAILABLE:
                     target_path=f"{CONTAINER_V3_ROOT}/{rel}",
                 )
 
+            # Fast path: upload host-cached SHA-256-verified Linux claude binary (~2s) so parallel containers
+            # never contend on redundant 300+ MB downloads; falls back cleanly to bootstrap.sh if unavailable.
+            try:
+                arch_res = await environment.exec(
+                    command=(
+                        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
+                        'a=$(uname -m); case "$a" in x86_64|amd64) a=x64;; aarch64|arm64) a=arm64;; esac; '
+                        'musl=""; if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ]; then musl="-musl"; fi; '
+                        'if command -v claude >/dev/null 2>&1; then echo "PRESENT"; else echo "linux-${a}${musl}"; fi'
+                    ),
+                    timeout_sec=15,
+                )
+                plat_str = (arch_res.stdout or "").strip().splitlines()[-1].strip() if arch_res.return_code == 0 and arch_res.stdout else ""
+                if plat_str and plat_str != "PRESENT":
+                    cached_claude = await asyncio.to_thread(ensure_cached_claude_binary, plat_str)
+                    if cached_claude is not None and cached_claude.is_file():
+                        await environment.exec(command="mkdir -p /root/.local/bin", timeout_sec=15)
+                        await environment.upload_file(
+                            source_path=str(cached_claude),
+                            target_path="/root/.local/bin/claude",
+                        )
+                        await environment.exec(command="chmod 755 /root/.local/bin/claude", timeout_sec=15)
+            except Exception:
+                pass
+
             install_cmd = (
                 "set -euo pipefail; "
                 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
@@ -149,7 +272,7 @@ if _HARBOR_AVAILABLE:
                 "python3 -c \"import v3.lib.acquire, v3.lib.calib, v3.lib.cea, v3.lib.ensemble, v3.lib.plots, v3.verifier; print('v3 OK')\" && "
                 "claude --version && codex --version"
             )
-            res = await environment.exec(command=install_cmd, timeout_sec=600)
+            res = await environment.exec(command=install_cmd, timeout_sec=1800)
             if res.return_code != 0:
                 raise RuntimeError(f"v3 setup failed ({res.return_code}): {(res.stderr or res.stdout)[-800:]}")
 

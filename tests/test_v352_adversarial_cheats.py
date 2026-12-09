@@ -1656,6 +1656,124 @@ def test_31_pr503_diff_audit_five_p1_regressions() -> None:
         assert ans_u["seal_status"] == "not_configured" and ans_u["holdout_looks"] == 0, ans_u
 
 
+def test_32_pr505_effort_routing_lean_charter_and_binary_cache() -> None:
+    """PR #505 regressions:
+    1) run_claude forwards validated --effort=<level> and rejects invalid effort names.
+    2) V3Orchestrator routes effort='medium' to Charter A & plumbing stages while preserving default full effort on core stages.
+    3) STAGE2A_CONSORTIUM_CHARTER_PROMPT includes the 3-task-validated lean single-pass prototype scope.
+    4) ensure_cached_claude_binary verifies SHA-256, serves cache hits without re-downloading, and falls back offline."""
+    import io
+    from unittest.mock import patch
+    from v3.harbor_agent import ensure_cached_claude_binary
+    from v3.prompts import STAGE2A_CONSORTIUM_CHARTER_PROMPT
+
+    assert "<= 10 Bash calls" in STAGE2A_CONSORTIUM_CHARTER_PROMPT
+    assert "<= 120 seconds" in STAGE2A_CONSORTIUM_CHARTER_PROMPT
+    assert "Do NOT run iterative multi-round refit" in STAGE2A_CONSORTIUM_CHARTER_PROMPT
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. run_claude effort forwarding + validation
+        seen_cmds: list[list[str]] = []
+
+        def fake_popen(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return 0, ['{"type":"result","num_turns":1,"total_cost_usd":0.05,"result":"ok"}\n'], False
+
+        run_claude("hi", model="claude-fable-5-2", cwd=root, cfg_dir=root / "cfg1", log_path=root / "c1.log", effort="medium", popen_fn=fake_popen)
+        run_claude("hi", model="claude-fable-5-2", cwd=root, cfg_dir=root / "cfg2", log_path=root / "c2.log", effort=None, popen_fn=fake_popen)
+        assert "--effort=medium" in seen_cmds[0], seen_cmds[0]
+        assert not any(a.startswith("--effort") for a in seen_cmds[1]), seen_cmds[1]
+        try:
+            run_claude("hi", model="claude-fable-5-2", cwd=root, cfg_dir=root / "cfg3", log_path=root / "c3.log", effort="turbo", popen_fn=fake_popen)
+            raise AssertionError("Expected ValueError for invalid effort")
+        except ValueError:
+            pass
+
+        # 2. Orchestrator effort routing across full consortium run
+        app = root / "app"
+        (app / "output").mkdir(parents=True)
+        (app / "model").mkdir(parents=True)
+        (app / "data_collected").mkdir(parents=True)
+        (app / "data_collected" / "series.csv").write_text("year,cases\n2020,10\n2021,12\n", encoding="utf-8")
+        seen_efforts: dict[str, str | None] = {}
+
+        def b_eff(*, tag: str, prompt: str, resume: bool, budget: float, timeout_s: int | None, effort: str | None = None, **kw):
+            seen_efforts[tag] = effort
+            if tag == "stage5_publish_imrad":
+                (app / "output" / "publication_brief.md").write_text("# Brief\n" + ("word " * 900), encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        V3Orchestrator(
+            V3Config(app_dir=app, log_dir=root / "logs", mode="fast", consortium_boxloop=True, enable_holdout_seal=False),
+            builder_runner=b_eff,
+            critic_runner=lambda **kw: {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+            peer_runner=lambda **kw: {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": "B"},
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        ).run("Effort routing test")
+
+        assert seen_efforts["stage2a_consortium_A"] == "medium", seen_efforts
+        assert seen_efforts["stage2a_consortium_B_fallback"] == "medium", seen_efforts
+        for core_stage in ("stage1_acquire_eda", "stage15_physics_memo", "stage2a_model_calibrate", "stage2b_policy_report", "stage5_publish_imrad"):
+            assert seen_efforts.get(core_stage) is None, (core_stage, seen_efforts)
+
+        # 3. Host-side SHA-256 Claude binary cache: downloads once, hits cache on repeat, falls back offline, rejects bad SHA.
+        cache_dir = root / "claude_cache"
+        payload = b"#!/bin/sh\necho 2.1.999\n" + b"X" * 2048
+        good_sha = hashlib.sha256(payload).hexdigest()
+        manifest_bytes = json.dumps({
+            "version": "2.1.999",
+            "platforms": {"linux-arm64": {"binary": "claude", "checksum": good_sha, "size": len(payload)}},
+        }).encode("utf-8")
+        bin_downloads = {"count": 0}
+
+        class _FakeURL:
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(url: str, timeout: float = 10.0):
+            if url.endswith("/latest"):
+                return _FakeURL(b"2.1.999\n")
+            if url.endswith("/manifest.json"):
+                return _FakeURL(manifest_bytes)
+            bin_downloads["count"] += 1
+            return _FakeURL(payload)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            p1 = ensure_cached_claude_binary("linux-arm64", cache_dir=cache_dir)
+            p2 = ensure_cached_claude_binary("linux-arm64", cache_dir=cache_dir)
+        assert p1 is not None and p2 == p1 and p1.is_file()
+        assert bin_downloads["count"] == 1, bin_downloads
+
+        # Offline fallback returns cached binary cleanly.
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            p_off = ensure_cached_claude_binary("linux-arm64", cache_dir=cache_dir)
+        assert p_off == p1
+
+        # Corrupted download fails SHA-256 verification and is NOT stored in empty cache.
+        cache_bad = root / "claude_cache_bad"
+        def bad_urlopen(url: str, timeout: float = 10.0):
+            if url.endswith("/latest"):
+                return _FakeURL(b"2.1.999\n")
+            if url.endswith("/manifest.json"):
+                return _FakeURL(manifest_bytes)
+            return _FakeURL(b"CORRUPTED_BINARY")
+
+        with patch("urllib.request.urlopen", side_effect=bad_urlopen):
+            assert ensure_cached_claude_binary("linux-arm64", cache_dir=cache_bad) is None
+        assert not list(cache_bad.glob("claude-*"))
+
+
+
 
 
 

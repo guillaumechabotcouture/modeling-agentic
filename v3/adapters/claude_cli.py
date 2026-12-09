@@ -118,6 +118,9 @@ def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, i
     return cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated
 
 
+_VALID_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
 def run_claude(
     prompt: str,
     *,
@@ -130,6 +133,7 @@ def run_claude(
     max_budget_usd: float | None = None,
     timeout_s: int | None = None,
     idle_timeout_s: int | None = None,
+    effort: str | None = None,
     disallowed_tools: Sequence[str] | None = None,
     max_transient_retries: int = 3,
     backoff_schedule_s: tuple[float, ...] = (5.0, 15.0, 30.0),
@@ -138,6 +142,11 @@ def run_claude(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run Claude Code CLI with automatic exponential-backoff retry on transient zero-turn exits."""
+    eff_clean: str | None = None
+    if effort is not None:
+        eff_clean = str(effort).strip().lower()
+        if eff_clean not in _VALID_CLAUDE_EFFORTS:
+            raise ValueError(f"effort must be None or one of {sorted(_VALID_CLAUDE_EFFORTS)}, got {effort!r}")
     if max_budget_usd is not None:
         if isinstance(max_budget_usd, bool) or not (math.isfinite(float(max_budget_usd)) and float(max_budget_usd) > 0.0):
             raise ValueError(f"max_budget_usd must be None or a finite positive number, got {max_budget_usd!r}")
@@ -164,6 +173,8 @@ def run_claude(
         "--verbose",
         "--output-format=stream-json",
     ]
+    if eff_clean is not None:
+        cmd.append(f"--effort={eff_clean}")
     if max_budget_usd is not None:
         cmd.append(f"--max-budget-usd={max_budget_usd:.2f}")
     if read_only:
@@ -202,10 +213,11 @@ def run_claude(
         lp = log_path if attempt == 0 else log_path.with_name(f"{log_path.stem}_retry{attempt}{log_path.suffix}")
         t0 = time.monotonic()
         idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
+        eff_str = f", effort={eff_clean}" if eff_clean else ""
         tmo_str = f"tmo={attempt_tmo}s" if attempt_tmo is not None else "tmo=none"
         cap_str = f"cap=${max_budget_usd:.2f}" if max_budget_usd is not None else "cap=uncapped"
         print(
-            f"[v3] running claude ({model}, resume={resume}, ro={read_only}, "
+            f"[v3] running claude ({model}, resume={resume}, ro={read_only}{eff_str}, "
             f"{cap_str}, {tmo_str}{idle_str}, attempt={attempt + 1})...",
             flush=True,
         )
