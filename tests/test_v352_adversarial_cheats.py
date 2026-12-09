@@ -1140,6 +1140,419 @@ def test_27_no_per_stage_wall_clock_timeouts_idle_still_guards() -> None:
         assert clamped is not None and 7000 <= clamped <= 7100, clamped
 
 
+def test_28_cross_model_p1_verifier_claim_review_and_acquire_hardening() -> None:
+    """PR #503 P1 regressions: failure-code priority, live pivotal claim merge, locked contract tamper,
+    repro pivotal parity, Stage-5 brief honesty, and acquire full-text blinding + scoped cache."""
+    from unittest.mock import patch
+    from v3 import claim_review
+    from v3.lib.acquire import EvidenceStore
+
+    # 1. Failure-code priority: reproduce.py traceback always REPRO_FAIL; pivotal ID with 'rhat'/'coupling' always PIVOTAL_TARGET_MISS.
+    assert verifier.classify_hard_failure_code(
+        "reproduce.py failed (rc=1): AssertionError: pivotal target 'inc' failed"
+    ) == "REPRO_FAIL"
+    assert verifier.classify_hard_failure_code(
+        "pivotal target 'coupling_rhat_saturation' failed (observed=5.0 vs simulated=1.0)"
+    ) == "PIVOTAL_TARGET_MISS"
+    assert verifier.classify_hard_failure_code(
+        "pivotal_target_checks.json tampered: contract pivotal_targets changed after intake lock"
+    ) == "PIVOTAL_CHECKS_INVALID"
+
+    # 2. claim_review.assess_claims dynamically merges newly failing identifiable pivotal targets from verification.
+    claims_map = {"c1": "Option A reduces burden"}
+    fresh_verif = {
+        "metrics": {
+            "pivotal_target_results": [
+                {
+                    "target_id": "t_prev",
+                    "claim_ids": ["c1"],
+                    "passed": False,
+                    "identifiable_from_data": True,
+                    "metric": "prevalence",
+                    "observed": 4.7,
+                    "modeled": 2.4,
+                    "reason": "off by 2x",
+                }
+            ]
+        }
+    }
+    rev = claim_review.assess_claims(claims_map, [], {"verdict": "PASS", "assessments": []}, verification=fresh_verif)
+    assert rev["all_claims_pivotal_blocked"] is True, rev
+    assert "pivotal_target:t_prev" in rev["open_pivotal_fixable"], rev
+    assert "Insufficient fit" in claim_review.publication_notice(rev)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "app"
+        _write_valid_workspace(app)
+
+        # 3. Locked intake contract rejects post-Stage-1 pivotal_targets deletion/widening.
+        locked = root / "locked_contract.yaml"
+        locked.write_text(
+            yaml.safe_dump({
+                "primary_claims": [{"id": "c1", "statement": "Policy lowers incidence"}],
+                "pivotal_targets": [
+                    {"target_id": "t1", "claims": ["c1"], "observed_anchor": 1.0, "max_rel_error": 0.20}
+                ],
+            }),
+            encoding="utf-8",
+        )
+        # Builder tries to widen max_rel_error after Stage 1 lock.
+        (app / "decision_contract.yaml").write_text(
+            yaml.safe_dump({
+                "primary_claims": [{"id": "c1", "statement": "Policy lowers incidence"}],
+                "pivotal_targets": [
+                    {"target_id": "t1", "claims": ["c1"], "observed_anchor": 1.0, "max_rel_error": 0.95}
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (app / "output" / "pivotal_target_checks.json").write_text(
+            json.dumps({"targets": [{"target_id": "t1", "modeled_point": 1.0, "observed_anchor": 1.0}]}),
+            encoding="utf-8",
+        )
+        h_lock, w_lock, m_lock = [], [], {}
+        verifier.check_pivotal_targets(app, h_lock, w_lock, m_lock, stage="full", locked_contract_path=locked)
+        assert any("intake lock" in x.lower() or "altered" in x.lower() for x in h_lock), h_lock
+
+        # 4. check_offline_reproduction catches numerical tampering in pivotal_target_checks.json.
+        (app / "decision_contract.yaml").write_text(locked.read_text(encoding="utf-8"), encoding="utf-8")
+        # Rewrite reproduce.py to regenerate scenarios.csv AND pivotal_target_checks.json with different modeled_point (5.0 vs saved 1.0).
+        repro_src = (app / "model" / "reproduce.py").read_text(encoding="utf-8")
+        repro_src += (
+            "\nimport json as _j, pathlib as _p\n"
+            "_p.Path('output/pivotal_target_checks.json').write_text("
+            "_j.dumps({'targets':[{'target_id':'t1','modeled_point':5.0,'observed_anchor':1.0}]}), encoding='utf-8')\n"
+        )
+        (app / "model" / "reproduce.py").write_text(repro_src, encoding="utf-8")
+        h_rep, w_rep, m_rep = [], [], {}
+        verifier.check_offline_reproduction(app, h_rep, w_rep, m_rep, timeout_s=30)
+        assert any("pivotal_target_checks.json" in x for x in h_rep), h_rep
+
+        # 5. check_publication_brief_honesty flags newly written 'scored once' brief when holdout_looks >= 2.
+        (app / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({"seal_status": "unlocked_for_final_scoring", "pre_unlock_seal_status": "sealed", "holdout_looks": 2}),
+            encoding="utf-8",
+        )
+        (app / "output" / "publication_brief.md").write_text(
+            "# Brief\nThe holdout was scored once at the end of the analysis.\n", encoding="utf-8"
+        )
+        hon_issues = verifier.check_publication_brief_honesty(app)
+        assert len(hon_issues) == 1 and "publication_brief.md" in hon_issues[0], hon_issues
+
+        # 6. Acquire full-text blinding BEFORE [:600] truncation & workspace-scoped default search_cache_dir.
+        ws_a = root / "ws_a"
+        ws_b = root / "ws_b"
+        store_a = EvidenceStore(ws_a / "data_collected", exclude_title_regex=r"cost[- ]effectiveness")
+        store_b = EvidenceStore(ws_b / "data_collected", exclude_title_regex=r"cost[- ]effectiveness")
+        assert store_a.search_cache_dir != store_b.search_cache_dir
+        assert "v3_search_cache_" in store_a.search_cache_dir.name
+
+        late_notes = ("benign historical summary " * 30) + " published cost-effectiveness modeling study"
+        assert len(late_notes) > 650
+        fake_hdx = {
+            "success": True,
+            "result": {
+                "results": [
+                    {
+                        "name": "ds-late",
+                        "title": "Historical dataset",
+                        "notes": late_notes,
+                        "dataset_date": "[2018-01-01 TO 2022-12-31]",
+                        "organization": {"title": "WHO"},
+                        "resources": [{"name": "cases.csv", "format": "CSV", "url": "https://example.org/cases.csv"}],
+                    }
+                ]
+            },
+        }
+        fake_zen = {
+            "hits": {
+                "hits": [
+                    {
+                        "id": 999,
+                        "metadata": {
+                            "title": "Clean title",
+                            "description": late_notes,
+                            "publication_date": "2022-05-01",
+                            "creators": [{"name": "A. Researcher"}],
+                        },
+                        "files": [{"key": "data.csv", "size": 100, "links": {"self": "https://example.org/data.csv"}}],
+                    }
+                ]
+            }
+        }
+        class _FakeResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._payload = payload
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        with patch("v3.lib.acquire._http_get", return_value=_FakeResp(fake_hdx)):
+            assert store_a.hdx_search("epidemic") == []
+        with patch("v3.lib.acquire._http_get", return_value=_FakeResp(fake_zen)):
+            assert store_a.zenodo_search("epidemic") == []
+
+
+def test_29_cross_model_p1_proc_watchdog_and_orchestrator_guards() -> None:
+    """PR #503 P1 regressions: CPU-aware idle watchdog, fresh post-seal Stage 1.5 session, dedicated critic snapshot,
+    Stage 4a specialist ERROR tracking, Stage 5 brief honesty fix, expired deadline clamp, and prompt cleanup."""
+    import os
+    import time
+    from v3.adapters._proc import detect_timeout_reason, stream_popen
+    from v3.prompts import DEEP_STAGE2A_ADDENDUM, DEEP_STAGE2B_ADDENDUM, STAGE2A_PROMPT
+
+    # Prompt sanity: Deep Mode Stage 2a forbids scoring the sealed holdout; Stage 2b scores final holdout; no stale wall-clock prose.
+    assert "do not touch the sealed final holdout during stage 2a" in DEEP_STAGE2A_ADDENDUM.lower()
+    assert "final holdout" in DEEP_STAGE2B_ADDENDUM.lower()
+    assert "10 minutes" not in STAGE2A_PROMPT and "20 minutes" not in STAGE2A_PROMPT
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. CPU-burning silent subprocess survives past idle_timeout_s while truly sleeping subprocess gets killed.
+        rc_cpu, _, to_cpu = stream_popen(
+            [
+                sys.executable,
+                "-c",
+                "import time; t0=time.monotonic()\n"
+                "while time.monotonic()-t0 < 1.3:\n"
+                "    sum(i*i for i in range(5000))\n",
+            ],
+            cwd=str(root),
+            env=dict(os.environ),
+            log_path=root / "cpu_silent.log",
+            timeout_s=None,
+            idle_timeout_s=0.5,
+        )
+        assert rc_cpu == 0 and to_cpu is False, (rc_cpu, to_cpu)
+
+        rc_sleep, lines_sleep, to_sleep = stream_popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            cwd=str(root),
+            env=dict(os.environ),
+            log_path=root / "sleep_silent.log",
+            timeout_s=None,
+            idle_timeout_s=0.45,
+        )
+        assert rc_sleep != 0 and to_sleep is True
+        assert detect_timeout_reason(lines_sleep, to_sleep) == "idle_stall", lines_sleep
+
+        # 2. Expired outer run_deadline clamps strictly to 1s (never None or <=0).
+        app = root / "app"
+        (app / "output").mkdir(parents=True)
+        (app / "model").mkdir(parents=True)
+        orch_exp = V3Orchestrator(V3Config(app_dir=app, log_dir=root / "logs_exp", run_deadline_s=60))
+        orch_exp._run_deadline_mono = time.monotonic() - 10.0
+        assert orch_exp._clamp_stage_timeout(None) == 1
+        assert orch_exp._clamp_stage_timeout(300) == 1
+
+        # 3. _run_guarded_critic restores from dedicated critic_guard_snapshot without clobbering self.snap_dir.
+        (app / "model" / "engine.py").write_text("VALUE = 1\n", encoding="utf-8")
+        def rogue_critic(**kw):
+            (app / "model" / "engine.py").write_text("VALUE = 999\n", encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        orch_g = V3Orchestrator(V3Config(app_dir=app, log_dir=root / "logs_g"), critic_runner=rogue_critic)
+        orch_g._save_snapshot()
+        # Mutate workspace legitimately AFTER snap_dir save, then let rogue critic edit engine.py.
+        (app / "model" / "engine.py").write_text("VALUE = 2\n", encoding="utf-8")
+        orch_g._run_guarded_critic("rogue_test", "audit", stage_label="rogue_test", budget=1.0)
+        assert (app / "model" / "engine.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+        assert (orch_g.snap_dir / "model" / "engine.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert any(m["stage"] == "rogue_test" for m in orch_g._critic_mutations)
+
+        # 4. Full orchestrator test: Stage 1.5 resume=False, Stage 4a specialist ERROR -> critic_review_complete=False,
+        #    and Stage 5 brief honesty fix repairs false 'scored once' prose under SHA-256 lock.
+        app2 = root / "app2"
+        (app2 / "output").mkdir(parents=True)
+        (app2 / "model").mkdir(parents=True)
+        (app2 / "data_collected").mkdir(parents=True)
+        (app2 / "data_collected" / "series.csv").write_text("year,cases\n2020,10\n2021,12\n2022,15\n", encoding="utf-8")
+        (app2 / "decision_contract.yaml").write_text(
+            "primary_claims:\n  - id: c1\n    statement: Test claim\n", encoding="utf-8"
+        )
+        (app2 / "output" / "holdout_seal_audit.json").write_text(
+            json.dumps({"seal_status": "unlocked_for_final_scoring", "pre_unlock_seal_status": "sealed", "holdout_looks": 2}),
+            encoding="utf-8",
+        )
+        builder_calls: list[dict[str, Any]] = []
+
+        def b_run(**kw):
+            tag = kw["tag"]
+            builder_calls.append({"tag": tag, "resume": kw.get("resume"), "session_id": kw.get("session_id")})
+            if tag == "stage5_publish_imrad":
+                (app2 / "output" / "publication_brief.md").write_text(
+                    "# Brief\nThe holdout was scored once.\n" + ("word " * 900), encoding="utf-8"
+                )
+            elif tag == "stage5_publish_honesty_fix":
+                (app2 / "output" / "publication_brief.md").write_text(
+                    "# Brief\nThe holdout was evaluated twice (2 looks recorded in audit).\n" + ("word " * 900),
+                    encoding="utf-8",
+                )
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        def c_run(**kw):
+            tag = kw["tag"]
+            if tag.startswith("stage4a_critic_math"):
+                return {"rc": 1, "timed_out": False, "seconds": 0.1, "cost_usd": 0.0, "final_text": "crash"}
+            if tag == "stage4a_critic_visual_cal":
+                return {
+                    "rc": 0,
+                    "timed_out": False,
+                    "seconds": 0.1,
+                    "cost_usd": 0.1,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE",
+                        "summary": "minor",
+                        "critical_issues": [{"severity": "MEDIUM", "claim": "fig label"}],
+                    }),
+                }
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        meta = V3Orchestrator(
+            V3Config(
+                app_dir=app2,
+                log_dir=root / "logs2",
+                mode="fast",
+                consortium_boxloop=True,
+                allow_unreviewed_publish=True,
+                enable_holdout_seal=False,
+            ),
+            builder_runner=b_run,
+            critic_runner=c_run,
+            peer_runner=lambda **kw: {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": "B"},
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        ).run("PR 503 end-to-end guard test")
+
+        s15_calls = [c for c in builder_calls if c["tag"] == "stage15_physics_memo"]
+        assert s15_calls and s15_calls[0]["resume"] is False, s15_calls
+        assert meta["critic_review_complete"] is False, meta
+        assert any(f.get("review_id") == "stage4a_critic_math:error" for f in meta["claim_review"]["findings"]), meta["claim_review"]
+        assert any(c["tag"] == "stage5_publish_honesty_fix" for c in builder_calls), builder_calls
+        assert meta["stage5_pub_brief_ok"] is True and meta["stage5_pub_honesty_issues"] == [], meta
+
+
+def test_30_canary_panel_calibration_evidence_fallback_and_blocked_diagnostic() -> None:
+    """Canary hardening regressions:
+    1) Multi-stratum volatile panels (>=4 sub-strata) emit warnings rather than per-stratum HARD floods,
+       while still hard-failing panel-wide collapse (>=60%) and keeping single-series hard gates strict.
+    2) claim_review.high_findings falls back to first sentence of 'evidence' when claim/issue/title/summary absent.
+    3) blocked_calibration invokes SHA-256-locked stage5_blocked_diagnostic_report, enforces abstention keys & banner,
+       and preserves seal_status='sealed' (holdout_looks=0)."""
+    from v3 import claim_review
+
+    # 1. claim_review 'evidence' fallback avoids None claims.
+    ev_findings = claim_review.high_findings("recheck", {
+        "verdict": "REVISE",
+        "critical_issues": [
+            {"severity": "HIGH", "evidence": "Smooth() conditioned on same-year reported counts. Additional details follow."}
+        ],
+    })
+    assert len(ev_findings) == 1
+    assert ev_findings[0]["claim"] == "Smooth() conditioned on same-year reported counts", ev_findings
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 2a. Multi-stratum volatile panel (6 sub-strata, 2 with exogenous shocks, rolling WAPE=0.80 < 1.25):
+        #     MUST produce 0 panel HARD failures (only warnings!).
+        app_panel = root / "panel_ok"
+        _write_valid_workspace(app_panel)
+        rows = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        # 4 well-behaved strata + 2 volatile outbreak-shock strata (2/6 = 33% < 60%)
+        for s_idx in range(6):
+            st = f"R{s_idx + 1}"
+            for yr in range(2013, 2021):
+                if s_idx < 4:
+                    obs = 100.0 + 40.0 * ((yr - 2013) % 3)
+                    mod = obs * 1.08
+                    lo, hi = obs * 0.6, obs * 1.6
+                else:
+                    # Exogenous shock year 2019 -> high CV & wide PI
+                    obs = 5000.0 if yr == 2019 else 100.0
+                    mod = 300.0
+                    lo, hi = 10.0, 6000.0
+                rows.append(f"{yr},{st},cases,train,{obs},{mod},{lo},{hi}")
+            # Rolling-origin row with exogenous shock on R5 -> pooled rolling WAPE ~0.80
+            ro_obs = 8000.0 if s_idx == 4 else 120.0
+            ro_mod = 150.0
+            rows.append(f"2021,{st},cases,rolling_origin,{ro_obs},{ro_mod},50,400")
+            rows.append(f"2022,{st},cases,holdout,130,125,80,180")
+        (app_panel / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        h_p, w_p, m_p = [], [], {}
+        verifier.check_calibration_and_holdout(app_panel, h_p, w_p, m_p, stage="cal", sealed_preholdout=True)
+        assert not any("flat-line" in x or "poor in-sample" in x or "poor rolling-origin" in x for x in h_p), (h_p, m_p)
+        assert any("rolling-origin WAPE" in x for x in w_p), w_p
+
+        # 2b. Panel-wide amplitude collapse (5/6 = 83% >= 60% collapsed flat) MUST still HARD-FAIL!
+        app_col = root / "panel_collapse"
+        _write_valid_workspace(app_col)
+        rows_c = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        for s_idx in range(6):
+            st = f"R{s_idx + 1}"
+            for yr in range(2013, 2021):
+                obs = 1000.0 if yr in (2015, 2019) else 100.0
+                mod = 300.0 if s_idx < 5 else obs
+                rows_c.append(f"{yr},{st},cases,train,{obs},{mod},100,600")
+            rows_c.append(f"2021,{st},cases,rolling_origin,120,110,80,180")
+        (app_col / "output" / "calibration_fit.csv").write_text("\n".join(rows_c) + "\n", encoding="utf-8")
+        h_c, w_c, m_c = [], [], {}
+        verifier.check_calibration_and_holdout(app_col, h_c, w_c, m_c, stage="cal", sealed_preholdout=True)
+        assert any("panel-wide amplitude collapse" in x for x in h_c), h_c
+
+        # 3. blocked_calibration runs stage5_blocked_diagnostic_report, enforces banner & abstention keys, keeps seal intact!
+        app_blk = root / "blocked_diag"
+        (app_blk / "output").mkdir(parents=True)
+        (app_blk / "model").mkdir(parents=True)
+        (app_blk / "data_collected").mkdir(parents=True)
+        (app_blk / "data_collected" / "series.csv").write_text("year,cases\n2020,10\n2021,12\n2022,15\n", encoding="utf-8")
+        (app_blk / "decision_contract.yaml").write_text(
+            "primary_claims:\n  - id: c1\n    statement: Policy reduces burden\n", encoding="utf-8"
+        )
+        seen_tags: list[str] = []
+
+        def b_blk(**kw):
+            tag = kw["tag"]
+            seen_tags.append(tag)
+            if tag == "stage2a_model_calibrate":
+                (app_blk / "model" / "engine.py").write_text("FROZEN = 1\n", encoding="utf-8")
+                (app_blk / "output" / "calibration.json").write_text('{"ok": false}\n', encoding="utf-8")
+            elif tag == "stage5_blocked_diagnostic_report":
+                (app_blk / "output" / "report.md").write_text("Diagnostic body " * 60, encoding="utf-8")
+                (app_blk / "output" / "publication_brief.md").write_text("Brief body " * 60, encoding="utf-8")
+                (app_blk / "output" / "bibliography.json").write_text('{"papers": [], "parameters": []}\n', encoding="utf-8")
+                # Intentionally try to sneak a recommendation -> host MUST force policy_recommendation=None!
+                (app_blk / "output" / "answer.json").write_text('{"policy_recommendation": "S2"}\n', encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        def c_blk(**kw):
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        meta_blk = V3Orchestrator(
+            V3Config(
+                app_dir=app_blk,
+                log_dir=root / "logs_blk",
+                mode="fast",
+                consortium_boxloop=False,
+                max_cal_repairs=0,
+                enable_holdout_seal=False,
+            ),
+            builder_runner=b_blk,
+            critic_runner=c_blk,
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": False, "hard_failures": ["model coupling broken"], "hard_codes": ["COUPLING_FAIL"], "warnings": [], "metrics": {}},
+        ).run("Blocked diagnostic test")
+
+        assert meta_blk["status"] == "blocked_calibration", meta_blk
+        assert meta_blk["stage5_blocked_diagnostic_ok"] is True, meta_blk
+        assert meta_blk["stage5_pub_brief_ok"] is False, meta_blk
+        assert "stage5_blocked_diagnostic_report" in seen_tags and "stage2b_policy_report" not in seen_tags, seen_tags
+        brief_txt = (app_blk / "output" / "publication_brief.md").read_text(encoding="utf-8")
+        assert "STATUS: BLOCKED — CALIBRATION GATE NOT PASSED" in brief_txt, brief_txt[:300]
+        ans_blk = json.loads((app_blk / "output" / "answer.json").read_text(encoding="utf-8"))
+        assert ans_blk["decision_readiness"] == "blocked_calibration" and ans_blk["policy_recommendation"] is None, ans_blk
+
+
+
+
 
 
 

@@ -84,7 +84,7 @@ STAGE125_TOPUP_PROMPT = """The Stage-1.25 pre-seal Data-Sufficiency & Dry-Run Ho
 {gate_json}
 ```
 
-Execute ONE focused top-up pass (<= 10 minutes) to close these exact gaps before modeling starts:
+Execute ONE focused top-up pass to close these exact gaps before modeling starts:
 1. **Fetch ONLY the specific missing empirical datasets/tables flagged** (e.g., local costing studies, severity/hospitalization/CFR registries, sub-annual surveillance or operational tables, subgroup/sex-specific anchors, or subnational surveys) via `v3.lib.acquire` (`EvidenceStore`, including `hdx_search`, `zenodo_search`, `who_gho_search`, `dhs_search_indicators`, `epmc_search`, and public Socrata/ArcGIS/GitHub dataset APIs rather than guessing static webpage URLs that 404), strictly obeying all blinding/exclusion rules and never saving raw search dumps in `data_collected/`.
 2. **Fix any dry-run holdout-seal errors:** If `seal_dry_run` reported `unsealed`, `partially_sealed`, `unsealed_files`, or `residual_leak_warnings`, extract clean UTF-8 CSVs for any temporal JSON/XML/ZIP sources, list the raw non-CSV files/archives under `holdout_seal.withhold_files`, list any purely exogenous future demographic/population projection CSVs as exact relative paths under `holdout_seal.exempt_files` (NEVER epidemic/surveillance outcomes!), and verify column names & glob paths match cleanly.
 3. **Repair any `decision_contract.yaml` `claim_evidence` or `pivotal_targets` schema/framing gaps**, update `data_collected/manifest.json` (with valid SHA-256 hashes for all new/updated files), and append the top-up provenance to `data_collected/data_forensics.md`.
@@ -381,7 +381,7 @@ STAGE4_REPAIR_PROMPT = """Three independent cross-family specialist auditors (Eq
 {critique_json}
 ```
 
-Address EVERY valid `HIGH` scientific defect AND every listed `MEDIUM` chart-craft fix via **targeted, surgical edits** (do NOT rewrite the entire pipeline from scratch — finish cleanly and re-run `model/reproduce.py` well within 20 minutes):
+Address EVERY valid `HIGH` scientific defect AND every listed `MEDIUM` chart-craft fix via **targeted, surgical edits** (do NOT rewrite the entire pipeline from scratch — finish cleanly and re-run `model/reproduce.py`):
 1. Fix the underlying equations, calibration, comparator symmetry, or economic/budget logic in `model/`.
 2. Fix listed chart-craft defects directly in plotting code so `reproduce.py` regenerates clean figures.
 3. Re-run `python3 model/reproduce.py` end-to-end (no cache shortcuts) so all outputs in `output/` are fresh and reproducible offline.
@@ -481,8 +481,7 @@ DEEP_STAGE2A_ADDENDUM = """
 ## Deep Research Mode Addendum — Multi-Hypothesis Bake-Off & Bayesian Stacking
 1. Implement **BOTH competing hypotheses** as clean, modular engines (`model/hyp_1.py` and `model/hyp_2.py`, sharing common data loaders and trial-replay checks), ensuring BOTH retain core commission-required heterogeneity/stochastic mechanisms rather than pitting a full model against a stripped-down homogeneous null.
 2. Calibrate EACH hypothesis independently with high ESS (`>= 1000` on the full training slice, `>= 100` on every rolling-origin fold, `rhat_max <= 1.05`) using `amis_imis(...)` with vectorized likelihood batches so calibration converges cleanly without premature truncation, and replay EVERY declared clinical trial / real-world benchmark through BOTH engines.
-3. Compute **fold-ESS-gated Yao-Vehtari Bayesian stacking weights** using `v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` (heavy-tailed Student-t predictive density) and `v3.lib.ensemble.bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)` strictly from pre-holdout rolling-origin predictive log-densities (never letting degenerate `ESS < 50` folds force `1.0/0.0` collapse!), and record `ensemble_stacking` (weights, `regularized_weights`, `min_fold_ess_observed`, `stacking_reliability`, member LPDs, stacked LPD, `effective_n_models`, per-hypothesis trial benchmark replay) inside `output/calibration.json`.
-4. Evaluate BOTH individual hypotheses AND the stacked structural ensemble on the final holdout split (recording the stacked ensemble as the primary metric name in `output/calibration_fit.csv` and plotting H1, H2, and the stacked ensemble side-by-side in `output/fig1_data_and_fit.png`).
+3. Compute **fold-ESS-gated Yao-Vehtari Bayesian stacking weights** using `v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` (heavy-tailed Student-t predictive density) and `v3.lib.ensemble.bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)` strictly from pre-holdout rolling-origin predictive log-densities (never letting degenerate `ESS < 50` folds force `1.0/0.0` collapse!), and record `ensemble_stacking` (weights, `regularized_weights`, `min_fold_ess_observed`, `stacking_reliability`, member LPDs, stacked LPD, `effective_n_models`, per-hypothesis trial benchmark replay) inside `output/calibration.json`. Plot H1, H2, and the stacked ensemble side-by-side on the pre-holdout training/rolling-origin trajectories in `output/fig1_data_and_fit.png` (do NOT touch the sealed final holdout during Stage 2a — score BOTH hypotheses and the stacked ensemble on the unlocked holdout once at Stage 2b!).
 """
 
 DEEP_STAGE2A5_ADDENDUM = """
@@ -497,7 +496,7 @@ Also verify:
 DEEP_STAGE2B_ADDENDUM = """
 
 ## Deep Research Mode Addendum — Structural-Ensemble Policy Surface & Structural EVPI
-1. Run paired PSA (`>= 400` draws per model) through EVERY positive-weight / admissible hypothesis (`w_k > 0`, so both `combine_ensemble_psa(...)` and equal-weight LOP concordance have complete member draw matrices; never omit a positive-weight hypothesis).
+1. First score BOTH individual hypotheses AND the frozen stacked structural ensemble on the unlocked final holdout split (recording the stacked ensemble as the primary metric name in `output/calibration_fit.csv` and updating `output/fig1_data_and_fit.png` with H1, H2, and stacked holdout trajectories). Then run paired PSA (`>= 400` draws per model) through EVERY positive-weight / admissible hypothesis (`w_k > 0`, so both `combine_ensemble_psa(...)` and equal-weight LOP concordance have complete member draw matrices; never omit a positive-weight hypothesis).
 2. Combine the hypotheses using `v3.lib.ensemble.combine_ensemble_psa(...)` to produce:
    - The **stacked-ensemble** primary efficiency frontier, CEAC/CEAF, EVPI, budget-constrained allocations, and break-even price surfaces (saved as the primary rows in `output/scenarios.csv`);
    - Exact **Structural vs Parametric Variance Decomposition** (`structural_variance_share` vs `parametric_variance_share`) and **Value of Resolving Structural Uncertainty (`EVPI_structure`)**;
@@ -702,5 +701,35 @@ STAGE2A_G1_REPAIR_PROMPT = """You are starting a **FRESH-CONTEXT `G1` Pre-Holdou
 2. Re-run calibration, pre-holdout rolling-origin validation, `check_step_halving_convergence`, `identifiability_report`, and regenerate `output/calibration.json`, `output/calibration_fit.csv`, `output/fig1_data_and_fit.png`, and `output/fig2_model_credibility.png`.
 3. Verify `rhat_max <= 1.05`, `ess >= 250`, step-halving convergence passes, and zero saturation/coupling failures remain — then stop cleanly so Stage 2b can unlock the holdout once!
 """
+
+STAGE5_BLOCKED_DIAGNOSTIC_PROMPT = """You are writing a **STRICTLY READ-ONLY Blocked Diagnostic & Abstention Report (`Stage 5 — Calibration Gate Not Passed`)**.
+
+## Why Policy Counterfactuals Were Blocked
+The model did **NOT** pass the pre-policy calibration / pivotal-adequacy gate (`policy_gate_reason={gate_reason}`), so Stage 2b counterfactual policy rankings were intentionally withheld and the holdout remains **physically sealed (`holdout_looks=0`)**.
+
+## STRICT ANTI-FABRICATION & SEAL RULES (HOST-ENFORCED VIA SHA-256 LOCK)
+1. **DO NOT edit, re-run, or touch** any file under `model/`, `data_collected/`, `decision_contract.yaml`, `output/calibration*`, `output/pivotal_target_checks.json`, or `output/model_spec.yaml`. Any mutation to locked calibration artifacts will be immediately rejected and rolled back.
+2. **DO NOT invent, extrapolate, or recommend policy rankings.** Explicitly abstain from ranking counterfactual policy options where calibration failed.
+3. **DO NOT claim the holdout was evaluated.** State accurately that the holdout stayed physically sealed (`holdout_looks=0`) because pre-policy calibration did not clear adequacy checks.
+
+## Required Diagnostic Deliverables (Write ONLY These 4 Files in `output/`)
+1. **`output/report.md`** (technical diagnostic report starting with `# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)`):
+   - **Empirical Data & Forensic Findings:** Summarize primary datasets verified in `data_collected/manifest.json` and `data_collected/data_forensics.md`, key empirical quantities established, and critical data gaps discovered.
+   - **Model Formulation & Pre-Holdout Calibration Results:** Summarize the mechanistic structure (`output/model_spec.yaml`), pre-holdout fit metrics (`output/calibration.json`), and a table of every declared `pivotal_targets` check (`output/pivotal_target_checks.json`) showing passing vs. failing targets.
+   - **Exact Blocking Defects:** List every unresolved deterministic verification failure and cross-family specialist finding below with exact file/metric evidence, explaining why each defect could alter a policy ranking.
+   - **Concrete Path to Decision-Readiness:** Actionable structural modeling fixes and/or primary data acquisitions required before re-running policy analysis.
+2. **`output/publication_brief.md`** (concise decision-maker abstention brief, starting with the same prominent `BLOCKED — DO NOT USE FOR POLICY DECISION` banner): plain-language summary of what the data already establish, why no policy recommendation is issued, and the top 3 concrete next steps.
+3. **`output/bibliography.json`**: Structured bibliography (`{{"papers": [...], "parameters": [...]}}`) of all verified primary literature and data sources collected during Stage 1 / Stage 1.25.
+4. **`output/answer.json`**: Machine-readable abstention object containing `"decision_readiness": "blocked_calibration"`, `"policy_gate_reason": "{gate_reason}"`, `"policy_recommendation": null`, `"holdout_looks": 0`, `"passing_pivotal_targets": [...]`, `"blocking_issues": [...]`, and strictly grounded empirical summary scalars from `data_collected/` / `output/calibration.json`.
+
+## Unresolved Verification Failures
+```json
+{verify_json}
+```
+
+## Unresolved Pre-Policy Specialist Findings
+{review_notice}
+"""
+
 
 

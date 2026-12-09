@@ -303,10 +303,11 @@ class EvidenceStore:
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        ws_tag = hashlib.sha256(str(self.data_dir.resolve()).encode("utf-8")).hexdigest()[:12]
         self.search_cache_dir = (
             Path(search_cache_dir)
             if search_cache_dir is not None
-            else (Path(tempfile.gettempdir()) / "v3_search_cache")
+            else (Path(tempfile.gettempdir()) / f"v3_search_cache_{ws_tag}")
         )
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
@@ -551,11 +552,12 @@ class EvidenceStore:
             if not isinstance(pkg, dict):
                 continue
             title = _clean_text(pkg.get("title"))
-            notes = _clean_text(pkg.get("notes"))[:600]
+            notes_full = _clean_text(pkg.get("notes"))
             org = _clean_text((pkg.get("organization") or {}).get("title"))
             pkg_name = str(pkg.get("name") or "")
-            if self._is_blocked(title, notes, org, pkg_name, pkg.get("id")):
+            if self._is_blocked(title, notes_full, org, pkg_name, pkg.get("id")):
                 continue
+            notes = notes_full[:600]
             resources: list[dict[str, Any]] = []
             for res in (pkg.get("resources") or []):
                 if not isinstance(res, dict):
@@ -613,13 +615,14 @@ class EvidenceStore:
                 continue
             meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
             title = _clean_text(meta.get("title"))
-            desc = _clean_text(meta.get("description"))[:600]
+            desc_full = _clean_text(meta.get("description"))
             doi = str(hit.get("doi") or meta.get("doi") or "")
             creators = "; ".join(
                 _clean_text(c.get("name")) for c in (meta.get("creators") or []) if isinstance(c, dict)
             )
-            if self._is_blocked(title, desc, creators, doi, hit.get("id")):
+            if self._is_blocked(title, desc_full, creators, doi, hit.get("id")):
                 continue
+            desc = desc_full[:600]
             files: list[dict[str, Any]] = []
             for fobj in (hit.get("files") or []):
                 if not isinstance(fobj, dict):
