@@ -290,8 +290,8 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
                 return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 2, "cost_usd": 4.0, "final_text": "s1"}
             if tag == "stage15_physics_memo":
                 (work / "model" / "physics_memo.md").write_text("# Physics Memo\nCharter A vs Charter B\n", encoding="utf-8")
-                # Cumulative Session 1 Claude cost increases from 4.0 -> 5.5
-                return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 1, "cost_usd": 5.5, "final_text": "memo"}
+                # Fresh post-seal session (does not resume pre-seal Stage 1 context!)
+                return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 1, "cost_usd": 1.5, "final_text": "memo"}
             if tag == "stage2a_consortium_A":
                 # Isolated workspace A: write pre-holdout rows + a sneaky holdout row that MUST be ignored!
                 (work / "model" / "prototype_engine.py").write_text("# Charter A\n", encoding="utf-8")
@@ -388,9 +388,9 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
         assert meta["physics_critic_verdict"] == "PASS"
         assert meta["consortium_autopsy_bytes"] > 40
 
-        # Verify stage order & fresh-context Box's Loop reset (resume=False!)
+        # Verify stage order & fresh-context post-seal + Box's Loop resets (resume=False!)
         assert seen_resume["stage1_acquire_eda"] is False
-        assert seen_resume["stage15_physics_memo"] is True
+        assert seen_resume["stage15_physics_memo"] is False  # Fresh post-seal session (zero pre-seal holdout memory)!
         assert seen_resume["stage2a_consortium_A"] is False
         assert seen_resume["stage2a_model_calibrate"] is False  # Fresh context anti-anchoring!
         assert seen_resume["stage2b_policy_report"] is True
@@ -417,7 +417,7 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
         assert s2_caps == sorted(s2_caps), s2_caps
 
         # Verify EXACT multi-session cost accounting:
-        # Builder = max(S1: 4.0, 5.5) + Thread A (3.25) + Thread B (1.75) + max(S2: 11.0, 24.0, 27.5) = 38.00
+        # Builder = S1 (4.0) + S1.5 sealed (1.5) + Thread A (3.25) + Thread B (1.75) + max(S2: 11.0, 24.0, 27.5) = 38.00
         # Critic  = stage125 (0.10) + phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) = 1.25
         assert abs(meta["builder_cost_usd"] - 38.00) < 1e-4, meta["builder_cost_usd"]
         assert abs(meta["critic_cost_usd"] - 1.25) < 1e-4, meta["critic_cost_usd"]

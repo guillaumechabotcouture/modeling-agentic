@@ -61,9 +61,12 @@ def high_findings(source: str, review: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         item = {**issue, "review_id": f"{source}:{index}", "review_source": source}
         if not str(item.get("claim") or "").strip():
-            for alt_key in ("issue", "title", "summary", "description"):
+            for alt_key in ("issue", "title", "summary", "description", "evidence"):
                 alt_val = str(item.get(alt_key) or "").strip()
                 if alt_val:
+                    if alt_key == "evidence":
+                        first_sent = alt_val.split(". ", 1)[0].strip()
+                        alt_val = first_sent[:220] + ("..." if len(first_sent) > 220 else "")
                     item["claim"] = alt_val
                     break
         out.append(item)
@@ -155,7 +158,14 @@ def assess_claims(
                 if tid:
                     still_failing_pivotal.add(f"pivotal_target:{tid}")
     assessments: dict[str, list[dict[str, Any]]] = {}
-    known_ids = {issue["review_id"] for issue in findings}
+    all_findings = list(findings)
+    known_ids = {issue["review_id"] for issue in all_findings}
+    # Always merge any currently failing host-verified pivotal targets (including regressions introduced during repairs/Stage 4b).
+    if isinstance(verification, dict):
+        for pf in pivotal_target_findings(verification):
+            if pf["review_id"] not in known_ids:
+                all_findings.append(pf)
+                known_ids.add(pf["review_id"])
     rows = recheck.get("assessments")
     if verdict in ("PASS", "REVISE") and isinstance(rows, list):
         for row in rows:
@@ -164,7 +174,7 @@ def assess_claims(
 
     new_findings = high_findings(source, {"critical_issues": recheck.get("critical_issues")})
     items = []
-    for issue in findings + new_findings:
+    for issue in all_findings + new_findings:
         rows = assessments.get(issue["review_id"], [])
         check = rows[0] if len(rows) == 1 else {}
         evidence = check.get("evidence")

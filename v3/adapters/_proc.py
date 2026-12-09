@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import codecs
+import ctypes
 import inspect
 import os
 import selectors
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +25,171 @@ def _pg_alive(pgid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _parse_ps_cputime(raw: str) -> float | None:
+    """Parse POSIX `ps -o time=` format (`[[DD-]HH:]MM:SS[.ff]`) into CPU seconds."""
+    s = raw.strip()
+    if not s:
+        return None
+    days = 0.0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        try:
+            days = float(d_part)
+        except ValueError:
+            return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 3:
+            return days * 86400.0 + float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+        if len(parts) == 2:
+            return days * 86400.0 + float(parts[0]) * 60.0 + float(parts[1])
+        return float(parts[0])
+    except ValueError:
+        return None
+
+
+def _pg_cpu_seconds_procfs(pgid: int) -> float | None:
+    """Linux `/proc` reader: sum user+system CPU seconds across all live PIDs in process group `pgid`."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    try:
+        clk_tck = float(os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        clk_tck = 100.0
+    if clk_tck <= 0:
+        clk_tck = 100.0
+    total_ticks = 0
+    found = False
+    target = int(pgid)
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+        except OSError:
+            continue
+        rp = raw.rfind(")")
+        if rp < 0:
+            continue
+        fields = raw[rp + 2 :].split()
+        # After '(comm) ': fields[0]=state, [1]=ppid, [2]=pgrp, ..., [11]=utime, [12]=stime
+        if len(fields) < 13:
+            continue
+        try:
+            if int(fields[2]) != target:
+                continue
+            total_ticks += int(fields[11]) + int(fields[12])
+            found = True
+        except ValueError:
+            continue
+    return (total_ticks / clk_tck) if found else None
+
+
+def _pg_cpu_seconds_darwin(pgid: int) -> float | None:
+    """macOS `libproc` fallback when `/bin/ps` is blocked (e.g., sandboxed runners)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+
+        class _Timebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+        class _ProcTaskInfo(ctypes.Structure):
+            _fields_ = [
+                ("pti_virtual_size", ctypes.c_uint64),
+                ("pti_resident_size", ctypes.c_uint64),
+                ("pti_total_user", ctypes.c_uint64),
+                ("pti_total_system", ctypes.c_uint64),
+                ("pti_threads_user", ctypes.c_uint64),
+                ("pti_threads_system", ctypes.c_uint64),
+                ("pti_policy", ctypes.c_int32),
+                ("pti_faults", ctypes.c_int32),
+                ("pti_pageins", ctypes.c_int32),
+                ("pti_cow_faults", ctypes.c_int32),
+                ("pti_messages_sent", ctypes.c_int32),
+                ("pti_messages_received", ctypes.c_int32),
+                ("pti_syscalls_mach", ctypes.c_int32),
+                ("pti_syscalls_unix", ctypes.c_int32),
+                ("pti_csw", ctypes.c_int32),
+                ("pti_threadnum", ctypes.c_int32),
+                ("pti_numrunning", ctypes.c_int32),
+                ("pti_priority", ctypes.c_int32),
+            ]
+
+        tbase = _Timebase()
+        lib.mach_timebase_info.argtypes = [ctypes.POINTER(_Timebase)]
+        lib.mach_timebase_info.restype = ctypes.c_int
+        scale_s = 1e-9
+        if lib.mach_timebase_info(ctypes.byref(tbase)) == 0 and tbase.denom:
+            scale_s = (float(tbase.numer) / float(tbase.denom)) * 1e-9
+
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listchildpids.restype = ctypes.c_int
+
+        # BFS all descendant PIDs starting from the process-group leader.
+        seen: set[int] = set()
+        queue = [int(pgid)]
+        buf = (ctypes.c_int32 * 256)()
+        while queue and len(seen) < 256:
+            pid = queue.pop()
+            if pid <= 0 or pid in seen:
+                continue
+            seen.add(pid)
+            nbytes = lib.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
+            if nbytes > 0:
+                for i in range(min(256, nbytes // 4)):
+                    cpid = int(buf[i])
+                    if cpid > 0 and cpid not in seen:
+                        queue.append(cpid)
+
+        total_ticks = 0
+        found = False
+        for pid in seen:
+            info = _ProcTaskInfo()
+            rc = lib.proc_pidinfo(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if rc > 0:
+                total_ticks += int(info.pti_total_user) + int(info.pti_total_system)
+                found = True
+        return (total_ticks * scale_s) if found else None
+    except Exception:
+        return None
+
+
+def _pg_cpu_seconds(pgid: int) -> float | None:
+    """Return total CPU seconds consumed across all live processes in process group `pgid` (Linux/macOS)."""
+    val = _pg_cpu_seconds_procfs(pgid)
+    if val is not None:
+        return val
+    try:
+        out = subprocess.check_output(
+            ["ps", "-A", "-o", "pgid=,time="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return _pg_cpu_seconds_darwin(pgid)
+    total = 0.0
+    found = False
+    target = str(int(pgid))
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 2 and cols[0] == target:
+            val = _parse_ps_cputime(cols[1])
+            if val is not None:
+                total += val
+                found = True
+    return total if found else _pg_cpu_seconds_darwin(pgid)
 
 
 def _terminate_pg(proc: subprocess.Popen[bytes], *, grace_s: float = 5.0) -> None:
@@ -149,6 +316,8 @@ def stream_popen(
     timed_out = False
     idle_stalled = False
     seen_result_at: float | None = None
+    last_pg_cpu: float | None = _pg_cpu_seconds(proc.pid) if idle_limit is not None else None
+    last_cpu_sample_at: float = now0
     sel = selectors.DefaultSelector()
     sel.register(out_fd, selectors.EVENT_READ, data="out")
     if in_fd is not None:
@@ -165,9 +334,19 @@ def stream_popen(
                     timed_out = True
                     break
                 if rem_idle is not None and rem_idle <= 0:
-                    timed_out = True
-                    idle_stalled = True
-                    break
+                    curr_cpu = _pg_cpu_seconds(proc.pid)
+                    prev_cpu = 0.0 if last_pg_cpu is None else last_pg_cpu
+                    min_cpu_delta = min(0.5, max(0.05, 0.20 * idle_limit))
+                    if curr_cpu is not None and (curr_cpu - prev_cpu) >= min_cpu_delta:
+                        # Process group is actively burning CPU (e.g., silent long-running calibration in Bash).
+                        last_pg_cpu = curr_cpu
+                        last_cpu_sample_at = now
+                        last_activity = now
+                        rem_idle = idle_limit
+                    else:
+                        timed_out = True
+                        idle_stalled = True
+                        break
                 if seen_result_at is not None and (now - seen_result_at) > 15.0:
                     break
                 wait_candidates = [0.25]
@@ -205,6 +384,11 @@ def stream_popen(
                             eof = True
                             break
                         last_activity = time.monotonic()
+                        if idle_limit is not None and (last_activity - last_cpu_sample_at) >= 10.0:
+                            c_now = _pg_cpu_seconds(proc.pid)
+                            if c_now is not None:
+                                last_pg_cpu = c_now
+                                last_cpu_sample_at = last_activity
                         text = utf8_dec.decode(chunk, final=False)
                         buf += text
                         while "\n" in buf:

@@ -96,15 +96,23 @@ _PROB_SENS_TOKENS = ("psa", "paired_psa", "prcc", "evppi", "monte_carlo", "boots
 _DET_SENS_TOKENS = ("tornado", "one_way", "grid", "threshold", "price_surface", "budget_cap", "wtp_grid")
 
 
-def _record_hard(hard: list[str], codes: list[str] | None, code: str, msg: str) -> None:
-    hard.append(msg)
-    if codes is not None:
-        codes.append(code)
-
-
 def classify_hard_failure_code(msg: str) -> str:
-    """Deterministic fallback code classifier for legacy hard_failures strings."""
-    ml = str(msg or "").lower()
+    """Deterministic failure-code classifier (checks explicit fixed prefixes before free-text tails)."""
+    ml = str(msg or "").lower().strip()
+    # Check repro failures FIRST so stderr tracebacks mentioning 'pivotal target' or 'rhat' never misclassify!
+    if ml.startswith(("clean-room offline reproduce.py", "offline reproduce.py")) or "reproduce.py" in ml.split(":", 1)[0]:
+        return "REPRO_FAIL"
+    # Check pivotal-contract / pivotal-check invalidity BEFORE generic structural substrings (target IDs may contain 'coupling'/'rhat').
+    if (
+        "pivotal_targets" in ml
+        or "pivotal_target_checks.json" in ml
+        or "altered observed_anchor" in ml
+        or "invalid ci ordering" in ml
+        or "non-finite modeled_point" in ml
+    ):
+        return "PIVOTAL_CHECKS_INVALID"
+    if ml.startswith("pivotal target '"):
+        return "PIVOTAL_TARGET_MISS"
     if "poor pooled primary training fit" in ml:
         return "FIT_POOLED_TRAIN_WAPE"
     if "poor in-sample training fit" in ml:
@@ -141,14 +149,6 @@ def classify_hard_failure_code(msg: str) -> str:
         return "SENS_LOW_DRAWS"
     if "single-survivor" in ml or "k=1" in ml or "ensemble_mode" in ml:
         return "K1_ENSEMBLE_MISLABEL"
-    if (
-        "pivotal_targets" in ml
-        or "pivotal_target_checks.json" in ml
-        or "altered observed_anchor" in ml
-        or "invalid ci ordering" in ml
-        or "non-finite modeled_point" in ml
-    ):
-        return "PIVOTAL_CHECKS_INVALID"
     if "pivotal target" in ml:
         return "PIVOTAL_TARGET_MISS"
     if "holdout_looks" in ml or "sealed holdout" in ml or "untouched/unseen" in ml or "scored-once" in ml or "scored once" in ml:
@@ -423,17 +423,63 @@ def _pivotal_targets_contract_issues(doc: dict[str, Any]) -> list[str]:
     return issues
 
 
+def _normalize_pivotal_contract_spec(entries: Any) -> dict[str, dict[str, Any]]:
+    """Extract canonical tamper-detection signature for declared pivotal_targets."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(entries, list):
+        return out
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get("target_id"), str):
+            continue
+        out[e["target_id"]] = {
+            "claims": sorted(str(c) for c in (e.get("claims") or []) if isinstance(c, str)),
+            "observed_anchor": _to_float(e.get("observed_anchor")),
+            "max_rel_error": _to_float(e.get("max_rel_error")),
+            "max_abs_error": _to_float(e.get("max_abs_error")),
+            "ci_must_cover": e.get("ci_must_cover") is True,
+            "identifiable_from_data": bool(e.get("identifiable_from_data", True)),
+        }
+    return out
+
+
 def check_pivotal_targets(
-    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str = "full"
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    stage: str = "full",
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     """Host-recomputed verification of decision-critical calibration targets declared in decision_contract.yaml."""
     contract_p = app_dir / "decision_contract.yaml"
-    if not contract_p.is_file() or contract_p.is_symlink():
-        return
-    try:
-        doc = yaml.safe_load(contract_p.read_text(encoding="utf-8"))
-    except Exception:
-        return
+    ws_doc: dict[str, Any] = {}
+    if contract_p.is_file() and not contract_p.is_symlink():
+        try:
+            loaded = yaml.safe_load(contract_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ws_doc = loaded
+        except Exception:
+            ws_doc = {}
+
+    doc = ws_doc
+    if locked_contract_path is not None:
+        lp = Path(locked_contract_path)
+        if lp.is_file() and not lp.is_symlink():
+            try:
+                locked_doc = yaml.safe_load(lp.read_text(encoding="utf-8"))
+                if isinstance(locked_doc, dict) and isinstance(locked_doc.get("pivotal_targets"), list) and locked_doc["pivotal_targets"]:
+                    doc = locked_doc
+                    locked_sig = _normalize_pivotal_contract_spec(locked_doc["pivotal_targets"])
+                    ws_sig = _normalize_pivotal_contract_spec(ws_doc.get("pivotal_targets"))
+                    if ws_sig != locked_sig:
+                        hard.append(
+                            "decision_contract.yaml pivotal_targets altered or removed after Stage 1 intake lock "
+                            "(host verifies against locked intake targets; do not widen tolerances or delete targets)"
+                        )
+            except Exception:
+                pass
+
     if not isinstance(doc, dict) or not isinstance(doc.get("pivotal_targets"), list) or not doc["pivotal_targets"]:
         return
 
@@ -1106,7 +1152,7 @@ def check_offline_reproduction(
         # v3.3.0 Lesson 4a: Verify clean-room empty-dir regeneration of ALL core shipped analytic artifacts
         # (prevents reproduce.py from silently skipping calibration.json / calibration_fit.csv / sensitivity.json / answer.json).
         regen_missing: list[str] = []
-        for req_name in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json"):
+        for req_name in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json"):
             shipped_p = app_dir / "output" / req_name
             regen_p = tmp_out / req_name
             if shipped_p.is_file() and shipped_p.stat().st_size > 0:
@@ -1118,6 +1164,41 @@ def check_offline_reproduction(
                 f"offline reproduce.py into an empty DMB_OUT_DIR failed to regenerate shipped artifact(s): "
                 f"{', '.join(regen_missing)} (must regenerate calibration & policy outputs cleanly from .py + DMB_DATA_DIR)"
             )
+        shipped_piv = app_dir / "output" / "pivotal_target_checks.json"
+        regen_piv = tmp_out / "pivotal_target_checks.json"
+        if shipped_piv.is_file() and regen_piv.is_file():
+            try:
+                sp_doc = json.loads(shipped_piv.read_text(encoding="utf-8"))
+                rp_doc = json.loads(regen_piv.read_text(encoding="utf-8"))
+                def _piv_points(raw_obj: Any) -> dict[str, float]:
+                    pts: dict[str, float] = {}
+                    entries: list[tuple[str, dict[str, Any]]] = []
+                    if isinstance(raw_obj, dict):
+                        if isinstance(raw_obj.get("targets"), list):
+                            entries = [(str(x.get("target_id")), x) for x in raw_obj["targets"] if isinstance(x, dict) and x.get("target_id")]
+                        elif isinstance(raw_obj.get("targets"), dict):
+                            entries = [(str(k), v) for k, v in raw_obj["targets"].items() if isinstance(v, dict)]
+                        else:
+                            entries = [(str(k), v) for k, v in raw_obj.items() if isinstance(v, dict)]
+                    elif isinstance(raw_obj, list):
+                        entries = [(str(x.get("target_id")), x) for x in raw_obj if isinstance(x, dict) and x.get("target_id")]
+                    for tid, row in entries:
+                        v = _to_float(row.get("modeled_point") if row.get("modeled_point") is not None else row.get("modeled"))
+                        if v is not None and math.isfinite(v):
+                            pts[tid] = v
+                    return pts
+                sp_pts = _piv_points(sp_doc)
+                rp_pts = _piv_points(rp_doc)
+                mism = [
+                    tid for tid, sv in sp_pts.items()
+                    if tid not in rp_pts or abs(rp_pts[tid] - sv) > max(1e-4, 0.02 * abs(sv))
+                ]
+                if mism:
+                    hard.append(
+                        f"offline reproduce.py regenerated pivotal_target_checks.json values mismatching shipped file for: {mism[:5]}"
+                    )
+            except Exception as exc:
+                hard.append(f"offline reproduce.py regenerated invalid pivotal_target_checks.json: {exc}")
         shipped_cal_csv = app_dir / "output" / "calibration_fit.csv"
         regen_cal_csv = tmp_out / "calibration_fit.csv"
         if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
@@ -1879,16 +1960,37 @@ def check_calibration_and_holdout(
                 warn.append(
                     f"rolling-origin under-prediction collapse on {n_zero_col}/{len(nz_ro_pos)} non-zero fold points"
                 )
-        if ro_wape is not None and ro_wape > 0.75:
-            hard.append(
-                f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows); "
-                f"model overfits in-sample shocks without out-of-sample predictive skill"
-            )
-        elif ro_wape is not None and ro_wape > 0.50:
-            warn.append(f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.50 across {len(ro_usable)} rows)")
+        ro_strata = {
+            str(r.get("stratum") or "").strip()
+            for r in ro_usable
+            if str(r.get("stratum") or "").strip().lower() not in ("", "national", "all", "total")
+        }
+        ro_obs_vals = [_to_float(r.get("observed")) for r in ro_usable]
+        ro_obs_clean = [v for v in ro_obs_vals if v is not None and math.isfinite(v)]
+        ro_obs_mean = statistics.fmean(ro_obs_clean) if ro_obs_clean else 0.0
+        ro_obs_cv = (statistics.pstdev(ro_obs_clean) / abs(ro_obs_mean)) if (len(ro_obs_clean) >= 3 and abs(ro_obs_mean) > 1e-12) else 0.0
+        is_volatile_ro_panel = (len(ro_strata) >= 4) or (ro_obs_cv >= 1.5)
+        if ro_wape is not None:
+            if not is_volatile_ro_panel and ro_wape > 0.75:
+                hard.append(
+                    f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows); "
+                    f"model overfits in-sample shocks without out-of-sample predictive skill"
+                )
+            elif is_volatile_ro_panel and ro_wape > 1.25:
+                hard.append(
+                    f"catastrophic rolling-origin out-of-sample calibration on high-volatility panel: rolling WAPE={ro_wape:.3f} "
+                    f"(>1.25 across {len(ro_usable)} rows, {len(ro_strata)} strata, obs_cv={ro_obs_cv:.2f})"
+                )
+            elif ro_wape > 0.50:
+                warn.append(
+                    f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.50 across {len(ro_usable)} rows"
+                    + (f", {len(ro_strata)} strata, obs_cv={ro_obs_cv:.2f}; compare against naive persistence baseline" if is_volatile_ro_panel else "")
+                    + ")"
+                )
 
     # In-sample calibration fidelity, amplitude-collapse & gated noise-sponge audit (primary streams)
     tr_by_stream: dict[str, list[tuple[float | None, float, float, float | None, float | None]]] = {}
+    metric_strata: dict[str, set[str]] = {}
     for r in tr_primary:
         obs = _to_float(r.get("observed"))
         mod = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
@@ -1896,13 +1998,17 @@ def check_calibration_and_holdout(
             continue
         met = str(r.get("metric") or "metric").strip()
         strat = str(r.get("stratum") or "").strip()
-        key = f"{met}[{strat}]" if strat and strat.lower() not in ("national", "all", "total") else met
+        is_sub = bool(strat and strat.lower() not in ("national", "all", "total"))
+        key = f"{met}[{strat}]" if is_sub else met
+        if is_sub:
+            metric_strata.setdefault(met, set()).add(strat)
         per = _to_float(r.get("period") or r.get("year"))
         lo = _to_float(r.get("ci_low") or r.get("modeled_low") or r.get("lower"))
         hi = _to_float(r.get("ci_high") or r.get("modeled_high") or r.get("upper"))
         tr_by_stream.setdefault(key, []).append((per, obs, mod, lo, hi))
 
     train_stream_summary: dict[str, dict[str, Any]] = {}
+    panel_tallies: dict[str, dict[str, int]] = {}
     for sk, pts in sorted(tr_by_stream.items()):
         ordered = sorted([(p, o, m, lo, hi) for p, o, m, lo, hi in pts if p is not None], key=lambda x: x[0])
         if len(ordered) < 5:
@@ -1940,6 +2046,8 @@ def check_calibration_and_holdout(
         med_pi_ratio = statistics.median(pi_ratios) if pi_ratios else None
         med_rel_width = statistics.median(rel_widths) if rel_widths else None
         is_substratum = "[" in sk and sk.endswith("]")
+        base_met = sk.split("[", 1)[0] if is_substratum else sk
+        is_panel_stratum = is_substratum and len(metric_strata.get(base_met) or set()) >= 4
         med_obs = statistics.median(obs_vals)
 
         rec: dict[str, Any] = {
@@ -1967,13 +2075,28 @@ def check_calibration_and_holdout(
                     )
         train_stream_summary[sk] = rec
 
-        # v3.5.1 Fix: Hard-fail severe non-sporadic training misfit (>0.75) while keeping moderate
-        # stochastic free-run misfit (0.45..0.75) or sporadic small-count sub-strata as actionable warnings.
-        if wape_tr > 0.75 and len(ordered) >= 8 and obs_cv < 1.20:
-            hard.append(
-                f"poor in-sample training fit on '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods); "
-                f"diagnose and fix model dynamics, observation scaling, or historical shocks before policy runs"
+        if is_panel_stratum and med_obs > 1.0:
+            pt = panel_tallies.setdefault(
+                base_met, {"total": 0, "high_wape": 0, "amp_collapse": 0, "noise_sponge": 0}
             )
+            pt["total"] += 1
+        else:
+            pt = None
+
+        # Multi-stratum panels (>=4 sub-strata) emit per-stratum warnings + aggregate panel hard gates
+        # (prevents individual exogenous shocks in multi-region/country panels from causing Goodhart loops).
+        if wape_tr > 0.75 and len(ordered) >= 8 and obs_cv < 1.20:
+            if is_panel_stratum:
+                if pt is not None:
+                    pt["high_wape"] += 1
+                warn.append(
+                    f"poor in-sample training fit on panel sub-stratum '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods)"
+                )
+            else:
+                hard.append(
+                    f"poor in-sample training fit on '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods); "
+                    f"diagnose and fix model dynamics, observation scaling, or historical shocks before policy runs"
+                )
         elif wape_tr > 0.45:
             warn.append(
                 f"elevated in-sample training WAPE on '{sk}': train WAPE={wape_tr:.3f} (>0.45 across {len(ordered)} periods, obs_cv={obs_cv:.2f})"
@@ -1984,6 +2107,14 @@ def check_calibration_and_holdout(
                     f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}': "
                     f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}"
                 )
+            elif is_panel_stratum:
+                if pt is not None:
+                    pt["amp_collapse"] += 1
+                warn.append(
+                    f"low-amplitude fit on panel sub-stratum '{sk}': "
+                    f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f} (ratio={mod_cv/max(obs_cv,1e-9):.2f}), "
+                    f"peak_ratio={peak_ratio:.2f}"
+                )
             else:
                 hard.append(
                     f"flat-line / amplitude-collapse fit on volatile training series '{sk}': "
@@ -1991,16 +2122,43 @@ def check_calibration_and_holdout(
                     f"peak_ratio={peak_ratio:.2f} (max_mod={max_m:.4g} vs max_obs={max_o:.4g})"
                 )
         if med_pi_ratio is not None and med_pi_ratio > 12.0 and (med_rel_width is None or med_rel_width > 4.0):
-            if wape_tr > 0.35 or obs_cv < 0.80:
+            if is_panel_stratum:
+                if pt is not None and wape_tr > 0.50:
+                    pt["noise_sponge"] += 1
+                warn.append(
+                    f"wide predictive interval on panel sub-stratum '{sk}': median 95% PI ratio = "
+                    f"{med_pi_ratio:.1f}x (train WAPE={wape_tr:.3f}, obs_cv={obs_cv:.2f})"
+                )
+            elif (wape_tr > 0.35 or obs_cv < 0.80) and wape_tr > 0.25:
                 hard.append(
                     f"over-inflated predictive noise band on '{sk}': median 95% PI width ratio (ci_high/ci_low) = "
                     f"{med_pi_ratio:.1f}x (>12x, train WAPE={wape_tr:.3f})"
                 )
             else:
                 warn.append(
-                    f"wide predictive noise band on high-volatility stream '{sk}': median 95% PI ratio = "
+                    f"wide predictive noise band on '{sk}': median 95% PI ratio = "
                     f"{med_pi_ratio:.1f}x (train WAPE={wape_tr:.3f}, obs_cv={obs_cv:.2f})"
                 )
+    for base_met, pt in sorted(panel_tallies.items()):
+        n_tot = pt["total"]
+        if n_tot < 4:
+            continue
+        if pt["amp_collapse"] / n_tot >= 0.60:
+            hard.append(
+                f"panel-wide amplitude collapse on '{base_met}': {pt['amp_collapse']}/{n_tot} "
+                f"({100.0 * pt['amp_collapse'] / n_tot:.0f}% >= 60%) non-sporadic sub-strata collapsed flat; "
+                f"diagnose core mechanistic variability rather than per-stratum mean smoothing"
+            )
+        if pt["noise_sponge"] / n_tot >= 0.60:
+            hard.append(
+                f"panel-wide over-inflated predictive noise sponge on '{base_met}': {pt['noise_sponge']}/{n_tot} "
+                f"({100.0 * pt['noise_sponge'] / n_tot:.0f}% >= 60%) sub-strata have 95% PI ratio >12x with train WAPE >0.50"
+            )
+        if pt["high_wape"] / n_tot >= 0.60:
+            hard.append(
+                f"panel-wide poor training fit on '{base_met}': {pt['high_wape']}/{n_tot} "
+                f"({100.0 * pt['high_wape'] / n_tot:.0f}% >= 60%) sub-strata exceed train WAPE 0.75"
+            )
     if tr_wape is not None and tr_wape > 0.65:
         hard.append(
             f"poor pooled primary training fit: pooled train WAPE={tr_wape:.3f} (>0.65); "
@@ -2079,23 +2237,6 @@ def check_calibration_and_holdout(
         est_early = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
         w_map_raw = est_early.get("weights") if isinstance(est_early.get("weights"), dict) else {}
         w_map_norm = {str(k).lower(): float(v) for k, v in w_map_raw.items() if _to_float(v) is not None}
-        scen_names_lower: set[str] = set()
-        scen_p_chk = app_dir / "output" / "scenarios.csv"
-        if scen_p_chk.is_file():
-            try:
-                scen_names_lower = {
-                    str(r.get("scenario") or r.get("strategy") or "").strip().lower()
-                    for r in _load_csv_rows(scen_p_chk)
-                }
-            except Exception:
-                pass
-        seal_audit_doc: dict[str, Any] = {}
-        sa_p = app_dir / "output" / "holdout_seal_audit.json"
-        if sa_p.is_file():
-            try:
-                seal_audit_doc = json.loads(sa_p.read_text(encoding="utf-8"))
-            except Exception:
-                seal_audit_doc = {}
 
         def _is_legit_disqualified(key_l: str, sub: dict[str, Any]) -> bool:
             # Always check active stacking weight FIRST so an active hypothesis cannot bypass convergence via status='excluded'!
@@ -2612,59 +2753,20 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
             )
 
     # Holdout-honesty audit: check BOTH holdout_seal_audit.json (host-authoritative) AND holdout_evaluations_log.json
-    n_ho_looks = 0
-    seal_status_aud = ""
-    pre_unlock_seal_aud = ""
-    seal_aud_p = app_dir / "output" / "holdout_seal_audit.json"
-    if seal_aud_p.is_file():
-        try:
-            sa = json.loads(seal_aud_p.read_text(encoding="utf-8"))
-            if isinstance(sa, dict):
-                hl_v = _to_float(sa.get("holdout_looks"))
-                if hl_v is not None and math.isfinite(hl_v):
-                    n_ho_looks = max(n_ho_looks, int(hl_v))
-                seal_status_aud = str(sa.get("seal_status") or "").strip().lower()
-                pre_unlock_seal_aud = str(sa.get("pre_unlock_seal_status") or "").strip().lower()
-                metrics["holdout_seal_status"] = seal_status_aud
-                if pre_unlock_seal_aud:
-                    metrics["holdout_pre_unlock_seal_status"] = pre_unlock_seal_aud
-        except Exception:
-            pass
-    for lp in (app_dir / "model" / "holdout_evaluations_log.json", app_dir / "output" / "holdout_evaluations_log.json"):
-        if lp.is_file():
-            try:
-                log_obj = json.loads(lp.read_text(encoding="utf-8"))
-                if isinstance(log_obj, list):
-                    n_ho_looks = max(n_ho_looks, len(log_obj))
-                elif isinstance(log_obj, dict):
-                    for k in ("evaluations", "entries", "looks", "history"):
-                        if isinstance(log_obj.get(k), list):
-                            n_ho_looks = max(n_ho_looks, len(log_obj[k]))
-                    nl = _to_float(log_obj.get("n_looks") or log_obj.get("count") or log_obj.get("holdout_looks"))
-                    if nl is not None and math.isfinite(nl):
-                        n_ho_looks = max(n_ho_looks, int(nl))
-            except Exception:
-                pass
+    n_ho_looks, seal_status_aud, pre_unlock_seal_aud = _read_holdout_audit_state(app_dir)
+    if seal_status_aud:
+        metrics["holdout_seal_status"] = seal_status_aud
+    if pre_unlock_seal_aud:
+        metrics["holdout_pre_unlock_seal_status"] = pre_unlock_seal_aud
     if n_ho_looks:
         metrics["holdout_eval_looks_logged"] = n_ho_looks
     exposed_seal = seal_status_aud == "unsealed" or pre_unlock_seal_aud in ("unsealed", "partially_sealed")
-    _ho_ctx = r"(?:holdout|held[- ]out|out[- ]of[- ]sample|validation|test[- ]set)"
-    _once_verb = r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:scored|evaluated|assessed|checked)\s+once\b"
-    _untouched_re = re.compile(
-        r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
-        r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b"
-        rf"|{_ho_ctx}[^.\n]{{0,80}}{_once_verb}"
-        rf"|#{{1,6}}[^\n]*{_ho_ctx}[^\n]*\n[^\n]{{0,60}}{_once_verb}"
-        rf"|{_once_verb}[^.\n]{{0,80}}{_ho_ctx}"
-        r"|(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:single|one)[- ]look\s+(?:holdout|validation|evaluation|scoring|log|audit)\b",
-        re.I,
-    )
-    if exposed_seal and _untouched_re.search(txt):
+    if exposed_seal and _UNTOUCHED_HOLDOUT_RE.search(txt):
         hard.append(
             f"report.md claims a 'sealed/untouched/unseen/scored-once' holdout despite holdout_seal_audit.json recording "
             f"seal_status={seal_status_aud!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud!r}); disclose holdout exposure honestly"
         )
-    if n_ho_looks >= 2 and _untouched_re.search(txt):
+    if n_ho_looks >= 2 and _UNTOUCHED_HOLDOUT_RE.search(txt):
         hard.append(
             f"report.md describes the holdout as 'untouched/unseen/scored-once/single-look' despite audit log "
             f"recording {n_ho_looks} holdout evaluations; disclose development looks honestly"
@@ -2676,7 +2778,7 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
         if aux_p.is_file() and not aux_p.is_symlink() and (n_ho_looks >= 2 or exposed_seal):
             try:
                 aux_txt = aux_p.read_text(encoding="utf-8", errors="replace")
-                if _untouched_re.search(aux_txt):
+                if _UNTOUCHED_HOLDOUT_RE.search(aux_txt):
                     hard.append(
                         f"{aux_label} claims 'scored once / untouched / single-look' holdout despite audit recording "
                         f"seal_status={seal_status_aud or 'unknown'!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud or 'unknown'!r}) "
@@ -2863,6 +2965,77 @@ def check_calibration_stage_deliverables(app_dir: Path, hard: list[str], warn: l
         hard.append("missing Stage-2a calibration/holdout diagnostic figure (output/fig1_calibration_holdout.png)")
 
 
+def _read_holdout_audit_state(app_dir: Path) -> tuple[int, str, str]:
+    """Read authoritative holdout evaluation count and seal status from audit JSON + evaluation logs."""
+    n_ho_looks = 0
+    seal_status_aud = ""
+    pre_unlock_seal_aud = ""
+    seal_aud_p = app_dir / "output" / "holdout_seal_audit.json"
+    if seal_aud_p.is_file():
+        try:
+            sa = json.loads(seal_aud_p.read_text(encoding="utf-8"))
+            if isinstance(sa, dict):
+                hl_v = _to_float(sa.get("holdout_looks"))
+                if hl_v is not None and math.isfinite(hl_v):
+                    n_ho_looks = max(n_ho_looks, int(hl_v))
+                seal_status_aud = str(sa.get("seal_status") or "").strip().lower()
+                pre_unlock_seal_aud = str(sa.get("pre_unlock_seal_status") or "").strip().lower()
+        except Exception:
+            pass
+    for lp in (app_dir / "model" / "holdout_evaluations_log.json", app_dir / "output" / "holdout_evaluations_log.json"):
+        if lp.is_file():
+            try:
+                log_obj = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(log_obj, list):
+                    n_ho_looks = max(n_ho_looks, len(log_obj))
+                elif isinstance(log_obj, dict):
+                    for k in ("evaluations", "entries", "looks", "history"):
+                        if isinstance(log_obj.get(k), list):
+                            n_ho_looks = max(n_ho_looks, len(log_obj[k]))
+                    nl = _to_float(log_obj.get("n_looks") or log_obj.get("count") or log_obj.get("holdout_looks"))
+                    if nl is not None and math.isfinite(nl):
+                        n_ho_looks = max(n_ho_looks, int(nl))
+            except Exception:
+                pass
+    return n_ho_looks, seal_status_aud, pre_unlock_seal_aud
+
+
+_HO_CTX_PAT = r"(?:holdout|held[- ]out|out[- ]of[- ]sample|validation|test[- ]set)"
+_ONCE_VERB_PAT = r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:scored|evaluated|assessed|checked)\s+once\b"
+_UNTOUCHED_HOLDOUT_RE = re.compile(
+    r"(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:strictly\s+)?(?:untouched|never\s+inspected|strictly\s+unseen|physically\s+sealed|single[- ]look\s+sealed)\s+(?:\S+\s+){0,3}holdout\b"
+    r"|\bholdout\b(?:\s+(?!not\b|no\s+longer\b)\S+){0,4}\s+(?:remained\s+|stayed\s+|kept\s+|strictly\s+)?(?:untouched|unseen|never\s+inspected)\b"
+    rf"|{_HO_CTX_PAT}[^.\n]{{0,80}}{_ONCE_VERB_PAT}"
+    rf"|#{{1,6}}[^\n]*{_HO_CTX_PAT}[^\n]*\n[^\n]{{0,60}}{_ONCE_VERB_PAT}"
+    rf"|{_ONCE_VERB_PAT}[^.\n]{{0,80}}{_HO_CTX_PAT}"
+    r"|(?<!not\s)(?<!no\s)(?<!longer\s)\b(?:single|one)[- ]look\s+(?:holdout|validation|evaluation|scoring|log|audit)\b",
+    re.I,
+)
+
+
+def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
+    """Post-Stage-5 honesty check ensuring newly written publication_brief.md matches holdout_seal_audit.json."""
+    root = Path(app_dir)
+    pub_p = root / "output" / "publication_brief.md"
+    if not pub_p.is_file() or pub_p.is_symlink():
+        return []
+    n_ho_looks, seal_status_aud, pre_unlock_seal_aud = _read_holdout_audit_state(root)
+    exposed_seal = seal_status_aud == "unsealed" or pre_unlock_seal_aud in ("unsealed", "partially_sealed")
+    if not (n_ho_looks >= 2 or exposed_seal):
+        return []
+    try:
+        aux_txt = pub_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if _UNTOUCHED_HOLDOUT_RE.search(aux_txt):
+        return [
+            f"output/publication_brief.md claims 'scored once / untouched / single-look' holdout despite audit recording "
+            f"seal_status={seal_status_aud or 'unknown'!r} (pre_unlock={pre_unlock_seal_aud or seal_status_aud or 'unknown'!r}) "
+            f"and {n_ho_looks} holdout evaluation(s); disclose holdout looks and seal status accurately"
+        ]
+    return []
+
+
 def verify_workspace(
     app_dir: str | Path,
     *,
@@ -2873,6 +3046,7 @@ def verify_workspace(
     write_report: bool = True,
     sealed_preholdout: bool = False,
     forbidden_roots: Sequence[str | Path] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic v3 verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -2884,7 +3058,7 @@ def verify_workspace(
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal")
-        check_pivotal_targets(root, hard, warn, metrics, stage="cal")
+        check_pivotal_targets(root, hard, warn, metrics, stage="cal", locked_contract_path=locked_contract_path)
         out_p = root / "v3_verify_cal_report.json"
     else:
         check_deliverables(root, hard, warn, metrics)
@@ -2901,7 +3075,7 @@ def verify_workspace(
                 forbidden_roots=forbidden_roots,
             )
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full")
-        check_pivotal_targets(root, hard, warn, metrics, stage="full")
+        check_pivotal_targets(root, hard, warn, metrics, stage="full", locked_contract_path=locked_contract_path)
         check_cross_file_parity(root, hard, warn, metrics)
         check_report_audit(root, hard, warn, metrics)
         out_p = root / "v3_verify_report.json"
