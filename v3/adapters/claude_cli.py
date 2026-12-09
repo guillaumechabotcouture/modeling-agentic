@@ -128,7 +128,7 @@ def run_claude(
     resume: bool = False,
     read_only: bool = False,
     max_budget_usd: float | None = None,
-    timeout_s: int = 3600,
+    timeout_s: int | None = None,
     idle_timeout_s: int | None = None,
     disallowed_tools: Sequence[str] | None = None,
     max_transient_retries: int = 3,
@@ -155,8 +155,8 @@ def run_claude(
         "OPENBLAS_NUM_THREADS": "2",
         "MKL_NUM_THREADS": "2",
         "NUMEXPR_NUM_THREADS": "2",
-        "BASH_DEFAULT_TIMEOUT_MS": "240000",
-        "BASH_MAX_TIMEOUT_MS": "600000",
+        "BASH_DEFAULT_TIMEOUT_MS": "600000",
+        "BASH_MAX_TIMEOUT_MS": "1800000",
         "PATH": f"{os.path.expanduser('~')}/.local/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}",
     })
     cmd = [
@@ -189,20 +189,24 @@ def run_claude(
 
     retry_events: list[dict[str, Any]] = []
     attempt = 0
-    stage_deadline = time.monotonic() + float(timeout_s)
+    stage_deadline = (time.monotonic() + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
     popen_takes_idle = accepts_kwarg(popen_fn, "idle_timeout_s")
     while True:
-        rem_budget_s = stage_deadline - time.monotonic()
-        if attempt > 0 and rem_budget_s < 15.0:
-            break
-        attempt_tmo = max(1, int(round(rem_budget_s)))
+        if stage_deadline is not None:
+            rem_budget_s = stage_deadline - time.monotonic()
+            if attempt > 0 and rem_budget_s < 15.0:
+                break
+            attempt_tmo: int | None = max(1, int(round(rem_budget_s)))
+        else:
+            attempt_tmo = None
         lp = log_path if attempt == 0 else log_path.with_name(f"{log_path.stem}_retry{attempt}{log_path.suffix}")
         t0 = time.monotonic()
         idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
+        tmo_str = f"tmo={attempt_tmo}s" if attempt_tmo is not None else "tmo=none"
         cap_str = f"cap=${max_budget_usd:.2f}" if max_budget_usd is not None else "cap=uncapped"
         print(
             f"[v3] running claude ({model}, resume={resume}, ro={read_only}, "
-            f"{cap_str}, tmo={attempt_tmo}s{idle_str}, attempt={attempt + 1})...",
+            f"{cap_str}, {tmo_str}{idle_str}, attempt={attempt + 1})...",
             flush=True,
         )
         pkw: dict[str, Any] = {
@@ -231,8 +235,8 @@ def run_claude(
         # strictly bounded by the single monotonic stage deadline across attempts + backoff.
         if rc not in (0, 2) and not timed_out and num_turns == 0 and attempt < max_transient_retries:
             delay = backoff_schedule_s[min(attempt, len(backoff_schedule_s) - 1)]
-            rem_after_delay = stage_deadline - (time.monotonic() + float(delay))
-            if rem_after_delay >= 15.0:
+            can_retry = True if stage_deadline is None else (stage_deadline - (time.monotonic() + float(delay))) >= 15.0
+            if can_retry:
                 tail = _redact_secrets("".join(lines[-8:])[-400:].strip())
                 retry_events.append({
                     "attempt": attempt + 1,

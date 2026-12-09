@@ -101,7 +101,7 @@ STAGE2A_PROMPT = """Now execute **Stage 2a (Mechanistic Model, Empirical Calibra
    - **Single-Callable Coupling & Baseline Semantics:** Calibration, rolling-origin validation, external benchmark replays, holdout evaluation, and Stage 2b policy scenarios MUST call the **same** mechanistic `simulate(...)` engine (never bolt a separate statistical forecaster onto a disconnected policy simulator, and never anchor a counterfactual no-intervention `S0` baseline directly to already-treated surveillance data when historical intervention occurred during calibration!). Expose a lightweight host-callable `v3_coupling_probe(data_dir)` function in `model/engine.py` (or `model/reproduce.py`) returning `same_engine_verified`, `historical_intervention_present`, `expected_effect_within_window`, `max_rel_diff_zero_vs_observed`, `counterfactual_direction_ok`, `status_quo_train_modeled` (dict keyed by `"metric|stratum|period"` or `"row_id"` matching `calibration_fit.csv`), and `status_quo_scenarios` (dict keyed by `"scenario|metric"` or `"scenario|metric|<extra_dims>"` matching `scenarios.csv`).
    - **Numerical Discretization Convergence:** Run `v3.lib.calib.check_step_halving_convergence(...)` (supporting `fixed_dt`, `adaptive`, `structural`/`exact_discrete`, and stochastic CRN MCSE) and save the result under `"numerical_integrity"` in `output/calibration.json`.
    - Choose temporal and spatial/age resolution appropriate to the intervention schedule (e.g., sub-monthly or fine age bins when catch-up/waning timing drives policy outcomes).
-   - Vectorize inner loops and **benchmark 1 batch of likelihood evaluations first** so calibration (`amis_imis(..., max_wall_s=120)`) and rolling-origin refits (using lightweight MAP + Laplace/fast-IS folds) complete cleanly in **<= 4 minutes total** on local CPU (`OMP_NUM_THREADS=2`), leaving ample headroom for repair passes and clean-room offline reproduction.
+   - Vectorize inner loops and **benchmark 1 batch of likelihood evaluations first** so calibration (`amis_imis(...)`) and rolling-origin refits (using lightweight MAP + Laplace/fast-IS folds) run cleanly and efficiently on local CPU (`OMP_NUM_THREADS=2`), keeping full clean-room offline reproduction fast.
    - If key parameters remain structurally unidentifiable from available datasets, document the concrete empirical data needed to resolve them in `output/evsi_field_study_wishlist.md` rather than fabricating proxies.
 2. **Parsimonious, Zero-Leakage Empirical Calibration & Fit Fidelity (`output/calibration.json`, `output/calibration_fit.csv`)**:
    - Anchor causal intervention efficacies and well-measured biological/clinical/cost parameters to randomized trials and extracted primary tables rather than fitting them freely to confounded observational panel correlations; keep free calibrated parameters parsimonious (`n_train_obs / n_free_params >= 2` wherever data permit).
@@ -129,7 +129,7 @@ STAGE2A_REPAIR_PROMPT = """The Stage-2a pre-policy verification and dual mechani
 ```
 
 Fix the underlying mechanistic equations, transmission/waning/rebound physics, temporal/spatial resolution, historical forcing, observation scaling, or prior/likelihood formulation in `model/` — do NOT merely widen noise or paper over benchmark misses!
-Keep this repair pass disciplined (<= 2 focused edit→run cycles), re-run calibration and trial replay cleanly before your stage deadline, overwrite `output/calibration.json`, `output/calibration_fit.csv`, and regenerate `output/fig1_data_and_fit.png` and `output/fig2_model_credibility.png` so the physics, external benchmarks, and visual fit are all credible before Stage 2b.
+Keep this repair pass disciplined (<= 2 focused edit→run cycles), re-run calibration and trial replay cleanly, overwrite `output/calibration.json`, `output/calibration_fit.csv`, and regenerate `output/fig1_data_and_fit.png` and `output/fig2_model_credibility.png` so the physics, external benchmarks, and visual fit are all credible before Stage 2b.
 """
 
 STAGE2A5_PIVOTAL_BACKTRACK_PROMPT = """**PRE-HOLDOUT PIVOTAL FORMULATION & DATA-RECONCILIATION BACKTRACK (STAGE 2a.5)**
@@ -480,7 +480,7 @@ DEEP_STAGE2A_ADDENDUM = """
 
 ## Deep Research Mode Addendum — Multi-Hypothesis Bake-Off & Bayesian Stacking
 1. Implement **BOTH competing hypotheses** as clean, modular engines (`model/hyp_1.py` and `model/hyp_2.py`, sharing common data loaders and trial-replay checks), ensuring BOTH retain core commission-required heterogeneity/stochastic mechanisms rather than pitting a full model against a stripped-down homogeneous null.
-2. Calibrate EACH hypothesis independently with high ESS (`>= 1000` on the full training slice, `>= 100` on every rolling-origin fold, `rhat_max <= 1.05`) using `amis_imis(..., max_wall_s=120)` so the entire multi-hypothesis calibration + rolling-origin script runs in **<= 4-6 minutes**, and replay EVERY declared clinical trial / real-world benchmark through BOTH engines.
+2. Calibrate EACH hypothesis independently with high ESS (`>= 1000` on the full training slice, `>= 100` on every rolling-origin fold, `rhat_max <= 1.05`) using `amis_imis(...)` with vectorized likelihood batches so calibration converges cleanly without premature truncation, and replay EVERY declared clinical trial / real-world benchmark through BOTH engines.
 3. Compute **fold-ESS-gated Yao-Vehtari Bayesian stacking weights** using `v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` (heavy-tailed Student-t predictive density) and `v3.lib.ensemble.bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)` strictly from pre-holdout rolling-origin predictive log-densities (never letting degenerate `ESS < 50` folds force `1.0/0.0` collapse!), and record `ensemble_stacking` (weights, `regularized_weights`, `min_fold_ess_observed`, `stacking_reliability`, member LPDs, stacked LPD, `effective_n_models`, per-hypothesis trial benchmark replay) inside `output/calibration.json`.
 4. Evaluate BOTH individual hypotheses AND the stacked structural ensemble on the final holdout split (recording the stacked ensemble as the primary metric name in `output/calibration_fit.csv` and plotting H1, H2, and the stacked ensemble side-by-side in `output/fig1_data_and_fit.png`).
 """
@@ -592,7 +592,7 @@ Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/ph
 2. **ZERO Holdout Leakage (Strictly Enforced):**
    - Fit and evaluate **STRICTLY on the training split and pre-holdout rolling-origin folds** (plus external clinical trial / biological benchmarks). Do **NOT** fit to, score on, or tune against the declared final holdout period!
 3. **Unconditioned Free-Run First (Fast Prototype Budget):**
-   - Benchmark 1 likelihood batch first and keep prototype estimation lean (MAP + fast Laplace or small `n_draws=200` particle check — reserve full high-ESS posterior sampling for Model v2) so your entire prototype fit + rolling-origin check finishes cleanly within **<= 4-6 minutes** (`OMP_NUM_THREADS=2`), well inside the wall-clock timeout!
+   - Benchmark 1 likelihood batch first and keep prototype estimation lean (MAP + fast Laplace or small `n_draws=200` particle check — reserve full high-ESS posterior sampling for Model v2) so your prototype fit + rolling-origin check stays lean on local CPU (`OMP_NUM_THREADS=2`).
    - Run **100% unconditioned free-run posterior predictive trajectories** across the entire training window (NOT merely one-step-ahead filtered predictions!). If you use one-step filtering during estimation, explicitly report BOTH filtered and unconditioned free-run metrics via `v3.lib.calib.free_run_vs_filtered_audit(...)`.
    - Replay external trial/real-world benchmarks through your actual prototype engine and verify declared regime contrasts do not silently collapse.
 4. **Required Prototype Deliverables (Write ALL 3 Before Exiting):**
@@ -610,7 +610,7 @@ Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/ph
      - Panel B: Pre-holdout rolling-origin out-of-sample trajectories and/or standardized residuals across time/strata;
      - Panel C (if relevant): Spatial/age/secondary-stream fit or external trial benchmark replay.
 
-Finish cleanly well within your wall-clock budget and stop immediately once all 3 deliverables are written and verified on disk.
+Stop cleanly once all 3 deliverables are written and verified on disk.
 """
 
 STAGE2A_AUTOPSY_PROMPT = """You are an independent, cross-family **Multimodal Mechanism Autopsy & Box's Loop Architect** (Stage 2a Consortium Gate). You are strictly **READ-ONLY** — do NOT edit any files.

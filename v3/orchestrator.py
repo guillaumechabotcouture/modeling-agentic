@@ -517,7 +517,7 @@ class V3Config:
     critic_fallback_model: str | None = DEFAULT_CODEX_FALLBACK_MODEL
     mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
     consortium_boxloop: bool | None = None  # None -> auto-enabled in mode="deep", off in "standard"
-    consortium_timeout_s: int = 1200
+    consortium_timeout_s: int | None = None  # Optional per-thread cap; None = unlimited while streaming output
     enable_consortium_b_fallback: bool = True
     compute_mode: str = "auto"  # "local", "auto", or "coiled"
     compute_cap_core_hours: float | None = None
@@ -625,11 +625,15 @@ class V3Orchestrator:
             return None
         return max(0.0, self._run_deadline_mono - time.monotonic())
 
-    def _clamp_stage_timeout(self, requested_s: int, *, reserve_s: int = 120, min_s: int = 60) -> int:
+    def _clamp_stage_timeout(
+        self, requested_s: int | None = None, *, reserve_s: int = 120, min_s: int = 60,
+    ) -> int | None:
         rem = self._remaining_run_s()
         if rem is None:
-            return int(requested_s)
+            return int(requested_s) if (requested_s is not None and int(requested_s) > 0) else None
         avail = int(max(min_s, rem - reserve_s))
+        if requested_s is None or int(requested_s) <= 0:
+            return avail
         return max(min_s, min(int(requested_s), avail))
 
     def _write_meta_atomic(self, meta: dict[str, Any]) -> None:
@@ -946,24 +950,11 @@ class V3Orchestrator:
             return False
 
     @staticmethod
-    def _with_stage_clock_header(tag: str, prompt: str, *, timeout_s: int, deadline_epoch: int) -> str:
-        """Prepend explicit wall-clock budget awareness so builder stages wrap up cleanly before SIGTERM."""
-        if timeout_s < 300:
-            return prompt
-        tmo_min = max(1, int(round(timeout_s / 60.0)))
-        is_repair = "repair" in tag or "fix" in tag
-        extra = (
-            " Cap this repair pass at <= 2 focused edit-then-run cycles, commit updated outputs to disk after each cycle, "
-            "and stop early as soon as checks pass or marginal improvement drops below 5%."
-            if is_repair
-            else " Commit outputs cleanly once acceptance criteria are satisfied instead of churning on marginal (<5%) tweaks."
-        )
-        hdr = (
-            f"[STAGE CLOCK BUDGET: {tmo_min} min safety ceiling (`V3_STAGE_DEADLINE_EPOCH={deadline_epoch}`, "
-            f"`V3_STAGE_TIMEOUT_S={timeout_s}`); stall watchdog fires only on prolonged inactivity. "
-            f"Check remaining seconds before heavy scripts and finalize cleanly with >= 5 min left.{extra}]\n\n"
-        )
-        return hdr + prompt
+    def _with_stage_clock_header(
+        tag: str, prompt: str, *, timeout_s: int | None, deadline_epoch: int | None,
+    ) -> str:
+        """Preserve prompt verbatim without injecting artificial per-stage wall-clock panic headers."""
+        return prompt
 
     def _call_builder(
         self,
@@ -972,7 +963,7 @@ class V3Orchestrator:
         *,
         resume: bool,
         budget: float = 12.0,
-        timeout_s: int = 2400,
+        timeout_s: int | None = None,
         cwd: Path | None = None,
         cfg_dir_override: Path | None = None,
         session_id: str = "builder_main",
@@ -980,14 +971,13 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = (cwd or self.app_dir).resolve()
-        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s))
-        deadline_epoch = int(time.time() + eff_timeout_s)
+        eff_timeout_s = self._clamp_stage_timeout(timeout_s)
+        deadline_epoch = int(time.time() + eff_timeout_s) if eff_timeout_s is not None else None
         stage_env = dict(self._stage_extra_env)
-        stage_env.update({
-            "V3_STAGE_TAG": tag,
-            "V3_STAGE_TIMEOUT_S": str(eff_timeout_s),
-            "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
-        })
+        stage_env["V3_STAGE_TAG"] = tag
+        if eff_timeout_s is not None and deadline_epoch is not None:
+            stage_env["V3_STAGE_TIMEOUT_S"] = str(eff_timeout_s)
+            stage_env["V3_STAGE_DEADLINE_EPOCH"] = str(deadline_epoch)
         clocked_prompt = self._with_stage_clock_header(
             tag, prompt, timeout_s=eff_timeout_s, deadline_epoch=deadline_epoch
         )
@@ -1063,21 +1053,20 @@ class V3Orchestrator:
         *,
         cwd: Path,
         budget: float = 8.0,
-        timeout_s: int = 1500,
+        timeout_s: int | None = None,
         session_id: str = "consortium_B",
     ) -> dict[str, Any]:
         """Run an isolated opposite-family (critic-provider) builder thread with write access in `cwd`."""
         lp = self.log_dir / f"{tag}.log"
         run_cwd = cwd.resolve()
         peer_provider = self.cfg.critic
-        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s))
-        deadline_epoch = int(time.time() + eff_timeout_s)
+        eff_timeout_s = self._clamp_stage_timeout(timeout_s)
+        deadline_epoch = int(time.time() + eff_timeout_s) if eff_timeout_s is not None else None
         stage_env = dict(self._stage_extra_env)
-        stage_env.update({
-            "V3_STAGE_TAG": tag,
-            "V3_STAGE_TIMEOUT_S": str(eff_timeout_s),
-            "V3_STAGE_DEADLINE_EPOCH": str(deadline_epoch),
-        })
+        stage_env["V3_STAGE_TAG"] = tag
+        if eff_timeout_s is not None and deadline_epoch is not None:
+            stage_env["V3_STAGE_TIMEOUT_S"] = str(eff_timeout_s)
+            stage_env["V3_STAGE_DEADLINE_EPOCH"] = str(deadline_epoch)
         clocked_prompt = self._with_stage_clock_header(
             tag, prompt, timeout_s=eff_timeout_s, deadline_epoch=deadline_epoch
         )
@@ -1140,13 +1129,13 @@ class V3Orchestrator:
         prompt: str,
         *,
         images: list[str] | None = None,
-        timeout_s: int = 900,
+        timeout_s: int | None = None,
         budget: float = 4.0,
         home_suffix: str = "",
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
-        eff_timeout_s = self._clamp_stage_timeout(int(timeout_s), reserve_s=60, min_s=45)
-        critic_idle = min(int(self.cfg.idle_timeout_s), 300) if self.cfg.idle_timeout_s else None
+        eff_timeout_s = self._clamp_stage_timeout(timeout_s, reserve_s=60, min_s=45)
+        critic_idle = int(self.cfg.idle_timeout_s) if self.cfg.idle_timeout_s else None
         if self._critic_runner is not None:
             res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=eff_timeout_s, budget=budget)
         elif self.cfg.critic == "codex":
@@ -1225,7 +1214,6 @@ class V3Orchestrator:
             instruction + "\n\n" + STAGE15_PHYSICS_MEMO_PROMPT if self.cfg.prepared_intake else STAGE15_PHYSICS_MEMO_PROMPT,
             resume=not self.cfg.prepared_intake,
             budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
-            timeout_s=600,
             session_id="builder_s1",
             track_main_cap=True,
         )
@@ -1235,7 +1223,6 @@ class V3Orchestrator:
             "stage15_physics_critic",
             STAGE15_PHYSICS_CRITIQUE_PROMPT.format(instruction=instruction),
             images=[],
-            timeout_s=360,
             budget=2.0,
             home_suffix="_phys",
         )
@@ -1282,7 +1269,7 @@ class V3Orchestrator:
             work_dir=str(work_b),
             instruction=instruction,
         )
-        cons_tmo = max(300, int(self.cfg.consortium_timeout_s))
+        cons_tmo = max(300, int(self.cfg.consortium_timeout_s)) if self.cfg.consortium_timeout_s else None
         proto_budget = round(6.5 * budget_scale, 2)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f_a = ex.submit(
@@ -1372,7 +1359,6 @@ class V3Orchestrator:
                 work_b_dir=str(work_b),
             ),
             images=autopsy_imgs,
-            timeout_s=480,
             budget=2.5,
             home_suffix="_autopsy",
         )
@@ -1426,7 +1412,7 @@ class V3Orchestrator:
                     claims, findings, phase, verification=verification if stage == "cal" else None,
                 ),
                 images=self._find_output_pngs(cal_only=stage == "cal")[:4],
-                timeout_s=420, budget=2.0, home_suffix=f"_{tag}",
+                budget=2.0, home_suffix=f"_{tag}",
             )
             after = self._hash_locked_files(include_publication=True)
             changed = [key for key in before.keys() | after.keys() if before.get(key) != after.get(key)]
@@ -1673,7 +1659,6 @@ class V3Orchestrator:
                     instruction=instruction,
                     intake_json=json.dumps(intake_payload, indent=2),
                 ),
-                timeout_s=180,
                 budget=1.5,
                 home_suffix="_s125_data",
             )
@@ -1714,7 +1699,6 @@ class V3Orchestrator:
                 STAGE125_TOPUP_PROMPT.format(gate_json=json.dumps(gate_packet, indent=2)),
                 resume=True,
                 budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
-                timeout_s=900 if is_deep else 600,
                 session_id=s1_session,
             )
             intake_hard, intake_warn, intake_met, seal_dry = _deterministic_intake()
@@ -1764,7 +1748,6 @@ class V3Orchestrator:
                 s1_prompt,
                 resume=False,
                 budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0),
-                timeout_s=1800 if is_deep else 1500,
                 session_id=s1_session,
             )
             if self.cfg.enable_stage125_gate:
@@ -1840,7 +1823,6 @@ class V3Orchestrator:
             s2a_prompt,
             resume=s2a_resume,
             budget=self._builder_cap(13.0, budget_scale, min_headroom=6.0),
-            timeout_s=3600 if is_deep else 2400,
             session_id=s2_session,
         )
         cal_rep = self._run_verify(stage="cal")
@@ -1862,19 +1844,16 @@ class V3Orchestrator:
             cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
             if prev_cal_timed_out:
                 cal_fix_prompt = (
-                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous Stage-2a pass TIMED OUT mid-flight "
-                    "after editing files on disk. Inspect the edits you ALREADY made in `model/` first, run the calibration "
-                    "script immediately (bounding `amis_imis(..., max_wall_s=120)` and rolling-origin folds so the ENTIRE "
-                    "script finishes in <= 4 minutes), and do NOT start a fresh redesign!\n\n"
+                    "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2a pass stopped mid-flight after editing "
+                    "files on disk. Inspect the edits you ALREADY made in `model/` first and run the calibration "
+                    "script cleanly rather than starting a fresh redesign!\n\n"
                     + cal_fix_prompt
                 )
-            cal_tmo = 900 if (prev_cal_timed_out and cal_i >= 2) else (1500 if is_deep else 1200)
             cal_res = self._call_builder(
                 f"stage2a_cal_repair_{cal_i}",
                 cal_fix_prompt,
                 resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
-                timeout_s=cal_tmo,
                 session_id=s2_session,
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
@@ -1938,7 +1917,6 @@ class V3Orchestrator:
                     verify_json=json.dumps(cal_rep, indent=2),
                 ),
                 images=self._find_output_pngs(cal_only=True),
-                timeout_s=420,
                 budget=2.5,
                 home_suffix="_g1_autopsy",
             )
@@ -1965,7 +1943,6 @@ class V3Orchestrator:
                 ),
                 resume=False,
                 budget=self._builder_cap(16.0, budget_scale, min_headroom=6.0),
-                timeout_s=1800 if is_deep else 1200,
                 session_id=s2_session,
             )
             prev_cal_timed_out = bool(g1_res.get("timed_out"))
@@ -2027,7 +2004,6 @@ class V3Orchestrator:
                 "stage2a_visual_cal_critic",
                 CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + claim_scope_prompt,
                 images=cal_imgs,
-                timeout_s=360,
                 budget=2.0,
                 home_suffix="_cal_vis",
             )
@@ -2038,7 +2014,6 @@ class V3Orchestrator:
                     STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson)
                     + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + claim_scope_prompt,
                     images=[],
-                    timeout_s=420 if is_deep else 360,
                     budget=2.5 if is_deep else 2.0,
                     home_suffix="_cal_mech",
                 )
@@ -2090,9 +2065,8 @@ class V3Orchestrator:
             )
             if calibration.timed_out:
                 pre_prompt = (
-                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: An earlier calibration pass timed out mid-flight. "
-                    "Inspect existing `model/` edits first, bound `amis_imis(..., max_wall_s=120)` so `calibrate.py` "
-                    "completes in <= 4 minutes, and cap this repair at <= 2 focused edit-run cycles.\n\n"
+                    "IMPORTANT CONTINUATION HANDOFF: An earlier calibration pass stopped mid-flight. "
+                    "Inspect existing `model/` edits first and cap this repair at <= 2 focused edit-run cycles.\n\n"
                     + pre_prompt
                 )
             pre_res = self._call_builder(
@@ -2100,7 +2074,6 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, pre_prompt) if fresh_session else pre_prompt,
                 resume=not fresh_session,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
-                timeout_s=1500 if is_deep else 1200,
                 session_id=calibration.session,
             )
             fresh_session = False
@@ -2148,7 +2121,6 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, retry_prompt) if fresh_session else retry_prompt,
                 resume=not fresh_session,
                 budget=self._builder_cap(24.0, budget_scale, min_headroom=5.0),
-                timeout_s=900,
                 session_id=calibration.session,
             )
             fresh_session = False
@@ -2199,7 +2171,6 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, bt_prompt),
                 resume=False,
                 budget=self._builder_cap(26.0, budget_scale, min_headroom=5.0),
-                timeout_s=1200 if is_deep else 900,
                 session_id=f"{calibration.session}_bt",
             )
             bt_cal = self._run_verify(stage="cal")
@@ -2359,7 +2330,6 @@ class V3Orchestrator:
             self._checkpoint_prompt(context, calibration.verification, s2b_prompt) if fresh_session else s2b_prompt,
             resume=not fresh_session,
             budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0),
-            timeout_s=3600 if is_deep else 2400,
             session_id=s2_session,
         )
 
@@ -2382,9 +2352,9 @@ class V3Orchestrator:
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
                 v3_prompt = (
-                    "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass TIMED OUT mid-flight "
-                    "after editing files on disk. Inspect the edits you ALREADY made first, bound `amis_imis(..., max_wall_s=120)`, "
-                    "and run `model/reproduce.py` immediately (<= 240s) rather than restarting a fresh redesign.\n\n"
+                    "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass stopped mid-flight "
+                    "after editing files on disk. Inspect the edits you ALREADY made first and run "
+                    "`model/reproduce.py` cleanly rather than restarting a fresh redesign.\n\n"
                     + v3_prompt
                 )
             v3_res = self._call_builder(
@@ -2392,7 +2362,6 @@ class V3Orchestrator:
                 v3_prompt,
                 resume=True,
                 budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0),
-                timeout_s=900 if prev_v3_timed_out else 1500,
                 session_id=s2_session,
             )
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
@@ -2444,7 +2413,7 @@ class V3Orchestrator:
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
             futs = {
-                skey: ex.submit(self._call_critic, stag, sprompt + claim_scope_prompt, images=simgs, timeout_s=480, home_suffix=ssuf)
+                skey: ex.submit(self._call_critic, stag, sprompt + claim_scope_prompt, images=simgs, home_suffix=ssuf)
                 for skey, stag, sprompt, simgs, ssuf in s4a_specs
             }
             s4a_res_map = {skey: fut.result() for skey, fut in futs.items()}
@@ -2466,7 +2435,7 @@ class V3Orchestrator:
             for skey, stag, sprompt, simgs, ssuf in s4a_specs:
                 if str(spec_objs[skey].get("verdict") or "").upper() == "ERROR":
                     retry_res = self._call_critic(
-                        f"{stag}_retry", sprompt + claim_scope_prompt, images=simgs, timeout_s=360, home_suffix=f"{ssuf}_r"
+                        f"{stag}_retry", sprompt + claim_scope_prompt, images=simgs, home_suffix=f"{ssuf}_r"
                     )
                     if self._handle_critic_mutations(
                         [(f"{stag}_retry", retry_res)], stage_label="stage4a_retry", restore_from_snapshot=True
@@ -2515,7 +2484,6 @@ class V3Orchestrator:
                 ),
                 resume=True,
                 budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0),
-                timeout_s=1500,
                 session_id=s2_session,
             )
             vrep = self._run_verify(stage="full")
@@ -2533,7 +2501,6 @@ class V3Orchestrator:
                     s4a_fix_prompt,
                     resume=True,
                     budget=self._builder_cap(41.0, budget_scale, min_headroom=4.0),
-                    timeout_s=900,
                     session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
@@ -2550,7 +2517,6 @@ class V3Orchestrator:
                     verify_json=json.dumps(vrep, indent=2),
                 ) + claim_scope_prompt,
                 images=self._find_output_pngs(cal_only=False)[:4],
-                timeout_s=300,
                 budget=2.0,
                 home_suffix="_signoff",
             )
@@ -2572,7 +2538,6 @@ class V3Orchestrator:
                     ),
                     resume=True,
                     budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0),
-                    timeout_s=900,
                     session_id=s2_session,
                 )
                 vrep = self._run_verify(stage="full")
@@ -2582,7 +2547,6 @@ class V3Orchestrator:
                         STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
                         resume=True,
                         budget=self._builder_cap(46.0, budget_scale, min_headroom=3.0),
-                        timeout_s=600,
                         session_id=s2_session,
                     )
                     vrep = self._run_verify(stage="full")
@@ -2744,7 +2708,6 @@ class V3Orchestrator:
                 s5_prompt,
                 resume=True,
                 budget=self._builder_cap(49.0, context.budget_scale, min_headroom=4.0),
-                timeout_s=600,
                 session_id=s2_session,
             )
             post_hashes = self._hash_locked_files()
