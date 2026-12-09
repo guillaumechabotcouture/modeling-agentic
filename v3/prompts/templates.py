@@ -590,8 +590,11 @@ Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/ph
    - Do **NOT** build policy counterfactuals, economic CEA, `scenarios.csv`, or `report.md` yet! Focus 100% of your compute and scientific depth on **mechanistic fidelity and unconditioned free-run dynamics**.
 2. **ZERO Holdout Leakage (Strictly Enforced):**
    - Fit and evaluate **STRICTLY on the training split and pre-holdout rolling-origin folds** (plus external clinical trial / biological benchmarks). Do **NOT** fit to, score on, or tune against the declared final holdout period!
-3. **Unconditioned Free-Run First (Fast Prototype Budget):**
-   - Benchmark 1 likelihood batch first and keep prototype estimation lean (MAP + fast Laplace or small `n_draws=200` particle check — reserve full high-ESS posterior sampling for Model v2) so your prototype fit + rolling-origin check stays lean on local CPU (`OMP_NUM_THREADS=2`).
+3. **Unconditioned Free-Run First (Strict Single-Pass Fast-Prototype Budget):**
+   - Remember this is a **throwaway Stage 2a Consortium prototype**, NOT the final Model v2 production calibration.
+   - Aim to finish in **<= 10 Bash calls** and **<= 120 seconds of total local Python compute** (`OMP_NUM_THREADS=2`): benchmark 1 likelihood batch first, then execute **ONE** single fast MAP + Laplace or small `n_draws=100` pre-holdout fit + rolling-origin check (reserve full high-ESS posterior sampling for Model v2).
+   - **Do NOT run iterative multi-round refit/re-tuning loops** to chase marginal WAPE improvements here. If a structural residual or gate fails on your first clean prototype fit, **stop tuning and document the exact failure mechanism in `known_limitations`** so the cross-family Mechanism Autopsy can fix it cleanly in Model v2!
+   - Do NOT inspect every file in `data_collected/` separately — read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/physics_memo_critiqued.md`, write `model/prototype_engine.py`, run ONE clean fit + diagnostic plot script, verify all 3 deliverables exist, and exit immediately.
    - Run **100% unconditioned free-run posterior predictive trajectories** across the entire training window (NOT merely one-step-ahead filtered predictions!). If you use one-step filtering during estimation, explicitly report BOTH filtered and unconditioned free-run metrics via `v3.lib.calib.free_run_vs_filtered_audit(...)`.
    - Replay external trial/real-world benchmarks through your actual prototype engine and verify declared regime contrasts do not silently collapse.
 4. **Required Prototype Deliverables (Write ALL 3 Before Exiting):**

@@ -969,6 +969,7 @@ class V3Orchestrator:
         cfg_dir_override: Path | None = None,
         session_id: str = "builder_main",
         track_main_cap: bool = True,
+        effort: str | None = None,
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = (cwd or self.app_dir).resolve()
@@ -987,6 +988,8 @@ class V3Orchestrator:
                 kw["cwd"] = run_cwd
             if accepts_kwarg(self._builder_runner, "extra_env"):
                 kw["extra_env"] = stage_env
+            if effort is not None and accepts_kwarg(self._builder_runner, "effort"):
+                kw["effort"] = effort
             res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
             cli_cap = self._resolve_cli_budget(budget)
@@ -1002,6 +1005,7 @@ class V3Orchestrator:
                 max_budget_usd=cli_cap,
                 timeout_s=eff_timeout_s,
                 idle_timeout_s=self.cfg.idle_timeout_s,
+                effort=effort,
                 disallowed_tools=dis_tools,
                 extra_env=stage_env,
             )
@@ -1297,6 +1301,7 @@ class V3Orchestrator:
                 cfg_dir_override=self.state_dir / f"{self.cfg.builder}_consortium_A",
                 session_id="consortium_A",
                 track_main_cap=False,
+                effort="medium",
             )
             f_b = ex.submit(
                 self._call_peer_builder,
@@ -1342,6 +1347,7 @@ class V3Orchestrator:
                 cfg_dir_override=self.state_dir / f"{self.cfg.builder}_consortium_B_fallback",
                 session_id="consortium_B_fallback",
                 track_main_cap=False,
+                effort="medium",
             )
 
         # Deterministic Pre-Holdout Free-Run Bake-Off
@@ -1720,6 +1726,7 @@ class V3Orchestrator:
                 resume=True,
                 budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
                 session_id=s1_session,
+                effort="medium",
             )
             intake_hard, intake_warn, intake_met, seal_dry = _deterministic_intake()
 
@@ -2585,6 +2592,7 @@ class V3Orchestrator:
                     resume=True,
                     budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0),
                     session_id=s2_session,
+                    effort="medium",
                 )
                 vrep = self._run_verify(stage="full")
                 if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
@@ -2775,6 +2783,7 @@ class V3Orchestrator:
             resume=True,
             budget=self._builder_cap(32.0, context.budget_scale, min_headroom=3.0),
             session_id=calibration.session,
+            effort="medium",
         )
         post_hashes = {
             k: v for k, v in self._hash_locked_files().items() if k not in allowed_outputs
@@ -2901,6 +2910,7 @@ class V3Orchestrator:
                         resume=True,
                         budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0),
                         session_id=s2_session,
+                        effort="medium",
                     )
                     post_fix_hashes = self._hash_locked_files()
                     fix_mut = sorted(k for k in set(pre_hashes) | set(post_fix_hashes) if pre_hashes.get(k) != post_fix_hashes.get(k))
