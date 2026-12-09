@@ -296,9 +296,10 @@ def _run_codex_once(
     t0 = time.monotonic()
     auth_mode = "host_login" if use_host_login else ("api_key" if api_key else "existing_home")
     idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
+    tmo_str = f"tmo={timeout_s}s" if timeout_s is not None else "tmo=none"
     print(
         f"[v3] running codex ({model}, auth={auth_mode}, resume={resume}, ro={read_only}, "
-        f"ro_guard={use_ro_hash_guard}, imgs={len(valid_imgs)}, tmo={timeout_s}s{idle_str})...",
+        f"ro_guard={use_ro_hash_guard}, imgs={len(valid_imgs)}, {tmo_str}{idle_str})...",
         flush=True,
     )
     pkw: dict[str, Any] = {
@@ -413,13 +414,13 @@ def run_codex(
     resume: bool = False,
     read_only: bool = False,
     images: list[str] | None = None,
-    timeout_s: int = 3600,
+    timeout_s: int | None = None,
     idle_timeout_s: int | None = None,
     extra_env: dict[str, str] | None = None,
     popen_fn: Callable[..., tuple[int, list[str], bool]] = stream_popen,
 ) -> dict[str, Any]:
     """Run OpenAI Codex CLI (multimodal up to 6 PNGs) with automatic fallback when primary model is unavailable."""
-    stage_deadline = time.monotonic() + float(timeout_s)
+    stage_deadline = (time.monotonic() + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
     req_model = model
     fb = (fallback_model or "").strip() or None
     eff_env = dict(os.environ)
@@ -480,15 +481,16 @@ def run_codex(
     ):
         with _UNAVAILABLE_MODELS_LOCK:
             _UNAVAILABLE_MODELS.add(cache_key)
-        rem_s = int(round(stage_deadline - time.monotonic()))
-        if rem_s < 15:
+        rem_s: int | None = int(round(stage_deadline - time.monotonic())) if stage_deadline is not None else None
+        if rem_s is not None and rem_s < 15:
             res["requested_model"] = req_model
             res["fallback_triggered"] = False
             res["fallback_reason"] = "deadline_exhausted"
             return res
+        rem_str = f"rem={rem_s}s" if rem_s is not None else "rem=none"
         print(
             f"[v3] codex model '{req_model}' unavailable for current auth (rc={res['rc']}); "
-            f"falling back to '{fb}' (rem={rem_s}s)...",
+            f"falling back to '{fb}' ({rem_str})...",
             flush=True,
         )
         fb_log = log_path.with_name(f"{log_path.stem}_fallback{log_path.suffix}")

@@ -79,7 +79,7 @@ if _HARBOR_AVAILABLE:
         critic_fallback_model: str = DEFAULT_CODEX_FALLBACK_MODEL
         mode: str = "standard"
         consortium_boxloop: bool | None = None
-        consortium_timeout_s: int = 1200
+        consortium_timeout_s: int | None = None
         idle_timeout_s: int = 480
         exec_timeout_sec: int = 21600
         max_cal_repairs: int = 4
@@ -199,8 +199,8 @@ if _HARBOR_AVAILABLE:
                 extra_flags += " --consortium-boxloop"
             elif opts.consortium_boxloop is False:
                 extra_flags += " --no-consortium-boxloop"
-            if int(opts.consortium_timeout_s) != 1200:
-                extra_flags += f" --consortium-timeout {int(opts.consortium_timeout_s)}"
+            # Note: consortium_timeout_s is retained as a deprecated no-op option so legacy configs parse cleanly
+            # without imposing artificial per-stage wall-clock kills (only idle_timeout_s + outer run_deadline apply).
             # P2-2 Fix: Always pass --critic-fallback-model (even when empty "") so fallback can be explicitly disabled
             extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model or '')}"
             extra_flags += f" --idle-timeout {int(opts.idle_timeout_s)}"

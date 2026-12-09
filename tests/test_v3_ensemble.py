@@ -455,9 +455,9 @@ def test_v32_verifier_gates_and_timeout_guard() -> None:
 
         cfg = V3Config(app_dir=app, log_dir=logs, mode="deep", max_verify_repairs=1)
         V3Orchestrator(cfg, builder_runner=mock_builder, critic_runner=mock_critic, verify_runner=mock_verify).run("Timeout guard test")
-        assert seen_tmo["stage2a_cal_repair_1"] == 1500
-        assert seen_tmo["stage2a_cal_repair_2"] == 900
-        assert "IMPORTANT RUNTIME GUARD" in seen_prompts["stage2a_cal_repair_2"]
+        assert seen_tmo["stage2a_cal_repair_1"] is None
+        assert seen_tmo["stage2a_cal_repair_2"] is None
+        assert "IMPORTANT CONTINUATION HANDOFF" in seen_prompts["stage2a_cal_repair_2"]
 
 
 def test_rolling_origin_collapse_and_credibility_figure_discovery() -> None:
@@ -593,8 +593,8 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
             "work", model="claude-sonnet-4-6", cwd=tmp, cfg_dir=tmp / "cl_cfg", log_path=tmp / "cl.log",
             popen_fn=fake_claude_popen,
         )
-        assert seen_env.get("BASH_DEFAULT_TIMEOUT_MS") == "240000"
-        assert seen_env.get("BASH_MAX_TIMEOUT_MS") == "600000"
+        assert seen_env.get("BASH_DEFAULT_TIMEOUT_MS") == "600000"
+        assert seen_env.get("BASH_MAX_TIMEOUT_MS") == "1800000"
 
         # Rolling-fold split naming (rolling_fold1/rolling_fold2) + high training residual autocorr warning
         app = tmp / "app"

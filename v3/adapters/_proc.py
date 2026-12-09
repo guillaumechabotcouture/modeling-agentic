@@ -102,18 +102,18 @@ def stream_popen(
     env: dict[str, str],
     log_path: Path,
     stdin_text: str | None = None,
-    timeout_s: float = 3600,
+    timeout_s: float | None = None,
     idle_timeout_s: float | None = None,
 ) -> tuple[int, list[str], bool]:
     """Run a CLI subprocess streaming stdout+stderr non-blockingly to log_path.
 
     Supports both:
       - `idle_timeout_s`: true stall/freeze watchdog (kills only when zero output arrives for N seconds)
-      - `timeout_s`: hard wall-clock safety fuse
+      - `timeout_s`: optional hard wall-clock safety fuse (`None` = unlimited while streaming output)
     """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     now0 = time.monotonic()
-    deadline = now0 + float(timeout_s)
+    deadline = (now0 + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
     idle_limit = float(idle_timeout_s) if (idle_timeout_s is not None and float(idle_timeout_s) > 0) else None
     last_activity = now0
 
@@ -159,18 +159,23 @@ def stream_popen(
             eof = False
             while not eof:
                 now = time.monotonic()
-                rem_hard = deadline - now
-                rem_idle = (last_activity + idle_limit - now) if idle_limit is not None else rem_hard
-                if rem_hard <= 0:
+                rem_hard = (deadline - now) if deadline is not None else None
+                rem_idle = (last_activity + idle_limit - now) if idle_limit is not None else None
+                if rem_hard is not None and rem_hard <= 0:
                     timed_out = True
                     break
-                if idle_limit is not None and rem_idle <= 0:
+                if rem_idle is not None and rem_idle <= 0:
                     timed_out = True
                     idle_stalled = True
                     break
                 if seen_result_at is not None and (now - seen_result_at) > 15.0:
                     break
-                wait_s = min(0.25, rem_hard, rem_idle)
+                wait_candidates = [0.25]
+                if rem_hard is not None:
+                    wait_candidates.append(rem_hard)
+                if rem_idle is not None:
+                    wait_candidates.append(rem_idle)
+                wait_s = min(wait_candidates)
                 events = sel.select(timeout=max(0.01, wait_s))
                 for key, _mask in events:
                     if key.data == "in" and in_fd is not None and proc.stdin is not None:

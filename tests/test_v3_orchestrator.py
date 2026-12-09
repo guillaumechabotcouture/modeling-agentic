@@ -636,10 +636,9 @@ def test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fa
                 critic_runner=crit_fn,
                 verify_runner=clock_verify,
             ).run("Clock test")
-            assert "V3_STAGE_DEADLINE_EPOCH" in seen_envs["stage1_acquire_eda"]
+            assert "V3_STAGE_DEADLINE_EPOCH" not in seen_envs["stage1_acquire_eda"]
             assert seen_envs["stage1_acquire_eda"]["V3_STAGE_TAG"] == "stage1_acquire_eda"
-            assert "[STAGE CLOCK BUDGET:" in seen_hdrs["stage1_acquire_eda"]
-            assert "Cap this repair pass at <= 2 focused edit-then-run cycles" in seen_hdrs["stage2a_cal_repair_1"]
+            assert "[STAGE CLOCK BUDGET:" not in seen_hdrs["stage1_acquire_eda"]
             assert "CONTINUATION HANDOFF" in seen_hdrs["stage2a_cal_repair_2"]
     finally:
         codex_cli.reset_unavailable_models()

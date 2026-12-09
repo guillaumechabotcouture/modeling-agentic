@@ -130,7 +130,7 @@ def recheck_prompt(
         "Propose testable repairs for the most consequential findings using only available training evidence. "
         "Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings "
         "(each with claim, severity, affected_claims, decision_impact, root_cause, evidence, and repair). "
-        "Keep shell inspection focused (<= 10 targeted read-only commands) so you finish cleanly within timeout. "
+        "Keep shell inspection focused (<= 10 targeted read-only commands) rather than re-auditing unrelated files. "
         "Use the supplied IDs exactly.\n\n"
         + json.dumps(packet, indent=2)
     )

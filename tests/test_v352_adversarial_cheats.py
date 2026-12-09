@@ -1079,5 +1079,67 @@ def test_26_claim_review_issue_key_normalization_and_focused_recheck() -> None:
     assert "<= 10 targeted read-only commands" in prompt
 
 
+def test_27_no_per_stage_wall_clock_timeouts_idle_still_guards() -> None:
+    """Verify per-stage wall-clock timeouts are disabled (timeout_s=None) while idle_timeout_s + outer run_deadline still work."""
+    import os
+    import time
+    from v3.adapters._proc import detect_timeout_reason, stream_popen
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. stream_popen with timeout_s=None lets active streams finish cleanly while killing silent stalls via idle_timeout_s.
+        rc_ok, _, to_ok = stream_popen(
+            [sys.executable, "-c", "import time; [print('tick', i, flush=True) or time.sleep(0.12) for i in range(6)]"],
+            cwd=str(root),
+            env=dict(os.environ),
+            log_path=root / "active.log",
+            timeout_s=None,
+            idle_timeout_s=0.45,
+        )
+        assert rc_ok == 0 and to_ok is False
+
+        rc_idle, lines_idle, to_idle = stream_popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            cwd=str(root),
+            env=dict(os.environ),
+            log_path=root / "idle.log",
+            timeout_s=None,
+            idle_timeout_s=0.35,
+        )
+        assert rc_idle != 0 and to_idle is True
+        assert detect_timeout_reason(lines_idle, to_idle) == "idle_stall", lines_idle
+
+        # 2. Orchestrator with run_deadline_s=None passes timeout_s=None to every builder and critic stage.
+        seen_tmos: dict[str, int | None] = {}
+        app = root / "app"
+        (app / "output").mkdir(parents=True, exist_ok=True)
+        (app / "model").mkdir(parents=True, exist_ok=True)
+
+        def b_fn(**kw):
+            seen_tmos[kw["tag"]] = kw["timeout_s"]
+            if kw["tag"] == "stage5_publish_imrad":
+                (app / "output" / "publication_brief.md").write_text("# Brief\n" + ("word " * 900), encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.2, "final_text": "ok"}
+
+        def c_fn(**kw):
+            seen_tmos[kw["tag"]] = kw["timeout_s"]
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        V3Orchestrator(
+            V3Config(app_dir=app, log_dir=root / "logs", mode="deep", consortium_boxloop=False, run_deadline_s=None),
+            builder_runner=b_fn,
+            critic_runner=c_fn,
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        ).run("No per-stage timeout test")
+        assert seen_tmos and all(v is None for v in seen_tmos.values()), seen_tmos
+
+        # 3. With outer Harbor run_deadline_s set, _clamp_stage_timeout bounds strictly by outer remaining time.
+        orch_dl = V3Orchestrator(V3Config(app_dir=app, log_dir=root / "logs_dl", run_deadline_s=7200))
+        orch_dl._run_deadline_mono = time.monotonic() + 7200.0
+        clamped = orch_dl._clamp_stage_timeout(None)
+        assert clamped is not None and 7000 <= clamped <= 7100, clamped
+
+
+
 
 
