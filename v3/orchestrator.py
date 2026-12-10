@@ -1791,27 +1791,38 @@ class V3Orchestrator:
             ("visual_cal", "stage4a_critic_visual_cal", SPEC_VISUAL_CAL_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), all_imgs, "_vis"),
             ("policy_prose", "stage4a_critic_policy_prose", SPEC_POLICY_PROSE_PROMPT.format(instruction=instruction, verify_json=vjson), [], "_pol"),
         )
-        guard_snap_4a = self.state_dir / "critic_guard_snapshot"
-        self._save_snapshot(target_dir=guard_snap_4a)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            futs = {
-                skey: ex.submit(self._call_critic, stag, sprompt + claim_scope_prompt, images=simgs, home_suffix=ssuf)
-                for skey, stag, sprompt, simgs, ssuf in s4a_specs
+        rem_4a = self._remaining_run_s()
+        if rem_4a is not None and rem_4a <= 60:
+            spec_objs: dict[str, dict[str, Any]] = {
+                skey: {
+                    "verdict": "ERROR",
+                    "summary": f"Skipped Stage 4a specialist '{skey}' (run deadline reserve: {int(rem_4a)}s remaining).",
+                    "critical_issues": [],
+                }
+                for skey in ("math", "visual_cal", "policy_prose")
             }
-            s4a_res_map = {skey: fut.result() for skey, fut in futs.items()}
+        else:
+            guard_snap_4a = self.state_dir / "critic_guard_snapshot"
+            self._save_snapshot(target_dir=guard_snap_4a)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = {
+                    skey: ex.submit(self._call_critic, stag, sprompt + claim_scope_prompt, images=simgs, home_suffix=ssuf)
+                    for skey, stag, sprompt, simgs, ssuf in s4a_specs
+                }
+                s4a_res_map = {skey: fut.result() for skey, fut in futs.items()}
 
-        # P0-2 Fix: Roll back strictly from dedicated guard snapshot if any Stage 4a critic mutated workspace files
-        if self._handle_critic_mutations(
-            [(f"stage4a_critic_{k}", r) for k, r in s4a_res_map.items()],
-            stage_label="stage4a",
-            restore_from_snapshot=False,
-        ):
-            self._restore_snapshot(source_dir=guard_snap_4a, exact=True)
-            vrep = self._run_verify(stage="full")
+            # P0-2 Fix: Roll back strictly from dedicated guard snapshot if any Stage 4a critic mutated workspace files
+            if self._handle_critic_mutations(
+                [(f"stage4a_critic_{k}", r) for k, r in s4a_res_map.items()],
+                stage_label="stage4a",
+                restore_from_snapshot=False,
+            ):
+                self._restore_snapshot(source_dir=guard_snap_4a, exact=True)
+                vrep = self._run_verify(stage="full")
 
-        spec_objs: dict[str, dict[str, Any]] = {
-            skey: _parse_critic_verdict(s4a_res_map[skey], skey) for skey in ("math", "visual_cal", "policy_prose")
-        }
+            spec_objs = {
+                skey: _parse_critic_verdict(s4a_res_map[skey], skey) for skey in ("math", "visual_cal", "policy_prose")
+            }
         # P1-3 Fix: Retry any errored mandatory Stage 4a specialist critic once (if run deadline allows)
         rem_for_retry = self._remaining_run_s()
         if rem_for_retry is None or rem_for_retry > 360:

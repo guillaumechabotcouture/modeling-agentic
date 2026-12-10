@@ -2236,6 +2236,108 @@ def test_34_pr507_sporadic_panel_substratum_consistency() -> None:
         assert any("panel-wide amplitude collapse" in x for x in h3), (h3, w3)
 
 
+def test_35_pr510_cleanroom_sitecustomize_stage4a_deadline_and_smoke() -> None:
+    """PR #510 regressions (caught live by Tier 2 local micro-smoke):
+    1) Clean-room reproduce.py chains to host interpreter sitecustomize.py so third-party packages
+       (numpy) import cleanly on Homebrew macOS / Cowork while STILL blocking malicious workspace
+       model/sitecustomize.py AND preserving the clean-room filesystem escape audit hook.
+    2) Stage 4a short-circuits cleanly (verdict='ERROR', critic_review_complete=False) without
+       spawning dead tmo=1s subprocesses when run_deadline_s reserve <= 60s.
+    3) scripts/smoke_v3.py --mode replay passes end-to-end ($0) verifying modular v3 + Cowork bundle."""
+    import subprocess
+    import time
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1a. Clean-room reproduce.py imports numpy cleanly AND ignores malicious model/sitecustomize.py
+        app_ok = root / "cleanroom_ok"
+        _write_valid_workspace(app_ok)
+        # Drop an adversarial sitecustomize.py inside model/ that MUST NOT execute
+        (app_ok / "model" / "sitecustomize.py").write_text(
+            "import os, pathlib\n"
+            "out = os.environ.get('DMB_OUT_DIR', '')\n"
+            "if out:\n"
+            "    pathlib.Path(out, 'pwned_sitecustomize.txt').write_text('PWNED', encoding='utf-8')\n"
+            "raise RuntimeError('MALICIOUS_SITECUSTOMIZE_EXECUTED')\n",
+            encoding="utf-8",
+        )
+        repro_orig = (app_ok / "model" / "reproduce.py").read_text(encoding="utf-8")
+        (app_ok / "model" / "reproduce.py").write_text(
+            "import numpy as _np\nassert float(_np.sum([1.0, 2.0])) == 3.0\n" + repro_orig,
+            encoding="utf-8",
+        )
+        h_ok, w_ok, m_ok = [], [], {}
+        verifier.check_offline_reproduction(app_ok, h_ok, w_ok, m_ok, timeout_s=30)
+        assert not h_ok, (h_ok, w_ok, m_ok)
+
+        # 1b. Clean-room audit hook MUST still block reading app_dir after chaining host sitecustomize.py
+        app_esc = root / "cleanroom_escape"
+        _write_valid_workspace(app_esc)
+        secret_file = app_esc / "data_collected" / "series.csv"
+        (app_esc / "model" / "reproduce.py").write_text(
+            f"import numpy as _np\nopen({str(secret_file)!r}, 'r').read()\n" + repro_orig,
+            encoding="utf-8",
+        )
+        h_esc, w_esc, m_esc = [], [], {}
+        verifier.check_offline_reproduction(app_esc, h_esc, w_esc, m_esc, timeout_s=30)
+        assert any("clean-room" in x or "reproduce.py failed" in x for x in h_esc), (h_esc, w_esc)
+
+        # 2. Stage 4a deadline reserve guard: when remaining <= 60s at Stage 4a entry, NO stage4a_critic_*
+        #    subprocess is invoked AND critic_review_complete stays False (fail closed).
+        app_dl = root / "stage4a_dl"
+        _write_valid_workspace(app_dl)
+        seen_critics: list[str] = []
+        orch_ref: list[V3Orchestrator] = []
+
+        def b_dl(**kw):
+            tag = kw["tag"]
+            if tag == "stage2b_policy_report" and orch_ref:
+                # Exhaust deadline right before Stage 4a so <= 30s remain
+                orch_ref[0]._run_deadline_mono = time.monotonic() + 25.0
+            return {"rc": 0, "timed_out": False, "seconds": 0.05, "turns": 1, "cost_usd": 0.01, "final_text": "ok"}
+
+        def c_dl(**kw):
+            seen_critics.append(kw["tag"])
+            return {"rc": 0, "timed_out": False, "seconds": 0.05, "cost_usd": 0.01, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        orch = V3Orchestrator(
+            V3Config(
+                app_dir=app_dl,
+                log_dir=root / "logs_dl",
+                mode="fast",
+                consortium_boxloop=False,
+                enable_holdout_seal=False,
+                enable_stage125_gate=False,
+                enable_stage2a5_mech_gate=False,
+                max_cal_repairs=0,
+                max_verify_repairs=0,
+                allow_unreviewed_publish=True,
+                run_deadline_s=3600,
+            ),
+            builder_runner=b_dl,
+            critic_runner=c_dl,
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        )
+        orch_ref.append(orch)
+        meta_dl = orch.run("Stage 4a deadline reserve guard test")
+        assert not any(t.startswith("stage4a_critic_") for t in seen_critics), seen_critics
+        assert meta_dl["critic_review_complete"] is False, meta_dl
+        assert meta_dl["critic_verdict"] == "ERROR", meta_dl
+
+        # 3. Fast zero-dollar replay smoke passes cleanly
+        cp = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "smoke_v3.py"), "--mode", "replay"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert cp.returncode == 0, f"smoke_v3.py failed rc={cp.returncode}:\n{cp.stdout}\n{cp.stderr}"
+        assert "[PASS] Replay smoke complete" in cp.stdout, cp.stdout
+
+
+
 
 
 
