@@ -436,6 +436,49 @@ def _audit_holdout_streams(
 
 
 
+def _parse_strict_bool(val: Any) -> tuple[bool | None, bool]:
+    """Parse boolean strictly; return `(parsed_bool_or_none, is_malformed)`.
+
+    Accepts actual bools and explicit string literals ('true'/'false'/'yes'/'no'/'1'/'0');
+    flags other non-None types/strings so quoted 'false' cannot silently pass!
+    """
+    if val is None:
+        return None, False
+    if isinstance(val, bool):
+        return val, False
+    if isinstance(val, str):
+        sl = val.strip().lower()
+        if sl in ("true", "yes", "1"):
+            return True, False
+        if sl in ("false", "no", "0"):
+            return False, False
+        return None, True
+    return None, True
+
+
+def _parse_nonneg_int(val: Any, field: str, hard: list[str]) -> int | None:
+    """Strictly parse a finite nonnegative integer from JSON metadata (never crashes on 'Infinity' or truncates floats)."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        hard.append(f"invalid ensemble_stacking count '{field}': boolean {val!r} is not a valid count")
+        return None
+    if isinstance(val, int):
+        if val < 0:
+            hard.append(f"invalid ensemble_stacking count '{field}': negative value {val}")
+            return None
+        return val
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        hard.append(f"invalid ensemble_stacking count '{field}': non-numeric value {val!r}")
+        return None
+    if not math.isfinite(fv) or fv < 0.0 or fv != math.trunc(fv):
+        hard.append(f"invalid ensemble_stacking count '{field}': must be a finite nonnegative integer, got {val!r}")
+        return None
+    return int(fv)
+
+
 def _audit_posterior_convergence(
     cal_doc: dict[str, Any],
     hard: list[str],
@@ -443,6 +486,7 @@ def _audit_posterior_convergence(
     metrics: dict[str, Any],
     *,
     stage: str,
+    is_deep: bool = False,
 ) -> dict[str, float]:
     if cal_doc.get("degenerate") is True:
         hard.append("calibration.json reports degenerate=True (zero posterior mass)")
@@ -564,16 +608,35 @@ def _audit_posterior_convergence(
             if min_e < 200:
                 hard.append(f"low posterior ESS={min_e:.1f} (<200) at {min_p}; increase sampling budget or improve proposal")
             elif stage == "cal":
-                # v3.6 P0-2: Enforce declared deep-mode ESS floor deterministically BEFORE Stage 2a.5 critics!
+                # v3.6 P0-2: Host-owned deep-mode ESS floor (independent of builder-authored metadata!)
+                # Hard floor in deep mode = 500.0; higher declared target (e.g. 1000.0) reported explicitly.
                 samp_blk = cal_doc.get("sampler") if isinstance(cal_doc.get("sampler"), dict) else {}
                 decl_target = _to_float(samp_blk.get("deep_mode_ess_target"))
-                decl_met = samp_blk.get("deep_mode_ess_target_met")
-                deep_floor = min(500.0, decl_target) if (decl_target is not None and decl_target >= 500.0) else 500.0
-                if (decl_met is False or (decl_target is not None and decl_target >= 500.0)) and min_e < deep_floor:
+                decl_met, decl_met_bad = _parse_strict_bool(samp_blk.get("deep_mode_ess_target_met"))
+                if decl_met_bad:
                     hard.append(
-                        f"low deep-mode posterior ESS={min_e:.1f} (<{deep_floor:.0f} Stage-2a floor; declared target="
-                        f"{decl_target if decl_target is not None else 1000:.0f}) at {min_p}; increase sampling budget or tune proposal before Stage 2a.5"
+                        f"malformed sampler.deep_mode_ess_target_met={samp_blk.get('deep_mode_ess_target_met')!r}; expected boolean"
                     )
+                deep_active = bool(is_deep or decl_met is False or (decl_target is not None and decl_target >= 500.0))
+                if deep_active:
+                    hard_floor = 500.0
+                    target_val = float(decl_target) if (decl_target is not None and decl_target >= hard_floor) else 1000.0
+                    metrics["deep_ess_hard_floor"] = hard_floor
+                    metrics["deep_ess_target"] = target_val
+                    if min_e < hard_floor:
+                        metrics["deep_ess_status"] = "below_hard_floor"
+                        hard.append(
+                            f"low deep-mode posterior ESS={min_e:.1f} (<{hard_floor:.0f} Stage-2a hard floor; target="
+                            f"{target_val:.0f}) at {min_p}; increase sampling budget or tune proposal before Stage 2a.5"
+                        )
+                    elif min_e < target_val or decl_met is False:
+                        metrics["deep_ess_status"] = "above_floor_below_target"
+                        warn.append(
+                            f"deep-mode posterior ESS={min_e:.1f} cleared hard floor ({hard_floor:.0f}) but missed target "
+                            f"({target_val:.0f}) at {min_p}"
+                        )
+                    else:
+                        metrics["deep_ess_status"] = "target_met"
         elif minor_ess:
             fin_m = [(p, float(v)) for p, v in minor_ess if v is not None and math.isfinite(v)]
             if fin_m:
@@ -582,10 +645,23 @@ def _audit_posterior_convergence(
             if mv is not None and math.isfinite(mv) and mv < 200:
                 warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
 
-    # v3.6 P0-2: Respect explicit self-reported Stage-2a gate failure so unready calibrations repair before Stage 2a.5 critics.
+    # v3.6 P0-2 / P1-2: Strictly validate explicit Stage-2a status fields (rejecting string 'false' loopholes
+    # while tagging status-only readiness flags separately from global technical/convergence failures).
     if stage == "cal":
+        cal_status_s = str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower()
+        if cal_status_s in ("failed", "invalid", "blocked", "unconverged", "degenerate"):
+            hard.append(
+                f"calibration.json calibration_status explicitly reports '{cal_status_s}'; "
+                f"resolve Stage-2a calibration failure before Stage 2a.5"
+            )
         s2a_st = cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}
-        if s2a_st.get("ready_for_policy_runs") is False or s2a_st.get("acceptance_gates_cleared") is False:
+        rdy_v, rdy_bad = _parse_strict_bool(s2a_st.get("ready_for_policy_runs"))
+        acc_v, acc_bad = _parse_strict_bool(s2a_st.get("acceptance_gates_cleared"))
+        if rdy_bad or acc_bad:
+            hard.append(
+                "calibration.json stage2a_status has malformed non-boolean ready_for_policy_runs/acceptance_gates_cleared"
+            )
+        elif rdy_v is False or acc_v is False:
             hard.append(
                 "calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False; "
                 "resolve remaining Stage-2a convergence/fit gates before cross-family Stage 2a.5 review"
@@ -851,7 +927,91 @@ def _audit_ensemble_stacking(
     *,
     stage: str = "full",
 ) -> None:
-    # Deep-Mode rolling-origin fold ESS, fold R-hat & stacking-collapse audit!
+    # 1. Always audit rolling-origin per-fold R-hat even when ensemble_stacking is absent,
+    # while honoring explicitly excluded/degenerate fold markers so excluded folds are governed
+    # by the usable-fold-fraction check rather than double-penalized.
+    ro_blk = cal_doc.get("rolling_origin") if isinstance(cal_doc.get("rolling_origin"), dict) else {}
+    excl_folds_raw = ro_blk.get("excluded_folds")
+    excl_fold_idxs: set[int] = set()
+    excl_fold_names: set[str] = set()
+    if isinstance(excl_folds_raw, list):
+        for ef in excl_folds_raw:
+            if isinstance(ef, int) and not isinstance(ef, bool):
+                excl_fold_idxs.add(ef)
+            elif ef is not None:
+                excl_fold_names.add(str(ef).strip().lower())
+
+    fold_rhat_map = ro_blk.get("fold_rhat_max") if isinstance(ro_blk.get("fold_rhat_max"), dict) else {}
+    max_fold_rhat: float | None = None
+    max_fold_rhat_hyp: str | None = None
+    nonfinite_fold_rhat: list[str] = []
+
+    def _record_fold_rhat(lbl: str, raw_val: Any) -> None:
+        nonlocal max_fold_rhat, max_fold_rhat_hyp
+        if raw_val is None:
+            return
+        if isinstance(raw_val, dict):
+            if raw_val.get("excluded") is True or raw_val.get("degenerate") is True or str(raw_val.get("status") or "").lower() in ("excluded", "degenerate"):
+                return
+            raw_val = raw_val.get("rhat_max") if "rhat_max" in raw_val else raw_val.get("rhat")
+            if raw_val is None:
+                return
+        fnum = _to_float(raw_val)
+        if fnum is None or not math.isfinite(fnum):
+            nonfinite_fold_rhat.append(lbl)
+            return
+        if max_fold_rhat is None or fnum > max_fold_rhat:
+            max_fold_rhat = fnum
+            max_fold_rhat_hyp = lbl
+
+    for fk, fvals in fold_rhat_map.items():
+        if str(fk).strip().lower() in excl_fold_names:
+            continue
+        if isinstance(fvals, list):
+            for idx, fv in enumerate(fvals):
+                if idx in excl_fold_idxs or str(idx) in excl_fold_names:
+                    continue
+                _record_fold_rhat(f"{fk}[{idx}]", fv)
+        elif isinstance(fvals, dict):
+            for subk, fv in fvals.items():
+                if str(subk).strip().lower() in excl_fold_names:
+                    continue
+                _record_fold_rhat(f"{fk}.{subk}", fv)
+        else:
+            _record_fold_rhat(str(fk), fvals)
+
+    # Also scan structured per-fold list records under rolling_origin.folds if present
+    ro_folds_list = ro_blk.get("folds") if isinstance(ro_blk.get("folds"), list) else []
+    for idx, fitem in enumerate(ro_folds_list):
+        if not isinstance(fitem, dict):
+            continue
+        if (
+            idx in excl_fold_idxs
+            or fitem.get("excluded") is True
+            or fitem.get("degenerate") is True
+            or str(fitem.get("status") or "").strip().lower() in ("excluded", "degenerate")
+        ):
+            continue
+        fname = str(fitem.get("fold") or fitem.get("origin") or f"fold_{idx}")
+        if fname.strip().lower() in excl_fold_names:
+            continue
+        for rk in ("rhat_max", "max_rhat", "rhat", "psrf_max"):
+            if rk in fitem and fitem[rk] is not None:
+                _record_fold_rhat(fname, fitem[rk])
+
+    if nonfinite_fold_rhat and stage == "cal":
+        hard.append(
+            f"non-converged rolling-origin fold posterior: non-finite fold R-hat at {', '.join(nonfinite_fold_rhat[:3])}"
+        )
+    if max_fold_rhat is not None:
+        metrics["max_rolling_fold_rhat"] = round(max_fold_rhat, 4)
+        if stage == "cal" and max_fold_rhat > 1.15:
+            hard.append(
+                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.15) on "
+                f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
+            )
+
+    # 2. Deep-Mode rolling-origin fold ESS, usable-fold count & stacking-collapse audit!
     est = cal_doc.get("ensemble_stacking")
     if isinstance(est, dict):
         w_map = est.get("weights") if isinstance(est.get("weights"), dict) else {}
@@ -859,8 +1019,24 @@ def _audit_ensemble_stacking(
         host_eff_n = round(1.0 / max(sum(v * v for v in w_vals), 1e-12), 3) if w_vals else _to_float(est.get("effective_n_models"))
         eff_n = host_eff_n
         min_f_ess = _to_float(est.get("min_fold_ess_observed"))
-        n_excl_rows = int(_to_float(est.get("n_degenerate_rows_excluded")) or 0)
-        n_tot_rows = int(_to_float(est.get("n_rows_total")) or 0)
+        n_excl_raw = _parse_nonneg_int(est.get("n_degenerate_rows_excluded"), "n_degenerate_rows_excluded", hard)
+        n_tot_raw = _parse_nonneg_int(est.get("n_rows_total"), "n_rows_total", hard)
+        n_used_raw = _parse_nonneg_int(est.get("n_rows_used"), "n_rows_used", hard)
+        n_excl_rows = n_excl_raw or 0
+        n_tot_rows = n_tot_raw or 0
+        if n_tot_raw is not None and n_excl_raw is not None and n_excl_raw > n_tot_raw:
+            hard.append(
+                f"invalid ensemble_stacking count 'n_degenerate_rows_excluded'={n_excl_raw} exceeds n_rows_total={n_tot_raw}"
+            )
+        if n_tot_raw is not None and n_used_raw is not None and n_used_raw > n_tot_raw:
+            hard.append(
+                f"invalid ensemble_stacking count 'n_rows_used'={n_used_raw} exceeds n_rows_total={n_tot_raw}"
+            )
+        # Derive effective usable rows when n_rows_total is known
+        n_used_eff: int | None = n_used_raw
+        if n_used_eff is None and n_tot_raw is not None:
+            n_used_eff = max(0, n_tot_raw - n_excl_rows)
+
         if min_f_ess is None and n_excl_rows == 0:
             fold_ess_vals: list[float] = []
 
@@ -884,34 +1060,29 @@ def _audit_ensemble_stacking(
             if fold_ess_vals:
                 min_f_ess = min(fold_ess_vals)
 
-        # v3.6 P0-2: Audit rolling-origin per-fold R-hat across hypotheses when reported in rolling_origin.fold_rhat_max.
-        ro_blk = cal_doc.get("rolling_origin") if isinstance(cal_doc.get("rolling_origin"), dict) else {}
-        fold_rhat_map = ro_blk.get("fold_rhat_max") if isinstance(ro_blk.get("fold_rhat_max"), dict) else {}
-        max_fold_rhat: float | None = None
-        max_fold_rhat_hyp: str | None = None
-        for fk, fvals in fold_rhat_map.items():
-            vals_list = fvals if isinstance(fvals, list) else [fvals]
-            for fv in vals_list:
-                fnum = _to_float(fv)
-                if fnum is not None and math.isfinite(fnum):
-                    if max_fold_rhat is None or fnum > max_fold_rhat:
-                        max_fold_rhat = fnum
-                        max_fold_rhat_hyp = str(fk)
-
         metrics["ensemble_stacking_audit"] = {
             "n_models": len(w_map),
             "n_nonzero_weights": sum(1 for v in w_vals if v > 1e-6),
             "effective_n_models": eff_n,
             "min_fold_ess": round(min_f_ess, 2) if min_f_ess is not None else None,
             "max_fold_rhat": round(max_fold_rhat, 4) if max_fold_rhat is not None else None,
+            "n_rows_total": n_tot_raw,
+            "n_rows_used": n_used_eff,
             "n_degenerate_rows_excluded": n_excl_rows,
             "stacking_reliability": est.get("stacking_reliability"),
         }
-        if stage == "cal" and max_fold_rhat is not None and max_fold_rhat > 1.15:
-            hard.append(
-                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.15) on "
-                f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
-            )
+        # Independent of weights (catches all-degenerate fallback to uniform 0.5/0.5 weights too!):
+        if len(w_map) >= 2 and n_tot_raw is not None and n_tot_raw > 0:
+            if n_used_eff == 0:
+                hard.append(
+                    f"no usable rolling-origin folds for ensemble_stacking: 0/{n_tot_raw} rows survived "
+                    f"(excluded={n_excl_rows}/{n_tot_raw}); fix fold posteriors before claiming stacked weights"
+                )
+            elif stage == "cal" and n_tot_raw >= 2 and n_used_eff is not None and (n_used_eff / n_tot_raw) < 0.50:
+                hard.append(
+                    f"degenerate rolling-origin stacking: only {n_used_eff}/{n_tot_raw} usable rows "
+                    f"(<50%; excluded={n_excl_rows}/{n_tot_raw}); fix fold proposals before Stage 2a.5"
+                )
         if len(w_map) >= 2:
             heavy_degenerate_drop = bool(n_excl_rows > 0 and n_tot_rows > 0 and (n_excl_rows / n_tot_rows) >= (1.0 / 3.0))
             if (
@@ -950,6 +1121,7 @@ def check_calibration_and_holdout(
     *,
     sealed_preholdout: bool = False,
     stage: str = "full",
+    is_deep: bool = False,
 ) -> None:
     fit_p = app_dir / "output" / "calibration_fit.csv"
     cal_p = app_dir / "output" / "calibration.json"
@@ -1034,7 +1206,7 @@ def check_calibration_and_holdout(
     _audit_holdout_streams(ho_primary, hard, warn, metrics)
 
     if isinstance(cal_doc, dict):
-        w_map_norm = _audit_posterior_convergence(cal_doc, hard, warn, metrics, stage=stage)
+        w_map_norm = _audit_posterior_convergence(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
         _audit_step_halving(cal_doc, app_dir, w_map_norm, hard, warn, metrics)
         _audit_identifiability_and_saturation(
             cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics,

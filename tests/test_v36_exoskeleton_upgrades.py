@@ -4,7 +4,9 @@ Zero domain literals — uses synthetic generic fixtures throughout.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +21,7 @@ from v3.consortium import score_consortium_prototypes
 from v3.holdout_seal import HoldoutSealManager, select_calibration_freeze_files
 from v3.lib.acquire import EvidenceStore, strip_holdout_csv_text
 from v3.orchestrator import V3Config, V3Orchestrator
+from v3.snapshots import evaluate_repair_progress
 
 
 def _write_prototype(work: Path, rows: list[str], diag: dict[str, Any]) -> None:
@@ -205,9 +208,11 @@ def test_p12_and_p21_blocked_diagnostic_allows_missing_model_spec_and_consolidat
             (app / "model").mkdir(parents=True, exist_ok=True)
             (app / "output").mkdir(parents=True, exist_ok=True)
             if tag == "stage1_acquire_eda":
-                (app / "data_collected" / "raw.csv").write_text("year,val\n2015,10\n2018,20\n", encoding="utf-8")
+                raw_bytes = b"year,val\n2015,10\n2018,20\n"
+                (app / "data_collected" / "raw.csv").write_bytes(raw_bytes)
+                raw_sha = hashlib.sha256(raw_bytes).hexdigest()
                 (app / "data_collected" / "manifest.json").write_text(
-                    json.dumps({"files": [{"filename": "raw.csv", "source_url": "https://example.org/raw.csv", "sha256": "a" * 64}]}),
+                    json.dumps({"files": [{"filename": "raw.csv", "source_url": "https://example.org/raw.csv", "sha256": raw_sha}]}),
                     encoding="utf-8",
                 )
                 (app / "decision_contract.yaml").write_text(
@@ -288,7 +293,9 @@ def test_p12_and_p21_blocked_diagnostic_allows_missing_model_spec_and_consolidat
         assert meta["stage5_blocked_diagnostic_mutated_files"] == []
         da = meta["blocked_diagnostic_audit"]
         assert da["model_spec_present"] is True
+        assert da["model_spec_valid"] is True
         assert da["claim_provenance_present"] is True
+        assert da["claim_provenance_verified"] is True, da
         assert da["reproduce_py_thin_wrapper"] is True
 
 
@@ -312,6 +319,278 @@ def test_p21_evidence_store_preprint_holdout_strip() -> None:
         assert "2019-06-01" in (Path(td) / "data_collected" / "surv.csv").read_text(encoding="utf-8")
 
 
+def test_adversarial_consortium_loopholes_and_origin_persistence() -> None:
+    """Codex P0-2 / P1-1 / P2-3: Header-only CSV rejected, nested audit parsed, origin-fixed persistence, near-zero baseline enforced."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. Header-only CSVs cannot win -> INSUFFICIENT_EVIDENCE (NOT both_failed_free_run!)
+        wa, wb = root / "empty_A", root / "empty_B"
+        _write_prototype(wa, [], {"charter": "A"})
+        _write_prototype(wb, [], {"charter": "B"})
+        bo_empty = score_consortium_prototypes(wa, wb)
+        assert bo_empty["A"]["eligible_winner"] is False and bo_empty["A"]["evidence_available"] is False
+        assert bo_empty["bakeoff_recommendation"]["recommended_charter"] == "INSUFFICIENT_EVIDENCE"
+        assert bo_empty["bakeoff_recommendation"]["both_unavailable"] is True
+        assert bo_empty["bakeoff_recommendation"]["both_failed_free_run"] is False
+
+        # 2. Nested v3.lib.calib.free_run_vs_filtered_audit schema with 0.40 vs 0.10 MUST disqualify noise-sponge!
+        rows_ok = [
+            "2010,all,cases,train,100,98,80,120",
+            "2011,all,cases,train,110,105,85,130",
+            "2012,all,cases,rolling_fold1,120,115,90,145",
+        ]
+        _write_prototype(wa, rows_ok, {"charter": "A", "free_run": {"wape": 0.40}, "filtered": {"wape": 0.10}})
+        _write_prototype(wb, rows_ok, {"charter": "B", "free_run": {"wape": 0.12}})
+        bo_nest = score_consortium_prototypes(wa, wb)
+        assert bo_nest["A"]["noise_sponge_collapse"] is True and bo_nest["A"]["eligible_winner"] is False
+        assert bo_nest["bakeoff_recommendation"]["recommended_charter"] == "B"
+
+        # 3. Origin-fixed multi-step persistence (no within-fold leakage!):
+        # Train ends at 2010=100. Multi-step fold1 predicts 2011=150 (mod=120), 2012=200 (mod=110) ->
+        # Origin-fixed persistence predicts 100 for BOTH steps -> pers error = |150-100|+|200-100| = 150 / 350 = 0.4286.
+        # Leaked lag-1 persistence would predict 150 for 2012 -> error = 100 / 350 = 0.2857!
+        # Model predicts 120, 110 -> error = 30+90 = 120 / 350 = 0.3429 (beats origin-fixed 0.4286, would lose to leaked 0.2857!).
+        rows_ms = [
+            "2009,all,cases,train,90,92,70,110",
+            "2010,all,cases,train,100,101,80,120",
+            "2011,all,cases,rolling_fold1,150,120,90,170",
+            "2012,all,cases,rolling_fold1,200,110,80,220",
+        ]
+        _write_prototype(wa, rows_ms, {"charter": "A"})
+        # Near-zero persistence baseline (constant series 100->100, pers_wape=0.0) vs model error 0.30 MUST fail!
+        rows_zero_pers = [
+            "2009,all,cases,train,100,100,90,110",
+            "2010,all,cases,train,100,100,90,110",
+            "2011,all,cases,rolling_fold1,100,70,50,120",
+        ]
+        _write_prototype(wb, rows_zero_pers, {"charter": "B"})
+        bo_ms = score_consortium_prototypes(wa, wb)
+        assert bo_ms["A"]["pre_holdout_metrics"]["rolling_beats_persistence"] is True, bo_ms["A"]
+        assert bo_ms["A"]["eligible_winner"] is True
+        assert bo_ms["B"]["pre_holdout_metrics"]["rolling_beats_persistence"] is False, bo_ms["B"]
+        assert bo_ms["B"]["eligible_winner"] is False
+
+
+def test_adversarial_stage2a_deep_ess_stacking_and_scoped_status() -> None:
+    """Codex P0-3 / P0-4 / P1-2 / P2-2: Host is_deep ESS floor, 0/6 usable fold hard fail, Infinity safe, scoped status."""
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        (app / "output").mkdir(parents=True)
+        (app / "output" / "fig1_data_and_fit.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        rows = [
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high",
+            "2014,all,cases,train,100,98,80,120",
+            "2015,all,cases,train,110,108,85,130",
+            "2016,all,cases,train,120,118,95,145",
+            "2017,all,cases,rolling_origin,130,125,100,155",
+            "2018,all,cases,rolling_origin,140,136,110,165",
+        ]
+        (app / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # 1. Host is_deep=True MUST fail ESS=330 even when builder omits deep_mode_ess_target metadata!
+        #    AND all-degenerate 0/6 usable rows with uniform 0.5/0.5 weights MUST hard-fail!
+        #    AND quoted "false" on stage2a_status MUST be caught!
+        cal_doc = {
+            "sampler": {"method": "adaptive_is", "ess": 330.0, "rhat_max": 1.02},
+            "stage2a_status": {"acceptance_gates_cleared": "false"},
+            "ensemble_stacking": {
+                "weights": {"h1": 0.5, "h2": 0.5},
+                "n_rows_total": 6,
+                "n_rows_used": 0,
+                "n_degenerate_rows_excluded": 6,
+            },
+            "identifiability": {"n_free_params": 2, "n_train_obs": 10},
+        }
+        (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+        hard, warn, metrics = [], [], {}
+        verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal", is_deep=True)
+        joined = " | ".join(hard)
+        assert "low deep-mode posterior ESS=330.0" in joined, hard
+        assert "0/6 rows survived" in joined, hard
+        assert "ready_for_policy_runs=False" in joined, hard
+
+        # 2. Malformed n_rows_total="Infinity" MUST NOT crash (structured hard failure instead of OverflowError!)
+        cal_doc["sampler"]["ess"] = 700.0
+        cal_doc["sampler"]["deep_mode_ess_target"] = 1000
+        cal_doc["stage2a_status"] = {"acceptance_gates_cleared": True}
+        cal_doc["ensemble_stacking"] = {"weights": {"h1": 0.5, "h2": 0.5}, "n_rows_total": "Infinity", "n_degenerate_rows_excluded": 1.5}
+        (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+        hard_inf, warn_inf, met_inf = [], [], {}
+        verifier.check_calibration_and_holdout(app, hard_inf, warn_inf, met_inf, sealed_preholdout=True, stage="cal", is_deep=True)
+        assert any("invalid ensemble_stacking count 'n_rows_total'" in h for h in hard_inf), hard_inf
+        assert any("invalid ensemble_stacking count 'n_degenerate_rows_excluded'" in h for h in hard_inf), hard_inf
+        assert met_inf.get("deep_ess_status") == "above_floor_below_target"
+        assert any("missed target (1000)" in w for w in warn_inf), warn_inf
+
+        # 3. Fold R-hat checked even WITHOUT ensemble_stacking, while honoring excluded_folds!
+        cal_doc.pop("ensemble_stacking")
+        cal_doc["rolling_origin"] = {"fold_rhat_max": {"h1": [1.02, 1.85]}, "excluded_folds": [1]}
+        (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+        hard_ex, warn_ex = [], []
+        verifier.check_calibration_and_holdout(app, hard_ex, warn_ex, {}, sealed_preholdout=True, stage="cal", is_deep=True)
+        assert hard_ex == [], hard_ex  # fold 1 was legitimately excluded
+
+        cal_doc["rolling_origin"]["excluded_folds"] = []
+        (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+        hard_rh = []
+        verifier.check_calibration_and_holdout(app, hard_rh, [], {}, sealed_preholdout=True, stage="cal", is_deep=True)
+        assert any("max fold R-hat=1.850" in h for h in hard_rh), hard_rh
+
+        # 4. Codex P1-2: Single scoped PIVOTAL_TARGET_MISS + STAGE2A_STATUS_NOT_READY still admits independent passing claim!
+        admitted, reason = V3Orchestrator._policy_gate_decision(
+            {
+                "ok": False,
+                "hard_failures": [
+                    "pivotal target 't1' missed observed anchor",
+                    "calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False",
+                ],
+                "metrics": {"pivotal_target_results": [{"target_id": "t1", "claims": ["c1"], "passed": False, "identifiable_from_data": True}]},
+            },
+            {"all_claims_pivotal_blocked": False, "all_policy_claims_pivotal_blocked": False, "pivotal_blocked_claims": ["c1"]},
+            {"c1": "Claim 1", "c2": "Independent Claim 2"},
+        )
+        assert admitted is True and reason == "scoped_partial_claims", (admitted, reason)
+
+
+def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
+    """Codex P0-1 / P2-1: Config YAML frozen, new driver add/delete tracked, calibration smuggling via policy.py caught."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app, state = root / "app", root / "state"
+        (app / "data_collected").mkdir(parents=True)
+        (app / "model").mkdir(parents=True)
+        (app / "output").mkdir(parents=True)
+        (app / "data_collected" / "series.csv").write_text("year,value\n2016,10\n2017,12\n2018,20\n", encoding="utf-8")
+        (app / "decision_contract.yaml").write_text(
+            "holdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: '*.csv'\n      column: year\n      op: '>='\n      value: 2018\n",
+            encoding="utf-8",
+        )
+        (app / "model" / "engine.py").write_text("def step(x): return x\n", encoding="utf-8")
+        (app / "model" / "settings.yaml").write_text("beta: 1.2\n", encoding="utf-8")
+        (app / "output" / "calibration.json").write_text(json.dumps({"fitted_params": {"beta": 1.2}}), encoding="utf-8")
+        (app / "output" / "calibration_fit.csv").write_text("period,split,observed,modeled\n2016,train,10,10.1\n2017,train,12,11.9\n", encoding="utf-8")
+
+        cal_f, drv_f = select_calibration_freeze_files(app / "model")
+        assert "settings.yaml" in cal_f and "engine.py" in cal_f and drv_f == {}
+
+        mgr = HoldoutSealManager(app, state)
+        assert mgr.seal_from_contract()["seal_status"] == "sealed"
+        assert mgr.unlock_for_holdout()["holdout_looks"] == 1
+
+        # Adding a brand-new policy.py (and appending holdout rows to calibration_fit.csv + holdout summary to calibration.json)
+        # keeps holdout_looks==1 while incrementing post_unlock_driver_edits -> 1!
+        (app / "model" / "policy.py").write_text("# pure policy script\n", encoding="utf-8")
+        (app / "output" / "calibration.json").write_text(
+            json.dumps({"fitted_params": {"beta": 1.2}, "holdout": {"wape": 0.12}}), encoding="utf-8"
+        )
+        (app / "output" / "calibration_fit.csv").write_text(
+            "period,split,observed,modeled\n2016,train,10,10.1\n2017,train,12,11.9\n2018,holdout,20,19.0\n", encoding="utf-8"
+        )
+        l1 = mgr.record_post_unlock_evaluation(label="add_policy")
+        assert l1["holdout_looks"] == 1 and l1["post_unlock_driver_edits"] == 1, l1
+
+        # Deleting policy.py increments post_unlock_driver_edits -> 2 while keeping holdout_looks==1
+        (app / "model" / "policy.py").unlink()
+        l2 = mgr.record_post_unlock_evaluation(label="del_policy")
+        assert l2["holdout_looks"] == 1 and l2["post_unlock_driver_edits"] == 2, l2
+
+        # Smuggling calibration refit via policy.py (mutating fitted_params in output/calibration.json) MUST bump holdout_looks -> 2!
+        (app / "model" / "policy.py").write_text("# smuggled refit\n", encoding="utf-8")
+        (app / "output" / "calibration.json").write_text(
+            json.dumps({"fitted_params": {"beta": 2.9}, "holdout": {"wape": 0.02}}), encoding="utf-8"
+        )
+        l3 = mgr.record_post_unlock_evaluation(label="smuggled_refit")
+        assert l3["holdout_looks"] == 2, l3
+
+        # Adding a new core file model/refit_helper.py MUST bump holdout_looks -> 3!
+        (app / "model" / "refit_helper.py").write_text("def refit(): pass\n", encoding="utf-8")
+        l4 = mgr.record_post_unlock_evaluation(label="new_core_file")
+        assert l4["holdout_looks"] == 3, l4
+
+
+def test_adversarial_preprint_csv_strip_quarters_metadata_and_env() -> None:
+    """Codex P1-4: Quarter labels stripped, unparseable observation dates omitted (fail-closed), publication_year kept, env cutoff honored."""
+    raw_csv = (
+        "obs_period,publication_year,year_of_birth,cases\n"
+        "2017-Q4,2025,2020,50\n"
+        "2022-Q1,2023,2019,80\n"
+        "TBD_DATE,2021,2015,90\n"
+    )
+    filtered, n_drop, cols = strip_holdout_csv_text(raw_csv, 2018)
+    assert cols == ["obs_period"], cols
+    assert n_drop == 2  # 2022-Q1 stripped + TBD_DATE fail-closed omitted
+    assert "2017-Q4" in filtered and "2022-Q1" not in filtered and "TBD_DATE" not in filtered
+
+    prev_env = os.environ.get("V3_HOLDOUT_CUTOFF_YEAR")
+    try:
+        os.environ["V3_HOLDOUT_CUTOFF_YEAR"] = "2018"
+        with tempfile.TemporaryDirectory() as td:
+            st = EvidenceStore(Path(td) / "data_collected")
+            assert st.holdout_cutoff_year == 2018
+    finally:
+        if prev_env is None:
+            os.environ.pop("V3_HOLDOUT_CUTOFF_YEAR", None)
+        else:
+            os.environ["V3_HOLDOUT_CUTOFF_YEAR"] = prev_env
+
+
+def test_g1_wape_breakthrough_and_bg_interrupted_auto_resume() -> None:
+    """G1 structural breakthrough retains -38% WAPE drop; rc=143 stale-calibration triggers foreground resume."""
+    # Bug A: G1 structural breakthrough (-38% WAPE, clears FIT_ROLLING_WAPE, no new technical/convergence failures) -> KEEP!
+    act_keep, rsn_keep = evaluate_repair_progress(
+        {"ok": False, "n_hard": 4, "primary_wape": 0.9498},
+        {"ok": False, "n_hard": 5, "primary_wape": 0.5888},
+        prev_hard_codes=["FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS"],
+        curr_hard_codes=["FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS"],
+        allow_structural_wape_tradeoff=True,
+    )
+    assert act_keep == "continue_improved" and "structural_wape_breakthrough" in rsn_keep, (act_keep, rsn_keep)
+
+    # Adding a convergence regression MUST STILL roll back even with -38% WAPE!
+    act_rb, _ = evaluate_repair_progress(
+        {"ok": False, "n_hard": 4, "primary_wape": 0.9498},
+        {"ok": False, "n_hard": 5, "primary_wape": 0.5888},
+        prev_hard_codes=["FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS"],
+        curr_hard_codes=["CONV_RHAT", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS"],
+        allow_structural_wape_tradeoff=True,
+    )
+    assert act_rb == "rollback_stop", act_rb
+
+    # Bug B: rc=143 after model/ edit with unchanged output/calibration.json triggers 1 foreground resumption turn!
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app, logs, state = root / "app", root / "logs", root / "state"
+        (app / "model").mkdir(parents=True)
+        (app / "output").mkdir(parents=True)
+        (app / "model" / "calibrate.py").write_text("v = 1\n", encoding="utf-8")
+        (app / "output" / "calibration.json").write_text('{"v": 1}', encoding="utf-8")
+        seen_tags: list[str] = []
+
+        def fake_builder(*, tag: str, **_: Any) -> dict[str, Any]:
+            seen_tags.append(tag)
+            (app / "output" / "calibration.json").write_text('{"v": 2}', encoding="utf-8")
+            return {"rc": 0, "turns": 5, "cost_usd": 1.0, "final_text": "done"}
+
+        orch = V3Orchestrator(
+            V3Config(app_dir=app, log_dir=logs, state_dir=state, builder="claude", critic="codex"),
+            builder_runner=fake_builder,
+        )
+        pre_m, pre_c = orch._snapshot_cal_inputs()
+        # Simulate builder editing model/ then dying with rc=143 before updating calibration.json
+        (app / "model" / "calibrate.py").write_text("v = 2\n", encoding="utf-8")
+        res = orch._resume_if_background_interrupted(
+            "stage2a5_pivotal_backtrack",
+            {"rc": 143, "turns": 69, "timed_out": False, "final_text": "still running in the background"},
+            pre_m,
+            pre_c,
+            session_id="s_bt",
+            budget=20.0,
+        )
+        assert seen_tags == ["stage2a5_pivotal_backtrack_fg_resume"], seen_tags
+        assert res["rc"] == 0
+        assert json.loads((app / "output" / "calibration.json").read_text(encoding="utf-8"))["v"] == 2
+
+
 if __name__ == "__main__":
     for fn in (
         test_p01_consortium_disqualifies_shock_noise_sponge_and_persistence_loser,
@@ -319,8 +598,13 @@ if __name__ == "__main__":
         test_p11_holdout_looks_stays_one_across_driver_edits_but_increments_on_calibration_edits,
         test_p12_and_p21_blocked_diagnostic_allows_missing_model_spec_and_consolidates_2a5,
         test_p21_evidence_store_preprint_holdout_strip,
+        test_adversarial_consortium_loopholes_and_origin_persistence,
+        test_adversarial_stage2a_deep_ess_stacking_and_scoped_status,
+        test_adversarial_holdout_seal_smuggling_and_driver_add_delete,
+        test_adversarial_preprint_csv_strip_quarters_metadata_and_env,
+        test_g1_wape_breakthrough_and_bg_interrupted_auto_resume,
     ):
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 5 v3.6 upgrade self-tests passed.")
+    print("ALL 10 v3.6 upgrade & adversarial self-tests passed.")
 

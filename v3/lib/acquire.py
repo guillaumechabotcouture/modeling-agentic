@@ -292,20 +292,55 @@ def extract_pdf_text_and_tables(pdf_path: str | Path, max_pages: int = 50) -> di
 _TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
 
 
+_NON_OBSERVATION_TEMPORAL_TOKENS = (
+    "birth",
+    "dob",
+    "publication",
+    "published",
+    "pub_year",
+    "report_year",
+    "access",
+    "fetched",
+    "updated",
+    "created",
+    "retrieved",
+    "download",
+    "modified",
+)
+_QUARTER_OR_YM_RE = re.compile(r"^\s*((?:19|20)\d{2})(?:[-/_\s]?[Qq]([1-4])|[-/](0?[1-9]|1[0-2]))\s*$")
+
+
+def _match_temporal_cutoff(cell: Any, op: str, cutoff_year: int) -> tuple[bool, bool]:
+    """Return `(matched_holdout, parsed_ok)` for a temporal observation cell against `op cutoff_year`."""
+    from v3.holdout_seal import _match_rule  # lazy import to keep v3.lib standalone
+
+    s = str(cell or "").strip()
+    if not s:
+        return False, True
+    matched, parse_failed = _match_rule(s, op, int(cutoff_year))
+    if not parse_failed:
+        return matched, True
+    mq = _QUARTER_OR_YM_RE.match(s)
+    if mq:
+        yr = int(mq.group(1))
+        matched_q, _ = _match_rule(str(yr), op, int(cutoff_year))
+        return matched_q, True
+    return False, False
+
+
 def strip_holdout_csv_text(
     raw_text: str,
     cutoff_year: int,
     *,
     op: str = ">=",
 ) -> tuple[str, int, list[str]]:
-    """Strip rows whose temporal column matches `op cutoff_year` before previewing CSVs in Stage 1.
+    """Strip rows whose temporal observation column matches `op cutoff_year` before previewing CSVs in Stage 1.
 
-    Uses the exact chronological date/year rule engine from `v3.holdout_seal._match_rule` so
-    pre-print Stage-1 EDA previews enforce the same boundary as the post-Stage-1 physical holdout seal.
+    Excludes non-observation metadata columns (e.g., `year_of_birth`, `publication_year`, `updated_date`)
+    so valid training rows are never dropped, supports quarter/year-month labels (`2022-Q1`, `2022-03`),
+    and fails closed by omitting any row whose observation temporal cell is non-empty yet unparseable.
     Returns `(filtered_csv_text, n_rows_stripped, matched_temporal_columns)`.
     """
-    from v3.holdout_seal import _match_rule  # lazy import to keep v3.lib standalone
-
     rows_all = list(csv.reader(raw_text.splitlines()))
     if not rows_all:
         return raw_text, 0, []
@@ -313,7 +348,9 @@ def strip_holdout_csv_text(
     body = rows_all[1:]
     yr_idxs = [
         i for i, c in enumerate(header)
-        if c and "birth" not in c.lower() and _TEMPORAL_COL_RE.search(c.strip())
+        if c
+        and not any(tok in c.lower() for tok in _NON_OBSERVATION_TEMPORAL_TOKENS)
+        and _TEMPORAL_COL_RE.search(c.strip())
     ]
     if not yr_idxs:
         return raw_text, 0, []
@@ -323,8 +360,8 @@ def strip_holdout_csv_text(
         excluded = False
         for idx in yr_idxs:
             if idx < len(row):
-                matched, _ = _match_rule(row[idx], op, int(cutoff_year))
-                if matched:
+                matched, parsed_ok = _match_temporal_cutoff(row[idx], op, int(cutoff_year))
+                if matched or not parsed_ok:
                     excluded = True
                     break
         if excluded:
@@ -361,6 +398,10 @@ class EvidenceStore:
         )
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
+        if holdout_cutoff_year is None:
+            env_co = os.environ.get("V3_HOLDOUT_CUTOFF_YEAR", "").strip()
+            if env_co.isdigit():
+                holdout_cutoff_year = int(env_co)
         self.holdout_cutoff_year = int(holdout_cutoff_year) if holdout_cutoff_year is not None else None
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
         self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())

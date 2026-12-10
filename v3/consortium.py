@@ -47,12 +47,18 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
         entry["diagnostic_png"] = str(png_p)
 
     fit_p = out_d / "prototype_fit.csv"
+    train_wape_exact: float | None = None
+    rolling_wape_exact: float | None = None
+    pers_wape_exact: float | None = None
+    matched_roll_wape_exact: float | None = None
     if fit_p.is_file():
         entry["fit_csv_present"] = True
         train_pairs: list[tuple[float, float]] = []
         roll_pairs: list[tuple[float, float]] = []
         series_train: dict[tuple[str, str], list[tuple[float, float]]] = {}
-        series_roll: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        # Group rolling predictions by (split/fold, metric, stratum) so multi-step folds NEVER leak
+        # future validation observations into subsequent steps of the same fold!
+        fold_series_roll: dict[tuple[str, str, str], list[tuple[float, float, float]]] = {}
         in_ci = 0
         tot_ci = 0
         skipped_holdout = 0
@@ -75,7 +81,7 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                     if "roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"):
                         roll_pairs.append((obs, mod))
                         if per is not None:
-                            series_roll.setdefault(skey, []).append((per, obs))
+                            fold_series_roll.setdefault((sp, skey[0], skey[1]), []).append((per, obs, mod))
                     else:
                         train_pairs.append((obs, mod))
                         if per is not None:
@@ -92,11 +98,14 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
             "n_rolling_rows": len(roll_pairs),
             "skipped_holdout_rows": skipped_holdout,
         }
+        train_wape_exact: float | None = None
         if train_pairs:
             ov = [o for o, _ in train_pairs]
             mv = [m for _, m in train_pairs]
             s_obs = sum(abs(o) for o in ov)
-            pm["train_wape"] = round(sum(abs(m - o) for o, m in train_pairs) / s_obs, 4) if s_obs > 0 else None
+            if s_obs > 0:
+                train_wape_exact = sum(abs(m - o) for o, m in train_pairs) / s_obs
+            pm["train_wape"] = round(train_wape_exact, 4) if train_wape_exact is not None else None
             mean_o = statistics.mean(ov)
             ss_tot = sum((o - mean_o) ** 2 for o in ov)
             ss_res = sum((o - m) ** 2 for o, m in train_pairs)
@@ -111,48 +120,127 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                 pm["mod_amplitude_ratio"] = round(max(pos_m) / max(min(pos_m), 1e-9), 2)
             if tot_ci > 0:
                 pm["train_ci_cov"] = round(in_ci / tot_ci, 3)
+
+        rolling_wape_exact: float | None = None
+        pers_wape_exact: float | None = None
+        matched_roll_wape_exact: float | None = None
         if roll_pairs:
             s_ro = sum(abs(o) for o, _ in roll_pairs)
-            pm["rolling_wape"] = round(sum(abs(m - o) for o, m in roll_pairs) / s_ro, 4) if s_ro > 0 else None
-            # Compute deterministic lag-1 naive persistence WAPE over the rolling/training temporal grid.
-            pers_num = pers_den = 0.0
-            for skey, rpts in series_roll.items():
-                combined: dict[float, float] = {}
-                for tp, to in series_train.get(skey, []):
-                    combined[tp] = to
-                for rp, ro in rpts:
-                    combined[rp] = ro
-                ordered_p = sorted(combined)
-                prev_map = {ordered_p[i]: combined[ordered_p[i - 1]] for i in range(1, len(ordered_p))}
-                for rp, ro in rpts:
-                    if rp in prev_map:
-                        pers_num += abs(ro - prev_map[rp])
-                        pers_den += abs(ro)
-            if pers_den > 1e-12:
-                pm["naive_persistence_wape"] = round(pers_num / pers_den, 4)
+            if s_ro > 0:
+                rolling_wape_exact = sum(abs(m - o) for o, m in roll_pairs) / s_ro
+            pm["rolling_wape"] = round(rolling_wape_exact, 4) if rolling_wape_exact is not None else None
+            # Origin-fixed persistence per (fold, metric, stratum): carry forward ONLY the latest
+            # observation strictly preceding that fold's first forecast period (never leaking earlier
+            # validation steps within the same multi-step fold!), and score model vs persistence on
+            # the exact identical subset of rows using unrounded losses.
+            pers_num = pers_den = mod_matched_num = 0.0
+            n_pers_rows = 0
+            # Build per-series observation map from training rows (and cross-fold strictly earlier rows if train lacks history).
+            all_series_obs: dict[tuple[str, str], dict[float, float]] = {}
+            for skey, tpts in series_train.items():
+                m_obs = all_series_obs.setdefault(skey, {})
+                for tp, to in tpts:
+                    m_obs[tp] = to
+            for (_sp, met, strat), rpts in fold_series_roll.items():
+                skey = (met, strat)
+                train_obs_map = dict(series_train.get(skey, []))
+                # Fold origin is strictly before the earliest forecast period in this fold.
+                fold_start = min(p for p, _, _ in rpts)
+                pre_origin_pts = [(p, o) for p, o in train_obs_map.items() if p < fold_start]
+                if not pre_origin_pts:
+                    # Fallback for distinct-fold 1-step layouts with no overlapping train periods:
+                    # use observations strictly earlier than fold_start from OTHER folds of the same series.
+                    other_pts = [
+                        (op, oo)
+                        for (osp, omet, ostrat), orpts in fold_series_roll.items()
+                        if (omet, ostrat) == skey and osp != _sp
+                        for op, oo, _ in orpts
+                        if op < fold_start
+                    ]
+                    pre_origin_pts = other_pts
+                if not pre_origin_pts:
+                    continue
+                origin_val = max(pre_origin_pts, key=lambda x: x[0])[1]
+                for _rp, ro, rm in rpts:
+                    pers_num += abs(ro - origin_val)
+                    mod_matched_num += abs(rm - ro)
+                    pers_den += abs(ro)
+                    n_pers_rows += 1
+            if pers_den > 1e-12 and n_pers_rows > 0:
+                pers_wape_exact = pers_num / pers_den
+                matched_roll_wape_exact = mod_matched_num / pers_den
+                pm["naive_persistence_wape"] = round(pers_wape_exact, 4)
+                pm["rolling_wape_matched_persistence_rows"] = round(matched_roll_wape_exact, 4)
+                pm["n_persistence_matched_rows"] = n_pers_rows
         entry["pre_holdout_metrics"] = pm
 
     # v3.6 P0-1: Deterministic free-run noise-sponge & persistence gate (catches outcome-conditioned shock resets early!).
     pm = entry.get("pre_holdout_metrics") or {}
     rep = entry.get("reported_diagnostics") if isinstance(entry.get("reported_diagnostics"), dict) else {}
-    rep_free_wape = _to_float_safe(rep.get("free_run_train_wape") or rep.get("unconditioned_free_run_wape"))
-    rep_cond_wape = _to_float_safe(rep.get("conditioned_train_wape") or rep.get("filtered_train_wape"))
+
+    def _nested_wape(doc: dict[str, Any], subkey: str) -> float | None:
+        sub = doc.get(subkey)
+        return _to_float_safe(sub.get("wape")) if isinstance(sub, dict) else None
+
+    # Read BOTH flat prototype_diagnostics.json keys AND nested v3.lib.calib.free_run_vs_filtered_audit() schema!
+    rep_free_wape = (
+        _to_float_safe(rep.get("free_run_train_wape"))
+        if _to_float_safe(rep.get("free_run_train_wape")) is not None
+        else (
+            _to_float_safe(rep.get("unconditioned_free_run_wape"))
+            if _to_float_safe(rep.get("unconditioned_free_run_wape")) is not None
+            else _nested_wape(rep, "free_run")
+        )
+    )
+    rep_cond_wape = (
+        _to_float_safe(rep.get("conditioned_train_wape"))
+        if _to_float_safe(rep.get("conditioned_train_wape")) is not None
+        else (
+            _to_float_safe(rep.get("filtered_train_wape"))
+            if _to_float_safe(rep.get("filtered_train_wape")) is not None
+            else _nested_wape(rep, "filtered")
+        )
+    )
     rep_pers_wape = _to_float_safe(rep.get("naive_persistence_wape") or rep.get("rolling_naive_persistence_wape"))
-    train_wape = _to_float_safe(pm.get("train_wape"))
-    rolling_wape = _to_float_safe(pm.get("rolling_wape"))
+    train_wape = train_wape_exact if entry["fit_csv_present"] else None
+    if train_wape is None:
+        train_wape = _to_float_safe(pm.get("train_wape"))
+    rolling_wape = rolling_wape_exact if entry["fit_csv_present"] else None
+    if rolling_wape is None:
+        rolling_wape = _to_float_safe(pm.get("rolling_wape"))
     if rolling_wape is None:
         rolling_wape = _to_float_safe(rep.get("rolling_origin_wape") or rep.get("rolling_wape"))
-    pers_wape = _to_float_safe(pm.get("naive_persistence_wape")) or rep_pers_wape
+    pers_wape = pers_wape_exact if (entry["fit_csv_present"] and pers_wape_exact is not None) else rep_pers_wape
     if rep_free_wape is not None:
         pm["reported_free_run_wape"] = round(rep_free_wape, 4)
     if pers_wape is not None and "naive_persistence_wape" not in pm:
         pm["naive_persistence_wape"] = round(pers_wape, 4)
 
+    n_paired_total = int(pm.get("n_train_rows") or 0) + int(pm.get("n_rolling_rows") or 0)
+    evidence_available = bool(
+        entry["fit_csv_present"]
+        and n_paired_total >= 2
+        and (train_wape is not None or rolling_wape is not None)
+    )
+    entry["evidence_available"] = evidence_available
+
     disq_reasons: list[str] = []
+    if not evidence_available:
+        disq_reasons.append("no_usable_paired_predictions_in_prototype_fit_csv")
+
     noise_sponge = False
+    if rep.get("damping_masked") is True:
+        noise_sponge = True
+        disq_reasons.append("free_run_vs_filtered_audit flagged damping_masked=True (filtering masks free-run collapse)")
     if rep_free_wape is not None and (rep_cond_wape is not None or train_wape is not None):
         cond_ref = rep_cond_wape if rep_cond_wape is not None else train_wape
-        if cond_ref is not None and cond_ref < 0.50 and rep_free_wape > max(1.5 * max(cond_ref, 0.05), 0.70):
+        if (
+            cond_ref is not None
+            and cond_ref < 0.50
+            and rep_free_wape > 1.5 * max(cond_ref, 0.05)
+            and (rep_free_wape - cond_ref) >= 0.15
+            and rep_free_wape > 0.25
+        ):
             noise_sponge = True
             pm["free_run_vs_conditioned_ratio"] = round(rep_free_wape / max(cond_ref, 1e-6), 2)
             disq_reasons.append(
@@ -165,16 +253,21 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
             f"rolling_wape={rolling_wape:.3f} exceeds 2.0x train_wape={train_wape:.3f} and >0.75 (in-sample shock overfitting / free-run collapse)"
         )
     beats_pers: bool | None = None
-    if rolling_wape is not None and pers_wape is not None and pers_wape > 0.05:
-        beats_pers = rolling_wape <= pers_wape
+    # Compare model vs origin-fixed persistence on identical matched rows (unrounded) when available,
+    # including near-zero persistence baselines (no >0.05 escape hatch!).
+    roll_cmp = matched_roll_wape_exact if (entry["fit_csv_present"] and matched_roll_wape_exact is not None and pers_wape_exact is not None) else rolling_wape
+    if roll_cmp is not None and pers_wape is not None:
+        # Allow tiny floating tolerance (1e-9) on exact ties; if persistence is ~0, require model <= max(pers, 0.05).
+        pers_limit = max(pers_wape, 0.05) if pers_wape <= 0.05 else pers_wape
+        beats_pers = roll_cmp <= (pers_limit + 1e-9)
         pm["rolling_beats_persistence"] = beats_pers
         if not beats_pers:
             disq_reasons.append(
-                f"rolling_wape={rolling_wape:.3f} fails to beat naive_persistence_wape={pers_wape:.3f}"
+                f"rolling_wape={roll_cmp:.3f} fails to beat naive_persistence_wape={pers_wape:.3f}"
             )
     entry["noise_sponge_collapse"] = noise_sponge
     entry["disqualification_reasons"] = disq_reasons
-    entry["eligible_winner"] = bool(entry["fit_csv_present"] and not disq_reasons)
+    entry["eligible_winner"] = bool(evidence_available and not disq_reasons)
     entry["pre_holdout_metrics"] = pm
     return entry
 
@@ -197,6 +290,8 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
     imgs = [p for p in (sa.get("diagnostic_png"), sb.get("diagnostic_png")) if p]
     elig_a = bool(sa.get("eligible_winner"))
     elig_b = bool(sb.get("eligible_winner"))
+    avail_a = bool(sa.get("evidence_available"))
+    avail_b = bool(sb.get("evidence_available"))
     if elig_a and elig_b:
         rec_ch = "A" if _prototype_rank_key(sa) <= _prototype_rank_key(sb) else "B"
         reason = f"Both charters passed pre-holdout free-run & persistence checks; Charter {rec_ch} leads on rolling/free-run WAPE."
@@ -209,11 +304,18 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
         rec_ch = "B"
         reason = f"Charter B passed free-run & persistence checks while Charter A was disqualified ({'; '.join(sa.get('disqualification_reasons') or ['missing fit'])})."
         both_failed = False
+    elif not avail_a and not avail_b:
+        rec_ch = "INSUFFICIENT_EVIDENCE"
+        reason = (
+            "Neither prototype produced usable paired pre-holdout predictions — inspect prototype logs/code "
+            "and synthesize Model v2 directly from the locked decision contract and audited physics memo."
+        )
+        both_failed = False
     else:
         rec_ch = "NEITHER_REPLACE_SKELETON"
         reason = (
-            "BOTH prototypes failed pre-holdout free-run / persistence checks — discard shock-reset or "
-            "overfit prototype skeletons and synthesize a clean unconditioned mechanistic engine in Model v2."
+            "Available prototype(s) failed pre-holdout free-run / persistence checks — discard shock-reset or "
+            "overfit prototype skeletons and synthesize a clean unconditioned mechanistic engine consistent with the locked contract."
         )
         both_failed = True
     return {
@@ -223,6 +325,7 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
         "bakeoff_recommendation": {
             "recommended_charter": rec_ch,
             "both_failed_free_run": both_failed,
+            "both_unavailable": bool(not avail_a and not avail_b),
             "reason": reason,
         },
     }

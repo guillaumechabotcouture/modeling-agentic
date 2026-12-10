@@ -97,31 +97,30 @@ _NON_CALIBRATION_FREEZE_PREFIXES = (
 )
 _NON_CALIBRATION_FREEZE_SUFFIXES = (
     ".md",
-    ".json",
     ".png",
     ".pdf",
-    ".csv",
     ".txt",
-    ".yaml",
-    ".yml",
 )
 
 
 def _is_calibration_freeze_file(rel: str) -> bool:
-    """Return True for core calibration/engine code under `model/` that must stay frozen post-unlock.
+    """Return True for core calibration/engine code & config/param files under `model/` frozen post-unlock.
 
-    Non-calibration presentation, policy, reproduction-driver, acquisition, and markdown/JSON
-    summary files are excluded so Stage 2b/4a/4b edits to `reproduce.py` or `figures.py` do not
-    falsely inflate `holdout_looks` from 1 -> 4 while actual calibration/engine edits still increment it.
+    Only pure downstream driver/plotting/reproduction Python modules and static doc/figure files are
+    excluded from the static filename freeze; ALL `.yaml`/`.yml`/`.json`/`.csv`/`.npz`/`.npy`/`.pkl`
+    parameter or configuration files under `model/` remain frozen. In addition, fitted calibration state
+    under `output/` is hashed separately via `calibration_state_digest()` so smuggling calibration
+    logic into an excluded driver file like `policy.py` or `reproduce.py` still increments `holdout_looks`.
     """
     low = rel.replace("\\", "/").strip().lower()
     name = Path(low).name
-    if name in _NON_CALIBRATION_FREEZE_EXACT:
-        return False
-    if any(low.startswith(p) or name.startswith(p) for p in _NON_CALIBRATION_FREEZE_PREFIXES):
-        return False
     if any(low.endswith(s) for s in _NON_CALIBRATION_FREEZE_SUFFIXES):
         return False
+    if low.endswith(".py"):
+        if name in _NON_CALIBRATION_FREEZE_EXACT:
+            return False
+        if any(low.startswith(p) or name.startswith(p) for p in _NON_CALIBRATION_FREEZE_PREFIXES):
+            return False
     return True
 
 
@@ -137,6 +136,70 @@ def select_calibration_freeze_files(model_dir: Path) -> tuple[dict[str, str], di
         return all_files, {}
     drv_files = {k: v for k, v in all_files.items() if k not in cal_files}
     return cal_files, drv_files
+
+
+def _hash_path_map(path_map: dict[str, str]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(path_map):
+        h.update(f"{rel}:{path_map[rel]}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def calibration_state_digest(app_dir: Path) -> str:
+    """Hash fitted pre-holdout calibration state under `output/` (parameters, posteriors, non-holdout fit rows).
+
+    Excludes only holdout-only summary blocks and holdout rows so the legitimate first post-unlock
+    holdout evaluation preserves the digest, while ANY post-unlock refit or parameter mutation — even
+    if smuggled inside `policy.py` or `reproduce.py` — changes the digest and increments `holdout_looks`.
+    """
+    out_dir = app_dir / "output"
+    h = hashlib.sha256()
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return h.hexdigest()
+
+    # 1. Non-holdout calibration.json fields (fitted parameters, hypotheses, sampler, rolling_origin, stacking)
+    cal_p = out_dir / "calibration.json"
+    if cal_p.is_file() and not cal_p.is_symlink():
+        try:
+            doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                pre_doc = {
+                    k: v for k, v in doc.items()
+                    if not any(tok in str(k).lower() for tok in ("holdout", "post_unlock", "sealed_eval", "oos_final"))
+                }
+                h.update(("calibration.json:" + json.dumps(pre_doc, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8"))
+            else:
+                h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
+        except Exception:
+            h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
+
+    # 2. Pre-holdout rows of calibration_fit.csv (train / rolling_origin — never holdout/validation/oos/test)
+    fit_p = out_dir / "calibration_fit.csv"
+    if fit_p.is_file() and not fit_p.is_symlink():
+        try:
+            with fit_p.open(encoding="utf-8", errors="replace") as fh:
+                reader = csv.DictReader(fh)
+                kept_rows: list[str] = []
+                for row in reader:
+                    sp = (row.get("split") or "").strip().lower()
+                    if sp in ("holdout", "test", "oos", "validation", "val") or any(
+                        t in sp for t in ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val")
+                    ):
+                        continue
+                    kept_rows.append(json.dumps({k: row.get(k) for k in sorted(row)}, sort_keys=True))
+                h.update(("calibration_fit_preholdout:" + "\n".join(kept_rows) + "\n").encode("utf-8"))
+        except Exception:
+            h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
+
+    # 3. Saved posterior/parameter binary or tabular files under output/
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        nl = p.name.lower()
+        if any(tok in nl for tok in ("posterior", "params", "draws", "trace", "samples", "fit_state")):
+            rel = p.relative_to(out_dir).as_posix()
+            h.update(f"state:{rel}:{_sha256_file(p)}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def hash_selected_files(root: Path, rel_paths: list[str]) -> str:
@@ -812,8 +875,34 @@ class HoldoutSealManager:
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
 
+    def _current_freeze_and_driver_digests(
+        self, led: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Compute authoritative `(frozen_calibration_digest, downstream_driver_digest)` over `model/` + fitted state.
+
+        - `frozen_calibration_digest` combines: (a) every originally frozen path under `model/` (detecting edits/deletes/renames),
+          (b) any newly added non-driver core file under `model/`, AND (c) `calibration_state_digest(app_dir)` (detecting
+          post-unlock parameter/posterior/pre-holdout fit tampering even if smuggled inside `policy.py` or `reproduce.py`!).
+        - `downstream_driver_digest` hashes the FULL current non-calibration driver map under `model/` (catching additions,
+          edits, and deletions of downstream drivers).
+        """
+        model_dir = self.app_dir / "model"
+        frozen_orig = dict(led.get("pre_holdout_freeze_files") or {})
+        cur_cal_map, cur_drv_map = select_calibration_freeze_files(model_dir)
+        # Keep every originally frozen key (marking missing if renamed/deleted) plus any newly added core calibration files.
+        effective_frozen_keys = sorted(set(frozen_orig.keys()) | set(cur_cal_map.keys()))
+        code_dig = hash_selected_files(model_dir, effective_frozen_keys) if effective_frozen_keys else tree_digest(model_dir)
+        # Only mix calibration_state_digest when a baseline state digest was recorded at unlock (backward-compatible with legacy ledgers).
+        if led.get("pre_holdout_cal_state_digest") is not None:
+            state_dig = calibration_state_digest(self.app_dir)
+            frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest()
+        else:
+            frozen_dig = code_dig
+        driver_dig = _hash_path_map(cur_drv_map)
+        return frozen_dig, driver_dig
+
     def unlock_for_holdout(self) -> dict[str, Any]:
-        """Freeze Stage-2a pre-holdout `model/` files and atomically restore raw `sealed_vault/` into `data_collected/`.
+        """Freeze Stage-2a pre-holdout `model/` files + fitted state and atomically restore raw `sealed_vault/` into `data_collected/`.
 
         Idempotent and irreversible once unlocked. Only increments `holdout_looks` on genuinely sealed runs!
         """
@@ -825,10 +914,11 @@ class HoldoutSealManager:
             frozen_map, driver_map = select_calibration_freeze_files(model_dir)
             led["pre_holdout_freeze_files"] = frozen_map
             led["pre_holdout_excluded_driver_files"] = driver_map
-            led["pre_holdout_freeze_digest"] = hash_selected_files(model_dir, list(frozen_map.keys())) if frozen_map else tree_digest(model_dir)
-            if driver_map:
-                led["seen_post_unlock_driver_digests"] = [hash_selected_files(model_dir, list(driver_map.keys()))]
-                led["post_unlock_driver_edits"] = 0
+            led["pre_holdout_cal_state_digest"] = calibration_state_digest(self.app_dir)
+            f_dig, d_dig = self._current_freeze_and_driver_digests(led)
+            led["pre_holdout_freeze_digest"] = f_dig
+            led["seen_post_unlock_driver_digests"] = [d_dig]
+            led["post_unlock_driver_edits"] = 0
 
         if self.vault_dir.is_dir():
             _atomic_swap_dir(self.vault_dir, self.app_dir / "data_collected")
@@ -840,8 +930,7 @@ class HoldoutSealManager:
         if led.get("seal_status") in ("sealed", "partially_sealed"):
             led["seal_status"] = "unlocked"
         if was_sealed:
-            frozen_keys = list((led.get("pre_holdout_freeze_files") or {}).keys())
-            cur_dig = hash_selected_files(model_dir, frozen_keys) if frozen_keys else tree_digest(model_dir)
+            cur_dig, _ = self._current_freeze_and_driver_digests(led)
             seen = list(led.get("seen_post_unlock_frozen_digests") or [])
             if cur_dig not in seen:
                 seen.append(cur_dig)
@@ -858,19 +947,18 @@ class HoldoutSealManager:
         return led
 
     def record_post_unlock_evaluation(self, *, label: str = "verify") -> dict[str, Any]:
-        """Track distinct post-unlock edits to frozen pre-holdout calibration files & ALWAYS re-export audit JSON.
+        """Track distinct post-unlock edits to frozen calibration files/state & ALWAYS re-export audit JSON.
 
-        Hashing strictly the frozen Stage-2a file set avoids falsely inflating `holdout_looks` from
-        1 -> 2 merely because Stage 2b adds new policy/reproduce files or `holdout_evaluations_log.json`.
-        Unconditionally re-exporting `output/holdout_seal_audit.json` prevents falsified audit summaries.
+        Hashing strictly the frozen Stage-2a core files + fitted pre-holdout calibration state prevents
+        falsely inflating `holdout_looks` from 1 -> 4 when Stage 2b/4a/4b edits `reproduce.py`, `policy.py`,
+        or `figures.py`, while STILL incrementing `holdout_looks` if calibration logic, config files,
+        new core modules, or fitted calibration parameters/pre-holdout fits change post-unlock!
         """
         led = self.load_ledger()
         if not led.get("configured") or led.get("currently_sealed"):
             return led
         if led.get("seal_status") == "unlocked":
-            model_dir = self.app_dir / "model"
-            frozen_keys = list((led.get("pre_holdout_freeze_files") or {}).keys())
-            cur_dig = hash_selected_files(model_dir, frozen_keys) if frozen_keys else tree_digest(model_dir)
+            cur_dig, drv_dig = self._current_freeze_and_driver_digests(led)
             seen = list(led.get("seen_post_unlock_frozen_digests") or [])
             if cur_dig not in seen:
                 seen.append(cur_dig)
@@ -884,16 +972,16 @@ class HoldoutSealManager:
                     "frozen_digest": cur_dig[:16],
                 })
                 self._save_ledger(led)
-            # Transparently track non-calibration driver/figure edits separately without inflating holdout_looks.
-            drv_keys = list((led.get("pre_holdout_excluded_driver_files") or {}).keys())
-            if drv_keys:
-                drv_dig = hash_selected_files(model_dir, drv_keys)
-                seen_drv = list(led.get("seen_post_unlock_driver_digests") or [])
+            # Track ALL downstream driver additions, edits, and deletions independently of holdout_looks.
+            seen_drv = list(led.get("seen_post_unlock_driver_digests") or [])
+            last_drv = str(led.get("last_post_unlock_driver_digest") or (seen_drv[-1] if seen_drv else ""))
+            if drv_dig != last_drv:
                 if drv_dig not in seen_drv:
                     seen_drv.append(drv_dig)
                     led["seen_post_unlock_driver_digests"] = seen_drv
-                    led["post_unlock_driver_edits"] = max(0, len(seen_drv) - 1)
-                    self._save_ledger(led)
+                led["last_post_unlock_driver_digest"] = drv_dig
+                led["post_unlock_driver_edits"] = max(int(led.get("post_unlock_driver_edits", 0)) + 1, max(0, len(seen_drv) - 1))
+                self._save_ledger(led)
         # Always re-export authoritative audit JSON before verification so agent edits cannot spoof it!
         self.export_audit_json(led)
         return led
