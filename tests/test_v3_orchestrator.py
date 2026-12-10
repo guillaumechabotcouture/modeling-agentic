@@ -1101,6 +1101,75 @@ def test_stage125_data_sufficiency_dry_run_seal_and_topup() -> None:
         assert topup_prompts and "DATA-01" in topup_prompts[0]
 
 
+def test_cli_preflight_check_and_dotenv_loading() -> None:
+    """PR #511 regressions: .env auto-loading preserves exported vars and --check doctor reports ready/missing states."""
+    import os
+    from v3 import cli as v3_cli
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env_p = root / "colleague.env"
+        env_p.write_text(
+            "# comment\n"
+            "V3_TEST_COLL_A=from_file\n"
+            "export V3_TEST_COLL_B='quoted_val'\n"
+            "V3_TEST_COLL_EXISTING=should_not_override\n",
+            encoding="utf-8",
+        )
+        old_vals = {k: os.environ.get(k) for k in ("V3_TEST_COLL_A", "V3_TEST_COLL_B", "V3_TEST_COLL_EXISTING")}
+        try:
+            os.environ.pop("V3_TEST_COLL_A", None)
+            os.environ.pop("V3_TEST_COLL_B", None)
+            os.environ["V3_TEST_COLL_EXISTING"] = "from_shell"
+            loaded = v3_cli.load_dotenv_files([env_p])
+            assert str(env_p.resolve()) in loaded
+            assert os.environ.get("V3_TEST_COLL_A") == "from_file"
+            assert os.environ.get("V3_TEST_COLL_B") == "quoted_val"
+            assert os.environ.get("V3_TEST_COLL_EXISTING") == "from_shell"
+        finally:
+            for k, v in old_vals.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Healthy preflight check with host ~/.codex/auth.json + ANTHROPIC_API_KEY + preview model note
+        fake_home = root / "home"
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "auth.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+        ok_ready, lines_ok = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-fable-5-2",
+            critic="codex",
+            critic_model="gpt-rosalind-astra",
+            critic_fallback_model="gpt-6.2-sol-healthcare",
+            env={"ANTHROPIC_API_KEY": "sk-ant-test"},
+            home=fake_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", f"{b} 1.0.0"),
+        )
+        joined_ok = "\n".join(lines_ok)
+        assert ok_ready is True, joined_ok
+        assert "[READY]" in joined_ok and "[NOTE] Preview/org model ID(s)" in joined_ok, joined_ok
+
+        # Failing preflight check when codex binary and auth are absent
+        empty_home = root / "empty_home"
+        empty_home.mkdir()
+        ok_bad, lines_bad = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={},
+            home=empty_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "1.0") if b == "claude" else (None, ""),
+        )
+        joined_bad = "\n".join(lines_bad)
+        assert ok_bad is False, joined_bad
+        assert "[FAIL] CLI `codex` not found" in joined_bad and "[NOT READY]" in joined_bad, joined_bad
+        assert "[NOTE] Preview/org model ID(s)" not in joined_bad, joined_bad
+
+
 def run_self_tests() -> None:
     tests = [
         test_full_pipeline_stage2a5_cap_and_cost_accounting,
@@ -1115,6 +1184,7 @@ def run_self_tests() -> None:
         test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost,
         test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fallback,
         test_zero_domain_literals_across_all_v3,
+        test_cli_preflight_check_and_dotenv_loading,
     ]
     for fn in tests:
         fn()

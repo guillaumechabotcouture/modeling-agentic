@@ -1,11 +1,11 @@
-# `modeling-agentic` Cowork Plugin (`v3.1.0`)
+# `modeling-agentic` Cowork Plugin (`v3.5.3`)
 
-Interactive quantitative policy modeling exoskeleton for **Claude Desktop Cowork**, **Claude Code**, and (via the symmetric host MCP bridge) **OpenAI Codex**.
+Interactive quantitative policy modeling exoskeleton for **Claude Desktop Cowork**, **Claude Code**, and (via the symmetric host MCP bridge) **OpenAI Codex**. *(Looking for the unattended multi-model CLI mode instead? See the root [`README.md`](../README.md).)*
 
 ## What This Plugin Gives You
-1. **Progressive Human-in-the-Loop Checkpoints:** Every stage pauses with a compact Checkpoint Card, diagnostic summary, and explicit steering menu (`decision_contract.yaml` + `steering_log.md`) so you control assumptions, data inputs, priors, and comparators before expensive downstream runs.
+1. **Progressive Human-in-the-Loop Checkpoints:** Every stage pauses with a compact Checkpoint Card, diagnostic summary, and explicit steering menu (`decision_contract.yaml` + `steering_log.md`) so you control assumptions, data inputs, priors, pivotal targets, and comparators before expensive downstream runs.
 2. **Interactive Zero-CDN HTML5 Workbench (`output/interactive_dashboard.html`):** Renders natively in Claude Desktop's side-panel Artifact viewer and offline in any browser — 4 interactive tabs covering Verification Gate, Calibration/Holdout/Identifiability Explorer, Live WTP & Budget-Cap Decision-Flip Sliders, and a Lightbox Figures Gallery.
-3. **Bundled `v3` Pure-Python Exoskeleton:** Direct access to `v3.lib.{acquire,calib,cea,ensemble,plots}`, clean-room `v3.verifier`, and IMRaD `.docx` `v3.publish` using only standard scientific Python (`numpy`, `scipy`, `pyyaml`, `matplotlib`).
+3. **Bundled `v3.5.3` Pure-Python Exoskeleton:** Direct access to `v3.lib.{acquire,calib,cea,ensemble,plots}`, modular clean-room `v3.verifier` (`v3/_verifier/` — enforcing pivotal empirical targets, typed claim provenance, and Homebrew-safe clean-room `reproduce.py`), and IMRaD `.docx` `v3.publish` using only standard scientific Python (`numpy`, `scipy`, `pyyaml`, `matplotlib`).
 4. **Symmetric Cross-Family Multi-LLM Critique:** Pairs cleanly with the optional zero-dependency host `stdio` MCP server (`mcp_bridge/server.py`) so Claude Desktop can call **OpenAI (`codex` CLI / OpenAI API) + Google Gemini** for 3-way parallel specialist critique (and Codex can symmetrically call **Anthropic Claude + Gemini**), with graceful native subagent + pasteable review-packet fallback when offline.
 
 ## 30-Second Install in Claude Desktop (Cowork / Code)

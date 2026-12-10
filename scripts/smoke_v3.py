@@ -346,6 +346,9 @@ def run_live_micro_smoke(
     keep_workdir: bool,
     run_deadline_s: int,
     resume_from: str | None = None,
+    builder_model: str = "claude-fable-5-2",
+    critic_model: str = "gpt-rosalind-astra",
+    critic_fallback_model: str = "gpt-6.2-sol-healthcare",
 ) -> int:
     """Live synthetic micro-E2E smoke (~$1-2, ~3-6m, zero Docker) exercising real Claude + Codex + seal + verifier."""
     from v3 import harbor_agent
@@ -395,10 +398,10 @@ def run_live_micro_smoke(
             state_dir=state_dir,
             mode="fast",
             builder="claude",
-            builder_model="claude-fable-5-2",
+            builder_model=builder_model,
             critic="codex",
-            critic_model="gpt-rosalind-astra",
-            critic_fallback_model="gpt-6.2-sol-healthcare",
+            critic_model=critic_model,
+            critic_fallback_model=critic_fallback_model,
             consortium_boxloop=consortium,
             prepared_intake=(not bool(resume_from)),
             resume_from=resume_from,
@@ -492,6 +495,9 @@ def main() -> int:
     ap.add_argument("--keep-workdir", action="store_true", help="Keep temporary work_dir after live-micro")
     ap.add_argument("--deadline", type=int, default=1800, help="Outer run deadline seconds for live-micro (default 1800)")
     ap.add_argument("--resume-from", choices=["calibration_review", "policy"], default=None, help="Resume an existing live-micro work_dir from checkpoint")
+    ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", "claude-fable-5-2"))
+    ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", "gpt-rosalind-astra"))
+    ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", "gpt-6.2-sol-healthcare"))
     args = ap.parse_args()
 
     if args.mode == "replay":
@@ -502,6 +508,9 @@ def main() -> int:
         keep_workdir=args.keep_workdir,
         run_deadline_s=args.deadline,
         resume_from=args.resume_from,
+        builder_model=args.builder_model,
+        critic_model=args.critic_model,
+        critic_fallback_model=args.critic_fallback_model,
     )
 
 
