@@ -2638,6 +2638,8 @@ def check_calibration_and_holdout(
         eligible_set = panel_eligible_strata.get(base_met) or set()
         is_panel_stratum = is_substratum and (sk in eligible_set) and (len(eligible_set) >= 4)
         med_obs = statistics.median(obs_vals)
+        is_sporadic_substratum = is_substratum and (med_obs == 0.0 and max_o >= 2.0)
+        is_sporadic_panel_substratum = is_sporadic_substratum and (len(eligible_set) >= 4)
 
         rec: dict[str, Any] = {
             "n": len(ordered),
@@ -2681,6 +2683,11 @@ def check_calibration_and_holdout(
                 warn.append(
                     f"poor in-sample training fit on panel sub-stratum '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods)"
                 )
+            elif is_sporadic_panel_substratum:
+                warn.append(
+                    f"poor in-sample training fit on sporadic zero-median panel sub-stratum '{sk}': "
+                    f"train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods)"
+                )
             else:
                 hard.append(
                     f"poor in-sample training fit on '{sk}': train WAPE={wape_tr:.3f} (>0.75 across {len(ordered)} periods); "
@@ -2691,7 +2698,7 @@ def check_calibration_and_holdout(
                 f"elevated in-sample training WAPE on '{sk}': train WAPE={wape_tr:.3f} (>0.45 across {len(ordered)} periods, obs_cv={obs_cv:.2f})"
             )
         if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
-            if is_substratum and med_obs <= 1.0:
+            if is_sporadic_substratum:
                 warn.append(
                     f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}': "
                     f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}"
@@ -2716,6 +2723,11 @@ def check_calibration_and_holdout(
                     pt["noise_sponge"] += 1
                 warn.append(
                     f"wide predictive interval on panel sub-stratum '{sk}': median 95% PI ratio = "
+                    f"{med_pi_ratio:.1f}x (train WAPE={wape_tr:.3f}, obs_cv={obs_cv:.2f})"
+                )
+            elif is_sporadic_panel_substratum:
+                warn.append(
+                    f"wide predictive interval on sporadic zero-median panel sub-stratum '{sk}': median 95% PI ratio = "
                     f"{med_pi_ratio:.1f}x (train WAPE={wape_tr:.3f}, obs_cv={obs_cv:.2f})"
                 )
             elif (wape_tr > 0.35 or obs_cv < 0.80) and wape_tr > 0.25:
