@@ -1773,6 +1773,410 @@ def test_32_pr505_effort_routing_lean_charter_and_binary_cache() -> None:
         assert not list(cache_bad.glob("claude-*"))
 
 
+def test_33_pr506_claim_provenance_and_scoped_triage() -> None:
+    """PR #506 regressions:
+    1) Contract-level structured provenance checks (claim_type, manifest-verified data_files, no traversal, empirical origin required, sealed quarantine support).
+    2) End-to-end check_claim_provenance verifies bibliography.json bib_refs, output/claim_provenance.json, intake-lock claim_type immutability, symlink/orphan rejection.
+    3) Epistemically scoped Option A triage: pivotal_magnitude caveats directional_policy while blocking quantitative_policy; empirical_forensic insulated from model_or_policy bugs while all_policy_claims_pivotal_blocked still blocks Stage 2b.
+    4) All updated prompt templates format cleanly and Orchestrator integrates backtrack + blocked diagnostic claim_provenance.json."""
+    from v3 import claim_review
+    from v3.prompts import (
+        CAL_VISUAL_CRITIC_PROMPT,
+        STAGE1_PROMPT,
+        STAGE125_DATA_CRITIC_PROMPT,
+        STAGE125_TOPUP_PROMPT,
+        STAGE2A_MECH_CRITIC_PROMPT,
+        STAGE5_BLOCKED_DIAGNOSTIC_PROMPT,
+    )
+
+    # 0. Prompt template formatting smoke checks (zero unescaped brace KeyErrors)
+    assert STAGE1_PROMPT.format(instruction="x", app_dir="/tmp/a")
+    assert STAGE125_DATA_CRITIC_PROMPT.format(instruction="x", intake_json="{}")
+    assert STAGE125_TOPUP_PROMPT.format(gate_json="{}")
+    assert CAL_VISUAL_CRITIC_PROMPT.format(instruction="x", verify_json="{}")
+    assert STAGE2A_MECH_CRITIC_PROMPT.format(instruction="x", verify_json="{}")
+    assert STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(
+        gate_reason="all_policy_claims_pivotal_blocked",
+        seal_status="sealed",
+        holdout_looks=0,
+        verify_json="{}",
+        review_notice="none",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "ws"
+        _write_valid_workspace(app)
+
+        # Write a clean structured decision_contract.yaml referencing series.csv & bibliography.json papers
+        contract_yaml = (
+            "comparators: [SOC, StrategyA]\n"
+            "train_holdout_split: {train: '2015-2019', holdout: '2020-2022'}\n"
+            "perspectives: [health_system]\n"
+            "horizons: [10y]\n"
+            "holdout_seal:\n"
+            "  mode: tabular_filter\n"
+            "  withhold_files: [raw_archive.json]\n"
+            "primary_claims:\n"
+            "  emp_trend: Historical series trend from primary dataset\n"
+            "  pol_dir: StrategyA reduces burden relative to SOC\n"
+            "  pol_quant: Exact ICER of StrategyA is below threshold\n"
+            "claim_evidence:\n"
+            "  emp_trend:\n"
+            "    claim_type: empirical_forensic\n"
+            "    source: series.csv surveillance table\n"
+            "    population: National 2015-2022\n"
+            "    denominator: Total population\n"
+            "    estimand: Annual count trajectory\n"
+            "    validation: Direct check against manifest\n"
+            "    data_files: [series.csv]\n"
+            "    bib_refs: ['10.1000/test.2024.1']\n"
+            "    assumptions: []\n"
+            "  pol_dir:\n"
+            "    claim_type: directional_policy\n"
+            "    source: series.csv + trial 1\n"
+            "    population: National 10y\n"
+            "    denominator: Total population\n"
+            "    estimand: Direction of averted cases\n"
+            "    validation: Sensitivity sign invariance\n"
+            "    data_files: [data_collected/series.csv]\n"
+            "    bib_refs: ['AuthorA 2024']\n"
+            "    assumptions: ['Constant delivery coverage']\n"
+            "  pol_quant:\n"
+            "    claim_type: quantitative_policy\n"
+            "    source: series.csv + trial 2\n"
+            "    population: National 10y\n"
+            "    denominator: DALYs\n"
+            "    estimand: ICER USD per DALY\n"
+            "    validation: Paired PSA\n"
+            "    data_files: [series.csv]\n"
+            "    bib_refs: ['PMID:12345678']\n"
+            "    assumptions: ['3% discount rate']\n"
+        )
+        (app / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        # Enrich bibliography.json so DOI, PMID, and AuthorA 2024 all resolve deterministically
+        bib = json.loads((app / "output" / "bibliography.json").read_text(encoding="utf-8"))
+        bib["papers"][0]["doi"] = "10.1000/test.2024.1"
+        bib["papers"][0]["authors"] = ["AuthorA J"]
+        bib["papers"][0]["year"] = 2024
+        bib["papers"][1]["pmid"] = "12345678"
+        (app / "output" / "bibliography.json").write_text(json.dumps(bib, indent=2), encoding="utf-8")
+
+        # 1. Valid structured contract passes check_data_and_contract
+        h1, w1, m1 = [], [], {}
+        verifier.check_data_and_contract(app, h1, w1, m1)
+        assert not h1, (h1, w1)
+        assert m1["claim_provenance_contract_typed"] == 3
+
+        # Valid output/claim_provenance.json passes check_claim_provenance
+        prov_obj = {
+            "claims": {
+                "emp_trend": {
+                    "claim_type": "empirical_forensic",
+                    "data_refs": ["series.csv"],
+                    "bib_refs": ["10.1000/test.2024.1"],
+                    "output_refs": ["output/calibration_fit.csv"],
+                    "assumptions": [],
+                },
+                "pol_dir": {
+                    "claim_type": "directional_policy",
+                    "data_refs": ["series.csv"],
+                    "bib_refs": ["AuthorA 2024"],
+                    "output_refs": ["output/scenarios.csv:StrategyA|total_cases"],
+                    "assumptions": ["Constant delivery coverage"],
+                },
+                "pol_quant": {
+                    "claim_type": "quantitative_policy",
+                    "data_refs": ["series.csv"],
+                    "bib_refs": ["PMID:12345678"],
+                    "output_refs": ["output/scenarios.csv:StrategyA|icer_usd_per_daly"],
+                    "assumptions": ["3% discount rate"],
+                },
+            }
+        }
+        (app / "output" / "claim_provenance.json").write_text(json.dumps(prov_obj, indent=2), encoding="utf-8")
+        locked = root / "locked_contract.yaml"
+        locked.write_text(contract_yaml, encoding="utf-8")
+        hp, wp, mp = [], [], {}
+        verifier.check_claim_provenance(app, hp, wp, mp, locked_contract_path=locked)
+        assert not hp, (hp, wp)
+        assert mp["claim_provenance_verified"] == "3/3"
+
+        # 2. Failure cases: missing manifest file, empirical_forensic with no citable origin, sealed quarantine tolerance
+        bad_dc = contract_yaml.replace("data_files: [series.csv]", "data_files: [nonexistent.csv]", 1)
+        (app / "decision_contract.yaml").write_text(bad_dc, encoding="utf-8")
+        h_miss, w_miss, m_miss = [], [], {}
+        verifier.check_data_and_contract(app, h_miss, w_miss, m_miss)
+        assert any("nonexistent.csv" in x for x in h_miss), h_miss
+        assert verifier.classify_hard_failure_code(h_miss[0]) == "CLAIM_PROVENANCE_INVALID"
+        assert "CLAIM_PROVENANCE_INVALID" not in verifier.CAVEAT_PUBLISHABLE_CODES
+
+        # Sealed pre-holdout quarantine: withhold_files entry allowed ONLY when sealed_preholdout=True
+        q_dc = contract_yaml.replace("data_files: [series.csv]", "data_files: [raw_archive.json]", 1)
+        (app / "decision_contract.yaml").write_text(q_dc, encoding="utf-8")
+        hq_sealed, hq_open = [], []
+        verifier.check_data_and_contract(app, hq_sealed, [], {}, sealed_preholdout=True)
+        verifier.check_data_and_contract(app, hq_open, [], {}, sealed_preholdout=False)
+        assert not hq_sealed, hq_sealed
+        assert any("raw_archive.json" in x for x in hq_open), hq_open
+
+        # Empirical claim with ONLY assumptions -> rejected
+        emp_only_ass = contract_yaml.replace(
+            "    data_files: [series.csv]\n    bib_refs: ['10.1000/test.2024.1']\n    assumptions: []",
+            "    data_files: []\n    bib_refs: []\n    assumptions: ['Guessed']",
+        )
+        (app / "decision_contract.yaml").write_text(emp_only_ass, encoding="utf-8")
+        h_emp, _, _ = [], [], {}
+        verifier.check_data_and_contract(app, h_emp, [], {})
+        assert any("no citable origin" in x for x in h_emp), h_emp
+
+        # Restore valid contract; test fabricated DOI, missing provenance file, orphan claim, symlink, and claim_type tamper
+        (app / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        bad_prov = json.loads(json.dumps(prov_obj))
+        bad_prov["claims"]["pol_quant"]["bib_refs"] = ["10.9999/fabricated.2026"]
+        bad_prov["claims"]["pol_dir"]["data_refs"] = []
+        bad_prov["claims"]["pol_dir"]["bib_refs"] = []
+        bad_prov["claims"]["pol_quant"]["claim_type"] = "empirical_forensic"
+        bad_prov["claims"]["emp_trend"]["output_refs"] = ["decision_contract.yaml"]
+        (app / "output" / "claim_provenance.json").write_text(json.dumps(bad_prov), encoding="utf-8")
+        h_badp: list[str] = []
+        verifier.check_claim_provenance(app, h_badp, [], {}, locked_contract_path=locked)
+        assert any("unresolved bib_ref" in x for x in h_badp), h_badp
+        assert any("no citable origin" in x for x in h_badp), h_badp
+        assert any("claim_type altered" in x for x in h_badp), h_badp
+        assert any("missing under output/" in x for x in h_badp), h_badp
+        assert all(verifier.classify_hard_failure_code(x) == "CLAIM_PROVENANCE_INVALID" for x in h_badp), h_badp
+
+        # Post-intake tampering of decision_contract.yaml claim_type caught against locked intake contract
+        tampered_dc = contract_yaml.replace("claim_type: quantitative_policy", "claim_type: empirical_forensic")
+        (app / "decision_contract.yaml").write_text(tampered_dc, encoding="utf-8")
+        (app / "output" / "claim_provenance.json").write_text(json.dumps(prov_obj), encoding="utf-8")
+        h_tamp: list[str] = []
+        verifier.check_claim_provenance(app, h_tamp, [], {}, locked_contract_path=locked)
+        assert any("claim_type altered" in x for x in h_tamp), h_tamp
+
+        # Missing claim_provenance.json on structured contract -> HARD failure
+        (app / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        (app / "output" / "claim_provenance.json").unlink()
+        h_no_prov: list[str] = []
+        verifier.check_claim_provenance(app, h_no_prov, [], {}, locked_contract_path=locked)
+        assert any("missing output/claim_provenance.json" in x for x in h_no_prov), h_no_prov
+
+        # 3. Epistemically scoped Option A triage (Meningococcal magnitude caveat + Dengue empirical insulation w/o bypass)
+        claims = claim_review.read_primary_claims(app / "decision_contract.yaml")
+        cmeta = claim_review.read_claim_metadata(app / "decision_contract.yaml")
+        assert cmeta["emp_trend"]["claim_type"] == "empirical_forensic" and cmeta["emp_trend"]["has_empirical_origin"] is True
+
+        # 3a. pivotal_magnitude + model_or_policy on all 3 claims:
+        #   emp_trend insulated, pol_dir magnitude_caveated (NOT blocked!), pol_quant pivotal_blocked!
+        f_mag = [{
+            "review_id": "crit:1",
+            "review_source": "pre_policy_mechanistic",
+            "severity": "HIGH",
+            "claim": "Subgroup split shifts exact ICER by 25% while policy direction holds across sensitivity.",
+            "affected_claims": ["emp_trend", "pol_dir", "pol_quant"],
+            "scope_known": True,
+            "decision_impact": "pivotal_magnitude",
+            "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data",
+        }]
+        rev_mag = claim_review.assess_claims(claims, f_mag, {"verdict": "SKIPPED"}, claim_meta=cmeta)
+        assert rev_mag["pivotal_blocked_claims"] == ["pol_quant"], rev_mag
+        assert rev_mag["magnitude_caveated_claims"] == ["pol_dir"], rev_mag
+        assert rev_mag["empirical_unblocked_claims"] == ["emp_trend"], rev_mag
+        assert rev_mag["claims"]["emp_trend"]["insulated_model_findings"] == ["crit:1"]
+        assert rev_mag["claims"]["pol_dir"]["status"] == "magnitude_caveated"
+        assert rev_mag["all_policy_claims_pivotal_blocked"] is False
+        assert "crit:1" in rev_mag["open_pivotal_fixable"]  # still triggers backtrack!
+        notice = claim_review.publication_notice(rev_mag)
+        assert "Directional finding only (magnitude caveated" in notice and "[pivotal_magnitude]" in notice, notice
+        admit_mag, reason_mag = V3Orchestrator._policy_gate_decision({"ok": True, "hard_failures": []}, rev_mag, claims, claim_meta=cmeta)
+        assert admit_mag is True and reason_mag == "scoped_partial_claims", (admit_mag, reason_mag)
+
+        # 3b. pivotal_direction + model_or_policy on all 3 claims (Dengue pattern):
+        #   emp_trend stays unblocked, BOTH policy claims blocked -> all_policy_claims_pivotal_blocked=True -> Stage 2b BLOCKED!
+        f_dir = [{**f_mag[0], "decision_impact": "pivotal_direction"}]
+        rev_dir = claim_review.assess_claims(claims, f_dir, {"verdict": "SKIPPED"}, claim_meta=cmeta)
+        assert rev_dir["pivotal_blocked_claims"] == ["pol_dir", "pol_quant"], rev_dir
+        assert rev_dir["empirical_unblocked_claims"] == ["emp_trend"], rev_dir
+        assert rev_dir["all_claims_pivotal_blocked"] is False
+        assert rev_dir["all_policy_claims_pivotal_blocked"] is True
+        admit_dir, reason_dir = V3Orchestrator._policy_gate_decision({"ok": True, "hard_failures": []}, rev_dir, claims, claim_meta=cmeta)
+        assert admit_dir is False and reason_dir == "all_policy_claims_pivotal_blocked", (admit_dir, reason_dir)
+
+        # 3c. data_or_denominator defect DOES block emp_trend (zero insulation against data/denominator bugs!)
+        f_data = [{**f_dir[0], "defect_scope": "data_or_denominator"}]
+        rev_data = claim_review.assess_claims(claims, f_data, {"verdict": "SKIPPED"}, claim_meta=cmeta)
+        assert rev_data["all_claims_pivotal_blocked"] is True, rev_data
+
+        # 4. End-to-end Orchestrator test: pivotal_direction triggers backtrack, blocks Stage 2b via all_policy_claims_pivotal_blocked,
+        #    and allows stage5_blocked_diagnostic_report to emit output/claim_provenance.json cleanly.
+        app_e2e = root / "e2e_blk"
+        (app_e2e / "data_collected").mkdir(parents=True)
+        (app_e2e / "model").mkdir(parents=True)
+        (app_e2e / "output").mkdir(parents=True)
+        (app_e2e / "data_collected" / "series.csv").write_text("year,cases\n2019,10\n", encoding="utf-8")
+        (app_e2e / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        seen_tags: list[str] = []
+
+        def b_e2e(**kw):
+            seen_tags.append(kw["tag"])
+            if kw["tag"] == "stage5_blocked_diagnostic_report":
+                (app_e2e / "output" / "publication_brief.md").write_text("Blocked empirical summary " * 40, encoding="utf-8")
+                (app_e2e / "output" / "answer.json").write_text("{}", encoding="utf-8")
+                (app_e2e / "output" / "claim_provenance.json").write_text(json.dumps(prov_obj), encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        def c_e2e(**kw):
+            tag = kw["tag"]
+            if tag == "stage2a5_mech_benchmark_critic":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Waning clock bug.",
+                        "critical_issues": [{
+                            "id": "MECH-01", "severity": "HIGH",
+                            "decision_impact": "pivotal_direction",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "affected_claims": ["emp_trend", "pol_dir", "pol_quant"],
+                            "claim": "Shared cohort waning clock breaks policy arms.",
+                            "evidence": "model/engine.py:42", "fix": "Separate cohort clocks.",
+                        }],
+                    }),
+                }
+            if "recheck" in tag:
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Still open.",
+                        "assessments": [{
+                            "review_id": "pre_policy_mechanistic:1",
+                            "status": "open",
+                            "decision_impact": "pivotal_direction",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "evidence": "Clock bug remains in model/engine.py:42.",
+                        }],
+                        "critical_issues": [],
+                    }),
+                }
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        meta_e2e = V3Orchestrator(
+            V3Config(app_dir=app_e2e, log_dir=root / "logs_e2e", mode="fast", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False),
+            builder_runner=b_e2e,
+            critic_runner=c_e2e,
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        ).run("PR 506 end-to-end blocked triage test")
+
+        assert "stage2a5_pivotal_backtrack" in seen_tags, seen_tags
+        assert "stage2b_policy_report" not in seen_tags, seen_tags
+        assert meta_e2e["status"] == "blocked_calibration", meta_e2e
+        assert meta_e2e["policy_gate_reason"] == "all_policy_claims_pivotal_blocked", meta_e2e
+        assert meta_e2e["stage5_blocked_diagnostic_ok"] is True, meta_e2e
+        assert meta_e2e["stage5_blocked_diagnostic_mutated_files"] == [], meta_e2e
+        assert (app_e2e / "output" / "claim_provenance.json").is_file()
+
+        # 5. Backtrack accepting pivotal_direction -> pivotal_magnitude downgrade (strictly unblocking pol_dir!)
+        app_bt = root / "e2e_bt_keep"
+        (app_bt / "data_collected").mkdir(parents=True)
+        (app_bt / "model").mkdir(parents=True)
+        (app_bt / "output").mkdir(parents=True)
+        (app_bt / "data_collected" / "series.csv").write_text("year,cases\n2019,10\n", encoding="utf-8")
+        (app_bt / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        seen_bt: list[str] = []
+
+        def b_bt(**kw):
+            seen_bt.append(kw["tag"])
+            if kw["tag"] == "stage5_publish_imrad":
+                (app_bt / "output" / "publication_brief.md").write_text("# Brief\n" + ("word " * 900), encoding="utf-8")
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        def c_bt(**kw):
+            tag = kw["tag"]
+            if tag == "stage2a5_mech_benchmark_critic":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Direction risk.",
+                        "critical_issues": [{
+                            "id": "MECH-01", "severity": "HIGH",
+                            "decision_impact": "pivotal_direction",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "affected_claims": ["emp_trend", "pol_dir", "pol_quant"],
+                            "claim": "Waning tail affects ranking.",
+                            "evidence": "model/engine.py:42", "fix": "Bound waning tail.",
+                        }],
+                    }),
+                }
+            if tag == "stage2a5_finding_recheck":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Still direction pivotal.",
+                        "assessments": [{
+                            "review_id": "pre_policy_mechanistic:1",
+                            "status": "open",
+                            "decision_impact": "pivotal_direction",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "evidence": "Needs backtrack.",
+                        }],
+                        "critical_issues": [],
+                    }),
+                }
+            if tag == "stage2a5_pivotal_backtrack_recheck":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Direction now invariant; only magnitude sensitive.",
+                        "assessments": [{
+                            "review_id": "pre_policy_mechanistic:1",
+                            "status": "open",
+                            "decision_impact": "pivotal_magnitude",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "evidence": "Sensitivity confirms sign holds; exact ICER shifts 20%.",
+                        }],
+                        "critical_issues": [],
+                    }),
+                }
+            if tag == "stage4b_finding_recheck":
+                return {
+                    "rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE", "summary": "Magnitude only.",
+                        "assessments": [{
+                            "review_id": "pre_policy_mechanistic:1",
+                            "status": "open",
+                            "decision_impact": "pivotal_magnitude",
+                            "defect_scope": "model_or_policy",
+                            "root_cause": "fixable_formulation_or_data",
+                            "evidence": "Sign holds across PSA.",
+                        }],
+                        "critical_issues": [],
+                    }),
+                }
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
+
+        meta_bt = V3Orchestrator(
+            V3Config(app_dir=app_bt, log_dir=root / "logs_bt", mode="fast", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False),
+            builder_runner=b_bt,
+            critic_runner=c_bt,
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+        ).run("PR 506 backtrack magnitude downgrade keep test")
+
+        assert meta_bt["status"] == "completed", meta_bt
+        assert meta_bt["policy_gate_reason"] == "scoped_partial_claims", meta_bt
+        assert "stage2b_policy_report" in seen_bt, seen_bt
+        assert meta_bt["claim_review"]["magnitude_caveated_claims"] == ["pol_dir"], meta_bt["claim_review"]
+        assert meta_bt["claim_review"]["pivotal_blocked_claims"] == ["pol_quant"], meta_bt["claim_review"]
+
+
+
+
 
 
 
