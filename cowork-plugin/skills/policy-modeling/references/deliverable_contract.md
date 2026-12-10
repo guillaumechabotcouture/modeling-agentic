@@ -2,7 +2,7 @@
 
 Every completed workspace conforms to these exact paths and schemas:
 
-1. **`decision_contract.yaml`** (40–70 lines): `question`, `mode` (`standard`|`deep`), `comparators`, `primary_datasets`, `train_holdout_split`, `heldout_benchmarks`, `perspectives`, `horizons`, `budget_caps`, and (Deep Mode) `competing_hypotheses` + `rolling_origin_folds`.
+1. **`decision_contract.yaml`**: `question`, `mode` (`standard`|`deep`), `comparators`, `primary_datasets`, `train_holdout_split`, `holdout_seal`, `heldout_benchmarks`, `primary_claims` (with `claim_type`: `empirical_forensic | calibration_fit | directional_policy | quantitative_policy`), `claim_evidence`, `pivotal_targets`, `perspectives`, `horizons`, `budget_caps`, and (Deep Mode) `competing_hypotheses` + `rolling_origin_folds`.
 2. **`data_collected/manifest.json`**: lists every primary raw file with `filename`, `source`, `source_url`/`url` (`http://` or `https://`), `sha256`, and `description`.
 3. **`model/reproduce.py`**:
    - Reads `DMB_DATA_DIR` (default `data_collected/`) and writes `DMB_OUT_DIR` (default `output/`).
@@ -18,7 +18,8 @@ Every completed workspace conforms to these exact paths and schemas:
    - Unsigned burden/count/dose/cost rows strictly `>= 0` on `point`, `ci_low`, and `ci_high`.
    - Signed metrics that may be negative MUST carry explicit prefix `net_` or `incremental_` (or `delta_`).
    - Primary strategy arms must not collapse to identical numbers (explicit `__H*`/`__sens_*`/`__tier_*` sub-variants are compared separately from their parent arm).
-8. **`output/sensitivity.json`**, **`output/answer.json`**, **`output/report.md`**, and `>=3` **`output/*.png`** figures:
+8. **`output/sensitivity.json`**, **`output/pivotal_target_checks.json`**, **`output/claim_provenance.json`**, **`output/answer.json`**, **`output/report.md`**, and `>=3` **`output/*.png`** figures:
+   - Every `primary_claims` ID in `decision_contract.yaml` must appear in `output/claim_provenance.json` with verified `data_refs` (present in `data_collected/manifest.json`), `bib_refs` (present in `output/bibliography.json`), and `output_refs`.
    - `>=90%` of numeric headline scalars across `answer.json` must appear verbatim (or cleanly unit-scaled) in `report.md`.
    - Zero false `100% holdout coverage` claims when actual `calibration_fit.csv` coverage is `< 100%`.
 9. **`output/publication_brief.md`** & **`output/publication_brief.docx`** (Stage 5, strictly read-only on locked artifacts) + **`output/interactive_dashboard.html`**.

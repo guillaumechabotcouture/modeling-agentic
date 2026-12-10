@@ -1,28 +1,227 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for modeling-agentic v3 (`python -m v3.cli`)."""
+"""CLI entrypoint for modeling-agentic v3 (`python -m v3.cli` or `python main.py`)."""
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import math
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any, Sequence
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.orchestrator import CHECKPOINTS, V3Config, V3Orchestrator
 
+DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
+_PREVIEW_MODEL_IDS = frozenset({
+    "claude-fable-5-2",
+    "gpt-rosalind-astra",
+    "gpt-6.2-sol-healthcare",
+})
+
+
+def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str]:
+    """Load KEY=VALUE pairs from explicit --env-file paths and local .env files without overwriting exported env vars."""
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    for raw in (env_files or ()):
+        if raw:
+            candidates.append(Path(raw).expanduser())
+    for auto_p in (Path.cwd() / ".env", repo_root / ".env"):
+        if auto_p not in candidates:
+            candidates.append(auto_p)
+
+    loaded_paths: list[str] = []
+    seen_resolved: set[Path] = set()
+    for path in candidates:
+        try:
+            rp = path.resolve()
+        except OSError:
+            continue
+        if rp in seen_resolved or not rp.is_file():
+            continue
+        seen_resolved.add(rp)
+        try:
+            lines = rp.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("export "):
+                s = s[len("export ") :].strip()
+            if "=" not in s:
+                continue
+            key, val = s.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key or not key.replace("_", "").isalnum():
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+        loaded_paths.append(str(rp))
+    return loaded_paths
+
+
+def _probe_cli(binary: str) -> tuple[str | None, str]:
+    """Locate a CLI binary on PATH (plus common local bin dirs) and read its --version string."""
+    search_path = os.environ.get("PATH", "")
+    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    combined = os.pathsep.join(
+        [p for p in extra if p and p not in search_path.split(os.pathsep)] + ([search_path] if search_path else [])
+    )
+    found = shutil.which(binary, path=combined)
+    if not found:
+        return None, ""
+    try:
+        cp = subprocess.run([found, "--version"], capture_output=True, text=True, timeout=8)
+        ver = (cp.stdout or cp.stderr or "").strip().splitlines()
+        return found, (ver[0].strip() if ver else "")
+    except Exception:
+        return found, ""
+
+
+def _has_provider_auth(cli_name: str, env: dict[str, str], home: Path) -> tuple[bool, str]:
+    """Detect whether API key or host CLI login credentials are available for a provider."""
+    if cli_name == "claude":
+        if env.get("ANTHROPIC_API_KEY", "").strip():
+            return True, "ANTHROPIC_API_KEY"
+        claude_dir = home / ".claude"
+        if claude_dir.is_dir() and any(
+            (claude_dir / fname).is_file() for fname in (".credentials.json", "credentials.json", "settings.json")
+        ):
+            return True, "~/.claude login"
+        return False, "missing (set ANTHROPIC_API_KEY or run `claude login`)"
+    if cli_name == "codex":
+        if env.get("OPENAI_API_KEY", "").strip():
+            return True, "OPENAI_API_KEY"
+        codex_auth = home / ".codex" / "auth.json"
+        if codex_auth.is_file() and codex_auth.stat().st_size > 0:
+            return True, "~/.codex/auth.json login"
+        return False, "missing (set OPENAI_API_KEY or run `codex login`)"
+    return False, "unknown provider"
+
+
+def run_preflight_check(
+    *,
+    builder: str,
+    builder_model: str,
+    critic: str,
+    critic_model: str,
+    critic_fallback_model: str | None,
+    loaded_env_files: Sequence[str] = (),
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+    cli_prober: Any = None,
+) -> tuple[bool, list[str]]:
+    """Run a zero-dollar (<2s) environment pre-flight check for the autonomous multi-model CLI."""
+    env_map = env if env is not None else dict(os.environ)
+    home_dir = home if home is not None else Path.home()
+    probe = cli_prober or _probe_cli
+
+    lines: list[str] = ["modeling-agentic v3 — Pre-Flight Environment Check", "=" * 54]
+    ok = True
+
+    py_ok = sys.version_info >= (3, 10)
+    lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
+    ok = ok and py_ok
+
+    if loaded_env_files:
+        lines.append(f"[INFO] Loaded .env file(s): {', '.join(loaded_env_files)}")
+
+    required_mods = [
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("pandas", "pandas"),
+        ("matplotlib", "matplotlib"),
+        ("yaml", "PyYAML"),
+        ("requests", "requests"),
+    ]
+    missing_mods: list[str] = []
+    for mod_name, pkg_name in required_mods:
+        if importlib.util.find_spec(mod_name) is None:
+            missing_mods.append(pkg_name)
+    if missing_mods:
+        ok = False
+        lines.append(f"[FAIL] Missing Python packages: {', '.join(missing_mods)} -> run: pip install -r requirements.txt")
+    else:
+        lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests)")
+
+    if importlib.util.find_spec("docx") is not None:
+        lines.append("[PASS] Optional Word export package installed (python-docx)")
+    else:
+        lines.append("[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)")
+
+    needed_clis = list(dict.fromkeys([builder, critic]))
+    for cli_name in needed_clis:
+        path_found, ver = probe(cli_name)
+        if path_found:
+            lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
+        else:
+            ok = False
+            install_hint = (
+                "curl -fsSL https://claude.ai/install.sh | bash"
+                if cli_name == "claude"
+                else "npm install -g @openai/codex"
+            )
+            lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {install_hint}")
+
+        auth_ok, auth_desc = _has_provider_auth(cli_name, env_map, home_dir)
+        if auth_ok:
+            lines.append(f"[PASS] Auth for `{cli_name}`: {auth_desc}")
+        else:
+            ok = False
+            lines.append(f"[FAIL] Auth for `{cli_name}`: {auth_desc}")
+
+    lines.append(
+        f"[INFO] Configured models: builder={builder}:{builder_model} | "
+        f"critic={critic}:{critic_model}"
+        + (f" (fallback={critic_fallback_model})" if critic_fallback_model else "")
+    )
+    active_models = {builder_model, critic_model, critic_fallback_model or ""}
+    preview_used = sorted(m for m in active_models if m in _PREVIEW_MODEL_IDS)
+    if preview_used:
+        lines.append(
+            f"[NOTE] Preview/org model ID(s) configured ({', '.join(preview_used)}). "
+            "If your account uses standard public models, set V3_BUILDER_MODEL / V3_CRITIC_MODEL in .env "
+            "or pass e.g. --builder-model claude-opus-4-6 --critic-model gpt-5.2 --critic-fallback-model gpt-5.2"
+        )
+
+    lines.append("=" * 54)
+    lines.append("[READY] Environment is ready for autonomous multi-model CLI runs." if ok else "[NOT READY] Fix the [FAIL] items above and re-run `python main.py --check`.")
+    return ok, lines
+
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run modeling-agentic v3 interactive scientist pipeline")
-    ap.add_argument("--instruction-file", required=True, help="Path to commission / task instruction markdown file")
+    # Pre-scan --env-file early so V3_BUILDER_MODEL / V3_CRITIC_MODEL in .env populate argparse defaults cleanly.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", action="append", default=[])
+    pre_args, _ = pre.parse_known_args(argv)
+    loaded_env = load_dotenv_files(pre_args.env_file)
+
+    ap = argparse.ArgumentParser(description="Run modeling-agentic v3 autonomous multi-model scientist pipeline")
+    ap.add_argument("--check", action="store_true", help="Run a zero-dollar pre-flight environment & CLI check and exit")
+    ap.add_argument(
+        "--env-file",
+        action="append",
+        default=[],
+        help="Optional .env file(s) with API keys / model defaults (auto-loads ./.env and repo .env if present)",
+    )
+    ap.add_argument("--instruction-file", help="Path to commission / task instruction markdown file (required unless --check)")
     ap.add_argument("--app-dir", default=os.environ.get("V3_APP_DIR", "/app"), help="Workspace root directory")
     ap.add_argument("--log-dir", default="", help="Directory for stage logs and run metadata (default: <app-dir>/v3_logs)")
     ap.add_argument("--state-dir", type=Path, help="Private directory outside workspace and logs for resume checkpoints")
     ap.add_argument("--resume-from", choices=CHECKPOINTS)
     ap.add_argument("--prepared-intake", action="store_true", help="Use staged inputs and seal them before any agent access")
-    ap.add_argument("--builder", choices=["claude", "codex"], default="claude")
-    ap.add_argument("--builder-model", default="claude-fable-5-2")
-    ap.add_argument("--critic", choices=["codex", "claude"], default="codex")
-    ap.add_argument("--critic-model", default=DEFAULT_CODEX_MODEL)
+    ap.add_argument("--builder", choices=["claude", "codex"], default=os.environ.get("V3_BUILDER", "claude"))
+    ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
+    ap.add_argument("--critic", choices=["codex", "claude"], default=os.environ.get("V3_CRITIC", "codex"))
+    ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
     ap.add_argument(
         "--critic-fallback-model",
         default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL),
@@ -95,6 +294,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    if args.check:
+        ready, report_lines = run_preflight_check(
+            builder=args.builder,
+            builder_model=args.builder_model,
+            critic=args.critic,
+            critic_model=args.critic_model,
+            critic_fallback_model=args.critic_fallback_model or None,
+            loaded_env_files=loaded_env,
+        )
+        print("\n".join(report_lines), flush=True)
+        return 0 if ready else 1
+
+    if not args.instruction_file:
+        ap.error("--instruction-file is required (or pass --check to verify your environment)")
+
     if (args.resume_from or args.prepared_intake) and args.state_dir is None:
         ap.error("--resume-from and --prepared-intake require --state-dir")
 
@@ -107,13 +321,14 @@ def main(argv: list[str] | None = None) -> int:
     ):
         ap.error("--max-budget-usd must be a finite positive number")
 
-    app_dir = Path(args.app_dir)
-    log_dir = Path(args.log_dir) if args.log_dir else (app_dir / "v3_logs")
-    instruction = Path(args.instruction_file).read_text(encoding="utf-8").strip()
+    app_dir = Path(args.app_dir).expanduser().resolve()
+    app_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
+    instruction = Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
     cfg = V3Config(
         app_dir=app_dir,
         log_dir=log_dir,
-        state_dir=args.state_dir,
+        state_dir=args.state_dir.expanduser().resolve() if args.state_dir else None,
         resume_from=args.resume_from,
         prepared_intake=args.prepared_intake,
         builder=args.builder,
