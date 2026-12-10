@@ -318,9 +318,11 @@ def test_zero_domain_literals_in_v3_verifier() -> None:
         r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil)\b",
         re.I,
     )
-    txt = (REPO_ROOT / "v3" / "verifier.py").read_text(encoding="utf-8")
-    m = forbidden.search(txt)
-    assert m is None, f"Forbidden domain literal {m.group(0)!r} found in v3/verifier.py"
+    targets = [REPO_ROOT / "v3" / "verifier.py"] + sorted((REPO_ROOT / "v3" / "_verifier").glob("*.py"))
+    for fp in targets:
+        txt = fp.read_text(encoding="utf-8")
+        m = forbidden.search(txt)
+        assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {fp.relative_to(REPO_ROOT)}"
 
 
 def run_self_tests() -> None:
