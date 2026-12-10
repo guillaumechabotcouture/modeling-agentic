@@ -111,6 +111,15 @@ def classify_hard_failure_code(msg: str) -> str:
         or "non-finite modeled_point" in ml
     ):
         return "PIVOTAL_CHECKS_INVALID"
+    if (
+        "claim_provenance.json" in ml
+        or "claim_evidence." in ml
+        or "no citable origin" in ml
+        or "unresolved bib_ref" in ml
+        or "not found in data_collected/manifest.json" in ml
+        or "claim_type altered" in ml
+    ):
+        return "CLAIM_PROVENANCE_INVALID"
     if ml.startswith("pivotal target '"):
         return "PIVOTAL_TARGET_MISS"
     if "poor pooled primary training fit" in ml:
@@ -351,10 +360,62 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
 
 
 _CLAIM_EVIDENCE_FIELDS = ("source", "population", "denominator", "estimand", "validation")
+_VALID_CLAIM_TYPES = frozenset({
+    "empirical_forensic",
+    "calibration_fit",
+    "directional_policy",
+    "quantitative_policy",
+})
+_PMCID_RE = re.compile(r"\b(PMC\d{4,10})\b", re.I)
 
 
-def _evidence_contract_issues(doc: dict[str, Any]) -> list[str]:
-    """Check the optional source-to-claim contract while accepting older scopes."""
+def _normalize_rel_data_path(raw: Any) -> str | None:
+    """Normalize a workspace-relative path under data_collected/ without '..' or absolute escapes."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    parts = [pt for pt in p.parts if pt not in ("", ".")]
+    if parts and parts[0] == "data_collected":
+        parts = parts[1:]
+    if not parts:
+        return None
+    return Path(*parts).as_posix()
+
+
+def _matches_seal_quarantine(rel_path: str, doc: dict[str, Any]) -> bool:
+    """True if rel_path matches a holdout_seal withhold_files or tabular_filter rule glob."""
+    import fnmatch
+
+    seal = doc.get("holdout_seal")
+    if not isinstance(seal, dict):
+        return False
+    patterns: list[str] = []
+    for wf in seal.get("withhold_files") or []:
+        norm = _normalize_rel_data_path(wf)
+        if norm:
+            patterns.append(norm)
+    for rule in seal.get("rules") or []:
+        if isinstance(rule, dict):
+            norm = _normalize_rel_data_path(rule.get("glob"))
+            if norm:
+                patterns.append(norm)
+    return any(fnmatch.fnmatch(rel_path, pat) or rel_path == pat for pat in patterns)
+
+
+def _evidence_contract_issues(
+    doc: dict[str, Any],
+    *,
+    verified_manifest_files: set[str] | None = None,
+    manifest_url_files: set[str] | None = None,
+    warn: list[str] | None = None,
+    sealed_preholdout: bool = False,
+) -> list[str]:
+    """Check the source-to-claim contract and structured citable provenance while staying backwards-compatible."""
     if "claim_evidence" not in doc:
         return []
     evidence = doc["claim_evidence"]
@@ -363,14 +424,87 @@ def _evidence_contract_issues(doc: dict[str, Any]) -> list[str]:
         return ["claim_evidence requires a mapping keyed by primary_claims IDs"]
     if set(evidence) != set(claims):
         return ["claim_evidence must cover exactly the primary_claims IDs"]
-    issues = []
+    issues: list[str] = []
     for claim, entry in evidence.items():
         if not isinstance(claim, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", claim):
             issues.append(f"invalid primary claim ID {claim!r}")
+            continue
         missing = [field for field in _CLAIM_EVIDENCE_FIELDS if not isinstance(entry, dict)
                    or not isinstance(entry.get(field), str) or not entry[field].strip()]
         if missing:
             issues.append(f"claim_evidence.{claim} missing non-empty text fields {missing}")
+            continue
+        has_structured = any(k in entry for k in ("claim_type", "data_files", "bib_refs", "assumptions"))
+        if not has_structured:
+            if warn is not None:
+                warn.append(
+                    f"claim_evidence.{claim} omits structured provenance fields (claim_type, data_files, bib_refs)"
+                )
+            continue
+
+        ctype = ""
+        if "claim_type" in entry and entry["claim_type"] is not None:
+            raw_ct = str(entry["claim_type"]).strip().lower() if isinstance(entry["claim_type"], str) else ""
+            if raw_ct not in _VALID_CLAIM_TYPES:
+                issues.append(
+                    f"claim_evidence.{claim} has invalid claim_type {entry['claim_type']!r} "
+                    f"(expected one of {sorted(_VALID_CLAIM_TYPES)})"
+                )
+            else:
+                ctype = raw_ct
+
+        valid_data_files: list[str] = []
+        if "data_files" in entry and entry["data_files"] is not None:
+            raw_dfs = entry["data_files"]
+            if not isinstance(raw_dfs, list) or not all(isinstance(x, str) and x.strip() for x in raw_dfs):
+                issues.append(f"claim_evidence.{claim}.data_files must be a list of non-empty relative filenames")
+            else:
+                for raw_f in raw_dfs:
+                    norm = _normalize_rel_data_path(raw_f)
+                    if not norm:
+                        issues.append(
+                            f"claim_evidence.{claim}.data_files contains invalid or escaping path {raw_f!r}"
+                        )
+                        continue
+                    if verified_manifest_files is not None and norm not in verified_manifest_files:
+                        if sealed_preholdout and _matches_seal_quarantine(norm, doc):
+                            valid_data_files.append(norm)
+                            continue
+                        issues.append(
+                            f"claim_evidence.{claim} references data_file '{raw_f}' not found in data_collected/manifest.json"
+                        )
+                        continue
+                    valid_data_files.append(norm)
+                    if manifest_url_files is not None and norm not in manifest_url_files and warn is not None:
+                        warn.append(
+                            f"claim_evidence.{claim} data_file '{norm}' has no http(s) source_url in data_collected/manifest.json"
+                        )
+
+        valid_bib_refs: list[str] = []
+        if "bib_refs" in entry and entry["bib_refs"] is not None:
+            raw_bibs = entry["bib_refs"]
+            if not isinstance(raw_bibs, list) or not all(isinstance(x, str) and x.strip() for x in raw_bibs):
+                issues.append(f"claim_evidence.{claim}.bib_refs must be a list of non-empty citation strings")
+            else:
+                valid_bib_refs = [x.strip() for x in raw_bibs]
+
+        valid_assumptions: list[str] = []
+        if "assumptions" in entry and entry["assumptions"] is not None:
+            raw_ass = entry["assumptions"]
+            if not isinstance(raw_ass, list) or not all(isinstance(x, str) and x.strip() for x in raw_ass):
+                issues.append(f"claim_evidence.{claim}.assumptions must be a list of non-empty strings")
+            else:
+                valid_assumptions = [x.strip() for x in raw_ass]
+
+        if not (valid_data_files or valid_bib_refs or valid_assumptions):
+            issues.append(
+                f"claim_evidence.{claim} declares no citable origin (provide data_files, bib_refs, or explicit assumptions)"
+            )
+        elif ctype == "empirical_forensic" and not (valid_data_files or valid_bib_refs):
+            issues.append(
+                f"claim_evidence.{claim} has claim_type='empirical_forensic' with no citable origin "
+                f"(must cite at least one manifest-verified data_file or bib_ref)"
+            )
     return issues
 
 
@@ -643,9 +777,395 @@ def check_pivotal_targets(
                     )
 
 
-def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+def _collect_verified_manifest_files(app_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return (verified_rel_paths, url_rel_paths, verified_urls) for disk+SHA-256 verified manifest entries."""
+    verified_files: set[str] = set()
+    url_files: set[str] = set()
+    urls: set[str] = set()
+    data_dir = app_dir / "data_collected"
+    man_p = data_dir / "manifest.json"
+    if not man_p.is_file() or man_p.is_symlink():
+        return verified_files, url_files, urls
+    try:
+        man = json.loads(man_p.read_text(encoding="utf-8"))
+    except Exception:
+        return verified_files, url_files, urls
+    if isinstance(man, list):
+        entries = man
+    elif isinstance(man, dict):
+        entries = man.get("datasets") or man.get("files") or []
+    else:
+        return verified_files, url_files, urls
+    if isinstance(entries, dict):
+        entries = [{"filename": k, **(v if isinstance(v, dict) else {})} for k, v in entries.items()]
+    if not isinstance(entries, list):
+        return verified_files, url_files, urls
+    data_root = data_dir.resolve()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        norm = _normalize_rel_data_path(item.get("filename") or item.get("path") or item.get("file"))
+        if not norm:
+            continue
+        fp = data_root / norm
+        if fp.is_symlink():
+            continue
+        try:
+            fp_res = fp.resolve()
+        except OSError:
+            continue
+        if fp_res != data_root and data_root not in fp_res.parents:
+            continue
+        if not fp_res.is_file() or fp_res.stat().st_size == 0:
+            continue
+        exp_sha = str(item.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+            continue
+        if _sha256(fp_res) != exp_sha:
+            continue
+        rel_posix = fp_res.relative_to(data_root).as_posix()
+        verified_files.add(rel_posix)
+        raw_url = str(item.get("source_url") or item.get("url") or "").strip()
+        if raw_url.startswith(("http://", "https://")):
+            url_files.add(rel_posix)
+            urls.add(raw_url.rstrip("/").lower())
+    return verified_files, url_files, urls
+
+
+def _build_bib_index(bib_p: Path, extra_urls: set[str] | None = None) -> dict[str, Any]:
+    """Build deterministic lookup index from output/bibliography.json (+ verified manifest URLs)."""
+    idx: dict[str, Any] = {
+        "dois": set(),
+        "pmids": set(),
+        "pmcids": set(),
+        "urls": set(extra_urls or set()),
+        "ids": set(),
+        "titles": [],
+        "papers": [],
+    }
+    if not bib_p.is_file() or bib_p.is_symlink():
+        return idx
+    try:
+        bib_raw = bib_p.read_text(encoding="utf-8")
+        bib_doc = json.loads(bib_raw)
+    except Exception:
+        return idx
+    papers = bib_doc.get("papers") if isinstance(bib_doc, dict) else None
+    if not isinstance(papers, list):
+        return idx
+    for p in papers:
+        if not isinstance(p, dict):
+            continue
+        blob = json.dumps(p, ensure_ascii=False)
+        for d in DOI_RE.findall(blob):
+            idx["dois"].add(d.rstrip(".,);:]").lower())
+        for pm in PMID_RE.findall(blob):
+            idx["pmids"].add(pm)
+        if p.get("pmid") is not None:
+            pm_s = re.sub(r"\D+", "", str(p.get("pmid")))
+            if len(pm_s) >= 6:
+                idx["pmids"].add(pm_s)
+        for pmc in _PMCID_RE.findall(blob):
+            idx["pmcids"].add(pmc.upper())
+        for uk in ("url", "source_url", "doi_url", "link"):
+            u = str(p.get(uk) or "").strip()
+            if u.startswith(("http://", "https://")):
+                idx["urls"].add(u.rstrip("/").lower())
+        for ik in ("id", "paper_id", "bib_id", "key", "citation_key"):
+            iv = str(p.get(ik) or "").strip().lower()
+            if iv:
+                idx["ids"].add(iv)
+        title = str(p.get("title") or "").strip().lower()
+        if title:
+            idx["titles"].append(title)
+        authors_raw = p.get("authors") or p.get("author") or ""
+        if isinstance(authors_raw, list):
+            authors_txt = " ".join(str(a) for a in authors_raw)
+        else:
+            authors_txt = str(authors_raw)
+        year_s = str(p.get("year") or "").strip()
+        if not re.fullmatch(r"(?:19|20)\d{2}", year_s):
+            ym = re.search(r"\b((?:19|20)\d{2})\b", blob)
+            year_s = ym.group(1) if ym else ""
+        idx["papers"].append({
+            "authors": f"{authors_txt} {p.get('id') or ''} {p.get('citation') or ''}".lower(),
+            "text": f"{authors_txt} {title} {p.get('citation') or ''} {p.get('id') or ''}".lower(),
+            "year": year_s,
+        })
+    return idx
+
+
+def _bib_ref_resolves(ref: str, bib_index: dict[str, Any]) -> bool:
+    """True iff a citable literature reference resolves cleanly against bibliography.json / manifest URLs."""
+    s = str(ref or "").strip()
+    if not s:
+        return False
+    dois = [d.rstrip(".,);:]").lower() for d in DOI_RE.findall(s)]
+    if dois:
+        return any(d in bib_index["dois"] for d in dois)
+    pmids = PMID_RE.findall(s)
+    if pmids:
+        return any(pm in bib_index["pmids"] for pm in pmids)
+    pmcids = [m.upper() for m in _PMCID_RE.findall(s)]
+    if pmcids:
+        return any(pmc in bib_index["pmcids"] for pmc in pmcids)
+    low = s.lower()
+    if low.startswith(("http://", "https://")):
+        return low.rstrip("/") in bib_index["urls"]
+    if low in bib_index["ids"]:
+        return True
+    if len(low) >= 12 and any(low in t or t in low for t in bib_index["titles"] if len(t) >= 12):
+        return True
+    ym = re.search(r"\b((?:19|20)\d{2})\b", s)
+    if ym:
+        yr = ym.group(1)
+        tokens = [
+            tok for tok in re.findall(r"[a-zA-Z]{3,}", low)
+            if tok not in {"and", "et", "al", "the", "for", "from", "with", "study", "report", "table", "fig", "ref", "paper"}
+        ]
+        if tokens:
+            for paper in bib_index["papers"]:
+                if paper["year"] != yr:
+                    continue
+                if re.search(rf"\b{re.escape(tokens[0])}\b", paper["authors"]):
+                    return True
+                if len(tokens) >= 2 and sum(
+                    1 for tok in tokens if re.search(rf"\b{re.escape(tok)}\b", paper["text"])
+                ) >= 2:
+                    return True
+    return False
+
+
+def _extract_contract_claim_types(doc: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    ev = doc.get("claim_evidence")
+    if not isinstance(ev, dict):
+        return out
+    for cid, entry in ev.items():
+        if isinstance(cid, str) and isinstance(entry, dict) and isinstance(entry.get("claim_type"), str):
+            ct = entry["claim_type"].strip().lower()
+            if ct:
+                out[cid] = ct
+    return out
+
+
+def check_claim_provenance(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    locked_contract_path: str | Path | None = None,
+) -> None:
+    """End-to-end deterministic verification of claim provenance against manifest.json, bibliography.json, and output/."""
     contract_p = app_dir / "decision_contract.yaml"
-    if not contract_p.is_file():
+    ws_doc: dict[str, Any] = {}
+    if contract_p.is_file() and not contract_p.is_symlink():
+        try:
+            loaded = yaml.safe_load(contract_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ws_doc = loaded
+        except Exception:
+            ws_doc = {}
+
+    doc = ws_doc
+    if locked_contract_path is not None:
+        lp = Path(locked_contract_path)
+        if lp.is_file() and not lp.is_symlink():
+            try:
+                locked_doc = yaml.safe_load(lp.read_text(encoding="utf-8"))
+                if isinstance(locked_doc, dict) and isinstance(locked_doc.get("primary_claims"), dict):
+                    locked_types = _extract_contract_claim_types(locked_doc)
+                    ws_types = _extract_contract_claim_types(ws_doc)
+                    if ws_types != locked_types:
+                        hard.append(
+                            "decision_contract.yaml claim_type altered or removed after Stage 1 intake lock "
+                            "(host verifies claim types against locked intake contract)"
+                        )
+                    doc = locked_doc
+            except Exception:
+                pass
+
+    claims = doc.get("primary_claims") if isinstance(doc, dict) else None
+    if not isinstance(claims, dict) or not claims:
+        return
+    evidence = doc.get("claim_evidence") if isinstance(doc.get("claim_evidence"), dict) else {}
+    has_structured_contract = any(
+        isinstance(e, dict) and any(k in e for k in ("claim_type", "data_files", "bib_refs", "assumptions"))
+        for e in evidence.values()
+    )
+
+    verified_manifest_files, _, verified_manifest_urls = _collect_verified_manifest_files(app_dir)
+    bib_index = _build_bib_index(app_dir / "output" / "bibliography.json", extra_urls=verified_manifest_urls)
+
+    # 1. Cross-check every contract claim_evidence.<id>.bib_refs against output/bibliography.json
+    for cid in claims:
+        entry = evidence.get(cid)
+        if not isinstance(entry, dict):
+            continue
+        raw_bibs = entry.get("bib_refs")
+        if isinstance(raw_bibs, list):
+            for ref in raw_bibs:
+                if isinstance(ref, str) and ref.strip() and not _bib_ref_resolves(ref, bib_index):
+                    hard.append(
+                        f"claim_evidence.{cid} has unresolved bib_ref {ref!r} not found in output/bibliography.json"
+                    )
+
+    # 2. Verify output/claim_provenance.json (required when contract uses structured provenance, advisory otherwise)
+    prov_p = app_dir / "output" / "claim_provenance.json"
+    if prov_p.is_symlink() or prov_p.parent.is_symlink():
+        hard.append("output/claim_provenance.json must not be a symlink")
+        return
+    if not prov_p.is_file():
+        if has_structured_contract:
+            hard.append(
+                "decision_contract.yaml declares structured claim_evidence but missing output/claim_provenance.json"
+            )
+        else:
+            warn.append(
+                "missing output/claim_provenance.json mapping primary_claims to citable data/literature/output origins"
+            )
+        return
+
+    try:
+        prov_raw = json.loads(prov_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        hard.append(f"output/claim_provenance.json invalid JSON: {exc}")
+        return
+    if not isinstance(prov_raw, dict):
+        hard.append("output/claim_provenance.json must be a JSON object")
+        return
+    prov_claims = prov_raw.get("claims") if isinstance(prov_raw.get("claims"), dict) else prov_raw
+
+    app_root = app_dir.resolve()
+    out_root = (app_dir / "output").resolve()
+    n_verified_claims = 0
+    total_data_refs = 0
+    total_bib_refs = 0
+    missing_cids = [cid for cid in claims if cid not in prov_claims]
+    if missing_cids:
+        hard.append(f"output/claim_provenance.json missing primary_claims: {missing_cids}")
+
+    for cid in claims:
+        p_entry = prov_claims.get(cid)
+        if p_entry is None:
+            continue
+        if not isinstance(p_entry, dict):
+            hard.append(f"output/claim_provenance.json entry for '{cid}' must be an object")
+            continue
+        c_issues_before = len(hard)
+        ev_entry = evidence.get(cid) if isinstance(evidence.get(cid), dict) else {}
+        locked_ct = str(ev_entry.get("claim_type") or "").strip().lower()
+        got_ct = str(p_entry.get("claim_type") or "").strip().lower()
+        if locked_ct and got_ct != locked_ct:
+            hard.append(
+                f"output/claim_provenance.json claim_type altered for '{cid}' (got {got_ct!r}, locked {locked_ct!r})"
+            )
+        elif got_ct and got_ct not in _VALID_CLAIM_TYPES:
+            hard.append(f"output/claim_provenance.json has invalid claim_type {got_ct!r} for '{cid}'")
+        eff_ct = locked_ct or got_ct
+
+        raw_drefs = p_entry.get("data_refs") if "data_refs" in p_entry else p_entry.get("data_files")
+        valid_drefs: list[str] = []
+        if raw_drefs is not None:
+            if not isinstance(raw_drefs, list) or not all(isinstance(x, str) and x.strip() for x in raw_drefs):
+                hard.append(f"output/claim_provenance.json '{cid}'.data_refs must be a list of non-empty strings")
+            else:
+                for df in raw_drefs:
+                    norm = _normalize_rel_data_path(df)
+                    if not norm or norm not in verified_manifest_files:
+                        hard.append(
+                            f"output/claim_provenance.json '{cid}' references data_file '{df}' "
+                            f"not found in data_collected/manifest.json"
+                        )
+                    else:
+                        valid_drefs.append(norm)
+
+        raw_brefs = p_entry.get("bib_refs")
+        valid_brefs: list[str] = []
+        if raw_brefs is not None:
+            if not isinstance(raw_brefs, list) or not all(isinstance(x, str) and x.strip() for x in raw_brefs):
+                hard.append(f"output/claim_provenance.json '{cid}'.bib_refs must be a list of non-empty strings")
+            else:
+                for br in raw_brefs:
+                    if not _bib_ref_resolves(br, bib_index):
+                        hard.append(
+                            f"output/claim_provenance.json '{cid}' has unresolved bib_ref {br!r} "
+                            f"not found in output/bibliography.json"
+                        )
+                    else:
+                        valid_brefs.append(br.strip())
+
+        raw_orefs = p_entry.get("output_refs")
+        valid_orefs: list[str] = []
+        if raw_orefs is not None:
+            if not isinstance(raw_orefs, list) or not all(isinstance(x, str) and x.strip() for x in raw_orefs):
+                hard.append(f"output/claim_provenance.json '{cid}'.output_refs must be a list of non-empty strings")
+            else:
+                for oref in raw_orefs:
+                    s_oref = oref.strip()
+                    if s_oref.lower().startswith(("http://", "https://")):
+                        hard.append(
+                            f"output/claim_provenance.json '{cid}' output_ref must be a local output/ path, not URL: {oref!r}"
+                        )
+                        continue
+                    base_part = re.split(r"[:#]", s_oref, maxsplit=1)[0].strip()
+                    op = Path(base_part)
+                    if not base_part or op.is_absolute() or ".." in op.parts:
+                        hard.append(
+                            f"output/claim_provenance.json '{cid}' has invalid output_ref path {oref!r}"
+                        )
+                        continue
+                    cand = app_root / op
+                    if not cand.exists() and not base_part.startswith("output/"):
+                        cand = app_root / "output" / op
+                    if cand.is_symlink():
+                        hard.append(f"output/claim_provenance.json '{cid}' output_ref must not be a symlink: {oref!r}")
+                        continue
+                    try:
+                        cand_res = cand.resolve()
+                    except OSError:
+                        hard.append(f"output/claim_provenance.json '{cid}' output_ref unresolvable: {oref!r}")
+                        continue
+                    if out_root not in cand_res.parents or not cand_res.is_file():
+                        hard.append(
+                            f"output/claim_provenance.json '{cid}' output_ref file missing under output/: {oref!r}"
+                        )
+                    else:
+                        valid_orefs.append(s_oref)
+
+        if not (valid_drefs or valid_brefs):
+            hard.append(
+                f"output/claim_provenance.json '{cid}' has no citable origin "
+                f"(must cite at least one manifest-verified data_ref or bibliography.json bib_ref)"
+            )
+        if eff_ct in ("calibration_fit", "directional_policy", "quantitative_policy") and not valid_orefs:
+            warn.append(
+                f"output/claim_provenance.json '{cid}' ({eff_ct}) omits output_refs linking to output/ artifacts"
+            )
+        total_data_refs += len(valid_drefs)
+        total_bib_refs += len(valid_brefs)
+        if len(hard) == c_issues_before:
+            n_verified_claims += 1
+
+    metrics["claim_provenance_verified"] = f"{n_verified_claims}/{len(claims)}"
+    metrics["claim_provenance_data_refs"] = total_data_refs
+    metrics["claim_provenance_bib_refs"] = total_bib_refs
+
+
+def check_data_and_contract(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    sealed_preholdout: bool = False,
+) -> None:
+    contract_p = app_dir / "decision_contract.yaml"
+    contract_doc: dict[str, Any] | None = None
+    if contract_p.is_symlink():
+        hard.append("decision_contract.yaml must not be a symlink")
+    elif not contract_p.is_file():
         hard.append("missing decision_contract.yaml (concise Stage-1 signed scope contract)")
     else:
         try:
@@ -653,11 +1173,11 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
             if not isinstance(doc, dict):
                 hard.append("decision_contract.yaml is not a YAML mapping")
             else:
+                contract_doc = doc
                 missing_k = [k for k in ("comparators", "train_holdout_split", "perspectives", "horizons") if not doc.get(k)]
                 if missing_k:
                     warn.append(f"decision_contract.yaml missing recommended keys: {missing_k}")
                 metrics["contract_keys"] = sorted(doc.keys())
-                hard.extend(_evidence_contract_issues(doc))
                 hard.extend(_pivotal_targets_contract_issues(doc))
         except Exception as e:
             hard.append(f"decision_contract.yaml parse error: {e}")
@@ -665,11 +1185,15 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
     data_dir = app_dir / "data_collected"
     man_p = data_dir / "manifest.json"
     if not man_p.is_file():
+        if contract_doc is not None:
+            hard.extend(_evidence_contract_issues(contract_doc, warn=warn))
         hard.append("missing data_collected/manifest.json")
         return
     try:
         man = json.loads(man_p.read_text(encoding="utf-8"))
     except Exception as e:
+        if contract_doc is not None:
+            hard.extend(_evidence_contract_issues(contract_doc, warn=warn))
         hard.append(f"data_collected/manifest.json invalid JSON: {e}")
         return
     if isinstance(man, list):
@@ -677,16 +1201,22 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
     elif isinstance(man, dict):
         entries = man.get("datasets") or man.get("files") or []
     else:
+        if contract_doc is not None:
+            hard.extend(_evidence_contract_issues(contract_doc, warn=warn))
         hard.append("data_collected/manifest.json must be a JSON object or list")
         return
     if isinstance(entries, dict):
         entries = [{"filename": k, **(v if isinstance(v, dict) else {})} for k, v in entries.items()]
     if not isinstance(entries, list) or not entries:
+        if contract_doc is not None:
+            hard.extend(_evidence_contract_issues(contract_doc, warn=warn))
         hard.append("data_collected/manifest.json lists 0 primary datasets")
         return
     data_root = data_dir.resolve()
     verified = 0
     with_url = 0
+    verified_manifest_files: set[str] = set()
+    manifest_url_files: set[str] = set()
     for item in entries:
         if not isinstance(item, dict):
             continue
@@ -727,8 +1257,11 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
         if got_sha != exp_sha:
             hard.append(f"SHA-256 mismatch for {fn_str} (manifest={exp_sha[:12]}, disk={got_sha[:12]})")
             continue
+        rel_posix = fp_res.relative_to(data_root).as_posix()
+        verified_manifest_files.add(rel_posix)
         if str(item.get("source_url") or item.get("url") or "").strip().startswith(("http://", "https://")):
             with_url += 1
+            manifest_url_files.add(rel_posix)
         verified += 1
     metrics["n_datasets_verified"] = verified
     metrics["n_datasets_with_url"] = with_url
@@ -736,6 +1269,25 @@ def check_data_and_contract(app_dir: Path, hard: list[str], warn: list[str], met
         hard.append("0 primary datasets verified in data_collected/")
     elif with_url == 0:
         hard.append("manifest.json has 0 entries with a valid http(s) source_url/url")
+
+    if contract_doc is not None:
+        hard.extend(
+            _evidence_contract_issues(
+                contract_doc,
+                verified_manifest_files=verified_manifest_files,
+                manifest_url_files=manifest_url_files,
+                warn=warn,
+                sealed_preholdout=sealed_preholdout,
+            )
+        )
+        ev_map = contract_doc.get("claim_evidence")
+        if isinstance(ev_map, dict):
+            metrics["claim_provenance_contract_typed"] = sum(
+                1 for e in ev_map.values() if isinstance(e, dict) and str(e.get("claim_type") or "").strip().lower() in _VALID_CLAIM_TYPES
+            )
+            metrics["claim_provenance_contract_data_refs"] = sum(
+                len(e.get("data_files") or []) for e in ev_map.values() if isinstance(e, dict) and isinstance(e.get("data_files"), list)
+            )
 
     # v3.5.1 Fix: Reject raw literature search-result dumps saved inside data_collected/
     # (uninspected multi-hit search caches belong in /tmp, never inside data_collected/).
@@ -3091,7 +3643,7 @@ def verify_workspace(
     warn: list[str] = []
     metrics: dict[str, Any] = {}
 
-    check_data_and_contract(root, hard, warn, metrics)
+    check_data_and_contract(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal")
@@ -3113,6 +3665,7 @@ def verify_workspace(
             )
         check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full")
         check_pivotal_targets(root, hard, warn, metrics, stage="full", locked_contract_path=locked_contract_path)
+        check_claim_provenance(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         check_cross_file_parity(root, hard, warn, metrics)
         check_report_audit(root, hard, warn, metrics)
         out_p = root / "v3_verify_report.json"

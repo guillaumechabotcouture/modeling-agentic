@@ -654,6 +654,40 @@ class V3Orchestrator:
             except OSError:
                 pass
 
+    def _active_claim_metadata(self) -> dict[str, dict[str, Any]]:
+        """Read claim types and manifest-verified citable origins from the intake-locked contract."""
+        locked = self._locked_contract_path()
+        src = locked if (locked.is_file() and not locked.is_symlink()) else (self.app_dir / "decision_contract.yaml")
+        meta = claim_review.read_claim_metadata(src)
+        if not meta:
+            return {}
+        # When manifest.json is present, confirm empirical_forensic data_files actually exist in the verified manifest
+        # (allowing holdout-seal quarantined files while the pre-holdout seal is active).
+        man_p = self.app_dir / "data_collected" / "manifest.json"
+        if man_p.is_file() and not man_p.is_symlink():
+            verified_files, _, _ = verifier._collect_verified_manifest_files(self.app_dir)
+            doc: dict[str, Any] = {}
+            if self._seal_active and src.is_file() and not src.is_symlink():
+                try:
+                    import yaml as _yaml
+                    loaded = _yaml.safe_load(src.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        doc = loaded
+                except Exception:
+                    doc = {}
+            for entry in meta.values():
+                verified_dfs: list[str] = []
+                for df in entry.get("data_files") or []:
+                    norm = verifier._normalize_rel_data_path(df)
+                    if norm and (
+                        norm in verified_files
+                        or (self._seal_active and verifier._matches_seal_quarantine(norm, doc))
+                    ):
+                        verified_dfs.append(norm)
+                entry["verified_data_files"] = verified_dfs
+                entry["has_empirical_origin"] = bool(verified_dfs or (entry.get("bib_refs") or []))
+        return meta
+
     def _write_meta_atomic(self, meta: dict[str, Any]) -> None:
         """Atomically write v3_run_meta.json to app_dir and log_dir so external kills never corrupt telemetry."""
         payload = json.dumps(meta, indent=2)
@@ -1438,6 +1472,7 @@ class V3Orchestrator:
             if pf["review_id"] not in seen_rids:
                 merged_findings.append(pf)
                 seen_rids.add(pf["review_id"])
+        claim_meta = self._active_claim_metadata()
         if merged_findings and ready and (remaining is None or remaining > 120):
             response, mutated, after = self._run_guarded_critic(
                 tag,
@@ -1446,6 +1481,7 @@ class V3Orchestrator:
                     merged_findings,
                     phase,
                     verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
+                    claim_meta=claim_meta,
                 ),
                 stage_label=tag,
                 images=self._find_output_pngs(cal_only=stage == "cal")[:4],
@@ -1459,7 +1495,8 @@ class V3Orchestrator:
                 recheck = _parse_critic_verdict(response, tag)
                 checked_files = after
         return claim_review.assess_claims(
-            claims, merged_findings, recheck, source=tag, artifact_hashes=checked_files, verification=verification,
+            claims, merged_findings, recheck, source=tag, artifact_hashes=checked_files,
+            verification=verification, claim_meta=claim_meta,
         ), verification
 
     def _checkpoint_identity(self, name: str, instruction: str) -> dict[str, Any]:
@@ -2016,7 +2053,7 @@ class V3Orchestrator:
         is_deep = context.is_deep
         budget_scale = context.budget_scale
         cal_rep = calibration.verification
-        claim_scope_prompt = claim_review.scope_prompt(calibration.claims)
+        claim_scope_prompt = claim_review.scope_prompt(calibration.claims, claim_meta=self._active_claim_metadata())
         review_start_cost = compute_exact_total_cost(self.stages, self.cfg.builder)[2]
 
         # Stage 2a.5 (P1 Fix #5): Parallel Dual Pre-Policy Gate (Visual-Cal + Mechanistic/Benchmark)
@@ -2181,7 +2218,7 @@ class V3Orchestrator:
         open_pivotal_items = [
             item for item in (pre_review.get("findings") or [])
             if item.get("status") == "open"
-            and item.get("decision_impact") == "pivotal"
+            and claim_review.is_pivotal_impact(item.get("decision_impact"))
             and item.get("root_cause") == "fixable_formulation_or_data"
         ]
         remaining_bt = self._remaining_run_s()
@@ -2207,6 +2244,8 @@ class V3Orchestrator:
             )
             prev_open_piv = set(pre_review.get("open_pivotal_fixable") or [])
             new_open_piv = set(bt_review.get("open_pivotal_fixable") or [])
+            prev_blocked_claims = set(pre_review.get("pivotal_blocked_claims") or [])
+            new_blocked_claims = set(bt_review.get("pivotal_blocked_claims") or [])
             prev_res_ids = {item["review_id"] for item in pre_review["findings"] if item["status"] == "resolved"}
             new_res_ids = {item["review_id"] for item in bt_review["findings"] if item["status"] == "resolved"}
             prev_hards_bt = len(cal_rep.get("hard_failures") or [])
@@ -2214,7 +2253,10 @@ class V3Orchestrator:
             bt_accepted = bool(
                 (bt_rep.get("ok") or new_hards_bt <= prev_hards_bt)
                 and prev_res_ids <= new_res_ids
-                and new_open_piv < prev_open_piv
+                and (
+                    new_open_piv < prev_open_piv
+                    or (new_open_piv <= prev_open_piv and new_blocked_claims < prev_blocked_claims)
+                )
             )
             self._repair_progress_log.append({
                 "loop": "stage2a5_pivotal_backtrack", "iter": 1,
@@ -2238,16 +2280,23 @@ class V3Orchestrator:
         calibration.mechanistic_verdict = cal_mech_obj.get("verdict")
         calibration.n_high = len(pre_policy_high)
         calibration.review_cost_usd = round(compute_exact_total_cost(self.stages, self.cfg.builder)[2] - review_start_cost, 4)
-        policy_admitted, _ = self._policy_gate_decision(cal_rep, pre_review, calibration.claims)
+        claim_meta = self._active_claim_metadata()
+        policy_admitted, _ = self._policy_gate_decision(
+            cal_rep, pre_review, calibration.claims, claim_meta=claim_meta,
+        )
         if policy_admitted:
             self._checkpoint("policy", context, calibration)
         return self._run_policy(context, calibration, fresh_session=fresh_session)
 
     @staticmethod
     def _policy_gate_decision(
-        cal_rep: dict[str, Any], pre_review: dict[str, Any], primary_claims: dict[str, str],
+        cal_rep: dict[str, Any],
+        pre_review: dict[str, Any],
+        primary_claims: dict[str, str],
+        *,
+        claim_meta: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[bool, str]:
-        """Three-way pre-policy gate: block on broken calibration or all-claims pivotal failure; scope partial claims."""
+        """Three-way pre-policy gate: block on broken calibration or all-(policy-)claims pivotal failure; scope partial claims."""
         hard_msgs = list(cal_rep.get("hard_failures") or [])
         hard_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in hard_msgs])
         non_pivotal_hards = [c for c in hard_codes if c != "PIVOTAL_TARGET_MISS"]
@@ -2256,16 +2305,25 @@ class V3Orchestrator:
         if primary_claims:
             if pre_review.get("all_claims_pivotal_blocked"):
                 return False, "all_claims_pivotal_blocked"
-            # Also block if failed identifiable pivotal targets cover all primary claims even without specialist recheck.
+            if pre_review.get("all_policy_claims_pivotal_blocked"):
+                return False, "all_policy_claims_pivotal_blocked"
+            # Also block if failed identifiable pivotal targets cover all policy/model claims even without specialist recheck.
             piv_results = (cal_rep.get("metrics") or {}).get("pivotal_target_results") or []
             failed_claims: set[str] = set()
             for r in piv_results:
                 if isinstance(r, dict) and r.get("identifiable_from_data", True) and not r.get("passed", True):
                     failed_claims.update(c for c in (r.get("claims") or []) if c in primary_claims)
-            if failed_claims and failed_claims >= set(primary_claims):
+            policy_claims = {
+                c for c in primary_claims
+                if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"
+            }
+            target_scope = policy_claims or set(primary_claims)
+            if failed_claims and failed_claims >= target_scope:
                 return False, "all_claims_pivotal_target_missed"
             if pre_review.get("pivotal_blocked_claims") or failed_claims:
                 return True, "scoped_partial_claims"
+            if pre_review.get("magnitude_caveated_claims"):
+                return True, "admitted_magnitude_caveated"
             return True, "admitted"
         # Legacy workspaces without declared primary_claims: block only if an explicit pivotal fixable defect remained open.
         if pre_review.get("open_pivotal_fixable"):
@@ -2275,8 +2333,9 @@ class V3Orchestrator:
     def _run_policy(
         self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool,
     ) -> dict[str, Any]:
+        claim_meta = self._active_claim_metadata()
         policy_admitted, gate_reason = self._policy_gate_decision(
-            calibration.verification, calibration.review, calibration.claims,
+            calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta,
         )
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
@@ -2333,7 +2392,7 @@ class V3Orchestrator:
         primary_claims = calibration.claims
         pre_review = calibration.review
         pre_notice = claim_review.publication_notice(pre_review)
-        claim_scope_prompt = claim_review.scope_prompt(primary_claims)
+        claim_scope_prompt = claim_review.scope_prompt(primary_claims, claim_meta=claim_meta)
 
         # v3.5.2 Atomic Pre-Holdout Unlock at Stage 2a -> Stage 2b boundary (freezes model/ hashes & restores raw vault)
         unlock_header = ""
@@ -2359,6 +2418,9 @@ class V3Orchestrator:
                 "\nThe harness triaged these claims before policy analysis:\n"
                 "- Any claim marked **Insufficient fit** failed decision-critical calibration after backtrack: "
                 "quarantine its numbers strictly as exploratory and do NOT recommend a policy from it.\n"
+                "- Any claim marked **Directional finding only (magnitude caveated)** has a robust directional sign "
+                "across sensitivity bounds despite an open magnitude/precision defect: issue the directional policy "
+                "conclusion clearly while explicitly caveating exact point-estimate/ICER precision.\n"
                 "- Any claim marked **Evidence-limited** rests on a data-non-identifiable quantity: run a mandatory "
                 "sensitivity/mechanism-fork envelope across its plausible range and state whether the ranking is invariant or where it flips.\n"
                 "- Deliver full policy analysis for all independent passing claims.\n\n" + pre_notice
@@ -2752,6 +2814,7 @@ class V3Orchestrator:
             "output/publication_brief.md",
             "output/bibliography.json",
             "output/answer.json",
+            "output/claim_provenance.json",
         }
         diag_snap = self.state_dir / "blocked_diag_snapshot"
         self._save_snapshot(target_dir=diag_snap)
