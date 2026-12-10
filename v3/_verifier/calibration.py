@@ -563,6 +563,17 @@ def _audit_posterior_convergence(
             metrics["posterior_ess_min_path"] = min_p
             if min_e < 200:
                 hard.append(f"low posterior ESS={min_e:.1f} (<200) at {min_p}; increase sampling budget or improve proposal")
+            elif stage == "cal":
+                # v3.6 P0-2: Enforce declared deep-mode ESS floor deterministically BEFORE Stage 2a.5 critics!
+                samp_blk = cal_doc.get("sampler") if isinstance(cal_doc.get("sampler"), dict) else {}
+                decl_target = _to_float(samp_blk.get("deep_mode_ess_target"))
+                decl_met = samp_blk.get("deep_mode_ess_target_met")
+                deep_floor = min(500.0, decl_target) if (decl_target is not None and decl_target >= 500.0) else 500.0
+                if (decl_met is False or (decl_target is not None and decl_target >= 500.0)) and min_e < deep_floor:
+                    hard.append(
+                        f"low deep-mode posterior ESS={min_e:.1f} (<{deep_floor:.0f} Stage-2a floor; declared target="
+                        f"{decl_target if decl_target is not None else 1000:.0f}) at {min_p}; increase sampling budget or tune proposal before Stage 2a.5"
+                    )
         elif minor_ess:
             fin_m = [(p, float(v)) for p, v in minor_ess if v is not None and math.isfinite(v)]
             if fin_m:
@@ -570,6 +581,15 @@ def _audit_posterior_convergence(
         for mp, mv in minor_ess:
             if mv is not None and math.isfinite(mv) and mv < 200:
                 warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
+
+    # v3.6 P0-2: Respect explicit self-reported Stage-2a gate failure so unready calibrations repair before Stage 2a.5 critics.
+    if stage == "cal":
+        s2a_st = cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}
+        if s2a_st.get("ready_for_policy_runs") is False or s2a_st.get("acceptance_gates_cleared") is False:
+            hard.append(
+                "calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False; "
+                "resolve remaining Stage-2a convergence/fit gates before cross-family Stage 2a.5 review"
+            )
 
     # Evaluate active posterior R-hat (take MAX across ALL active hypotheses — fixes v3.5.1 first-match bug!)
     if not rhat_exempt:
@@ -828,8 +848,10 @@ def _audit_ensemble_stacking(
     hard: list[str],
     warn: list[str],
     metrics: dict[str, Any],
+    *,
+    stage: str = "full",
 ) -> None:
-    # Deep-Mode rolling-origin fold ESS & stacking-collapse audit (only on folds actually used in stacking!)
+    # Deep-Mode rolling-origin fold ESS, fold R-hat & stacking-collapse audit!
     est = cal_doc.get("ensemble_stacking")
     if isinstance(est, dict):
         w_map = est.get("weights") if isinstance(est.get("weights"), dict) else {}
@@ -838,6 +860,7 @@ def _audit_ensemble_stacking(
         eff_n = host_eff_n
         min_f_ess = _to_float(est.get("min_fold_ess_observed"))
         n_excl_rows = int(_to_float(est.get("n_degenerate_rows_excluded")) or 0)
+        n_tot_rows = int(_to_float(est.get("n_rows_total")) or 0)
         if min_f_ess is None and n_excl_rows == 0:
             fold_ess_vals: list[float] = []
 
@@ -861,19 +884,47 @@ def _audit_ensemble_stacking(
             if fold_ess_vals:
                 min_f_ess = min(fold_ess_vals)
 
+        # v3.6 P0-2: Audit rolling-origin per-fold R-hat across hypotheses when reported in rolling_origin.fold_rhat_max.
+        ro_blk = cal_doc.get("rolling_origin") if isinstance(cal_doc.get("rolling_origin"), dict) else {}
+        fold_rhat_map = ro_blk.get("fold_rhat_max") if isinstance(ro_blk.get("fold_rhat_max"), dict) else {}
+        max_fold_rhat: float | None = None
+        max_fold_rhat_hyp: str | None = None
+        for fk, fvals in fold_rhat_map.items():
+            vals_list = fvals if isinstance(fvals, list) else [fvals]
+            for fv in vals_list:
+                fnum = _to_float(fv)
+                if fnum is not None and math.isfinite(fnum):
+                    if max_fold_rhat is None or fnum > max_fold_rhat:
+                        max_fold_rhat = fnum
+                        max_fold_rhat_hyp = str(fk)
+
         metrics["ensemble_stacking_audit"] = {
             "n_models": len(w_map),
             "n_nonzero_weights": sum(1 for v in w_vals if v > 1e-6),
             "effective_n_models": eff_n,
             "min_fold_ess": round(min_f_ess, 2) if min_f_ess is not None else None,
+            "max_fold_rhat": round(max_fold_rhat, 4) if max_fold_rhat is not None else None,
+            "n_degenerate_rows_excluded": n_excl_rows,
             "stacking_reliability": est.get("stacking_reliability"),
         }
+        if stage == "cal" and max_fold_rhat is not None and max_fold_rhat > 1.15:
+            hard.append(
+                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.15) on "
+                f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
+            )
         if len(w_map) >= 2:
-            if min_f_ess is not None and min_f_ess < 25.0 and eff_n is not None and eff_n <= 1.05 and n_excl_rows == 0:
+            heavy_degenerate_drop = bool(n_excl_rows > 0 and n_tot_rows > 0 and (n_excl_rows / n_tot_rows) >= (1.0 / 3.0))
+            if (
+                min_f_ess is not None
+                and min_f_ess < 25.0
+                and eff_n is not None
+                and eff_n <= 1.05
+                and (n_excl_rows == 0 or (stage == "cal" and heavy_degenerate_drop))
+            ):
                 hard.append(
-                    f"degenerate rolling-origin stacking collapse: min fold ESS={min_f_ess:.1f} (<25) "
-                    f"produced 1.0/0.0 weights (effective_n_models={eff_n:.2f}); fix fold proposals or pass "
-                    f"fold_ess to bayesian_stacking_weights(..., min_fold_ess=50.0)"
+                    f"degenerate rolling-origin stacking collapse: min fold ESS={min_f_ess:.1f} (<25; "
+                    f"excluded={n_excl_rows}/{n_tot_rows}) produced 1.0/0.0 weights (effective_n_models={eff_n:.2f}); "
+                    f"fix fold proposals before Stage 2a.5"
                 )
             elif min_f_ess is not None and min_f_ess < 50.0 and n_excl_rows == 0:
                 warn.append(
@@ -988,7 +1039,7 @@ def check_calibration_and_holdout(
         _audit_identifiability_and_saturation(
             cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics,
         )
-        _audit_ensemble_stacking(cal_doc, hard, warn, metrics)
+        _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage)
 
 
 def check_calibration_stage_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:

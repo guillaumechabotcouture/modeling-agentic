@@ -289,6 +289,55 @@ def extract_pdf_text_and_tables(pdf_path: str | Path, max_pages: int = 50) -> di
     }
 
 
+_TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
+
+
+def strip_holdout_csv_text(
+    raw_text: str,
+    cutoff_year: int,
+    *,
+    op: str = ">=",
+) -> tuple[str, int, list[str]]:
+    """Strip rows whose temporal column matches `op cutoff_year` before previewing CSVs in Stage 1.
+
+    Uses the exact chronological date/year rule engine from `v3.holdout_seal._match_rule` so
+    pre-print Stage-1 EDA previews enforce the same boundary as the post-Stage-1 physical holdout seal.
+    Returns `(filtered_csv_text, n_rows_stripped, matched_temporal_columns)`.
+    """
+    from v3.holdout_seal import _match_rule  # lazy import to keep v3.lib standalone
+
+    rows_all = list(csv.reader(raw_text.splitlines()))
+    if not rows_all:
+        return raw_text, 0, []
+    header = rows_all[0]
+    body = rows_all[1:]
+    yr_idxs = [
+        i for i, c in enumerate(header)
+        if c and "birth" not in c.lower() and _TEMPORAL_COL_RE.search(c.strip())
+    ]
+    if not yr_idxs:
+        return raw_text, 0, []
+    kept: list[list[str]] = []
+    n_stripped = 0
+    for row in body:
+        excluded = False
+        for idx in yr_idxs:
+            if idx < len(row):
+                matched, _ = _match_rule(row[idx], op, int(cutoff_year))
+                if matched:
+                    excluded = True
+                    break
+        if excluded:
+            n_stripped += 1
+        else:
+            kept.append(row)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    writer.writerows(kept)
+    return buf.getvalue(), n_stripped, [header[i] for i in yr_idxs]
+
+
 class EvidenceStore:
     """Manages primary dataset downloads, in-memory blinding filters, and SHA-256 manifest.json."""
 
@@ -300,6 +349,7 @@ class EvidenceStore:
         exclude_ids: Sequence[str] | None = None,
         blinding_note: str = "Excluded published modeling/cost-effectiveness studies per commission blinding rules.",
         search_cache_dir: str | Path | None = None,
+        holdout_cutoff_year: int | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +361,7 @@ class EvidenceStore:
         )
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
+        self.holdout_cutoff_year = int(holdout_cutoff_year) if holdout_cutoff_year is not None else None
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
         self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())
         self._lock = threading.Lock()
@@ -408,6 +459,41 @@ class EvidenceStore:
             except OSError:
                 pass
             raise
+
+    def preview_csv(
+        self,
+        filename: str,
+        *,
+        max_rows: int = 10,
+        holdout_cutoff_year: int | None = None,
+        op: str = ">=",
+    ) -> dict[str, Any]:
+        """Inspect schema and leading pre-holdout rows of a saved CSV without exposing post-cutoff holdout rows."""
+        fp = self._confine_path(filename)
+        raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        raw_rows = list(csv.reader(raw_text.splitlines()))
+        total_body_rows = max(0, len(raw_rows) - 1)
+        eff_cutoff = holdout_cutoff_year if holdout_cutoff_year is not None else self.holdout_cutoff_year
+        n_withheld = 0
+        temporal_cols: list[str] = []
+        if eff_cutoff is not None:
+            filtered_text, n_withheld, temporal_cols = strip_holdout_csv_text(raw_text, int(eff_cutoff), op=op)
+            vis_rows = list(csv.reader(filtered_text.splitlines()))
+        else:
+            vis_rows = raw_rows
+        header = vis_rows[0] if vis_rows else []
+        body = vis_rows[1:] if len(vis_rows) > 1 else []
+        sample = [dict(zip(header, row)) for row in body[: max(0, int(max_rows))]]
+        return {
+            "filename": str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/"),
+            "columns": header,
+            "n_rows_total": total_body_rows,
+            "n_rows_visible": len(body),
+            "n_rows_withheld_post_cutoff": n_withheld,
+            "holdout_cutoff_year": int(eff_cutoff) if eff_cutoff is not None else None,
+            "temporal_columns_filtered": temporal_cols,
+            "sample_rows": sample,
+        }
 
     def fetch_url(
         self,

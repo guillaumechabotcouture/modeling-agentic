@@ -53,6 +53,7 @@ jobs:
           .venv/bin/python tests/test_v3_harbor_and_compute.py --self-test
           .venv/bin/python tests/test_v3_ensemble.py --self-test
           .venv/bin/python tests/test_v3_review_hardening.py --self-test
+          .venv/bin/python tests/test_v36_exoskeleton_upgrades.py --self-test
           .venv/bin/python tests/test_cowork_plugin.py --self-test
 
       - name: Run retained cloud burst infrastructure self-tests

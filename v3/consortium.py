@@ -51,6 +51,8 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
         entry["fit_csv_present"] = True
         train_pairs: list[tuple[float, float]] = []
         roll_pairs: list[tuple[float, float]] = []
+        series_train: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        series_roll: dict[tuple[str, str], list[tuple[float, float]]] = {}
         in_ci = 0
         tot_ci = 0
         skipped_holdout = 0
@@ -68,10 +70,16 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                         continue
                     lo = _to_float_safe(row.get("ci_low") or row.get("modeled_low"))
                     hi = _to_float_safe(row.get("ci_high") or row.get("modeled_high"))
+                    per = _to_float_safe(row.get("period") or row.get("year"))
+                    skey = (str(row.get("metric") or "").strip(), str(row.get("stratum") or "").strip())
                     if "roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"):
                         roll_pairs.append((obs, mod))
+                        if per is not None:
+                            series_roll.setdefault(skey, []).append((per, obs))
                     else:
                         train_pairs.append((obs, mod))
+                        if per is not None:
+                            series_train.setdefault(skey, []).append((per, obs))
                         if lo is not None and hi is not None:
                             tot_ci += 1
                             if lo <= obs <= hi:
@@ -106,8 +114,80 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
         if roll_pairs:
             s_ro = sum(abs(o) for o, _ in roll_pairs)
             pm["rolling_wape"] = round(sum(abs(m - o) for o, m in roll_pairs) / s_ro, 4) if s_ro > 0 else None
+            # Compute deterministic lag-1 naive persistence WAPE over the rolling/training temporal grid.
+            pers_num = pers_den = 0.0
+            for skey, rpts in series_roll.items():
+                combined: dict[float, float] = {}
+                for tp, to in series_train.get(skey, []):
+                    combined[tp] = to
+                for rp, ro in rpts:
+                    combined[rp] = ro
+                ordered_p = sorted(combined)
+                prev_map = {ordered_p[i]: combined[ordered_p[i - 1]] for i in range(1, len(ordered_p))}
+                for rp, ro in rpts:
+                    if rp in prev_map:
+                        pers_num += abs(ro - prev_map[rp])
+                        pers_den += abs(ro)
+            if pers_den > 1e-12:
+                pm["naive_persistence_wape"] = round(pers_num / pers_den, 4)
         entry["pre_holdout_metrics"] = pm
+
+    # v3.6 P0-1: Deterministic free-run noise-sponge & persistence gate (catches outcome-conditioned shock resets early!).
+    pm = entry.get("pre_holdout_metrics") or {}
+    rep = entry.get("reported_diagnostics") if isinstance(entry.get("reported_diagnostics"), dict) else {}
+    rep_free_wape = _to_float_safe(rep.get("free_run_train_wape") or rep.get("unconditioned_free_run_wape"))
+    rep_cond_wape = _to_float_safe(rep.get("conditioned_train_wape") or rep.get("filtered_train_wape"))
+    rep_pers_wape = _to_float_safe(rep.get("naive_persistence_wape") or rep.get("rolling_naive_persistence_wape"))
+    train_wape = _to_float_safe(pm.get("train_wape"))
+    rolling_wape = _to_float_safe(pm.get("rolling_wape"))
+    if rolling_wape is None:
+        rolling_wape = _to_float_safe(rep.get("rolling_origin_wape") or rep.get("rolling_wape"))
+    pers_wape = _to_float_safe(pm.get("naive_persistence_wape")) or rep_pers_wape
+    if rep_free_wape is not None:
+        pm["reported_free_run_wape"] = round(rep_free_wape, 4)
+    if pers_wape is not None and "naive_persistence_wape" not in pm:
+        pm["naive_persistence_wape"] = round(pers_wape, 4)
+
+    disq_reasons: list[str] = []
+    noise_sponge = False
+    if rep_free_wape is not None and (rep_cond_wape is not None or train_wape is not None):
+        cond_ref = rep_cond_wape if rep_cond_wape is not None else train_wape
+        if cond_ref is not None and cond_ref < 0.50 and rep_free_wape > max(1.5 * max(cond_ref, 0.05), 0.70):
+            noise_sponge = True
+            pm["free_run_vs_conditioned_ratio"] = round(rep_free_wape / max(cond_ref, 1e-6), 2)
+            disq_reasons.append(
+                f"unconditioned free_run_wape={rep_free_wape:.3f} exceeds 1.5x conditioned_wape={cond_ref:.3f} (shock/filter noise-sponge)"
+            )
+    if rolling_wape is not None and train_wape is not None and rolling_wape > max(2.0 * max(train_wape, 0.05), 0.75):
+        noise_sponge = True
+        pm["rolling_vs_train_ratio"] = round(rolling_wape / max(train_wape, 1e-6), 2)
+        disq_reasons.append(
+            f"rolling_wape={rolling_wape:.3f} exceeds 2.0x train_wape={train_wape:.3f} and >0.75 (in-sample shock overfitting / free-run collapse)"
+        )
+    beats_pers: bool | None = None
+    if rolling_wape is not None and pers_wape is not None and pers_wape > 0.05:
+        beats_pers = rolling_wape <= pers_wape
+        pm["rolling_beats_persistence"] = beats_pers
+        if not beats_pers:
+            disq_reasons.append(
+                f"rolling_wape={rolling_wape:.3f} fails to beat naive_persistence_wape={pers_wape:.3f}"
+            )
+    entry["noise_sponge_collapse"] = noise_sponge
+    entry["disqualification_reasons"] = disq_reasons
+    entry["eligible_winner"] = bool(entry["fit_csv_present"] and not disq_reasons)
+    entry["pre_holdout_metrics"] = pm
     return entry
+
+
+def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, float, float]:
+    """Lower is better: eligible prototypes first, then rolling WAPE (or reported free-run WAPE), then train WAPE."""
+    pm = entry.get("pre_holdout_metrics") or {}
+    rw = _to_float_safe(pm.get("rolling_wape"))
+    fw = _to_float_safe(pm.get("reported_free_run_wape"))
+    tw = _to_float_safe(pm.get("train_wape"))
+    oos_score = rw if rw is not None else (fw if fw is not None else 999.0)
+    tr_score = tw if tw is not None else 999.0
+    return (0 if entry.get("eligible_winner") else 1, oos_score, tr_score)
 
 
 def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
@@ -115,7 +195,37 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
     sa = _score_single_prototype(work_a, "A")
     sb = _score_single_prototype(work_b, "B")
     imgs = [p for p in (sa.get("diagnostic_png"), sb.get("diagnostic_png")) if p]
-    return {"A": sa, "B": sb, "diagnostic_images": imgs}
+    elig_a = bool(sa.get("eligible_winner"))
+    elig_b = bool(sb.get("eligible_winner"))
+    if elig_a and elig_b:
+        rec_ch = "A" if _prototype_rank_key(sa) <= _prototype_rank_key(sb) else "B"
+        reason = f"Both charters passed pre-holdout free-run & persistence checks; Charter {rec_ch} leads on rolling/free-run WAPE."
+        both_failed = False
+    elif elig_a:
+        rec_ch = "A"
+        reason = f"Charter A passed free-run & persistence checks while Charter B was disqualified ({'; '.join(sb.get('disqualification_reasons') or ['missing fit'])})."
+        both_failed = False
+    elif elig_b:
+        rec_ch = "B"
+        reason = f"Charter B passed free-run & persistence checks while Charter A was disqualified ({'; '.join(sa.get('disqualification_reasons') or ['missing fit'])})."
+        both_failed = False
+    else:
+        rec_ch = "NEITHER_REPLACE_SKELETON"
+        reason = (
+            "BOTH prototypes failed pre-holdout free-run / persistence checks — discard shock-reset or "
+            "overfit prototype skeletons and synthesize a clean unconditioned mechanistic engine in Model v2."
+        )
+        both_failed = True
+    return {
+        "A": sa,
+        "B": sb,
+        "diagnostic_images": imgs,
+        "bakeoff_recommendation": {
+            "recommended_charter": rec_ch,
+            "both_failed_free_run": both_failed,
+            "reason": reason,
+        },
+    }
 
 
 def _prototype_has_usable_artifacts(work_dir: Path) -> bool:

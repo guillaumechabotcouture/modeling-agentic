@@ -124,6 +124,7 @@ class V3Config:
     allow_unreviewed_publish: bool = False  # Block Stage 5 if all mandatory Stage 4a/4b critics returned ERROR
     enable_stage125_gate: bool = True
     enable_stage2a5_mech_gate: bool = True
+    consolidate_stage2a5_repairs: bool | None = None  # None -> auto-enabled in mode="deep" (skip duplicate middle repair before pivotal backtrack)
     export_docx: bool = False
     repro_timeout_s: int = 420
     extra_pythonpath: str | None = None
@@ -1449,8 +1450,36 @@ class V3Orchestrator:
             "stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal",
         )
         actionable = [item for item in pre_review["findings"] if item.get("recheck_repair")][:2]
+        # v3.6 P2-1: Avoid redundant middle Stage 2a.5 repair pass when pre_policy_repair already ran AND
+        # every open actionable item is already queued for fresh-context stage2a5_pivotal_backtrack.
+        consolidate_2a5 = (
+            self.cfg.consolidate_stage2a5_repairs
+            if self.cfg.consolidate_stage2a5_repairs is not None
+            else is_deep
+        )
+        pivotal_open_ids = {
+            item["review_id"]
+            for item in (pre_review.get("findings") or [])
+            if item.get("status") == "open"
+            and claim_review.is_pivotal_impact(item.get("decision_impact"))
+            and item.get("root_cause") == "fixable_formulation_or_data"
+        }
+        skip_redundant_middle = bool(
+            consolidate_2a5
+            and need_pre_repair
+            and actionable
+            and all(item.get("review_id") in pivotal_open_ids for item in actionable)
+        )
+        if skip_redundant_middle:
+            self._repair_progress_log.append({
+                "loop": "stage2a5_finding_repair",
+                "iter": 0,
+                "action": "consolidated_to_pivotal_backtrack",
+                "reason": "pre_policy_repair_already_ran_all_actionable_are_pivotal",
+                "findings": sorted(item["review_id"] for item in actionable),
+            })
         remaining = self._remaining_run_s()
-        if actionable and (remaining is None or remaining > 480):
+        if actionable and not skip_redundant_middle and (remaining is None or remaining > 480):
             self._save_snapshot(self.state_dir / "pre_policy_retry_base")
             retry_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(actionable, indent=2))
             self._call_builder(
@@ -1633,7 +1662,7 @@ class V3Orchestrator:
                     cr_out.write_text(pre_rev_json, encoding="utf-8")
             except OSError:
                 pass
-            diag_ok, diag_bytes, diag_mut = self._write_blocked_diagnostic_report(
+            diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(
                 context, calibration, gate_reason
             )
             handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
@@ -1654,6 +1683,7 @@ class V3Orchestrator:
                 stage5_pub_brief_bytes=diag_bytes,
                 stage5_blocked_diagnostic_ok=diag_ok,
                 stage5_blocked_diagnostic_mutated_files=diag_mut,
+                blocked_diagnostic_audit=diag_audit,
                 modeling_handoff=handoff.HANDOFF,
             )
             self._final_meta_written = True
@@ -1675,11 +1705,15 @@ class V3Orchestrator:
             self._seal_active = False
             holdout_notice = self._seal_mgr.validation_notice(ul_led)
             unlock_header = (
-                f"[HOST HOLDOUT UNLOCKED: Pre-holdout `model/` SHA-256 frozen "
-                f"(`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`), raw `data_collected/` restored, "
-                f"`output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
-                f"`seal_status={ul_led.get('seal_status')}`). Score the frozen pre-holdout model cleanly on the "
-                f"unlocked holdout WITHOUT re-tuning calibration parameters on holdout rows.]\n\n"
+                f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` are SHA-256 frozen "
+                f"(`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
+                f"{len(ul_led.get('pre_holdout_freeze_files') or {})} frozen calibration file(s)), raw `data_collected/` "
+                f"restored, `output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
+                f"`seal_status={ul_led.get('seal_status')}`). Score the frozen Stage-2a posterior/engine ONCE on the "
+                f"unlocked holdout WITHOUT editing frozen calibration modules (`calibrate.py`, `engine.py`, `hyp_*.py`, "
+                f"`likelihood.py`) — place holdout scoring, policy counterfactuals, figures, and `reproduce.py` in "
+                f"Stage-2b driver files (`model/score_holdout.py`, `model/policy.py`, `model/figures.py`, "
+                f"`model/reproduce.py`) so `holdout_looks` stays strictly `1`!]\n\n"
             )
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
@@ -2084,7 +2118,7 @@ class V3Orchestrator:
 
     def _write_blocked_diagnostic_report(
         self, context: _RunContext, calibration: _CalibrationState, gate_reason: str,
-    ) -> tuple[bool, int, list[str]]:
+    ) -> tuple[bool, int, list[str], dict[str, Any]]:
         """Write a strictly read-only Blocked Diagnostic & Abstention Report when pre-policy calibration fails.
 
         Keeps the holdout physically sealed (`holdout_looks=0`) and SHA-256 locks all model/calibration/contract
@@ -2092,7 +2126,7 @@ class V3Orchestrator:
         """
         rem = self._remaining_run_s()
         if rem is not None and rem < 120:
-            return False, 0, []
+            return False, 0, [], {}
         allowed_outputs = {
             "output/report.md",
             "output/publication_brief.md",
@@ -2100,6 +2134,11 @@ class V3Orchestrator:
             "output/answer.json",
             "output/claim_provenance.json",
         }
+        # v3.6 P1-2: Allow emitting output/model_spec.yaml ONLY if Stage 2a did not already create one
+        # (existing Stage-2a model_spec.yaml stays strictly SHA-256 locked!).
+        ms_p = self.app_dir / "output" / "model_spec.yaml"
+        if not ms_p.exists() and not ms_p.is_symlink():
+            allowed_outputs.add("output/model_spec.yaml")
         diag_snap = self.state_dir / "blocked_diag_snapshot"
         self._save_snapshot(target_dir=diag_snap)
         pre_hashes = {
@@ -2149,7 +2188,7 @@ class V3Orchestrator:
                         p.unlink()
                     except OSError:
                         pass
-            return False, 0, mutated
+            return False, 0, mutated, {}
 
         seal_note = (
             "the holdout remains physically sealed (`seal_status=sealed`, `holdout_looks=0`)"
@@ -2186,9 +2225,27 @@ class V3Orchestrator:
                     ans_p.write_text(json.dumps(ans_obj, indent=2), encoding="utf-8")
             except Exception:
                 pass
+        # v3.6 P1-2: Audit blocked-report completeness (model_spec.yaml + claim_provenance.json + reproduce.py).
+        prov_hard: list[str] = []
+        prov_warn: list[str] = []
+        prov_metrics: dict[str, Any] = {}
+        try:
+            verifier.check_claim_provenance(self.app_dir, prov_hard, prov_warn, prov_metrics)
+        except Exception:
+            pass
+        repro_p = self.app_dir / "model" / "reproduce.py"
+        repro_bytes = int(repro_p.stat().st_size) if repro_p.is_file() and not repro_p.is_symlink() else 0
+        diag_audit = {
+            "model_spec_present": bool(ms_p.is_file() and not ms_p.is_symlink() and ms_p.stat().st_size > 20),
+            "claim_provenance_present": bool((self.app_dir / "output" / "claim_provenance.json").is_file()),
+            "claim_provenance_verified": bool(not prov_hard) if prov_metrics.get("claim_provenance") else None,
+            "claim_provenance_hard_failures": prov_hard[:6],
+            "reproduce_py_bytes": repro_bytes,
+            "reproduce_py_thin_wrapper": bool(0 < repro_bytes < 1200),
+        }
         pub_bytes = int(pub_p.stat().st_size) if pub_p.is_file() and not pub_p.is_symlink() else 0
         diag_ok = pub_bytes > 500 or (rep_p.is_file() and not rep_p.is_symlink() and rep_p.stat().st_size > 500)
-        return diag_ok, pub_bytes, []
+        return diag_ok, pub_bytes, [], diag_audit
 
     def _publish(
         self, context: _RunContext, s2_session: str, vrep: dict[str, Any],
@@ -2203,7 +2260,8 @@ class V3Orchestrator:
         docx_info: dict[str, int] | None = None
         can_publish = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
         handoff.write_handoff(self.app_dir, verification=vrep, publication="pending")
-        if can_publish and (critic_review_complete or self.cfg.allow_unreviewed_publish):
+        rem_s5 = self._remaining_run_s()
+        if can_publish and (critic_review_complete or self.cfg.allow_unreviewed_publish) and (rem_s5 is None or rem_s5 >= 60):
             # Export authoritative holdout_seal_audit.json strictly BEFORE Stage 5 SHA-256 lock!
             if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
                 self._seal_mgr.export_audit_json()
