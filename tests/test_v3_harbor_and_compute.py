@@ -245,6 +245,8 @@ def test_harbor_package_discovery_and_dotenv_loader() -> None:
         "v3/__init__.py",
         "v3/cli.py",
         "v3/orchestrator.py",
+        "v3/consortium.py",
+        "v3/snapshots.py",
         "v3/verifier.py",
         "v3/publish.py",
         "v3/lib/calib.py",

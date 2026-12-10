@@ -687,7 +687,7 @@ def test_zero_domain_literals_in_ensemble() -> None:
         r"lenacapavir|nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|afghanistan|brazil)\b",
         re.I,
     )
-    for rel in ("v3/lib/ensemble.py", "v3/lib/acquire.py", "v3/lib/calib.py", "v3/verifier.py", "v3/orchestrator.py", "v3/prompts/templates.py"):
+    for rel in ("v3/lib/ensemble.py", "v3/lib/acquire.py", "v3/lib/calib.py", "v3/verifier.py", "v3/orchestrator.py", "v3/consortium.py", "v3/snapshots.py", "v3/prompts/templates.py"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         m = forbidden.search(txt)
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"
