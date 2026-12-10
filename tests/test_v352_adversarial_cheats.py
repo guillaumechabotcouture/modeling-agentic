@@ -2175,6 +2175,68 @@ def test_33_pr506_claim_provenance_and_scoped_triage() -> None:
         assert meta_bt["claim_review"]["pivotal_blocked_claims"] == ["pol_quant"], meta_bt["claim_review"]
 
 
+def test_34_pr507_sporadic_panel_substratum_consistency() -> None:
+    """PR #507 regressions:
+    1) Sporadic zero-median sub-strata (med == 0, max >= 2) inside an active >=4-stratum panel emit warnings rather
+       than falling through to single-series national FIT_NOISE_SPONGE / FIT_TRAIN_WAPE hard failures.
+    2) An all-sporadic workspace (0 eligible non-sporadic strata) still hard-fails noise sponges (zero bypass).
+    3) Continuous-rate 4-stratum panels (med_obs <= 1.0) are NOT exempted from panel-wide amplitude collapse."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. 4 active non-sporadic strata + 2 sporadic zero-median strata with wide PIs -> 0 HARD failures
+        app_sp = root / "sporadic_in_panel"
+        _write_valid_workspace(app_sp)
+        rows = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        active_obs = [120, 180, 95, 240, 150, 210, 130, 175]
+        for s_idx in range(4):
+            for yr, ob in enumerate(active_obs, start=2013):
+                rows.append(f"{yr},A{s_idx},deaths,train,{ob},{ob*1.05:.1f},{ob*0.7:.1f},{ob*1.4:.1f}")
+            rows.append(f"2021,A{s_idx},deaths,rolling_origin,160,155,110,210")
+        spor_series = {
+            "Z0": [0, 4, 0, 2, 0, 0, 0, 25],
+            "Z1": [9, 0, 0, 2, 0, 0, 0, 0],
+        }
+        for s_lbl, obs_seq in spor_series.items():
+            for yr, ob in enumerate(obs_seq, start=2013):
+                rows.append(f"{yr},{s_lbl},deaths,train,{ob},5.0,0.2,80.0")
+            rows.append(f"2021,{s_lbl},deaths,rolling_origin,3,4,0.5,20")
+        (app_sp / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        h1, w1, m1 = [], [], {}
+        verifier.check_calibration_and_holdout(app_sp, h1, w1, m1, stage="cal", sealed_preholdout=True)
+        assert not h1, (h1, w1)
+        assert any("sporadic zero-median panel sub-stratum 'deaths[Z0]'" in x for x in w1), w1
+        assert any("sporadic zero-median panel sub-stratum 'deaths[Z1]'" in x for x in w1), w1
+
+        # 2. All-sporadic workspace (0 active eligible strata) -> MUST still hard-fail noise sponge!
+        app_all_sp = root / "all_sporadic"
+        _write_valid_workspace(app_all_sp)
+        rows2 = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        for s_idx in range(4):
+            for yr, ob in enumerate([0, 4, 0, 2, 0, 0, 0, 25], start=2013):
+                rows2.append(f"{yr},Z{s_idx},deaths,train,{ob},5.0,0.2,80.0")
+            rows2.append(f"2021,Z{s_idx},deaths,rolling_origin,3,4,0.5,20")
+        (app_all_sp / "output" / "calibration_fit.csv").write_text("\n".join(rows2) + "\n", encoding="utf-8")
+        h2, w2, m2 = [], [], {}
+        verifier.check_calibration_and_holdout(app_all_sp, h2, w2, m2, stage="cal", sealed_preholdout=True)
+        assert any("over-inflated predictive noise band" in x for x in h2), (h2, w2)
+
+        # 3. Continuous-rate 4-stratum panel (med_obs=0.10, volatile obs collapsed flat) -> MUST hard-fail panel amp collapse!
+        app_rate = root / "rate_amp_collapse"
+        _write_valid_workspace(app_rate)
+        rows3 = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        rate_seq = [0.04, 0.22, 0.06, 0.25, 0.05, 0.18, 0.08, 0.20]
+        for s_idx in range(4):
+            for yr, ob in enumerate(rate_seq, start=2013):
+                rows3.append(f"{yr},R{s_idx},rate,train,{ob},0.12,0.08,0.16")
+            rows3.append(f"2021,R{s_idx},rate,rolling_origin,0.14,0.12,0.08,0.16")
+        (app_rate / "output" / "calibration_fit.csv").write_text("\n".join(rows3) + "\n", encoding="utf-8")
+        h3, w3, m3 = [], [], {}
+        verifier.check_calibration_and_holdout(app_rate, h3, w3, m3, stage="cal", sealed_preholdout=True)
+        assert any("panel-wide amplitude collapse" in x for x in h3), (h3, w3)
+
+
+
 
 
 
