@@ -51,12 +51,14 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
     rolling_wape_exact: float | None = None
     pers_wape_exact: float | None = None
     matched_roll_wape_exact: float | None = None
-    grid_rows: dict[tuple[str, str, str, str], tuple[float, float]] = {}
+    grid_rows: dict[tuple[str, str, str, str, str], tuple[float, float]] = {}
     if fit_p.is_file():
         entry["fit_csv_present"] = True
         train_pairs: list[tuple[float, float]] = []
         roll_pairs: list[tuple[float, float]] = []
         series_train: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        raw_grid_rows: list[tuple[str, str, str, str, str, float, float]] = []
+        roll_fold_periods: dict[str, set[str]] = {}
         # Group rolling predictions by (split/fold, metric, stratum) so multi-step folds NEVER leak
         # future validation observations into subsequent steps of the same fold!
         fold_series_roll: dict[tuple[str, str, str], list[tuple[float, float, float]]] = {}
@@ -78,12 +80,15 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                     lo = _to_float_safe(row.get("ci_low") or row.get("modeled_low"))
                     hi = _to_float_safe(row.get("ci_high") or row.get("modeled_high"))
                     per = _to_float_safe(row.get("period") or row.get("year"))
-                    per_s = str(row.get("period") or row.get("year") or "").strip().lower()
+                    raw_per = str(row.get("period") or row.get("year") or "").strip().lower()
+                    per_s = str(int(round(per))) if (per is not None and abs(per - round(per)) < 1e-9) else raw_per
                     skey = (str(row.get("metric") or "").strip(), str(row.get("stratum") or "").strip())
                     is_roll = bool("roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"))
                     if per_s:
-                        gkey = ("rolling" if is_roll else "train", per_s, skey[0].lower(), skey[1].lower())
-                        grid_rows[gkey] = (obs, mod)
+                        kind = "rolling" if is_roll else "train"
+                        raw_grid_rows.append((kind, sp, per_s, skey[0].lower(), skey[1].lower(), obs, mod))
+                        if is_roll:
+                            roll_fold_periods.setdefault(sp, set()).add(per_s)
                     if is_roll:
                         roll_pairs.append((obs, mod))
                         if per is not None:
@@ -98,6 +103,10 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                                 in_ci += 1
         except Exception:
             pass
+
+        for kind, sp, per_s, met_l, strat_l, obs, mod in raw_grid_rows:
+            fold_sig = ",".join(sorted(roll_fold_periods.get(sp, ()))) if kind == "rolling" else ""
+            grid_rows[(kind, fold_sig, per_s, met_l, strat_l)] = (obs, mod)
 
         pm: dict[str, Any] = {
             "n_train_rows": len(train_pairs),
@@ -280,22 +289,57 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
 
 
 def _shared_grid_comparison(
-    grid_a: dict[tuple[str, str, str, str], tuple[float, float]],
-    grid_b: dict[tuple[str, str, str, str], tuple[float, float]],
+    grid_a: dict[tuple[str, str, str, str, str], tuple[float, float]],
+    grid_b: dict[tuple[str, str, str, str, str], tuple[float, float]],
     n_tot_a: int,
     n_tot_b: int,
 ) -> dict[str, Any]:
-    """Compare Charter A and Charter B on their exact shared `(split_kind, period, metric, stratum)` rows."""
-    shared_keys = sorted(set(grid_a) & set(grid_b))
-    shared_train = [k for k in shared_keys if k[0] == "train"]
-    shared_roll = [k for k in shared_keys if k[0] == "rolling"]
-    obs_mismatches = 0
-    for k in shared_keys:
-        oa, ob = grid_a[k][0], grid_b[k][0]
-        if abs(oa - ob) > max(1e-6, 0.01 * max(abs(oa), abs(ob), 1.0)):
-            obs_mismatches += 1
+    """Compare Charter A and Charter B on their shared `(split_kind, fold_sig, period, metric, stratum)` rows.
 
-    def _wape_on(g: dict[tuple[str, str, str, str], tuple[float, float]], keys: list[tuple[str, str, str, str]]) -> float | None:
+    Rolling folds are keyed by canonical forecast-period set so equivalent folds with different label conventions
+    (e.g. `rolling_fold1` vs `rolling_fold_2017`) align without overwriting overlapping periods. When both charters
+    are strictly single-stratum within a split and use different labels (e.g. `all` vs `region_total`), fall back to
+    single-stratum alignment while still enforcing exact observation-value agreement.
+    """
+    stratum_norm_fallback = False
+
+    def _align_split(
+        kind: str,
+    ) -> tuple[
+        dict[tuple[str, str, str, str, str], tuple[float, float]],
+        dict[tuple[str, str, str, str, str], tuple[float, float]],
+        list[tuple[str, str, str, str, str]],
+    ]:
+        nonlocal stratum_norm_fallback
+        ga = {k: v for k, v in grid_a.items() if k[0] == kind}
+        gb = {k: v for k, v in grid_b.items() if k[0] == kind}
+        shared = sorted(set(ga) & set(gb))
+        if not shared and ga and gb:
+            strata_a = {k[4] for k in ga}
+            strata_b = {k[4] for k in gb}
+            if len(strata_a) <= 1 and len(strata_b) <= 1:
+                ga_n = {(k[0], k[1], k[2], k[3], "<single>"): v for k, v in ga.items()}
+                gb_n = {(k[0], k[1], k[2], k[3], "<single>"): v for k, v in gb.items()}
+                shared_n = sorted(set(ga_n) & set(gb_n))
+                if shared_n:
+                    stratum_norm_fallback = True
+                    return ga_n, gb_n, shared_n
+        return ga, gb, shared
+
+    ga_tr, gb_tr, shared_train = _align_split("train")
+    ga_ro, gb_ro, shared_roll = _align_split("rolling")
+
+    obs_mismatches = 0
+    for ga_s, gb_s, keys in ((ga_tr, gb_tr, shared_train), (ga_ro, gb_ro, shared_roll)):
+        for k in keys:
+            oa, ob = ga_s[k][0], gb_s[k][0]
+            if abs(oa - ob) > max(1e-6, 0.01 * max(abs(oa), abs(ob), 1.0)):
+                obs_mismatches += 1
+
+    def _wape_on(
+        g: dict[tuple[str, str, str, str, str], tuple[float, float]],
+        keys: list[tuple[str, str, str, str, str]],
+    ) -> float | None:
         if not keys:
             return None
         den = sum(abs(g[k][0]) for k in keys)
@@ -314,13 +358,14 @@ def _shared_grid_comparison(
         "n_rows_B": n_tot_b,
         "row_coverage_ratio_A_to_B": ratio_ab,
         "coverage_asymmetry_warning": cov_asym,
+        "stratum_normalized_fallback": stratum_norm_fallback,
         "n_shared_train": len(shared_train),
         "n_shared_rolling": len(shared_roll),
         "shared_observation_mismatches": obs_mismatches,
-        "shared_train_wape_A": _wape_on(grid_a, shared_train),
-        "shared_train_wape_B": _wape_on(grid_b, shared_train),
-        "shared_rolling_wape_A": _wape_on(grid_a, shared_roll),
-        "shared_rolling_wape_B": _wape_on(grid_b, shared_roll),
+        "shared_train_wape_A": _wape_on(ga_tr, shared_train),
+        "shared_train_wape_B": _wape_on(gb_tr, shared_train),
+        "shared_rolling_wape_A": _wape_on(ga_ro, shared_roll),
+        "shared_rolling_wape_B": _wape_on(gb_ro, shared_roll),
     }
 
 

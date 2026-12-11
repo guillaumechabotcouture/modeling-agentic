@@ -467,8 +467,12 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         )
         (app / "model" / "engine.py").write_text("def step(x): return x\n", encoding="utf-8")
         (app / "model" / "settings.yaml").write_text("beta: 1.2\n", encoding="utf-8")
-        (app / "output" / "calibration.json").write_text(json.dumps({"fitted_params": {"beta": 1.2}}), encoding="utf-8")
+        (app / "output" / "calibration.json").write_text(
+            json.dumps({"stage": "stage2a", "wall_seconds": 12.1, "fitted_params": {"beta": 1.2}, "fit_statistics": {"train_wape": 0.08}}),
+            encoding="utf-8",
+        )
         (app / "output" / "calibration_fit.csv").write_text("period,split,observed,modeled\n2016,train,10,10.1\n2017,train,12,11.9\n", encoding="utf-8")
+        (app / "output" / "posterior_draws.json").write_text('{"beta": [1.1, 1.2, 1.3]}', encoding="utf-8")
 
         cal_f, drv_f = select_calibration_freeze_files(app / "model")
         assert "settings.yaml" in cal_f and "engine.py" in cal_f and drv_f == {}
@@ -477,15 +481,25 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         assert mgr.seal_from_contract()["seal_status"] == "sealed"
         assert mgr.unlock_for_holdout()["holdout_looks"] == 1
 
-        # Adding a brand-new policy.py (and appending holdout rows to calibration_fit.csv + holdout summary to calibration.json)
-        # keeps holdout_looks==1 while incrementing post_unlock_driver_edits -> 1!
+        # Adding a brand-new policy.py, updating stage/wall_seconds, adding nested fit_statistics.holdout,
+        # re-serializing CSV floats with an extra metadata column, appending holdout rows, and creating
+        # downstream policy_posterior_draws.csv MUST ALL keep holdout_looks==1 while bumping post_unlock_driver_edits -> 1!
         (app / "model" / "policy.py").write_text("# pure policy script\n", encoding="utf-8")
         (app / "output" / "calibration.json").write_text(
-            json.dumps({"fitted_params": {"beta": 1.2}, "holdout": {"wape": 0.12}}), encoding="utf-8"
+            json.dumps({
+                "stage": "stage2b",
+                "wall_seconds": 48.7,
+                "fitted_params": {"beta": 1.2},
+                "fit_statistics": {"train_wape": 0.08, "holdout": {"wape": 0.12}},
+                "holdout": {"wape": 0.12},
+            }),
+            encoding="utf-8",
         )
         (app / "output" / "calibration_fit.csv").write_text(
-            "period,split,observed,modeled\n2016,train,10,10.1\n2017,train,12,11.9\n2018,holdout,20,19.0\n", encoding="utf-8"
+            "period,split,observed,modeled,note\n2016.0,train,10.0,10.100,ok\n2017.0,train,12.0,11.90,ok\n2018,holdout,20,19.0,ok\n",
+            encoding="utf-8",
         )
+        (app / "output" / "policy_posterior_draws.csv").write_text("arm,draw,val\nA,0,1.0\n", encoding="utf-8")
         l1 = mgr.record_post_unlock_evaluation(label="add_policy")
         assert l1["holdout_looks"] == 1 and l1["post_unlock_driver_edits"] == 1, l1
 
@@ -629,6 +643,39 @@ def test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress() -
         assert sc["n_shared_rolling"] == 2 and sc["shared_observation_mismatches"] == 0, sc
         assert sc["shared_rolling_wape_B"] < sc["shared_rolling_wape_A"], sc
         assert bo["bakeoff_recommendation"]["recommended_charter"] == "B", bo["bakeoff_recommendation"]
+
+    # 1b. Single-stratum alias + multi-step rolling fold alignment (no overwrite across folds, e.g. fold1 vs fold_2017):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        wa, wb = root / "norm_A", root / "norm_B"
+        _write_prototype(
+            wa,
+            [
+                "2016,all,cases,train,100,101,80,120",
+                "2017,all,cases,train,110,111,85,135",
+                "2018,all,cases,rolling_fold1,120,115,90,145",
+                "2019,all,cases,rolling_fold1,130,125,95,160",
+                "2019,all,cases,rolling_fold2,130,128,100,160",
+            ],
+            {"charter": "A"},
+        )
+        _write_prototype(
+            wb,
+            [
+                "2016,total_pop,cases,train,100,102,80,120",
+                "2017,total_pop,cases,train,110,108,85,135",
+                "2018,total_pop,cases,rolling_fold_2017,120,118,90,145",
+                "2019,total_pop,cases,rolling_fold_2017,130,129,95,160",
+                "2019,total_pop,cases,rolling_fold_2018,130,129,100,160",
+            ],
+            {"charter": "B"},
+        )
+        bo_n = score_consortium_prototypes(wa, wb)
+        sc_n = bo_n["shared_grid_comparison"]
+        assert sc_n["stratum_normalized_fallback"] is True, sc_n
+        assert sc_n["n_shared_train"] == 2 and sc_n["n_shared_rolling"] == 3, sc_n
+        assert sc_n["shared_observation_mismatches"] == 0, sc_n
+        assert sc_n["shared_rolling_wape_B"] < sc_n["shared_rolling_wape_A"], sc_n
 
     # 2. Per-stage calibration wall-clock reserve on long runs (>=3600s) vs short runs (<3600s)
     with tempfile.TemporaryDirectory() as td:

@@ -145,11 +145,71 @@ def _hash_path_map(path_map: dict[str, str]) -> str:
     return h.hexdigest()
 
 
-def calibration_state_digest(app_dir: Path) -> str:
+_CAL_JSON_HOLDOUT_SUBSTRS = ("holdout", "held_out", "post_unlock", "sealed_eval", "oos_final", "stage2b")
+_CAL_JSON_EPHEMERAL_KEYS = frozenset({
+    "stage",
+    "phase",
+    "timestamp",
+    "generated_at",
+    "updated_at",
+    "wall_seconds",
+    "runtime_seconds",
+    "elapsed_seconds",
+    "evaluation_timestamp",
+})
+_STATE_FILE_TOKENS = ("posterior", "params", "draws", "trace", "samples", "fit_state")
+_DOWNSTREAM_STATE_EXCLUSIONS = ("policy", "scenario", "cea", "holdout", "intervention", "counterfactual", "strategy")
+
+
+def _strip_holdout_and_ephemeral(obj: Any) -> Any:
+    """Recursively drop holdout-evaluation and stage/timestamp metadata keys from `calibration.json`."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if kl in _CAL_JSON_EPHEMERAL_KEYS or any(tok in kl for tok in _CAL_JSON_HOLDOUT_SUBSTRS):
+                continue
+            out[k] = _strip_holdout_and_ephemeral(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_holdout_and_ephemeral(x) for x in obj]
+    return obj
+
+
+def _canon_csv_num(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    try:
+        f = float(s)
+        if f != f or abs(f) == float("inf"):
+            return s
+        return f"{f:.6g}"
+    except ValueError:
+        return s.lower()
+
+
+def _list_calibration_state_files(app_dir: Path) -> list[str]:
+    """Return sorted relative paths of pre-holdout posterior/parameter state files under `output/`."""
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return []
+    rels: list[str] = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        nl = p.name.lower()
+        if any(tok in nl for tok in _STATE_FILE_TOKENS) and not any(ex in nl for ex in _DOWNSTREAM_STATE_EXCLUSIONS):
+            rels.append(p.relative_to(out_dir).as_posix())
+    return rels
+
+
+def calibration_state_digest(app_dir: Path, *, frozen_state_files: list[str] | None = None) -> str:
     """Hash fitted pre-holdout calibration state under `output/` (parameters, posteriors, non-holdout fit rows).
 
-    Excludes only holdout-only summary blocks and holdout rows so the legitimate first post-unlock
-    holdout evaluation preserves the digest, while ANY post-unlock refit or parameter mutation — even
+    Recursively excludes holdout-only blocks (including nested `fit_statistics.holdout`), stage/wall-clock metadata,
+    holdout CSV rows, and clearly downstream policy/CEA draw files so the legitimate first post-unlock holdout
+    evaluation preserves the digest (`holdout_looks == 1`), while ANY post-unlock refit or parameter mutation — even
     if smuggled inside `policy.py` or `reproduce.py` — changes the digest and increments `holdout_looks`.
     """
     out_dir = app_dir / "output"
@@ -163,10 +223,7 @@ def calibration_state_digest(app_dir: Path) -> str:
         try:
             doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(doc, dict):
-                pre_doc = {
-                    k: v for k, v in doc.items()
-                    if not any(tok in str(k).lower() for tok in ("holdout", "post_unlock", "sealed_eval", "oos_final"))
-                }
+                pre_doc = _strip_holdout_and_ephemeral(doc)
                 h.update(("calibration.json:" + json.dumps(pre_doc, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8"))
             else:
                 h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
@@ -186,19 +243,29 @@ def calibration_state_digest(app_dir: Path) -> str:
                         t in sp for t in ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val")
                     ):
                         continue
-                    kept_rows.append(json.dumps({k: row.get(k) for k in sorted(row)}, sort_keys=True))
+                    core = (
+                        sp,
+                        _canon_csv_num(row.get("period") or row.get("year")),
+                        str(row.get("stratum") or "").strip().lower(),
+                        str(row.get("metric") or "").strip().lower(),
+                        _canon_csv_num(row.get("observed")),
+                        _canon_csv_num(row.get("modeled")),
+                    )
+                    kept_rows.append(json.dumps(core, ensure_ascii=True))
+                kept_rows.sort()
                 h.update(("calibration_fit_preholdout:" + "\n".join(kept_rows) + "\n").encode("utf-8"))
         except Exception:
             h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
 
-    # 3. Saved posterior/parameter binary or tabular files under output/
-    for p in sorted(out_dir.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
-        nl = p.name.lower()
-        if any(tok in nl for tok in ("posterior", "params", "draws", "trace", "samples", "fit_state")):
-            rel = p.relative_to(out_dir).as_posix()
+    # 3. Saved pre-holdout posterior/parameter binary or tabular files under output/
+    cur_state_files = set(_list_calibration_state_files(app_dir))
+    tracked = sorted(cur_state_files | set(frozen_state_files or ()))
+    for rel in tracked:
+        p = out_dir / rel
+        if p.is_file() and not p.is_symlink():
             h.update(f"state:{rel}:{_sha256_file(p)}\n".encode("utf-8"))
+        else:
+            h.update(f"state:{rel}:MISSING\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -894,7 +961,9 @@ class HoldoutSealManager:
         code_dig = hash_selected_files(model_dir, effective_frozen_keys) if effective_frozen_keys else tree_digest(model_dir)
         # Only mix calibration_state_digest when a baseline state digest was recorded at unlock (backward-compatible with legacy ledgers).
         if led.get("pre_holdout_cal_state_digest") is not None:
-            state_dig = calibration_state_digest(self.app_dir)
+            state_dig = calibration_state_digest(
+                self.app_dir, frozen_state_files=led.get("pre_holdout_state_files"),
+            )
             frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest()
         else:
             frozen_dig = code_dig
@@ -914,7 +983,11 @@ class HoldoutSealManager:
             frozen_map, driver_map = select_calibration_freeze_files(model_dir)
             led["pre_holdout_freeze_files"] = frozen_map
             led["pre_holdout_excluded_driver_files"] = driver_map
-            led["pre_holdout_cal_state_digest"] = calibration_state_digest(self.app_dir)
+            state_files = _list_calibration_state_files(self.app_dir)
+            led["pre_holdout_state_files"] = state_files
+            led["pre_holdout_cal_state_digest"] = calibration_state_digest(
+                self.app_dir, frozen_state_files=state_files,
+            )
             f_dig, d_dig = self._current_freeze_and_driver_digests(led)
             led["pre_holdout_freeze_digest"] = f_dig
             led["seen_post_unlock_driver_digests"] = [d_dig]
