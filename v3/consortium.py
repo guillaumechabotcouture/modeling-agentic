@@ -51,6 +51,7 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
     rolling_wape_exact: float | None = None
     pers_wape_exact: float | None = None
     matched_roll_wape_exact: float | None = None
+    grid_rows: dict[tuple[str, str, str, str], tuple[float, float]] = {}
     if fit_p.is_file():
         entry["fit_csv_present"] = True
         train_pairs: list[tuple[float, float]] = []
@@ -77,8 +78,13 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
                     lo = _to_float_safe(row.get("ci_low") or row.get("modeled_low"))
                     hi = _to_float_safe(row.get("ci_high") or row.get("modeled_high"))
                     per = _to_float_safe(row.get("period") or row.get("year"))
+                    per_s = str(row.get("period") or row.get("year") or "").strip().lower()
                     skey = (str(row.get("metric") or "").strip(), str(row.get("stratum") or "").strip())
-                    if "roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"):
+                    is_roll = bool("roll" in sp or "fold" in sp or "backtest" in sp or sp == "cv" or sp.startswith("cv_"))
+                    if per_s:
+                        gkey = ("rolling" if is_roll else "train", per_s, skey[0].lower(), skey[1].lower())
+                        grid_rows[gkey] = (obs, mod)
+                    if is_roll:
                         roll_pairs.append((obs, mod))
                         if per is not None:
                             fold_series_roll.setdefault((sp, skey[0], skey[1]), []).append((per, obs, mod))
@@ -269,7 +275,53 @@ def _score_single_prototype(work_dir: Path, label: str) -> dict[str, Any]:
     entry["disqualification_reasons"] = disq_reasons
     entry["eligible_winner"] = bool(evidence_available and not disq_reasons)
     entry["pre_holdout_metrics"] = pm
+    entry["_grid_rows"] = grid_rows
     return entry
+
+
+def _shared_grid_comparison(
+    grid_a: dict[tuple[str, str, str, str], tuple[float, float]],
+    grid_b: dict[tuple[str, str, str, str], tuple[float, float]],
+    n_tot_a: int,
+    n_tot_b: int,
+) -> dict[str, Any]:
+    """Compare Charter A and Charter B on their exact shared `(split_kind, period, metric, stratum)` rows."""
+    shared_keys = sorted(set(grid_a) & set(grid_b))
+    shared_train = [k for k in shared_keys if k[0] == "train"]
+    shared_roll = [k for k in shared_keys if k[0] == "rolling"]
+    obs_mismatches = 0
+    for k in shared_keys:
+        oa, ob = grid_a[k][0], grid_b[k][0]
+        if abs(oa - ob) > max(1e-6, 0.01 * max(abs(oa), abs(ob), 1.0)):
+            obs_mismatches += 1
+
+    def _wape_on(g: dict[tuple[str, str, str, str], tuple[float, float]], keys: list[tuple[str, str, str, str]]) -> float | None:
+        if not keys:
+            return None
+        den = sum(abs(g[k][0]) for k in keys)
+        if den <= 1e-12:
+            return None
+        return round(sum(abs(g[k][1] - g[k][0]) for k in keys) / den, 4)
+
+    ratio_ab: float | None = None
+    cov_asym = False
+    if n_tot_a > 0 and n_tot_b > 0:
+        ratio_ab = round(n_tot_a / n_tot_b, 2)
+        if max(n_tot_a, n_tot_b) >= 2 * min(n_tot_a, n_tot_b):
+            cov_asym = True
+    return {
+        "n_rows_A": n_tot_a,
+        "n_rows_B": n_tot_b,
+        "row_coverage_ratio_A_to_B": ratio_ab,
+        "coverage_asymmetry_warning": cov_asym,
+        "n_shared_train": len(shared_train),
+        "n_shared_rolling": len(shared_roll),
+        "shared_observation_mismatches": obs_mismatches,
+        "shared_train_wape_A": _wape_on(grid_a, shared_train),
+        "shared_train_wape_B": _wape_on(grid_b, shared_train),
+        "shared_rolling_wape_A": _wape_on(grid_a, shared_roll),
+        "shared_rolling_wape_B": _wape_on(grid_b, shared_roll),
+    }
 
 
 def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, float, float]:
@@ -287,14 +339,50 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
     """Compile a deterministic, strictly pre-holdout free-run bake-off scoreboard for Team A vs Team B."""
     sa = _score_single_prototype(work_a, "A")
     sb = _score_single_prototype(work_b, "B")
+    grid_a = sa.pop("_grid_rows", {})
+    grid_b = sb.pop("_grid_rows", {})
+    n_tot_a = int((sa.get("pre_holdout_metrics") or {}).get("n_train_rows") or 0) + int((sa.get("pre_holdout_metrics") or {}).get("n_rolling_rows") or 0)
+    n_tot_b = int((sb.get("pre_holdout_metrics") or {}).get("n_train_rows") or 0) + int((sb.get("pre_holdout_metrics") or {}).get("n_rolling_rows") or 0)
+    shared_cmp = _shared_grid_comparison(grid_a, grid_b, n_tot_a, n_tot_b)
+
     imgs = [p for p in (sa.get("diagnostic_png"), sb.get("diagnostic_png")) if p]
     elig_a = bool(sa.get("eligible_winner"))
     elig_b = bool(sb.get("eligible_winner"))
     avail_a = bool(sa.get("evidence_available"))
     avail_b = bool(sb.get("evidence_available"))
     if elig_a and elig_b:
-        rec_ch = "A" if _prototype_rank_key(sa) <= _prototype_rank_key(sb) else "B"
-        reason = f"Both charters passed pre-holdout free-run & persistence checks; Charter {rec_ch} leads on rolling/free-run WAPE."
+        # When both charters share an apples-to-apples observation grid (>=2 rolling or >=3 train rows
+        # with matching observations), rank on shared-grid WAPE so dropping hard strata cannot game raw WAPE!
+        sr_a, sr_b = shared_cmp["shared_rolling_wape_A"], shared_cmp["shared_rolling_wape_B"]
+        st_a, st_b = shared_cmp["shared_train_wape_A"], shared_cmp["shared_train_wape_B"]
+        use_shared_roll = bool(
+            shared_cmp["n_shared_rolling"] >= 2
+            and shared_cmp["shared_observation_mismatches"] == 0
+            and sr_a is not None
+            and sr_b is not None
+        )
+        use_shared_train = bool(
+            not use_shared_roll
+            and shared_cmp["n_shared_train"] >= 3
+            and shared_cmp["shared_observation_mismatches"] == 0
+            and st_a is not None
+            and st_b is not None
+        )
+        if use_shared_roll:
+            rec_ch = "A" if (sr_a, st_a if st_a is not None else 999.0) <= (sr_b, st_b if st_b is not None else 999.0) else "B"
+            basis = f"shared-grid rolling WAPE ({sr_a:.4f} vs {sr_b:.4f} on {shared_cmp['n_shared_rolling']} shared rows)"
+        elif use_shared_train:
+            rec_ch = "A" if st_a <= st_b else "B"
+            basis = f"shared-grid train WAPE ({st_a:.4f} vs {st_b:.4f} on {shared_cmp['n_shared_train']} shared rows)"
+        else:
+            rec_ch = "A" if _prototype_rank_key(sa) <= _prototype_rank_key(sb) else "B"
+            basis = "rolling/free-run WAPE"
+        asym_note = (
+            f" [NOTE: row-coverage asymmetry A={n_tot_a} vs B={n_tot_b} — inspect dropped strata in Autopsy!]"
+            if shared_cmp["coverage_asymmetry_warning"]
+            else ""
+        )
+        reason = f"Both charters passed pre-holdout free-run & persistence checks; Charter {rec_ch} leads on {basis}.{asym_note}"
         both_failed = False
     elif elig_a:
         rec_ch = "A"
@@ -321,6 +409,7 @@ def score_consortium_prototypes(work_a: Path, work_b: Path) -> dict[str, Any]:
     return {
         "A": sa,
         "B": sb,
+        "shared_grid_comparison": shared_cmp,
         "diagnostic_images": imgs,
         "bakeoff_recommendation": {
             "recommended_charter": rec_ch,

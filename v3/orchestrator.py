@@ -229,6 +229,27 @@ class V3Orchestrator:
             return avail
         return max(1, min(int(requested_s), avail))
 
+    def _cal_stage_timeout(
+        self,
+        *,
+        max_share_of_run: float = 0.25,
+        downstream_reserve_share: float = 0.30,
+        min_floor_s: int = 900,
+    ) -> int | None:
+        """Per-stage soft wall-clock cap for Stage 2a / 2a.5 on long runs (>=3600s) so slow calibration
+        passes never starve downstream Stage 2b policy, Stage 4a/4b critics, and Stage 5 publication."""
+        dl = self.cfg.run_deadline_s
+        rem = self._remaining_run_s()
+        if dl is None or dl < 3600 or rem is None:
+            return None
+        cap_by_share = int(round(float(dl) * max_share_of_run))
+        reserve_s = int(round(float(dl) * downstream_reserve_share))
+        cap_by_reserve = int(round(rem - reserve_s))
+        if cap_by_reserve < min_floor_s:
+            # Already close to reserve: grant bounded tail runway without starving outer deadline.
+            return max(300, min(min_floor_s, int(rem - 120))) if rem > 420 else None
+        return max(min_floor_s, min(cap_by_share, cap_by_reserve))
+
     def _locked_contract_path(self) -> Path:
         return self.state_dir / "sealed_vault" / "decision_contract_locked.yaml"
 
@@ -1228,6 +1249,7 @@ class V3Orchestrator:
             s2a_prompt,
             resume=s2a_resume,
             budget=self._builder_cap(13.0, budget_scale, min_headroom=6.0),
+            timeout_s=self._cal_stage_timeout(max_share_of_run=0.25, downstream_reserve_share=0.35),
             session_id=s2_session,
         )
         cal_rep = self._run_verify(stage="cal")
@@ -1347,6 +1369,7 @@ class V3Orchestrator:
                 ),
                 resume=False,
                 budget=g1_budget,
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.18, downstream_reserve_share=0.30),
                 session_id=s2_session,
             )
             g1_res = self._resume_if_background_interrupted(
@@ -1490,6 +1513,7 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, pre_prompt) if fresh_session else pre_prompt,
                 resume=not fresh_session,
                 budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.30),
                 session_id=calibration.session,
             )
             fresh_session = False
@@ -1570,6 +1594,7 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, retry_prompt) if fresh_session else retry_prompt,
                 resume=not fresh_session,
                 budget=fr_budget,
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.15, downstream_reserve_share=0.30),
                 session_id=calibration.session,
             )
             self._resume_if_background_interrupted(
@@ -1627,6 +1652,7 @@ class V3Orchestrator:
                 self._checkpoint_prompt(context, cal_rep, bt_prompt),
                 resume=False,
                 budget=bt_budget,
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.28),
                 session_id=bt_session,
             )
             self._resume_if_background_interrupted(
@@ -1646,13 +1672,42 @@ class V3Orchestrator:
             new_res_ids = {item["review_id"] for item in bt_review["findings"] if item["status"] == "resolved"}
             prev_hards_bt = len(cal_rep.get("hard_failures") or [])
             new_hards_bt = len(bt_rep.get("hard_failures") or [])
+            prior_closed = prev_open_piv - new_open_piv
+            newly_added_ids = new_open_piv - prev_open_piv
+            new_dir_added = {
+                item.get("review_id")
+                for item in (bt_review.get("findings") or [])
+                if item.get("review_id") in newly_added_ids
+                and str(item.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
+            }
+            prior_dir_closed = {
+                item.get("review_id")
+                for item in (pre_review.get("findings") or [])
+                if item.get("review_id") in prior_closed
+                and str(item.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
+            }
+            # Accept backtrack when technical hard failures did not regress, resolved items stayed resolved, AND:
+            #  (a) open pivotal set strictly shrank, OR
+            #  (b) open pivotal set did not grow and blocked claims strictly shrank, OR
+            #  (c) targeted prior pivotal item(s) closed and EITHER total open pivotal count dropped,
+            #      blocked claims dropped, OR a prior pivotal_direction blocker closed without introducing a new pivotal_direction blocker!
+            bt_progress = bool(
+                new_open_piv < prev_open_piv
+                or (new_open_piv <= prev_open_piv and new_blocked_claims < prev_blocked_claims)
+                or (
+                    prior_closed
+                    and len(new_open_piv) <= len(prev_open_piv)
+                    and (
+                        len(new_open_piv) < len(prev_open_piv)
+                        or len(new_blocked_claims) < len(prev_blocked_claims)
+                        or (bool(prior_dir_closed) and not new_dir_added)
+                    )
+                )
+            )
             bt_accepted = bool(
                 (bt_rep.get("ok") or new_hards_bt <= prev_hards_bt)
                 and prev_res_ids <= new_res_ids
-                and (
-                    new_open_piv < prev_open_piv
-                    or (new_open_piv <= prev_open_piv and new_blocked_claims < prev_blocked_claims)
-                )
+                and bt_progress
             )
             self._repair_progress_log.append({
                 "loop": "stage2a5_pivotal_backtrack", "iter": 1,

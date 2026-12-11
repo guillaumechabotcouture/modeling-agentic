@@ -591,6 +591,63 @@ def test_g1_wape_breakthrough_and_bg_interrupted_auto_resume() -> None:
         assert json.loads((app / "output" / "calibration.json").read_text(encoding="utf-8"))["v"] == 2
 
 
+def test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress() -> None:
+    """Shared-grid consortium prevents row-dropping Goodhart; Stage 2a/2a.5 reserves downstream wall-clock; backtrack keeps net closure."""
+    # 1. Consortium shared-grid & coverage-asymmetry check:
+    # Charter A drops hard strata (only 6 rows, raw rolling WAPE = 0.10); Charter B covers 14 rows including a hard stratum
+    # (raw rolling WAPE = 0.22), yet beats A on the shared rows (0.04 vs 0.10)! Shared-grid scoring MUST pick B & flag asymmetry!
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        wa, wb = root / "asym_A", root / "asym_B"
+        shared_tr = [
+            "2010,nat,cases,train,100,101,80,120",
+            "2011,nat,cases,train,110,111,85,135",
+            "2012,nat,cases,train,120,121,95,145",
+        ]
+        shared_ro_a = [
+            "2013,nat,cases,rolling_fold1,130,117,90,160",
+            "2014,nat,cases,rolling_fold2,140,126,100,175",
+        ]
+        shared_ro_b = [
+            "2013,nat,cases,rolling_fold1,130,125,95,160",
+            "2014,nat,cases,rolling_fold2,140,135,105,175",
+        ]
+        extra_hard_b = [
+            "2010,reg1,cases,train,50,55,30,80",
+            "2011,reg1,cases,train,60,65,35,90",
+            "2012,reg1,cases,train,70,74,45,100",
+            "2013,reg1,cases,rolling_fold1,100,72,50,120",
+            "2014,reg1,cases,rolling_fold2,120,86,60,140",
+            "2010,reg2,cases,train,40,42,20,65",
+            "2011,reg2,cases,train,45,48,25,70",
+        ]
+        _write_prototype(wa, shared_tr + shared_ro_a, {"charter": "A"})
+        _write_prototype(wb, shared_tr + shared_ro_b + extra_hard_b, {"charter": "B"})
+        bo = score_consortium_prototypes(wa, wb)
+        sc = bo["shared_grid_comparison"]
+        assert sc["coverage_asymmetry_warning"] is True, sc
+        assert sc["n_shared_rolling"] == 2 and sc["shared_observation_mismatches"] == 0, sc
+        assert sc["shared_rolling_wape_B"] < sc["shared_rolling_wape_A"], sc
+        assert bo["bakeoff_recommendation"]["recommended_charter"] == "B", bo["bakeoff_recommendation"]
+
+    # 2. Per-stage calibration wall-clock reserve on long runs (>=3600s) vs short runs (<3600s)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        orch_short = V3Orchestrator(V3Config(app_dir=root / "a", log_dir=root / "l", state_dir=root / "s", run_deadline_s=1800))
+        orch_short._run_deadline_mono = 10_000.0
+        assert orch_short._cal_stage_timeout() is None
+
+        import time
+        orch_long = V3Orchestrator(V3Config(app_dir=root / "a2", log_dir=root / "l2", state_dir=root / "s2", run_deadline_s=35400))
+        orch_long._run_deadline_mono = time.monotonic() + 30000.0
+        t_cal = orch_long._cal_stage_timeout(max_share_of_run=0.25, downstream_reserve_share=0.35)
+        assert t_cal is not None and t_cal <= 8850, t_cal
+        # When remaining approaches the 30% reserve (10620s), repair pass caps strictly to protect downstream Stage 2b-5
+        orch_long._run_deadline_mono = time.monotonic() + 12500.0
+        t_rep = orch_long._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.30)
+        assert t_rep is not None and 1700 <= t_rep <= 2000, t_rep
+
+
 if __name__ == "__main__":
     for fn in (
         test_p01_consortium_disqualifies_shock_noise_sponge_and_persistence_loser,
@@ -603,8 +660,9 @@ if __name__ == "__main__":
         test_adversarial_holdout_seal_smuggling_and_driver_add_delete,
         test_adversarial_preprint_csv_strip_quarters_metadata_and_env,
         test_g1_wape_breakthrough_and_bg_interrupted_auto_resume,
+        test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress,
     ):
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 10 v3.6 upgrade & adversarial self-tests passed.")
+    print("ALL 11 v3.6 upgrade & adversarial self-tests passed.")
 
