@@ -214,6 +214,7 @@ def build_vm_job_command(
     store_account: str | None = "modelingagentic",
     coiled_python: str | None = None,
     canary_check: bool = False,
+    micro_smoke: bool = False,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -275,6 +276,8 @@ def build_vm_job_command(
     ])
     if canary_check:
         cmd.append("--canary-check")
+    if micro_smoke:
+        cmd.append("--micro-smoke")
     return cmd
 
 
@@ -455,6 +458,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             store_account=args.store_account,
             coiled_python=args.coiled_python,
             canary_check=args.canary_check,
+            micro_smoke=args.micro_smoke,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -471,7 +475,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "returncode": None,
             "trial_dir": None,
         }
-        launch_plan.append((job_id, cmd, log_p, staged))
+        launch_plan.append((job_id, cmd, log_p, repo_tree))
 
     manifest = {
         "sweep": sweep,
@@ -630,6 +634,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--store-account", default="modelingagentic")
     p_l.add_argument("--keep-on-failure", action="store_true")
     p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
+    p_l.add_argument("--micro-smoke", action="store_true", help="Run full 5-stage synthetic E2E micro-smoke on Coiled VM")
     p_l.add_argument("--coiled-python", default=None, help="Python executable with `coiled` installed")
     p_l.add_argument("--dry-run", action="store_true", help="Stage blinded payloads & print commands without calling Coiled")
 

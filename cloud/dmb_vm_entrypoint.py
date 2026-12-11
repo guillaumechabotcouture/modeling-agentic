@@ -212,6 +212,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Fast ~5m VM infrastructure canary: bootstrap claude+codex, verify Linux prctl shield, run 1-turn live CLI auth checks, emit stub trial artifacts, and exit 0",
     )
+    ap.add_argument(
+        "--micro-smoke",
+        action="store_true",
+        help="Run full 5-stage synthetic prepared-intake E2E smoke (`scripts/smoke_v3.py --mode live-micro`) on the Coiled VM",
+    )
     return ap.parse_args(argv)
 
 
@@ -332,6 +337,44 @@ def main(argv: list[str] | None = None) -> int:
         (job_out / "vm_run_summary.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
         print(f"[dmb-vm] CANARY RESULT: ok={canary_ok} comm={comm_val} preflight={pf_cp.returncode} claude={claude_ping.returncode} codex={codex_rc} elapsed={canary_report['elapsed_s']}s", flush=True)
         return 0 if canary_ok else 1
+
+    if args.micro_smoke:
+        sys.path.insert(0, str(REPO_ROOT))
+        from v3 import cli as v3_cli
+
+        v3_cli._set_orchestrator_process_name("v3-orch")
+        smoke_cmd = [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "smoke_v3.py"),
+            "--mode",
+            "live-micro",
+            "--work-dir",
+            str(job_out),
+            "--keep-workdir",
+            "--deadline",
+            str(min(args.run_deadline, 3600)),
+            "--builder-model",
+            args.builder_model,
+            "--critic-model",
+            args.critic_model,
+            "--critic-fallback-model",
+            args.critic_fallback_model,
+        ]
+        run_log_path = job_out / "v3_run.log"
+        print(f"[dmb-vm] Launching live-micro E2E smoke omp={omp} cpus={os.cpu_count()} deadline={min(args.run_deadline, 3600)}s", flush=True)
+        with run_log_path.open("w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(smoke_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log_fh.write(line)
+                log_fh.flush()
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            rc = proc.wait()
+        _prune_ephemeral_caches(app_dir)
+        summary_p = job_out / "smoke_summary.json"
+        print(f"[dmb-vm] live-micro smoke done rc={rc} elapsed={round(time.monotonic() - t0, 1)}s summary_exists={summary_p.is_file()}", flush=True)
+        return 0 if summary_p.is_file() else (rc or 1)
 
     cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
     run_log_path = job_out / "v3_run.log"
