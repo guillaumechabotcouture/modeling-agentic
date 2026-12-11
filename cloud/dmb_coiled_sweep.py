@@ -180,6 +180,7 @@ def resolve_coiled_python(explicit: str | None = None) -> str:
     except ImportError:
         pass
     for cand in (
+        Path.home() / ".venvs" / "ma-coiled" / "bin" / "python3",
         Path.home() / "coiled-install-test" / ".venv" / "bin" / "python",
         REPO_ROOT / ".venv" / "bin" / "python",
     ):
@@ -416,7 +417,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     mpath = _manifest_path(out_root, sweep)
 
     jobs_meta: dict[str, Any] = {}
-    launch_plan: list[tuple[str, list[str], Path]] = []
+    launch_plan: list[tuple[str, list[str], Path, Path]] = []
 
     for tid in task_ids:
         tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
@@ -470,7 +471,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "returncode": None,
             "trial_dir": None,
         }
-        launch_plan.append((job_id, cmd, log_p))
+        launch_plan.append((job_id, cmd, log_p, staged))
 
     manifest = {
         "sweep": sweep,
@@ -489,16 +490,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         print(f"[DRY-RUN] Staged & verified blinded payloads for {len(launch_plan)} study(s) under {sweep_dir}:")
-        for job_id, cmd, _ in launch_plan:
+        for job_id, cmd, _, _ in launch_plan:
             print(f"  - {job_id} ({jobs_meta[job_id]['task_id']}): {' '.join(cmd[:14])} ...")
         print(f"[DRY-RUN] Manifest written to {mpath}. Zero cloud calls made.")
         return 0
 
-    def _run_one(item: tuple[str, list[str], Path]) -> tuple[str, int, float]:
-        jid, cmd, lp = item
+    def _run_one(item: tuple[str, list[str], Path, Path]) -> tuple[str, int, float]:
+        jid, cmd, lp, run_cwd = item
         t0 = time.monotonic()
         with lp.open("w", encoding="utf-8") as fh:
-            cp = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, env=child_env)
+            cp = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, env=child_env, cwd=str(run_cwd))
         return jid, cp.returncode, round(time.monotonic() - t0, 1)
 
     print(f"[COILED-SWEEP] Launching {len(launch_plan)} dedicated Coiled VM(s) in parallel (sweep={sweep})...", flush=True)
