@@ -276,11 +276,22 @@ def main(argv: list[str] | None = None) -> int:
              "--output-format", "json", "--permission-mode", "bypassPermissions", "--max-turns", "1"],
             env=env, capture_output=True, text=True, timeout=120,
         )
-        codex_ping = subprocess.run(
-            ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"',
-             "-m", args.critic_fallback_model, "Reply with exactly: CANARY_CODEX_OK"],
-            env=env, capture_output=True, text=True, timeout=120,
+        from v3.adapters.codex_cli import run_codex
+
+        codex_res = run_codex(
+            "Reply with exactly: CANARY_CODEX_OK",
+            model=args.critic_fallback_model,
+            fallback_model=args.critic_fallback_model,
+            cwd=app_dir,
+            codex_home=state_dir / "canary_codex_home",
+            log_path=log_dir / "canary_codex.log",
+            read_only=True,
+            timeout_s=120,
+            idle_timeout_s=90,
+            extra_env=env,
         )
+        codex_rc = int(codex_res.get("rc") or 0)
+        codex_text = str(codex_res.get("final_text") or "")
 
         canary_ok = (
             prctl_ok
@@ -289,8 +300,8 @@ def main(argv: list[str] | None = None) -> int:
             and pf_cp.returncode == 0
             and claude_ping.returncode == 0
             and "CANARY_CLAUDE_OK" in claude_ping.stdout
-            and codex_ping.returncode == 0
-            and "CANARY_CODEX_OK" in (codex_ping.stdout + codex_ping.stderr)
+            and codex_rc == 0
+            and "CANARY_CODEX_OK" in codex_text
         )
         canary_report = {
             "canary_ok": canary_ok,
@@ -303,8 +314,8 @@ def main(argv: list[str] | None = None) -> int:
             "claude_rc": claude_ping.returncode,
             "claude_out": claude_ping.stdout[-400:],
             "claude_err": claude_ping.stderr[-300:],
-            "codex_rc": codex_ping.returncode,
-            "codex_out": (codex_ping.stdout + codex_ping.stderr)[-400:],
+            "codex_rc": codex_rc,
+            "codex_out": codex_text[-400:],
             "cli_info": cli_info,
             "elapsed_s": round(time.monotonic() - t0, 1),
         }
@@ -319,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         (job_out / "v3_run.log").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
         (job_out / "vm_run_summary.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
-        print(f"[dmb-vm] CANARY RESULT: ok={canary_ok} comm={comm_val} preflight={pf_cp.returncode} claude={claude_ping.returncode} codex={codex_ping.returncode} elapsed={canary_report['elapsed_s']}s", flush=True)
+        print(f"[dmb-vm] CANARY RESULT: ok={canary_ok} comm={comm_val} preflight={pf_cp.returncode} claude={claude_ping.returncode} codex={codex_rc} elapsed={canary_report['elapsed_s']}s", flush=True)
         return 0 if canary_ok else 1
 
     cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
