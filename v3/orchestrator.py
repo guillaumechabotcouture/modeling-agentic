@@ -994,6 +994,7 @@ class V3Orchestrator:
                 "and calibration figures are freshly updated on disk, and only then write your final response.",
                 resume=True,
                 budget=budget,
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.14, downstream_reserve_share=0.28),
                 session_id=session_id,
             )
         return builder_res
@@ -1319,7 +1320,12 @@ class V3Orchestrator:
                 cal_stop_reason = "verified_ok"
                 break
             rem_run = self._remaining_run_s()
-            if rem_run is not None and rem_run < 600:
+            cal_reserve_s = (
+                max(600.0, float(self.cfg.run_deadline_s) * 0.28)
+                if (self.cfg.run_deadline_s is not None and self.cfg.run_deadline_s >= 3600)
+                else 600.0
+            )
+            if rem_run is not None and rem_run < cal_reserve_s:
                 cal_stop_reason = "run_deadline_reserve"
                 break
             cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
@@ -1335,6 +1341,7 @@ class V3Orchestrator:
                 cal_fix_prompt,
                 resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
+                timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.32),
                 session_id=s2_session,
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))

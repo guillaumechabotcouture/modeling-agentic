@@ -117,6 +117,7 @@ _NON_CALIBRATION_FREEZE_SUFFIXES = (
     ".png",
     ".pdf",
     ".txt",
+    ".log",
 )
 
 
@@ -170,6 +171,7 @@ _CAL_JSON_EPHEMERAL_KEYS = frozenset({
     "phase",
     "timestamp",
     "generated_at",
+    "generated_utc",
     "updated_at",
     "wall_seconds",
     "runtime_seconds",
@@ -186,7 +188,9 @@ _CAL_JSON_EPHEMERAL_SUBSTRS = (
     "_seconds",
     "timestamp",
     "generated_at",
+    "generated_utc",
     "updated_at",
+    "_utc",
 )
 _CAL_CORE_KEY_TOKENS = (
     "fitted",

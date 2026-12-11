@@ -882,6 +882,99 @@ def test_v37_physical_telemetry_and_three_state_epistemic_contract() -> None:
     assert "c_mag" in rev_host["pivotal_blocked_claims"], rev_host
 
 
+def test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene() -> None:
+    """Regression tests for Pertussis pkill shield, Measles cal_repair timeout cap, and AMR seal hygiene."""
+    import ctypes
+    import inspect
+    import time
+    from unittest import mock
+
+    from v3 import cli
+    from v3.holdout_seal import calibration_state_digest, select_calibration_freeze_files
+    from v3.prompts.templates import (
+        STAGE2A5_PIVOTAL_BACKTRACK_PROMPT,
+        STAGE2A_PROMPT,
+        STAGE2A_REPAIR_PROMPT,
+    )
+
+    # 1. Process-name shield: clean no-op off Linux; invokes Linux prctl(PR_SET_NAME=15, b"v3-orch") on Linux
+    with mock.patch.object(cli.sys, "platform", "darwin"):
+        assert cli._set_orchestrator_process_name("v3-orch") is False
+
+    calls: list[tuple[Any, ...]] = []
+
+    class _FakeLibC:
+        def prctl(self, option: int, arg2: Any, a3: int, a4: int, a5: int) -> int:
+            calls.append((option, arg2.value if hasattr(arg2, "value") else arg2, a3, a4, a5))
+            return 0
+
+    with mock.patch.object(cli.sys, "platform", "linux"), mock.patch.object(
+        ctypes, "CDLL", return_value=_FakeLibC()
+    ):
+        assert cli._set_orchestrator_process_name("v3-orch") is True
+    assert calls == [(15, b"v3-orch", 0, 0, 0)], calls
+
+    # Prompt guards present across all calibration builder stages
+    for ptxt in (STAGE2A_PROMPT, STAGE2A_REPAIR_PROMPT, STAGE2A5_PIVOTAL_BACKTRACK_PROMPT):
+        assert "pkill -x python3" in ptxt and "killall python3" in ptxt
+
+    # 2. stage2a_cal_repair_* & _resume_if_background_interrupted pass bounded timeout_s + reserve guard
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "app"
+        (app / "model").mkdir(parents=True)
+        (app / "output").mkdir(parents=True)
+        (app / "model" / "engine.py").write_text("x = 1\n", encoding="utf-8")
+        (app / "output" / "calibration.json").write_text('{"generated_utc": "2026-12-11T00:00:00Z", "fitted_parameters": {"a": 1.0}}\n', encoding="utf-8")
+
+        seen_timeouts: dict[str, int | None] = {}
+
+        def fake_builder(*, tag: str, timeout_s: int | None = None, **_: Any) -> dict[str, Any]:
+            seen_timeouts[tag] = timeout_s
+            return {"rc": 0, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        orch = V3Orchestrator(
+            V3Config(app_dir=app, log_dir=root / "logs", state_dir=root / "state", run_deadline_s=36000),
+            builder_runner=fake_builder,
+        )
+        orch._run_deadline_mono = time.monotonic() + 30000.0
+        # Verify _resume_if_background_interrupted passes bounded timeout_s (~14% of 36000s = 5040s)
+        pre_m, pre_c = orch._snapshot_cal_inputs()
+        (app / "model" / "engine.py").write_text("x = 2\n", encoding="utf-8")
+        orch._resume_if_background_interrupted(
+            "stage2a_g1_structural_repair",
+            {"rc": 143, "turns": 2, "final_text": "interrupted", "timed_out": False},
+            pre_m,
+            pre_c,
+            session_id="s1",
+            budget=10.0,
+        )
+        t_fg = seen_timeouts.get("stage2a_g1_structural_repair_fg_resume")
+        assert t_fg is not None and 4500 <= t_fg <= 5400, seen_timeouts
+
+        # Verify stage2a_cal_repair timeout cap formula matches <= 16% of 36000s = 5760s
+        t_rep = orch._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.32)
+        assert t_rep is not None and 5400 <= t_rep <= 5800, t_rep
+        # Verify orchestrator source passes timeout_s to stage2a_cal_repair_{cal_i}
+        src = inspect.getsource(V3Orchestrator)
+        cal_idx = src.index('f"stage2a_cal_repair_{cal_i}"')
+        cal_block = src[cal_idx : cal_idx + 350]
+        assert "timeout_s=self._cal_stage_timeout(" in cal_block, cal_block
+
+        # 3. holdout_seal ephemeral hygiene: .log ignored in model/, generated_utc ignored in calibration_state_digest
+        (app / "model" / "_fit_run.log").write_text("line 1\n", encoding="utf-8")
+        cal_map, drv_map = select_calibration_freeze_files(app / "model")
+        assert "_fit_run.log" not in cal_map and "_fit_run.log" in drv_map, (cal_map, drv_map)
+
+        d1 = calibration_state_digest(app)
+        (app / "output" / "calibration.json").write_text(
+            '{"generated_utc": "2026-12-11T12:34:56Z", "fitted_parameters": {"a": 1.0}}\n',
+            encoding="utf-8",
+        )
+        d2 = calibration_state_digest(app)
+        assert d1 == d2, "generated_utc timestamp drift must not mutate calibration_state_digest"
+
+
 if __name__ == "__main__":
     for fn in (
         test_p01_consortium_disqualifies_shock_noise_sponge_and_persistence_loser,
@@ -896,8 +989,9 @@ if __name__ == "__main__":
         test_g1_wape_breakthrough_and_bg_interrupted_auto_resume,
         test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress,
         test_v37_physical_telemetry_and_three_state_epistemic_contract,
+        test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene,
     ):
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 12 v3.6/v3.7 upgrade & adversarial self-tests passed.")
+    print("ALL 13 v3.6/v3.7 upgrade & adversarial self-tests passed.")
 
