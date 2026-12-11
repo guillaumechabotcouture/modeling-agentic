@@ -11,8 +11,13 @@ Reusable NumPy/SciPy primitives for modeling-agentic v3:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import csv
 import math
+import multiprocessing
+import os
+import pickle
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -313,6 +318,8 @@ def amis_imis(
     n_post: int = 500,
     ess_target: float = 600.0,
     max_wall_s: float | None = None,
+    early_stop_flat_ess: bool = False,
+    verbose: bool = False,
     seed: int = 42,
     loglik_fn_spec: str | None = None,
     run_dir: str | Path | None = None,
@@ -386,6 +393,7 @@ def amis_imis(
     X0 = np.column_stack([p.sample(n_init, rng) for p in priors])
     prior_draws = {names[j]: X0[:, j].copy() for j in range(d)}
     ll0 = _eval_loglik(prior_draws, "init")
+    n_lik_evals = int(n_init)
     lp0 = sum(priors[j].logpdf(X0[:, j]) for j in range(d))
 
     # Standardize coordinates by prior mean/SD for stable mixture proposals
@@ -426,6 +434,7 @@ def amis_imis(
         return w, log_w, ess
 
     w, log_w, ess = _compute_weights()
+    ess_history: list[float] = [round(ess, 2)]
     stopped_reason = "max_steps"
     if float(w.sum()) <= 0.0:
         stopped_reason = "zero_mass"
@@ -460,6 +469,7 @@ def amis_imis(
         if np.any(valid):
             p_valid = {names[j]: X_new[valid, j] for j in range(d)}
             ll_new[valid] = _eval_loglik(p_valid, f"step_{_step + 1}")
+            n_lik_evals += int(np.sum(valid))
 
         comps.append((mu_new, cov_new, n_batch))
         n_total += n_batch
@@ -467,6 +477,26 @@ def amis_imis(
         ll_all = np.concatenate([ll_all, ll_new])
         lp_all = np.concatenate([lp_all, lp_new])
         w, log_w, ess = _compute_weights()
+        ess_history.append(round(ess, 2))
+        elapsed = time.monotonic() - t_start
+        sec_per_1k_now = 1000.0 * elapsed / max(n_lik_evals, 1)
+        if verbose or elapsed >= 5.0:
+            print(
+                f"[calib] step {_step + 1}/{n_steps}: ess={ess:.1f} lik_evals={n_lik_evals} "
+                f"sec_per_1k={sec_per_1k_now:.2f} elapsed={elapsed:.1f}s",
+                flush=True,
+            )
+        # Primitive 1 (opt-in deterministic probe guard): stop early on persistently flat collapsed ESS
+        # using strictly deterministic ESS-window progress (zero wall-clock dependence for seed reproducibility).
+        if (
+            early_stop_flat_ess
+            and _step >= 3
+            and len(ess_history) >= 4
+            and ess < 10.0
+            and max(ess_history[-3:]) <= max(ess_history[-4] * 1.10, 2.0)
+        ):
+            stopped_reason = "flat_ess_stalled"
+            break
     if ess >= ess_target:
         stopped_reason = "ess_target"
     elif float(w.sum()) <= 0.0:
@@ -497,6 +527,7 @@ def amis_imis(
         "weights": w,
         "ess": round(ess, 2),
         "n_total_evals": int(n_total),
+        "n_lik_evals": int(n_lik_evals),
         "n_post": int(0 if degenerate else n_post),
         "n_unique_post": n_unique_post,
         "pareto_k": _pareto_khat(log_w),
@@ -506,7 +537,9 @@ def amis_imis(
             for j in range(d)
         },
         "stopped_reason": stopped_reason,
+        "ess_history": ess_history,
         "wall_seconds": round(time.monotonic() - t_start, 3),
+        "sec_per_1k_evals": round(1000.0 * (time.monotonic() - t_start) / max(n_lik_evals, 1), 3),
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
@@ -1151,3 +1184,87 @@ def check_step_halving_convergence(
     if note:
         out["note"] = note
     return out
+
+
+def project_sweep_seconds(
+    sec_per_1k_evals: float,
+    n_evals: int,
+    *,
+    n_jobs: int = 1,
+    n_workers: int = 1,
+) -> float:
+    """Project wall-clock seconds for a multi-fold/multi-hypothesis calibration sweep from a timing pilot."""
+    rate = max(0.0, float(sec_per_1k_evals))
+    evals = max(0, int(n_evals))
+    jobs = max(1, int(n_jobs))
+    workers = max(1, min(jobs, int(n_workers)))
+    batches = math.ceil(jobs / workers)
+    return round(rate * (evals / 1000.0) * batches, 2)
+
+
+def _available_cpus() -> int:
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            return max(1, len(os.sched_getaffinity(0)))
+    except OSError:
+        pass
+    return max(1, int(os.cpu_count() or 2))
+
+
+def _parallel_worker_init() -> None:
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[var] = "1"
+    try:
+        import threadpoolctl  # type: ignore
+
+        threadpoolctl.threadpool_limits(limits=1)
+    except Exception:
+        pass
+
+
+def _is_spawn_importable(fn: Callable[..., Any]) -> bool:
+    mod_name = getattr(fn, "__module__", None)
+    if mod_name == "__main__":
+        main_mod = sys.modules.get("__main__")
+        main_file = getattr(main_mod, "__file__", None)
+        if not main_file or not Path(str(main_file)).is_file():
+            return False
+    return True
+
+
+def run_parallel(
+    fn: Callable[[Any], Any],
+    items: list[Any],
+    *,
+    max_workers: int | None = None,
+) -> list[Any]:
+    """Run independent compute items (e.g., rolling folds or hypotheses) across available CPU cores.
+
+    Preflights pickling and spawn-importability BEFORE dispatch (falling back to sequential execution cleanly
+    for single items, lambdas, or `python -c` callables). Real task exceptions after dispatch always propagate
+    without replaying already-completed jobs.
+    """
+    seq = list(items)
+    if len(seq) <= 1:
+        return [fn(x) for x in seq]
+    avail = _available_cpus()
+    workers = min(len(seq), avail if max_workers is None else max(1, int(max_workers)))
+    if workers <= 1:
+        return [fn(x) for x in seq]
+    start_method = multiprocessing.get_start_method(allow_none=True) or ("fork" if sys.platform.startswith("linux") else "spawn")
+    if start_method != "fork" and not _is_spawn_importable(fn):
+        return [fn(x) for x in seq]
+    try:
+        pickle.dumps(fn)
+        for it in seq:
+            pickle.dumps(it)
+    except Exception:
+        return [fn(x) for x in seq]
+    try:
+        ex = concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers, initializer=_parallel_worker_init,
+        )
+    except (OSError, PermissionError):
+        return [fn(x) for x in seq]
+    with ex:
+        return list(ex.map(fn, seq))

@@ -468,7 +468,14 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         (app / "model" / "engine.py").write_text("def step(x): return x\n", encoding="utf-8")
         (app / "model" / "settings.yaml").write_text("beta: 1.2\n", encoding="utf-8")
         (app / "output" / "calibration.json").write_text(
-            json.dumps({"stage": "stage2a", "wall_seconds": 12.1, "fitted_params": {"beta": 1.2}, "fit_statistics": {"train_wape": 0.08}}),
+            json.dumps({
+                "stage": "stage2a",
+                "wall_seconds": 12.1,
+                "timing_seconds": {"pre_calibration": 1.82, "total": 8.18},
+                "sampler": {"ess": 900.0, "sec_per_1k_evals": 0.044},
+                "fitted_params": {"beta": 1.2},
+                "fit_statistics": {"train_wape": 0.08},
+            }),
             encoding="utf-8",
         )
         (app / "output" / "calibration_fit.csv").write_text("period,split,observed,modeled\n2016,train,10,10.1\n2017,train,12,11.9\n", encoding="utf-8")
@@ -481,14 +488,19 @@ def test_adversarial_holdout_seal_smuggling_and_driver_add_delete() -> None:
         assert mgr.seal_from_contract()["seal_status"] == "sealed"
         assert mgr.unlock_for_holdout()["holdout_looks"] == 1
 
-        # Adding a brand-new policy.py, updating stage/wall_seconds, adding nested fit_statistics.holdout,
-        # re-serializing CSV floats with an extra metadata column, appending holdout rows, and creating
-        # downstream policy_posterior_draws.csv MUST ALL keep holdout_looks==1 while bumping post_unlock_driver_edits -> 1!
+        # Adding a brand-new policy.py + engine_probe.py, updating stage/wall_seconds/timing_seconds/sec_per_1k_evals,
+        # adding nested fit_statistics.holdout + Stage-3 empirical_benchmarks, re-serializing CSV floats with an extra
+        # metadata column, appending holdout rows, and creating downstream policy_posterior_draws.csv MUST ALL keep
+        # holdout_looks==1 while bumping post_unlock_driver_edits -> 1!
         (app / "model" / "policy.py").write_text("# pure policy script\n", encoding="utf-8")
+        (app / "model" / "engine_probe.py").write_text("# downstream coupling probe\n", encoding="utf-8")
         (app / "output" / "calibration.json").write_text(
             json.dumps({
                 "stage": "stage2b",
                 "wall_seconds": 48.7,
+                "timing_seconds": {"pre_calibration": 1.9, "total": 9.4},
+                "sampler": {"ess": 900.0, "sec_per_1k_evals": 0.045},
+                "empirical_benchmarks": {"mean_cases": 1030.0},
                 "fitted_params": {"beta": 1.2},
                 "fit_statistics": {"train_wape": 0.08, "holdout": {"wape": 0.12}},
                 "holdout": {"wape": 0.12},
@@ -695,6 +707,181 @@ def test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress() -
         assert t_rep is not None and 1700 <= t_rep <= 2000, t_rep
 
 
+def _top_level_square(x: int) -> int:
+    return x * x
+
+
+def _top_level_raise_type_error(x: int) -> int:
+    if x == 2:
+        raise TypeError("deliberate task bug")
+    return x
+
+
+def test_v37_physical_telemetry_and_three_state_epistemic_contract() -> None:
+    """Primitive 1 (live telemetry, opt-in deterministic flat-ESS early stop, safe run_parallel) + Primitive 2 (strict 3-state contract)."""
+    import time
+    import numpy as np
+    from v3 import claim_review
+    from v3.lib.calib import PriorSpec, amis_imis, project_sweep_seconds, run_parallel
+
+    # 1a. project_sweep_seconds + run_parallel (picklable top-level, unpicklable lambda fallback, AND real worker errors propagate!)
+    assert project_sweep_seconds(18.5, 14000, n_jobs=8, n_workers=1) == round(18.5 * 14.0 * 8, 2)
+    assert project_sweep_seconds(18.5, 14000, n_jobs=8, n_workers=4) == round(18.5 * 14.0 * 2, 2)
+    assert run_parallel(_top_level_square, [1, 2, 3, 4], max_workers=2) == [1, 4, 9, 16]
+    assert run_parallel(lambda v: v + 10, [1, 2, 3], max_workers=2) == [11, 12, 13]
+    try:
+        run_parallel(_top_level_raise_type_error, [1, 2, 3], max_workers=2)
+        raise AssertionError("Expected TypeError from worker task to propagate without serial replay")
+    except TypeError as exc:
+        assert "deliberate task bug" in str(exc)
+
+    # 1b. amis_imis returns ess_history + n_lik_evals + sec_per_1k_evals; opt-in deterministic flat-ESS stops collapsed needles
+    priors = [PriorSpec("x", "uniform", 0.0, 100.0)]
+
+    def true_needle_loglik(p: dict[str, np.ndarray]) -> np.ndarray:
+        # Sharp isolated spike: 1 draw hits near peak while proposal floor 0.05*I keeps ESS ~ 1.0 across steps
+        x = p["x"]
+        return -1e6 * (x - 50.4548259) ** 2
+
+    # Default (early_stop_flat_ess=False) runs full n_steps cleanly (never prematurely aborts bimodal production fits)
+    res_def = amis_imis(
+        true_needle_loglik, priors, n_init=80, n_steps=6, n_batch=20, n_post=20, ess_target=50.0, seed=7,
+    )
+    assert res_def["stopped_reason"] == "max_steps", res_def
+    assert res_def["n_lik_evals"] <= res_def["n_total_evals"] and res_def["sec_per_1k_evals"] >= 0.0
+
+    # Opt-in probe mode (early_stop_flat_ess=True) stops deterministically at step 4 (before step 6) on flat ESS ~ 1
+    res_flat = amis_imis(
+        true_needle_loglik, priors, n_init=80, n_steps=8, n_batch=20, n_post=20,
+        ess_target=50.0, early_stop_flat_ess=True, seed=7,
+    )
+    assert res_flat["stopped_reason"] == "flat_ess_stalled", res_flat
+    assert len(res_flat["ess_history"]) == 5, res_flat["ess_history"]
+
+    # Healthy smooth likelihood NEVER triggers flat_ess_stalled even when opt-in is enabled
+    res_ok = amis_imis(
+        lambda p: -0.5 * ((p["x"] - 50.0) / 10.0) ** 2,
+        priors, n_init=200, n_steps=4, n_batch=100, n_post=50,
+        ess_target=80.0, early_stop_flat_ess=True, seed=7,
+    )
+    assert res_ok["stopped_reason"] in ("ess_target", "max_steps") and res_ok["ess"] >= 80.0, res_ok
+
+    # 1c. Orchestrator _call_builder injects [COMPUTE TELEMETRY:] on stage2a/2b, NOT on stage1/stage5
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        seen_prompts: dict[str, str] = {}
+
+        def fake_b(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen_prompts[tag] = prompt
+            return {"rc": 0, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+        orch = V3Orchestrator(
+            V3Config(app_dir=root / "a", log_dir=root / "l", state_dir=root / "s", run_deadline_s=7200),
+            builder_runner=fake_b,
+        )
+        orch._run_deadline_mono = time.monotonic() + 3600.0
+        orch._call_builder("stage1_acquire_eda", "S1", resume=False)
+        orch._call_builder("stage2a_model_calibrate", "S2A", resume=False, timeout_s=900)
+        orch._call_builder("stage2b_policy_report", "S2B", resume=False)
+        orch._call_builder("stage5_pub_brief", "S5", resume=False)
+        assert "[COMPUTE TELEMETRY:" not in seen_prompts["stage1_acquire_eda"]
+        assert "[COMPUTE TELEMETRY:" not in seen_prompts["stage5_pub_brief"]
+        assert "[COMPUTE TELEMETRY:" in seen_prompts["stage2a_model_calibrate"]
+        assert "stage cap ~15m" in seen_prompts["stage2a_model_calibrate"]
+        assert "[COMPUTE TELEMETRY:" in seen_prompts["stage2b_policy_report"]
+
+    # 2. Universal 3-State Epistemic Contract (strict anti-gaming + explicit evidence_limited promotion)
+    claims = {"c_rank": "Primary policy ranking", "c_mag": "Exact 10-year burden"}
+    findings = [{
+        "review_id": "pre_policy_mech:1",
+        "review_source": "pre_policy_mechanistic",
+        "severity": "HIGH",
+        "claim": "Unidentifiable ascertainment ratio across historical periods",
+        "affected_claims": ["c_rank"],
+        "scope_known": True,
+        "decision_impact": "pivotal_direction",
+        "root_cause": "fixable_formulation_or_data",
+    }]
+    pr_txt = claim_review.recheck_prompt(claims, findings, "pre-policy calibration", post_repair_round=True)
+    assert "POST-REPAIR RECHECK" in pr_txt and "evidence_limited" in pr_txt
+
+    # Anti-gaming (Codex P1-1): status='open' with root_cause='data_non_identifiable' & weak evidence='x' MUST stay open!
+    rev_game = claim_review.assess_claims(claims, findings, {
+        "verdict": "REVISE",
+        "assessments": [{
+            "review_id": "pre_policy_mech:1",
+            "status": "open",
+            "root_cause": "data_non_identifiable",
+            "evidence": "x",
+            "repair": "Fix the likelihood",
+        }],
+    })
+    assert rev_game["evidence_limited_ids"] == [], rev_game
+    assert rev_game["findings"][0]["status"] == "open", rev_game
+
+    # Contradictory repair string alongside status='evidence_limited' MUST stay open!
+    rev_contra = claim_review.assess_claims(claims, findings, {
+        "verdict": "REVISE",
+        "assessments": [{
+            "review_id": "pre_policy_mech:1",
+            "status": "evidence_limited",
+            "root_cause": "data_non_identifiable",
+            "evidence": "Likelihood profile flat across [0.02, 0.80] in calibration.json",
+            "repair": "Actually fix the denominator bug",
+        }],
+    })
+    assert rev_contra["evidence_limited_ids"] == [], rev_contra
+
+    # Explicit status='evidence_limited' with substantive evidence and no repair cleanly settles into evidence_limited!
+    rev_ev = claim_review.assess_claims(claims, findings, {
+        "verdict": "REVISE",
+        "assessments": [{
+            "review_id": "pre_policy_mech:1",
+            "status": "evidence_limited",
+            "decision_impact": "pivotal_direction",
+            "defect_scope": "model_or_policy",
+            "root_cause": "data_non_identifiable",
+            "evidence": "Likelihood profile in output/calibration.json is flat across [0.02, 0.80] after 2 structural tests.",
+        }],
+    })
+    assert rev_ev["evidence_limited_ids"] == ["pre_policy_mech:1"], rev_ev
+    assert rev_ev["open_pivotal_fixable"] == [], rev_ev
+    assert rev_ev["pivotal_blocked_claims"] == [], rev_ev
+    assert rev_ev["claims"]["c_rank"]["status"] == "evidence_limited", rev_ev["claims"]
+    assert "evidence_limited:pre_policy_mech:1" in claim_review.publication_notice(rev_ev)
+
+    # Host-verified identifiable pivotal_target:* failure STILL cannot be relabeled evidence_limited!
+    ver_fail = {
+        "metrics": {
+            "pivotal_target_results": [{
+                "target_id": "core_anchor",
+                "claims": ["c_mag"],
+                "passed": False,
+                "identifiable_from_data": True,
+                "observed_anchor": 100.0,
+                "modeled_point": 20.0,
+                "rel_error": 0.80,
+            }]
+        }
+    }
+    rev_host = claim_review.assess_claims(
+        claims,
+        [],
+        {
+            "verdict": "REVISE",
+            "assessments": [{
+                "review_id": "pivotal_target:core_anchor",
+                "status": "evidence_limited",
+                "root_cause": "data_non_identifiable",
+                "evidence": "Attempted to waive host-verified target without closing it.",
+            }],
+        },
+        verification=ver_fail,
+    )
+    assert "pivotal_target:core_anchor" in rev_host["open_pivotal_fixable"], rev_host
+    assert "c_mag" in rev_host["pivotal_blocked_claims"], rev_host
+
+
 if __name__ == "__main__":
     for fn in (
         test_p01_consortium_disqualifies_shock_noise_sponge_and_persistence_loser,
@@ -708,8 +895,9 @@ if __name__ == "__main__":
         test_adversarial_preprint_csv_strip_quarters_metadata_and_env,
         test_g1_wape_breakthrough_and_bg_interrupted_auto_resume,
         test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress,
+        test_v37_physical_telemetry_and_three_state_epistemic_contract,
     ):
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 11 v3.6 upgrade & adversarial self-tests passed.")
+    print("ALL 12 v3.6/v3.7 upgrade & adversarial self-tests passed.")
 

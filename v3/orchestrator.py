@@ -475,6 +475,38 @@ class V3Orchestrator:
         if self._run_t0 > 0:
             self._flush_partial_meta(status="in_progress")
 
+    def _record_decision(
+        self,
+        gate: str,
+        decision: str,
+        *,
+        reason: str = "",
+        inputs: dict[str, Any] | None = None,
+        candidate: dict[str, Any] | None = None,
+    ) -> None:
+        """Append a structured gate-decision event to `log_dir/decision_trace.jsonl` for $0 offline gating replay.
+
+        Preserves candidate metrics BEFORE any snapshot rollback so alternative gating/simplification rules can
+        be evaluated post-hoc across archived runs without re-running LLMs.
+        """
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            _, _, tot_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
+            rec = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "gate": gate,
+                "decision": decision,
+                "reason": reason,
+                "elapsed_s": round(time.monotonic() - self._run_t0, 2) if self._run_t0 > 0 else 0.0,
+                "total_cost_usd": tot_cost,
+                "inputs": inputs or {},
+                "candidate": candidate or {},
+            }
+            with (self.log_dir / "decision_trace.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        except OSError:
+            pass
+
     def _call_builder(
         self,
         tag: str,
@@ -492,6 +524,27 @@ class V3Orchestrator:
         lp = self.log_dir / f"{tag}.log"
         run_cwd = (cwd or self.app_dir).resolve()
         eff_timeout_s = self._clamp_stage_timeout(timeout_s)
+        # Primitive 1 (Physical Telemetry): inject concise real-time budget/CPU fuel gauge on compute-heavy stages.
+        if tag.startswith(("stage2a", "stage2b")) and "[COMPUTE TELEMETRY:" not in prompt:
+            rem_s = self._remaining_run_s()
+            try:
+                cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else int(os.cpu_count() or 2)
+            except OSError:
+                cpus = int(os.cpu_count() or 2)
+            cpus = max(1, cpus)
+            parts: list[str] = []
+            if rem_s is not None:
+                parts.append(f"~{max(1, int(round(rem_s / 60.0)))}m remaining in run")
+            if eff_timeout_s is not None:
+                parts.append(f"stage cap ~{max(1, int(round(eff_timeout_s / 60.0)))}m")
+            parts.append(f"{cpus} CPU cores")
+            telemetry_hdr = (
+                f"[COMPUTE TELEMETRY: {'; '.join(parts)}. Falsify cheaply before certifying expensively: "
+                "verify mechanism/endpoint/scale behavior and test candidate repairs on a fast probe before "
+                "launching a full multi-fold production sweep, reuse unchanged hypothesis posteriors, and "
+                "parallelize independent folds via `v3.lib.calib.run_parallel()` when sweeps exceed ~10 min.]\n\n"
+            )
+            prompt = telemetry_hdr + prompt
         stage_env = dict(self._stage_extra_env)
         stage_env["V3_STAGE_TAG"] = tag
         if self._builder_runner is not None:
@@ -755,7 +808,7 @@ class V3Orchestrator:
 
     def _recheck_findings(
         self, tag: str, phase: str, claims: dict[str, str], findings: list[dict[str, Any]],
-        verification: dict[str, Any], *, stage: str,
+        verification: dict[str, Any], *, stage: str, post_repair_round: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         recheck: dict[str, Any] = {"verdict": "SKIPPED"}
         checked_files: dict[str, str] = {}
@@ -778,6 +831,7 @@ class V3Orchestrator:
                     phase,
                     verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
                     claim_meta=claim_meta,
+                    post_repair_round=post_repair_round,
                 ),
                 stage_label=tag,
                 images=self._find_output_pngs(cal_only=stage == "cal")[:4],
@@ -1397,6 +1451,11 @@ class V3Orchestrator:
                 self._repair_progress_log.append(
                     {"loop": "stage2a_g1_structural", "iter": 1, "action": g1_action, "reason": g1_reason, "score": curr_g1_score}
                 )
+                self._record_decision(
+                    "stage2a_g1_structural", g1_action, reason=g1_reason,
+                    inputs={"prev_score": cal_best_score, "prev_hard_codes": pre_g1_codes},
+                    candidate={"curr_score": curr_g1_score, "curr_hard_codes": curr_g1_codes},
+                )
                 if g1_action == "rollback_stop":
                     self._restore_snapshot(source_dir=cal_best_snap)
                     cal_rep = self._run_verify(stage="cal")
@@ -1605,21 +1664,38 @@ class V3Orchestrator:
             retry_cal = self._run_verify(stage="cal")
             retry_review, retry_rep = self._recheck_findings(
                 "stage2a5_finding_recheck_retry", "pre-policy calibration", calibration.claims,
-                pre_review["findings"], retry_cal, stage="cal",
+                pre_review["findings"], retry_cal, stage="cal", post_repair_round=True,
             )
-            previous = {item["review_id"] for item in pre_review["findings"] if item["status"] == "resolved"}
-            current = {item["review_id"] for item in retry_review["findings"] if item["status"] == "resolved"}
+            previous_res = {item["review_id"] for item in pre_review["findings"] if item["status"] == "resolved"}
+            current_res = {item["review_id"] for item in retry_review["findings"] if item["status"] == "resolved"}
+            previous_settled = {
+                item["review_id"] for item in pre_review["findings"] if item["status"] in ("resolved", "evidence_limited")
+            }
+            current_settled = {
+                item["review_id"] for item in retry_review["findings"] if item["status"] in ("resolved", "evidence_limited")
+            }
             targeted = {item["review_id"] for item in actionable}
-            # Allow acceptance when generic calibration is ok (or strictly fewer hard failures) and at least one targeted finding closed.
+            # Allow acceptance when generic calibration is ok (or strictly fewer hard failures), previously resolved
+            # items stay resolved, and at least one targeted open finding settled (resolved OR proved evidence_limited).
             prev_hards = len(cal_rep.get("hard_failures") or [])
             retry_hards = len(retry_rep.get("hard_failures") or [])
-            accepted = bool((retry_rep.get("ok") or retry_hards < prev_hards) and previous <= current and targeted & current)
+            accepted = bool(
+                (retry_rep.get("ok") or retry_hards < prev_hards)
+                and previous_res <= current_res
+                and bool((targeted & current_settled) - previous_settled)
+            )
             self._repair_progress_log.append({
                 "loop": "stage2a5_finding_repair", "iter": 1,
                 "action": "keep" if accepted else "rollback_stop",
                 "reason": "finding_resolved" if accepted else "no_verified_target_closure",
                 "findings": sorted(targeted),
             })
+            self._record_decision(
+                "stage2a5_finding_repair", "keep" if accepted else "rollback_stop",
+                reason="finding_resolved" if accepted else "no_verified_target_closure",
+                inputs={"targeted": sorted(targeted), "prev_hards": prev_hards, "prev_settled": sorted(previous_settled)},
+                candidate={"retry_ok": bool(retry_rep.get("ok")), "retry_hards": retry_hards, "curr_settled": sorted(current_settled)},
+            )
             if accepted:
                 pre_review, cal_rep = retry_review, retry_rep
             else:
@@ -1662,7 +1738,7 @@ class V3Orchestrator:
             bt_cal = self._run_verify(stage="cal")
             bt_review, bt_rep = self._recheck_findings(
                 "stage2a5_pivotal_backtrack_recheck", "pre-policy calibration", calibration.claims,
-                pre_review["findings"], bt_cal, stage="cal",
+                pre_review["findings"], bt_cal, stage="cal", post_repair_round=True,
             )
             prev_open_piv = set(pre_review.get("open_pivotal_fixable") or [])
             new_open_piv = set(bt_review.get("open_pivotal_fixable") or [])
@@ -1716,6 +1792,18 @@ class V3Orchestrator:
                 "before_open_pivotal": sorted(prev_open_piv),
                 "after_open_pivotal": sorted(new_open_piv),
             })
+            self._record_decision(
+                "stage2a5_pivotal_backtrack", "keep" if bt_accepted else "rollback_stop",
+                reason="pivotal_issue_resolved_or_bounded" if bt_accepted else "pivotal_issue_remained_open",
+                inputs={"before_open_pivotal": sorted(prev_open_piv), "before_blocked_claims": sorted(prev_blocked_claims), "prev_hards": prev_hards_bt},
+                candidate={
+                    "after_open_pivotal": sorted(new_open_piv),
+                    "after_blocked_claims": sorted(new_blocked_claims),
+                    "evidence_limited_ids": list(bt_review.get("evidence_limited_ids") or []),
+                    "new_hards": new_hards_bt,
+                    "bt_score": self._score_workspace_state(bt_rep),
+                },
+            )
             if bt_accepted:
                 pre_review, cal_rep = bt_review, bt_rep
                 fresh_session = True
@@ -1732,8 +1820,18 @@ class V3Orchestrator:
         calibration.n_high = len(pre_policy_high)
         calibration.review_cost_usd = round(compute_exact_total_cost(self.stages, self.cfg.builder)[2] - review_start_cost, 4)
         claim_meta = self._active_claim_metadata()
-        policy_admitted, _ = self._policy_gate_decision(
+        policy_admitted, gate_reason_preview = self._policy_gate_decision(
             cal_rep, pre_review, calibration.claims, claim_meta=claim_meta,
+        )
+        self._record_decision(
+            "policy_gate", "admit" if policy_admitted else "block", reason=gate_reason_preview,
+            inputs={
+                "cal_ok": bool(cal_rep.get("ok")),
+                "hard_codes": list(cal_rep.get("hard_codes") or []),
+                "open_pivotal_fixable": list(pre_review.get("open_pivotal_fixable") or []),
+                "evidence_limited_ids": list(pre_review.get("evidence_limited_ids") or []),
+                "pivotal_blocked_claims": list(pre_review.get("pivotal_blocked_claims") or []),
+            },
         )
         if policy_admitted:
             self._checkpoint("policy", context, calibration)
@@ -1874,6 +1972,13 @@ class V3Orchestrator:
         if holdout_notice:
             s2b_prompt += "\n\n" + holdout_notice
         if pre_notice:
+            ev_limited_ids = [str(x) for x in (pre_review.get("evidence_limited_ids") or []) if x]
+            ev_id_note = (
+                f" Specifically, address ALL evidence-limited finding IDs `{', '.join(ev_limited_ids)}` "
+                "(even if an affected claim also carries an exploratory or magnitude-caveated tag)."
+                if ev_limited_ids
+                else ""
+            )
             s2b_prompt += (
                 "\nThe harness triaged these claims before policy analysis:\n"
                 "- Any claim marked **Insufficient fit** failed decision-critical calibration after backtrack: "
@@ -1882,7 +1987,9 @@ class V3Orchestrator:
                 "across sensitivity bounds despite an open magnitude/precision defect: issue the directional policy "
                 "conclusion clearly while explicitly caveating exact point-estimate/ICER precision.\n"
                 "- Any claim marked **Evidence-limited** rests on a data-non-identifiable quantity: run a mandatory "
-                "sensitivity/mechanism-fork envelope across its plausible range and state whether the ranking is invariant or where it flips.\n"
+                "sensitivity/mechanism-fork envelope across its plausible range, report explicit conditional "
+                "decision-flip thresholds (showing where the policy ranking holds vs. flips), and state what specific "
+                f"observation or study would resolve the uncertainty (value of information).{ev_id_note}\n"
                 "- Deliver full policy analysis for all independent passing claims.\n\n" + pre_notice
             )
         if calibration.timed_out:
@@ -1951,6 +2058,11 @@ class V3Orchestrator:
             )
             self._repair_progress_log.append(
                 {"loop": "stage3_verify", "iter": rep_i, "action": action, "reason": reason, "score": curr_v3_score}
+            )
+            self._record_decision(
+                "stage3_verify", action, reason=reason,
+                inputs={"iter": rep_i, "prev_best": v3_best_score},
+                candidate={"curr_score": curr_v3_score, "hard_failures": list(vrep.get("hard_failures") or [])[:5]},
             )
             if action == "continue_improved":
                 v3_best_score = curr_v3_score
