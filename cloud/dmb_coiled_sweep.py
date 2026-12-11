@@ -210,8 +210,9 @@ def build_vm_job_command(
     secret_env_names: list[str],
     every_s: int = 90,
     keep_on_failure: bool = False,
-    store_account: str | None = None,
+    store_account: str | None = "modelingagentic",
     coiled_python: str | None = None,
+    canary_check: bool = False,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -271,6 +272,8 @@ def build_vm_job_command(
         "--launcher",
         f"coiled_dmb:{job_id}",
     ])
+    if canary_check:
+        cmd.append("--canary-check")
     return cmd
 
 
@@ -450,6 +453,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             keep_on_failure=args.keep_on_failure,
             store_account=args.store_account,
             coiled_python=args.coiled_python,
+            canary_check=args.canary_check,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -622,8 +626,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--critic-model", default="gpt-rosalind-astra")
     p_l.add_argument("--critic-fallback-model", default="gpt-6.2-sol-healthcare")
     p_l.add_argument("--poll-every", type=int, default=90)
-    p_l.add_argument("--store-account", default=None)
+    p_l.add_argument("--store-account", default="modelingagentic")
     p_l.add_argument("--keep-on-failure", action="store_true")
+    p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
     p_l.add_argument("--coiled-python", default=None, help="Python executable with `coiled` installed")
     p_l.add_argument("--dry-run", action="store_true", help="Stage blinded payloads & print commands without calling Coiled")
 

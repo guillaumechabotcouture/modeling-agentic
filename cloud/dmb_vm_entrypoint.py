@@ -207,6 +207,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--launcher", default="coiled_dmb")
     ap.add_argument("--export-docx", action="store_true")
     ap.add_argument("--skip-cli-bootstrap", action="store_true", help="For unit tests / pre-baked images")
+    ap.add_argument(
+        "--canary-check",
+        action="store_true",
+        help="Fast ~5m VM infrastructure canary: bootstrap claude+codex, verify Linux prctl shield, run 1-turn live CLI auth checks, emit stub trial artifacts, and exit 0",
+    )
     return ap.parse_args(argv)
 
 
@@ -243,6 +248,79 @@ def main(argv: list[str] | None = None) -> int:
             cli_info["claude_bin"] = ensure_claude_cli(env, bin_dir)
         if args.builder == "codex" or args.critic == "codex":
             cli_info["codex_bin"] = ensure_codex_cli(env, bin_dir, codex_version=args.codex_version)
+
+    if args.canary_check:
+        # 1. Verify Linux prctl(PR_SET_NAME, b"v3-orch") + pkill -x python3 immunity LIVE on Azure Linux
+        sys.path.insert(0, str(REPO_ROOT))
+        from v3 import cli as v3_cli
+
+        prctl_ok = v3_cli._set_orchestrator_process_name("v3-orch")
+        comm_val = Path("/proc/self/comm").read_text(encoding="utf-8").strip() if Path("/proc/self/comm").is_file() else "non-linux"
+        # Safely verify `pkill -x python3` / `pgrep -x python3` will NEVER match our renamed PID (without killing Dask worker!)
+        pgrep_res = subprocess.run(["bash", "-lc", "pgrep -x python3 || true"], capture_output=True, text=True)
+        py3_pids = {ln.strip() for ln in (pgrep_res.stdout or "").splitlines() if ln.strip()}
+        pkill_immune = str(os.getpid()) not in py3_pids
+        ppid_comm = Path(f"/proc/{os.getppid()}/comm").read_text(encoding="utf-8").strip() if Path(f"/proc/{os.getppid()}/comm").is_file() else "unknown"
+
+        # 2. Run zero-dollar v3 pre-flight check
+        pf_cp = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "main.py"), "--v3", "--check",
+             "--builder-model", args.builder_model, "--critic-model", args.critic_model,
+             "--critic-fallback-model", args.critic_fallback_model],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+        # 3. 1-turn live Claude + Codex minimal auth pings (~$0.03 total)
+        claude_ping = subprocess.run(
+            ["claude", "-p", "Reply with exactly: CANARY_CLAUDE_OK", "--model", args.builder_model,
+             "--output-format", "json", "--permission-mode", "bypassPermissions", "--max-turns", "1"],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        codex_ping = subprocess.run(
+            ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"',
+             "-m", args.critic_fallback_model, "Reply with exactly: CANARY_CODEX_OK"],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+
+        canary_ok = (
+            prctl_ok
+            and comm_val == "v3-orch"
+            and pkill_immune
+            and pf_cp.returncode == 0
+            and claude_ping.returncode == 0
+            and "CANARY_CLAUDE_OK" in claude_ping.stdout
+            and codex_ping.returncode == 0
+            and "CANARY_CODEX_OK" in (codex_ping.stdout + codex_ping.stderr)
+        )
+        canary_report = {
+            "canary_ok": canary_ok,
+            "prctl_ok": prctl_ok,
+            "proc_self_comm": comm_val,
+            "pkill_immune": pkill_immune,
+            "parent_comm": ppid_comm,
+            "preflight_rc": pf_cp.returncode,
+            "preflight_out": pf_cp.stdout[-800:],
+            "claude_rc": claude_ping.returncode,
+            "claude_out": claude_ping.stdout[-400:],
+            "claude_err": claude_ping.stderr[-300:],
+            "codex_rc": codex_ping.returncode,
+            "codex_out": (codex_ping.stdout + codex_ping.stderr)[-400:],
+            "cli_info": cli_info,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+        }
+        (app_dir / "output" / "canary_report.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        (log_dir / "v3_run_meta.json").write_text(
+            json.dumps({"status": "canary_ok" if canary_ok else "canary_failed", "verify_ok": canary_ok, "canary": canary_report}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (log_dir / "decision_trace.jsonl").write_text(
+            json.dumps({"gate": "coiled_canary", "decision": "pass" if canary_ok else "fail", "proc_self_comm": comm_val}) + "\n",
+            encoding="utf-8",
+        )
+        (job_out / "v3_run.log").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        (job_out / "vm_run_summary.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        print(f"[dmb-vm] CANARY RESULT: ok={canary_ok} comm={comm_val} preflight={pf_cp.returncode} claude={claude_ping.returncode} codex={codex_ping.returncode} elapsed={canary_report['elapsed_s']}s", flush=True)
+        return 0 if canary_ok else 1
 
     cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
     run_log_path = job_out / "v3_run.log"
