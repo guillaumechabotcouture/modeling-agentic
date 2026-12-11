@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""In-VM entrypoint for running modeling-agentic v3/v4 DMB studies on a dedicated Coiled Linux VM.
+
+Responsibilities on the worker VM:
+  1. Ensure native Linux `claude` and `codex` CLIs (and core scientific Python packages) are available.
+  2. Configure multi-core BLAS thread caps cleanly for the dedicated VM (8-16 vCPU instead of laptop 2-thread cap).
+  3. Run `python3 main.py --v3 ...` against ONLY the staged `instruction.md` (zero benchmark truth/rubric files
+     ever enter the VM), writing workspace outputs to `$JOB_OUT/app` and logs/traces to `$JOB_OUT/v3_logs`.
+  4. Record structured exit metadata in `$JOB_OUT/vm_run_summary.json` so clean `blocked_calibration` abstentions
+     still upload verified outputs to Azure Storage and shut the VM down cleanly.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CLAUDE_BOOTSTRAP_URL = "https://downloads.claude.ai/claude-code-releases/bootstrap.sh"
+DEFAULT_CODEX_VERSION = "0.163.0"
+
+
+def _prepend_bin_path(env: dict[str, str], bin_dir: Path) -> None:
+    cur = env.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    b = str(bin_dir)
+    if b not in parts:
+        env["PATH"] = os.pathsep.join([b] + parts)
+
+
+def ensure_claude_cli(env: dict[str, str], bin_dir: Path) -> str:
+    """Ensure the native Linux `claude` binary is installed and executable."""
+    _prepend_bin_path(env, bin_dir)
+    existing = shutil.which("claude", path=env.get("PATH", ""))
+    if existing:
+        return existing
+    cmd = f"set -euo pipefail; curl -fsSL {CLAUDE_BOOTSTRAP_URL} | bash -s -- latest"
+    cp = subprocess.run(["bash", "-lc", cmd], env=env, capture_output=True, text=True, timeout=900)
+    if cp.returncode != 0:
+        raise RuntimeError(f"claude CLI bootstrap failed (rc={cp.returncode}): {(cp.stderr or cp.stdout)[-600:]}")
+    found = shutil.which("claude", path=env.get("PATH", ""))
+    if not found:
+        raise RuntimeError("claude CLI bootstrap exited 0 but `claude` binary not found on PATH")
+    return found
+
+
+def ensure_codex_cli(
+    env: dict[str, str],
+    bin_dir: Path,
+    *,
+    codex_version: str = DEFAULT_CODEX_VERSION,
+) -> str | None:
+    """Ensure standalone Rust `codex` CLI binary is installed (zero Node.js required; falls back to npm)."""
+    _prepend_bin_path(env, bin_dir)
+    existing = shutil.which("codex", path=env.get("PATH", ""))
+    if existing:
+        return existing
+    if not env.get("OPENAI_API_KEY"):
+        return None
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mach = platform.machine().lower()
+    arch = "x86_64" if mach in ("x86_64", "amd64") else "aarch64"
+    url = f"https://github.com/openai/codex/releases/download/rust-v{codex_version}/codex-{arch}-unknown-linux-musl.tar.gz"
+    try:
+        raw = urllib.request.urlopen(url, timeout=180).read()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+            member = next(m for m in tf.getmembers() if m.isfile() and "codex" in Path(m.name).name)
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise RuntimeError("codex archive member unreadable")
+            dst = bin_dir / "codex"
+            dst.write_bytes(extracted.read())
+            os.chmod(dst, 0o755)
+        return str(bin_dir / "codex")
+    except Exception as exc:
+        # Clean fallback to npm if present on the VM image
+        if shutil.which("npm", path=env.get("PATH", "")):
+            cp = subprocess.run(
+                ["npm", "install", "-g", "@openai/codex@latest", "--no-audit", "--no-fund"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if cp.returncode == 0:
+                return shutil.which("codex", path=env.get("PATH", ""))
+        raise RuntimeError(f"codex CLI install failed from {url}: {exc}") from exc
+
+
+def ensure_python_deps() -> None:
+    """Ensure lightweight scientific & serialization deps exist in the active Python environment."""
+    needed = [
+        ("yaml", "PyYAML"),
+        ("requests", "requests"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("pandas", "pandas"),
+        ("matplotlib", "matplotlib"),
+    ]
+    missing = []
+    for mod, pkg in needed:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", *missing],
+            check=True,
+            timeout=600,
+        )
+
+
+def compute_default_omp_threads(cpu_count: int | None = None) -> int:
+    """Choose a balanced BLAS thread count for a dedicated VM without oversubscribing nested pools."""
+    cpus = max(1, int(cpu_count or os.cpu_count() or 4))
+    if cpus <= 4:
+        return max(2, cpus)
+    if cpus <= 8:
+        return 4
+    return min(8, cpus // 2)
+
+
+def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, state_dir: Path) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "main.py"),
+        "--v3",
+        "--instruction-file",
+        str(Path(args.instruction_file).resolve()),
+        "--app-dir",
+        str(app_dir),
+        "--log-dir",
+        str(log_dir),
+        "--state-dir",
+        str(state_dir),
+        "--builder",
+        args.builder,
+        "--builder-model",
+        args.builder_model,
+        "--critic",
+        args.critic,
+        "--critic-model",
+        args.critic_model,
+        "--critic-fallback-model",
+        args.critic_fallback_model,
+        "--mode",
+        args.mode,
+        "--compute",
+        args.compute,
+        "--max-cal-repairs",
+        str(args.max_cal_repairs),
+        "--max-verify-repairs",
+        str(args.max_verify_repairs),
+        "--idle-timeout",
+        str(args.idle_timeout),
+        "--run-deadline",
+        str(args.run_deadline),
+        "--launcher",
+        args.launcher,
+        "--allow-unverified-exit0",
+    ]
+    if args.max_budget_usd is not None:
+        cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
+    if args.export_docx:
+        cmd.append("--export-docx")
+    return cmd
+
+
+def _prune_ephemeral_caches(app_dir: Path) -> None:
+    """Remove `__pycache__` trees before Azure Storage upload so only clean scientific artifacts sync."""
+    for pc in list(app_dir.rglob("__pycache__")):
+        if pc.is_dir():
+            shutil.rmtree(pc, ignore_errors=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Coiled Linux VM entrypoint for modeling-agentic v3/v4 DMB studies")
+    ap.add_argument("--instruction-file", required=True, help="Path to blinded instruction.md")
+    ap.add_argument("--task-id", required=True, help="DMB task identifier (recorded in vm_run_summary.json)")
+    ap.add_argument("--job-out", default=os.environ.get("JOB_OUT", ""), help="Output root synced by cloud/vm_job.py")
+    ap.add_argument("--state-dir", default="/tmp/v3_state", help="Private state dir outside app/ and v3_logs/")
+    ap.add_argument("--builder", default="claude")
+    ap.add_argument("--builder-model", default="claude-fable-5-2")
+    ap.add_argument("--critic", default="codex")
+    ap.add_argument("--critic-model", default="gpt-rosalind-astra")
+    ap.add_argument("--critic-fallback-model", default="gpt-6.2-sol-healthcare")
+    ap.add_argument("--mode", choices=["standard", "deep"], default="deep")
+    ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="local")
+    ap.add_argument("--max-cal-repairs", type=int, default=4)
+    ap.add_argument("--max-verify-repairs", type=int, default=3)
+    ap.add_argument("--idle-timeout", type=int, default=480)
+    ap.add_argument("--run-deadline", type=int, default=35400)
+    ap.add_argument("--max-budget-usd", type=float, default=None)
+    ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
+    ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
+    ap.add_argument("--launcher", default="coiled_dmb")
+    ap.add_argument("--export-docx", action="store_true")
+    ap.add_argument("--skip-cli-bootstrap", action="store_true", help="For unit tests / pre-baked images")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    t0 = time.monotonic()
+    job_out = Path(args.job_out or (REPO_ROOT / "_vm_out")).resolve()
+    app_dir = job_out / "app"
+    log_dir = job_out / "v3_logs"
+    state_dir = Path(args.state_dir).resolve()
+    for d in (app_dir, app_dir / "data_collected", app_dir / "model", app_dir / "output", log_dir, state_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    bin_dir = Path.home() / ".local" / "bin"
+    _prepend_bin_path(env, bin_dir)
+    _prepend_bin_path(env, Path("/usr/local/bin"))
+
+    omp = args.omp_threads if args.omp_threads > 0 else compute_default_omp_threads()
+    env.update({
+        "IS_SANDBOX": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": str(REPO_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
+        "OMP_NUM_THREADS": str(omp),
+        "OPENBLAS_NUM_THREADS": str(omp),
+        "MKL_NUM_THREADS": str(omp),
+        "NUMEXPR_NUM_THREADS": str(omp),
+    })
+
+    cli_info: dict[str, Any] = {"omp_threads": omp, "cpu_count": os.cpu_count()}
+    if not args.skip_cli_bootstrap:
+        ensure_python_deps()
+        if args.builder == "claude" or args.critic == "claude":
+            cli_info["claude_bin"] = ensure_claude_cli(env, bin_dir)
+        if args.builder == "codex" or args.critic == "codex":
+            cli_info["codex_bin"] = ensure_codex_cli(env, bin_dir, codex_version=args.codex_version)
+
+    cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
+    run_log_path = job_out / "v3_run.log"
+    print(f"[dmb-vm] Launching task={args.task_id} omp={omp} cpus={os.cpu_count()} mode={args.mode}", flush=True)
+    with run_log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log_fh.write(line)
+            log_fh.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        rc = proc.wait()
+
+    _prune_ephemeral_caches(app_dir)
+
+    meta_path = log_dir / "v3_run_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    summary = {
+        "task_id": args.task_id,
+        "v3_rc": rc,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+        "status": meta.get("status"),
+        "verify_ok": meta.get("verify_ok"),
+        "total_cost_usd": meta.get("total_cost_usd"),
+        "holdout_looks": meta.get("holdout_looks"),
+        "meta_present": meta_path.is_file(),
+        "cli_info": cli_info,
+    }
+    (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"[dmb-vm] Finished task={args.task_id} rc={rc} status={summary['status']} elapsed={summary['elapsed_s']}s", flush=True)
+    # Exit 0 whenever the pipeline produced a valid run record (including clean blocked_calibration abstentions)
+    # so cloud/vm_job.py --shutdown-when-stored uploads verified outputs and shuts down the VM cleanly.
+    return 0 if (rc == 0 and meta_path.is_file()) else (rc or 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

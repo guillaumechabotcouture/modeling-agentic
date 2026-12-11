@@ -227,7 +227,13 @@ def job_env(secrets: dict | None, name: str, job_id: str, account: str | None = 
             **({"MA_STORAGE_ACCOUNT": account} if account else {})}
 
 
-SECRET_ENV_ALLOWED = ("GH_TOKEN",)     # cloud/supervisor.py's merge train (W0-J)
+SECRET_ENV_ALLOWED = (
+    "GH_TOKEN",           # cloud/supervisor.py's merge train (W0-J)
+    "OPENAI_API_KEY",     # v3/v4 cross-family critic & peer builder
+    "GEMINI_API_KEY",     # v4 3rd-family builder/critic
+    "ANTHROPIC_BASE_URL", # optional provider proxy endpoint
+    "OPENAI_BASE_URL",    # optional provider proxy endpoint
+)
 
 
 def secret_env(names) -> dict:
