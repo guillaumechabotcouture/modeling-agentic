@@ -197,6 +197,21 @@ def run_preflight_check(
     return ok, lines
 
 
+def _set_orchestrator_process_name(name: str = "v3-orch") -> bool:
+    """Rename Linux /proc/self/comm so builder `pkill -x python3` / `killall python3` cannot kill the orchestrator."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_name = 15
+        raw = name.encode("ascii", errors="ignore")[:15] + b"\x00"
+        return libc.prctl(pr_set_name, ctypes.c_char_p(raw), 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     # Pre-scan --env-file early so V3_BUILDER_MODEL / V3_CRITIC_MODEL in .env populate argparse defaults cleanly.
     pre = argparse.ArgumentParser(add_help=False)
@@ -354,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         extra_pythonpath=str(Path(__file__).resolve().parents[1]),
         launcher=args.launcher or None,
     )
+    _set_orchestrator_process_name("v3-orch")
     meta = V3Orchestrator(cfg).run(instruction)
     print(
         f"[v3] status={meta['status']} total=${meta['total_cost_usd']:.2f} "

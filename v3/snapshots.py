@@ -254,18 +254,38 @@ def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str
     return round(builder_cost, 4), round(critic_cost, 4), round(builder_cost + critic_cost, 4)
 
 
+_CRITICAL_TECHNICAL_HARD_CODES = frozenset({
+    "CONV_RHAT",
+    "CONV_ESS",
+    "CONV_PARETO_K",
+    "NUM_STEP_HALVING",
+    "COUPLING_FAIL",
+    "REPRO_FAIL",
+    "DELIVERABLE_MISSING",
+    "HOLDOUT_LOOKS_MISMATCH",
+    "CALIBRATION_STATUS_FAILED",
+    "INVALID_STACKING_METADATA",
+    "STACKING_COLLAPSE",
+})
+
+
 def evaluate_repair_progress(
     prev_best: dict[str, Any],
     curr: dict[str, Any],
     *,
     rel_tol: float = 0.05,
+    prev_hard_codes: list[str] | tuple[str, ...] | None = None,
+    curr_hard_codes: list[str] | tuple[str, ...] | None = None,
+    allow_structural_wape_tradeoff: bool = False,
 ) -> tuple[str, str]:
     """Progress-based stopping & diminishing-returns decision rule for repair loops.
 
     Returns `(action, reason)` where `action` is one of:
       - `"stop_done"`        : logically complete (`ok=True` and `n_high==0`)
       - `"continue_improved"`: meaningful progress (cleared hard failure / HIGH critique, improved
-                               benchmarks >=5%, cut primary WAPE >= rel_tol, or shifted policy ranking)
+                               benchmarks >=5%, cut primary WAPE >= rel_tol, shifted policy ranking,
+                               or during a structural rebuild cleared rolling-fit failure with >=30% WAPE
+                               reduction and zero new technical/convergence regressions)
       - `"rollback_stop"`    : regressed on hard failures, benchmarks, or WAPE -> restore best snapshot & stop
       - `"stop_diminishing"` : marginal or zero improvement (< rel_tol) -> stop instead of churning
     """
@@ -274,7 +294,26 @@ def evaluate_repair_progress(
 
     p_hard = int(prev_best.get("n_hard") or 0)
     c_hard = int(curr.get("n_hard") or 0)
+    p_w = _to_float_safe(prev_best.get("primary_wape"))
+    c_w = _to_float_safe(curr.get("primary_wape"))
     if c_hard > p_hard:
+        if (
+            allow_structural_wape_tradeoff
+            and c_hard == p_hard + 1
+            and p_w is not None
+            and c_w is not None
+            and p_w > 1e-6
+            and ((p_w - c_w) / p_w) >= 0.30
+            and prev_hard_codes is not None
+            and curr_hard_codes is not None
+        ):
+            prev_set = set(prev_hard_codes)
+            curr_set = set(curr_hard_codes)
+            new_codes = curr_set - prev_set
+            cleared_rolling = bool({"FIT_ROLLING_WAPE", "FIT_ROLLING_COLLAPSE"} & (prev_set - curr_set))
+            if cleared_rolling and not (new_codes & _CRITICAL_TECHNICAL_HARD_CODES):
+                rel_gain = (p_w - c_w) / p_w
+                return "continue_improved", f"structural_wape_breakthrough:{rel_gain:.1%}"
         return "rollback_stop", f"regressed_hard_failures:{p_hard}->{c_hard}"
     if c_hard < p_hard:
         return "continue_improved", f"cleared_hard_failures:{p_hard}->{c_hard}"

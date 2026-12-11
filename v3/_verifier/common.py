@@ -115,8 +115,16 @@ def classify_hard_failure_code(msg: str) -> str:
         return "FIT_NOISE_SPONGE"
     if "r-hat" in ml or "rhat" in ml or "psrf" in ml or "non-converged posterior" in ml:
         return "CONV_RHAT"
-    if "posterior ess" in ml or "low posterior ess" in ml or "fold ess" in ml:
+    if "invalid ensemble_stacking count" in ml or "malformed ensemble_stacking" in ml:
+        return "INVALID_STACKING_METADATA"
+    if "degenerate rolling-origin stacking" in ml or "no usable rolling-origin folds" in ml:
+        return "STACKING_COLLAPSE"
+    if "posterior ess" in ml or "low posterior ess" in ml or "fold ess" in ml or "low deep-mode posterior ess" in ml:
         return "CONV_ESS"
+    if "stage2a_status explicitly reports" in ml:
+        return "STAGE2A_STATUS_NOT_READY"
+    if "calibration_status explicitly reports" in ml or "reports degenerate=true" in ml:
+        return "CALIBRATION_STATUS_FAILED"
     if "pareto_k" in ml:
         return "CONV_PARETO_K"
     if "step-halving" in ml or "numerical_integrity" in ml or "discretization" in ml:
