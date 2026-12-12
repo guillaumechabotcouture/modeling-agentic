@@ -1856,10 +1856,14 @@ class V3Orchestrator:
         hard_msgs = list(cal_rep.get("hard_failures") or [])
         hard_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in hard_msgs])
         # Allow admission when ONLY scoped PIVOTAL_TARGET_MISS and/or self-reported STAGE2A_STATUS_NOT_READY
-        # remain, with zero global technical/convergence/fit failures.
+        # remain, with zero global technical/convergence/fit failures (fail closed if ok=False with empty codes!).
         scoped_tolerable = {"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"}
         non_pivotal_hards = [c for c in hard_codes if c not in scoped_tolerable]
-        if not cal_rep.get("ok") and (non_pivotal_hards or (not primary_claims and "PIVOTAL_TARGET_MISS" in hard_codes)):
+        if not cal_rep.get("ok") and (
+            not hard_codes
+            or non_pivotal_hards
+            or (not primary_claims and "PIVOTAL_TARGET_MISS" in hard_codes)
+        ):
             return False, "generic_calibration_failed"
         has_stage2a_not_ready = "STAGE2A_STATUS_NOT_READY" in hard_codes
         if primary_claims:
@@ -1894,24 +1898,29 @@ class V3Orchestrator:
             return True, "admitted_stage2a_caveat"
         return True, "admitted"
 
-    def _sync_calibration_ready_flag(self, *, policy_admitted: bool, gate_reason: str) -> None:
-        """Authoritatively synchronize host policy-gate decision into output/calibration.json before unlock."""
-        cal_p = self.app_dir / "output" / "calibration.json"
-        if not cal_p.is_file() or cal_p.is_symlink():
+    def _write_host_policy_gate_artifact(
+        self, *, policy_admitted: bool, gate_reason: str, cal_rep: dict[str, Any],
+    ) -> None:
+        """Write authoritative host policy-gate decision to host-owned `output/policy_gate.json` without mutating `calibration.json`."""
+        out_dir = self.app_dir / "output"
+        if out_dir.is_symlink():
             return
         try:
-            doc = json.loads(cal_p.read_text(encoding="utf-8"))
-            if not isinstance(doc, dict):
-                return
-            doc["host_policy_gate_admitted"] = bool(policy_admitted)
-            doc["host_policy_gate_reason"] = str(gate_reason)
-            s2a = doc.get("stage2a_status")
-            if isinstance(s2a, dict):
-                if "builder_ready_for_policy_runs" not in s2a and "ready_for_policy_runs" in s2a:
-                    s2a["builder_ready_for_policy_runs"] = s2a["ready_for_policy_runs"]
-                s2a["ready_for_policy_runs"] = bool(policy_admitted)
-            cal_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-        except Exception:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cal_m = cal_rep.get("metrics") if isinstance(cal_rep.get("metrics"), dict) else {}
+            payload = {
+                "policy_admitted": bool(policy_admitted),
+                "policy_gate_reason": str(gate_reason),
+                "cal_verify_ok": bool(cal_rep.get("ok")),
+                "posterior_rhat": cal_m.get("posterior_rhat"),
+                "posterior_rhat_borderline": bool(cal_m.get("posterior_rhat_borderline")),
+                "hard_codes": list(cal_rep.get("hard_codes") or []),
+            }
+            dst = out_dir / "policy_gate.json"
+            tmp = out_dir / ".policy_gate.json.tmp"
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, dst)
+        except OSError:
             pass
 
     def _run_policy(
@@ -1921,7 +1930,9 @@ class V3Orchestrator:
         policy_admitted, gate_reason = self._policy_gate_decision(
             calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta,
         )
-        self._sync_calibration_ready_flag(policy_admitted=policy_admitted, gate_reason=gate_reason)
+        self._write_host_policy_gate_artifact(
+            policy_admitted=policy_admitted, gate_reason=gate_reason, cal_rep=calibration.verification,
+        )
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
             seal_led_blk = self._seal_mgr.load_ledger()
@@ -1989,7 +2000,7 @@ class V3Orchestrator:
             holdout_notice = self._seal_mgr.validation_notice(ul_led)
             unlock_header = (
                 f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` and posterior state files in `output/` "
-                f"are SHA-256 frozen AND `chmod 0444` read-only (`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
+                f"are SHA-256 frozen with write bits cleared against accidental in-place edits (`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
                 f"{len(ul_led.get('pre_holdout_freeze_files') or {})} frozen calibration file(s)), raw `data_collected/` "
                 f"restored, `output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
                 f"`seal_status={ul_led.get('seal_status')}`). Score the frozen Stage-2a posterior/engine ONCE on the "
@@ -2004,6 +2015,21 @@ class V3Orchestrator:
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
         s2b_prompt = unlock_header + STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + context.cloud_addendum
+        cal_metrics_s2b = calibration.verification.get("metrics") if isinstance(calibration.verification.get("metrics"), dict) else {}
+        cal_caveat_lines: list[str] = []
+        if cal_metrics_s2b.get("posterior_rhat_borderline"):
+            cal_caveat_lines.append(
+                f"- **Borderline MCMC mixing (`R-hat={cal_metrics_s2b.get('posterior_rhat')}` > 1.05, <= 1.20):** "
+                "Explicitly disclose this moderate convergence caveat in the Credibility Scope and sensitivity discussion."
+            )
+        if gate_reason == "admitted_stage2a_caveat":
+            cal_caveat_lines.append(
+                "- **Stage-2a builder readiness caveat (`policy_gate_reason=admitted_stage2a_caveat`):** "
+                "The host gate admitted policy runs with zero global technical/convergence/pivotal failures despite an "
+                "advisory `stage2a_status` flag; explicitly document the exact marginal diagnostic gap in `output/report.md`."
+            )
+        if cal_caveat_lines:
+            s2b_prompt += "\n\n## Mandatory Pre-Policy Diagnostic Caveats to Disclose\n" + "\n".join(cal_caveat_lines) + "\n"
         if holdout_notice:
             s2b_prompt += "\n\n" + holdout_notice
         if pre_notice:
@@ -2630,6 +2656,12 @@ class V3Orchestrator:
                     "but retained the following unresolved calibration/fit warnings that MUST be disclosed transparently "
                     "in your Credibility Scope and Section 3 Credibility Gate Box:\n"
                     f"{caveats_txt}\n"
+                )
+            elif isinstance(vrep.get("metrics"), dict) and vrep["metrics"].get("posterior_rhat_borderline"):
+                s5_prompt += (
+                    "\n\n## Mandatory Mixing Caveat (Disclose in Credibility Scope)\n"
+                    f"- Posterior chain mixing was borderline (`R-hat={vrep['metrics'].get('posterior_rhat')}`, > 1.05 and <= 1.20); "
+                    "disclose this explicitly in the Credibility Scope and limitations.\n"
                 )
             self._call_builder(
                 "stage5_publish_imrad",

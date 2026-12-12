@@ -114,9 +114,11 @@ def _host_codex_auth_path() -> Path | None:
 def _read_only_sandbox_supported() -> bool:
     """Return True if Codex's `--sandbox read-only` can execute shell commands in this environment.
 
-    On macOS (Seatbelt) this works natively; inside unprivileged Linux Docker containers,
-    Codex's embedded `bwrap` requires `CLONE_NEWUSER`, which the container kernel denies
-    (`bwrap: No permissions to create a new namespace`), blinding every code/policy critic.
+    On macOS (Seatbelt) this works natively; on Linux, Codex's embedded `codex-linux-sandbox`
+    requires BOTH user namespaces (`CLONE_NEWUSER`) AND `bubblewrap` (`bwrap`). Inside Docker or
+    cloud VMs without `bwrap` (or without user-namespace permission), `--sandbox read-only` fails
+    with `Unable to spawn codex-linux-sandbox`, blinding every code/policy critic unless we fall
+    back to `--dangerously-bypass-approvals-and-sandbox` + deterministic host SHA-256 `ro_guard`.
     """
     global _RO_SANDBOX_CACHE
     if _RO_SANDBOX_CACHE is not None:
@@ -124,6 +126,9 @@ def _read_only_sandbox_supported() -> bool:
     if sys.platform != "linux":
         _RO_SANDBOX_CACHE = True
         return True
+    if shutil.which("bwrap") is None:
+        _RO_SANDBOX_CACHE = False
+        return False
     try:
         r = subprocess.run(
             [
@@ -266,6 +271,10 @@ def _run_codex_once(
         cmd += ["resume", "--last"]
     use_ro_hash_guard = False
     sandbox_ok = _read_only_sandbox_supported()
+    if sandbox_ok and sys.platform == "linux":
+        # Codex refuses to materialize helper PATH aliases (`codex-linux-sandbox`) when CODEX_HOME is under /tmp
+        if str(Path(codex_home).resolve()).startswith("/tmp/") and shutil.which("codex-linux-sandbox") is None:
+            sandbox_ok = False
     if read_only:
         if sandbox_ok:
             cmd += ["--sandbox", "read-only", "-c", 'approval_policy="never"']

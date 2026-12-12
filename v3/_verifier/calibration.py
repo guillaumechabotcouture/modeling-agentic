@@ -1009,11 +1009,17 @@ def _audit_ensemble_stacking(
         )
     if max_fold_rhat is not None:
         metrics["max_rolling_fold_rhat"] = round(max_fold_rhat, 4)
-        if stage == "cal" and max_fold_rhat > 1.20:
-            hard.append(
-                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.20) on "
-                f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
-            )
+        if max_fold_rhat > 1.20:
+            if stage == "cal":
+                hard.append(
+                    f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.20) on "
+                    f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
+                )
+            else:
+                warn.append(
+                    f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.20) on "
+                    f"'{max_fold_rhat_hyp}'"
+                )
         elif max_fold_rhat > 1.05:
             warn.append(
                 f"borderline rolling-origin fold R-hat={max_fold_rhat:.3f} (>1.05, <=1.20) on '{max_fold_rhat_hyp}'"

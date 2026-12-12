@@ -90,7 +90,6 @@ _NON_CALIBRATION_FREEZE_EXACT = frozenset({
     "economics.py",
     "cea.py",
     "bibliography.py",
-    "bibdata.py",
 })
 _NON_CALIBRATION_FREEZE_PREFIXES = (
     "acquisition/",
@@ -101,7 +100,6 @@ _NON_CALIBRATION_FREEZE_PREFIXES = (
     "score_holdout",
     "stage1_",
     "stage2b_",
-    "bib",
     "fig",
     "sensitivity_",
     "cea_",
@@ -260,6 +258,9 @@ def _canon_csv_num(val: Any) -> str:
         return s.lower()
 
 
+_STATE_FILE_IMAGE_DOC_SUFFIXES = (".png", ".pdf", ".svg", ".jpg", ".jpeg", ".md", ".txt", ".log")
+
+
 def _list_calibration_state_files(app_dir: Path) -> list[str]:
     """Return sorted relative paths of pre-holdout posterior/parameter state files under `output/`."""
     out_dir = app_dir / "output"
@@ -270,6 +271,8 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         if not p.is_file() or p.is_symlink():
             continue
         nl = p.name.lower()
+        if any(nl.endswith(suf) for suf in _STATE_FILE_IMAGE_DOC_SUFFIXES):
+            continue
         if any(tok in nl for tok in _STATE_FILE_TOKENS) and not any(ex in nl for ex in _DOWNSTREAM_STATE_EXCLUSIONS):
             rels.append(p.relative_to(out_dir).as_posix())
     return rels
@@ -1060,36 +1063,42 @@ class HoldoutSealManager:
         return frozen_dig, driver_dig
 
     def freeze_pre_holdout_readonly(self, ledger: dict[str, Any] | None = None) -> int:
-        """Apply OS read-only (`0444`) permissions to frozen pre-unlock calibration modules and posterior state files.
+        """Clear write permission bits (`mode & ~0o222`) on frozen pre-unlock calibration modules and posterior state files.
 
-        Keeps parent directories writable (`0755`) and leaves `output/calibration.json` + `output/calibration_fit.csv`
-        writable so Stage 2b can append holdout rows/keys cleanly while accidental overwrites of frozen engines or
-        posterior state files fail immediately (`PermissionError`), keeping `holdout_looks == 1`.
+        Preserves execute bits and existing group/other privacy bits (e.g. `0600` -> `0400`, `0755` -> `0555`),
+        protects non-root runs against accidental in-place overwrites (while host SHA-256 digests enforce `holdout_looks`
+        even under root), and leaves `output/calibration.json`, `output/calibration_fit.csv`, and figure files writable.
         """
         led = ledger if ledger is not None else self.load_ledger()
         if led.get("currently_sealed") or led.get("seal_status") != "unlocked":
             return 0
         n_locked = 0
+        app_root = self.app_dir.resolve()
+
+        def _strip_write(p: Path) -> None:
+            nonlocal n_locked
+            if not p.is_file() or p.is_symlink():
+                return
+            try:
+                rp = p.resolve()
+                if app_root not in rp.parents:
+                    return
+                cur_mode = rp.stat().st_mode
+                os.chmod(rp, cur_mode & ~0o222)
+                n_locked += 1
+            except OSError:
+                pass
+
         model_dir = self.app_dir / "model"
         for rel in (led.get("pre_holdout_freeze_files") or {}).keys():
             if not _is_calibration_freeze_file(rel):
                 continue
-            p = model_dir / rel
-            if p.is_file() and not p.is_symlink():
-                try:
-                    os.chmod(p, 0o444)
-                    n_locked += 1
-                except OSError:
-                    pass
+            _strip_write(model_dir / rel)
         out_dir = self.app_dir / "output"
         for rel in (led.get("pre_holdout_state_files") or []):
-            p = out_dir / rel
-            if p.is_file() and not p.is_symlink():
-                try:
-                    os.chmod(p, 0o444)
-                    n_locked += 1
-                except OSError:
-                    pass
+            if any(str(rel).lower().endswith(suf) for suf in _STATE_FILE_IMAGE_DOC_SUFFIXES):
+                continue
+            _strip_write(out_dir / rel)
         return n_locked
 
     def unlock_for_holdout(self) -> dict[str, Any]:

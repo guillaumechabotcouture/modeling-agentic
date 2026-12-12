@@ -76,8 +76,17 @@ def _num_in_report(val: float, rep_nums: list[float]) -> bool:
     return False
 
 
-def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float]]:
-    """Recursively collect substantive headline numeric scalars across answer.json."""
+_AUXILIARY_TOP_KEYS = frozenset({"auxiliary_outputs", "aux_outputs", "diagnostics", "diagnostic_outputs"})
+
+
+def _collect_answer_scalars(
+    obj: Any, prefix: str = "", *, skip_auxiliary: bool = False,
+) -> list[tuple[str, float]]:
+    """Recursively collect substantive numeric scalars across answer.json.
+
+    When `skip_auxiliary=True` (report traceability audit only), skips top-level `auxiliary_outputs` /
+    `diagnostics` containers while retaining them in numeric/economic integrity checks.
+    """
     found: list[tuple[str, float]] = []
     if isinstance(obj, dict):
         # Structured scalar dict {"point": ..., "ci_low": ..., "ci_high": ...}: capture primary scalar
@@ -97,13 +106,13 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
             kl = str(k).lower()
             if emitted_primary and kl in primary_keys:
                 continue
-            if kl in ANSWER_METADATA_KEYS or kl in (
-                "auxiliary_outputs", "aux_outputs", "diagnostics", "diagnostic_outputs",
-            ) or kl.startswith(("meta", "provenance", "timestamp", "hash")):
+            if skip_auxiliary and not prefix and kl in _AUXILIARY_TOP_KEYS:
+                continue
+            if kl in ANSWER_METADATA_KEYS or kl.startswith(("meta", "provenance", "timestamp", "hash")):
                 continue
             path = f"{prefix}.{k}" if prefix else str(k)
             if isinstance(v, (dict, list)):
-                found.extend(_collect_answer_scalars(v, path))
+                found.extend(_collect_answer_scalars(v, path, skip_auxiliary=skip_auxiliary))
             elif not emitted_primary:
                 fv = _to_float(v)
                 if fv is not None and math.isfinite(fv):
@@ -115,7 +124,7 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
         for i, item in enumerate(obj):
             if isinstance(item, dict):
                 label = str(item.get("strategy") or item.get("scenario") or item.get("name") or i)
-                found.extend(_collect_answer_scalars(item, f"{prefix}[{label}]"))
+                found.extend(_collect_answer_scalars(item, f"{prefix}[{label}]", skip_auxiliary=skip_auxiliary))
     return found
 
 
@@ -502,19 +511,30 @@ def _norm_dom_label(raw: Any) -> str | None:
     s = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     if not s:
         return None
-    if s in ("frontier", "undominated", "efficient", "on_frontier", "cost_effective", "baseline", "reference"):
+    if s in ("frontier", "on_frontier", "efficient_frontier", "efficient"):
         return "frontier"
-    if "strict" in s or s == "dominated" or s == "strongly_dominated":
+    if "strict" in s or s in ("dominated", "strongly_dominated"):
         return "strictly_dominated"
     if "extend" in s or "weak" in s:
         return "extendedly_dominated"
     return None
 
 
+_CEA_SCOPE_COLS = (
+    "perspective", "horizon", "horizon_years", "currency", "discount_rate",
+    "subgroup", "stratum", "budget_cap", "unit", "units", "effect_metric", "metric",
+)
+
+
 def check_cea_dominance_consistency(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> None:
-    """Deterministic audit verifying declared CEA frontier/dominance labels against `v3.lib.cea.efficiency_frontier`."""
+    """Deterministic audit verifying declared CEA frontier/dominance labels against `v3.lib.cea.efficiency_frontier`.
+
+    Groups rows strictly by `(perspective, horizon, currency, discount_rate, ...)` and `(cost_key, effect_key)`
+    using absolute cost/effect columns only, includes unlabeled comparator rows in the hull calculation, and
+    applies a relative rounding buffer (`1e-4`) so rounded JSON tables never false-fail.
+    """
     from v3.lib.cea import efficiency_frontier
 
     mismatches_hard: list[str] = []
@@ -523,60 +543,82 @@ def check_cea_dominance_consistency(
 
     def _inspect_list(rows: list[Any], src_label: str) -> None:
         nonlocal tables_checked
-        parsed: list[tuple[str, float, float, str]] = []
-        seen_names: set[str] = set()
+        # Partition rows by comparison scope AND exact (cost_key, effect_key) basis
+        groups: dict[tuple[Any, ...], list[tuple[str, float, float, str | None]]] = {}
         for it in rows:
             if not isinstance(it, dict):
                 continue
             nm = str(it.get("strategy") or it.get("scenario") or it.get("name") or "").strip()
+            if not nm:
+                continue
+            cost_k, cost_v = "", None
+            for ck in ("cost", "total_cost", "total_cost_usd", "discounted_cost", "net_cost"):
+                if ck in it:
+                    cv = _to_float(it.get(ck))
+                    if cv is not None and math.isfinite(cv):
+                        cost_k, cost_v = ck, cv
+                        break
+            eff_k, eff_v = "", None
+            for ek in ("effect", "dalys_averted", "qalys_gained", "total_effect", "effectiveness"):
+                if ek in it:
+                    ev = _to_float(it.get(ek))
+                    if ev is not None and math.isfinite(ev):
+                        eff_k, eff_v = ek, ev
+                        break
+            if cost_v is None or eff_v is None:
+                continue
             dom = _norm_dom_label(
                 it.get("dominance_status") or it.get("frontier_status") or it.get("dominance") or it.get("status")
             )
-            cost_v = None
-            for ck in ("cost", "total_cost", "total_cost_usd", "discounted_cost", "incremental_cost", "net_cost"):
-                if ck in it:
-                    cost_v = _to_float(it.get(ck))
-                    if cost_v is not None:
-                        break
-            eff_v = None
-            for ek in ("effect", "dalys_averted", "qalys_gained", "total_effect", "incremental_effect", "effectiveness"):
-                if ek in it:
-                    eff_v = _to_float(it.get(ek))
-                    if eff_v is not None:
-                        break
-            if nm and nm not in seen_names and dom and cost_v is not None and eff_v is not None:
-                if math.isfinite(cost_v) and math.isfinite(eff_v):
-                    seen_names.add(nm)
-                    parsed.append((nm, cost_v, eff_v, dom))
-        if len(parsed) < 2:
-            return
-        try:
-            ef_rows = efficiency_frontier(
-                [p[0] for p in parsed],
-                [p[1] for p in parsed],
-                [p[2] for p in parsed],
+            scope_k = (
+                cost_k,
+                eff_k,
+                tuple((sk, str(it.get(sk)).strip().lower()) for sk in _CEA_SCOPE_COLS if it.get(sk) not in (None, "")),
             )
-        except Exception:
-            return
-        tables_checked += 1
-        ef_by_name = {r["strategy"]: r for r in ef_rows}
-        for nm, _, _, decl in parsed:
-            true_r = ef_by_name.get(nm)
-            if not true_r:
+            groups.setdefault(scope_k, []).append((nm, cost_v, eff_v, dom))
+
+        for _, entries in groups.items():
+            # Require unique strategy names per scope (skip ungrouped duplicate tables rather than comparing mismatched rows)
+            names = [e[0] for e in entries]
+            if len(entries) < 2 or len(set(names)) != len(names):
                 continue
-            true_st = str(true_r["status"])
-            if decl == "frontier" and true_st == "strictly_dominated":
-                mismatches_hard.append(
-                    f"{src_label}:{nm} declared '{decl}' but strictly dominated by '{true_r.get('dominated_by')}'"
-                )
-            elif decl == "frontier" and true_st == "extendedly_dominated":
-                mismatches_hard.append(
-                    f"{src_label}:{nm} declared '{decl}' but extendedly dominated on convex hull"
-                )
-            elif decl != true_st:
-                mismatches_warn.append(
-                    f"{src_label}:{nm} declared '{decl}' vs efficiency_frontier '{true_st}'"
-                )
+            if not any(e[3] is not None for e in entries):
+                continue
+            costs = [e[1] for e in entries]
+            effects = [e[2] for e in entries]
+            try:
+                ef_exact = efficiency_frontier(names, costs, effects)
+                # Also compute with relative rounding tolerance to avoid false extended-dominance on rounded equal ICERs
+                c_scale = max(1.0, max(abs(x) for x in costs))
+                e_scale = max(1.0, max(abs(x) for x in effects))
+                tol_round = 1e-4 * max(c_scale / e_scale, 1.0)
+                ef_loose = efficiency_frontier(names, costs, effects, tol=min(1e-4, tol_round))
+            except Exception:
+                continue
+            tables_checked += 1
+            ef_by_name = {r["strategy"]: r for r in ef_exact}
+            loose_by_name = {r["strategy"]: r for r in ef_loose}
+            for nm, _, _, decl in entries:
+                if decl is None:
+                    continue
+                true_r = ef_by_name.get(nm)
+                loose_r = loose_by_name.get(nm)
+                if not true_r or not loose_r:
+                    continue
+                true_st = str(true_r["status"])
+                loose_st = str(loose_r["status"])
+                if decl == "frontier" and true_st == "strictly_dominated" and loose_st == "strictly_dominated":
+                    mismatches_hard.append(
+                        f"{src_label}:{nm} declared '{decl}' but strictly dominated by '{true_r.get('dominated_by')}'"
+                    )
+                elif decl == "frontier" and true_st == "extendedly_dominated" and loose_st == "extendedly_dominated":
+                    mismatches_hard.append(
+                        f"{src_label}:{nm} declared '{decl}' but extendedly dominated on convex hull"
+                    )
+                elif decl != true_st and decl != loose_st:
+                    mismatches_warn.append(
+                        f"{src_label}:{nm} declared '{decl}' vs efficiency_frontier '{true_st}'"
+                    )
 
     def _walk(obj: Any, path: str) -> None:
         if isinstance(obj, list):
@@ -930,9 +972,12 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
             if not isinstance(ans, dict) or not ans:
                 hard.append("answer.json is empty or not a JSON object")
                 return
-            all_scalars = _collect_answer_scalars(ans)
+            all_scalars = _collect_answer_scalars(ans, skip_auxiliary=True)
             if not all_scalars:
-                warn.append("answer.json contains 0 numeric headline scalars")
+                if any(k in ans and ans[k] for k in _AUXILIARY_TOP_KEYS):
+                    hard.append("answer.json moved all numeric scalars into auxiliary_outputs leaving 0 headline scalars")
+                else:
+                    warn.append("answer.json contains 0 numeric headline scalars")
                 return
             rep_nums = _extract_report_numbers(txt)
             matched = 0
