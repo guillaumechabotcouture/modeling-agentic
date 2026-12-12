@@ -83,6 +83,7 @@ from v3._verifier.policy import (
     _collect_answer_scalars,
     _extract_report_numbers,
     _num_in_report,
+    check_cea_dominance_consistency,
     check_cross_file_parity,
     check_deliverables,
     check_invariants_and_policy,
@@ -122,6 +123,7 @@ def verify_workspace(
     else:
         check_deliverables(root, hard, warn, metrics)
         check_invariants_and_policy(root, hard, warn, metrics)
+        check_cea_dominance_consistency(root, hard, warn, metrics)
         check_sensitivity_audit(root, hard, warn, metrics)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
             check_offline_reproduction(

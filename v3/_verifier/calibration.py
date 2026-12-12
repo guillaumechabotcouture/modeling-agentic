@@ -679,14 +679,18 @@ def _audit_posterior_convergence(
                 max_p, max_r = max(fin_rh, key=lambda x: x[1])
                 metrics["posterior_rhat"] = max_r
                 metrics["posterior_rhat_max_path"] = max_p
-                rhat_hard_thr = 1.05 if stage == "cal" else 1.10
+                rhat_hard_thr = 1.20
                 if max_r > rhat_hard_thr:
                     hard.append(
                         f"non-converged posterior chains: max R-hat={max_r:.4f} (>{rhat_hard_thr:.2f}) at {max_p}; "
                         f"fix sampler convergence or proposal geometry"
                     )
                 elif max_r > 1.05:
-                    warn.append(f"elevated R-hat={max_r:.4f} (>1.05) at {max_p}; check chain convergence")
+                    metrics["posterior_rhat_borderline"] = True
+                    warn.append(
+                        f"borderline posterior chain R-hat={max_r:.4f} (>1.05, <={rhat_hard_thr:.2f}) at {max_p}; "
+                        f"disclose moderate mixing caveat in Credibility Scope"
+                    )
         elif is_mcmc:
             warn.append(f"MCMC sampler ('{sampler_meth}') reported no R-hat/PSRF diagnostic in calibration.json")
 
@@ -1005,10 +1009,14 @@ def _audit_ensemble_stacking(
         )
     if max_fold_rhat is not None:
         metrics["max_rolling_fold_rhat"] = round(max_fold_rhat, 4)
-        if stage == "cal" and max_fold_rhat > 1.15:
+        if stage == "cal" and max_fold_rhat > 1.20:
             hard.append(
-                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.15) on "
+                f"unconverged rolling-origin fold posterior: max fold R-hat={max_fold_rhat:.3f} (>1.20) on "
                 f"'{max_fold_rhat_hyp}'; fix fold sampler convergence before Stage 2a.5 review"
+            )
+        elif max_fold_rhat > 1.05:
+            warn.append(
+                f"borderline rolling-origin fold R-hat={max_fold_rhat:.3f} (>1.05, <=1.20) on '{max_fold_rhat_hyp}'"
             )
 
     # 2. Deep-Mode rolling-origin fold ESS, usable-fold count & stacking-collapse audit!

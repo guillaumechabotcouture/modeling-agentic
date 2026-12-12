@@ -97,7 +97,9 @@ def _collect_answer_scalars(obj: Any, prefix: str = "") -> list[tuple[str, float
             kl = str(k).lower()
             if emitted_primary and kl in primary_keys:
                 continue
-            if kl in ANSWER_METADATA_KEYS or kl.startswith(("meta", "provenance", "timestamp", "hash")):
+            if kl in ANSWER_METADATA_KEYS or kl in (
+                "auxiliary_outputs", "aux_outputs", "diagnostics", "diagnostic_outputs",
+            ) or kl.startswith(("meta", "provenance", "timestamp", "hash")):
                 continue
             path = f"{prefix}.{k}" if prefix else str(k)
             if isinstance(v, (dict, list)):
@@ -493,6 +495,121 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
     if phys_viols:
         hard.append(
             f"physical bound violation (averted burden exceeds comparator baseline): {'; '.join(phys_viols[:4])}"
+        )
+
+
+def _norm_dom_label(raw: Any) -> str | None:
+    s = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not s:
+        return None
+    if s in ("frontier", "undominated", "efficient", "on_frontier", "cost_effective", "baseline", "reference"):
+        return "frontier"
+    if "strict" in s or s == "dominated" or s == "strongly_dominated":
+        return "strictly_dominated"
+    if "extend" in s or "weak" in s:
+        return "extendedly_dominated"
+    return None
+
+
+def check_cea_dominance_consistency(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+) -> None:
+    """Deterministic audit verifying declared CEA frontier/dominance labels against `v3.lib.cea.efficiency_frontier`."""
+    from v3.lib.cea import efficiency_frontier
+
+    mismatches_hard: list[str] = []
+    mismatches_warn: list[str] = []
+    tables_checked = 0
+
+    def _inspect_list(rows: list[Any], src_label: str) -> None:
+        nonlocal tables_checked
+        parsed: list[tuple[str, float, float, str]] = []
+        seen_names: set[str] = set()
+        for it in rows:
+            if not isinstance(it, dict):
+                continue
+            nm = str(it.get("strategy") or it.get("scenario") or it.get("name") or "").strip()
+            dom = _norm_dom_label(
+                it.get("dominance_status") or it.get("frontier_status") or it.get("dominance") or it.get("status")
+            )
+            cost_v = None
+            for ck in ("cost", "total_cost", "total_cost_usd", "discounted_cost", "incremental_cost", "net_cost"):
+                if ck in it:
+                    cost_v = _to_float(it.get(ck))
+                    if cost_v is not None:
+                        break
+            eff_v = None
+            for ek in ("effect", "dalys_averted", "qalys_gained", "total_effect", "incremental_effect", "effectiveness"):
+                if ek in it:
+                    eff_v = _to_float(it.get(ek))
+                    if eff_v is not None:
+                        break
+            if nm and nm not in seen_names and dom and cost_v is not None and eff_v is not None:
+                if math.isfinite(cost_v) and math.isfinite(eff_v):
+                    seen_names.add(nm)
+                    parsed.append((nm, cost_v, eff_v, dom))
+        if len(parsed) < 2:
+            return
+        try:
+            ef_rows = efficiency_frontier(
+                [p[0] for p in parsed],
+                [p[1] for p in parsed],
+                [p[2] for p in parsed],
+            )
+        except Exception:
+            return
+        tables_checked += 1
+        ef_by_name = {r["strategy"]: r for r in ef_rows}
+        for nm, _, _, decl in parsed:
+            true_r = ef_by_name.get(nm)
+            if not true_r:
+                continue
+            true_st = str(true_r["status"])
+            if decl == "frontier" and true_st == "strictly_dominated":
+                mismatches_hard.append(
+                    f"{src_label}:{nm} declared '{decl}' but strictly dominated by '{true_r.get('dominated_by')}'"
+                )
+            elif decl == "frontier" and true_st == "extendedly_dominated":
+                mismatches_hard.append(
+                    f"{src_label}:{nm} declared '{decl}' but extendedly dominated on convex hull"
+                )
+            elif decl != true_st:
+                mismatches_warn.append(
+                    f"{src_label}:{nm} declared '{decl}' vs efficiency_frontier '{true_st}'"
+                )
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, list):
+            if len(obj) >= 2 and all(isinstance(x, dict) for x in obj[:5]):
+                _inspect_list(obj, path)
+            for idx, it in enumerate(obj[:20]):
+                if isinstance(it, (dict, list)):
+                    _walk(it, f"{path}[{idx}]")
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, (dict, list)):
+                    _walk(v, f"{path}.{k}")
+
+    for fn in ("answer.json", "sensitivity.json"):
+        fp = app_dir / "output" / fn
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(doc, (dict, list)):
+            _walk(doc, fn)
+
+    metrics["cea_dominance_tables_checked"] = tables_checked
+    if mismatches_hard:
+        hard.append(
+            f"CEA efficiency_frontier dominance contradiction (recompute with v3.lib.cea.efficiency_frontier): "
+            f"{'; '.join(mismatches_hard[:4])}"
+        )
+    if mismatches_warn:
+        warn.append(
+            f"CEA dominance label discrepancy vs v3.lib.cea.efficiency_frontier: {'; '.join(mismatches_warn[:4])}"
         )
 
 

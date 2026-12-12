@@ -186,8 +186,16 @@ def test_p11_holdout_looks_stays_one_across_driver_edits_but_increments_on_calib
             assert led["holdout_looks"] == 1, led
             assert led["post_unlock_driver_edits"] == idx + 1
 
-        # Actually editing frozen calibrate.py post-unlock MUST immediately increment holdout_looks -> 2!
-        (app / "model" / "calibrate.py").write_text("PARAMS = {'a': 2.5}\n", encoding="utf-8")
+        # OS chmod 0444 blocks accidental overwrites; even if bypassed (e.g. chmod 0644 / root), hash audit bumps holdout_looks -> 2!
+        cal_py = app / "model" / "calibrate.py"
+        if os.geteuid() != 0:
+            try:
+                cal_py.write_text("PARAMS = {'a': 2.5}\n", encoding="utf-8")
+                raise AssertionError("Expected PermissionError writing 0444 frozen calibrate.py")
+            except PermissionError:
+                pass
+        os.chmod(cal_py, 0o644)
+        cal_py.write_text("PARAMS = {'a': 2.5}\n", encoding="utf-8")
         led_tamper = mgr.record_post_unlock_evaluation(label="verify_recal")
         assert led_tamper["holdout_looks"] == 2
         audit = json.loads((app / "output" / "holdout_seal_audit.json").read_text(encoding="utf-8"))
@@ -975,6 +983,169 @@ def test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene() -> None:
         assert d1 == d2, "generated_utc timestamp drift must not mutate calibration_state_digest"
 
 
+def test_v371_simplify_first_gates_readonly_lock_coupling_and_cea() -> None:
+    """v3.7.1: Borderline R-hat (1.05..1.20) warns, standalone STAGE2A_STATUS_NOT_READY admits & syncs,
+    chmod 0444 locks frozen files cleanly with snapshot restore, coupling probe checks intervention+zero-VE,
+    CEA dominance contradiction fails, and answer.json auxiliary_outputs are excluded from numeric consistency."""
+    import stat
+    from v3 import snapshots
+    try:
+        from tests.test_v3_verifier import _write_valid_workspace
+    except ModuleNotFoundError:
+        from test_v3_verifier import _write_valid_workspace
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Borderline R-hat=1.081 (<=1.20) warns (0 hard fails); R-hat=1.24 (>1.20) hard-fails CONV_RHAT
+        app1 = root / "app1"
+        (app1 / "output").mkdir(parents=True)
+        (app1 / "output" / "calibration_fit.csv").write_text(
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n"
+            "2018,all,cases,train,100,101,85,115\n2019,all,cases,train,110,109,90,125\n"
+            "2020,all,cases,train,120,121,100,140\n",
+            encoding="utf-8",
+        )
+        cal_base = {
+            "sampler": {"method": "mcmc", "ess": 850.0, "rhat_max": 1.081},
+            "identifiability": {"n_free_params": 2, "n_train_obs": 10},
+            "external_benchmarks": [{"name": "bench_1", "passed": True}],
+        }
+        (app1 / "output" / "calibration.json").write_text(json.dumps(cal_base), encoding="utf-8")
+        h1, w1, m1 = [], [], {}
+        verifier.check_calibration_and_holdout(app1, h1, w1, m1, sealed_preholdout=True, stage="cal")
+        assert h1 == [], h1
+        assert m1.get("posterior_rhat_borderline") is True and any("borderline posterior chain R-hat=1.0810" in w for w in w1), (m1, w1)
+
+        cal_base["sampler"]["rhat_max"] = 1.24
+        (app1 / "output" / "calibration.json").write_text(json.dumps(cal_base), encoding="utf-8")
+        h2, w2, m2 = [], [], {}
+        verifier.check_calibration_and_holdout(app1, h2, w2, m2, sealed_preholdout=True, stage="cal")
+        assert any("R-hat=1.2400 (>1.20)" in h for h in h2), h2
+
+        # 2. Standalone STAGE2A_STATUS_NOT_READY (no PIVOTAL_TARGET_MISS) admits cleanly & syncs calibration.json!
+        admitted, reason = V3Orchestrator._policy_gate_decision(
+            {
+                "ok": False,
+                "hard_failures": [
+                    "calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False",
+                ],
+                "metrics": {},
+            },
+            {"all_claims_pivotal_blocked": False, "all_policy_claims_pivotal_blocked": False, "pivotal_blocked_claims": []},
+            {"c1": "Primary Claim 1"},
+        )
+        assert admitted is True and reason == "admitted_stage2a_caveat", (admitted, reason)
+
+        app2 = root / "app2"
+        (app2 / "output").mkdir(parents=True)
+        (app2 / "output" / "calibration.json").write_text(
+            json.dumps({"stage2a_status": {"ready_for_policy_runs": False, "acceptance_gates_cleared": False}}),
+            encoding="utf-8",
+        )
+        orch = V3Orchestrator(V3Config(app_dir=app2, log_dir=root / "logs2", state_dir=root / "state2"))
+        orch._sync_calibration_ready_flag(policy_admitted=True, gate_reason="admitted_stage2a_caveat")
+        synced = json.loads((app2 / "output" / "calibration.json").read_text(encoding="utf-8"))
+        assert synced["host_policy_gate_admitted"] is True
+        assert synced["stage2a_status"]["ready_for_policy_runs"] is True
+        assert synced["stage2a_status"]["builder_ready_for_policy_runs"] is False
+
+        # 3. OS chmod 0444 read-only freeze + snapshot save/restore compatibility!
+        app3, state3 = root / "app3", root / "state3"
+        (app3 / "data_collected").mkdir(parents=True)
+        (app3 / "model").mkdir(parents=True)
+        (app3 / "output").mkdir(parents=True)
+        (app3 / "data_collected" / "series.csv").write_text("year,value\n2017,10\n2018,20\n", encoding="utf-8")
+        (app3 / "decision_contract.yaml").write_text(
+            "holdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: '*.csv'\n      column: year\n      op: '>='\n      value: 2018\n",
+            encoding="utf-8",
+        )
+        (app3 / "model" / "engine.py").write_text("def step(x): return x\n", encoding="utf-8")
+        (app3 / "output" / "posterior_draws.npz").write_bytes(b"frozen_bytes")
+        (app3 / "output" / "calibration.json").write_text(json.dumps({"fitted": {"a": 1.0}}), encoding="utf-8")
+        mgr3 = HoldoutSealManager(app3, state3)
+        assert mgr3.seal_from_contract()["seal_status"] == "sealed"
+        assert mgr3.unlock_for_holdout()["holdout_looks"] == 1
+        assert stat.S_IMODE((app3 / "model" / "engine.py").stat().st_mode) == 0o444
+        assert stat.S_IMODE((app3 / "output" / "posterior_draws.npz").stat().st_mode) == 0o444
+        assert bool(stat.S_IMODE((app3 / "output" / "calibration.json").stat().st_mode) & 0o200)
+        # Snapshot save + restore + second save MUST succeed cleanly with 0444 files and re-apply 0444!
+        snap3 = state3 / "snap_test"
+        snapshots.save_workspace_snapshot(app3, snap3)
+        (app3 / "model" / "stage2b_helper.py").write_text("# stage2b driver\n", encoding="utf-8")
+        assert mgr3.record_post_unlock_evaluation(label="s2b")["holdout_looks"] == 1
+        assert snapshots.restore_workspace_snapshot(app3, snap3, exact=True, seal_mgr=mgr3) is True
+        assert stat.S_IMODE((app3 / "model" / "engine.py").stat().st_mode) == 0o444
+        snapshots.save_workspace_snapshot(app3, snap3)
+
+        # 4. Coupling probe: reject literal stub, catch intervention mismatch + zero-VE violation; pass honest full probe!
+        app4 = root / "app4"
+        _write_valid_workspace(app4)
+        (app4 / "model" / "engine.py").write_text(
+            "def v3_coupling_probe(data_dir):\n    return {'same_engine_verified': True}\n",
+            encoding="utf-8",
+        )
+        r_stub = verifier.verify_workspace(app4, stage="full", run_repro=True, write_report=False)
+        assert not r_stub["ok"] and any("literal stub probe rejected" in h for h in r_stub["hard_failures"]), r_stub
+
+        (app4 / "model" / "engine.py").write_text(
+            "def v3_coupling_probe(data_dir):\n"
+            "    return {\n"
+            "        'same_engine_verified': True,\n"
+            "        'status_quo_train_modeled': {'cases|national|2015': 102.0},\n"
+            "        'status_quo_scenarios': {'SOC|total_cases': 50000.0},\n"
+            "        'intervention_scenarios': {'StrategyA|total_cases': 99999.0},\n"
+            "        'zero_ve_max_rel_diff': 0.08,\n"
+            "    }\n",
+            encoding="utf-8",
+        )
+        r_bad = verifier.verify_workspace(app4, stage="full", run_repro=True, write_report=False)
+        assert not r_bad["ok"]
+        assert any("intervention_scenarios output diverged" in h for h in r_bad["hard_failures"]), r_bad["hard_failures"]
+        assert any("zero-efficacy invariance" in h for h in r_bad["hard_failures"]), r_bad["hard_failures"]
+
+        (app4 / "model" / "engine.py").write_text(
+            "def v3_coupling_probe(data_dir):\n"
+            "    return {\n"
+            "        'same_engine_verified': True,\n"
+            "        'status_quo_train_modeled': {'cases|national|2015': 102.0},\n"
+            "        'status_quo_scenarios': {'SOC|total_cases': 50000.0},\n"
+            "        'intervention_scenarios': {'StrategyA|total_cases': 35000.0},\n"
+            "        'zero_ve_max_rel_diff': 0.0,\n"
+            "    }\n",
+            encoding="utf-8",
+        )
+        r_good_probe = verifier.verify_workspace(app4, stage="full", run_repro=True, write_report=False)
+        assert r_good_probe["ok"], r_good_probe["hard_failures"]
+        assert r_good_probe["metrics"].get("host_coupling_intervention_checked") == 1
+
+        # 5. CEA efficiency_frontier dominance contradiction + answer.json auxiliary_outputs exclusion!
+        ans4 = json.loads((app4 / "output" / "answer.json").read_text(encoding="utf-8"))
+        ans4["auxiliary_outputs"] = {"unmentioned_stratum_debug": 987654.321, "extra_diag": 54321.9}
+        ans4["frontier_table"] = [
+            {"strategy": "A", "cost": 0.0, "effect": 0.0, "status": "frontier"},
+            {"strategy": "B", "cost": 100.0, "effect": 1.0, "status": "frontier"},
+            {"strategy": "C", "cost": 90.0, "effect": 2.0, "status": "frontier"},
+        ]
+        (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
+        h_cea, w_cea, m_cea = [], [], {}
+        verifier.check_cea_dominance_consistency(app4, h_cea, w_cea, m_cea)
+        assert any("strictly dominated by 'C'" in h for h in h_cea), h_cea
+        assert verifier.classify_hard_failure_code(h_cea[0]) == "CEA_DOMINANCE_CONTRADICTION"
+
+        # Fix frontier label -> 0 CEA errors, and auxiliary_outputs MUST NOT fail numeric consistency!
+        ans4["frontier_table"][1]["status"] = "strictly_dominated"
+        (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
+        h_cea2, w_cea2, m_cea2 = [], [], {}
+        verifier.check_cea_dominance_consistency(app4, h_cea2, w_cea2, m_cea2)
+        assert h_cea2 == [] and m_cea2.get("cea_dominance_tables_checked", 0) >= 1, (h_cea2, m_cea2)
+        ans4.pop("frontier_table", None)
+        (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
+        h_rep, w_rep, m_rep = [], [], {}
+        verifier.check_report_audit(app4, h_rep, w_rep, m_rep)
+        assert not any("numeric traceability gap" in h for h in h_rep), h_rep
+
+
 if __name__ == "__main__":
     for fn in (
         test_p01_consortium_disqualifies_shock_noise_sponge_and_persistence_loser,
@@ -990,8 +1161,9 @@ if __name__ == "__main__":
         test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress,
         test_v37_physical_telemetry_and_three_state_epistemic_contract,
         test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene,
+        test_v371_simplify_first_gates_readonly_lock_coupling_and_cea,
     ):
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 13 v3.6/v3.7 upgrade & adversarial self-tests passed.")
+    print("ALL 14 v3.6/v3.7/v3.7.1 upgrade & adversarial self-tests passed.")
 

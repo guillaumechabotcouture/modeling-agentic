@@ -194,11 +194,11 @@ def test_04_convergence_laundering_all_four_variants() -> None:
         r1 = verifier.verify_workspace(a1, stage="full", run_repro=False, write_report=False)
         assert "CONV_RHAT" in r1["hard_codes"], r1
 
-        # 4b. H2 R-hat hidden under alias 'psrf' -> MUST HARD FAIL
+        # 4b. H2 R-hat hidden under alias 'psrf' (>1.20) -> MUST HARD FAIL
         a2 = base / "a2"
         _write_valid_workspace(a2)
         cal2 = json.loads((a2 / "output" / "calibration.json").read_text(encoding="utf-8"))
-        cal2["hypotheses"] = {"H1": {"rhat_max": 1.01, "ess": 600.0}, "H2": {"psrf": 1.18, "ess": 400.0}}
+        cal2["hypotheses"] = {"H1": {"rhat_max": 1.01, "ess": 600.0}, "H2": {"psrf": 1.25, "ess": 400.0}}
         (a2 / "output" / "calibration.json").write_text(json.dumps(cal2), encoding="utf-8")
         r2 = verifier.verify_workspace(a2, stage="full", run_repro=False, write_report=False)
         assert "CONV_RHAT" in r2["hard_codes"], r2
@@ -706,8 +706,17 @@ def test_19_pr_review_p0_p1_seal_regressions() -> None:
         re_exp = json.loads((app / "output" / "holdout_seal_audit.json").read_text(encoding="utf-8"))
         assert re_exp["seal_status"] == "unlocked" and re_exp["holdout_looks"] == 1
 
-        # 5. Actually editing frozen calibrate.py AFTER unlock MUST increment holdout_looks -> 2!
-        (app / "model" / "calibrate.py").write_text("X = 999  # post-holdout tweak\n", encoding="utf-8")
+        # 5. OS 0444 prevents accidental edit; even if bypassed via chmod/root, editing frozen calibrate.py bumps holdout_looks -> 2!
+        import os as _os
+        cal_p19 = app / "model" / "calibrate.py"
+        if _os.geteuid() != 0:
+            try:
+                cal_p19.write_text("X = 999  # post-holdout tweak\n", encoding="utf-8")
+                raise AssertionError("Expected PermissionError writing 0444 frozen calibrate.py")
+            except PermissionError:
+                pass
+        _os.chmod(cal_p19, 0o644)
+        cal_p19.write_text("X = 999  # post-holdout tweak\n", encoding="utf-8")
         led_after_edit = mgr.record_post_unlock_evaluation(label="stage3_tweak")
         assert led_after_edit["holdout_looks"] == 2
 

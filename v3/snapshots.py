@@ -355,6 +355,28 @@ def _ignore_symlinks(src: str, names: list[str]) -> list[str]:
     return [n for n in names if os.path.islink(os.path.join(src, n))]
 
 
+def _make_tree_writable(root: Path) -> None:
+    """Restore owner write bits on regular files under `root` before snapshot deletion or replacement."""
+    if not root.exists() or root.is_symlink():
+        return
+    if root.is_file():
+        try:
+            os.chmod(root, 0o644)
+        except OSError:
+            pass
+        return
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            continue
+        try:
+            if p.is_dir():
+                os.chmod(p, p.stat().st_mode | 0o700)
+            elif p.is_file():
+                os.chmod(p, p.stat().st_mode | 0o200)
+        except OSError:
+            pass
+
+
 def score_workspace_state(
     app_dir: Path, vrep: dict[str, Any], *, n_high_critiques: int = 0,
 ) -> dict[str, Any]:
@@ -458,13 +480,16 @@ def save_workspace_snapshot(
             (staging / "checkpoint.json").write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
         old_snap = dst_snap.with_name(dst_snap.name + ".old")
         if old_snap.exists():
+            _make_tree_writable(old_snap)
             shutil.rmtree(old_snap, ignore_errors=True)
         if dst_snap.exists():
             dst_snap.rename(old_snap)
         staging.rename(dst_snap)
         if old_snap.exists():
+            _make_tree_writable(old_snap)
             shutil.rmtree(old_snap, ignore_errors=True)
     except Exception:
+        _make_tree_writable(staging)
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
@@ -482,6 +507,7 @@ def restore_workspace_snapshot(
             if dst.is_symlink():
                 dst.unlink()
             elif dst.exists():
+                _make_tree_writable(dst)
                 shutil.rmtree(dst, ignore_errors=True)
             if src.is_dir():
                 shutil.copytree(

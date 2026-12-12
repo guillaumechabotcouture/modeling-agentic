@@ -89,6 +89,8 @@ _NON_CALIBRATION_FREEZE_EXACT = frozenset({
     "sensitivity.py",
     "economics.py",
     "cea.py",
+    "bibliography.py",
+    "bibdata.py",
 })
 _NON_CALIBRATION_FREEZE_PREFIXES = (
     "acquisition/",
@@ -98,6 +100,8 @@ _NON_CALIBRATION_FREEZE_PREFIXES = (
     "scenario",
     "score_holdout",
     "stage1_",
+    "stage2b_",
+    "bib",
     "fig",
     "sensitivity_",
     "cea_",
@@ -1055,6 +1059,39 @@ class HoldoutSealManager:
         driver_dig = _hash_path_map(cur_drv_map)
         return frozen_dig, driver_dig
 
+    def freeze_pre_holdout_readonly(self, ledger: dict[str, Any] | None = None) -> int:
+        """Apply OS read-only (`0444`) permissions to frozen pre-unlock calibration modules and posterior state files.
+
+        Keeps parent directories writable (`0755`) and leaves `output/calibration.json` + `output/calibration_fit.csv`
+        writable so Stage 2b can append holdout rows/keys cleanly while accidental overwrites of frozen engines or
+        posterior state files fail immediately (`PermissionError`), keeping `holdout_looks == 1`.
+        """
+        led = ledger if ledger is not None else self.load_ledger()
+        if led.get("currently_sealed") or led.get("seal_status") != "unlocked":
+            return 0
+        n_locked = 0
+        model_dir = self.app_dir / "model"
+        for rel in (led.get("pre_holdout_freeze_files") or {}).keys():
+            if not _is_calibration_freeze_file(rel):
+                continue
+            p = model_dir / rel
+            if p.is_file() and not p.is_symlink():
+                try:
+                    os.chmod(p, 0o444)
+                    n_locked += 1
+                except OSError:
+                    pass
+        out_dir = self.app_dir / "output"
+        for rel in (led.get("pre_holdout_state_files") or []):
+            p = out_dir / rel
+            if p.is_file() and not p.is_symlink():
+                try:
+                    os.chmod(p, 0o444)
+                    n_locked += 1
+                except OSError:
+                    pass
+        return n_locked
+
     def unlock_for_holdout(self) -> dict[str, Any]:
         """Freeze Stage-2a pre-holdout `model/` files + fitted state and atomically restore raw `sealed_vault/` into `data_collected/`.
 
@@ -1103,6 +1140,7 @@ class HoldoutSealManager:
                 "frozen_digest": cur_dig[:16],
             })
         self._save_ledger(led)
+        self.freeze_pre_holdout_readonly(led)
         self.export_audit_json(led)
         return led
 
@@ -1155,6 +1193,8 @@ class HoldoutSealManager:
         if src.is_dir():
             _atomic_swap_dir(src, self.app_dir / "data_collected")
         if not led.get("currently_sealed") and led.get("seal_status") in ("unlocked", "unsealed", "partially_sealed", "literature_only"):
+            if led.get("seal_status") == "unlocked":
+                self.freeze_pre_holdout_readonly(led)
             self.export_audit_json(led)
         return led
 

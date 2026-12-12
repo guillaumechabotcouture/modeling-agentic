@@ -1855,13 +1855,13 @@ class V3Orchestrator:
         """Three-way pre-policy gate: block on broken calibration or all-(policy-)claims pivotal failure; scope partial claims."""
         hard_msgs = list(cal_rep.get("hard_failures") or [])
         hard_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in hard_msgs])
-        # Allow scoped partial-claim admission when ONLY scoped PIVOTAL_TARGET_MISS (and an optional self-reported
-        # STAGE2A_STATUS_NOT_READY summarizing that exact miss) remain, with zero global technical/convergence failures.
-        has_pivotal_miss = "PIVOTAL_TARGET_MISS" in hard_codes
-        scoped_tolerable = {"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"} if (primary_claims and has_pivotal_miss) else {"PIVOTAL_TARGET_MISS"}
+        # Allow admission when ONLY scoped PIVOTAL_TARGET_MISS and/or self-reported STAGE2A_STATUS_NOT_READY
+        # remain, with zero global technical/convergence/fit failures.
+        scoped_tolerable = {"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"}
         non_pivotal_hards = [c for c in hard_codes if c not in scoped_tolerable]
-        if not cal_rep.get("ok") and (non_pivotal_hards or not primary_claims):
+        if not cal_rep.get("ok") and (non_pivotal_hards or (not primary_claims and "PIVOTAL_TARGET_MISS" in hard_codes)):
             return False, "generic_calibration_failed"
+        has_stage2a_not_ready = "STAGE2A_STATUS_NOT_READY" in hard_codes
         if primary_claims:
             if pre_review.get("all_claims_pivotal_blocked"):
                 return False, "all_claims_pivotal_blocked"
@@ -1884,11 +1884,35 @@ class V3Orchestrator:
                 return True, "scoped_partial_claims"
             if pre_review.get("magnitude_caveated_claims"):
                 return True, "admitted_magnitude_caveated"
+            if has_stage2a_not_ready:
+                return True, "admitted_stage2a_caveat"
             return True, "admitted"
         # Legacy workspaces without declared primary_claims: block only if an explicit pivotal fixable defect remained open.
         if pre_review.get("open_pivotal_fixable"):
             return False, "pivotal_issue_unresolved"
+        if has_stage2a_not_ready:
+            return True, "admitted_stage2a_caveat"
         return True, "admitted"
+
+    def _sync_calibration_ready_flag(self, *, policy_admitted: bool, gate_reason: str) -> None:
+        """Authoritatively synchronize host policy-gate decision into output/calibration.json before unlock."""
+        cal_p = self.app_dir / "output" / "calibration.json"
+        if not cal_p.is_file() or cal_p.is_symlink():
+            return
+        try:
+            doc = json.loads(cal_p.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                return
+            doc["host_policy_gate_admitted"] = bool(policy_admitted)
+            doc["host_policy_gate_reason"] = str(gate_reason)
+            s2a = doc.get("stage2a_status")
+            if isinstance(s2a, dict):
+                if "builder_ready_for_policy_runs" not in s2a and "ready_for_policy_runs" in s2a:
+                    s2a["builder_ready_for_policy_runs"] = s2a["ready_for_policy_runs"]
+                s2a["ready_for_policy_runs"] = bool(policy_admitted)
+            cal_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def _run_policy(
         self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool,
@@ -1897,6 +1921,7 @@ class V3Orchestrator:
         policy_admitted, gate_reason = self._policy_gate_decision(
             calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta,
         )
+        self._sync_calibration_ready_flag(policy_admitted=policy_admitted, gate_reason=gate_reason)
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
             seal_led_blk = self._seal_mgr.load_ledger()
@@ -1963,15 +1988,18 @@ class V3Orchestrator:
             self._seal_active = False
             holdout_notice = self._seal_mgr.validation_notice(ul_led)
             unlock_header = (
-                f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` are SHA-256 frozen "
-                f"(`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
+                f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` and posterior state files in `output/` "
+                f"are SHA-256 frozen AND `chmod 0444` read-only (`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
                 f"{len(ul_led.get('pre_holdout_freeze_files') or {})} frozen calibration file(s)), raw `data_collected/` "
                 f"restored, `output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
                 f"`seal_status={ul_led.get('seal_status')}`). Score the frozen Stage-2a posterior/engine ONCE on the "
                 f"unlocked holdout WITHOUT editing frozen calibration modules (`calibrate.py`, `engine.py`, `hyp_*.py`, "
-                f"`likelihood.py`) — place holdout scoring, policy counterfactuals, figures, and `reproduce.py` in "
-                f"Stage-2b driver files (`model/score_holdout.py`, `model/policy.py`, `model/figures.py`, "
-                f"`model/reproduce.py`) so `holdout_looks` stays strictly `1`!]\n\n"
+                f"`likelihood.py`) or overwriting pre-holdout posterior files (`output/posterior*`). "
+                f"NEVER run `model/reproduce.py` with `DMB_OUT_DIR=output/` in-place after unlock (always test it against a "
+                f"temp directory like `DMB_OUT_DIR=/tmp/repro_check`) and only APPEND `holdout` keys/rows to "
+                f"`output/calibration.json` / `output/calibration_fit.csv`! Place all Stage-2b code under downstream driver "
+                f"names (`model/score_holdout.py`, `model/policy.py`, `model/figures.py`, `model/reproduce.py`, "
+                f"`model/sensitivity.py`, `model/cea.py`, `model/stage2b_*.py`, `model/bibliography.py`) so `holdout_looks` stays strictly `1`!]\n\n"
             )
 
         # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
@@ -2538,6 +2566,14 @@ class V3Orchestrator:
         cp_verified: bool | None = (not prov_hard) if (cp_metric is not None or cp_present or prov_hard) else None
         repro_p = self.app_dir / "model" / "reproduce.py"
         repro_bytes = int(repro_p.stat().st_size) if repro_p.is_file() and not repro_p.is_symlink() else 0
+        repro_broken_ma_lib = False
+        if repro_p.is_file() and not repro_p.is_symlink() and not (self.app_dir / "ma_lib").is_dir():
+            try:
+                repro_txt = repro_p.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"^\s*(?:from|import)\s+ma_lib\b", repro_txt, re.M):
+                    repro_broken_ma_lib = True
+            except OSError:
+                pass
         diag_audit = {
             "model_spec_present": bool(ms_p.is_file() and not ms_p.is_symlink() and ms_p.stat().st_size > 20),
             "model_spec_valid": model_spec_valid,
@@ -2548,6 +2584,7 @@ class V3Orchestrator:
             "claim_provenance_hard_failures": prov_hard[:6],
             "reproduce_py_bytes": repro_bytes,
             "reproduce_py_thin_wrapper": bool(0 < repro_bytes < 1200),
+            "reproduce_py_broken_ma_lib_import": repro_broken_ma_lib,
         }
         pub_bytes = int(pub_p.stat().st_size) if pub_p.is_file() and not pub_p.is_symlink() else 0
         has_report = pub_bytes > 500 or (rep_p.is_file() and not rep_p.is_symlink() and rep_p.stat().st_size > 500)

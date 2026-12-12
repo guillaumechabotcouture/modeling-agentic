@@ -438,11 +438,34 @@ def _run_cleanroom_coupling_probe(
                 pobj = json.loads(jline) if jline else {}
                 metrics["host_coupling_probe"] = {
                     k: pobj.get(k)
-                    for k in ("same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed", "counterfactual_direction_ok")
+                    for k in (
+                        "same_engine_verified",
+                        "historical_intervention_present",
+                        "max_rel_diff_zero_vs_observed",
+                        "counterfactual_direction_ok",
+                        "zero_ve_invariance_ok",
+                        "zero_ve_max_rel_diff",
+                        "zero_intervention_max_rel_diff",
+                    )
                     if k in pobj
                 }
                 if pobj.get("same_engine_verified") is False:
                     hard.append("host-run v3_coupling_probe() reported same_engine_verified=False")
+                if pobj.get("zero_ve_invariance_ok") is False:
+                    hard.append(
+                        "host-run v3_coupling_probe() reported zero_ve_invariance_ok=False "
+                        "(zero-efficacy/zero-coverage intervention arm diverged from status quo)"
+                    )
+                for zv_k in ("zero_ve_max_rel_diff", "zero_intervention_max_rel_diff"):
+                    if zv_k in pobj and pobj.get(zv_k) is not None:
+                        zv_f = _to_float(pobj.get(zv_k))
+                        if zv_f is None or not math.isfinite(zv_f):
+                            hard.append(f"host-run v3_coupling_probe() reported non-finite {zv_k}={pobj.get(zv_k)!r}")
+                        elif zv_f > 0.01:
+                            hard.append(
+                                f"host-run v3_coupling_probe() failed zero-efficacy invariance: {zv_k}={zv_f:.4g} (>0.01) "
+                                f"(intervention arm alters baseline dynamics when efficacy/coverage=0)"
+                            )
                 if (
                     pobj.get("historical_intervention_present") is True
                     and pobj.get("expected_effect_within_window", True) is not False
@@ -459,9 +482,18 @@ def _run_cleanroom_coupling_probe(
                         f"host-run v3_coupling_probe() detected decoupled intervention engine: "
                         f"max_rel_diff_zero_vs_observed={float(pobj['max_rel_diff_zero_vs_observed']):.4g} (<0.01)"
                     )
-                # Cross-check probe train predictions against clean-room calibration_fit.csv
                 sq_train = pobj.get("status_quo_train_modeled")
-                if isinstance(sq_train, dict) and sq_train and regen_cal_csv.is_file():
+                sq_scen = pobj.get("status_quo_scenarios")
+                int_scen = pobj.get("intervention_scenarios")
+                has_train_map = isinstance(sq_train, dict) and bool(sq_train)
+                has_scen_map = isinstance(sq_scen, dict) and bool(sq_scen)
+                if pobj.get("same_engine_verified") is True and not has_train_map and not has_scen_map:
+                    hard.append(
+                        "host-run v3_coupling_probe() returned same_engine_verified=True without verifiable "
+                        "status_quo_train_modeled or status_quo_scenarios outputs (literal stub probe rejected)"
+                    )
+                # Cross-check probe train predictions against clean-room calibration_fit.csv
+                if has_train_map and regen_cal_csv.is_file():
                     regen_tr = {
                         f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}": _to_float(
                             r.get("modeled") if "modeled" in r else r.get("predicted")
@@ -494,10 +526,9 @@ def _run_cleanroom_coupling_probe(
                             f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv "
                             f"({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}"
                         )
-                # Cross-check probe status-quo policy output against clean-room scenarios.csv
+                # Cross-check probe status-quo AND active intervention-arm outputs against clean-room scenarios.csv
                 # (Preserve all scenario dimensions so multi-horizon/perspective rows never clobber each other!)
-                sq_scen = pobj.get("status_quo_scenarios")
-                if isinstance(sq_scen, dict) and sq_scen:
+                if has_scen_map or (isinstance(int_scen, dict) and bool(int_scen)):
                     scen_multi: dict[str, list[float]] = {}
                     scen_full: dict[str, float] = {}
                     extra_dims = [
@@ -514,33 +545,44 @@ def _run_cleanroom_coupling_probe(
                             if extra_dims:
                                 dim_s = "|".join(str(r.get(c, "")).strip() for c in extra_dims)
                                 scen_full[f"{sc_n}|{mt_n}|{dim_s}"] = pt_v
-                    sc_mism: list[str] = []
-                    sc_chk = 0
-                    for pk, pv in sq_scen.items():
-                        pf = _to_float(pv)
-                        if pf is None:
-                            continue
-                        if pk in scen_full:
-                            sc_chk += 1
-                            rv = scen_full[pk]
-                            if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                                sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
-                        elif pk in scen_multi:
-                            vals = scen_multi[pk]
-                            sc_chk += 1
-                            # Match if single unambiguous row matches OR (multi-row) any identical-dimension value matches
-                            if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
-                                sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
-                    metrics["host_coupling_policy_checked"] = sc_chk
-                    if sc_chk == 0:
+
+                    def _verify_probe_scen_dict(pdict: dict[str, Any], key_name: str, metric_key: str) -> None:
+                        sc_mism: list[str] = []
+                        sc_chk = 0
+                        for pk, pv in pdict.items():
+                            pf = _to_float(pv)
+                            if pf is None:
+                                continue
+                            if pk in scen_full:
+                                sc_chk += 1
+                                rv = scen_full[pk]
+                                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
+                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
+                            elif pk in scen_multi:
+                                vals = scen_multi[pk]
+                                sc_chk += 1
+                                if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
+                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
+                        metrics[metric_key] = sc_chk
+                        if sc_chk == 0:
+                            warn.append(
+                                f"host-run v3_coupling_probe() returned {key_name} keys matching 0 rows in "
+                                f"scenarios.csv (use 'scenario|metric' or 'scenario|metric|<dims>' keys)"
+                            )
+                        elif sc_mism:
+                            hard.append(
+                                f"host-run v3_coupling_probe() {key_name} output diverged from scenarios.csv "
+                                f"({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}"
+                            )
+
+                    if has_scen_map:
+                        _verify_probe_scen_dict(sq_scen, "status_quo_scenarios", "host_coupling_policy_checked")
+                    if isinstance(int_scen, dict) and int_scen:
+                        _verify_probe_scen_dict(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
+                    elif len({str(r.get("scenario") or r.get("strategy") or "").strip() for r in repro_rows}) >= 2:
                         warn.append(
-                            "host-run v3_coupling_probe() returned status_quo_scenarios keys matching 0 rows in "
-                            "scenarios.csv (use 'scenario|metric' or 'scenario|metric|<dims>' keys)"
-                        )
-                    elif sc_mism:
-                        hard.append(
-                            f"host-run v3_coupling_probe() policy output diverged from scenarios.csv "
-                            f"({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}"
+                            "host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map; "
+                            "include at least one active intervention arm and 'zero_ve_max_rel_diff' for full coupling verification"
                         )
         except Exception as exc:
             hard.append(f"host-run v3_coupling_probe() error: {exc}")
