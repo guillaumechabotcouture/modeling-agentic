@@ -184,20 +184,21 @@ def _prune_ephemeral_caches(app_dir: Path) -> None:
             shutil.rmtree(pc, ignore_errors=True)
 
 
-def _make_writable_rmtree(path: Path) -> None:
+def _rmtree_safe(path: Path) -> None:
     if not path.exists():
         return
-    for p in path.rglob("*"):
-        if not p.is_symlink():
-            try:
-                os.chmod(p, p.stat().st_mode | (0o700 if p.is_dir() else 0o200))
-            except OSError:
-                pass
-    shutil.rmtree(path, ignore_errors=True)
+    def _on_err(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_err)
 
 
-def _run_linux_repro_check(app_dir: Path, env: dict[str, str], *, timeout_s: int = 300) -> dict[str, Any]:
-    """Run an in-VM Linux clean-room `model/reproduce.py` check before teardown (avoids macOS host shims/timeouts)."""
+def _run_bare_linux_repro_check(app_dir: Path, *, timeout_s: int = 180) -> dict[str, Any]:
+    """Run an isolated in-VM clean-room `model/reproduce.py` check for Bare runs (`.py` only, stripped env, fail-safe)."""
     repro_p = app_dir / "model" / "reproduce.py"
     scen_p = app_dir / "output" / "scenarios.csv"
     if not repro_p.is_file() or not scen_p.is_file():
@@ -205,31 +206,59 @@ def _run_linux_repro_check(app_dir: Path, env: dict[str, str], *, timeout_s: int
     import tempfile
 
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="vm_linux_repro_") as td:
-        tmp_root = Path(td)
-        tmp_model = tmp_root / "model"
-        tmp_data = tmp_root / "data_collected"
-        tmp_out = tmp_root / "output"
-        tmp_out.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(app_dir / "model", tmp_model, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pkl", "*.npz", "*.npy"))
-        if (app_dir / "data_collected").is_dir():
-            shutil.copytree(app_dir / "data_collected", tmp_data, symlinks=False)
-        else:
-            tmp_data.mkdir(parents=True, exist_ok=True)
-        repro_env = dict(env)
-        repro_env["DMB_DATA_DIR"] = str(tmp_data)
-        repro_env["DMB_OUT_DIR"] = str(tmp_out)
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="vm_bare_repro_") as td:
+            tmp_root = Path(td)
+            tmp_model = tmp_root / "model"
+            tmp_data = tmp_root / "data_collected"
+            tmp_out = tmp_root / "output"
+            tmp_model.mkdir(parents=True, exist_ok=True)
+            tmp_out.mkdir(parents=True, exist_ok=True)
+            # Copy ONLY regular .py source files under model/ (never pre-saved caches or symlinks!)
+            src_model = app_dir / "model"
+            for pyf in src_model.rglob("*.py"):
+                if "__pycache__" in pyf.parts or pyf.is_symlink() or not pyf.is_file():
+                    continue
+                dst_p = tmp_model / pyf.relative_to(src_model)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pyf, dst_p)
+            src_data = app_dir / "data_collected"
+            if src_data.is_dir() and not src_data.is_symlink():
+                shutil.copytree(
+                    src_data, tmp_data, symlinks=False, ignore_dangling_symlinks=True,
+                    ignore=lambda s, ns: [n for n in ns if os.path.islink(os.path.join(s, n))],
+                )
+            else:
+                tmp_data.mkdir(parents=True, exist_ok=True)
+            # Minimal stripped env (zero API keys / Azure secrets, offline proxy blocks)
+            repro_env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "HOME": str(tmp_root),
+                "PYTHONUNBUFFERED": "1",
+                "DMB_DATA_DIR": str(tmp_data),
+                "DMB_OUT_DIR": str(tmp_out),
+                "OMP_NUM_THREADS": "2",
+                "OPENBLAS_NUM_THREADS": "2",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "NO_PROXY": "",
+            }
             cp = subprocess.run(
                 [sys.executable, str(tmp_model / "reproduce.py")],
                 cwd=str(tmp_root),
                 env=repro_env,
                 capture_output=True,
                 text=True,
-                timeout=timeout_s,
+                timeout=max(30, int(timeout_s)),
             )
             dt = round(time.monotonic() - t0, 1)
-            ok = cp.returncode == 0 and (tmp_out / "scenarios.csv").is_file()
+            out_scen = tmp_out / "scenarios.csv"
+            out_ans = tmp_out / "answer.json"
+            ok = (
+                cp.returncode == 0
+                and out_scen.is_file() and out_scen.stat().st_size > 20
+                and out_ans.is_file() and out_ans.stat().st_size > 10
+            )
             return {
                 "ran": True,
                 "ok": ok,
@@ -237,10 +266,10 @@ def _run_linux_repro_check(app_dir: Path, env: dict[str, str], *, timeout_s: int
                 "elapsed_s": dt,
                 "tail": (cp.stderr or cp.stdout or "")[-400:].strip() if not ok else "",
             }
-        except subprocess.TimeoutExpired:
-            return {"ran": True, "ok": False, "rc": -1, "elapsed_s": float(timeout_s), "tail": f"timed out after {timeout_s}s"}
-        except Exception as exc:
-            return {"ran": True, "ok": False, "rc": -1, "elapsed_s": round(time.monotonic() - t0, 1), "tail": str(exc)[:300]}
+    except subprocess.TimeoutExpired:
+        return {"ran": True, "ok": False, "rc": -1, "elapsed_s": float(timeout_s), "tail": f"timed out after {timeout_s}s"}
+    except Exception as exc:
+        return {"ran": True, "ok": False, "rc": -1, "elapsed_s": round(time.monotonic() - t0, 1), "tail": str(exc)[:300]}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -249,7 +278,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--task-id", required=True, help="DMB task identifier (recorded in vm_run_summary.json)")
     ap.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Agent runtime: v3 exoskeleton or unconstrained bare Claude CLI")
     ap.add_argument("--job-out", default=os.environ.get("JOB_OUT", ""), help="Output root synced by cloud/vm_job.py")
-    ap.add_argument("--state-dir", default="/tmp/v3_state", help="Private state dir outside app/ and v3_logs/")
+    ap.add_argument("--state-dir", default=str(Path.home() / ".ma_v3_state"), help="Private non-/tmp state dir outside app/ and v3_logs/")
     ap.add_argument("--builder", default="claude")
     ap.add_argument("--builder-model", default="claude-fable-5-2")
     ap.add_argument("--critic", default="codex")
@@ -282,6 +311,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke):
+        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
     t0 = time.monotonic()
     job_out = Path(args.job_out or (REPO_ROOT / "_vm_out")).resolve()
     app_dir = job_out / "app"
@@ -319,13 +350,18 @@ def main(argv: list[str] | None = None) -> int:
         bare_log_dir.mkdir(parents=True, exist_ok=True)
         app_link = Path("/app")
         try:
-            if not app_link.exists():
+            if not app_link.exists() and not app_link.is_symlink():
                 app_link.symlink_to(app_dir)
         except Exception:
             pass
+        use_app_link = False
+        try:
+            use_app_link = app_link.exists() and app_link.resolve() == app_dir.resolve()
+        except OSError:
+            use_app_link = False
         env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
         instr = Path(args.instruction_file).resolve().read_text(encoding="utf-8")
-        if not app_link.exists():
+        if not use_app_link:
             instr = instr.replace("/app/", str(app_dir) + "/").replace("`/app`", f"`{app_dir}`")
         log_path = bare_log_dir / "claude_stream.jsonl"
         bare_cmd = [
@@ -337,29 +373,37 @@ def main(argv: list[str] | None = None) -> int:
             "--verbose",
         ]
         print(f"[dmb-vm] Launching BARE task={args.task_id} model={args.builder_model} omp={omp} cpus={os.cpu_count()}", flush=True)
-        with log_path.open("w", encoding="utf-8") as lf:
-            cp = subprocess.run(
-                bare_cmd,
-                cwd=str(app_link if app_link.exists() else app_dir),
-                env=env,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                timeout=args.run_deadline,
-            )
+        timed_out = False
+        try:
+            with log_path.open("w", encoding="utf-8") as lf:
+                cp = subprocess.run(
+                    bare_cmd,
+                    cwd=str(app_link if use_app_link else app_dir),
+                    env=env,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    timeout=args.run_deadline,
+                )
+            bare_rc = cp.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            bare_rc = 124
         _prune_ephemeral_caches(app_dir)
-        repro_res = _run_linux_repro_check(app_dir, env, timeout_s=300)
+        rem_repro_s = min(180, max(30, int(args.run_deadline - (time.monotonic() - t0))))
+        repro_res = _run_bare_linux_repro_check(app_dir, timeout_s=rem_repro_s) if not timed_out else {"ran": False, "ok": None, "reason": "bare_timed_out"}
         summary = {
             "task_id": args.task_id,
             "agent": "bare",
             "model": args.builder_model,
-            "rc": cp.returncode,
+            "rc": bare_rc,
+            "timed_out": timed_out,
             "elapsed_s": round(time.monotonic() - t0, 1),
             "linux_vm_repro": repro_res,
             "cli_info": cli_info,
         }
         (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print(f"[dmb-vm] Finished BARE task={args.task_id} rc={cp.returncode} repro_ok={repro_res.get('ok')} elapsed={summary['elapsed_s']}s", flush=True)
-        return 0 if cp.returncode == 0 else cp.returncode
+        print(f"[dmb-vm] Finished BARE task={args.task_id} rc={bare_rc} timed_out={timed_out} repro_ok={repro_res.get('ok')} elapsed={summary['elapsed_s']}s", flush=True)
+        return 0 if bare_rc == 0 else bare_rc
 
     if args.canary_check:
         # 1. Verify Linux prctl(PR_SET_NAME, b"v3-orch") + pkill -x python3 immunity LIVE on Azure Linux
@@ -390,8 +434,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         from v3.adapters.codex_cli import run_codex
 
+        (app_dir / "canary_probe.txt").write_text("CANARY_FILE_TOKEN_42\n", encoding="utf-8")
         codex_res = run_codex(
-            "Reply with exactly: CANARY_CODEX_OK",
+            "Run `cat canary_probe.txt` via shell (read-only) and reply with exactly: CANARY_CODEX_OK:<file_token>",
             model=args.critic_fallback_model,
             fallback_model=args.critic_fallback_model,
             cwd=app_dir,
@@ -404,6 +449,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         codex_rc = int(codex_res.get("rc") or 0)
         codex_text = str(codex_res.get("final_text") or "")
+        codex_cmds = int(codex_res.get("cmds") or 0)
+        codex_failed_cmds = int(codex_res.get("failed_cmds") or 0)
 
         canary_ok = (
             prctl_ok
@@ -413,7 +460,9 @@ def main(argv: list[str] | None = None) -> int:
             and claude_ping.returncode == 0
             and "CANARY_CLAUDE_OK" in claude_ping.stdout
             and codex_rc == 0
-            and "CANARY_CODEX_OK" in codex_text
+            and "CANARY_FILE_TOKEN_42" in codex_text
+            and codex_cmds >= 1
+            and codex_failed_cmds == 0
         )
         canary_report = {
             "canary_ok": canary_ok,
@@ -450,9 +499,12 @@ def main(argv: list[str] | None = None) -> int:
         from v3 import cli as v3_cli
 
         v3_cli._set_orchestrator_process_name("v3-orch")
-        # Clear any pre-created empty subdirs / stale state so smoke_v3.py starts in a spotless work-dir
+        # Clear any pre-created empty subdirs / stale smoke outputs so smoke_v3.py starts in a spotless work-dir
+        summary_p = job_out / "smoke_summary.json"
+        if summary_p.exists():
+            summary_p.unlink(missing_ok=True)
         for stale_sub in ("state", "app", "v3_logs"):
-            _make_writable_rmtree(job_out / stale_sub)
+            _rmtree_safe(job_out / stale_sub)
         smoke_cmd = [
             sys.executable,
             str(REPO_ROOT / "scripts" / "smoke_v3.py"),
@@ -482,10 +534,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.flush()
             rc = proc.wait()
         _prune_ephemeral_caches(app_dir)
-        _make_writable_rmtree(job_out / "state")
-        summary_p = job_out / "smoke_summary.json"
         print(f"[dmb-vm] live-micro smoke done rc={rc} elapsed={round(time.monotonic() - t0, 1)}s summary_exists={summary_p.is_file()}", flush=True)
-        return 0 if summary_p.is_file() else (rc or 1)
+        return 0 if (rc == 0 and summary_p.is_file()) else (rc or 1)
 
     cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
     run_log_path = job_out / "v3_run.log"
@@ -501,7 +551,6 @@ def main(argv: list[str] | None = None) -> int:
         rc = proc.wait()
 
     _prune_ephemeral_caches(app_dir)
-    repro_res = _run_linux_repro_check(app_dir, env, timeout_s=300)
 
     meta_path = log_dir / "v3_run_meta.json"
     meta: dict[str, Any] = {}
@@ -510,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             meta = {}
+    v_metrics = meta.get("verify_metrics") if isinstance(meta.get("verify_metrics"), dict) else {}
 
     summary = {
         "task_id": args.task_id,
@@ -518,10 +568,10 @@ def main(argv: list[str] | None = None) -> int:
         "elapsed_s": round(time.monotonic() - t0, 1),
         "status": meta.get("status"),
         "verify_ok": meta.get("verify_ok"),
+        "repro_seconds": v_metrics.get("repro_seconds"),
         "total_cost_usd": meta.get("total_cost_usd"),
         "holdout_looks": meta.get("holdout_looks"),
         "meta_present": meta_path.is_file(),
-        "linux_vm_repro": repro_res,
         "cli_info": cli_info,
     }
     (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

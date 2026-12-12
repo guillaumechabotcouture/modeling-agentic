@@ -131,9 +131,14 @@ def stage_blinded_payload(
 
     if agent_mode == "bare":
         (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
-        (dest_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
         shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
+        # Ship results_store.py's runtime dependencies (required for Azure read-back download verification!)
+        for lib_fn in ("__init__.py", "safe_io.py"):
+            src_lf = REPO_ROOT / "scripts" / "lib" / lib_fn
+            if src_lf.is_file():
+                shutil.copy2(src_lf, dest_dir / "scripts" / "lib" / lib_fn)
     else:
         # Copy strictly tracked/clean repo subdirs (never .git, .venv, .claude, evals, or local secrets)
         for item in sorted(repo_tree.iterdir()):
@@ -151,11 +156,15 @@ def stage_blinded_payload(
                 )
             elif item.is_file():
                 shutil.copy2(item, dst)
-        # Ensure latest VM entrypoint & URL-safe results_store from this runner are always present
+        # Ensure latest VM entrypoint & URL-safe results_store (+ safe_io) from this runner are always present
         (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
-        (dest_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
         shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
+        for lib_fn in ("__init__.py", "safe_io.py"):
+            src_lf = REPO_ROOT / "scripts" / "lib" / lib_fn
+            if src_lf.is_file():
+                shutil.copy2(src_lf, dest_dir / "scripts" / "lib" / lib_fn)
 
     payload_dir = dest_dir / ".dmb_payload"
     payload_dir.mkdir(parents=True, exist_ok=True)
@@ -302,16 +311,17 @@ def build_vm_job_command(
     return cmd
 
 
-def _rmtree_writable(path: Path) -> None:
+def _rmtree_safe(path: Path) -> None:
     if not path.exists():
         return
-    for p in path.rglob("*"):
-        if not p.is_symlink():
-            try:
-                os.chmod(p, p.stat().st_mode | (0o700 if p.is_dir() else 0o200))
-            except OSError:
-                pass
-    shutil.rmtree(path, ignore_errors=True)
+    def _on_err(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_err)
 
 
 def assemble_harbor_trial_dir(
@@ -340,7 +350,7 @@ def assemble_harbor_trial_dir(
     snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
 
     if trial_dir.exists():
-        _rmtree_writable(trial_dir)
+        _rmtree_safe(trial_dir)
     agent_dir.mkdir(parents=True, exist_ok=True)
     snap_app.parent.mkdir(parents=True, exist_ok=True)
 
@@ -452,6 +462,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     child_env = load_dotenv_to_env(env_file)
     agent_mode = getattr(args, "agent", "v3")
+    if agent_mode == "bare" and (args.canary_check or args.micro_smoke):
+        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
     secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
     for opt_k in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
@@ -601,14 +613,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     failures = 0
     agent_mode = str(doc.get("agent") or "v3")
-    repo_tree = Path(doc["repo_tree"]) if doc.get("repo_tree") else REPO_ROOT
+    jobs_dict = doc.get("jobs", {})
     only_job = getattr(args, "job_id", None)
-    for jid, info in doc.get("jobs", {}).items():
+    if only_job and only_job not in jobs_dict:
+        print(f"[COLLECT-FAIL] unknown --job-id {only_job!r}; available: {sorted(jobs_dict.keys())}")
+        return 1
+    for jid, info in jobs_dict.items():
         if only_job and jid != only_job:
             continue
         vm_out = Path(info["vm_local_dir"]) / "out"
         if not (vm_out / "app").is_dir():
             print(f"[SKIP] {jid}: no synced app/ at {vm_out}")
+            if only_job:
+                failures += 1
             continue
         trial_dir = assemble_harbor_trial_dir(
             vm_out_dir=vm_out,
@@ -622,6 +639,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         info["trial_dir"] = str(trial_dir)
         print(f"[COLLECT] {jid} -> {trial_dir}")
         if not args.skip_grade:
+            # Grade against the exact staged code snapshot shipped to this job (and ZERO v3 path for bare trials!)
+            staged_tree = out_root / sweep / "staged" / jid
+            grade_tree = None if agent_mode == "bare" else (staged_tree if staged_tree.is_dir() else None)
             try:
                 rep = grade_assembled_trial(
                     trial_dir=trial_dir,
@@ -629,7 +649,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     dataset_dir=Path(info["dataset_dir"]),
                     dmb_bin=dmb_bin,
                     skip_reproduce=args.skip_reproduce,
-                    repo_tree=repo_tree,
+                    repo_tree=grade_tree,
                 )
                 print(
                     f"  [GRADE] {info['task_id']}: quality={rep.get('quality')} "

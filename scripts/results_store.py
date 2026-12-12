@@ -353,15 +353,19 @@ def _split(blob: str) -> tuple[str, str]:
 
 
 def sanitize_blob_path(blob: str) -> str:
-    """Return an Azure-Blob-safe `<container>/<path>` string with a collision-free hash suffix if modified."""
+    """Return an Azure-Blob-safe `<container>/<path>` string with a collision-free hash suffix if modified.
+
+    Preserves normal filenames (including leading dots and standard characters); replaces only URL/Azure-unsafe
+    characters (`?`, `#`, `%`, `\\`, `*`, `:`, `"`, `<`, `>`, `|`, control chars, whitespace) and trailing dots/spaces.
+    """
     import re
 
     container, name = _split(blob)
-    raw_parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    raw_parts = [p for p in name.split("/") if p not in ("", ".")]
     safe_parts: list[str] = []
     changed = False
     for seg in raw_parts:
-        clean = re.sub(r'[^A-Za-z0-9._\-+()=]+', "_", seg).strip(" .")
+        clean = re.sub(r'[\x00-\x1f\x7f?#%\\*:"<>|\s]+', "_", seg).rstrip(" .")
         if not clean or clean in (".", ".."):
             clean = "file"
         if clean != seg:

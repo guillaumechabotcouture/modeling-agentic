@@ -212,8 +212,42 @@ def test_bare_agent_staging_blob_sanitization_and_linux_repro() -> None:
         )
         assert (staged_bare / "cloud" / "dmb_vm_entrypoint.py").is_file()
         assert (staged_bare / "scripts" / "results_store.py").is_file()
+        assert (staged_bare / "scripts" / "lib" / "safe_io.py").is_file(), "bare payload must include safe_io.py for read-back verification"
         assert (staged_bare / ".dmb_payload" / "instruction.md").is_file()
         assert not (staged_bare / "v3").exists(), "bare VM payload must never ship v3/ exoskeleton"
+
+        # 2b. Verify bare + --micro-smoke or --canary-check is rejected before allocating any VM
+        for bad_flag in ("--micro-smoke", "--canary-check"):
+            try:
+                vm_ep.main(["--agent", "bare", "--instruction-file", str(instr), "--task-id", "t1", bad_flag])
+                raise AssertionError(f"Expected SystemExit for --agent bare {bad_flag}")
+            except SystemExit as exc:
+                assert "cannot be combined" in str(exc)
+
+        # 2c. Verify worker_side.store_outputs disambiguates colliding sanitized names AND persists blob_map!
+        import worker_side as ws
+        out_col = root / "col_out"
+        out_col.mkdir()
+        (out_col / "report?.pdf").write_bytes(b"pdf-from-question")
+        (out_col / "report__3c2d12e6.pdf").write_bytes(b"pdf-legit-name")
+        store_mem: dict[str, bytes] = {}
+
+        class _FakeStore:
+            sanitize_blob_path = staticmethod(rs_mod.sanitize_blob_path)
+            @staticmethod
+            def is_sensitive_path(rel: str) -> bool:
+                return False
+            @staticmethod
+            def upload_retry(path: str, blob: str, account: str | None) -> None:
+                store_mem[blob] = Path(path).read_bytes()
+            @staticmethod
+            def download(blob: str, dest: str, account: str | None) -> None:
+                Path(dest).write_bytes(store_mem[blob])
+
+        rec = ws.store_outputs(str(out_col), "outputs/t", None, _FakeStore())
+        assert rec["verified"] is True, rec
+        assert len(store_mem) == 2, f"collision overwrote distinct file: {store_mem}"
+        assert "report?.pdf" in (rec.get("blob_map") or {}), rec
 
         # 3. Bare Harbor assembly sets claude-code / bare- model_name and copies bare_logs
         vm_out = root / "vm_bare_out"
@@ -235,16 +269,26 @@ def test_bare_agent_staging_blob_sanitization_and_linux_repro() -> None:
         assert cfg["agent"]["model_name"] == "anthropic/bare-claude-fable-5-2"
         assert (td_bare / "agent" / "bare_logs" / "claude_stream.jsonl").is_file()
 
-        # 4. In-VM Linux clean-room repro helper runs cleanly without pre-saved caches
+        # 4. In-VM Bare clean-room repro helper copies .py only, strips API secrets, and checks scenarios+answer
         (vm_out / "app" / "output" / "scenarios.csv").write_text("scenario,metric,point\nS0,cases,100\n", encoding="utf-8")
         (vm_out / "app" / "model" / "reproduce.py").write_text(
-            "import os, pathlib\n"
+            "import json, os, pathlib\n"
+            "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
             "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
-            "(out / 'scenarios.csv').write_text('scenario,metric,point\\nS0,cases,100\\n')\n",
+            "(out / 'scenarios.csv').write_text('scenario,metric,point\\nS0,cases,100\\n')\n"
+            "(out / 'answer.json').write_text(json.dumps({'ok': True}))\n",
             encoding="utf-8",
         )
-        rep_r = vm_ep._run_linux_repro_check(vm_out / "app", os.environ.copy(), timeout_s=30)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-secret-must-strip"}, clear=False):
+            rep_r = vm_ep._run_bare_linux_repro_check(vm_out / "app", timeout_s=30)
         assert rep_r["ran"] is True and rep_r["ok"] is True and rep_r["rc"] == 0, rep_r
+
+        # 5. collect --job-id with unknown ID returns rc=1 (never silently exits 0!)
+        mpath = root / "out_c" / "sw1" / "sweep_manifest.json"
+        mpath.parent.mkdir(parents=True)
+        mpath.write_text(json.dumps({"sweep": "sw1", "jobs": {"j1": {"task_id": "t1", "vm_local_dir": str(root)}}}), encoding="utf-8")
+        rc_unk = sweep.main(["collect", "--sweep", "sw1", "--out-root", str(root / "out_c"), "--job-id", "does-not-exist"])
+        assert rc_unk == 1, rc_unk
 
 
 def main() -> int:
