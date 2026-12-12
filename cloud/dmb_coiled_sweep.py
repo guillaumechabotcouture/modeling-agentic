@@ -116,28 +116,46 @@ def stage_blinded_payload(
     repo_tree: Path,
     instruction_path: Path,
     dest_dir: Path,
+    agent_mode: str = "v3",
 ) -> Path:
-    """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`."""
+    """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
+
+    When `agent_mode == 'bare'`, stages ONLY `cloud/dmb_vm_entrypoint.py`, `scripts/results_store.py`,
+    and `.dmb_payload/instruction.md` (zero exoskeleton code ever enters a Bare VM).
+    When `agent_mode == 'v3'`, ships `repo_tree` and overlays runner `dmb_vm_entrypoint.py` + `results_store.py`
+    so any branch/worktree (e.g. `v36-dev` or `v4`) runs cleanly on Coiled.
+    """
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy strictly tracked/clean repo subdirs (never .git, .venv, .claude, evals, or local secrets)
-    for item in sorted(repo_tree.iterdir()):
-        if item.name in STAGE_SKIP_DIRS or item.name.startswith(".env"):
-            continue
-        if item.is_symlink():
-            continue
-        dst = dest_dir / item.name
-        if item.is_dir():
-            shutil.copytree(
-                item,
-                dst,
-                symlinks=False,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", ".env*"),
-            )
-        elif item.is_file():
-            shutil.copy2(item, dst)
+    if agent_mode == "bare":
+        (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
+    else:
+        # Copy strictly tracked/clean repo subdirs (never .git, .venv, .claude, evals, or local secrets)
+        for item in sorted(repo_tree.iterdir()):
+            if item.name in STAGE_SKIP_DIRS or item.name.startswith(".env"):
+                continue
+            if item.is_symlink():
+                continue
+            dst = dest_dir / item.name
+            if item.is_dir():
+                shutil.copytree(
+                    item,
+                    dst,
+                    symlinks=False,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", ".env*"),
+                )
+            elif item.is_file():
+                shutil.copy2(item, dst)
+        # Ensure latest VM entrypoint & URL-safe results_store from this runner are always present
+        (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
 
     payload_dir = dest_dir / ".dmb_payload"
     payload_dir.mkdir(parents=True, exist_ok=True)
@@ -215,6 +233,7 @@ def build_vm_job_command(
     coiled_python: str | None = None,
     canary_check: bool = False,
     micro_smoke: bool = False,
+    agent_mode: str = "v3",
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -257,6 +276,8 @@ def build_vm_job_command(
         "--",
         "python3",
         "cloud/dmb_vm_entrypoint.py",
+        "--agent",
+        agent_mode,
         "--instruction-file",
         ".dmb_payload/instruction.md",
         "--task-id",
@@ -281,6 +302,18 @@ def build_vm_job_command(
     return cmd
 
 
+def _rmtree_writable(path: Path) -> None:
+    if not path.exists():
+        return
+    for p in path.rglob("*"):
+        if not p.is_symlink():
+            try:
+                os.chmod(p, p.stat().st_mode | (0o700 if p.is_dir() else 0o200))
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def assemble_harbor_trial_dir(
     *,
     vm_out_dir: Path,
@@ -289,13 +322,14 @@ def assemble_harbor_trial_dir(
     jobs_root: Path,
     trial_suffix: str | None = None,
     builder_model: str = "claude-fable-5-2",
+    agent_mode: str = "v3",
 ) -> Path:
     """Assemble a 100% Harbor-compatible trial directory from a synced `vm_job` output folder.
 
     Layout matches `dmb grade-e2e`, `dmb judge-trial`, `dmb compare-trials`, and `v4_trace_replay.py`:
-      <jobs_root>/<sweep_name>/<task_id[:30]>__<suffix>/
+      <jobs_root>/<sweep_name>/<task_id[:32]>__<suffix>/
         config.json
-        agent/v3_logs/...
+        agent/v3_logs/... (or agent/bare_logs/...)
         agent/v3_run.log
         verifier/submission_snapshot/app/...
     """
@@ -306,7 +340,7 @@ def assemble_harbor_trial_dir(
     snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
 
     if trial_dir.exists():
-        shutil.rmtree(trial_dir)
+        _rmtree_writable(trial_dir)
     agent_dir.mkdir(parents=True, exist_ok=True)
     snap_app.parent.mkdir(parents=True, exist_ok=True)
 
@@ -315,21 +349,23 @@ def assemble_harbor_trial_dir(
         raise FileNotFoundError(f"Missing synced app/ directory under {vm_out_dir}")
     shutil.copytree(src_app, snap_app, symlinks=False)
 
-    src_logs = vm_out_dir / "v3_logs"
-    if src_logs.is_dir():
-        shutil.copytree(src_logs, agent_dir / "v3_logs", symlinks=False)
+    for log_sub in ("v3_logs", "bare_logs"):
+        src_logs = vm_out_dir / log_sub
+        if src_logs.is_dir():
+            shutil.copytree(src_logs, agent_dir / log_sub, symlinks=False)
     for fname in ("v3_run.log", "vm_run_summary.json"):
         fp = vm_out_dir / fname
         if fp.is_file():
             shutil.copy2(fp, agent_dir / fname)
 
+    is_bare = agent_mode == "bare" or ((vm_out_dir / "bare_logs").is_dir() and not (vm_out_dir / "v3_logs").is_dir())
     cfg = {
         "task_id": task_id,
         "sweep_name": sweep_name,
-        "launcher": "coiled_dmb",
+        "launcher": "coiled_dmb_bare" if is_bare else "coiled_dmb",
         "agent": {
-            "name": "modeling-agentic-v3",
-            "model_name": f"anthropic/{builder_model}",
+            "name": "claude-code" if is_bare else "modeling-agentic-v3",
+            "model_name": f"anthropic/bare-{builder_model}" if is_bare else f"anthropic/{builder_model}",
         },
         "collected_at": _utc_now(),
     }
@@ -344,6 +380,7 @@ def grade_assembled_trial(
     dataset_dir: Path,
     dmb_bin: Path,
     skip_reproduce: bool = False,
+    repo_tree: Path | None = None,
 ) -> dict[str, Any]:
     """Run `dmb grade-e2e` on an assembled trial dir and emit `verifier/dmb_report.json` + `verifier/reward.json`."""
     snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
@@ -363,7 +400,15 @@ def grade_assembled_trial(
     ]
     if skip_reproduce:
         cmd.append("--skip-reproduce")
-    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
+    grade_env = dict(os.environ)
+    grade_env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    grade_env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    grade_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    grade_env.setdefault("DMB_REPRODUCE_TIMEOUT_SEC", "900")
+    if repo_tree and repo_tree.is_dir():
+        prev_pp = grade_env.get("PYTHONPATH", "")
+        grade_env["PYTHONPATH"] = str(repo_tree) + (os.pathsep + prev_pp if prev_pp else "")
+    cp = subprocess.run(cmd, capture_output=True, text=True, env=grade_env, timeout=1200)
     (ver_dir / "grade_e2e.log").write_text(cp.stdout + "\n--- STDERR ---\n" + cp.stderr, encoding="utf-8")
     if cp.returncode != 0 or not report_path.is_file():
         raise RuntimeError(f"dmb grade-e2e failed (rc={cp.returncode}): {(cp.stderr or cp.stdout)[-600:]}")
@@ -406,7 +451,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         raise SystemExit("No task IDs provided via --tasks")
 
     child_env = load_dotenv_to_env(env_file)
-    secret_names = ["OPENAI_API_KEY"]
+    agent_mode = getattr(args, "agent", "v3")
+    secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
     for opt_k in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
             secret_names.append(opt_k)
@@ -425,12 +471,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
     for tid in task_ids:
         tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
         short = _slug(tid.removeprefix("tier3-"), max_len=16)
-        job_id = f"{short}-{secrets.token_hex(2)}"
-        cluster_prefix = f"{scope_pfx}-dmb-{short}"[:28].rstrip("-")
+        jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
+        job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
+        cluster_prefix = f"{scope_pfx}-{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
         staged = stage_blinded_payload(
             repo_tree=repo_tree,
             instruction_path=tdir / "instruction.md",
             dest_dir=sweep_dir / "staged" / job_id,
+            agent_mode=agent_mode,
         )
         vm_out_root = sweep_dir / "vm_jobs"
         store_prefix = f"outputs/dmb/{sweep}/{job_id}"
@@ -459,6 +507,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             coiled_python=args.coiled_python,
             canary_check=args.canary_check,
             micro_smoke=args.micro_smoke,
+            agent_mode=agent_mode,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -479,6 +528,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     manifest = {
         "sweep": sweep,
+        "agent": agent_mode,
         "created_at": _utc_now(),
         "repo_tree": str(repo_tree),
         "dmb_root": str(dmb_root),
@@ -550,7 +600,12 @@ def cmd_collect(args: argparse.Namespace) -> int:
     dmb_bin = dmb_root / ".venv" / "bin" / "dmb"
 
     failures = 0
+    agent_mode = str(doc.get("agent") or "v3")
+    repo_tree = Path(doc["repo_tree"]) if doc.get("repo_tree") else REPO_ROOT
+    only_job = getattr(args, "job_id", None)
     for jid, info in doc.get("jobs", {}).items():
+        if only_job and jid != only_job:
+            continue
         vm_out = Path(info["vm_local_dir"]) / "out"
         if not (vm_out / "app").is_dir():
             print(f"[SKIP] {jid}: no synced app/ at {vm_out}")
@@ -562,6 +617,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             jobs_root=jobs_root,
             trial_suffix=jid.split("-")[-1],
             builder_model=doc.get("builder_model", "claude-fable-5-2"),
+            agent_mode=agent_mode,
         )
         info["trial_dir"] = str(trial_dir)
         print(f"[COLLECT] {jid} -> {trial_dir}")
@@ -573,6 +629,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     dataset_dir=Path(info["dataset_dir"]),
                     dmb_bin=dmb_bin,
                     skip_reproduce=args.skip_reproduce,
+                    repo_tree=repo_tree,
                 )
                 print(
                     f"  [GRADE] {info['task_id']}: quality={rep.get('quality')} "
@@ -614,6 +671,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l = sub.add_parser("launch", help="Stage blinded payloads and launch N studies in parallel on Coiled VMs")
     p_l.add_argument("--sweep", required=True, help="Short sweep tag (e.g. v37-coiled-b1)")
     p_l.add_argument("--tasks", required=True, help="Comma-separated DMB task IDs")
+    p_l.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Run v3 exoskeleton or unconstrained bare Claude baseline")
     p_l.add_argument("--tree", default=str(REPO_ROOT), help="Clean git tree to ship")
     p_l.add_argument("--dmb-root", default=str(DEFAULT_DMB_ROOT))
     p_l.add_argument("--tasks-dir", default=None, help="Optional single tasks_dir override")
@@ -644,6 +702,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     p_c = sub.add_parser("collect", help="Assemble Harbor-compatible trial dirs and run dmb grade-e2e")
     p_c.add_argument("--sweep", required=True)
+    p_c.add_argument("--job-id", default=None, help="Optional single job_id to collect without re-collecting others")
     p_c.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
     p_c.add_argument("--dmb-root", default=None)
     p_c.add_argument("--skip-grade", action="store_true")

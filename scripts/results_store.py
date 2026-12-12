@@ -352,6 +352,33 @@ def _split(blob: str) -> tuple[str, str]:
     return container, name
 
 
+def sanitize_blob_path(blob: str) -> str:
+    """Return an Azure-Blob-safe `<container>/<path>` string with a collision-free hash suffix if modified."""
+    import re
+
+    container, name = _split(blob)
+    raw_parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    safe_parts: list[str] = []
+    changed = False
+    for seg in raw_parts:
+        clean = re.sub(r'[^A-Za-z0-9._\-+()=]+', "_", seg).strip(" .")
+        if not clean or clean in (".", ".."):
+            clean = "file"
+        if clean != seg:
+            changed = True
+            h8 = hashlib.sha256(seg.encode("utf-8", errors="replace")).hexdigest()[:8]
+            stem, dot, ext = clean.rpartition(".")
+            if dot and stem and len(ext) <= 12:
+                clean = f"{stem[:120]}_{h8}.{ext}"
+            else:
+                clean = f"{clean[:120]}_{h8}"
+        safe_parts.append(clean)
+    safe_name = "/".join(safe_parts) or "file"
+    if not changed and safe_name == name:
+        return blob
+    return f"{container}/{safe_name}"
+
+
 def list_blobs(prefix: str, account: str | None = None, service=None) -> list[dict]:
     """Blobs under <container>/<path prefix>: [{name, last_modified, size}]."""
     container, _, name_prefix = prefix.partition("/")

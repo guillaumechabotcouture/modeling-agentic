@@ -178,6 +178,75 @@ def test_harbor_trial_assembly_and_vm_entrypoint_omp_sizing() -> None:
         assert (trial_dir / "verifier" / "submission_snapshot" / "app" / "model" / "reproduce.py").is_file()
 
 
+def test_bare_agent_staging_blob_sanitization_and_linux_repro() -> None:
+    import importlib.util
+
+    rs_spec = importlib.util.spec_from_file_location("results_store_mod", str(REPO / "scripts" / "results_store.py"))
+    assert rs_spec and rs_spec.loader
+    rs_mod = importlib.util.module_from_spec(rs_spec)
+    rs_spec.loader.exec_module(rs_mod)
+
+    # 1. URL-safe Azure Blob path sanitization preserves clean paths and hashes unsafe scraped filenames
+    clean_b = "outputs/dmb/sweep1/app/output/report.md"
+    assert rs_mod.sanitize_blob_path(clean_b) == clean_b
+    dirty_b = "outputs/dmb/sweep1/app/data_collected/AER EARS-Net?v=2#final%.pdf"
+    safe_b = rs_mod.sanitize_blob_path(dirty_b)
+    assert safe_b.startswith("outputs/dmb/sweep1/app/data_collected/")
+    assert safe_b.endswith(".pdf") and "?" not in safe_b and "#" not in safe_b and "%" not in safe_b and " " not in safe_b
+    # Distinct unsafe strings mapping to same cleaned stem must NOT collide
+    assert rs_mod.sanitize_blob_path("outputs/a/foo?1.pdf") != rs_mod.sanitize_blob_path("outputs/a/foo#2.pdf")
+
+    # 2. Bare agent staging excludes v3/ exoskeleton completely and includes entrypoint + results_store + instruction.md
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        fake_repo = root / "repo"
+        (fake_repo / "v3").mkdir(parents=True)
+        (fake_repo / "v3" / "orchestrator.py").write_text("# v3\n", encoding="utf-8")
+        instr = root / "instruction.md"
+        instr.write_text("# Policy Question\nEvaluate baseline vs intervention.\n", encoding="utf-8")
+        staged_bare = sweep.stage_blinded_payload(
+            repo_tree=fake_repo,
+            instruction_path=instr,
+            dest_dir=root / "staged_bare",
+            agent_mode="bare",
+        )
+        assert (staged_bare / "cloud" / "dmb_vm_entrypoint.py").is_file()
+        assert (staged_bare / "scripts" / "results_store.py").is_file()
+        assert (staged_bare / ".dmb_payload" / "instruction.md").is_file()
+        assert not (staged_bare / "v3").exists(), "bare VM payload must never ship v3/ exoskeleton"
+
+        # 3. Bare Harbor assembly sets claude-code / bare- model_name and copies bare_logs
+        vm_out = root / "vm_bare_out"
+        (vm_out / "app" / "output").mkdir(parents=True)
+        (vm_out / "app" / "model").mkdir(parents=True)
+        (vm_out / "bare_logs").mkdir(parents=True)
+        (vm_out / "app" / "output" / "report.md").write_text("# Bare\n", encoding="utf-8")
+        (vm_out / "bare_logs" / "claude_stream.jsonl").write_text("{}\n", encoding="utf-8")
+        td_bare = sweep.assemble_harbor_trial_dir(
+            vm_out_dir=vm_out,
+            task_id="tier3-demo-2026",
+            sweep_name="coiled-bare-test",
+            jobs_root=root / "jobs",
+            trial_suffix="1234",
+            agent_mode="bare",
+        )
+        cfg = json.loads((td_bare / "config.json").read_text(encoding="utf-8"))
+        assert cfg["agent"]["name"] == "claude-code"
+        assert cfg["agent"]["model_name"] == "anthropic/bare-claude-fable-5-2"
+        assert (td_bare / "agent" / "bare_logs" / "claude_stream.jsonl").is_file()
+
+        # 4. In-VM Linux clean-room repro helper runs cleanly without pre-saved caches
+        (vm_out / "app" / "output" / "scenarios.csv").write_text("scenario,metric,point\nS0,cases,100\n", encoding="utf-8")
+        (vm_out / "app" / "model" / "reproduce.py").write_text(
+            "import os, pathlib\n"
+            "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
+            "(out / 'scenarios.csv').write_text('scenario,metric,point\\nS0,cases,100\\n')\n",
+            encoding="utf-8",
+        )
+        rep_r = vm_ep._run_linux_repro_check(vm_out / "app", os.environ.copy(), timeout_s=30)
+        assert rep_r["ran"] is True and rep_r["ok"] is True and rep_r["rc"] == 0, rep_r
+
+
 def main() -> int:
     with no_cloud.refusing():
         for fn in (
@@ -185,10 +254,11 @@ def main() -> int:
             test_strict_blinding_payload_staging_and_fail_closed,
             test_vm_job_command_construction_and_dry_run,
             test_harbor_trial_assembly_and_vm_entrypoint_omp_sizing,
+            test_bare_agent_staging_blob_sanitization_and_linux_repro,
         ):
             fn()
             print(f"PASS {fn.__name__}")
-    print("ALL 4 Coiled DMB Stage-0 offline self-tests passed.")
+    print("ALL 5 Coiled DMB Stage-0/v3.7.1 offline self-tests passed.")
     return 0
 
 

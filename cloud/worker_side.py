@@ -1683,8 +1683,13 @@ def store_outputs(out, prefix, account, store, beat=None):
                 else:
                     rels.append(rel)
         rec["skipped"].sort()
+        _san = getattr(store, "sanitize_blob_path", None)
+        blob_map = {}
         for rel in sorted(rels):
-            store.upload_retry(os.path.join(out, rel), f"{prefix}/{rel}", account)
+            raw_blob = f"{prefix}/{rel}"
+            safe_blob = _san(raw_blob) if callable(_san) else raw_blob
+            blob_map[rel] = safe_blob
+            store.upload_retry(os.path.join(out, rel), safe_blob, account)
             rec["files"][rel] = sha(os.path.join(out, rel))
             if beat:
                 beat()
@@ -1692,7 +1697,7 @@ def store_outputs(out, prefix, account, store, beat=None):
         with tempfile.TemporaryDirectory() as td:
             for rel, h in rec["files"].items():
                 back = os.path.join(td, "back")
-                store.download(f"{prefix}/{rel}", back, account)
+                store.download(blob_map[rel], back, account)
                 if sha(back) != h:
                     bad.append(rel)
                 if beat:
