@@ -449,8 +449,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         codex_rc = int(codex_res.get("rc") or 0)
         codex_text = str(codex_res.get("final_text") or "")
-        codex_cmds = int(codex_res.get("cmds") or 0)
-        codex_failed_cmds = int(codex_res.get("failed_cmds") or 0)
+        codex_cmds = int(codex_res.get("commands_executed") or 0)
+        codex_failed_cmds = int(codex_res.get("commands_failed") or 0)
 
         canary_ok = (
             prctl_ok
