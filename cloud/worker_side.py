@@ -1683,8 +1683,26 @@ def store_outputs(out, prefix, account, store, beat=None):
                 else:
                     rels.append(rel)
         rec["skipped"].sort()
+        _san = getattr(store, "sanitize_blob_path", None)
+        blob_map = {}
+        used_blobs = set()
+        renamed = {}
         for rel in sorted(rels):
-            store.upload_retry(os.path.join(out, rel), f"{prefix}/{rel}", account)
+            raw_blob = f"{prefix}/{rel}"
+            safe_blob = _san(raw_blob) if callable(_san) else raw_blob
+            if safe_blob in used_blobs:
+                import hashlib as _hl
+                h10 = _hl.sha256(rel.encode("utf-8", errors="replace")).hexdigest()[:10]
+                stem, dot, ext = safe_blob.rpartition(".")
+                safe_blob = f"{stem}_{h10}.{ext}" if (dot and "/" not in ext and len(ext) <= 12) else f"{safe_blob}_{h10}"
+            used_blobs.add(safe_blob)
+            blob_map[rel] = safe_blob
+            if safe_blob != raw_blob:
+                renamed[rel] = safe_blob
+        if renamed:
+            rec["blob_map"] = renamed
+        for rel in sorted(rels):
+            store.upload_retry(os.path.join(out, rel), blob_map[rel], account)
             rec["files"][rel] = sha(os.path.join(out, rel))
             if beat:
                 beat()
@@ -1692,7 +1710,7 @@ def store_outputs(out, prefix, account, store, beat=None):
         with tempfile.TemporaryDirectory() as td:
             for rel, h in rec["files"].items():
                 back = os.path.join(td, "back")
-                store.download(f"{prefix}/{rel}", back, account)
+                store.download(blob_map[rel], back, account)
                 if sha(back) != h:
                     bad.append(rel)
                 if beat:

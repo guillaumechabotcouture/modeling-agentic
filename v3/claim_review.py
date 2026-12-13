@@ -194,17 +194,30 @@ def recheck_prompt(
     claims: dict[str, str], findings: list[dict[str, Any]], phase: str, *,
     verification: dict[str, Any] | None = None,
     claim_meta: dict[str, dict[str, Any]] | None = None,
+    post_repair_round: bool = False,
 ) -> str:
     packet: dict[str, Any] = {"primary_claims": _format_claims_packet(claims, claim_meta), "findings": findings}
     if verification is not None:
         packet["calibration_verification"] = verification
+    post_repair_guidance = (
+        "IMPORTANT (POST-REPAIR RECHECK): The builder just executed targeted structural/formulation repairs against "
+        "these exact findings. Enforce a clean 3-state epistemic separation: mark a finding `resolved` if verified in "
+        "the revised artifact; mark it `open` (`root_cause=fixable_formulation_or_data`) ONLY if you can name a "
+        "concrete, untested code/formulation/data defect in `repair`; mark it `evidence_limited` "
+        "(`root_cause=data_non_identifiable`) when empirical pre-holdout falsification attempts show available "
+        "observations cannot pin down the quantity (promoting it to a mandatory Stage 2b sensitivity/threshold "
+        "requirement rather than infinite calibration loops). "
+        if post_repair_round
+        else ""
+    )
     return (
         f"Review the {phase} artifacts read-only. For each supplied review_id, return assessments with "
         "review_id, status (resolved, open, or evidence_limited), "
         "decision_impact (pivotal_direction, pivotal_magnitude, or non_pivotal), "
         "defect_scope (data_or_denominator or model_or_policy), "
         "root_cause (fixable_formulation_or_data or data_non_identifiable), and concrete evidence from the revised artifacts. "
-        "To resolve a finding, include artifact as an exact workspace-relative path to the file you checked, "
+        + post_repair_guidance
+        + "To resolve a finding, include artifact as an exact workspace-relative path to the file you checked, "
         "and report the finding-specific result in evidence. "
         "For an estimand, observation-operator, pivotal-target, or coupling issue, inspect the actual execution path "
         "from the model to the likelihood or reported policy rows. A disclosure or generic verifier pass does not resolve a specific defect. "
@@ -213,7 +226,8 @@ def recheck_prompt(
         "use non_pivotal for localized nuances. "
         "Use defect_scope=data_or_denominator for raw primary-data, denominator, provenance, or forensic errors, and "
         "defect_scope=model_or_policy for calibration dynamics, forecasting/waning models, intervention arms, or economic calculations. "
-        "Use evidence_limited (and root_cause=data_non_identifiable) ONLY when the available observations genuinely cannot settle the claim. "
+        "Use evidence_limited (and root_cause=data_non_identifiable) when the available pre-holdout observations genuinely cannot settle the quantity "
+        "(do NOT leave a non-identifiable data ceiling as open without naming a concrete, untested fix). "
         "For issues without affected_claims or with scope_known=false, name ONLY the directly impacted primary claim IDs "
         "(plus claim_links mapping each tagged claim_id to a 1-phrase mechanism link when tagging >= 2 claims), or [] if none apply. "
         "For an open issue, include a repair string only if you can name a concrete change and a check for it. "
@@ -272,13 +286,21 @@ def assess_claims(
         rows = assessments.get(issue["review_id"], [])
         check = rows[0] if len(rows) == 1 else {}
         evidence = check.get("evidence")
+        ev_clean = evidence.strip() if isinstance(evidence, str) else ""
         status = check.get("status")
         artifact = check.get("artifact")
         digest = (artifact_hashes or {}).get(artifact) if isinstance(artifact, str) else None
-        if status not in ("resolved", "evidence_limited") or not isinstance(evidence, str) or not evidence.strip():
+        raw_repair = check.get("repair")
+        has_repair_proposal = isinstance(raw_repair, str) and bool(raw_repair.strip())
+        if status not in ("resolved", "evidence_limited") or not ev_clean:
             status = "open"
         if status == "resolved" and not digest:
             status = "open"
+        # Require explicit, substantive evidence_limited assessment without a contradictory concrete repair proposal
+        # (and if an artifact path was cited alongside artifact_hashes, require it to exist on disk).
+        if status == "evidence_limited":
+            if len(ev_clean) < 12 or has_repair_proposal or (isinstance(artifact, str) and artifact.strip() and artifact_hashes and not digest):
+                status = "open"
 
         scope = issue.get("affected_claims") if issue.get("scope_known", "affected_claims" in issue) else None
         if scope is None:
@@ -451,6 +473,7 @@ def assess_claims(
         "claims": claim_status,
         "findings": items,
         "has_unresolved_findings": any(item["status"] != "resolved" for item in items),
+        "evidence_limited_ids": [item["review_id"] for item in items if item["status"] == "evidence_limited"],
         "open_pivotal_fixable": open_pivotal_fixable,
         "pivotal_evidence_limited": pivotal_evidence_limited,
         "pivotal_blocked_claims": sorted(pivotal_blocked_claims),
@@ -481,10 +504,18 @@ def publication_notice(review: dict[str, Any]) -> str:
             lines.append(f"- **Evidence-limited** · {statement}")
         elif claim.get("status") == "exploratory":
             lines.append(f"- **Exploratory** · {statement}")
+        ev_ids = [str(x) for x in (claim.get("evidence_limited_findings") or []) if x]
+        if ev_ids and claim.get("status") != "evidence_limited":
+            lines.append(f"  - Includes **Evidence-limited** finding(s): {', '.join(ev_ids)}")
     for issue in review.get("findings") or []:
         if isinstance(issue, dict) and issue.get("status") != "resolved":
             finding = _clean_md_text(issue.get("claim"), fallback="Unresolved specialist finding")
             imp = str(issue.get("decision_impact") or "").strip().lower()
-            tag = f"[{imp}] " if imp in _PIVOTAL_DECISION_IMPACTS else ""
+            tags: list[str] = []
+            if imp in _PIVOTAL_DECISION_IMPACTS:
+                tags.append(imp)
+            if issue.get("status") == "evidence_limited":
+                tags.append(f"evidence_limited:{issue.get('review_id') or ''}")
+            tag = f"[{' | '.join(tags)}] " if tags else ""
             lines.append(f"- {tag}{finding}")
     return "\n".join(lines) + "\n\n"

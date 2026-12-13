@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""In-VM entrypoint for running modeling-agentic v3/v4 DMB studies on a dedicated Coiled Linux VM.
+
+Responsibilities on the worker VM:
+  1. Ensure native Linux `claude` and `codex` CLIs (and core scientific Python packages) are available.
+  2. Configure multi-core BLAS thread caps cleanly for the dedicated VM (8-16 vCPU instead of laptop 2-thread cap).
+  3. Run `python3 main.py --v3 ...` against ONLY the staged `instruction.md` (zero benchmark truth/rubric files
+     ever enter the VM), writing workspace outputs to `$JOB_OUT/app` and logs/traces to `$JOB_OUT/v3_logs`.
+  4. Record structured exit metadata in `$JOB_OUT/vm_run_summary.json` so clean `blocked_calibration` abstentions
+     still upload verified outputs to Azure Storage and shut the VM down cleanly.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CLAUDE_BOOTSTRAP_URL = "https://downloads.claude.ai/claude-code-releases/bootstrap.sh"
+DEFAULT_CODEX_VERSION = "0.163.0"
+
+
+def _prepend_bin_path(env: dict[str, str], bin_dir: Path) -> None:
+    cur = env.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    b = str(bin_dir)
+    if b not in parts:
+        env["PATH"] = os.pathsep.join([b] + parts)
+
+
+def ensure_claude_cli(env: dict[str, str], bin_dir: Path) -> str:
+    """Ensure the native Linux `claude` binary is installed and executable."""
+    _prepend_bin_path(env, bin_dir)
+    existing = shutil.which("claude", path=env.get("PATH", ""))
+    if existing:
+        return existing
+    cmd = f"set -euo pipefail; curl -fsSL {CLAUDE_BOOTSTRAP_URL} | bash -s -- latest"
+    cp = subprocess.run(["bash", "-lc", cmd], env=env, capture_output=True, text=True, timeout=900)
+    if cp.returncode != 0:
+        raise RuntimeError(f"claude CLI bootstrap failed (rc={cp.returncode}): {(cp.stderr or cp.stdout)[-600:]}")
+    found = shutil.which("claude", path=env.get("PATH", ""))
+    if not found:
+        raise RuntimeError("claude CLI bootstrap exited 0 but `claude` binary not found on PATH")
+    return found
+
+
+def ensure_codex_cli(
+    env: dict[str, str],
+    bin_dir: Path,
+    *,
+    codex_version: str = DEFAULT_CODEX_VERSION,
+) -> str | None:
+    """Ensure standalone Rust `codex` CLI binary is installed (zero Node.js required; falls back to npm)."""
+    _prepend_bin_path(env, bin_dir)
+    existing = shutil.which("codex", path=env.get("PATH", ""))
+    if existing:
+        return existing
+    if not env.get("OPENAI_API_KEY"):
+        return None
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mach = platform.machine().lower()
+    arch = "x86_64" if mach in ("x86_64", "amd64") else "aarch64"
+    url = f"https://github.com/openai/codex/releases/download/rust-v{codex_version}/codex-{arch}-unknown-linux-musl.tar.gz"
+    try:
+        raw = urllib.request.urlopen(url, timeout=180).read()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+            member = next(m for m in tf.getmembers() if m.isfile() and "codex" in Path(m.name).name)
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise RuntimeError("codex archive member unreadable")
+            dst = bin_dir / "codex"
+            dst.write_bytes(extracted.read())
+            os.chmod(dst, 0o755)
+        return str(bin_dir / "codex")
+    except Exception as exc:
+        # Clean fallback to npm if present on the VM image
+        if shutil.which("npm", path=env.get("PATH", "")):
+            cp = subprocess.run(
+                ["npm", "install", "-g", "@openai/codex@latest", "--no-audit", "--no-fund"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if cp.returncode == 0:
+                return shutil.which("codex", path=env.get("PATH", ""))
+        raise RuntimeError(f"codex CLI install failed from {url}: {exc}") from exc
+
+
+def ensure_python_deps() -> None:
+    """Ensure lightweight scientific & serialization deps exist in the active Python environment."""
+    needed = [
+        ("yaml", "PyYAML"),
+        ("requests", "requests"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("pandas", "pandas"),
+        ("matplotlib", "matplotlib"),
+    ]
+    missing = []
+    for mod, pkg in needed:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", *missing],
+            check=True,
+            timeout=600,
+        )
+
+
+def compute_default_omp_threads(cpu_count: int | None = None) -> int:
+    """Choose a balanced BLAS thread count for a dedicated VM without oversubscribing nested pools."""
+    cpus = max(1, int(cpu_count or os.cpu_count() or 4))
+    if cpus <= 4:
+        return max(2, cpus)
+    if cpus <= 8:
+        return 4
+    return min(8, cpus // 2)
+
+
+def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, state_dir: Path) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "main.py"),
+        "--v3",
+        "--instruction-file",
+        str(Path(args.instruction_file).resolve()),
+        "--app-dir",
+        str(app_dir),
+        "--log-dir",
+        str(log_dir),
+        "--state-dir",
+        str(state_dir),
+        "--builder",
+        args.builder,
+        "--builder-model",
+        args.builder_model,
+        "--critic",
+        args.critic,
+        "--critic-model",
+        args.critic_model,
+        "--critic-fallback-model",
+        args.critic_fallback_model,
+        "--mode",
+        args.mode,
+        "--compute",
+        args.compute,
+        "--max-cal-repairs",
+        str(args.max_cal_repairs),
+        "--max-verify-repairs",
+        str(args.max_verify_repairs),
+        "--idle-timeout",
+        str(args.idle_timeout),
+        "--run-deadline",
+        str(args.run_deadline),
+        "--launcher",
+        args.launcher,
+        "--allow-unverified-exit0",
+    ]
+    if args.max_budget_usd is not None:
+        cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
+    if args.export_docx:
+        cmd.append("--export-docx")
+    return cmd
+
+
+def _prune_ephemeral_caches(app_dir: Path) -> None:
+    """Remove `__pycache__` trees before Azure Storage upload so only clean scientific artifacts sync."""
+    for pc in list(app_dir.rglob("__pycache__")):
+        if pc.is_dir():
+            shutil.rmtree(pc, ignore_errors=True)
+
+
+def _rmtree_safe(path: Path) -> None:
+    if not path.exists():
+        return
+    def _on_err(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_err)
+
+
+def _run_bare_linux_repro_check(app_dir: Path, *, timeout_s: int = 180) -> dict[str, Any]:
+    """Run an isolated in-VM clean-room `model/reproduce.py` check for Bare runs (`.py` only, stripped env, fail-safe)."""
+    repro_p = app_dir / "model" / "reproduce.py"
+    scen_p = app_dir / "output" / "scenarios.csv"
+    if not repro_p.is_file() or not scen_p.is_file():
+        return {"ran": False, "ok": None, "reason": "missing_reproduce_or_scenarios"}
+    import tempfile
+
+    t0 = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="vm_bare_repro_") as td:
+            tmp_root = Path(td)
+            tmp_model = tmp_root / "model"
+            tmp_data = tmp_root / "data_collected"
+            tmp_out = tmp_root / "output"
+            tmp_model.mkdir(parents=True, exist_ok=True)
+            tmp_out.mkdir(parents=True, exist_ok=True)
+            # Copy ONLY regular .py source files under model/ (never pre-saved caches or symlinks!)
+            src_model = app_dir / "model"
+            for pyf in src_model.rglob("*.py"):
+                if "__pycache__" in pyf.parts or pyf.is_symlink() or not pyf.is_file():
+                    continue
+                dst_p = tmp_model / pyf.relative_to(src_model)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pyf, dst_p)
+            src_data = app_dir / "data_collected"
+            if src_data.is_dir() and not src_data.is_symlink():
+                shutil.copytree(
+                    src_data, tmp_data, symlinks=False, ignore_dangling_symlinks=True,
+                    ignore=lambda s, ns: [n for n in ns if os.path.islink(os.path.join(s, n))],
+                )
+            else:
+                tmp_data.mkdir(parents=True, exist_ok=True)
+            # Minimal stripped env (zero API keys / Azure secrets, offline proxy blocks)
+            repro_env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "HOME": str(tmp_root),
+                "PYTHONUNBUFFERED": "1",
+                "DMB_DATA_DIR": str(tmp_data),
+                "DMB_OUT_DIR": str(tmp_out),
+                "OMP_NUM_THREADS": "2",
+                "OPENBLAS_NUM_THREADS": "2",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "NO_PROXY": "",
+            }
+            cp = subprocess.run(
+                [sys.executable, str(tmp_model / "reproduce.py")],
+                cwd=str(tmp_root),
+                env=repro_env,
+                capture_output=True,
+                text=True,
+                timeout=max(30, int(timeout_s)),
+            )
+            dt = round(time.monotonic() - t0, 1)
+            out_scen = tmp_out / "scenarios.csv"
+            out_ans = tmp_out / "answer.json"
+            ok = (
+                cp.returncode == 0
+                and out_scen.is_file() and out_scen.stat().st_size > 20
+                and out_ans.is_file() and out_ans.stat().st_size > 10
+            )
+            return {
+                "ran": True,
+                "ok": ok,
+                "rc": cp.returncode,
+                "elapsed_s": dt,
+                "tail": (cp.stderr or cp.stdout or "")[-400:].strip() if not ok else "",
+            }
+    except subprocess.TimeoutExpired:
+        return {"ran": True, "ok": False, "rc": -1, "elapsed_s": float(timeout_s), "tail": f"timed out after {timeout_s}s"}
+    except Exception as exc:
+        return {"ran": True, "ok": False, "rc": -1, "elapsed_s": round(time.monotonic() - t0, 1), "tail": str(exc)[:300]}
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Coiled Linux VM entrypoint for modeling-agentic v3/v4 DMB studies")
+    ap.add_argument("--instruction-file", required=True, help="Path to blinded instruction.md")
+    ap.add_argument("--task-id", required=True, help="DMB task identifier (recorded in vm_run_summary.json)")
+    ap.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Agent runtime: v3 exoskeleton or unconstrained bare Claude CLI")
+    ap.add_argument("--job-out", default=os.environ.get("JOB_OUT", ""), help="Output root synced by cloud/vm_job.py")
+    ap.add_argument("--state-dir", default=str(Path.home() / ".ma_v3_state"), help="Private non-/tmp state dir outside app/ and v3_logs/")
+    ap.add_argument("--builder", default="claude")
+    ap.add_argument("--builder-model", default="claude-fable-5-2")
+    ap.add_argument("--critic", default="codex")
+    ap.add_argument("--critic-model", default="gpt-rosalind-astra")
+    ap.add_argument("--critic-fallback-model", default="gpt-6.2-sol-healthcare")
+    ap.add_argument("--mode", choices=["standard", "deep"], default="deep")
+    ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="local")
+    ap.add_argument("--max-cal-repairs", type=int, default=4)
+    ap.add_argument("--max-verify-repairs", type=int, default=3)
+    ap.add_argument("--idle-timeout", type=int, default=480)
+    ap.add_argument("--run-deadline", type=int, default=35400)
+    ap.add_argument("--max-budget-usd", type=float, default=None)
+    ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
+    ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
+    ap.add_argument("--launcher", default="coiled_dmb")
+    ap.add_argument("--export-docx", action="store_true")
+    ap.add_argument("--skip-cli-bootstrap", action="store_true", help="For unit tests / pre-baked images")
+    ap.add_argument(
+        "--canary-check",
+        action="store_true",
+        help="Fast ~5m VM infrastructure canary: bootstrap claude+codex, verify Linux prctl shield, run 1-turn live CLI auth checks, emit stub trial artifacts, and exit 0",
+    )
+    ap.add_argument(
+        "--micro-smoke",
+        action="store_true",
+        help="Run full 5-stage synthetic prepared-intake E2E smoke (`scripts/smoke_v3.py --mode live-micro`) on the Coiled VM",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke):
+        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
+    t0 = time.monotonic()
+    job_out = Path(args.job_out or (REPO_ROOT / "_vm_out")).resolve()
+    app_dir = job_out / "app"
+    log_dir = job_out / "v3_logs"
+    state_dir = Path(args.state_dir).resolve()
+    for d in (app_dir, app_dir / "data_collected", app_dir / "model", app_dir / "output", log_dir, state_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    bin_dir = Path.home() / ".local" / "bin"
+    _prepend_bin_path(env, bin_dir)
+    _prepend_bin_path(env, Path("/usr/local/bin"))
+
+    omp = args.omp_threads if args.omp_threads > 0 else compute_default_omp_threads()
+    env.update({
+        "IS_SANDBOX": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": str(REPO_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
+        "OMP_NUM_THREADS": str(omp),
+        "OPENBLAS_NUM_THREADS": str(omp),
+        "MKL_NUM_THREADS": str(omp),
+        "NUMEXPR_NUM_THREADS": str(omp),
+    })
+
+    cli_info: dict[str, Any] = {"omp_threads": omp, "cpu_count": os.cpu_count()}
+    if not args.skip_cli_bootstrap:
+        ensure_python_deps()
+        if args.agent == "bare" or args.builder == "claude" or args.critic == "claude":
+            cli_info["claude_bin"] = ensure_claude_cli(env, bin_dir)
+        if args.agent == "v3" and (args.builder == "codex" or args.critic == "codex"):
+            cli_info["codex_bin"] = ensure_codex_cli(env, bin_dir, codex_version=args.codex_version)
+
+    if args.agent == "bare":
+        bare_log_dir = job_out / "bare_logs"
+        bare_log_dir.mkdir(parents=True, exist_ok=True)
+        app_link = Path("/app")
+        try:
+            if not app_link.exists() and not app_link.is_symlink():
+                app_link.symlink_to(app_dir)
+        except Exception:
+            pass
+        use_app_link = False
+        try:
+            use_app_link = app_link.exists() and app_link.resolve() == app_dir.resolve()
+        except OSError:
+            use_app_link = False
+        env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
+        instr = Path(args.instruction_file).resolve().read_text(encoding="utf-8")
+        if not use_app_link:
+            instr = instr.replace("/app/", str(app_dir) + "/").replace("`/app`", f"`{app_dir}`")
+        log_path = bare_log_dir / "claude_stream.jsonl"
+        bare_cmd = [
+            cli_info.get("claude_bin") or "claude",
+            "-p", instr,
+            "--model", args.builder_model,
+            "--permission-mode", "bypassPermissions",
+            "--output-format", "stream-json",
+            "--verbose",
+        ]
+        print(f"[dmb-vm] Launching BARE task={args.task_id} model={args.builder_model} omp={omp} cpus={os.cpu_count()}", flush=True)
+        timed_out = False
+        try:
+            with log_path.open("w", encoding="utf-8") as lf:
+                cp = subprocess.run(
+                    bare_cmd,
+                    cwd=str(app_link if use_app_link else app_dir),
+                    env=env,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    timeout=args.run_deadline,
+                )
+            bare_rc = cp.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            bare_rc = 124
+        _prune_ephemeral_caches(app_dir)
+        rem_repro_s = min(180, max(30, int(args.run_deadline - (time.monotonic() - t0))))
+        repro_res = _run_bare_linux_repro_check(app_dir, timeout_s=rem_repro_s) if not timed_out else {"ran": False, "ok": None, "reason": "bare_timed_out"}
+        summary = {
+            "task_id": args.task_id,
+            "agent": "bare",
+            "model": args.builder_model,
+            "rc": bare_rc,
+            "timed_out": timed_out,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+            "linux_vm_repro": repro_res,
+            "cli_info": cli_info,
+        }
+        (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[dmb-vm] Finished BARE task={args.task_id} rc={bare_rc} timed_out={timed_out} repro_ok={repro_res.get('ok')} elapsed={summary['elapsed_s']}s", flush=True)
+        return 0 if bare_rc == 0 else bare_rc
+
+    if args.canary_check:
+        # 1. Verify Linux prctl(PR_SET_NAME, b"v3-orch") + pkill -x python3 immunity LIVE on Azure Linux
+        sys.path.insert(0, str(REPO_ROOT))
+        from v3 import cli as v3_cli
+
+        prctl_ok = v3_cli._set_orchestrator_process_name("v3-orch")
+        comm_val = Path("/proc/self/comm").read_text(encoding="utf-8").strip() if Path("/proc/self/comm").is_file() else "non-linux"
+        # Safely verify `pkill -x python3` / `pgrep -x python3` will NEVER match our renamed PID (without killing Dask worker!)
+        pgrep_res = subprocess.run(["bash", "-lc", "pgrep -x python3 || true"], capture_output=True, text=True)
+        py3_pids = {ln.strip() for ln in (pgrep_res.stdout or "").splitlines() if ln.strip()}
+        pkill_immune = str(os.getpid()) not in py3_pids
+        ppid_comm = Path(f"/proc/{os.getppid()}/comm").read_text(encoding="utf-8").strip() if Path(f"/proc/{os.getppid()}/comm").is_file() else "unknown"
+
+        # 2. Run zero-dollar v3 pre-flight check
+        pf_cp = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "main.py"), "--v3", "--check",
+             "--builder-model", args.builder_model, "--critic-model", args.critic_model,
+             "--critic-fallback-model", args.critic_fallback_model],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+        # 3. 1-turn live Claude + Codex minimal auth pings (~$0.03 total)
+        claude_ping = subprocess.run(
+            ["claude", "-p", "Reply with exactly: CANARY_CLAUDE_OK", "--model", args.builder_model,
+             "--output-format", "json", "--permission-mode", "bypassPermissions", "--max-turns", "1"],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        from v3.adapters.codex_cli import run_codex
+
+        (app_dir / "canary_probe.txt").write_text("CANARY_FILE_TOKEN_42\n", encoding="utf-8")
+        codex_res = run_codex(
+            "Run `cat canary_probe.txt` via shell (read-only) and reply with exactly: CANARY_CODEX_OK:<file_token>",
+            model=args.critic_fallback_model,
+            fallback_model=args.critic_fallback_model,
+            cwd=app_dir,
+            codex_home=state_dir / "canary_codex_home",
+            log_path=log_dir / "canary_codex.log",
+            read_only=True,
+            timeout_s=120,
+            idle_timeout_s=90,
+            extra_env=env,
+        )
+        codex_rc = int(codex_res.get("rc") or 0)
+        codex_text = str(codex_res.get("final_text") or "")
+        codex_cmds = int(codex_res.get("commands_executed") or 0)
+        codex_failed_cmds = int(codex_res.get("commands_failed") or 0)
+
+        canary_ok = (
+            prctl_ok
+            and comm_val == "v3-orch"
+            and pkill_immune
+            and pf_cp.returncode == 0
+            and claude_ping.returncode == 0
+            and "CANARY_CLAUDE_OK" in claude_ping.stdout
+            and codex_rc == 0
+            and "CANARY_FILE_TOKEN_42" in codex_text
+            and codex_cmds >= 1
+            and codex_failed_cmds == 0
+        )
+        canary_report = {
+            "canary_ok": canary_ok,
+            "prctl_ok": prctl_ok,
+            "proc_self_comm": comm_val,
+            "pkill_immune": pkill_immune,
+            "parent_comm": ppid_comm,
+            "preflight_rc": pf_cp.returncode,
+            "preflight_out": pf_cp.stdout[-800:],
+            "claude_rc": claude_ping.returncode,
+            "claude_out": claude_ping.stdout[-400:],
+            "claude_err": claude_ping.stderr[-300:],
+            "codex_rc": codex_rc,
+            "codex_out": codex_text[-400:],
+            "cli_info": cli_info,
+            "elapsed_s": round(time.monotonic() - t0, 1),
+        }
+        (app_dir / "output" / "canary_report.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        (log_dir / "v3_run_meta.json").write_text(
+            json.dumps({"status": "canary_ok" if canary_ok else "canary_failed", "verify_ok": canary_ok, "canary": canary_report}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (log_dir / "decision_trace.jsonl").write_text(
+            json.dumps({"gate": "coiled_canary", "decision": "pass" if canary_ok else "fail", "proc_self_comm": comm_val}) + "\n",
+            encoding="utf-8",
+        )
+        (job_out / "v3_run.log").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        (job_out / "vm_run_summary.json").write_text(json.dumps(canary_report, indent=2) + "\n", encoding="utf-8")
+        print(f"[dmb-vm] CANARY RESULT: ok={canary_ok} comm={comm_val} preflight={pf_cp.returncode} claude={claude_ping.returncode} codex={codex_rc} elapsed={canary_report['elapsed_s']}s", flush=True)
+        return 0 if canary_ok else 1
+
+    if args.micro_smoke:
+        sys.path.insert(0, str(REPO_ROOT))
+        from v3 import cli as v3_cli
+
+        v3_cli._set_orchestrator_process_name("v3-orch")
+        # Clear any pre-created empty subdirs / stale smoke outputs so smoke_v3.py starts in a spotless work-dir
+        summary_p = job_out / "smoke_summary.json"
+        if summary_p.exists():
+            summary_p.unlink(missing_ok=True)
+        for stale_sub in ("state", "app", "v3_logs"):
+            _rmtree_safe(job_out / stale_sub)
+        smoke_cmd = [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "smoke_v3.py"),
+            "--mode",
+            "live-micro",
+            "--work-dir",
+            str(job_out),
+            "--keep-workdir",
+            "--deadline",
+            str(min(args.run_deadline, 3600)),
+            "--builder-model",
+            args.builder_model,
+            "--critic-model",
+            args.critic_model,
+            "--critic-fallback-model",
+            args.critic_fallback_model,
+        ]
+        run_log_path = job_out / "v3_run.log"
+        print(f"[dmb-vm] Launching live-micro E2E smoke omp={omp} cpus={os.cpu_count()} deadline={min(args.run_deadline, 3600)}s", flush=True)
+        with run_log_path.open("w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(smoke_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log_fh.write(line)
+                log_fh.flush()
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            rc = proc.wait()
+        _prune_ephemeral_caches(app_dir)
+        print(f"[dmb-vm] live-micro smoke done rc={rc} elapsed={round(time.monotonic() - t0, 1)}s summary_exists={summary_p.is_file()}", flush=True)
+        return 0 if (rc == 0 and summary_p.is_file()) else (rc or 1)
+
+    cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
+    run_log_path = job_out / "v3_run.log"
+    print(f"[dmb-vm] Launching task={args.task_id} omp={omp} cpus={os.cpu_count()} mode={args.mode}", flush=True)
+    with run_log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log_fh.write(line)
+            log_fh.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        rc = proc.wait()
+
+    _prune_ephemeral_caches(app_dir)
+
+    meta_path = log_dir / "v3_run_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    v_metrics = meta.get("verify_metrics") if isinstance(meta.get("verify_metrics"), dict) else {}
+
+    summary = {
+        "task_id": args.task_id,
+        "agent": "v3",
+        "v3_rc": rc,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+        "status": meta.get("status"),
+        "verify_ok": meta.get("verify_ok"),
+        "repro_seconds": v_metrics.get("repro_seconds"),
+        "total_cost_usd": meta.get("total_cost_usd"),
+        "holdout_looks": meta.get("holdout_looks"),
+        "meta_present": meta_path.is_file(),
+        "cli_info": cli_info,
+    }
+    (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"[dmb-vm] Finished task={args.task_id} rc={rc} status={summary['status']} elapsed={summary['elapsed_s']}s", flush=True)
+    # Exit 0 whenever the pipeline produced a valid run record (including clean blocked_calibration abstentions)
+    # so cloud/vm_job.py --shutdown-when-stored uploads verified outputs and shuts down the VM cleanly.
+    return 0 if (rc == 0 and meta_path.is_file()) else (rc or 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

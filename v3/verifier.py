@@ -103,6 +103,7 @@ def verify_workspace(
     sealed_preholdout: bool = False,
     forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
+    is_deep: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic v3 verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -113,7 +114,9 @@ def verify_workspace(
     check_data_and_contract(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
-        check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal")
+        check_calibration_and_holdout(
+            root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal", is_deep=is_deep,
+        )
         check_pivotal_targets(root, hard, warn, metrics, stage="cal", locked_contract_path=locked_contract_path)
         out_p = root / "v3_verify_cal_report.json"
     else:
@@ -130,7 +133,9 @@ def verify_workspace(
                 extra_pythonpath=extra_pythonpath,
                 forbidden_roots=forbidden_roots,
             )
-        check_calibration_and_holdout(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full")
+        check_calibration_and_holdout(
+            root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full", is_deep=is_deep,
+        )
         check_pivotal_targets(root, hard, warn, metrics, stage="full", locked_contract_path=locked_contract_path)
         check_claim_provenance(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         check_cross_file_parity(root, hard, warn, metrics)

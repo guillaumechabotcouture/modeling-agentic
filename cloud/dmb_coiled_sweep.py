@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""Parallel Coiled VM sweep launcher, collector, and Harbor-compatible DMB grader for v3.7 / v4.
+
+Decouples DMB development and benchmarking from laptop Docker limits by running N studies
+simultaneously on dedicated 8-16 vCPU (32-64 GiB RAM) Azure Coiled VMs via `cloud/vm_job.py`.
+
+Strict invariants:
+  1. ZERO benchmark leakage onto Coiled VMs: each job's staged directory contains ONLY the clean
+     modeling-agentic tree plus `.dmb_payload/instruction.md` (explicitly verified free of `tests/`,
+     `problem_anatomy.yaml`, `dossier.yaml`, `living_rubric.yaml`, and `_truth/`).
+  2. Auto-shutdown & budget safety: every VM runs through `cloud/vm_job.py run` with `--store`,
+     `--shutdown-when-stored`, `--cap-usd`, `--budget-scope`, and `--max-hours`.
+  3. 100% Harbor-compatible trial collection: `collect` assembles `<dmb_jobs>/<sweep>/<task>__<id>/`
+     containing `agent/v3_logs/`, `verifier/submission_snapshot/app/`, `verifier/dmb_report.json`,
+     and `verifier/reward.json` (via `dmb grade-e2e`), immediately usable by `dmb judge-trial`
+     and `dmb compare-trials`.
+
+Usage:
+    python3 cloud/dmb_coiled_sweep.py launch --sweep v37-coiled-b1 --tasks tier3-pertussis-sweden-dynamics-2026,tier3-hpv-colombia-nonavalent-2026 --dry-run
+    python3 cloud/dmb_coiled_sweep.py status --sweep v37-coiled-b1
+    python3 cloud/dmb_coiled_sweep.py collect --sweep v37-coiled-b1
+    python3 cloud/dmb_coiled_sweep.py down --sweep v37-coiled-b1
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VM_JOB_PY = REPO_ROOT / "cloud" / "vm_job.py"
+
+DEFAULT_DMB_ROOT = Path(os.environ.get("DMB_ROOT", str(Path.home() / "disease-model-benchmark")))
+DEFAULT_OUT_ROOT = Path(os.environ.get("MA_COILED_SWEEP_OUT", str(Path.home() / "modeling-agentic-keep" / "coiled_dmb")))
+DEFAULT_ENV_FILE = Path(os.environ.get("MA_ENV_FILE", str(Path.home() / "modeling-agentic" / ".env")))
+
+DEFAULT_TASK_SETS = (
+    "tasks_e2e_v2_postcutoff_2026",
+    "tasks_e2e_v2_oos",
+    "tasks_e2e_v2",
+)
+
+FORBIDDEN_PAYLOAD_NAMES = frozenset({
+    "problem_anatomy.yaml",
+    "dossier.yaml",
+    "living_rubric.yaml",
+    "adjudication_log.yaml",
+    "rubric.yaml",
+})
+FORBIDDEN_PAYLOAD_DIRS = frozenset({"tests", "_truth"})
+
+STAGE_SKIP_DIRS = frozenset({
+    ".git",
+    ".venv",
+    ".pytest_cache",
+    ".claude",
+    "__pycache__",
+    "prototype_runs",
+    "evals",
+    "changes",
+    "data",
+    "docs",
+    "spike",
+    "experiments",
+    "cowork-plugin",
+})
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _slug(s: str, max_len: int = 24) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+    return (cleaned or "task")[:max_len].strip("-")
+
+
+def locate_task_dir(task_id: str, dmb_root: Path = DEFAULT_DMB_ROOT, tasks_dir: Path | None = None) -> tuple[Path, Path]:
+    """Return `(task_dir, dataset_dir)` for `task_id`, validating `instruction.md` exists."""
+    search_dirs = [tasks_dir] if tasks_dir is not None else [dmb_root / name for name in DEFAULT_TASK_SETS]
+    for ds in search_dirs:
+        cand = ds / task_id
+        if cand.is_dir() and (cand / "instruction.md").is_file():
+            return cand, ds
+    raise FileNotFoundError(
+        f"Task {task_id!r} with instruction.md not found under {[str(d) for d in search_dirs]}"
+    )
+
+
+def assert_payload_blinded(stage_dir: Path) -> None:
+    """Fail closed if any forbidden DMB grading/truth file or directory exists inside the VM payload."""
+    dmb_payload = stage_dir / ".dmb_payload"
+    for p in dmb_payload.rglob("*"):
+        if p.name in FORBIDDEN_PAYLOAD_NAMES:
+            raise RuntimeError(f"BLINDING VIOLATION: forbidden file {p} inside staged VM payload")
+        if p.is_dir() and p.name in FORBIDDEN_PAYLOAD_DIRS:
+            raise RuntimeError(f"BLINDING VIOLATION: forbidden dir {p} inside staged VM payload")
+    # Also ensure no DMB tests/truth accidentally copied anywhere under stage_dir/.dmb_payload
+    instr = dmb_payload / "instruction.md"
+    if not instr.is_file() or instr.stat().st_size < 20:
+        raise RuntimeError(f"Missing or empty blinded instruction file: {instr}")
+
+
+def stage_blinded_payload(
+    *,
+    repo_tree: Path,
+    instruction_path: Path,
+    dest_dir: Path,
+    agent_mode: str = "v3",
+) -> Path:
+    """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
+
+    When `agent_mode == 'bare'`, stages ONLY `cloud/dmb_vm_entrypoint.py`, `scripts/results_store.py`,
+    and `.dmb_payload/instruction.md` (zero exoskeleton code ever enters a Bare VM).
+    When `agent_mode == 'v3'`, ships `repo_tree` and overlays runner `dmb_vm_entrypoint.py` + `results_store.py`
+    so any branch/worktree (e.g. `v36-dev` or `v4`) runs cleanly on Coiled.
+    """
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if agent_mode == "bare":
+        (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
+        # Ship results_store.py's runtime dependencies (required for Azure read-back download verification!)
+        for lib_fn in ("__init__.py", "safe_io.py"):
+            src_lf = REPO_ROOT / "scripts" / "lib" / lib_fn
+            if src_lf.is_file():
+                shutil.copy2(src_lf, dest_dir / "scripts" / "lib" / lib_fn)
+    else:
+        # Copy strictly tracked/clean repo subdirs (never .git, .venv, .claude, evals, or local secrets)
+        for item in sorted(repo_tree.iterdir()):
+            if item.name in STAGE_SKIP_DIRS or item.name.startswith(".env"):
+                continue
+            if item.is_symlink():
+                continue
+            dst = dest_dir / item.name
+            if item.is_dir():
+                shutil.copytree(
+                    item,
+                    dst,
+                    symlinks=False,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", ".env*"),
+                )
+            elif item.is_file():
+                shutil.copy2(item, dst)
+        # Ensure latest VM entrypoint & URL-safe results_store (+ safe_io) from this runner are always present
+        (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
+        shutil.copy2(REPO_ROOT / "scripts" / "results_store.py", dest_dir / "scripts" / "results_store.py")
+        for lib_fn in ("__init__.py", "safe_io.py"):
+            src_lf = REPO_ROOT / "scripts" / "lib" / lib_fn
+            if src_lf.is_file():
+                shutil.copy2(src_lf, dest_dir / "scripts" / "lib" / lib_fn)
+
+    payload_dir = dest_dir / ".dmb_payload"
+    payload_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(instruction_path, payload_dir / "instruction.md")
+    assert_payload_blinded(dest_dir)
+    return dest_dir
+
+
+def load_dotenv_to_env(env_file: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Load missing API keys from `.env` into a child process env dict without echoing values."""
+    env = dict(os.environ if base_env is None else base_env)
+    if not env_file.is_file():
+        return env
+    for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("export "):
+            ln = ln[len("export "):].strip()
+        if "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and v:
+            env.setdefault(k, v)
+    return env
+
+
+def resolve_coiled_python(explicit: str | None = None) -> str:
+    """Locate a Python interpreter with `coiled` installed (defaulting to current Python if available)."""
+    if explicit:
+        return explicit
+    env_py = os.environ.get("MA_COILED_PYTHON")
+    if env_py and Path(env_py).is_file():
+        return env_py
+    try:
+        import coiled  # noqa: F401
+        return sys.executable
+    except ImportError:
+        pass
+    for cand in (
+        Path.home() / ".venvs" / "ma-coiled" / "bin" / "python3",
+        Path.home() / "coiled-install-test" / ".venv" / "bin" / "python",
+        REPO_ROOT / ".venv" / "bin" / "python",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
+def build_vm_job_command(
+    *,
+    cluster_prefix: str,
+    job_id: str,
+    task_id: str,
+    staged_dir: Path,
+    vm_job_out: Path,
+    store_prefix: str,
+    cpu: int,
+    memory: str,
+    pin_vm_type: str | None,
+    cap_usd: float,
+    budget_scope: str,
+    max_hours: float,
+    mode: str,
+    builder_model: str,
+    critic_model: str,
+    critic_fallback_model: str,
+    run_deadline_s: int,
+    secret_env_names: list[str],
+    every_s: int = 90,
+    keep_on_failure: bool = False,
+    store_account: str | None = "modelingagentic",
+    coiled_python: str | None = None,
+    canary_check: bool = False,
+    micro_smoke: bool = False,
+    agent_mode: str = "v3",
+) -> list[str]:
+    """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
+    cmd = [
+        resolve_coiled_python(coiled_python),
+        str(VM_JOB_PY),
+        "run",
+        cluster_prefix,
+        job_id,
+        "--dir",
+        str(staged_dir),
+        "--out",
+        str(vm_job_out),
+        "--cpu",
+        str(cpu),
+        "--memory",
+        memory,
+        "--cap-usd",
+        str(cap_usd),
+        "--budget-scope",
+        budget_scope,
+        "--max-hours",
+        str(max_hours),
+        "--store",
+        store_prefix,
+        "--shutdown-when-stored",
+        "--every",
+        str(every_s),
+        "--anthropic-key",
+    ]
+    if pin_vm_type:
+        cmd.extend(["--pin-vm-type", pin_vm_type])
+    if store_account:
+        cmd.extend(["--store-account", store_account])
+    if keep_on_failure:
+        cmd.append("--keep-on-failure")
+    for sname in secret_env_names:
+        cmd.extend(["--secret-env", sname])
+
+    cmd.extend([
+        "--",
+        "python3",
+        "cloud/dmb_vm_entrypoint.py",
+        "--agent",
+        agent_mode,
+        "--instruction-file",
+        ".dmb_payload/instruction.md",
+        "--task-id",
+        task_id,
+        "--mode",
+        mode,
+        "--builder-model",
+        builder_model,
+        "--critic-model",
+        critic_model,
+        "--critic-fallback-model",
+        critic_fallback_model,
+        "--run-deadline",
+        str(run_deadline_s),
+        "--launcher",
+        f"coiled_dmb:{job_id}",
+    ])
+    if canary_check:
+        cmd.append("--canary-check")
+    if micro_smoke:
+        cmd.append("--micro-smoke")
+    return cmd
+
+
+def _rmtree_safe(path: Path) -> None:
+    if not path.exists():
+        return
+    def _on_err(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_err)
+
+
+def assemble_harbor_trial_dir(
+    *,
+    vm_out_dir: Path,
+    task_id: str,
+    sweep_name: str,
+    jobs_root: Path,
+    trial_suffix: str | None = None,
+    builder_model: str = "claude-fable-5-2",
+    agent_mode: str = "v3",
+) -> Path:
+    """Assemble a 100% Harbor-compatible trial directory from a synced `vm_job` output folder.
+
+    Layout matches `dmb grade-e2e`, `dmb judge-trial`, `dmb compare-trials`, and `v4_trace_replay.py`:
+      <jobs_root>/<sweep_name>/<task_id[:32]>__<suffix>/
+        config.json
+        agent/v3_logs/... (or agent/bare_logs/...)
+        agent/v3_run.log
+        verifier/submission_snapshot/app/...
+    """
+    suffix = trial_suffix or secrets.token_hex(4)
+    trial_name = f"{task_id[:32]}__{suffix}"
+    trial_dir = jobs_root / sweep_name / trial_name
+    agent_dir = trial_dir / "agent"
+    snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
+
+    if trial_dir.exists():
+        _rmtree_safe(trial_dir)
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    snap_app.parent.mkdir(parents=True, exist_ok=True)
+
+    src_app = vm_out_dir / "app"
+    if not src_app.is_dir():
+        raise FileNotFoundError(f"Missing synced app/ directory under {vm_out_dir}")
+    shutil.copytree(src_app, snap_app, symlinks=False)
+
+    for log_sub in ("v3_logs", "bare_logs"):
+        src_logs = vm_out_dir / log_sub
+        if src_logs.is_dir():
+            shutil.copytree(src_logs, agent_dir / log_sub, symlinks=False)
+    for fname in ("v3_run.log", "vm_run_summary.json"):
+        fp = vm_out_dir / fname
+        if fp.is_file():
+            shutil.copy2(fp, agent_dir / fname)
+
+    is_bare = agent_mode == "bare" or ((vm_out_dir / "bare_logs").is_dir() and not (vm_out_dir / "v3_logs").is_dir())
+    cfg = {
+        "task_id": task_id,
+        "sweep_name": sweep_name,
+        "launcher": "coiled_dmb_bare" if is_bare else "coiled_dmb",
+        "agent": {
+            "name": "claude-code" if is_bare else "modeling-agentic-v3",
+            "model_name": f"anthropic/bare-{builder_model}" if is_bare else f"anthropic/{builder_model}",
+        },
+        "collected_at": _utc_now(),
+    }
+    (trial_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return trial_dir
+
+
+def grade_assembled_trial(
+    *,
+    trial_dir: Path,
+    task_id: str,
+    dataset_dir: Path,
+    dmb_bin: Path,
+    skip_reproduce: bool = False,
+    repo_tree: Path | None = None,
+) -> dict[str, Any]:
+    """Run `dmb grade-e2e` on an assembled trial dir and emit `verifier/dmb_report.json` + `verifier/reward.json`."""
+    snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
+    ver_dir = trial_dir / "verifier"
+    report_path = ver_dir / "dmb_report.json"
+    cmd = [
+        str(dmb_bin),
+        "grade-e2e",
+        task_id,
+        str(snap_app / "output"),
+        "--workspace-dir",
+        str(snap_app),
+        "--tasks-dir",
+        str(dataset_dir),
+        "--out",
+        str(report_path),
+    ]
+    if skip_reproduce:
+        cmd.append("--skip-reproduce")
+    grade_env = dict(os.environ)
+    grade_env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    grade_env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    grade_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    grade_env.setdefault("DMB_REPRODUCE_TIMEOUT_SEC", "900")
+    if repo_tree and repo_tree.is_dir():
+        prev_pp = grade_env.get("PYTHONPATH", "")
+        grade_env["PYTHONPATH"] = str(repo_tree) + (os.pathsep + prev_pp if prev_pp else "")
+    cp = subprocess.run(cmd, capture_output=True, text=True, env=grade_env, timeout=1200)
+    (ver_dir / "grade_e2e.log").write_text(cp.stdout + "\n--- STDERR ---\n" + cp.stderr, encoding="utf-8")
+    if cp.returncode != 0 or not report_path.is_file():
+        raise RuntimeError(f"dmb grade-e2e failed (rc={cp.returncode}): {(cp.stderr or cp.stdout)[-600:]}")
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    reward = {
+        "contaminated": int(bool(rep.get("contaminated"))),
+        "needs_adjudication": int(bool(rep.get("needs_adjudication"))),
+        "quality": rep.get("quality", 0.0),
+        "quality_gated": rep.get("quality_gated", 0.0),
+        "quality_living": rep.get("quality_living", 0.0),
+        "reward": rep.get("quality_living", rep.get("quality_gated", 0.0)),
+        "tier_rank": rep.get("tier_rank", 0),
+    }
+    (ver_dir / "reward.json").write_text(json.dumps(reward, indent=2) + "\n", encoding="utf-8")
+    return rep
+
+
+def _manifest_path(out_root: Path, sweep: str) -> Path:
+    return out_root / sweep / "sweep_manifest.json"
+
+
+def _write_manifest(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data["updated_at"] = _utc_now()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    sweep = _slug(args.sweep, max_len=28)
+    dmb_root = Path(args.dmb_root).expanduser().resolve()
+    out_root = Path(args.out_root).expanduser().resolve()
+    repo_tree = Path(args.tree).expanduser().resolve()
+    env_file = Path(args.env_file).expanduser().resolve()
+    tasks_dir_override = Path(args.tasks_dir).expanduser().resolve() if args.tasks_dir else None
+
+    task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    if not task_ids:
+        raise SystemExit("No task IDs provided via --tasks")
+
+    child_env = load_dotenv_to_env(env_file)
+    agent_mode = getattr(args, "agent", "v3")
+    if agent_mode == "bare" and (args.canary_check or args.micro_smoke):
+        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
+    secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
+    for opt_k in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+        if child_env.get(opt_k):
+            secret_names.append(opt_k)
+
+    # Prefix cluster names so cloud/budget.py maps them directly to the chosen scope
+    scope_prefix_map = {"ev": "ev", "wmt": "wmt", "f6": "f6", "sv": "sv"}
+    scope_pfx = scope_prefix_map.get(args.budget_scope, args.budget_scope)
+
+    sweep_dir = out_root / sweep
+    sweep_dir.mkdir(parents=True, exist_ok=True)
+    mpath = _manifest_path(out_root, sweep)
+
+    jobs_meta: dict[str, Any] = {}
+    launch_plan: list[tuple[str, list[str], Path, Path]] = []
+
+    for tid in task_ids:
+        tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
+        short = _slug(tid.removeprefix("tier3-"), max_len=16)
+        jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
+        job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
+        cluster_prefix = f"{scope_pfx}-{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
+        staged = stage_blinded_payload(
+            repo_tree=repo_tree,
+            instruction_path=tdir / "instruction.md",
+            dest_dir=sweep_dir / "staged" / job_id,
+            agent_mode=agent_mode,
+        )
+        vm_out_root = sweep_dir / "vm_jobs"
+        store_prefix = f"outputs/dmb/{sweep}/{job_id}"
+        cmd = build_vm_job_command(
+            cluster_prefix=cluster_prefix,
+            job_id=job_id,
+            task_id=tid,
+            staged_dir=staged,
+            vm_job_out=vm_out_root,
+            store_prefix=store_prefix,
+            cpu=args.cpu,
+            memory=args.memory,
+            pin_vm_type=args.pin_vm_type,
+            cap_usd=args.cap_usd_per_vm,
+            budget_scope=args.budget_scope,
+            max_hours=args.max_hours,
+            mode=args.mode,
+            builder_model=args.builder_model,
+            critic_model=args.critic_model,
+            critic_fallback_model=args.critic_fallback_model,
+            run_deadline_s=args.run_deadline,
+            secret_env_names=secret_names,
+            every_s=args.poll_every,
+            keep_on_failure=args.keep_on_failure,
+            store_account=args.store_account,
+            coiled_python=args.coiled_python,
+            canary_check=args.canary_check,
+            micro_smoke=args.micro_smoke,
+            agent_mode=agent_mode,
+        )
+        log_p = sweep_dir / "logs" / f"{job_id}.log"
+        log_p.parent.mkdir(parents=True, exist_ok=True)
+        jobs_meta[job_id] = {
+            "task_id": tid,
+            "dataset_dir": str(ds_dir),
+            "cluster_prefix": cluster_prefix,
+            "job_id": job_id,
+            "vm_job_out_root": str(vm_out_root),
+            "vm_local_dir": str(vm_out_root / cluster_prefix / job_id),
+            "store_prefix": store_prefix,
+            "log_path": str(log_p),
+            "status": "dry_run" if args.dry_run else "launching",
+            "returncode": None,
+            "trial_dir": None,
+        }
+        launch_plan.append((job_id, cmd, log_p, repo_tree))
+
+    manifest = {
+        "sweep": sweep,
+        "agent": agent_mode,
+        "created_at": _utc_now(),
+        "repo_tree": str(repo_tree),
+        "dmb_root": str(dmb_root),
+        "vm_spec": {"cpu": args.cpu, "memory": args.memory, "pin_vm_type": args.pin_vm_type},
+        "budget_scope": args.budget_scope,
+        "cap_usd_per_vm": args.cap_usd_per_vm,
+        "max_hours": args.max_hours,
+        "builder_model": args.builder_model,
+        "critic_model": args.critic_model,
+        "jobs": jobs_meta,
+    }
+    _write_manifest(mpath, manifest)
+
+    if args.dry_run:
+        print(f"[DRY-RUN] Staged & verified blinded payloads for {len(launch_plan)} study(s) under {sweep_dir}:")
+        for job_id, cmd, _, _ in launch_plan:
+            print(f"  - {job_id} ({jobs_meta[job_id]['task_id']}): {' '.join(cmd[:14])} ...")
+        print(f"[DRY-RUN] Manifest written to {mpath}. Zero cloud calls made.")
+        return 0
+
+    def _run_one(item: tuple[str, list[str], Path, Path]) -> tuple[str, int, float]:
+        jid, cmd, lp, run_cwd = item
+        t0 = time.monotonic()
+        with lp.open("w", encoding="utf-8") as fh:
+            cp = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, env=child_env, cwd=str(run_cwd))
+        return jid, cp.returncode, round(time.monotonic() - t0, 1)
+
+    print(f"[COILED-SWEEP] Launching {len(launch_plan)} dedicated Coiled VM(s) in parallel (sweep={sweep})...", flush=True)
+    rc_all = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(launch_plan)) as ex:
+        futs = [ex.submit(_run_one, item) for item in launch_plan]
+        for f in concurrent.futures.as_completed(futs):
+            jid, rc, dt = f.result()
+            manifest["jobs"][jid]["status"] = "completed" if rc == 0 else "failed"
+            manifest["jobs"][jid]["returncode"] = rc
+            manifest["jobs"][jid]["elapsed_s"] = dt
+            _write_manifest(mpath, manifest)
+            print(f"[COILED-SWEEP] {jid} ({manifest['jobs'][jid]['task_id']}): rc={rc} in {dt}s", flush=True)
+            if rc != 0:
+                rc_all = 1
+    return rc_all
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    mpath = _manifest_path(Path(args.out_root).expanduser().resolve(), _slug(args.sweep, max_len=28))
+    if not mpath.is_file():
+        raise SystemExit(f"Manifest not found: {mpath}")
+    doc = json.loads(mpath.read_text(encoding="utf-8"))
+    print(f"Sweep: {doc['sweep']} | Updated: {doc.get('updated_at')} | VM: {doc.get('vm_spec')}")
+    for jid, info in doc.get("jobs", {}).items():
+        vm_out = Path(info["vm_local_dir"]) / "out"
+        has_meta = (vm_out / "v3_logs" / "v3_run_meta.json").is_file()
+        print(
+            f"  {jid:24s} task={info['task_id']:38s} status={str(info['status']):10s} "
+            f"rc={info.get('returncode')} meta={has_meta} trial={info.get('trial_dir')}"
+        )
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    sweep = _slug(args.sweep, max_len=28)
+    out_root = Path(args.out_root).expanduser().resolve()
+    mpath = _manifest_path(out_root, sweep)
+    if not mpath.is_file():
+        raise SystemExit(f"Manifest not found: {mpath}")
+    doc = json.loads(mpath.read_text(encoding="utf-8"))
+    dmb_root = Path(args.dmb_root or doc.get("dmb_root") or DEFAULT_DMB_ROOT).expanduser().resolve()
+    jobs_root = dmb_root / "jobs"
+    dmb_bin = dmb_root / ".venv" / "bin" / "dmb"
+
+    failures = 0
+    agent_mode = str(doc.get("agent") or "v3")
+    jobs_dict = doc.get("jobs", {})
+    only_job = getattr(args, "job_id", None)
+    if only_job and only_job not in jobs_dict:
+        print(f"[COLLECT-FAIL] unknown --job-id {only_job!r}; available: {sorted(jobs_dict.keys())}")
+        return 1
+    for jid, info in jobs_dict.items():
+        if only_job and jid != only_job:
+            continue
+        vm_out = Path(info["vm_local_dir"]) / "out"
+        if not (vm_out / "app").is_dir():
+            print(f"[SKIP] {jid}: no synced app/ at {vm_out}")
+            if only_job:
+                failures += 1
+            continue
+        trial_dir = assemble_harbor_trial_dir(
+            vm_out_dir=vm_out,
+            task_id=info["task_id"],
+            sweep_name=f"coiled-{sweep}",
+            jobs_root=jobs_root,
+            trial_suffix=jid.split("-")[-1],
+            builder_model=doc.get("builder_model", "claude-fable-5-2"),
+            agent_mode=agent_mode,
+        )
+        info["trial_dir"] = str(trial_dir)
+        print(f"[COLLECT] {jid} -> {trial_dir}")
+        if not args.skip_grade:
+            # Grade against the exact staged code snapshot shipped to this job (and ZERO v3 path for bare trials!)
+            staged_tree = out_root / sweep / "staged" / jid
+            grade_tree = None if agent_mode == "bare" else (staged_tree if staged_tree.is_dir() else None)
+            try:
+                rep = grade_assembled_trial(
+                    trial_dir=trial_dir,
+                    task_id=info["task_id"],
+                    dataset_dir=Path(info["dataset_dir"]),
+                    dmb_bin=dmb_bin,
+                    skip_reproduce=args.skip_reproduce,
+                    repo_tree=grade_tree,
+                )
+                print(
+                    f"  [GRADE] {info['task_id']}: quality={rep.get('quality')} "
+                    f"gated={rep.get('quality_gated')} living={rep.get('quality_living')} "
+                    f"contam={rep.get('contaminated')}"
+                )
+            except Exception as exc:
+                failures += 1
+                print(f"  [GRADE-FAIL] {jid}: {exc}")
+    _write_manifest(mpath, doc)
+    return 1 if failures else 0
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    sweep = _slug(args.sweep, max_len=28)
+    mpath = _manifest_path(Path(args.out_root).expanduser().resolve(), sweep)
+    if not mpath.is_file():
+        raise SystemExit(f"Manifest not found: {mpath}")
+    doc = json.loads(mpath.read_text(encoding="utf-8"))
+    for jid, info in doc.get("jobs", {}).items():
+        cmd = [
+            resolve_coiled_python(getattr(args, "coiled_python", None)),
+            str(VM_JOB_PY),
+            "down",
+            info["cluster_prefix"],
+            jid,
+            "--out",
+            info["vm_job_out_root"],
+        ]
+        print(f"[DOWN] {' '.join(cmd)}")
+        subprocess.run(cmd, check=False)
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Parallel Coiled VM benchmark runner for modeling-agentic v3.7/v4")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_l = sub.add_parser("launch", help="Stage blinded payloads and launch N studies in parallel on Coiled VMs")
+    p_l.add_argument("--sweep", required=True, help="Short sweep tag (e.g. v37-coiled-b1)")
+    p_l.add_argument("--tasks", required=True, help="Comma-separated DMB task IDs")
+    p_l.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Run v3 exoskeleton or unconstrained bare Claude baseline")
+    p_l.add_argument("--tree", default=str(REPO_ROOT), help="Clean git tree to ship")
+    p_l.add_argument("--dmb-root", default=str(DEFAULT_DMB_ROOT))
+    p_l.add_argument("--tasks-dir", default=None, help="Optional single tasks_dir override")
+    p_l.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    p_l.add_argument("--env-file", default=str(DEFAULT_ENV_FILE))
+    p_l.add_argument("--cpu", type=int, default=16)
+    p_l.add_argument("--memory", default="64 GiB")
+    p_l.add_argument("--pin-vm-type", default="Standard_D16s_v5")
+    p_l.add_argument("--budget-scope", default="ev")
+    p_l.add_argument("--cap-usd-per-vm", type=float, default=25.0)
+    p_l.add_argument("--max-hours", type=float, default=10.5)
+    p_l.add_argument("--run-deadline", type=int, default=35400)
+    p_l.add_argument("--mode", choices=["standard", "deep"], default="deep")
+    p_l.add_argument("--builder-model", default="claude-fable-5-2")
+    p_l.add_argument("--critic-model", default="gpt-rosalind-astra")
+    p_l.add_argument("--critic-fallback-model", default="gpt-6.2-sol-healthcare")
+    p_l.add_argument("--poll-every", type=int, default=90)
+    p_l.add_argument("--store-account", default="modelingagentic")
+    p_l.add_argument("--keep-on-failure", action="store_true")
+    p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
+    p_l.add_argument("--micro-smoke", action="store_true", help="Run full 5-stage synthetic E2E micro-smoke on Coiled VM")
+    p_l.add_argument("--coiled-python", default=None, help="Python executable with `coiled` installed")
+    p_l.add_argument("--dry-run", action="store_true", help="Stage blinded payloads & print commands without calling Coiled")
+
+    p_s = sub.add_parser("status", help="Show status of a Coiled sweep")
+    p_s.add_argument("--sweep", required=True)
+    p_s.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+
+    p_c = sub.add_parser("collect", help="Assemble Harbor-compatible trial dirs and run dmb grade-e2e")
+    p_c.add_argument("--sweep", required=True)
+    p_c.add_argument("--job-id", default=None, help="Optional single job_id to collect without re-collecting others")
+    p_c.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    p_c.add_argument("--dmb-root", default=None)
+    p_c.add_argument("--skip-grade", action="store_true")
+    p_c.add_argument("--skip-reproduce", action="store_true")
+
+    p_d = sub.add_parser("down", help="Stop all recorded Coiled clusters in a sweep")
+    p_d.add_argument("--sweep", required=True)
+    p_d.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    p_d.add_argument("--coiled-python", default=None)
+
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    return {
+        "launch": cmd_launch,
+        "status": cmd_status,
+        "collect": cmd_collect,
+        "down": cmd_down,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
