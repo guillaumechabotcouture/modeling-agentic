@@ -129,6 +129,8 @@ def classify_hard_failure_code(msg: str) -> str:
         return "CONV_PARETO_K"
     if "step-halving" in ml or "numerical_integrity" in ml or "discretization" in ml:
         return "NUM_STEP_HALVING"
+    if "efficiency_frontier" in ml or "dominance contradiction" in ml:
+        return "CEA_DOMINANCE_CONTRADICTION"
     if "coupling" in ml:
         return "COUPLING_FAIL"
     if "saturation" in ml:

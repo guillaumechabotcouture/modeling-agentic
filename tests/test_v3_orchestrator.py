@@ -471,6 +471,7 @@ def test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fa
 
             with (
                 mock.patch.object(codex_cli, "_read_only_sandbox_supported", return_value=True),
+                mock.patch.object(codex_cli.shutil, "which", return_value="/usr/bin/codex-linux-sandbox"),
                 mock.patch.object(codex_cli, "_host_codex_auth_path", return_value=fake_home / ".codex" / "auth.json"),
                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-api-key-test"}, clear=False),
             ):

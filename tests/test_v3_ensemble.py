@@ -545,8 +545,10 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
             ], False
 
         orig_ro_sup = codex_cli._read_only_sandbox_supported
+        orig_which = codex_cli.shutil.which
         try:
             codex_cli._read_only_sandbox_supported = lambda: True
+            codex_cli.shutil.which = lambda name, *a, **kw: "/usr/bin/codex-linux-sandbox" if name == "codex-linux-sandbox" else orig_which(name, *a, **kw)
             r_cx = codex_cli.run_codex(
                 "audit", model="gpt-5.4", cwd=tmp, codex_home=tmp / "cx", log_path=tmp / "cx.log",
                 read_only=True, popen_fn=fake_codex_popen,
@@ -584,6 +586,7 @@ def test_v322_fixes_codex_timeout_splits_autocorr_and_lop() -> None:
             assert r_mut["read_only_mutations"] == ["model.py"], r_mut
         finally:
             codex_cli._read_only_sandbox_supported = orig_ro_sup
+            codex_cli.shutil.which = orig_which
 
         def fake_claude_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
             seen_env.update(env)

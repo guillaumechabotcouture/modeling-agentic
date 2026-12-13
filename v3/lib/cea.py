@@ -61,22 +61,34 @@ def efficiency_frontier(
                 best_cost = float(c[i])
                 best_name = str(names[i])
 
-    # Step 2: Lower convex hull in (effect, cost) space removes extendedly (weakly) dominated strategies
-    hull: list[int] = []
-    ext_dom: set[int] = set()
+    # Step 2: Lower convex hull in (effect, cost) space removes extendedly (weakly) dominated strategies,
+    # grouping exact (cost, effect) ties onto a single vertex so tied frontier arms never dominate each other.
+    groups: list[list[int]] = []
     for idx in survivors:
-        while len(hull) >= 2:
-            a, b = hull[-2], hull[-1]
+        if groups and abs(c[idx] - c[groups[-1][0]]) <= tol and abs(e[idx] - e[groups[-1][0]]) <= tol:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+
+    hull_groups: list[list[int]] = []
+    ext_dom: set[int] = set()
+    for grp in groups:
+        idx = grp[0]
+        while len(hull_groups) >= 2:
+            a, b = hull_groups[-2][0], hull_groups[-1][0]
             # Slope(a -> b) >= Slope(b -> idx) means b is extendedly dominated by convex combo of a and idx
             slope_ab = (c[b] - c[a]) / max(e[b] - e[a], tol)
             slope_bi = (c[idx] - c[b]) / max(e[idx] - e[b], tol)
             if slope_ab >= slope_bi - tol:
-                ext_dom.add(hull.pop())
+                ext_dom.update(hull_groups.pop())
             else:
                 break
-        hull.append(idx)
+        hull_groups.append(grp)
 
-    hull_pos = {idx: pos for pos, idx in enumerate(hull)}
+    hull_pos: dict[int, int] = {}
+    for pos, grp in enumerate(hull_groups):
+        for idx in grp:
+            hull_pos[idx] = pos
     rows: list[dict[str, Any]] = []
     for i in order:
         rec: dict[str, Any] = {
@@ -114,7 +126,7 @@ def efficiency_frontier(
                     "icer": None,
                 })
             else:
-                prev = hull[pos - 1]
+                prev = hull_groups[pos - 1][0]
                 dc = float(c[i] - c[prev])
                 de = float(e[i] - e[prev])
                 rec.update({

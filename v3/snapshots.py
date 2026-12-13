@@ -355,6 +355,18 @@ def _ignore_symlinks(src: str, names: list[str]) -> list[str]:
     return [n for n in names if os.path.islink(os.path.join(src, n))]
 
 
+def _rmtree_safe(path: Path) -> None:
+    """Remove `path`, restoring owner write bits only on PermissionError (handles read-only directories cleanly)."""
+    def _on_err(func: Any, p: str, _exc: Any) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_err)
+
+
 def score_workspace_state(
     app_dir: Path, vrep: dict[str, Any], *, n_high_critiques: int = 0,
 ) -> dict[str, Any]:
@@ -458,14 +470,14 @@ def save_workspace_snapshot(
             (staging / "checkpoint.json").write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
         old_snap = dst_snap.with_name(dst_snap.name + ".old")
         if old_snap.exists():
-            shutil.rmtree(old_snap, ignore_errors=True)
+            _rmtree_safe(old_snap)
         if dst_snap.exists():
             dst_snap.rename(old_snap)
         staging.rename(dst_snap)
         if old_snap.exists():
-            shutil.rmtree(old_snap, ignore_errors=True)
+            _rmtree_safe(old_snap)
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_safe(staging)
         raise
 
 
@@ -482,7 +494,7 @@ def restore_workspace_snapshot(
             if dst.is_symlink():
                 dst.unlink()
             elif dst.exists():
-                shutil.rmtree(dst, ignore_errors=True)
+                _rmtree_safe(dst)
             if src.is_dir():
                 shutil.copytree(
                     src,
