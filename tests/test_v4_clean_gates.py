@@ -433,6 +433,11 @@ def test_holdout_seal_bypass_fixes_and_false_second_look_elimination() -> None:
             **base_cal,
             "holdout": {
                 "n_draws": 1000,
+                "sample_size": 6,
+                "out_of_sample_wape": 0.15,
+                "out_of_sample_scores": {"cases": {"wape": 0.14}},
+                "frozen_posterior_used": True,
+                "posterior_note": "Evaluated using frozen Stage 2a posterior",
                 "by_hypothesis": {"H1": {"wape": 0.14}, "H2": {"wape": 0.17}},
                 "pooled_wape": 0.15,
                 "posterior_predictive_coverage": 0.92,

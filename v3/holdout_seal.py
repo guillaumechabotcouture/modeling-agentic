@@ -48,11 +48,11 @@ _STATE_BIN_SUFS = (".npz", ".npy", ".pkl", ".pickle", ".joblib", ".pt", ".pth", 
 _STATE_TOKENS = frozenset("posterior posteriors param params parameter parameters draws trace traces samples fit_state frozen theta smc mcmc amis laplace mle chains loglik log_lik refit stacking".split())
 _STATE_SUBSTRS = ("posterior", "mcmc", "draws", "chains", "trace", "stacking")
 _STATE_COMPOUND = ("fit_state", "calibration_state", "cal_state", "model_state", "frozen_")
-_BENIGN_HOLDOUT_COUNT_RE = re.compile(r"^(?:n|num)_(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draws|samples)$|^(?:draw|sample)_count$")
+_BENIGN_HOLDOUT_COUNT_RE = re.compile(r"^(?:n|num)_(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draws|samples|sample_points)$|^(?:draw|sample)_count$|^sample_size$")
 _BENIGN_HOLDOUT_PPC_RE = re.compile(
-    r"^(?:posterior_predictive|ppc)(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width)(?:_\d+)?)?$"
+    r"^(?:posterior_predictive|ppc)(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes)(?:_\d+)?)?$"
 )
-_BENIGN_HOLDOUT_REF_RE = re.compile(r"^(?:frozen_posterior|posterior_source|posterior_digest|posterior_file|posterior_path|posterior_sha256)$")
+_BENIGN_HOLDOUT_REF_RE = re.compile(r"^(?:frozen_posterior(?:_used|_unchanged|_verified)?|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label|frozen|unchanged))$")
 _MUTATION_PAYLOAD_TOKENS = frozenset(
     "fitted param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo "
     "trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients "
@@ -117,6 +117,8 @@ def _is_core_cal_key(key: str) -> bool:
 
 def _is_protected_param_key(key: str) -> bool:
     toks, norm = _key_tokens(key)
+    if norm == "likelihood_benchmark" or norm.endswith("_benchmark"):
+        return False
     return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_PROTECTED_TOKENS) or bool(_CAL_PROTECTED_PHRASE_RE.search(norm)))
 
 def _is_mutation_payload_key(key: str, val: Any) -> bool:
@@ -125,11 +127,13 @@ def _is_mutation_payload_key(key: str, val: Any) -> bool:
         return False
     if _BENIGN_HOLDOUT_COUNT_RE.match(norm) and isinstance(val, (int, float)) and not isinstance(val, bool):
         return False
-    if _BENIGN_HOLDOUT_PPC_RE.match(norm) or _BENIGN_HOLDOUT_REF_RE.match(norm):
+    if _BENIGN_HOLDOUT_PPC_RE.match(norm) or (_BENIGN_HOLDOUT_REF_RE.match(norm) and isinstance(val, (str, bool, type(None)))):
         return False
     if norm.startswith("map_") or bool(toks & _MUTATION_PAYLOAD_TOKENS) or bool(_MUTATION_PAYLOAD_PHRASE_RE.search(norm)):
         return True
-    return bool(toks & {"posterior", "posteriors", "draws", "draw", "samples", "sample"})
+    norm_no_oos = re.sub(r"(?:^|_)out_of_sample(?:$|_)", "_", norm).strip("_")
+    toks_no_oos = set(norm_no_oos.split("_")) if norm_no_oos else set()
+    return bool(toks_no_oos & {"posterior", "posteriors", "draws", "draw", "samples", "sample"})
 
 def _contains_mutation_payload(obj: Any) -> bool:
     if isinstance(obj, dict):
@@ -144,7 +148,7 @@ def is_post_unlock_metadata_key(key: str, *, depth: int = 0, parent_key: str = "
     if (depth == 0 and (kl in _CAL_TOP_EPHEMERAL or kl in _CAL_TOP_META)) or kl in _CAL_EPHEMERAL_KEYS or kl in _CAL_POST_META_KEYS:
         return True
     pl = str(parent_key).strip().lower()
-    if (pl and (pl == "stage2a_status" or pl.endswith(("_status", "_gate", "_audit"))) and kl in _STATUS_PARENT_META) or kl.endswith(("_notes", "_reason", "_reasons")):
+    if (pl and (pl == "stage2a_status" or pl.endswith(("_status", "_gate", "_audit"))) and kl in _STATUS_PARENT_META) or (pl.endswith("_benchmark") and kl in ("seconds", "omp_num_threads")) or kl.endswith(("_notes", "_reason", "_reasons")):
         return True
     _, norm = _key_tokens(kl)
     if any(t in kl for t in _CAL_EPHEMERAL_SUBSTRS) or _CAL_EPHEMERAL_RE.search(norm):
