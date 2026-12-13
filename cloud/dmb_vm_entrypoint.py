@@ -106,6 +106,8 @@ def ensure_python_deps() -> None:
         ("scipy", "scipy"),
         ("pandas", "pandas"),
         ("matplotlib", "matplotlib"),
+        ("pdfplumber", "pdfplumber"),
+        ("pypdf", "pypdf"),
     ]
     missing = []
     for mod, pkg in needed:
@@ -172,9 +174,32 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
     ]
     if args.max_budget_usd is not None:
         cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
+    if getattr(args, "acquire_cache_mode", "") == "off":
+        cmd.append("--no-acquire-cache")
     if args.export_docx:
         cmd.append("--export-docx")
     return cmd
+
+
+def configure_acquire_cache_env(args: argparse.Namespace, env: dict[str, str]) -> dict[str, str]:
+    """Propagate optional Stage-1 HTTP acquisition cache (L1/L2 Azure Blob) settings into VM env."""
+    if getattr(args, "agent", "v3") == "bare":
+        return env
+    mode = str(getattr(args, "acquire_cache_mode", "") or "").strip()
+    prefix = str(getattr(args, "acquire_cache_blob_prefix", "") or "").strip()
+    if mode:
+        env["MA_ACQUIRE_CACHE"] = mode
+    if prefix:
+        env["MA_ACQUIRE_BLOB_PREFIX"] = prefix
+        acct = (
+            env.get("MA_ACQUIRE_BLOB_ACCOUNT")
+            or env.get("MA_STORAGE_ACCOUNT")
+            or env.get("COILED_STORAGE_ACCOUNT")
+            or ""
+        ).strip()
+        if acct:
+            env["MA_ACQUIRE_BLOB_ACCOUNT"] = acct
+    return env
 
 
 def _prune_ephemeral_caches(app_dir: Path) -> None:
@@ -294,6 +319,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")
+    ap.add_argument(
+        "--acquire-cache-mode",
+        choices=["", "off", "readonly", "readwrite"],
+        default=os.environ.get("MA_ACQUIRE_CACHE", ""),
+        help="Optional Stage-1 HTTP acquisition cache mode (sets MA_ACQUIRE_CACHE)",
+    )
+    ap.add_argument(
+        "--acquire-cache-blob-prefix",
+        default=os.environ.get("MA_ACQUIRE_BLOB_PREFIX", ""),
+        help="Optional Azure Blob prefix for shared L2 acquisition cache (sets MA_ACQUIRE_BLOB_PREFIX)",
+    )
     ap.add_argument("--export-docx", action="store_true")
     ap.add_argument("--skip-cli-bootstrap", action="store_true", help="For unit tests / pre-baked images")
     ap.add_argument(
@@ -336,6 +372,18 @@ def main(argv: list[str] | None = None) -> int:
         "MKL_NUM_THREADS": str(omp),
         "NUMEXPR_NUM_THREADS": str(omp),
     })
+    if args.agent != "bare":
+        configure_acquire_cache_env(args, env)
+    else:
+        for k in (
+            "MA_ACQUIRE_CACHE",
+            "MA_ACQUIRE_CACHE_DIR",
+            "MA_ACQUIRE_BLOB_ACCOUNT",
+            "MA_ACQUIRE_BLOB_PREFIX",
+            "MA_ACQUIRE_CACHE_LOCKED",
+            "MA_ACQUIRE_FORBIDDEN_DIRS",
+        ):
+            env.pop(k, None)
 
     cli_info: dict[str, Any] = {"omp_threads": omp, "cpu_count": os.cpu_count()}
     if not args.skip_cli_bootstrap:

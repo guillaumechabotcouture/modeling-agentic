@@ -11,7 +11,10 @@ STAGE1_PROMPT = """Execute **Stage 1 (Claim-Driven Data Strategy, Primary Acquis
    - Break the commission into distinct `primary_claims` (stable snake_case IDs) and map every claim to concrete empirical pillars without placeholder assumptions: finest available subnational × temporal incidence/surveillance streams, official census/demographic denominators, subgroup/age-sex/risk anchors, randomized efficacy/waning trials (foundational + recent), local severity/hospitalization/CFR & unit costs, and metadata-only train/holdout splits (never peeking at holdout outcomes).
 2. **Primary Data Acquisition (`data_collected/`):**
    - Strictly obey EVERY blinding/exclusion rule (never query, fetch, save, cite, or mention excluded studies).
-   - Use `v3.lib.acquire` (`EvidenceStore("data_collected", exclude_title_regex=..., exclude_ids=...)`, `who_gho_search`/`who_gho_fetch`, `dhs_search_indicators`/`dhs_fetch`, `world_bank_fetch`, `hdx_search`, `zenodo_search`, `epmc_search(open_access_only=True)` + `epmc_fetch_fulltext_tables`, `fetch_html_tables`, `extract_pdf_text_and_tables`). Never save raw multi-hit literature search dumps inside `data_collected/`. Parallelize independent fetches (`ThreadPoolExecutor`).
+   - Use cache-backed `v3.lib.acquire` (`EvidenceStore("data_collected", exclude_title_regex=..., exclude_ids=...)`):
+     - **Direct & Portal APIs:** `fetch_url(..., wayback_fallback=True)`, `who_gho_search`/`who_gho_fetch`, paginated `dhs_search_indicators`/`dhs_fetch`, `world_bank_fetch`, `hdx_search`, `zenodo_search`, and `ingest_local_data` for staged local files.
+     - **Vetted Connectors (`v3.lib.acquire_sources`):** `eurostat_fetch`, `ecdc_atlas_fetch`, `cdc_atlasplus_fetch`, `un_wpp_fetch`, `who_wuenic_fetch`, `iarc_globocan_fetch` (catalog via `list_vetted_sources()`).
+     - **Scholarly & Extraction:** `scholarly_search`, `openalex_search`, `unpaywall_lookup`, `fetch_oa_fulltext`, `epmc_search(open_access_only=True)` + `epmc_fetch_fulltext_tables`, `fetch_html_tables`, `fetch_js_rendered`, and `extract_pdf_text_and_tables` (`pdfplumber` tables + scanned-page OCR detection). Never save raw multi-hit literature search dumps inside `data_collected/`. Parallelize independent fetches (`ThreadPoolExecutor`).
    - **CSV-First Holdout Hygiene:** Extract clean UTF-8 CSVs (explicit `year`/`period`/`date` column) for any temporal archive spanning train + holdout, list raw non-CSV archives in `holdout_seal.withhold_files`, and record every saved file in `data_collected/manifest.json` (`filename`, `source`, `source_url`, `url`, `sha256`, `description`).
 3. **Interactive Python Forensics (`data_collected/data_forensics.md`):**
    - Inspect downloaded tables strictly on schemas, denominators, and pre-holdout periods (`store.preview_csv(filename, cutoff_year=...)`).
@@ -54,7 +57,7 @@ STAGE125_TOPUP_PROMPT = """Stage-1.25 flagged pre-seal data, framing, or holdout
 {gate_json}
 ```
 Execute ONE focused top-up pass:
-1. Fetch ONLY the flagged empirical tables via `v3.lib.acquire` (`EvidenceStore`, honoring all blinding rules; zero raw search dumps in `data_collected/`).
+1. Fetch ONLY the flagged empirical tables via cache-backed `v3.lib.acquire` (`EvidenceStore`: `fetch_url(..., wayback_fallback=True)`, paginated `dhs_fetch`, `scholarly_search`/`openalex_search`/`unpaywall_lookup`/`fetch_oa_fulltext`, `extract_pdf_text_and_tables` with `pdfplumber` + scanned-page OCR detection, `fetch_js_rendered`, `ingest_local_data`) and `v3.lib.acquire_sources` (`eurostat_fetch`, `ecdc_atlas_fetch`, `cdc_atlasplus_fetch`, `un_wpp_fetch`, `who_wuenic_fetch`, `iarc_globocan_fetch`, `list_vetted_sources`), honoring all blinding rules with zero raw search dumps in `data_collected/`.
 2. Fix any dry-run `holdout_seal` errors (extract clean UTF-8 CSVs, list raw archives in `withhold_files`, restrict `exempt_files` to exogenous demographic CSVs).
 3. Repair `decision_contract.yaml` (`claim_evidence`, `pivotal_targets`), update `data_collected/manifest.json` SHA-256 hashes, append provenance to `data_collected/data_forensics.md`, and stop before Stage 2a.
 """

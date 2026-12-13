@@ -1,0 +1,588 @@
+"""Security and wiring unit tests for v3/lib/__init__.py, CLI, Orchestrator, Verifier, and Cloud launchers."""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "cloud") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "cloud"))
+
+import dmb_coiled_sweep as sweep  # noqa: E402
+import dmb_vm_entrypoint as vm_ep  # noqa: E402
+from v3 import cli as v3_cli  # noqa: E402
+from v3 import verifier  # noqa: E402
+from v3._verifier import common as verifier_common  # noqa: E402
+from v3._verifier import repro as verifier_repro  # noqa: E402
+from v3.lib.acquire_cache import DEFAULT_CACHE_DIR  # noqa: E402
+from v3.orchestrator import V3Config, V3Orchestrator  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 1. PEP 562 lazy v3/lib/__init__.py
+# ---------------------------------------------------------------------------
+
+
+def test_v3_lib_init_lazy_loading_and_exports() -> None:
+    probe = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from v3.lib.acquire_cache import AcquireCache, make_cache_key\n"
+        "for heavy in ('requests', 'numpy', 'scipy', 'pandas', 'matplotlib'):\n"
+        "    assert heavy not in sys.modules, f'eagerly imported {heavy}'\n"
+        "import v3.lib as vlib\n"
+        "for sym in vlib.__all__:\n"
+        "    assert hasattr(vlib, sym), f'missing {sym}'\n"
+        "print('LAZY_OK')\n"
+    )
+    cp = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    assert "LAZY_OK" in cp.stdout
+
+
+# ---------------------------------------------------------------------------
+# 2. v3/cli.py pre-resolve symlink, overlap, prepared-intake, and regex checks
+# ---------------------------------------------------------------------------
+
+
+def test_cli_validates_cache_dir_and_local_data_dir_fail_fast(tmp_path: Path) -> None:
+    instr = tmp_path / "instruction.md"
+    instr.write_text("# Commission\nAnalyze baseline vs intervention.\n", encoding="utf-8")
+    app_dir = tmp_path / "app"
+    log_dir = tmp_path / "logs"
+    state_dir = tmp_path / "state"
+    valid_cache = tmp_path / "shared_cache"
+    valid_local = tmp_path / "local_data"
+    valid_local.mkdir()
+
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_target)
+
+    # 1. Symlink --acquire-cache-dir rejected before .resolve()
+    with pytest.raises(SystemExit):
+        v3_cli.main(["--instruction-file", str(instr), "--app-dir", str(app_dir), "--acquire-cache-dir", str(sym_dir)])
+
+    # 2. --acquire-cache-dir equal to or inside app_dir / log_dir / state_dir rejected
+    for bad_cache in (app_dir, app_dir / "cache", log_dir, log_dir / "cache", state_dir, state_dir / "cache"):
+        with pytest.raises(SystemExit):
+            v3_cli.main([
+                "--instruction-file", str(instr),
+                "--app-dir", str(app_dir),
+                "--log-dir", str(log_dir),
+                "--state-dir", str(state_dir),
+                "--acquire-cache-dir", str(bad_cache),
+            ])
+
+    # 3. Symlink, missing, non-dir, prepared-intake combo, or overlapping --local-data-dir rejected
+    not_a_dir = tmp_path / "plain_file.csv"
+    not_a_dir.write_text("a,b\n1,2\n", encoding="utf-8")
+    (app_dir / "data_collected" / "nested").mkdir(parents=True)
+    (app_dir / "inside_app").mkdir(parents=True)
+
+    for bad_local_args in (
+        ["--local-data-dir", str(sym_dir)],
+        ["--local-data-dir", str(tmp_path / "does_not_exist")],
+        ["--local-data-dir", str(not_a_dir)],
+        ["--prepared-intake", "--state-dir", str(state_dir), "--local-data-dir", str(valid_local)],
+        ["--local-data-dir", str(app_dir)],
+        ["--local-data-dir", str(app_dir / "data_collected")],
+        ["--local-data-dir", str(app_dir / "data_collected" / "nested")],
+        ["--local-data-dir", str(app_dir / "inside_app")],
+        ["--local-data-dir", str(tmp_path)],  # parent of app_dir / data_collected
+    ):
+        with pytest.raises(SystemExit):
+            v3_cli.main(["--instruction-file", str(instr), "--app-dir", str(app_dir), *bad_local_args])
+
+    # 4. Invalid --local-data-exclude-regex fails fast
+    with pytest.raises(SystemExit):
+        v3_cli.main([
+            "--instruction-file", str(instr),
+            "--app-dir", str(app_dir),
+            "--local-data-dir", str(valid_local),
+            "--local-data-exclude-regex", "[unclosed",
+        ])
+
+    # 5. Valid flags pass cleanly and forward --local-data-exclude-regex
+    captured: list[V3Config] = []
+
+    class _DummyOrch:
+        def __init__(self, cfg: V3Config) -> None:
+            captured.append(cfg)
+
+        def run(self, instruction: str) -> dict[str, Any]:
+            return {
+                "status": "completed", "total_cost_usd": 0.0, "builder_cost_usd": 0.0,
+                "critic_cost_usd": 0.0, "total_seconds": 0.1, "verify_ok": True,
+                "stage5_pub_brief_ok": True, "stage5_pub_brief_bytes": 100,
+            }
+
+    with mock.patch.object(v3_cli, "V3Orchestrator", _DummyOrch):
+        rc = v3_cli.main([
+            "--instruction-file", str(instr),
+            "--app-dir", str(app_dir),
+            "--log-dir", str(log_dir),
+            "--state-dir", str(state_dir),
+            "--acquire-cache-dir", str(valid_cache),
+            "--local-data-dir", str(valid_local),
+            "--local-data-exclude-regex", r"restricted_cohort|secret_study",
+        ])
+    assert rc == 0
+    assert captured[-1].acquire_cache_dir == valid_cache.resolve()
+    assert captured[-1].local_data_dir == valid_local.resolve()
+    assert captured[-1].local_data_exclude_regex == r"restricted_cohort|secret_study"
+
+
+# ---------------------------------------------------------------------------
+# 3. v3/orchestrator.py cache scrubbing, critic locking, forbidden_roots, blinding
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrator_cache_scrubbing_outside_stage1_and_critics(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    log_dir = tmp_path / "logs"
+    state_dir = tmp_path / "state"
+    cache_dir = tmp_path / "cache"
+
+    # Reject symlink or inside-workspace acquire_cache_dir in V3Orchestrator
+    sym_cache = tmp_path / "sym_cache"
+    cache_dir.mkdir()
+    sym_cache.symlink_to(cache_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        V3Orchestrator(V3Config(app_dir=app_dir, log_dir=log_dir, state_dir=state_dir, acquire_cache_dir=sym_cache))
+    with pytest.raises(ValueError, match="protected"):
+        V3Orchestrator(V3Config(app_dir=app_dir, log_dir=log_dir, state_dir=state_dir, acquire_cache_dir=app_dir / "c"))
+
+    critic_envs: dict[str, dict[str, str]] = {}
+
+    def _critic(*, tag: str, prompt: str, images: list[str], timeout_s: Any, budget: float, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
+        critic_envs[tag] = dict(extra_env or {})
+        return {"rc": 0, "cost_usd": 0.01, "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []})}
+
+    orch = V3Orchestrator(
+        V3Config(
+            app_dir=app_dir,
+            log_dir=log_dir,
+            state_dir=state_dir,
+            acquire_cache_mode="readonly",
+            acquire_cache_dir=cache_dir,
+        ),
+        critic_runner=_critic,
+    )
+
+    # Unsealed Stage 1 / Stage 1.25 receives cache settings + forbidden dirs
+    for s1_tag in ("stage1_acquire_eda", "stage125_data_topup"):
+        env_s1 = orch._acquire_cache_stage_env(s1_tag)
+        assert env_s1["MA_ACQUIRE_CACHE"] == "readonly"
+        assert env_s1["MA_ACQUIRE_CACHE_DIR"] == str(cache_dir.resolve())
+        forb_parts = env_s1["MA_ACQUIRE_FORBIDDEN_DIRS"].split(os.pathsep)
+        assert str(app_dir.resolve()) in forb_parts
+        assert str(log_dir.resolve()) in forb_parts
+        assert str(state_dir.resolve()) in forb_parts
+
+    # Non-Stage-1 stages MUST scrub cache env (never return {}!)
+    for non_s1_tag in ("stage15_physics_memo", "stage2a_model_calibrate", "stage2b_policy_report", "stage3_verify_repair_1", "stage5_publish_imrad"):
+        env_other = orch._acquire_cache_stage_env(non_s1_tag)
+        assert env_other == {
+            "MA_ACQUIRE_CACHE": "off",
+            "MA_ACQUIRE_CACHE_LOCKED": "1",
+            "MA_ACQUIRE_CACHE_DIR": "",
+            "MA_ACQUIRE_BLOB_ACCOUNT": "",
+            "MA_ACQUIRE_BLOB_PREFIX": "",
+        }
+
+    # Sealed state ALWAYS sets V3_SEAL_ACTIVE=1 and locks even stage1_
+    orch._seal_active = True
+    env_sealed = orch._acquire_cache_stage_env("stage1_acquire_eda")
+    assert env_sealed == {
+        "MA_ACQUIRE_CACHE": "off",
+        "MA_ACQUIRE_CACHE_LOCKED": "1",
+        "V3_SEAL_ACTIVE": "1",
+        "MA_ACQUIRE_CACHE_DIR": "",
+        "MA_ACQUIRE_BLOB_ACCOUNT": "",
+        "MA_ACQUIRE_BLOB_PREFIX": "",
+    }
+
+    # Critics ALWAYS receive locked cache env (both unsealed AND sealed)
+    orch._seal_active = False
+    orch._call_critic("stage125_data_sufficiency_critic", "audit", budget=1.0)
+    assert critic_envs["stage125_data_sufficiency_critic"] == {
+        "MA_ACQUIRE_CACHE": "off",
+        "MA_ACQUIRE_CACHE_LOCKED": "1",
+        "MA_ACQUIRE_CACHE_DIR": "",
+        "MA_ACQUIRE_BLOB_ACCOUNT": "",
+        "MA_ACQUIRE_BLOB_PREFIX": "",
+    }
+    orch._seal_active = True
+    orch._call_critic("stage2a_visual_cal_critic", "audit", budget=1.0)
+    assert critic_envs["stage2a_visual_cal_critic"]["MA_ACQUIRE_CACHE"] == "off"
+    assert critic_envs["stage2a_visual_cal_critic"]["MA_ACQUIRE_CACHE_LOCKED"] == "1"
+    assert critic_envs["stage2a_visual_cal_critic"]["V3_SEAL_ACTIVE"] == "1"
+
+
+def test_orchestrator_forbidden_roots_includes_local_and_cache_dirs(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    log_dir = tmp_path / "logs"
+    state_dir = tmp_path / "state"
+    local_dir = tmp_path / "local_inputs"
+    cache_dir = tmp_path / "cache_dir"
+    local_dir.mkdir()
+    cache_dir.mkdir()
+
+    orch = V3Orchestrator(
+        V3Config(
+            app_dir=app_dir,
+            log_dir=log_dir,
+            state_dir=state_dir,
+            local_data_dir=local_dir,
+            acquire_cache_dir=cache_dir,
+        )
+    )
+    seen_forbidden: list[Path] = []
+
+    def _fake_verify(app_d: Path, **kwargs: Any) -> dict[str, Any]:
+        seen_forbidden.extend(kwargs.get("forbidden_roots") or [])
+        return {"ok": True, "hard_failures": [], "warnings": [], "metrics": {}}
+
+    with mock.patch.object(verifier, "verify_workspace", _fake_verify):
+        orch._run_verify(stage="cal")
+
+    for expected in (state_dir.resolve(), local_dir.resolve(), cache_dir.resolve(), DEFAULT_CACHE_DIR.resolve()):
+        assert expected in seen_forbidden
+
+
+def test_orchestrator_local_data_dir_blinding_deferral_and_overlap_rejection(tmp_path: Path) -> None:
+    # 1. Fail fast if prepared_intake + local_data_dir are combined
+    local_dir = tmp_path / "local_data"
+    local_dir.mkdir()
+    (local_dir / "public_series.csv").write_text("year,val\n2019,10\n", encoding="utf-8")
+    (local_dir / "restricted_study.csv").write_text("year,val\n2019,99\n", encoding="utf-8")
+
+    orch_pi = V3Orchestrator(
+        V3Config(
+            app_dir=tmp_path / "app_pi",
+            log_dir=tmp_path / "logs_pi",
+            state_dir=tmp_path / "state_pi",
+            prepared_intake=True,
+            local_data_dir=local_dir,
+        )
+    )
+    with pytest.raises(ValueError, match="prepared_intake"):
+        orch_pi.run("Commission.")
+
+    # 2. Overlap / symlink validation in _validate_local_data_dir
+    app_chk = tmp_path / "app_chk"
+    (app_chk / "data_collected").mkdir(parents=True)
+    sym_local = tmp_path / "sym_local"
+    sym_local.symlink_to(local_dir)
+    for bad in (sym_local, tmp_path / "missing_dir", app_chk, app_chk / "data_collected", tmp_path):
+        with pytest.raises(ValueError):
+            V3Orchestrator._validate_local_data_dir(bad, app_dir=app_chk)
+
+    # 3. Blinding clause WITHOUT explicit exclusions -> defers pre-Stage-1 auto-ingest and notifies s1_prompt
+    app_blind = tmp_path / "app_blind"
+    seen_s1_prompt: list[str] = []
+
+    def _builder(*, tag: str, prompt: str, resume: bool, budget: float, timeout_s: Any) -> dict[str, Any]:
+        if tag == "stage1_acquire_eda":
+            seen_s1_prompt.append(prompt)
+        return {"rc": 0, "cost_usd": 0.01, "final_text": "ok"}
+
+    def _critic(*, tag: str, prompt: str, images: list[str], timeout_s: Any, budget: float) -> dict[str, Any]:
+        return {"rc": 0, "cost_usd": 0.01, "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []})}
+
+    def _verify(*, app_dir: Path, stage: str) -> dict[str, Any]:
+        return {"ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {"primary_wape": 0.1}}
+
+    orch_blind = V3Orchestrator(
+        V3Config(
+            app_dir=app_blind,
+            log_dir=tmp_path / "logs_blind",
+            mode="standard",
+            consortium_boxloop=False,
+            enable_holdout_seal=False,
+            enable_stage125_gate=False,
+            local_data_dir=local_dir,
+            allow_unreviewed_publish=True,
+        ),
+        builder_runner=_builder,
+        critic_runner=_critic,
+        verify_runner=_verify,
+    )
+    orch_blind.run("Evaluate policy. Blinded protocol: do not consult restricted_study outputs.")
+    assert not (app_blind / "data_collected" / "local_inputs").exists()
+    assert seen_s1_prompt and "ingest_local_data" in seen_s1_prompt[0]
+    assert str(local_dir.resolve()) in seen_s1_prompt[0]
+
+    # 4. Blinding clause WITH explicit local_data_exclude_regex -> ingests BEFORE Stage 1 filtering blocked files!
+    app_filt = tmp_path / "app_filt"
+    orch_filt = V3Orchestrator(
+        V3Config(
+            app_dir=app_filt,
+            log_dir=tmp_path / "logs_filt",
+            mode="standard",
+            consortium_boxloop=False,
+            enable_holdout_seal=False,
+            enable_stage125_gate=False,
+            local_data_dir=local_dir,
+            local_data_exclude_regex=r"restricted_study",
+            allow_unreviewed_publish=True,
+        ),
+        builder_runner=_builder,
+        critic_runner=_critic,
+        verify_runner=_verify,
+    )
+    orch_filt.run("Evaluate policy. Blinded protocol: exclude restricted_study.")
+    assert (app_filt / "data_collected" / "local_inputs" / "public_series.csv").is_file()
+    assert not (app_filt / "data_collected" / "local_inputs" / "restricted_study.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. Verifier local:// provenance & clean-room repro cache lock
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_accepts_valid_local_scheme_and_rejects_traversal(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    data_dir = app_dir / "data_collected"
+    (data_dir / "local_inputs").mkdir(parents=True)
+
+    valid_bytes = b"year,cases\n2020,42\n"
+    (data_dir / "local_inputs" / "hospital_panel.csv").write_bytes(valid_bytes)
+    bad1_bytes = b"a,b\n1,2\n"
+    (data_dir / "bad_trav.csv").write_bytes(bad1_bytes)
+    bad2_bytes = b"a,b\n3,4\n"
+    (data_dir / "bad_abs.csv").write_bytes(bad2_bytes)
+    bad3_bytes = b"a,b\n5,6\n"
+    (data_dir / "bad_empty.csv").write_bytes(bad3_bytes)
+
+    manifest = {
+        "files": [
+            {
+                "filename": "local_inputs/hospital_panel.csv",
+                "source": "Local Institutional Dataset",
+                "source_url": "local://survey/hospital_panel.csv",
+                "sha256": hashlib.sha256(valid_bytes).hexdigest(),
+            },
+            {
+                "filename": "bad_trav.csv",
+                "source": "Bad Local",
+                "source_url": "local://../escape.csv",
+                "sha256": hashlib.sha256(bad1_bytes).hexdigest(),
+            },
+            {
+                "filename": "bad_abs.csv",
+                "source": "Bad Local",
+                "source_url": "local:///etc/passwd",
+                "sha256": hashlib.sha256(bad2_bytes).hexdigest(),
+            },
+            {
+                "filename": "bad_empty.csv",
+                "source": "Bad Local",
+                "source_url": "local://",
+                "sha256": hashlib.sha256(bad3_bytes).hexdigest(),
+            },
+        ]
+    }
+    (data_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    hard: list[str] = []
+    verified, url_files, urls, err = verifier_common._verify_manifest_files(app_dir, hard=hard)
+    assert err is None and not hard
+    assert len(verified) == 4
+    assert url_files == {"local_inputs/hospital_panel.csv"}
+    assert urls == {"local://survey/hospital_panel.csv"}
+
+
+def test_repro_cleanroom_env_locks_acquire_cache(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    tmp_root = tmp_path / "cleanroom"
+    tmp_model = tmp_root / "model"
+    tmp_data = tmp_root / "data_collected"
+    tmp_out = tmp_root / "output"
+    for d in (app_dir, tmp_model, tmp_data, tmp_out):
+        d.mkdir(parents=True)
+
+    env = verifier_repro._build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out)
+    assert env["MA_ACQUIRE_CACHE"] == "off"
+    assert env["MA_ACQUIRE_CACHE_LOCKED"] == "1"
+    assert env["MA_ACQUIRE_CACHE_DIR"] == ""
+    assert env["MA_ACQUIRE_BLOB_ACCOUNT"] == ""
+    assert env["MA_ACQUIRE_BLOB_PREFIX"] == ""
+
+
+# ---------------------------------------------------------------------------
+# 5. Cloud VM entrypoint & Coiled sweep launcher wiring
+# ---------------------------------------------------------------------------
+
+
+def test_dmb_vm_entrypoint_skips_cache_env_for_bare_and_installs_pdf_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instr = tmp_path / "instruction.md"
+    instr.write_text("# Policy Study\nCompare baseline vs intervention.\n", encoding="utf-8")
+
+    # 1. configure_acquire_cache_env must do nothing when agent == bare
+    bare_args = vm_ep.parse_args([
+        "--agent", "bare",
+        "--instruction-file", str(instr),
+        "--task-id", "synthetic-task",
+        "--acquire-cache-mode", "readwrite",
+        "--acquire-cache-blob-prefix", "cache/shared",
+    ])
+    env_bare: dict[str, str] = {"MA_STORAGE_ACCOUNT": "acctdemo123"}
+    vm_ep.configure_acquire_cache_env(bare_args, env_bare)
+    assert "MA_ACQUIRE_CACHE" not in env_bare
+    assert "MA_ACQUIRE_BLOB_PREFIX" not in env_bare
+    assert "MA_ACQUIRE_BLOB_ACCOUNT" not in env_bare
+
+    # 2. main() with --agent bare scrubs inherited MA_ACQUIRE_* from subprocess env
+    captured_bare_env: dict[str, str] = {}
+
+    def _fake_subproc_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured_bare_env.update(kwargs.get("env") or {})
+        return type("_CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setenv("MA_ACQUIRE_CACHE", "readwrite")
+    monkeypatch.setenv("MA_ACQUIRE_BLOB_ACCOUNT", "acctdemo123")
+    monkeypatch.setenv("MA_ACQUIRE_BLOB_PREFIX", "cache/shared")
+    with mock.patch.object(vm_ep.subprocess, "run", _fake_subproc_run):
+        rc = vm_ep.main([
+            "--agent", "bare",
+            "--instruction-file", str(instr),
+            "--task-id", "synthetic-task",
+            "--job-out", str(tmp_path / "job_out"),
+            "--state-dir", str(tmp_path / "state"),
+            "--skip-cli-bootstrap",
+        ])
+    assert rc == 0
+    for k in ("MA_ACQUIRE_CACHE", "MA_ACQUIRE_CACHE_DIR", "MA_ACQUIRE_BLOB_ACCOUNT", "MA_ACQUIRE_BLOB_PREFIX"):
+        assert k not in captured_bare_env
+
+    # 3. ensure_python_deps installs pdfplumber & pypdf when missing
+    installed_pkgs: list[str] = []
+    real_import = __import__
+
+    def _fake_import(name: str, *a: Any, **kw: Any) -> Any:
+        if name in ("pdfplumber", "pypdf"):
+            raise ImportError(name)
+        return real_import(name, *a, **kw)
+
+    def _fake_pip_run(cmd: list[str], **kwargs: Any) -> Any:
+        installed_pkgs.extend(cmd)
+        return type("_CP", (), {"returncode": 0})()
+
+    with mock.patch("builtins.__import__", side_effect=_fake_import), mock.patch.object(vm_ep.subprocess, "run", _fake_pip_run):
+        vm_ep.ensure_python_deps()
+    assert "pdfplumber" in installed_pkgs
+    assert "pypdf" in installed_pkgs
+
+
+def test_dmb_coiled_sweep_forwards_acquire_cache_flags(tmp_path: Path) -> None:
+    parsed = sweep.parse_args([
+        "launch",
+        "--sweep", "s1",
+        "--tasks", "task-a",
+        "--acquire-cache-mode", "readonly",
+        "--acquire-cache-blob-prefix", "cache/acquire-v4",
+    ])
+    assert parsed.acquire_cache_mode == "readonly"
+    assert parsed.acquire_cache_blob_prefix == "cache/acquire-v4"
+
+    cmd_v3 = sweep.build_vm_job_command(
+        cluster_prefix="ev-dmb-demo",
+        job_id="demo-1234",
+        task_id="task-a",
+        staged_dir=tmp_path / "staged",
+        vm_job_out=tmp_path / "out",
+        store_prefix="outputs/dmb/s1/demo-1234",
+        cpu=8,
+        memory="32 GiB",
+        pin_vm_type=None,
+        cap_usd=10.0,
+        budget_scope="ev",
+        max_hours=4.0,
+        mode="deep",
+        builder_model="claude-fable-5-2",
+        critic_model="gpt-rosalind-astra",
+        critic_fallback_model="gpt-6.2-sol-healthcare",
+        run_deadline_s=7200,
+        secret_env_names=["OPENAI_API_KEY"],
+        agent_mode="v3",
+        acquire_cache_mode="readonly",
+        acquire_cache_blob_prefix="cache/acquire-v4",
+    )
+    assert "--acquire-cache-mode" in cmd_v3
+    assert cmd_v3[cmd_v3.index("--acquire-cache-mode") + 1] == "readonly"
+    assert "--acquire-cache-blob-prefix" in cmd_v3
+    assert cmd_v3[cmd_v3.index("--acquire-cache-blob-prefix") + 1] == "cache/acquire-v4"
+
+    # Empty flags are omitted, and bare agent NEVER receives cache flags
+    cmd_bare = sweep.build_vm_job_command(
+        cluster_prefix="ev-bare-demo",
+        job_id="bare-1234",
+        task_id="task-a",
+        staged_dir=tmp_path / "staged",
+        vm_job_out=tmp_path / "out",
+        store_prefix="outputs/dmb/s1/bare-1234",
+        cpu=8,
+        memory="32 GiB",
+        pin_vm_type=None,
+        cap_usd=10.0,
+        budget_scope="ev",
+        max_hours=4.0,
+        mode="deep",
+        builder_model="claude-fable-5-2",
+        critic_model="gpt-rosalind-astra",
+        critic_fallback_model="gpt-6.2-sol-healthcare",
+        run_deadline_s=7200,
+        secret_env_names=[],
+        agent_mode="bare",
+        acquire_cache_mode="readonly",
+        acquire_cache_blob_prefix="cache/acquire-v4",
+    )
+    assert "--acquire-cache-mode" not in cmd_bare
+    assert "--acquire-cache-blob-prefix" not in cmd_bare
+
+
+# ---------------------------------------------------------------------------
+# 6. Python 3.10 AST syntax check & zero-domain-literal guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_python310_ast_and_zero_domain_literals_wiring() -> None:
+    forbidden = re.compile(
+        r"\b(dengue|malaria|measles|tuberculosis|gonorrhea|gonorrhoeae|lenacapavir|"
+        r"nirsevimab|palivizumab|rsvpref|tak-?003|m72|nigeria|ethiopia|pakistan|brazil)\b",
+        re.I,
+    )
+    checked = (
+        "v3/lib/__init__.py",
+        "v3/lib/acquire_cache.py",
+        "scripts/seed_acquire_cache.py",
+        "v3/cli.py",
+        "v3/orchestrator.py",
+        "v3/_verifier/common.py",
+        "v3/_verifier/repro.py",
+        "cloud/dmb_vm_entrypoint.py",
+        "cloud/dmb_coiled_sweep.py",
+        "tests/test_v4_acquire_wiring.py",
+    )
+    for rel in checked:
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        ast.parse(src, filename=rel, feature_version=(3, 10))
+        if rel != "tests/test_v4_acquire_wiring.py":
+            m = forbidden.search(src)
+            assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"

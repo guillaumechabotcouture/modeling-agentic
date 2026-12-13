@@ -15,6 +15,7 @@ from v3.consortium import (
     run_consortium_and_autopsy, score_consortium_prototypes,
 )
 from v3.holdout_seal import HoldoutSealManager, hash_tree_recursive
+from v3.lib.acquire_cache import DEFAULT_CACHE_DIR, validate_cache_dir
 from v3.lib.compute import compute_status
 from v3.prompts import (
     CAL_VISUAL_CRITIC_PROMPT, CLOUD_BURST_ADDENDUM, CRITIC_SIGNOFF_PROMPT,
@@ -41,6 +42,7 @@ _SCOPED_TOLERABLE_CODES = frozenset({"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_
 _SYNTH_FOLD_ESS_RE = re.compile(r"synthetic|recovery|\bsbc\b|\bfold\b|rolling|\bcv\b|pilot|benchmark", re.I)
 _CRASHED_NAN_RE = re.compile(r"non-?finite|\bnan\b|malformed|crashed|degenerate\s*=\s*true|missing finite posterior ess", re.I)
 _ESS_NUM_RE = re.compile(r"ess\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_BLINDING_CLAUSE_RE = re.compile(r"\b(?:blind\w*|exclud\w*|do\s+not\s+(?:consult|cite|use|fetch)|withhold\w*)\b", re.I)
 _BG_WAIT_PHRASES = ("still running in the background", "running in the background", "background process", "when they finish i'll", "when it finishes i'll")
 _FIT_AMPLITUDE_DIRECTIVE = (
     "\n\n## FIT_AMPLITUDE_COLLAPSE Structural Directive (Mandatory)\n"
@@ -87,6 +89,11 @@ class V3Config:
     launcher: str | None = None
     resume_from: str | None = None
     prepared_intake: bool = False
+    acquire_cache_mode: str = ""
+    acquire_cache_dir: Path | None = None
+    local_data_dir: Path | None = None
+    local_data_exclude_regex: str | None = None
+    local_data_exclude_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -132,6 +139,11 @@ class V3Orchestrator:
         else:
             self.state_dir = Path(tempfile.mkdtemp(prefix="v3_state_")).resolve()
             os.chmod(self.state_dir, 0o700)
+        if config.acquire_cache_dir is not None:
+            validate_cache_dir(
+                config.acquire_cache_dir,
+                forbidden_dirs=(self.app_dir, self.log_dir, self.state_dir),
+            )
         self.snap_dir = (config.snapshot_dir or (self.state_dir / "verified_snapshot")).resolve()
         self._builder_runner, self._critic_runner = builder_runner, critic_runner
         self._peer_runner, self._verify_runner = peer_runner, verify_runner
@@ -387,6 +399,60 @@ class V3Orchestrator:
             + prompt
         )
 
+    @staticmethod
+    def _validate_local_data_dir(raw_local: str | Path, *, app_dir: Path) -> Path:
+        raw = Path(raw_local).expanduser()
+        if raw.is_symlink():
+            raise ValueError(f"local_data_dir must not be a symlink: {raw}")
+        if not raw.exists() or not raw.is_dir():
+            raise ValueError(f"local_data_dir must exist and be a directory: {raw}")
+        local_res = raw.resolve()
+        app_res = app_dir.resolve()
+        data_res = (app_res / "data_collected").resolve()
+        if (
+            local_res == data_res
+            or local_res == app_res
+            or data_res in local_res.parents
+            or local_res in data_res.parents
+            or app_res in local_res.parents
+        ):
+            raise ValueError(
+                f"local_data_dir ({local_res}) must not overlap workspace ({app_res}) or data_collected ({data_res})"
+            )
+        return local_res
+
+    def _acquire_cache_stage_env(self, tag: str) -> dict[str, str]:
+        if self._seal_active:
+            return {
+                "MA_ACQUIRE_CACHE": "off",
+                "MA_ACQUIRE_CACHE_LOCKED": "1",
+                "V3_SEAL_ACTIVE": "1",
+                "MA_ACQUIRE_CACHE_DIR": "",
+                "MA_ACQUIRE_BLOB_ACCOUNT": "",
+                "MA_ACQUIRE_BLOB_PREFIX": "",
+            }
+        mode = str(self.cfg.acquire_cache_mode or "").strip()
+        if not tag.startswith(("stage1_", "stage125_")) or mode.lower() == "off":
+            return {
+                "MA_ACQUIRE_CACHE": "off",
+                "MA_ACQUIRE_CACHE_LOCKED": "1",
+                "MA_ACQUIRE_CACHE_DIR": "",
+                "MA_ACQUIRE_BLOB_ACCOUNT": "",
+                "MA_ACQUIRE_BLOB_PREFIX": "",
+            }
+        out: dict[str, str] = {
+            "MA_ACQUIRE_FORBIDDEN_DIRS": os.pathsep.join([str(self.app_dir), str(self.log_dir), str(self.state_dir)]),
+        }
+        if mode:
+            out["MA_ACQUIRE_CACHE"] = mode
+        if self.cfg.acquire_cache_dir is not None:
+            validated = validate_cache_dir(
+                self.cfg.acquire_cache_dir,
+                forbidden_dirs=(self.app_dir, self.log_dir, self.state_dir),
+            )
+            out["MA_ACQUIRE_CACHE_DIR"] = str(validated)
+        return out
+
     def _call_builder(
         self, tag: str, prompt: str, *, resume: bool, budget: float = 12.0, timeout_s: int | None = None,
         cwd: Path | None = None, cfg_dir_override: Path | None = None, session_id: str = "builder_main",
@@ -395,7 +461,7 @@ class V3Orchestrator:
         lp, run_cwd = self.log_dir / f"{tag}.log", (cwd or self.app_dir).resolve()
         eff_tmo = self._clamp_stage_timeout(timeout_s)
         prompt = self._inject_compute_telemetry(tag, prompt, eff_tmo)
-        stage_env = {**self._stage_extra_env, "V3_STAGE_TAG": tag}
+        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag}
         if self._builder_runner is not None:
             kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "resume": resume, "budget": budget, "timeout_s": eff_tmo}
             if cwd is not None and accepts_kwarg(self._builder_runner, "cwd"):
@@ -432,7 +498,7 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         lp, run_cwd, peer = self.log_dir / f"{tag}.log", cwd.resolve(), self.cfg.critic
         eff_tmo = self._clamp_stage_timeout(timeout_s)
-        stage_env = {**self._stage_extra_env, "V3_STAGE_TAG": tag}
+        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag}
         if self._peer_runner is not None:
             kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._peer_runner, "cwd"):
@@ -444,6 +510,8 @@ class V3Orchestrator:
             kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
+            if accepts_kwarg(self._builder_runner, "extra_env"):
+                kw["extra_env"] = stage_env
             res = self._builder_runner(**kw)
         elif peer == "codex":
             res = run_codex(
@@ -468,19 +536,30 @@ class V3Orchestrator:
         lp = self.log_dir / f"{tag}.log"
         eff_tmo = self._clamp_stage_timeout(timeout_s, reserve_s=60, min_s=45)
         critic_idle = int(self.cfg.idle_timeout_s) if self.cfg.idle_timeout_s else None
+        critic_env = {
+            "MA_ACQUIRE_CACHE": "off",
+            "MA_ACQUIRE_CACHE_LOCKED": "1",
+            "MA_ACQUIRE_CACHE_DIR": "",
+            "MA_ACQUIRE_BLOB_ACCOUNT": "",
+            "MA_ACQUIRE_BLOB_PREFIX": "",
+            **({"V3_SEAL_ACTIVE": "1"} if self._seal_active else {}),
+        }
         if self._critic_runner is not None:
-            res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=eff_tmo, budget=budget)
+            ckw: dict[str, Any] = {"tag": tag, "prompt": prompt, "images": images or [], "timeout_s": eff_tmo, "budget": budget}
+            if accepts_kwarg(self._critic_runner, "extra_env"):
+                ckw["extra_env"] = critic_env
+            res = self._critic_runner(**ckw)
         elif self.cfg.critic == "codex":
             res = run_codex(
                 prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=self.app_dir,
                 codex_home=self.state_dir / f"codex_critic{home_suffix}", log_path=lp, resume=False, read_only=True,
-                images=images, timeout_s=eff_tmo, idle_timeout_s=critic_idle,
+                images=images, timeout_s=eff_tmo, idle_timeout_s=critic_idle, extra_env=critic_env,
             )
         else:
             res = run_claude(
                 prompt, model=self.cfg.critic_model, cwd=self.app_dir, cfg_dir=self.state_dir / f"claude_critic{home_suffix}",
                 log_path=lp, resume=False, read_only=True, max_budget_usd=self._resolve_cli_budget(budget),
-                timeout_s=eff_tmo, idle_timeout_s=critic_idle,
+                timeout_s=eff_tmo, idle_timeout_s=critic_idle, extra_env=critic_env,
             )
         self._record_stage(tag, res, role="critic", session_id=f"critic_{tag}", cumulative_session=False)
         return res
@@ -517,10 +596,20 @@ class V3Orchestrator:
         if (rem := self._remaining_run_s()) is not None:
             eff_repro = max(15, min(eff_repro, int(rem)))
         locked_dc = self._locked_contract_path()
+        forb_roots: list[Path] = [self.state_dir]
+        for extra_root in (self.cfg.local_data_dir, self.cfg.acquire_cache_dir, DEFAULT_CACHE_DIR):
+            if extra_root is None:
+                continue
+            try:
+                er_res = Path(extra_root).expanduser().resolve()
+            except OSError:
+                continue
+            if er_res != self.app_dir and er_res not in forb_roots:
+                forb_roots.append(er_res)
         return verifier.verify_workspace(
             self.app_dir, stage=stage, run_repro=(stage == "full"), repro_timeout_s=eff_repro,
             extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
-            forbidden_roots=[self.state_dir], locked_contract_path=locked_dc if locked_dc.is_file() else None,
+            forbidden_roots=forb_roots, locked_contract_path=locked_dc if locked_dc.is_file() else None,
             is_deep=(self.cfg.mode == "deep"),
         )
 
@@ -775,6 +864,13 @@ class V3Orchestrator:
             raise ValueError("Resume requires a persistent state directory and a known checkpoint")
         if self.cfg.prepared_intake and (self._ephemeral_state or not self.cfg.enable_holdout_seal):
             raise ValueError("Prepared intake requires a persistent state directory and holdout sealing")
+        if self.cfg.prepared_intake and self.cfg.local_data_dir is not None:
+            raise ValueError("local_data_dir cannot be combined with prepared_intake")
+        if self.cfg.acquire_cache_dir is not None:
+            validate_cache_dir(
+                self.cfg.acquire_cache_dir,
+                forbidden_dirs=(self.app_dir, self.log_dir, self.state_dir),
+            )
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         if not self._ephemeral_state and any(
             self.state_dir == d or d in self.state_dir.parents or self.state_dir in d.parents
@@ -914,6 +1010,8 @@ class V3Orchestrator:
         s2_session = "builder_s2" if use_consortium else "builder_main"
 
         if self.cfg.prepared_intake:
+            if self.cfg.local_data_dir is not None:
+                raise ValueError("local_data_dir cannot be combined with prepared_intake")
             if any(any((self.app_dir / sub).iterdir()) for sub in ("model", "output")):
                 raise ValueError("Prepared intake requires empty model and output directories")
             hard: list[str] = []
@@ -921,7 +1019,39 @@ class V3Orchestrator:
             if hard:
                 raise ValueError("Prepared intake validation failed: " + "; ".join(hard))
         else:
-            s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir)) + (DEEP_STAGE1_ADDENDUM if is_deep else "")
+            s1_local_note = ""
+            if self.cfg.local_data_dir is not None:
+                raw_local = Path(self.cfg.local_data_dir).expanduser()
+                validated_local = self._validate_local_data_dir(raw_local, app_dir=self.app_dir)
+                has_explicit_exclusions = bool(
+                    (self.cfg.local_data_exclude_regex and str(self.cfg.local_data_exclude_regex).strip())
+                    or self.cfg.local_data_exclude_ids
+                )
+                if has_explicit_exclusions:
+                    from v3.lib.acquire import EvidenceStore
+                    EvidenceStore(
+                        self.app_dir / "data_collected",
+                        exclude_title_regex=self.cfg.local_data_exclude_regex,
+                        exclude_ids=self.cfg.local_data_exclude_ids,
+                    ).ingest_local_data(raw_local)
+                elif _BLINDING_CLAUSE_RE.search(instruction):
+                    s1_local_note = (
+                        f"\n\n## Local Data Directory Pending Blinded Ingestion\n"
+                        f"A local data directory was provided at `{validated_local}`, but the commission contains "
+                        f"blinding/exclusion constraints and no explicit pre-Stage-1 exclusion policy was supplied. "
+                        f"Unblinded pre-Stage-1 auto-ingest was intentionally deferred. During Stage 1, ingest "
+                        f"approved files from `{validated_local}` ONLY via a blinded "
+                        f"`EvidenceStore(data_dir, exclude_title_regex=..., exclude_ids=...).ingest_local_data({str(validated_local)!r})` "
+                        f"configured with the commission's exclusion rules.\n"
+                    )
+                else:
+                    from v3.lib.acquire import EvidenceStore
+                    EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
+            s1_prompt = (
+                STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
+                + (DEEP_STAGE1_ADDENDUM if is_deep else "")
+                + s1_local_note
+            )
             self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session)
             if self.cfg.enable_stage125_gate:
                 self._stage125_summary = self._run_stage125_data_gate(instruction, is_deep=is_deep, budget_scale=budget_scale, s1_session=s1_session)

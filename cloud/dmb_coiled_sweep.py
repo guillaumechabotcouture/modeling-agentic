@@ -243,6 +243,8 @@ def build_vm_job_command(
     canary_check: bool = False,
     micro_smoke: bool = False,
     agent_mode: str = "v3",
+    acquire_cache_mode: str = "",
+    acquire_cache_blob_prefix: str = "",
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -308,6 +310,13 @@ def build_vm_job_command(
         cmd.append("--canary-check")
     if micro_smoke:
         cmd.append("--micro-smoke")
+    if agent_mode != "bare":
+        eff_cache_mode = str(acquire_cache_mode or "").strip()
+        eff_cache_prefix = str(acquire_cache_blob_prefix or "").strip()
+        if eff_cache_mode:
+            cmd.extend(["--acquire-cache-mode", eff_cache_mode])
+        if eff_cache_prefix:
+            cmd.extend(["--acquire-cache-blob-prefix", eff_cache_prefix])
     return cmd
 
 
@@ -520,6 +529,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             canary_check=args.canary_check,
             micro_smoke=args.micro_smoke,
             agent_mode=agent_mode,
+            acquire_cache_mode=getattr(args, "acquire_cache_mode", ""),
+            acquire_cache_blob_prefix=getattr(args, "acquire_cache_blob_prefix", ""),
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -713,6 +724,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--keep-on-failure", action="store_true")
     p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
     p_l.add_argument("--micro-smoke", action="store_true", help="Run full 5-stage synthetic E2E micro-smoke on Coiled VM")
+    p_l.add_argument(
+        "--acquire-cache-mode",
+        choices=["", "off", "readonly", "readwrite"],
+        default="",
+        help="Optional Stage-1 HTTP acquisition cache mode forwarded to dmb_vm_entrypoint.py",
+    )
+    p_l.add_argument(
+        "--acquire-cache-blob-prefix",
+        default="",
+        help="Optional Azure Blob L2 acquisition cache prefix forwarded to dmb_vm_entrypoint.py",
+    )
     p_l.add_argument("--coiled-python", default=None, help="Python executable with `coiled` installed")
     p_l.add_argument("--dry-run", action="store_true", help="Stage blinded payloads & print commands without calling Coiled")
 

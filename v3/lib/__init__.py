@@ -9,19 +9,30 @@ Modules are optional, transparent, and domain-agnostic:
 """
 from __future__ import annotations
 
-from v3.lib import acquire, calib, cea, compute, ensemble, plots
-from v3.lib.calib import (
-    pre_lock_sanity_check,
-    propagate_stage1_priors,
-    run_smc_likelihood,
-)
-from v3.lib.cea import (
-    budget_cap_affordability_grid,
-    do_no_harm_frontier,
-    risk_gradient_policy_curve,
-    strategy_phase_map_2d,
-)
-from v3.lib.plots import draw_compartment_schematic
+import importlib
+from typing import Any
+
+_SUBMODULES = frozenset({
+    "acquire",
+    "acquire_cache",
+    "acquire_scholarly",
+    "acquire_sources",
+    "calib",
+    "cea",
+    "compute",
+    "ensemble",
+    "plots",
+})
+_ATTR_MAP: dict[str, tuple[str, str]] = {
+    "pre_lock_sanity_check": ("v3.lib.calib", "pre_lock_sanity_check"),
+    "propagate_stage1_priors": ("v3.lib.calib", "propagate_stage1_priors"),
+    "run_smc_likelihood": ("v3.lib.calib", "run_smc_likelihood"),
+    "budget_cap_affordability_grid": ("v3.lib.cea", "budget_cap_affordability_grid"),
+    "do_no_harm_frontier": ("v3.lib.cea", "do_no_harm_frontier"),
+    "risk_gradient_policy_curve": ("v3.lib.cea", "risk_gradient_policy_curve"),
+    "strategy_phase_map_2d": ("v3.lib.cea", "strategy_phase_map_2d"),
+    "draw_compartment_schematic": ("v3.lib.plots", "draw_compartment_schematic"),
+}
 
 __all__ = [
     "acquire",
@@ -39,3 +50,20 @@ __all__ = [
     "risk_gradient_policy_curve",
     "strategy_phase_map_2d",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f"v3.lib.{name}")
+        globals()[name] = mod
+        return mod
+    if name in _ATTR_MAP:
+        mod_name, attr_name = _ATTR_MAP[name]
+        val = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

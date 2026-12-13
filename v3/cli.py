@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
+from v3.lib.acquire_cache import validate_cache_dir
 from v3.orchestrator import CHECKPOINTS, V3Config, V3Orchestrator
 
 DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
@@ -208,6 +210,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
     ap.add_argument("--disable-g1-autopsy", action="store_true", help="Disable automatic G0->G1 cross-model structural repair pass")
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
+    ap.add_argument("--acquire-cache-dir", type=Path, default=None, help="Directory for Stage-1 HTTP acquisition cache (MA_ACQUIRE_CACHE_DIR)")
+    ap.add_argument("--no-acquire-cache", action="store_true", help="Disable Stage-1 HTTP acquisition cache (MA_ACQUIRE_CACHE=off)")
+    ap.add_argument("--local-data-dir", type=Path, default=None, help="Optional local data directory to auto-ingest before Stage 1")
+    ap.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during --local-data-dir auto-ingest")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
@@ -233,12 +239,51 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"{flag} must be a finite positive number")
 
     app_dir = Path(args.app_dir).expanduser().resolve()
-    app_dir.mkdir(parents=True, exist_ok=True)
     log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
+    state_dir = args.state_dir.expanduser().resolve() if args.state_dir else None
+
+    if args.local_data_exclude_regex:
+        try:
+            re.compile(args.local_data_exclude_regex, re.I)
+        except re.error as exc:
+            ap.error(f"--local-data-exclude-regex invalid regex: {exc}")
+
+    validated_cache_dir: Path | None = None
+    if args.acquire_cache_dir is not None:
+        forbidden = tuple(d for d in (app_dir, log_dir, state_dir) if d is not None)
+        try:
+            validated_cache_dir = validate_cache_dir(args.acquire_cache_dir, forbidden_dirs=forbidden)
+        except ValueError as exc:
+            ap.error(f"--acquire-cache-dir invalid: {exc}")
+
+    validated_local_dir: Path | None = None
+    if args.local_data_dir is not None:
+        if args.prepared_intake:
+            ap.error("--local-data-dir cannot be combined with --prepared-intake")
+        raw_local = args.local_data_dir.expanduser()
+        if raw_local.is_symlink():
+            ap.error(f"--local-data-dir must not be a symlink: {raw_local}")
+        if not raw_local.exists() or not raw_local.is_dir():
+            ap.error(f"--local-data-dir must exist and be a directory: {raw_local}")
+        local_res = raw_local.resolve()
+        data_res = (app_dir / "data_collected").resolve()
+        if (
+            local_res == app_dir
+            or local_res == data_res
+            or data_res in local_res.parents
+            or local_res in data_res.parents
+            or app_dir in local_res.parents
+        ):
+            ap.error(
+                f"--local-data-dir ({local_res}) must not overlap workspace ({app_dir}) or data_collected ({data_res})"
+            )
+        validated_local_dir = local_res
+
+    app_dir.mkdir(parents=True, exist_ok=True)
     instruction = Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
     cfg = V3Config(
         app_dir=app_dir, log_dir=log_dir,
-        state_dir=args.state_dir.expanduser().resolve() if args.state_dir else None,
+        state_dir=state_dir,
         resume_from=args.resume_from, prepared_intake=args.prepared_intake,
         builder=args.builder, builder_model=args.builder_model,
         critic=args.critic, critic_model=args.critic_model,
@@ -255,6 +300,10 @@ def main(argv: list[str] | None = None) -> int:
         export_docx=args.export_docx, repro_timeout_s=args.repro_timeout,
         extra_pythonpath=str(Path(__file__).resolve().parents[1]),
         launcher=args.launcher or None,
+        acquire_cache_mode="off" if args.no_acquire_cache else "",
+        acquire_cache_dir=validated_cache_dir,
+        local_data_dir=validated_local_dir,
+        local_data_exclude_regex=args.local_data_exclude_regex,
     )
     _set_orchestrator_process_name("v3-orch")
     meta = V3Orchestrator(cfg).run(instruction)

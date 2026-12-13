@@ -1,4 +1,4 @@
-"""Domain-agnostic primary evidence acquisition, table extraction, blinding filter, and manifest management."""
+"""Domain-agnostic primary evidence acquisition, resilient caching/failover, table extraction, blinding filter, and manifest management."""
 from __future__ import annotations
 
 import csv
@@ -12,15 +12,26 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import requests
 
+from v3.lib import acquire_cache
+
 USER_AGENT = "modeling-agentic-v3/3.0 (scientific-evidence-acquisition)"
 DEFAULT_TIMEOUT = 30
+WAYBACK_CDX_URL = "https://web.archive.org/cdx/search/cdx"
+_TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+_WAYBACK_TRIGGER_STATUS = frozenset({403, 404, 429, 500, 502, 503, 504})
+_WAYBACK_TS_RE = re.compile(r"/web/(\d{4,14})(?:[a-z_]*)/", re.I)
+
+_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key", "x-auth-token"})
+_CREDENTIAL_QUERY_KEYS = frozenset({"token", "api_key", "apikey", "key", "access_token", "sig", "signature", "auth", "password", "secret"})
 
 _TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
 _NON_OBSERVATION_TEMPORAL_TOKENS = (
@@ -28,6 +39,11 @@ _NON_OBSERVATION_TEMPORAL_TOKENS = (
     "access", "fetched", "updated", "created", "retrieved", "download", "modified",
 )
 _QUARTER_OR_YM_RE = re.compile(r"^\s*((?:19|20)\d{2})(?:[-/_\s]?[Qq]([1-4])|[-/](0?[1-9]|1[0-2]))\s*$")
+_PDFIUM_LOCK = threading.Lock()
+
+
+class BlindingBlockedError(ValueError):
+    """Raised when a request, response, or save violates active commission blinding/exclusion rules."""
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -54,189 +70,474 @@ def _elem_text(el: ET.Element | None) -> str:
     return _clean_text("".join(el.itertext())) if el is not None else ""
 
 
-def _http_get(
-    url: str,
-    *,
-    params: dict[str, Any] | None = None,
-    timeout: int = DEFAULT_TIMEOUT,
-    retries: int = 3,
-    headers: dict[str, str] | None = None,
-) -> requests.Response:
+def _normalize_doi(doi: str | None) -> str:
+    s = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(doi or "").strip(), flags=re.I)
+    return re.sub(r"^doi:\s*", "", s, flags=re.I).strip()
+
+
+def _normalize_before_date(before_date: str | None) -> str | None:
+    if before_date is None:
+        return None
+    raw = str(before_date).strip()
+    if not raw:
+        return None
+    digits = re.sub(r"\D+", "", raw)
+    if len(digits) < 4:
+        raise ValueError(f"Invalid before_date: {before_date!r}")
+    return digits[:14]
+
+
+def _wayback_url_ok_for_before_date(replay_url: str, before_date: str | None) -> bool:
+    norm_before = _normalize_before_date(before_date)
+    if not norm_before:
+        return True
+    m = _WAYBACK_TS_RE.search(str(replay_url or ""))
+    if not m:
+        return False
+    ts = m.group(1)
+    return len(ts) >= len(norm_before) and ts[: len(norm_before)] <= norm_before
+
+
+def _append_query_params(url: str, params: Mapping[str, Any] | None) -> str:
+    if not params:
+        return url
+    parts = urlsplit(url)
+    q_items = list(parse_qsl(parts.query, keep_blank_values=True))
+    for k, v in params.items():
+        if v is None:
+            continue
+        vals = v if isinstance(v, (list, tuple)) else (v,)
+        q_items.extend((str(k), str(sub)) for sub in vals if sub is not None)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q_items), parts.fragment))
+
+
+def _header_value(headers: Mapping[str, str] | None, name: str) -> str:
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == target:
+            return str(v)
+    return ""
+
+
+def _is_credentialed_request(
+    url: str, params: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if headers, URL userinfo, or query parameters carry credentials or private tokens."""
+    if any(str(k).strip().lower() in _CREDENTIAL_HEADERS for k in (headers or {})):
+        return True
+    parts = urlsplit(str(url or "").strip())
+    if "@" in parts.netloc:
+        return True
+    if any(str(k).strip().lower() in _CREDENTIAL_QUERY_KEYS for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        return True
+    return any(str(k).strip().lower() in _CREDENTIAL_QUERY_KEYS for k in (params or {}))
+
+
+def _wayback_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    out = {"User-Agent": USER_AGENT}
+    if (acc := _header_value(headers, "accept").strip()):
+        out["Accept"] = acc
+    return out
+
+
+def _serialize_for_blinding(obj: Any) -> str:
+    if obj is None:
+        return ""
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj).decode("utf-8", errors="ignore")
+    if isinstance(obj, str):
+        return obj
+    try:
+        return json.dumps(obj, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        return str(obj)
+
+
+def _tables_to_text(tables: Sequence[Mapping[str, Any]]) -> str:
+    parts: list[str] = []
+    for tbl in tables:
+        for fld in ("label", "caption"):
+            if (val := str(tbl.get(fld) or "").strip()):
+                parts.append(val)
+        parts.extend(str(h) for h in (tbl.get("headers") or []) if h)
+        for row in (tbl.get("rows") or []):
+            parts.extend(str(c) for c in (row or []) if c)
+    return " ".join(parts)
+
+
+def _make_cache_key(
+    method: str, url: str, params: Mapping[str, Any] | None = None, body: Any | None = None,
+    *, body_kind: str = "", accept: str = "", cache_scope: str = "",
+) -> str:
+    return str(acquire_cache.make_cache_key(method, url, params=params, body=body, body_kind=body_kind, accept=accept, cache_scope=cache_scope))
+
+
+def _resolve_cache(cache: Any | None) -> Any | None:
+    return cache if cache is not None else acquire_cache.get_default_cache()
+
+
+class _CachedResponse:
+    """Lightweight requests-compatible response carrying cache and Wayback provenance flags."""
+
+    def __init__(
+        self, content: bytes, *, url: str, status_code: int = 200, headers: Mapping[str, str] | None = None,
+        from_cache: bool = False, from_wayback: bool = False, encoding: str | None = None,
+    ) -> None:
+        self.content = bytes(content)
+        self.url = str(url)
+        self.status_code = int(status_code)
+        self.headers: dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items()}
+        self.from_cache = bool(from_cache)
+        self.from_wayback = bool(from_wayback)
+        self.encoding = encoding or "utf-8"
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    @property
+    def text(self) -> str:
+        try:
+            return self.content.decode(self.encoding or "utf-8", errors="replace")
+        except LookupError:
+            return self.content.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} Error for url: {self.url}", response=self)  # type: ignore[arg-type]
+
+
+def wayback_lookup(url: str, *, before_date: str | None = None, timeout: int = DEFAULT_TIMEOUT) -> str | None:
+    """Query Internet Archive CDX API for the latest 200-OK snapshot URL (optionally <= before_date)."""
+    norm_before = _normalize_before_date(before_date)
+    cdx_params: dict[str, str] = {"url": str(url).strip(), "output": "json", "filter": "statuscode:200", "limit": "-1"}
+    if norm_before:
+        cdx_params["to"] = norm_before
+    try:
+        r = requests.request("GET", WAYBACK_CDX_URL, params=cdx_params, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+        if int(r.status_code) != 200:
+            return None
+        rows = r.json()
+    except Exception:
+        return None
+    if not isinstance(rows, list) or len(rows) < 2 or not isinstance(rows[-1], list):
+        return None
+    header = [str(c).strip().lower() for c in rows[0]] if isinstance(rows[0], list) else []
+    snap = rows[-1]
+    ts_idx = header.index("timestamp") if "timestamp" in header else (1 if len(snap) > 1 else 0)
+    orig_idx = header.index("original") if "original" in header else (2 if len(snap) > 2 else -1)
+    if ts_idx >= len(snap):
+        return None
+    ts = re.sub(r"\D+", "", str(snap[ts_idx] or ""))
+    if len(ts) < 4 or (norm_before and (len(ts) < len(norm_before) or ts[: len(norm_before)] > norm_before)):
+        return None
+    orig = str(snap[orig_idx]).strip() if (0 <= orig_idx < len(snap) and snap[orig_idx]) else str(url).strip()
+    return f"https://web.archive.org/web/{ts}id_/{orig}"
+
+
+def _cache_put_ok(eff_cache: Any | None, cache_key: str | None, orig_url: str, resp: _CachedResponse) -> None:
+    if eff_cache is None or cache_key is None or resp.status_code != 200 or not resp.content:
+        return
+    eff_cache.put(cache_key, resp.content, meta={
+        "url": orig_url, "final_url": resp.url, "status_code": 200,
+        "content_type": _header_value(resp.headers, "content-type"),
+        "headers": resp.headers, "from_wayback": resp.from_wayback,
+    })
+
+
+def _http_request(
+    method: str, url: str, *, params: dict[str, Any] | None = None, json_body: Any | None = None,
+    data: Any | None = None, timeout: int = DEFAULT_TIMEOUT, retries: int = 3, headers: dict[str, str] | None = None,
+    wayback_fallback: bool = False, before_date: str | None = None, use_cache: bool = True,
+    force_refresh: bool = False, cache_ttl_s: int | None = None, cache: Any | None = None,
+    validate_resp: Callable[[_CachedResponse], bool] | None = None,
+) -> _CachedResponse:
+    """Execute an HTTP request with L1/L2 caching, credential isolation, retry backoff, and optional Wayback failover."""
+    method_u, retries_n = str(method or "GET").strip().upper(), max(1, int(retries))
+    norm_before = _normalize_before_date(before_date)
+    if _is_credentialed_request(url, params, headers):
+        use_cache, wayback_fallback = False, False
+
+    body_for_key = json_body if json_body is not None else data
+    body_kind = "json" if json_body is not None else ("form" if data is not None else "")
+    accept = _header_value(headers, "accept")
+    eff_cache = _resolve_cache(cache) if use_cache else None
+    live_key = _make_cache_key(method_u, url, params=params, body=body_for_key, body_kind=body_kind, accept=accept, cache_scope="") if eff_cache is not None else None
+
+    def _enforce_validate(resp: _CachedResponse) -> None:
+        if validate_resp is not None and not validate_resp(resp):
+            raise BlindingBlockedError(f"Response rejected by validator for url: {resp.url!r}")
+
+    if use_cache and not force_refresh and eff_cache is not None and live_key is not None:
+        hit = eff_cache.get(live_key, ttl_s=cache_ttl_s)
+        if hit is not None:
+            raw_bytes, meta = hit
+            if raw_bytes and isinstance(meta, Mapping) and not bool(meta.get("from_wayback", False)):
+                resp = _CachedResponse(
+                    raw_bytes, url=str(meta.get("final_url") or meta.get("url") or url),
+                    status_code=int(meta.get("status_code") or 200),
+                    headers=meta.get("headers") if isinstance(meta.get("headers"), Mapping) else {},
+                    from_cache=True, from_wayback=False,
+                )
+                _enforce_validate(resp)
+                return resp
+
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     last_err: Exception | None = None
-    for attempt in range(retries):
+    last_status: int | None = None
+
+    for attempt in range(retries_n):
         try:
-            r = requests.get(url, params=params, headers=hdrs, timeout=timeout)
-            if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+            r = requests.request(method_u, url, params=params, json=json_body, data=data, headers=hdrs, timeout=timeout)
+            status = int(r.status_code)
+            last_status = status
+            if status in _TRANSIENT_HTTP_STATUS and attempt + 1 < retries_n:
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            r.raise_for_status()
-            return r
-        except Exception as e:
-            last_err = e
-            if attempt + 1 < retries:
+            if status >= 400:
+                last_err = requests.HTTPError(f"{status} Error for url: {getattr(r, 'url', url)}", response=r)
+                break
+            resp = _CachedResponse(
+                r.content, url=str(getattr(r, "url", None) or url), status_code=status,
+                headers=dict(getattr(r, "headers", None) or {}), from_cache=False, from_wayback=False,
+                encoding=getattr(r, "encoding", None),
+            )
+            _enforce_validate(resp)
+            _cache_put_ok(eff_cache, live_key, url, resp)
+            return resp
+        except BlindingBlockedError:
+            raise
+        except Exception as exc:
+            last_err, last_status = exc, None
+            if attempt + 1 < retries_n:
                 time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"GET {url} failed after {retries} attempts: {last_err}")
+
+    wb_eligible = (
+        wayback_fallback and method_u == "GET"
+        and (urlsplit(url).hostname or "").lower() != "web.archive.org"
+        and (last_status is None or last_status in _WAYBACK_TRIGGER_STATUS or last_status >= 500)
+    )
+    if wb_eligible:
+        wb_scope = f"wayback:{norm_before or 'latest'}"
+        wb_key = _make_cache_key(method_u, url, params=params, body=body_for_key, body_kind=body_kind, accept=accept, cache_scope=wb_scope) if eff_cache is not None else None
+        if use_cache and not force_refresh and eff_cache is not None and wb_key is not None:
+            wb_hit = eff_cache.get(wb_key, ttl_s=cache_ttl_s)
+            if wb_hit is not None:
+                raw_bytes, meta = wb_hit
+                if raw_bytes and isinstance(meta, Mapping) and bool(meta.get("from_wayback", False)):
+                    wb_final = str(meta.get("final_url") or meta.get("url") or url)
+                    if _wayback_url_ok_for_before_date(wb_final, norm_before):
+                        resp = _CachedResponse(
+                            raw_bytes, url=wb_final, status_code=int(meta.get("status_code") or 200),
+                            headers=meta.get("headers") if isinstance(meta.get("headers"), Mapping) else {},
+                            from_cache=True, from_wayback=True,
+                        )
+                        _enforce_validate(resp)
+                        return resp
+        wb_url = wayback_lookup(_append_query_params(url, params), before_date=norm_before, timeout=timeout)
+        if wb_url:
+            try:
+                wb_r = requests.request("GET", wb_url, headers=_wayback_headers(headers), timeout=timeout)
+                wb_final = str(getattr(wb_r, "url", None) or wb_url)
+                if int(wb_r.status_code) == 200 and wb_r.content and _wayback_url_ok_for_before_date(wb_final, norm_before):
+                    resp = _CachedResponse(
+                        wb_r.content, url=wb_final, status_code=200,
+                        headers=dict(getattr(wb_r, "headers", None) or {}),
+                        from_cache=False, from_wayback=True, encoding=getattr(wb_r, "encoding", None),
+                    )
+                    _enforce_validate(resp)
+                    _cache_put_ok(eff_cache, wb_key, url, resp)
+                    return resp
+            except BlindingBlockedError:
+                raise
+            except Exception:
+                pass
+
+    raise RuntimeError(f"{method_u} {url} failed after {retries_n} attempts: {last_err}")
 
 
-def parse_jats_tables(xml_text: str) -> list[dict[str, Any]]:
-    """Extract all <table-wrap> tables (with colspan/rowspan) from a JATS/PMC fullTextXML document."""
-    tables: list[dict[str, Any]] = []
+def _http_get(url: str, **kwargs: Any) -> _CachedResponse:
+    return _http_request("GET", url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any) -> _CachedResponse:
+    kwargs.pop("wayback_fallback", None)
+    return _http_request("POST", url, wayback_fallback=False, **kwargs)
+
+
+_ORIG_HTTP_GET = _http_get
+_ORIG_HTTP_POST = _http_post
+
+
+def _safe_close(obj: Any) -> None:
+    if obj is not None and hasattr(obj, "close"):
+        try:
+            obj.close()
+        except Exception:
+            pass
+
+
+def _ocr_pdf_pages(
+    pdf_path: str | Path, page_numbers: Sequence[int], *, errors: list[str] | None = None,
+) -> dict[int, str]:
+    """Run thread-safe optional OCR on scanned PDF pages via pytesseract + (pypdfium2 -> pdf2image fallback)."""
+    pending = list(dict.fromkeys(int(p) for p in page_numbers if int(p) >= 1))
+    if not pending:
+        return {}
     try:
-        root = ET.fromstring(xml_text.encode("utf-8"))
-    except ET.ParseError:
-        return tables
-
-    for tw in root.iter():
-        if _local(tw.tag) != "table-wrap":
-            continue
-        tid = tw.attrib.get("id") or f"table_{len(tables) + 1}"
-        label = next((_elem_text(ch) for ch in tw if _local(ch.tag) == "label"), "")
-        caption = next((_elem_text(ch) for ch in tw if _local(ch.tag) == "caption"), "")
-        table_el = next((sub for sub in tw.iter() if _local(sub.tag) == "table"), None)
-        if table_el is None:
-            continue
-
-        grid_rows: list[list[str]] = []
-        n_header_rows = 0
-        pending_spans: dict[int, tuple[int, str]] = {}
-
-        def _parse_tr(tr_el: ET.Element) -> list[str]:
-            row: list[str] = []
-            col = 0
-
-            def _fill_pending() -> None:
-                nonlocal col
-                while col in pending_spans:
-                    rem, val = pending_spans[col]
-                    row.append(val)
-                    if rem <= 1:
-                        del pending_spans[col]
-                    else:
-                        pending_spans[col] = (rem - 1, val)
-                    col += 1
-
-            _fill_pending()
-            for cell in tr_el:
-                if _local(cell.tag) not in ("th", "td"):
-                    continue
-                _fill_pending()
-                txt = _elem_text(cell)
-                try:
-                    cspan = max(1, int(cell.attrib.get("colspan", "1")))
-                except ValueError:
-                    cspan = 1
-                try:
-                    rspan = max(1, int(cell.attrib.get("rowspan", "1")))
-                except ValueError:
-                    rspan = 1
-                for k in range(cspan):
-                    row.append(txt)
-                    if rspan > 1:
-                        pending_spans[col + k] = (rspan - 1, txt)
-                col += cspan
-            _fill_pending()
-            return row
-
-        for sec in table_el:
-            ls = _local(sec.tag)
-            if ls == "thead":
-                for tr in sec:
-                    if _local(tr.tag) == "tr":
-                        grid_rows.append(_parse_tr(tr))
-                        n_header_rows += 1
-            elif ls == "tbody":
-                for tr in sec:
-                    if _local(tr.tag) == "tr":
-                        grid_rows.append(_parse_tr(tr))
-            elif ls == "tr":
-                grid_rows.append(_parse_tr(sec))
-
-        if not grid_rows:
-            continue
-        max_cols = max(len(r) for r in grid_rows)
-        grid_rows = [r + [""] * (max_cols - len(r)) for r in grid_rows]
-        n_header_rows = max(1, n_header_rows)
-        headers = (
-            grid_rows[0] if n_header_rows == 1 else [
-                " / ".join(dict.fromkeys(grid_rows[r][c] for r in range(n_header_rows) if grid_rows[r][c]))
-                for c in range(max_cols)
-            ]
-        )
-        body = grid_rows[n_header_rows:]
-        md_lines = [
-            f"### {label}: {caption}".strip(": "),
-            "| " + " | ".join(h.replace("|", "/") for h in headers) + " |",
-            "| " + " | ".join("---" for _ in headers) + " |",
-            *("| " + " | ".join(c.replace("|", "/") for c in r) + " |" for r in body),
-        ]
-        tables.append({
-            "table_id": tid, "label": label, "caption": caption, "headers": headers,
-            "rows": body, "n_rows": len(body), "n_cols": max_cols, "markdown": "\n".join(md_lines),
-        })
-    return tables
-
-
-def parse_jats_sections(xml_text: str, wanted: tuple[str, ...] = ("method", "result", "abstract")) -> dict[str, str]:
-    """Extract clean text of key JATS sections (Methods, Results, Abstract) without '<' truncation."""
-    out: dict[str, list[str]] = {}
-    try:
-        root = ET.fromstring(xml_text.encode("utf-8"))
-    except ET.ParseError:
+        import pytesseract  # type: ignore[import-not-found]
+    except ImportError:
         return {}
 
-    def _collect_paras(node: ET.Element) -> list[str]:
-        out_p: list[str] = []
-        for ch in node:
-            ct = _local(ch.tag)
-            if ct in ("table-wrap", "fig", "ref-list"):
-                continue
-            if ct == "p":
-                if (t := _elem_text(ch)):
-                    out_p.append(t)
-            elif ct == "sec":
-                if (st := _elem_text(next((c for c in ch if _local(c.tag) == "title"), None))):
-                    out_p.append(f"[{st}]")
-                out_p.extend(_collect_paras(ch))
-        return out_p
+    tess_nf = getattr(pytesseract, "TesseractNotFoundError", None)
+    is_tess_missing = lambda exc: bool(tess_nf is not None and isinstance(exc, tess_nf))
+    rec_err = lambda msg: errors.append(msg) if errors is not None else None
+    results: dict[int, str] = {}
+    tess_missing = False
 
-    for el in root.iter():
-        lt = _local(el.tag)
-        if lt == "abstract":
-            if (txt := _elem_text(el)):
-                out.setdefault("abstract", []).append(txt)
-        elif lt == "sec":
-            title = _elem_text(next((c for c in el if _local(c.tag) == "title"), None))
-            sec_type = str(el.attrib.get("sec-type") or "").lower()
-            if any(w in f"{title.lower()} {sec_type}" for w in wanted):
-                if (joined := "\n".join(p for p in _collect_paras(el) if p)):
-                    out.setdefault(title or sec_type or "section", []).append(joined)
-    return {k: "\n\n".join(v) for k, v in out.items()}
-
-
-def extract_pdf_text_and_tables(pdf_path: str | Path, max_pages: int = 50) -> dict[str, Any]:
-    """Extract layout-preserved text and numeric table lines from a local PDF via optional pypdf."""
     try:
-        from pypdf import PdfReader
-    except ImportError as exc:
-        raise ImportError("pypdf is required for PDF extraction (pip install pypdf)") from exc
+        import pypdfium2  # type: ignore[import-not-found]
+    except ImportError:
+        pypdfium2 = None
 
-    reader = PdfReader(str(pdf_path))
-    pages: list[dict[str, Any]] = []
-    numeric_lines: list[dict[str, Any]] = []
-    for i, page in enumerate(reader.pages[:max_pages], 1):
+    if pypdfium2 is not None:
+        rendered: list[tuple[int, Any]] = []
+        with _PDFIUM_LOCK:
+            doc = None
+            try:
+                doc = pypdfium2.PdfDocument(str(pdf_path))
+                n_doc = len(doc)
+                for pno in pending:
+                    if not (1 <= pno <= n_doc):
+                        continue
+                    page = bitmap = None
+                    try:
+                        page = doc[pno - 1]
+                        bitmap = page.render(scale=2.0)
+                        pil_img = bitmap.to_pil()
+                        rendered.append((pno, pil_img.copy() if hasattr(pil_img, "copy") else pil_img))
+                    except Exception as exc:
+                        rec_err(f"pypdfium2 render page {pno}: {type(exc).__name__}: {exc}")
+                    finally:
+                        _safe_close(bitmap)
+                        _safe_close(page)
+            except Exception as exc:
+                rec_err(f"pypdfium2 open: {type(exc).__name__}: {exc}")
+            finally:
+                _safe_close(doc)
+
+        for pno, pil_img in rendered:
+            try:
+                if (txt := str(pytesseract.image_to_string(pil_img) or "")).strip():
+                    results[pno] = txt
+            except Exception as exc:
+                rec_err(f"pytesseract page {pno}: {type(exc).__name__}: {exc}")
+                if is_tess_missing(exc):
+                    tess_missing = True
+                    break
+
+    remaining = [pno for pno in pending if pno not in results]
+    if remaining and not tess_missing:
         try:
-            txt = page.extract_text(extraction_mode="layout") or ""
+            import pdf2image  # type: ignore[import-not-found]
+        except ImportError:
+            pdf2image = None
+        if pdf2image is not None:
+            for pno in remaining:
+                try:
+                    imgs = pdf2image.convert_from_path(str(pdf_path), first_page=pno, last_page=pno)
+                    if imgs and (txt := str(pytesseract.image_to_string(imgs[0]) or "")).strip():
+                        results[pno] = txt
+                except Exception as exc:
+                    rec_err(f"pdf2image page {pno}: {type(exc).__name__}: {exc}")
+                    if is_tess_missing(exc):
+                        break
+    return results
+
+
+def extract_pdf_text_and_tables(
+    pdf_path: str | Path, max_pages: int = 50, *, enable_ocr: bool = True,
+    scanned_char_threshold: int = 40, max_ocr_pages: int = 20,
+) -> dict[str, Any]:
+    """Extract layout text, bounding-box tables (pdfplumber -> pypdf), and thread-safe scanned-page OCR."""
+    if int(max_pages) < 1:
+        raise ValueError(f"max_pages must be >= 1, got {max_pages!r}")
+    if int(max_ocr_pages) < 0:
+        raise ValueError(f"max_ocr_pages must be >= 0, got {max_ocr_pages!r}")
+
+    pages: list[dict[str, Any]] = []
+    extracted_tables: list[dict[str, Any]] = []
+    n_pages, used_pdfplumber = 0, False
+    try:
+        import pdfplumber  # type: ignore[import-not-found]
+    except ImportError:
+        pdfplumber = None
+
+    if pdfplumber is not None:
+        try:
+            with pdfplumber.open(str(pdf_path)) as pdf:
+                n_pages = len(pdf.pages)
+                for i, page in enumerate(pdf.pages[: int(max_pages)], 1):
+                    try:
+                        txt = page.extract_text(layout=True) or ""
+                    except TypeError:
+                        txt = page.extract_text() or ""
+                    pages.append({"page": i, "text": txt})
+                    for raw_tbl in (page.extract_tables() or []):
+                        cleaned = [[_clean_text(c) for c in row] for row in (raw_tbl or []) if row and any(c is not None and str(c).strip() for c in row)]
+                        if len(cleaned) >= 2 and (ncols := max(len(r) for r in cleaned)) >= 2:
+                            extracted_tables.append({
+                                "page": i, "label": f"PDF Page {i} Table {len(extracted_tables) + 1}",
+                                "caption": f"Page {i} extracted table", "headers": cleaned[0] + [""] * (ncols - len(cleaned[0])),
+                                "rows": [r + [""] * (ncols - len(r)) for r in cleaned[1:]], "n_rows": len(cleaned) - 1, "n_cols": ncols,
+                            })
+            used_pdfplumber = True
+        except Exception:
+            pages, extracted_tables, n_pages, used_pdfplumber = [], [], 0, False
+
+    if not used_pdfplumber:
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            raise ImportError("pdfplumber or pypdf is required for PDF extraction (pip install pdfplumber pypdf)") from exc
+        reader = PdfReader(str(pdf_path))
+        n_pages = len(reader.pages)
+        for i, page in enumerate(reader.pages[: int(max_pages)], 1):
+            try:
+                txt = page.extract_text(extraction_mode="layout") or ""
+            except TypeError:
+                txt = page.extract_text() or ""
+            pages.append({"page": i, "text": txt})
+
+    scanned_pages = [p["page"] for p in pages if len(str(p.get("text") or "").strip()) < int(scanned_char_threshold)]
+    ocr_pages, ocr_errors = [], []
+    ocr_targets = scanned_pages[: int(max_ocr_pages)]
+    if ocr_targets and enable_ocr:
+        try:
+            ocr_map = _ocr_pdf_pages(pdf_path, ocr_targets, errors=ocr_errors)
         except TypeError:
-            txt = page.extract_text() or ""
-        pages.append({"page": i, "text": txt})
-        for ln in txt.splitlines():
-            s = ln.strip()
-            if len(re.findall(r"\d+(?:\.\d+)?%?", s)) >= 2 and re.search(r"\s{2,}", s):
-                cols = [c.strip() for c in re.split(r"\s{2,}", s) if c.strip()]
-                if len(cols) >= 2:
-                    numeric_lines.append({"page": i, "cols": cols})
-    return {"path": str(pdf_path), "n_pages": len(reader.pages), "pages": pages, "table_candidate_rows": numeric_lines}
+            ocr_map = _ocr_pdf_pages(pdf_path, ocr_targets)
+        if ocr_map:
+            by_num = {p["page"]: p for p in pages}
+            for pno in ocr_targets:
+                if pno in ocr_map and ocr_map[pno].strip():
+                    by_num[pno]["text"], by_num[pno]["ocr"] = ocr_map[pno], True
+                    ocr_pages.append(pno)
+
+    numeric_lines = [
+        {"page": p["page"], "cols": cols}
+        for p in pages for ln in str(p.get("text") or "").splitlines()
+        if (s := ln.strip()) and len(re.findall(r"\d+(?:\.\d+)?%?", s)) >= 2 and re.search(r"\s{2,}", s)
+        and len(cols := [c.strip() for c in re.split(r"\s{2,}", s) if c.strip()]) >= 2
+    ]
+    return {
+        "path": str(pdf_path), "n_pages": n_pages, "pages": pages, "table_candidate_rows": numeric_lines,
+        "extracted_tables": extracted_tables, "scanned_pages": scanned_pages,
+        "ocr_used": bool(ocr_pages), "ocr_pages": ocr_pages, "ocr_errors": ocr_errors,
+    }
 
 
 def _match_temporal_cutoff(cell: Any, op: str, cutoff_year: int) -> tuple[bool, bool]:
@@ -260,42 +561,31 @@ def strip_holdout_csv_text(raw_text: str, cutoff_year: int, *, op: str = ">=") -
     if not rows_all:
         return raw_text, 0, []
     header, body = rows_all[0], rows_all[1:]
-    yr_idxs = [
-        i for i, c in enumerate(header)
-        if c and not any(tok in c.lower() for tok in _NON_OBSERVATION_TEMPORAL_TOKENS) and _TEMPORAL_COL_RE.search(c.strip())
-    ]
+    yr_idxs = [i for i, c in enumerate(header) if c and not any(tok in c.lower() for tok in _NON_OBSERVATION_TEMPORAL_TOKENS) and _TEMPORAL_COL_RE.search(c.strip())]
     if not yr_idxs:
         return raw_text, 0, []
     kept, n_stripped = [], 0
     for row in body:
-        excluded = any(
-            (m or not ok)
-            for idx in yr_idxs if idx < len(row)
-            for m, ok in (_match_temporal_cutoff(row[idx], op, int(cutoff_year)),)
-        )
-        if excluded:
+        if any((m or not ok) for idx in yr_idxs if idx < len(row) for m, ok in (_match_temporal_cutoff(row[idx], op, int(cutoff_year)),)):
             n_stripped += 1
         else:
             kept.append(row)
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(header)
-    writer.writerows(kept)
+    w = csv.writer(buf)
+    w.writerow(header)
+    w.writerows(kept)
     return buf.getvalue(), n_stripped, [header[i] for i in yr_idxs]
 
 
 class EvidenceStore:
-    """Manages primary dataset downloads, in-memory blinding filters, and atomic SHA-256 manifest.json."""
+    """Manages primary dataset downloads, HTTP caching/failover, in-memory blinding filters, and atomic SHA-256 manifest.json."""
 
     def __init__(
-        self,
-        data_dir: str | Path = "/app/data_collected",
-        *,
-        exclude_title_regex: str | None = None,
+        self, data_dir: str | Path = "/app/data_collected", *, exclude_title_regex: str | None = None,
         exclude_ids: Sequence[str] | None = None,
         blinding_note: str = "Excluded published modeling/cost-effectiveness studies per commission blinding rules.",
-        search_cache_dir: str | Path | None = None,
-        holdout_cutoff_year: int | None = None,
+        search_cache_dir: str | Path | None = None, holdout_cutoff_year: int | None = None,
+        cache: Any | None = None, cache_mode: str | None = None, cache_dir: str | Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -310,6 +600,12 @@ class EvidenceStore:
         self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())
         self._lock = threading.Lock()
         self._files: dict[str, dict[str, Any]] = {}
+        self.cache = (
+            cache if cache is not None else (
+                acquire_cache.AcquireCache(cache_dir=cache_dir, mode=cache_mode)
+                if (cache_mode is not None or cache_dir is not None) else acquire_cache.get_default_cache()
+            )
+        )
         if self.manifest_path.is_file():
             try:
                 old = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -330,6 +626,13 @@ class EvidenceStore:
         low = joined.lower()
         return bool(self._exclude_ids and any(eid in low for eid in self._exclude_ids))
 
+    def _is_record_blocked(self, rec: Mapping[str, Any], *extra: Any) -> bool:
+        return self._is_blocked(
+            rec.get("title"), rec.get("authors"), rec.get("journal"), rec.get("abstract"),
+            rec.get("year"), rec.get("pmid"), rec.get("pmcid"), rec.get("doi"),
+            rec.get("oa_url"), rec.get("pdf_url"), rec.get("openalex_id"), *extra,
+        )
+
     def _confine_path(self, filename: str) -> Path:
         if not filename or filename.strip() != filename:
             raise ValueError(f"Invalid filename: {filename!r}")
@@ -347,22 +650,42 @@ class EvidenceStore:
             raise ValueError(f"Path escapes data_dir: {filename!r}")
         return resolved
 
-    def save_bytes(self, filename: str, content: bytes, *, source: str, url: str, description: str) -> Path:
+    def save_bytes(
+        self, filename: str, content: bytes, *, source: str, url: str, description: str,
+        raw_http: bool = True, http_method: str = "GET", derived_from: str | None = None,
+    ) -> Path:
         if self._is_blocked(filename, url, description):
-            raise ValueError(f"Refused saving blinded/excluded source: {filename!r}")
+            raise BlindingBlockedError(f"Refused saving blinded/excluded source: {filename!r}")
         fp = self._confine_path(filename)
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_bytes(content)
         rel_name = str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/")
-        rec = {
+        rec: dict[str, Any] = {
             "filename": rel_name, "source": source, "source_url": url, "url": url,
             "sha256": _sha256_bytes(content), "bytes": len(content),
             "retrieved_at": datetime.now(timezone.utc).isoformat(), "description": description,
+            "raw_http": bool(raw_http), "http_method": str(http_method or "GET").upper(),
         }
+        if derived_from is not None:
+            rec["derived_from"] = str(derived_from)
         with self._lock:
             self._files[rel_name] = rec
             self._flush_manifest()
         return fp
+
+    def _remove_saved_file(self, fp: Path) -> None:
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            rel_name = str(fp.resolve().relative_to(self.data_dir.resolve())).replace("\\", "/")
+        except ValueError:
+            rel_name = fp.name
+        with self._lock:
+            if rel_name in self._files:
+                del self._files[rel_name]
+                self._flush_manifest()
 
     def _flush_manifest(self) -> None:
         files = [self._files[k] for k in sorted(self._files)]
@@ -388,7 +711,8 @@ class EvidenceStore:
         return payload
 
     def _save_tables_csv(
-        self, tables: list[dict[str, Any]], pfx: str, source: str, url: str, desc_fn: Callable[[dict[str, Any]], str],
+        self, tables: list[dict[str, Any]], pfx: str, source: str, url: str,
+        desc_fn: Callable[[dict[str, Any]], str], *, derived_from: str | None = None,
     ) -> list[str]:
         csv_paths: list[str] = []
         for i, tbl in enumerate(tables, 1):
@@ -397,9 +721,48 @@ class EvidenceStore:
             w.writerow(tbl["headers"])
             w.writerows(tbl["rows"])
             tfn = f"{pfx}_table{i}.csv"
-            self.save_bytes(tfn, buf.getvalue().encode("utf-8"), source=source, url=url, description=desc_fn(tbl))
+            self.save_bytes(tfn, buf.getvalue().encode("utf-8"), source=source, url=url, description=desc_fn(tbl), raw_http=False, derived_from=derived_from)
             csv_paths.append(tfn)
         return csv_paths
+
+    def http_request(
+        self, method: str, url: str, *, params: dict[str, Any] | None = None, json_body: Any | None = None,
+        data: Any | None = None, timeout: int = DEFAULT_TIMEOUT, retries: int = 3, headers: dict[str, str] | None = None,
+        wayback_fallback: bool = False, before_date: str | None = None, use_cache: bool = True,
+        force_refresh: bool = False, cache_ttl_s: int | None = None, cache: Any | None = None,
+        validate_resp: Callable[[_CachedResponse], bool] | None = None, _ignore_query_in_resp_url: bool = False,
+    ) -> Any:
+        """Blinding-checked HTTP request backed by self.cache, retry backoff, and optional Wayback failover."""
+        pre_parts: list[Any] = [url, unquote(str(url)), _serialize_for_blinding(json_body), _serialize_for_blinding(data)]
+        if not _ignore_query_in_resp_url:
+            full_req = _append_query_params(url, params)
+            pre_parts.extend([full_req, unquote(full_req), _serialize_for_blinding(params)])
+        if self._is_blocked(*pre_parts):
+            raise BlindingBlockedError(f"Refused fetching blinded/excluded URL: {url!r}")
+
+        def _validate(resp: _CachedResponse) -> bool:
+            resp_url = getattr(resp, "url", None)
+            if resp_url:
+                check_url = str(resp_url).split("?", 1)[0] if _ignore_query_in_resp_url else str(resp_url)
+                if self._is_blocked(check_url, unquote(check_url)):
+                    raise BlindingBlockedError(f"Refused redirected/cached blinded/excluded URL: {resp_url!r}")
+            return True if validate_resp is None else bool(validate_resp(resp))
+
+        method_u = str(method or "GET").strip().upper()
+        req_kw: dict[str, Any] = dict(
+            params=params, json_body=json_body, data=data, timeout=timeout, retries=retries, headers=headers,
+            wayback_fallback=wayback_fallback, before_date=before_date, use_cache=use_cache, force_refresh=force_refresh,
+            cache_ttl_s=cache_ttl_s, cache=cache if cache is not None else self.cache, validate_resp=_validate,
+        )
+        if method_u == "GET" and _http_get is not _ORIG_HTTP_GET:
+            r = _http_get(url, **req_kw)
+            _validate(r)
+            return r
+        if method_u == "POST" and _http_post is not _ORIG_HTTP_POST:
+            r = _http_post(url, **req_kw)
+            _validate(r)
+            return r
+        return _http_request(method_u, url, **req_kw)
 
     def preview_csv(
         self, filename: str, *, max_rows: int = 10, holdout_cutoff_year: int | None = None, cutoff_year: int | None = None, op: str = ">=",
@@ -429,225 +792,197 @@ class EvidenceStore:
 
     def fetch_url(
         self, url: str, filename: str, *, source: str, description: str, params: dict[str, Any] | None = None,
+        wayback_fallback: bool = True, before_date: str | None = None, use_cache: bool = True,
+        force_refresh: bool = False, headers: dict[str, str] | None = None,
     ) -> Path:
         if self._is_blocked(url, description, filename):
-            raise ValueError(f"Refused fetching blinded/excluded URL: {filename!r}")
-        r = _http_get(url, params=params)
-        if self._is_blocked(r.url):
-            raise ValueError(f"Refused redirected blinded/excluded URL: {filename!r}")
-        return self.save_bytes(filename, r.content, source=source, url=r.url, description=description)
-
-    def who_gho_search(self, keyword: str, top: int = 25) -> list[dict[str, str]]:
-        kw = keyword.replace("'", "''")
-        r = _http_get("https://ghoapi.azureedge.net/api/Indicator", params={"$filter": f"contains(IndicatorName,'{kw}')", "$top": str(top)})
-        return [{"code": v.get("IndicatorCode", ""), "name": v.get("IndicatorName", "")} for v in ((r.json() or {}).get("value") or [])]
-
-    def who_gho_fetch(
-        self, indicator_code: str, *, country_iso3: str | None = None, filename: str | None = None, description: str = "",
-    ) -> list[dict[str, Any]]:
-        params = {"$filter": f"SpatialDim eq '{country_iso3}'"} if country_iso3 else None
-        r = _http_get(f"https://ghoapi.azureedge.net/api/{indicator_code}", params=params)
-        fn = filename or _safe_filename(f"who_gho_{indicator_code}_{country_iso3 or 'ALL'}.json")
-        self.save_bytes(fn, r.content, source="WHO Global Health Observatory OData API", url=r.url, description=description or f"WHO GHO indicator {indicator_code} ({country_iso3 or 'ALL'})")
-        return (r.json() or {}).get("value") or []
-
-    def world_bank_fetch(
-        self, iso3: str, indicator_code: str, *, filename: str | None = None, description: str = "",
-    ) -> dict[int, float]:
-        r = _http_get(f"https://api.worldbank.org/v2/country/{iso3}/indicator/{indicator_code}", params={"format": "json", "per_page": "1000"})
-        fn = filename or _safe_filename(f"wb_{indicator_code}_{iso3}.json")
-        self.save_bytes(fn, r.content, source="World Bank WDI API", url=r.url, description=description or f"World Bank {indicator_code} for {iso3}")
-        j = r.json()
-        rows = j[1] if isinstance(j, list) and len(j) > 1 and isinstance(j[1], list) else []
-        out: dict[int, float] = {}
-        for row in rows:
-            if row.get("value") is not None and row.get("date"):
-                try:
-                    out[int(row["date"])] = float(row["value"])
-                except ValueError:
-                    pass
-        return out
-
-    def dhs_search_indicators(self, keyword: str, max_results: int = 30) -> list[dict[str, str]]:
-        r = _http_get("https://api.dhsprogram.com/rest/dhs/indicators", params={"returnFields": "IndicatorId,Label,Definition", "perpage": "2000"})
-        kw, hits = keyword.lower(), []
-        for row in (r.json() or {}).get("Data") or []:
-            lbl, defn = str(row.get("Label") or ""), str(row.get("Definition") or "")
-            if kw in lbl.lower() or kw in defn.lower():
-                hits.append({"id": str(row.get("IndicatorId") or ""), "label": lbl})
-                if len(hits) >= max_results:
-                    break
-        return hits
-
-    def dhs_fetch(
-        self, country_ids: str, indicator_ids: str, *, breakdown: str = "all", filename: str | None = None, description: str = "",
-    ) -> list[dict[str, Any]]:
-        url, eff_b = "https://api.dhsprogram.com/rest/dhs/data", breakdown
-        params = {"countryIds": country_ids, "indicatorIds": indicator_ids, "breakdown": eff_b, "perPage": "1000"}
-        r = _http_get(url, params=params)
-        rows = (r.json() or {}).get("Data") or []
-        if not rows and eff_b == "subnational":
-            eff_b = params["breakdown"] = "all"
-            r = _http_get(url, params=params)
-            rows = (r.json() or {}).get("Data") or []
-        fn = filename or _safe_filename(f"dhs_{country_ids}_{indicator_ids}_{eff_b}.json")
-        self.save_bytes(fn, r.content, source="DHS Program Indicator API", url=r.url, description=description or f"DHS {indicator_ids} for {country_ids} ({eff_b})")
-        return rows
-
-    def hdx_search(self, query: str, *, rows: int = 15, save_filename: str | None = None) -> list[dict[str, Any]]:
-        """Query HDX CKAN API for open tabular datasets (blinded in memory; cache isolated outside data_dir)."""
-        r = _http_get("https://data.humdata.org/api/3/action/package_search", params={"q": query, "rows": str(rows)})
-        cleaned: list[dict[str, Any]] = []
-        for pkg in (((r.json() or {}).get("result") or {}).get("results") or []):
-            if not isinstance(pkg, dict):
-                continue
-            title, notes_full = _clean_text(pkg.get("title")), _clean_text(pkg.get("notes"))
-            org, pkg_name = _clean_text((pkg.get("organization") or {}).get("title")), str(pkg.get("name") or "")
-            if self._is_blocked(title, notes_full, org, pkg_name, pkg.get("id")):
-                continue
-            resources = []
-            for res in (pkg.get("resources") or []):
-                if not isinstance(res, dict):
-                    continue
-                rurl, rname = str(res.get("url") or res.get("download_url") or "").strip(), _clean_text(res.get("name"))
-                if rurl and not self._is_blocked(rname, rurl, res.get("description")):
-                    resources.append({"name": rname, "format": str(res.get("format") or "").upper(), "url": rurl, "last_modified": res.get("last_modified"), "size": res.get("size")})
-            cleaned.append({
-                "id": str(pkg.get("id") or ""), "name": pkg_name, "title": title, "organization": org,
-                "dataset_date": str(pkg.get("dataset_date") or ""), "last_modified": pkg.get("metadata_modified"),
-                "notes": notes_full[:600], "resources": resources,
-            })
-        if save_filename:
-            self._write_search_cache(save_filename, query, cleaned)
-        return cleaned
-
-    def zenodo_search(
-        self, query: str, *, size: int = 15, record_type: str | None = "dataset", save_filename: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Query Zenodo REST API for open peer-reviewed datasets (blinded in memory; cache isolated outside data_dir)."""
-        params = {"q": query, "size": str(size), **({"type": str(record_type)} if record_type else {})}
-        r = _http_get("https://zenodo.org/api/records", params=params)
-        cleaned: list[dict[str, Any]] = []
-        for hit in (((r.json() or {}).get("hits") or {}).get("hits") or []):
-            if not isinstance(hit, dict):
-                continue
-            meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
-            title, desc_full = _clean_text(meta.get("title")), _clean_text(meta.get("description"))
-            doi = str(hit.get("doi") or meta.get("doi") or "")
-            creators = "; ".join(_clean_text(c.get("name")) for c in (meta.get("creators") or []) if isinstance(c, dict))
-            if self._is_blocked(title, desc_full, creators, doi, hit.get("id")):
-                continue
-            files = []
-            for fobj in (hit.get("files") or []):
-                if not isinstance(fobj, dict):
-                    continue
-                fkey, dl_url = str(fobj.get("key") or "").strip(), str(((fobj.get("links") or {}).get("self")) or "").strip()
-                if dl_url and not self._is_blocked(fkey, dl_url):
-                    files.append({"filename": fkey, "size": fobj.get("size"), "checksum": fobj.get("checksum"), "url": dl_url})
-            links = hit.get("links") or {}
-            cleaned.append({
-                "id": str(hit.get("id") or ""), "doi": doi, "title": title, "creators": creators,
-                "publication_date": str(meta.get("publication_date") or ""),
-                "license": str(((meta.get("license") or {}).get("id")) or ""),
-                "html_url": str(links.get("self_html") or links.get("html") or ""),
-                "description": desc_full[:600], "files": files,
-            })
-        if save_filename:
-            self._write_search_cache(save_filename, query, cleaned)
-        return cleaned
-
-    def epmc_search(
-        self, query: str, *, page_size: int = 25, open_access_only: bool = False,
-        save_filename: str | None = None, allow_data_dir_save: bool = False,
-    ) -> list[dict[str, Any]]:
-        q = f"({query}) AND OPEN_ACCESS:y AND HAS_FT:y" if open_access_only else query
-        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-        r = _http_get(url, params={"query": q, "format": "json", "resultType": "core", "pageSize": str(page_size)})
-        cleaned: list[dict[str, Any]] = []
-        for item in (((r.json() or {}).get("resultList") or {}).get("result") or []):
-            title, authors, abstract = _clean_text(item.get("title")), _clean_text(item.get("authorString")), _clean_text(item.get("abstractText"))
-            journal = _clean_text((item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle"))
-            if self._is_blocked(title, authors, journal, abstract, item.get("pubYear"), item.get("pmid"), item.get("pmcid"), item.get("doi")):
-                continue
-            cleaned.append({
-                "pmid": str(item.get("pmid") or ""), "pmcid": str(item.get("pmcid") or ""),
-                "doi": str(item.get("doi") or ""), "title": title, "authors": authors,
-                "year": item.get("pubYear"), "journal": journal,
-                "is_open_access": str(item.get("isOpenAccess") or "") == "Y",
-                "has_fulltext": bool(item.get("pmcid")), "abstract": abstract,
-            })
-        if save_filename:
-            if allow_data_dir_save:
-                safe_q = "[redacted-query]" if self._is_blocked(q) else q
-                safe_url = url if self._is_blocked(r.url) else r.url
-                payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
-                self.save_bytes(save_filename, payload, source="EPMC REST API (filtered primary literature)", url=safe_url, description=f"EPMC primary search ({len(cleaned)} records)")
-            else:
-                self._write_search_cache(save_filename, q, cleaned)
-        return cleaned
-
-    def epmc_fetch_fulltext_tables(self, pmcid: str, *, prefix: str | None = None, save_tables_csv: bool = True) -> dict[str, Any]:
-        """Download open-access PMC fullTextXML and extract ALL <table-wrap> tables + Methods/Results text."""
-        pmcid = pmcid.strip().upper()
-        if not pmcid.startswith("PMC"):
-            pmcid = "PMC" + pmcid
-        if self._is_blocked(pmcid):
-            return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
-        url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
-        try:
-            r = _http_get(url, timeout=15, retries=1)
-        except Exception:
-            r = _http_get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", params={"db": "pmc", "id": pmcid, "retmode": "xml"}, timeout=35, retries=2)
-            url = r.url
-        xml_text = r.text
-        m_title = re.search(r"<article-title[^>]*>(.*?)</article-title>", xml_text, re.S | re.I)
-        art_title = _clean_text(m_title.group(1)) if m_title else ""
-        art_ids = [_clean_text(m) for m in re.findall(r"<article-id[^>]*>(.*?)</article-id>", xml_text, re.S | re.I)]
-        surnames = [_clean_text(m) for m in re.findall(r"<surname[^>]*>(.*?)</surname>", xml_text[:25000], re.S | re.I)]
-        if self._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames)):
-            return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
-        pfx = _safe_filename(prefix or f"epmc_ft_{pmcid}")
-        self.save_bytes(f"{pfx}.xml", r.content, source="PMC Open-Access Full-Text JATS XML", url=url, description=f"Full-text JATS XML for {pmcid}: {art_title[:120]}")
-        tables, sections = parse_jats_tables(xml_text), parse_jats_sections(xml_text)
-        csv_paths = (
-            self._save_tables_csv(tables, pfx, "PMC Open-Access Full-Text Table Extraction", url, lambda tbl: f"{pmcid} {tbl['label']}: {tbl['caption'][:120]}")
-            if (save_tables_csv and tables) else []
+            raise BlindingBlockedError(f"Refused fetching blinded/excluded URL: {filename!r}")
+        r = self.http_request(
+            "GET", url, params=params, headers=headers, wayback_fallback=wayback_fallback,
+            before_date=before_date, use_cache=use_cache, force_refresh=force_refresh,
         )
-        return {"pmcid": pmcid, "title": art_title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "sections": sections}
+        resp_url = str(getattr(r, "url", None) or url)
+        if self._is_blocked(resp_url, unquote(resp_url)):
+            raise BlindingBlockedError(f"Refused redirected blinded/excluded URL: {filename!r}")
+        return self.save_bytes(filename, r.content, source=source, url=resp_url, description=description, raw_http=True)
+
+    def _process_html_document(
+        self, html_text: str, *, url: str, final_url: str, prefix: str, source: str, table_source: str,
+        text_desc_prefix: str, save_tables_csv: bool, save_text: bool, max_text_chars: int, extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        title, tables, body_text = parse_html_tables(html_text)
+        if self._is_blocked(url, final_url, title, body_text, _tables_to_text(tables), prefix):
+            raise BlindingBlockedError(f"Refused blinded/excluded HTML document: {url!r}")
+        pfx = _safe_filename(prefix)
+        csv_paths = self._save_tables_csv(tables, pfx, table_source, final_url, lambda tbl: f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}") if (save_tables_csv and tables) else []
+        text_path: str | None = None
+        if save_text and body_text:
+            text_path = f"{pfx}_text.txt"
+            self.save_bytes(text_path, body_text[:max_text_chars].encode("utf-8"), source=source, url=final_url, description=f"{text_desc_prefix} {title[:120]}".strip(), raw_http=False)
+        return {"url": url, "final_url": final_url, "title": title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "text_file": text_path, **(extra or {})}
 
     def fetch_html_tables(
         self, url: str, *, prefix: str, source: str = "Open Public-Health HTML Report",
         save_tables_csv: bool = True, save_text: bool = True, max_text_chars: int = 80000,
+        wayback_fallback: bool = True, before_date: str | None = None, use_cache: bool = True,
     ) -> dict[str, Any]:
-        """Fetch an open HTML report, apply in-memory blinding filters, and extract HTML <table> grids to CSVs."""
+        """Fetch an open HTML report (with caching + Wayback failover), apply blinding filters, and extract HTML <table> grids."""
         url = str(url).strip()
-        if self._is_blocked(url):
+        if self._is_blocked(url, prefix):
             return {"url": url, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
-        title, tables, body_text = parse_html_tables(_http_get(url).text)
-        if self._is_blocked(url, title):
-            return {"url": url, "title": title, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
-        pfx = _safe_filename(prefix)
-        csv_paths = (
-            self._save_tables_csv(tables, pfx, f"{source} (HTML Table Extraction)", url, lambda tbl: f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}")
-            if (save_tables_csv and tables) else []
-        )
-        text_path: str | None = None
-        if save_text and body_text:
-            text_path = f"{pfx}_text.txt"
-            self.save_bytes(text_path, body_text[:max_text_chars].encode("utf-8"), source=source, url=url, description=f"Extracted text for {title[:120]}")
-        return {"url": url, "title": title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "text_file": text_path}
 
-    def crossref_verify_doi(self, doi: str) -> dict[str, Any]:
-        doi = doi.strip()
-        if self._is_blocked(doi):
-            return {"doi": doi, "blocked": True}
-        msg = (_http_get(f"https://api.crossref.org/works/{doi}").json() or {}).get("message") or {}
-        title = _clean_text((msg.get("title") or [""])[0])
-        authors = " ".join(str(a.get("family") or "") for a in (msg.get("author") or []) if isinstance(a, dict))
-        if self._is_blocked(doi, title, authors):
-            return {"doi": doi, "blocked": True}
-        year = next((parts[0] for k in ("published-print", "published-online", "issued") if (parts := ((msg.get(k) or {}).get("date-parts") or [[]])[0])), None)
-        return {"doi": doi, "title": title, "year": year, "journal": _clean_text((msg.get("container-title") or [""])[0]), "url": f"https://doi.org/{doi}"}
+        def _validate_html(resp: _CachedResponse) -> bool:
+            f_url = str(getattr(resp, "url", None) or url)
+            title, tables, body_text = parse_html_tables(resp.text)
+            return not self._is_blocked(url, f_url, title, body_text, _tables_to_text(tables), prefix)
+
+        try:
+            r = self.http_request("GET", url, wayback_fallback=wayback_fallback, before_date=before_date, use_cache=use_cache, validate_resp=_validate_html)
+            return self._process_html_document(
+                r.text, url=url, final_url=str(getattr(r, "url", None) or url), prefix=prefix, source=source,
+                table_source=f"{source} (HTML Table Extraction)", text_desc_prefix="Extracted text for",
+                save_tables_csv=save_tables_csv, save_text=save_text, max_text_chars=max_text_chars,
+                extra={"from_cache": bool(getattr(r, "from_cache", False)), "from_wayback": bool(getattr(r, "from_wayback", False))},
+            )
+        except BlindingBlockedError:
+            return {"url": url, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
+
+    def fetch_js_rendered(
+        self, url: str, *, prefix: str, source: str = "JS-Rendered Public-Health Portal",
+        wait_ms: int = 2500, save_tables_csv: bool = True, save_text: bool = True,
+        max_text_chars: int = 80000, wayback_fallback: bool = True, before_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Render a JS-driven page via optional Playwright Chromium, falling back gracefully to fetch_html_tables."""
+        url = str(url).strip()
+        if self._is_blocked(url, prefix):
+            return {"url": url, "blocked": True, "js_rendered": False, "n_tables": 0, "tables": [], "table_csvs": []}
+
+        fallback_reason: str | None = None
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+        except ImportError:
+            fallback_reason, sync_playwright = "playwright_not_installed", None
+
+        html_text, final_url = None, url
+        if sync_playwright is not None:
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    try:
+                        page = browser.new_page(user_agent=USER_AGENT)
+                        page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT * 1000)
+                        if wait_ms > 0:
+                            page.wait_for_timeout(int(wait_ms))
+                        final_url, html_text = str(page.url or url), page.content()
+                    finally:
+                        browser.close()
+            except BlindingBlockedError:
+                raise
+            except Exception as exc:
+                fallback_reason = f"playwright_error: {type(exc).__name__}: {exc}"
+
+        if html_text is not None:
+            try:
+                return self._process_html_document(
+                    html_text, url=url, final_url=final_url, prefix=prefix, source=source,
+                    table_source=f"{source} (JS HTML Table Extraction)", text_desc_prefix="JS-rendered text for",
+                    save_tables_csv=save_tables_csv, save_text=save_text, max_text_chars=max_text_chars,
+                    extra={"js_rendered": True, "fallback_reason": None},
+                )
+            except BlindingBlockedError:
+                return {"url": url, "blocked": True, "js_rendered": True, "n_tables": 0, "tables": [], "table_csvs": []}
+
+        res = self.fetch_html_tables(
+            url, prefix=prefix, source=source, save_tables_csv=save_tables_csv, save_text=save_text,
+            max_text_chars=max_text_chars, wayback_fallback=wayback_fallback, before_date=before_date,
+        )
+        res["js_rendered"], res["fallback_reason"] = False, fallback_reason
+        return res
+
+    def ingest_local_data(
+        self, src_dir: str | Path, *, subdir: str = "local_inputs",
+        source_label: str = "Local Institutional Dataset", glob: str = "**/*",
+    ) -> list[dict[str, Any]]:
+        """Securely ingest approved local files into data_dir/<subdir>/ with symlink/dotfile/blinding guards and SHA-256 manifest."""
+        src_root = Path(src_dir)
+        if src_root.is_symlink() or not src_root.exists() or not src_root.is_dir():
+            raise ValueError(f"Invalid or symlink local source directory: {src_dir!r}")
+        resolved_root = src_root.resolve()
+        clean_sub = str(subdir or "").strip().strip("/")
+        if clean_sub and (".." in Path(clean_sub).parts or Path(clean_sub).is_absolute()):
+            raise ValueError(f"Invalid subdir: {subdir!r}")
+
+        ingested: list[dict[str, Any]] = []
+        for entry in sorted(src_root.glob(glob)):
+            try:
+                rel = entry.relative_to(src_root)
+            except ValueError:
+                continue
+            if not rel.parts or any(part.startswith(".") for part in rel.parts):
+                continue
+            cur = src_root
+            if any((cur := cur / part).is_symlink() for part in rel.parts) or not entry.is_file() or resolved_root not in entry.resolve().parents:
+                continue
+            rel_posix = rel.as_posix()
+            if self._is_blocked(rel_posix, entry.name):
+                continue
+            raw = entry.read_bytes()
+            if self._is_blocked(raw[:1_048_576].decode("utf-8", errors="ignore")):
+                continue
+            dst_rel, source_url = (f"{clean_sub}/{rel_posix}" if clean_sub else rel_posix), f"local://{rel_posix}"
+            fp = self.save_bytes(dst_rel, raw, source=source_label, url=source_url, description=f"{source_label}: {rel_posix}", raw_http=False, http_method="LOCAL")
+            saved_rel = str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/")
+            ingested.append({"filename": saved_rel, "source": source_label, "source_url": source_url, "sha256": _sha256_bytes(raw), "bytes": len(raw)})
+        return ingested
+
+    # --- Thin delegators to v3.lib.acquire_scholarly and v3.lib.acquire_sources ---
+    def _ncbi_pubmed_search(self, *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly._ncbi_pubmed_search(self, *args, **kwargs)
+    def epmc_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_search(self, *args, **kwargs)
+    def epmc_fetch_fulltext_tables(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_fetch_fulltext_tables(self, *args, **kwargs)
+    def openalex_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.openalex_search(self, *args, **kwargs)
+    def unpaywall_lookup(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.unpaywall_lookup(self, *args, **kwargs)
+    def preprint_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.preprint_search(self, *args, **kwargs)
+    def scholarly_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.scholarly_search(self, *args, **kwargs)
+    def fetch_oa_fulltext(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.fetch_oa_fulltext(self, *args, **kwargs)
+    def crossref_verify_doi(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        from v3.lib import acquire_scholarly; return acquire_scholarly.crossref_verify_doi(self, *args, **kwargs)
+    def eurostat_fetch(self, *args: Any, **kwargs: Any) -> Path:
+        from v3.lib import acquire_sources; return acquire_sources.eurostat_fetch(self, *args, **kwargs)
+    def who_gho_search(self, *args: Any, **kwargs: Any) -> list[dict[str, str]]:
+        from v3.lib import acquire_sources; return acquire_sources.who_gho_search(self, *args, **kwargs)
+    def who_gho_fetch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.who_gho_fetch(self, *args, **kwargs)
+    def world_bank_fetch(self, *args: Any, **kwargs: Any) -> dict[int, float]:
+        from v3.lib import acquire_sources; return acquire_sources.world_bank_fetch(self, *args, **kwargs)
+    def dhs_search_indicators(self, *args: Any, **kwargs: Any) -> list[dict[str, str]]:
+        from v3.lib import acquire_sources; return acquire_sources.dhs_search_indicators(self, *args, **kwargs)
+    def dhs_fetch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.dhs_fetch(self, *args, **kwargs)
+    def hdx_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.hdx_search(self, *args, **kwargs)
+    def zenodo_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.zenodo_search(self, *args, **kwargs)
+    def ecdc_atlas_fetch(self, *args: Any, **kwargs: Any) -> Path:
+        from v3.lib import acquire_sources; return acquire_sources.ecdc_atlas_fetch(self, *args, **kwargs)
+    def cdc_atlasplus_fetch(self, *args: Any, **kwargs: Any) -> Path:
+        from v3.lib import acquire_sources; return acquire_sources.cdc_atlasplus_fetch(self, *args, **kwargs)
+    def un_wpp_fetch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.un_wpp_fetch(self, *args, **kwargs)
+    def who_wuenic_fetch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.who_wuenic_fetch(self, *args, **kwargs)
+    def iarc_globocan_fetch(self, *args: Any, **kwargs: Any) -> Path:
+        from v3.lib import acquire_sources; return acquire_sources.iarc_globocan_fetch(self, *args, **kwargs)
+    @staticmethod
+    def list_vetted_sources() -> dict[str, dict[str, str]]:
+        from v3.lib import acquire_sources; return acquire_sources.list_vetted_sources()
 
 
 class _HTMLTableAndTextParser(HTMLParser):
@@ -752,32 +1087,11 @@ def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
     return re.sub(r"\s+", " ", "".join(p.title_parts)).strip(), p.tables, re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
 
 
-def write_bibliography(
-    out_path: str | Path,
-    *,
-    papers: list[dict[str, Any]],
-    parameters: list[dict[str, Any]],
-    datasets: list[dict[str, Any]] | None = None,
-    exclude_regex: str | None = None,
-) -> Path:
-    """Write schema-valid bibliography.json ('papers' + numeric 'parameters', filtering any excluded IDs)."""
-    excl = re.compile(exclude_regex, re.I) if exclude_regex else None
-    keep = lambda rec: isinstance(rec, dict) and (excl is None or not excl.search(json.dumps(rec, ensure_ascii=False)))
-    clean_params = []
-    for p in parameters:
-        if not keep(p):
-            continue
-        rec = dict(p)
-        if rec.get("value") is None:
-            for alt in ("point", "median", "mean", "estimate"):
-                if rec.get(alt) is not None:
-                    rec["value"] = rec[alt]
-                    break
-        clean_params.append(rec)
-    doc: dict[str, Any] = {"papers": [p for p in papers if keep(p)], "parameters": clean_params}
-    if datasets is not None:
-        doc["datasets"] = [d for d in datasets if keep(d)]
-    op = Path(out_path)
-    op.parent.mkdir(parents=True, exist_ok=True)
-    op.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    return op
+from v3.lib.acquire_scholarly import (  # noqa: E402, F401
+    _extract_openalex_work,
+    _parse_pubmed_efetch_xml,
+    _reconstruct_openalex_abstract,
+    parse_jats_sections,
+    parse_jats_tables,
+    write_bibliography,
+)

@@ -237,6 +237,16 @@ def _load_manifest_entries(man_p: Path) -> tuple[list[dict[str, Any]] | None, st
     return (entries, None) if (isinstance(entries, list) and entries) else (None, "data_collected/manifest.json lists 0 primary datasets")
 
 
+def _is_valid_local_source_url(raw_url: str) -> bool:
+    if not raw_url.startswith("local://"):
+        return False
+    rest = raw_url[len("local://"):].strip()
+    if not rest or rest.startswith("/") or "\\" in rest or "\x00" in rest:
+        return False
+    parts = [p for p in rest.split("/") if p]
+    return bool(parts) and not any(p in (".", "..") for p in parts)
+
+
 def _verify_manifest_files(app_dir: Path, hard: list[str] | None = None) -> tuple[set[str], set[str], set[str], str | None]:
     verified, url_files, urls = set(), set(), set()
     data_dir = app_dir / "data_collected"
@@ -278,7 +288,8 @@ def _verify_manifest_files(app_dir: Path, hard: list[str] | None = None) -> tupl
             continue
         rel = fp_res.relative_to(data_root).as_posix()
         verified.add(rel)
-        if (raw_url := str(item.get("source_url") or item.get("url") or "").strip()).startswith(("http://", "https://")):
+        raw_url = str(item.get("source_url") or item.get("url") or "").strip()
+        if raw_url.startswith(("http://", "https://")) or _is_valid_local_source_url(raw_url):
             url_files.add(rel)
             urls.add(raw_url.rstrip("/").lower())
     return verified, url_files, urls, None

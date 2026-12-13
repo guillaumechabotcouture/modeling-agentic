@@ -175,6 +175,8 @@ def _build_cleanroom_env(
         "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "NUMEXPR_NUM_THREADS": "2",
         "MPLCONFIGDIR": str(tmp_root / ".mpl"),
         "V3_COMPUTE_MODE": "local", "MA_COMPUTE_BACKEND": "local",
+        "MA_ACQUIRE_CACHE": "off", "MA_ACQUIRE_CACHE_LOCKED": "1",
+        "MA_ACQUIRE_CACHE_DIR": "", "MA_ACQUIRE_BLOB_ACCOUNT": "", "MA_ACQUIRE_BLOB_PREFIX": "",
         "DMB_DATA_DIR": str(tmp_data), "DMB_OUT_DIR": str(tmp_out),
         "PYTHONPATH": os.pathsep.join(pp_parts),
         "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
