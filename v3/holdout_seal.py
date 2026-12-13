@@ -1,249 +1,192 @@
-"""Transactional, host-managed pre-holdout data seal and append-only exposure ledger.
-
-Design invariants (hardened by v3.5.2 Goodhart + Pre-Merge Cross-Model PR Diff reviews):
-  1. Raw Stage-1 `data_collected/` + raw `manifest.json` are archived once into
-     `state_dir/sealed_vault/data_collected/` (never overwritten on resume!).
-  2. Directory replacements stage beside the destination. If OverlayFS refuses a directory
-     rename, the old tree is copied before removal. Symlinks are never followed during replacement.
-  3. Tabular CSV holdout stripping uses index-based `csv.reader`/`csv.writer` (preserving duplicate
-     headers/columns cleanly), real chronological `datetime.date` parsing (`YYYY-M-D`, `YYYY/M/D`,
-     ISO timestamps — zero lexicographic string-date leaks!), quarantines fully held-out files
-     (still safely preserved in `sealed_vault/`), and refuses `seal_status="sealed"` if any
-     declared holdout file/column remains unfilterable or exposed.
-  4. Unlocked/exposed state is irreversible on resume; an authoritative append-only ledger lives at
-     `state_dir/holdout_seal_ledger.json` (outside snapshots!) and tracks changes strictly to the
-     **frozen pre-holdout calibration file set** (so Stage 2b adding new policy/reproduce files does
-     not falsely inflate `holdout_looks` from 1 -> 2!). Export `output/holdout_seal_audit.json`
-     unconditionally before every full verification so modified summaries can never fool the verifier.
-"""
+"""Transactional, host-managed pre-holdout data seal, single-look freeze, and exposure ledger."""
 from __future__ import annotations
 
-import csv
-import datetime
-import errno
-import fnmatch
-import hashlib
-import json
-import os
-import re
-import shutil
-import tempfile
-import time
+import csv, datetime, errno, fnmatch, hashlib, json, os, re, shutil, tempfile, time
 from pathlib import Path
 from typing import Any
-
 import yaml
 
 _YEAR_ONLY_RE = re.compile(r"^(19\d{2}|20\d{2})$")
 _YMD_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
 _YM_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})$")
 _DMY_MDY_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](19\d{2}|20\d{2})$")
+_TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
+
+_NON_CAL_EXACT = frozenset("reproduce.py figures.py plots.py policy.py report.py scenarios.py score_holdout.py probe.py coupling_probe.py sensitivity.py economics.py cea.py bibliography.py make_brief.py brief.py build_brief.py schematic.py".split())
+_NON_CAL_PREFIXES = ("acquisition/", "plot_", "report_", "policy_", "scenario_", "scenarios_", "score_holdout_", "stage1_", "stage2b_", "fig_", "figure_", "figures_", "sensitivity_", "cea_", "economics_", "brief_", "make_", "table_", "tables_", "dashboard_")
+_NON_CAL_PY_SUFS = ("_probe.py", "_sensitivity.py", "_cea.py", "_economics.py", "_figures.py", "_plots.py", "_report.py")
+_NON_CAL_SUFS = (".md", ".png", ".pdf", ".txt", ".log")
+_NON_CAL_FIG_RE = re.compile(r"^fig\d+[_-]")
+_NEW_CAL_MOD_RE = re.compile(r"(?:calibrat|engine|refit|(?:^|_)fit|posterior|sampler|likelihood|mcmc|(?<![a-z])smc(?![a-z])|(?<![a-z])amis(?![a-z]))", re.I)
+
+_CAL_HOLDOUT_RE = re.compile(r"(?:^|_)(?:holdout|held_?out|post_?unlock|post_?freeze|sealed_?eval|oos_?final|stage2b)(?:$|_)")
+_CAL_PREHOLDOUT_RE = re.compile(r"(?:^|_)(?:pre_?holdout|pre_?unlock)(?:$|_)")
+_CAL_POST_META_RE = re.compile(r"(?:^|_)(?:oos|policy_gate|policy_admitted|verified_at|verified_utc|verifier|seal_status|holdout_looks)(?:$|_)")
+_CAL_EPHEMERAL_RE = re.compile(r"(?:^|_)(?:wall_s|runtime|elapsed)(?:$|_)")
+_CAL_PREHOLDOUT_CV_RE = re.compile(r"(?:^|_)(?:rolling|cross_?val|backtest\d*|pre_?holdout|pre_?unlock|train|training|in_?sample|cv\d*|fold\d*|folds)(?:$|_)")
+_CAL_FAILURE_STATUS_RE = re.compile(r"(?:fail|error|diverg|reject|block|invalid|unconverg|broken|abort|not_ready|incomplete)", re.I)
+_CAL_CORE_PHRASE_RE = re.compile(r"(?:^|_)(?:log_lik|log_likelihood|r_hat|pareto_k|calibration_status|effective_sample_size|loo_cv|psis_loo)(?:$|_)")
+_CAL_PROTECTED_PHRASE_RE = re.compile(r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo)(?:$|_)")
+
+_CAL_TOP_EPHEMERAL = frozenset(("stage", "phase"))
+_CAL_TOP_META = frozenset(("status", "notes", "caveats", "warnings"))
+_CAL_TEXT_META = frozenset("notes caveats warnings reason reasons blocking_reasons message".split())
+_CAL_EPHEMERAL_KEYS = frozenset("timestamp generated_at generated_utc updated_at updated_utc created_at created_utc wall_seconds runtime_seconds elapsed_seconds timing_seconds evaluation_timestamp".split())
+_CAL_POST_META_KEYS = frozenset(
+    "ready_for_policy_runs acceptance_gates_cleared gates_cleared policy_admitted admitted_for_policy policy_gate "
+    "policy_gate_reason policy_ready policy_status stage2b_status stage2b_summary stage2b_metrics stage2b_exit stage2a_exit "
+    "holdout_verified_at holdout_metrics holdout_summary holdout_looks seal_status pre_unlock_seal_status verification_status "
+    "verification_summary verifier_status verifier_ok verified_at verified_utc audit_status audit_summary gate_status gate_reason stage_status exit_status run_status".split()
+)
+_CAL_EPHEMERAL_SUBSTRS = ("wall_sec", "wall_time", "runtime_s", "runtime_sec", "elapsed_s", "elapsed_sec", "elapsed_time", "timing_s", "timing_sec", "timing_ms", "run_timing", "stage_timing", "sec_per_", "timestamp", "generated_at", "generated_utc", "updated_at", "updated_utc", "created_at", "created_utc", "verified_at", "verified_utc", "_utc")
+_CAL_PROTECTED_TOKENS = frozenset("fitted posterior posteriors param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo draws draw samples sample trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients hyperparam hyperparams hyperparameter hyperparameters".split())
+_CAL_CORE_TOKENS = _CAL_PROTECTED_TOKENS | frozenset("sampler samplers ess rhat pareto train training rolling stacking hypothesis hypotheses weight weights refit".split())
+_STATUS_PARENT_META = frozenset("status reason reasons blocking_reasons message notes caveats warnings admitted completed".split())
+_POST_UNLOCK_ADDONS = frozenset(("empirical_benchmarks",))
+_STATE_IMG_DOC_SUFS = (".png", ".pdf", ".svg", ".jpg", ".jpeg", ".md", ".txt", ".log", ".html", ".geojson", ".topojson", ".docx")
+_STATE_BIN_SUFS = (".npz", ".npy", ".pkl", ".pickle", ".joblib", ".pt", ".pth", ".h5", ".hdf5", ".nc", ".rds", ".rdata")
+_STATE_TOKENS = frozenset("posterior posteriors param params parameter parameters draws trace traces samples fit_state frozen theta smc mcmc amis laplace mle chains loglik log_lik refit stacking".split())
+_STATE_SUBSTRS = ("posterior", "mcmc", "draws", "chains", "trace", "stacking")
+_STATE_COMPOUND = ("fit_state", "calibration_state", "cal_state", "model_state", "frozen_")
+_BENIGN_HOLDOUT_COUNT_RE = re.compile(r"^(?:n|num)_(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draws|samples)$|^(?:draw|sample)_count$")
+_BENIGN_HOLDOUT_PPC_RE = re.compile(
+    r"^(?:posterior_predictive|ppc)(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width)(?:_\d+)?)?$"
+)
+_BENIGN_HOLDOUT_REF_RE = re.compile(r"^(?:frozen_posterior|posterior_source|posterior_digest|posterior_file|posterior_path|posterior_sha256)$")
+_MUTATION_PAYLOAD_TOKENS = frozenset(
+    "fitted param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo "
+    "trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients "
+    "hyperparam hyperparams hyperparameter hyperparameters refit recalibrated".split()
+)
+_MUTATION_PAYLOAD_PHRASE_RE = re.compile(
+    r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters)(?:$|_)"
+)
+_STATE_SKIP = frozenset("calibration.json calibration_fit.csv holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json".split())
+_DOWNSTREAM_EXCL = frozenset("policy scenario scenarios cea holdout intervention interventions counterfactual counterfactuals strategy strategies psa sensitivity tornado econ economic economics budget frontier evpi".split())
+_HOLDOUT_SPLITS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val", "post_unlock", "sealed_eval", "forecast", "prospective", "projection")
+_PREHOLDOUT_SPLITS = ("train", "rolling", "cv", "cross_val", "fold", "backtest", "pre_holdout", "preholdout", "in_sample")
 
 
 def _matches_data_path(rel: str, pattern: str) -> bool:
-    pattern = pattern.removeprefix("./")
-    if pattern.startswith("data_collected/"):
-        return fnmatch.fnmatch(rel, pattern.removeprefix("data_collected/"))
-    return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(Path(rel).name, pattern)
-
+    pat = pattern.removeprefix("./")
+    return fnmatch.fnmatch(rel, pat.removeprefix("data_collected/")) if pat.startswith("data_collected/") else (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(Path(rel).name, pat))
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
+        while chunk := fh.read(65536):
             h.update(chunk)
     return h.hexdigest()
 
-
-def hash_tree_recursive(
-    root: Path,
-    *,
-    ignore_pycache: bool = True,
-    exclude_names: frozenset[str] = frozenset({"holdout_evaluations_log.json"}),
-) -> dict[str, str]:
+def hash_tree_recursive(root: Path, *, ignore_pycache: bool = True, exclude_names: frozenset[str] = frozenset({"holdout_evaluations_log.json"})) -> dict[str, str]:
     """Return sorted relative-path -> SHA-256 map for regular files under `root`."""
-    out: dict[str, str] = {}
     if not root.is_dir() or root.is_symlink():
-        return out
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
-        if ignore_pycache and "__pycache__" in p.parts:
-            continue
-        if p.name in exclude_names:
-            continue
-        rel = p.relative_to(root).as_posix()
-        out[rel] = _sha256_file(p)
-    return out
-
-
-_NON_CALIBRATION_FREEZE_EXACT = frozenset({
-    "reproduce.py",
-    "figures.py",
-    "plots.py",
-    "policy.py",
-    "scenarios.py",
-    "score_holdout.py",
-    "probe.py",
-    "coupling_probe.py",
-    "sensitivity.py",
-    "economics.py",
-    "cea.py",
-    "bibliography.py",
-})
-_NON_CALIBRATION_FREEZE_PREFIXES = (
-    "acquisition/",
-    "plot_",
-    "report",
-    "policy_",
-    "scenario",
-    "score_holdout",
-    "stage1_",
-    "stage2b_",
-    "fig",
-    "sensitivity_",
-    "cea_",
-    "economics_",
-)
-_NON_CALIBRATION_FREEZE_PY_SUFFIXES = (
-    "_probe.py",
-    "_sensitivity.py",
-    "_cea.py",
-    "_economics.py",
-    "_figures.py",
-    "_plots.py",
-    "_report.py",
-)
-_NON_CALIBRATION_FREEZE_SUFFIXES = (
-    ".md",
-    ".png",
-    ".pdf",
-    ".txt",
-    ".log",
-)
-
+        return {}
+    return {p.relative_to(root).as_posix(): _sha256_file(p) for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink() and not (ignore_pycache and "__pycache__" in p.parts) and p.name not in exclude_names}
 
 def _is_calibration_freeze_file(rel: str) -> bool:
-    """Return True for core calibration/engine code & config/param files under `model/` frozen post-unlock.
-
-    Only pure downstream driver/plotting/reproduction/probe Python modules and static doc/figure files are
-    excluded from the static filename freeze; ALL `.yaml`/`.yml`/`.json`/`.csv`/`.npz`/`.npy`/`.pkl`
-    parameter or configuration files under `model/` remain frozen. In addition, fitted calibration state
-    under `output/` is hashed separately via `calibration_state_digest()` so smuggling calibration
-    logic into an excluded driver file like `policy.py` or `reproduce.py` still increments `holdout_looks`.
-    """
     low = rel.replace("\\", "/").strip().lower()
     name = Path(low).name
-    if any(low.endswith(s) for s in _NON_CALIBRATION_FREEZE_SUFFIXES):
-        return False
-    if low.endswith(".py"):
-        if name in _NON_CALIBRATION_FREEZE_EXACT:
-            return False
-        if any(low.startswith(p) or name.startswith(p) for p in _NON_CALIBRATION_FREEZE_PREFIXES):
-            return False
-        if any(name.endswith(s) for s in _NON_CALIBRATION_FREEZE_PY_SUFFIXES):
-            return False
-    return True
+    return not any(low.endswith(s) for s in _NON_CAL_SUFS) and not (
+        low.endswith(".py") and (
+            name in _NON_CAL_EXACT or bool(_NON_CAL_FIG_RE.match(name))
+            or any(low.startswith(p) or name.startswith(p) for p in _NON_CAL_PREFIXES)
+            or any(name.endswith(s) for s in _NON_CAL_PY_SUFS)
+        )
+    )
 
+def _is_new_calibration_module(rel: str) -> bool:
+    return _is_calibration_freeze_file(rel) and bool(_NEW_CAL_MOD_RE.search(Path(rel).stem))
 
 def select_calibration_freeze_files(model_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Split `model/` into `(calibration_frozen_files, excluded_driver_files)` SHA-256 maps.
-
-    Falls back to freezing all files if no core calibration file exists (so tiny synthetic fixtures
-    cannot bypass freeze tracking).
-    """
-    all_files = hash_tree_recursive(model_dir)
-    cal_files = {k: v for k, v in all_files.items() if _is_calibration_freeze_file(k)}
-    if not cal_files:
-        return all_files, {}
-    drv_files = {k: v for k, v in all_files.items() if k not in cal_files}
-    return cal_files, drv_files
-
+    """Split `model/` into `(calibration_frozen_files, excluded_driver_files)` SHA-256 maps."""
+    all_f = hash_tree_recursive(model_dir)
+    cal_f = {k: v for k, v in all_f.items() if _is_calibration_freeze_file(k)}
+    return (cal_f, {k: v for k, v in all_f.items() if k not in cal_f}) if cal_f else (all_f, {})
 
 def _hash_path_map(path_map: dict[str, str]) -> str:
-    h = hashlib.sha256()
-    for rel in sorted(path_map):
-        h.update(f"{rel}:{path_map[rel]}\n".encode("utf-8"))
-    return h.hexdigest()
+    return hashlib.sha256("".join(f"{r}:{path_map[r]}\n" for r in sorted(path_map)).encode("utf-8")).hexdigest()
 
+def _key_tokens(key: str) -> tuple[set[str], str]:
+    toks = re.findall(r"[a-z0-9]+", str(key).strip().lower())
+    return set(toks), "_".join(toks)
 
-_CAL_JSON_HOLDOUT_SUBSTRS = ("holdout", "held_out", "post_unlock", "sealed_eval", "oos_final", "stage2b")
-_CAL_JSON_EPHEMERAL_KEYS = frozenset({
-    "stage",
-    "phase",
-    "timestamp",
-    "generated_at",
-    "generated_utc",
-    "updated_at",
-    "wall_seconds",
-    "runtime_seconds",
-    "elapsed_seconds",
-    "evaluation_timestamp",
-})
-_CAL_JSON_EPHEMERAL_SUBSTRS = (
-    "wall_s",
-    "wall_time",
-    "runtime",
-    "elapsed",
-    "timing",
-    "sec_per_",
-    "_seconds",
-    "timestamp",
-    "generated_at",
-    "generated_utc",
-    "updated_at",
-    "_utc",
-)
-_CAL_CORE_KEY_TOKENS = (
-    "fitted",
-    "posterior",
-    "param",
-    "sampler",
-    "ess",
-    "rhat",
-    "pareto",
-    "train",
-    "rolling",
-    "stacking",
-    "hypothes",
-    "prior",
-)
-_STATE_FILE_TOKENS = ("posterior", "params", "draws", "trace", "samples", "fit_state")
-_DOWNSTREAM_STATE_EXCLUSIONS = ("policy", "scenario", "cea", "holdout", "intervention", "counterfactual", "strategy")
+def _is_core_cal_key(key: str) -> bool:
+    toks, norm = _key_tokens(key)
+    return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_CORE_TOKENS) or bool(_CAL_CORE_PHRASE_RE.search(norm)))
 
+def _is_protected_param_key(key: str) -> bool:
+    toks, norm = _key_tokens(key)
+    return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_PROTECTED_TOKENS) or bool(_CAL_PROTECTED_PHRASE_RE.search(norm)))
 
-def _strip_holdout_and_ephemeral(obj: Any) -> Any:
-    """Recursively drop holdout-evaluation and stage/timing/timestamp metadata keys from `calibration.json`."""
+def _is_mutation_payload_key(key: str, val: Any) -> bool:
+    toks, norm = _key_tokens(key)
+    if not norm:
+        return False
+    if _BENIGN_HOLDOUT_COUNT_RE.match(norm) and isinstance(val, (int, float)) and not isinstance(val, bool):
+        return False
+    if _BENIGN_HOLDOUT_PPC_RE.match(norm) or _BENIGN_HOLDOUT_REF_RE.match(norm):
+        return False
+    if norm.startswith("map_") or bool(toks & _MUTATION_PAYLOAD_TOKENS) or bool(_MUTATION_PAYLOAD_PHRASE_RE.search(norm)):
+        return True
+    return bool(toks & {"posterior", "posteriors", "draws", "draw", "samples", "sample"})
+
+def _contains_mutation_payload(obj: Any) -> bool:
     if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            kl = str(k).strip().lower()
-            if (
-                kl in _CAL_JSON_EPHEMERAL_KEYS
-                or any(tok in kl for tok in _CAL_JSON_HOLDOUT_SUBSTRS)
-                or any(tok in kl for tok in _CAL_JSON_EPHEMERAL_SUBSTRS)
-            ):
-                continue
-            out[k] = _strip_holdout_and_ephemeral(v)
-        return out
-    if isinstance(obj, list):
-        return [_strip_holdout_and_ephemeral(x) for x in obj]
-    return obj
+        return any(_is_mutation_payload_key(str(k), v) or _contains_mutation_payload(v) for k, v in obj.items())
+    return isinstance(obj, list) and any(_contains_mutation_payload(x) for x in obj)
 
+def is_post_unlock_metadata_key(key: str, *, depth: int = 0, parent_key: str = "", in_protected_subtree: bool = False, in_cv_subtree: bool = False) -> bool:
+    """True if a `calibration.json` key is legitimate host/Stage-2b metadata, holdout eval, or timing info."""
+    kl = str(key).strip().lower()
+    if not kl or in_protected_subtree or _is_core_cal_key(kl):
+        return False
+    if (depth == 0 and (kl in _CAL_TOP_EPHEMERAL or kl in _CAL_TOP_META)) or kl in _CAL_EPHEMERAL_KEYS or kl in _CAL_POST_META_KEYS:
+        return True
+    pl = str(parent_key).strip().lower()
+    if (pl and (pl == "stage2a_status" or pl.endswith(("_status", "_gate", "_audit"))) and kl in _STATUS_PARENT_META) or kl.endswith(("_notes", "_reason", "_reasons")):
+        return True
+    _, norm = _key_tokens(kl)
+    if any(t in kl for t in _CAL_EPHEMERAL_SUBSTRS) or _CAL_EPHEMERAL_RE.search(norm):
+        return True
+    has_pre = bool(_CAL_PREHOLDOUT_RE.search(norm))
+    rem = re.sub(r"_+", "_", re.sub(r"(?:^|_)(?:pre_?holdout|pre_?unlock)(?=$|_)", "_", norm)).strip("_")
+    if rem and _CAL_HOLDOUT_RE.search(rem):
+        return True
+    return False if (has_pre or in_cv_subtree or bool(_CAL_PREHOLDOUT_CV_RE.search(norm))) else bool(_CAL_POST_META_RE.search(norm))
+
+def strip_post_unlock_metadata(obj: Any, *, _depth: int = 0, _parent_key: str = "", _in_protected: bool = False, _in_cv: bool = False) -> Any:
+    """Recursively strip post-unlock holdout/gate/timing metadata while preserving core calibration payloads."""
+    if isinstance(obj, list):
+        return [strip_post_unlock_metadata(x, _depth=_depth + 1, _parent_key=_parent_key, _in_protected=_in_protected, _in_cv=_in_cv) for x in obj]
+    if not isinstance(obj, dict):
+        return obj
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        ks, kl = str(k), str(k).strip().lower()
+        is_meta = is_post_unlock_metadata_key(ks, depth=_depth, parent_key=_parent_key, in_protected_subtree=_in_protected, in_cv_subtree=_in_cv)
+        if is_meta and (
+            (kl == "status" and (not isinstance(v, str) or _CAL_FAILURE_STATUS_RE.search(v)))
+            or ((kl in _CAL_TEXT_META or kl.endswith(("_notes", "_reason", "_reasons"))) and not (v is None or isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v))))
+            or (isinstance(v, (dict, list)) and _contains_mutation_payload(v))
+        ):
+            is_meta = False
+        if not is_meta:
+            cleaned = strip_post_unlock_metadata(v, _depth=_depth + 1, _parent_key=ks, _in_protected=_in_protected or _is_protected_param_key(ks), _in_cv=_in_cv or bool(_CAL_PREHOLDOUT_CV_RE.search(_key_tokens(ks)[1])))
+            if not (isinstance(v, dict) and isinstance(cleaned, dict) and not cleaned):
+                out[k] = cleaned
+    return out
+
+_strip_holdout_and_ephemeral = strip_post_unlock_metadata
 
 def _list_calibration_json_keys(app_dir: Path) -> list[str]:
-    """Return sorted non-ephemeral top-level keys of `output/calibration.json` at holdout unlock."""
     cal_p = app_dir / "output" / "calibration.json"
-    if not cal_p.is_file() or cal_p.is_symlink():
-        return []
     try:
-        doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(doc, dict):
-            return sorted(_strip_holdout_and_ephemeral(doc).keys())
+        if cal_p.is_file() and not cal_p.is_symlink() and isinstance(doc := json.loads(cal_p.read_text(encoding="utf-8", errors="replace")), dict):
+            return sorted(strip_post_unlock_metadata(doc).keys())
     except Exception:
         pass
     return []
-
 
 def _canon_csv_num(val: Any) -> str:
     s = str(val or "").strip()
@@ -251,409 +194,216 @@ def _canon_csv_num(val: Any) -> str:
         return ""
     try:
         f = float(s)
-        if f != f or abs(f) == float("inf"):
-            return s
-        return f"{f:.6g}"
+        return s if (f != f or abs(f) == float("inf")) else f"{(0.0 if f == 0.0 else f):.6g}"
     except ValueError:
         return s.lower()
 
-
-_STATE_FILE_IMAGE_DOC_SUFFIXES = (".png", ".pdf", ".svg", ".jpg", ".jpeg", ".md", ".txt", ".log")
-
-
 def _list_calibration_state_files(app_dir: Path) -> list[str]:
-    """Return sorted relative paths of pre-holdout posterior/parameter state files under `output/`."""
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
         return []
     rels: list[str] = []
     for p in sorted(out_dir.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
         nl = p.name.lower()
-        if any(nl.endswith(suf) for suf in _STATE_FILE_IMAGE_DOC_SUFFIXES):
+        if not p.is_file() or p.is_symlink() or any(nl.endswith(s) for s in _STATE_IMG_DOC_SUFS):
             continue
-        if any(tok in nl for tok in _STATE_FILE_TOKENS) and not any(ex in nl for ex in _DOWNSTREAM_STATE_EXCLUSIONS):
-            rels.append(p.relative_to(out_dir).as_posix())
+        rel = p.relative_to(out_dir).as_posix()
+        if rel.lower() in _STATE_SKIP:
+            continue
+        stem_t = {t for t in re.split(r"[^a-z0-9]+", p.stem.lower()) if t}
+        path_t = {t for t in re.split(r"[^a-z0-9]+", rel.lower()) if t}
+        is_bin = any(nl.endswith(s) for s in _STATE_BIN_SUFS)
+        has_state_sub = any(s in nl for s in _STATE_SUBSTRS)
+        if not (is_bin or bool(stem_t & _STATE_TOKENS) or has_state_sub or any(c in nl for c in _STATE_COMPOUND) or nl.startswith("map_")):
+            continue
+        if path_t & _DOWNSTREAM_EXCL:
+            has_core = bool(stem_t & (_STATE_TOKENS - {"draws", "samples", "laplace"})) or any(s in nl for s in ("posterior", "mcmc", "chains", "trace", "stacking")) or any(c in nl for c in _STATE_COMPOUND) or nl.startswith("map_")
+            if not ((is_bin and has_core) or bool(stem_t & {"refit", "theta", "smc", "mcmc", "amis", "mle", "frozen"}) or any(s in nl for s in ("refit", "mcmc")) or any(c in nl for c in _STATE_COMPOUND)):
+                continue
+        rels.append(rel)
     return rels
 
+def _is_holdout_fit_split(sp: str) -> bool:
+    s = sp.strip().lower()
+    return bool(s) and not any(t in s for t in _PREHOLDOUT_SPLITS) and any(t in s for t in _HOLDOUT_SPLITS)
 
-def calibration_state_digest(
-    app_dir: Path,
-    *,
-    frozen_state_files: list[str] | None = None,
-    frozen_cal_keys: list[str] | None = None,
-) -> str:
-    """Hash fitted pre-holdout calibration state under `output/` (parameters, posteriors, non-holdout fit rows).
-
-    Recursively excludes holdout-only blocks (including nested `fit_statistics.holdout`), stage/timing metadata
-    (`wall_seconds`, `timing_seconds`, `sec_per_1k_evals`), holdout CSV rows, clearly downstream policy/CEA draw
-    files, and non-core downstream summary blocks appended in Stage 2b/3 (when `frozen_cal_keys` was recorded at
-    unlock) so the legitimate first post-unlock holdout evaluation preserves `holdout_looks == 1`, while ANY
-    post-unlock refit or parameter mutation — even if smuggled inside `policy.py` or `reproduce.py` — changes the
-    digest and increments `holdout_looks`.
-    """
-    out_dir = app_dir / "output"
-    h = hashlib.sha256()
+def calibration_state_digest(app_dir: Path, *, frozen_state_files: list[str] | None = None, frozen_cal_keys: list[str] | None = None) -> str:
+    """Hash frozen pre-holdout calibration state (`calibration.json` core payload, pre-holdout CSV rows, posterior files)."""
+    out_dir, h = app_dir / "output", hashlib.sha256()
     if not out_dir.is_dir() or out_dir.is_symlink():
         return h.hexdigest()
-
-    # 1. Non-holdout calibration.json fields (fitted parameters, hypotheses, sampler, rolling_origin, stacking)
     cal_p = out_dir / "calibration.json"
     if cal_p.is_file() and not cal_p.is_symlink():
         try:
             doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(doc, dict):
-                pre_doc = _strip_holdout_and_ephemeral(doc)
+                pre_doc = strip_post_unlock_metadata(doc)
                 if frozen_cal_keys is not None:
-                    tracked_keys = sorted(
-                        set(frozen_cal_keys)
-                        | {
-                            k for k in pre_doc
-                            if any(tok in str(k).lower() for tok in _CAL_CORE_KEY_TOKENS)
-                        }
-                    )
-                    pre_doc = {k: pre_doc.get(k, "<MISSING>") for k in tracked_keys}
+                    uncond = _CAL_TOP_EPHEMERAL | _CAL_EPHEMERAL_KEYS | _CAL_POST_META_KEYS
+                    valid_f = {k for k in frozen_cal_keys if k.strip().lower() not in uncond}
+                    cur_k = {k for k, v in pre_doc.items() if not (k not in valid_f and k.strip().lower() in _POST_UNLOCK_ADDONS and not _contains_mutation_payload(v))}
+                    pre_doc = {k: pre_doc.get(k, "<MISSING>") for k in sorted(valid_f | cur_k)}
                 h.update(("calibration.json:" + json.dumps(pre_doc, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8"))
             else:
                 h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
         except Exception:
             h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
-
-    # 2. Pre-holdout rows of calibration_fit.csv (train / rolling_origin — never holdout/validation/oos/test)
     fit_p = out_dir / "calibration_fit.csv"
     if fit_p.is_file() and not fit_p.is_symlink():
         try:
             with fit_p.open(encoding="utf-8", errors="replace") as fh:
-                reader = csv.DictReader(fh)
-                kept_rows: list[str] = []
-                for row in reader:
-                    sp = (row.get("split") or "").strip().lower()
-                    if sp in ("holdout", "test", "oos", "validation", "val") or any(
-                        t in sp for t in ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val")
-                    ):
-                        continue
-                    core = (
-                        sp,
-                        _canon_csv_num(row.get("period") or row.get("year")),
-                        str(row.get("stratum") or "").strip().lower(),
-                        str(row.get("metric") or "").strip().lower(),
-                        _canon_csv_num(row.get("observed")),
-                        _canon_csv_num(row.get("modeled")),
-                    )
-                    kept_rows.append(json.dumps(core, ensure_ascii=True))
-                kept_rows.sort()
-                h.update(("calibration_fit_preholdout:" + "\n".join(kept_rows) + "\n").encode("utf-8"))
+                kept = sorted(
+                    json.dumps((
+                        (r.get("split") or "").strip().lower(), _canon_csv_num(r.get("period") or r.get("year") or r.get("date")),
+                        str(r.get("stratum") or "").strip().lower(), str(r.get("metric") or "").strip().lower(),
+                        _canon_csv_num(r.get("observed")), _canon_csv_num(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted")),
+                        _canon_csv_num(r.get("ci_low") or r.get("modeled_low") or r.get("ci_lo") or r.get("lower") or r.get("q025")),
+                        _canon_csv_num(r.get("ci_high") or r.get("modeled_high") or r.get("ci_hi") or r.get("upper") or r.get("q975")),
+                    ), ensure_ascii=True)
+                    for r in csv.DictReader(fh)
+                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(r.get("split") or "")
+                )
+            h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
         except Exception:
             h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
-
-    # 3. Saved pre-holdout posterior/parameter binary or tabular files under output/
-    cur_state_files = set(_list_calibration_state_files(app_dir))
-    tracked = sorted(cur_state_files | set(frozen_state_files or ()))
-    for rel in tracked:
+    for rel in sorted(set(_list_calibration_state_files(app_dir)) | set(frozen_state_files or ())):
         p = out_dir / rel
-        if p.is_file() and not p.is_symlink():
-            h.update(f"state:{rel}:{_sha256_file(p)}\n".encode("utf-8"))
-        else:
-            h.update(f"state:{rel}:MISSING\n".encode("utf-8"))
+        h.update(f"state:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))
     return h.hexdigest()
-
 
 def hash_selected_files(root: Path, rel_paths: list[str]) -> str:
-    """Compute a deterministic digest strictly over the specified relative files under `root`."""
-    h = hashlib.sha256()
-    for rel in sorted(rel_paths):
-        p = root / rel
-        if p.is_file() and not p.is_symlink():
-            h.update(f"{rel}:{_sha256_file(p)}\n".encode("utf-8"))
-        else:
-            h.update(f"{rel}:MISSING\n".encode("utf-8"))
-    return h.hexdigest()
-
+    return hashlib.sha256("".join(f"{r}:{_sha256_file(root / r) if ((root / r).is_file() and not (root / r).is_symlink()) else 'MISSING'}\n" for r in sorted(rel_paths)).encode("utf-8")).hexdigest()
 
 def tree_digest(root: Path) -> str:
-    """Single SHA-256 digest representing regular files under `root`."""
-    h = hashlib.sha256()
-    for rel, dig in hash_tree_recursive(root).items():
-        h.update(f"{rel}:{dig}\n".encode("utf-8"))
-    return h.hexdigest()
-
+    return _hash_path_map(hash_tree_recursive(root))
 
 def _ignore_symlinks(directory: str, entries: list[str]) -> set[str]:
     base = Path(directory)
     return {name for name in entries if (base / name).is_symlink()}
 
-
 def _atomic_swap_dir(src_dir: Path, target: Path) -> None:
-    """Stage replacements beside the target and retain a backup until installation.
-
-    OverlayFS can refuse to rename a directory inherited from the image even
-    within one mount. In that case, copy the old tree before removing it.
-    Callers run this transition between stages, with no builder accessing it.
-    """
-    target_path = Path(target)
-    parent = target_path.parent.resolve()
-    parent.mkdir(parents=True, exist_ok=True)
-    dst_target = parent / target_path.name
-
-    local_stage = Path(tempfile.mkdtemp(prefix=f".{target_path.name}_stage_", dir=str(parent)))
-    local_payload = local_stage / "replacement"
-    old_bak = local_stage / "previous"
-    retain_backup = False
+    """OverlayFS- and symlink-safe directory swap staging beside `target`."""
+    tp = Path(target); parent = tp.parent.resolve(); parent.mkdir(parents=True, exist_ok=True); dst = parent / tp.name
+    stage = Path(tempfile.mkdtemp(prefix=f".{tp.name}_stage_", dir=str(parent)))
+    payload, old_bak, retain = stage / "replacement", stage / "previous", False
     try:
-        shutil.copytree(
-            src_dir,
-            local_payload,
-            symlinks=False,
-            ignore_dangling_symlinks=True,
-            ignore=_ignore_symlinks,
-        )
-        if dst_target.is_symlink() or dst_target.exists():
+        shutil.copytree(src_dir, payload, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
+        if dst.is_symlink() or dst.exists():
             try:
-                dst_target.rename(old_bak)
+                dst.rename(old_bak); retain = True
             except OSError as exc:
-                if (
-                    exc.errno != errno.EXDEV
-                    or dst_target.is_symlink()
-                    or not dst_target.is_dir()
-                    or dst_target.is_mount()
-                ):
+                if exc.errno != errno.EXDEV or dst.is_symlink() or not dst.is_dir() or dst.is_mount():
                     raise
-                shutil.copytree(dst_target, old_bak, symlinks=True)
-                retain_backup = True
-                shutil.rmtree(dst_target)
-            else:
-                retain_backup = True
-
-        local_payload.rename(dst_target)
+                shutil.copytree(dst, old_bak, symlinks=True); retain = True; shutil.rmtree(dst)
+        payload.rename(dst)
     except Exception as exc:
-        if retain_backup and not dst_target.exists() and not dst_target.is_symlink():
-            try:
-                old_bak.rename(dst_target)
-            except OSError:
-                pass
-            else:
-                retain_backup = False
-        if retain_backup:
-            exc.add_note(f"Previous directory contents retained at {old_bak}")
-        else:
-            shutil.rmtree(local_stage, ignore_errors=True)
+        if retain and not dst.exists() and not dst.is_symlink():
+            try: old_bak.rename(dst); retain = False
+            except OSError: pass
+        if retain: exc.add_note(f"Previous directory contents retained at {old_bak}")
+        else: shutil.rmtree(stage, ignore_errors=True)
         raise
     else:
-        # A seal must not continue with a raw backup still in the workspace.
-        shutil.rmtree(local_stage)
-
+        shutil.rmtree(stage)
 
 def _parse_date_strict(s: str) -> datetime.date | None:
-    """Parse common calendar date strings into real `datetime.date` (zero lexicographic string bugs!)."""
     s = s.strip()
-    m = _YMD_RE.match(s)
-    if m:
-        try:
-            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            return None
-    m_ym = _YM_RE.match(s)
-    if m_ym:
-        try:
-            return datetime.date(int(m_ym.group(1)), int(m_ym.group(2)), 1)
-        except ValueError:
-            return None
-    m_dmy = _DMY_MDY_RE.match(s)
-    if m_dmy:
-        a, b, yr = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
-        # Unambiguous when one part > 12; otherwise interpret MM/DD/YYYY conservatively
-        try:
-            if a > 12 and 1 <= b <= 12:
-                return datetime.date(yr, b, a)
-            return datetime.date(yr, a, b)
-        except ValueError:
-            return None
+    try:
+        if m := _YMD_RE.match(s): return datetime.date(int(m[1]), int(m[2]), int(m[3]))
+        if m := _YM_RE.match(s): return datetime.date(int(m[1]), int(m[2]), 1)
+        if m := _DMY_MDY_RE.match(s):
+            a, b, yr = int(m[1]), int(m[2]), int(m[3])
+            return datetime.date(yr, b, a) if (a > 12 and 1 <= b <= 12) else datetime.date(yr, a, b)
+    except ValueError:
+        return None
     return None
 
-
 def _parse_comparable(val: Any) -> tuple[str, Any]:
-    """Parse cell or rule value into typed comparable tuple ('num', float) | ('date', date) | ('str', str)."""
-    if isinstance(val, datetime.datetime):
-        return ("date", val.date())
-    if isinstance(val, datetime.date):
-        return ("date", val)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return ("num", float(val))
+    if isinstance(val, datetime.datetime): return ("date", val.date())
+    if isinstance(val, datetime.date): return ("date", val)
+    if isinstance(val, (int, float)) and not isinstance(val, bool): return ("num", float(val))
     s = str(val).strip()
-    if not s:
-        return ("empty", "")
-    if _YEAR_ONLY_RE.match(s):
-        return ("num", float(s))
-    dt = _parse_date_strict(s)
-    if dt is not None:
-        return ("date", dt)
-    try:
-        return ("num", float(s))
-    except ValueError:
-        pass
-    return ("str", s)
-
+    if not s: return ("empty", "")
+    if _YEAR_ONLY_RE.match(s): return ("num", float(s))
+    if (dt := _parse_date_strict(s)) is not None: return ("date", dt)
+    try: return ("num", float(s))
+    except ValueError: return ("str", s)
 
 def _match_rule(cell_val: str, op: str, rule_val: Any) -> tuple[bool, bool]:
-    """Return `(matched, parse_failed)` using chronological date comparison and typed numbers."""
+    """Return `(matched, parse_failed)` using chronological date and typed numeric comparisons."""
     op_n = str(op or "").strip().lower()
     if op_n == "in":
         targets = rule_val if isinstance(rule_val, (list, tuple, set)) else [rule_val]
-        c_kind, c_v = _parse_comparable(cell_val)
-        for t in targets:
-            t_kind, t_v = _parse_comparable(t)
-            if c_kind == t_kind and c_v == t_v:
-                return True, False
-            if str(cell_val).strip() == str(t).strip():
-                return True, False
-        return False, False
+        c_pair = _parse_comparable(cell_val)
+        return (any(c_pair == _parse_comparable(t) or str(cell_val).strip() == str(t).strip() for t in targets), False)
+    ck, cv = _parse_comparable(cell_val)
+    rk, rv = _parse_comparable(rule_val)
+    if ck == "empty": return False, False
+    if ck == "date" and rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer():
+        if op_n == "==": return (cv.year == int(rv)), False
+        rk, rv = ("date", datetime.date(int(rv), 1, 1) if op_n in (">=", "<") else datetime.date(int(rv), 12, 31))
+    elif ck == "num" and rk == "date" and 1900 <= cv <= 2150 and float(cv).is_integer():
+        ck, cv = ("date", datetime.date(int(cv), 1, 1))
+    if ck != rk: return ((str(cell_val).strip() == str(rule_val).strip()), False) if op_n == "==" else (False, True)
+    ops = {">=": cv >= rv, ">": cv > rv, "==": cv == rv, "<=": cv <= rv, "<": cv < rv}
+    if op_n not in ops: raise ValueError(f"Unsupported holdout_seal operator: {op!r}")
+    return bool(ops[op_n]), False
 
-    c_kind, c_v = _parse_comparable(cell_val)
-    r_kind, r_v = _parse_comparable(rule_val)
-    if c_kind == "empty":
-        return False, False
-
-    # Allow chronological date <-> integer year comparisons (e.g. 2022-03-01 >= 2022 -> 2022-01-01)
-    if c_kind == "date" and r_kind == "num" and 1900 <= r_v <= 2150 and float(r_v).is_integer():
-        yr_i = int(r_v)
-        if op_n in (">=", "<"):
-            r_kind, r_v = ("date", datetime.date(yr_i, 1, 1))
-        elif op_n in (">", "<="):
-            r_kind, r_v = ("date", datetime.date(yr_i, 12, 31))
-        elif op_n == "==":
-            return (c_v.year == yr_i), False
-    elif c_kind == "num" and r_kind == "date" and 1900 <= c_v <= 2150 and float(c_v).is_integer():
-        c_kind, c_v = ("date", datetime.date(int(c_v), 1, 1))
-
-    if c_kind != r_kind:
-        if op_n == "==":
-            return (str(cell_val).strip() == str(rule_val).strip()), False
-        # Unparseable non-empty cell in an ordered numeric/date rule column!
-        return False, True
-
-    if op_n == ">=":
-        return bool(c_v >= r_v), False
-    if op_n == ">":
-        return bool(c_v > r_v), False
-    if op_n == "==":
-        return bool(c_v == r_v), False
-    if op_n == "<=":
-        return bool(c_v <= r_v), False
-    if op_n == "<":
-        return bool(c_v < r_v), False
-    raise ValueError(f"Unsupported holdout_seal operator: {op!r}")
-
-
-def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quarantined_rels: set[str]) -> dict[str, str]:
-    """Recompute SHA-256 digests in data_collected/manifest.json and drop quarantined holdout-only files."""
+def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quarantined: set[str]) -> dict[str, str]:
     man_p = data_dir / "manifest.json"
-    derived: dict[str, str] = {}
-    if not man_p.is_file() or man_p.is_symlink():
-        return derived
     try:
+        if not man_p.is_file() or man_p.is_symlink(): return {}
         man = json.loads(man_p.read_text(encoding="utf-8"))
     except Exception:
-        return derived
-
-    def _norm_rel(fn: Any) -> str | None:
-        if not fn:
-            return None
-        fn_p = Path(str(fn).strip())
-        if fn_p.is_absolute() or ".." in fn_p.parts:
-            return None
-        if fn_p.parts and fn_p.parts[0] == "data_collected":
-            fn_p = Path(*fn_p.parts[1:])
-        return fn_p.as_posix()
-
-    def _process_entry(item: dict[str, Any], key_hint: str | None = None) -> bool:
-        rel = _norm_rel(item.get("filename") or item.get("path") or item.get("file") or key_hint)
-        if not rel:
-            return True
-        if rel in quarantined_rels:
-            return False
-        fp = data_dir / rel
-        if fp.is_file() and not fp.is_symlink():
-            new_sha = _sha256_file(fp)
-            derived[rel] = new_sha
-            if rel in raw_hashes and raw_hashes[rel] != new_sha:
-                item.setdefault("raw_sha256", raw_hashes[rel])
-                item["preholdout_sealed"] = True
-            item["sha256"] = new_sha
+        return {}
+    derived: dict[str, str] = {}
+    def _proc(item: dict[str, Any], hint: str | None = None) -> bool:
+        raw_fn = item.get("filename") or item.get("path") or item.get("file") or hint
+        if not raw_fn or (p_fn := Path(str(raw_fn).strip())).is_absolute() or ".." in p_fn.parts: return True
+        rel = (Path(*p_fn.parts[1:]) if p_fn.parts and p_fn.parts[0] == "data_collected" else p_fn).as_posix()
+        if rel in quarantined: return False
+        if (fp := data_dir / rel).is_file() and not fp.is_symlink():
+            derived[rel] = sha = _sha256_file(fp)
+            if rel in raw_hashes and raw_hashes[rel] != sha:
+                item.setdefault("raw_sha256", raw_hashes[rel]); item["preholdout_sealed"] = True
+            item["sha256"] = sha
         return True
-
-    if isinstance(man, list):
-        man = [it for it in man if not isinstance(it, dict) or _process_entry(it)]
+    if isinstance(man, list): man = [it for it in man if not isinstance(it, dict) or _proc(it)]
     elif isinstance(man, dict):
         for k in ("datasets", "files"):
-            entries = man.get(k)
-            if isinstance(entries, list):
-                man[k] = [it for it in entries if not isinstance(it, dict) or _process_entry(it)]
-            elif isinstance(entries, dict):
-                man[k] = {
-                    ek: ev for ek, ev in entries.items()
-                    if not isinstance(ev, dict) or _process_entry(ev, key_hint=str(ek))
-                }
-
+            if isinstance(ents := man.get(k), list): man[k] = [it for it in ents if not isinstance(it, dict) or _proc(it)]
+            elif isinstance(ents, dict): man[k] = {ek: ev for ek, ev in ents.items() if not isinstance(ev, dict) or _proc(ev, str(ek))}
     man_p.write_text(json.dumps(man, indent=2), encoding="utf-8")
     return derived
 
+def _is_temporal_leak_cell(raw_val: str, min_cut: datetime.date) -> bool:
+    ck, cv = _parse_comparable(raw_val)
+    return (ck == "date" and cv >= min_cut) or (ck == "num" and 1900 <= cv <= 2150 and float(cv).is_integer() and int(cv) >= min_cut.year)
 
-def _scan_residual_temporal_leaks(
-    data_dir: Path,
-    temporal_cutoffs: list[datetime.date],
-    *,
-    exempt_rels: set[str] | None = None,
-) -> list[str]:
-    """Scan all CSVs in `data_dir` for year/date columns still containing values >= min temporal cutoff."""
-    if not temporal_cutoffs:
+def _scan_residual_temporal_leaks(data_dir: Path, cutoffs: list[datetime.date], *, exempt_rels: set[str] | None = None) -> list[str]:
+    if not cutoffs:
         return []
-    min_cut = min(temporal_cutoffs)
-    skip = exempt_rels or set()
-    leaks: list[str] = []
+    min_cut, skip, leaks = min(cutoffs), exempt_rels or set(), []
     for p in sorted(data_dir.rglob("*.csv")):
-        if p.is_symlink() or not p.is_file():
-            continue
         rel = p.relative_to(data_dir).as_posix()
-        if rel in skip:
+        if p.is_symlink() or not p.is_file() or rel in skip:
             continue
         try:
             with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                 reader = csv.reader(fh)
-                header = next(reader, None)
-                if not header:
-                    continue
-                yr_idxs = [
-                    i for i, c in enumerate(header)
-                    if c and re.search(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", c.strip(), re.I)
-                ]
-                if not yr_idxs:
-                    continue
-                n_hit = 0
-                for row in reader:
-                    for idx in yr_idxs:
-                        if idx >= len(row):
-                            continue
-                        ck, cv = _parse_comparable(row[idx])
-                        if ck == "date" and cv >= min_cut:
-                            n_hit += 1
-                            break
-                        if ck == "num" and 1900 <= cv <= 2150 and float(cv).is_integer() and int(cv) >= min_cut.year:
-                            n_hit += 1
-                            break
-                if n_hit > 0:
-                    leaks.append(f"{p.relative_to(data_dir).as_posix()}: {n_hit} row(s) >= {min_cut.isoformat()}")
+                yr_idxs = [i for i, c in enumerate(next(reader, None) or []) if c and _TEMPORAL_COL_RE.search(c.strip())]
+                if yr_idxs and (n_hit := sum(1 for row in reader if any(idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut) for idx in yr_idxs))):
+                    leaks.append(f"{rel}: {n_hit} row(s) >= {min_cut.isoformat()}")
         except OSError:
             continue
     return leaks
 
 
 class HoldoutSealManager:
-    """Host-owned, snapshot-safe, cross-filesystem-safe lifecycle manager for pre-holdout data sealing."""
+    """Host-owned, snapshot-safe lifecycle manager for pre-holdout data sealing and single-look freeze."""
 
     def __init__(self, app_dir: Path, state_dir: Path) -> None:
-        self.app_dir = app_dir.resolve()
-        self.state_dir = state_dir.resolve()
+        self.app_dir, self.state_dir = app_dir.resolve(), state_dir.resolve()
         self.vault_dir = self.state_dir / "sealed_vault" / "data_collected"
         self.stripped_cache_dir = self.state_dir / "sealed_vault" / "data_preholdout_stripped"
         self.ledger_path = self.state_dir / "holdout_seal_ledger.json"
@@ -661,30 +411,16 @@ class HoldoutSealManager:
     def load_ledger(self) -> dict[str, Any]:
         if self.ledger_path.is_file():
             try:
-                doc = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                if isinstance(doc, dict):
+                if isinstance(doc := json.loads(self.ledger_path.read_text(encoding="utf-8")), dict):
                     return doc
             except Exception:
                 pass
         return {
-            "schema_version": "3.5.2",
-            "configured": False,
-            "seal_status": "not_configured",  # not_configured | sealed | unlocked | unsealed | partially_sealed | literature_only
-            "currently_sealed": False,
-            "ever_unlocked": False,
-            "pre_unlock_seal_status": None,
-            "sealed_before_agent_access": False,
-            "holdout_looks": 0,
-            "seen_post_unlock_frozen_digests": [],
-            "pre_holdout_freeze_digest": None,
-            "pre_holdout_freeze_files": {},
-            "n_rows_stripped": 0,
-            "n_cols_stripped": 0,
-            "stripped_files": [],
-            "quarantined_files": [],
-            "unsealed_files": [],
-            "residual_leak_warnings": [],
-            "events": [],
+            "schema_version": "4.0", "configured": False, "seal_status": "not_configured", "currently_sealed": False,
+            "ever_unlocked": False, "pre_unlock_seal_status": None, "sealed_before_agent_access": False,
+            "holdout_looks": 0, "post_unlock_driver_edits": 0, "seen_post_unlock_frozen_digests": [],
+            "pre_holdout_freeze_digest": None, "pre_holdout_freeze_files": {}, "n_rows_stripped": 0, "n_cols_stripped": 0,
+            "stripped_files": [], "quarantined_files": [], "exempt_files": [], "unsealed_files": [], "residual_leak_warnings": [], "events": [],
         }
 
     def _save_ledger(self, ledger: dict[str, Any]) -> None:
@@ -695,36 +431,21 @@ class HoldoutSealManager:
                 fh.write(json.dumps(ledger, indent=2))
             os.replace(tmp, self.ledger_path)
         except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            Path(tmp).unlink(missing_ok=True)
             raise
 
     def export_audit_json(self, ledger: dict[str, Any] | None = None) -> Path:
-        """Write authoritative summary `output/holdout_seal_audit.json` from the state_dir ledger."""
         led = ledger if ledger is not None else self.load_ledger()
         out_p = self.app_dir / "output" / "holdout_seal_audit.json"
         out_p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": led.get("schema_version", "3.5.2"),
-            "configured": bool(led.get("configured")),
-            "seal_status": led.get("seal_status"),
-            "pre_unlock_seal_status": led.get("pre_unlock_seal_status"),
-            "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")),
-            "currently_sealed": bool(led.get("currently_sealed")),
-            "holdout_looks": int(led.get("holdout_looks", 0)),
-            "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),
-            "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"),
-            "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
-            "n_rows_stripped": int(led.get("n_rows_stripped", 0)),
-            "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
-            "stripped_files": list(led.get("stripped_files") or []),
-            "quarantined_files": list(led.get("quarantined_files") or []),
-            "exempt_files": list(led.get("exempt_files") or []),
-            "unsealed_files": list(led.get("unsealed_files") or []),
-            "residual_leak_warnings": list(led.get("residual_leak_warnings") or []),
-            "events": list(led.get("events") or []),
+            "schema_version": led.get("schema_version", "4.0"), "configured": bool(led.get("configured")),
+            "seal_status": led.get("seal_status"), "pre_unlock_seal_status": led.get("pre_unlock_seal_status"),
+            "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")), "currently_sealed": bool(led.get("currently_sealed")),
+            "holdout_looks": int(led.get("holdout_looks", 0)), "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),
+            "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"), "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
+            "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
+            **{k: list(led.get(k) or []) for k in ("stripped_files", "quarantined_files", "exempt_files", "unsealed_files", "residual_leak_warnings", "events")},
         }
         out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return out_p
@@ -733,26 +454,60 @@ class HoldoutSealManager:
     def validation_notice(ledger: dict[str, Any]) -> str:
         if not ledger.get("configured"):
             return ""
-        status = ledger.get("pre_unlock_seal_status") or ledger.get("seal_status")
-        if status in ("unsealed", "partially_sealed"):
+        if (ledger.get("pre_unlock_seal_status") or ledger.get("seal_status")) in ("unsealed", "partially_sealed"):
             return "## Holdout validation\n\nThe declared data split was incompletely sealed. Treat these validation results as exploratory.\n\n"
         if int(ledger.get("holdout_looks", 0)) > 1:
             return "## Holdout validation\n\nMultiple frozen model versions were evaluated after unlock. Treat these validation results as exploratory.\n\n"
         return ""
 
-    def seal_from_contract(self, *, before_agent_access: bool = False) -> dict[str, Any]:
-        """Parse `decision_contract.yaml['holdout_seal']` and atomically seal `data_collected/`.
+    def _filter_staged_csv(
+        self, p: Path, rel: str, m_rules: list[tuple[int, dict[str, Any]]], drop_cols: list[Any],
+        rule_hits: dict[int, int], unsealed: list[str], rule_errors: list[str],
+    ) -> tuple[int, int, bool, bool]:
+        try:
+            rows_all = list(csv.reader(p.read_bytes().decode("utf-8").splitlines()))
+        except UnicodeDecodeError:
+            unsealed.append(f"{rel} (non-UTF-8 CSV cannot be safely rewritten)")
+            return 0, 0, False, False
+        except OSError as exc:
+            rule_errors.append(f"{rel}: read error {exc}")
+            return 0, 0, False, False
+        if not rows_all: return 0, 0, False, False
+        header, body = rows_all[0], rows_all[1:]
+        drop_idxs = {i for i, h in enumerate(header) if any(fnmatch.fnmatch(str(h), str(pat)) for pat in drop_cols)} if drop_cols else set()
+        resolved: list[tuple[list[int], dict[str, Any]]] = []
+        for i, r in m_rules:
+            col_n, glob_p = str(r.get("column") or ""), str(r.get("glob") or "*")
+            if not (c_idxs := [j for j, h in enumerate(header) if h == col_n]):
+                if not any(ch in glob_p for ch in ("*", "?", "[")): rule_errors.append(f"{rel}: rule column {col_n!r} not in header {header[:8]}")
+                continue
+            rule_hits[i] += 1; resolved.append((c_idxs, r))
+        kept_body, f_drop, f_pfail = [], 0, 0
+        for row in body:
+            excl = False
+            for c_idxs, r in resolved:
+                for ci in c_idxs:
+                    if ci < len(row):
+                        matched, pf = _match_rule(row[ci], str(r.get("op", "==")), r.get("value"))
+                        f_pfail += int(pf)
+                        if matched: excl = True; break
+                if excl: break
+            if excl: f_drop += 1
+            else: kept_body.append([v for i, v in enumerate(row) if i not in drop_idxs] if drop_idxs else row)
+        if f_pfail: unsealed.append(f"{rel} ({f_pfail} unparseable cell(s) in seal column)")
+        if not (f_drop or drop_idxs): return 0, 0, False, False
+        if body and not kept_body: p.unlink(); return f_drop, 0, True, True
+        with p.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh); w.writerow([h for i, h in enumerate(header) if i not in drop_idxs]); w.writerows(kept_body)
+        return f_drop, len(drop_idxs), True, False
 
-        Irreversible once unlocked: calling seal_from_contract() after unlock enforces the unlocked
-        state rather than re-stripping data under a false pre-holdout state.
-        """
+    def seal_from_contract(self, *, before_agent_access: bool = False) -> dict[str, Any]:
+        """Parse `decision_contract.yaml['holdout_seal']` and atomically seal `data_collected/`."""
         led = self.load_ledger()
         if led.get("ever_unlocked") or led.get("seal_status") == "unlocked" or int(led.get("holdout_looks", 0)) > 0:
-            # Never reverse an already-unlocked lifecycle on resume!
             return self.enforce_seal_state()
-
-        dc_p = self.app_dir / "decision_contract.yaml"
-        if not dc_p.is_file() or dc_p.is_symlink():
+        dc_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
+        if not dc_p.is_file() or dc_p.is_symlink() or not data_dir.is_dir() or data_dir.is_symlink():
             return led
         try:
             dc = yaml.safe_load(dc_p.read_text(encoding="utf-8")) or {}
@@ -764,497 +519,201 @@ class HoldoutSealManager:
 
         mode = str(seal_cfg.get("mode") or "tabular_filter").strip().lower()
         rules = seal_cfg.get("rules") if isinstance(seal_cfg.get("rules"), list) else []
-        drop_cols_pats = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
-        withhold_specs = seal_cfg.get("withhold_files", [])
-        exempt_specs = seal_cfg.get("exempt_files", [])
-        data_dir = self.app_dir / "data_collected"
-        if not data_dir.is_dir() or data_dir.is_symlink():
-            return led
+        drop_cols = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
+        withhold_specs, exempt_specs = seal_cfg.get("withhold_files", []), seal_cfg.get("exempt_files", [])
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        # 1. Archive raw Stage-1 data_collected ONCE into vault_dir (never overwrite on resume!)
         if not self.vault_dir.is_dir():
             self.vault_dir.parent.mkdir(parents=True, exist_ok=True)
             _atomic_swap_dir(data_dir, self.vault_dir)
-
-        raw_hashes = hash_tree_recursive(self.vault_dir)
-        led["configured"] = True
-        led["mode"] = mode
-
+        raw_hashes, ts = hash_tree_recursive(self.vault_dir), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        led.update({"configured": True, "mode": mode})
         if mode == "literature_only":
-            led["seal_status"] = "literature_only"
-            led["currently_sealed"] = False
-            led["events"].append({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "action": "seal_literature_only",
-                "description": str(seal_cfg.get("description") or ""),
-            })
+            led.update({"seal_status": "literature_only", "currently_sealed": False})
+            led["events"].append({"ts": ts, "action": "seal_literature_only", "description": str(seal_cfg.get("description") or "")})
             self._save_ledger(led)
             return led
 
-        # 2. Build stripped pre-holdout copy atomically from vault_dir (try/finally cleans temp dir!)
         stage_root = Path(tempfile.mkdtemp(prefix="v3_strip_stage_", dir=str(self.state_dir)))
         try:
             stage_data = stage_root / "data_collected"
-            shutil.copytree(
-                self.vault_dir,
-                stage_data,
-                symlinks=False,
-                ignore_dangling_symlinks=True,
-                ignore=_ignore_symlinks,
-            )
-
-            n_rows_stripped = 0
-            n_cols_stripped = 0
-            stripped_files: list[str] = []
-            quarantined_files: set[str] = set()
-            unsealed_files: list[str] = []
-            rule_errors: list[str] = []
-            withhold_patterns: dict[str, bool] = {}
-            if not isinstance(withhold_specs, list):
-                rule_errors.append("withhold_files must be a list of file patterns")
+            shutil.copytree(self.vault_dir, stage_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
+            n_rows, n_cols, stripped, unsealed, rule_errors, quarantined = 0, 0, [], [], [], set()
+            withhold_pats: dict[str, bool] = {}
+            if not isinstance(withhold_specs, list): rule_errors.append("withhold_files must be a list of file patterns")
             else:
-                for pattern in withhold_specs:
-                    if isinstance(pattern, str) and pattern.strip():
-                        withhold_patterns[pattern.strip()] = False
-                    else:
-                        rule_errors.append(f"invalid withhold_files pattern {pattern!r}")
+                for pat in withhold_specs:
+                    if isinstance(pat, str) and pat.strip(): withhold_pats[pat.strip()] = False
+                    else: rule_errors.append(f"invalid withhold_files pattern {pat!r}")
             exempt_rels: set[str] = set()
-            if not isinstance(exempt_specs, list):
-                rule_errors.append("exempt_files must be a list of exact relative file paths")
+            if not isinstance(exempt_specs, list): rule_errors.append("exempt_files must be a list of exact relative file paths")
             else:
                 for raw_ex in exempt_specs:
-                    if not isinstance(raw_ex, str) or not raw_ex.strip():
-                        rule_errors.append(f"invalid exempt_files entry {raw_ex!r}")
-                        continue
-                    ex_norm = raw_ex.strip().removeprefix("./").removeprefix("data_collected/")
-                    if any(ch in ex_norm for ch in ("*", "?", "[")) or Path(ex_norm).is_absolute() or ".." in Path(ex_norm).parts:
-                        rule_errors.append(f"exempt_files entry must be an exact relative path (no wildcards): {raw_ex!r}")
-                        continue
-                    exempt_rels.add(ex_norm)
-            temporal_cutoffs: list[datetime.date] = []
-            indexed_rules: list[tuple[int, dict[str, Any]]] = [
-                (idx, r) for idx, r in enumerate(rules) if isinstance(r, dict)
-            ]
-            rule_matched_col_count: dict[int, int] = {idx: 0 for idx, _ in indexed_rules}
+                    ex_n = raw_ex.strip().removeprefix("./").removeprefix("data_collected/") if isinstance(raw_ex, str) else ""
+                    if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
+                        rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
+                    else: exempt_rels.add(ex_n)
 
+            indexed_rules = [(idx, r) for idx, r in enumerate(rules) if isinstance(r, dict)]
+            rule_hits, cutoffs = {idx: 0 for idx, _ in indexed_rules}, []
             for _, r in indexed_rules:
-                op_r = str(r.get("op") or "").strip()
-                col_r = str(r.get("column") or "").strip().lower()
+                op_r, col_r = str(r.get("op") or "").strip(), str(r.get("column") or "").strip().lower()
                 if op_r in (">=", ">") and any(t in col_r for t in ("year", "yr", "date", "period")):
                     rk, rv = _parse_comparable(r.get("value"))
-                    if rk == "date":
-                        temporal_cutoffs.append(rv + datetime.timedelta(days=1) if op_r == ">" else rv)
-                    elif rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer():
-                        yr_cut = int(rv) + 1 if op_r == ">" else int(rv)
-                        temporal_cutoffs.append(datetime.date(yr_cut, 1, 1))
+                    if rk == "date": cutoffs.append(rv + datetime.timedelta(days=1) if op_r == ">" else rv)
+                    elif rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer(): cutoffs.append(datetime.date(int(rv) + (1 if op_r == ">" else 0), 1, 1))
 
             for p in sorted(stage_data.rglob("*")):
-                if not p.is_file() or p.is_symlink():
-                    continue
-                rel = p.relative_to(stage_data).as_posix()
-                if rel == "manifest.json":
-                    continue
-                matching_rules = [
-                    (r_idx, r) for r_idx, r in indexed_rules
-                    if _matches_data_path(rel, str(r.get("glob") or "*"))
-                ]
-                matching_withholds = [pattern for pattern in withhold_patterns if _matches_data_path(rel, pattern)]
-                if matching_withholds:
-                    for pattern in matching_withholds:
-                        withhold_patterns[pattern] = True
-                    for r_idx, r in matching_rules:
-                        g_raw = str(r.get("glob") or "*").strip().removeprefix("./")
-                        if g_raw not in ("*", "*.csv", "**/*", "data_collected/*", "data_collected/*.csv"):
-                            rule_matched_col_count[r_idx] += 1  # Explicitly named file is withheld in full.
-                    p.unlink()
-                    quarantined_files.add(rel)
-                    continue
+                if not p.is_file() or p.is_symlink() or (rel := p.relative_to(stage_data).as_posix()) == "manifest.json": continue
+                m_rules = [(i, r) for i, r in indexed_rules if _matches_data_path(rel, str(r.get("glob") or "*"))]
+                if m_with := [pat for pat in withhold_pats if _matches_data_path(rel, pat)]:
+                    for pat in m_with: withhold_pats[pat] = True
+                    for i, r in m_rules:
+                        if str(r.get("glob") or "*").strip().removeprefix("./") not in ("*", "*.csv", "**/*", "data_collected/*", "data_collected/*.csv"): rule_hits[i] += 1
+                    p.unlink(); quarantined.add(rel); continue
                 if p.suffix.lower() != ".csv":
-                    if matching_rules:
-                        unsealed_files.append(f"{rel} (non-CSV format cannot be row-filtered)")
+                    if m_rules: unsealed.append(f"{rel} (non-CSV format cannot be row-filtered)")
                     continue
-                if not matching_rules and not drop_cols_pats:
-                    continue
+                if not m_rules and not drop_cols: continue
+                dr, dc_n, was_stripped, was_quar = self._filter_staged_csv(p, rel, m_rules, drop_cols, rule_hits, unsealed, rule_errors)
+                n_rows, n_cols = n_rows + dr, n_cols + dc_n
+                if was_stripped: stripped.append(rel)
+                if was_quar: quarantined.add(rel)
 
-                try:
-                    raw_bytes = p.read_bytes()
-                    raw_text = raw_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    unsealed_files.append(f"{rel} (non-UTF-8 CSV cannot be safely rewritten)")
-                    continue
-                except OSError as exc:
-                    rule_errors.append(f"{rel}: read error {exc}")
-                    continue
-
-                rows_all = list(csv.reader(raw_text.splitlines()))
-                if not rows_all:
-                    continue
-                header = rows_all[0]
-                body = rows_all[1:]
-
-                # Wide-format column dropping (index-based -> preserves duplicate column headers & extra cells!)
-                drop_idxs: set[int] = set()
-                if drop_cols_pats:
-                    for idx, hname in enumerate(header):
-                        if any(fnmatch.fnmatch(str(hname), str(pat)) for pat in drop_cols_pats):
-                            drop_idxs.add(idx)
-
-                # Resolve rule column indices against header (supports duplicate column names cleanly).
-                # Explicit file globs missing `column` are immediate rule_errors; wildcard globs
-                # (e.g. '*.csv') allow unrelated non-temporal tables (demographics/costs) as long as
-                # the rule matches >= 1 CSV column overall and residual temporal scan finds 0 leaks.
-                resolved_rules: list[tuple[list[int], dict[str, Any]]] = []
-                for r_idx, r in matching_rules:
-                    col_name = str(r.get("column") or "")
-                    glob_pat = str(r.get("glob") or "*")
-                    is_wildcard = any(ch in glob_pat for ch in ("*", "?", "["))
-                    c_idxs = [i for i, h in enumerate(header) if h == col_name]
-                    if not c_idxs:
-                        if not is_wildcard:
-                            rule_errors.append(f"{rel}: rule column {col_name!r} not in header {header[:8]}")
-                        continue
-                    rule_matched_col_count[r_idx] += 1
-                    resolved_rules.append((c_idxs, r))
-
-                kept_body: list[list[str]] = []
-                file_rows_dropped = 0
-                file_parse_fails = 0
-                for row in body:
-                    excluded = False
-                    for c_idxs, r in resolved_rules:
-                        for ci in c_idxs:
-                            if ci < len(row):
-                                matched, pfail = _match_rule(row[ci], str(r.get("op", "==")), r.get("value"))
-                                if pfail:
-                                    file_parse_fails += 1
-                                if matched:
-                                    excluded = True
-                                    break
-                        if excluded:
-                            break
-                    if excluded:
-                        file_rows_dropped += 1
-                    else:
-                        if drop_idxs:
-                            kept_body.append([val for idx, val in enumerate(row) if idx not in drop_idxs])
-                        else:
-                            kept_body.append(row)
-
-                if file_parse_fails > 0:
-                    unsealed_files.append(f"{rel} ({file_parse_fails} unparseable cell(s) in seal column)")
-
-                if file_rows_dropped > 0 or drop_idxs:
-                    if body and not kept_body:
-                        # Fully held-out file: quarantine it out of pre-holdout copy (safely archived in sealed_vault/)!
-                        p.unlink()
-                        quarantined_files.add(rel)
-                        n_rows_stripped += file_rows_dropped
-                        stripped_files.append(rel)
-                    else:
-                        new_header = [h for idx, h in enumerate(header) if idx not in drop_idxs]
-                        with p.open("w", encoding="utf-8", newline="") as fh:
-                            writer = csv.writer(fh)
-                            writer.writerow(new_header)
-                            writer.writerows(kept_body)
-                        n_rows_stripped += file_rows_dropped
-                        n_cols_stripped += len(drop_idxs)
-                        stripped_files.append(rel)
-
-            # A rule must match a column or a file already withheld in full.
-            for r_idx, r in indexed_rules:
-                if rule_matched_col_count.get(r_idx, 0) == 0:
-                    rule_errors.append(
-                        f"rule[{r_idx}] (glob={r.get('glob')!r}, col={r.get('column')!r}): matched 0 CSV columns"
-                    )
-            for pattern, matched in withhold_patterns.items():
-                if not matched:
-                    rule_errors.append(f"withhold_files pattern {pattern!r} matched 0 files")
-
-            _update_manifest_hashes(stage_data, raw_hashes, quarantined_files)
-            # An exempted exogenous file cannot overlap with stripped or quarantined outcome files.
-            valid_exempts: set[str] = set()
-            for ex_rel in sorted(exempt_rels):
-                if ex_rel in quarantined_files or ex_rel in stripped_files:
-                    rule_errors.append(f"exempt_files entry {ex_rel!r} overlaps a holdout rule or withhold_files target")
-                elif not (stage_data / ex_rel).is_file():
-                    rule_errors.append(f"exempt_files entry {ex_rel!r} matched 0 files")
-                else:
-                    valid_exempts.add(ex_rel)
-            residual_leaks = _scan_residual_temporal_leaks(
-                stage_data, temporal_cutoffs, exempt_rels=valid_exempts,
-            )
-
-            if n_rows_stripped == 0 and n_cols_stripped == 0 and not quarantined_files:
-                led["seal_status"] = "unsealed"
-                led["currently_sealed"] = False
-                led["unsealed_files"] = sorted(set(unsealed_files + rule_errors))
-                led["residual_leak_warnings"] = residual_leaks
-                led["events"].append({
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "action": "seal_noop_unsealed",
-                    "rule_errors": rule_errors[:10],
-                })
-                self._save_ledger(led)
-                return led
-
-            # Save stripped cache & atomically swap into app_dir/data_collected (same-FS safe!)
-            _atomic_swap_dir(stage_data, self.stripped_cache_dir)
-            _atomic_swap_dir(stage_data, data_dir)
-
-            all_unsealed = sorted(set(unsealed_files + rule_errors))
-            # Never certify 'sealed' while declared holdout material or rule errors remain exposed!
-            if all_unsealed or residual_leaks:
-                seal_st = "partially_sealed"
-            else:
-                seal_st = "sealed"
-            led["seal_status"] = seal_st
-            led["currently_sealed"] = True
-            led["sealed_before_agent_access"] = before_agent_access and seal_st == "sealed"
-            led["n_rows_stripped"] = n_rows_stripped
-            led["n_cols_stripped"] = n_cols_stripped
-            led["stripped_files"] = sorted(stripped_files)
-            led["quarantined_files"] = sorted(quarantined_files)
-            led["exempt_files"] = sorted(valid_exempts)
-            led["unsealed_files"] = all_unsealed
-            led["residual_leak_warnings"] = residual_leaks
-            led["events"].append({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "action": "sealed_preholdout",
-                "seal_status": seal_st,
-                "n_rows_stripped": n_rows_stripped,
-                "n_cols_stripped": n_cols_stripped,
-                "stripped_files": sorted(stripped_files),
-                "quarantined_files": sorted(quarantined_files),
-            })
-            self._save_ledger(led)
-            return led
+            rule_errors += [f"rule[{i}] (glob={r.get('glob')!r}, col={r.get('column')!r}): matched 0 CSV columns" for i, r in indexed_rules if rule_hits[i] == 0]
+            rule_errors += [f"withhold_files pattern {pat!r} matched 0 files" for pat, hit in withhold_pats.items() if not hit]
+            _update_manifest_hashes(stage_data, raw_hashes, quarantined)
+            valid_exempts = set()
+            for ex in sorted(exempt_rels):
+                if ex in quarantined or ex in stripped: rule_errors.append(f"exempt_files entry {ex!r} overlaps a holdout rule or withhold_files target")
+                elif not (stage_data / ex).is_file(): rule_errors.append(f"exempt_files entry {ex!r} matched 0 files")
+                else: valid_exempts.add(ex)
+            leaks, all_unsealed = _scan_residual_temporal_leaks(stage_data, cutoffs, exempt_rels=valid_exempts), sorted(set(unsealed + rule_errors))
+            if n_rows == 0 and n_cols == 0 and not quarantined:
+                led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": all_unsealed, "residual_leak_warnings": leaks})
+                led["events"].append({"ts": ts, "action": "seal_noop_unsealed", "rule_errors": rule_errors[:10]})
+                self._save_ledger(led); return led
+            _atomic_swap_dir(stage_data, self.stripped_cache_dir); _atomic_swap_dir(stage_data, data_dir)
+            seal_st = "partially_sealed" if (all_unsealed or leaks) else "sealed"
+            led.update({"seal_status": seal_st, "currently_sealed": True, "sealed_before_agent_access": before_agent_access and seal_st == "sealed", "n_rows_stripped": n_rows, "n_cols_stripped": n_cols, "stripped_files": sorted(stripped), "quarantined_files": sorted(quarantined), "exempt_files": sorted(valid_exempts), "unsealed_files": all_unsealed, "residual_leak_warnings": leaks})
+            led["events"].append({"ts": ts, "action": "sealed_preholdout", "seal_status": seal_st, "n_rows_stripped": n_rows, "n_cols_stripped": n_cols, "stripped_files": sorted(stripped), "quarantined_files": sorted(quarantined)})
+            self._save_ledger(led); return led
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
 
-    def _current_freeze_and_driver_digests(
-        self, led: dict[str, Any],
-    ) -> tuple[str, str]:
-        """Compute authoritative `(frozen_calibration_digest, downstream_driver_digest)` over `model/` + fitted state.
-
-        - `frozen_calibration_digest` combines: (a) every originally frozen path under `model/` (detecting edits/deletes/renames),
-          (b) any newly added non-driver core file under `model/`, AND (c) `calibration_state_digest(app_dir)` (detecting
-          post-unlock parameter/posterior/pre-holdout fit tampering even if smuggled inside `policy.py` or `reproduce.py`!).
-        - `downstream_driver_digest` hashes the FULL current non-calibration driver map under `model/` (catching additions,
-          edits, and deletions of downstream drivers).
-        """
+    def _compute_freeze_components(self, led: dict[str, Any]) -> tuple[str, str | None, str, str]:
         model_dir = self.app_dir / "model"
-        frozen_orig = dict(led.get("pre_holdout_freeze_files") or {})
-        cur_cal_map, cur_drv_map = select_calibration_freeze_files(model_dir)
-        # Keep every originally frozen key (marking missing if renamed/deleted) plus any newly added core calibration files.
-        effective_frozen_keys = sorted(set(frozen_orig.keys()) | set(cur_cal_map.keys()))
-        code_dig = hash_selected_files(model_dir, effective_frozen_keys) if effective_frozen_keys else tree_digest(model_dir)
-        # Only mix calibration_state_digest when a baseline state digest was recorded at unlock (backward-compatible with legacy ledgers).
-        if led.get("pre_holdout_cal_state_digest") is not None:
-            state_dig = calibration_state_digest(
-                self.app_dir,
-                frozen_state_files=led.get("pre_holdout_state_files"),
-                frozen_cal_keys=led.get("pre_holdout_cal_json_keys"),
-            )
-            frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest()
+        pre_frozen = set(led.get("pre_holdout_freeze_files") or {})
+        if led.get("pre_holdout_freeze_digest") is not None:
+            all_f = hash_tree_recursive(model_dir)
+            new_cal = {k for k in all_f if k not in pre_frozen and _is_new_calibration_module(k)}
+            eff_keys = sorted(pre_frozen | new_cal)
+            cur_drv = {k: v for k, v in all_f.items() if k not in pre_frozen and k not in new_cal}
         else:
-            frozen_dig = code_dig
-        driver_dig = _hash_path_map(cur_drv_map)
-        return frozen_dig, driver_dig
+            cur_cal, cur_drv = select_calibration_freeze_files(model_dir)
+            eff_keys = sorted(pre_frozen | set(cur_cal))
+        code_dig = hash_selected_files(model_dir, eff_keys) if (eff_keys or led.get("pre_holdout_freeze_digest") is not None) else tree_digest(model_dir)
+        state_dig = calibration_state_digest(self.app_dir, frozen_state_files=led.get("pre_holdout_state_files"), frozen_cal_keys=led.get("pre_holdout_cal_json_keys")) if led.get("pre_holdout_cal_state_digest") is not None else None
+        frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest() if state_dig is not None else code_dig
+        return code_dig, state_dig, frozen_dig, _hash_path_map(cur_drv)
+
+    def verify_frozen_integrity(self, ledger: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Verify frozen calibration code + `calibration.json`/posterior state against unlock baseline."""
+        led = ledger if ledger is not None else self.load_ledger()
+        base = led.get("pre_holdout_freeze_digest")
+        if base is None:
+            return {"ok": True, "code_unchanged": True, "state_unchanged": True, "changed_scope": None, "holdout_looks": int(led.get("holdout_looks", 0)), "baseline_digest": None, "current_digest": None}
+        code_dig, state_dig, cur_dig, _ = self._compute_freeze_components(led)
+        c_ok = True if led.get("pre_holdout_code_digest") is None else (code_dig == led.get("pre_holdout_code_digest"))
+        s_ok = True if led.get("pre_holdout_cal_state_digest") is None else (state_dig == led.get("pre_holdout_cal_state_digest"))
+        ok = cur_dig == base
+        scope = None if ok else ("code_and_state" if (not c_ok and not s_ok) else ("code" if not c_ok else ("state" if not s_ok else "frozen_model")))
+        return {"ok": ok, "code_unchanged": c_ok, "state_unchanged": s_ok, "changed_scope": scope, "holdout_looks": int(led.get("holdout_looks", 0)), "baseline_digest": base, "current_digest": cur_dig}
 
     def freeze_pre_holdout_readonly(self, ledger: dict[str, Any] | None = None) -> int:
-        """Clear write permission bits (`mode & ~0o222`) on frozen pre-unlock calibration modules and posterior state files.
-
-        Preserves execute bits and existing group/other privacy bits (e.g. `0600` -> `0400`, `0755` -> `0555`),
-        protects non-root runs against accidental in-place overwrites (while host SHA-256 digests enforce `holdout_looks`
-        even under root), and leaves `output/calibration.json`, `output/calibration_fit.csv`, and figure files writable.
-        """
+        """Clear write permission bits (`mode & ~0o222`) on frozen calibration modules and posterior state files."""
         led = ledger if ledger is not None else self.load_ledger()
-        if led.get("currently_sealed") or led.get("seal_status") != "unlocked":
-            return 0
-        n_locked = 0
-        app_root = self.app_dir.resolve()
-
-        def _strip_write(p: Path) -> None:
-            nonlocal n_locked
-            if not p.is_file() or p.is_symlink():
-                return
-            try:
-                rp = p.resolve()
-                if app_root not in rp.parents:
-                    return
-                cur_mode = rp.stat().st_mode
-                os.chmod(rp, cur_mode & ~0o222)
-                n_locked += 1
-            except OSError:
-                pass
-
-        model_dir = self.app_dir / "model"
-        for rel in (led.get("pre_holdout_freeze_files") or {}).keys():
-            if not _is_calibration_freeze_file(rel):
-                continue
-            _strip_write(model_dir / rel)
-        out_dir = self.app_dir / "output"
-        for rel in (led.get("pre_holdout_state_files") or []):
-            if any(str(rel).lower().endswith(suf) for suf in _STATE_FILE_IMAGE_DOC_SUFFIXES):
-                continue
-            _strip_write(out_dir / rel)
+        if led.get("currently_sealed") or led.get("seal_status") != "unlocked": return 0
+        n_locked, app_root = 0, self.app_dir.resolve()
+        for base, rels, check_cal in ((self.app_dir / "model", (led.get("pre_holdout_freeze_files") or {}).keys(), True), (self.app_dir / "output", led.get("pre_holdout_state_files") or (), False)):
+            for rel in rels:
+                if (check_cal and not _is_calibration_freeze_file(str(rel))) or (not check_cal and any(str(rel).lower().endswith(s) for s in _STATE_IMG_DOC_SUFS)):
+                    continue
+                if (p := base / rel).is_file() and not p.is_symlink():
+                    try:
+                        rp = p.resolve()
+                        if app_root in rp.parents: os.chmod(rp, rp.stat().st_mode & ~0o222); n_locked += 1
+                    except OSError: pass
         return n_locked
 
     def unlock_for_holdout(self) -> dict[str, Any]:
-        """Freeze Stage-2a pre-holdout `model/` files + fitted state and atomically restore raw `sealed_vault/` into `data_collected/`.
-
-        Idempotent and irreversible once unlocked. Only increments `holdout_looks` on genuinely sealed runs!
-        """
+        """Freeze Stage-2a calibration files + fitted state and atomically restore raw `sealed_vault/`."""
         led = self.load_ledger()
-        model_dir = self.app_dir / "model"
         was_sealed = bool(led.get("currently_sealed"))
-
         if led.get("pre_holdout_freeze_digest") is None:
-            frozen_map, driver_map = select_calibration_freeze_files(model_dir)
-            led["pre_holdout_freeze_files"] = frozen_map
-            led["pre_holdout_excluded_driver_files"] = driver_map
-            state_files = _list_calibration_state_files(self.app_dir)
-            cal_keys = _list_calibration_json_keys(self.app_dir)
-            led["pre_holdout_state_files"] = state_files
-            led["pre_holdout_cal_json_keys"] = cal_keys
-            led["pre_holdout_cal_state_digest"] = calibration_state_digest(
-                self.app_dir, frozen_state_files=state_files, frozen_cal_keys=cal_keys,
-            )
-            f_dig, d_dig = self._current_freeze_and_driver_digests(led)
-            led["pre_holdout_freeze_digest"] = f_dig
-            led["seen_post_unlock_driver_digests"] = [d_dig]
-            led["post_unlock_driver_edits"] = 0
-
-        if self.vault_dir.is_dir():
-            _atomic_swap_dir(self.vault_dir, self.app_dir / "data_collected")
-
+            frozen_map, _ = select_calibration_freeze_files(self.app_dir / "model")
+            state_files, cal_keys = _list_calibration_state_files(self.app_dir), _list_calibration_json_keys(self.app_dir)
+            led.update({"pre_holdout_freeze_files": frozen_map, "pre_holdout_state_files": state_files, "pre_holdout_cal_json_keys": cal_keys, "pre_holdout_cal_state_digest": calibration_state_digest(self.app_dir, frozen_state_files=state_files, frozen_cal_keys=cal_keys)})
+            code_dig, _, f_dig, d_dig = self._compute_freeze_components(led)
+            led.update({"pre_holdout_code_digest": code_dig, "pre_holdout_freeze_digest": f_dig, "last_post_unlock_driver_digest": d_dig, "post_unlock_driver_edits": 0})
+        if self.vault_dir.is_dir(): _atomic_swap_dir(self.vault_dir, self.app_dir / "data_collected")
         led["currently_sealed"] = False
-        if not led.get("ever_unlocked"):
-            led["pre_unlock_seal_status"] = led.get("seal_status")
+        if not led.get("ever_unlocked"): led["pre_unlock_seal_status"] = led.get("seal_status")
         led["ever_unlocked"] = True
-        if led.get("seal_status") in ("sealed", "partially_sealed"):
-            led["seal_status"] = "unlocked"
+        if led.get("seal_status") in ("sealed", "partially_sealed"): led["seal_status"] = "unlocked"
         if was_sealed:
-            cur_dig, _ = self._current_freeze_and_driver_digests(led)
+            _, _, cur_dig, _ = self._compute_freeze_components(led)
             seen = list(led.get("seen_post_unlock_frozen_digests") or [])
-            if cur_dig not in seen:
-                seen.append(cur_dig)
-                led["seen_post_unlock_frozen_digests"] = seen
+            if cur_dig not in seen: seen.append(cur_dig); led["seen_post_unlock_frozen_digests"] = seen
             led["holdout_looks"] = max(int(led.get("holdout_looks", 0)), len(seen), 1)
-            led["events"].append({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "action": "unlocked_holdout",
-                "holdout_looks": led["holdout_looks"],
-                "frozen_digest": cur_dig[:16],
-            })
-        self._save_ledger(led)
-        self.freeze_pre_holdout_readonly(led)
-        self.export_audit_json(led)
+            led["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": "unlocked_holdout", "holdout_looks": led["holdout_looks"], "frozen_digest": cur_dig[:16]})
+        self._save_ledger(led); self.freeze_pre_holdout_readonly(led); self.export_audit_json(led)
         return led
 
     def record_post_unlock_evaluation(self, *, label: str = "verify") -> dict[str, Any]:
-        """Track distinct post-unlock edits to frozen calibration files/state & ALWAYS re-export audit JSON.
-
-        Hashing strictly the frozen Stage-2a core files + fitted pre-holdout calibration state prevents
-        falsely inflating `holdout_looks` from 1 -> 4 when Stage 2b/4a/4b edits `reproduce.py`, `policy.py`,
-        or `figures.py`, while STILL incrementing `holdout_looks` if calibration logic, config files,
-        new core modules, or fitted calibration parameters/pre-holdout fits change post-unlock!
-        """
+        """Track post-unlock mutations to frozen calibration code/state & unconditionally re-export audit JSON."""
         led = self.load_ledger()
-        if not led.get("configured") or led.get("currently_sealed"):
-            return led
+        if not led.get("configured") or led.get("currently_sealed"): return led
         if led.get("seal_status") == "unlocked":
-            cur_dig, drv_dig = self._current_freeze_and_driver_digests(led)
-            seen = list(led.get("seen_post_unlock_frozen_digests") or [])
+            code_dig, state_dig, cur_dig, drv_dig = self._compute_freeze_components(led)
+            dirty, seen = False, list(led.get("seen_post_unlock_frozen_digests") or [])
             if cur_dig not in seen:
-                seen.append(cur_dig)
-                led["seen_post_unlock_frozen_digests"] = seen
+                seen.append(cur_dig); led["seen_post_unlock_frozen_digests"] = seen
                 led["holdout_looks"] = max(int(led.get("holdout_looks", 0)), len(seen))
-                led["events"].append({
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "action": "post_unlock_eval_modified_frozen_model",
-                    "label": label,
-                    "holdout_looks": led["holdout_looks"],
-                    "frozen_digest": cur_dig[:16],
-                })
-                self._save_ledger(led)
-            # Track ALL downstream driver additions, edits, and deletions independently of holdout_looks.
-            seen_drv = list(led.get("seen_post_unlock_driver_digests") or [])
-            last_drv = str(led.get("last_post_unlock_driver_digest") or (seen_drv[-1] if seen_drv else ""))
-            if drv_dig != last_drv:
-                if drv_dig not in seen_drv:
-                    seen_drv.append(drv_dig)
-                    led["seen_post_unlock_driver_digests"] = seen_drv
-                led["last_post_unlock_driver_digest"] = drv_dig
-                led["post_unlock_driver_edits"] = max(int(led.get("post_unlock_driver_edits", 0)) + 1, max(0, len(seen_drv) - 1))
-                self._save_ledger(led)
-        # Always re-export authoritative audit JSON before verification so agent edits cannot spoof it!
+                c_chg = led.get("pre_holdout_code_digest") is not None and code_dig != led.get("pre_holdout_code_digest")
+                s_chg = led.get("pre_holdout_cal_state_digest") is not None and state_dig != led.get("pre_holdout_cal_state_digest")
+                scope = "code_and_state" if (c_chg and s_chg) else ("code" if c_chg else ("state" if s_chg else "frozen_model"))
+                led["events"].append({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": "post_unlock_eval_modified_frozen_model", "label": label, "changed_scope": scope, "holdout_looks": led["holdout_looks"], "frozen_digest": cur_dig[:16]})
+                dirty = True
+            if drv_dig != str(led.get("last_post_unlock_driver_digest") or ""):
+                led["last_post_unlock_driver_digest"] = drv_dig; led["post_unlock_driver_edits"] = int(led.get("post_unlock_driver_edits", 0)) + 1; dirty = True
+            if dirty: self._save_ledger(led)
         self.export_audit_json(led)
         return led
 
     def enforce_seal_state(self) -> dict[str, Any]:
-        """Re-apply the authoritative sealed or unlocked `data_collected/` state after ANY snapshot restore!"""
+        """Re-apply authoritative sealed or unlocked `data_collected/` state after any snapshot restore."""
         led = self.load_ledger()
-        if not led.get("configured"):
-            return led
+        if not led.get("configured"): return led
         src = self.stripped_cache_dir if led.get("currently_sealed") else self.vault_dir
-        if src.is_dir():
-            _atomic_swap_dir(src, self.app_dir / "data_collected")
+        if src.is_dir(): _atomic_swap_dir(src, self.app_dir / "data_collected")
         if not led.get("currently_sealed") and led.get("seal_status") in ("unlocked", "unsealed", "partially_sealed", "literature_only"):
-            if led.get("seal_status") == "unlocked":
-                self.freeze_pre_holdout_readonly(led)
+            if led.get("seal_status") == "unlocked": self.freeze_pre_holdout_readonly(led)
             self.export_audit_json(led)
         return led
 
     def dry_run_seal_check(self) -> dict[str, Any]:
-        """Read-only, zero-side-effect dry run of `seal_from_contract()` before sealing locks Stage 1.
-
-        Executes identical contract/rule/CSV/leak validation inside an isolated temp copy so broken
-        holdout rules (e.g. non-CSV JSON targets or unwithheld archives) are caught while Stage 1
-        can still extract CSVs and repair `decision_contract.yaml`.
-        """
-        contract_p = self.app_dir / "decision_contract.yaml"
-        data_dir = self.app_dir / "data_collected"
-        if not contract_p.is_file() or contract_p.is_symlink():
-            return {"configured": False, "predicted_seal_status": "not_configured", "ok": True}
+        """Read-only, zero-side-effect dry run of `seal_from_contract()` before sealing locks Stage 1."""
+        contract_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
+        if not contract_p.is_file() or contract_p.is_symlink(): return {"configured": False, "predicted_seal_status": "not_configured", "ok": True}
         try:
             with tempfile.TemporaryDirectory(prefix="v3_seal_dryrun_") as td:
-                tmp_root = Path(td)
-                tmp_app = tmp_root / "app"
-                tmp_state = tmp_root / "state"
-                tmp_app.mkdir(parents=True, exist_ok=True)
+                tmp_app, tmp_state = Path(td) / "app", Path(td) / "state"; tmp_app.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(contract_p, tmp_app / "decision_contract.yaml")
-                if data_dir.is_dir() and not data_dir.is_symlink():
-                    shutil.copytree(
-                        data_dir,
-                        tmp_app / "data_collected",
-                        symlinks=False,
-                        ignore_dangling_symlinks=True,
-                        ignore=_ignore_symlinks,
-                    )
-                else:
-                    (tmp_app / "data_collected").mkdir(parents=True, exist_ok=True)
+                if data_dir.is_dir() and not data_dir.is_symlink(): shutil.copytree(data_dir, tmp_app / "data_collected", symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
+                else: (tmp_app / "data_collected").mkdir(parents=True, exist_ok=True)
                 led = HoldoutSealManager(tmp_app, tmp_state).seal_from_contract()
         except OSError as exc:
-            return {
-                "configured": True,
-                "predicted_seal_status": "dry_run_error",
-                "unsealed_files": [f"dry-run seal error: {exc}"],
-                "residual_leak_warnings": [],
-                "ok": False,
-            }
-        configured = bool(led.get("configured"))
-        status = str(led.get("seal_status") or "not_configured")
-        return {
-            "configured": configured,
-            "predicted_seal_status": status,
-            "n_rows_stripped": int(led.get("n_rows_stripped", 0)),
-            "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
-            "stripped_files": list(led.get("stripped_files") or []),
-            "quarantined_files": list(led.get("quarantined_files") or []),
-            "exempt_files": list(led.get("exempt_files") or []),
-            "unsealed_files": list(led.get("unsealed_files") or []),
-            "residual_leak_warnings": list(led.get("residual_leak_warnings") or []),
-            "ok": (not configured) or status in ("sealed", "literature_only"),
-        }
+            return {"configured": True, "predicted_seal_status": "dry_run_error", "unsealed_files": [f"dry-run seal error: {exc}"], "residual_leak_warnings": [], "ok": False}
+        configured, status = bool(led.get("configured")), str(led.get("seal_status") or "not_configured")
+        return {"configured": configured, "predicted_seal_status": status, "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)), **{k: list(led.get(k) or []) for k in ("stripped_files", "quarantined_files", "exempt_files", "unsealed_files", "residual_leak_warnings")}, "ok": (not configured) or status in ("sealed", "literature_only")}

@@ -6,9 +6,14 @@ Provides exact, transparent NumPy implementations for Stage 2b policy evaluation
   - budget_feasible_strategies: median peak-spend screen + joint chance-constrained annual budget caps
   - price_threshold_1d:  exact break-even unit price at each WTP (and optional peak-year budget cap)
   - optimal_strategy_grid_2d: bivariate optimal-strategy map over two competing unit prices
+  - do_no_harm_frontier: unrestricted + Do-No-Harm non-inferiority frontier screening
+  - budget_cap_affordability_grid: chance-constrained affordability & per-cap unit price ceilings
+  - risk_gradient_policy_curve: 1D risk-gradient policy sweep with per-level Do-No-Harm & switch cutoffs
+  - strategy_phase_map_2d: 2D decision-space phase map with compact boundary transition extraction
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from decimal import Decimal
 from typing import Any, Sequence
@@ -51,7 +56,7 @@ def efficiency_frontier(
     best_cost = float("inf")
     best_name = ""
     for i in order:
-        is_exact_tie = survivors and abs(c[i] - best_cost) <= tol and abs(e[i] - best_eff) <= tol
+        is_exact_tie = bool(survivors) and abs(c[i] - best_cost) <= tol and abs(e[i] - best_eff) <= tol
         if survivors and (e[i] <= best_eff + tol) and not is_exact_tie:
             strict_dom[i] = best_name
         else:
@@ -496,3 +501,337 @@ def optimal_strategy_grid_2d(
         "winner_index": winner_idx,
         "winner_shares": shares,
     }
+
+
+_HEALTH_FALLBACKS = ("qalys", "effect", "health", "dalys_averted", "qalys_gained")
+
+
+def _coerce_arms(arms: Any, *, health_key: str | None = "qalys", cost_key: str = "cost", allow_fallback: bool = False) -> tuple[list[str], np.ndarray, np.ndarray, str | None]:
+    src = list(arms.items()) if isinstance(arms, Mapping) else list(arms)
+    raw = [(str(k), v) for k, v in src] if isinstance(arms, Mapping) else [
+        (str(r[next(c for c in ("id", "strategy", "arm", "name") if c in r)]), r)
+        for r in src if isinstance(r, Mapping) and any(c in r for c in ("id", "strategy", "arm", "name"))
+    ]
+    if not raw or len(raw) != len(src):
+        raise ValueError("arms must be a non-empty mapping or sequence of arm dicts with id/strategy/arm/name")
+    ids, costs, health, seen, flagged = [], [], [], set(), None
+    for aid, rec in raw:
+        hk = health_key if (isinstance(rec, Mapping) and health_key is not None and health_key in rec) else (next((k for k in _HEALTH_FALLBACKS if isinstance(rec, Mapping) and k in rec), None) if (health_key is None or allow_fallback) else None)
+        if not isinstance(rec, Mapping) or aid in seen or cost_key not in rec or hk is None:
+            raise ValueError(f"Invalid, duplicate, or incomplete arm {aid!r}")
+        cv, hv = float(rec[cost_key]), float(rec[hk])
+        if not (math.isfinite(cv) and math.isfinite(hv)):
+            raise ValueError(f"Non-finite cost/health for arm {aid!r}")
+        seen.add(aid)
+        flagged = aid if (flagged is None and (rec.get("is_reference") or rec.get("is_baseline"))) else flagged
+        ids.append(aid)
+        costs.append(cv)
+        health.append(hv)
+    return ids, np.asarray(costs, dtype=float), np.asarray(health, dtype=float), flagged
+
+
+def _dnh_partition(arms: Any, *, reference_id: str | None, health_key: str | None, cost_key: str, health_tolerance: float, higher_health_better: bool = True, enforce: bool = True, allow_fallback: bool = False, tol: float = 1e-12) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, list[int], list[str]]:
+    ids, costs, raw_h, flagged = _coerce_arms(arms, health_key=health_key, cost_key=cost_key, allow_fallback=allow_fallback)
+    ref_key = str(reference_id) if reference_id is not None else (flagged or ids[0])
+    if enforce and ref_key not in ids:
+        raise ValueError(f"reference_id {ref_key!r} not found in arms {ids}")
+    ref_idx = ids.index(ref_key) if ref_key in ids else 0
+    eff = (1.0 if higher_health_better else -1.0) * raw_h
+    h_delta = eff - float(eff[ref_idx])
+    elig_idx = [i for i in range(len(ids)) if (not enforce or h_delta[i] >= -health_tolerance - tol)]
+    elig_set = {ids[i] for i in elig_idx}
+    return ids, costs, raw_h, eff, h_delta, ids[ref_idx], ref_idx, elig_idx, [ids[i] for i in sorted(range(len(ids)), key=lambda i: (costs[i], ids[i])) if ids[i] not in elig_set]
+
+
+def do_no_harm_frontier(
+    arms: Any, *, reference_id: str | None = None, health_key: str = "qalys", cost_key: str = "cost",
+    health_tolerance: float = 0.0, higher_health_better: bool = True, wtp: float | None = None, tol: float = 1e-12,
+) -> dict[str, Any]:
+    """Compute unrestricted and Do-No-Harm efficiency frontiers excluding health-worsening arms."""
+    h_tol = float(health_tolerance)
+    if not (math.isfinite(h_tol) and h_tol >= 0.0) or (wtp is not None and not math.isfinite(float(wtp))):
+        raise ValueError("health_tolerance must be finite >= 0 and wtp (if provided) must be finite")
+    ids, costs, raw_h, eff, h_delta, ref_key, ref_idx, elig_idx, excluded = _dnh_partition(arms, reference_id=reference_id, health_key=health_key, cost_key=cost_key, health_tolerance=h_tol, higher_health_better=higher_health_better, allow_fallback=(health_key == "qalys"), tol=tol)
+    elig_set, raw_by, d_by = {ids[i] for i in elig_idx}, dict(zip(ids, raw_h.tolist())), dict(zip(ids, h_delta.tolist()))
+    enrich = lambda rows: [{**r, "health": raw_by[r["strategy"]], "health_delta_vs_ref": d_by[r["strategy"]], "do_no_harm_eligible": r["strategy"] in elig_set} for r in rows]
+    unres_f = enrich(efficiency_frontier(ids, costs, eff, tol=tol))
+    dnh_f = enrich(efficiency_frontier([ids[i] for i in elig_idx], costs[elig_idx], eff[elig_idx], tol=tol))
+    unres_ids, dnh_ids = [r["strategy"] for r in unres_f if r["status"] == "frontier"], [r["strategy"] for r in dnh_f if r["status"] == "frontier"]
+    rec = dnh_ids[0] if wtp is None else ids[max(elig_idx, key=lambda i: (float(float(wtp) * eff[i] - costs[i]), float(eff[i]), -float(costs[i]), -i))]
+    return {"reference_id": ref_key, "reference_health": float(raw_h[ref_idx]), "reference_cost": float(costs[ref_idx]), "health_tolerance": h_tol, "unrestricted_frontier": unres_f, "do_no_harm_frontier": dnh_f, "excluded_harmful_ids": excluded, "recommended_do_no_harm": rec, "unrestricted_frontier_ids": unres_ids, "do_no_harm_frontier_ids": dnh_ids, "rules_diverge": unres_ids != dnh_ids}
+
+
+def _coerce_draw_panels(draw_costs: Any, draw_health: Any, unit_volumes: Any, names: Sequence[str] | None) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray | None]:
+    if isinstance(draw_costs, Mapping) != isinstance(draw_health, Mapping):
+        raise ValueError("draw_costs and draw_health must both be mappings or both be arrays")
+    if isinstance(draw_costs, Mapping):
+        ck, hk = [str(k) for k in draw_costs], [str(k) for k in draw_health]
+        arms = [str(k) for k in (names if names is not None else ck)]
+        if not ck or set(ck) != set(hk) or len(arms) != len(ck) or set(arms) != set(ck):
+            raise ValueError("draw_costs, draw_health, and names must share non-empty identical arm keys")
+    else:
+        ci, hi = np.asarray(draw_costs, dtype=float), np.asarray(draw_health, dtype=float)
+        if ci.ndim not in (2, 3) or hi.ndim not in (2, 3) or ci.shape[:2] != hi.shape[:2] or 0 in ci.shape:
+            raise ValueError(f"Expected cost/health shape (D, S[, T]), got {ci.shape} vs {hi.shape}")
+        arms = [str(n) for n in names] if names is not None else [f"arm_{j}" for j in range(ci.shape[1])]
+        if len(arms) != ci.shape[1] or len(set(arms)) != ci.shape[1]:
+            raise ValueError("names must be unique and match number of arms")
+        draw_costs, draw_health = {a: ci[:, j] for j, a in enumerate(arms)}, {a: hi[:, j] for j, a in enumerate(arms)}
+        if unit_volumes is not None and not isinstance(unit_volumes, Mapping):
+            va = np.asarray(unit_volumes, dtype=float)
+            if not ((va.ndim == 1 and va.shape == (len(arms),)) or (va.ndim in (2, 3) and va.shape[1] == len(arms))):
+                raise ValueError(f"unit_volumes shape {va.shape} incompatible with {len(arms)} arms")
+            unit_volumes = {a: (va[j] if va.ndim == 1 else va[:, j]) for j, a in enumerate(arms)}
+    c_list = [a[:, None] if a.ndim == 1 else a for a in (np.asarray(draw_costs[k], dtype=float) for k in arms)]
+    h_list = [np.sum(a, axis=1) if a.ndim == 2 else a for a in (np.asarray(draw_health[k], dtype=float) for k in arms)]
+    if any(c.ndim != 2 or h.ndim != 1 or c.shape[0] != h.shape[0] or 0 in c.shape for c, h in zip(c_list, h_list)) or len({c.shape for c in c_list}) != 1:
+        raise ValueError("All arms must share identical non-empty (D, T) cost and matching health draw shapes")
+    C, H = np.stack(c_list, axis=1), np.column_stack(h_list)
+    if not (np.all(np.isfinite(C)) and np.all(np.isfinite(H))):
+        raise ValueError("draw_costs and draw_health must contain only finite values")
+    if unit_volumes is None:
+        return arms, C, H, None
+    D, _, T = C.shape
+    if not isinstance(unit_volumes, Mapping) or any(str(k) not in arms for k in unit_volumes):
+        raise ValueError("unit_volumes must be a mapping over known arm IDs or compatible array")
+    v_list = [(np.full((D, T), float(va)) if va.ndim == 0 else (va[:, None] if va.ndim == 1 and va.shape == (D,) and T == 1 else (np.broadcast_to(va[None, :], (D, T)).copy() if va.ndim == 1 and va.shape == (T,) else va))) for va in (np.zeros((D, T), dtype=float) if k not in unit_volumes else np.asarray(unit_volumes[k], dtype=float) for k in arms)]
+    if any(v.shape != (D, T) for v in v_list) or not (np.all(np.isfinite(V := np.stack(v_list, axis=1))) and np.all(V >= 0.0)):
+        raise ValueError(f"unit_volumes must be finite, non-negative, and broadcast to ({D}, {T})")
+    return arms, C, H, V
+
+
+def budget_cap_affordability_grid(
+    draw_costs: Any, draw_health: Any, *, budget_caps: Sequence[float] | np.ndarray, wtp: float,
+    assurance: float = 0.95, unit_volumes: Any = None, price_grid: Sequence[float] | np.ndarray | None = None,
+    reference_id: str | None = None, names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate chance-constrained annual budget affordability and exact per-cap unit price ceilings."""
+    wtp_f, ass_f, caps = float(wtp), float(assurance), np.asarray(budget_caps, dtype=float)
+    if not (math.isfinite(wtp_f) and math.isfinite(ass_f) and 0.0 < ass_f <= 1.0) or caps.ndim != 1 or caps.size == 0 or not np.all(np.isfinite(caps)):
+        raise ValueError("wtp finite, assurance in (0, 1], and budget_caps non-empty finite 1D required")
+    prices = np.asarray(price_grid, dtype=float) if price_grid is not None else None
+    if prices is not None and (unit_volumes is None or prices.ndim != 1 or prices.size == 0 or not np.all(np.isfinite(prices))):
+        raise ValueError("price_grid must be non-empty finite 1D and requires unit_volumes")
+    arms, C, H, V = _coerce_draw_panels(draw_costs, draw_health, unit_volumes, names)
+    D, S, T = C.shape
+    ref_key = str(reference_id) if reference_id is not None else arms[0]
+    if ref_key not in arms:
+        raise ValueError(f"reference_id {ref_key!r} not found in arms {arms}")
+    ref_idx, req = arms.index(ref_key), math.ceil(Decimal(str(ass_f)) * D)
+    peak_c, tot_c, tot_v = np.max(C, axis=2), np.sum(C, axis=2), (np.sum(V, axis=2) if V is not None else None)
+    mean_nmb = np.mean(wtp_f * H - tot_c, axis=0)
+    uncon_best = arms[int(np.argmax(mean_nmb))]
+    pair_price: list[tuple[float | None, float | None, bool, float]] = []
+    for j in range(S if tot_v is not None else 0):
+        dc0, dh, dv = float(np.mean(tot_c[:, j] - tot_c[:, ref_idx])), float(np.mean(H[:, j] - H[:, ref_idx])), float(np.mean(tot_v[:, j] - tot_v[:, ref_idx]))
+        cn, ce = (None, None) if j == ref_idx else (price_threshold_1d(dc0, 0.0, dv, 0.0), price_threshold_1d(dc0, dh, dv, wtp_f))
+        pair_price.append((None, None, True, 0.0) if cn is None else (cn["ce_price_ceiling"], ce["ce_price_ceiling"], bool(ce["ce_feasible"]), max(0.0, ce["ce_price_floor"] or 0.0)))
+
+    def _screen(peaks: np.ndarray, nmbs: np.ndarray, cap_f: float) -> tuple[np.ndarray, np.ndarray, list[int], str]:
+        cnt = np.sum(peaks <= cap_f + 1e-12 * max(1.0, abs(cap_f)), axis=0)
+        ok = cnt >= req
+        f_idx = sorted([j for j in range(S) if ok[j]], key=lambda j: (-float(nmbs[j]), j))
+        return cnt, ok, f_idx, (arms[f_idx[0]] if f_idx else "none_feasible")
+
+    cap_rows: list[dict[str, Any]] = []
+    for cap_f in caps.tolist():
+        cnt, ok, f_idx, best_arm = _screen(peak_c, mean_nmb, cap_f)
+        per_arm: dict[str, dict[str, Any]] = {}
+        for j, aid in enumerate(arms):
+            rec: dict[str, Any] = {"p_affordable": float(cnt[j] / D), "feasible": bool(ok[j]), "expected_nmb": float(mean_nmb[j]), "mean_peak_cost": float(np.mean(peak_c[:, j])), "assurance_peak_cost": float(np.partition(peak_c[:, j], req - 1)[req - 1])}
+            if V is not None:
+                b = annual_budget_price_ceiling(C[:, j, :], V[:, j, :], cap_f, probability=ass_f)
+                cn_c, ce_c, ce_ok, ce_lo = pair_price[j]
+                b_hi, ce_hi = (math.inf if b["unbounded"] else (b["price_ceiling"] if b["price_ceiling"] is not None else -math.inf)), (ce_c if ce_c is not None else math.inf)
+                j_hi = min(b_hi, ce_hi)
+                j_ok = bool(b["feasible"]) and ce_ok and (ce_lo <= j_hi + 1e-12) and (j_hi >= -1e-12)
+                both_fin = math.isfinite(b_hi) and math.isfinite(ce_hi)
+                bind = (
+                    "infeasible" if not j_ok
+                    else "unbounded" if not (math.isfinite(b_hi) or math.isfinite(ce_hi))
+                    else "both" if (both_fin and abs(b_hi - ce_hi) <= 1e-9 * max(1.0, abs(b_hi), abs(ce_hi)))
+                    else ("budget_cap" if b_hi < ce_hi else "cost_effectiveness")
+                )
+                rec.update({"budget_price_ceiling": b["price_ceiling"], "budget_price_feasible": bool(b["feasible"]), "budget_price_unbounded": bool(b["unbounded"]), "cost_neutral_price_ceiling": cn_c, "ce_price_ceiling": ce_c, "joint_price_ceiling": float(max(0.0, j_hi)) if (j_ok and math.isfinite(j_hi)) else None, "binding_constraint": bind})
+            per_arm[aid] = rec
+        row: dict[str, Any] = {"budget_cap": cap_f, "best_feasible_arm": best_arm, "feasible_arms": [arms[j] for j in f_idx], "cap_binds": best_arm != uncon_best, "per_arm": per_arm}
+        if prices is not None and V is not None and tot_v is not None:
+            pg_rows = []
+            for pf in prices.tolist():
+                p_nmb = np.mean(wtp_f * H - (tot_c + pf * tot_v), axis=0)
+                p_cnt, p_ok, p_f, p_best = _screen(np.max(C + pf * V, axis=2), p_nmb, cap_f)
+                pg_rows.append({"price": pf, "best_feasible_arm": p_best, "feasible_arms": [arms[j] for j in p_f], "per_arm": {arms[j]: {"p_affordable": float(p_cnt[j] / D), "feasible": bool(p_ok[j]), "expected_nmb": float(p_nmb[j])} for j in range(S)}})
+            row.update({"price_grid_results": pg_rows, "max_grid_affordable_price": {aid: max((r["price"] for r in pg_rows if r["per_arm"][aid]["feasible"]), default=None) for aid in arms}})
+        cap_rows.append(row)
+    return {"arms": arms, "reference_id": ref_key, "wtp": wtp_f, "assurance": ass_f, "n_draws": int(D), "n_years": int(T), "unconstrained_best_arm": uncon_best, "caps": cap_rows}
+
+
+def _interp_segment_switches(x0: float, x1: float, r0: dict[str, Any], r1: dict[str, Any], h_tol: float, tol: float) -> list[dict[str, Any]]:
+    w0, w1 = r0["optimal_arm"], r1["optimal_arm"]
+    e0, e1, n0, n1, h0, h1 = set(r0["eligible_arms"]), set(r1["eligible_arms"]), r0["nmb_by_arm"], r1["nmb_by_arm"], r0["h_delta_by_arm"], r1["h_delta_by_arm"]
+    shared = [a for a in n0 if a in n1]
+    if w0 not in shared or w1 not in shared:
+        return [] if w0 == w1 else [{"threshold": float(x0 + 0.5 * (x1 - x0)), "from_strategy": w0, "to_strategy": w1, "interval": [x0, x1], "reason": "menu_change"}]
+
+    elig_iv: dict[str, tuple[float, float]] = {}
+    dnh_entry: dict[str, float] = {}
+    dnh_exit: dict[str, float] = {}
+    pts: list[float] = [0.0, 1.0]
+    for a in shared:
+        ok0, ok1 = a in e0, a in e1
+        if ok0 and ok1:
+            elig_iv[a] = (0.0, 1.0)
+        elif not ok0 and ok1:
+            if a in h0 and a in h1 and (dh := h1[a] - h0[a]) > tol:
+                t_en = min(max((-h_tol - h0[a]) / dh, 0.0), 1.0)
+                elig_iv[a] = (t_en, 1.0)
+                dnh_entry[a] = t_en
+                pts.append(t_en)
+            else:
+                elig_iv[a] = (0.5, 1.0)
+                pts.append(0.5)
+        elif ok0 and not ok1:
+            if a in h0 and a in h1 and (dh := h0[a] - h1[a]) > tol:
+                t_ex = min(max((h0[a] + h_tol) / dh, 0.0), 1.0)
+                elig_iv[a] = (0.0, t_ex)
+                dnh_exit[a] = t_ex
+                pts.append(t_ex)
+            else:
+                elig_iv[a] = (0.0, 0.5)
+                pts.append(0.5)
+
+    cands = list(elig_iv)
+    for i, a in enumerate(cands):
+        alo, ahi = elig_iv[a]
+        sa = n1[a] - n0[a]
+        for b in cands[i + 1:]:
+            blo, bhi = elig_iv[b]
+            ov_lo, ov_hi = max(alo, blo), min(ahi, bhi)
+            if ov_hi < ov_lo - tol:
+                continue
+            ds = (n1[b] - n0[b]) - sa
+            if abs(ds) > tol:
+                tx = (n0[a] - n0[b]) / ds
+                if ov_lo - tol <= tx <= ov_hi + tol and 0.0 < tx < 1.0:
+                    pts.append(min(max(tx, 0.0), 1.0))
+
+    eps_t = max(1e-9, 10.0 * tol)
+    pts.sort()
+    uniq: list[float] = [0.0]
+    for p in pts:
+        if p > uniq[-1] + eps_t and p < 1.0 - eps_t:
+            uniq.append(p)
+    uniq.append(1.0)
+
+    def _best_at(t: float) -> str | None:
+        best: tuple[str, float, float] | None = None
+        for a in cands:
+            lo_a, hi_a = elig_iv[a]
+            if not (lo_a <= t <= hi_a):
+                continue
+            na = n0[a] + t * (n1[a] - n0[a])
+            ha = (h0[a] + t * (h1[a] - h0[a])) if (a in h0 and a in h1) else 0.0
+            if best is None or na > best[1] + tol or (abs(na - best[1]) <= tol and ha > best[2] + tol):
+                best = (a, na, ha)
+        return best[0] if best is not None else None
+
+    def _reason(prev: str, nxt: str, t_sw: float) -> str:
+        if nxt in dnh_entry and abs(t_sw - dnh_entry[nxt]) <= max(1e-7, eps_t):
+            return "do_no_harm_entry"
+        if prev in dnh_exit and abs(t_sw - dnh_exit[prev]) <= max(1e-7, eps_t):
+            return "do_no_harm_exit"
+        if (nxt not in e0 and nxt not in dnh_entry) or (prev not in e1 and prev not in dnh_exit):
+            return "menu_change"
+        return "nmb_crossover"
+
+    out: list[dict[str, Any]] = []
+    cur = w0
+    for k in range(len(uniq) - 1):
+        t_lo, t_hi = uniq[k], uniq[k + 1]
+        win = _best_at(0.5 * (t_lo + t_hi))
+        if win is not None and win != cur:
+            out.append({"threshold": float(x0 + t_lo * (x1 - x0)), "from_strategy": cur, "to_strategy": win, "interval": [x0, x1], "reason": _reason(cur, win, t_lo)})
+            cur = win
+    if cur != w1:
+        out.append({"threshold": float(x1), "from_strategy": cur, "to_strategy": w1, "interval": [x0, x1], "reason": _reason(cur, w1, 1.0)})
+    return out
+
+
+def _eval_arm_menu(arms: Any, *, wtp: float, reference_id: str | None, enforce_do_no_harm: bool, health_key: str | None, cost_key: str, health_tolerance: float, min_gap: float, tol: float) -> dict[str, Any]:
+    ids, costs, raw_h, _, h_delta, ref_key, _, elig_idx, excl = _dnh_partition(arms, reference_id=reference_id, health_key=health_key, cost_key=cost_key, health_tolerance=health_tolerance, enforce=enforce_do_no_harm, allow_fallback=(health_key is None), tol=tol)
+    nmb_by = {ids[i]: float(wtp * raw_h[i] - costs[i]) for i in range(len(ids))}
+    ranked = sorted(elig_idx, key=lambda i: (-nmb_by[ids[i]], -float(raw_h[i]), float(costs[i]), i))
+    opt_arm, opt_nmb, runner = ids[ranked[0]], nmb_by[ids[ranked[0]]], (ids[ranked[1]] if len(ranked) > 1 else None)
+    ties = [ids[i] for i in ranked[1:] if (opt_nmb - nmb_by[ids[i]]) <= min_gap + tol]
+    return {"reference_id": ref_key, "optimal_arm": opt_arm, "optimal_nmb": opt_nmb, "runner_up_arm": runner, "nmb_gap": (float(opt_nmb - nmb_by[runner]) if runner is not None else None), "is_practical_tie": bool(ties), "practical_tie_arms": ties, "eligible_arms": [ids[i] for i in elig_idx], "excluded_harmful_ids": excl, "nmb_by_arm": nmb_by, "h_delta_by_arm": dict(zip(ids, h_delta.tolist()))}
+
+
+def risk_gradient_policy_curve(
+    arms_by_level: Any, *, wtp: float, reference_id: str | None = None, enforce_do_no_harm: bool = True,
+    min_material_nmb_gap: float = 0.0, health_key: str | None = None, cost_key: str = "cost",
+    health_tolerance: float = 0.0, tol: float = 1e-12,
+) -> dict[str, Any]:
+    """Sweep optimal strategy over a 1D risk gradient, rebuilding Do-No-Harm at every level."""
+    wtp_f, gap_f, h_tol = float(wtp), float(min_material_nmb_gap), float(health_tolerance)
+    if not (math.isfinite(wtp_f) and math.isfinite(gap_f) and gap_f >= 0.0 and math.isfinite(h_tol) and h_tol >= 0.0):
+        raise ValueError("wtp must be finite and min_material_nmb_gap / health_tolerance must be finite >= 0")
+    pairs = [(float(k), v) for k, v in arms_by_level.items()] if isinstance(arms_by_level, Mapping) else [(float(it["level"]), it["arms"]) if isinstance(it, Mapping) and "level" in it and "arms" in it else (float(it[0]), it[1]) for it in arms_by_level]
+    if not pairs or not all(math.isfinite(lv) for lv, _ in pairs) or len({lv for lv, _ in pairs}) != len(pairs):
+        raise ValueError("arms_by_level must have non-empty unique finite levels")
+    pairs.sort(key=lambda t: t[0])
+    evals = [{"level": lv, **_eval_arm_menu(a, wtp=wtp_f, reference_id=reference_id, enforce_do_no_harm=enforce_do_no_harm, health_key=health_key, cost_key=cost_key, health_tolerance=h_tol, min_gap=gap_f, tol=tol)} for lv, a in pairs]
+    switches = [sw for i in range(len(evals) - 1) for sw in _interp_segment_switches(evals[i]["level"], evals[i + 1]["level"], evals[i], evals[i + 1], h_tol, tol)]
+    return {"levels": [r["level"] for r in evals], "wtp": wtp_f, "enforce_do_no_harm": bool(enforce_do_no_harm), "min_material_nmb_gap": gap_f, "optimal_by_level": [r["optimal_arm"] for r in evals], "per_level": [{k: v for k, v in r.items() if k != "h_delta_by_arm"} for r in evals], "switch_thresholds": switches}
+
+
+def strategy_phase_map_2d(
+    grid_results: Any, *, x_values: Sequence[float] | np.ndarray, y_values: Sequence[float] | np.ndarray, wtp: float,
+    enforce_do_no_harm: bool = True, reference_id: str | None = None, health_key: str | None = None,
+    cost_key: str = "cost", health_tolerance: float = 0.0, tol: float = 1e-12,
+) -> dict[str, Any]:
+    """Map optimal strategy across a 2D decision grid and extract compact boundary transitions."""
+    xg, yg, wtp_f, h_tol = np.asarray(x_values, dtype=float), np.asarray(y_values, dtype=float), float(wtp), float(health_tolerance)
+    if xg.ndim != 1 or xg.size == 0 or yg.ndim != 1 or yg.size == 0 or not (np.all(np.isfinite(xg)) and np.all(np.isfinite(yg)) and math.isfinite(wtp_f) and math.isfinite(h_tol) and h_tol >= 0.0):
+        raise ValueError("x_values/y_values must be non-empty finite 1D; wtp finite; health_tolerance >= 0")
+    nx, ny = xg.size, yg.size
+    is_arr = isinstance(grid_results, Mapping) and bool(grid_results) and all(isinstance(k, str) and isinstance(v, Mapping) for k, v in grid_results.items())
+    arm_grids: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for aid, spec in (grid_results.items() if is_arr else ()):
+        ck = cost_key if cost_key in spec else ("costs" if "costs" in spec else None)
+        hk = health_key if (health_key and health_key in spec) else next((k for k in (*_HEALTH_FALLBACKS, "effects") if k in spec), None)
+        if ck is None or hk is None:
+            raise ValueError(f"Grid array entry {aid!r} missing cost or health array")
+        ca, ha = np.asarray(spec[ck], dtype=float), np.asarray(spec[hk], dtype=float)
+        ca, ha = (np.mean(ca, axis=2) if ca.ndim == 3 else ca), (np.mean(ha, axis=2) if ha.ndim == 3 else ha)
+        if ca.shape != (nx, ny) or ha.shape != (nx, ny):
+            raise ValueError(f"Grid arrays for {aid!r} must have shape ({nx}, {ny}[, D])")
+        arm_grids[aid] = (ca, ha)
+
+    key_mode: str | None = None
+    if isinstance(grid_results, Mapping) and not is_arr:
+        if all(((float(xg[ix]), float(yg[iy])) in grid_results or (x_values[ix], y_values[iy]) in grid_results) for ix in range(nx) for iy in range(ny)):
+            key_mode = "coord"
+        elif all((ix, iy) in grid_results for ix in range(nx) for iy in range(ny)):
+            key_mode = "index"
+        else:
+            raise KeyError(f"grid_results mapping must cover all ({nx}x{ny}) coordinate (x, y) or index (ix, iy) keys")
+
+    def _cell(ix: int, iy: int) -> Any:
+        if callable(grid_results):
+            return grid_results(float(xg[ix]), float(yg[iy]))
+        if is_arr:
+            return {aid: {cost_key: float(ca[ix, iy]), "qalys": float(ha[ix, iy])} for aid, (ca, ha) in arm_grids.items()}
+        if not isinstance(grid_results, Mapping):
+            return grid_results[ix][iy]
+        if key_mode == "coord":
+            fk = (float(xg[ix]), float(yg[iy]))
+            return grid_results[fk] if fk in grid_results else grid_results[(x_values[ix], y_values[iy])]
+        return grid_results[(ix, iy)]
+
+    cells = [[_eval_arm_menu(_cell(ix, iy), wtp=wtp_f, reference_id=reference_id, enforce_do_no_harm=enforce_do_no_harm, health_key=("qalys" if is_arr else health_key), cost_key=cost_key, health_tolerance=h_tol, min_gap=0.0, tol=tol) for iy in range(ny)] for ix in range(nx)]
+    opt_grid = [[cells[ix][iy]["optimal_arm"] for iy in range(ny)] for ix in range(nx)]
+    strats = list(dict.fromkeys(opt_grid[ix][iy] for ix in range(nx) for iy in range(ny)))
+    opt_idx = np.array([[strats.index(opt_grid[ix][iy]) for iy in range(ny)] for ix in range(nx)], dtype=int)
+    trans = [{"axis": "y", "fixed_x": float(xg[ix]), "y_interval": sw["interval"], "y_threshold": sw["threshold"], "from_strategy": sw["from_strategy"], "to_strategy": sw["to_strategy"], "reason": sw["reason"]} for ix in range(nx) for iy in range(ny - 1) for sw in _interp_segment_switches(float(yg[iy]), float(yg[iy + 1]), cells[ix][iy], cells[ix][iy + 1], h_tol, tol)] + [{"axis": "x", "fixed_y": float(yg[iy]), "x_interval": sw["interval"], "x_threshold": sw["threshold"], "from_strategy": sw["from_strategy"], "to_strategy": sw["to_strategy"], "reason": sw["reason"]} for iy in range(ny) for ix in range(nx - 1) for sw in _interp_segment_switches(float(xg[ix]), float(xg[ix + 1]), cells[ix][iy], cells[ix + 1][iy], h_tol, tol)]
+    pair_keys = list(dict.fromkeys((tr["from_strategy"], tr["to_strategy"]) for tr in trans))
+    return {"x_values": xg.tolist(), "y_values": yg.tolist(), "wtp": wtp_f, "enforce_do_no_harm": bool(enforce_do_no_harm), "strategies": strats, "optimal_grid": opt_grid, "optimal_index": opt_idx, "nmb_grid": np.array([[cells[ix][iy]["optimal_nmb"] for iy in range(ny)] for ix in range(nx)], dtype=float), "excluded_harmful_grid": [[cells[ix][iy]["excluded_harmful_ids"] for iy in range(ny)] for ix in range(nx)], "strategy_shares": {s: round(float(np.mean(opt_idx == i)), 4) for i, s in enumerate(strats)}, "boundary_transitions": trans, "n_transitions": len(trans), "transition_pairs": [{"from_strategy": p[0], "to_strategy": p[1], "n_segments": sum(1 for t in trans if (t["from_strategy"], t["to_strategy"]) == p), "axes": sorted({t["axis"] for t in trans if (t["from_strategy"], t["to_strategy"]) == p})} for p in pair_keys]}

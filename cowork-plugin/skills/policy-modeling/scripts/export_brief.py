@@ -20,6 +20,7 @@ from v3 import publish  # noqa: E402
 LOCK_EXCLUDED_OUTPUTS = {
     "publication_brief.md",
     "publication_brief.docx",
+    "governance_appendix.md",
     "interactive_dashboard.html",
     "study_status.json",
     "stage5_lock_hashes.json",

@@ -1,4 +1,4 @@
-"""Track review findings against the primary claims and pivotal calibration targets locked at intake."""
+"""Track review findings and 3-tier claim confidence against primary claims locked at intake."""
 from __future__ import annotations
 
 import json
@@ -8,123 +8,106 @@ from typing import Any
 
 import yaml
 
-VALID_CLAIM_TYPES = frozenset({
-    "empirical_forensic",
-    "calibration_fit",
-    "directional_policy",
-    "quantitative_policy",
-})
+VALID_CLAIM_TYPES = frozenset({"empirical_forensic", "calibration_fit", "directional_policy", "quantitative_policy"})
+CLAIM_TIERS = ("high_confidence", "directional_conditional", "exploratory_withheld")
 _PIVOTAL_DECISION_IMPACTS = frozenset({"pivotal", "pivotal_direction", "pivotal_magnitude"})
 _VALID_DECISION_IMPACTS = frozenset({"pivotal", "pivotal_direction", "pivotal_magnitude", "non_pivotal"})
 _VALID_DEFECT_SCOPES = frozenset({"data_or_denominator", "model_or_policy"})
 _VALID_ROOT_CAUSES = frozenset({"fixable_formulation_or_data", "data_non_identifiable", "review_unavailable"})
+_CLAIM_ID_RE = re.compile(r"[a-z][a-z0-9_]*")
+_FORK_STUDY_KEYS = frozenset({"invariant", "direction_invariant", "sign_holds", "flipped", "decision_flipped", "magnitude_sensitive"})
 
 
 def is_pivotal_impact(impact: Any) -> bool:
-    """True for any pivotal decision impact tier (legacy 'pivotal', 'pivotal_direction', or 'pivotal_magnitude')."""
     return str(impact or "").strip().lower() in _PIVOTAL_DECISION_IMPACTS
 
 
 def _clean_md_text(value: Any, *, fallback: str = "") -> str:
-    """Normalize finding/claim prose for Markdown & DOCX without HTML-escaping '&' into '&amp;'."""
-    text = " ".join(str(value or fallback).split())
-    text = text.replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"^[#>*\-\s]+", "", text).strip()
-    return text or fallback
-
+    return re.sub(r"^[#>*\-\s]+", "", " ".join(str(value or fallback).split()).replace("<", "&lt;").replace(">", "&gt;")).strip() or fallback
 
 def _clean_str_list(raw: Any) -> list[str]:
-    if not isinstance(raw, list):
-        return []
-    out: list[str] = []
-    for item in raw:
-        if isinstance(item, str) and item.strip():
-            out.append(item.strip())
-    return out
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()] if isinstance(raw, list) else []
 
-
-def read_primary_claims(contract: Path) -> dict[str, str]:
+def _load_contract_doc(contract: Path) -> dict[str, Any]:
     if not contract.is_file() or contract.is_symlink():
         return {}
     try:
         doc = yaml.safe_load(contract.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
     except (OSError, ValueError, yaml.YAMLError):
         return {}
-    claims = doc.get("primary_claims") if isinstance(doc, dict) else None
-    if not isinstance(claims, dict):
-        return {}
-    return {
-        key: value.strip()
-        for key, value in claims.items()
-        if isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9_]*", key)
-        and isinstance(value, str) and value.strip()
-    }
+
+def read_primary_claims(contract: Path) -> dict[str, str]:
+    claims = _load_contract_doc(contract).get("primary_claims")
+    return {k: v.strip() for k, v in claims.items() if isinstance(k, str) and _CLAIM_ID_RE.fullmatch(k) and isinstance(v, str) and v.strip()} if isinstance(claims, dict) else {}
 
 
 def read_claim_metadata(contract: Path) -> dict[str, dict[str, Any]]:
-    """Read claim_type and structured citable provenance refs per primary_claim from decision_contract.yaml."""
-    if not contract.is_file() or contract.is_symlink():
-        return {}
-    try:
-        doc = yaml.safe_load(contract.read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
-        return {}
-    if not isinstance(doc, dict):
-        return {}
+    """Read claim_type and citable provenance refs per primary_claim from decision_contract.yaml."""
+    doc = _load_contract_doc(contract)
     claims = doc.get("primary_claims")
     if not isinstance(claims, dict):
         return {}
     evidence = doc.get("claim_evidence") if isinstance(doc.get("claim_evidence"), dict) else {}
     out: dict[str, dict[str, Any]] = {}
     for key, value in claims.items():
-        if not (isinstance(key, str) and re.fullmatch(r"[a-z][a-z0-9_]*", key) and isinstance(value, str) and value.strip()):
+        if not (isinstance(key, str) and _CLAIM_ID_RE.fullmatch(key) and isinstance(value, str) and value.strip()):
             continue
         ev = evidence.get(key) if isinstance(evidence.get(key), dict) else {}
         raw_type = str(ev.get("claim_type") or "").strip().lower()
-        claim_type = raw_type if raw_type in VALID_CLAIM_TYPES else ""
-        data_files = _clean_str_list(ev.get("data_files"))
-        bib_refs = _clean_str_list(ev.get("bib_refs"))
-        assumptions = _clean_str_list(ev.get("assumptions"))
+        dfs, bibs = _clean_str_list(ev.get("data_files")), _clean_str_list(ev.get("bib_refs"))
         out[key] = {
-            "statement": value.strip(),
-            "claim_type": claim_type,
-            "data_files": data_files,
-            "bib_refs": bib_refs,
-            "assumptions": assumptions,
-            "has_empirical_origin": bool(data_files or bib_refs),
+            "statement": value.strip(), "claim_type": raw_type if raw_type in VALID_CLAIM_TYPES else "",
+            "data_files": dfs, "bib_refs": bibs, "assumptions": _clean_str_list(ev.get("assumptions")),
+            "has_empirical_origin": bool(dfs or bibs),
         }
     return out
 
 
-def _format_claims_packet(
-    claims: dict[str, str], claim_meta: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    if not claim_meta:
-        return dict(claims)
-    has_types = any((claim_meta.get(k) or {}).get("claim_type") for k in claims)
-    if not has_types:
-        return dict(claims)
-    return {
-        k: {
-            "statement": v,
-            "claim_type": (claim_meta.get(k) or {}).get("claim_type") or "unspecified",
-        }
-        for k, v in claims.items()
-    }
+def validate_fork_invariance(raw: Any) -> dict[str, dict[str, Any]]:
+    """Normalize per-claim or study-level hypothesis fork-invariance declarations."""
+    if not isinstance(raw, dict):
+        return {}
+
+    def _norm(val: Any) -> dict[str, Any] | None:
+        if isinstance(val, bool):
+            return {"checked": True, "invariant": val, "direction_invariant": val, "flipped": not val, "magnitude_sensitive": False}
+        if not isinstance(val, dict):
+            return None
+        inv = val["invariant"] if isinstance(val.get("invariant"), bool) else None
+        dir_inv = val["direction_invariant"] if isinstance(val.get("direction_invariant"), bool) else (val["sign_holds"] if isinstance(val.get("sign_holds"), bool) else inv)
+        flipped = bool(val.get("flipped") or val.get("decision_flipped") or dir_inv is False)
+        mag_sens = bool(val.get("magnitude_sensitive") or (inv is False and dir_inv is True))
+        return {"checked": True, "invariant": inv, "direction_invariant": dir_inv, "flipped": flipped, "magnitude_sensitive": mag_sens} if (inv is not None or dir_inv is not None or flipped or mag_sens) else None
+
+    out: dict[str, dict[str, Any]] = {}
+    if any(k in _FORK_STUDY_KEYS for k in raw) and (st := _norm(raw)):
+        out["__study__"] = st
+    for k, v in raw.items():
+        if isinstance(k, str) and k not in _FORK_STUDY_KEYS and (ent := _norm(v)):
+            out[k] = ent
+    return out
 
 
-def scope_prompt(
-    claims: dict[str, str], *, claim_meta: dict[str, dict[str, Any]] | None = None,
-) -> str:
+def _fork_for_claim(fork_map: dict[str, dict[str, Any]], cid: str) -> dict[str, Any]:
+    return fork_map.get(cid) or fork_map.get("__study__") or {"checked": False, "invariant": None, "direction_invariant": None, "flipped": False, "magnitude_sensitive": False}
+
+def _format_claims_packet(claims: dict[str, str], claim_meta: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    if not claim_meta or not any((claim_meta.get(k) or {}).get("claim_type") for k in claims):
+        return dict(claims)
+    return {k: {"statement": v, "claim_type": (claim_meta.get(k) or {}).get("claim_type") or "unspecified"} for k, v in claims.items()}
+
+
+def scope_prompt(claims: dict[str, str], *, claim_meta: dict[str, dict[str, Any]] | None = None) -> str:
     if not claims:
         return ""
     return (
         "\nFor each HIGH issue, include:\n"
-        "- `affected_claims`: JSON list of ONLY the primary claim IDs whose specific mechanism or inputs are directly altered by this defect (avoid blanket-tagging unrelated claims; use `[]` ONLY if no primary claim is affected; omit if unknown),\n"
-        "- `claim_links` (required when tagging >= 2 claims): JSON object mapping each tagged `claim_id` to a 1-phrase mechanism link explaining why this defect alters that specific claim,\n"
-        "- `decision_impact`: `\"pivotal_direction\"` if the defect could flip policy ranking, decision threshold crossing, or effect sign; `\"pivotal_magnitude\"` if it shifts exact point estimate/ICER/CI width while sensitivity bounds show the directional sign holds; or `\"non_pivotal\"` for localized nuances,\n"
-        "- `defect_scope`: `\"data_or_denominator\"` (raw primary-data, denominator, provenance, or forensic error) or `\"model_or_policy\"` (calibration dynamics, forecasting/waning model, intervention arm, or economic calculation — do NOT tag pure `empirical_forensic` raw-data claims for a `model_or_policy` bug),\n"
-        "- `root_cause`: `\"fixable_formulation_or_data\"` (observation-operator/denominator mismatch, dropped empirical anchor, missing mechanism, or prior bound) or `\"data_non_identifiable\"` (available observations genuinely cannot pin down the quantity; requires a sensitivity envelope rather than more refits).\n"
+        "- `affected_claims`: JSON list of ONLY directly altered primary claim IDs (`[]` if none; omit if unknown),\n"
+        "- `claim_links` (required when tagging >= 2 claims): JSON object mapping each tagged `claim_id` to a 1-phrase mechanism link,\n"
+        "- `decision_impact`: `\"pivotal_direction\"` (flips policy ranking/threshold/sign), `\"pivotal_magnitude\"` (shifts point estimate/ICER/CI while direction holds), or `\"non_pivotal\"`,\n"
+        "- `defect_scope`: `\"data_or_denominator\"` or `\"model_or_policy\"` (do NOT tag pure `empirical_forensic` claims for a `model_or_policy` bug),\n"
+        "- `root_cause`: `\"fixable_formulation_or_data\"` or `\"data_non_identifiable\"`.\n"
         + json.dumps(_format_claims_packet(claims, claim_meta), indent=2)
     )
 
@@ -160,348 +143,271 @@ def pivotal_target_findings(verification: dict[str, Any]) -> list[dict[str, Any]
         return []
     out: list[dict[str, Any]] = []
     for entry in results:
-        if not isinstance(entry, dict):
-            continue
-        if not entry.get("identifiable_from_data", True):
-            continue
-        if entry.get("passed", True):
+        if not isinstance(entry, dict) or not entry.get("identifiable_from_data", True) or entry.get("passed", True):
             continue
         tid = str(entry.get("target_id") or "unknown").strip()
         claims = [str(c) for c in (entry.get("claims") or []) if isinstance(c, str) and c.strip()]
-        obs = entry.get("observed_anchor")
-        mod = entry.get("modeled_point")
         rel = entry.get("rel_error")
-        why = str(entry.get("why_pivotal") or "").strip()
         rel_str = f" (rel_error={100.0 * float(rel):.1f}%)" if isinstance(rel, (int, float)) else ""
-        claim_txt = f"Pivotal calibration target '{tid}' failed: modeled={mod} vs observed={obs}{rel_str}."
-        if why:
-            claim_txt += f" Decision impact: {why}"
+        why = str(entry.get("why_pivotal") or "").strip()
+        claim_txt = f"Pivotal calibration target '{tid}' failed: modeled={entry.get('modeled_point')} vs observed={entry.get('observed_anchor')}{rel_str}." + (f" Decision impact: {why}" if why else "")
         out.append({
-            "review_id": f"pivotal_target:{tid}",
-            "review_source": "pivotal_target",
-            "severity": "HIGH",
-            "claim": claim_txt,
-            "affected_claims": claims,
-            "scope_known": bool(claims),
-            "decision_impact": "pivotal",
-            "root_cause": "fixable_formulation_or_data",
-            "target_id": tid,
+            "review_id": f"pivotal_target:{tid}", "review_source": "pivotal_target", "severity": "HIGH",
+            "claim": claim_txt, "affected_claims": claims, "scope_known": bool(claims),
+            "decision_impact": "pivotal", "root_cause": "fixable_formulation_or_data", "target_id": tid,
         })
     return out
 
 
 def recheck_prompt(
     claims: dict[str, str], findings: list[dict[str, Any]], phase: str, *,
-    verification: dict[str, Any] | None = None,
-    claim_meta: dict[str, dict[str, Any]] | None = None,
+    verification: dict[str, Any] | None = None, claim_meta: dict[str, dict[str, Any]] | None = None,
     post_repair_round: bool = False,
 ) -> str:
     packet: dict[str, Any] = {"primary_claims": _format_claims_packet(claims, claim_meta), "findings": findings}
     if verification is not None:
         packet["calibration_verification"] = verification
-    post_repair_guidance = (
-        "IMPORTANT (POST-REPAIR RECHECK): The builder just executed targeted structural/formulation repairs against "
-        "these exact findings. Enforce a clean 3-state epistemic separation: mark a finding `resolved` if verified in "
-        "the revised artifact; mark it `open` (`root_cause=fixable_formulation_or_data`) ONLY if you can name a "
-        "concrete, untested code/formulation/data defect in `repair`; mark it `evidence_limited` "
-        "(`root_cause=data_non_identifiable`) when empirical pre-holdout falsification attempts show available "
-        "observations cannot pin down the quantity (promoting it to a mandatory Stage 2b sensitivity/threshold "
-        "requirement rather than infinite calibration loops). "
-        if post_repair_round
-        else ""
+    post_repair = (
+        "IMPORTANT (POST-REPAIR RECHECK): Enforce a 3-state separation: `resolved` if verified in the revised artifact; "
+        "`open` (`root_cause=fixable_formulation_or_data`) ONLY with a concrete, untested fix in `repair`; "
+        "`evidence_limited` (`root_cause=data_non_identifiable`) when pre-holdout observations cannot pin down the quantity. "
+        if post_repair_round else ""
     )
     return (
         f"Review the {phase} artifacts read-only. For each supplied review_id, return assessments with "
-        "review_id, status (resolved, open, or evidence_limited), "
-        "decision_impact (pivotal_direction, pivotal_magnitude, or non_pivotal), "
-        "defect_scope (data_or_denominator or model_or_policy), "
-        "root_cause (fixable_formulation_or_data or data_non_identifiable), and concrete evidence from the revised artifacts. "
-        + post_repair_guidance
-        + "To resolve a finding, include artifact as an exact workspace-relative path to the file you checked, "
-        "and report the finding-specific result in evidence. "
-        "For an estimand, observation-operator, pivotal-target, or coupling issue, inspect the actual execution path "
-        "from the model to the likelihood or reported policy rows. A disclosure or generic verifier pass does not resolve a specific defect. "
-        "Use decision_impact=pivotal_direction if the defect could flip policy ranking, threshold crossing, or sign; "
-        "use pivotal_magnitude if it shifts exact point estimates/ICERs/CIs while sensitivity bounds keep the directional sign intact; "
-        "use non_pivotal for localized nuances. "
-        "Use defect_scope=data_or_denominator for raw primary-data, denominator, provenance, or forensic errors, and "
-        "defect_scope=model_or_policy for calibration dynamics, forecasting/waning models, intervention arms, or economic calculations. "
-        "Use evidence_limited (and root_cause=data_non_identifiable) when the available pre-holdout observations genuinely cannot settle the quantity "
-        "(do NOT leave a non-identifiable data ceiling as open without naming a concrete, untested fix). "
-        "For issues without affected_claims or with scope_known=false, name ONLY the directly impacted primary claim IDs "
-        "(plus claim_links mapping each tagged claim_id to a 1-phrase mechanism link when tagging >= 2 claims), or [] if none apply. "
-        "For an open issue, include a repair string only if you can name a concrete change and a check for it. "
-        "If calibration verification or pivotal_target_results failed, diagnose why the model or observation operator missed them. "
-        "Propose testable repairs for the most consequential findings using only available training evidence. "
-        "Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings "
+        "review_id, status (resolved, open, or evidence_limited), decision_impact (pivotal_direction, pivotal_magnitude, or non_pivotal), "
+        "defect_scope (data_or_denominator or model_or_policy), root_cause (fixable_formulation_or_data or data_non_identifiable), "
+        "and concrete evidence from the revised artifacts. " + post_repair
+        + "To resolve a finding, include artifact as an exact workspace-relative path and report the finding-specific result in evidence. "
+        "Inspect the actual execution path from model to likelihood or policy rows; a disclosure or generic verifier pass does not resolve a defect. "
+        "Use pivotal_direction if ranking/threshold/sign could flip; pivotal_magnitude if only exact estimates/ICERs/CIs shift while direction holds; "
+        "non_pivotal for localized nuances. Use evidence_limited (data_non_identifiable) when pre-holdout data cannot settle the quantity. "
+        "For issues without affected_claims or with scope_known=false, name ONLY directly impacted primary claim IDs (plus claim_links when tagging >= 2 claims), or []. "
+        "For open issues, include repair only if concrete. Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings "
         "(each with claim, severity, affected_claims, claim_links, decision_impact, defect_scope, root_cause, evidence, and repair). "
-        "Keep shell inspection focused (<= 10 targeted read-only commands) rather than re-auditing unrelated files. "
-        "Use the supplied IDs exactly.\n\n"
+        "Keep shell inspection focused (<= 10 targeted read-only commands). Use the supplied IDs exactly.\n\n"
         + json.dumps(packet, indent=2)
     )
+
+
+def _assess_single_finding(
+    issue: dict[str, Any], check: dict[str, Any], claims: dict[str, str],
+    artifact_hashes: dict[str, str] | None, still_failing_pivotal: set[str], preserve_existing_statuses: bool,
+) -> dict[str, Any]:
+    reopened_ev_limited = False
+    if preserve_existing_statuses and not check:
+        prev_st = str(issue.get("status") or "open").strip().lower()
+        status = prev_st if prev_st in ("resolved", "evidence_limited", "open") else "open"
+        recheck_ev, recheck_art = issue.get("recheck_evidence"), issue.get("recheck_artifact")
+        recheck_rep = issue.get("recheck_repair") if status == "open" else None
+    else:
+        evidence = check.get("evidence")
+        ev_clean = evidence.strip() if isinstance(evidence, str) else ""
+        raw_status, artifact = check.get("status"), check.get("artifact")
+        status = raw_status
+        digest = (artifact_hashes or {}).get(artifact) if isinstance(artifact, str) else None
+        has_repair = isinstance(check.get("repair"), str) and bool(check["repair"].strip())
+        if status not in ("resolved", "evidence_limited") or not ev_clean or (status == "resolved" and not digest):
+            if raw_status == "evidence_limited":
+                reopened_ev_limited = True
+            status = "open"
+        if status == "evidence_limited" and (
+            len(ev_clean) < 12 or has_repair or (isinstance(artifact, str) and artifact.strip() and artifact_hashes and not digest)
+        ):
+            status = "open"
+            reopened_ev_limited = True
+        recheck_ev = ev_clean or None if isinstance(evidence, str) else None
+        recheck_art = {"path": artifact, "sha256": digest} if digest else None
+        recheck_rep = check.get("repair") if status == "open" and isinstance(check.get("repair"), str) else None
+
+    scope = issue.get("affected_claims") if issue.get("scope_known", "affected_claims" in issue) else None
+    scope = check.get("affected_claims") if scope is None else scope
+    scope_known = isinstance(scope, list) and all(isinstance(k, str) and k in claims for k in scope)
+    raw_imp = str(check.get("decision_impact") or issue.get("decision_impact") or "").strip().lower()
+    raw_scp = str(check.get("defect_scope") or issue.get("defect_scope") or "").strip().lower()
+    raw_rc = str(check.get("root_cause") or issue.get("root_cause") or "").strip().lower()
+    decision_impact = raw_imp if raw_imp in _VALID_DECISION_IMPACTS else "unspecified"
+    defect_scope = raw_scp if raw_scp in _VALID_DEFECT_SCOPES else "unspecified"
+    if status == "evidence_limited":
+        root_cause = "data_non_identifiable"
+    elif reopened_ev_limited or (status == "open" and bool(check) and raw_rc == "data_non_identifiable"):
+        root_cause = "fixable_formulation_or_data"
+    else:
+        root_cause = raw_rc if raw_rc in _VALID_ROOT_CAUSES else "fixable_formulation_or_data"
+    if issue["review_id"] in still_failing_pivotal:
+        status, decision_impact, root_cause = "open", "pivotal", "fixable_formulation_or_data"
+
+    raw_links = check.get("claim_links") if isinstance(check.get("claim_links"), dict) else issue.get("claim_links")
+    claim_links = {lk: lv.strip() for lk, lv in raw_links.items() if isinstance(lk, str) and lk in claims and isinstance(lv, str) and lv.strip()} if isinstance(raw_links, dict) else {}
+    out: dict[str, Any] = {
+        **issue, "status": status, "affected_claims": sorted(set(scope)) if scope_known else list(claims),
+        "scope_known": scope_known, "decision_impact": decision_impact, "defect_scope": defect_scope,
+        "root_cause": root_cause, "recheck_evidence": recheck_ev, "recheck_artifact": recheck_art, "recheck_repair": recheck_rep,
+    }
+    if claim_links:
+        out["claim_links"] = claim_links
+    return out
 
 
 def assess_claims(
     claims: dict[str, str], findings: list[dict[str, Any]], recheck: dict[str, Any], *,
     source: str = "recheck", artifact_hashes: dict[str, str] | None = None,
-    verification: dict[str, Any] | None = None,
-    claim_meta: dict[str, dict[str, Any]] | None = None,
+    verification: dict[str, Any] | None = None, claim_meta: dict[str, dict[str, Any]] | None = None,
+    fork_invariance: dict[str, Any] | None = None, deterministic_calibration_ok: bool | None = None,
+    soft_caveats: list[str] | tuple[str, ...] | None = None, preserve_existing_statuses: bool = False,
 ) -> dict[str, Any]:
-    """Retain a finding until the reviewer explicitly resolves its ID with verified artifact evidence.
-
-    Host-verified deterministic pivotal target failures cannot be talked away as 'resolved' by an LLM reviewer.
-    When intake-locked claim metadata declares `claim_type` and verified empirical origins:
-      - `empirical_forensic` claims backed by verified primary data/bib refs are insulated from pure `model_or_policy`
-        defects (unless explicitly targeted by a host-verified `pivotal_target:*` failure).
-      - `directional_policy` claims hit ONLY by `pivotal_magnitude` defects stay actionable as `magnitude_caveated`
-        rather than `pivotal_blocked`, while `pivotal_direction` / legacy `pivotal` still hard-block them.
-    """
+    """Assess findings and assign 3-tier confidence (`high_confidence`, `directional_conditional`, `exploratory_withheld`)."""
     verdict = str(recheck.get("verdict") or "SKIPPED").upper()
-    still_failing_pivotal: set[str] = set()
-    if isinstance(verification, dict):
-        met = verification.get("metrics") if isinstance(verification.get("metrics"), dict) else {}
-        for entry in met.get("pivotal_target_results") or []:
-            if isinstance(entry, dict) and entry.get("identifiable_from_data", True) and not entry.get("passed", True):
-                tid = str(entry.get("target_id") or "").strip()
-                if tid:
-                    still_failing_pivotal.add(f"pivotal_target:{tid}")
-    assessments: dict[str, list[dict[str, Any]]] = {}
+    met = verification.get("metrics") if isinstance(verification, dict) and isinstance(verification.get("metrics"), dict) else {}
+    still_failing_pivotal = {
+        f"pivotal_target:{str(e.get('target_id') or '').strip()}"
+        for e in (met.get("pivotal_target_results") or [])
+        if isinstance(e, dict) and e.get("identifiable_from_data", True) and not e.get("passed", True) and str(e.get("target_id") or "").strip()
+    }
     all_findings = list(findings)
     known_ids = {issue["review_id"] for issue in all_findings}
-    # Always merge any currently failing host-verified pivotal targets (including regressions introduced during repairs/Stage 4b).
-    if isinstance(verification, dict):
-        for pf in pivotal_target_findings(verification):
-            if pf["review_id"] not in known_ids:
-                all_findings.append(pf)
-                known_ids.add(pf["review_id"])
-    rows = recheck.get("assessments")
-    if verdict in ("PASS", "REVISE") and isinstance(rows, list):
-        for row in rows:
+    for pf in (pivotal_target_findings(verification) if isinstance(verification, dict) else ()):
+        if pf["review_id"] not in known_ids:
+            all_findings.append(pf)
+            known_ids.add(pf["review_id"])
+
+    assessments: dict[str, list[dict[str, Any]]] = {}
+    if verdict in ("PASS", "REVISE") and isinstance(recheck.get("assessments"), list):
+        for row in recheck["assessments"]:
             if isinstance(row, dict) and isinstance(row.get("review_id"), str) and row["review_id"] in known_ids:
                 assessments.setdefault(row["review_id"], []).append(row)
 
     new_findings = high_findings(source, {"critical_issues": recheck.get("critical_issues")})
-    items = []
-    for issue in all_findings + new_findings:
-        rows = assessments.get(issue["review_id"], [])
-        check = rows[0] if len(rows) == 1 else {}
-        evidence = check.get("evidence")
-        ev_clean = evidence.strip() if isinstance(evidence, str) else ""
-        status = check.get("status")
-        artifact = check.get("artifact")
-        digest = (artifact_hashes or {}).get(artifact) if isinstance(artifact, str) else None
-        raw_repair = check.get("repair")
-        has_repair_proposal = isinstance(raw_repair, str) and bool(raw_repair.strip())
-        if status not in ("resolved", "evidence_limited") or not ev_clean:
-            status = "open"
-        if status == "resolved" and not digest:
-            status = "open"
-        # Require explicit, substantive evidence_limited assessment without a contradictory concrete repair proposal
-        # (and if an artifact path was cited alongside artifact_hashes, require it to exist on disk).
-        if status == "evidence_limited":
-            if len(ev_clean) < 12 or has_repair_proposal or (isinstance(artifact, str) and artifact.strip() and artifact_hashes and not digest):
-                status = "open"
-
-        scope = issue.get("affected_claims") if issue.get("scope_known", "affected_claims" in issue) else None
-        if scope is None:
-            scope = check.get("affected_claims")
-        scope_known = isinstance(scope, list) and all(isinstance(key, str) and key in claims for key in scope)
-        affected_claims = sorted(set(scope)) if scope_known else list(claims)
-
-        raw_impact = str(check.get("decision_impact") or issue.get("decision_impact") or "").strip().lower()
-        if raw_impact in _VALID_DECISION_IMPACTS:
-            decision_impact = raw_impact
-        else:
-            # Unclassified HIGH findings still keep claims exploratory, but only explicit pivotal tiers
-            # (or host-verified pivotal_target:* misses) trigger hard pre-policy backtrack/blocking.
-            decision_impact = "unspecified"
-
-        raw_defect_scope = str(check.get("defect_scope") or issue.get("defect_scope") or "").strip().lower()
-        defect_scope = raw_defect_scope if raw_defect_scope in _VALID_DEFECT_SCOPES else "unspecified"
-
-        raw_links = check.get("claim_links") if isinstance(check.get("claim_links"), dict) else issue.get("claim_links")
-        claim_links: dict[str, str] = {}
-        if isinstance(raw_links, dict):
-            for lk, lv in raw_links.items():
-                if isinstance(lk, str) and lk in claims and isinstance(lv, str) and lv.strip():
-                    claim_links[lk] = lv.strip()
-
-        raw_cause = str(check.get("root_cause") or issue.get("root_cause") or "").strip().lower()
-        if status == "evidence_limited":
-            root_cause = "data_non_identifiable"
-        elif raw_cause in _VALID_ROOT_CAUSES:
-            root_cause = raw_cause
-        else:
-            root_cause = "fixable_formulation_or_data"
-
-        # Host-verified deterministic pivotal target failures cannot be resolved, downgraded to non_pivotal,
-        # or relabeled evidence_limited by an LLM reviewer while the contract marks them identifiable_from_data=True.
-        if issue["review_id"] in still_failing_pivotal:
-            status = "open"
-            decision_impact = "pivotal"
-            root_cause = "fixable_formulation_or_data"
-
-        item_out: dict[str, Any] = {
-            **issue,
-            "status": status,
-            "affected_claims": affected_claims,
-            "scope_known": scope_known,
-            "decision_impact": decision_impact,
-            "defect_scope": defect_scope,
-            "root_cause": root_cause,
-            "recheck_evidence": evidence.strip() if isinstance(evidence, str) else None,
-            "recheck_artifact": {"path": artifact, "sha256": digest} if digest else None,
-            "recheck_repair": check.get("repair") if status == "open" and isinstance(check.get("repair"), str) else None,
-        }
-        if claim_links:
-            item_out["claim_links"] = claim_links
-        items.append(item_out)
-
-    open_pivotal_fixable = [
-        item["review_id"]
-        for item in items
-        if item["status"] == "open"
-        and is_pivotal_impact(item["decision_impact"])
-        and item["root_cause"] == "fixable_formulation_or_data"
+    items = [
+        _assess_single_finding(
+            issue, (assessments[issue["review_id"]][0] if len(assessments.get(issue["review_id"], ())) == 1 else {}),
+            claims, artifact_hashes, still_failing_pivotal, preserve_existing_statuses,
+        )
+        for issue in all_findings + new_findings
     ]
+    open_pivotal_fixable = [it["review_id"] for it in items if it["status"] == "open" and is_pivotal_impact(it["decision_impact"]) and it["root_cause"] == "fixable_formulation_or_data"]
     pivotal_evidence_limited = [
-        item["review_id"]
-        for item in items
-        if item["status"] != "resolved"
-        and is_pivotal_impact(item["decision_impact"])
-        and (item["status"] == "evidence_limited" or item["root_cause"] == "data_non_identifiable")
+        it["review_id"] for it in items
+        if it["status"] != "resolved" and is_pivotal_impact(it["decision_impact"]) and (it["status"] == "evidence_limited" or it["root_cause"] == "data_non_identifiable")
     ]
+    val_fork = validate_fork_invariance({**(met.get("fork_invariance") if isinstance(met.get("fork_invariance"), dict) else {}), **(fork_invariance if isinstance(fork_invariance, dict) else {})})
+    det_cal_ok = True if deterministic_calibration_ok is None else bool(deterministic_calibration_ok)
+    caveat_tags = [str(c).strip() for c in (soft_caveats or ()) if str(c).strip()]
 
     claim_status: dict[str, dict[str, Any]] = {}
-    pivotal_blocked_claims: list[str] = []
-    unblocked_claims: list[str] = []
-    magnitude_caveated_claims: list[str] = []
-    empirical_unblocked_claims: list[str] = []
-    policy_or_model_claims: list[str] = []
+    pivotal_blocked_claims, unblocked_claims, magnitude_caveated_claims, empirical_unblocked_claims, policy_or_model_claims = [], [], [], [], []
+    claim_tiers: dict[str, str] = {}
+    tier_counts: dict[str, int] = {t: 0 for t in CLAIM_TIERS}
 
     for key, statement in claims.items():
-        meta = (claim_meta or {}).get(key) if isinstance(claim_meta, dict) else None
-        meta = meta if isinstance(meta, dict) else {}
+        meta = (claim_meta or {}).get(key) if isinstance(claim_meta, dict) and isinstance((claim_meta or {}).get(key), dict) else {}
         ctype = str(meta.get("claim_type") or "").strip().lower()
-        if ctype not in VALID_CLAIM_TYPES:
-            ctype = ""
-        has_emp_origin = bool(meta.get("has_empirical_origin"))
+        ctype = ctype if ctype in VALID_CLAIM_TYPES else ""
         if ctype != "empirical_forensic":
             policy_or_model_claims.append(key)
 
-        raw_linked = [item for item in items if key in item["affected_claims"] and item["status"] != "resolved"]
-        linked: list[dict[str, Any]] = []
-        insulated_model: list[str] = []
-        for item in raw_linked:
-            if (
-                ctype == "empirical_forensic"
-                and has_emp_origin
-                and item.get("defect_scope") == "model_or_policy"
-                and item.get("review_source") != "pivotal_target"
-            ):
-                insulated_model.append(item["review_id"])
+        linked, insulated_model = [], []
+        for it in items:
+            if key not in it["affected_claims"] or it["status"] == "resolved":
+                continue
+            if ctype == "empirical_forensic" and meta.get("has_empirical_origin") and it.get("defect_scope") == "model_or_policy" and it.get("review_source") != "pivotal_target":
+                insulated_model.append(it["review_id"])
             else:
-                linked.append(item)
+                linked.append(it)
 
-        pivotal_open: list[str] = []
-        mag_caveats: list[str] = []
-        for item in linked:
-            if (
-                item["status"] == "open"
-                and is_pivotal_impact(item["decision_impact"])
-                and item["root_cause"] == "fixable_formulation_or_data"
-            ):
-                if item["decision_impact"] == "pivotal_magnitude" and ctype == "directional_policy":
-                    mag_caveats.append(item["review_id"])
+        fork = _fork_for_claim(val_fork, key)
+        pivotal_open, mag_caveats, fork_promoted = [], [], []
+        for it in linked:
+            if it["status"] == "open" and is_pivotal_impact(it["decision_impact"]) and it["root_cause"] == "fixable_formulation_or_data":
+                is_host_piv = it.get("review_source") == "pivotal_target"
+                if it["decision_impact"] == "pivotal_magnitude" and not is_host_piv and (ctype != "quantitative_policy" or fork["invariant"] is True):
+                    mag_caveats.append(it["review_id"])
+                elif not is_host_piv and not fork["flipped"] and (fork["direction_invariant"] is True or fork["invariant"] is True) and ctype != "quantitative_policy":
+                    fork_promoted.append(it["review_id"])
                 else:
-                    pivotal_open.append(item["review_id"])
+                    pivotal_open.append(it["review_id"])
 
-        ev_limited = [
-            item["review_id"]
-            for item in linked
-            if item["status"] == "evidence_limited" or item["root_cause"] == "data_non_identifiable"
-        ]
-        pivotal_blocked = bool(pivotal_open)
-        magnitude_caveated = bool(mag_caveats and not pivotal_blocked)
+        ev_limited = [it["review_id"] for it in linked if it["status"] == "evidence_limited" or it["root_cause"] == "data_non_identifiable"]
+        pivotal_blocked = bool((not det_cal_ok) or pivotal_open or fork["flipped"])
+        magnitude_caveated = bool((mag_caveats or fork_promoted) and not pivotal_blocked)
 
-        status = "no_open_findings"
-        if linked:
-            if magnitude_caveated:
-                status = "magnitude_caveated"
-            elif any(item["status"] == "open" for item in linked):
-                status = "exploratory"
-            else:
-                status = "evidence_limited"
-
-        if pivotal_blocked:
-            pivotal_blocked_claims.append(key)
+        if not det_cal_ok:
+            tier, tier_reasons = "exploratory_withheld", ["deterministic_calibration_failed"]
+        elif pivotal_blocked:
+            tier = "exploratory_withheld"
+            tier_reasons = (["pivotal_blocker"] if pivotal_open else []) + (["fork_decision_flipped"] if fork["flipped"] else [])
+        elif magnitude_caveated or ev_limited or linked or fork["magnitude_sensitive"] or caveat_tags:
+            tier = "directional_conditional"
+            tier_reasons = (
+                (["magnitude_caveated"] if mag_caveats else []) + (["fork_direction_invariant"] if fork_promoted else [])
+                + (["evidence_limited"] if ev_limited else []) + (["fork_magnitude_sensitive"] if fork["magnitude_sensitive"] else [])
+                + (["open_non_pivotal_finding"] if (linked and not (mag_caveats or fork_promoted or ev_limited)) else []) + caveat_tags
+            )
         else:
-            unblocked_claims.append(key)
-            if ctype == "empirical_forensic":
-                empirical_unblocked_claims.append(key)
+            tier, tier_reasons = "high_confidence", (["fork_invariant"] if fork["invariant"] is True else ["no_open_findings"])
+
+        status = "no_open_findings" if not linked else ("magnitude_caveated" if magnitude_caveated else ("exploratory" if any(it["status"] == "open" for it in linked) else "evidence_limited"))
+        tier_counts[tier] += 1
+        claim_tiers[key] = tier
+        (pivotal_blocked_claims if pivotal_blocked else unblocked_claims).append(key)
+        if not pivotal_blocked and ctype == "empirical_forensic":
+            empirical_unblocked_claims.append(key)
         if magnitude_caveated:
             magnitude_caveated_claims.append(key)
 
         entry_out: dict[str, Any] = {
-            "statement": statement,
-            "status": status,
-            "pivotal_blocked": pivotal_blocked,
-            "magnitude_caveated": magnitude_caveated,
-            "findings": [item["review_id"] for item in linked],
-            "pivotal_findings": pivotal_open,
-            "magnitude_caveat_findings": mag_caveats,
-            "evidence_limited_findings": ev_limited,
+            "statement": statement, "status": status, "tier": tier, "tier_reasons": tier_reasons,
+            "pivotal_blocked": pivotal_blocked, "magnitude_caveated": magnitude_caveated,
+            "findings": [it["review_id"] for it in linked], "pivotal_findings": pivotal_open,
+            "magnitude_caveat_findings": mag_caveats + fork_promoted, "evidence_limited_findings": ev_limited,
             "insulated_model_findings": insulated_model,
         }
         if ctype:
             entry_out["claim_type"] = ctype
         if meta:
-            entry_out["evidence_origin"] = {
-                "data_files": list(meta.get("data_files") or []),
-                "bib_refs": list(meta.get("bib_refs") or []),
-                "assumptions": list(meta.get("assumptions") or []),
-            }
+            entry_out["evidence_origin"] = {k: list(meta.get(k) or []) for k in ("data_files", "bib_refs", "assumptions")}
         claim_status[key] = entry_out
 
+    has_unresolved = any(it["status"] != "resolved" for it in items)
     all_claims_pivotal_blocked = bool(claims) and len(pivotal_blocked_claims) == len(claims)
-    all_policy_claims_pivotal_blocked = bool(policy_or_model_claims) and all(
-        claim_status[k]["pivotal_blocked"] for k in policy_or_model_claims
+    all_policy_claims_pivotal_blocked = bool(policy_or_model_claims) and all(claim_status[k]["pivotal_blocked"] for k in policy_or_model_claims)
+    should_hard_block = bool((not det_cal_ok) or all_claims_pivotal_blocked or all_policy_claims_pivotal_blocked)
+    study_admission = "block" if should_hard_block else (
+        "admit_scoped" if (tier_counts["directional_conditional"] > 0 or tier_counts["exploratory_withheld"] > 0 or has_unresolved or caveat_tags) else "admit"
     )
-
     return {
-        "recheck_verdict": verdict,
-        "claims": claim_status,
-        "findings": items,
-        "has_unresolved_findings": any(item["status"] != "resolved" for item in items),
-        "evidence_limited_ids": [item["review_id"] for item in items if item["status"] == "evidence_limited"],
-        "open_pivotal_fixable": open_pivotal_fixable,
-        "pivotal_evidence_limited": pivotal_evidence_limited,
-        "pivotal_blocked_claims": sorted(pivotal_blocked_claims),
-        "unblocked_claims": sorted(unblocked_claims),
-        "magnitude_caveated_claims": sorted(magnitude_caveated_claims),
-        "empirical_unblocked_claims": sorted(empirical_unblocked_claims),
-        "all_claims_pivotal_blocked": all_claims_pivotal_blocked,
-        "all_policy_claims_pivotal_blocked": all_policy_claims_pivotal_blocked,
+        "recheck_verdict": verdict, "claims": claim_status, "findings": items,
+        "has_unresolved_findings": has_unresolved,
+        "evidence_limited_ids": [it["review_id"] for it in items if it["status"] == "evidence_limited"],
+        "open_pivotal_fixable": open_pivotal_fixable, "pivotal_evidence_limited": pivotal_evidence_limited,
+        "pivotal_blocked_claims": sorted(pivotal_blocked_claims), "unblocked_claims": sorted(unblocked_claims),
+        "magnitude_caveated_claims": sorted(magnitude_caveated_claims), "empirical_unblocked_claims": sorted(empirical_unblocked_claims),
+        "all_claims_pivotal_blocked": all_claims_pivotal_blocked, "all_policy_claims_pivotal_blocked": all_policy_claims_pivotal_blocked,
+        "claim_tiers": claim_tiers, "tier_counts": tier_counts,
+        "study_admission": study_admission, "should_hard_block": should_hard_block, "fork_invariance": val_fork,
     }
 
 
 def publication_notice(review: dict[str, Any]) -> str:
-    """Render the authoritative limitations even if the publication writer omits them."""
-    if not review.get("has_unresolved_findings"):
+    """Render authoritative claim confidence tiers and unresolved findings for downstream briefs."""
+    claims_map = review.get("claims") if isinstance(review.get("claims"), dict) else {}
+    has_non_high = any(isinstance(c, dict) and c.get("tier") in ("directional_conditional", "exploratory_withheld") for c in claims_map.values())
+    if not review.get("has_unresolved_findings") and not has_non_high:
         return ""
     lines = ["## Outstanding specialist findings", ""]
-    for claim in (review.get("claims") or {}).values():
+    for claim in claims_map.values():
         if not isinstance(claim, dict):
             continue
         statement = _clean_md_text(claim.get("statement"))
-        if claim.get("pivotal_blocked"):
+        if claim.get("pivotal_blocked") or claim.get("tier") == "exploratory_withheld":
             lines.append(f"- **Insufficient fit (exploratory only — do not use for policy decision)** · {statement}")
         elif claim.get("status") == "magnitude_caveated" or claim.get("magnitude_caveated"):
-            lines.append(
-                f"- **Directional finding only (magnitude caveated — exact point estimate/ICER sensitive to open defect)** · {statement}"
-            )
+            lines.append(f"- **Directional finding only (magnitude caveated — exact point estimate/ICER sensitive to open defect)** · {statement}")
         elif claim.get("status") == "evidence_limited":
             lines.append(f"- **Evidence-limited** · {statement}")
+        elif claim.get("tier") == "directional_conditional":
+            reasons = _clean_md_text(", ".join(str(r) for r in (claim.get("tier_reasons") or [])[:2]))
+            lines.append(f"- **Directional / Conditional** ({reasons or 'caveated'}) · {statement}")
         elif claim.get("status") == "exploratory":
             lines.append(f"- **Exploratory** · {statement}")
         ev_ids = [str(x) for x in (claim.get("evidence_limited_findings") or []) if x]
@@ -511,11 +417,6 @@ def publication_notice(review: dict[str, Any]) -> str:
         if isinstance(issue, dict) and issue.get("status") != "resolved":
             finding = _clean_md_text(issue.get("claim"), fallback="Unresolved specialist finding")
             imp = str(issue.get("decision_impact") or "").strip().lower()
-            tags: list[str] = []
-            if imp in _PIVOTAL_DECISION_IMPACTS:
-                tags.append(imp)
-            if issue.get("status") == "evidence_limited":
-                tags.append(f"evidence_limited:{issue.get('review_id') or ''}")
-            tag = f"[{' | '.join(tags)}] " if tags else ""
-            lines.append(f"- {tag}{finding}")
+            tags = ([imp] if imp in _PIVOTAL_DECISION_IMPACTS else []) + ([f"evidence_limited:{issue.get('review_id') or ''}"] if issue.get("status") == "evidence_limited" else [])
+            lines.append(f"- [{' | '.join(tags)}] {finding}" if tags else f"- {finding}")
     return "\n".join(lines) + "\n\n"

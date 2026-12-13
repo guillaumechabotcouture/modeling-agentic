@@ -16,34 +16,27 @@ from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MO
 from v3.orchestrator import CHECKPOINTS, V3Config, V3Orchestrator
 
 DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
-_PREVIEW_MODEL_IDS = frozenset({
-    "claude-fable-5-2",
-    "gpt-rosalind-astra",
-    "gpt-6.2-sol-healthcare",
-})
+_PREVIEW_MODEL_IDS = frozenset({"claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
 
 
 def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str]:
     """Load KEY=VALUE pairs from explicit --env-file paths and local .env files without overwriting exported env vars."""
     repo_root = Path(__file__).resolve().parents[1]
-    candidates: list[Path] = []
-    for raw in (env_files or ()):
-        if raw:
-            candidates.append(Path(raw).expanduser())
+    candidates = [Path(raw).expanduser() for raw in (env_files or ()) if raw]
     for auto_p in (Path.cwd() / ".env", repo_root / ".env"):
         if auto_p not in candidates:
             candidates.append(auto_p)
 
     loaded_paths: list[str] = []
-    seen_resolved: set[Path] = set()
+    seen: set[Path] = set()
     for path in candidates:
         try:
             rp = path.resolve()
         except OSError:
             continue
-        if rp in seen_resolved or not rp.is_file():
+        if rp in seen or not rp.is_file():
             continue
-        seen_resolved.add(rp)
+        seen.add(rp)
         try:
             lines = rp.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -53,12 +46,10 @@ def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str
             if not s or s.startswith("#"):
                 continue
             if s.startswith("export "):
-                s = s[len("export ") :].strip()
+                s = s[7:].strip()
             if "=" not in s:
                 continue
-            key, val = s.split("=", 1)
-            key = key.strip()
-            val = val.strip()
+            key, val = (part.strip() for part in s.split("=", 1))
             if not key or not key.replace("_", "").isalnum():
                 continue
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -72,9 +63,8 @@ def _probe_cli(binary: str) -> tuple[str | None, str]:
     """Locate a CLI binary on PATH (plus common local bin dirs) and read its --version string."""
     search_path = os.environ.get("PATH", "")
     extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-    combined = os.pathsep.join(
-        [p for p in extra if p and p not in search_path.split(os.pathsep)] + ([search_path] if search_path else [])
-    )
+    existing = search_path.split(os.pathsep) if search_path else []
+    combined = os.pathsep.join([p for p in extra if p and p not in existing] + ([search_path] if search_path else []))
     found = shutil.which(binary, path=combined)
     if not found:
         return None, ""
@@ -92,9 +82,7 @@ def _has_provider_auth(cli_name: str, env: dict[str, str], home: Path) -> tuple[
         if env.get("ANTHROPIC_API_KEY", "").strip():
             return True, "ANTHROPIC_API_KEY"
         claude_dir = home / ".claude"
-        if claude_dir.is_dir() and any(
-            (claude_dir / fname).is_file() for fname in (".credentials.json", "credentials.json", "settings.json")
-        ):
+        if claude_dir.is_dir() and any((claude_dir / f).is_file() for f in (".credentials.json", "credentials.json", "settings.json")):
             return True, "~/.claude login"
         return False, "missing (set ANTHROPIC_API_KEY or run `claude login`)"
     if cli_name == "codex":
@@ -124,31 +112,18 @@ def run_preflight_check(
     home_dir = home if home is not None else Path.home()
     probe = cli_prober or _probe_cli
 
-    lines: list[str] = ["modeling-agentic v3 — Pre-Flight Environment Check", "=" * 54]
-    ok = True
-
+    lines = ["modeling-agentic v3 — Pre-Flight Environment Check", "=" * 54]
     py_ok = sys.version_info >= (3, 10)
+    ok = py_ok
     lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
-    ok = ok and py_ok
-
     if loaded_env_files:
         lines.append(f"[INFO] Loaded .env file(s): {', '.join(loaded_env_files)}")
 
-    required_mods = [
-        ("numpy", "numpy"),
-        ("scipy", "scipy"),
-        ("pandas", "pandas"),
-        ("matplotlib", "matplotlib"),
-        ("yaml", "PyYAML"),
-        ("requests", "requests"),
-    ]
-    missing_mods: list[str] = []
-    for mod_name, pkg_name in required_mods:
-        if importlib.util.find_spec(mod_name) is None:
-            missing_mods.append(pkg_name)
-    if missing_mods:
+    required_mods = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("yaml", "PyYAML"), ("requests", "requests"))
+    missing = [pkg for mod, pkg in required_mods if importlib.util.find_spec(mod) is None]
+    if missing:
         ok = False
-        lines.append(f"[FAIL] Missing Python packages: {', '.join(missing_mods)} -> run: pip install -r requirements.txt")
+        lines.append(f"[FAIL] Missing Python packages: {', '.join(missing)} -> run: pip install -r requirements.txt")
     else:
         lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests)")
 
@@ -157,41 +132,29 @@ def run_preflight_check(
     else:
         lines.append("[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)")
 
-    needed_clis = list(dict.fromkeys([builder, critic]))
-    for cli_name in needed_clis:
+    for cli_name in dict.fromkeys((builder, critic)):
         path_found, ver = probe(cli_name)
         if path_found:
             lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
         else:
             ok = False
-            install_hint = (
-                "curl -fsSL https://claude.ai/install.sh | bash"
-                if cli_name == "claude"
-                else "npm install -g @openai/codex"
-            )
-            lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {install_hint}")
-
+            hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
+            lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
         auth_ok, auth_desc = _has_provider_auth(cli_name, env_map, home_dir)
-        if auth_ok:
-            lines.append(f"[PASS] Auth for `{cli_name}`: {auth_desc}")
-        else:
-            ok = False
-            lines.append(f"[FAIL] Auth for `{cli_name}`: {auth_desc}")
+        ok = ok and auth_ok
+        lines.append(f"[{'PASS' if auth_ok else 'FAIL'}] Auth for `{cli_name}`: {auth_desc}")
 
     lines.append(
-        f"[INFO] Configured models: builder={builder}:{builder_model} | "
-        f"critic={critic}:{critic_model}"
+        f"[INFO] Configured models: builder={builder}:{builder_model} | critic={critic}:{critic_model}"
         + (f" (fallback={critic_fallback_model})" if critic_fallback_model else "")
     )
-    active_models = {builder_model, critic_model, critic_fallback_model or ""}
-    preview_used = sorted(m for m in active_models if m in _PREVIEW_MODEL_IDS)
+    preview_used = sorted(m for m in {builder_model, critic_model, critic_fallback_model or ""} if m in _PREVIEW_MODEL_IDS)
     if preview_used:
         lines.append(
             f"[NOTE] Preview/org model ID(s) configured ({', '.join(preview_used)}). "
             "If your account uses standard public models, set V3_BUILDER_MODEL / V3_CRITIC_MODEL in .env "
             "or pass e.g. --builder-model claude-opus-4-6 --critic-model gpt-5.2 --critic-fallback-model gpt-5.2"
         )
-
     lines.append("=" * 54)
     lines.append("[READY] Environment is ready for autonomous multi-model CLI runs." if ok else "[NOT READY] Fix the [FAIL] items above and re-run `python main.py --check`.")
     return ok, lines
@@ -203,17 +166,14 @@ def _set_orchestrator_process_name(name: str = "v3-orch") -> bool:
         return False
     try:
         import ctypes
-
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        pr_set_name = 15
         raw = name.encode("ascii", errors="ignore")[:15] + b"\x00"
-        return libc.prctl(pr_set_name, ctypes.c_char_p(raw), 0, 0, 0) == 0
+        return libc.prctl(15, ctypes.c_char_p(raw), 0, 0, 0) == 0
     except Exception:
         return False
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Pre-scan --env-file early so V3_BUILDER_MODEL / V3_CRITIC_MODEL in .env populate argparse defaults cleanly.
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", action="append", default=[])
     pre_args, _ = pre.parse_known_args(argv)
@@ -221,12 +181,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(description="Run modeling-agentic v3 autonomous multi-model scientist pipeline")
     ap.add_argument("--check", action="store_true", help="Run a zero-dollar pre-flight environment & CLI check and exit")
-    ap.add_argument(
-        "--env-file",
-        action="append",
-        default=[],
-        help="Optional .env file(s) with API keys / model defaults (auto-loads ./.env and repo .env if present)",
-    )
+    ap.add_argument("--env-file", action="append", default=[], help="Optional .env file(s) with API keys / model defaults")
     ap.add_argument("--instruction-file", help="Path to commission / task instruction markdown file (required unless --check)")
     ap.add_argument("--app-dir", default=os.environ.get("V3_APP_DIR", "/app"), help="Workspace root directory")
     ap.add_argument("--log-dir", default="", help="Directory for stage logs and run metadata (default: <app-dir>/v3_logs)")
@@ -237,64 +192,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
     ap.add_argument("--critic", choices=["codex", "claude"], default=os.environ.get("V3_CRITIC", "codex"))
     ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
-    ap.add_argument(
-        "--critic-fallback-model",
-        default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL),
-        help=f"Automatic fallback critic/peer model when primary model is unavailable for current auth (default: {DEFAULT_CODEX_FALLBACK_MODEL})",
-    )
+    ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     cons_grp = ap.add_mutually_exclusive_group()
-    cons_grp.add_argument(
-        "--consortium-boxloop",
-        dest="consortium_boxloop",
-        action="store_true",
-        default=None,
-        help="Enable v3.4 Stage 1.5 Physics Memo + Parallel Cross-Family Consortium + Fresh-Context Box's Loop (auto-on in --mode deep)",
-    )
-    cons_grp.add_argument(
-        "--no-consortium-boxloop",
-        dest="consortium_boxloop",
-        action="store_false",
-        help="Disable v3.4 Consortium + Box's Loop even in --mode deep (for A/B ablation)",
-    )
-    ap.add_argument(
-        "--consortium-timeout",
-        type=int,
-        default=int(os.environ["V3_CONSORTIUM_TIMEOUT_S"]) if os.environ.get("V3_CONSORTIUM_TIMEOUT_S") else None,
-        help="Optional per-thread wall-clock cap for consortium prototypes (default: None = unlimited while active)",
-    )
-    ap.add_argument(
-        "--compute",
-        choices=["local", "auto", "coiled"],
-        default="auto",
-        help="Compute routing: local ($0 cloud), auto (burst heavy batches if Coiled cluster active), or coiled (require cluster)",
-    )
-    ap.add_argument(
-        "--compute-cap-core-hours",
-        type=float,
-        default=None,
-        help="Optional finite positive core-hour cap override (sets MA_COMPUTE_MAX_CORE_HOURS)",
-    )
+    cons_grp.add_argument("--consortium-boxloop", dest="consortium_boxloop", action="store_true", default=None)
+    cons_grp.add_argument("--no-consortium-boxloop", dest="consortium_boxloop", action="store_false")
+    ap.add_argument("--consortium-timeout", type=int, default=int(os.environ["V3_CONSORTIUM_TIMEOUT_S"]) if os.environ.get("V3_CONSORTIUM_TIMEOUT_S") else None)
+    ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto")
+    ap.add_argument("--compute-cap-core-hours", type=float, default=None)
     ap.add_argument("--max-cal-repairs", type=int, default=4)
     ap.add_argument("--max-verify-repairs", type=int, default=3)
-    ap.add_argument(
-        "--idle-timeout",
-        type=int,
-        default=int(os.environ.get("V3_IDLE_TIMEOUT_S", "480")),
-        help="True stall/freeze watchdog in seconds of zero output (default: 480)",
-    )
-    ap.add_argument(
-        "--run-deadline",
-        type=int,
-        default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None,
-        help="Optional overall run wall-clock deadline in seconds (clamps per-stage ceilings cleanly)",
-    )
-    ap.add_argument(
-        "--max-budget-usd",
-        type=float,
-        default=None,
-        help="Optional explicit per-call USD budget cap for Claude CLI (default: None = uncapped; stall/run-deadline guards remain active)",
-    )
+    ap.add_argument("--idle-timeout", type=int, default=int(os.environ.get("V3_IDLE_TIMEOUT_S", "480")))
+    ap.add_argument("--run-deadline", type=int, default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None)
+    ap.add_argument("--max-budget-usd", type=float, default=None)
     ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
     ap.add_argument("--disable-g1-autopsy", action="store_true", help="Disable automatic G0->G1 cross-model structural repair pass")
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
@@ -302,70 +212,47 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
     ap.add_argument("--launcher", default=os.environ.get("MA_LAUNCHER", ""), help="Optional launcher identifier for run metadata")
-    ap.add_argument(
-        "--allow-unverified-exit0",
-        action="store_true",
-        help="Exit 0 even if final verification fails (default: exit 1 on failed verification)",
-    )
+    ap.add_argument("--allow-unverified-exit0", action="store_true", help="Exit 0 even if final verification fails")
     args = ap.parse_args(argv)
 
     if args.check:
         ready, report_lines = run_preflight_check(
-            builder=args.builder,
-            builder_model=args.builder_model,
-            critic=args.critic,
-            critic_model=args.critic_model,
-            critic_fallback_model=args.critic_fallback_model or None,
-            loaded_env_files=loaded_env,
+            builder=args.builder, builder_model=args.builder_model,
+            critic=args.critic, critic_model=args.critic_model,
+            critic_fallback_model=args.critic_fallback_model or None, loaded_env_files=loaded_env,
         )
         print("\n".join(report_lines), flush=True)
         return 0 if ready else 1
 
     if not args.instruction_file:
         ap.error("--instruction-file is required (or pass --check to verify your environment)")
-
     if (args.resume_from or args.prepared_intake) and args.state_dir is None:
         ap.error("--resume-from and --prepared-intake require --state-dir")
-
-    if args.compute_cap_core_hours is not None and not (
-        math.isfinite(args.compute_cap_core_hours) and args.compute_cap_core_hours > 0
-    ):
-        ap.error("--compute-cap-core-hours must be a finite positive number")
-    if args.max_budget_usd is not None and not (
-        math.isfinite(args.max_budget_usd) and args.max_budget_usd > 0
-    ):
-        ap.error("--max-budget-usd must be a finite positive number")
+    for flag, val in (("--compute-cap-core-hours", args.compute_cap_core_hours), ("--max-budget-usd", args.max_budget_usd)):
+        if val is not None and not (math.isfinite(val) and val > 0):
+            ap.error(f"{flag} must be a finite positive number")
 
     app_dir = Path(args.app_dir).expanduser().resolve()
     app_dir.mkdir(parents=True, exist_ok=True)
     log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
     instruction = Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
     cfg = V3Config(
-        app_dir=app_dir,
-        log_dir=log_dir,
+        app_dir=app_dir, log_dir=log_dir,
         state_dir=args.state_dir.expanduser().resolve() if args.state_dir else None,
-        resume_from=args.resume_from,
-        prepared_intake=args.prepared_intake,
-        builder=args.builder,
-        builder_model=args.builder_model,
-        critic=args.critic,
-        critic_model=args.critic_model,
+        resume_from=args.resume_from, prepared_intake=args.prepared_intake,
+        builder=args.builder, builder_model=args.builder_model,
+        critic=args.critic, critic_model=args.critic_model,
         critic_fallback_model=args.critic_fallback_model or None,
-        mode=args.mode,
-        consortium_boxloop=args.consortium_boxloop,
+        mode=args.mode, consortium_boxloop=args.consortium_boxloop,
         consortium_timeout_s=args.consortium_timeout,
-        compute_mode=args.compute,
-        compute_cap_core_hours=args.compute_cap_core_hours,
-        max_cal_repairs=args.max_cal_repairs,
-        max_verify_repairs=args.max_verify_repairs,
-        idle_timeout_s=args.idle_timeout,
-        run_deadline_s=args.run_deadline,
+        compute_mode=args.compute, compute_cap_core_hours=args.compute_cap_core_hours,
+        max_cal_repairs=args.max_cal_repairs, max_verify_repairs=args.max_verify_repairs,
+        idle_timeout_s=args.idle_timeout, run_deadline_s=args.run_deadline,
         max_budget_usd=args.max_budget_usd,
         enable_holdout_seal=not args.disable_holdout_seal,
         enable_g1_structural_autopsy=not args.disable_g1_autopsy,
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
-        export_docx=args.export_docx,
-        repro_timeout_s=args.repro_timeout,
+        export_docx=args.export_docx, repro_timeout_s=args.repro_timeout,
         extra_pythonpath=str(Path(__file__).resolve().parents[1]),
         launcher=args.launcher or None,
     )
@@ -378,9 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         f"pub_brief_ok={meta['stage5_pub_brief_ok']} ({meta['stage5_pub_brief_bytes']}B)",
         flush=True,
     )
-    if not meta.get("verify_ok") and not args.allow_unverified_exit0:
-        return 1
-    return 0
+    return 0 if (meta.get("verify_ok") or args.allow_unverified_exit0) else 1
 
 
 if __name__ == "__main__":

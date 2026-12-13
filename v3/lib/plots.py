@@ -12,47 +12,19 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 # Okabe-Ito colorblind-safe palette
-OKABE_ITO: tuple[str, ...] = (
-    "#0072B2",  # blue
-    "#D55E00",  # vermilion
-    "#009E73",  # bluish green
-    "#E69F00",  # orange
-    "#CC79A7",  # reddish purple
-    "#56B4E9",  # sky blue
-    "#111111",  # near-black
-    "#7F7F7F",  # neutral grey
-)
+OKABE_ITO: tuple[str, ...] = ("#0072B2", "#D55E00", "#009E73", "#E69F00", "#CC79A7", "#56B4E9", "#111111", "#7F7F7F")
 
 
 def apply_pub_style() -> None:
     """Configure clean matplotlib defaults suitable for journal-quality PDF/PNG figures."""
     import matplotlib as mpl
-
     mpl.rcParams.update({
-        "font.family": "sans-serif",
-        "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
-        "font.size": 10,
-        "axes.titlesize": 11,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 10,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.edgecolor": "#444444",
-        "axes.linewidth": 0.8,
-        "axes.grid": True,
-        "grid.color": "#E2E6EC",
-        "grid.linewidth": 0.6,
-        "grid.alpha": 0.8,
-        "xtick.labelsize": 9,
-        "ytick.labelsize": 9,
-        "legend.fontsize": 8.5,
-        "legend.frameon": True,
-        "legend.facecolor": "white",
-        "legend.framealpha": 0.9,
-        "legend.edgecolor": "#CCCCCC",
-        "figure.facecolor": "white",
-        "savefig.facecolor": "white",
-        "savefig.dpi": 200,
+        "font.family": "sans-serif", "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"], "font.size": 10,
+        "axes.titlesize": 11, "axes.titleweight": "bold", "axes.labelsize": 10, "axes.spines.top": False,
+        "axes.spines.right": False, "axes.edgecolor": "#444444", "axes.linewidth": 0.8, "axes.grid": True,
+        "grid.color": "#E2E6EC", "grid.linewidth": 0.6, "grid.alpha": 0.8, "xtick.labelsize": 9, "ytick.labelsize": 9,
+        "legend.fontsize": 8.5, "legend.frameon": True, "legend.facecolor": "white", "legend.framealpha": 0.9,
+        "legend.edgecolor": "#CCCCCC", "figure.facecolor": "white", "savefig.facecolor": "white", "savefig.dpi": 200,
     })
 
 
@@ -207,16 +179,9 @@ def plot_ce_plane_and_ceac(
 
 
 _UNIT_SUFFIXES: tuple[tuple[str, str], ...] = (
-    (r"_pct$", " (%)"),
-    (r"_percent$", " (%)"),
-    (r"_usd$", " (US$)"),
-    (r"_days$", " (days)"),
-    (r"_months$", " (months)"),
-    (r"_years$", " (years)"),
-    (r"_or$", " (OR)"),
-    (r"_rr$", " (RR)"),
-    (r"_rate$", " rate"),
-    (r"_ratio$", " ratio"),
+    (r"_pct$", " (%)"), (r"_percent$", " (%)"), (r"_usd$", " (US$)"), (r"_days$", " (days)"),
+    (r"_months$", " (months)"), (r"_years$", " (years)"), (r"_or$", " (OR)"), (r"_rr$", " (RR)"),
+    (r"_rate$", " rate"), (r"_ratio$", " ratio"),
 )
 _ACRONYMS: set[str] = {"ci", "pi", "ui", "ceac", "ceaf", "evpi", "nmb", "icer", "daly", "qaly", "wtp", "who", "dhs", "rct", "psa", "ess", "od", "or", "rr", "ve", "wape", "mape", "rmse"}
 
@@ -346,3 +311,182 @@ def plot_prior_posterior_contraction(
     ax.set_title(title)
     fig.tight_layout()
     return save_pub_fig(fig, out_path)
+
+
+_STATE_PALETTE = (("#EEF4FA", "#1E3A5F"), ("#EEF8F4", "#0F5C47"), ("#FFF6EB", "#8C4A08"), ("#F6EFF7", "#6B2D5C"), ("#F1F5F9", "#334155"))
+_LEVER_PALETTE = (("#D55E00", "#FFF3EB"), ("#009E73", "#ECFDF5"), ("#0072B2", "#EFF6FF"), ("#CC79A7", "#FDF2F8"), ("#E69F00", "#FFFBEB"))
+
+
+def _parse_edge_target(target: Any) -> tuple[str, str] | None:
+    if isinstance(target, tuple) and len(target) == 2:
+        return str(target[0]).strip(), str(target[1]).strip()
+    if isinstance(target, str) and (m := re.match(r"^\s*([^\s→>]+?)\s*(?:-->|->|→|=>)\s*([^\s→>]+?)\s*$", target)):
+        return m.group(1).strip(), m.group(2).strip()
+    return None
+
+
+def _topo_layers(state_ids: list[str], edges: list[tuple[str, str]]) -> dict[str, int]:
+    order = {sid: i for i, sid in enumerate(state_ids)}
+    adj = {sid: [] for sid in state_ids}
+    for u, v in edges:
+        if u in order and v in order and u != v and v not in adj[u]:
+            adj[u].append(v)
+    mark, dag, depth = {s: 0 for s in state_ids}, {s: [] for s in state_ids}, {s: 0 for s in state_ids}
+
+    def _dfs(u: str) -> None:
+        mark[u] = 1
+        for v in sorted(adj[u], key=order.__getitem__):
+            if mark[v] != 1:
+                dag[u].append(v)
+                if mark[v] == 0:
+                    _dfs(v)
+        mark[u] = 2
+
+    for sid in state_ids:
+        if mark[sid] == 0:
+            _dfs(sid)
+    for _ in state_ids:
+        for u, vs in dag.items():
+            for v in vs:
+                depth[v] = max(depth[v], depth[u] + 1)
+    return depth
+
+
+def draw_compartment_schematic(
+    states: Sequence[str | Mapping[str, Any]], transitions: Sequence[Sequence[Any] | Mapping[str, Any]],
+    interventions: Sequence[str | Mapping[str, Any]] | None = None, *, out_path: str | Path,
+    title: str = "Model Structure & Policy Levers", subtitle: str | None = None,
+    extra_formats: Sequence[str] | None = None, dpi: int = 200,
+) -> Path:
+    """Render a thread-safe pure-matplotlib Fig. 1 compartment & policy-lever schematic."""
+    import textwrap
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+
+    _lbl = lambda r: humanize_label(s) if ("_" in (s := str(r or "").strip()) and s.islower()) else s
+    norm_s, seen, g_idx = [], set(), {}
+    for idx, item in enumerate(states or []):
+        m = item if isinstance(item, Mapping) else {"id": str(item)}
+        sid = str(m.get("id") or m.get("key") or m.get("name") or f"S{idx + 1}").strip()
+        if sid and sid not in seen:
+            seen.add(sid); gk = str(m.get("group") or "__default__"); g_idx.setdefault(gk, len(g_idx))
+            col = m.get("layer") if m.get("layer") is not None else m.get("col")
+            pos = tuple(float(c) for c in m["pos"]) if isinstance(m.get("pos"), (list, tuple)) and len(m["pos"]) == 2 else None
+            norm_s.append({"id": sid, "label": str(m.get("label") or "").strip() or _lbl(sid), "sub": str(m.get("sublabel") or m.get("description") or "").strip(), "g": g_idx[gk], "row": m.get("row"), "col": col, "color": str(m.get("color") or m.get("facecolor") or "") or None, "pos": pos})
+    if not norm_s:
+        raise ValueError("draw_compartment_schematic requires at least one valid state")
+    s_by_id, norm_t = {s["id"]: s for s in norm_s}, []
+    for t in transitions or []:
+        if isinstance(t, Mapping):
+            src, dst, lbl, style, rad = str(t.get("from") or t.get("source") or t.get("src") or "").strip(), str(t.get("to") or t.get("target") or t.get("dst") or "").strip(), str(t.get("label") or t.get("rate") or "").strip(), str(t.get("style") or "").lower(), t.get("rad")
+        elif isinstance(t, Sequence) and not isinstance(t, (str, bytes)) and len(t) >= 2:
+            src, dst, lbl, style, rad = str(t[0]).strip(), str(t[1]).strip(), str(t[2]).strip() if len(t) > 2 and t[2] else "", "", None
+        else:
+            continue
+        if src in s_by_id and dst in s_by_id:
+            norm_t.append({"src": src, "dst": dst, "label": lbl, "style": style, "rad": float(rad) if isinstance(rad, (int, float)) and not isinstance(rad, bool) else None})
+
+    layers, dx, dy, bw, bh = _topo_layers([s["id"] for s in norm_s], [(t["src"], t["dst"]) for t in norm_t]), 2.85, 1.75, 1.65, 0.88
+    by_col: dict[int, list[dict[str, Any]]] = {}
+    for s in norm_s:
+        s["col"] = int(s["col"]) if isinstance(s["col"], (int, float)) and not isinstance(s["col"], bool) else layers[s["id"]]
+        by_col.setdefault(s["col"], []).append(s)
+    has_rows = any(isinstance(s["row"], (int, float)) and not isinstance(s["row"], bool) for s in norm_s)
+    coords = {s["id"]: s["pos"] or (c * dx, -float(s["row"]) * dy if (has_rows and s["row"] is not None) else (((len(ns) - 1) / 2.0 - j) * dy if not has_rows else -j * dy)) for c, ns in sorted(by_col.items()) for j, s in enumerate(ns)}
+
+    norm_i, lg_idx = [], {}
+    for idx, iv in enumerate(interventions or []):
+        m = iv if isinstance(iv, Mapping) else {"name": str(iv)}
+        has_pl = "targets" in m and m.get("targets") is not None
+        rt = m.get("targets") if has_pl else m.get("target")
+        tlist = [] if rt is None else (list(rt) if isinstance(rt, list) else ([rt] if (isinstance(rt, tuple) and not has_pl and len(rt) == 2 and all(isinstance(x, str) for x in rt)) else (list(rt) if isinstance(rt, tuple) else [rt])))
+        gk = str(m.get("group") or f"__iv{idx}"); lg_idx.setdefault(gk, len(lg_idx))
+        ec, fc = _LEVER_PALETTE[lg_idx[gk] % len(_LEVER_PALETTE)]
+        norm_i.append({"name": _lbl(str(m.get("name") or m.get("label") or f"Lever {idx + 1}")), "targets": tlist, "effect": str(m.get("effect") or m.get("mechanism") or "").strip(), "ec": str(m.get("color") or ec), "fc": fc})
+
+    fig = Figure(figsize=(10.0, 5.6), facecolor="white"); FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1); ax.set_facecolor("white"); ax.axis("off")
+
+    for s in norm_s:
+        cx, cy = coords[s["id"]]; fc, ec = _STATE_PALETTE[s["g"] % len(_STATE_PALETTE)]
+        ax.add_patch(FancyBboxPatch((cx - bw / 2 + 0.04, cy - bh / 2 - 0.05), bw, bh, boxstyle="round,pad=0.05,rounding_size=0.14", facecolor="#CBD5E1", edgecolor="none", alpha=0.45, zorder=1))
+        ax.add_patch(FancyBboxPatch((cx - bw / 2, cy - bh / 2), bw, bh, boxstyle="round,pad=0.05,rounding_size=0.14", facecolor=s["color"] or fc, edgecolor=ec, linewidth=1.6, zorder=3))
+        ax.text(cx, cy + (0.13 if s["sub"] else 0.0), textwrap.fill(s["label"], 16), ha="center", va="center", fontsize=9.5, fontweight="bold", color="#0F172A", zorder=4)
+        if s["sub"]:
+            ax.text(cx, cy - 0.21, textwrap.fill(s["sub"], 20), ha="center", va="center", fontsize=7.5, color="#475569", zorder=4)
+
+    edges, mids, by_lbl, has_fb = {(t["src"], t["dst"]) for t in norm_t}, {}, {}, False
+    tgt_pairs = {p for iv in norm_i for tk in iv["targets"] if (p := _parse_edge_target(tk))}
+    tgt_lbls = {tk.strip().lower() for iv in norm_i for tk in iv["targets"] if isinstance(tk, str) and not _parse_edge_target(tk)}
+    pill = dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.92)
+    for t in norm_t:
+        src, dst, lbl, (x1, y1), (x2, y2) = t["src"], t["dst"], t["label"], coords[t["src"]], coords[t["dst"]]
+        if src == dst:
+            mid = (x1, y1 + bh / 2 + 0.55); mids[(src, dst)] = mid
+            ax.add_patch(FancyArrowPatch((x1 - 0.25, y1 + bh / 2 + 0.06), (x1 + 0.25, y1 + bh / 2 + 0.06), connectionstyle="arc3,rad=-1.35", arrowstyle="-|>,head_length=6,head_width=3.5", color="#334155", linewidth=1.4, linestyle="--" if t["style"] == "dashed" else "-", zorder=2))
+            if lbl:
+                by_lbl[lbl.lower()] = mid; ax.text(mid[0], mid[1] + 0.14, lbl, ha="center", va="center", fontsize=8.2, color="#1E293B", bbox=pill, zorder=5)
+            continue
+        is_bi, is_back = (dst, src) in edges, x2 < x1 - 1e-6; has_fb = has_fb or is_back
+        col_gap = abs(s_by_id[dst]["col"] - s_by_id[src]["col"])
+        hits = not is_back and not is_bi and col_gap > 1 and any(abs(x1 + u * (x2 - x1) - ox) <= bw / 2 + 0.18 and abs(y1 + u * (y2 - y1) - oy) <= bh / 2 + 0.18 for oid, (ox, oy) in coords.items() if oid not in (src, dst) for u in np.linspace(0.1, 0.9, 15))
+        is_skip = (hits or (abs(y2 - y1) < 1e-6 and col_gap > 1)) and not is_bi
+        rad = t["rad"] if t["rad"] is not None else (-0.20 if is_bi else (-float(np.clip(1.6 / max(1.0, abs(x1 - x2)), 0.30, 0.52)) if is_back else (-0.28 if is_skip else 0.0)))
+        s0 = min((0.5 * bw + 0.05) / abs(x2 - x1) if abs(x2 - x1) > 1e-9 else 1e9, (0.5 * bh + 0.05) / abs(y2 - y1) if abs(y2 - y1) > 1e-9 else 1e9)
+        p0 = (x1, y1 - bh / 2 - 0.06) if (is_back and not is_bi) else ((x1 + 0.15, y1 + bh / 2 + 0.06) if is_skip else (x1 + s0 * (x2 - x1), y1 + s0 * (y2 - y1)))
+        p2 = (x2, y2 - bh / 2 - 0.06) if (is_back and not is_bi) else ((x2 - 0.15, y2 + bh / 2 + 0.06) if is_skip else (x2 - s0 * (x2 - x1), y2 - s0 * (y2 - y1)))
+        ax.add_patch(FancyArrowPatch(p0, p2, connectionstyle=f"arc3,rad={rad:.3f}", arrowstyle="-|>,head_length=6.5,head_width=3.8", color="#64748B" if is_back else "#1E293B", linewidth=1.55, linestyle="--" if (t["style"] == "dashed" or (is_back and t["style"] != "solid")) else "-", zorder=2))
+        mid = (0.5 * (p0[0] + p2[0]) + 0.5 * rad * (p2[1] - p0[1]), 0.5 * (p0[1] + p2[1]) - 0.5 * rad * (p2[0] - p0[0])); mids[(src, dst)] = mid
+        if lbl:
+            by_lbl[lbl.lower()] = mid; tgt = (src, dst) in tgt_pairs or lbl.lower() in tgt_lbls
+            dy_off = -0.02 if is_back else ((-0.24 if y2 < y1 - 0.1 else 0.24) if tgt else ((0.20 if y2 >= y1 - 0.1 else -0.22) if abs(rad) < 1e-6 else (0.14 if rad < 0 else -0.14)))
+            ax.text(mid[0], mid[1] + dy_off, lbl, ha="center", va="center", fontsize=8.3, color="#0F172A", bbox=pill, zorder=5)
+
+    xs_all, ys_all = [p[0] for p in coords.values()], [p[1] for p in coords.values()]
+    min_x, max_x = min(xs_all), max(xs_all)
+    max_fy, min_fy = max([max(ys_all) + bh / 2] + [m[1] + 0.34 for m in mids.values()]), min([min(ys_all) - bh / 2] + [m[1] - 0.32 for m in mids.values()])
+    y_int, ibw, ibh = max_fy + 1.15, 2.05, 0.80
+    if norm_i:
+        _res = lambda tk: ((mids[p][0], mids[p][1], "t") if ((p := _parse_edge_target(tk)) and p in mids) else ((coords[st][0], coords[st][1] + bh / 2 + 0.06, "s") if (st := str(tk).strip()) in coords else ((by_lbl[st.lower()][0], by_lbl[st.lower()][1], "t") if st.lower() in by_lbl else None)))
+        res_i = sorted([(iv, pts := [p for tk in iv["targets"] if (p := _res(tk))], float(np.mean([p[0] for p in pts])) if pts else min_x + idx * dx) for idx, iv in enumerate(norm_i)], key=lambda r: r[2])
+        ixs = [r[2] for r in res_i]
+        if len(ixs) > 1:
+            mean0, gap = float(np.mean(ixs)), ibw + 0.38
+            for _ in range(10):
+                for j in range(1, len(ixs)):
+                    if ixs[j] - ixs[j - 1] < gap:
+                        midx = 0.5 * (ixs[j - 1] + ixs[j]); ixs[j - 1], ixs[j] = midx - 0.5 * gap, midx + 0.5 * gap
+            ixs = [x + 0.35 * (mean0 - float(np.mean(ixs))) for x in ixs]
+            for j in range(1, len(ixs)):
+                ixs[j] = max(ixs[j], ixs[j - 1] + gap)
+        for (iv, pts, _), ix in zip(res_i, ixs):
+            ax.add_patch(FancyBboxPatch((ix - ibw / 2, y_int - ibh / 2), ibw, ibh, boxstyle="round,pad=0.05,rounding_size=0.18", facecolor=iv["fc"], edgecolor=iv["ec"], linewidth=1.7, zorder=6))
+            ax.text(ix, y_int + (0.14 if iv["effect"] else 0.0), textwrap.fill(iv["name"], 23), ha="center", va="center", fontsize=8.5, fontweight="bold", color=iv["ec"], zorder=7)
+            if iv["effect"]:
+                ax.text(ix, y_int - 0.21, textwrap.fill(iv["effect"], 27), ha="center", va="center", fontsize=7.4, color="#334155", zorder=7)
+            for tx, ty, kind in pts:
+                ax.add_patch(FancyArrowPatch((ix, y_int - ibh / 2 - 0.05), (tx, ty), connectionstyle=f"arc3,rad={(-0.10 if tx - ix > 0.6 else (0.10 if tx - ix < -0.6 else 0.0)):.2f}", arrowstyle="-|>,head_length=5.8,head_width=3.4", color=iv["ec"], linewidth=1.55, linestyle="--", alpha=0.92, zorder=4))
+                if kind == "t":
+                    ax.scatter([tx], [ty], s=36, facecolor=iv["ec"], edgecolor="white", linewidths=1.0, zorder=6)
+        min_x, max_x = min(min_x, min(ixs) - ibw / 2), max(max_x, max(ixs) + ibw / 2)
+
+    pad_x, y_top, y_bot = bw / 2 + 0.65, (y_int + ibh / 2 + 0.55) if norm_i else (max_fy + 0.55), min_fy - 0.70
+    fig.set_size_inches(max(8.4, min(15.5, (max_x - min_x + 2 * pad_x) * 0.90 + 1.0)), max(4.6, min(10.5, (y_top - y_bot) * 0.90 + 1.2)))
+    ax.set_xlim(min_x - pad_x, max_x + pad_x); ax.set_ylim(y_bot, y_top); ax.set_aspect("equal", adjustable="box")
+    if subtitle:
+        fig.suptitle(title, fontsize=12.5, fontweight="bold", color="#0F172A", y=0.99); ax.set_title(subtitle, fontsize=9.5, color="#475569", pad=8)
+    else:
+        ax.set_title(title, fontsize=12.2, fontweight="bold", color="#0F172A", pad=10)
+    cues = ["Solid arrows: primary flows"] + (["Dashed grey: feedback flows"] if has_fb else []) + (["Colored badges: policy levers"] if norm_i else [])
+    ax.text(0.5, 0.01, "   |   ".join(cues), transform=ax.transAxes, ha="center", va="bottom", fontsize=8.0, color="#64748B", style="italic")
+    fig.tight_layout()
+    out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
+    for fmt in (extra_formats or ()):
+        if (ext := str(fmt).strip().lstrip(".").lower()) and f".{ext}" != out.suffix.lower():
+            fig.savefig(str(out.with_suffix(f".{ext}")), dpi=dpi, bbox_inches="tight", pad_inches=0.15, facecolor="white")
+    fig.savefig(str(out), dpi=dpi, bbox_inches="tight", pad_inches=0.15, facecolor="white"); fig.clear()
+    return out
+
+
+plot_model_policy_schematic = draw_compartment_schematic

@@ -1,101 +1,55 @@
-"""Core 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5 pre-policy gate) orchestrator for modeling-agentic v3.
-
-Stages:
-  - Stage 1: Primary data acquisition, interactive Python forensics, and 50-line scope contract
-  - Stage 1.5 (v3.4.0 Consortium): Pre-code Physics & Formulation Memo + cross-family pre-code physics critique
-  - Stage 2a-Parallel (v3.4.0 Consortium): Isolated cross-family prototype exploration (Charter A || Charter B)
-      -> deterministic pre-holdout free-run bake-off -> multimodal cross-family Mechanism Autopsy
-  - Stage 2a: Mechanistic model (fresh-context Adversarial Box's Loop Model v2 when consortium active),
-      Bayesian calibration, identifiability, trial replay & calibration plots
-  - Stage 2a.5 (Dual Pre-Policy Gate): Parallel multimodal visual-cal critic + mechanistic/benchmark critic
-  - Stage 2b: Policy counterfactuals, paired PSA, fiscal caps, clean-room reproduce.py & working report
-  - Stage 3: Deterministic exit verifier (v3.verifier) + up to N fast repairs + monotonic snapshot
-  - Stage 4a: 3-Way parallel cross-family specialist critics (S1 math prose-free + S2 multimodal visual/cal
-              prose-free + S3 policy/prose), priority-capped at <=4 HIGH + <=2 MEDIUM -> surgical repair
-  - Stage 4b: Fast cross-family sign-off -> sync fix -> mandatory post-sync verifier re-gate + rollback safety
-  - Stage 5: Strictly read-only post-sign-off IMRaD publication_brief.md (SHA-256 locked working files)
-             + optional styled .docx export via v3.publish
-"""
+"""Core 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5 pre-policy gate) orchestrator for modeling-agentic v3."""
 from __future__ import annotations
 
-import concurrent.futures
-import csv
-import fcntl
-import hashlib
-import json
-import math
-import os
-import re
-import shutil
-import statistics
-import tempfile
-import threading
-import time
+import concurrent.futures, fcntl, hashlib, json, math, os, re, shutil, tempfile, threading, time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from v3 import __version__, claim_review, handoff, verifier
+from v3 import __version__, claim_review, handoff, publish, verifier
 from v3.adapters import run_claude, run_codex
 from v3.adapters._proc import accepts_kwarg
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
+from v3.consortium import (
+    _prototype_has_usable_artifacts, _score_single_prototype, prepare_consortium_workspace,
+    run_consortium_and_autopsy, score_consortium_prototypes,
+)
 from v3.holdout_seal import HoldoutSealManager, hash_tree_recursive
 from v3.lib.compute import compute_status
 from v3.prompts import (
-    CAL_VISUAL_CRITIC_PROMPT,
-    CLOUD_BURST_ADDENDUM,
-    CRITIC_SIGNOFF_PROMPT,
-    DEEP_STAGE1_ADDENDUM,
-    DEEP_STAGE2A5_ADDENDUM,
-    DEEP_STAGE2A_ADDENDUM,
-    DEEP_STAGE2B_ADDENDUM,
-    DEEP_STAGE5_ADDENDUM,
-    SPEC_MATH_PROMPT,
-    SPEC_POLICY_PROSE_PROMPT,
-    SPEC_VISUAL_CAL_PROMPT,
-    STAGE125_DATA_CRITIC_PROMPT,
-    STAGE125_TOPUP_PROMPT,
-    STAGE15_PHYSICS_CRITIQUE_PROMPT,
-    STAGE15_PHYSICS_MEMO_PROMPT,
-    STAGE1_PROMPT,
-    STAGE2A5_PIVOTAL_BACKTRACK_PROMPT,
-    STAGE2A_AUTOPSY_PROMPT,
-    STAGE2A_BOXLOOP_V2_PROMPT,
-    STAGE2A_CONSORTIUM_CHARTER_PROMPT,
-    STAGE2A_G1_AUTOPSY_PROMPT,
-    STAGE2A_G1_REPAIR_PROMPT,
-    STAGE2A_MECH_CRITIC_PROMPT,
-    STAGE2A_PROMPT,
-    STAGE2A_REPAIR_PROMPT,
-    STAGE2B_PROMPT,
-    STAGE3_REPAIR_PROMPT,
-    STAGE4B_SYNC_PROMPT,
-    STAGE4_REPAIR_PROMPT,
-    STAGE5_BLOCKED_DIAGNOSTIC_PROMPT,
-    STAGE5_PUBLISH_PROMPT,
-)
-
-
-from v3.consortium import (
-    _prototype_has_usable_artifacts,
-    _score_single_prototype,
-    prepare_consortium_workspace,
-    run_consortium_and_autopsy,
-    score_consortium_prototypes,
+    CAL_VISUAL_CRITIC_PROMPT, CLOUD_BURST_ADDENDUM, CRITIC_SIGNOFF_PROMPT,
+    DEEP_STAGE1_ADDENDUM, DEEP_STAGE2A5_ADDENDUM, DEEP_STAGE2A_ADDENDUM, DEEP_STAGE2B_ADDENDUM, DEEP_STAGE5_ADDENDUM,
+    SPEC_MATH_PROMPT, SPEC_POLICY_PROSE_PROMPT, SPEC_VISUAL_CAL_PROMPT,
+    STAGE125_DATA_CRITIC_PROMPT, STAGE125_TOPUP_PROMPT, STAGE15_PHYSICS_CRITIQUE_PROMPT, STAGE15_PHYSICS_MEMO_PROMPT,
+    STAGE1_PROMPT, STAGE2A5_PIVOTAL_BACKTRACK_PROMPT, STAGE2A_AUTOPSY_PROMPT, STAGE2A_BOXLOOP_V2_PROMPT,
+    STAGE2A_CONSORTIUM_CHARTER_PROMPT, STAGE2A_G1_AUTOPSY_PROMPT, STAGE2A_G1_REPAIR_PROMPT,
+    STAGE2A_MECH_CRITIC_PROMPT, STAGE2A_PROMPT, STAGE2A_REPAIR_PROMPT, STAGE2B_PROMPT,
+    STAGE3_REPAIR_PROMPT, STAGE4B_SYNC_PROMPT, STAGE4_REPAIR_PROMPT, STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_PUBLISH_PROMPT,
 )
 from v3.snapshots import (
-    _ignore_symlinks,
-    _parse_critic_verdict,
-    _to_float_safe,
-    compute_exact_total_cost,
-    evaluate_repair_progress,
-    extract_json_object,
-    merge_specialist_issues,
-    restore_workspace_snapshot,
-    save_workspace_snapshot,
-    score_workspace_state,
-    write_study_ledger,
+    _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost,
+    evaluate_repair_progress, extract_json_object, merge_specialist_issues,
+    restore_workspace_snapshot, save_workspace_snapshot, score_workspace_state, write_study_ledger,
 )
+
+CHECKPOINTS = ("calibration_review", "policy")
+_CATASTROPHIC_CAL_CODES = frozenset({
+    "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
+    "CONV_RHAT", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING", "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
+})
+_SCOPED_TOLERABLE_CODES = frozenset({"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"})
+_SYNTH_FOLD_ESS_RE = re.compile(r"synthetic|recovery|\bsbc\b|\bfold\b|rolling|\bcv\b|pilot|benchmark", re.I)
+_CRASHED_NAN_RE = re.compile(r"non-?finite|\bnan\b|malformed|crashed|degenerate\s*=\s*true|missing finite posterior ess", re.I)
+_ESS_NUM_RE = re.compile(r"ess\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_BG_WAIT_PHRASES = ("still running in the background", "running in the background", "background process", "when they finish i'll", "when it finishes i'll")
+_FIT_AMPLITUDE_DIRECTIVE = (
+    "\n\n## FIT_AMPLITUDE_COLLAPSE Structural Directive (Mandatory)\n"
+    "`FIT_AMPLITUDE_COLLAPSE` fired because a phase-sensitive deterministic fit flattened cyclic/stochastic trajectories "
+    "toward the time mean. Replace the phase-sensitive deterministic likelihood with a stochastic / SMC process-noise "
+    "likelihood (e.g., `v3.lib.calib.run_smc_likelihood` or an equivalent particle-filter / state-space process-noise "
+    "likelihood) so endogenous amplitude and timing variability are preserved rather than smoothed out.\n"
+)
+
 
 @dataclass
 class V3Config:
@@ -106,25 +60,25 @@ class V3Config:
     critic: str = "codex"
     critic_model: str = DEFAULT_CODEX_MODEL
     critic_fallback_model: str | None = DEFAULT_CODEX_FALLBACK_MODEL
-    mode: str = "standard"  # "standard" or "deep" (competing-hypothesis structural ensembles)
-    consortium_boxloop: bool | None = None  # None -> auto-enabled in mode="deep", off in "standard"
-    consortium_timeout_s: int | None = None  # Optional per-thread cap; None = unlimited while streaming output
+    mode: str = "standard"
+    consortium_boxloop: bool | None = None
+    consortium_timeout_s: int | None = None
     enable_consortium_b_fallback: bool = True
-    compute_mode: str = "auto"  # "local", "auto", or "coiled"
+    compute_mode: str = "auto"
     compute_cap_core_hours: float | None = None
     max_cal_repairs: int = 4
     max_verify_repairs: int = 3
-    idle_timeout_s: int = 480  # True stall/freeze watchdog (seconds without output)
-    run_deadline_s: int | None = None  # Optional outer run deadline (Harbor passes exec_timeout_sec - 600)
-    max_budget_usd: float | None = None  # Default None = uncapped Claude CLI calls (no tight dollar cutoffs!)
-    enforce_budget_caps: bool = False  # Opt-in legacy per-stage CLI dollar caps (telemetry budgets always tracked)
-    enable_holdout_seal: bool = True  # Host-managed transactional pre-holdout seal when declared in contract
-    enable_g1_structural_autopsy: bool = True  # One pre-holdout G0->G1 cross-model repair on structural failures
-    diminishing_returns_rel_tol: float = 0.05  # Stop repair loops when relative gain < 5% & no hard fail cleared
-    allow_unreviewed_publish: bool = False  # Block Stage 5 if all mandatory Stage 4a/4b critics returned ERROR
+    idle_timeout_s: int = 480
+    run_deadline_s: int | None = None
+    max_budget_usd: float | None = None
+    enforce_budget_caps: bool = False
+    enable_holdout_seal: bool = True
+    enable_g1_structural_autopsy: bool = True
+    diminishing_returns_rel_tol: float = 0.05
+    allow_unreviewed_publish: bool = False
     enable_stage125_gate: bool = True
     enable_stage2a5_mech_gate: bool = True
-    consolidate_stage2a5_repairs: bool | None = None  # None -> auto-enabled in mode="deep" (skip duplicate middle repair before pivotal backtrack)
+    consolidate_stage2a5_repairs: bool | None = None
     export_docx: bool = False
     repro_timeout_s: int = 420
     extra_pythonpath: str | None = None
@@ -133,9 +87,6 @@ class V3Config:
     launcher: str | None = None
     resume_from: str | None = None
     prepared_intake: bool = False
-
-
-CHECKPOINTS = ("calibration_review", "policy")
 
 
 @dataclass
@@ -167,19 +118,14 @@ class V3Orchestrator:
     """Executes the full 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5) v3 pipeline."""
 
     def __init__(
-        self,
-        config: V3Config,
-        *,
+        self, config: V3Config, *,
         builder_runner: Callable[..., dict[str, Any]] | None = None,
         critic_runner: Callable[..., dict[str, Any]] | None = None,
         peer_runner: Callable[..., dict[str, Any]] | None = None,
         verify_runner: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.cfg = config
-        self.app_dir = config.app_dir.resolve()
-        self.log_dir = config.log_dir.resolve()
-        # P0-1 Fix: Default state_dir lives in an ephemeral 0700 temp dir OUTSIDE log_dir so
-        # credential files (e.g. Codex auth.json) never land in collected log trees or leak across runs!
+        self.app_dir, self.log_dir = config.app_dir.resolve(), config.log_dir.resolve()
         self._ephemeral_state = config.state_dir is None
         if config.state_dir is not None:
             self.state_dir = config.state_dir.resolve()
@@ -187,94 +133,74 @@ class V3Orchestrator:
             self.state_dir = Path(tempfile.mkdtemp(prefix="v3_state_")).resolve()
             os.chmod(self.state_dir, 0o700)
         self.snap_dir = (config.snapshot_dir or (self.state_dir / "verified_snapshot")).resolve()
-        self._builder_runner = builder_runner
-        self._critic_runner = critic_runner
-        self._peer_runner = peer_runner
-        self._verify_runner = verify_runner
+        self._builder_runner, self._critic_runner = builder_runner, critic_runner
+        self._peer_runner, self._verify_runner = peer_runner, verify_runner
         self._stage_extra_env: dict[str, str] = {}
-        self._builder_cum_cost_usd: float = 0.0
-        self._builder_reported_cum_usd: float = 0.0
-        self._builder_last_cap_usd: float = 0.0
+        self._builder_cum_cost_usd = self._builder_reported_cum_usd = self._builder_last_cap_usd = 0.0
         self._run_t0: float = 0.0
         self._run_deadline_mono: float | None = None
-        self._final_meta_written: bool = False
+        self._final_meta_written = self._seal_active = False
         self._critic_mutations: list[dict[str, Any]] = []
         self._repair_progress_log: list[dict[str, Any]] = []
         self._seal_mgr = HoldoutSealManager(self.app_dir, self.state_dir)
-        self._seal_active: bool = False
-        self._g1_repair_status: str = "not_needed"
-        self._publication_status: str = "pending"
+        self._g1_repair_status, self._publication_status = "not_needed", "pending"
         self._last_checkpoint: str | None = None
         self._stage125_summary: dict[str, Any] = {}
         self._prior_attempt_stages: list[dict[str, Any]] = []
         self._prior_attempt_cost_usd: float = 0.0
-        self._stages_lock = threading.Lock()
-        self._meta_lock = threading.Lock()
+        self._stages_lock, self._meta_lock = threading.Lock(), threading.Lock()
         self.stages: list[dict[str, Any]] = []
 
-    def _remaining_run_s(self) -> float | None:
-        if self._run_deadline_mono is None:
-            return None
-        return max(0.0, self._run_deadline_mono - time.monotonic())
+    def _reset_builder_cost_window(self) -> None:
+        self._builder_cum_cost_usd = self._builder_reported_cum_usd = self._builder_last_cap_usd = 0.0
 
-    def _clamp_stage_timeout(
-        self, requested_s: int | None = None, *, reserve_s: int = 120, min_s: int = 60,
-    ) -> int | None:
+    def _remaining_run_s(self) -> float | None:
+        return None if self._run_deadline_mono is None else max(0.0, self._run_deadline_mono - time.monotonic())
+
+    def _clamp_stage_timeout(self, requested_s: int | None = None, *, reserve_s: int = 120, min_s: int = 60) -> int | None:
         rem = self._remaining_run_s()
         if rem is None:
             return int(requested_s) if (requested_s is not None and int(requested_s) > 0) else None
-        # Never grant extra runway past an expired outer deadline.
         avail = max(1, int(rem - reserve_s)) if rem > reserve_s else max(1, int(rem))
-        if requested_s is None or int(requested_s) <= 0:
-            return avail
-        return max(1, min(int(requested_s), avail))
+        return avail if (requested_s is None or int(requested_s) <= 0) else max(1, min(int(requested_s), avail))
 
-    def _cal_stage_timeout(
-        self,
-        *,
-        max_share_of_run: float = 0.25,
-        downstream_reserve_share: float = 0.30,
-        min_floor_s: int = 900,
-    ) -> int | None:
-        """Per-stage soft wall-clock cap for Stage 2a / 2a.5 on long runs (>=3600s) so slow calibration
-        passes never starve downstream Stage 2b policy, Stage 4a/4b critics, and Stage 5 publication."""
-        dl = self.cfg.run_deadline_s
-        rem = self._remaining_run_s()
+    def _cal_stage_timeout(self, *, max_share_of_run: float = 0.25, downstream_reserve_share: float = 0.35, min_floor_s: int = 900) -> int | None:
+        """Per-stage soft wall-clock cap on long runs (>=3600s) protecting downstream Stage 2b-5 runway."""
+        dl, rem = self.cfg.run_deadline_s, self._remaining_run_s()
         if dl is None or dl < 3600 or rem is None:
             return None
-        cap_by_share = int(round(float(dl) * max_share_of_run))
-        reserve_s = int(round(float(dl) * downstream_reserve_share))
-        cap_by_reserve = int(round(rem - reserve_s))
-        if cap_by_reserve < min_floor_s:
-            # Already close to reserve: grant bounded tail runway without starving outer deadline.
+        cap_share, cap_res = int(round(float(dl) * max_share_of_run)), int(round(rem - float(dl) * downstream_reserve_share))
+        if cap_res < min_floor_s:
             return max(300, min(min_floor_s, int(rem - 120))) if rem > 420 else None
-        return max(min_floor_s, min(cap_by_share, cap_by_reserve))
+        return max(min_floor_s, min(cap_share, cap_res))
+
+    def _has_stage2a5_budget(self) -> bool:
+        rem = self._remaining_run_s()
+        if rem is None:
+            return True
+        dl = self.cfg.run_deadline_s
+        min_reserve = max(480.0, float(dl) * 0.35) if (dl is not None and dl >= 3600) else 480.0
+        return rem > min_reserve
 
     def _locked_contract_path(self) -> Path:
         return self.state_dir / "sealed_vault" / "decision_contract_locked.yaml"
 
     def _lock_intake_contract(self) -> None:
-        """Freeze Stage-1/1.25 decision_contract.yaml into private host state once before Stage 2a begins."""
-        dst = self._locked_contract_path()
-        if dst.is_file():
+        dst, src = self._locked_contract_path(), self.app_dir / "decision_contract.yaml"
+        if dst.is_file() or not src.is_file() or src.is_symlink():
             return
-        src = self.app_dir / "decision_contract.yaml"
-        if src.is_file() and not src.is_symlink():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-            except OSError:
-                pass
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError:
+            pass
 
     def _active_claim_metadata(self) -> dict[str, dict[str, Any]]:
-        """Read claim types and manifest-verified citable origins from the intake-locked contract."""
         locked = self._locked_contract_path()
         src = locked if (locked.is_file() and not locked.is_symlink()) else (self.app_dir / "decision_contract.yaml")
         meta = claim_review.read_claim_metadata(src)
         if not meta:
             return {}
-        # When manifest.json is present, confirm empirical_forensic data_files actually exist in the verified manifest
-        # (allowing holdout-seal quarantined files while the pre-holdout seal is active).
         man_p = self.app_dir / "data_collected" / "manifest.json"
         if man_p.is_file() and not man_p.is_symlink():
             verified_files, _, _ = verifier._collect_verified_manifest_files(self.app_dir)
@@ -286,65 +212,62 @@ class V3Orchestrator:
                     if isinstance(loaded, dict):
                         doc = loaded
                 except Exception:
-                    doc = {}
+                    pass
             for entry in meta.values():
-                verified_dfs: list[str] = []
-                for df in entry.get("data_files") or []:
-                    norm = verifier._normalize_rel_data_path(df)
-                    if norm and (
-                        norm in verified_files
-                        or (self._seal_active and verifier._matches_seal_quarantine(norm, doc))
-                    ):
-                        verified_dfs.append(norm)
-                entry["verified_data_files"] = verified_dfs
-                entry["has_empirical_origin"] = bool(verified_dfs or (entry.get("bib_refs") or []))
+                vdfs = [
+                    norm for df in (entry.get("data_files") or [])
+                    if (norm := verifier._normalize_rel_data_path(df))
+                    and (norm in verified_files or (self._seal_active and verifier._matches_seal_quarantine(norm, doc)))
+                ]
+                entry["verified_data_files"] = vdfs
+                entry["has_empirical_origin"] = bool(vdfs or (entry.get("bib_refs") or []))
         return meta
 
     def _write_meta_atomic(self, meta: dict[str, Any]) -> None:
-        """Atomically write v3_run_meta.json to app_dir and log_dir so external kills never corrupt telemetry."""
         payload = json.dumps(meta, indent=2)
         with self._meta_lock:
             for dst_dir in (self.app_dir, self.log_dir):
                 try:
                     dst_dir.mkdir(parents=True, exist_ok=True)
-                    fd, tmp_name = tempfile.mkstemp(prefix=".v3_meta_", suffix=".tmp", dir=str(dst_dir))
+                    fd, tmp = tempfile.mkstemp(prefix=".v3_meta_", suffix=".tmp", dir=str(dst_dir))
                     try:
                         with os.fdopen(fd, "w", encoding="utf-8") as fh:
                             fh.write(payload)
-                        os.replace(tmp_name, dst_dir / "v3_run_meta.json")
+                        os.replace(tmp, dst_dir / "v3_run_meta.json")
                     except Exception:
-                        try:
-                            os.unlink(tmp_name)
-                        except OSError:
-                            pass
+                        Path(tmp).unlink(missing_ok=True)
                 except OSError:
                     pass
 
+    def _write_claim_review_files(self, review: dict[str, Any]) -> None:
+        raw = json.dumps(review, indent=2)
+        try:
+            (self.log_dir / "claim_review.json").write_text(raw, encoding="utf-8")
+            out_p = self.app_dir / "output" / "claim_review.json"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if not out_p.parent.is_symlink():
+                if out_p.is_symlink():
+                    out_p.unlink()
+                out_p.write_text(raw, encoding="utf-8")
+        except OSError:
+            pass
+
     def _flush_partial_meta(self, *, status: str = "in_progress", **details: Any) -> dict[str, Any]:
-        """Flush incremental cost, token, and stage metadata after every stage or unexpected abort."""
         with self._stages_lock:
             stages_copy = list(self.stages)
         b_cost, c_cost, t_cost = compute_exact_total_cost(stages_copy, self.cfg.builder)
         seal_led = self._seal_mgr.load_ledger()
-        partial = {
-            "version": __version__,
-            "status": status,
-            "resumed_from": self.cfg.resume_from,
-            "last_checkpoint": self._last_checkpoint,
-            "mode": self.cfg.mode,
-            "launcher": self.cfg.launcher,
-            "seal_status": seal_led.get("seal_status", "not_configured"),
-            "holdout_looks": int(seal_led.get("holdout_looks", 0)),
-            "g1_repair_status": self._g1_repair_status,
-            "stage125_data_gate": dict(self._stage125_summary),
+        meta = {
+            "version": __version__, "status": status, "resumed_from": self.cfg.resume_from,
+            "last_checkpoint": self._last_checkpoint, "mode": self.cfg.mode, "launcher": self.cfg.launcher,
+            "seal_status": seal_led.get("seal_status", "not_configured"), "holdout_looks": int(seal_led.get("holdout_looks", 0)),
+            "g1_repair_status": self._g1_repair_status, "stage125_data_gate": dict(self._stage125_summary),
             "publication_status": self._publication_status,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
             "critic_fallback_model": self.cfg.critic_fallback_model,
             "total_seconds": round(time.monotonic() - self._run_t0, 1) if self._run_t0 > 0 else 0.0,
-            "builder_cost_usd": b_cost,
-            "critic_cost_usd": c_cost,
-            "total_cost_usd": t_cost,
+            "builder_cost_usd": b_cost, "critic_cost_usd": c_cost, "total_cost_usd": t_cost,
             "prior_attempt_cost_usd": round(self._prior_attempt_cost_usd, 4),
             "prior_attempt_stages": list(self._prior_attempt_stages),
             "cumulative_cost_including_prior_attempts_usd": round(t_cost + self._prior_attempt_cost_usd, 4),
@@ -353,47 +276,33 @@ class V3Orchestrator:
             "total_output_tokens": sum(int(s.get("output_tokens") or 0) for s in stages_copy),
             "critic_mutations": list(self._critic_mutations),
             "repair_progress_log": list(self._repair_progress_log),
-            "stages": stages_copy,
             **details,
+            "stages": stages_copy,
         }
-        self._write_meta_atomic(partial)
-        return partial
+        self._write_meta_atomic(meta)
+        return meta
 
     def _score_workspace_state(self, vrep: dict[str, Any], *, n_high_critiques: int = 0) -> dict[str, Any]:
-        """Compute deterministic lexicographic progress score for diminishing-returns stopping & rollback."""
         return score_workspace_state(self.app_dir, vrep, n_high_critiques=n_high_critiques)
 
     def _handle_critic_mutations(
-        self,
-        critic_results: list[tuple[str, dict[str, Any]]],
-        *,
-        stage_label: str,
-        restore_from_snapshot: bool,
+        self, critic_results: list[tuple[str, dict[str, Any]]], *, stage_label: str, restore_from_snapshot: bool,
     ) -> list[str]:
-        """P0-2 Fix: Detect, log, and roll back any files mutated by a read-only critic."""
         mutated: list[str] = []
         for cname, res in critic_results:
-            files = [str(f) for f in (res.get("read_only_mutations") or []) if f]
-            if files:
+            if files := [str(f) for f in (res.get("read_only_mutations") or []) if f]:
                 mutated.extend(files)
                 self._critic_mutations.append({"stage": stage_label, "critic": cname, "files": files})
         if not mutated:
             return []
         uniq = sorted(set(mutated))
-        print(
-            f"[v3] SECURITY/INTEGRITY: read-only critic mutated {len(uniq)} file(s) during {stage_label}: "
-            f"{uniq[:5]}; restoring verified state & re-verifying...",
-            flush=True,
-        )
+        print(f"[v3] SECURITY/INTEGRITY: read-only critic mutated {len(uniq)} file(s) during {stage_label}: {uniq[:5]}; restoring...", flush=True)
         if restore_from_snapshot:
             self._restore_snapshot()
         return uniq
 
     def _builder_cap(self, base_usd: float, budget_scale: float, *, min_headroom: float = 4.0) -> float:
-        """Return a monotonic, cumulative-spend-aware builder cap so repair stages never stall at 0 turns."""
-        scaled = round(base_usd * budget_scale, 2)
-        floor_cap = round(max(self._builder_cum_cost_usd + min_headroom, self._builder_last_cap_usd), 2)
-        cap = max(scaled, floor_cap)
+        cap = max(round(base_usd * budget_scale, 2), round(max(self._builder_cum_cost_usd + min_headroom, self._builder_last_cap_usd), 2))
         self._builder_last_cap_usd = cap
         return cap
 
@@ -403,158 +312,92 @@ class V3Orchestrator:
             return []
         pngs = sorted(out_d.glob("*.png"))
         if cal_only:
-            cals = [p for p in pngs if re.search(r"cal|fit|holdout|credib|bench|fig1|fig2", p.name, re.I)]
-            pngs = cals or pngs[:2]
+            pngs = [p for p in pngs if re.search(r"cal|fit|holdout|credib|bench|fig1|fig2", p.name, re.I)] or pngs[:2]
         return [str(p) for p in pngs[:6]]
 
     def _hash_locked_files(self, root: Path | None = None, *, include_publication: bool = False) -> dict[str, str]:
         return handoff.artifact_hashes(root or self.app_dir, include_brief=include_publication)
 
     def _can_publish_with_caveats(self, vrep: dict[str, Any]) -> bool:
-        """Allow Stage 5 read-only brief (with explicit caveats) when core deliverables, clean-room repro,
-        numeric invariants, and posterior convergence are intact and ONLY residual fit warnings remain."""
         if vrep.get("ok"):
             return True
         req = (
-            self.app_dir / "model" / "reproduce.py",
-            self.app_dir / "output" / "model_spec.yaml",
-            self.app_dir / "output" / "bibliography.json",
-            self.app_dir / "output" / "calibration.json",
-            self.app_dir / "output" / "calibration_fit.csv",
-            self.app_dir / "output" / "scenarios.csv",
-            self.app_dir / "output" / "sensitivity.json",
-            self.app_dir / "output" / "answer.json",
-            self.app_dir / "output" / "report.md",
+            "model/reproduce.py", "output/model_spec.yaml", "output/bibliography.json", "output/calibration.json",
+            "output/calibration_fit.csv", "output/scenarios.csv", "output/sensitivity.json", "output/answer.json", "output/report.md",
         )
-        if not all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in req):
+        if not all((p := self.app_dir / r).is_file() and not p.is_symlink() and p.stat().st_size > 0 for r in req):
             return False
         hfs = [str(x) for x in (vrep.get("hard_failures") or [])]
         if not hfs:
             return True
-        # v3.5.2 Typed-Code Whitelist: ONLY allow caveat-disclosed publication when EVERY remaining
-        # hard failure is a soft calibration-fit code (NEVER convergence, dt, coupling, baseline, or schema bugs!)
         raw_codes = vrep.get("hard_codes")
-        if isinstance(raw_codes, list) and len(raw_codes) == len(hfs):
-            codes = [str(c) for c in raw_codes]
-        else:
-            codes = [verifier.classify_hard_failure_code(hf) for hf in hfs]
-        return all(c in verifier.CAVEAT_PUBLISHABLE_CODES for c in codes)
+        codes = [str(c) for c in raw_codes] if (isinstance(raw_codes, list) and len(raw_codes) == len(hfs)) else [verifier.classify_hard_failure_code(hf) for hf in hfs]
+        allowed = set(verifier.CAVEAT_PUBLISHABLE_CODES)
+        if "CONV_ESS" in codes and self._conv_ess_soft_eligible(vrep):
+            allowed.add("CONV_ESS")
+        return all(c in allowed for c in codes)
 
-    def _save_snapshot(
-        self, target_dir: Path | None = None, *, checkpoint: dict[str, Any] | None = None,
-    ) -> None:
-        """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml (symlink-safe)."""
+    def _save_snapshot(self, target_dir: Path | None = None, *, checkpoint: dict[str, Any] | None = None) -> None:
         save_workspace_snapshot(self.app_dir, target_dir or self.snap_dir, checkpoint=checkpoint)
 
     def _restore_snapshot(self, source_dir: Path | None = None, *, exact: bool = False) -> bool:
-        return restore_workspace_snapshot(
-            self.app_dir,
-            source_dir or self.snap_dir,
-            exact=exact,
-            seal_mgr=self._seal_mgr if self.cfg.enable_holdout_seal else None,
-        )
+        return restore_workspace_snapshot(self.app_dir, source_dir or self.snap_dir, exact=exact, seal_mgr=self._seal_mgr if self.cfg.enable_holdout_seal else None)
 
-    def _record_stage(
-        self,
-        tag: str,
-        res: dict[str, Any],
-        *,
-        role: str,
-        session_id: str | None = None,
-        cumulative_session: bool = False,
-    ) -> None:
-        rec = {
-            "stage": tag,
-            "role": role,
-            "session_id": session_id,
-            "cumulative_session": cumulative_session,
-            **{k: v for k, v in res.items() if k != "final_text"},
-        }
+    def _record_stage(self, tag: str, res: dict[str, Any], *, role: str, session_id: str | None = None, cumulative_session: bool = False) -> None:
+        rec = {"stage": tag, "role": role, "session_id": session_id, "cumulative_session": cumulative_session, **{k: v for k, v in res.items() if k != "final_text"}}
         with self._stages_lock:
             self.stages.append(rec)
         if self._run_t0 > 0:
             self._flush_partial_meta(status="in_progress")
 
-    def _record_decision(
-        self,
-        gate: str,
-        decision: str,
-        *,
-        reason: str = "",
-        inputs: dict[str, Any] | None = None,
-        candidate: dict[str, Any] | None = None,
-    ) -> None:
-        """Append a structured gate-decision event to `log_dir/decision_trace.jsonl` for $0 offline gating replay.
-
-        Preserves candidate metrics BEFORE any snapshot rollback so alternative gating/simplification rules can
-        be evaluated post-hoc across archived runs without re-running LLMs.
-        """
+    def _record_decision(self, gate: str, decision: str, *, reason: str = "", inputs: dict[str, Any] | None = None, candidate: dict[str, Any] | None = None) -> None:
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             _, _, tot_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
             rec = {
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "gate": gate,
-                "decision": decision,
-                "reason": reason,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "gate": gate, "decision": decision, "reason": reason,
                 "elapsed_s": round(time.monotonic() - self._run_t0, 2) if self._run_t0 > 0 else 0.0,
-                "total_cost_usd": tot_cost,
-                "inputs": inputs or {},
-                "candidate": candidate or {},
+                "total_cost_usd": tot_cost, "inputs": inputs or {}, "candidate": candidate or {},
             }
             with (self.log_dir / "decision_trace.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, default=str) + "\n")
         except OSError:
             pass
 
+    def _resolve_cli_budget(self, stage_budget: float) -> float | None:
+        if self.cfg.max_budget_usd is not None:
+            return float(self.cfg.max_budget_usd)
+        return float(stage_budget) if self.cfg.enforce_budget_caps else None
+
+    def _inject_compute_telemetry(self, tag: str, prompt: str, eff_timeout_s: int | None) -> str:
+        if not tag.startswith(("stage2a", "stage2b")) or "[COMPUTE TELEMETRY:" in prompt:
+            return prompt
+        rem_s = self._remaining_run_s()
+        try:
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else int(os.cpu_count() or 2)
+        except OSError:
+            cpus = int(os.cpu_count() or 2)
+        parts = ([f"~{max(1, int(round(rem_s / 60.0)))}m remaining in run"] if rem_s is not None else []) + (
+            [f"stage cap ~{max(1, int(round(eff_timeout_s / 60.0)))}m"] if eff_timeout_s is not None else []
+        ) + [f"{max(1, cpus)} CPU cores"]
+        return (
+            f"[COMPUTE TELEMETRY: {'; '.join(parts)}. Falsify cheaply before certifying expensively: "
+            "verify mechanism/endpoint/scale behavior and test candidate repairs on a fast probe before launching a full "
+            "production sweep, reuse unchanged posteriors, and parallelize independent folds via `v3.lib.calib.run_parallel()`.]\n\n"
+            + prompt
+        )
+
     def _call_builder(
-        self,
-        tag: str,
-        prompt: str,
-        *,
-        resume: bool,
-        budget: float = 12.0,
-        timeout_s: int | None = None,
-        cwd: Path | None = None,
-        cfg_dir_override: Path | None = None,
-        session_id: str = "builder_main",
-        track_main_cap: bool = True,
-        effort: str | None = None,
+        self, tag: str, prompt: str, *, resume: bool, budget: float = 12.0, timeout_s: int | None = None,
+        cwd: Path | None = None, cfg_dir_override: Path | None = None, session_id: str = "builder_main",
+        track_main_cap: bool = True, effort: str | None = None,
     ) -> dict[str, Any]:
-        lp = self.log_dir / f"{tag}.log"
-        run_cwd = (cwd or self.app_dir).resolve()
-        eff_timeout_s = self._clamp_stage_timeout(timeout_s)
-        # Primitive 1 (Physical Telemetry): inject concise real-time budget/CPU fuel gauge on compute-heavy stages.
-        if tag.startswith(("stage2a", "stage2b")) and "[COMPUTE TELEMETRY:" not in prompt:
-            rem_s = self._remaining_run_s()
-            try:
-                cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else int(os.cpu_count() or 2)
-            except OSError:
-                cpus = int(os.cpu_count() or 2)
-            cpus = max(1, cpus)
-            parts: list[str] = []
-            if rem_s is not None:
-                parts.append(f"~{max(1, int(round(rem_s / 60.0)))}m remaining in run")
-            if eff_timeout_s is not None:
-                parts.append(f"stage cap ~{max(1, int(round(eff_timeout_s / 60.0)))}m")
-            parts.append(f"{cpus} CPU cores")
-            telemetry_hdr = (
-                f"[COMPUTE TELEMETRY: {'; '.join(parts)}. Falsify cheaply before certifying expensively: "
-                "verify mechanism/endpoint/scale behavior and test candidate repairs on a fast probe before "
-                "launching a full multi-fold production sweep, reuse unchanged hypothesis posteriors, and "
-                "parallelize independent folds via `v3.lib.calib.run_parallel()` when sweeps exceed ~10 min.]\n\n"
-            )
-            prompt = telemetry_hdr + prompt
-        stage_env = dict(self._stage_extra_env)
-        stage_env["V3_STAGE_TAG"] = tag
+        lp, run_cwd = self.log_dir / f"{tag}.log", (cwd or self.app_dir).resolve()
+        eff_tmo = self._clamp_stage_timeout(timeout_s)
+        prompt = self._inject_compute_telemetry(tag, prompt, eff_tmo)
+        stage_env = {**self._stage_extra_env, "V3_STAGE_TAG": tag}
         if self._builder_runner is not None:
-            kw: dict[str, Any] = {
-                "tag": tag,
-                "prompt": prompt,
-                "resume": resume,
-                "budget": budget,
-                "timeout_s": eff_timeout_s,
-            }
+            kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "resume": resume, "budget": budget, "timeout_s": eff_tmo}
             if cwd is not None and accepts_kwarg(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
             if accepts_kwarg(self._builder_runner, "extra_env"):
@@ -563,198 +406,95 @@ class V3Orchestrator:
                 kw["effort"] = effort
             res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
-            cli_cap = self._resolve_cli_budget(budget)
-            dis_tools = ("WebFetch", "WebSearch") if self._seal_active else None
             res = run_claude(
-                prompt,
-                model=self.cfg.builder_model,
-                cwd=run_cwd,
-                cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
-                log_path=lp,
-                resume=resume,
-                read_only=False,
-                max_budget_usd=cli_cap,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=self.cfg.idle_timeout_s,
-                effort=effort,
-                disallowed_tools=dis_tools,
-                extra_env=stage_env,
+                prompt, model=self.cfg.builder_model, cwd=run_cwd, cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
+                log_path=lp, resume=resume, read_only=False, max_budget_usd=self._resolve_cli_budget(budget),
+                timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, effort=effort,
+                disallowed_tools=("WebFetch", "WebSearch") if self._seal_active else None, extra_env=stage_env,
             )
         else:
             res = run_codex(
-                prompt,
-                model=self.cfg.builder_model,
-                fallback_model=self.cfg.critic_fallback_model if self.cfg.builder == "codex" else None,
-                cwd=run_cwd,
-                codex_home=cfg_dir_override or (self.state_dir / "codex_builder"),
-                log_path=lp,
-                resume=resume,
-                read_only=False,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=self.cfg.idle_timeout_s,
-                extra_env=stage_env,
+                prompt, model=self.cfg.builder_model, fallback_model=self.cfg.critic_fallback_model if self.cfg.builder == "codex" else None,
+                cwd=run_cwd, codex_home=cfg_dir_override or (self.state_dir / "codex_builder"), log_path=lp,
+                resume=resume, read_only=False, timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, extra_env=stage_env,
             )
-        self._record_stage(
-            tag,
-            res,
-            role="builder",
-            session_id=session_id,
-            cumulative_session=(self.cfg.builder == "claude"),
-        )
-        if track_main_cap:
-            c_val = _to_float_safe(res.get("cost_usd"))
-            if c_val is not None and c_val > 0.0:
-                if self.cfg.builder == "claude":
-                    if res.get("cost_estimated"):
-                        # P1-1 Fix: Timeout estimate is an incremental delta for this invocation; add to cumulative cap tracker
-                        self._builder_cum_cost_usd = round(self._builder_cum_cost_usd + c_val, 4)
-                    else:
-                        self._builder_reported_cum_usd = max(self._builder_reported_cum_usd, c_val)
-                        self._builder_cum_cost_usd = max(self._builder_reported_cum_usd, c_val)
-                else:
-                    self._builder_cum_cost_usd = round(self._builder_cum_cost_usd + c_val, 4)
+        self._record_stage(tag, res, role="builder", session_id=session_id, cumulative_session=(self.cfg.builder == "claude"))
+        if track_main_cap and (c_val := _to_float_safe(res.get("cost_usd"))) is not None and c_val > 0.0:
+            if self.cfg.builder == "claude" and not res.get("cost_estimated"):
+                self._builder_reported_cum_usd = max(self._builder_reported_cum_usd, c_val)
+                self._builder_cum_cost_usd = max(self._builder_reported_cum_usd, c_val)
+            else:
+                self._builder_cum_cost_usd = round(self._builder_cum_cost_usd + c_val, 4)
         return res
 
     def _call_peer_builder(
-        self,
-        tag: str,
-        prompt: str,
-        *,
-        cwd: Path,
-        budget: float = 8.0,
-        timeout_s: int | None = None,
-        session_id: str = "consortium_B",
+        self, tag: str, prompt: str, *, cwd: Path, budget: float = 8.0, timeout_s: int | None = None, session_id: str = "consortium_B",
     ) -> dict[str, Any]:
-        """Run an isolated opposite-family (critic-provider) builder thread with write access in `cwd`."""
-        lp = self.log_dir / f"{tag}.log"
-        run_cwd = cwd.resolve()
-        peer_provider = self.cfg.critic
-        eff_timeout_s = self._clamp_stage_timeout(timeout_s)
-        stage_env = dict(self._stage_extra_env)
-        stage_env["V3_STAGE_TAG"] = tag
+        lp, run_cwd, peer = self.log_dir / f"{tag}.log", cwd.resolve(), self.cfg.critic
+        eff_tmo = self._clamp_stage_timeout(timeout_s)
+        stage_env = {**self._stage_extra_env, "V3_STAGE_TAG": tag}
         if self._peer_runner is not None:
-            kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": eff_timeout_s}
+            kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._peer_runner, "cwd"):
                 kw["cwd"] = run_cwd
             if accepts_kwarg(self._peer_runner, "extra_env"):
                 kw["extra_env"] = stage_env
             res = self._peer_runner(**kw)
         elif self._builder_runner is not None:
-            # Test safety: when only builder_runner is mocked, never shell out to live external CLIs
-            kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": eff_timeout_s}
+            kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._builder_runner, "cwd"):
                 kw["cwd"] = run_cwd
             res = self._builder_runner(**kw)
-        elif peer_provider == "codex":
+        elif peer == "codex":
             res = run_codex(
-                prompt,
-                model=self.cfg.critic_model,
-                fallback_model=self.cfg.critic_fallback_model,
-                cwd=run_cwd,
-                codex_home=self.state_dir / f"codex_{session_id}",
-                log_path=lp,
-                resume=False,
-                read_only=False,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=self.cfg.idle_timeout_s,
-                extra_env=stage_env,
+                prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=run_cwd,
+                codex_home=self.state_dir / f"codex_{session_id}", log_path=lp, resume=False, read_only=False,
+                timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, extra_env=stage_env,
             )
         else:
-            cli_cap = self._resolve_cli_budget(budget)
-            dis_tools = ("WebFetch", "WebSearch") if self._seal_active else None
             res = run_claude(
-                prompt,
-                model=self.cfg.critic_model,
-                cwd=run_cwd,
-                cfg_dir=self.state_dir / f"claude_{session_id}",
-                log_path=lp,
-                resume=False,
-                read_only=False,
-                max_budget_usd=cli_cap,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=self.cfg.idle_timeout_s,
-                disallowed_tools=dis_tools,
-                extra_env=stage_env,
+                prompt, model=self.cfg.critic_model, cwd=run_cwd, cfg_dir=self.state_dir / f"claude_{session_id}",
+                log_path=lp, resume=False, read_only=False, max_budget_usd=self._resolve_cli_budget(budget),
+                timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s,
+                disallowed_tools=("WebFetch", "WebSearch") if self._seal_active else None, extra_env=stage_env,
             )
-        self._record_stage(
-            tag,
-            res,
-            role="builder",
-            session_id=session_id,
-            cumulative_session=(peer_provider == "claude" and self._peer_runner is None and self._builder_runner is None),
-        )
+        self._record_stage(tag, res, role="builder", session_id=session_id, cumulative_session=(peer == "claude" and self._peer_runner is None and self._builder_runner is None))
         return res
 
     def _call_critic(
-        self,
-        tag: str,
-        prompt: str,
-        *,
-        images: list[str] | None = None,
-        timeout_s: int | None = None,
-        budget: float = 4.0,
-        home_suffix: str = "",
+        self, tag: str, prompt: str, *, images: list[str] | None = None, timeout_s: int | None = None,
+        budget: float = 4.0, home_suffix: str = "",
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
-        eff_timeout_s = self._clamp_stage_timeout(timeout_s, reserve_s=60, min_s=45)
+        eff_tmo = self._clamp_stage_timeout(timeout_s, reserve_s=60, min_s=45)
         critic_idle = int(self.cfg.idle_timeout_s) if self.cfg.idle_timeout_s else None
         if self._critic_runner is not None:
-            res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=eff_timeout_s, budget=budget)
+            res = self._critic_runner(tag=tag, prompt=prompt, images=images or [], timeout_s=eff_tmo, budget=budget)
         elif self.cfg.critic == "codex":
             res = run_codex(
-                prompt,
-                model=self.cfg.critic_model,
-                fallback_model=self.cfg.critic_fallback_model,
-                cwd=self.app_dir,
-                codex_home=self.state_dir / f"codex_critic{home_suffix}",
-                log_path=lp,
-                resume=False,
-                read_only=True,
-                images=images,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=critic_idle,
+                prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=self.app_dir,
+                codex_home=self.state_dir / f"codex_critic{home_suffix}", log_path=lp, resume=False, read_only=True,
+                images=images, timeout_s=eff_tmo, idle_timeout_s=critic_idle,
             )
         else:
-            cli_cap = self._resolve_cli_budget(budget)
             res = run_claude(
-                prompt,
-                model=self.cfg.critic_model,
-                cwd=self.app_dir,
-                cfg_dir=self.state_dir / f"claude_critic{home_suffix}",
-                log_path=lp,
-                resume=False,
-                read_only=True,
-                max_budget_usd=cli_cap,
-                timeout_s=eff_timeout_s,
-                idle_timeout_s=critic_idle,
+                prompt, model=self.cfg.critic_model, cwd=self.app_dir, cfg_dir=self.state_dir / f"claude_critic{home_suffix}",
+                log_path=lp, resume=False, read_only=True, max_budget_usd=self._resolve_cli_budget(budget),
+                timeout_s=eff_tmo, idle_timeout_s=critic_idle,
             )
-        self._record_stage(
-            tag,
-            res,
-            role="critic",
-            session_id=f"critic_{tag}",
-            cumulative_session=False,
-        )
+        self._record_stage(tag, res, role="critic", session_id=f"critic_{tag}", cumulative_session=False)
         return res
 
     def _run_guarded_critic(
-        self,
-        tag: str,
-        prompt: str,
-        *,
-        stage_label: str,
-        images: list[str] | None = None,
-        budget: float = 4.0,
-        home_suffix: str = "",
+        self, tag: str, prompt: str, *, stage_label: str, images: list[str] | None = None,
+        budget: float = 4.0, home_suffix: str = "",
     ) -> tuple[dict[str, Any], bool, dict[str, str]]:
-        """Run a read-only critic against a dedicated guard snapshot (never clobbering `self.snap_dir`)."""
         guard_snap = self.state_dir / "critic_guard_snapshot"
         self._save_snapshot(target_dir=guard_snap)
         before = self._hash_locked_files(include_publication=True)
         response = self._call_critic(tag, prompt, images=images, budget=budget, home_suffix=home_suffix)
         after = self._hash_locked_files(include_publication=True)
-        changed = [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]
-        if changed:
+        if changed := [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]:
             response["read_only_mutations"] = sorted(set(response.get("read_only_mutations") or []) | set(changed))
         mutated = bool(self._handle_critic_mutations([(tag, response)], stage_label=stage_label, restore_from_snapshot=False))
         if mutated:
@@ -763,104 +503,161 @@ class V3Orchestrator:
         return response, mutated, after
 
     def _prepare_consortium_workspace(self, work_dir: Path) -> None:
-        """Create an isolated prototype sandbox copying frozen Stage 1 inputs (zero cross-thread visibility)."""
         prepare_consortium_workspace(self.app_dir, work_dir)
 
-    def _run_consortium_and_autopsy(
-        self,
-        instruction: str,
-        *,
-        is_deep: bool,
-        budget_scale: float,
-    ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], int, bool]:
-        """Execute Stage 1.5 -> Stage 2a-Parallel Charter A || B -> Bake-Off -> Multimodal Mechanism Autopsy."""
+    def _run_consortium_and_autopsy(self, instruction: str, *, is_deep: bool, budget_scale: float) -> tuple[Path, Path, dict[str, Any], dict[str, Any], int, bool]:
         return run_consortium_and_autopsy(self, instruction, is_deep=is_deep, budget_scale=budget_scale)
-
-    def _resolve_cli_budget(self, stage_budget: float) -> float | None:
-        """Return None (uncapped) by default so live Claude runs never abort on cumulative cap drift."""
-        if self.cfg.max_budget_usd is not None:
-            return float(self.cfg.max_budget_usd)
-        if self.cfg.enforce_budget_caps:
-            return float(stage_budget)
-        return None
 
     def _run_verify(self, stage: str = "full") -> dict[str, Any]:
         if stage == "full" and self.cfg.enable_holdout_seal and not self._seal_active:
             self._seal_mgr.record_post_unlock_evaluation(label="verify_full")
         if self._verify_runner is not None:
             return self._verify_runner(app_dir=self.app_dir, stage=stage)
-        eff_repro_tmo = int(self.cfg.repro_timeout_s)
-        rem = self._remaining_run_s()
-        if rem is not None:
-            eff_repro_tmo = max(15, min(eff_repro_tmo, int(rem)))
+        eff_repro = int(self.cfg.repro_timeout_s)
+        if (rem := self._remaining_run_s()) is not None:
+            eff_repro = max(15, min(eff_repro, int(rem)))
         locked_dc = self._locked_contract_path()
         return verifier.verify_workspace(
-            self.app_dir,
-            stage=stage,
-            run_repro=(stage == "full"),
-            repro_timeout_s=eff_repro_tmo,
-            extra_pythonpath=self.cfg.extra_pythonpath,
-            sealed_preholdout=self._seal_active,
-            forbidden_roots=[self.state_dir],
-            locked_contract_path=locked_dc if locked_dc.is_file() else None,
+            self.app_dir, stage=stage, run_repro=(stage == "full"), repro_timeout_s=eff_repro,
+            extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
+            forbidden_roots=[self.state_dir], locked_contract_path=locked_dc if locked_dc.is_file() else None,
             is_deep=(self.cfg.mode == "deep"),
         )
+
+    def _extract_fork_invariance(self, verification: dict[str, Any] | None, claims: dict[str, str]) -> dict[str, Any]:
+        """Extract fork_invariance / decision_flips from calibration/sensitivity artifacts and verifier metrics."""
+        merged: dict[str, Any] = {}
+
+        def _put_entry(key: str, val: dict[str, Any]) -> None:
+            prev = merged.get(key)
+            if isinstance(prev, dict) and (prev.get("flipped") or prev.get("decision_flipped")):
+                merged[key] = {**val, "flipped": True, "invariant": False, "direction_invariant": False}
+            else:
+                merged[key] = {**(prev if isinstance(prev, dict) else {}), **val}
+
+        def _ingest_fork(raw: Any) -> None:
+            if not isinstance(raw, dict):
+                return
+            for k, v in raw.items():
+                ks = str(k)
+                if ks in claim_review._FORK_STUDY_KEYS:
+                    if isinstance(v, bool):
+                        merged[ks] = bool(merged.get(ks)) if ks in ("flipped", "decision_flipped", "magnitude_sensitive") else (v if merged.get(ks) is not False else False)
+                        if ks in ("flipped", "decision_flipped", "magnitude_sensitive") and v:
+                            merged[ks] = True
+                elif isinstance(v, bool):
+                    _put_entry(ks, {"invariant": v, "direction_invariant": v, "flipped": not v})
+                elif isinstance(v, dict):
+                    _put_entry(ks, v)
+
+        def _ingest_flips(raw: Any) -> None:
+            if isinstance(raw, bool):
+                if raw:
+                    merged["decision_flipped"] = True
+                elif "decision_flipped" not in merged:
+                    merged["decision_flipped"] = False
+            elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                if raw > 0:
+                    merged["decision_flipped"] = True
+            elif isinstance(raw, list) and raw:
+                unmapped = False
+                for it in raw:
+                    cid = it.strip() if isinstance(it, str) else (str(it.get("claim_id") or it.get("claim") or "").strip() if isinstance(it, dict) else "")
+                    if cid and cid in claims:
+                        _put_entry(cid, {"flipped": True, "invariant": False, "direction_invariant": False})
+                    else:
+                        unmapped = True
+                if unmapped:
+                    merged["decision_flipped"] = True
+            elif isinstance(raw, dict):
+                if any(raw.get(sk) is True for sk in ("flipped", "decision_flipped", "any_flip", "has_flip")) or (
+                    isinstance(raw.get("n_flips"), (int, float)) and not isinstance(raw.get("n_flips"), bool) and raw["n_flips"] > 0
+                ):
+                    merged["decision_flipped"] = True
+                for k, v in raw.items():
+                    ks = str(k)
+                    if ks in ("flipped", "decision_flipped", "any_flip", "has_flip", "n_flips", "count"):
+                        continue
+                    if isinstance(v, bool):
+                        _put_entry(ks, {"flipped": v, "invariant": not v, "direction_invariant": not v})
+                    elif isinstance(v, (int, float)):
+                        fl = v > 0
+                        _put_entry(ks, {"flipped": fl, "invariant": not fl, "direction_invariant": not fl})
+                    elif isinstance(v, dict):
+                        ent = dict(v)
+                        if (isinstance(ent.get("n_flips"), (int, float)) and ent["n_flips"] > 0) or (isinstance(ent.get("flips"), list) and ent["flips"]):
+                            ent["flipped"] = True
+                        _put_entry(ks, ent)
+                    elif isinstance(v, list) and v:
+                        _put_entry(ks, {"flipped": True, "invariant": False, "direction_invariant": False})
+
+        for fn in ("calibration.json", "sensitivity.json"):
+            p = self.app_dir / "output" / fn
+            if p.is_file() and not p.is_symlink():
+                try:
+                    doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    doc = None
+                if isinstance(doc, dict):
+                    _ingest_fork(doc.get("fork_invariance"))
+                    _ingest_flips(doc.get("decision_flips"))
+                    if isinstance(se := doc.get("structural_ensemble"), dict):
+                        _ingest_fork(se.get("fork_invariance"))
+                        _ingest_flips(se.get("decision_flips"))
+        if isinstance(verification, dict) and isinstance(met := verification.get("metrics"), dict):
+            _ingest_fork(met.get("fork_invariance"))
+            _ingest_flips(met.get("decision_flips"))
+        return merged
 
     def _recheck_findings(
         self, tag: str, phase: str, claims: dict[str, str], findings: list[dict[str, Any]],
         verification: dict[str, Any], *, stage: str, post_repair_round: bool = False,
+        prior_soft_caveats: list[str] | tuple[str, ...] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         recheck: dict[str, Any] = {"verdict": "SKIPPED"}
         checked_files: dict[str, str] = {}
         remaining = self._remaining_run_s()
         ready = stage == "cal" or self._can_publish_with_caveats(verification)
-        # Merge host-verified pivotal target failures into findings sent to recheck too (both Stage 2a.5 and Stage 4b!).
-        merged_findings = list(findings)
-        seen_rids = {f.get("review_id") for f in merged_findings if isinstance(f, dict)}
+        merged = list(findings)
+        seen = {f.get("review_id") for f in merged if isinstance(f, dict)}
         for pf in claim_review.pivotal_target_findings(verification):
-            if pf["review_id"] not in seen_rids:
-                merged_findings.append(pf)
-                seen_rids.add(pf["review_id"])
+            if pf["review_id"] not in seen:
+                merged.append(pf)
+                seen.add(pf["review_id"])
         claim_meta = self._active_claim_metadata()
-        if merged_findings and ready and (remaining is None or remaining > 120):
-            response, mutated, after = self._run_guarded_critic(
+        if merged and ready and (remaining is None or remaining > 120):
+            resp, mutated, after = self._run_guarded_critic(
                 tag,
                 claim_review.recheck_prompt(
-                    claims,
-                    merged_findings,
-                    phase,
+                    claims, merged, phase,
                     verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
-                    claim_meta=claim_meta,
-                    post_repair_round=post_repair_round,
+                    claim_meta=claim_meta, post_repair_round=post_repair_round,
                 ),
-                stage_label=tag,
-                images=self._find_output_pngs(cal_only=stage == "cal")[:4],
-                budget=2.0,
-                home_suffix=f"_{tag}",
+                stage_label=tag, images=self._find_output_pngs(cal_only=stage == "cal")[:4],
+                budget=2.0, home_suffix=f"_{tag}",
             )
             if mutated:
                 verification = self._run_verify(stage=stage)
                 recheck = {"verdict": "ERROR", "summary": "The reviewer modified protected artifacts."}
             else:
-                recheck = _parse_critic_verdict(response, tag)
-                checked_files = after
+                recheck, checked_files = _parse_critic_verdict(resp, tag), after
+        det_ok, _, cur_soft_cavs = self._deterministic_cal_ok(verification, claims)
+        soft_cavs = list(dict.fromkeys([*(prior_soft_caveats or ()), *cur_soft_cavs]))
+        fork_inv = self._extract_fork_invariance(verification, claims)
         return claim_review.assess_claims(
-            claims, merged_findings, recheck, source=tag, artifact_hashes=checked_files,
-            verification=verification, claim_meta=claim_meta,
+            claims, merged, recheck, source=tag, artifact_hashes=checked_files, verification=verification,
+            claim_meta=claim_meta, fork_invariance=fork_inv or None,
+            deterministic_calibration_ok=det_ok if stage == "cal" else None,
+            soft_caveats=soft_cavs or None,
         ), verification
 
     def _checkpoint_identity(self, name: str, instruction: str) -> dict[str, Any]:
         ledger = self._seal_mgr.load_ledger()
         return {
-            "schema": 2,
-            "version": __version__,
-            "name": name,
+            "schema": 2, "version": __version__, "name": name,
             "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
-            "app_dir": str(self.app_dir),
-            "mode": self.cfg.mode,
-            "builder_provider": self.cfg.builder,
-            "holdout_seal_enabled": self.cfg.enable_holdout_seal,
-            "holdout_configured": bool(ledger.get("configured")),
+            "app_dir": str(self.app_dir), "mode": self.cfg.mode, "builder_provider": self.cfg.builder,
+            "holdout_seal_enabled": self.cfg.enable_holdout_seal, "holdout_configured": bool(ledger.get("configured")),
             "vault_files": hash_tree_recursive(self._seal_mgr.vault_dir),
             "stripped_files": hash_tree_recursive(self._seal_mgr.stripped_cache_dir),
         }
@@ -869,131 +666,96 @@ class V3Orchestrator:
         if self._ephemeral_state:
             return
         self._save_snapshot(self.state_dir / "checkpoints" / name, checkpoint={
-            **self._checkpoint_identity(name, context.instruction),
-            "calibration": asdict(calibration),
-            "stages": self.stages,
-            "critic_mutations": self._critic_mutations,
-            "repair_progress": self._repair_progress_log,
-            "g1_repair_status": self._g1_repair_status,
+            **self._checkpoint_identity(name, context.instruction), "calibration": asdict(calibration),
+            "stages": self.stages, "critic_mutations": self._critic_mutations,
+            "repair_progress": self._repair_progress_log, "g1_repair_status": self._g1_repair_status,
             "stage125_data_gate": self._stage125_summary,
         })
         self._last_checkpoint = name
         self._flush_partial_meta()
 
     def _resume(self, context: _RunContext, name: str) -> dict[str, Any]:
-        snapshot = self.state_dir / "checkpoints" / name
-        if not snapshot.is_dir():
-            snapshot = snapshot.with_name(snapshot.name + ".old")
-        record = json.loads((snapshot / "checkpoint.json").read_text(encoding="utf-8"))
+        snap = self.state_dir / "checkpoints" / name
+        if not snap.is_dir():
+            snap = snap.with_name(snap.name + ".old")
+        record = json.loads((snap / "checkpoint.json").read_text(encoding="utf-8"))
         ledger = self._seal_mgr.load_ledger()
-        expected = self._checkpoint_identity(name, context.instruction)
-        differences = [key for key, value in expected.items() if record.get(key) != value]
-        if differences:
-            raise ValueError(f"Checkpoint provenance mismatch: {', '.join(differences)}")
+        if diffs := [k for k, v in self._checkpoint_identity(name, context.instruction).items() if record.get(k) != v]:
+            raise ValueError(f"Checkpoint provenance mismatch: {', '.join(diffs)}")
         if name == "calibration_review" and ledger.get("ever_unlocked"):
             raise ValueError("Calibration review cannot be resumed after holdout unlock")
-        if record.get("files") != self._hash_locked_files(snapshot, include_publication=True):
+        if record.get("files") != self._hash_locked_files(snap, include_publication=True):
             raise ValueError("Checkpoint artifact hashes do not match")
-        # Preserve interrupted post-checkpoint spend from any prior attempt before overwriting v3_run_meta.json.
-        self._prior_attempt_stages = []
-        self._prior_attempt_cost_usd = 0.0
+        self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
         for meta_cand in (self.log_dir / "v3_run_meta.json", self.app_dir / "v3_run_meta.json"):
             if meta_cand.is_file() and not meta_cand.is_symlink():
                 try:
                     prev_meta = json.loads(meta_cand.read_text(encoding="utf-8"))
                     if isinstance(prev_meta, dict):
-                        prev_prior = prev_meta.get("prior_attempt_stages")
-                        if isinstance(prev_prior, list):
-                            self._prior_attempt_stages.extend(prev_prior)
-                        prev_stages = prev_meta.get("stages")
-                        ckpt_len = len(record.get("stages") or [])
-                        if isinstance(prev_stages, list) and len(prev_stages) > ckpt_len:
-                            self._prior_attempt_stages.extend(prev_stages[ckpt_len:])
+                        if isinstance(prev_meta.get("prior_attempt_stages"), list):
+                            self._prior_attempt_stages.extend(prev_meta["prior_attempt_stages"])
+                        prev_st, ckpt_len = prev_meta.get("stages"), len(record.get("stages") or [])
+                        if isinstance(prev_st, list) and len(prev_st) > ckpt_len:
+                            self._prior_attempt_stages.extend(prev_st[ckpt_len:])
                         if self._prior_attempt_stages:
-                            self._prior_attempt_cost_usd = compute_exact_total_cost(
-                                self._prior_attempt_stages, self.cfg.builder
-                            )[2]
+                            self._prior_attempt_cost_usd = compute_exact_total_cost(self._prior_attempt_stages, self.cfg.builder)[2]
                         elif isinstance(prev_meta.get("prior_attempt_cost_usd"), (int, float)):
                             self._prior_attempt_cost_usd = float(prev_meta["prior_attempt_cost_usd"])
                         break
                 except Exception:
                     pass
         calibration = _CalibrationState(**record["calibration"])
-        # A resumed builder reconstructs context from disk and starts a separate billing session.
         calibration.session = f"builder_checkpoint_{name}_{time.time_ns()}"
-        self._restore_snapshot(snapshot, exact=True)
+        self._restore_snapshot(snap, exact=True)
         self._seal_active = bool(ledger.get("currently_sealed"))
-        self.stages = record["stages"]
-        self._critic_mutations = record["critic_mutations"]
-        self._repair_progress_log = record["repair_progress"]
-        self._g1_repair_status = record["g1_repair_status"]
+        self.stages, self._critic_mutations = record["stages"], record["critic_mutations"]
+        self._repair_progress_log, self._g1_repair_status = record["repair_progress"], record["g1_repair_status"]
         self._stage125_summary = dict(record.get("stage125_data_gate") or {})
         self._last_checkpoint = name
         self._flush_partial_meta()
         if name == "calibration_review":
             return self._review_calibration(context, calibration, fresh_session=True)
-        # Re-run deterministic calibration verification on policy resume so updated Stage-2a gates cannot be bypassed.
-        calibration.verification = self._run_verify(stage="cal")
+        pre_unlock_sealed = bool(
+            ledger.get("currently_sealed")
+            or (ledger.get("configured") and ledger.get("ever_unlocked") and ledger.get("pre_unlock_seal_status") in ("sealed", "partially_sealed"))
+        )
+        prev_seal = self._seal_active
+        self._seal_active = pre_unlock_sealed
+        try:
+            calibration.verification = self._run_verify(stage="cal")
+        finally:
+            self._seal_active = prev_seal
         return self._run_policy(context, calibration, fresh_session=True)
 
     def _snapshot_cal_inputs(self) -> tuple[dict[str, str], str]:
-        """Return `(model_py_hashes, calibration_json_sha256)` to detect interrupted runs leaving stale calibration."""
-        model_hashes = hash_tree_recursive(self.app_dir / "model")
-        cal_p = self.app_dir / "output" / "calibration.json"
-        cal_hash = ""
+        cal_p, cal_hash = self.app_dir / "output" / "calibration.json", ""
         if cal_p.is_file() and not cal_p.is_symlink():
             try:
                 cal_hash = hashlib.sha256(cal_p.read_bytes()).hexdigest()
             except OSError:
-                cal_hash = ""
-        return model_hashes, cal_hash
+                pass
+        return hash_tree_recursive(self.app_dir / "model"), cal_hash
 
     def _resume_if_background_interrupted(
-        self,
-        stage_name: str,
-        builder_res: dict[str, Any],
-        pre_model_hashes: dict[str, str],
-        pre_cal_hash: str,
-        *,
-        session_id: str,
-        budget: float,
+        self, stage_name: str, builder_res: dict[str, Any], pre_model: dict[str, str], pre_cal: str,
+        *, session_id: str, budget: float,
     ) -> dict[str, Any]:
-        """Auto-resume once when a builder exits with rc!=0 (e.g., SIGTERM rc=143 killing a background bash job)
-        or ends its turn while waiting on background work, leaving `output/calibration.json` stale after `model/` edits."""
         if builder_res.get("timed_out"):
             return builder_res
-        post_model_hashes, post_cal_hash = self._snapshot_cal_inputs()
-        cal_unchanged = bool(pre_cal_hash and post_cal_hash == pre_cal_hash)
-        model_changed = post_model_hashes != pre_model_hashes
-        rc_nonzero = int(builder_res.get("rc") or 0) != 0 and int(builder_res.get("turns") or 0) > 0
-        final_low = str(builder_res.get("final_text") or "").lower()
-        bg_phrase = any(
-            tok in final_low
-            for tok in (
-                "still running in the background",
-                "running in the background",
-                "background process",
-                "when they finish i'll",
-                "when it finishes i'll",
-            )
-        )
+        post_model, post_cal = self._snapshot_cal_inputs()
+        cal_unchanged, model_changed = bool(pre_cal and post_cal == pre_cal), post_model != pre_model
+        rc_nz = int(builder_res.get("rc") or 0) != 0 and int(builder_res.get("turns") or 0) > 0
+        bg_phrase = any(tok in str(builder_res.get("final_text") or "").lower() for tok in _BG_WAIT_PHRASES)
         rem = self._remaining_run_s()
-        if cal_unchanged and (rc_nonzero or (model_changed and bg_phrase)) and (rem is None or rem >= 300):
-            print(
-                f"[v3] {stage_name}: builder exited (rc={builder_res.get('rc')}) with stale output/calibration.json "
-                f"after model/ edits; issuing 1 foreground resumption turn...",
-                flush=True,
-            )
+        if cal_unchanged and (rc_nz or (model_changed and bg_phrase)) and (rem is None or rem >= 300):
+            print(f"[v3] {stage_name}: builder exited (rc={builder_res.get('rc')}) with stale calibration.json; issuing foreground resume...", flush=True)
             return self._call_builder(
                 f"{stage_name}_fg_resume",
-                "HEADLESS MODE INTERRUPTION DETECTED: Your previous turn ended while background shell processes "
-                "were still running (in non-interactive mode, ending a turn terminates all background jobs!), "
-                "leaving `output/calibration.json` UNCHANGED from before your `model/` edits.\n"
-                "Do NOT use `run_in_background` or `&`. Run the revised calibration script SYNCHRONOUSLY in the "
-                "foreground to completion right now, verify `output/calibration.json`, `output/calibration_fit.csv`, "
-                "and calibration figures are freshly updated on disk, and only then write your final response.",
-                resume=True,
-                budget=budget,
+                "HEADLESS MODE INTERRUPTION DETECTED: Your previous turn ended while background shell processes were still running, "
+                "leaving `output/calibration.json` UNCHANGED from before your `model/` edits. Do NOT use `run_in_background` or `&`. "
+                "Run the revised calibration script SYNCHRONOUSLY in the foreground right now and verify `output/calibration.json`, "
+                "`output/calibration_fit.csv`, and calibration figures are freshly updated before finishing.",
+                resume=True, budget=budget,
                 timeout_s=self._cal_stage_timeout(max_share_of_run=0.14, downstream_reserve_share=0.28),
                 session_id=session_id,
             )
@@ -1003,9 +765,8 @@ class V3Orchestrator:
     def _checkpoint_prompt(context: _RunContext, verification: dict[str, Any], prompt: str) -> str:
         return (
             "Continue from the restored workspace. Use the files on disk as the current state. "
-            "The original commission and calibration verification are included below.\n\n"
-            f"{context.instruction}\n\nCalibration verification:\n{json.dumps(verification, indent=2)}\n\n"
-            + prompt
+            f"The original commission and calibration verification are included below.\n\n{context.instruction}\n\n"
+            f"Calibration verification:\n{json.dumps(verification, indent=2)}\n\n{prompt}"
         )
 
     def run(self, instruction: str) -> dict[str, Any]:
@@ -1015,83 +776,53 @@ class V3Orchestrator:
         if self.cfg.prepared_intake and (self._ephemeral_state or not self.cfg.enable_holdout_seal):
             raise ValueError("Prepared intake requires a persistent state directory and holdout sealing")
         self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if not self._ephemeral_state and (
-            self.state_dir == self.app_dir or self.app_dir in self.state_dir.parents
-            or self.state_dir in self.app_dir.parents
-            or self.state_dir == self.log_dir or self.log_dir in self.state_dir.parents
-            or self.state_dir in self.log_dir.parents
+        if not self._ephemeral_state and any(
+            self.state_dir == d or d in self.state_dir.parents or self.state_dir in d.parents
+            for d in (self.app_dir, self.log_dir)
         ):
             raise ValueError("Persistent state must be outside the workspace and separate from collected logs")
         self.app_dir.mkdir(parents=True, exist_ok=True)
-        with (
-            (self.state_dir / "v3_run.lock").open("a") as state_lock,
-            (self.app_dir / ".v3_run.lock").open("a") as workspace_lock,
-        ):
+        with (self.state_dir / "v3_run.lock").open("a") as s_lock, (self.app_dir / ".v3_run.lock").open("a") as w_lock:
             try:
-                for lock in (state_lock, workspace_lock):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for lk in (s_lock, w_lock):
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError("The v3 state directory or workspace is already in use") from exc
-            if not self.cfg.resume_from and (
-                (self.state_dir / "checkpoints").exists() or self._seal_mgr.ledger_path.exists()
-            ):
+            if not self.cfg.resume_from and ((self.state_dir / "checkpoints").exists() or self._seal_mgr.ledger_path.exists()):
                 raise ValueError("Use a fresh state directory or explicitly resume an existing checkpoint")
             return self._run_locked(instruction)
 
     def _run_locked(self, instruction: str) -> dict[str, Any]:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         for sub in ("data_collected", "model", "output"):
-            path = self.app_dir / sub
-            if path.is_symlink():
+            p = self.app_dir / sub
+            if p.is_symlink():
                 raise ValueError(f"Workspace directory {sub} must not be a symlink")
-            path.mkdir(parents=True, exist_ok=True)
-
+            p.mkdir(parents=True, exist_ok=True)
         t_start = time.monotonic()
         is_deep = str(self.cfg.mode).lower() == "deep"
-        budget_scale = 1.6 if is_deep else 1.0
         comp_mode = str(self.cfg.compute_mode or "auto").strip().lower()
         if self.cfg.compute_cap_core_hours is not None:
             cap_v = self.cfg.compute_cap_core_hours
             if isinstance(cap_v, bool) or not (math.isfinite(float(cap_v)) and float(cap_v) > 0.0):
                 raise ValueError(f"compute_cap_core_hours must be finite and > 0, got {cap_v!r}")
-        stage_env = dict(os.environ)
-        stage_env["V3_COMPUTE_MODE"] = comp_mode
+        stage_env = {**os.environ, "V3_COMPUTE_MODE": comp_mode}
         if self.cfg.compute_cap_core_hours is not None:
             stage_env["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
         comp_st = compute_status(mode=comp_mode, environ=stage_env)
         if comp_mode in ("coiled", "dask") and not comp_st["cloud_available"]:
-            raise RuntimeError(
-                f"compute_mode='{comp_mode}' requested, but MA_COMPUTE_SCHEDULER is not configured. "
-                "Start/attach a cluster via cloud/run_cluster.py or cloud/vm_job.py, or run with --compute auto/local."
-            )
-        self._stage_extra_env = {"V3_COMPUTE_MODE": comp_mode}
-        if self.cfg.compute_cap_core_hours is not None:
-            self._stage_extra_env["MA_COMPUTE_MAX_CORE_HOURS"] = str(self.cfg.compute_cap_core_hours)
-        cloud_addendum = CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else ""
-
+            raise RuntimeError(f"compute_mode='{comp_mode}' requested, but MA_COMPUTE_SCHEDULER is not configured.")
+        self._stage_extra_env = {"V3_COMPUTE_MODE": comp_mode, **({"MA_COMPUTE_MAX_CORE_HOURS": str(self.cfg.compute_cap_core_hours)} if self.cfg.compute_cap_core_hours is not None else {})}
         self._run_t0 = t_start
-        self._run_deadline_mono = (
-            t_start + float(self.cfg.run_deadline_s)
-            if (self.cfg.run_deadline_s is not None and float(self.cfg.run_deadline_s) > 0)
-            else None
-        )
+        self._run_deadline_mono = t_start + float(self.cfg.run_deadline_s) if (self.cfg.run_deadline_s and float(self.cfg.run_deadline_s) > 0) else None
         self._final_meta_written = False
-        self._critic_mutations = []
-        self._repair_progress_log = []
-        self._builder_cum_cost_usd = 0.0
-        self._builder_reported_cum_usd = 0.0
-        self._builder_last_cap_usd = 0.0
-        self._publication_status = "pending"
-        self._last_checkpoint = None
-        self._stage125_summary = {}
-        self._prior_attempt_stages = []
-        self._prior_attempt_cost_usd = 0.0
-        self.stages = []
+        self._critic_mutations, self._repair_progress_log, self.stages = [], [], []
+        self._reset_builder_cost_window()
+        self._publication_status, self._last_checkpoint, self._stage125_summary = "pending", None, {}
+        self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
         try:
-            context = _RunContext(instruction, t_start, is_deep, budget_scale, comp_st, cloud_addendum)
-            if self.cfg.resume_from:
-                return self._resume(context, self.cfg.resume_from)
-            return self._run_stages(context)
+            ctx = _RunContext(instruction, t_start, is_deep, 1.6 if is_deep else 1.0, comp_st, CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else "")
+            return self._resume(ctx, self.cfg.resume_from) if self.cfg.resume_from else self._run_stages(ctx)
         finally:
             if not self._final_meta_written and (not self.cfg.resume_from or self._last_checkpoint):
                 self._flush_partial_meta(status="interrupted")
@@ -1099,118 +830,89 @@ class V3Orchestrator:
             if self._ephemeral_state and self.state_dir.exists():
                 shutil.rmtree(self.state_dir, ignore_errors=True)
 
-    def _run_stage125_data_gate(
-        self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str,
-    ) -> dict[str, Any]:
+    def _run_stage125_data_gate(self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str) -> dict[str, Any]:
         """Stage 1.25: Pre-seal deterministic intake + dry-run holdout-seal check + cross-family data-sufficiency audit."""
-        def _deterministic_intake() -> tuple[list[str], list[str], dict[str, Any], dict[str, Any]]:
-            hard: list[str] = []
-            warn: list[str] = []
-            met: dict[str, Any] = {}
-            has_manifest = (self.app_dir / "data_collected" / "manifest.json").is_file()
-            contract_p = self.app_dir / "decision_contract.yaml"
-            # In real runs always run full check_data_and_contract; in mocked unit tests run when manifest exists.
-            if self._verify_runner is None or has_manifest:
+        def _det_intake() -> tuple[list[str], list[str], dict[str, Any], dict[str, Any]]:
+            hard, warn, met = [], [], {}
+            has_man, cp = (self.app_dir / "data_collected" / "manifest.json").is_file(), self.app_dir / "decision_contract.yaml"
+            if self._verify_runner is None or has_man:
                 verifier.check_data_and_contract(self.app_dir, hard, warn, met)
-            elif contract_p.is_file() and not contract_p.is_symlink():
+            elif cp.is_file() and not cp.is_symlink():
                 try:
                     import yaml as _yaml
-                    cdoc = _yaml.safe_load(contract_p.read_text(encoding="utf-8"))
-                    if isinstance(cdoc, dict):
+                    if isinstance(cdoc := _yaml.safe_load(cp.read_text(encoding="utf-8")), dict):
                         hard.extend(verifier._evidence_contract_issues(cdoc))
                         hard.extend(verifier._pivotal_targets_contract_issues(cdoc))
                 except Exception as exc:
                     hard.append(f"decision_contract.yaml parse error: {exc}")
-            seal_dry = (
-                self._seal_mgr.dry_run_seal_check()
-                if self.cfg.enable_holdout_seal
-                else {"configured": False, "predicted_seal_status": "disabled", "ok": True}
-            )
+            seal_dry = self._seal_mgr.dry_run_seal_check() if self.cfg.enable_holdout_seal else {"configured": False, "predicted_seal_status": "disabled", "ok": True}
             return hard, warn, met, seal_dry
 
-        intake_hard, intake_warn, intake_met, seal_dry = _deterministic_intake()
-        intake_payload = {
-            "contract_and_data_hard_failures": intake_hard,
-            "contract_and_data_warnings": intake_warn[:12],
-            "metrics": intake_met,
-            "seal_dry_run": seal_dry,
-        }
+        intake_hard, intake_warn, intake_met, seal_dry = _det_intake()
         crit_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
-        rem = self._remaining_run_s()
-        if rem is None or rem > 300:
-            crit_res, s125_mut, _ = self._run_guarded_critic(
+        if (rem := self._remaining_run_s()) is None or rem > 300:
+            crit_res, mut, _ = self._run_guarded_critic(
                 "stage125_data_sufficiency_critic",
-                STAGE125_DATA_CRITIC_PROMPT.format(
-                    instruction=instruction,
-                    intake_json=json.dumps(intake_payload, indent=2),
-                ),
-                stage_label="stage125",
-                budget=1.5,
-                home_suffix="_s125_data",
+                STAGE125_DATA_CRITIC_PROMPT.format(instruction=instruction, intake_json=json.dumps({
+                    "contract_and_data_hard_failures": intake_hard, "contract_and_data_warnings": intake_warn[:12],
+                    "metrics": intake_met, "seal_dry_run": seal_dry,
+                }, indent=2)),
+                stage_label="stage125", budget=1.5, home_suffix="_s125_data",
             )
-            if s125_mut:
-                crit_obj = {"verdict": "ERROR", "summary": "Stage 1.25 critic mutated protected Stage-1 artifacts.", "critical_issues": []}
-            else:
-                crit_obj = _parse_critic_verdict(crit_res, "Stage 1.25 data sufficiency")
-
-        high_issues = [
-            it for it in (crit_obj.get("critical_issues") or [])
-            if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"
-        ][:3]
-        needs_topup = bool(
-            intake_hard
-            or not seal_dry.get("ok", True)
-            or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and high_issues)
-        )
+            crit_obj = {"verdict": "ERROR", "summary": "Stage 1.25 critic mutated protected Stage-1 artifacts.", "critical_issues": []} if mut else _parse_critic_verdict(crit_res, "Stage 1.25 data sufficiency")
+        high_issues = [it for it in (crit_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"][:3]
+        needs_topup = bool(intake_hard or not seal_dry.get("ok", True) or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and high_issues))
         topup_ran = False
-        rem_top = self._remaining_run_s()
-        if needs_topup and (rem_top is None or rem_top > 360):
+        if needs_topup and ((rem_t := self._remaining_run_s()) is None or rem_t > 360):
             topup_ran = True
-            gate_packet = {
-                "contract_and_data_hard_failures": intake_hard,
-                "seal_dry_run": seal_dry,
-                "critic_summary": crit_obj.get("summary") or "",
-                "critical_issues": high_issues,
-            }
             self._call_builder(
                 "stage125_data_topup",
-                STAGE125_TOPUP_PROMPT.format(gate_json=json.dumps(gate_packet, indent=2)),
-                resume=True,
-                budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
-                session_id=s1_session,
-                effort="medium",
+                STAGE125_TOPUP_PROMPT.format(gate_json=json.dumps({
+                    "contract_and_data_hard_failures": intake_hard, "seal_dry_run": seal_dry,
+                    "critic_summary": crit_obj.get("summary") or "", "critical_issues": high_issues,
+                }, indent=2)),
+                resume=True, budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5), session_id=s1_session, effort="medium",
             )
-            intake_hard, intake_warn, intake_met, seal_dry = _deterministic_intake()
-
-        summary = {
-            "critic_verdict": crit_obj.get("verdict"),
-            "n_high_issues": len(high_issues),
-            "topup_ran": topup_ran,
-            "post_gate_hard_failures": intake_hard,
-            "post_gate_seal_dry_run": seal_dry,
-        }
+            intake_hard, intake_warn, intake_met, seal_dry = _det_intake()
+        summary = {"critic_verdict": crit_obj.get("verdict"), "n_high_issues": len(high_issues), "topup_ran": topup_ran, "post_gate_hard_failures": intake_hard, "post_gate_seal_dry_run": seal_dry}
         try:
             (self.log_dir / "stage125_data_gate.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         except OSError:
             pass
         return summary
 
+    def _evaluate_ratchet_step(
+        self, loop_name: str, step_i: int, best_score: dict[str, Any], best_snap: Path,
+        rep: dict[str, Any], res: dict[str, Any], verify_stage: str, *, record_trace: bool = False,
+    ) -> tuple[bool, dict[str, Any], dict[str, Any], str]:
+        """Evaluate one Stage-2a/Stage-3 repair pass against diminishing-returns & rollback ratchet."""
+        curr = self._score_workspace_state(rep)
+        if rep.get("ok"):
+            self._save_snapshot(target_dir=best_snap)
+            self._repair_progress_log.append({"loop": loop_name, "iter": step_i, "action": "stop_done", "reason": "verified_ok", "score": curr})
+            return True, curr, rep, "verified_ok"
+        if res.get("timed_out"):
+            self._repair_progress_log.append({"loop": loop_name, "iter": step_i, "action": "continue_handoff", "reason": res.get("timeout_reason") or "timed_out", "score": curr})
+            return False, best_score, rep, "max_repairs_after_timeout"
+        action, reason = evaluate_repair_progress(best_score, curr, rel_tol=self.cfg.diminishing_returns_rel_tol)
+        self._repair_progress_log.append({"loop": loop_name, "iter": step_i, "action": action, "reason": reason, "score": curr})
+        if record_trace:
+            self._record_decision(loop_name, action, reason=reason, inputs={"iter": step_i, "prev_best": best_score}, candidate={"curr_score": curr, "hard_failures": list(rep.get("hard_failures") or [])[:5]})
+        if action == "continue_improved":
+            self._save_snapshot(target_dir=best_snap)
+            return False, curr, rep, "max_repairs_reached"
+        if action == "rollback_stop":
+            self._restore_snapshot(source_dir=best_snap)
+            return True, best_score, self._run_verify(stage=verify_stage), f"regressed_rolled_back:{reason}"
+        return True, best_score, rep, f"diminishing_returns:{reason}"
+
     def _run_stages(self, context: _RunContext) -> dict[str, Any]:
-        instruction = context.instruction
-        is_deep = context.is_deep
-        budget_scale = context.budget_scale
-        cloud_addendum = context.cloud_addendum
-        self._builder_cum_cost_usd = 0.0
-        self._builder_last_cap_usd = 0.0
-        use_consortium = (
-            bool(self.cfg.consortium_boxloop)
-            if self.cfg.consortium_boxloop is not None
-            else is_deep
-        )
+        instruction, is_deep, budget_scale = context.instruction, context.is_deep, context.budget_scale
+        self._reset_builder_cost_window()
+        use_consortium = bool(self.cfg.consortium_boxloop) if self.cfg.consortium_boxloop is not None else is_deep
         s1_session = "builder_s1" if use_consortium else "builder_main"
         s2_session = "builder_s2" if use_consortium else "builder_main"
 
-        # Prepared intake accepts a host-staged contract and inputs before any agent runs.
         if self.cfg.prepared_intake:
             if any(any((self.app_dir / sub).iterdir()) for sub in ("model", "output")):
                 raise ValueError("Prepared intake requires empty model and output directories")
@@ -1219,625 +921,342 @@ class V3Orchestrator:
             if hard:
                 raise ValueError("Prepared intake validation failed: " + "; ".join(hard))
         else:
-            s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
-            if is_deep:
-                s1_prompt += DEEP_STAGE1_ADDENDUM
-            self._call_builder(
-                "stage1_acquire_eda",
-                s1_prompt,
-                resume=False,
-                budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0),
-                session_id=s1_session,
-            )
+            s1_prompt = STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir)) + (DEEP_STAGE1_ADDENDUM if is_deep else "")
+            self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session)
             if self.cfg.enable_stage125_gate:
-                self._stage125_summary = self._run_stage125_data_gate(
-                    instruction, is_deep=is_deep, budget_scale=budget_scale, s1_session=s1_session,
-                )
+                self._stage125_summary = self._run_stage125_data_gate(instruction, is_deep=is_deep, budget_scale=budget_scale, s1_session=s1_session)
 
-        # Freeze Stage-1/1.25 intake contract in host state before Stage 2a begins (prevents post-intake tolerance weakening).
         self._lock_intake_contract()
-        # v3.5.2 Transactional Host-Managed Pre-Holdout Seal (if declared in decision_contract.yaml)
         primary_claims = claim_review.read_primary_claims(self.app_dir / "decision_contract.yaml")
-        self._seal_active = False
-        self._g1_repair_status = "not_needed"
-        self._publication_status = "pending"
+        self._seal_active, self._g1_repair_status, self._publication_status = False, "not_needed", "pending"
         if self.cfg.enable_holdout_seal:
             seal_led = self._seal_mgr.seal_from_contract(before_agent_access=self.cfg.prepared_intake)
             if self.cfg.prepared_intake and seal_led.get("seal_status") != "sealed":
                 raise ValueError(f"Prepared intake requires a complete holdout seal, got {seal_led.get('seal_status')}")
             self._seal_active = bool(seal_led.get("currently_sealed"))
             if self._seal_active and not use_consortium:
-                # Fresh builder session so Stage 2a never carries Stage 1 EDA holdout values in memory!
                 s2_session = "builder_s2_sealed"
-                self._builder_cum_cost_usd = 0.0
-                self._builder_reported_cum_usd = 0.0
-                self._builder_last_cap_usd = 0.0
+                self._reset_builder_cost_window()
 
-        # Optional Stage 1.5 + Stage 2a-Parallel Consortium & Multimodal Mechanism Autopsy (v3.4)
         phys_crit_obj: dict[str, Any] = {"verdict": "SKIPPED"}
-        consortium_bakeoff: dict[str, Any] | None = None
-        autopsy_bytes = 0
-        consortium_b_fallback_used = False
-        s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + cloud_addendum
+        consortium_bakeoff, autopsy_bytes, consortium_b_fallback_used = None, 0, False
+        s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + context.cloud_addendum
         if use_consortium:
-            (
-                work_a,
-                work_b,
-                phys_crit_obj,
-                consortium_bakeoff,
-                autopsy_bytes,
-                consortium_b_fallback_used,
-            ) = self._run_consortium_and_autopsy(
-                instruction,
-                is_deep=is_deep,
-                budget_scale=budget_scale,
+            work_a, work_b, phys_crit_obj, consortium_bakeoff, autopsy_bytes, consortium_b_fallback_used = self._run_consortium_and_autopsy(
+                instruction, is_deep=is_deep, budget_scale=budget_scale,
             )
-            # Start a FRESH context session (resume=False) for Adversarial Box's Loop Model v2
-            # so Model v2 has zero sunk-cost anchoring to Stage 1 chatter or Team A's prototype!
-            self._builder_cum_cost_usd = 0.0
-            self._builder_reported_cum_usd = 0.0
-            self._builder_last_cap_usd = 0.0
+            self._reset_builder_cost_window()
             s2a_prompt = STAGE2A_BOXLOOP_V2_PROMPT.format(
-                app_dir=str(self.app_dir),
-                instruction=instruction,
-                work_a_dir=str(work_a),
-                work_b_dir=str(work_b),
-                stage2a_core_requirements=s2a_core,
+                app_dir=str(self.app_dir), instruction=instruction, work_a_dir=str(work_a), work_b_dir=str(work_b), stage2a_core_requirements=s2a_core,
             )
             s2a_resume = False
         else:
-            s2a_prompt = s2a_core
-            s2a_resume = not self._seal_active
+            s2a_prompt, s2a_resume = s2a_core, not self._seal_active
             if self._seal_active:
                 s2a_prompt = (
-                    "[HOST PRE-HOLDOUT SEAL ACTIVE: Holdout rows/columns have been stripped from `data_collected/` "
-                    "for Stage 2a. Fit and validate strictly on pre-holdout data (rolling-origin / external benchmarks). "
-                    "Holdout will be unlocked once at Stage 2b after your model is frozen.]\n\n"
-                    + s2a_prompt
+                    "[HOST PRE-HOLDOUT SEAL ACTIVE: Holdout rows/columns have been stripped from `data_collected/` for Stage 2a. "
+                    "Fit and validate strictly on pre-holdout data. Holdout will be unlocked once at Stage 2b after your model is frozen.]\n\n" + s2a_prompt
                 )
             if self.cfg.prepared_intake:
                 s2a_prompt = instruction + "\n\n" + s2a_prompt
 
-        # Stage 2a: Mechanistic Model(s) (or Box's Loop Model v2) + Calibration + Identifiability + Trial Replay + Plot
         s2a_res = self._call_builder(
-            "stage2a_model_calibrate",
-            s2a_prompt,
-            resume=s2a_resume,
+            "stage2a_model_calibrate", s2a_prompt, resume=s2a_resume,
             budget=self._builder_cap(13.0, budget_scale, min_headroom=6.0),
             timeout_s=self._cal_stage_timeout(max_share_of_run=0.25, downstream_reserve_share=0.35),
             session_id=s2_session,
         )
         cal_rep = self._run_verify(stage="cal")
         prev_cal_timed_out = bool(s2a_res.get("timed_out"))
-        cal_best_snap = self.state_dir / "cal_best_snapshot"
-        cal_best_score = self._score_workspace_state(cal_rep)
+        cal_best_snap, cal_best_score = self.state_dir / "cal_best_snapshot", self._score_workspace_state(cal_rep)
         cal_stop_reason = "verified_ok" if cal_rep.get("ok") else "not_run"
         if not cal_rep.get("ok"):
             self._save_snapshot(target_dir=cal_best_snap)
-        max_cal = max(0, int(self.cfg.max_cal_repairs))
-        for cal_i in range(1, max_cal + 1):
+        for cal_i in range(1, max(0, int(self.cfg.max_cal_repairs)) + 1):
             if cal_rep.get("ok"):
                 cal_stop_reason = "verified_ok"
                 break
             rem_run = self._remaining_run_s()
-            cal_reserve_s = (
-                max(600.0, float(self.cfg.run_deadline_s) * 0.28)
-                if (self.cfg.run_deadline_s is not None and self.cfg.run_deadline_s >= 3600)
-                else 600.0
-            )
-            if rem_run is not None and rem_run < cal_reserve_s:
+            cal_reserve = max(600.0, float(self.cfg.run_deadline_s) * 0.28) if (self.cfg.run_deadline_s and self.cfg.run_deadline_s >= 3600) else 600.0
+            if rem_run is not None and rem_run < cal_reserve:
                 cal_stop_reason = "run_deadline_reserve"
                 break
             cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
             if prev_cal_timed_out:
                 cal_fix_prompt = (
-                    "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2a pass stopped mid-flight after editing "
-                    "files on disk. Inspect the edits you ALREADY made in `model/` first and run the calibration "
-                    "script cleanly rather than starting a fresh redesign!\n\n"
-                    + cal_fix_prompt
+                    "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2a pass stopped mid-flight after editing files on disk. "
+                    "Inspect the edits you ALREADY made in `model/` first and run calibration cleanly rather than restarting.\n\n" + cal_fix_prompt
                 )
             cal_res = self._call_builder(
-                f"stage2a_cal_repair_{cal_i}",
-                cal_fix_prompt,
-                resume=True,
+                f"stage2a_cal_repair_{cal_i}", cal_fix_prompt, resume=True,
                 budget=self._builder_cap(15.0 + 2.5 * cal_i, budget_scale, min_headroom=4.0),
                 timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.32),
                 session_id=s2_session,
             )
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
-            curr_cal_score = self._score_workspace_state(cal_rep)
-            if cal_rep.get("ok"):
-                cal_best_score = curr_cal_score
-                self._save_snapshot(target_dir=cal_best_snap)
-                cal_stop_reason = "verified_ok"
-                self._repair_progress_log.append(
-                    {"loop": "stage2a_cal", "iter": cal_i, "action": "stop_done", "reason": "verified_ok", "score": curr_cal_score}
-                )
-                break
-            if prev_cal_timed_out:
-                # Allow continuation handoff pass when interrupted mid-edit rather than triggering diminishing-returns early
-                self._repair_progress_log.append(
-                    {"loop": "stage2a_cal", "iter": cal_i, "action": "continue_handoff", "reason": cal_res.get("timeout_reason") or "timed_out", "score": curr_cal_score}
-                )
-                cal_stop_reason = "max_repairs_after_timeout"
-                continue
-            action, reason = evaluate_repair_progress(
-                cal_best_score, curr_cal_score, rel_tol=self.cfg.diminishing_returns_rel_tol
+            should_stop, cal_best_score, cal_rep, cal_stop_reason = self._evaluate_ratchet_step(
+                "stage2a_cal", cal_i, cal_best_score, cal_best_snap, cal_rep, cal_res, "cal",
             )
-            self._repair_progress_log.append(
-                {"loop": "stage2a_cal", "iter": cal_i, "action": action, "reason": reason, "score": curr_cal_score}
-            )
-            if action == "continue_improved":
-                cal_best_score = curr_cal_score
-                self._save_snapshot(target_dir=cal_best_snap)
-                cal_stop_reason = "max_repairs_reached"
-            elif action == "rollback_stop":
-                self._restore_snapshot(source_dir=cal_best_snap)
-                cal_rep = self._run_verify(stage="cal")
-                cal_stop_reason = f"regressed_rolled_back:{reason}"
-                break
-            else:
-                cal_stop_reason = f"diminishing_returns:{reason}"
+            if should_stop:
                 break
 
-        # v3.5.2 Targeted Cross-Family Pre-Holdout Structural Autopsy -> G1 Fresh-Session Repair
+        # Stage 2a G0 -> G1 Cross-Family Pre-Holdout Structural Autopsy & Repair (wired for FIT_AMPLITUDE_COLLAPSE!)
         cal_hfs = list(cal_rep.get("hard_failures") or [])
         cal_codes = set(
-            cal_rep.get("hard_codes")
-            if isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep.get("hard_codes") or []) == len(cal_hfs)
+            cal_rep["hard_codes"] if (isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep["hard_codes"]) == len(cal_hfs))
             else [verifier.classify_hard_failure_code(h) for h in cal_hfs]
         )
-        rem_for_g1 = self._remaining_run_s()
-        if (
-            self.cfg.enable_g1_structural_autopsy
-            and not cal_rep.get("ok")
-            and bool(cal_codes & verifier.STRUCTURAL_REPAIR_CODES)
-            and (rem_for_g1 is None or rem_for_g1 >= 2400)
-        ):
-            # Ensure pre-G1 snapshot exists so a regressive G1 attempt can roll back cleanly!
+        g1_trigger_codes = verifier.STRUCTURAL_REPAIR_CODES | {"FIT_AMPLITUDE_COLLAPSE"}
+        rem_g1 = self._remaining_run_s()
+        if self.cfg.enable_g1_structural_autopsy and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
             if not cal_best_snap.is_dir():
                 self._save_snapshot(target_dir=cal_best_snap)
-            g1_autopsy_res, _, _ = self._run_guarded_critic(
+            amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
+            g1_aut_res, _, _ = self._run_guarded_critic(
                 "stage2a_g1_structural_autopsy",
-                STAGE2A_G1_AUTOPSY_PROMPT.format(
-                    instruction=instruction,
-                    verify_json=json.dumps(cal_rep, indent=2),
-                ),
-                stage_label="stage2a_g1_autopsy",
-                images=self._find_output_pngs(cal_only=True),
-                budget=2.5,
-                home_suffix="_g1_autopsy",
+                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(cal_rep, indent=2)) + amp_dir,
+                stage_label="stage2a_g1_autopsy", images=self._find_output_pngs(cal_only=True), budget=2.5, home_suffix="_g1_autopsy",
             )
-            g1_md = (g1_autopsy_res.get("final_text") or "").strip() or (
-                "Resolve every structural, convergence, discretization, or coupling hard failure in model/."
-            )
+            g1_md = ((g1_aut_res.get("final_text") or "").strip() or "Resolve every structural, convergence, discretization, or coupling hard failure in model/.") + amp_dir
             (self.log_dir / "stage2a_g1_structural_autopsy.md").write_text(g1_md + "\n", encoding="utf-8")
-            # Fresh session for G1 repair, and advance s2_session so Stage 2b resumes the repaired context!
             s2_session = f"{s2_session}_g1"
-            self._builder_cum_cost_usd = 0.0
-            self._builder_reported_cum_usd = 0.0
-            self._builder_last_cap_usd = 0.0
-            pre_g1_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in (cal_rep.get("hard_failures") or [])])
-            pre_g1_model, pre_g1_cal = self._snapshot_cal_inputs()
+            self._reset_builder_cost_window()
+            pre_g1_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in cal_hfs])
+            pre_g1_m, pre_g1_c = self._snapshot_cal_inputs()
             g1_budget = self._builder_cap(16.0, budget_scale, min_headroom=6.0)
             g1_res = self._call_builder(
                 "stage2a_g1_structural_repair",
-                STAGE2A_G1_REPAIR_PROMPT.format(
-                    app_dir=str(self.app_dir),
-                    verify_json=json.dumps(cal_rep, indent=2),
-                    autopsy_md=g1_md,
-                ),
-                resume=False,
-                budget=g1_budget,
-                timeout_s=self._cal_stage_timeout(max_share_of_run=0.18, downstream_reserve_share=0.30),
+                STAGE2A_G1_REPAIR_PROMPT.format(app_dir=str(self.app_dir), verify_json=json.dumps(cal_rep, indent=2), autopsy_md=g1_md),
+                resume=False, budget=g1_budget, timeout_s=self._cal_stage_timeout(max_share_of_run=0.18, downstream_reserve_share=0.35),
                 session_id=s2_session,
             )
-            g1_res = self._resume_if_background_interrupted(
-                "stage2a_g1_structural_repair", g1_res, pre_g1_model, pre_g1_cal,
-                session_id=s2_session, budget=g1_budget,
-            )
+            g1_res = self._resume_if_background_interrupted("stage2a_g1_structural_repair", g1_res, pre_g1_m, pre_g1_c, session_id=s2_session, budget=g1_budget)
             prev_cal_timed_out = bool(g1_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
             curr_g1_score = self._score_workspace_state(cal_rep)
             curr_g1_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in (cal_rep.get("hard_failures") or [])])
             if cal_rep.get("ok"):
-                cal_best_score = curr_g1_score
-                cal_stop_reason = "g1_structural_resolved"
-                self._g1_repair_status = "resolved"
+                cal_best_score, cal_stop_reason, self._g1_repair_status = curr_g1_score, "g1_structural_resolved", "resolved"
                 self._save_snapshot(target_dir=cal_best_snap)
             else:
-                g1_action, g1_reason = evaluate_repair_progress(
-                    cal_best_score,
-                    curr_g1_score,
-                    rel_tol=self.cfg.diminishing_returns_rel_tol,
-                    prev_hard_codes=pre_g1_codes,
-                    curr_hard_codes=curr_g1_codes,
-                    allow_structural_wape_tradeoff=True,
+                g1_act, g1_rsn = evaluate_repair_progress(
+                    cal_best_score, curr_g1_score, rel_tol=self.cfg.diminishing_returns_rel_tol,
+                    prev_hard_codes=pre_g1_codes, curr_hard_codes=curr_g1_codes, allow_structural_wape_tradeoff=True,
                 )
-                self._repair_progress_log.append(
-                    {"loop": "stage2a_g1_structural", "iter": 1, "action": g1_action, "reason": g1_reason, "score": curr_g1_score}
-                )
-                self._record_decision(
-                    "stage2a_g1_structural", g1_action, reason=g1_reason,
-                    inputs={"prev_score": cal_best_score, "prev_hard_codes": pre_g1_codes},
-                    candidate={"curr_score": curr_g1_score, "curr_hard_codes": curr_g1_codes},
-                )
-                if g1_action == "rollback_stop":
+                self._repair_progress_log.append({"loop": "stage2a_g1_structural", "iter": 1, "action": g1_act, "reason": g1_rsn, "score": curr_g1_score})
+                self._record_decision("stage2a_g1_structural", g1_act, reason=g1_rsn, inputs={"prev_score": cal_best_score, "prev_hard_codes": pre_g1_codes}, candidate={"curr_score": curr_g1_score, "curr_hard_codes": curr_g1_codes})
+                if g1_act == "rollback_stop":
                     self._restore_snapshot(source_dir=cal_best_snap)
-                    cal_rep = self._run_verify(stage="cal")
-                    self._g1_repair_status = f"regressed_rolled_back:{g1_reason}"
+                    cal_rep, self._g1_repair_status = self._run_verify(stage="cal"), f"regressed_rolled_back:{g1_rsn}"
                 else:
-                    if g1_action == "continue_improved":
+                    if g1_act == "continue_improved":
                         cal_best_score = curr_g1_score
                         self._save_snapshot(target_dir=cal_best_snap)
                     self._g1_repair_status = "residual_failures"
 
         calibration = _CalibrationState(
-            verification=cal_rep, stop_reason=cal_stop_reason, timed_out=prev_cal_timed_out,
-            session=s2_session, claims=primary_claims,
+            verification=cal_rep, stop_reason=cal_stop_reason, timed_out=prev_cal_timed_out, session=s2_session, claims=primary_claims,
             consortium={
-                "consortium_enabled": use_consortium,
-                "consortium_b_fallback_used": consortium_b_fallback_used,
-                "physics_critic_verdict": phys_crit_obj.get("verdict"),
-                "consortium_autopsy_bytes": autopsy_bytes,
+                "consortium_enabled": use_consortium, "consortium_b_fallback_used": consortium_b_fallback_used,
+                "physics_critic_verdict": phys_crit_obj.get("verdict"), "consortium_autopsy_bytes": autopsy_bytes,
                 "consortium_bakeoff": consortium_bakeoff,
             },
         )
         self._checkpoint("calibration_review", context, calibration)
         return self._review_calibration(context, calibration, fresh_session=False)
 
-    def _review_calibration(
-        self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool,
-    ) -> dict[str, Any]:
-        instruction = context.instruction
-        is_deep = context.is_deep
-        budget_scale = context.budget_scale
+    def _run_stage2a5_repair_pass(
+        self, context: _RunContext, calibration: _CalibrationState, repair_tag: str, recheck_tag: str, prompt: str, *,
+        use_fresh_frame: bool, is_pivotal_pass: bool, base_rev: dict[str, Any], base_findings: list[dict[str, Any]],
+        cal_before: dict[str, Any], claim_meta: dict[str, dict[str, Any]], budget_base: float,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        """Unified bounded Stage 2a.5 pre-policy repair pass with Bug #1 clean-calibration acceptance guarantee."""
+        snap_p = self.state_dir / f"{repair_tag}_base"
+        self._save_snapshot(snap_p)
+        pre_m, pre_c = self._snapshot_cal_inputs()
+        run_session = f"{calibration.session}_bt" if (is_pivotal_pass and use_fresh_frame) else calibration.session
+        rep_budget = self._builder_cap(budget_base, context.budget_scale, min_headroom=5.0)
+        prompt_txt = self._checkpoint_prompt(context, cal_before, prompt) if use_fresh_frame else prompt
+        if calibration.timed_out:
+            prompt_txt = "IMPORTANT CONTINUATION HANDOFF: An earlier calibration pass stopped mid-flight. Inspect existing `model/` edits first and cap this repair at <= 2 focused cycles.\n\n" + prompt_txt
+        rep_res = self._call_builder(
+            repair_tag, prompt_txt, resume=not use_fresh_frame, budget=rep_budget,
+            timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.35),
+            session_id=run_session,
+        )
+        rep_res = self._resume_if_background_interrupted(repair_tag, rep_res, pre_m, pre_c, session_id=run_session, budget=rep_budget)
+        calibration.timed_out = bool(rep_res.get("timed_out"))
+        cal_after = self._run_verify(stage="cal")
+        post_rev, cal_after = self._recheck_findings(
+            recheck_tag, "pre-policy calibration", calibration.claims, base_findings, cal_after, stage="cal", post_repair_round=True,
+        )
+
+        prev_hards, after_hards = len(cal_before.get("hard_failures") or []), len(cal_after.get("hard_failures") or [])
+        prev_det_ok, prev_codes, _ = self._deterministic_cal_ok(cal_before, calibration.claims)
+        after_det_ok, after_codes, _ = self._deterministic_cal_ok(cal_after, calibration.claims)
+        prev_glob = sum(1 for c in prev_codes if c not in _SCOPED_TOLERABLE_CODES)
+        after_glob = sum(1 for c in after_codes if c not in _SCOPED_TOLERABLE_CODES)
+        no_sev_reg = bool(after_glob <= prev_glob and (not prev_det_ok or after_det_ok))
+        after_ok, prev_ok = bool(cal_after.get("ok")), bool(cal_before.get("ok")) and prev_det_ok
+
+        def _is_synth(rid: Any) -> bool:
+            return str(rid or "").startswith(("stage2a5_finding_recheck:", "stage2a5_pivotal_backtrack_recheck:"))
+
+        prev_open, new_open = set(base_rev.get("open_pivotal_fixable") or []), set(post_rev.get("open_pivotal_fixable") or [])
+        prev_open_real, new_open_real = {r for r in prev_open if not _is_synth(r)}, {r for r in new_open if not _is_synth(r)}
+        prev_blk, new_blk = set(base_rev.get("pivotal_blocked_claims") or []), set(post_rev.get("pivotal_blocked_claims") or [])
+        prior_dir_closed = {
+            it.get("review_id") for it in (base_rev.get("findings") or [])
+            if it.get("review_id") in (prev_open_real - new_open_real) and str(it.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
+        }
+        new_dir_added = {
+            it.get("review_id") for it in (post_rev.get("findings") or [])
+            if it.get("review_id") in (new_open_real - prev_open_real) and str(it.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
+        }
+
+        # Bug #1 CRITICAL ACCEPTANCE FIX: NEVER roll back broken->clean (cal_became_ok); guard clean->clean against claim/pivotal regressions!
+        cal_became_ok = bool(after_ok and not prev_ok)
+        clean_cal = bool(
+            after_ok and after_hards == 0 and prev_ok
+            and len(new_blk) <= len(prev_blk) and len(new_open_real) <= len(prev_open_real)
+        )
+        hards_reduced = bool(after_hards < prev_hards and no_sev_reg)
+        blocked_reduced = bool(len(new_blk) < len(prev_blk) and no_sev_reg)
+        real_open_reduced = bool(len(new_open_real) < len(prev_open_real) and no_sev_reg)
+        dir_downgraded = bool(prior_dir_closed and not new_dir_added and no_sev_reg)
+        accepted = bool(clean_cal or cal_became_ok or hards_reduced or blocked_reduced or real_open_reduced or dir_downgraded)
+
+        if cal_became_ok:
+            reason = "calibration_verified_ok"
+        elif blocked_reduced or real_open_reduced or dir_downgraded:
+            reason = "pivotal_issue_resolved_or_bounded"
+        elif hards_reduced:
+            reason = "hard_failures_reduced"
+        elif clean_cal:
+            reason = "clean_calibration_preserved"
+        else:
+            reason = "pivotal_issue_remained_open" if is_pivotal_pass else "no_verified_improvement"
+
+        action = "keep" if accepted else "rollback_stop"
+        self._repair_progress_log.append({
+            "loop": repair_tag, "iter": 1, "action": action, "reason": reason,
+            "before_open_pivotal": sorted(prev_open), "after_open_pivotal": sorted(new_open),
+        })
+        self._record_decision(
+            repair_tag, action, reason=reason,
+            inputs={"prev_hards": prev_hards, "prev_det_ok": prev_det_ok, "before_open_pivotal": sorted(prev_open_real), "before_blocked_claims": sorted(prev_blk)},
+            candidate={"after_ok": after_ok, "after_hards": after_hards, "after_open_pivotal": sorted(new_open_real), "after_blocked_claims": sorted(new_blk), "evidence_limited_ids": list(post_rev.get("evidence_limited_ids") or [])},
+        )
+        if accepted:
+            return post_rev, cal_after, bool(is_pivotal_pass)
+
+        self._restore_snapshot(snap_p, exact=True)
+        cal_restored = self._run_verify(stage="cal")
+        reverted = [dict(it) for it in (base_rev.get("findings") or []) if isinstance(it, dict)]
+        r_det_ok, _, r_cavs = self._deterministic_cal_ok(cal_restored, calibration.claims)
+        r_fork = {**(base_rev.get("fork_invariance") if isinstance(base_rev.get("fork_invariance"), dict) else {}), **self._extract_fork_invariance(cal_restored, calibration.claims)}
+        rolled_rev = claim_review.assess_claims(
+            calibration.claims, reverted, {"verdict": "SKIPPED"}, source=f"{repair_tag}_rolled_back",
+            verification=cal_restored, claim_meta=claim_meta,
+            fork_invariance=r_fork or None, deterministic_calibration_ok=r_det_ok,
+            soft_caveats=r_cavs, preserve_existing_statuses=True,
+        )
+        return rolled_rev, cal_restored, True
+
+    def _review_calibration(self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool) -> dict[str, Any]:
+        instruction, is_deep = context.instruction, context.is_deep
         cal_rep = calibration.verification
-        claim_scope_prompt = claim_review.scope_prompt(calibration.claims, claim_meta=self._active_claim_metadata())
+        claim_meta = self._active_claim_metadata()
+        claim_scope_prompt = claim_review.scope_prompt(calibration.claims, claim_meta=claim_meta)
         review_start_cost = compute_exact_total_cost(self.stages, self.cfg.builder)[2]
 
-        # Stage 2a.5 (P1 Fix #5): Parallel Dual Pre-Policy Gate (Visual-Cal + Mechanistic/Benchmark)
         guard_snap_2a5 = self.state_dir / "critic_guard_snapshot"
         self._save_snapshot(target_dir=guard_snap_2a5)
-        cal_imgs = self._find_output_pngs(cal_only=True)
-        cal_vjson = json.dumps(cal_rep, indent=2)
+        cal_imgs, cal_vjson = self._find_output_pngs(cal_only=True), json.dumps(cal_rep, indent=2)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_vis = ex.submit(
-                self._call_critic,
-                "stage2a_visual_cal_critic",
-                CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + claim_scope_prompt,
-                images=cal_imgs,
-                budget=2.0,
-                home_suffix="_cal_vis",
-            )
-            f_mech = (
-                ex.submit(
-                    self._call_critic,
-                    "stage2a5_mech_benchmark_critic",
-                    STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson)
-                    + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + claim_scope_prompt,
-                    images=[],
-                    budget=2.5 if is_deep else 2.0,
-                    home_suffix="_cal_mech",
-                )
-                if self.cfg.enable_stage2a5_mech_gate
-                else None
-            )
-            cal_vis_res = f_vis.result()
-            cal_mech_res = f_mech.result() if f_mech is not None else {"final_text": ""}
+            f_vis = ex.submit(self._call_critic, "stage2a_visual_cal_critic", CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + claim_scope_prompt, images=cal_imgs, budget=2.0, home_suffix="_cal_vis")
+            f_mech = ex.submit(self._call_critic, "stage2a5_mech_benchmark_critic", STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + claim_scope_prompt, images=[], budget=2.5 if is_deep else 2.0, home_suffix="_cal_mech") if self.cfg.enable_stage2a5_mech_gate else None
+            cal_vis_res, cal_mech_res = f_vis.result(), (f_mech.result() if f_mech is not None else {"final_text": ""})
 
-        if self._handle_critic_mutations(
-            [("stage2a_visual_cal_critic", cal_vis_res), ("stage2a5_mech_benchmark_critic", cal_mech_res)],
-            stage_label="stage2a5",
-            restore_from_snapshot=False,
-        ):
+        if self._handle_critic_mutations([("stage2a_visual_cal_critic", cal_vis_res), ("stage2a5_mech_benchmark_critic", cal_mech_res)], stage_label="stage2a5", restore_from_snapshot=False):
             self._restore_snapshot(source_dir=guard_snap_2a5, exact=True)
             cal_rep = self._run_verify(stage="cal")
 
         cal_vis_obj = _parse_critic_verdict(cal_vis_res, "cal_visual")
-        cal_mech_obj = (
-            _parse_critic_verdict(cal_mech_res, "cal_mech")
-            if self.cfg.enable_stage2a5_mech_gate
-            else {"verdict": "SKIPPED", "summary": "Stage 2a.5 mech gate disabled", "critical_issues": []}
-        )
-        pre_policy_high: list[dict[str, Any]] = []
-        for src_tag, obj, cap in (("visual", cal_vis_obj, 2), ("mech", cal_mech_obj, 2)):
-            added = 0
-            for it in (obj.get("critical_issues") or []):
-                if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH" and added < cap:
-                    pre_policy_high.append({**it, "pre_policy_gate": src_tag})
-                    added += 1
-
-        (self.app_dir / "cal_pre_policy_critique.json").write_text(
-            json.dumps({"visual": cal_vis_obj, "mechanistic": cal_mech_obj, "merged_high": pre_policy_high}, indent=2),
-            encoding="utf-8",
-        )
-        need_pre_repair = bool(
-            pre_policy_high
-            and (
-                str(cal_vis_obj.get("verdict") or "").upper() == "REVISE"
-                or str(cal_mech_obj.get("verdict") or "").upper() == "REVISE"
-            )
-        )
-        if need_pre_repair:
-            pre_prompt = STAGE2A_REPAIR_PROMPT.format(
-                verify_json=json.dumps({
-                    "visual_summary": cal_vis_obj.get("summary"),
-                    "mechanistic_summary": cal_mech_obj.get("summary"),
-                    "critical_issues": pre_policy_high[:4],
-                }, indent=2)
-            )
-            if calibration.timed_out:
-                pre_prompt = (
-                    "IMPORTANT CONTINUATION HANDOFF: An earlier calibration pass stopped mid-flight. "
-                    "Inspect existing `model/` edits first and cap this repair at <= 2 focused edit-run cycles.\n\n"
-                    + pre_prompt
-                )
-            pre_res = self._call_builder(
-                "stage2a5_pre_policy_repair",
-                self._checkpoint_prompt(context, cal_rep, pre_prompt) if fresh_session else pre_prompt,
-                resume=not fresh_session,
-                budget=self._builder_cap(22.0, budget_scale, min_headroom=5.0),
-                timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.30),
-                session_id=calibration.session,
-            )
-            fresh_session = False
-            calibration.timed_out = bool(pre_res.get("timed_out"))
-            cal_rep = self._run_verify(stage="cal")
-
-        pre_findings = [
-            issue
-            for source, critique in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj))
-            for issue in claim_review.high_findings(source, critique)
+        cal_mech_obj = _parse_critic_verdict(cal_mech_res, "cal_mech") if self.cfg.enable_stage2a5_mech_gate else {"verdict": "SKIPPED", "summary": "Stage 2a.5 mech gate disabled", "critical_issues": []}
+        pre_policy_high = [
+            {**it, "pre_policy_gate": src_tag}
+            for src_tag, obj in (("visual", cal_vis_obj), ("mech", cal_mech_obj))
+            for it in [x for x in (obj.get("critical_issues") or []) if isinstance(x, dict) and str(x.get("severity") or "HIGH").upper() == "HIGH"][:2]
         ]
-        # Fail closed when a pre-policy specialist critic errored out so claims are never certified unreviewed.
-        for source, critique in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)):
-            if str(critique.get("verdict") or "").upper() == "ERROR":
-                pre_findings.append({
-                    "review_id": f"{source}:error",
-                    "review_source": source,
-                    "severity": "HIGH",
-                    "claim": f"Pre-policy specialist critic '{source}' unavailable (ERROR); calibration review incomplete.",
-                    "scope_known": False,
-                    "decision_impact": "non_pivotal",
-                    "root_cause": "review_unavailable",
-                })
-        # Merge host-verified deterministic pivotal calibration target failures directly into pre-policy review.
-        existing_rids = {f["review_id"] for f in pre_findings}
+        (self.app_dir / "cal_pre_policy_critique.json").write_text(json.dumps({"visual": cal_vis_obj, "mechanistic": cal_mech_obj, "merged_high": pre_policy_high}, indent=2), encoding="utf-8")
+
+        pre_findings = [issue for src, crit in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)) for issue in claim_review.high_findings(src, crit)]
+        for src, crit in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)):
+            if str(crit.get("verdict") or "").upper() == "ERROR":
+                pre_findings.append({"review_id": f"{src}:error", "review_source": src, "severity": "HIGH", "claim": f"Pre-policy specialist critic '{src}' unavailable (ERROR); calibration review incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
+        seen_rids = {f["review_id"] for f in pre_findings}
         for pf in claim_review.pivotal_target_findings(cal_rep):
-            if pf["review_id"] not in existing_rids:
+            if pf["review_id"] not in seen_rids:
                 pre_findings.append(pf)
-                existing_rids.add(pf["review_id"])
+                seen_rids.add(pf["review_id"])
         if not pre_findings and not cal_rep.get("ok"):
-            pre_findings = claim_review.high_findings("calibration_verifier", {
-                "verdict": "REVISE",
-                "summary": "Calibration verification failed and needs a finding-specific diagnosis.",
-            })
-        pre_review, cal_rep = self._recheck_findings(
-            "stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal",
-        )
-        actionable = [item for item in pre_review["findings"] if item.get("recheck_repair")][:2]
-        # v3.6 P2-1: Avoid redundant middle Stage 2a.5 repair pass ONLY when pre_policy_repair already ran,
-        # the backtrack stage actually has deadline eligibility (>600s), AND every actionable finding is in
-        # the actual backtrack packet (first 3 open pivotal fixable items).
-        consolidate_2a5 = (
-            self.cfg.consolidate_stage2a5_repairs
-            if self.cfg.consolidate_stage2a5_repairs is not None
-            else is_deep
-        )
-        open_pivotal_preview = [
-            item for item in (pre_review.get("findings") or [])
-            if item.get("status") == "open"
-            and claim_review.is_pivotal_impact(item.get("decision_impact"))
-            and item.get("root_cause") == "fixable_formulation_or_data"
-        ]
-        bt_packet_ids = {item["review_id"] for item in open_pivotal_preview[:3]}
-        remaining = self._remaining_run_s()
-        will_run_backtrack = bool(bt_packet_ids) and (remaining is None or remaining > 600)
-        skip_redundant_middle = bool(
-            consolidate_2a5
-            and need_pre_repair
-            and actionable
-            and will_run_backtrack
-            and all(item.get("review_id") in bt_packet_ids for item in actionable)
-        )
-        if skip_redundant_middle:
-            self._repair_progress_log.append({
-                "loop": "stage2a5_finding_repair",
-                "iter": 0,
-                "action": "consolidated_to_pivotal_backtrack",
-                "reason": "pre_policy_repair_already_ran_all_actionable_in_backtrack_packet",
-                "findings": sorted(item["review_id"] for item in actionable),
-            })
-        if actionable and not skip_redundant_middle and (remaining is None or remaining > 480):
-            self._save_snapshot(self.state_dir / "pre_policy_retry_base")
-            retry_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(actionable, indent=2))
-            pre_fr_model, pre_fr_cal = self._snapshot_cal_inputs()
-            fr_budget = self._builder_cap(24.0, budget_scale, min_headroom=5.0)
-            fr_res = self._call_builder(
-                "stage2a5_finding_repair",
-                self._checkpoint_prompt(context, cal_rep, retry_prompt) if fresh_session else retry_prompt,
-                resume=not fresh_session,
-                budget=fr_budget,
-                timeout_s=self._cal_stage_timeout(max_share_of_run=0.15, downstream_reserve_share=0.30),
-                session_id=calibration.session,
-            )
-            self._resume_if_background_interrupted(
-                "stage2a5_finding_repair", fr_res, pre_fr_model, pre_fr_cal,
-                session_id=calibration.session, budget=fr_budget,
-            )
-            fresh_session = False
-            retry_cal = self._run_verify(stage="cal")
-            retry_review, retry_rep = self._recheck_findings(
-                "stage2a5_finding_recheck_retry", "pre-policy calibration", calibration.claims,
-                pre_review["findings"], retry_cal, stage="cal", post_repair_round=True,
-            )
-            previous_res = {item["review_id"] for item in pre_review["findings"] if item["status"] == "resolved"}
-            current_res = {item["review_id"] for item in retry_review["findings"] if item["status"] == "resolved"}
-            previous_settled = {
-                item["review_id"] for item in pre_review["findings"] if item["status"] in ("resolved", "evidence_limited")
-            }
-            current_settled = {
-                item["review_id"] for item in retry_review["findings"] if item["status"] in ("resolved", "evidence_limited")
-            }
-            targeted = {item["review_id"] for item in actionable}
-            # Allow acceptance when generic calibration is ok (or strictly fewer hard failures), previously resolved
-            # items stay resolved, and at least one targeted open finding settled (resolved OR proved evidence_limited).
-            prev_hards = len(cal_rep.get("hard_failures") or [])
-            retry_hards = len(retry_rep.get("hard_failures") or [])
-            accepted = bool(
-                (retry_rep.get("ok") or retry_hards < prev_hards)
-                and previous_res <= current_res
-                and bool((targeted & current_settled) - previous_settled)
-            )
-            self._repair_progress_log.append({
-                "loop": "stage2a5_finding_repair", "iter": 1,
-                "action": "keep" if accepted else "rollback_stop",
-                "reason": "finding_resolved" if accepted else "no_verified_target_closure",
-                "findings": sorted(targeted),
-            })
-            self._record_decision(
-                "stage2a5_finding_repair", "keep" if accepted else "rollback_stop",
-                reason="finding_resolved" if accepted else "no_verified_target_closure",
-                inputs={"targeted": sorted(targeted), "prev_hards": prev_hards, "prev_settled": sorted(previous_settled)},
-                candidate={"retry_ok": bool(retry_rep.get("ok")), "retry_hards": retry_hards, "curr_settled": sorted(current_settled)},
-            )
-            if accepted:
-                pre_review, cal_rep = retry_review, retry_rep
-            else:
-                self._restore_snapshot(self.state_dir / "pre_policy_retry_base", exact=True)
-                cal_rep = self._run_verify(stage="cal")
-                # Force fresh builder context on next stage so the builder does not assume rolled-back edits remain on disk.
-                fresh_session = True
+            pre_findings = claim_review.high_findings("calibration_verifier", {"verdict": "REVISE", "summary": "Calibration verification failed and needs a finding-specific diagnosis."})
 
-        # Dedicated pre-holdout structural / observation-operator / anchoring backtrack when pivotal fixable issues stay open.
-        open_pivotal_items = [
-            item for item in (pre_review.get("findings") or [])
-            if item.get("status") == "open"
-            and claim_review.is_pivotal_impact(item.get("decision_impact"))
-            and item.get("root_cause") == "fixable_formulation_or_data"
+        base_det_ok, _, base_cavs = self._deterministic_cal_ok(cal_rep, calibration.claims)
+        base_fork = self._extract_fork_invariance(cal_rep, calibration.claims)
+        baseline_review = claim_review.assess_claims(
+            calibration.claims, pre_findings, {"verdict": "SKIPPED"}, source="stage2a5_baseline",
+            verification=cal_rep, claim_meta=claim_meta, fork_invariance=base_fork or None,
+            deterministic_calibration_ok=base_det_ok, soft_caveats=base_cavs,
+        )
+        need_pre_repair = bool(pre_policy_high and (str(cal_vis_obj.get("verdict") or "").upper() == "REVISE" or str(cal_mech_obj.get("verdict") or "").upper() == "REVISE"))
+
+        # Unified Stage 2a.5 pre-policy repair (duplicate stage2a5_finding_repair removed; >=35% reserve enforced!)
+        if need_pre_repair and self._has_stage2a5_budget():
+            pre_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps({
+                "visual_summary": cal_vis_obj.get("summary"), "mechanistic_summary": cal_mech_obj.get("summary"), "critical_issues": pre_policy_high[:4],
+            }, indent=2))
+            pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
+                context, calibration, "stage2a5_pre_policy_repair", "stage2a5_finding_recheck", pre_prompt,
+                use_fresh_frame=fresh_session, is_pivotal_pass=False, base_rev=baseline_review,
+                base_findings=pre_findings, cal_before=cal_rep, claim_meta=claim_meta, budget_base=22.0,
+            )
+        else:
+            pre_review, cal_rep = self._recheck_findings("stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal")
+
+        open_pivotal = [
+            it for it in (pre_review.get("findings") or [])
+            if it.get("status") == "open" and claim_review.is_pivotal_impact(it.get("decision_impact")) and it.get("root_cause") == "fixable_formulation_or_data"
         ]
-        remaining_bt = self._remaining_run_s()
-        if open_pivotal_items and (remaining_bt is None or remaining_bt > 600):
-            self._save_snapshot(self.state_dir / "pre_policy_backtrack_base")
+        if open_pivotal and self._has_stage2a5_budget():
             bt_packet = {
-                "open_pivotal_findings": open_pivotal_items[:3],
+                "open_pivotal_findings": open_pivotal[:3],
                 "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
                 "calibration_hard_failures": cal_rep.get("hard_failures") or [],
             }
-            bt_prompt = STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2))
-            pre_bt_model, pre_bt_cal = self._snapshot_cal_inputs()
-            bt_session = f"{calibration.session}_bt"
-            bt_budget = self._builder_cap(26.0, budget_scale, min_headroom=5.0)
-            bt_res = self._call_builder(
-                "stage2a5_pivotal_backtrack",
-                self._checkpoint_prompt(context, cal_rep, bt_prompt),
-                resume=False,
-                budget=bt_budget,
-                timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.28),
-                session_id=bt_session,
+            pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
+                context, calibration, "stage2a5_pivotal_backtrack", "stage2a5_pivotal_backtrack_recheck",
+                STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2)),
+                use_fresh_frame=True, is_pivotal_pass=True, base_rev=pre_review,
+                base_findings=pre_review["findings"], cal_before=cal_rep, claim_meta=claim_meta, budget_base=26.0,
             )
-            self._resume_if_background_interrupted(
-                "stage2a5_pivotal_backtrack", bt_res, pre_bt_model, pre_bt_cal,
-                session_id=bt_session, budget=bt_budget,
-            )
-            bt_cal = self._run_verify(stage="cal")
-            bt_review, bt_rep = self._recheck_findings(
-                "stage2a5_pivotal_backtrack_recheck", "pre-policy calibration", calibration.claims,
-                pre_review["findings"], bt_cal, stage="cal", post_repair_round=True,
-            )
-            prev_open_piv = set(pre_review.get("open_pivotal_fixable") or [])
-            new_open_piv = set(bt_review.get("open_pivotal_fixable") or [])
-            prev_blocked_claims = set(pre_review.get("pivotal_blocked_claims") or [])
-            new_blocked_claims = set(bt_review.get("pivotal_blocked_claims") or [])
-            prev_res_ids = {item["review_id"] for item in pre_review["findings"] if item["status"] == "resolved"}
-            new_res_ids = {item["review_id"] for item in bt_review["findings"] if item["status"] == "resolved"}
-            prev_hards_bt = len(cal_rep.get("hard_failures") or [])
-            new_hards_bt = len(bt_rep.get("hard_failures") or [])
-            prior_closed = prev_open_piv - new_open_piv
-            newly_added_ids = new_open_piv - prev_open_piv
-            new_dir_added = {
-                item.get("review_id")
-                for item in (bt_review.get("findings") or [])
-                if item.get("review_id") in newly_added_ids
-                and str(item.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
-            }
-            prior_dir_closed = {
-                item.get("review_id")
-                for item in (pre_review.get("findings") or [])
-                if item.get("review_id") in prior_closed
-                and str(item.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
-            }
-            # Accept backtrack when technical hard failures did not regress, resolved items stayed resolved, AND:
-            #  (a) open pivotal set strictly shrank, OR
-            #  (b) open pivotal set did not grow and blocked claims strictly shrank, OR
-            #  (c) targeted prior pivotal item(s) closed and EITHER total open pivotal count dropped,
-            #      blocked claims dropped, OR a prior pivotal_direction blocker closed without introducing a new pivotal_direction blocker!
-            bt_progress = bool(
-                new_open_piv < prev_open_piv
-                or (new_open_piv <= prev_open_piv and new_blocked_claims < prev_blocked_claims)
-                or (
-                    prior_closed
-                    and len(new_open_piv) <= len(prev_open_piv)
-                    and (
-                        len(new_open_piv) < len(prev_open_piv)
-                        or len(new_blocked_claims) < len(prev_blocked_claims)
-                        or (bool(prior_dir_closed) and not new_dir_added)
-                    )
-                )
-            )
-            bt_accepted = bool(
-                (bt_rep.get("ok") or new_hards_bt <= prev_hards_bt)
-                and prev_res_ids <= new_res_ids
-                and bt_progress
-            )
-            self._repair_progress_log.append({
-                "loop": "stage2a5_pivotal_backtrack", "iter": 1,
-                "action": "keep" if bt_accepted else "rollback_stop",
-                "reason": "pivotal_issue_resolved_or_bounded" if bt_accepted else "pivotal_issue_remained_open",
-                "before_open_pivotal": sorted(prev_open_piv),
-                "after_open_pivotal": sorted(new_open_piv),
-            })
-            self._record_decision(
-                "stage2a5_pivotal_backtrack", "keep" if bt_accepted else "rollback_stop",
-                reason="pivotal_issue_resolved_or_bounded" if bt_accepted else "pivotal_issue_remained_open",
-                inputs={"before_open_pivotal": sorted(prev_open_piv), "before_blocked_claims": sorted(prev_blocked_claims), "prev_hards": prev_hards_bt},
-                candidate={
-                    "after_open_pivotal": sorted(new_open_piv),
-                    "after_blocked_claims": sorted(new_blocked_claims),
-                    "evidence_limited_ids": list(bt_review.get("evidence_limited_ids") or []),
-                    "new_hards": new_hards_bt,
-                    "bt_score": self._score_workspace_state(bt_rep),
-                },
-            )
-            if bt_accepted:
-                pre_review, cal_rep = bt_review, bt_rep
-                fresh_session = True
-            else:
-                self._restore_snapshot(self.state_dir / "pre_policy_backtrack_base", exact=True)
-                cal_rep = self._run_verify(stage="cal")
-                fresh_session = True
 
         (self.log_dir / "pre_policy_claim_review.json").write_text(json.dumps(pre_review, indent=2), encoding="utf-8")
-        calibration.verification = cal_rep
-        calibration.review = pre_review
-        calibration.visual_verdict = cal_vis_obj.get("verdict")
-        calibration.mechanistic_verdict = cal_mech_obj.get("verdict")
+        calibration.verification, calibration.review = cal_rep, pre_review
+        calibration.visual_verdict, calibration.mechanistic_verdict = cal_vis_obj.get("verdict"), cal_mech_obj.get("verdict")
         calibration.n_high = len(pre_policy_high)
         calibration.review_cost_usd = round(compute_exact_total_cost(self.stages, self.cfg.builder)[2] - review_start_cost, 4)
-        claim_meta = self._active_claim_metadata()
-        policy_admitted, gate_reason_preview = self._policy_gate_decision(
-            cal_rep, pre_review, calibration.claims, claim_meta=claim_meta,
-        )
+
+        policy_admitted, gate_reason = self._policy_gate_decision(cal_rep, pre_review, calibration.claims, claim_meta=claim_meta)
         self._record_decision(
-            "policy_gate", "admit" if policy_admitted else "block", reason=gate_reason_preview,
+            "policy_gate", "admit" if policy_admitted else "block", reason=gate_reason,
             inputs={
-                "cal_ok": bool(cal_rep.get("ok")),
-                "hard_codes": list(cal_rep.get("hard_codes") or []),
-                "open_pivotal_fixable": list(pre_review.get("open_pivotal_fixable") or []),
-                "evidence_limited_ids": list(pre_review.get("evidence_limited_ids") or []),
-                "pivotal_blocked_claims": list(pre_review.get("pivotal_blocked_claims") or []),
+                "cal_ok": bool(cal_rep.get("ok")), "hard_codes": list(cal_rep.get("hard_codes") or []),
+                "study_admission": pre_review.get("study_admission"), "claim_tiers": dict(pre_review.get("claim_tiers") or {}),
+                "tier_counts": dict(pre_review.get("tier_counts") or {}), "open_pivotal_fixable": list(pre_review.get("open_pivotal_fixable") or []),
+                "evidence_limited_ids": list(pre_review.get("evidence_limited_ids") or []), "pivotal_blocked_claims": list(pre_review.get("pivotal_blocked_claims") or []),
             },
         )
         if policy_admitted:
@@ -1845,234 +1264,271 @@ class V3Orchestrator:
         return self._run_policy(context, calibration, fresh_session=fresh_session)
 
     @staticmethod
+    def _extract_hard_codes(cal_rep: dict[str, Any]) -> tuple[list[str], list[str]]:
+        hard_msgs = [str(m).strip() for m in (cal_rep.get("hard_failures") or []) if str(m).strip()]
+        raw_codes = [str(c).strip() for c in (cal_rep.get("hard_codes") or []) if str(c).strip()]
+        if hard_msgs:
+            classified = [verifier.classify_hard_failure_code(m) for m in hard_msgs]
+            hard_codes = [
+                raw_codes[i] if (len(raw_codes) == len(hard_msgs) and raw_codes[i] and raw_codes[i] != "OTHER_HARD_FAILURE") else classified[i]
+                for i in range(len(hard_msgs))
+            ]
+        else:
+            hard_codes = raw_codes
+        return hard_msgs, hard_codes
+
+    @staticmethod
+    def _conv_ess_soft_eligible(cal_rep: dict[str, Any]) -> bool:
+        """True iff CONV_ESS hard failure(s) meet floors (>=20 synth/fold, >=50 prod) with primary_wape <= 0.25 and no catastrophic defects."""
+        hard_msgs, hard_codes = V3Orchestrator._extract_hard_codes(cal_rep)
+        if "CONV_ESS" not in hard_codes:
+            return False
+        cal_m = cal_rep.get("metrics") if isinstance(cal_rep.get("metrics"), dict) else {}
+        primary_wape = next((v for k in ("primary_wape", "rolling_origin_wape", "free_run_wape", "train_wape") if (v := _to_float_safe(cal_m.get(k))) is not None), None)
+        post_ess = _to_float_safe(cal_m.get("posterior_ess"))
+        post_ess_path = str(cal_m.get("posterior_ess_min_path") or "").lower()
+        synth_ess = _to_float_safe(cal_m.get("synthetic_recovery_min_ess"))
+        fold_ess = _to_float_safe(cal_m.get("min_rolling_fold_ess"))
+        est_fold_ess = _to_float_safe((cal_m.get("ensemble_stacking_audit") if isinstance(cal_m.get("ensemble_stacking_audit"), dict) else {}).get("min_fold_ess"))
+        post_rhat = _to_float_safe(cal_m.get("posterior_rhat"))
+
+        if primary_wape is None or not math.isfinite(primary_wape) or primary_wape > 0.25:
+            return False
+        if (post_rhat is not None and (not math.isfinite(post_rhat) or post_rhat > 1.20)) or any(_CRASHED_NAN_RE.search(m) for m in hard_msgs) or any(c in _CATASTROPHIC_CAL_CODES for c in hard_codes):
+            return False
+        if post_ess is not None and (post_ess < (20.0 if _SYNTH_FOLD_ESS_RE.search(post_ess_path) else 50.0)):
+            return False
+        if any(v is not None and v < 20.0 for v in (synth_ess, fold_ess, est_fold_ess)):
+            return False
+        for idx, code in enumerate(hard_codes):
+            if code != "CONV_ESS":
+                continue
+            msg = hard_msgs[idx] if idx < len(hard_msgs) else ""
+            m_val = _ESS_NUM_RE.search(msg)
+            ess_v = float(m_val.group(1)) if m_val else None
+            if _SYNTH_FOLD_ESS_RE.search(f"{msg} {post_ess_path}"):
+                eff = ess_v if ess_v is not None else next((v for v in (synth_ess, fold_ess, est_fold_ess, post_ess) if v is not None), None)
+                if eff is None or eff < 20.0:
+                    return False
+            else:
+                eff = ess_v if ess_v is not None else post_ess
+                if eff is None or eff < 50.0:
+                    return False
+        return True
+
+    @staticmethod
+    def _has_soft_ess_warning_metrics(cal_rep: dict[str, Any]) -> bool:
+        cal_m = cal_rep.get("metrics") if isinstance(cal_rep.get("metrics"), dict) else {}
+        post_ess = _to_float_safe(cal_m.get("posterior_ess"))
+        post_ess_path = str(cal_m.get("posterior_ess_min_path") or "").lower()
+        synth_ess = _to_float_safe(cal_m.get("synthetic_recovery_min_ess"))
+        fold_ess = _to_float_safe(cal_m.get("min_rolling_fold_ess"))
+        est_fold_ess = _to_float_safe((cal_m.get("ensemble_stacking_audit") if isinstance(cal_m.get("ensemble_stacking_audit"), dict) else {}).get("min_fold_ess"))
+        deep_st = str(cal_m.get("deep_ess_status") or "").strip().lower()
+        prod_floor = 20.0 if _SYNTH_FOLD_ESS_RE.search(post_ess_path) else 50.0
+        return bool(
+            (post_ess is not None and prod_floor <= post_ess < 200.0)
+            or any(v is not None and 20.0 <= v < 200.0 for v in (synth_ess, fold_ess, est_fold_ess))
+            or deep_st == "below_hard_floor"
+        )
+
+    @staticmethod
+    def _deterministic_cal_ok(cal_rep: dict[str, Any], primary_claims: dict[str, str]) -> tuple[bool, list[str], list[str]]:
+        """Return `(det_cal_ok, hard_codes, soft_caveats)` aligned with calibration.py (>=20 synth/fold, >=50 prod)."""
+        hard_msgs, hard_codes = V3Orchestrator._extract_hard_codes(cal_rep)
+        if cal_rep.get("ok"):
+            return True, hard_codes, (["conv_ess_soft_caveat"] if V3Orchestrator._has_soft_ess_warning_metrics(cal_rep) else [])
+
+        cal_m = cal_rep.get("metrics") if isinstance(cal_rep.get("metrics"), dict) else {}
+        primary_wape = next((v for k in ("primary_wape", "rolling_origin_wape", "free_run_wape", "train_wape") if (v := _to_float_safe(cal_m.get(k))) is not None), None)
+        post_rhat = _to_float_safe(cal_m.get("posterior_rhat"))
+        catastrophic_wape = bool(primary_wape is not None and (not math.isfinite(primary_wape) or primary_wape > 0.50))
+        catastrophic_rhat = bool(post_rhat is not None and (not math.isfinite(post_rhat) or post_rhat > 1.20))
+        crashed_nan = any(_CRASHED_NAN_RE.search(m) for m in hard_msgs)
+
+        non_scoped = [c for c in hard_codes if c not in _SCOPED_TOLERABLE_CODES]
+        conv_ess_soft = bool(non_scoped and all(c == "CONV_ESS" for c in non_scoped) and V3Orchestrator._conv_ess_soft_eligible(cal_rep))
+        tolerable = set(_SCOPED_TOLERABLE_CODES) | ({"CONV_ESS"} if conv_ess_soft else set())
+        blocking_codes = [c for c in hard_codes if c not in tolerable]
+        det_cal_ok = bool(
+            hard_codes and not blocking_codes and not (catastrophic_wape or catastrophic_rhat or crashed_nan)
+            and (bool(primary_claims) or "PIVOTAL_TARGET_MISS" not in hard_codes)
+        )
+        has_ess_cav = conv_ess_soft or (det_cal_ok and V3Orchestrator._has_soft_ess_warning_metrics(cal_rep))
+        soft_caveats = (["conv_ess_soft_caveat"] if has_ess_cav else []) + (["stage2a_status_not_ready"] if "STAGE2A_STATUS_NOT_READY" in hard_codes else [])
+        return det_cal_ok, hard_codes, soft_caveats
+
+    @staticmethod
     def _policy_gate_decision(
-        cal_rep: dict[str, Any],
-        pre_review: dict[str, Any],
-        primary_claims: dict[str, str],
-        *,
-        claim_meta: dict[str, dict[str, Any]] | None = None,
+        cal_rep: dict[str, Any], pre_review: dict[str, Any], primary_claims: dict[str, str],
+        *, claim_meta: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[bool, str]:
-        """Three-way pre-policy gate: block on broken calibration or all-(policy-)claims pivotal failure; scope partial claims."""
-        hard_msgs = list(cal_rep.get("hard_failures") or [])
-        hard_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in hard_msgs])
-        # Allow admission when ONLY scoped PIVOTAL_TARGET_MISS and/or self-reported STAGE2A_STATUS_NOT_READY
-        # remain, with zero global technical/convergence/fit failures (fail closed if ok=False with empty codes!).
-        scoped_tolerable = {"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"}
-        non_pivotal_hards = [c for c in hard_codes if c not in scoped_tolerable]
-        if not cal_rep.get("ok") and (
-            not hard_codes
-            or non_pivotal_hards
-            or (not primary_claims and "PIVOTAL_TARGET_MISS" in hard_codes)
-        ):
+        """Three-tier pre-policy gate: admit high_confidence/directional_conditional claims, downgrade soft CONV_ESS."""
+        det_cal_ok, _, soft_caveats = V3Orchestrator._deterministic_cal_ok(cal_rep, primary_claims)
+        if not det_cal_ok:
             return False, "generic_calibration_failed"
-        has_stage2a_not_ready = "STAGE2A_STATUS_NOT_READY" in hard_codes
+        has_conv_ess_cav = "conv_ess_soft_caveat" in soft_caveats
+        has_s2a_cav = "stage2a_status_not_ready" in soft_caveats
         if primary_claims:
             if pre_review.get("all_claims_pivotal_blocked"):
                 return False, "all_claims_pivotal_blocked"
             if pre_review.get("all_policy_claims_pivotal_blocked"):
                 return False, "all_policy_claims_pivotal_blocked"
-            # Also block if failed identifiable pivotal targets cover all policy/model claims even without specialist recheck.
             piv_results = (cal_rep.get("metrics") or {}).get("pivotal_target_results") or []
-            failed_claims: set[str] = set()
-            for r in piv_results:
-                if isinstance(r, dict) and r.get("identifiable_from_data", True) and not r.get("passed", True):
-                    failed_claims.update(c for c in (r.get("claims") or []) if c in primary_claims)
-            policy_claims = {
-                c for c in primary_claims
-                if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"
+            failed_claims = {
+                c for r in piv_results if isinstance(r, dict) and r.get("identifiable_from_data", True) and not r.get("passed", True)
+                for c in (r.get("claims") or []) if c in primary_claims
             }
-            target_scope = policy_claims or set(primary_claims)
-            if failed_claims and failed_claims >= target_scope:
+            policy_claims = {c for c in primary_claims if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"}
+            if failed_claims and failed_claims >= (policy_claims or set(primary_claims)):
                 return False, "all_claims_pivotal_target_missed"
             if pre_review.get("pivotal_blocked_claims") or failed_claims:
                 return True, "scoped_partial_claims"
             if pre_review.get("magnitude_caveated_claims"):
                 return True, "admitted_magnitude_caveated"
-            if has_stage2a_not_ready:
+            if has_conv_ess_cav:
+                return True, "admitted_conv_ess_caveat"
+            if has_s2a_cav:
                 return True, "admitted_stage2a_caveat"
+            if pre_review.get("study_admission") == "admit_scoped" or int((pre_review.get("tier_counts") or {}).get("directional_conditional", 0)) > 0:
+                return True, "admit_scoped"
             return True, "admitted"
-        # Legacy workspaces without declared primary_claims: block only if an explicit pivotal fixable defect remained open.
         if pre_review.get("open_pivotal_fixable"):
             return False, "pivotal_issue_unresolved"
-        if has_stage2a_not_ready:
-            return True, "admitted_stage2a_caveat"
-        return True, "admitted"
+        if has_conv_ess_cav:
+            return True, "admitted_conv_ess_caveat"
+        return (True, "admitted_stage2a_caveat") if has_s2a_cav else (True, "admitted")
 
     def _write_host_policy_gate_artifact(
-        self, *, policy_admitted: bool, gate_reason: str, cal_rep: dict[str, Any],
+        self, *, policy_admitted: bool, gate_reason: str, cal_rep: dict[str, Any], review: dict[str, Any] | None = None,
     ) -> None:
-        """Write authoritative host policy-gate decision to host-owned `output/policy_gate.json` without mutating `calibration.json`."""
+        """Write host-authoritative `output/policy_gate.json` WITHOUT mutating `output/calibration.json`."""
         out_dir = self.app_dir / "output"
         if out_dir.is_symlink():
             return
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             cal_m = cal_rep.get("metrics") if isinstance(cal_rep.get("metrics"), dict) else {}
-            payload = {
-                "policy_admitted": bool(policy_admitted),
-                "policy_gate_reason": str(gate_reason),
-                "cal_verify_ok": bool(cal_rep.get("ok")),
-                "posterior_rhat": cal_m.get("posterior_rhat"),
-                "posterior_rhat_borderline": bool(cal_m.get("posterior_rhat_borderline")),
-                "hard_codes": list(cal_rep.get("hard_codes") or []),
+            _, _, soft_cavs = self._deterministic_cal_ok(cal_rep, (review or {}).get("claims") or {})
+            payload: dict[str, Any] = {
+                "policy_admitted": bool(policy_admitted), "ready_for_policy_runs": bool(policy_admitted),
+                "policy_gate_reason": str(gate_reason), "cal_verify_ok": bool(cal_rep.get("ok")),
+                "posterior_rhat": cal_m.get("posterior_rhat"), "posterior_rhat_borderline": bool(cal_m.get("posterior_rhat_borderline")),
+                "hard_codes": list(cal_rep.get("hard_codes") or []), "soft_caveats": soft_cavs,
+                "conv_ess_soft_caveat": "conv_ess_soft_caveat" in soft_cavs,
+                "study_admission": "block" if not policy_admitted else ((review or {}).get("study_admission") or ("admit_scoped" if gate_reason != "admitted" else "admit")),
             }
-            dst = out_dir / "policy_gate.json"
-            tmp = out_dir / ".policy_gate.json.tmp"
+            if isinstance(review, dict):
+                if isinstance(review.get("claim_tiers"), dict):
+                    payload["claim_tiers"] = dict(review["claim_tiers"])
+                if isinstance(review.get("tier_counts"), dict):
+                    payload["tier_counts"] = dict(review["tier_counts"])
+            dst, tmp = out_dir / "policy_gate.json", out_dir / ".policy_gate.json.tmp"
             tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, dst)
         except OSError:
             pass
 
-    def _run_policy(
-        self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool,
+    def _run_verify_fix_and_commit(
+        self, tag: str, vrep: dict[str, Any], s2_session: str, budget_base: float, budget_scale: float,
+        min_headroom: float, *, timed_out_handoff: bool = False,
     ) -> dict[str, Any]:
+        if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
+            fix_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
+            if timed_out_handoff:
+                fix_prompt = "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your prior repair TIMED OUT mid-flight after editing files on disk. Inspect existing edits first and run `model/reproduce.py` cleanly.\n\n" + fix_prompt
+            self._call_builder(tag, fix_prompt, resume=True, budget=self._builder_cap(budget_base, budget_scale, min_headroom=min_headroom), session_id=s2_session)
+            vrep = self._run_verify(stage="full")
+        if vrep.get("ok") or self._can_publish_with_caveats(vrep):
+            self._save_snapshot()
+        elif self._restore_snapshot():
+            vrep = self._run_verify(stage="full")
+        return vrep
+
+    def _run_policy(self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool) -> dict[str, Any]:
         claim_meta = self._active_claim_metadata()
-        policy_admitted, gate_reason = self._policy_gate_decision(
-            calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta,
-        )
-        self._write_host_policy_gate_artifact(
-            policy_admitted=policy_admitted, gate_reason=gate_reason, cal_rep=calibration.verification,
-        )
+        policy_admitted, gate_reason = self._policy_gate_decision(calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta)
+        self._write_host_policy_gate_artifact(policy_admitted=policy_admitted, gate_reason=gate_reason, cal_rep=calibration.verification, review=calibration.review)
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
             seal_led_blk = self._seal_mgr.load_ledger()
             if self.cfg.enable_holdout_seal and seal_led_blk.get("configured"):
                 try:
                     self._seal_mgr.export_audit_json()
-                    (self.log_dir / "holdout_seal_ledger.json").write_text(
-                        json.dumps(seal_led_blk, indent=2), encoding="utf-8"
-                    )
+                    (self.log_dir / "holdout_seal_ledger.json").write_text(json.dumps(seal_led_blk, indent=2), encoding="utf-8")
                 except OSError:
                     pass
-            # Persist pre-policy claim review so downstream readers/auditors see the exact blocking findings.
-            pre_rev_json = json.dumps(calibration.review, indent=2)
-            try:
-                (self.log_dir / "claim_review.json").write_text(pre_rev_json, encoding="utf-8")
-                cr_out = self.app_dir / "output" / "claim_review.json"
-                cr_out.parent.mkdir(parents=True, exist_ok=True)
-                if not cr_out.parent.is_symlink():
-                    if cr_out.is_symlink():
-                        cr_out.unlink()
-                    cr_out.write_text(pre_rev_json, encoding="utf-8")
-            except OSError:
-                pass
-            diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(
-                context, calibration, gate_reason
-            )
+            self._write_claim_review_files(calibration.review)
+            diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(context, calibration, gate_reason)
             handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
             meta = self._flush_partial_meta(
-                status="blocked_calibration",
-                policy_gate_reason=gate_reason,
-                cal_verify_ok=bool(calibration.verification.get("ok")),
-                cal_stop_reason=calibration.stop_reason,
-                cal_visual_verdict=calibration.visual_verdict,
-                cal_mech_verdict=calibration.mechanistic_verdict,
-                cal_pre_policy_n_high=calibration.n_high,
-                verify_ok=False,
-                verify_hard_failures=calibration.verification.get("hard_failures") or [],
-                verify_metrics=calibration.verification.get("metrics") or {},
-                pre_policy_claim_review=calibration.review,
-                pre_policy_review_cost_usd=calibration.review_cost_usd,
-                stage5_pub_brief_ok=False,
-                stage5_pub_brief_bytes=diag_bytes,
-                stage5_blocked_diagnostic_ok=diag_ok,
-                stage5_blocked_diagnostic_mutated_files=diag_mut,
-                blocked_diagnostic_audit=diag_audit,
-                modeling_handoff=handoff.HANDOFF,
+                status="blocked_calibration", policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
+                cal_stop_reason=calibration.stop_reason, cal_visual_verdict=calibration.visual_verdict,
+                cal_mech_verdict=calibration.mechanistic_verdict, cal_pre_policy_n_high=calibration.n_high,
+                verify_ok=False, verify_hard_failures=calibration.verification.get("hard_failures") or [],
+                verify_metrics=calibration.verification.get("metrics") or {}, pre_policy_claim_review=calibration.review,
+                pre_policy_review_cost_usd=calibration.review_cost_usd, stage5_pub_brief_ok=False,
+                stage5_pub_brief_bytes=diag_bytes, stage5_blocked_diagnostic_ok=diag_ok,
+                stage5_blocked_diagnostic_mutated_files=diag_mut, blocked_diagnostic_audit=diag_audit, modeling_handoff=handoff.HANDOFF,
             )
             self._final_meta_written = True
             return meta
-        instruction = context.instruction
-        is_deep = context.is_deep
-        budget_scale = context.budget_scale
-        s2_session = calibration.session
-        primary_claims = calibration.claims
-        pre_review = calibration.review
+
+        instruction, is_deep, budget_scale = context.instruction, context.is_deep, context.budget_scale
+        s2_session, primary_claims, pre_review = calibration.session, calibration.claims, calibration.review
         pre_notice = claim_review.publication_notice(pre_review)
         claim_scope_prompt = claim_review.scope_prompt(primary_claims, claim_meta=claim_meta)
 
-        # v3.5.2 Atomic Pre-Holdout Unlock at Stage 2a -> Stage 2b boundary (freezes model/ hashes & restores raw vault)
-        unlock_header = ""
-        holdout_notice = ""
+        unlock_header, holdout_notice = "", ""
         if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
-            ul_led = self._seal_mgr.unlock_for_holdout()
+            ul = self._seal_mgr.unlock_for_holdout()
             self._seal_active = False
-            holdout_notice = self._seal_mgr.validation_notice(ul_led)
+            holdout_notice = self._seal_mgr.validation_notice(ul)
             unlock_header = (
                 f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` and posterior state files in `output/` "
-                f"are SHA-256 frozen with write bits cleared against accidental in-place edits (`{str(ul_led.get('pre_holdout_freeze_digest') or '')[:16]}`, "
-                f"{len(ul_led.get('pre_holdout_freeze_files') or {})} frozen calibration file(s)), raw `data_collected/` "
-                f"restored, `output/holdout_seal_audit.json` initialized (`holdout_looks={ul_led.get('holdout_looks', 1)}`, "
-                f"`seal_status={ul_led.get('seal_status')}`). Score the frozen Stage-2a posterior/engine ONCE on the "
-                f"unlocked holdout WITHOUT editing frozen calibration modules (`calibrate.py`, `engine.py`, `hyp_*.py`, "
-                f"`likelihood.py`) or overwriting pre-holdout posterior files (`output/posterior*`). "
-                f"NEVER run `model/reproduce.py` with `DMB_OUT_DIR=output/` in-place after unlock (always test it against a "
-                f"temp directory like `DMB_OUT_DIR=/tmp/repro_check`) and only APPEND `holdout` keys/rows to "
-                f"`output/calibration.json` / `output/calibration_fit.csv`! Place all Stage-2b code under downstream driver "
-                f"names (`model/score_holdout.py`, `model/policy.py`, `model/figures.py`, `model/reproduce.py`, "
-                f"`model/sensitivity.py`, `model/cea.py`, `model/stage2b_*.py`, `model/bibliography.py`) so `holdout_looks` stays strictly `1`!]\n\n"
+                f"are SHA-256 frozen with write bits cleared (`{str(ul.get('pre_holdout_freeze_digest') or '')[:16]}`, "
+                f"{len(ul.get('pre_holdout_freeze_files') or {})} frozen file(s)), raw `data_collected/` restored, "
+                f"`output/holdout_seal_audit.json` initialized (`holdout_looks={ul.get('holdout_looks', 1)}`, `seal_status={ul.get('seal_status')}`). "
+                "Score the frozen Stage-2a posterior ONCE without editing frozen calibration modules or overwriting pre-holdout "
+                "calibration/posterior fields; test `model/reproduce.py` only with `DMB_OUT_DIR=/tmp/repro_check`, append only "
+                "`holdout` keys/rows to `calibration.json`/`calibration_fit.csv`, and place Stage-2b code under downstream driver names "
+                "(`score_holdout.py`, `policy.py`, `figures.py`, `reproduce.py`, `sensitivity.py`, `cea.py`, `stage2b_*.py`, `bibliography.py`).]\n\n"
             )
 
-        # Stage 2b: Policy Counterfactuals, Paired PSA, Clean-Room reproduce.py & Working Report
         s2b_prompt = unlock_header + STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + context.cloud_addendum
-        cal_metrics_s2b = calibration.verification.get("metrics") if isinstance(calibration.verification.get("metrics"), dict) else {}
-        cal_caveat_lines: list[str] = []
-        if cal_metrics_s2b.get("posterior_rhat_borderline"):
-            cal_caveat_lines.append(
-                f"- **Borderline MCMC mixing (`R-hat={cal_metrics_s2b.get('posterior_rhat')}` > 1.05, <= 1.20):** "
-                "Explicitly disclose this moderate convergence caveat in the Credibility Scope and sensitivity discussion."
-            )
+        cal_m = calibration.verification.get("metrics") if isinstance(calibration.verification.get("metrics"), dict) else {}
+        cav_lines: list[str] = []
+        if cal_m.get("posterior_rhat_borderline"):
+            cav_lines.append(f"- **Borderline MCMC mixing (`R-hat={cal_m.get('posterior_rhat')}` > 1.05, <= 1.20):** Explicitly disclose this convergence caveat in Credibility Scope.")
+        if gate_reason == "admitted_conv_ess_caveat":
+            cav_lines.append("- **Soft ESS diagnostic caveat (`policy_gate_reason=admitted_conv_ess_caveat`):** Primary calibration WAPE cleared `<= 0.25`, so fold/synthetic-recovery `CONV_ESS` was downgraded to a soft caveat; disclose exact ESS bounds transparently in `output/report.md`.")
         if gate_reason == "admitted_stage2a_caveat":
-            cal_caveat_lines.append(
-                "- **Stage-2a builder readiness caveat (`policy_gate_reason=admitted_stage2a_caveat`):** "
-                "The host gate admitted policy runs with zero global technical/convergence/pivotal failures despite an "
-                "advisory `stage2a_status` flag; explicitly document the exact marginal diagnostic gap in `output/report.md`."
-            )
-        if cal_caveat_lines:
-            s2b_prompt += "\n\n## Mandatory Pre-Policy Diagnostic Caveats to Disclose\n" + "\n".join(cal_caveat_lines) + "\n"
+            cav_lines.append("- **Stage-2a readiness caveat (`policy_gate_reason=admitted_stage2a_caveat`):** Host gate admitted policy runs with zero global technical/pivotal failures; document the marginal diagnostic gap in `output/report.md`.")
+        if cav_lines:
+            s2b_prompt += "\n\n## Mandatory Pre-Policy Diagnostic Caveats to Disclose\n" + "\n".join(cav_lines) + "\n"
         if holdout_notice:
             s2b_prompt += "\n\n" + holdout_notice
         if pre_notice:
-            ev_limited_ids = [str(x) for x in (pre_review.get("evidence_limited_ids") or []) if x]
-            ev_id_note = (
-                f" Specifically, address ALL evidence-limited finding IDs `{', '.join(ev_limited_ids)}` "
-                "(even if an affected claim also carries an exploratory or magnitude-caveated tag)."
-                if ev_limited_ids
-                else ""
-            )
+            ev_ids = [str(x) for x in (pre_review.get("evidence_limited_ids") or []) if x]
+            ev_note = f" Specifically, address ALL evidence-limited finding IDs `{', '.join(ev_ids)}`." if ev_ids else ""
             s2b_prompt += (
-                "\nThe harness triaged these claims before policy analysis:\n"
-                "- Any claim marked **Insufficient fit** failed decision-critical calibration after backtrack: "
-                "quarantine its numbers strictly as exploratory and do NOT recommend a policy from it.\n"
-                "- Any claim marked **Directional finding only (magnitude caveated)** has a robust directional sign "
-                "across sensitivity bounds despite an open magnitude/precision defect: issue the directional policy "
-                "conclusion clearly while explicitly caveating exact point-estimate/ICER precision.\n"
-                "- Any claim marked **Evidence-limited** rests on a data-non-identifiable quantity: run a mandatory "
-                "sensitivity/mechanism-fork envelope across its plausible range, report explicit conditional "
-                "decision-flip thresholds (showing where the policy ranking holds vs. flips), and state what specific "
-                f"observation or study would resolve the uncertainty (value of information).{ev_id_note}\n"
-                "- Deliver full policy analysis for all independent passing claims.\n\n" + pre_notice
+                "\nThe harness triaged these claims into 3 tiers (`high_confidence`, `directional_conditional`, `exploratory_withheld`):\n"
+                "- **Insufficient fit (`exploratory_withheld`)**: quarantine its numbers strictly as exploratory and do NOT recommend a policy from it.\n"
+                "- **Directional finding only / Directional conditional (`directional_conditional`)**: directional conclusion holds across hypotheses/sensitivity bounds; issue the directional recommendation clearly while explicitly caveating exact point-estimate/ICER magnitude.\n"
+                f"- **Evidence-limited**: run a sensitivity/mechanism-fork envelope, report decision-flip thresholds, and state value of information.{ev_note}\n"
+                "- Deliver full policy analysis for all `high_confidence` and `directional_conditional` claims.\n\n" + pre_notice
             )
         if calibration.timed_out:
-            s2b_prompt = (
-                "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your Stage-2a.5 pre-policy calibration repair "
-                "TIMED OUT mid-flight. Inspect existing edits in `model/` first and verify `output/calibration.json` "
-                "before running policy counterfactuals and `model/reproduce.py`.\n\n"
-                + s2b_prompt
-            )
+            s2b_prompt = "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Stage-2a.5 repair TIMED OUT mid-flight. Inspect existing `model/` edits and verify `output/calibration.json` before policy runs.\n\n" + s2b_prompt
         s2b_res = self._call_builder(
-            "stage2b_policy_report",
-            self._checkpoint_prompt(context, calibration.verification, s2b_prompt) if fresh_session else s2b_prompt,
-            resume=not fresh_session,
-            budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0),
-            session_id=s2_session,
+            "stage2b_policy_report", self._checkpoint_prompt(context, calibration.verification, s2b_prompt) if fresh_session else s2b_prompt,
+            resume=not fresh_session, budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0), session_id=s2_session,
         )
 
-        # Stage 3: Full Deterministic Exit Verifier + Diminishing-Returns Ratchet Repairs + Monotonic Snapshot
+        # Stage 3: Full Deterministic Exit Verifier + Diminishing-Returns Ratchet Repairs
         vrep = self._run_verify(stage="full")
         prev_v3_timed_out = bool(s2b_res.get("timed_out"))
-        v3_best_snap = self.state_dir / "v3_best_snapshot"
-        v3_best_score = self._score_workspace_state(vrep)
+        v3_best_snap, v3_best_score = self.state_dir / "v3_best_snapshot", self._score_workspace_state(vrep)
         verify_stop_reason = "verified_ok" if vrep.get("ok") else "not_run"
         if not vrep.get("ok"):
             self._save_snapshot(target_dir=v3_best_snap)
@@ -2080,154 +1536,69 @@ class V3Orchestrator:
             if vrep.get("ok"):
                 verify_stop_reason = "verified_ok"
                 break
-            rem_run = self._remaining_run_s()
-            if rem_run is not None and rem_run < 480:
+            if (rem_r := self._remaining_run_s()) is not None and rem_r < 480:
                 verify_stop_reason = "run_deadline_reserve"
                 break
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
-                v3_prompt = (
-                    "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass stopped mid-flight "
-                    "after editing files on disk. Inspect the edits you ALREADY made first and run "
-                    "`model/reproduce.py` cleanly rather than restarting a fresh redesign.\n\n"
-                    + v3_prompt
-                )
-            v3_res = self._call_builder(
-                f"stage3_verify_repair_{rep_i}",
-                v3_prompt,
-                resume=True,
-                budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0),
-                session_id=s2_session,
-            )
+                v3_prompt = "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass stopped mid-flight after editing files. Inspect existing edits first and run `model/reproduce.py` cleanly.\n\n" + v3_prompt
+            v3_res = self._call_builder(f"stage3_verify_repair_{rep_i}", v3_prompt, resume=True, budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0), session_id=s2_session)
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
-            curr_v3_score = self._score_workspace_state(vrep)
-            if vrep.get("ok"):
-                verify_stop_reason = "verified_ok"
-                self._repair_progress_log.append(
-                    {"loop": "stage3_verify", "iter": rep_i, "action": "stop_done", "reason": "verified_ok", "score": curr_v3_score}
-                )
-                break
-            if prev_v3_timed_out:
-                self._repair_progress_log.append(
-                    {"loop": "stage3_verify", "iter": rep_i, "action": "continue_handoff", "reason": v3_res.get("timeout_reason") or "timed_out", "score": curr_v3_score}
-                )
-                verify_stop_reason = "max_repairs_after_timeout"
-                continue
-            action, reason = evaluate_repair_progress(
-                v3_best_score, curr_v3_score, rel_tol=self.cfg.diminishing_returns_rel_tol
+            should_stop, v3_best_score, vrep, verify_stop_reason = self._evaluate_ratchet_step(
+                "stage3_verify", rep_i, v3_best_score, v3_best_snap, vrep, v3_res, "full", record_trace=True,
             )
-            self._repair_progress_log.append(
-                {"loop": "stage3_verify", "iter": rep_i, "action": action, "reason": reason, "score": curr_v3_score}
-            )
-            self._record_decision(
-                "stage3_verify", action, reason=reason,
-                inputs={"iter": rep_i, "prev_best": v3_best_score},
-                candidate={"curr_score": curr_v3_score, "hard_failures": list(vrep.get("hard_failures") or [])[:5]},
-            )
-            if action == "continue_improved":
-                v3_best_score = curr_v3_score
-                self._save_snapshot(target_dir=v3_best_snap)
-                verify_stop_reason = "max_repairs_reached"
-            elif action == "rollback_stop":
-                self._restore_snapshot(source_dir=v3_best_snap)
-                vrep = self._run_verify(stage="full")
-                verify_stop_reason = f"regressed_rolled_back:{reason}"
+            if should_stop:
                 break
-            else:
-                verify_stop_reason = f"diminishing_returns:{reason}"
-                break
-
         if vrep.get("ok") or self._can_publish_with_caveats(vrep):
             self._save_snapshot()
 
         # Stage 4a: 3-Way Parallel Cross-Family Specialist Auditors
         ledger_p = self.state_dir / "v3_study_ledger.json"
         write_study_ledger(self.app_dir, ledger_p)
-        all_imgs = self._find_output_pngs(cal_only=False)
-        vjson = json.dumps(vrep, indent=2)
+        all_imgs, vjson = self._find_output_pngs(cal_only=False), json.dumps(vrep, indent=2)
         s4a_specs = (
             ("math", "stage4a_critic_math", SPEC_MATH_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), [], "_math"),
             ("visual_cal", "stage4a_critic_visual_cal", SPEC_VISUAL_CAL_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), all_imgs, "_vis"),
             ("policy_prose", "stage4a_critic_policy_prose", SPEC_POLICY_PROSE_PROMPT.format(instruction=instruction, verify_json=vjson), [], "_pol"),
         )
-        rem_4a = self._remaining_run_s()
-        if rem_4a is not None and rem_4a <= 60:
-            spec_objs: dict[str, dict[str, Any]] = {
-                skey: {
-                    "verdict": "ERROR",
-                    "summary": f"Skipped Stage 4a specialist '{skey}' (run deadline reserve: {int(rem_4a)}s remaining).",
-                    "critical_issues": [],
-                }
-                for skey in ("math", "visual_cal", "policy_prose")
-            }
+        if (rem_4a := self._remaining_run_s()) is not None and rem_4a <= 60:
+            spec_objs = {k: {"verdict": "ERROR", "summary": f"Skipped Stage 4a specialist '{k}' (run deadline reserve: {int(rem_4a)}s remaining).", "critical_issues": []} for k in ("math", "visual_cal", "policy_prose")}
         else:
             guard_snap_4a = self.state_dir / "critic_guard_snapshot"
             self._save_snapshot(target_dir=guard_snap_4a)
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-                futs = {
-                    skey: ex.submit(self._call_critic, stag, sprompt + claim_scope_prompt, images=simgs, home_suffix=ssuf)
-                    for skey, stag, sprompt, simgs, ssuf in s4a_specs
-                }
-                s4a_res_map = {skey: fut.result() for skey, fut in futs.items()}
-
-            # P0-2 Fix: Roll back strictly from dedicated guard snapshot if any Stage 4a critic mutated workspace files
-            if self._handle_critic_mutations(
-                [(f"stage4a_critic_{k}", r) for k, r in s4a_res_map.items()],
-                stage_label="stage4a",
-                restore_from_snapshot=False,
-            ):
+                futs = {k: ex.submit(self._call_critic, tag, pr + claim_scope_prompt, images=imgs, home_suffix=suf) for k, tag, pr, imgs, suf in s4a_specs}
+                s4a_res_map = {k: fut.result() for k, fut in futs.items()}
+            if self._handle_critic_mutations([(f"stage4a_critic_{k}", r) for k, r in s4a_res_map.items()], stage_label="stage4a", restore_from_snapshot=False):
                 self._restore_snapshot(source_dir=guard_snap_4a, exact=True)
                 vrep = self._run_verify(stage="full")
-
-            spec_objs = {
-                skey: _parse_critic_verdict(s4a_res_map[skey], skey) for skey in ("math", "visual_cal", "policy_prose")
-            }
-        # P1-3 Fix: Retry any errored mandatory Stage 4a specialist critic once (if run deadline allows)
-        rem_for_retry = self._remaining_run_s()
-        if rem_for_retry is None or rem_for_retry > 360:
+            spec_objs = {k: _parse_critic_verdict(s4a_res_map[k], k) for k in ("math", "visual_cal", "policy_prose")}
+        if (rem_r := self._remaining_run_s()) is None or rem_r > 360:
             for skey, stag, sprompt, simgs, ssuf in s4a_specs:
                 if str(spec_objs[skey].get("verdict") or "").upper() == "ERROR":
-                    retry_res, retry_mut, _ = self._run_guarded_critic(
-                        f"{stag}_retry",
-                        sprompt + claim_scope_prompt,
-                        stage_label="stage4a_retry",
-                        images=simgs,
-                        home_suffix=f"{ssuf}_r",
-                    )
-                    if retry_mut:
+                    r_res, r_mut, _ = self._run_guarded_critic(f"{stag}_retry", sprompt + claim_scope_prompt, stage_label="stage4a_retry", images=simgs, home_suffix=f"{ssuf}_r")
+                    if r_mut:
                         vrep = self._run_verify(stage="full")
-                    retry_obj = _parse_critic_verdict(retry_res, skey)
-                    if str(retry_obj.get("verdict") or "").upper() != "ERROR":
-                        spec_objs[skey] = retry_obj
+                    r_obj = _parse_critic_verdict(r_res, skey)
+                    if str(r_obj.get("verdict") or "").upper() != "ERROR":
+                        spec_objs[skey] = r_obj
 
         high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
         any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)
-        # P1-3 Fix: Never collapse a REVISE verdict with missing/empty issue entries into PASS
         if any_revise and not merged_issues:
-            for skey in ("math", "visual_cal", "policy_prose"):
-                if str(spec_objs[skey].get("verdict") or "").upper() == "REVISE":
-                    synthesized = {
-                        "id": f"{skey.upper()}-01",
-                        "severity": "HIGH",
-                        "specialist": skey,
-                        "claim": str(spec_objs[skey].get("summary") or f"{skey} specialist requested revision")[:240],
-                        "evidence": f"stage4a_critic_{skey}",
-                        "fix": "Address specialist revision summary and re-run model/reproduce.py",
-                    }
-                    high_issues.append(synthesized)
-                    merged_issues.append(synthesized)
-        overall_crit_verdict = (
-            "REVISE" if any_revise else ("ERROR" if any_error else "PASS")
-        )
+            for k in ("math", "visual_cal", "policy_prose"):
+                if str(spec_objs[k].get("verdict") or "").upper() == "REVISE":
+                    syn = {"id": f"{k.upper()}-01", "severity": "HIGH", "specialist": k, "claim": str(spec_objs[k].get("summary") or f"{k} specialist requested revision")[:240], "evidence": f"stage4a_critic_{k}", "fix": "Address specialist revision summary and re-run model/reproduce.py"}
+                    high_issues.append(syn)
+                    merged_issues.append(syn)
         crit_obj = {
-            "verdict": overall_crit_verdict,
+            "verdict": "REVISE" if any_revise else ("ERROR" if any_error else "PASS"),
             "summary": " | ".join(f"{k}: {spec_objs[k].get('summary', '')}" for k in ("math", "visual_cal", "policy_prose")),
             "specialist_verdicts": {k: spec_objs[k].get("verdict") for k in spec_objs},
-            "critical_issues": merged_issues,
-            "raw_specialists": spec_objs,
+            "critical_issues": merged_issues, "raw_specialists": spec_objs,
         }
         (self.app_dir / "cross_model_critique.json").write_text(json.dumps(crit_obj, indent=2), encoding="utf-8")
 
@@ -2235,350 +1606,145 @@ class V3Orchestrator:
         if crit_obj["verdict"] == "REVISE" and merged_issues:
             s4a_res = self._call_builder(
                 "stage4a_critic_repair",
-                STAGE4_REPAIR_PROMPT.format(
-                    critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2)
-                ),
-                resume=True,
-                budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0),
-                session_id=s2_session,
+                STAGE4_REPAIR_PROMPT.format(critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2)),
+                resume=True, budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0), session_id=s2_session,
             )
-            vrep = self._run_verify(stage="full")
-            if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
-                s4a_fix_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
-                if s4a_res.get("timed_out"):
-                    s4a_fix_prompt = (
-                        "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your Stage-4a critic repair TIMED OUT "
-                        "mid-flight after editing files on disk. Inspect the edits you ALREADY made first, finish "
-                        "running `model/reproduce.py` cleanly, and do NOT restart a fresh redesign.\n\n"
-                        + s4a_fix_prompt
-                    )
-                self._call_builder(
-                    "stage4a_post_repair_verify_fix",
-                    s4a_fix_prompt,
-                    resume=True,
-                    budget=self._builder_cap(41.0, budget_scale, min_headroom=4.0),
-                    session_id=s2_session,
-                )
-                vrep = self._run_verify(stage="full")
-            if vrep.get("ok") or self._can_publish_with_caveats(vrep):
-                self._save_snapshot()
-            elif self._restore_snapshot():
-                vrep = self._run_verify(stage="full")
-
-            # Stage 4b: Fast Post-Repair Sign-Off + Mandatory Post-Sync Verifier Re-Gate (P0 Fix #3)
+            vrep = self._run_verify_fix_and_commit("stage4a_post_repair_verify_fix", self._run_verify(stage="full"), s2_session, 41.0, budget_scale, 4.0, timed_out_handoff=bool(s4a_res.get("timed_out")))
             so_res, so_mut, _ = self._run_guarded_critic(
                 "stage4b_critic_signoff",
-                CRITIC_SIGNOFF_PROMPT.format(
-                    prior_critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2),
-                    verify_json=json.dumps(vrep, indent=2),
-                ) + claim_scope_prompt,
-                stage_label="stage4b",
-                images=self._find_output_pngs(cal_only=False)[:4],
-                budget=2.0,
-                home_suffix="_signoff",
+                CRITIC_SIGNOFF_PROMPT.format(prior_critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2), verify_json=json.dumps(vrep, indent=2)) + claim_scope_prompt,
+                stage_label="stage4b", images=self._find_output_pngs(cal_only=False)[:4], budget=2.0, home_suffix="_signoff",
             )
             if so_mut:
                 vrep = self._run_verify(stage="full")
-            signoff_obj = (
-                {"verdict": "ERROR", "summary": "Stage 4b sign-off critic mutated protected workspace artifacts.", "critical_issues": []}
-                if so_mut
-                else _parse_critic_verdict(so_res, "signoff")
-            )
+            signoff_obj = {"verdict": "ERROR", "summary": "Stage 4b sign-off critic mutated protected workspace artifacts.", "critical_issues": []} if so_mut else _parse_critic_verdict(so_res, "signoff")
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
-            so_high = [
-                it for it in (signoff_obj.get("critical_issues") or [])
-                if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"
-            ]
+            so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
-                self._call_builder(
-                    "stage4b_sync_fix",
-                    STAGE4B_SYNC_PROMPT.format(
-                        signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:3]}, indent=2)
-                    ),
-                    resume=True,
-                    budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0),
-                    session_id=s2_session,
-                    effort="medium",
-                )
-                vrep = self._run_verify(stage="full")
-                if not vrep.get("ok") and not self._can_publish_with_caveats(vrep):
-                    self._call_builder(
-                        "stage4b_post_sync_verify_fix",
-                        STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2)),
-                        resume=True,
-                        budget=self._builder_cap(46.0, budget_scale, min_headroom=3.0),
-                        session_id=s2_session,
-                    )
-                    vrep = self._run_verify(stage="full")
-                if vrep.get("ok") or self._can_publish_with_caveats(vrep):
-                    self._save_snapshot()
-                elif self._restore_snapshot():
-                    vrep = self._run_verify(stage="full")
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:3]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s2_session, effort="medium")
+                vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s2_session, 46.0, budget_scale, 3.0)
 
-        # Recheck every unresolved pre-policy HIGH, any resolved pre-policy HIGH whose cited artifact changed
-        # post-unlock, plus all Stage 4a/4b HIGHs on the final artifacts.
         current_hashes = self._hash_locked_files(include_publication=True)
-        pre_all = list(pre_review.get("findings") or [])
-        resolved_pre: list[dict[str, Any]] = []
-        unresolved_pre: list[dict[str, Any]] = []
-        for item in pre_all:
+        resolved_pre, unresolved_pre = [], []
+        for item in (pre_review.get("findings") or []):
             art = item.get("recheck_artifact") if isinstance(item.get("recheck_artifact"), dict) else None
-            art_unchanged = bool(
-                art
-                and isinstance(art.get("path"), str)
-                and isinstance(art.get("sha256"), str)
-                and current_hashes.get(art["path"]) == art["sha256"]
-            )
-            if item.get("status") == "resolved" and art_unchanged:
-                resolved_pre.append(item)
-            else:
-                unresolved_pre.append(item)
-        findings = unresolved_pre + [
-            finding
-            for source, review in (*spec_objs.items(), ("signoff", signoff_obj))
-            for finding in claim_review.high_findings(source, review)
-        ]
-        # Never hide an errored mandatory Stage 4a specialist behind another specialist's REVISE verdict.
+            art_ok = bool(art and isinstance(art.get("path"), str) and isinstance(art.get("sha256"), str) and current_hashes.get(art["path"]) == art["sha256"])
+            (resolved_pre if (item.get("status") == "resolved" and art_ok) else unresolved_pre).append(item)
+        findings = unresolved_pre + [f for src, rev in (*spec_objs.items(), ("signoff", signoff_obj)) for f in claim_review.high_findings(src, rev)]
         for skey, sobj in spec_objs.items():
             if str(sobj.get("verdict") or "").upper() == "ERROR":
-                findings.append({
-                    "review_id": f"stage4a_critic_{skey}:error",
-                    "review_source": f"stage4a_critic_{skey}",
-                    "severity": "HIGH",
-                    "claim": f"Mandatory Stage 4a specialist critic '{skey}' unavailable (ERROR); final audit incomplete.",
-                    "scope_known": False,
-                    "decision_impact": "non_pivotal",
-                    "root_cause": "review_unavailable",
-                })
+                findings.append({"review_id": f"stage4a_critic_{skey}:error", "review_source": f"stage4a_critic_{skey}", "severity": "HIGH", "claim": f"Mandatory Stage 4a specialist critic '{skey}' unavailable (ERROR); final audit incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
+        _, _, cal_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
         review, vrep = self._recheck_findings(
             "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
+            prior_soft_caveats=cal_soft_cavs,
         )
         if resolved_pre:
             review["findings"] = resolved_pre + list(review.get("findings") or [])
-        review_json = json.dumps(review, indent=2)
-        (self.log_dir / "claim_review.json").write_text(review_json, encoding="utf-8")
-        review_output = self.app_dir / "output" / "claim_review.json"
-        if not review_output.parent.is_symlink():
-            if review_output.is_symlink():
-                review_output.unlink()
-            review_output.write_text(review_json, encoding="utf-8")
-        review_notice = claim_review.publication_notice(review) + self._seal_mgr.validation_notice(
-            self._seal_mgr.load_ledger(),
-        )
+        self._write_claim_review_files(review)
+        review_notice = claim_review.publication_notice(review) + self._seal_mgr.validation_notice(self._seal_mgr.load_ledger())
 
-        critic_review_complete = bool(
-            not any_error
-            and str(crit_obj.get("verdict") or "").upper() != "ERROR"
-            and str(signoff_obj.get("verdict") or "").upper() != "ERROR"
-        )
-        vrep, publication = self._publish(context, s2_session, vrep, review_notice, critic_review_complete)
-
+        critic_review_complete = bool(not any_error and str(crit_obj.get("verdict") or "").upper() != "ERROR" and str(signoff_obj.get("verdict") or "").upper() != "ERROR")
+        vrep, publication = self._publish(context, s2_session, vrep, review_notice, critic_review_complete, review=review)
         seal_led_final = self._seal_mgr.load_ledger()
         if self.cfg.enable_holdout_seal and seal_led_final.get("configured"):
             try:
-                (self.log_dir / "holdout_seal_ledger.json").write_text(
-                    json.dumps(seal_led_final, indent=2), encoding="utf-8"
-                )
+                (self.log_dir / "holdout_seal_ledger.json").write_text(json.dumps(seal_led_final, indent=2), encoding="utf-8")
             except OSError:
                 pass
-
-        builder_cost, critic_cost, total_cost = compute_exact_total_cost(self.stages, self.cfg.builder)
-        meta = {
-            "version": __version__,
-            "status": "completed",
-            "resumed_from": self.cfg.resume_from,
-            "last_checkpoint": self._last_checkpoint,
-            "mode": self.cfg.mode,
-            "seal_status": seal_led_final.get("seal_status", "not_configured"),
-            "holdout_looks": int(seal_led_final.get("holdout_looks", 0)),
-            "g1_repair_status": self._g1_repair_status,
-            "stage125_data_gate": dict(self._stage125_summary),
-            "publication_status": self._publication_status,
-            **calibration.consortium,
-            "launcher": self.cfg.launcher,
-            "compute": context.comp_st,
-            "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
-            "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
-            "critic_fallback_model": self.cfg.critic_fallback_model,
-            "idle_timeout_s": self.cfg.idle_timeout_s,
-            "run_deadline_s": self.cfg.run_deadline_s,
-            "total_seconds": round(time.monotonic() - context.t_start, 1),
-            "builder_cost_usd": builder_cost,
-            "critic_cost_usd": critic_cost,
-            "total_cost_usd": total_cost,
-            "prior_attempt_cost_usd": round(self._prior_attempt_cost_usd, 4),
-            "prior_attempt_stages": list(self._prior_attempt_stages),
-            "cumulative_cost_including_prior_attempts_usd": round(total_cost + self._prior_attempt_cost_usd, 4),
-            "policy_gate_reason": gate_reason,
-            "total_input_tokens": sum(int(s.get("input_tokens") or 0) for s in self.stages),
-            "total_cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in self.stages),
-            "total_output_tokens": sum(int(s.get("output_tokens") or 0) for s in self.stages),
-            "cal_verify_ok": bool(calibration.verification.get("ok")),
-            "cal_stop_reason": calibration.stop_reason,
-            "cal_visual_verdict": calibration.visual_verdict,
-            "cal_mech_verdict": calibration.mechanistic_verdict,
-            "cal_pre_policy_n_high": calibration.n_high,
-            "pre_policy_claim_review": pre_review,
-            "pre_policy_review_cost_usd": calibration.review_cost_usd,
-            "verify_ok": bool(vrep.get("ok")),
-            "verify_stop_reason": verify_stop_reason,
-            "verify_hard_failures": vrep.get("hard_failures") or [],
-            "verify_metrics": vrep.get("metrics") or {},
-            "critic_verdict": crit_obj.get("verdict"),
-            "critic_review_complete": critic_review_complete,
-            "critic_mutations": list(self._critic_mutations),
-            "critic_n_high": len(high_issues),
-            "critic_n_med_chart": len(med_chart_issues),
-            "critic_specialists": crit_obj.get("specialist_verdicts"),
-            "signoff_verdict": signoff_obj.get("verdict"),
-            "signoff_n_high": len(signoff_obj.get("critical_issues") or []),
-            "claim_review": review,
-            "repair_progress_log": list(self._repair_progress_log),
-            **publication,
-            "stages": self.stages,
-        }
-        self._write_meta_atomic(meta)
+        meta = self._flush_partial_meta(
+            status="completed", **calibration.consortium, compute=context.comp_st,
+            idle_timeout_s=self.cfg.idle_timeout_s, run_deadline_s=self.cfg.run_deadline_s,
+            policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
+            cal_stop_reason=calibration.stop_reason, cal_visual_verdict=calibration.visual_verdict,
+            cal_mech_verdict=calibration.mechanistic_verdict, cal_pre_policy_n_high=calibration.n_high,
+            pre_policy_claim_review=pre_review, pre_policy_review_cost_usd=calibration.review_cost_usd,
+            verify_ok=bool(vrep.get("ok")), verify_stop_reason=verify_stop_reason,
+            verify_hard_failures=vrep.get("hard_failures") or [], verify_metrics=vrep.get("metrics") or {},
+            critic_verdict=crit_obj.get("verdict"), critic_review_complete=critic_review_complete,
+            critic_n_high=len(high_issues), critic_n_med_chart=len(med_chart_issues),
+            critic_specialists=crit_obj.get("specialist_verdicts"), signoff_verdict=signoff_obj.get("verdict"),
+            signoff_n_high=len(signoff_obj.get("critical_issues") or []), claim_review=review, **publication,
+        )
         self._final_meta_written = True
         return meta
-
 
     def _write_blocked_diagnostic_report(
         self, context: _RunContext, calibration: _CalibrationState, gate_reason: str,
     ) -> tuple[bool, int, list[str], dict[str, Any]]:
-        """Write a strictly read-only Blocked Diagnostic & Abstention Report when pre-policy calibration fails.
-
-        Keeps the holdout physically sealed (`holdout_looks=0`) and SHA-256 locks all model/calibration/contract
-        artifacts so the diagnostic writer can ONLY produce abstention deliverables in `output/`.
-        """
-        rem = self._remaining_run_s()
-        if rem is not None and rem < 120:
+        """Write a strictly SHA-256-locked Blocked Diagnostic & Abstention Report keeping holdout sealed."""
+        if (rem := self._remaining_run_s()) is not None and rem < 120:
             return False, 0, [], {}
-        allowed_outputs = {
-            "output/report.md",
-            "output/publication_brief.md",
-            "output/bibliography.json",
-            "output/answer.json",
-            "output/claim_provenance.json",
-        }
-        # v3.6 P1-2: Allow emitting output/model_spec.yaml ONLY if Stage 2a did not already create one
-        # (existing Stage-2a model_spec.yaml stays strictly SHA-256 locked!).
+        allowed = {"output/report.md", "output/publication_brief.md", "output/bibliography.json", "output/answer.json", "output/claim_provenance.json"}
         ms_p = self.app_dir / "output" / "model_spec.yaml"
         if not ms_p.exists() and not ms_p.is_symlink():
-            allowed_outputs.add("output/model_spec.yaml")
+            allowed.add("output/model_spec.yaml")
         diag_snap = self.state_dir / "blocked_diag_snapshot"
         self._save_snapshot(target_dir=diag_snap)
-        pre_hashes = {
-            k: v for k, v in self._hash_locked_files().items() if k not in allowed_outputs
-        }
+        pre_hashes = {k: v for k, v in self._hash_locked_files().items() if k not in allowed}
         seal_led = self._seal_mgr.load_ledger()
-        seal_status = str(seal_led.get("seal_status") or "not_configured")
-        holdout_looks = int(seal_led.get("holdout_looks") or 0)
-        review_notice = claim_review.publication_notice(calibration.review) + self._seal_mgr.validation_notice(
-            seal_led,
-        )
+        seal_status, holdout_looks = str(seal_led.get("seal_status") or "not_configured"), int(seal_led.get("holdout_looks") or 0)
+        review_notice = claim_review.publication_notice(calibration.review) + self._seal_mgr.validation_notice(seal_led)
         v_summary = {
-            "ok": bool(calibration.verification.get("ok")),
-            "hard_failures": (calibration.verification.get("hard_failures") or [])[:20],
+            "ok": bool(calibration.verification.get("ok")), "hard_failures": (calibration.verification.get("hard_failures") or [])[:20],
             "warnings": (calibration.verification.get("warnings") or [])[:20],
             "pivotal_target_results": (calibration.verification.get("metrics") or {}).get("pivotal_target_results") or [],
         }
-        prompt = STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(
-            gate_reason=gate_reason,
-            seal_status=seal_status,
-            holdout_looks=holdout_looks,
-            verify_json=json.dumps(v_summary, indent=2),
-            review_notice=review_notice or "(No additional specialist notice.)",
-        )
         self._call_builder(
             "stage5_blocked_diagnostic_report",
-            prompt,
-            resume=True,
-            budget=self._builder_cap(32.0, context.budget_scale, min_headroom=3.0),
-            session_id=calibration.session,
-            effort="medium",
+            STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(gate_reason=gate_reason, seal_status=seal_status, holdout_looks=holdout_looks, verify_json=json.dumps(v_summary, indent=2), review_notice=review_notice or "(No additional specialist notice.)"),
+            resume=True, budget=self._builder_cap(32.0, context.budget_scale, min_headroom=3.0), session_id=calibration.session, effort="medium",
         )
-        post_hashes = {
-            k: v for k, v in self._hash_locked_files().items() if k not in allowed_outputs
-        }
-        mutated = sorted(
-            k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k)
-        )
-        pub_p = self.app_dir / "output" / "publication_brief.md"
-        rep_p = self.app_dir / "output" / "report.md"
-        ans_p = self.app_dir / "output" / "answer.json"
+        post_hashes = {k: v for k, v in self._hash_locked_files().items() if k not in allowed}
+        mutated = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
+        pub_p, rep_p, ans_p = self.app_dir / "output" / "publication_brief.md", self.app_dir / "output" / "report.md", self.app_dir / "output" / "answer.json"
         if mutated:
             self._restore_snapshot(source_dir=diag_snap, exact=True)
             for p in (pub_p, rep_p):
                 if p.is_file() and not p.is_symlink():
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
+                    p.unlink(missing_ok=True)
             return False, 0, mutated, {}
 
-        seal_note = (
-            "the holdout remains physically sealed (`seal_status=sealed`, `holdout_looks=0`)"
-            if seal_status == "sealed" and holdout_looks == 0
-            else f"authoritative holdout ledger state is `seal_status={seal_status}`, `holdout_looks={holdout_looks}`"
-        )
-        banner = (
-            f"# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)\n\n"
-            f"> **Host Gate Verdict:** `status=blocked_calibration` (`policy_gate_reason={gate_reason}`). "
-            f"Stage 2b policy counterfactuals were withheld; {seal_note}.\n\n"
-        )
+        seal_note = "the holdout remains physically sealed (`seal_status=sealed`, `holdout_looks=0`)" if (seal_status == "sealed" and holdout_looks == 0) else f"authoritative holdout ledger state is `seal_status={seal_status}`, `holdout_looks={holdout_looks}`"
+        banner = f"# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)\n\n> **Host Gate Verdict:** `status=blocked_calibration` (`policy_gate_reason={gate_reason}`). Stage 2b policy counterfactuals were withheld; {seal_note}.\n\n"
         for doc_p in (pub_p, rep_p):
             if doc_p.is_file() and not doc_p.is_symlink() and not doc_p.parent.is_symlink():
                 try:
                     body = doc_p.read_text(encoding="utf-8", errors="replace")
-                    prefix = ""
-                    if "STATUS: BLOCKED" not in body[:300].upper():
-                        prefix += banner
-                    if review_notice and review_notice.strip() not in body:
-                        prefix += review_notice
-                    if prefix:
-                        doc_p.write_text(prefix + body, encoding="utf-8")
+                    has_blocked_hdr = "BLOCKED" in body[:300].upper()
+                    need_notice = bool(review_notice and review_notice.strip() not in body)
+                    if not has_blocked_hdr:
+                        doc_p.write_text(banner + (review_notice if need_notice else "") + body, encoding="utf-8")
+                    elif need_notice:
+                        doc_p.write_text(body.rstrip() + "\n\n" + review_notice, encoding="utf-8")
                 except OSError:
                     pass
         if ans_p.is_file() and not ans_p.is_symlink() and not ans_p.parent.is_symlink():
             try:
-                ans_obj = json.loads(ans_p.read_text(encoding="utf-8"))
-                if isinstance(ans_obj, dict):
-                    ans_obj["decision_readiness"] = "blocked_calibration"
-                    ans_obj["policy_gate_reason"] = gate_reason
-                    ans_obj["policy_recommendation"] = None
-                    ans_obj["seal_status"] = seal_status
-                    ans_obj["holdout_looks"] = holdout_looks
+                if isinstance(ans_obj := json.loads(ans_p.read_text(encoding="utf-8")), dict):
+                    ans_obj.update({"decision_readiness": "blocked_calibration", "policy_gate_reason": gate_reason, "policy_recommendation": None, "seal_status": seal_status, "holdout_looks": holdout_looks})
                     ans_p.write_text(json.dumps(ans_obj, indent=2), encoding="utf-8")
             except Exception:
                 pass
-        # v3.6 P1-2: Audit blocked-report completeness (valid YAML model_spec.yaml + verified claim_provenance.json + reproduce.py).
-        prov_hard: list[str] = []
-        prov_warn: list[str] = []
-        prov_metrics: dict[str, Any] = {}
-        locked_dc = self._locked_contract_path()
-        try:
-            verifier.check_claim_provenance(
-                self.app_dir,
-                prov_hard,
-                prov_warn,
-                prov_metrics,
-                locked_contract_path=locked_dc if locked_dc.is_file() else None,
-            )
-        except Exception as exc:
-            prov_hard.append(f"claim_provenance check raised: {exc}")
 
-        model_spec_valid = False
-        model_spec_err = ""
+        prov_hard, prov_warn, prov_metrics = [], [], {}
+        if self._verify_runner is None or (self.app_dir / "data_collected" / "manifest.json").is_file():
+            locked_dc = self._locked_contract_path()
+            try:
+                verifier.check_claim_provenance(self.app_dir, prov_hard, prov_warn, prov_metrics, locked_contract_path=locked_dc if locked_dc.is_file() else None)
+            except Exception as exc:
+                prov_hard.append(f"claim_provenance check raised: {exc}")
+
+        model_spec_valid, model_spec_err = False, ""
         if ms_p.is_file() and not ms_p.is_symlink() and not ms_p.parent.is_symlink():
             try:
                 import yaml as _yaml
                 ms_doc = _yaml.safe_load(ms_p.read_text(encoding="utf-8"))
                 if isinstance(ms_doc, dict) and len(ms_doc) >= 2:
-                    json_errs = verifier._validate_json_safe_tree(ms_doc)
-                    if not json_errs:
-                        model_spec_valid = True
+                    if errs := verifier._validate_json_safe_tree(ms_doc):
+                        model_spec_err = errs[0]
                     else:
-                        model_spec_err = json_errs[0]
+                        model_spec_valid = True
                 else:
                     model_spec_err = "output/model_spec.yaml must be a non-empty YAML mapping (>=2 keys)"
             except Exception as exc:
@@ -2586,170 +1752,103 @@ class V3Orchestrator:
         elif ms_p.is_symlink():
             model_spec_err = "output/model_spec.yaml must not be a symlink"
 
-        cp_path = self.app_dir / "output" / "claim_provenance.json"
-        cp_present = bool(cp_path.is_file() and not cp_path.is_symlink())
-        cp_metric = prov_metrics.get("claim_provenance_verified")
-        cp_verified: bool | None = (not prov_hard) if (cp_metric is not None or cp_present or prov_hard) else None
+        cp_p = self.app_dir / "output" / "claim_provenance.json"
+        cp_present, cp_metric = bool(cp_p.is_file() and not cp_p.is_symlink()), prov_metrics.get("claim_provenance_verified")
+        cp_verified = (not prov_hard) if (cp_metric is not None or cp_present or prov_hard) else None
         repro_p = self.app_dir / "model" / "reproduce.py"
-        repro_bytes = int(repro_p.stat().st_size) if repro_p.is_file() and not repro_p.is_symlink() else 0
-        repro_broken_ma_lib = False
-        if repro_p.is_file() and not repro_p.is_symlink() and not (self.app_dir / "ma_lib").is_dir():
-            try:
-                repro_txt = repro_p.read_text(encoding="utf-8", errors="replace")
-                if re.search(r"^\s*(?:from|import)\s+ma_lib\b", repro_txt, re.M):
-                    repro_broken_ma_lib = True
-            except OSError:
-                pass
+        repro_bytes = int(repro_p.stat().st_size) if (repro_p.is_file() and not repro_p.is_symlink()) else 0
+        repro_broken = bool(repro_bytes and not (self.app_dir / "ma_lib").is_dir() and re.search(r"^\s*(?:from|import)\s+ma_lib\b", repro_p.read_text(encoding="utf-8", errors="replace"), re.M))
         diag_audit = {
             "model_spec_present": bool(ms_p.is_file() and not ms_p.is_symlink() and ms_p.stat().st_size > 20),
-            "model_spec_valid": model_spec_valid,
-            "model_spec_error": model_spec_err or None,
-            "claim_provenance_present": cp_present,
-            "claim_provenance_summary": cp_metric,
-            "claim_provenance_verified": cp_verified,
-            "claim_provenance_hard_failures": prov_hard[:6],
-            "reproduce_py_bytes": repro_bytes,
-            "reproduce_py_thin_wrapper": bool(0 < repro_bytes < 1200),
-            "reproduce_py_broken_ma_lib_import": repro_broken_ma_lib,
+            "model_spec_valid": model_spec_valid, "model_spec_error": model_spec_err or None,
+            "claim_provenance_present": cp_present, "claim_provenance_summary": cp_metric,
+            "claim_provenance_verified": cp_verified, "claim_provenance_hard_failures": prov_hard[:6],
+            "reproduce_py_bytes": repro_bytes, "reproduce_py_thin_wrapper": bool(0 < repro_bytes < 1200),
+            "reproduce_py_broken_ma_lib_import": repro_broken,
         }
-        pub_bytes = int(pub_p.stat().st_size) if pub_p.is_file() and not pub_p.is_symlink() else 0
+        pub_bytes = int(pub_p.stat().st_size) if (pub_p.is_file() and not pub_p.is_symlink()) else 0
         has_report = pub_bytes > 500 or (rep_p.is_file() and not rep_p.is_symlink() and rep_p.stat().st_size > 500)
-        spec_ok = (not ms_p.exists() and not ms_p.is_symlink()) or model_spec_valid
-        prov_ok = (cp_verified is not False)
-        diag_ok = bool(has_report and spec_ok and prov_ok)
+        diag_ok = bool(has_report and ((not ms_p.exists() and not ms_p.is_symlink()) or model_spec_valid) and (cp_verified is not False))
         return diag_ok, pub_bytes, [], diag_audit
 
     def _publish(
-        self, context: _RunContext, s2_session: str, vrep: dict[str, Any],
-        review_notice: str, critic_review_complete: bool,
+        self, context: _RunContext, s2_session: str, vrep: dict[str, Any], review_notice: str, critic_review_complete: bool,
+        *, review: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        # Stage 5: Strictly Read-Only Human Publication Layer (IMRaD brief + full SHA-256 lock).
-        pub_brief_ok = False
-        pub_brief_bytes = 0
-        mutated_files: list[str] = []
-        pub_honesty_issues: list[str] = []
-        stage5_rejected_mutated = False
-        docx_info: dict[str, int] | None = None
-        can_publish = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
+        """Stage 5: Strictly read-only IMRaD publication brief + SHA-256 lock + honesty verification."""
+        pub_ok, pub_bytes, mutated, honesty_issues, rejected, docx_info, bundle_info = False, 0, [], [], False, None, None
+        can_pub = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
         handoff.write_handoff(self.app_dir, verification=vrep, publication="pending")
         rem_s5 = self._remaining_run_s()
-        eligible_for_pub = bool(can_publish and (critic_review_complete or self.cfg.allow_unreviewed_publish))
-        deadline_skipped_pub = bool(eligible_for_pub and rem_s5 is not None and rem_s5 < 60)
-        if eligible_for_pub and not deadline_skipped_pub:
-            # Export authoritative holdout_seal_audit.json strictly BEFORE Stage 5 SHA-256 lock!
+        eligible = bool(can_pub and (critic_review_complete or self.cfg.allow_unreviewed_publish))
+        dl_skip = bool(eligible and rem_s5 is not None and rem_s5 < 60)
+        if eligible and not dl_skip:
             if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
                 self._seal_mgr.export_audit_json()
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if context.is_deep else "")
+            if isinstance(review, dict) and (review.get("claim_tiers") or review.get("tier_counts")):
+                tier_ctx = {
+                    "study_admission": review.get("study_admission"),
+                    "tier_counts": dict(review.get("tier_counts") or {}),
+                    "claim_tiers": dict(review.get("claim_tiers") or {}),
+                }
+                s5_prompt += "\n\n## Authoritative Claim Confidence Tiers (Carry Into In-Brief Decision Summary Box)\n" + json.dumps(tier_ctx, indent=2) + "\n"
             if review_notice:
-                s5_prompt += (
-                    "\nThe following findings remain unresolved. Carry them into the credibility scope and "
-                    "qualify affected conclusions throughout. Keep other conclusions that have their own evidence.\n\n"
-                    + review_notice
-                )
+                s5_prompt += "\nThe following findings remain unresolved. Carry them into the credibility scope and qualify affected conclusions throughout (route raw governance/audit trace to `output/governance_appendix.md`, NOT above `# <Title>`). Keep other conclusions that have their own evidence.\n\n" + review_notice
             if not vrep.get("ok"):
-                caveats_txt = "\n".join(f"- {hf}" for hf in (vrep.get("hard_failures") or [])[:10])
-                s5_prompt += (
-                    "\n\n## Mandatory Unresolved Verification Caveats (Disclose Prominently in Credibility Scope)\n"
-                    "The locked model passed clean-room reproduction, numeric invariants, and convergence checks, "
-                    "but retained the following unresolved calibration/fit warnings that MUST be disclosed transparently "
-                    "in your Credibility Scope and Section 3 Credibility Gate Box:\n"
-                    f"{caveats_txt}\n"
-                )
+                s5_prompt += "\n\n## Mandatory Unresolved Verification Caveats (Disclose Prominently in Credibility Scope)\n" + "\n".join(f"- {hf}" for hf in (vrep.get("hard_failures") or [])[:10]) + "\n"
             elif isinstance(vrep.get("metrics"), dict) and vrep["metrics"].get("posterior_rhat_borderline"):
-                s5_prompt += (
-                    "\n\n## Mandatory Mixing Caveat (Disclose in Credibility Scope)\n"
-                    f"- Posterior chain mixing was borderline (`R-hat={vrep['metrics'].get('posterior_rhat')}`, > 1.05 and <= 1.20); "
-                    "disclose this explicitly in the Credibility Scope and limitations.\n"
-                )
-            self._call_builder(
-                "stage5_publish_imrad",
-                s5_prompt,
-                resume=True,
-                budget=self._builder_cap(49.0, context.budget_scale, min_headroom=4.0),
-                session_id=s2_session,
-            )
+                s5_prompt += f"\n\n## Mandatory Mixing Caveat (Disclose in Credibility Scope)\n- Posterior chain mixing was borderline (`R-hat={vrep['metrics'].get('posterior_rhat')}`, > 1.05 and <= 1.20).\n"
+            self._call_builder("stage5_publish_imrad", s5_prompt, resume=True, budget=self._builder_cap(49.0, context.budget_scale, min_headroom=4.0), session_id=s2_session)
             post_hashes = self._hash_locked_files()
-            mutated_files = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
+            mutated = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
             pub_p = self.app_dir / "output" / "publication_brief.md"
-            if mutated_files:
-                # P0-4 Fix: Restore full verified snapshot, reject tainted brief, and re-verify integrity!
+            if mutated:
                 self._restore_snapshot()
-                if pub_p.is_file():
-                    try:
-                        pub_p.unlink()
-                    except OSError:
-                        pass
-                stage5_rejected_mutated = True
-                vrep = self._run_verify(stage="full")
+                pub_p.unlink(missing_ok=True)
+                rejected, vrep = True, self._run_verify(stage="full")
             elif pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
-                pub_honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
-                if pub_honesty_issues and (self._remaining_run_s() is None or self._remaining_run_s() > 120):
-                    # One SHA-256-locked prose-only correction pass if newly generated brief contradicts holdout audit.
+                honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
+                if honesty_issues and ((rem_h := self._remaining_run_s()) is None or rem_h > 120):
                     self._call_builder(
                         "stage5_publish_honesty_fix",
-                        "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix "
-                        "the following holdout-audit contradiction(s) so the brief accurately reflects `output/holdout_seal_audit.json`:\n"
-                        + "\n".join(f"- {iss}" for iss in pub_honesty_issues),
-                        resume=True,
-                        budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0),
-                        session_id=s2_session,
-                        effort="medium",
+                        "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following holdout-audit contradiction(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
+                        resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s2_session, effort="medium",
                     )
                     post_fix_hashes = self._hash_locked_files()
                     fix_mut = sorted(k for k in set(pre_hashes) | set(post_fix_hashes) if pre_hashes.get(k) != post_fix_hashes.get(k))
                     if fix_mut:
-                        mutated_files = fix_mut
+                        mutated, rejected, honesty_issues = fix_mut, True, []
                         self._restore_snapshot()
-                        try:
-                            pub_p.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        stage5_rejected_mutated = True
+                        pub_p.unlink(missing_ok=True)
                         vrep = self._run_verify(stage="full")
-                        pub_honesty_issues = []
                     else:
-                        if pub_p.is_symlink() or pub_p.parent.is_symlink():
-                            pub_honesty_issues = ["output/publication_brief.md became a symlink after honesty fix"]
-                        else:
-                            pub_honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
-                if not stage5_rejected_mutated and pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
-                    pub_brief_bytes = int(pub_p.stat().st_size)
-                    pub_brief_ok = pub_brief_bytes > 4000 and not pub_honesty_issues
-                    if pub_brief_ok and review_notice:
-                        brief = pub_p.read_text(encoding="utf-8")
-                        if not brief.startswith(review_notice):
-                            pub_brief_bytes = pub_p.write_bytes((review_notice + brief).encode("utf-8"))
-        if pub_brief_ok:
-            self._publication_status = "published_with_caveats" if review_notice or not vrep.get("ok") else "published"
-        elif stage5_rejected_mutated:
-            self._publication_status = "rejected_mutated_files"
-        elif deadline_skipped_pub:
-            self._publication_status = "deadline_skipped_verified"
-        else:
-            self._publication_status = "skipped_or_blocked"
-
+                        honesty_issues = ["output/publication_brief.md became a symlink after honesty fix"] if (pub_p.is_symlink() or pub_p.parent.is_symlink()) else verifier.check_publication_brief_honesty(self.app_dir)
+                if not rejected and pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
+                    try:
+                        bundle_info = publish.prepare_clean_publication_bundle(self.app_dir, review_notice=review_notice)
+                    except (ValueError, OSError) as exc:
+                        honesty_issues = [*honesty_issues, str(exc)]
+                    pub_bytes = int(pub_p.stat().st_size)
+                    pub_ok = pub_bytes > 4000 and not honesty_issues
+        self._publication_status = ("published_with_caveats" if (review_notice or not vrep.get("ok")) else "published") if pub_ok else ("rejected_mutated_files" if rejected else ("deadline_skipped_verified" if dl_skip else "skipped_or_blocked"))
         handoff.write_handoff(self.app_dir, verification=vrep, publication=self._publication_status)
         export_status = "not_requested"
         if self.cfg.export_docx:
             export_status = "no_accepted_brief"
-            if pub_brief_ok:
+            if pub_ok:
                 try:
-                    docx_info = handoff.export_docx(self.app_dir)
-                    export_status = "exported"
+                    docx_info, export_status = handoff.export_docx(self.app_dir), "exported"
                 except Exception as exc:
                     export_status = "retryable_error"
                     print(f"[v3] Word export failed: {exc}", flush=True)
-
         return vrep, {
-            "stage5_pub_brief_ok": pub_brief_ok,
-            "stage5_pub_brief_bytes": pub_brief_bytes,
-            "stage5_mutated_files": mutated_files,
-            "stage5_pub_honesty_issues": pub_honesty_issues,
-            "stage5_rejected_mutated": stage5_rejected_mutated,
-            "stage5_docx": docx_info,
-            "docx_export_status": export_status,
-            "benchmark_grade": "external",
-            "modeling_handoff": handoff.HANDOFF,
+            "stage5_pub_brief_ok": pub_ok, "stage5_pub_brief_bytes": pub_bytes, "stage5_mutated_files": mutated,
+            "stage5_pub_honesty_issues": honesty_issues, "stage5_rejected_mutated": rejected,
+            "stage5_governance_appendix_path": (bundle_info or {}).get("governance_appendix_path"),
+            "stage5_brief_lint": (bundle_info or {}).get("lint"),
+            "stage5_docx": docx_info, "docx_export_status": export_status,
+            "benchmark_grade": "external", "modeling_handoff": handoff.HANDOFF,
         }

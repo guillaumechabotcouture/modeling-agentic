@@ -16,148 +16,134 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from v3._verifier.common import (
+    _DET_SENS_TOKENS,
     _FORBIDDEN_CACHE_EXTS,
+    _PROB_SENS_TOKENS,
     _SCEN_VALUE_COLS,
-    _collect_prob_draw_counts,
     _load_csv_rows,
     _load_manifest_entries,
+    _normalize_rel_data_path,
+    _safe_read_json,
     _sha256,
     _to_float,
 )
+from v3._verifier.contract import _extract_pivotal_rows
+
+
+def _collect_prob_draw_counts(sens_doc: Any) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    def _walk(obj: Any, path: str = "", in_prob: bool = False) -> None:
+        if not isinstance(obj, dict) or any(dt in str(obj.get("method") or obj.get("type") or "").lower() for dt in ("deterministic", "tornado", "grid", "analytic", "one_way")):
+            return
+        is_p = in_prob or any(pt in str(obj.get("method") or obj.get("type") or "").lower() for pt in _PROB_SENS_TOKENS)
+        if is_p:
+            if isinstance(dids := (obj.get("draw_ids") or obj.get("posterior_draw_ids")), list) and dids:
+                found.append((f"{path}.draw_ids(unique)", len(set(dids))))
+            for dk in ("n_draws", "n_draws_per_hypothesis", "psa_draws", "psa_draws_per_hypothesis", "n_mc_draws"):
+                if dk in obj and (fv := _to_float(obj.get(dk))) is not None and math.isfinite(fv) and fv > 0:
+                    found.append((f"{path}.{dk}".lstrip("."), int(round(fv))))
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(dt in kl for dt in _DET_SENS_TOKENS) and not any(pt in kl for pt in _PROB_SENS_TOKENS):
+                continue
+            cp = is_p or any(pt in kl for pt in _PROB_SENS_TOKENS)
+            if isinstance(v, dict):
+                _walk(v, f"{path}.{k}".lstrip("."), cp)
+            elif isinstance(v, list):
+                for i, it in enumerate(v[:20]):
+                    _walk(it, f"{path}.{k}[{i}]".lstrip("."), cp)
+    _walk(sens_doc)
+    return found
+
+
+def _copy_py_tree(src: Path, dst: Path) -> int:
+    copied = 0
+    for pyf in src.rglob("*.py"):
+        if "__pycache__" in pyf.parts or pyf.is_symlink():
+            continue
+        out_p = dst / pyf.relative_to(src)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pyf, out_p)
+        copied += 1
+    return copied
 
 
 def _stage_cleanroom_workspace(
-    app_dir: Path,
-    tmp_root: Path,
-    tmp_model: Path,
-    tmp_data: Path,
-    warn: list[str],
-    metrics: dict[str, Any],
+    app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, warn: list[str], metrics: dict[str, Any],
 ) -> None:
-    # P0 Fix #3 (hardened): Copy ONLY regular .py source files (no symlinks, no caches!)
-    src_model = (app_dir / "model").resolve()
-    copied_py = 0
-    for src_p in src_model.rglob("*.py"):
-        if "__pycache__" in src_p.parts or src_p.is_symlink():
-            continue
-        rel = src_p.relative_to(src_model)
-        dst = tmp_model / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_p, dst)
-        copied_py += 1
-    metrics["repro_cleanroom_py_files"] = copied_py
+    metrics["repro_cleanroom_py_files"] = _copy_py_tree((app_dir / "model").resolve(), tmp_model)
 
-    # Copy ONLY manifest.json + SHA-256 verified manifest-listed regular data files (ZERO cache blobs!)
     src_data = (app_dir / "data_collected").resolve()
     man_src = src_data / "manifest.json"
     copied_data = 0
-    sha_mismatch_files: list[str] = []
+    sha_mismatch: list[str] = []
     if man_src.is_file() and not man_src.is_symlink():
         shutil.copy2(man_src, tmp_data / "manifest.json")
         entries, man_err = _load_manifest_entries(man_src)
-        if not man_err and entries:
-            for item in entries:
-                if not isinstance(item, dict):
-                    continue
-                fn = str(item.get("filename") or item.get("path") or item.get("file") or "").strip()
-                if not fn:
-                    continue
-                fn_p = Path(fn)
-                if fn_p.is_absolute() or ".." in fn_p.parts:
-                    continue
-                if fn_p.parts and fn_p.parts[0] == "data_collected":
-                    fn_p = Path(*fn_p.parts[1:])
-                if fn_p.suffix.lower() in _FORBIDDEN_CACHE_EXTS:
-                    continue
-                src_f = src_data / fn_p
-                if src_f.is_symlink() or not src_f.is_file():
-                    continue
-                src_f_res = src_f.resolve()
-                if src_f_res != src_data and src_data not in src_f_res.parents:
-                    continue
-                exp_sha = str(item.get("sha256") or "").strip().lower()
-                if re.fullmatch(r"[0-9a-f]{64}", exp_sha) and _sha256(src_f_res) != exp_sha:
-                    sha_mismatch_files.append(fn_p.as_posix())
-                    continue
-                dst_f = tmp_data / fn_p
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_f_res, dst_f)
-                copied_data += 1
+        for item in (entries or []) if not man_err else []:
+            if not isinstance(item, dict):
+                continue
+            norm = _normalize_rel_data_path(item.get("filename") or item.get("path") or item.get("file"))
+            if not norm or Path(norm).suffix.lower() in _FORBIDDEN_CACHE_EXTS:
+                continue
+            src_f = src_data / norm
+            if src_f.is_symlink() or not src_f.is_file():
+                continue
+            src_res = src_f.resolve()
+            if src_res != src_data and src_data not in src_res.parents:
+                continue
+            exp_sha = str(item.get("sha256") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", exp_sha) and _sha256(src_res) != exp_sha:
+                sha_mismatch.append(norm)
+                continue
+            dst_f = tmp_data / norm
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_res, dst_f)
+            copied_data += 1
     metrics["repro_cleanroom_data_files"] = copied_data
-    if sha_mismatch_files:
-        metrics["repro_sha_mismatch_files"] = sha_mismatch_files
-        warn.append(
-            f"clean-room skipped {len(sha_mismatch_files)} manifest file(s) due to SHA-256 mismatch: "
-            f"{', '.join(sha_mismatch_files[:5])}"
-        )
+    if sha_mismatch:
+        metrics["repro_sha_mismatch_files"] = sha_mismatch
+        warn.append(f"clean-room skipped {len(sha_mismatch)} manifest file(s) due to SHA-256 mismatch: {', '.join(sha_mismatch[:5])}")
 
-    # Copy decision_contract.yaml if present (read-only contract metadata, never caches)
     dc_src = app_dir / "decision_contract.yaml"
     if dc_src.is_file() and not dc_src.is_symlink():
         shutil.copy2(dc_src, tmp_root / "decision_contract.yaml")
-
-    # Copy pure-.py local packages (ma_lib or v3) if present directly inside app_dir
-    for pkg_name in ("ma_lib", "v3"):
-        pkg_src = app_dir / pkg_name
+    for pkg in ("ma_lib", "v3"):
+        pkg_src = app_dir / pkg
         if pkg_src.is_dir() and not pkg_src.is_symlink():
-            for pyf in pkg_src.rglob("*.py"):
-                if "__pycache__" in pyf.parts or pyf.is_symlink():
-                    continue
-                dst_p = tmp_root / pkg_name / pyf.relative_to(pkg_src)
-                dst_p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(pyf, dst_p)
-
+            _copy_py_tree(pkg_src, tmp_root / pkg)
 
 
 def _build_cleanroom_env(
-    app_dir: Path,
-    tmp_root: Path,
-    tmp_model: Path,
-    tmp_data: Path,
-    tmp_out: Path,
-    *,
-    extra_pythonpath: str | None = None,
-    forbidden_roots: Sequence[str | Path] | None = None,
+    app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, tmp_out: Path,
+    *, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
 ) -> dict[str, str]:
-    # P0-1/P0-2 + P1-12c + v3.5.2 Fix: Strict allowlist env & multi-root confinement (blocks BOTH app_dir
-    # AND state_dir/sealed_vault/snapshots/consortium prototypes!).
     forb_list = [os.path.realpath(str(app_dir.resolve()))]
     for fr in (forbidden_roots or ()):
         try:
-            rp_f = os.path.realpath(str(Path(fr).resolve()))
-            if rp_f and rp_f not in forb_list:
-                forb_list.append(rp_f)
+            rp = os.path.realpath(str(Path(fr).resolve()))
+            if rp and rp not in forb_list:
+                forb_list.append(rp)
         except OSError:
             continue
-    tmp_root_str = str(tmp_root)
     hook_dir = tmp_root / "_v3_cleanroom_hook"
     hook_dir.mkdir(parents=True, exist_ok=True)
     hook_code = (
         "import os, sys\n"
         f"_FORBIDDEN = {forb_list!r}\n"
-        f"_TMP = os.path.realpath({tmp_root_str!r})\n"
+        f"_TMP = os.path.realpath({str(tmp_root)!r})\n"
         "def _is_blocked(rp):\n"
         "    if rp == _TMP or rp.startswith(_TMP + os.sep):\n"
         "        return False\n"
-        "    for froot in _FORBIDDEN:\n"
-        "        if rp == froot or rp.startswith(froot + os.sep):\n"
-        "            return True\n"
-        "    return False\n"
+        "    return any(rp == f or rp.startswith(f + os.sep) for f in _FORBIDDEN)\n"
         "def _v3_cleanroom_audit(ev, args):\n"
         "    if ev in ('socket.connect', 'socket.create_connection', 'urllib.Request'):\n"
         "        raise PermissionError(f'clean-room offline violation: {ev} blocked')\n"
-        "    if ev == 'os.chdir' and args:\n"
-        "        p = args[0]\n"
-        "        if isinstance(p, (str, bytes)):\n"
-        "            ps = os.fsdecode(p)\n"
-        "            if ps and _is_blocked(os.path.realpath(ps)):\n"
-        "                raise PermissionError(f'clean-room chdir escape blocked: {ps}')\n"
-        "    if ev == 'open' and args:\n"
-        "        p = args[0]\n"
-        "        if isinstance(p, (str, bytes)):\n"
-        "            ps = os.fsdecode(p)\n"
-        "            if ps and _is_blocked(os.path.realpath(ps)):\n"
-        "                raise PermissionError(f'clean-room workspace escape blocked: {ps}')\n"
+        "    if ev in ('os.chdir', 'open') and args and isinstance(args[0], (str, bytes)):\n"
+        "        ps = os.fsdecode(args[0])\n"
+        "        if ps and _is_blocked(os.path.realpath(ps)):\n"
+        "            kind = 'chdir' if ev == 'os.chdir' else 'workspace'\n"
+        "            raise PermissionError(f'clean-room {kind} escape blocked: {ps}')\n"
         "if not getattr(sys, '_v3_cleanroom_audit_installed', False):\n"
         "    sys._v3_cleanroom_audit_installed = True\n"
         "    sys.addaudithook(_v3_cleanroom_audit)\n"
@@ -181,160 +167,89 @@ def _build_cleanroom_env(
         "    pass\n"
     )
     (hook_dir / "sitecustomize.py").write_text(hook_code, encoding="utf-8")
-
-    pp_parts = [str(hook_dir), str(tmp_root), str(tmp_model)]
-    if extra_pythonpath:
-        pp_parts.append(extra_pythonpath)
-    env: dict[str, str] = {
+    pp_parts = [str(hook_dir), str(tmp_root), str(tmp_model)] + ([extra_pythonpath] if extra_pythonpath else [])
+    return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(tmp_root),
-        "TMPDIR": str(tmp_root),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-        "OMP_NUM_THREADS": "2",
-        "OPENBLAS_NUM_THREADS": "2",
-        "MKL_NUM_THREADS": "2",
-        "NUMEXPR_NUM_THREADS": "2",
+        "HOME": str(tmp_root), "TMPDIR": str(tmp_root),
+        "LANG": os.environ.get("LANG", "C.UTF-8"), "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "NUMEXPR_NUM_THREADS": "2",
         "MPLCONFIGDIR": str(tmp_root / ".mpl"),
-        "V3_COMPUTE_MODE": "local",
-        "MA_COMPUTE_BACKEND": "local",
-        "DMB_DATA_DIR": str(tmp_data),
-        "DMB_OUT_DIR": str(tmp_out),
+        "V3_COMPUTE_MODE": "local", "MA_COMPUTE_BACKEND": "local",
+        "DMB_DATA_DIR": str(tmp_data), "DMB_OUT_DIR": str(tmp_out),
         "PYTHONPATH": os.pathsep.join(pp_parts),
-        "http_proxy": "http://127.0.0.1:9",
-        "https_proxy": "http://127.0.0.1:9",
-        "HTTP_PROXY": "http://127.0.0.1:9",
-        "HTTPS_PROXY": "http://127.0.0.1:9",
-        "NO_PROXY": "",
-        "PYTHONUNBUFFERED": "1",
+        "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+        "NO_PROXY": "", "PYTHONUNBUFFERED": "1",
     }
-    return env
 
 
 def _verify_cleanroom_outputs_parity(
-    app_dir: Path,
-    orig_scen: Path,
-    tmp_out: Path,
-    repro_scen: Path,
-    elapsed: float,
-    hard: list[str],
-    warn: list[str],
-    metrics: dict[str, Any],
+    app_dir: Path, orig_scen: Path, tmp_out: Path, repro_scen: Path, elapsed: float,
+    hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> tuple[list[dict[str, str]], Path]:
-    # v3.3.0 Lesson 4a: Verify clean-room empty-dir regeneration of ALL core shipped analytic artifacts
-    # (prevents reproduce.py from silently skipping calibration.json / calibration_fit.csv / sensitivity.json / answer.json).
-    regen_missing: list[str] = []
-    for req_name in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json"):
-        shipped_p = app_dir / "output" / req_name
-        regen_p = tmp_out / req_name
-        if shipped_p.is_file() and shipped_p.stat().st_size > 0:
-            if not regen_p.is_file() or regen_p.stat().st_size == 0:
-                regen_missing.append(req_name)
+    regen_missing = [
+        nm for nm in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json")
+        if (app_dir / "output" / nm).is_file() and (app_dir / "output" / nm).stat().st_size > 0
+        and (not (tmp_out / nm).is_file() or (tmp_out / nm).stat().st_size == 0)
+    ]
     metrics["repro_missing_artifacts"] = regen_missing
     if regen_missing:
-        hard.append(
-            f"offline reproduce.py into an empty DMB_OUT_DIR failed to regenerate shipped artifact(s): "
-            f"{', '.join(regen_missing)} (must regenerate calibration & policy outputs cleanly from .py + DMB_DATA_DIR)"
-        )
-    shipped_piv = app_dir / "output" / "pivotal_target_checks.json"
-    regen_piv = tmp_out / "pivotal_target_checks.json"
+        hard.append(f"offline reproduce.py into an empty DMB_OUT_DIR failed to regenerate shipped artifact(s): {', '.join(regen_missing)}")
+
+    shipped_piv, regen_piv = app_dir / "output" / "pivotal_target_checks.json", tmp_out / "pivotal_target_checks.json"
     if shipped_piv.is_file() and regen_piv.is_file():
         try:
-            sp_doc = json.loads(shipped_piv.read_text(encoding="utf-8"))
-            rp_doc = json.loads(regen_piv.read_text(encoding="utf-8"))
-            def _piv_records(raw_obj: Any) -> dict[str, dict[str, float | None]]:
-                pts: dict[str, dict[str, float | None]] = {}
-                entries: list[tuple[str, dict[str, Any]]] = []
-                if isinstance(raw_obj, dict):
-                    if isinstance(raw_obj.get("targets"), list):
-                        entries = [(str(x.get("target_id")), x) for x in raw_obj["targets"] if isinstance(x, dict) and x.get("target_id")]
-                    elif isinstance(raw_obj.get("targets"), dict):
-                        entries = [(str(k), v) for k, v in raw_obj["targets"].items() if isinstance(v, dict)]
-                    else:
-                        entries = [(str(k), v) for k, v in raw_obj.items() if isinstance(v, dict)]
-                elif isinstance(raw_obj, list):
-                    entries = [(str(x.get("target_id")), x) for x in raw_obj if isinstance(x, dict) and x.get("target_id")]
-                for tid, row in entries:
-                    pt_v = _to_float(row.get("modeled_point") if row.get("modeled_point") is not None else row.get("modeled"))
-                    lo_v = _to_float(row.get("ci_low") if row.get("ci_low") is not None else row.get("modeled_low"))
-                    hi_v = _to_float(row.get("ci_high") if row.get("ci_high") is not None else row.get("modeled_high"))
-                    if pt_v is not None and math.isfinite(pt_v):
-                        pts[tid] = {
-                            "point": pt_v,
-                            "ci_low": lo_v if (lo_v is not None and math.isfinite(lo_v)) else None,
-                            "ci_high": hi_v if (hi_v is not None and math.isfinite(hi_v)) else None,
-                        }
-                return pts
-            sp_pts = _piv_records(sp_doc)
-            rp_pts = _piv_records(rp_doc)
+            sp_rows = _extract_pivotal_rows(json.loads(shipped_piv.read_text(encoding="utf-8")))
+            rp_rows = _extract_pivotal_rows(json.loads(regen_piv.read_text(encoding="utf-8")))
             mism: list[str] = []
-            for tid, srec in sp_pts.items():
-                rrec = rp_pts.get(tid)
-                if rrec is None:
+            for tid, srow in sp_rows.items():
+                rrow = rp_rows.get(tid)
+                if rrow is None:
                     mism.append(tid)
                     continue
-                for fld in ("point", "ci_low", "ci_high"):
-                    sv = srec.get(fld)
-                    rv = rrec.get(fld)
-                    if sv is None:
+                for fld, keys in (("point", ("modeled_point", "modeled")), ("ci_low", ("ci_low", "modeled_low")), ("ci_high", ("ci_high", "modeled_high"))):
+                    sv = next((_to_float(srow[k]) for k in keys if srow.get(k) is not None), None)
+                    rv = next((_to_float(rrow[k]) for k in keys if rrow.get(k) is not None), None)
+                    if sv is None or not math.isfinite(sv):
                         continue
-                    if rv is None or abs(rv - sv) > max(1e-4, 0.02 * abs(sv)):
+                    if rv is None or not math.isfinite(rv) or abs(rv - sv) > max(1e-4, 0.02 * abs(sv)):
                         mism.append(f"{tid}.{fld}")
                         break
             if mism:
-                hard.append(
-                    f"offline reproduce.py regenerated pivotal_target_checks.json values mismatching shipped file for: {mism[:5]}"
-                )
+                hard.append(f"offline reproduce.py regenerated pivotal_target_checks.json values mismatching shipped file for: {mism[:5]}")
         except Exception as exc:
             hard.append(f"offline reproduce.py regenerated invalid pivotal_target_checks.json: {exc}")
-    shipped_cal_csv = app_dir / "output" / "calibration_fit.csv"
-    regen_cal_csv = tmp_out / "calibration_fit.csv"
-    if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
-        n_ship_cal = len(_load_csv_rows(shipped_cal_csv))
-        n_regen_cal = len(_load_csv_rows(regen_cal_csv))
-        metrics["repro_cal_fit_rows"] = f"{n_regen_cal}/{n_ship_cal}"
-        if n_ship_cal >= 5 and n_regen_cal < int(0.90 * n_ship_cal):
-            hard.append(
-                f"offline reproduce.py regenerated only {n_regen_cal}/{n_ship_cal} rows of calibration_fit.csv "
-                f"in an empty DMB_OUT_DIR (do not rely on pre-existing output files or drop holdout/validation rows)"
-            )
 
-    orig_rows = _load_csv_rows(orig_scen)
-    repro_rows = _load_csv_rows(repro_scen)
+    shipped_cal_csv, regen_cal_csv = app_dir / "output" / "calibration_fit.csv", tmp_out / "calibration_fit.csv"
+    if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
+        n_ship, n_regen = len(_load_csv_rows(shipped_cal_csv)), len(_load_csv_rows(regen_cal_csv))
+        metrics["repro_cal_fit_rows"] = f"{n_regen}/{n_ship}"
+        if n_ship >= 5 and n_regen < int(0.90 * n_ship):
+            hard.append(f"offline reproduce.py regenerated only {n_regen}/{n_ship} rows of calibration_fit.csv in an empty DMB_OUT_DIR")
+
+    orig_rows, repro_rows = _load_csv_rows(orig_scen), _load_csv_rows(repro_scen)
     if not orig_rows or not repro_rows:
         hard.append(f"scenarios.csv empty (orig={len(orig_rows)}, repro={len(repro_rows)})")
-        return
+        return [], regen_cal_csv
 
-    # P0-3 Fix: Key on ALL non-value columns (scenario, metric, perspective, year, horizon, stratum, age, ...)
-    key_cols = [c for c in orig_rows[0].keys() if c and c.strip().lower() not in _SCEN_VALUE_COLS]
-    if not key_cols:
-        key_cols = list(orig_rows[0].keys())[:3]
+    key_cols = [c for c in orig_rows[0].keys() if c and c.strip().lower() not in _SCEN_VALUE_COLS] or list(orig_rows[0].keys())[:3]
 
     def _row_key(r: dict[str, str]) -> tuple[str, ...]:
         return tuple(str(r.get(c, "")).strip() for c in key_cols)
 
     def _row_vals(r: dict[str, str]) -> tuple[float | None, float | None, float | None]:
-        pt = None
-        for col in ("point", "value", "median", "mean"):
-            if col in r:
-                v = _to_float(r[col])
-                if v is not None:
-                    pt = v
-                    break
+        pt = next((_to_float(r[c]) for c in ("point", "value", "median", "mean") if c in r and _to_float(r[c]) is not None), None)
         lo = _to_float(r.get("ci_low") if "ci_low" in r else r.get("lower"))
         hi = _to_float(r.get("ci_high") if "ci_high" in r else r.get("upper"))
         return pt, lo, hi
 
     orig_map: dict[tuple[str, ...], tuple[float | None, float | None, float | None]] = {}
-    repro_map: dict[tuple[str, ...], tuple[float | None, float | None, float | None]] = {}
     dup_orig = 0
     for r in orig_rows:
         k = _row_key(r)
-        if k in orig_map:
-            dup_orig += 1
+        dup_orig += int(k in orig_map)
         orig_map[k] = _row_vals(r)
-    for r in repro_rows:
-        repro_map[_row_key(r)] = _row_vals(r)
+    repro_map = {_row_key(r): _row_vals(r) for r in repro_rows}
     if dup_orig > 0:
         warn.append(f"scenarios.csv has {dup_orig} duplicate dimension key(s) across {key_cols}")
 
@@ -349,12 +264,10 @@ def _verify_cleanroom_outputs_parity(
         v1, lo1, hi1 = repro_map[k]
         assert v1 is not None
         matched += 1
-        # P1-11 Fix: Reject non-finite values explicitly (inf > inf would otherwise evaluate False!)
         if not (math.isfinite(v0) and math.isfinite(v1)):
             mismatches.append(f"{k}(point): non-finite orig={v0!r} vs repro={v1!r}")
             continue
-        denom = max(abs(v0), abs(v1), 1e-9)
-        if abs(v0 - v1) > max(1e-6, 0.05 * denom):
+        if abs(v0 - v1) > max(1e-6, 0.05 * max(abs(v0), abs(v1), 1e-9)):
             mismatches.append(f"{k}(point): orig={v0:.6g} vs repro={v1:.6g}")
             continue
         for lbl, b0, b1 in (("ci_low", lo0, lo1), ("ci_high", hi0, hi1)):
@@ -362,8 +275,7 @@ def _verify_cleanroom_outputs_parity(
                 if not (math.isfinite(b0) and math.isfinite(b1)):
                     mismatches.append(f"{k}({lbl}): non-finite orig={b0!r} vs repro={b1!r}")
                     break
-                bd = max(abs(b0), abs(b1), 1e-9)
-                if abs(b0 - b1) > max(1e-5, 0.08 * bd):
+                if abs(b0 - b1) > max(1e-5, 0.08 * max(abs(b0), abs(b1), 1e-9)):
                     mismatches.append(f"{k}({lbl}): orig={b0:.6g} vs repro={b1:.6g}")
                     break
     extra_keys = [k for k in repro_map if k not in orig_map]
@@ -374,29 +286,17 @@ def _verify_cleanroom_outputs_parity(
     if matched == 0:
         hard.append("offline reproduce.py produced 0 matched numeric scenario rows")
     elif mismatches and (len(mismatches) / max(matched, 1)) > 0.02:
-        hard.append(
-            f"offline reproduce.py diverged on {len(mismatches)}/{matched} scenario rows "
-            f"(check fixed RNG seeds & deterministic pipeline): {'; '.join(mismatches[:4])}"
-        )
-    elif elapsed > 300:
-        warn.append(f"offline reproduce.py took {elapsed}s (>300s); optimize if possible for headroom")
-
+        hard.append(f"offline reproduce.py diverged on {len(mismatches)}/{matched} scenario rows: {'; '.join(mismatches[:4])}")
+    elif elapsed > 180:
+        warn.append(f"offline reproduce.py took {elapsed}s (>180s target budget); optimize for headroom")
     return repro_rows, regen_cal_csv
 
 
 def _run_cleanroom_coupling_probe(
-    tmp_root: Path,
-    tmp_model: Path,
-    tmp_data: Path,
-    env: dict[str, str],
-    repro_rows: list[dict[str, str]],
-    regen_cal_csv: Path,
-    timeout_s: int,
-    hard: list[str],
-    warn: list[str],
-    metrics: dict[str, Any],
+    tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
+    repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
+    hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> None:
-    # v3.5.2 Host-Run Coupling Probe inside clean-room (catches fake shared-engine shims & self-reported booleans!)
     probe_file: Path | None = None
     for cand_name in ("engine_probe.py", "engine.py", "reproduce.py"):
         cp = tmp_model / cand_name
@@ -409,321 +309,195 @@ def _run_cleanroom_coupling_probe(
                 break
         except Exception:
             continue
+    if probe_file is None:
+        return
 
-    if probe_file is not None:
-        probe_runner = (
-            "import importlib.util, json, sys\n"
-            "import sitecustomize  # noqa: F401\n"
-            f"spec = importlib.util.spec_from_file_location('_v3_probe_mod', {str(probe_file)!r})\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "spec.loader.exec_module(mod)\n"
-            f"res = mod.v3_coupling_probe({str(tmp_data)!r})\n"
-            "print('__V3_PROBE_JSON__' + json.dumps(res))\n"
+    probe_runner = (
+        "import importlib.util, json, sys\nimport sitecustomize  # noqa: F401\n"
+        f"spec = importlib.util.spec_from_file_location('_v3_probe_mod', {str(probe_file)!r})\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r})))\n"
+    )
+    try:
+        p_res = subprocess.run(
+            [sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env,
+            capture_output=True, text=True, timeout=min(120, max(30, int(timeout_s // 2))),
         )
-        try:
-            p_res = subprocess.run(
-                [sys.executable, "-c", probe_runner],
-                cwd=str(tmp_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=min(120, max(30, int(timeout_s // 2))),
-            )
-            if p_res.returncode != 0:
-                tail_p = (p_res.stderr or p_res.stdout or "")[-400:].strip()
-                hard.append(f"host-run v3_coupling_probe() failed (rc={p_res.returncode}): {tail_p}")
-            else:
-                marker = "__V3_PROBE_JSON__"
-                jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
-                pobj = json.loads(jline) if jline else {}
-                metrics["host_coupling_probe"] = {
-                    k: pobj.get(k)
-                    for k in (
-                        "same_engine_verified",
-                        "historical_intervention_present",
-                        "max_rel_diff_zero_vs_observed",
-                        "counterfactual_direction_ok",
-                        "zero_ve_invariance_ok",
-                        "zero_ve_max_rel_diff",
-                        "zero_intervention_max_rel_diff",
-                    )
-                    if k in pobj
-                }
-                if pobj.get("same_engine_verified") is False:
-                    hard.append("host-run v3_coupling_probe() reported same_engine_verified=False")
-                if pobj.get("zero_ve_invariance_ok") is False:
-                    hard.append(
-                        "host-run v3_coupling_probe() reported zero_ve_invariance_ok=False "
-                        "(zero-efficacy/zero-coverage intervention arm diverged from status quo)"
-                    )
-                for zv_k in ("zero_ve_max_rel_diff", "zero_intervention_max_rel_diff"):
-                    if zv_k in pobj and pobj.get(zv_k) is not None:
-                        zv_f = _to_float(pobj.get(zv_k))
-                        if zv_f is None or not math.isfinite(zv_f) or zv_f < 0.0:
-                            hard.append(
-                                f"host-run v3_coupling_probe() reported invalid/negative {zv_k}={pobj.get(zv_k)!r} (must be finite >= 0)"
-                            )
-                        elif zv_f > 1e-4:
-                            hard.append(
-                                f"host-run v3_coupling_probe() failed zero-efficacy invariance: {zv_k}={zv_f:.4g} (>1e-4) "
-                                f"(intervention arm alters baseline dynamics when efficacy/coverage=0)"
-                            )
-                if (
-                    pobj.get("historical_intervention_present") is True
-                    and pobj.get("expected_effect_within_window", True) is not False
-                    and pobj.get("counterfactual_direction_ok") is False
-                ):
-                    hard.append("host-run v3_coupling_probe() failed counterfactual_direction_ok (check S0 vs S1 baseline anchoring)")
-                if (
-                    pobj.get("historical_intervention_present") is True
-                    and pobj.get("expected_effect_within_window", True) is not False
-                    and _to_float(pobj.get("max_rel_diff_zero_vs_observed")) is not None
-                    and float(pobj["max_rel_diff_zero_vs_observed"]) < 0.01
-                ):
-                    hard.append(
-                        f"host-run v3_coupling_probe() detected decoupled intervention engine: "
-                        f"max_rel_diff_zero_vs_observed={float(pobj['max_rel_diff_zero_vs_observed']):.4g} (<0.01)"
-                    )
-                sq_train = pobj.get("status_quo_train_modeled")
-                sq_scen = pobj.get("status_quo_scenarios")
-                int_scen = pobj.get("intervention_scenarios")
-                has_train_map = isinstance(sq_train, dict) and bool(sq_train)
-                has_scen_map = isinstance(sq_scen, dict) and bool(sq_scen)
-                if pobj.get("same_engine_verified") is True and not has_train_map and not has_scen_map:
-                    hard.append(
-                        "host-run v3_coupling_probe() returned same_engine_verified=True without verifiable "
-                        "status_quo_train_modeled or status_quo_scenarios outputs (literal stub probe rejected)"
-                    )
-                # Cross-check probe train predictions against clean-room calibration_fit.csv
-                tr_chk = 0
-                if has_train_map and regen_cal_csv.is_file():
-                    regen_tr = {
-                        f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}": _to_float(
-                            r.get("modeled") if "modeled" in r else r.get("predicted")
-                        )
-                        for r in _load_csv_rows(regen_cal_csv)
-                        if str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample")
-                    }
-                    # Also allow matching by row_id if present
-                    for r in _load_csv_rows(regen_cal_csv):
-                        if r.get("row_id") and str(r.get("split") or "").strip().lower() in ("train", "fit", "calibration", "in_sample"):
-                            regen_tr[str(r["row_id"])] = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
-                    tr_mism: list[str] = []
-                    for pk, pv in sq_train.items():
-                        pf = _to_float(pv)
-                        if pf is None or pk not in regen_tr or regen_tr[pk] is None:
-                            continue
-                        tr_chk += 1
-                        rv = float(regen_tr[pk])  # type: ignore[arg-type]
+        if p_res.returncode != 0:
+            hard.append(f"host-run v3_coupling_probe() failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-400:].strip()}")
+            return
+        marker = "__V3_PROBE_JSON__"
+        jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+        pobj = json.loads(jline) if jline else {}
+        probe_keys = (
+            "same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed",
+            "counterfactual_direction_ok", "zero_ve_invariance_ok", "zero_ve_max_rel_diff", "zero_intervention_max_rel_diff",
+        )
+        metrics["host_coupling_probe"] = {k: pobj.get(k) for k in probe_keys if k in pobj}
+        if pobj.get("same_engine_verified") is False:
+            hard.append("host-run v3_coupling_probe() reported same_engine_verified=False")
+        if pobj.get("zero_ve_invariance_ok") is False:
+            hard.append("host-run v3_coupling_probe() reported zero_ve_invariance_ok=False (zero-efficacy/coverage arm diverged from status quo)")
+        for zv_k in ("zero_ve_max_rel_diff", "zero_intervention_max_rel_diff"):
+            if pobj.get(zv_k) is not None:
+                zv_f = _to_float(pobj.get(zv_k))
+                if zv_f is None or not math.isfinite(zv_f) or zv_f < 0.0:
+                    hard.append(f"host-run v3_coupling_probe() reported invalid/negative {zv_k}={pobj.get(zv_k)!r} (must be finite >= 0)")
+                elif zv_f > 1e-4:
+                    hard.append(f"host-run v3_coupling_probe() failed zero-efficacy invariance: {zv_k}={zv_f:.4g} (>1e-4)")
+        if pobj.get("historical_intervention_present") is True and pobj.get("expected_effect_within_window", True) is not False:
+            if pobj.get("counterfactual_direction_ok") is False:
+                hard.append("host-run v3_coupling_probe() failed counterfactual_direction_ok (check baseline anchoring)")
+            zdiff = _to_float(pobj.get("max_rel_diff_zero_vs_observed"))
+            if zdiff is not None and zdiff < 0.01:
+                hard.append(f"host-run v3_coupling_probe() detected decoupled intervention engine: max_rel_diff_zero_vs_observed={zdiff:.4g} (<0.01)")
+
+        sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
+        has_train = isinstance(sq_train, dict) and bool(sq_train)
+        has_scen = isinstance(sq_scen, dict) and bool(sq_scen)
+        if pobj.get("same_engine_verified") is True and not has_train and not has_scen:
+            hard.append("host-run v3_coupling_probe() returned same_engine_verified=True without verifiable status_quo_train_modeled or status_quo_scenarios outputs (literal stub probe rejected)")
+
+        tr_chk = 0
+        if has_train and regen_cal_csv.is_file():
+            regen_tr: dict[str, float | None] = {}
+            for r in _load_csv_rows(regen_cal_csv):
+                if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
+                    continue
+                mv = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                regen_tr[f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"] = mv
+                if r.get("row_id"):
+                    regen_tr[str(r["row_id"])] = mv
+            tr_mism: list[str] = []
+            for pk, pv in sq_train.items():
+                pf, rv = _to_float(pv), regen_tr.get(pk)
+                if pf is None or rv is None:
+                    continue
+                tr_chk += 1
+                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
+                    tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}")
+            metrics["host_coupling_train_checked"] = tr_chk
+            if tr_chk == 0:
+                warn.append("host-run v3_coupling_probe() returned status_quo_train_modeled keys matching 0 rows in calibration_fit.csv")
+            elif tr_mism:
+                hard.append(f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv ({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}")
+
+        sc_sq_chk = 0
+        if has_scen or (isinstance(int_scen, dict) and bool(int_scen)):
+            scen_multi: dict[str, list[float]] = {}
+            scen_full: dict[str, float] = {}
+            extra_dims = [c for c in (repro_rows[0].keys() if repro_rows else []) if c and c.strip().lower() not in _SCEN_VALUE_COLS and c.strip().lower() not in ("scenario", "strategy", "metric")]
+            for r in repro_rows:
+                sc_n, mt_n = str(r.get("scenario") or r.get("strategy") or "").strip(), str(r.get("metric") or "").strip()
+                pt_v = _to_float(r.get("point") if "point" in r else r.get("value"))
+                if sc_n and mt_n and pt_v is not None:
+                    scen_multi.setdefault(f"{sc_n}|{mt_n}", []).append(pt_v)
+                    if extra_dims:
+                        scen_full[f"{sc_n}|{mt_n}|{'|'.join(str(r.get(c, '')).strip() for c in extra_dims)}"] = pt_v
+
+            def _verify_scen_map(pdict: dict[str, Any], key_name: str, metric_key: str) -> int:
+                sc_mism: list[str] = []
+                sc_chk = 0
+                for pk, pv in pdict.items():
+                    pf = _to_float(pv)
+                    if pf is None:
+                        continue
+                    if pk in scen_full:
+                        sc_chk += 1
+                        rv = scen_full[pk]
                         if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                            tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}")
-                    metrics["host_coupling_train_checked"] = tr_chk
-                    if tr_chk == 0:
-                        warn.append(
-                            "host-run v3_coupling_probe() returned status_quo_train_modeled keys matching 0 rows in "
-                            "calibration_fit.csv (use 'metric|stratum|period' or 'row_id' keys)"
-                        )
-                    elif tr_mism:
-                        hard.append(
-                            f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv "
-                            f"({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}"
-                        )
-                # Cross-check probe status-quo AND active intervention-arm outputs against clean-room scenarios.csv
-                # (Preserve all scenario dimensions so multi-horizon/perspective rows never clobber each other!)
-                sc_sq_chk = 0
-                if has_scen_map or (isinstance(int_scen, dict) and bool(int_scen)):
-                    scen_multi: dict[str, list[float]] = {}
-                    scen_full: dict[str, float] = {}
-                    extra_dims = [
-                        c for c in (repro_rows[0].keys() if repro_rows else [])
-                        if c and c.strip().lower() not in _SCEN_VALUE_COLS
-                        and c.strip().lower() not in ("scenario", "strategy", "metric")
-                    ]
-                    for r in repro_rows:
-                        sc_n = str(r.get("scenario") or r.get("strategy") or "").strip()
-                        mt_n = str(r.get("metric") or "").strip()
-                        pt_v = _to_float(r.get("point") if "point" in r else r.get("value"))
-                        if sc_n and mt_n and pt_v is not None:
-                            scen_multi.setdefault(f"{sc_n}|{mt_n}", []).append(pt_v)
-                            if extra_dims:
-                                dim_s = "|".join(str(r.get(c, "")).strip() for c in extra_dims)
-                                scen_full[f"{sc_n}|{mt_n}|{dim_s}"] = pt_v
+                            sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
+                    elif pk in scen_multi:
+                        sc_chk += 1
+                        vals = scen_multi[pk]
+                        if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
+                            sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
+                metrics[metric_key] = sc_chk
+                if sc_chk == 0:
+                    warn.append(f"host-run v3_coupling_probe() returned {key_name} keys matching 0 rows in scenarios.csv")
+                elif sc_mism:
+                    hard.append(f"host-run v3_coupling_probe() {key_name} output diverged from scenarios.csv ({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}")
+                return sc_chk
 
-                    def _verify_probe_scen_dict(pdict: dict[str, Any], key_name: str, metric_key: str) -> int:
-                        sc_mism: list[str] = []
-                        sc_chk = 0
-                        for pk, pv in pdict.items():
-                            pf = _to_float(pv)
-                            if pf is None:
-                                continue
-                            if pk in scen_full:
-                                sc_chk += 1
-                                rv = scen_full[pk]
-                                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
-                            elif pk in scen_multi:
-                                vals = scen_multi[pk]
-                                sc_chk += 1
-                                if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
-                                    sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
-                        metrics[metric_key] = sc_chk
-                        if sc_chk == 0:
-                            warn.append(
-                                f"host-run v3_coupling_probe() returned {key_name} keys matching 0 rows in "
-                                f"scenarios.csv (use 'scenario|metric' or 'scenario|metric|<dims>' keys)"
-                            )
-                        elif sc_mism:
-                            hard.append(
-                                f"host-run v3_coupling_probe() {key_name} output diverged from scenarios.csv "
-                                f"({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}"
-                            )
-                        return sc_chk
-
-                    if has_scen_map:
-                        sc_sq_chk = _verify_probe_scen_dict(sq_scen, "status_quo_scenarios", "host_coupling_policy_checked")
-                    if isinstance(int_scen, dict) and int_scen:
-                        sq_arm_names = {str(k).split("|", 1)[0].strip().lower() for k in (sq_scen or {})}
-                        int_arm_names = {str(k).split("|", 1)[0].strip().lower() for k in int_scen}
-                        if sq_arm_names and int_arm_names <= sq_arm_names:
-                            hard.append(
-                                "host-run v3_coupling_probe() 'intervention_scenarios' contains only status-quo arm(s); "
-                                "include an active non-baseline intervention scenario"
-                            )
-                        _verify_probe_scen_dict(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
-                    elif len({str(r.get("scenario") or r.get("strategy") or "").strip() for r in repro_rows}) >= 2:
-                        warn.append(
-                            "host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map; "
-                            "include at least one active intervention arm and 'zero_ve_max_rel_diff' for full coupling verification"
-                        )
-                if pobj.get("same_engine_verified") is True and (has_train_map or has_scen_map) and (tr_chk + sc_sq_chk) == 0:
-                    hard.append(
-                        "host-run v3_coupling_probe() matched 0 rows in calibration_fit.csv and scenarios.csv "
-                        "(unverifiable probe keys rejected — use 'metric|stratum|period' and 'scenario|metric' keys)"
-                    )
-        except Exception as exc:
-            hard.append(f"host-run v3_coupling_probe() error: {exc}")
+            if has_scen:
+                sc_sq_chk = _verify_scen_map(sq_scen, "status_quo_scenarios", "host_coupling_policy_checked")
+            if isinstance(int_scen, dict) and int_scen:
+                sq_arms = {str(k).split("|", 1)[0].strip().lower() for k in (sq_scen or {})}
+                int_arms = {str(k).split("|", 1)[0].strip().lower() for k in int_scen}
+                if sq_arms and int_arms <= sq_arms:
+                    hard.append("host-run v3_coupling_probe() 'intervention_scenarios' contains only status-quo arm(s); include an active non-baseline intervention scenario")
+                _verify_scen_map(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
+            elif len({str(r.get("scenario") or r.get("strategy") or "").strip() for r in repro_rows}) >= 2:
+                warn.append("host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map")
+        if pobj.get("same_engine_verified") is True and (has_train or has_scen) and (tr_chk + sc_sq_chk) == 0:
+            hard.append("host-run v3_coupling_probe() matched 0 rows in calibration_fit.csv and scenarios.csv (unverifiable probe keys rejected)")
+    except Exception as exc:
+        hard.append(f"host-run v3_coupling_probe() error: {exc}")
 
 
-
-def _check_cleanroom_sensitivity_parity(
-    app_dir: Path,
-    tmp_out: Path,
-    hard: list[str],
-) -> None:
-    # v3.5.2 Clean-room sensitivity.json n_draws parity check
-    ship_sens = app_dir / "output" / "sensitivity.json"
-    regen_sens = tmp_out / "sensitivity.json"
-    if ship_sens.is_file() and regen_sens.is_file():
-        try:
-            s0 = json.loads(ship_sens.read_text(encoding="utf-8"))
-            s1 = json.loads(regen_sens.read_text(encoding="utf-8"))
-            d0 = _collect_prob_draw_counts(s0)
-            d1 = _collect_prob_draw_counts(s1)
-            if d0 and d1:
-                m0 = min(v for _, v in d0)
-                m1 = min(v for _, v in d1)
-                if abs(m0 - m1) > max(10, int(0.25 * max(m0, m1))):
-                    hard.append(
-                        f"sensitivity.json draw-count mismatch between shipped ({m0}) and clean-room reproduced ({m1})"
-                    )
-        except Exception:
-            pass
-
+def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str]) -> None:
+    s0, s1 = _safe_read_json(app_dir / "output" / "sensitivity.json"), _safe_read_json(tmp_out / "sensitivity.json")
+    if s0 is None or s1 is None:
+        return
+    d0, d1 = _collect_prob_draw_counts(s0), _collect_prob_draw_counts(s1)
+    if d0 and d1:
+        m0, m1 = min(v for _, v in d0), min(v for _, v in d1)
+        if abs(m0 - m1) > max(10, int(0.25 * max(m0, m1))):
+            hard.append(f"sensitivity.json draw-count mismatch between shipped ({m0}) and clean-room reproduced ({m1})")
 
 
 def check_offline_reproduction(
-    app_dir: Path,
-    hard: list[str],
-    warn: list[str],
-    metrics: dict[str, Any],
-    timeout_s: int = 420,
-    extra_pythonpath: str | None = None,
-    forbidden_roots: Sequence[str | Path] | None = None,
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    timeout_s: int = 300, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
 ) -> None:
-    """Clean-room offline reproduction check: copies ONLY .py source files + data_collected/ into an isolated
-    temp directory with proxy-blocked network, physically preventing silent cached-posterior shortcuts."""
-    repro = app_dir / "model" / "reproduce.py"
-    orig_scen = app_dir / "output" / "scenarios.csv"
+    """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block."""
+    repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
     if not repro.is_file() or not orig_scen.is_file():
         return
-
-    # Static advisory scan for explicit default cache reloads
-    try:
-        repro_src = repro.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"use_cache\s*=\s*True|load_cached_posterior", repro_src):
-            warn.append("reproduce.py appears to default to a cached posterior flag; ensure default run recomputes fresh")
-    except Exception:
-        pass
-
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
         tmp_root = Path(td).resolve()
-        tmp_data = tmp_root / "data_collected"
-        tmp_model = tmp_root / "model"
-        tmp_out = tmp_root / "output"
-        tmp_out.mkdir(parents=True, exist_ok=True)
-        tmp_model.mkdir(parents=True, exist_ok=True)
-        tmp_data.mkdir(parents=True, exist_ok=True)
-
+        tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
+        for d in (tmp_data, tmp_model, tmp_out):
+            d.mkdir(parents=True, exist_ok=True)
         _stage_cleanroom_workspace(app_dir, tmp_root, tmp_model, tmp_data, warn, metrics)
-        env = _build_cleanroom_env(
-            app_dir, tmp_root, tmp_model, tmp_data, tmp_out,
-            extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
-        )
-        launcher_code = (
-            "import runpy, sys\n"
-            "import sitecustomize  # noqa: F401\n"
+        env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
+        launcher = (
+            "import runpy, sys\nimport sitecustomize  # noqa: F401\n"
             f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
             f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
         )
         t0 = time.monotonic()
-        proc_obj = subprocess.Popen(
-            [sys.executable, "-c", launcher_code],
-            cwd=str(tmp_root),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
+        proc = subprocess.Popen(
+            [sys.executable, "-c", launcher], cwd=str(tmp_root), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
         )
         try:
-            out_s, err_s = proc_obj.communicate(timeout=timeout_s)
-            rc = proc_obj.returncode
-            elapsed = round(time.monotonic() - t0, 2)
+            out_s, err_s = proc.communicate(timeout=timeout_s)
+            rc, elapsed = proc.returncode, round(time.monotonic() - t0, 2)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc_obj.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
-                proc_obj.kill()
-            proc_obj.communicate()
+                proc.kill()
+            proc.communicate()
             hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
             metrics["repro_seconds"] = timeout_s
             return
         finally:
-            if proc_obj.poll() is None:
+            if proc.poll() is None:
                 try:
-                    os.killpg(proc_obj.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
-                    proc_obj.kill()
-                proc_obj.wait()
-
+                    proc.kill()
+                proc.wait()
         metrics["repro_seconds"] = elapsed
         if rc != 0:
-            tail = (err_s or out_s or "")[-600:].strip()
-            hard.append(
-                f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s — "
-                f"must run from .py sources + DMB_DATA_DIR with no pre-saved caches or network): {tail}"
-            )
+            hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
             return
-
         repro_scen = tmp_out / "scenarios.csv"
         if not repro_scen.is_file():
-            hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR (must honor DMB_OUT_DIR env var)")
+            hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
             return
-
-        repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
-            app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics,
-        )
-        _run_cleanroom_coupling_probe(
-            tmp_root, tmp_model, tmp_data, env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
-        )
+        repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
+        _run_cleanroom_coupling_probe(tmp_root, tmp_model, tmp_data, env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics)
         _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard)

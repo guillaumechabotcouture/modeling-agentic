@@ -1,15 +1,4 @@
-"""Disease-agnostic primary evidence acquisition, full-text table extraction, and manifest management.
-
-Clean Python helpers for Stage 1 (ACQUIRE + EDA) with zero domain literals:
-  - WHO Global Health Observatory (GHO) OData discovery & fetch
-  - DHS Program REST API discovery & subnational/age/sex survey extraction
-  - World Bank WDI indicator fetch
-  - Europe PMC core search (XML-entity safe, zero '<' abstract truncation) + open-access fullTextXML
-    <table-wrap> parser (with official NCBI PMC mirror fallback)
-  - Layout-preserving PDF text & table extractor (via optional pypdf)
-  - In-memory zero-mention blinding filter + SHA-256 manifest.json (both source_url & url)
-  - Schema-valid bibliography.json writer ('papers' + numeric 'parameters')
-"""
+"""Domain-agnostic primary evidence acquisition, table extraction, blinding filter, and manifest management."""
 from __future__ import annotations
 
 import csv
@@ -26,12 +15,19 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import requests
 
 USER_AGENT = "modeling-agentic-v3/3.0 (scientific-evidence-acquisition)"
 DEFAULT_TIMEOUT = 30
+
+_TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
+_NON_OBSERVATION_TEMPORAL_TOKENS = (
+    "birth", "dob", "publication", "published", "pub_year", "report_year",
+    "access", "fetched", "updated", "created", "retrieved", "download", "modified",
+)
+_QUARTER_OR_YM_RE = re.compile(r"^\s*((?:19|20)\d{2})(?:[-/_\s]?[Qq]([1-4])|[-/](0?[1-9]|1[0-2]))\s*$")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -43,12 +39,19 @@ def _clean_text(s: str | None) -> str:
         return ""
     s = html.unescape(str(s))
     s = re.sub(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s+[^<>]*)?>", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+
+
+def _local(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _elem_text(el: ET.Element | None) -> str:
+    return _clean_text("".join(el.itertext())) if el is not None else ""
 
 
 def _http_get(
@@ -59,9 +62,7 @@ def _http_get(
     retries: int = 3,
     headers: dict[str, str] | None = None,
 ) -> requests.Response:
-    hdrs = {"User-Agent": USER_AGENT}
-    if headers:
-        hdrs.update(headers)
+    hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
@@ -79,43 +80,20 @@ def _http_get(
 
 
 def parse_jats_tables(xml_text: str) -> list[dict[str, Any]]:
-    """Extract all <table-wrap> tables from a JATS/PMC fullTextXML document.
-
-    Handles colspan/rowspan cleanly and returns dicts with:
-      table_id, label, caption, headers, rows, n_rows, n_cols, markdown
-    """
+    """Extract all <table-wrap> tables (with colspan/rowspan) from a JATS/PMC fullTextXML document."""
     tables: list[dict[str, Any]] = []
     try:
         root = ET.fromstring(xml_text.encode("utf-8"))
     except ET.ParseError:
         return tables
 
-    def _local(tag: str) -> str:
-        return tag.split("}", 1)[-1] if "}" in tag else tag
-
-    def _elem_text(el: ET.Element | None) -> str:
-        if el is None:
-            return ""
-        return _clean_text("".join(el.itertext()))
-
     for tw in root.iter():
         if _local(tw.tag) != "table-wrap":
             continue
         tid = tw.attrib.get("id") or f"table_{len(tables) + 1}"
-        label = ""
-        caption = ""
-        for ch in tw:
-            lt = _local(ch.tag)
-            if lt == "label":
-                label = _elem_text(ch)
-            elif lt == "caption":
-                caption = _elem_text(ch)
-
-        table_el = None
-        for sub in tw.iter():
-            if _local(sub.tag) == "table":
-                table_el = sub
-                break
+        label = next((_elem_text(ch) for ch in tw if _local(ch.tag) == "label"), "")
+        caption = next((_elem_text(ch) for ch in tw if _local(ch.tag) == "caption"), "")
+        table_el = next((sub for sub in tw.iter() if _local(sub.tag) == "table"), None)
         if table_el is None:
             continue
 
@@ -178,34 +156,23 @@ def parse_jats_tables(xml_text: str) -> list[dict[str, Any]]:
             continue
         max_cols = max(len(r) for r in grid_rows)
         grid_rows = [r + [""] * (max_cols - len(r)) for r in grid_rows]
-        if n_header_rows == 0:
-            n_header_rows = 1
-        if n_header_rows == 1:
-            headers = grid_rows[0]
-        else:
-            headers = [
+        n_header_rows = max(1, n_header_rows)
+        headers = (
+            grid_rows[0] if n_header_rows == 1 else [
                 " / ".join(dict.fromkeys(grid_rows[r][c] for r in range(n_header_rows) if grid_rows[r][c]))
                 for c in range(max_cols)
             ]
+        )
         body = grid_rows[n_header_rows:]
-
         md_lines = [
             f"### {label}: {caption}".strip(": "),
             "| " + " | ".join(h.replace("|", "/") for h in headers) + " |",
             "| " + " | ".join("---" for _ in headers) + " |",
+            *("| " + " | ".join(c.replace("|", "/") for c in r) + " |" for r in body),
         ]
-        for r in body:
-            md_lines.append("| " + " | ".join(c.replace("|", "/") for c in r) + " |")
-
         tables.append({
-            "table_id": tid,
-            "label": label,
-            "caption": caption,
-            "headers": headers,
-            "rows": body,
-            "n_rows": len(body),
-            "n_cols": max_cols,
-            "markdown": "\n".join(md_lines),
+            "table_id": tid, "label": label, "caption": caption, "headers": headers,
+            "rows": body, "n_rows": len(body), "n_cols": max_cols, "markdown": "\n".join(md_lines),
         })
     return tables
 
@@ -218,9 +185,6 @@ def parse_jats_sections(xml_text: str, wanted: tuple[str, ...] = ("method", "res
     except ET.ParseError:
         return {}
 
-    def _local(tag: str) -> str:
-        return tag.split("}", 1)[-1] if "}" in tag else tag
-
     def _collect_paras(node: ET.Element) -> list[str]:
         out_p: list[str] = []
         for ch in node:
@@ -228,33 +192,24 @@ def parse_jats_sections(xml_text: str, wanted: tuple[str, ...] = ("method", "res
             if ct in ("table-wrap", "fig", "ref-list"):
                 continue
             if ct == "p":
-                t = _clean_text("".join(ch.itertext()))
-                if t:
+                if (t := _elem_text(ch)):
                     out_p.append(t)
             elif ct == "sec":
-                sub_t = next((c for c in ch if _local(c.tag) == "title"), None)
-                if sub_t is not None:
-                    st = _clean_text("".join(sub_t.itertext()))
-                    if st:
-                        out_p.append(f"[{st}]")
+                if (st := _elem_text(next((c for c in ch if _local(c.tag) == "title"), None))):
+                    out_p.append(f"[{st}]")
                 out_p.extend(_collect_paras(ch))
         return out_p
 
     for el in root.iter():
         lt = _local(el.tag)
         if lt == "abstract":
-            txt = _clean_text("".join(el.itertext()))
-            if txt:
+            if (txt := _elem_text(el)):
                 out.setdefault("abstract", []).append(txt)
         elif lt == "sec":
-            title_el = next((c for c in el if _local(c.tag) == "title"), None)
-            title = _clean_text("".join(title_el.itertext())) if title_el is not None else ""
+            title = _elem_text(next((c for c in el if _local(c.tag) == "title"), None))
             sec_type = str(el.attrib.get("sec-type") or "").lower()
-            tl = f"{title.lower()} {sec_type}"
-            if any(w in tl for w in wanted):
-                paras = _collect_paras(el)
-                joined = "\n".join(p for p in paras if p)
-                if joined:
+            if any(w in f"{title.lower()} {sec_type}" for w in wanted):
+                if (joined := "\n".join(p for p in _collect_paras(el) if p)):
                     out.setdefault(title or sec_type or "section", []).append(joined)
     return {k: "\n\n".join(v) for k, v in out.items()}
 
@@ -281,38 +236,12 @@ def extract_pdf_text_and_tables(pdf_path: str | Path, max_pages: int = 50) -> di
                 cols = [c.strip() for c in re.split(r"\s{2,}", s) if c.strip()]
                 if len(cols) >= 2:
                     numeric_lines.append({"page": i, "cols": cols})
-    return {
-        "path": str(pdf_path),
-        "n_pages": len(reader.pages),
-        "pages": pages,
-        "table_candidate_rows": numeric_lines,
-    }
-
-
-_TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
-
-
-_NON_OBSERVATION_TEMPORAL_TOKENS = (
-    "birth",
-    "dob",
-    "publication",
-    "published",
-    "pub_year",
-    "report_year",
-    "access",
-    "fetched",
-    "updated",
-    "created",
-    "retrieved",
-    "download",
-    "modified",
-)
-_QUARTER_OR_YM_RE = re.compile(r"^\s*((?:19|20)\d{2})(?:[-/_\s]?[Qq]([1-4])|[-/](0?[1-9]|1[0-2]))\s*$")
+    return {"path": str(pdf_path), "n_pages": len(reader.pages), "pages": pages, "table_candidate_rows": numeric_lines}
 
 
 def _match_temporal_cutoff(cell: Any, op: str, cutoff_year: int) -> tuple[bool, bool]:
     """Return `(matched_holdout, parsed_ok)` for a temporal observation cell against `op cutoff_year`."""
-    from v3.holdout_seal import _match_rule  # lazy import to keep v3.lib standalone
+    from v3.holdout_seal import _match_rule
 
     s = str(cell or "").strip()
     if not s:
@@ -320,50 +249,30 @@ def _match_temporal_cutoff(cell: Any, op: str, cutoff_year: int) -> tuple[bool, 
     matched, parse_failed = _match_rule(s, op, int(cutoff_year))
     if not parse_failed:
         return matched, True
-    mq = _QUARTER_OR_YM_RE.match(s)
-    if mq:
-        yr = int(mq.group(1))
-        matched_q, _ = _match_rule(str(yr), op, int(cutoff_year))
-        return matched_q, True
+    if (mq := _QUARTER_OR_YM_RE.match(s)):
+        return _match_rule(str(int(mq.group(1))), op, int(cutoff_year))[0], True
     return False, False
 
 
-def strip_holdout_csv_text(
-    raw_text: str,
-    cutoff_year: int,
-    *,
-    op: str = ">=",
-) -> tuple[str, int, list[str]]:
-    """Strip rows whose temporal observation column matches `op cutoff_year` before previewing CSVs in Stage 1.
-
-    Excludes non-observation metadata columns (e.g., `year_of_birth`, `publication_year`, `updated_date`)
-    so valid training rows are never dropped, supports quarter/year-month labels (`2022-Q1`, `2022-03`),
-    and fails closed by omitting any row whose observation temporal cell is non-empty yet unparseable.
-    Returns `(filtered_csv_text, n_rows_stripped, matched_temporal_columns)`.
-    """
+def strip_holdout_csv_text(raw_text: str, cutoff_year: int, *, op: str = ">=") -> tuple[str, int, list[str]]:
+    """Strip rows matching `op cutoff_year` on temporal observation columns (fail-closed on unparseable cells)."""
     rows_all = list(csv.reader(raw_text.splitlines()))
     if not rows_all:
         return raw_text, 0, []
-    header = rows_all[0]
-    body = rows_all[1:]
+    header, body = rows_all[0], rows_all[1:]
     yr_idxs = [
         i for i, c in enumerate(header)
-        if c
-        and not any(tok in c.lower() for tok in _NON_OBSERVATION_TEMPORAL_TOKENS)
-        and _TEMPORAL_COL_RE.search(c.strip())
+        if c and not any(tok in c.lower() for tok in _NON_OBSERVATION_TEMPORAL_TOKENS) and _TEMPORAL_COL_RE.search(c.strip())
     ]
     if not yr_idxs:
         return raw_text, 0, []
-    kept: list[list[str]] = []
-    n_stripped = 0
+    kept, n_stripped = [], 0
     for row in body:
-        excluded = False
-        for idx in yr_idxs:
-            if idx < len(row):
-                matched, parsed_ok = _match_temporal_cutoff(row[idx], op, int(cutoff_year))
-                if matched or not parsed_ok:
-                    excluded = True
-                    break
+        excluded = any(
+            (m or not ok)
+            for idx in yr_idxs if idx < len(row)
+            for m, ok in (_match_temporal_cutoff(row[idx], op, int(cutoff_year)),)
+        )
         if excluded:
             n_stripped += 1
         else:
@@ -376,7 +285,7 @@ def strip_holdout_csv_text(
 
 
 class EvidenceStore:
-    """Manages primary dataset downloads, in-memory blinding filters, and SHA-256 manifest.json."""
+    """Manages primary dataset downloads, in-memory blinding filters, and atomic SHA-256 manifest.json."""
 
     def __init__(
         self,
@@ -391,17 +300,11 @@ class EvidenceStore:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         ws_tag = hashlib.sha256(str(self.data_dir.resolve()).encode("utf-8")).hexdigest()[:12]
-        self.search_cache_dir = (
-            Path(search_cache_dir)
-            if search_cache_dir is not None
-            else (Path(tempfile.gettempdir()) / f"v3_search_cache_{ws_tag}")
-        )
+        self.search_cache_dir = Path(search_cache_dir) if search_cache_dir is not None else (Path(tempfile.gettempdir()) / f"v3_search_cache_{ws_tag}")
         self.manifest_path = self.data_dir / "manifest.json"
         self.blinding_note = blinding_note
-        if holdout_cutoff_year is None:
-            env_co = os.environ.get("V3_HOLDOUT_CUTOFF_YEAR", "").strip()
-            if env_co.isdigit():
-                holdout_cutoff_year = int(env_co)
+        if holdout_cutoff_year is None and (env_co := os.environ.get("V3_HOLDOUT_CUTOFF_YEAR", "").strip()).isdigit():
+            holdout_cutoff_year = int(env_co)
         self.holdout_cutoff_year = int(holdout_cutoff_year) if holdout_cutoff_year is not None else None
         self._exclude_re = re.compile(exclude_title_regex, re.I) if exclude_title_regex else None
         self._exclude_ids = tuple(str(x).strip().lower() for x in (exclude_ids or []) if str(x or "").strip())
@@ -424,11 +327,8 @@ class EvidenceStore:
             return False
         if self._exclude_re is not None and self._exclude_re.search(joined):
             return True
-        if self._exclude_ids:
-            low = joined.lower()
-            if any(eid in low for eid in self._exclude_ids):
-                return True
-        return False
+        low = joined.lower()
+        return bool(self._exclude_ids and any(eid in low for eid in self._exclude_ids))
 
     def _confine_path(self, filename: str) -> Path:
         if not filename or filename.strip() != filename:
@@ -437,27 +337,17 @@ class EvidenceStore:
         if p.is_absolute() or ".." in p.parts:
             raise ValueError(f"Filename must be relative to data_dir without '..': {filename!r}")
         root = self.data_dir.resolve()
-        target = (root / p)
-        # Refuse symlinks along any existing prefix or final path
         cur = root
         for part in p.parts:
             cur = cur / part
             if cur.is_symlink():
                 raise ValueError(f"Refusing symlink inside data_dir: {cur}")
-        resolved = target.resolve()
+        resolved = (root / p).resolve()
         if resolved != root and root not in resolved.parents:
             raise ValueError(f"Path escapes data_dir: {filename!r}")
         return resolved
 
-    def save_bytes(
-        self,
-        filename: str,
-        content: bytes,
-        *,
-        source: str,
-        url: str,
-        description: str,
-    ) -> Path:
+    def save_bytes(self, filename: str, content: bytes, *, source: str, url: str, description: str) -> Path:
         if self._is_blocked(filename, url, description):
             raise ValueError(f"Refused saving blinded/excluded source: {filename!r}")
         fp = self._confine_path(filename)
@@ -465,14 +355,9 @@ class EvidenceStore:
         fp.write_bytes(content)
         rel_name = str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/")
         rec = {
-            "filename": rel_name,
-            "source": source,
-            "source_url": url,
-            "url": url,
-            "sha256": _sha256_bytes(content),
-            "bytes": len(content),
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
-            "description": description,
+            "filename": rel_name, "source": source, "source_url": url, "url": url,
+            "sha256": _sha256_bytes(content), "bytes": len(content),
+            "retrieved_at": datetime.now(timezone.utc).isoformat(), "description": description,
         }
         with self._lock:
             self._files[rel_name] = rec
@@ -481,13 +366,7 @@ class EvidenceStore:
 
     def _flush_manifest(self) -> None:
         files = [self._files[k] for k in sorted(self._files)]
-        doc = {
-            "blinding": self.blinding_note,
-            "n_files": len(files),
-            "files": files,
-            "datasets": files,
-        }
-        payload = json.dumps(doc, indent=2)
+        payload = json.dumps({"blinding": self.blinding_note, "n_files": len(files), "files": files, "datasets": files}, indent=2)
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".manifest_", suffix=".tmp", dir=str(self.manifest_path.parent))
         try:
@@ -501,49 +380,55 @@ class EvidenceStore:
                 pass
             raise
 
+    def _write_search_cache(self, save_filename: str, query: str, cleaned: list[dict[str, Any]]) -> bytes:
+        safe_q = "[redacted-query]" if self._is_blocked(query) else query
+        payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+        self.search_cache_dir.mkdir(parents=True, exist_ok=True)
+        (self.search_cache_dir / _safe_filename(Path(save_filename).name)).write_bytes(payload)
+        return payload
+
+    def _save_tables_csv(
+        self, tables: list[dict[str, Any]], pfx: str, source: str, url: str, desc_fn: Callable[[dict[str, Any]], str],
+    ) -> list[str]:
+        csv_paths: list[str] = []
+        for i, tbl in enumerate(tables, 1):
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(tbl["headers"])
+            w.writerows(tbl["rows"])
+            tfn = f"{pfx}_table{i}.csv"
+            self.save_bytes(tfn, buf.getvalue().encode("utf-8"), source=source, url=url, description=desc_fn(tbl))
+            csv_paths.append(tfn)
+        return csv_paths
+
     def preview_csv(
-        self,
-        filename: str,
-        *,
-        max_rows: int = 10,
-        holdout_cutoff_year: int | None = None,
-        op: str = ">=",
+        self, filename: str, *, max_rows: int = 10, holdout_cutoff_year: int | None = None, cutoff_year: int | None = None, op: str = ">=",
     ) -> dict[str, Any]:
         """Inspect schema and leading pre-holdout rows of a saved CSV without exposing post-cutoff holdout rows."""
+        if holdout_cutoff_year is not None and cutoff_year is not None and int(holdout_cutoff_year) != int(cutoff_year):
+            raise ValueError(f"Conflicting holdout_cutoff_year={holdout_cutoff_year} and cutoff_year={cutoff_year}")
         fp = self._confine_path(filename)
         raw_text = fp.read_text(encoding="utf-8", errors="replace")
         raw_rows = list(csv.reader(raw_text.splitlines()))
-        total_body_rows = max(0, len(raw_rows) - 1)
-        eff_cutoff = holdout_cutoff_year if holdout_cutoff_year is not None else self.holdout_cutoff_year
-        n_withheld = 0
-        temporal_cols: list[str] = []
+        eff_cutoff = holdout_cutoff_year if holdout_cutoff_year is not None else (cutoff_year if cutoff_year is not None else self.holdout_cutoff_year)
+        n_withheld, temporal_cols = 0, []
         if eff_cutoff is not None:
             filtered_text, n_withheld, temporal_cols = strip_holdout_csv_text(raw_text, int(eff_cutoff), op=op)
             vis_rows = list(csv.reader(filtered_text.splitlines()))
         else:
             vis_rows = raw_rows
-        header = vis_rows[0] if vis_rows else []
-        body = vis_rows[1:] if len(vis_rows) > 1 else []
-        sample = [dict(zip(header, row)) for row in body[: max(0, int(max_rows))]]
+        header, body = (vis_rows[0] if vis_rows else []), (vis_rows[1:] if len(vis_rows) > 1 else [])
         return {
             "filename": str(fp.relative_to(self.data_dir.resolve())).replace("\\", "/"),
-            "columns": header,
-            "n_rows_total": total_body_rows,
-            "n_rows_visible": len(body),
+            "columns": header, "n_rows_total": max(0, len(raw_rows) - 1), "n_rows_visible": len(body),
             "n_rows_withheld_post_cutoff": n_withheld,
             "holdout_cutoff_year": int(eff_cutoff) if eff_cutoff is not None else None,
             "temporal_columns_filtered": temporal_cols,
-            "sample_rows": sample,
+            "sample_rows": [dict(zip(header, row)) for row in body[: max(0, int(max_rows))]],
         }
 
     def fetch_url(
-        self,
-        url: str,
-        filename: str,
-        *,
-        source: str,
-        description: str,
-        params: dict[str, Any] | None = None,
+        self, url: str, filename: str, *, source: str, description: str, params: dict[str, Any] | None = None,
     ) -> Path:
         if self._is_blocked(url, description, filename):
             raise ValueError(f"Refused fetching blinded/excluded URL: {filename!r}")
@@ -554,50 +439,24 @@ class EvidenceStore:
 
     def who_gho_search(self, keyword: str, top: int = 25) -> list[dict[str, str]]:
         kw = keyword.replace("'", "''")
-        url = "https://ghoapi.azureedge.net/api/Indicator"
-        r = _http_get(url, params={"$filter": f"contains(IndicatorName,'{kw}')", "$top": str(top)})
-        vals = (r.json() or {}).get("value") or []
-        return [{"code": v.get("IndicatorCode", ""), "name": v.get("IndicatorName", "")} for v in vals]
+        r = _http_get("https://ghoapi.azureedge.net/api/Indicator", params={"$filter": f"contains(IndicatorName,'{kw}')", "$top": str(top)})
+        return [{"code": v.get("IndicatorCode", ""), "name": v.get("IndicatorName", "")} for v in ((r.json() or {}).get("value") or [])]
 
     def who_gho_fetch(
-        self,
-        indicator_code: str,
-        *,
-        country_iso3: str | None = None,
-        filename: str | None = None,
-        description: str = "",
+        self, indicator_code: str, *, country_iso3: str | None = None, filename: str | None = None, description: str = "",
     ) -> list[dict[str, Any]]:
-        url = f"https://ghoapi.azureedge.net/api/{indicator_code}"
         params = {"$filter": f"SpatialDim eq '{country_iso3}'"} if country_iso3 else None
-        r = _http_get(url, params=params)
+        r = _http_get(f"https://ghoapi.azureedge.net/api/{indicator_code}", params=params)
         fn = filename or _safe_filename(f"who_gho_{indicator_code}_{country_iso3 or 'ALL'}.json")
-        self.save_bytes(
-            fn,
-            r.content,
-            source="WHO Global Health Observatory OData API",
-            url=r.url,
-            description=description or f"WHO GHO indicator {indicator_code} ({country_iso3 or 'ALL'})",
-        )
+        self.save_bytes(fn, r.content, source="WHO Global Health Observatory OData API", url=r.url, description=description or f"WHO GHO indicator {indicator_code} ({country_iso3 or 'ALL'})")
         return (r.json() or {}).get("value") or []
 
     def world_bank_fetch(
-        self,
-        iso3: str,
-        indicator_code: str,
-        *,
-        filename: str | None = None,
-        description: str = "",
+        self, iso3: str, indicator_code: str, *, filename: str | None = None, description: str = "",
     ) -> dict[int, float]:
-        url = f"https://api.worldbank.org/v2/country/{iso3}/indicator/{indicator_code}"
-        r = _http_get(url, params={"format": "json", "per_page": "1000"})
+        r = _http_get(f"https://api.worldbank.org/v2/country/{iso3}/indicator/{indicator_code}", params={"format": "json", "per_page": "1000"})
         fn = filename or _safe_filename(f"wb_{indicator_code}_{iso3}.json")
-        self.save_bytes(
-            fn,
-            r.content,
-            source="World Bank WDI API",
-            url=r.url,
-            description=description or f"World Bank {indicator_code} for {iso3}",
-        )
+        self.save_bytes(fn, r.content, source="World Bank WDI API", url=r.url, description=description or f"World Bank {indicator_code} for {iso3}")
         j = r.json()
         rows = j[1] if isinstance(j, list) and len(j) > 1 and isinstance(j[1], list) else []
         out: dict[int, float] = {}
@@ -610,15 +469,10 @@ class EvidenceStore:
         return out
 
     def dhs_search_indicators(self, keyword: str, max_results: int = 30) -> list[dict[str, str]]:
-        r = _http_get(
-            "https://api.dhsprogram.com/rest/dhs/indicators",
-            params={"returnFields": "IndicatorId,Label,Definition", "perpage": "2000"},
-        )
-        kw = keyword.lower()
-        hits = []
+        r = _http_get("https://api.dhsprogram.com/rest/dhs/indicators", params={"returnFields": "IndicatorId,Label,Definition", "perpage": "2000"})
+        kw, hits = keyword.lower(), []
         for row in (r.json() or {}).get("Data") or []:
-            lbl = str(row.get("Label") or "")
-            defn = str(row.get("Definition") or "")
+            lbl, defn = str(row.get("Label") or ""), str(row.get("Definition") or "")
             if kw in lbl.lower() or kw in defn.lower():
                 hits.append({"id": str(row.get("IndicatorId") or ""), "label": lbl})
                 if len(hits) >= max_results:
@@ -626,230 +480,113 @@ class EvidenceStore:
         return hits
 
     def dhs_fetch(
-        self,
-        country_ids: str,
-        indicator_ids: str,
-        *,
-        breakdown: str = "all",
-        filename: str | None = None,
-        description: str = "",
+        self, country_ids: str, indicator_ids: str, *, breakdown: str = "all", filename: str | None = None, description: str = "",
     ) -> list[dict[str, Any]]:
-        url = "https://api.dhsprogram.com/rest/dhs/data"
-        eff_breakdown = breakdown
-        params = {
-            "countryIds": country_ids,
-            "indicatorIds": indicator_ids,
-            "breakdown": eff_breakdown,
-            "perPage": "1000",
-        }
+        url, eff_b = "https://api.dhsprogram.com/rest/dhs/data", breakdown
+        params = {"countryIds": country_ids, "indicatorIds": indicator_ids, "breakdown": eff_b, "perPage": "1000"}
         r = _http_get(url, params=params)
         rows = (r.json() or {}).get("Data") or []
-        if not rows and eff_breakdown == "subnational":
-            eff_breakdown = "all"
-            params["breakdown"] = eff_breakdown
+        if not rows and eff_b == "subnational":
+            eff_b = params["breakdown"] = "all"
             r = _http_get(url, params=params)
             rows = (r.json() or {}).get("Data") or []
-        fn = filename or _safe_filename(f"dhs_{country_ids}_{indicator_ids}_{eff_breakdown}.json")
-        self.save_bytes(
-            fn,
-            r.content,
-            source="DHS Program Indicator API",
-            url=r.url,
-            description=description or f"DHS {indicator_ids} for {country_ids} ({eff_breakdown})",
-        )
+        fn = filename or _safe_filename(f"dhs_{country_ids}_{indicator_ids}_{eff_b}.json")
+        self.save_bytes(fn, r.content, source="DHS Program Indicator API", url=r.url, description=description or f"DHS {indicator_ids} for {country_ids} ({eff_b})")
         return rows
 
-    def hdx_search(
-        self,
-        query: str,
-        *,
-        rows: int = 15,
-        save_filename: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Query the Humanitarian Data Exchange (HDX) CKAN API for open tabular surveillance/operational datasets.
-
-        Results are filtered in memory through blinding rules; optional `save_filename` is written strictly
-        inside `search_cache_dir` (never inside `data_collected/`).
-        """
-        url = "https://data.humdata.org/api/3/action/package_search"
-        r = _http_get(url, params={"q": query, "rows": str(rows)})
-        raw_pkgs = ((r.json() or {}).get("result") or {}).get("results") or []
+    def hdx_search(self, query: str, *, rows: int = 15, save_filename: str | None = None) -> list[dict[str, Any]]:
+        """Query HDX CKAN API for open tabular datasets (blinded in memory; cache isolated outside data_dir)."""
+        r = _http_get("https://data.humdata.org/api/3/action/package_search", params={"q": query, "rows": str(rows)})
         cleaned: list[dict[str, Any]] = []
-        for pkg in raw_pkgs:
+        for pkg in (((r.json() or {}).get("result") or {}).get("results") or []):
             if not isinstance(pkg, dict):
                 continue
-            title = _clean_text(pkg.get("title"))
-            notes_full = _clean_text(pkg.get("notes"))
-            org = _clean_text((pkg.get("organization") or {}).get("title"))
-            pkg_name = str(pkg.get("name") or "")
+            title, notes_full = _clean_text(pkg.get("title")), _clean_text(pkg.get("notes"))
+            org, pkg_name = _clean_text((pkg.get("organization") or {}).get("title")), str(pkg.get("name") or "")
             if self._is_blocked(title, notes_full, org, pkg_name, pkg.get("id")):
                 continue
-            notes = notes_full[:600]
-            resources: list[dict[str, Any]] = []
+            resources = []
             for res in (pkg.get("resources") or []):
                 if not isinstance(res, dict):
                     continue
-                rurl = str(res.get("url") or res.get("download_url") or "").strip()
-                rname = _clean_text(res.get("name"))
-                if not rurl or self._is_blocked(rname, rurl, res.get("description")):
-                    continue
-                resources.append({
-                    "name": rname,
-                    "format": str(res.get("format") or "").upper(),
-                    "url": rurl,
-                    "last_modified": res.get("last_modified"),
-                    "size": res.get("size"),
-                })
+                rurl, rname = str(res.get("url") or res.get("download_url") or "").strip(), _clean_text(res.get("name"))
+                if rurl and not self._is_blocked(rname, rurl, res.get("description")):
+                    resources.append({"name": rname, "format": str(res.get("format") or "").upper(), "url": rurl, "last_modified": res.get("last_modified"), "size": res.get("size")})
             cleaned.append({
-                "id": str(pkg.get("id") or ""),
-                "name": pkg_name,
-                "title": title,
-                "organization": org,
-                "dataset_date": str(pkg.get("dataset_date") or ""),
-                "last_modified": pkg.get("metadata_modified"),
-                "notes": notes,
-                "resources": resources,
+                "id": str(pkg.get("id") or ""), "name": pkg_name, "title": title, "organization": org,
+                "dataset_date": str(pkg.get("dataset_date") or ""), "last_modified": pkg.get("metadata_modified"),
+                "notes": notes_full[:600], "resources": resources,
             })
         if save_filename:
-            safe_q = "[redacted-query]" if self._is_blocked(query) else query
-            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
-            self.search_cache_dir.mkdir(parents=True, exist_ok=True)
-            (self.search_cache_dir / _safe_filename(Path(save_filename).name)).write_bytes(payload)
+            self._write_search_cache(save_filename, query, cleaned)
         return cleaned
 
     def zenodo_search(
-        self,
-        query: str,
-        *,
-        size: int = 15,
-        record_type: str | None = "dataset",
-        save_filename: str | None = None,
+        self, query: str, *, size: int = 15, record_type: str | None = "dataset", save_filename: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Query the Zenodo REST API for open peer-reviewed datasets and supplementary archives.
-
-        Results are filtered in memory through blinding rules; optional `save_filename` is written strictly
-        inside `search_cache_dir` (never inside `data_collected/`).
-        """
-        url = "https://zenodo.org/api/records"
-        params: dict[str, str] = {"q": query, "size": str(size)}
-        if record_type:
-            params["type"] = str(record_type)
-        r = _http_get(url, params=params)
-        raw_hits = ((r.json() or {}).get("hits") or {}).get("hits") or []
+        """Query Zenodo REST API for open peer-reviewed datasets (blinded in memory; cache isolated outside data_dir)."""
+        params = {"q": query, "size": str(size), **({"type": str(record_type)} if record_type else {})}
+        r = _http_get("https://zenodo.org/api/records", params=params)
         cleaned: list[dict[str, Any]] = []
-        for hit in raw_hits:
+        for hit in (((r.json() or {}).get("hits") or {}).get("hits") or []):
             if not isinstance(hit, dict):
                 continue
             meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
-            title = _clean_text(meta.get("title"))
-            desc_full = _clean_text(meta.get("description"))
+            title, desc_full = _clean_text(meta.get("title")), _clean_text(meta.get("description"))
             doi = str(hit.get("doi") or meta.get("doi") or "")
-            creators = "; ".join(
-                _clean_text(c.get("name")) for c in (meta.get("creators") or []) if isinstance(c, dict)
-            )
+            creators = "; ".join(_clean_text(c.get("name")) for c in (meta.get("creators") or []) if isinstance(c, dict))
             if self._is_blocked(title, desc_full, creators, doi, hit.get("id")):
                 continue
-            desc = desc_full[:600]
-            files: list[dict[str, Any]] = []
+            files = []
             for fobj in (hit.get("files") or []):
                 if not isinstance(fobj, dict):
                     continue
-                fkey = str(fobj.get("key") or "").strip()
-                dl_url = str(((fobj.get("links") or {}).get("self")) or "").strip()
-                if not dl_url or self._is_blocked(fkey, dl_url):
-                    continue
-                files.append({
-                    "filename": fkey,
-                    "size": fobj.get("size"),
-                    "checksum": fobj.get("checksum"),
-                    "url": dl_url,
-                })
+                fkey, dl_url = str(fobj.get("key") or "").strip(), str(((fobj.get("links") or {}).get("self")) or "").strip()
+                if dl_url and not self._is_blocked(fkey, dl_url):
+                    files.append({"filename": fkey, "size": fobj.get("size"), "checksum": fobj.get("checksum"), "url": dl_url})
+            links = hit.get("links") or {}
             cleaned.append({
-                "id": str(hit.get("id") or ""),
-                "doi": doi,
-                "title": title,
-                "creators": creators,
+                "id": str(hit.get("id") or ""), "doi": doi, "title": title, "creators": creators,
                 "publication_date": str(meta.get("publication_date") or ""),
                 "license": str(((meta.get("license") or {}).get("id")) or ""),
-                "html_url": str(((hit.get("links") or {}).get("self_html")) or ((hit.get("links") or {}).get("html")) or ""),
-                "description": desc,
-                "files": files,
+                "html_url": str(links.get("self_html") or links.get("html") or ""),
+                "description": desc_full[:600], "files": files,
             })
         if save_filename:
-            safe_q = "[redacted-query]" if self._is_blocked(query) else query
-            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
-            self.search_cache_dir.mkdir(parents=True, exist_ok=True)
-            (self.search_cache_dir / _safe_filename(Path(save_filename).name)).write_bytes(payload)
+            self._write_search_cache(save_filename, query, cleaned)
         return cleaned
 
     def epmc_search(
-        self,
-        query: str,
-        *,
-        page_size: int = 25,
-        open_access_only: bool = False,
-        save_filename: str | None = None,
-        allow_data_dir_save: bool = False,
+        self, query: str, *, page_size: int = 25, open_access_only: bool = False,
+        save_filename: str | None = None, allow_data_dir_save: bool = False,
     ) -> list[dict[str, Any]]:
         q = f"({query}) AND OPEN_ACCESS:y AND HAS_FT:y" if open_access_only else query
         url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
         r = _http_get(url, params={"query": q, "format": "json", "resultType": "core", "pageSize": str(page_size)})
-        raw_results = ((r.json() or {}).get("resultList") or {}).get("result") or []
-
         cleaned: list[dict[str, Any]] = []
-        for item in raw_results:
-            title = _clean_text(item.get("title"))
-            authors = _clean_text(item.get("authorString"))
-            abstract = _clean_text(item.get("abstractText"))
-            journal = _clean_text(
-                (item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle")
-            )
-            if self._is_blocked(
-                title, authors, journal, abstract, item.get("pubYear"),
-                item.get("pmid"), item.get("pmcid"), item.get("doi"),
-            ):
+        for item in (((r.json() or {}).get("resultList") or {}).get("result") or []):
+            title, authors, abstract = _clean_text(item.get("title")), _clean_text(item.get("authorString")), _clean_text(item.get("abstractText"))
+            journal = _clean_text((item.get("journalInfo") or {}).get("journal", {}).get("title") or item.get("journalTitle"))
+            if self._is_blocked(title, authors, journal, abstract, item.get("pubYear"), item.get("pmid"), item.get("pmcid"), item.get("doi")):
                 continue
             cleaned.append({
-                "pmid": str(item.get("pmid") or ""),
-                "pmcid": str(item.get("pmcid") or ""),
-                "doi": str(item.get("doi") or ""),
-                "title": title,
-                "authors": authors,
-                "year": item.get("pubYear"),
-                "journal": journal,
+                "pmid": str(item.get("pmid") or ""), "pmcid": str(item.get("pmcid") or ""),
+                "doi": str(item.get("doi") or ""), "title": title, "authors": authors,
+                "year": item.get("pubYear"), "journal": journal,
                 "is_open_access": str(item.get("isOpenAccess") or "") == "Y",
-                "has_fulltext": bool(item.get("pmcid")),
-                "abstract": abstract,
+                "has_fulltext": bool(item.get("pmcid")), "abstract": abstract,
             })
-
         if save_filename:
-            # Scrub query/URL provenance before saving if exclusion regex matches
-            safe_q = "[redacted-query]" if self._is_blocked(q) else q
-            safe_url = url if self._is_blocked(r.url) else r.url
-            payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
             if allow_data_dir_save:
-                self.save_bytes(
-                    save_filename,
-                    payload,
-                    source="Europe PMC REST API (filtered primary literature)",
-                    url=safe_url,
-                    description=f"Europe PMC primary search ({len(cleaned)} records)",
-                )
+                safe_q = "[redacted-query]" if self._is_blocked(q) else q
+                safe_url = url if self._is_blocked(r.url) else r.url
+                payload = json.dumps({"query": safe_q, "n_kept": len(cleaned), "results": cleaned}, indent=2).encode("utf-8")
+                self.save_bytes(save_filename, payload, source="EPMC REST API (filtered primary literature)", url=safe_url, description=f"EPMC primary search ({len(cleaned)} records)")
             else:
-                # v3.5.1 Fix: Keep raw multi-hit search listings OUTSIDE data_collected/ (in search_cache_dir)
-                # so uninspected search hits cannot pollute data_collected/ or trip blinding audits.
-                self.search_cache_dir.mkdir(parents=True, exist_ok=True)
-                cache_path = self.search_cache_dir / _safe_filename(Path(save_filename).name)
-                cache_path.write_bytes(payload)
+                self._write_search_cache(save_filename, q, cleaned)
         return cleaned
 
-    def epmc_fetch_fulltext_tables(
-        self,
-        pmcid: str,
-        *,
-        prefix: str | None = None,
-        save_tables_csv: bool = True,
-    ) -> dict[str, Any]:
+    def epmc_fetch_fulltext_tables(self, pmcid: str, *, prefix: str | None = None, save_tables_csv: bool = True) -> dict[str, Any]:
         """Download open-access PMC fullTextXML and extract ALL <table-wrap> tables + Methods/Results text."""
         pmcid = pmcid.strip().upper()
         if not pmcid.startswith("PMC"):
@@ -860,8 +597,7 @@ class EvidenceStore:
         try:
             r = _http_get(url, timeout=15, retries=1)
         except Exception:
-            url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-            r = _http_get(url, params={"db": "pmc", "id": pmcid, "retmode": "xml"}, timeout=35, retries=2)
+            r = _http_get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", params={"db": "pmc", "id": pmcid, "retmode": "xml"}, timeout=35, retries=2)
             url = r.url
         xml_text = r.text
         m_title = re.search(r"<article-title[^>]*>(.*?)</article-title>", xml_text, re.S | re.I)
@@ -870,129 +606,48 @@ class EvidenceStore:
         surnames = [_clean_text(m) for m in re.findall(r"<surname[^>]*>(.*?)</surname>", xml_text[:25000], re.S | re.I)]
         if self._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames)):
             return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
-
         pfx = _safe_filename(prefix or f"epmc_ft_{pmcid}")
-        self.save_bytes(
-            f"{pfx}.xml",
-            r.content,
-            source="Europe PMC Open-Access Full-Text JATS XML",
-            url=url,
-            description=f"Full-text JATS XML for {pmcid}: {art_title[:120]}",
+        self.save_bytes(f"{pfx}.xml", r.content, source="PMC Open-Access Full-Text JATS XML", url=url, description=f"Full-text JATS XML for {pmcid}: {art_title[:120]}")
+        tables, sections = parse_jats_tables(xml_text), parse_jats_sections(xml_text)
+        csv_paths = (
+            self._save_tables_csv(tables, pfx, "PMC Open-Access Full-Text Table Extraction", url, lambda tbl: f"{pmcid} {tbl['label']}: {tbl['caption'][:120]}")
+            if (save_tables_csv and tables) else []
         )
-        tables = parse_jats_tables(xml_text)
-        sections = parse_jats_sections(xml_text)
-
-        csv_paths: list[str] = []
-        if save_tables_csv and tables:
-            for i, tbl in enumerate(tables, 1):
-                buf = io.StringIO()
-                w = csv.writer(buf)
-                w.writerow(tbl["headers"])
-                w.writerows(tbl["rows"])
-                tfn = f"{pfx}_table{i}.csv"
-                self.save_bytes(
-                    tfn,
-                    buf.getvalue().encode("utf-8"),
-                    source="Europe PMC Open-Access Full-Text Table Extraction",
-                    url=url,
-                    description=f"{pmcid} {tbl['label']}: {tbl['caption'][:120]}",
-                )
-                csv_paths.append(tfn)
-
-        return {
-            "pmcid": pmcid,
-            "title": art_title,
-            "n_tables": len(tables),
-            "tables": tables,
-            "table_csvs": csv_paths,
-            "sections": sections,
-        }
+        return {"pmcid": pmcid, "title": art_title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "sections": sections}
 
     def fetch_html_tables(
-        self,
-        url: str,
-        *,
-        prefix: str,
-        source: str = "Open Public-Health HTML Report",
-        save_tables_csv: bool = True,
-        save_text: bool = True,
-        max_text_chars: int = 80000,
+        self, url: str, *, prefix: str, source: str = "Open Public-Health HTML Report",
+        save_tables_csv: bool = True, save_text: bool = True, max_text_chars: int = 80000,
     ) -> dict[str, Any]:
-        """Fetch an open HTML report/bulletin (e.g., recent-year surveillance pages not yet indexed on PMC),
-        apply in-memory blinding filters, and extract all structured HTML <table> elements into CSVs.
-        """
+        """Fetch an open HTML report, apply in-memory blinding filters, and extract HTML <table> grids to CSVs."""
         url = str(url).strip()
         if self._is_blocked(url):
             return {"url": url, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
-        r = _http_get(url)
-        html_text = r.text
-        title, tables, body_text = parse_html_tables(html_text)
+        title, tables, body_text = parse_html_tables(_http_get(url).text)
         if self._is_blocked(url, title):
             return {"url": url, "title": title, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}
-
         pfx = _safe_filename(prefix)
-        csv_paths: list[str] = []
-        if save_tables_csv and tables:
-            for i, tbl in enumerate(tables, 1):
-                buf = io.StringIO()
-                w = csv.writer(buf)
-                w.writerow(tbl["headers"])
-                w.writerows(tbl["rows"])
-                tfn = f"{pfx}_table{i}.csv"
-                self.save_bytes(
-                    tfn,
-                    buf.getvalue().encode("utf-8"),
-                    source=f"{source} (HTML Table Extraction)",
-                    url=url,
-                    description=f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}",
-                )
-                csv_paths.append(tfn)
-
+        csv_paths = (
+            self._save_tables_csv(tables, pfx, f"{source} (HTML Table Extraction)", url, lambda tbl: f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}")
+            if (save_tables_csv and tables) else []
+        )
         text_path: str | None = None
         if save_text and body_text:
-            tfn = f"{pfx}_text.txt"
-            self.save_bytes(
-                tfn,
-                body_text[:max_text_chars].encode("utf-8"),
-                source=source,
-                url=url,
-                description=f"Extracted text for {title[:120]}",
-            )
-            text_path = tfn
-
-        return {
-            "url": url,
-            "title": title,
-            "n_tables": len(tables),
-            "tables": tables,
-            "table_csvs": csv_paths,
-            "text_file": text_path,
-        }
+            text_path = f"{pfx}_text.txt"
+            self.save_bytes(text_path, body_text[:max_text_chars].encode("utf-8"), source=source, url=url, description=f"Extracted text for {title[:120]}")
+        return {"url": url, "title": title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "text_file": text_path}
 
     def crossref_verify_doi(self, doi: str) -> dict[str, Any]:
         doi = doi.strip()
         if self._is_blocked(doi):
             return {"doi": doi, "blocked": True}
-        url = f"https://api.crossref.org/works/{doi}"
-        r = _http_get(url)
-        msg = (r.json() or {}).get("message") or {}
+        msg = (_http_get(f"https://api.crossref.org/works/{doi}").json() or {}).get("message") or {}
         title = _clean_text((msg.get("title") or [""])[0])
         authors = " ".join(str(a.get("family") or "") for a in (msg.get("author") or []) if isinstance(a, dict))
         if self._is_blocked(doi, title, authors):
             return {"doi": doi, "blocked": True}
-        year = None
-        for k in ("published-print", "published-online", "issued"):
-            parts = ((msg.get(k) or {}).get("date-parts") or [[]])[0]
-            if parts:
-                year = parts[0]
-                break
-        return {
-            "doi": doi,
-            "title": title,
-            "year": year,
-            "journal": _clean_text((msg.get("container-title") or [""])[0]),
-            "url": f"https://doi.org/{doi}",
-        }
+        year = next((parts[0] for k in ("published-print", "published-online", "issued") if (parts := ((msg.get(k) or {}).get("date-parts") or [[]])[0])), None)
+        return {"doi": doi, "title": title, "year": year, "journal": _clean_text((msg.get("container-title") or [""])[0]), "url": f"https://doi.org/{doi}"}
 
 
 class _HTMLTableAndTextParser(HTMLParser):
@@ -1003,13 +658,8 @@ class _HTMLTableAndTextParser(HTMLParser):
         self.tables: list[dict[str, Any]] = []
         self.title_parts: list[str] = []
         self.text_parts: list[str] = []
-        self._skip_depth = 0
-        self._in_title = False
-        self._in_table = 0
-        self._in_caption = False
-        self._in_thead = False
-        self._in_cell = False
-        self._cell_is_th = False
+        self._skip_depth = self._in_table = 0
+        self._in_title = self._in_caption = self._in_thead = self._in_cell = self._cell_is_th = False
         self._cell_colspan = 1
         self._cell_buf: list[str] = []
         self._caption_buf: list[str] = []
@@ -1029,25 +679,20 @@ class _HTMLTableAndTextParser(HTMLParser):
         elif t == "table":
             self._in_table += 1
             if self._in_table == 1:
-                self._caption_buf = []
-                self._cur_rows = []
+                self._caption_buf, self._cur_rows = [], []
         elif self._in_table == 1:
             if t == "caption":
                 self._in_caption = True
             elif t == "thead":
                 self._in_thead = True
             elif t == "tr":
-                self._cur_row = []
-                self._cur_row_all_th = True
+                self._cur_row, self._cur_row_all_th = [], True
             elif t in ("th", "td"):
-                self._in_cell = True
-                self._cell_is_th = (t == "th")
+                self._in_cell, self._cell_is_th, self._cell_buf = True, (t == "th"), []
                 if t == "td":
                     self._cur_row_all_th = False
-                self._cell_buf = []
-                ad = dict(attrs)
                 try:
-                    self._cell_colspan = max(1, min(int(ad.get("colspan") or 1), 20))
+                    self._cell_colspan = max(1, min(int(dict(attrs).get("colspan") or 1), 20))
                 except ValueError:
                     self._cell_colspan = 1
 
@@ -1067,41 +712,23 @@ class _HTMLTableAndTextParser(HTMLParser):
                 body_rows = [r for is_h, r in self._cur_rows if not is_h]
                 if not hdr_rows and body_rows:
                     hdr_rows, body_rows = [body_rows[0]], body_rows[1:]
-                if hdr_rows and body_rows:
-                    ncols = max(len(r) for r in hdr_rows + body_rows)
-                    if ncols >= 2:
-                        headers = [
-                            " / ".join(
-                                dict.fromkeys(
-                                    r[c] for r in hdr_rows if c < len(r) and r[c]
-                                )
-                            ) or f"col_{c + 1}"
-                            for c in range(ncols)
-                        ]
-                        norm_body = [r + [""] * (ncols - len(r)) for r in body_rows if any(x for x in r)]
-                        if norm_body:
-                            idx = len(self.tables) + 1
-                            self.tables.append({
-                                "label": f"Table {idx}",
-                                "caption": cap,
-                                "headers": headers,
-                                "rows": norm_body,
-                            })
+                if hdr_rows and body_rows and (ncols := max(len(r) for r in hdr_rows + body_rows)) >= 2:
+                    headers = [" / ".join(dict.fromkeys(r[c] for r in hdr_rows if c < len(r) and r[c])) or f"col_{c + 1}" for c in range(ncols)]
+                    norm_body = [r + [""] * (ncols - len(r)) for r in body_rows if any(r)]
+                    if norm_body:
+                        self.tables.append({"label": f"Table {len(self.tables) + 1}", "caption": cap, "headers": headers, "rows": norm_body})
             self._in_table -= 1
-            self._in_thead = False
-            self._in_caption = False
+            self._in_thead = self._in_caption = False
         elif self._in_table == 1:
             if t == "caption":
                 self._in_caption = False
             elif t == "thead":
                 self._in_thead = False
             elif t in ("th", "td") and self._in_cell:
-                cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()
-                self._cur_row.extend([cell_txt] * self._cell_colspan)
+                self._cur_row.extend([re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()] * self._cell_colspan)
                 self._in_cell = False
             elif t == "tr" and self._cur_row:
-                is_hdr = self._in_thead or self._cur_row_all_th
-                self._cur_rows.append((is_hdr, self._cur_row))
+                self._cur_rows.append((self._in_thead or self._cur_row_all_th, self._cur_row))
                 self._cur_row = []
 
     def handle_data(self, data: str) -> None:
@@ -1113,10 +740,8 @@ class _HTMLTableAndTextParser(HTMLParser):
             self._caption_buf.append(data)
         elif self._in_table == 1 and self._in_cell:
             self._cell_buf.append(data)
-        elif self._in_table == 0:
-            s = data.strip()
-            if s:
-                self.text_parts.append(s)
+        elif self._in_table == 0 and (s := data.strip()):
+            self.text_parts.append(s)
 
 
 def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
@@ -1124,9 +749,7 @@ def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
     p = _HTMLTableAndTextParser()
     p.feed(html_text)
     p.close()
-    title = re.sub(r"\s+", " ", "".join(p.title_parts)).strip()
-    body = re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
-    return title, p.tables, body
+    return re.sub(r"\s+", " ", "".join(p.title_parts)).strip(), p.tables, re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
 
 
 def write_bibliography(
@@ -1139,16 +762,10 @@ def write_bibliography(
 ) -> Path:
     """Write schema-valid bibliography.json ('papers' + numeric 'parameters', filtering any excluded IDs)."""
     excl = re.compile(exclude_regex, re.I) if exclude_regex else None
-
-    def _keep(rec: dict[str, Any]) -> bool:
-        if excl is None:
-            return True
-        return not bool(excl.search(json.dumps(rec, ensure_ascii=False)))
-
-    clean_papers = [p for p in papers if isinstance(p, dict) and _keep(p)]
+    keep = lambda rec: isinstance(rec, dict) and (excl is None or not excl.search(json.dumps(rec, ensure_ascii=False)))
     clean_params = []
     for p in parameters:
-        if not isinstance(p, dict) or not _keep(p):
+        if not keep(p):
             continue
         rec = dict(p)
         if rec.get("value") is None:
@@ -1157,12 +774,9 @@ def write_bibliography(
                     rec["value"] = rec[alt]
                     break
         clean_params.append(rec)
-    doc: dict[str, Any] = {
-        "papers": clean_papers,
-        "parameters": clean_params,
-    }
+    doc: dict[str, Any] = {"papers": [p for p in papers if keep(p)], "parameters": clean_params}
     if datasets is not None:
-        doc["datasets"] = [d for d in datasets if isinstance(d, dict) and _keep(d)]
+        doc["datasets"] = [d for d in datasets if keep(d)]
     op = Path(out_path)
     op.parent.mkdir(parents=True, exist_ok=True)
     op.write_text(json.dumps(doc, indent=2), encoding="utf-8")

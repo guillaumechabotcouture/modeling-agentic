@@ -53,6 +53,7 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
             elif tag == "stage5_publish_imrad":
                 assert "**Evidence-limited** · Mechanism estimate" in prompt
                 assert "**Exploratory** · Reference-price ranking" not in prompt
+                assert '"claim_tiers"' in prompt and '"tier_counts"' in prompt
                 (app / "output" / "publication_brief.md").write_text("# IMRaD Brief\n" + ("Clean prose. " * 400), encoding="utf-8")
             # Simulate cumulative Claude --continue cost increasing monotonically across builder turns
             return {"rc": 0, "timed_out": False, "seconds": 1.0, "turns": 3, "cost_usd": 2.0 * len(seen_stages), "final_text": "ok"}
@@ -162,7 +163,13 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
         assert meta["publication_status"] == "published_with_caveats"
         assert meta["claim_review"]["claims"]["mechanism"]["status"] == "evidence_limited"
         assert meta["claim_review"]["claims"]["ranking"]["status"] == "no_open_findings"
-        assert "Outstanding specialist findings" in (app / "output" / "publication_brief.md").read_text(encoding="utf-8")
+        brief_txt = (app / "output" / "publication_brief.md").read_text(encoding="utf-8")
+        assert brief_txt.startswith("# IMRaD Brief\n"), brief_txt[:120]
+        assert "Outstanding specialist findings" not in brief_txt
+        gov_p = app / "output" / "governance_appendix.md"
+        assert gov_p.is_file()
+        gov_txt = gov_p.read_text(encoding="utf-8")
+        assert "Outstanding specialist findings" in gov_txt and "**Evidence-limited** · Mechanism estimate" in gov_txt
 
         # Verify non-double-counted cost accounting (max(builder) + sum(critic))
         b_cost, c_cost, t_cost = compute_exact_total_cost(meta["stages"], "claude")
@@ -792,13 +799,13 @@ def test_standalone_handoff_grade_retries_without_reexecuting_modeling() -> None
 
 
 def test_second_pre_policy_repair_requires_verified_target_closure() -> None:
+    """Unified Stage 2a.5 deletes duplicate stage2a5_finding_repair while requiring verified target closure on backtrack."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         for initial_ok, proof, retry_ok in ((True, False, True), (True, True, True), (False, True, False), (False, True, True)):
             app = root / f"{initial_ok}-{proof}-{retry_ok}"
             model = app / "model" / "fit.py"
             finding_id = "pre_policy_mechanistic:1"
-            # Under Option A, a single primary claim with an open pivotal fixable defect blocks policy even if generic cal passes.
             policy_admitted = bool(proof and (initial_ok or retry_ok))
             events = []
             resume_flags: dict[str, bool] = {}
@@ -810,12 +817,10 @@ def test_second_pre_policy_repair_requires_verified_target_closure() -> None:
                     (app / "decision_contract.yaml").write_text("primary_claims:\n  effect: Policy effect\n")
                 if tag == "stage2a_model_calibrate":
                     model.write_text("coefficient = 2\n")
-                if tag == "stage2a5_finding_repair":
-                    assert finding_id in prompt
-                    model.write_text("coefficient = 0.2\n")
                 if tag == "stage2a5_pivotal_backtrack":
                     assert not resume  # fresh framing diagnosis on backtrack
-                    model.write_text("coefficient = 1.5\n")
+                    assert finding_id in prompt
+                    model.write_text("coefficient = 0.2\n")
                 if tag == "stage2b_policy_report":
                     assert policy_admitted
                     assert model.read_text() == "coefficient = 0.2\n"
@@ -838,7 +843,7 @@ def test_second_pre_policy_repair_requires_verified_target_closure() -> None:
                     assert json.loads(prompt.split("\n\n", 1)[1])["calibration_verification"]["ok"] == initial_ok
                     result["assessments"] = [{"review_id": finding_id, "status": "open", "repair":
                                               "Rescale the observation coefficient and check the fitted value"}]
-                if tag == "stage2a5_finding_recheck_retry" and proof:
+                if tag == "stage2a5_pivotal_backtrack_recheck" and proof:
                     result["assessments"] = [{"review_id": finding_id, "status": "resolved",
                                               "artifact": "model/fit.py", "evidence": "The coefficient is 0.2"}]
                 return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps(result)}
@@ -851,19 +856,19 @@ def test_second_pre_policy_repair_requires_verified_target_closure() -> None:
                 V3Config(app_dir=app, log_dir=app / "logs", builder="codex", compute_mode="local", max_cal_repairs=0),
                 builder_runner=builder, critic_runner=critic, verify_runner=verify,
             ).run("Targeted repair control")
-            expected = "resolved" if proof and policy_admitted else "open"
+            assert "stage2a5_finding_repair" not in events
+            assert "stage2a5_finding_recheck_retry" not in events
+            assert "stage2a5_pivotal_backtrack" in events
+            expected = "resolved" if proof else "open"
             assert meta["pre_policy_claim_review"]["findings"][0]["status"] == expected
             if policy_admitted and proof:
                 assert meta["claim_review"]["findings"][0]["status"] == "resolved"
                 assert not meta["claim_review"]["has_unresolved_findings"]
-                assert "stage2a5_pivotal_backtrack" not in events
             if not policy_admitted:
-                assert "stage2a5_pivotal_backtrack" in events
                 assert (app / handoff.HANDOFF).is_file()
                 assert json.loads((app / handoff.HANDOFF).read_text())["publication"] == "blocked_calibration"
             assert ("stage2b_policy_report" in events) == policy_admitted
             assert meta["status"] == ("completed" if policy_admitted else "blocked_calibration")
-            assert "stage2a5_finding_recheck_retry" in events
 
 
 def test_pivotal_triage_scoped_claims_and_p1_regressions() -> None:

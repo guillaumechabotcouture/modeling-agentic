@@ -1084,7 +1084,7 @@ def test_26_claim_review_issue_key_normalization_and_focused_recheck() -> None:
     assert parsed[1]["claim"] == "Emulator error omitted."
 
     prompt = claim_review.recheck_prompt({"c1": "Claim one"}, parsed, "pre-policy calibration")
-    assert "each with claim," in prompt
+    assert "critical_issues" in prompt and "assessments" in prompt
     assert "<= 10 targeted read-only commands" in prompt
 
 
@@ -2021,11 +2021,9 @@ def test_33_pr506_claim_provenance_and_scoped_triage() -> None:
         # 4. End-to-end Orchestrator test: pivotal_direction triggers backtrack, blocks Stage 2b via all_policy_claims_pivotal_blocked,
         #    and allows stage5_blocked_diagnostic_report to emit output/claim_provenance.json cleanly.
         app_e2e = root / "e2e_blk"
-        (app_e2e / "data_collected").mkdir(parents=True)
-        (app_e2e / "model").mkdir(parents=True)
-        (app_e2e / "output").mkdir(parents=True)
-        (app_e2e / "data_collected" / "series.csv").write_text("year,cases\n2019,10\n", encoding="utf-8")
+        _write_valid_workspace(app_e2e)
         (app_e2e / "decision_contract.yaml").write_text(contract_yaml, encoding="utf-8")
+        (app_e2e / "output" / "bibliography.json").write_text(json.dumps(bib, indent=2), encoding="utf-8")
         seen_tags: list[str] = []
 
         def b_e2e(**kw):

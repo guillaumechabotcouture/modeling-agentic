@@ -197,6 +197,7 @@ def test_build_package_and_isolated_execution() -> None:
             assert "skills/policy-modeling/SKILL.md" in names
             assert "skills/policy-modeling/scripts/build_dashboard.py" in names
             assert "skills/policy-modeling/scripts/v3/verifier.py" in names
+            assert "skills/policy-modeling/scripts/v3/brief_format.py" in names
             assert "skills/policy-modeling/scripts/v3/holdout_seal.py" in names
             assert "skills/policy-modeling/scripts/v3/claim_review.py" in names
             assert "skills/policy-modeling/scripts/v3/handoff.py" in names
@@ -244,6 +245,8 @@ def test_build_package_and_isolated_execution() -> None:
 
         # Verify Stage 5 SHA-256 lock snapshot & mutation detection from unpacked plugin!
         subprocess.run([sys.executable, str(sc / "export_brief.py"), "--workspace", str(ws), "--snapshot-hashes"], check=True, capture_output=True)
+        # Writing governance_appendix.md during Stage 5 must NOT trip the working-file lock!
+        (ws / "output" / "governance_appendix.md").write_text("# Governance Appendix\n", encoding="utf-8")
         subprocess.run([sys.executable, str(sc / "export_brief.py"), "--workspace", str(ws), "--verify-lock"], check=True, capture_output=True)
         # Mutate a locked file -> --verify-lock MUST fail with nonzero exit!
         (ws / "output" / "answer.json").write_text("{}", encoding="utf-8")
