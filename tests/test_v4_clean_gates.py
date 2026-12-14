@@ -736,6 +736,112 @@ def test_claim_review_reopen_bug_notice_ordering_and_fork_invariance_wiring() ->
         assert "fork_decision_flipped" in rev_wired["claims"]["c_piv"]["tier_reasons"]
 
 
+def test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards() -> None:
+    """Guard #1: Stage 2a.5 MUST roll back when clean calibration introduces a scoped PIVOTAL_TARGET_MISS
+    hard failure (prev_hards=0 -> after_hards=1, blocked claims 1 -> 2) even if open_pivotal count drops.
+    Guard #2: Verifier MUST flag bibliography.json['papers'] entries with year > cutoff_year as hard failure."""
+    from v3 import verifier
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # Guard #1: Tanzania-style clean->PIVOTAL_TARGET_MISS regression must roll back!
+        app = root / "mono_app"
+        model = app / "model" / "fit.py"
+
+        def b_mono(*, tag: str, **_: Any) -> dict[str, Any]:
+            (app / "model").mkdir(parents=True, exist_ok=True)
+            (app / "output").mkdir(parents=True, exist_ok=True)
+            if tag == "stage1_acquire_eda":
+                (app / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  c1: Claim 1\n  c2: Claim 2\n  c3: Claim 3\n", encoding="utf-8"
+                )
+            elif tag == "stage2a_model_calibrate":
+                model.write_text("v = 'clean_baseline'\n", encoding="utf-8")
+            elif tag in ("stage2a5_pre_policy_repair", "stage2a5_pivotal_backtrack"):
+                model.write_text("v = 'regressed_pivotal'\n", encoding="utf-8")
+            return {"rc": 0, "cost_usd": 0.2, "final_text": "ok"}
+
+        def c_mono(*, tag: str, **_: Any) -> dict[str, Any]:
+            if tag == "stage2a5_mech_benchmark_critic":
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "REVISE",
+                    "critical_issues": [
+                        {"id": "M1", "severity": "HIGH", "claim": "Issue 1", "affected_claims": ["c1"], "decision_impact": "pivotal", "root_cause": "fixable_formulation_or_data"},
+                        {"id": "M2", "severity": "HIGH", "claim": "Issue 2", "affected_claims": ["c1"], "decision_impact": "pivotal", "root_cause": "fixable_formulation_or_data"},
+                    ],
+                })}
+            if tag in ("stage2a5_finding_recheck", "stage2a5_pivotal_backtrack_recheck"):
+                # Open pivotal count drops from 2 -> 1 (M1 resolved), while PIVOTAL_TARGET_MISS blocks c2 & c3!
+                return {"rc": 0, "cost_usd": 0.1, "final_text": json.dumps({
+                    "verdict": "REVISE",
+                    "assessments": [
+                        {"review_id": "pre_policy_mechanistic:1", "status": "resolved", "artifact": "model/fit.py", "evidence": "Fixed M1"},
+                        {"review_id": "pre_policy_mechanistic:2", "status": "open", "evidence": "Still open"},
+                    ],
+                })}
+            return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'}
+
+        def v_mono(*, stage: str, **_: Any) -> dict[str, Any]:
+            if stage == "cal" and model.is_file() and "regressed_pivotal" in model.read_text(encoding="utf-8"):
+                return {
+                    "ok": False,
+                    "hard_failures": ["pivotal target 'anchor_1' missed (claims=['c2', 'c3']): modeled=0.2 vs observed=0.5"],
+                    "hard_codes": ["PIVOTAL_TARGET_MISS"],
+                    "metrics": {
+                        "train_wape": 0.14,
+                        "pivotal_target_results": [{"target_id": "anchor_1", "claims": ["c2", "c3"], "identifiable_from_data": True, "passed": False}],
+                    },
+                }
+            return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
+
+        meta = V3Orchestrator(
+            V3Config(app_dir=app, log_dir=root / "logs_mono", state_dir=root / "state_mono", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            builder_runner=b_mono, critic_runner=c_mono, verify_runner=v_mono,
+        ).run("Stage 2a.5 monotonicity guard test")
+        pre_logs = [e for e in meta["repair_progress_log"] if e["loop"] == "stage2a5_pre_policy_repair"]
+        assert pre_logs and pre_logs[0]["action"] == "rollback_stop", pre_logs
+        assert model.read_text(encoding="utf-8") == "v = 'clean_baseline'\n"
+        assert meta["status"] == "completed", meta
+
+        # Guard #2: Bibliography post-cutoff year check
+        assert verifier.extract_evidence_cutoff_year("Use primary studies published **on or before 2025-12-31**. Do not cite any 2026 modeling papers.") == 2025
+        assert verifier.extract_evidence_cutoff_year("Verified papers (published <= 2024).") == 2024
+        assert verifier.extract_evidence_cutoff_year("Evaluate national strategy through 2100 using 2013-2025 data.") is None
+
+        bib_app = root / "bib_cutoff"
+        (bib_app / "output").mkdir(parents=True)
+        (bib_app / "output" / "bibliography.json").write_text(json.dumps({
+            "papers": [
+                {"title": "Valid historical study", "year": 2023, "doi": "10.1000/a"},
+                {"title": "Global Mortality Database 2026 release (1997-2023 data)", "year": 2026},
+            ],
+            "datasets": [
+                {"title": "Global Mortality Database 2026 release (1997-2023 data)", "year": 2026},
+            ],
+            "parameters": [],
+        }), encoding="utf-8")
+        h_cut, m_cut = [], {}
+        verifier.check_bibliography_cutoff(bib_app, h_cut, m_cut, evidence_cutoff_year=2025)
+        assert len(h_cut) == 1 and verifier.classify_hard_failure_code(h_cut[0]) == "BIBLIOGRAPHY_POST_CUTOFF", h_cut
+        assert m_cut["evidence_cutoff_year"] == 2025 and len(m_cut["bibliography_post_cutoff_entries"]) == 1
+
+        # Moving the release metadata out of 'papers' (leaving only <=2025 in papers) passes cleanly!
+        (bib_app / "output" / "bibliography.json").write_text(json.dumps({
+            "papers": [{"title": "Valid historical study", "year": 2023, "doi": "10.1000/a"}],
+            "datasets": [{"title": "Global Mortality Database 2026 release (1997-2023 data)", "year": 2026}],
+            "parameters": [],
+        }), encoding="utf-8")
+        h_ok, m_ok = [], {}
+        verifier.check_bibliography_cutoff(bib_app, h_ok, m_ok, evidence_cutoff_year=2025)
+        assert h_ok == [], h_ok
+
+        # No-op when cutoff is None
+        h_none, m_none = [], {}
+        verifier.check_bibliography_cutoff(bib_app, h_none, m_none, evidence_cutoff_year=None)
+        assert h_none == [] and "evidence_cutoff_year" not in m_none
+
+
 if __name__ == "__main__":
     test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck_ids()
     test_bug2_conv_ess_soft_downgrade_and_three_tier_claim_promotion()
@@ -743,4 +849,5 @@ if __name__ == "__main__":
     test_holdout_seal_bypass_fixes_and_false_second_look_elimination()
     test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock()
     test_claim_review_reopen_bug_notice_ordering_and_fork_invariance_wiring()
+    test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards()
     print("ALL v4-clean gate tests passed.")

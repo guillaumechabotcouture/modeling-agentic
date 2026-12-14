@@ -89,6 +89,7 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("K1_ENSEMBLE_MISLABEL", ("single-survivor", "k=1", "ensemble_mode")),
     ("PIVOTAL_TARGET_MISS", ("pivotal target",)),
     ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "sealed holdout", "untouched/unseen", "scored-once", "scored once")),
+    ("BIBLIOGRAPHY_POST_CUTOFF", ("post-cutoff entry", "post-cutoff entries")),
     ("REPRO_FAIL", ("reproduce.py",)),
     ("DELIVERABLE_MISSING", ("missing required deliverable", "missing decision_contract")),
 )

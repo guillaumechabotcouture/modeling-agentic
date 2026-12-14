@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import re
 import statistics
 from pathlib import Path
@@ -29,6 +30,87 @@ from v3._verifier.common import (
 _RAW_SEARCH_RE = re.compile(r"^(?:epmc|europepmc|pubmed|scholar|crossref|openalex|s2)_search.*\.(?:json|xml|csv|txt)$", re.I)
 _FX_COL_RE = re.compile(r"(?:^|_)(?:fx|fcrf|ppp|exchange_?rate|conversion_?factor|price_?level)(?:$|_)", re.I)
 _BIB_STOP = frozenset({"and", "et", "al", "the", "for", "from", "with", "study", "report", "table", "fig", "ref", "paper"})
+_CUTOFF_INCL_RE = re.compile(
+    r"(?:published|literature|papers?|studies|sources?|evidence|cutoff)[^.\n]{0,90}?"
+    r"(?:on\s+or\s+before|<=|≤|cutoff(?:\s+date|\s+year)?\s*[:=]?)\s*\**\s*((?:19|20)\d{2})(?:-\d{2}-\d{2})?\b",
+    re.I,
+)
+_CUTOFF_EXCL_RE = re.compile(
+    r"(?:published|literature|papers?|studies|sources?|evidence)[^.\n]{0,60}?"
+    r"(?:prior\s+to|strictly\s+before|(?<!or\s)before)\s*\**\s*((?:19|20)\d{2})\b"
+    r"|do\s+not\s+(?:search\s+for,\s+fetch,\s+or\s+)?(?:cite|fetch|use|consult)[^.\n]{0,60}?\b((?:19|20)\d{2})\b",
+    re.I,
+)
+_YEAR_4D_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def _parse_year_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        iv = int(val)
+        return iv if 1900 <= iv <= 2150 and float(val) == float(iv) else None
+    m = _YEAR_4D_RE.search(str(val))
+    return int(m.group(1)) if m else None
+
+
+def extract_evidence_cutoff_year(
+    instruction: str | None = None, *, contract_doc: dict[str, Any] | None = None,
+) -> int | None:
+    """Extract maximum allowed bibliography publication year from env, contract, or commission text."""
+    for env_k in ("V3_EVIDENCE_CUTOFF_YEAR", "MA_MAX_PUB_YEAR"):
+        if (yr := _parse_year_int(os.environ.get(env_k, "").strip())) is not None:
+            return yr
+    if isinstance(contract_doc, dict):
+        for k in ("evidence_cutoff_year", "cutoff_year", "blinding_cutoff_year", "evidence_cutoff_date", "cutoff_date"):
+            if (yr := _parse_year_int(contract_doc.get(k))) is not None:
+                return yr
+        if isinstance(bl := contract_doc.get("blinding"), dict):
+            for k in ("evidence_cutoff_year", "cutoff_year", "cutoff_date", "evidence_cutoff_date"):
+                if (yr := _parse_year_int(bl.get(k))) is not None:
+                    return yr
+    if not instruction:
+        return None
+    found: list[int] = []
+    for m in _CUTOFF_INCL_RE.finditer(instruction):
+        found.append(int(m.group(1)))
+    for m in _CUTOFF_EXCL_RE.finditer(instruction):
+        found.append(int(m.group(1) or m.group(2)) - 1)
+    return min(found) if found else None
+
+
+def check_bibliography_cutoff(
+    app_dir: Path, hard: list[str], metrics: dict[str, Any], *, evidence_cutoff_year: int | None = None,
+) -> None:
+    """Flag bibliography.json 'papers' entries with publication year strictly greater than cutoff_year."""
+    cutoff = evidence_cutoff_year
+    if cutoff is None:
+        cutoff = extract_evidence_cutoff_year(contract_doc=_safe_read_yaml(app_dir / "decision_contract.yaml"))
+    if cutoff is None:
+        return
+    metrics["evidence_cutoff_year"] = int(cutoff)
+    bib_doc = _safe_read_json(app_dir / "output" / "bibliography.json")
+    papers = bib_doc.get("papers") if isinstance(bib_doc, dict) else None
+    if not isinstance(papers, list):
+        return
+    violations: list[str] = []
+    for idx, p in enumerate(papers):
+        if not isinstance(p, dict):
+            continue
+        yr = next(
+            (y for k in ("year", "pub_year", "publication_year", "date") if (y := _parse_year_int(p.get(k))) is not None),
+            None,
+        )
+        if yr is not None and yr > int(cutoff):
+            lbl = str(p.get("title") or p.get("id") or p.get("citation") or f"papers[{idx}]").strip()[:70]
+            violations.append(f"{lbl!r} (year={yr} > {cutoff})")
+    if violations:
+        metrics["bibliography_post_cutoff_entries"] = violations[:10]
+        hard.append(
+            f"bibliography.json 'papers' contains {len(violations)} post-cutoff entry/entries (year > {cutoff}): "
+            f"{'; '.join(violations[:3])}. Remove post-cutoff literature from 'papers' "
+            f"(or move historical dataset release metadata to 'datasets' with actual data years <= {cutoff})."
+        )
 
 
 def _check_str_list(val: Any) -> list[str] | None:

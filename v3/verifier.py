@@ -34,8 +34,8 @@ from v3._verifier.common import (
 from v3._verifier.contract import (
     _bib_ref_resolves, _build_bib_index, _evidence_contract_issues,
     _extract_contract_claim_types, _normalize_pivotal_contract_spec,
-    _pivotal_targets_contract_issues, check_claim_provenance, check_data_and_contract,
-    check_pivotal_targets,
+    _pivotal_targets_contract_issues, check_bibliography_cutoff, check_claim_provenance,
+    check_data_and_contract, check_pivotal_targets, extract_evidence_cutoff_year,
 )
 from v3._verifier.policy import (
     _collect_answer_scalars, _extract_report_numbers, _num_in_report,
@@ -51,10 +51,10 @@ __all__ = [
     "SIGNED_METRIC_TOKENS", "STRUCTURAL_REPAIR_CODES", "classify_hard_failure_code",
     "check_brief_clean_preamble", "check_brief_preamble_text", "check_calibration_and_holdout",
     "check_calibration_stage_deliverables", "check_cea_dominance_consistency",
-    "check_claim_provenance", "check_cross_file_parity", "check_data_and_contract",
+    "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_data_and_contract",
     "check_deliverables", "check_invariants_and_policy", "check_offline_reproduction",
     "check_pivotal_targets", "check_publication_brief_honesty", "check_report_audit",
-    "check_sensitivity_audit", "verify_workspace", "main",
+    "check_sensitivity_audit", "extract_evidence_cutoff_year", "verify_workspace", "main",
 ]
 
 
@@ -70,6 +70,7 @@ def verify_workspace(
     forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
     is_deep: bool = False,
+    evidence_cutoff_year: int | None = None,
 ) -> dict[str, Any]:
     """Run deterministic verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -102,6 +103,7 @@ def verify_workspace(
         check_claim_provenance(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         check_cross_file_parity(root, hard, warn, metrics)
         check_report_audit(root, hard, warn, metrics)
+        check_bibliography_cutoff(root, hard, metrics, evidence_cutoff_year=evidence_cutoff_year)
         check_brief_clean_preamble(root, warn, metrics)
         out_p = root / "v3_verify_report.json"
 

@@ -158,6 +158,7 @@ class V3Orchestrator:
         self._g1_repair_status, self._publication_status = "not_needed", "pending"
         self._last_checkpoint: str | None = None
         self._stage125_summary: dict[str, Any] = {}
+        self._evidence_cutoff_year: int | None = None
         self._prior_attempt_stages: list[dict[str, Any]] = []
         self._prior_attempt_cost_usd: float = 0.0
         self._stages_lock, self._meta_lock = threading.Lock(), threading.Lock()
@@ -610,7 +611,7 @@ class V3Orchestrator:
             self.app_dir, stage=stage, run_repro=(stage == "full"), repro_timeout_s=eff_repro,
             extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
             forbidden_roots=forb_roots, locked_contract_path=locked_dc if locked_dc.is_file() else None,
-            is_deep=(self.cfg.mode == "deep"),
+            is_deep=(self.cfg.mode == "deep"), evidence_cutoff_year=self._evidence_cutoff_year,
         )
 
     def _extract_fork_invariance(self, verification: dict[str, Any] | None, claims: dict[str, str]) -> dict[str, Any]:
@@ -916,6 +917,7 @@ class V3Orchestrator:
         self._reset_builder_cost_window()
         self._publication_status, self._last_checkpoint, self._stage125_summary = "pending", None, {}
         self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
+        self._evidence_cutoff_year = verifier.extract_evidence_cutoff_year(instruction)
         try:
             ctx = _RunContext(instruction, t_start, is_deep, 1.6 if is_deep else 1.0, comp_st, CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else "")
             return self._resume(ctx, self.cfg.resume_from) if self.cfg.resume_from else self._run_stages(ctx)
@@ -1227,8 +1229,13 @@ class V3Orchestrator:
         after_det_ok, after_codes, _ = self._deterministic_cal_ok(cal_after, calibration.claims)
         prev_glob = sum(1 for c in prev_codes if c not in _SCOPED_TOLERABLE_CODES)
         after_glob = sum(1 for c in after_codes if c not in _SCOPED_TOLERABLE_CODES)
-        no_sev_reg = bool(after_glob <= prev_glob and (not prev_det_ok or after_det_ok))
         after_ok, prev_ok = bool(cal_after.get("ok")), bool(cal_before.get("ok")) and prev_det_ok
+        no_sev_reg = bool(
+            after_glob <= prev_glob
+            and after_hards <= prev_hards
+            and (not prev_ok or after_ok)
+            and (not prev_det_ok or after_det_ok)
+        )
 
         def _is_synth(rid: Any) -> bool:
             return str(rid or "").startswith(("stage2a5_finding_recheck:", "stage2a5_pivotal_backtrack_recheck:"))
@@ -1253,8 +1260,8 @@ class V3Orchestrator:
         )
         hards_reduced = bool(after_hards < prev_hards and no_sev_reg)
         blocked_reduced = bool(len(new_blk) < len(prev_blk) and no_sev_reg)
-        real_open_reduced = bool(len(new_open_real) < len(prev_open_real) and no_sev_reg)
-        dir_downgraded = bool(prior_dir_closed and not new_dir_added and no_sev_reg)
+        real_open_reduced = bool(len(new_open_real) < len(prev_open_real) and len(new_blk) <= len(prev_blk) and no_sev_reg)
+        dir_downgraded = bool(prior_dir_closed and not new_dir_added and len(new_blk) <= len(prev_blk) and no_sev_reg)
         accepted = bool(clean_cal or cal_became_ok or hards_reduced or blocked_reduced or real_open_reduced or dir_downgraded)
 
         if cal_became_ok:
