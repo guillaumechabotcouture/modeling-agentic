@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -78,15 +80,70 @@ def _probe_cli(binary: str) -> tuple[str | None, str]:
         return found, ""
 
 
-def _has_provider_auth(cli_name: str, env: dict[str, str], home: Path) -> tuple[bool, str]:
-    """Detect whether API key or host CLI login credentials are available for a provider."""
+def _probe_claude_isolated_auth(claude_bin: str | None, env: dict[str, str]) -> tuple[bool, str]:
+    """Check whether `claude` can authenticate inside a fresh, empty CLAUDE_CONFIG_DIR (matching run_claude)."""
+    if not claude_bin or not Path(claude_bin).is_file():
+        return False, "claude binary unavailable for isolated auth check"
+    with tempfile.TemporaryDirectory(prefix="ma_claude_auth_check_") as td:
+        probe_env = dict(env)
+        probe_env["IS_SANDBOX"] = "1"
+        probe_env["CLAUDE_CONFIG_DIR"] = td
+        probe_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        try:
+            cp = subprocess.run(
+                [claude_bin, "auth", "status", "--json"],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+        except Exception as exc:
+            return False, f"isolated auth probe error ({type(exc).__name__})"
+        raw = (cp.stdout or "").strip() or (cp.stderr or "").strip()
+        try:
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {}
+        if cp.returncode == 0 and isinstance(data, dict) and data.get("loggedIn") is True:
+            method = str(data.get("authMethod") or "isolated").strip()
+            return True, f"isolated CLAUDE_CONFIG_DIR auth ({method})"
+        return False, "not logged in inside isolated CLAUDE_CONFIG_DIR"
+
+
+def _has_provider_auth(
+    cli_name: str,
+    env: dict[str, str],
+    home: Path,
+    *,
+    cli_path: str | None = None,
+    claude_auth_prober: Any = None,
+) -> tuple[bool, str]:
+    """Detect whether runtime-usable credentials are available for a provider."""
     if cli_name == "claude":
-        if env.get("ANTHROPIC_API_KEY", "").strip():
-            return True, "ANTHROPIC_API_KEY"
+        for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"):
+            if env.get(var, "").strip():
+                return True, var
+        for backend_var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+            if env.get(backend_var, "").strip().lower() in ("1", "true", "yes"):
+                return True, backend_var
+        prober = claude_auth_prober or _probe_claude_isolated_auth
+        iso_ok, iso_desc = prober(cli_path, env)
+        if iso_ok:
+            return True, iso_desc
         claude_dir = home / ".claude"
-        if claude_dir.is_dir() and any((claude_dir / f).is_file() for f in (".credentials.json", "credentials.json", "settings.json")):
-            return True, "~/.claude login"
-        return False, "missing (set ANTHROPIC_API_KEY or run `claude login`)"
+        has_host_dir = claude_dir.is_dir() and any(
+            (claude_dir / f).is_file() for f in (".credentials.json", "credentials.json", "settings.json")
+        )
+        if has_host_dir:
+            return (
+                False,
+                "not available inside isolated per-run CLAUDE_CONFIG_DIR (`claude login` is not inherited by "
+                "isolated runs; set ANTHROPIC_API_KEY in .env, or set CLAUDE_CODE_OAUTH_TOKEN via `claude setup-token`)",
+            )
+        return (
+            False,
+            "missing (set ANTHROPIC_API_KEY in .env; note: `claude login` is not inherited by isolated per-run CLAUDE_CONFIG_DIR)",
+        )
     if cli_name == "codex":
         if env.get("OPENAI_API_KEY", "").strip():
             return True, "OPENAI_API_KEY"
@@ -108,13 +165,14 @@ def run_preflight_check(
     env: dict[str, str] | None = None,
     home: Path | None = None,
     cli_prober: Any = None,
+    claude_auth_prober: Any = None,
 ) -> tuple[bool, list[str]]:
     """Run a zero-dollar (<2s) environment pre-flight check for the autonomous multi-model CLI."""
     env_map = env if env is not None else dict(os.environ)
     home_dir = home if home is not None else Path.home()
     probe = cli_prober or _probe_cli
 
-    lines = ["modeling-agentic v3 — Pre-Flight Environment Check", "=" * 54]
+    lines = ["modeling-agentic v4.1 — Pre-Flight Environment Check", "=" * 54]
     py_ok = sys.version_info >= (3, 10)
     ok = py_ok
     lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
@@ -142,7 +200,13 @@ def run_preflight_check(
             ok = False
             hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
             lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
-        auth_ok, auth_desc = _has_provider_auth(cli_name, env_map, home_dir)
+        auth_ok, auth_desc = _has_provider_auth(
+            cli_name,
+            env_map,
+            home_dir,
+            cli_path=path_found,
+            claude_auth_prober=claude_auth_prober,
+        )
         ok = ok and auth_ok
         lines.append(f"[{'PASS' if auth_ok else 'FAIL'}] Auth for `{cli_name}`: {auth_desc}")
 

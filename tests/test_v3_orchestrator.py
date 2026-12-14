@@ -1175,6 +1175,61 @@ def test_cli_preflight_check_and_dotenv_loading() -> None:
         assert "[FAIL] CLI `codex` not found" in joined_bad and "[NOT READY]" in joined_bad, joined_bad
         assert "[NOTE] Preview/org model ID(s)" not in joined_bad, joined_bad
 
+        # Issue #516 regression: host ~/.claude login files alone MUST FAIL preflight when isolated CLAUDE_CONFIG_DIR
+        # is not logged in (matches actual runtime behavior in v3/adapters/claude_cli.py).
+        host_claude_home = root / "host_claude_home"
+        (host_claude_home / ".claude").mkdir(parents=True)
+        (host_claude_home / ".claude" / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+        (host_claude_home / ".claude" / ".credentials.json").write_text('{"token":"host"}\n', encoding="utf-8")
+        (host_claude_home / ".codex").mkdir(parents=True)
+        (host_claude_home / ".codex" / "auth.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+        ok_iso_fail, lines_iso_fail = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={},
+            home=host_claude_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "2.1.345"),
+            claude_auth_prober=lambda _bin, _env: (False, "not logged in inside isolated CLAUDE_CONFIG_DIR"),
+        )
+        joined_iso_fail = "\n".join(lines_iso_fail)
+        assert ok_iso_fail is False, joined_iso_fail
+        assert "[FAIL] Auth for `claude`" in joined_iso_fail and "CLAUDE_CONFIG_DIR" in joined_iso_fail, joined_iso_fail
+        assert "ANTHROPIC_API_KEY" in joined_iso_fail and "[NOT READY]" in joined_iso_fail, joined_iso_fail
+
+        # CLAUDE_CODE_OAUTH_TOKEN passes isolated auth check
+        ok_oauth, lines_oauth = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-test-token"},
+            home=host_claude_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "2.1.345"),
+        )
+        joined_oauth = "\n".join(lines_oauth)
+        assert ok_oauth is True and "[PASS] Auth for `claude`: CLAUDE_CODE_OAUTH_TOKEN" in joined_oauth, joined_oauth
+
+        # Real _probe_claude_isolated_auth passes an isolated empty CLAUDE_CONFIG_DIR and parses JSON output
+        stub_claude = root / "stub_claude.sh"
+        stub_claude.write_text(
+            "#!/bin/sh\n"
+            "if [ -z \"$CLAUDE_CONFIG_DIR\" ] || [ ! -d \"$CLAUDE_CONFIG_DIR\" ]; then exit 2; fi\n"
+            "if [ \"${STUB_LOGGED_IN:-0}\" = \"1\" ]; then\n"
+            "  printf '{\"loggedIn\": true, \"authMethod\": \"oauth\"}\\n'\n"
+            "else\n"
+            "  printf '{\"loggedIn\": false, \"authMethod\": \"none\"}\\n'\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        stub_claude.chmod(0o755)
+        iso_no, _ = v3_cli._probe_claude_isolated_auth(str(stub_claude), {"STUB_LOGGED_IN": "0"})
+        iso_yes, iso_yes_desc = v3_cli._probe_claude_isolated_auth(str(stub_claude), {"STUB_LOGGED_IN": "1"})
+        assert iso_no is False and iso_yes is True and "oauth" in iso_yes_desc, (iso_no, iso_yes, iso_yes_desc)
+
 
 def run_self_tests() -> None:
     tests = [

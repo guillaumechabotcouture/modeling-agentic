@@ -16,7 +16,7 @@ Two ways to run it:
 
 ### 1. Prerequisites (macOS / Linux; Windows via WSL2)
 - **Python `3.10–3.14`**
-- **Claude Code CLI** (`claude`) — authenticated via `ANTHROPIC_API_KEY` or `claude login`:
+- **Claude Code CLI** (`claude`) — authenticated via `ANTHROPIC_API_KEY` (required because every pipeline stage runs in an isolated per-run `CLAUDE_CONFIG_DIR` that does not inherit host `claude login`; `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` also works for isolated runs):
   ```bash
   curl -fsSL https://claude.ai/install.sh | bash
   ```
@@ -36,7 +36,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 
 cp .env.example .env
-# Edit .env to add ANTHROPIC_API_KEY / OPENAI_API_KEY (or use `claude login` + `codex login`),
+# Edit .env to add ANTHROPIC_API_KEY (required for isolated Claude runs) and OPENAI_API_KEY (or use `codex login`),
 # and optionally set V3_BUILDER_MODEL / V3_CRITIC_MODEL for your org's available models.
 ```
 
