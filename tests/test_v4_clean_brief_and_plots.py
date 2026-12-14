@@ -38,7 +38,7 @@ def _clean_brief_sample() -> str:
             fig1_path="figures/fig1_schematic.png",
         )
         + "\n## Key Findings\n\n"
-        "Incremental cost is $12.6 million (ICER $3,000 per case averted), achieving 82% coverage. "
+        "Incremental cost is $12.6 million — an incremental cost-effectiveness ratio (ICER) of $3,000 per case averted — achieving 82% coverage. "
         "Baseline total burden is $15.55 billion (DOI: 10.1016/15547154230; PMID: 32762991; "
         "sha256: 0123456789abcdef12345678; ref DOC-12345678; code `15547154230`).\n\n"
         "| Strategy | Incremental Cost ($M) | Cases Averted | ICER (US$) |\n"
@@ -291,8 +291,14 @@ def test_v4_clean_prompts_contracts_and_zero_domain_literals() -> None:
         assert tok in templates.STAGE2B_PROMPT, tok
     for tok in ("run_smc_likelihood", "FIT_AMPLITUDE_COLLAPSE", "mean / median <= 5x", "finite-population susceptible depletion"):
         assert tok in templates.STAGE2A_PROMPT, tok
-    for tok in ("governance_appendix.md", "Evidence in Context", "Directional / Conditional", "draw_compartment_schematic"):
+    for tok in (
+        "governance_appendix.md", "Evidence in Context", "Directional / Conditional", "draw_compartment_schematic",
+        "How to Read This Brief & Key Terms", "First-Use Acronym Rule", "Self-Contained Pivotal Caveats", "Validation limits",
+    ):
         assert tok in templates.STAGE5_PUBLISH_PROMPT, tok
+    assert "NEVER use bare `H1` / `H2` / `H3`" in templates.DEEP_STAGE5_ADDENDUM
+    assert "plain-English mechanism label" in templates.DEEP_STAGE5_ADDENDUM
+    assert "value of knowing which model structure is right" in templates.DEEP_STAGE5_ADDENDUM
     assert "BLOCKED — DO NOT USE FOR POLICY DECISION" in templates.STAGE5_BLOCKED_DIAGNOSTIC_PROMPT
 
     # Zero disease/pathogen/drug/vaccine/country/task literals across all owned v3 files
@@ -303,7 +309,7 @@ def test_v4_clean_prompts_contracts_and_zero_domain_literals() -> None:
         r"nigeria|ethiopia|pakistan|afghanistan|brazil|kerala|colombia|china|sweden|kenya|india|uganda|tanzania|europe)\b",
         re.I,
     )
-    for rel in ("v3/brief_format.py", "v3/lib/plots.py", "v3/publish.py", "v3/handoff.py", "v3/prompts/templates.py"):
+    for rel in ("v3/brief_format.py", "v3/brief_assessment.py", "v3/lib/plots.py", "v3/publish.py", "v3/handoff.py", "v3/prompts/templates.py"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         m = forbidden.search(txt)
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"
@@ -319,7 +325,7 @@ def test_py311_fstring_compat_publish_v3_verify_fallback_and_stage5_wiring() -> 
 
     # 1. Python 3.11 f-string compatibility scan across all core v3/ & plugin packaging files
     for rel in (
-        "v3/brief_format.py", "v3/publish.py", "v3/orchestrator.py", "v3/claim_review.py",
+        "v3/brief_format.py", "v3/brief_assessment.py", "v3/publish.py", "v3/orchestrator.py", "v3/claim_review.py",
         "v3/holdout_seal.py", "v3/snapshots.py", "scripts/build_cowork_plugin.py",
         "cowork-plugin/skills/policy-modeling/scripts/export_brief.py",
     ):
@@ -417,3 +423,81 @@ def test_py311_fstring_compat_publish_v3_verify_fallback_and_stage5_wiring() -> 
         blk_brief = (app_blk / "output" / "publication_brief.md").read_text(encoding="utf-8")
         assert blk_brief.startswith("# BLOCKED — DO NOT USE FOR POLICY DECISION")
         assert "# STATUS: BLOCKED" not in blk_brief
+
+
+def test_plain_language_acronym_and_jargon_linter() -> None:
+    """Verify bare H1/H2, raw internal harness tags, and unexpanded method acronyms are caught while clean briefs pass."""
+    import ast
+
+    # 0. Python 3.10 AST compatibility across modified v3 modules
+    for rel in ("v3/prompts/templates.py", "v3/brief_format.py", "v3/brief_assessment.py"):
+        ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel, feature_version=(3, 10))
+
+    # 1. Jargon-heavy brief flags bare H1/H2, raw snake_case harness tags, and unexpanded WAPE/EVPI/ICER/QALYs
+    jargon_brief = (
+        "# Executive Policy Brief: Strategy A vs Baseline\n\n"
+        "![Figure 1. Model Structure & Policy Levers](figures/fig1_schematic.png)\n\n"
+        "Under H1, Strategy A dominates; under H2, Strategy B leads. "
+        "This claim is flagged pivotal_blocker and study_fork_sensitive with EVPI_structure = $1.2M "
+        "(holdout_looks = 1; evidence_limited; admit_scoped).\n\n"
+        "Calibration WAPE was 14.2%, EVPI was $2.1M, and ICER (US$) was $3,000 per QALY gained "
+        "across 4,200 QALYs averted.\n\n"
+        "| Metric | Value |\n"
+        "| --- | --- |\n"
+        "| WAPE | 14.2% |\n\n"
+        "## Implementation Roadmap & Monitoring\n\n"
+        "Roll out in phases with quarterly checks.\n"
+    )
+    pl_bad = brief_format.lint_brief_plain_language(jargon_brief)
+    assert pl_bad["ok"] is False
+    assert pl_bad["opaque_model_codes"] == ["H1", "H2"]
+    assert pl_bad["opaque_model_code_count"] == 2
+    for tag in ("pivotal_blocker", "study_fork_sensitive", "EVPI_structure", "holdout_looks", "evidence_limited", "admit_scoped"):
+        assert tag in pl_bad["internal_harness_tags"], pl_bad
+    for acr in ("WAPE", "EVPI", "ICER", "QALY"):
+        assert acr in pl_bad["unexpanded_method_acronyms"], pl_bad
+
+    res_bad = brief_format.lint_executive_brief(jargon_brief)
+    assert res_bad["ok"] is True  # surfaced as warnings without breaking strict error gate
+    assert res_bad["metrics"]["checks"]["plain_language_and_acronyms"] is False
+    for code in ("opaque_model_codes", "internal_harness_tags", "unexpanded_method_acronyms"):
+        assert any(code in w for w in res_bad["warnings"]), (code, res_bad["warnings"])
+
+    # 2. Fenced code blocks, image URLs, single QALY mention, and non-matching tokens (H1N1/H2O) do not false-positive
+    edge_clean = (
+        "# Executive Policy Brief: Clean Edge Cases\n\n"
+        "![Figure 1. Model schematic](figures/fig1_H1_H2_fit.png)\n\n"
+        "See reference archive https://example.org/H1/H2/pivotal_blocker and compound H2O. "
+        "One mention of QALY stays below the threshold.\n\n"
+        "```json\n{\"model\": \"H1\", \"alt\": \"H2\", \"status\": \"pivotal_blocker\", \"metric\": \"WAPE\"}\n```\n\n"
+        "## Implementation Roadmap\n\nPhased delivery.\n"
+    )
+    pl_edge = brief_format.lint_brief_plain_language(edge_clean)
+    assert pl_edge["ok"] is True, pl_edge
+
+    # 3. Clean brief with plain-English model names, first-use expansions, and Key Terms table passes with 0 warnings
+    clean_brief = (
+        _clean_brief_sample()
+        + "\n### How to Read This Brief & Key Terms\n\n"
+        "We tested two competing biological structures — the slow-waning structure and the fast-waning structure — "
+        "because historical surveillance alone cannot uniquely separate durability mechanisms.\n\n"
+        "| Term / Abbreviation | Plain-English Meaning |\n"
+        "| --- | --- |\n"
+        "| **WAPE** | Weighted absolute percentage error (weighted forecast error) |\n"
+        "| **EVPI** | Expected value of perfect information (value of knowing which structure is right) |\n"
+        "| **QALY** | Quality-adjusted life-year combining survival and health quality |\n\n"
+        "The slow-waning structure achieves WAPE of 12% and probabilistic sensitivity analysis (PSA) "
+        "with effective sample size (ESS) above 500 shows structural EVPI of $0.8 million across 4,200 QALYs gained, "
+        "with positive NMB (net monetary benefit) favoring Strategy A.\n\n"
+        "- **CEAC**: Cost-effectiveness acceptability curve across willingness-to-pay thresholds.\n"
+        "- **SMC** — Sequential Monte Carlo state-space likelihood estimation.\n"
+    )
+    pl_ok = brief_format.lint_brief_plain_language(clean_brief)
+    assert pl_ok["ok"] is True, pl_ok
+    assert pl_ok["has_key_terms_table"] is True
+    for acr in ("ICER", "WAPE", "EVPI", "QALY", "PSA", "ESS", "NMB", "CEAC", "SMC"):
+        assert acr in pl_ok["expanded_method_acronyms"], (acr, pl_ok)
+    assert pl_ok["warnings"] == []
+    res_ok = brief_format.lint_brief_and_report(clean_brief)
+    assert res_ok["ok"] is True and res_ok["errors"] == [] and res_ok["warnings"] == [], res_ok
+    assert res_ok["metrics"]["checks"]["plain_language_and_acronyms"] is True

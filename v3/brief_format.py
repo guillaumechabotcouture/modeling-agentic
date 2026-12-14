@@ -300,6 +300,218 @@ _IMPL_RE = re.compile(r"(?:^|\n)[ \t]*(?:#{1,4}[ \t]+|\*\*)[^\n]{0,100}\b(?:impl
 _NUM_RE = re.compile(r"(?:(?<![A-Za-z0-9)])(?P<neg>[-−]))?(?:US\$|\$|€|£)?(?P<neg2>[-−])?(?P<num>\d[\d,]*(?:\.\d+)?)(?:(?:\s*(?P<uword>trillions?|billions?|millions?|thousands?|tn|bn|mn|mm|%))|(?P<ushort>[kKmMbBtT]))?(?![A-Za-z0-9_])", re.I)
 _UMULT = {"trillion": 1e12, "trillions": 1e12, "tn": 1e12, "t": 1e12, "billion": 1e9, "billions": 1e9, "bn": 1e9, "b": 1e9, "million": 1e6, "millions": 1e6, "mn": 1e6, "mm": 1e6, "m": 1e6, "thousand": 1e3, "thousands": 1e3, "k": 1e3}
 
+_PLAIN_STRIP_RES = (
+    _FENCE_RE,
+    re.compile(r"\]\([^)\n]+\)"),
+    re.compile(r"(?:https?|ftp)://[^\s)>\"']+|www\.[^\s)>\"']+", re.I),
+    re.compile(r"\b10\.\d{4,9}/[^\s,;)>\"']+"),
+)
+_OPAQUE_MODEL_CODE_RE = re.compile(r"(?<![A-Za-z0-9_])(H[1-3])(?![A-Za-z0-9_])")
+_INTERNAL_HARNESS_TAGS: tuple[str, ...] = (
+    "pivotal_blocker",
+    "pivotal_blocked",
+    "pivotal_direction",
+    "pivotal_magnitude",
+    "study_fork_sensitive",
+    "evidence_limited",
+    "magnitude_caveated",
+    "holdout_looks",
+    "seal_status",
+    "policy_gate_reason",
+    "EVPI_structure",
+    "blocked_calibration",
+    "admit_scoped",
+    "exploratory_withheld",
+    "directional_conditional",
+)
+_INTERNAL_HARNESS_TAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(" + "|".join(_INTERNAL_HARNESS_TAGS) + r")(?![A-Za-z0-9_])",
+    re.I,
+)
+_METHOD_ACRONYMS: tuple[tuple[str, int], ...] = (
+    ("WAPE", 1),
+    ("EVPI", 1),
+    ("EVPPI", 1),
+    ("CEAC", 1),
+    ("CEAF", 1),
+    ("PSA", 1),
+    ("ICER", 1),
+    ("NMB", 1),
+    ("INMB", 1),
+    ("ESS", 1),
+    ("AMIS", 1),
+    ("IMIS", 1),
+    ("SMC", 1),
+    ("QALY", 2),
+    ("DALY", 2),
+)
+_KEY_TERMS_HDR_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:#{1,4}[ \t]+|>[ \t]*\*\*|\*\*)"
+    r"[^\n]{0,80}\b(?:key\s+terms|abbreviations|glossary|how\s+to\s+read\s+this\s+brief)\b",
+    re.I,
+)
+_NON_GLOSSARY_COL_RE = re.compile(
+    r"\b(?:status|verdict|result|outcome|value|score|model|strategy|arm|baseline|estimate|range|ci|fit|pass|fail|cost|cases|deaths|horizon|period)\b",
+    re.I,
+)
+_GLOSSARY_COL_RE = re.compile(
+    r"\b(?:meaning|definition|plain|full\s+name|expansion|description|explanation|what\s+it\s+means|stands\s+for)\b",
+    re.I,
+)
+_GLOSSARY_TERM_HDR_RE = re.compile(r"\b(?:term|abbreviation|acronym|shorthand|symbol)\b", re.I)
+_ALPHA_DEF_RE = re.compile(r"\b[A-Za-z]{2,}(?:-[A-Za-z]{2,})*[ \t]+[A-Za-z]{2,}")
+_NUM_START_RE = re.compile(r"^[+-]?(?:US\$|\$|€|£)?\d")
+
+
+def _acr_pattern(acr: str) -> str:
+    return f"{acr}s?" if not acr.endswith("S") else acr
+
+
+def _extract_glossary_defined_acronyms(cleaned: str) -> tuple[set[str], bool]:
+    """Return method acronyms defined in markdown glossary tables and whether a Key Terms table exists."""
+    defined: set[str] = set()
+    has_table = False
+    lines, i = cleaned.splitlines(), 0
+    acr_res = [(acr, re.compile(rf"(?<![A-Za-z0-9_]){_acr_pattern(acr)}(?![A-Za-z0-9_])")) for acr, _ in _METHOD_ACRONYMS]
+    while i < len(lines):
+        if lines[i].strip().startswith("|") and i + 1 < len(lines) and lines[i + 1].strip().startswith("|"):
+            rows: list[list[str]] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                i += 1
+            if len(rows) < 2:
+                continue
+            has_sep = all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in rows[1] if c) and any("-" in c for c in rows[1])
+            hdr_cells = rows[0] if has_sep else []
+            data_rows = rows[2:] if has_sep else rows
+            hdr0 = hdr_cells[0] if len(hdr_cells) >= 1 else ""
+            hdr1 = hdr_cells[1] if len(hdr_cells) >= 2 else ""
+            hdr_all = " ".join(hdr_cells)
+            is_glossary_hdr = bool(
+                len(hdr_cells) >= 2 and (_GLOSSARY_COL_RE.search(hdr_all) or _GLOSSARY_TERM_HDR_RE.search(hdr0))
+            )
+            if is_glossary_hdr:
+                has_table = True
+            if has_sep and len(hdr_cells) >= 2 and _NON_GLOSSARY_COL_RE.search(hdr1) and not _GLOSSARY_COL_RE.search(hdr1):
+                continue
+            for cells in data_rows:
+                if len(cells) < 2:
+                    continue
+                c0 = re.sub(r"[`*_]", "", cells[0]).strip()
+                c1 = re.sub(r"[`*_]", "", cells[1]).strip()
+                if 0 < len(c0) <= 40 and len(c0.split()) <= 4 and not _NUM_START_RE.match(c1) and _ALPHA_DEF_RE.search(c1):
+                    for acr, rx in acr_res:
+                        if rx.search(c0):
+                            defined.add(acr)
+                elif is_glossary_hdr and len(cells) >= 3:
+                    c2 = re.sub(r"[`*_]", "", cells[2]).strip()
+                    if 0 < len(c1) <= 30 and len(c1.split()) <= 3 and (
+                        (not _NUM_START_RE.match(c2) and _ALPHA_DEF_RE.search(c2))
+                        or (not _NUM_START_RE.match(c0) and _ALPHA_DEF_RE.search(c0))
+                    ):
+                        for acr, rx in acr_res:
+                            if rx.search(c1):
+                                defined.add(acr)
+        else:
+            i += 1
+    return defined, has_table
+
+
+def _is_acronym_expanded(cleaned: str, acr: str, glossary_defined: set[str]) -> bool:
+    if acr in glossary_defined:
+        return True
+    tok = _acr_pattern(acr)
+    # 1. Full Name (ACR), including paired (ICER/NMB) or qualified (structural EVPI)
+    pair_tok = (
+        rf"(?:(?!(?:USD|EUR|GBP|PPP|CAD|AUD)/)[A-Z]{{2,6}}s?/)?{tok}"
+        rf"(?:/(?!(?:USD|EUR|GBP|PPP|CAD|AUD)\b)[A-Z]{{2,6}}s?)?"
+    )
+    if re.search(
+        rf"\b[A-Za-z][A-Za-z-]*[*_]*[ \t]+(?:[A-Za-z][A-Za-z-]*[*_]*[ \t]+){{0,7}}[A-Za-z][A-Za-z-]*[*_]*[ \t]*"
+        rf"\([`*_]*(?:[A-Za-z-]+[ \t]+)?{pair_tok}[`*_]*(?:[;,][ \t]*[^)\d=$€£%][^)]*)?\)",
+        cleaned,
+    ):
+        return True
+    # 2. ACR (Full Name) — excluding unit/value parentheticals like (US$), ($/DALY), (500 draws)
+    if re.search(
+        rf"(?<![A-Za-z0-9_]){tok}[`*_]*[ \t]*\("
+        rf"(?![ \t]*(?:USD|EUR|GBP|PPP|US\$|\$|€|£|\d|n[ \t]*=|in[ \t]+(?:US|USD|PPP|millions?|billions?)))"
+        rf"[ \t]*[A-Za-z][A-Za-z-]*(?:[ \t]+[A-Za-z][A-Za-z-]*){{1,8}}(?:[ \t]*[,;][^)]*)?\)",
+        cleaned,
+    ):
+        return True
+    # 3. Bold or bullet definition (**ACR**: Full Name, - ACR — Full Name, **ACR** stands for ...)
+    if re.search(
+        rf"(?:^|\n)[ \t]*(?:>[ \t]*)?(?:[-*•][ \t]+)?\*\*[`*_]*{tok}[`*_]*\*\*[ \t]*"
+        rf"(?:[:—–-]|is\b|means\b|refers\b|stands\b|=)[ \t]*(?![+-]?(?:US\$|\$|€|£)?\d)"
+        rf"[A-Za-z][A-Za-z-]*[ \t]+[A-Za-z][A-Za-z-]*",
+        cleaned,
+    ):
+        return True
+    if re.search(
+        rf"(?:^|\n)[ \t]*(?:>[ \t]*)?[-*•][ \t]+[`*_]*{tok}[`*_]*[ \t]*[:—–-][ \t]*"
+        rf"(?![+-]?(?:US\$|\$|€|£)?\d)[A-Za-z][A-Za-z-]*[ \t]+[A-Za-z][A-Za-z-]*",
+        cleaned,
+    ):
+        return True
+    return False
+
+
+def lint_brief_plain_language(text: str) -> dict[str, Any]:
+    """Check publication brief prose/tables for opaque model codes, internal harness tags, and unexpanded acronyms."""
+    raw = str(text or "")
+    cleaned = raw
+    for rx in _PLAIN_STRIP_RES:
+        cleaned = rx.sub(" ", cleaned)
+
+    # 1. Bare opaque model codes (H1 / H2 / H3) appearing >= 2 times outside fenced code/URLs
+    model_hits = _OPAQUE_MODEL_CODE_RE.findall(cleaned)
+    opaque_count = len(model_hits)
+    opaque_codes = list(dict.fromkeys(model_hits)) if opaque_count >= 2 else []
+
+    # 2. Raw internal snake_case harness enum tokens in prose/tables
+    harness_tags = list(dict.fromkeys(_INTERNAL_HARNESS_TAG_RE.findall(cleaned)))
+
+    # 3. Unexpanded method & health-economics acronyms
+    glossary_defined, has_glossary_tbl = _extract_glossary_defined_acronyms(cleaned)
+    has_key_terms = has_glossary_tbl or bool(_KEY_TERMS_HDR_RE.search(cleaned))
+    unexpanded: list[str] = []
+    expanded: list[str] = []
+    for acr, min_cnt in _METHOD_ACRONYMS:
+        tok = _acr_pattern(acr)
+        hits = re.findall(rf"(?<![A-Za-z0-9_]){tok}(?![A-Za-z0-9_])", cleaned)
+        if len(hits) < min_cnt:
+            continue
+        if _is_acronym_expanded(cleaned, acr, glossary_defined):
+            expanded.append(acr)
+        else:
+            unexpanded.append(acr)
+
+    warnings: list[str] = []
+    if opaque_codes:
+        warnings.append(
+            f"opaque_model_codes: bare model label(s) {', '.join(opaque_codes)} used {opaque_count} times; use plain-English mechanism names"
+        )
+    if harness_tags:
+        warnings.append(
+            f"internal_harness_tags: raw internal token(s) in prose/tables: {', '.join(harness_tags[:6])}"
+        )
+    if unexpanded:
+        warnings.append(
+            f"unexpanded_method_acronyms: expand on first use or define in Key Terms table: {', '.join(unexpanded[:8])}"
+        )
+
+    return {
+        "ok": not (opaque_codes or harness_tags or unexpanded),
+        "opaque_model_codes": opaque_codes,
+        "opaque_model_code_count": opaque_count,
+        "internal_harness_tags": harness_tags,
+        "unexpanded_method_acronyms": unexpanded,
+        "expanded_method_acronyms": expanded,
+        "has_key_terms_table": has_key_terms,
+        "warnings": warnings,
+    }
+
 
 def _extract_prose_numbers(text: str) -> list[float]:
     cleaned = re.sub(r"\b10\.\d{4,9}/[^\s,;)>\"']+", " ", re.sub(r"(?:https?|ftp)://[^\s)>\"']+", " ", _FENCE_RE.sub("\n", text)))
@@ -368,5 +580,37 @@ def lint_brief_and_report(brief_md: str, report_md: str = "", answer_json: Mappi
                     missing.append(f"{k}={fv:g}")
         if missing:
             errors.append(f"headline_consistency: {len(missing)}/{checked} scalar_outputs missing ({', '.join(missing[:6])})")
-    checks = {"no_raw_preamble_above_title": no_raw, "no_unformatted_large_integers": not bad_ints, "fig1_schematic_present": fig1_ok, "implementation_roadmap_present": impl_ok, "no_forced_none_recommendation": not forced_none, "headline_consistency": not missing}
-    return {"ok": not errors, "errors": errors, "warnings": warnings, "metrics": {**checks, "checks": checks, "unformatted_large_integers": bad_ints, "headline_scalars_checked": checked, "headline_scalars_matched": matched, "headline_scalars_missing": missing}}
+    plain = lint_brief_plain_language(brief)
+    if not is_blocked:
+        warnings.extend(plain["warnings"])
+    elif plain["opaque_model_codes"]:
+        warnings.append(
+            f"opaque_model_codes: bare model label(s) {', '.join(plain['opaque_model_codes'])} used {plain['opaque_model_code_count']} times; use plain-English mechanism names"
+        )
+    plain_ok = plain["ok"] if not is_blocked else (not plain["opaque_model_codes"])
+    checks = {
+        "no_raw_preamble_above_title": no_raw,
+        "no_unformatted_large_integers": not bad_ints,
+        "fig1_schematic_present": fig1_ok,
+        "implementation_roadmap_present": impl_ok,
+        "no_forced_none_recommendation": not forced_none,
+        "headline_consistency": not missing,
+        "plain_language_and_acronyms": plain_ok,
+    }
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "metrics": {
+            **checks,
+            "checks": checks,
+            "unformatted_large_integers": bad_ints,
+            "headline_scalars_checked": checked,
+            "headline_scalars_matched": matched,
+            "headline_scalars_missing": missing,
+            "plain_language": plain,
+        },
+    }
+
+
+lint_executive_brief = lint_brief_and_report
