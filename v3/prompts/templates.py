@@ -1,6 +1,21 @@
 """Domain-agnostic prompt templates for the 5-stage v4-clean pipeline (+ Stage 2a.5 gate)."""
 from __future__ import annotations
 
+
+class _SafePromptTemplate(str):
+    """String template with default empty strings for optional v4.2 lab slots (backward-compatible `.format()`)."""
+
+    _OPTIONAL_DEFAULTS: dict[str, str] = {
+        "lab_plan_instruction": "",
+        "lab_context_section": "",
+    }
+
+    def format(self, *args: object, **kwargs: object) -> str:
+        merged = dict(self._OPTIONAL_DEFAULTS)
+        merged.update(kwargs)
+        return super().format(*args, **merged)
+
+
 STAGE1_PROMPT = """Execute **Stage 1 (Claim-Driven Data Strategy, Primary Acquisition, Python Forensics & Scope Contract)** in `{app_dir}`.
 
 ## Policy Commission
@@ -406,11 +421,34 @@ STAGE2A_CONSORTIUM_CHARTER_PROMPT = """**Independent Modeling Team {charter_labe
 Read `decision_contract.yaml`, `data_collected/data_forensics.md`, and `model/physics_memo_critiqued.md`.
 1. **Build ONLY `{charter_name}`** in `model/prototype_engine.py` (no policy arms, CEA, `scenarios.csv`, or `report.md`).
 2. **ZERO Holdout Leakage:** Fit/evaluate strictly on training split, pre-holdout rolling-origin folds, and external benchmarks.
-3. **Single-Pass Fast-Prototype Budget:** Finish in **<= 10 Bash calls** and **<= 120 seconds** total Python compute (`OMP_NUM_THREADS=2`): 1 batch benchmark + ONE fast MAP/Laplace or `n_draws=100` pre-holdout fit. **Do NOT run iterative multi-round refit** loops — document any failure honestly in `known_limitations`. Run 100% unconditioned free-run trajectories (if filtered, report `v3.lib.calib.free_run_vs_filtered_audit`), replay external benchmarks, and check regime separation.
-4. **Required Deliverables (All 3):** `output/prototype_fit.csv` (pre-holdout `train` + `rolling_fold*`), `output/prototype_diagnostics.json` (`charter`=`"{charter_label}"`, `model_family`, `free_run_train_wape`, `free_run_train_r2`, `free_run_peak_ratio`, `free_run_amplitude_ratio`, `obs_amplitude_ratio`, `filtered_train_r2`, `rolling_origin_wape`, `benchmark_pass_rate`, `regime_contrast_collapsed`, `key_equations`, `known_limitations`), and `output/fit_diagnostic.png` (2–3 clean panels via `v3.lib.plots.apply_pub_style()`).
+3. **Single-Pass Fast-Prototype Budget:** Finish in **<= 10 Bash calls** and **<= 120 seconds** total Python compute (`OMP_NUM_THREADS=2`): 1 batch benchmark + ONE fast MAP/Laplace or `n_draws=100` pre-holdout fit. **Do NOT run iterative multi-round refit** loops — document any failure honestly in `known_limitations`. Run 100% unconditioned free-run trajectories (if filtered, report `v3.lib.calib.free_run_vs_filtered_audit` and set `filtering_used=true`), replay external benchmarks, and check regime separation.
+4. **Required Deliverables (All 3):**
+   - `output/prototype_fit.csv` with exact canonical columns `split,period,metric,stratum,observed,modeled,ci_low,ci_high` (`train` + `rolling_fold*` pre-holdout rows ONLY; `period` MUST be a numeric sortable year/date index such as `2012`, `2015.5`, or ISO `YYYY-MM` / `YYYY-MM-DD`, never free-text labels),
+   - `output/prototype_diagnostics.json` (`charter`=`"{charter_label}"`, `model_family`, `filtering_used`, `free_run_train_wape`, `free_run_train_r2`, `free_run_peak_ratio`, `free_run_amplitude_ratio`, `obs_amplitude_ratio`, `filtered_train_r2`, `rolling_origin_wape`, `benchmark_pass_rate`, `n_benchmarks_scored`, `benchmarks`, `step_halving`, `regime_contrast_collapsed`, `key_equations`, `known_limitations`), and
+   - `output/fit_diagnostic.png` (2–3 clean panels via `v3.lib.plots.apply_pub_style()`).
 """
 
-STAGE2A_AUTOPSY_PROMPT = """Independent cross-family **Multimodal Mechanism Autopsy & Box's Loop Architect**. Strictly **READ-ONLY**.
+STAGE2A_AUTOPSY_LAB_PLAN_INSTRUCTION = """
+
+## 6. Structured Upfront Experimentation Lab Plan (MANDATORY — Round-1 Prototypes Failed Readiness)
+Round-1 prototypes did NOT pass pre-holdout structural readiness. Append ONE strict fenced JSON block containing **2 to 3 orthogonal, falsifiable mechanistic experiments** (each testing ONE concrete mechanism, forcing crosswalk, or observation/dynamics repair in a <= 120s fast probe — NO full MCMC and NO hardcoded single-year dummy multipliers):
+```json
+{
+  "lab_hypotheses": [
+    {
+      "id": "Lab_1",
+      "base_charter": "A | B | scratch",
+      "target_failure_code": "<exact readiness failure code being targeted>",
+      "single_mechanism_change": "<1 concrete equation, forcing crosswalk, or operator fix>",
+      "expected_observable_signature": "<specific pre-holdout R2 / persistence / amplitude / benchmark signature>",
+      "forbidden_shortcuts": ["no hardcoded single-year multiplier dummies", "no observation-noise inflation to mask trajectory error", "no holdout access"]
+    }
+  ]
+}
+```
+"""
+
+STAGE2A_AUTOPSY_PROMPT = _SafePromptTemplate("""Independent cross-family **Multimodal Mechanism Autopsy & Box's Loop Architect**. Strictly **READ-ONLY**.
 
 ## Policy Commission
 {instruction}
@@ -421,19 +459,55 @@ STAGE2A_AUTOPSY_PROMPT = """Independent cross-family **Multimodal Mechanism Auto
 ```
 
 Inspect Team A (`{work_a_dir}`), Team B (`{work_b_dir}`) — BOTH `fit_diagnostic.png` images and `prototype_engine.py` codebases — plus `model/physics_memo_critiqued.md`, `decision_contract.yaml`, and `data_collected/data_forensics.md`.
-Write a sharp Markdown Mechanism Autopsy (~80–140 lines) with sections `## 1. Visual & Quantitative Comparison (A vs B)`, `## 2. Root-Cause Equation Autopsy (Team A & Team B)`, `## 3. Regime-Contrast & Identifiability Traps`, `## 4. Exact Model v2 Synthesis Specification` (honor `bakeoff_recommendation`: synthesize winning physics, adopt & fix winner, discard both if `both_failed_free_run`, or synthesize from contract/memo if `both_unavailable`/`INSUFFICIENT_EVIDENCE`, using `run_smc_likelihood` if deterministic oscillations collapse), and `## 5. Non-Negotiable Pre-Holdout Acceptance Gates`.
-"""
+Write a sharp Markdown Mechanism Autopsy (~80–140 lines) with sections `## 1. Visual & Quantitative Comparison (A vs B)`, `## 2. Root-Cause Equation Autopsy (Team A & Team B)`, `## 3. Regime-Contrast & Identifiability Traps`, `## 4. Exact Model v2 Synthesis Specification` (honor `bakeoff_recommendation`: synthesize winning physics, adopt & fix winner, discard both if `both_failed_free_run`, or synthesize from contract/memo if `both_unavailable`/`INSUFFICIENT_EVIDENCE`, using `run_smc_likelihood` if deterministic oscillations collapse), and `## 5. Non-Negotiable Pre-Holdout Acceptance Gates`.{lab_plan_instruction}
+""")
 
-STAGE2A_BOXLOOP_V2_PROMPT = """Start a **FRESH-CONTEXT Adversarial Box's Loop (`Stage 2a — Model v2 Production Calibration`)** inside `{app_dir}`.
+STAGE2A_UPFRONT_LAB_PROMPT = """**Conditional Upfront Experimentation Lab — Probe `{probe_id}` (Wave {wave})** in `{work_dir}`.
 
 ## Policy Commission
 {instruction}
 
-Read `decision_contract.yaml`, `data_collected/data_forensics.md`, `model/physics_memo_critiqued.md`, `model/consortium_bakeoff.json`, and `model/mechanism_autopsy.md` (optional read-only reference: `{work_a_dir}/model/`, `{work_b_dir}/model/`).
+## Assigned Single-Mechanism Hypothesis
+- **Probe ID:** `{probe_id}` (starting code copied from `{base_charter}`)
+- **Target Failure Code:** `{target_failure_code}`
+- **Single Mechanism Change to Test:** {single_mechanism_change}
+- **Expected Pre-Holdout Signature:** {expected_observable_signature}
+- **Forbidden Shortcuts:** {forbidden_shortcuts}
+{prior_findings_note}
+
+## Strict Fast-Probe Rules
+1. **ZERO Holdout Access (`holdout_looks = 0`):** Fit and score ONLY on pre-holdout training rows, pre-holdout rolling-origin folds, and external benchmarks in `data_collected/`.
+2. **Strict Compute Budget (`<= 120s` Python total, `<= 12` Bash calls):** Run ONE fast MAP / deterministic or low-particle (`n_draws <= 100`) probe (`OMP_NUM_THREADS=2`). **Do NOT launch full AMIS/MCMC** or multi-round refit loops.
+3. **Mechanistic Hygiene (NO Calendar Hacks):** Every time-varying shock or forcing term MUST come directly from empirical series in `data_collected/` — NEVER insert hardcoded single-year conditional multipliers (e.g., `if year == 2021: rate *= 0.15`).
+4. **Mandatory Deliverables (All 3):**
+   - `output/prototype_fit.csv` with canonical numeric-`period` schema `split,period,metric,stratum,observed,modeled,ci_low,ci_high` (`train` + `rolling_fold*`),
+   - `output/prototype_diagnostics.json` (`charter`=`"{probe_id}"`, `model_family`, `filtering_used`, `free_run_train_wape`, `free_run_train_r2`, `free_run_peak_ratio`, `free_run_amplitude_ratio`, `obs_amplitude_ratio`, `filtered_train_r2`, `rolling_origin_wape`, `benchmark_pass_rate`, `n_benchmarks_scored`, `benchmarks`, `step_halving`, `regime_contrast_collapsed`, `key_equations`, `known_limitations`),
+   - `output/fit_diagnostic.png` (2–3 clean panels via `v3.lib.plots.apply_pub_style()`).
+"""
+
+STAGE2A_LAB_SYNTHESIS_AUTOPSY_PROMPT = """Independent cross-family **Upfront Lab Synthesis Auditor**. Strictly **READ-ONLY**.
+
+## Policy Commission
+{instruction}
+
+## Upfront Experimentation Lab Scoreboard
+```json
+{lab_scoreboard_json}
+```
+
+Inspect winning probe `{winning_probe_id}` in `{winning_work_dir}` (`model/*.py`, `output/prototype_diagnostics.json`, `output/fit_diagnostic.png`) and any `overfit_hack_flags`. Write a crisp ~40–70 line Markdown synthesis appendix (`## Upfront Lab Winning Synthesis`) detailing: (1) which exact mechanistic change resolved Round-1 failures, (2) any remaining minor numerical/hygiene warnings to clean up before full MCMC/SMC, and (3) exact starting equations to carry into Stage 2a production calibration.
+"""
+
+STAGE2A_BOXLOOP_V2_PROMPT = _SafePromptTemplate("""Start a **FRESH-CONTEXT Adversarial Box's Loop (`Stage 2a — Model v2 Production Calibration`)** inside `{app_dir}`.
+
+## Policy Commission
+{instruction}
+
+Read `decision_contract.yaml`, `data_collected/data_forensics.md`, `model/physics_memo_critiqued.md`, `model/consortium_bakeoff.json`, and `model/mechanism_autopsy.md` (optional read-only reference: `{work_a_dir}/model/`, `{work_b_dir}/model/`).{lab_context_section}
 1. **Synthesize `Model v2` in `{app_dir}/model/`:** Fix every equation, variance, conservation, susceptible-depletion, or regime-contrast defect from `model/mechanism_autopsy.md`, beat both prototypes on pre-holdout unconditioned free-run physics, and log `"consortium_boxloop"` (`prototype_a`, `prototype_b`, `model_v2`) in `output/calibration.json`.
 2. **Complete Production Stage-2a Deliverables:**
 {stage2a_core_requirements}
-"""
+""")
 
 STAGE2A_G1_AUTOPSY_PROMPT = """**READ-ONLY Cross-Family Pre-Holdout Structural Autopsy (`G0 -> G1`)**.
 
@@ -467,6 +541,7 @@ Policy counterfactuals were withheld (`policy_gate_reason={gate_reason}`; author
 ## SHA-256 Lock & Anti-Fabrication Rules
 1. Do NOT edit or re-run `model/`, `data_collected/`, `decision_contract.yaml`, `output/calibration*`, `output/pivotal_target_checks.json`, or an existing `output/model_spec.yaml`.
 2. Do NOT invent or recommend policy rankings; report exact `seal_status={seal_status}` and `holdout_looks={holdout_looks}` honestly.
+3. Prefix EVERY withheld/blocked policy or calibration claim in tables, summaries, and appendices with `[NOT EVALUATED — CALIBRATION BLOCKED]` (while leaving verified `empirical_forensic` primary-data observations clearly labeled as empirical).
 
 ## Required Deliverables (ONLY in `output/`)
 1. `output/report.md` (starting with `# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)`): verified empirical/forensic findings (including unblocked `empirical_forensic` claims), attempted model & pre-holdout calibration summary (`pivotal_target_checks.json`), exact blocking defects, and concrete path to decision-readiness.

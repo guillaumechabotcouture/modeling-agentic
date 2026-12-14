@@ -176,9 +176,57 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
         cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
     if getattr(args, "acquire_cache_mode", "") == "off":
         cmd.append("--no-acquire-cache")
+    if getattr(args, "stop_after", None):
+        cmd.extend(["--stop-after", str(args.stop_after)])
+    if getattr(args, "no_upfront_lab", False):
+        cmd.append("--no-upfront-lab")
+    if getattr(args, "max_upfront_lab_rounds", None) is not None:
+        cmd.extend(["--max-upfront-lab-rounds", str(args.max_upfront_lab_rounds)])
+    if getattr(args, "consortium_timeout", None) is not None:
+        cmd.extend(["--consortium-timeout", str(args.consortium_timeout)])
+    if getattr(args, "prepared_intake_dir", None):
+        cmd.append("--prepared-intake")
     if args.export_docx:
         cmd.append("--export-docx")
     return cmd
+
+
+def stage_prepared_intake_into_app(prepared_intake_dir: Path, app_dir: Path) -> None:
+    """Copy ONLY `data_collected/` and `decision_contract.yaml` into `app_dir`, keeping `model/` and `output/` empty."""
+    raw_src = Path(prepared_intake_dir).expanduser()
+    if raw_src.is_symlink():
+        raise ValueError(f"--prepared-intake-dir must not be a symlink: {raw_src}")
+    src = raw_src.resolve()
+    if not src.is_dir():
+        raise FileNotFoundError(f"--prepared-intake-dir does not exist or is not a directory: {src}")
+    src_data = src / "data_collected"
+    src_contract = src / "decision_contract.yaml"
+    if not src_data.is_dir() or src_data.is_symlink():
+        raise FileNotFoundError(f"Prepared intake missing regular directory data_collected/: {src_data}")
+    if not src_contract.is_file() or src_contract.is_symlink():
+        raise FileNotFoundError(f"Prepared intake missing regular file decision_contract.yaml: {src_contract}")
+
+    for clean_sub in ("model", "output", "data_collected"):
+        dst_sub = app_dir / clean_sub
+        if dst_sub.is_symlink():
+            dst_sub.unlink()
+        elif dst_sub.exists():
+            _rmtree_safe(dst_sub)
+    (app_dir / "model").mkdir(parents=True, exist_ok=True)
+    (app_dir / "output").mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        src_data,
+        app_dir / "data_collected",
+        symlinks=False,
+        ignore=lambda d, names: [
+            n for n in names
+            if n in ("__pycache__", ".DS_Store") or n.startswith(".env") or os.path.islink(os.path.join(d, n))
+        ],
+    )
+    dst_contract = app_dir / "decision_contract.yaml"
+    if dst_contract.is_symlink():
+        dst_contract.unlink()
+    shutil.copy2(src_contract, dst_contract)
 
 
 def configure_acquire_cache_env(args: argparse.Namespace, env: dict[str, str]) -> dict[str, str]:
@@ -316,6 +364,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--idle-timeout", type=int, default=480)
     ap.add_argument("--run-deadline", type=int, default=35400)
     ap.add_argument("--max-budget-usd", type=float, default=None)
+    ap.add_argument("--stop-after", choices=("intake", "consortium", "calibration_review"), default=None)
+    ap.add_argument("--no-upfront-lab", action="store_true")
+    ap.add_argument("--max-upfront-lab-rounds", type=int, default=None)
+    ap.add_argument("--consortium-timeout", type=int, default=None)
+    ap.add_argument("--prepared-intake-dir", type=str, default=None)
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")
@@ -347,8 +400,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.agent == "bare" and (args.canary_check or args.micro_smoke):
-        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, or --prepared-intake-dir")
     t0 = time.monotonic()
     job_out = Path(args.job_out or (REPO_ROOT / "_vm_out")).resolve()
     app_dir = job_out / "app"
@@ -586,6 +639,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[dmb-vm] live-micro smoke done rc={rc} elapsed={round(time.monotonic() - t0, 1)}s summary_exists={summary_p.is_file()}", flush=True)
         return 0 if (rc == 0 and summary_p.is_file()) else (rc or 1)
 
+    if args.prepared_intake_dir:
+        raw_prep = Path(args.prepared_intake_dir).expanduser()
+        prep_dir = raw_prep if raw_prep.exists() else (REPO_ROOT / raw_prep)
+        stage_prepared_intake_into_app(prep_dir, app_dir)
+
     cmd = build_v3_command(args, app_dir=app_dir, log_dir=log_dir, state_dir=state_dir)
     run_log_path = job_out / "v3_run.log"
     print(f"[dmb-vm] Launching task={args.task_id} omp={omp} cpus={os.cpu_count()} mode={args.mode}", flush=True)
@@ -620,13 +678,16 @@ def main(argv: list[str] | None = None) -> int:
         "repro_seconds": v_metrics.get("repro_seconds"),
         "total_cost_usd": meta.get("total_cost_usd"),
         "holdout_looks": meta.get("holdout_looks"),
+        "upfront_lab": meta.get("upfront_lab"),
         "meta_present": meta_path.is_file(),
         "cli_info": cli_info,
     }
     (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"[dmb-vm] Finished task={args.task_id} rc={rc} status={summary['status']} elapsed={summary['elapsed_s']}s", flush=True)
-    # Exit 0 whenever the pipeline produced a valid run record (including clean blocked_calibration abstentions)
+    # Exit 0 whenever the pipeline produced a valid run record (including clean blocked_calibration / stopped_after_consortium)
     # so cloud/vm_job.py --shutdown-when-stored uploads verified outputs and shuts down the VM cleanly.
+    if summary["status"] == "consortium_execution_failed":
+        return rc or 1
     return 0 if (rc == 0 and meta_path.is_file()) else (rc or 1)
 
 

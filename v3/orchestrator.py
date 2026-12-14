@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from v3 import __version__, claim_review, handoff, publish, verifier
+from v3 import __version__, brief_format, claim_review, handoff, publish, verifier
 from v3.adapters import run_claude, run_codex
 from v3.adapters._proc import accepts_kwarg
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
@@ -35,6 +35,7 @@ from v3.snapshots import (
 )
 
 CHECKPOINTS = ("calibration_review", "policy")
+STOP_AFTER_POINTS = ("intake", "consortium", "calibration_review")
 _CATASTROPHIC_CAL_CODES = frozenset({
     "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
     "CONV_RHAT", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING", "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
@@ -67,6 +68,9 @@ class V3Config:
     consortium_boxloop: bool | None = None
     consortium_timeout_s: int | None = None
     enable_consortium_b_fallback: bool = True
+    enable_upfront_lab: bool = True
+    max_upfront_lab_rounds: int = 2
+    stop_after: str | None = None
     compute_mode: str = "auto"
     compute_cap_core_hours: float | None = None
     max_cal_repairs: int = 4
@@ -189,13 +193,24 @@ class V3Orchestrator:
             return max(300, min(min_floor_s, int(rem - 120))) if rem > 420 else None
         return max(min_floor_s, min(cap_share, cap_res))
 
-    def _has_stage2a5_budget(self) -> bool:
+    def _has_stage2a5_budget(self, *, min_reserve_share: float = 0.35) -> bool:
         rem = self._remaining_run_s()
         if rem is None:
             return True
         dl = self.cfg.run_deadline_s
-        min_reserve = max(480.0, float(dl) * 0.35) if (dl is not None and dl >= 3600) else 480.0
+        min_reserve = max(480.0, float(dl) * float(min_reserve_share)) if (dl is not None and dl >= 3600) else 480.0
         return rem > min_reserve
+
+    def _pivotal_backtrack_timeout(self) -> int | None:
+        """Timeout floor (>=2400s when rem > 0.25 * run_deadline_s) protecting stage2a5_pivotal_backtrack."""
+        dl, rem = self.cfg.run_deadline_s, self._remaining_run_s()
+        if dl is None or dl < 3600 or rem is None:
+            return None
+        base = self._cal_stage_timeout(max_share_of_run=0.22, downstream_reserve_share=0.25, min_floor_s=2400)
+        if rem > 0.25 * float(dl):
+            floor_cap = max(1, int(rem - 120))
+            return min(floor_cap, max(2400, int(base or 2400)))
+        return base
 
     def _locked_contract_path(self) -> Path:
         return self.state_dir / "sealed_vault" / "decision_contract_locked.yaml"
@@ -379,10 +394,13 @@ class V3Orchestrator:
         except OSError:
             pass
 
-    def _resolve_cli_budget(self, stage_budget: float) -> float | None:
+    def _resolve_cli_budget(self, stage_budget: float | None, *, force_budget: bool = False) -> float | None:
+        if force_budget and stage_budget is not None:
+            sb = float(stage_budget)
+            return min(sb, float(self.cfg.max_budget_usd)) if self.cfg.max_budget_usd is not None else sb
         if self.cfg.max_budget_usd is not None:
             return float(self.cfg.max_budget_usd)
-        return float(stage_budget) if self.cfg.enforce_budget_caps else None
+        return float(stage_budget) if (self.cfg.enforce_budget_caps and stage_budget is not None) else None
 
     def _inject_compute_telemetry(self, tag: str, prompt: str, eff_timeout_s: int | None) -> str:
         if not tag.startswith(("stage2a", "stage2b")) or "[COMPUTE TELEMETRY:" in prompt:
@@ -457,9 +475,9 @@ class V3Orchestrator:
         return out
 
     def _call_builder(
-        self, tag: str, prompt: str, *, resume: bool, budget: float = 12.0, timeout_s: int | None = None,
+        self, tag: str, prompt: str, *, resume: bool, budget: float | None = 12.0, timeout_s: int | None = None,
         cwd: Path | None = None, cfg_dir_override: Path | None = None, session_id: str = "builder_main",
-        track_main_cap: bool = True, effort: str | None = None,
+        track_main_cap: bool = True, effort: str | None = None, force_budget: bool = False,
     ) -> dict[str, Any]:
         lp, run_cwd = self.log_dir / f"{tag}.log", (cwd or self.app_dir).resolve()
         eff_tmo = self._clamp_stage_timeout(timeout_s)
@@ -473,11 +491,13 @@ class V3Orchestrator:
                 kw["extra_env"] = stage_env
             if effort is not None and accepts_kwarg(self._builder_runner, "effort"):
                 kw["effort"] = effort
+            if accepts_kwarg(self._builder_runner, "force_budget"):
+                kw["force_budget"] = force_budget
             res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
             res = run_claude(
                 prompt, model=self.cfg.builder_model, cwd=run_cwd, cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
-                log_path=lp, resume=resume, read_only=False, max_budget_usd=self._resolve_cli_budget(budget),
+                log_path=lp, resume=resume, read_only=False, max_budget_usd=self._resolve_cli_budget(budget, force_budget=force_budget),
                 timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, effort=effort,
                 disallowed_tools=("WebFetch", "WebSearch") if self._seal_active else None, extra_env=stage_env,
             )
@@ -497,7 +517,8 @@ class V3Orchestrator:
         return res
 
     def _call_peer_builder(
-        self, tag: str, prompt: str, *, cwd: Path, budget: float = 8.0, timeout_s: int | None = None, session_id: str = "consortium_B",
+        self, tag: str, prompt: str, *, cwd: Path, budget: float | None = 8.0, timeout_s: int | None = None,
+        session_id: str = "consortium_B", force_budget: bool = False,
     ) -> dict[str, Any]:
         lp, run_cwd, peer = self.log_dir / f"{tag}.log", cwd.resolve(), self.cfg.critic
         eff_tmo = self._clamp_stage_timeout(timeout_s)
@@ -508,6 +529,8 @@ class V3Orchestrator:
                 kw["cwd"] = run_cwd
             if accepts_kwarg(self._peer_runner, "extra_env"):
                 kw["extra_env"] = stage_env
+            if accepts_kwarg(self._peer_runner, "force_budget"):
+                kw["force_budget"] = force_budget
             res = self._peer_runner(**kw)
         elif self._builder_runner is not None:
             kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": eff_tmo}
@@ -515,6 +538,8 @@ class V3Orchestrator:
                 kw["cwd"] = run_cwd
             if accepts_kwarg(self._builder_runner, "extra_env"):
                 kw["extra_env"] = stage_env
+            if accepts_kwarg(self._builder_runner, "force_budget"):
+                kw["force_budget"] = force_budget
             res = self._builder_runner(**kw)
         elif peer == "codex":
             res = run_codex(
@@ -525,7 +550,7 @@ class V3Orchestrator:
         else:
             res = run_claude(
                 prompt, model=self.cfg.critic_model, cwd=run_cwd, cfg_dir=self.state_dir / f"claude_{session_id}",
-                log_path=lp, resume=False, read_only=False, max_budget_usd=self._resolve_cli_budget(budget),
+                log_path=lp, resume=False, read_only=False, max_budget_usd=self._resolve_cli_budget(budget, force_budget=force_budget),
                 timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s,
                 disallowed_tools=("WebFetch", "WebSearch") if self._seal_active else None, extra_env=stage_env,
             )
@@ -863,8 +888,14 @@ class V3Orchestrator:
 
     def run(self, instruction: str) -> dict[str, Any]:
         """Run complete Stage 1 -> 2a -> 2a.5 -> 2b -> 3 -> 4a -> 4b -> 5 pipeline."""
+        if self.cfg.resume_from and self.cfg.stop_after is not None:
+            raise ValueError("Cannot combine --resume-from with --stop-after")
         if self.cfg.resume_from and (self._ephemeral_state or self.cfg.resume_from not in CHECKPOINTS):
             raise ValueError("Resume requires a persistent state directory and a known checkpoint")
+        if self.cfg.stop_after is not None and self.cfg.stop_after not in STOP_AFTER_POINTS:
+            raise ValueError(f"stop_after must be None or one of {STOP_AFTER_POINTS}, got {self.cfg.stop_after!r}")
+        if self.cfg.stop_after is not None and self.cfg.enable_holdout_seal and self._ephemeral_state:
+            raise ValueError("Sealed early stop (--stop-after) requires a persistent --state-dir so the holdout vault is preserved")
         if self.cfg.prepared_intake and (self._ephemeral_state or not self.cfg.enable_holdout_seal):
             raise ValueError("Prepared intake requires a persistent state directory and holdout sealing")
         if self.cfg.prepared_intake and self.cfg.local_data_dir is not None:
@@ -1009,7 +1040,7 @@ class V3Orchestrator:
     def _run_stages(self, context: _RunContext) -> dict[str, Any]:
         instruction, is_deep, budget_scale = context.instruction, context.is_deep, context.budget_scale
         self._reset_builder_cost_window()
-        use_consortium = bool(self.cfg.consortium_boxloop) if self.cfg.consortium_boxloop is not None else is_deep
+        use_consortium = bool(self.cfg.consortium_boxloop) if self.cfg.consortium_boxloop is not None else (is_deep or self.cfg.stop_after == "consortium")
         s1_session = "builder_s1" if use_consortium else "builder_main"
         s2_session = "builder_s2" if use_consortium else "builder_main"
 
@@ -1072,19 +1103,77 @@ class V3Orchestrator:
                 s2_session = "builder_s2_sealed"
                 self._reset_builder_cost_window()
 
+        if self.cfg.stop_after == "intake":
+            self._record_decision("stop_after", "stop", reason="stopped_after_intake")
+            meta = self._flush_partial_meta(
+                status="stopped_after_intake", verify_ok=False,
+                stage5_pub_brief_ok=False, stage5_pub_brief_bytes=0,
+            )
+            self._final_meta_written = True
+            return meta
+
         phys_crit_obj: dict[str, Any] = {"verdict": "SKIPPED"}
         consortium_bakeoff, autopsy_bytes, consortium_b_fallback_used = None, 0, False
+        upfront_lab_summary: dict[str, Any] = {
+            "triggered": False, "status": "skipped", "stop_reason": "consortium_disabled",
+            "waves_executed": 0, "n_probes_run": 0, "winning_probe_id": None,
+            "winning_work_dir": None, "lab_unresolved_mechanisms": False,
+        }
         s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + context.cloud_addendum
         if use_consortium:
             work_a, work_b, phys_crit_obj, consortium_bakeoff, autopsy_bytes, consortium_b_fallback_used = self._run_consortium_and_autopsy(
                 instruction, is_deep=is_deep, budget_scale=budget_scale,
             )
+            upfront_lab_summary = dict((consortium_bakeoff or {}).get("upfront_lab") or upfront_lab_summary)
+            if self.cfg.stop_after == "consortium":
+                exec_failed = bool((consortium_bakeoff or {}).get("execution_failed"))
+                stop_status = "consortium_execution_failed" if exec_failed else "stopped_after_consortium"
+                self._record_decision(
+                    "stop_after", "stop", reason=stop_status,
+                    inputs={"upfront_lab": upfront_lab_summary, "execution_failed": exec_failed},
+                )
+                meta = self._flush_partial_meta(
+                    status=stop_status,
+                    consortium_enabled=use_consortium, consortium_b_fallback_used=consortium_b_fallback_used,
+                    physics_critic_verdict=phys_crit_obj.get("verdict"), consortium_autopsy_bytes=autopsy_bytes,
+                    consortium_bakeoff=consortium_bakeoff, upfront_lab=upfront_lab_summary,
+                    verify_ok=False, stage5_pub_brief_ok=False, stage5_pub_brief_bytes=0,
+                )
+                self._final_meta_written = True
+                return meta
             self._reset_builder_cost_window()
+            lab_ctx_section = ""
+            if upfront_lab_summary.get("status") == "ready" and upfront_lab_summary.get("winning_work_dir"):
+                lab_ctx_section = (
+                    "\n\n## Upfront Experimentation Lab Winning Probe\n"
+                    f"Lab probe `{upfront_lab_summary.get('winning_probe_id')}` cleared all pre-holdout readiness gates. "
+                    f"Read `model/lab_scoreboard.json`, `model/lab_winning_probe.json`, and inspect `{upfront_lab_summary.get('winning_work_dir')}/model/` "
+                    "as the primary starting point for Model v2."
+                )
+            elif upfront_lab_summary.get("lab_unresolved_mechanisms"):
+                lab_ctx_section = (
+                    "\n\n## Upfront Experimentation Lab Negative-Result Ledger (`lab_unresolved_mechanisms = true`)\n"
+                    f"The Upfront Lab completed {upfront_lab_summary.get('waves_executed', 0)} wave(s) without clearing all readiness gates "
+                    f"(`{upfront_lab_summary.get('stop_reason', '')}`). Inspect `model/lab_scoreboard.json` and the negative-result ledger in "
+                    "`model/mechanism_autopsy.md` — do NOT repeat already-falsified dead ends; stay within bounded Stage 2a repairs or abstain honestly."
+                )
             s2a_prompt = STAGE2A_BOXLOOP_V2_PROMPT.format(
-                app_dir=str(self.app_dir), instruction=instruction, work_a_dir=str(work_a), work_b_dir=str(work_b), stage2a_core_requirements=s2a_core,
+                app_dir=str(self.app_dir), instruction=instruction, work_a_dir=str(work_a), work_b_dir=str(work_b),
+                lab_context_section=lab_ctx_section, stage2a_core_requirements=s2a_core,
             )
             s2a_resume = False
         else:
+            if self.cfg.stop_after == "consortium":
+                self._record_decision("stop_after", "stop", reason="stopped_after_consortium", inputs={"upfront_lab": upfront_lab_summary})
+                meta = self._flush_partial_meta(
+                    status="stopped_after_consortium",
+                    consortium_enabled=False, consortium_b_fallback_used=False,
+                    physics_critic_verdict="SKIPPED", consortium_autopsy_bytes=0,
+                    consortium_bakeoff=None, upfront_lab=upfront_lab_summary,
+                    verify_ok=False, stage5_pub_brief_ok=False, stage5_pub_brief_bytes=0,
+                )
+                self._final_meta_written = True
+                return meta
             s2a_prompt, s2a_resume = s2a_core, not self._seal_active
             if self._seal_active:
                 s2a_prompt = (
@@ -1106,7 +1195,9 @@ class V3Orchestrator:
         cal_stop_reason = "verified_ok" if cal_rep.get("ok") else "not_run"
         if not cal_rep.get("ok"):
             self._save_snapshot(target_dir=cal_best_snap)
-        for cal_i in range(1, max(0, int(self.cfg.max_cal_repairs)) + 1):
+        lab_waves_ran = int((upfront_lab_summary or {}).get("waves_executed") or 0)
+        eff_max_cal_repairs = min(int(self.cfg.max_cal_repairs), 2) if lab_waves_ran >= 1 else int(self.cfg.max_cal_repairs)
+        for cal_i in range(1, max(0, eff_max_cal_repairs) + 1):
             if cal_rep.get("ok"):
                 cal_stop_reason = "verified_ok"
                 break
@@ -1194,10 +1285,19 @@ class V3Orchestrator:
             consortium={
                 "consortium_enabled": use_consortium, "consortium_b_fallback_used": consortium_b_fallback_used,
                 "physics_critic_verdict": phys_crit_obj.get("verdict"), "consortium_autopsy_bytes": autopsy_bytes,
-                "consortium_bakeoff": consortium_bakeoff,
+                "consortium_bakeoff": consortium_bakeoff, "upfront_lab": upfront_lab_summary,
             },
         )
         self._checkpoint("calibration_review", context, calibration)
+        if self.cfg.stop_after == "calibration_review":
+            self._record_decision("stop_after", "stop", reason="stopped_after_calibration_review")
+            meta = self._flush_partial_meta(
+                status="stopped_after_calibration_review", **calibration.consortium,
+                cal_verify_ok=bool(cal_rep.get("ok")), cal_stop_reason=cal_stop_reason,
+                verify_ok=bool(cal_rep.get("ok")), stage5_pub_brief_ok=False, stage5_pub_brief_bytes=0,
+            )
+            self._final_meta_written = True
+            return meta
         return self._review_calibration(context, calibration, fresh_session=False)
 
     def _run_stage2a5_repair_pass(
@@ -1214,9 +1314,10 @@ class V3Orchestrator:
         prompt_txt = self._checkpoint_prompt(context, cal_before, prompt) if use_fresh_frame else prompt
         if calibration.timed_out:
             prompt_txt = "IMPORTANT CONTINUATION HANDOFF: An earlier calibration pass stopped mid-flight. Inspect existing `model/` edits first and cap this repair at <= 2 focused cycles.\n\n" + prompt_txt
+        stage_tmo = self._pivotal_backtrack_timeout() if is_pivotal_pass else self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.35)
         rep_res = self._call_builder(
             repair_tag, prompt_txt, resume=not use_fresh_frame, budget=rep_budget,
-            timeout_s=self._cal_stage_timeout(max_share_of_run=0.16, downstream_reserve_share=0.35),
+            timeout_s=stage_tmo,
             session_id=run_session,
         )
         rep_res = self._resume_if_background_interrupted(repair_tag, rep_res, pre_m, pre_c, session_id=run_session, budget=rep_budget)
@@ -1369,7 +1470,7 @@ class V3Orchestrator:
             it for it in (pre_review.get("findings") or [])
             if it.get("status") == "open" and claim_review.is_pivotal_impact(it.get("decision_impact")) and it.get("root_cause") == "fixable_formulation_or_data"
         ]
-        if open_pivotal and self._has_stage2a5_budget():
+        if open_pivotal and self._has_stage2a5_budget(min_reserve_share=0.25):
             bt_packet = {
                 "open_pivotal_findings": open_pivotal[:3],
                 "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
@@ -1601,7 +1702,7 @@ class V3Orchestrator:
             diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(context, calibration, gate_reason)
             handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
             meta = self._flush_partial_meta(
-                status="blocked_calibration", policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
+                status="blocked_calibration", **calibration.consortium, policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
                 cal_stop_reason=calibration.stop_reason, cal_visual_verdict=calibration.visual_verdict,
                 cal_mech_verdict=calibration.mechanistic_verdict, cal_pre_policy_n_high=calibration.n_high,
                 verify_ok=False, verify_hard_failures=calibration.verification.get("hard_failures") or [],
@@ -1814,7 +1915,10 @@ class V3Orchestrator:
         """Write a strictly SHA-256-locked Blocked Diagnostic & Abstention Report keeping holdout sealed."""
         if (rem := self._remaining_run_s()) is not None and rem < 120:
             return False, 0, [], {}
-        allowed = {"output/report.md", "output/publication_brief.md", "output/bibliography.json", "output/answer.json", "output/claim_provenance.json"}
+        allowed = {
+            "output/report.md", "output/publication_brief.md", "output/governance_appendix.md",
+            "output/bibliography.json", "output/answer.json", "output/claim_provenance.json",
+        }
         ms_p = self.app_dir / "output" / "model_spec.yaml"
         if not ms_p.exists() and not ms_p.is_symlink():
             allowed.add("output/model_spec.yaml")
@@ -1823,7 +1927,22 @@ class V3Orchestrator:
         pre_hashes = {k: v for k, v in self._hash_locked_files().items() if k not in allowed}
         seal_led = self._seal_mgr.load_ledger()
         seal_status, holdout_looks = str(seal_led.get("seal_status") or "not_configured"), int(seal_led.get("holdout_looks") or 0)
-        review_notice = claim_review.publication_notice(calibration.review) + self._seal_mgr.validation_notice(seal_led)
+        spec_summary: dict[str, Any] = dict(calibration.review) if isinstance(calibration.review, dict) else {}
+        spec_summary.setdefault("status", "blocked_calibration")
+        spec_summary["calibration_blocked"] = True
+        spec_summary["study_admission"] = "block"
+        spec_summary["policy_gate_reason"] = gate_reason
+        if not spec_summary.get("claims") and calibration.claims:
+            c_meta = self._active_claim_metadata()
+            spec_summary["claims"] = {
+                cid: {
+                    "statement": stmt,
+                    "status": "calibration_blocked",
+                    **({"claim_type": (c_meta.get(cid) or {}).get("claim_type")} if (c_meta.get(cid) or {}).get("claim_type") else {}),
+                }
+                for cid, stmt in calibration.claims.items()
+            }
+        review_notice = claim_review.publication_notice(spec_summary) + self._seal_mgr.validation_notice(seal_led)
         v_summary = {
             "ok": bool(calibration.verification.get("ok")), "hard_failures": (calibration.verification.get("hard_failures") or [])[:20],
             "warnings": (calibration.verification.get("warnings") or [])[:20],
@@ -1864,6 +1983,36 @@ class V3Orchestrator:
                     ans_obj.update({"decision_readiness": "blocked_calibration", "policy_gate_reason": gate_reason, "policy_recommendation": None, "seal_status": seal_status, "holdout_looks": holdout_looks})
                     ans_p.write_text(json.dumps(ans_obj, indent=2), encoding="utf-8")
             except Exception:
+                pass
+
+        gov_p = self.app_dir / "output" / "governance_appendix.md"
+        if not gov_p.is_symlink() and not gov_p.parent.is_symlink():
+            try:
+                holdout_meta: dict[str, Any] = {
+                    "seal_status": seal_status,
+                    "holdout_looks": holdout_looks,
+                    "policy_gate_reason": gate_reason,
+                }
+                if seal_led.get("pre_unlock_seal_status"):
+                    holdout_meta["pre_unlock_seal_status"] = seal_led["pre_unlock_seal_status"]
+                if seal_led.get("n_rows_stripped") is not None:
+                    holdout_meta["n_rows_stripped"] = seal_led["n_rows_stripped"]
+                repro_meta = {
+                    "ok": bool(calibration.verification.get("ok")),
+                    "status": "blocked_calibration",
+                    "policy_gate_reason": gate_reason,
+                    "hard_codes": list(calibration.verification.get("hard_codes") or []),
+                }
+                gov_md = brief_format.build_governance_appendix(
+                    "",
+                    holdout_meta=holdout_meta,
+                    specialist_summary=spec_summary,
+                    repro_meta=repro_meta,
+                    review_notice=review_notice,
+                )
+                gov_p.parent.mkdir(parents=True, exist_ok=True)
+                gov_p.write_text(gov_md, encoding="utf-8")
+            except OSError:
                 pass
 
         prov_hard, prov_warn, prov_metrics = [], [], {}

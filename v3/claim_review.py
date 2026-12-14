@@ -410,17 +410,36 @@ def assess_claims(
 
 def publication_notice(review: dict[str, Any]) -> str:
     """Render authoritative claim confidence tiers and unresolved findings for downstream briefs."""
+    from v3.brief_format import _classify_claim_prefix, _prefix_claim_statement
+
     claims_map = review.get("claims") if isinstance(review.get("claims"), dict) else {}
-    has_non_high = any(isinstance(c, dict) and c.get("tier") in ("directional_conditional", "exploratory_withheld") for c in claims_map.values())
+    has_non_high = any(
+        isinstance(c, dict)
+        and (c.get("tier") in ("directional_conditional", "exploratory_withheld") or _classify_claim_prefix(c) is not None)
+        for c in claims_map.values()
+    )
     if not review.get("has_unresolved_findings") and not has_non_high:
         return ""
+    study_cal_blocked = bool(
+        review.get("calibration_blocked")
+        or review.get("should_hard_block")
+        or str(
+            review.get("study_admission")
+            or review.get("decision_readiness")
+            or review.get("status")
+            or ""
+        ).strip().lower()
+        in ("block", "blocked", "blocked_calibration", "calibration_blocked")
+    )
     lines = ["## Outstanding specialist findings", ""]
     for claim in claims_map.values():
         if not isinstance(claim, dict):
             continue
         statement = _clean_md_text(claim.get("statement"))
-        if claim.get("pivotal_blocked") or claim.get("tier") == "exploratory_withheld":
-            lines.append(f"- **Insufficient fit (exploratory only — do not use for policy decision)** · {statement}")
+        claim_pfx = _classify_claim_prefix(claim, study_calibration_blocked=study_cal_blocked)
+        if claim.get("pivotal_blocked") or claim.get("tier") == "exploratory_withheld" or _classify_claim_prefix(claim) is not None:
+            disp_stmt = _prefix_claim_statement(statement, claim_pfx)
+            lines.append(f"- **Insufficient fit (exploratory only — do not use for policy decision)** · {disp_stmt}")
         elif claim.get("status") == "magnitude_caveated" or claim.get("magnitude_caveated"):
             lines.append(f"- **Directional finding only (magnitude caveated — exact point estimate/ICER sensitive to open defect)** · {statement}")
         elif claim.get("status") == "evidence_limited":

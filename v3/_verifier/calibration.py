@@ -27,6 +27,19 @@ _CONS_ERR_KEYS = frozenset({"conservation_rel_error", "relative_conservation_err
 _R2_KEYS = ("r2_ev", "train_r2_ev", "explained_variance_r2", "r2_explained_variance", "train_r2", "r2")
 _TREND_OK_KEYS = ("trend_sign_ok", "trend_sign_match", "trend_match", "sign_match")
 _TREND_REV_KEYS = ("trend_reversed", "trend_sign_reversed", "wrong_sign_trend", "inverted_trend")
+_NON_CONVERGENCE_SKIP_KEYS = frozenset({
+    "compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks",
+})
+_CORE_PROD_BLOCKS = frozenset({
+    "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
+    "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
+})
+_HIST_ATTEMPT_KEYS = frozenset({
+    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
+    "failed_attempts", "superseded_attempts", "ess_history", "adaptation_history",
+    "attempt_history", "run_history",
+})
+_HIST_ATTEMPT_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
 
 
 def _obj_trend_reversed(obj: dict[str, Any]) -> bool:
@@ -305,6 +318,8 @@ def _audit_holdout_streams(ho_primary: list[dict[str, str]], warn: list[str], me
 
 
 def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
+    if key_l in _CORE_PROD_BLOCKS:
+        return False
     if w_map and key_l in w_map and w_map[key_l] > 1e-6:
         return False
     if sub.get("discarded") is True or str(sub.get("status") or "").strip().lower() in ("discarded", "warmup", "excluded"):
@@ -335,16 +350,33 @@ def _audit_convergence_and_prelock(
     def _num(raw: Any) -> float | None:
         return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else _to_float(raw)
 
-    def _scan(obj: Any, path: str = "", in_fold: bool = False, in_synth: bool = False, minor_w: bool = False, in_ho: bool = False) -> None:
+    def _scan(
+        obj: Any, path: str = "", in_fold: bool = False, in_synth: bool = False, minor_w: bool = False,
+        in_ho: bool = False, in_active_hyp: bool = False, in_hist_attempt: bool = False, in_conv_diag: bool = False,
+    ) -> None:
         nonlocal cons_seen, max_cons_err
         if not isinstance(obj, dict):
             return
-        leaf = path.split(".")[-1].lower() if path else ""
-        if not (w_map and leaf in w_map and w_map[leaf] > 1e-6):
-            st_l = str(obj.get("status") or "").strip().lower()
-            if (in_fold and (obj.get("excluded") is True or st_l == "excluded")) or obj.get("discarded") is True or st_l in ("discarded", "warmup"):
+        raw_leaf = path.split(".")[-1].lower() if path else ""
+        leaf = raw_leaf.split("[", 1)[0]
+        is_list_item = "[" in raw_leaf
+        is_active_hyp_root = bool(w_map and leaf in w_map and w_map[leaf] > 1e-6)
+        is_core_block = bool(leaf in _CORE_PROD_BLOCKS)
+        cur_active_hyp = in_active_hyp or is_active_hyp_root
+        st_l = str(obj.get("status") or "").strip().lower()
+        if not is_active_hyp_root and not is_core_block:
+            if (
+                (in_fold and (obj.get("excluded") is True or st_l == "excluded"))
+                or (not cur_active_hyp and (obj.get("discarded") is True or st_l in ("discarded", "warmup")))
+            ):
                 return
-        if in_synth and (obj.get("crashed") is True or str(obj.get("status") or "").strip().lower() in ("crashed", "error", "failed")):
+        cur_hist_attempt = in_hist_attempt or (
+            not is_core_block
+            and not is_active_hyp_root
+            and (is_list_item or in_conv_diag)
+            and st_l in _HIST_ATTEMPT_STATUSES
+        )
+        if in_synth and not cur_hist_attempt and (obj.get("crashed") is True or st_l in ("crashed", "error", "failed")):
             synth_crash.append(path or "synthetic_recovery")
         # Bug #3 SOLVER_NON_CONSERVATION, TAIL_EXPLOSION & NEGATIVE_TRAIN_R2 (incl. v3.lib.calib.pre_lock_sanity_check schema)
         if isinstance(fl_raw := obj.get("flags"), list):
@@ -352,7 +384,7 @@ def _audit_convergence_and_prelock(
             if "conservation_violation" in fl_set:
                 cons_seen = True
                 cons_viols.append(f"{path}.flags:conservation_violation".lstrip("."))
-            if "predictive_tail_explosion" in fl_set:
+            if not cur_hist_attempt and "predictive_tail_explosion" in fl_set:
                 tail_flag_hits.append(f"{path}.flags:predictive_tail_explosion".lstrip("."))
             if not in_ho and not in_fold and "negative_active_r2" in fl_set and _sanity_has_reversed_trend(obj):
                 neg_r2_hits.append(f"{path or 'calibration.json'}.flags:negative_active_r2")
@@ -377,7 +409,7 @@ def _audit_convergence_and_prelock(
                     max_cons_err = abs(fv) if max_cons_err is None else max(max_cons_err, abs(fv))
                     if abs(fv) > 0.01:
                         cons_viols.append(f"{path}.{ek}={fv:.4g} (>0.01)".lstrip("."))
-        if leaf == "tail_explosion" or "max_mean_over_median" in obj or "max_p95_over_median" in obj:
+        if not cur_hist_attempt and (leaf == "tail_explosion" or "max_mean_over_median" in obj or "max_p95_over_median" in obj):
             if "passed" in obj and obj["passed"] is not None:
                 pv, bad = _parse_strict_bool(obj["passed"])
                 if bad or pv is False:
@@ -404,20 +436,23 @@ def _audit_convergence_and_prelock(
                     neg_r2_hits.append(f"{path or 'calibration.json'}.{r2_k}={r2_v:.3f}")
         lbl_sw = obj.get("label_switching_handled") is True
         id_rh = _to_float(obj.get("identified_rhat_max") or obj.get("summary_rhat_max"))
-        if lbl_sw and id_rh is not None:
+        if not cur_hist_attempt and lbl_sw and id_rh is not None:
             (synth_rhat.append((f"{path}.identified_rhat_max".lstrip("."), id_rh)) if in_synth else rhat_ent.append((f"{path}.identified_rhat_max".lstrip("."), id_rh, minor_w)))
         for k, v in obj.items():
             kl, cp = str(k).lower(), f"{path}.{k}".lstrip(".")
-            if kl in ("compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks"):
+            if kl in _NON_CONVERGENCE_SKIP_KEYS:
                 continue
             if kl == "pilot" and isinstance(v, dict) and not any(re.fullmatch(r"h\d+|hyp_?\d+", str(pk), re.I) or str(pk).lower() in w_map for pk in v):
                 continue
             if isinstance(v, dict) and _is_legit_disqualified(kl, v, w_map):
                 continue
+            c_hist = cur_hist_attempt or (kl in _HIST_ATTEMPT_KEYS)
+            c_conv_diag = in_conv_diag or (kl == "convergence_diagnosis")
+            c_active_hyp = cur_active_hyp or (kl in w_map and w_map[kl] > 1e-6)
             cm = minor_w or (kl in w_map and 0.0 < w_map[kl] <= 0.05)
             cf, cs = in_fold or ("fold" in kl or "rolling" in kl), in_synth or any(t in kl for t in _SYNTH_REC_TOKENS)
             cho = in_ho or any(t in kl for t in ("holdout", "oos", "test", "validation"))
-            if not cf:
+            if not cf and not c_hist:
                 if kl in _SYNTH_ESS_KEYS:
                     synth_ess.append((cp, _num(v)))
                     continue
@@ -435,11 +470,11 @@ def _audit_convergence_and_prelock(
                     pk_ent.append((cp, _num(v)))
                     continue
             if isinstance(v, dict) and not (kl == "parameters" and not any(rk in v for rk in _RHAT_KEYS)):
-                _scan(v, cp, cf, cs, cm, cho)
+                _scan(v, cp, cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag)
             elif isinstance(v, list) and not cf:
                 for i, it in enumerate(v[:30]):
                     if isinstance(it, dict):
-                        _scan(it, f"{cp}[{i}]", cf, cs, cm, cho)
+                        _scan(it, f"{cp}[{i}]", cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag)
 
     _scan(cal_doc)
     _collect_fork_invariance(cal_doc, metrics)
@@ -462,8 +497,8 @@ def _audit_convergence_and_prelock(
 
     # Production ESS (<50 hard CONV_ESS; 50<=ESS<200 soft warn; deep Stage 2a floor=500)
     active_ess, minor_ess = [(p, v) for p, v, mw in ess_ent if not mw], [(p, v) for p, v, mw in ess_ent if mw]
-    if not ess_ent:
-        hard.append("calibration.json missing finite posterior ESS ('ess')")
+    if not active_ess:
+        hard.append("calibration.json missing finite posterior ESS ('ess') for active model(s)")
     else:
         if (bad_ess := [p for p, v in active_ess if v is None or not math.isfinite(v)]):
             hard.append(f"calibration.json reports non-finite/malformed posterior ESS at {', '.join(bad_ess[:3])}")
@@ -490,11 +525,9 @@ def _audit_convergence_and_prelock(
                     metrics["deep_ess_status"] = "target_met"
             elif min_e < 200.0:
                 warn.append(f"moderate posterior ESS={min_e:.1f} (50<=ESS<200) at {min_p}; disclose Monte Carlo uncertainty caveat")
-        elif (fin_m := [float(v) for _, v in minor_ess if v is not None and math.isfinite(v)]):
-            metrics["posterior_ess"] = min(fin_m)
-        for mp, mv in minor_ess:
-            if mv is not None and math.isfinite(mv) and mv < 200.0:
-                warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
+    for mp, mv in minor_ess:
+        if mv is not None and math.isfinite(mv) and mv < 200.0:
+            warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
 
     # Synthetic-recovery ESS (crashed/NaN/<20 hard CONV_ESS; 20<=ESS<200 soft warn + caveat)
     if synth_crash:

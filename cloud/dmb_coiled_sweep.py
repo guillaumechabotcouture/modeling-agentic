@@ -111,12 +111,48 @@ def assert_payload_blinded(stage_dir: Path) -> None:
         raise RuntimeError(f"Missing or empty blinded instruction file: {instr}")
 
 
+def parse_prepared_intake_map(raw_entries: list[str] | str | None) -> dict[str, Path]:
+    """Parse repeatable/comma-separated `task_id=/path/to/app_dir` mappings or a JSON file path."""
+    if not raw_entries:
+        return {}
+    items = [raw_entries] if isinstance(raw_entries, str) else list(raw_entries)
+    out: dict[str, Path] = {}
+    for raw in items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        cand_p = Path(s).expanduser()
+        if "=" not in s and cand_p.is_file():
+            doc = json.loads(cand_p.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError(f"--prepared-intake-map JSON file must contain an object: {cand_p}")
+            for k, v in doc.items():
+                ks, vs = str(k).strip(), str(v or "").strip()
+                if not ks or not vs:
+                    raise ValueError(f"Invalid empty entry in --prepared-intake-map JSON {cand_p}: {k!r}={v!r}")
+                out[ks] = Path(vs).expanduser().resolve()
+            continue
+        for part in s.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(f"Invalid --prepared-intake-map entry {part!r}; expected task_id=/path/to/source_app_dir or JSON file")
+            tid, p_str = part.split("=", 1)
+            tid, p_str = tid.strip(), p_str.strip()
+            if not tid or not p_str:
+                raise ValueError(f"Invalid --prepared-intake-map entry {part!r}; empty task_id or path")
+            out[tid] = Path(p_str).expanduser().resolve()
+    return out
+
+
 def stage_blinded_payload(
     *,
     repo_tree: Path,
     instruction_path: Path,
     dest_dir: Path,
     agent_mode: str = "v3",
+    prepared_intake_src: Path | None = None,
 ) -> Path:
     """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
 
@@ -169,6 +205,31 @@ def stage_blinded_payload(
     payload_dir = dest_dir / ".dmb_payload"
     payload_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(instruction_path, payload_dir / "instruction.md")
+    if prepared_intake_src is not None:
+        if agent_mode == "bare":
+            raise ValueError("prepared_intake_src cannot be used with agent_mode='bare'")
+        raw_src = Path(prepared_intake_src).expanduser()
+        if raw_src.is_symlink():
+            raise ValueError(f"prepared_intake_src must not be a symlink: {raw_src}")
+        src_root = raw_src.resolve()
+        src_data = src_root / "data_collected"
+        src_contract = src_root / "decision_contract.yaml"
+        if not src_data.is_dir() or src_data.is_symlink():
+            raise FileNotFoundError(f"Prepared intake source missing data_collected/: {src_data}")
+        if not src_contract.is_file() or src_contract.is_symlink():
+            raise FileNotFoundError(f"Prepared intake source missing decision_contract.yaml: {src_contract}")
+        prep_dst = payload_dir / "prepared_intake"
+        prep_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            src_data,
+            prep_dst / "data_collected",
+            symlinks=False,
+            ignore=lambda d, names: [
+                n for n in names
+                if n in ("__pycache__", ".DS_Store") or n.startswith(".env") or os.path.islink(os.path.join(d, n))
+            ],
+        )
+        shutil.copy2(src_contract, prep_dst / "decision_contract.yaml")
     assert_payload_blinded(dest_dir)
     return dest_dir
 
@@ -246,6 +307,11 @@ def build_vm_job_command(
     acquire_cache_mode: str = "",
     acquire_cache_blob_prefix: str = "",
     include_anthropic_key: bool = True,
+    stop_after: str | None = None,
+    no_upfront_lab: bool = False,
+    max_upfront_lab_rounds: int | None = None,
+    consortium_timeout_s: int | None = None,
+    prepared_intake_rel_dir: str | None = None,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -319,6 +385,16 @@ def build_vm_job_command(
             cmd.extend(["--acquire-cache-mode", eff_cache_mode])
         if eff_cache_prefix:
             cmd.extend(["--acquire-cache-blob-prefix", eff_cache_prefix])
+        if stop_after:
+            cmd.extend(["--stop-after", str(stop_after)])
+        if no_upfront_lab:
+            cmd.append("--no-upfront-lab")
+        if max_upfront_lab_rounds is not None:
+            cmd.extend(["--max-upfront-lab-rounds", str(max_upfront_lab_rounds)])
+        if consortium_timeout_s is not None:
+            cmd.extend(["--consortium-timeout", str(consortium_timeout_s)])
+        if prepared_intake_rel_dir:
+            cmd.extend(["--prepared-intake-dir", str(prepared_intake_rel_dir)])
     return cmd
 
 
@@ -473,8 +549,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     child_env = load_dotenv_to_env(env_file)
     agent_mode = getattr(args, "agent", "v3")
-    if agent_mode == "bare" and (args.canary_check or args.micro_smoke):
-        raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
+    prep_map = parse_prepared_intake_map(getattr(args, "prepared_intake_map", None))
+    if agent_mode == "bare" and (args.canary_check or args.micro_smoke or getattr(args, "stop_after", None) or prep_map):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, or --prepared-intake-map")
     secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
     for opt_k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
@@ -498,11 +575,13 @@ def cmd_launch(args: argparse.Namespace) -> int:
         jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
         job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
         cluster_prefix = f"{scope_pfx}-{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
+        prep_src = prep_map.get(tid)
         staged = stage_blinded_payload(
             repo_tree=repo_tree,
             instruction_path=tdir / "instruction.md",
             dest_dir=sweep_dir / "staged" / job_id,
             agent_mode=agent_mode,
+            prepared_intake_src=prep_src,
         )
         vm_out_root = sweep_dir / "vm_jobs"
         store_prefix = f"outputs/dmb/{sweep}/{job_id}"
@@ -535,6 +614,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
             acquire_cache_mode=getattr(args, "acquire_cache_mode", ""),
             acquire_cache_blob_prefix=getattr(args, "acquire_cache_blob_prefix", ""),
             include_anthropic_key=use_anthropic_key,
+            stop_after=getattr(args, "stop_after", None),
+            no_upfront_lab=bool(getattr(args, "no_upfront_lab", False)),
+            max_upfront_lab_rounds=getattr(args, "max_upfront_lab_rounds", None),
+            consortium_timeout_s=getattr(args, "consortium_timeout", None),
+            prepared_intake_rel_dir=".dmb_payload/prepared_intake" if prep_src is not None else None,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -547,6 +631,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "vm_local_dir": str(vm_out_root / cluster_prefix / job_id),
             "store_prefix": store_prefix,
             "log_path": str(log_p),
+            "prepared_intake_src": str(prep_src) if prep_src is not None else None,
             "status": "dry_run" if args.dry_run else "launching",
             "returncode": None,
             "trial_dir": None,
@@ -728,6 +813,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--keep-on-failure", action="store_true")
     p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
     p_l.add_argument("--micro-smoke", action="store_true", help="Run full 5-stage synthetic E2E micro-smoke on Coiled VM")
+    p_l.add_argument("--stop-after", choices=("intake", "consortium", "calibration_review"), default=None)
+    p_l.add_argument("--no-upfront-lab", action="store_true")
+    p_l.add_argument("--max-upfront-lab-rounds", type=int, default=None)
+    p_l.add_argument("--consortium-timeout", type=int, default=None)
+    p_l.add_argument(
+        "--prepared-intake-map",
+        action="append",
+        default=[],
+        help="Prepared-intake source mapping (`task_id=/path/to/source_app_dir`, repeatable/comma-separated, or JSON file)",
+    )
     p_l.add_argument(
         "--acquire-cache-mode",
         choices=["", "off", "readonly", "readwrite"],

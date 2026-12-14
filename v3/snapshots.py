@@ -67,6 +67,8 @@ def _parse_critic_verdict(res: dict[str, Any], label: str) -> dict[str, Any]:
 
 
 def _to_float_safe(x: Any) -> float | None:
+    if isinstance(x, bool) or type(x).__name__ == "bool_":
+        return None
     try:
         v = float(x)
         return v if math.isfinite(v) else None

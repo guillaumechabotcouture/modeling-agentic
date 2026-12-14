@@ -421,6 +421,131 @@ def test_tail_explosion_false_positive_controls_and_true_positives() -> None:
         assert any("8000" in x and "7701" in x for x in h_tp), h_tp
 
 
+def test_calibration_ess_scanner_ignores_historical_diagnostic_attempts() -> None:
+    """Bonus fix #1: Historical/diagnostic attempt containers (convergence_diagnosis.attempts, pilot_runs, etc.)
+    with low ESS do NOT fail CONV_ESS when production ESS passes, while real low production ESS still hard-fails."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        app = base / "hist_ess"
+        _write_valid_workspace(app)
+        cal = json.loads((app / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal["ess"] = 620.0
+        cal["sampler"] = {
+            "method": "tempered_smc",
+            "ess": 620.0,
+            "rhat_max": 1.01,
+            "convergence_diagnosis": {
+                "finding": "Earlier pilot attempts collapsed before switching proposal",
+                "attempts": [
+                    {"look": 1, "method": "pilot_is", "ess": 13.6, "status": "superseded"},
+                    {"look": 2, "method": "pilot_pmc", "ess": 2.6, "ess_by_fit": {"hyp_1": 2.6}, "status": "superseded"},
+                    {"look": 3, "method": "tempered_smc", "ess": 620.0, "status": "production"},
+                ],
+            },
+            "pilot_runs": [{"ess": 4.2, "rhat_max": 2.4}],
+            "prior_attempts": [{"ess": 1.8}],
+            "failed_attempts": [{"ess": 0.9}],
+            "rejected_attempts": [{"ess": 3.1}],
+        }
+        (app / "output" / "calibration.json").write_text(json.dumps(cal), encoding="utf-8")
+        res_ok = verifier.verify_workspace(app, stage="full", run_repro=False, write_report=False)
+        assert res_ok["ok"], res_ok["hard_failures"]
+        assert res_ok["metrics"].get("posterior_ess") == 620.0
+
+        # Real low production ESS still strictly triggers CONV_ESS even if historical attempts had high ESS!
+        cal["ess"] = 18.0
+        cal["sampler"]["ess"] = 18.0
+        cal["sampler"]["convergence_diagnosis"]["attempts"] = [{"look": 1, "ess": 900.0, "status": "superseded"}]
+        (app / "output" / "calibration.json").write_text(json.dumps(cal), encoding="utf-8")
+        res_bad = verifier.verify_workspace(app, stage="full", run_repro=False, write_report=False)
+        assert not res_bad["ok"] and "CONV_ESS" in res_bad["hard_codes"], res_bad
+
+
+def test_bonus_fix1_anti_laundering_core_blocks_minor_only_ess_and_historical_tail_safety() -> None:
+    """Core production blocks & minor-only ESS still hard-fail; historical attempts with bad ESS/tail pass."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+
+        # 1. Legitimate historical attempts[2].ess=2.6 + explosive historical tail with healthy prod ess=820 -> PASS
+        a_ok = base / "hist_ok"
+        _write_valid_workspace(a_ok)
+        cal = json.loads((a_ok / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal["ess"] = 820.0
+        cal["sampler"] = {
+            "method": "tempered_smc",
+            "ess": 820.0,
+            "rhat_max": 1.01,
+            "convergence_diagnosis": {
+                "attempts": [
+                    {"look": 1, "ess": 12.0, "status": "superseded"},
+                    {"look": 2, "ess": 5.5, "status": "rejected"},
+                    {
+                        "look": 3,
+                        "ess": 2.6,
+                        "status": "failed_attempt",
+                        "posterior_predictive": {"annual_cases": {"mean": 9000.0, "median": 100.0, "p95": 40000.0}},
+                        "tail_explosion": {"passed": False, "max_mean_over_median": 90.0},
+                    },
+                ],
+            },
+        }
+        cal["attempts"] = [
+            {"status": "superseded", "annual_cases": {"mean": 8500.0, "median": 100.0, "p95": 35000.0}},
+        ]
+        cal["fit_runs"] = [
+            {"status": "failed_attempt", "annual_cases": {"mean": 7500.0, "median": 100.0, "p95": 30000.0}},
+        ]
+        (a_ok / "output" / "calibration.json").write_text(json.dumps(cal), encoding="utf-8")
+        r_ok = verifier.verify_workspace(a_ok, stage="full", run_repro=False, write_report=False)
+        assert r_ok["ok"], r_ok["hard_failures"]
+        assert "TAIL_EXPLOSION" not in r_ok["hard_codes"] and "CONV_ESS" not in r_ok["hard_codes"]
+        assert r_ok["metrics"].get("posterior_ess") == 820.0
+
+        # 2. sampler: {status: "superseded", ess: 4.0} MUST STILL HARD-FAIL CONV_ESS
+        a_s = base / "core_sampler"
+        _write_valid_workspace(a_s)
+        cal_s = json.loads((a_s / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal_s["ess"] = 820.0
+        cal_s["sampler"] = {"status": "superseded", "ess": 4.0}
+        (a_s / "output" / "calibration.json").write_text(json.dumps(cal_s), encoding="utf-8")
+        r_s = verifier.verify_workspace(a_s, stage="full", run_repro=False, write_report=False)
+        assert not r_s["ok"] and "CONV_ESS" in r_s["hard_codes"], r_s
+
+        # 3. hypotheses.h2.sampler: {status: "superseded", ess: 3.0} MUST STILL HARD-FAIL CONV_ESS
+        a_h = base / "hyp_sampler"
+        _write_valid_workspace(a_h)
+        cal_h = json.loads((a_h / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal_h["ensemble_stacking"] = {"weights": {"h1": 0.5, "h2": 0.5}}
+        cal_h["hypotheses"] = {
+            "h1": {"ess": 700.0, "rhat_max": 1.01},
+            "h2": {"sampler": {"status": "superseded", "ess": 3.0}, "rhat_max": 1.01},
+        }
+        (a_h / "output" / "calibration.json").write_text(json.dumps(cal_h), encoding="utf-8")
+        r_h = verifier.verify_workspace(a_h, stage="full", run_repro=False, write_report=False)
+        assert not r_h["ok"] and "CONV_ESS" in r_h["hard_codes"], r_h
+
+        # 4. pre_lock_sanity: {status: "superseded", conservation_ok: False} MUST STILL HARD-FAIL SOLVER_NON_CONSERVATION
+        a_c = base / "core_cons"
+        _write_valid_workspace(a_c)
+        cal_c = json.loads((a_c / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal_c["pre_lock_sanity"] = {"status": "superseded", "conservation_ok": False}
+        (a_c / "output" / "calibration.json").write_text(json.dumps(cal_c), encoding="utf-8")
+        r_c = verifier.verify_workspace(a_c, stage="cal", run_repro=False, write_report=False)
+        assert not r_c["ok"] and "SOLVER_NON_CONSERVATION" in r_c["hard_codes"], r_c
+
+        # 5. Minor-only ESS (active_ess empty, only w<=0.05 hypothesis reports ESS) MUST HARD-FAIL CONV_ESS
+        a_m = base / "minor_only"
+        _write_valid_workspace(a_m)
+        cal_m = json.loads((a_m / "output" / "calibration.json").read_text(encoding="utf-8"))
+        cal_m.pop("ess", None)
+        cal_m["sampler"] = {"method": "smc"}
+        cal_m["ensemble_stacking"] = {"weights": {"h1": 0.96, "h2": 0.04}}
+        cal_m["hypotheses"] = {"h1": {"rhat_max": 1.01}, "h2": {"ess": 400.0, "rhat_max": 1.01}}
+        (a_m / "output" / "calibration.json").write_text(json.dumps(cal_m), encoding="utf-8")
+        r_m = verifier.verify_workspace(a_m, stage="full", run_repro=False, write_report=False)
+        assert not r_m["ok"] and "CONV_ESS" in r_m["hard_codes"], r_m
+
+
 def test_expanded_zero_domain_literals_in_verifier() -> None:
     """Strictly enforce zero disease/pathogen/country/task literals across v3/verifier.py and v3/_verifier/*.py."""
     forbidden = re.compile(

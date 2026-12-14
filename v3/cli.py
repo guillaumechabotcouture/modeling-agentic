@@ -17,7 +17,7 @@ from typing import Any, Sequence
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.lib.acquire_cache import validate_cache_dir
-from v3.orchestrator import CHECKPOINTS, V3Config, V3Orchestrator
+from v3.orchestrator import CHECKPOINTS, STOP_AFTER_POINTS, V3Config, V3Orchestrator
 
 DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
 _PREVIEW_MODEL_IDS = frozenset({"claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
@@ -285,6 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     cons_grp.add_argument("--consortium-boxloop", dest="consortium_boxloop", action="store_true", default=None)
     cons_grp.add_argument("--no-consortium-boxloop", dest="consortium_boxloop", action="store_false")
     ap.add_argument("--consortium-timeout", type=int, default=int(os.environ["V3_CONSORTIUM_TIMEOUT_S"]) if os.environ.get("V3_CONSORTIUM_TIMEOUT_S") else None)
+    lab_grp = ap.add_mutually_exclusive_group()
+    lab_grp.add_argument("--enable-upfront-lab", dest="enable_upfront_lab", action="store_true", default=True)
+    lab_grp.add_argument("--no-upfront-lab", dest="enable_upfront_lab", action="store_false")
+    ap.add_argument("--max-upfront-lab-rounds", type=int, default=2, help="Maximum conditional Upfront Lab waves (0-2)")
+    ap.add_argument("--stop-after", choices=STOP_AFTER_POINTS, default=None, help="Stop cleanly after a pipeline phase (holdout remains sealed)")
     ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto")
     ap.add_argument("--compute-cap-core-hours", type=float, default=None)
     ap.add_argument("--max-cal-repairs", type=int, default=4)
@@ -317,11 +322,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.instruction_file:
         ap.error("--instruction-file is required (or pass --check to verify your environment)")
+    if args.resume_from and args.stop_after is not None:
+        ap.error("Cannot combine --resume-from with --stop-after")
     if (args.resume_from or args.prepared_intake) and args.state_dir is None:
         ap.error("--resume-from and --prepared-intake require --state-dir")
     for flag, val in (("--compute-cap-core-hours", args.compute_cap_core_hours), ("--max-budget-usd", args.max_budget_usd)):
         if val is not None and not (math.isfinite(val) and val > 0):
             ap.error(f"{flag} must be a finite positive number")
+    if args.max_upfront_lab_rounds < 0:
+        ap.error("--max-upfront-lab-rounds must be >= 0")
 
     app_dir = Path(args.app_dir).expanduser().resolve()
     log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
@@ -375,6 +384,9 @@ def main(argv: list[str] | None = None) -> int:
         critic_fallback_model=args.critic_fallback_model or None,
         mode=args.mode, consortium_boxloop=args.consortium_boxloop,
         consortium_timeout_s=args.consortium_timeout,
+        enable_upfront_lab=args.enable_upfront_lab,
+        max_upfront_lab_rounds=args.max_upfront_lab_rounds,
+        stop_after=args.stop_after,
         compute_mode=args.compute, compute_cap_core_hours=args.compute_cap_core_hours,
         max_cal_repairs=args.max_cal_repairs, max_verify_repairs=args.max_verify_repairs,
         idle_timeout_s=args.idle_timeout, run_deadline_s=args.run_deadline,
@@ -395,11 +407,15 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[v3] status={meta['status']} total=${meta['total_cost_usd']:.2f} "
         f"(builder=${meta['builder_cost_usd']:.2f}, critic=${meta['critic_cost_usd']:.2f}) "
-        f"wall={meta['total_seconds']}s verify_ok={meta['verify_ok']} "
-        f"pub_brief_ok={meta['stage5_pub_brief_ok']} ({meta['stage5_pub_brief_bytes']}B)",
+        f"wall={meta['total_seconds']}s verify_ok={meta.get('verify_ok')} "
+        f"pub_brief_ok={meta.get('stage5_pub_brief_ok')} ({meta.get('stage5_pub_brief_bytes', 0)}B)",
         flush=True,
     )
-    return 0 if (meta.get("verify_ok") or args.allow_unverified_exit0) else 1
+    status = str(meta.get("status") or "")
+    if status == "consortium_execution_failed":
+        return 1
+    stopped_clean = status in ("stopped_after_intake", "stopped_after_consortium")
+    return 0 if (meta.get("verify_ok") or stopped_clean or args.allow_unverified_exit0) else 1
 
 
 if __name__ == "__main__":

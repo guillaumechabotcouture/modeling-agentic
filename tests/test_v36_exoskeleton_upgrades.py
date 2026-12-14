@@ -639,19 +639,19 @@ def test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress() -
             "2012,nat,cases,train,120,121,95,145",
         ]
         shared_ro_a = [
-            "2013,nat,cases,rolling_fold1,130,117,90,160",
-            "2014,nat,cases,rolling_fold2,140,126,100,175",
+            "2013,nat,cases,rolling_fold1,150,135,110,175",
+            "2014,nat,cases,rolling_fold2,180,162,130,210",
         ]
         shared_ro_b = [
-            "2013,nat,cases,rolling_fold1,130,125,95,160",
-            "2014,nat,cases,rolling_fold2,140,135,105,175",
+            "2013,nat,cases,rolling_fold1,150,144,120,175",
+            "2014,nat,cases,rolling_fold2,180,173,145,210",
         ]
         extra_hard_b = [
             "2010,reg1,cases,train,50,55,30,80",
             "2011,reg1,cases,train,60,65,35,90",
             "2012,reg1,cases,train,70,74,45,100",
-            "2013,reg1,cases,rolling_fold1,100,72,50,120",
-            "2014,reg1,cases,rolling_fold2,120,86,60,140",
+            "2013,reg1,cases,rolling_fold1,100,75,50,120",
+            "2014,reg1,cases,rolling_fold2,120,92,60,140",
             "2010,reg2,cases,train,40,42,20,65",
             "2011,reg2,cases,train,45,48,25,70",
         ]

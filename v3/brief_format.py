@@ -152,12 +152,74 @@ def separate_governance_preamble(md_text: str) -> tuple[str, str]:
 
 
 # 2. Confidence-Tiered Decision Summary, Evidence in Context & Blocked Brief
+BLOCKED_CLAIM_PREFIX = "[NOT EVALUATED — CALIBRATION BLOCKED]"
+WITHHELD_CLAIM_PREFIX = "[WITHHELD — EXPLORATORY ONLY]"
+_CAL_BLOCKED_STATUSES = frozenset({"calibration_blocked", "blocked_calibration"})
+_WITHHELD_CLAIM_STATUSES = frozenset({
+    "pivotal_blocked", "blocked", "withheld", "unverified", "exploratory_withheld",
+})
+_BLOCKED_CLAIM_STATUSES = _CAL_BLOCKED_STATUSES | _WITHHELD_CLAIM_STATUSES
+
+
 def _md_cell(val: Any) -> str:
     return re.sub(r"\s+", " ", str(val or "").strip()).replace("|", "\\|")
 
 
+def _classify_claim_prefix(
+    cv: Mapping[str, Any], *, study_calibration_blocked: bool = False,
+) -> str | None:
+    """Return BLOCKED_CLAIM_PREFIX, WITHHELD_CLAIM_PREFIX, or None for a single claim record."""
+    if not isinstance(cv, Mapping):
+        return BLOCKED_CLAIM_PREFIX if study_calibration_blocked else None
+    claim_type = str(cv.get("claim_type") or "").strip().lower()
+    is_piv_blocked = bool(cv.get("pivotal_blocked"))
+    is_unblocked_empirical = claim_type == "empirical_forensic" and not is_piv_blocked
+
+    reasons = {str(r).strip().lower() for r in (cv.get("tier_reasons") or ()) if isinstance(r, str)}
+    explicit_cal_blocked = any(
+        str(cv.get(k) or "").strip().lower() in _CAL_BLOCKED_STATUSES
+        for k in ("status", "tier", "confidence_tier", "decision_readiness")
+    )
+    if (not is_unblocked_empirical) and (
+        study_calibration_blocked
+        or "deterministic_calibration_failed" in reasons
+        or explicit_cal_blocked
+    ):
+        return BLOCKED_CLAIM_PREFIX
+
+    if is_piv_blocked or cv.get("blocked") or cv.get("withheld"):
+        return WITHHELD_CLAIM_PREFIX
+    for key in ("status", "tier", "confidence_tier", "decision_readiness"):
+        raw = str(cv.get(key) or "").strip().lower()
+        if raw in _WITHHELD_CLAIM_STATUSES or any(
+            tok in raw for tok in ("pivotal_blocked", "exploratory_withheld", "withheld", "unverified")
+        ):
+            return WITHHELD_CLAIM_PREFIX
+    return None
+
+
+def _prefix_claim_statement(statement: Any, prefix: str | None) -> str:
+    txt = str(statement or "").strip()
+    if not prefix:
+        return txt
+    if not txt:
+        return prefix
+    up = txt.upper()
+    if (
+        up.startswith(prefix.upper())
+        or up.startswith(BLOCKED_CLAIM_PREFIX.upper())
+        or up.startswith(WITHHELD_CLAIM_PREFIX.upper())
+    ):
+        return txt
+    return f"{prefix} {txt}"
+
+
+def _prefix_blocked_statement(statement: Any, *, force: bool = False) -> str:
+    return _prefix_claim_statement(statement, BLOCKED_CLAIM_PREFIX if force else None)
+
+
 def _normalize_confidence_tier(claim: Mapping[str, Any]) -> str:
-    if claim.get("pivotal_blocked") or claim.get("withheld") or claim.get("blocked"):
+    if _classify_claim_prefix(claim) is not None:
         return "Exploratory / Withheld"
     if claim.get("evidence_limited"):
         return "Evidence-Limited"
@@ -166,11 +228,11 @@ def _normalize_confidence_tier(claim: Mapping[str, Any]) -> str:
     raw = str(claim.get("tier") or claim.get("confidence_tier") or claim.get("confidence") or claim.get("status") or claim.get("grade") or claim.get("level") or "").strip().lower()
     if any(t in raw for t in ("evidence_limited", "evidence-limited", "data_non_identifiable", "unidentifiable")):
         return "Evidence-Limited"
-    if any(t in raw for t in ("exploratory", "withheld", "block", "insufficient", "abstain")) or re.search(r"(?:^|[\s_-])low(?:$|[\s_-])", raw):
+    if any(t in raw for t in ("exploratory", "withheld", "unverified", "block", "insufficient", "abstain")) or re.search(r"(?:^|[\s_-])low(?:$|[\s_-])", raw):
         return "Exploratory / Withheld"
     if any(t in raw for t in ("directional", "condition", "moderate", "medium", "caveat", "provisional", "qualified")):
         return "Directional / Conditional"
-    if any(t in raw for t in ("high", "strong", "support", "confirm", "robust", "verif", "actionable", "no_open_findings", "clean")) or re.search(r"(?:^|[\s_-])pass(?:ed)?(?:$|[\s_-])", raw):
+    if any(t in raw for t in ("high", "strong", "support", "confirm", "robust", "actionable", "no_open_findings", "clean")) or re.search(r"(?:^|[\s_-])(?:verif|pass(?:ed)?(?:$|[\s_-]))", raw):
         return "High Confidence"
     return "Directional / Conditional"
 
@@ -186,6 +248,7 @@ def format_confidence_box(
     for idx, item in enumerate(claims or []):
         if isinstance(item, Mapping):
             stmt = item.get("statement") or item.get("claim") or item.get("summary") or item.get("text") or item.get("title") or item.get("id") or f"Finding {idx + 1}"
+            stmt = _prefix_claim_statement(stmt, _classify_claim_prefix(item))
             orig = item.get("origin") or item.get("knowledge_origin") or ""
             how = item.get("how_achieved") or item.get("derivation") or ""
             orig_txt = f"{str(orig).strip()} — {str(how).strip()}" if (str(orig).strip() and str(how).strip()) else (str(orig).strip() or str(how).strip())
@@ -230,13 +293,37 @@ def format_confidence_box(
 def format_blocked_brief(
     title: str, *, gate_reason: str, seal_status: str = "sealed", holdout_looks: int = 0,
     verified_data_summary: Sequence[str] | str = "", next_steps: Sequence[str] = (), blocking_defects: Sequence[str] = (),
+    claims: Sequence[Mapping[str, Any] | str] | Mapping[str, Any] | None = None,
 ) -> str:
-    """Render a blocked-calibration abstention brief with verified data summary and top 3 next steps."""
+    """Render a blocked-calibration abstention brief with verified data summary, prefixed withheld claims, and top 3 next steps."""
     data_lines = [verified_data_summary.strip() or "*See `data_collected/data_forensics.md`.*"] if isinstance(verified_data_summary, str) else ([f"- {str(x).strip()}" for x in verified_data_summary if str(x).strip()] or ["*See `data_collected/data_forensics.md`.*"])
     steps = [str(s).strip() for s in next_steps if str(s).strip()][:3]
     lines = ["# BLOCKED — DO NOT USE FOR POLICY DECISION", "", f"## {title.strip() or 'Calibration Gate Not Passed'}", "", f"> **Status:** `blocked_calibration` (`policy_gate_reason={gate_reason}`; `seal_status={seal_status}`, `holdout_looks={holdout_looks}`). Policy counterfactuals are withheld until calibration passes.", "", "### Verified Primary Data Summary", "", *data_lines]
     if blocking_defects:
         lines.extend(["", "### Blocking Calibration Defects", ""] + [f"- {str(d).strip()}" for d in blocking_defects if str(d).strip()])
+    claim_lines: list[str] = []
+    if isinstance(claims, Mapping):
+        for cid, cv in sorted(claims.items()):
+            if isinstance(cv, Mapping):
+                raw_stmt = cv.get("statement") or cv.get("claim") or ""
+                prefix = _classify_claim_prefix(cv, study_calibration_blocked=True)
+            else:
+                raw_stmt = str(cv or "")
+                prefix = BLOCKED_CLAIM_PREFIX
+            if str(raw_stmt).strip():
+                claim_lines.append(f"- `{_md_cell(cid)}`: {_prefix_claim_statement(raw_stmt, prefix)}")
+    elif isinstance(claims, Sequence) and not isinstance(claims, (str, bytes)):
+        for item in claims:
+            if isinstance(item, Mapping):
+                raw_stmt = item.get("statement") or item.get("claim") or item.get("summary") or ""
+                prefix = _classify_claim_prefix(item, study_calibration_blocked=True)
+            else:
+                raw_stmt = str(item or "")
+                prefix = BLOCKED_CLAIM_PREFIX
+            if str(raw_stmt).strip():
+                claim_lines.append(f"- {_prefix_claim_statement(raw_stmt, prefix)}")
+    if claim_lines:
+        lines.extend(["", "### Withheld Claims", ""] + claim_lines)
     lines.extend(["", "### Top 3 Next Steps", ""] + ([f"{i}. {s}" for i, s in enumerate(steps, 1)] or ["1. Resolve blocking calibration defects before re-running policy analysis."]))
     return "\n".join(lines) + "\n"
 
@@ -270,7 +357,36 @@ def build_governance_appendix(
         if (scalars := {k: v for k, v in specialist_summary.items() if k not in ("findings", "claims")}):
             lines.extend(_kv_table(scalars, ("status", "has_unresolved_findings", "n_claims", "n_open", "n_resolved"), "") + [""])
         if isinstance(specialist_summary.get("claims"), Mapping) and specialist_summary["claims"]:
-            lines.extend(["### Claims", "", "| Claim ID | Status | Statement |", "| --- | --- | --- |"] + [f"| `{_md_cell(cid)}` | {_md_cell(cv.get('status') or ('pivotal_blocked' if cv.get('pivotal_blocked') else 'reviewed'))} | {_md_cell(cv.get('statement') or cv.get('claim') or '')} |" for cid, cv in sorted(specialist_summary["claims"].items()) if isinstance(cv, Mapping)] + [""])
+            study_cal_blocked = (
+                bool(specialist_summary.get("calibration_blocked"))
+                or bool(specialist_summary.get("should_hard_block"))
+                or str(
+                    specialist_summary.get("study_admission")
+                    or specialist_summary.get("decision_readiness")
+                    or specialist_summary.get("status")
+                    or ""
+                ).strip().lower()
+                in ("block", "blocked", "blocked_calibration", "calibration_blocked")
+            )
+            claim_rows: list[str] = []
+            for cid, cv in sorted(specialist_summary["claims"].items()):
+                if not isinstance(cv, Mapping):
+                    continue
+                prefix = _classify_claim_prefix(cv, study_calibration_blocked=study_cal_blocked)
+                raw_st = str(cv.get("status") or "").strip()
+                if prefix == BLOCKED_CLAIM_PREFIX:
+                    disp_st = raw_st if raw_st.lower() in _CAL_BLOCKED_STATUSES else "calibration_blocked"
+                elif prefix == WITHHELD_CLAIM_PREFIX:
+                    if raw_st.lower() in _WITHHELD_CLAIM_STATUSES:
+                        disp_st = raw_st
+                    else:
+                        disp_st = "pivotal_blocked" if cv.get("pivotal_blocked") else "withheld"
+                else:
+                    disp_st = raw_st or "reviewed"
+                disp_stmt = _prefix_claim_statement(cv.get("statement") or cv.get("claim") or "", prefix)
+                claim_rows.append(f"| `{_md_cell(cid)}` | {_md_cell(disp_st)} | {_md_cell(disp_stmt)} |")
+            if claim_rows:
+                lines.extend(["### Claims", "", "| Claim ID | Status | Statement |", "| --- | --- | --- |"] + claim_rows + [""])
         if isinstance(specialist_summary.get("findings"), Sequence) and not isinstance(specialist_summary.get("findings"), (str, bytes)) and specialist_summary["findings"]:
             lines.extend(["### Specialist Findings", "", "| Impact | Status | Finding |", "| --- | --- | --- |"] + [f"| `{_md_cell(f.get('decision_impact') or 'unspecified')}` | `{_md_cell(f.get('status') or 'open')}` | {_md_cell(f.get('claim') or f.get('summary') or '')} |" for f in specialist_summary["findings"] if isinstance(f, Mapping)] + [""])
     else:

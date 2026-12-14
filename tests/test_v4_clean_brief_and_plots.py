@@ -417,3 +417,256 @@ def test_py311_fstring_compat_publish_v3_verify_fallback_and_stage5_wiring() -> 
         blk_brief = (app_blk / "output" / "publication_brief.md").read_text(encoding="utf-8")
         assert blk_brief.startswith("# BLOCKED — DO NOT USE FOR POLICY DECISION")
         assert "# STATUS: BLOCKED" not in blk_brief
+
+
+def test_blocked_claims_prefixed_in_governance_appendix_blocked_brief_and_notice() -> None:
+    """Bonus fix #2 tightened: distinguish calibration-blocked vs post-calibration withheld claims, protect empirical_forensic & unverified tiering."""
+    from v3 import claim_review
+
+    cal_pfx = brief_format.BLOCKED_CLAIM_PREFIX
+    wh_pfx = brief_format.WITHHELD_CLAIM_PREFIX
+    assert cal_pfx == "[NOT EVALUATED — CALIBRATION BLOCKED]"
+    assert wh_pfx == "[WITHHELD — EXPLORATORY ONLY]"
+
+    # 1. Admit-scoped (post-calibration) run: withheld / fork-flipped claims get WITHHELD prefix & keep non-calibration status
+    app_scoped = brief_format.build_governance_appendix(
+        "",
+        specialist_summary={
+            "status": "reviewed",
+            "study_admission": "admit_scoped",
+            "should_hard_block": False,
+            "claims": {
+                "c_fork": {
+                    "status": "no_open_findings",
+                    "tier": "exploratory_withheld",
+                    "tier_reasons": ["fork_decision_flipped"],
+                    "pivotal_blocked": True,
+                    "statement": "Portfolio A achieves positive net benefit.",
+                },
+                "c_withheld": {
+                    "status": "withheld",
+                    "statement": "Strategy B cuts burden by 40%.",
+                },
+                "c_cal_explicit": {
+                    "status": "calibration_blocked",
+                    "statement": f"{cal_pfx} Strategy C breaks even.",
+                },
+                "c_clean": {
+                    "status": "no_open_findings",
+                    "tier": "high_confidence",
+                    "pivotal_blocked": False,
+                    "statement": "Primary surveillance count is 505.",
+                },
+            },
+        },
+    )
+    assert f"| `c_fork` | pivotal_blocked | {wh_pfx} Portfolio A achieves positive net benefit. |" in app_scoped
+    assert f"{cal_pfx} Portfolio A achieves positive net benefit." not in app_scoped
+    assert f"| `c_withheld` | withheld | {wh_pfx} Strategy B cuts burden by 40%. |" in app_scoped
+    assert f"{cal_pfx} {cal_pfx}" not in app_scoped
+    assert f"| `c_cal_explicit` | calibration_blocked | {cal_pfx} Strategy C breaks even. |" in app_scoped
+    assert "| `c_clean` | no_open_findings | Primary surveillance count is 505. |" in app_scoped
+
+    # 2. Calibration-blocked study: unblocked empirical_forensic claim is NOT stamped CALIBRATION BLOCKED; policy claim IS
+    app_blk = brief_format.build_governance_appendix(
+        "",
+        specialist_summary={
+            "status": "blocked_calibration",
+            "study_admission": "block",
+            "should_hard_block": True,
+            "claims": {
+                "c_emp": {
+                    "claim_type": "empirical_forensic",
+                    "status": "no_open_findings",
+                    "tier": "high_confidence",
+                    "pivotal_blocked": False,
+                    "statement": "Observed national burden rose 18% over 2015–2019.",
+                },
+                "c_pol": {
+                    "claim_type": "quantitative_policy",
+                    "status": "no_open_findings",
+                    "tier": "exploratory_withheld",
+                    "tier_reasons": ["deterministic_calibration_failed"],
+                    "pivotal_blocked": True,
+                    "statement": "Strategy A lowers 10-year burden by 35%.",
+                },
+            },
+        },
+    )
+    assert "| `c_emp` | no_open_findings | Observed national burden rose 18% over 2015–2019. |" in app_blk
+    assert f"{cal_pfx} Observed national burden" not in app_blk
+    assert f"| `c_pol` | calibration_blocked | {cal_pfx} Strategy A lowers 10-year burden by 35%. |" in app_blk
+
+    # 3. format_blocked_brief prefixes policy claims & strings, respects unblocked empirical_forensic
+    blk = brief_format.format_blocked_brief(
+        "Refused Evaluation",
+        gate_reason="generic_calibration_failed",
+        claims={
+            "c1": "Strategy A dominates baseline.",
+            "c2": {"statement": "Threshold holds at $5."},
+            "c_emp": {"claim_type": "empirical_forensic", "pivotal_blocked": False, "statement": "Primary dataset spans 2015–2019."},
+        },
+    )
+    assert f"{cal_pfx} Strategy A dominates baseline." in blk
+    assert f"{cal_pfx} Threshold holds at $5." in blk
+    assert f"{cal_pfx} Primary dataset spans 2015–2019." not in blk
+    assert brief_format.lint_brief_and_report(blk)["ok"] is True
+
+    # 4. format_confidence_box: "unverified" / "withheld" / "calibration_blocked" NEVER land under High Confidence or recommend a strategy
+    assert brief_format._normalize_confidence_tier({"status": "unverified"}) == "Exploratory / Withheld"
+    assert brief_format._normalize_confidence_tier({"tier": "high_confidence", "status": "unverified"}) == "Exploratory / Withheld"
+    assert brief_format._normalize_confidence_tier({"status": "withheld"}) == "Exploratory / Withheld"
+    assert brief_format._normalize_confidence_tier({"status": "calibration_blocked"}) == "Exploratory / Withheld"
+    box_unv = brief_format.format_confidence_box(
+        [{"statement": "Unverified policy gain.", "status": "unverified"}],
+        recommended_strategy="Strategy A",
+    )
+    assert "*High Confidence: 0" in box_unv
+    assert "Withheld pending calibration" in box_unv
+    assert "**Recommended strategy:** Strategy A" not in box_unv
+    assert f"{wh_pfx} Unverified policy gain." in box_unv
+
+    box_mix = brief_format.format_confidence_box([
+        {"statement": "Fork-flipped claim.", "pivotal_blocked": True, "tier_reasons": ["fork_decision_flipped"]},
+        {"statement": "Cal-failed claim.", "pivotal_blocked": True, "tier_reasons": ["deterministic_calibration_failed"]},
+        {"statement": "Verified empirical trend.", "tier": "high_confidence"},
+    ])
+    assert f"{wh_pfx} Fork-flipped claim." in box_mix
+    assert f"{cal_pfx} Fork-flipped claim." not in box_mix
+    assert f"{cal_pfx} Cal-failed claim." in box_mix
+    assert f"{cal_pfx} Verified empirical trend." not in box_mix
+
+    # 5. claim_review.publication_notice uses WITHHELD on admit_scoped vs CALIBRATION BLOCKED on deterministic_calibration_failed
+    notice_scoped = claim_review.publication_notice({
+        "study_admission": "admit_scoped",
+        "should_hard_block": False,
+        "has_unresolved_findings": True,
+        "claims": {
+            "c1": {
+                "statement": "Post-calibration fork-flipped policy claim.",
+                "pivotal_blocked": True,
+                "tier": "exploratory_withheld",
+                "tier_reasons": ["fork_decision_flipped"],
+            },
+        },
+        "findings": [],
+    })
+    assert f"{wh_pfx} Post-calibration fork-flipped policy claim." in notice_scoped
+    assert cal_pfx not in notice_scoped
+
+    notice_cal = claim_review.publication_notice({
+        "study_admission": "block",
+        "should_hard_block": True,
+        "has_unresolved_findings": True,
+        "claims": {
+            "c1": {
+                "statement": "Calibration-blocked policy claim.",
+                "pivotal_blocked": True,
+                "tier": "exploratory_withheld",
+                "tier_reasons": ["deterministic_calibration_failed"],
+            },
+        },
+        "findings": [],
+    })
+    assert f"{cal_pfx} Calibration-blocked policy claim." in notice_cal
+
+
+def test_orchestrator_flag_guards_force_budget_consortium_failure_and_blocked_appendix() -> None:
+    """Verify --resume-from + --stop-after guard, sealed ephemeral --stop-after guard, force_budget,
+    consortium_execution_failed exit code, and blocked governance_appendix.md emission."""
+    from unittest import mock
+    from v3 import cli
+    from v3.orchestrator import V3Config, V3Orchestrator
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. --resume-from + --stop-after raises ValueError before touching any checkpoint
+        with pytest.raises(ValueError, match="Cannot combine --resume-from with --stop-after"):
+            V3Orchestrator(
+                V3Config(
+                    app_dir=root / "a1", log_dir=root / "l1", state_dir=root / "s1",
+                    resume_from="calibration_review", stop_after="consortium",
+                )
+            ).run("Commission")
+
+        # 2. Sealed early stop (--stop-after) with ephemeral state_dir raises ValueError (preserves holdout vault)
+        for stop_pt in ("intake", "consortium"):
+            with pytest.raises(ValueError, match="persistent --state-dir"):
+                V3Orchestrator(
+                    V3Config(
+                        app_dir=root / f"a2_{stop_pt}", log_dir=root / f"l2_{stop_pt}",
+                        state_dir=None, enable_holdout_seal=True, stop_after=stop_pt,
+                    )
+                ).run("Commission")
+
+        # 3. _resolve_cli_budget(force_budget=True) enforces per-probe cap even when enforce_budget_caps=False
+        orch_no_max = V3Orchestrator(
+            V3Config(app_dir=root / "a3", log_dir=root / "l3", state_dir=root / "s3", enforce_budget_caps=False, max_budget_usd=None)
+        )
+        assert orch_no_max._resolve_cli_budget(5.50, force_budget=False) is None
+        assert orch_no_max._resolve_cli_budget(5.50, force_budget=True) == 5.50
+
+        orch_with_max = V3Orchestrator(
+            V3Config(app_dir=root / "a4", log_dir=root / "l4", state_dir=root / "s4", enforce_budget_caps=False, max_budget_usd=3.0)
+        )
+        assert orch_with_max._resolve_cli_budget(5.50, force_budget=True) == 3.0
+        assert orch_with_max._resolve_cli_budget(2.00, force_budget=True) == 2.0
+
+        # 4. stop_after="consortium" with execution_failed=True -> status="consortium_execution_failed" & CLI exits 1
+        app5, logs5, state5 = root / "a5", root / "l5", root / "s5"
+        orch5 = V3Orchestrator(
+            V3Config(
+                app_dir=app5, log_dir=logs5, state_dir=state5,
+                enable_holdout_seal=False, enable_stage125_gate=False, stop_after="consortium",
+            ),
+            builder_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": "ok"},
+            critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'},
+        )
+        fake_bakeoff = {"execution_failed": True, "upfront_lab": {"triggered": False, "status": "skipped"}}
+        with mock.patch.object(orch5, "_run_consortium_and_autopsy", return_value=(root / "wa", root / "wb", {"verdict": "PASS"}, fake_bakeoff, 0, False)):
+            meta5 = orch5.run("Commission")
+        assert meta5["status"] == "consortium_execution_failed"
+
+        inst_f = root / "inst.md"
+        inst_f.write_text("Commission", encoding="utf-8")
+        with mock.patch.object(cli, "V3Orchestrator") as mock_cls:
+            mock_cls.return_value.run.return_value = meta5
+            assert cli.main(["--instruction-file", str(inst_f), "--app-dir", str(root / "c1"), "--allow-unverified-exit0"]) == 1
+            mock_cls.return_value.run.return_value = {**meta5, "status": "stopped_after_consortium"}
+            assert cli.main(["--instruction-file", str(inst_f), "--app-dir", str(root / "c2")]) == 0
+            mock_cls.return_value.run.return_value = {**meta5, "status": "stopped_after_intake"}
+            assert cli.main(["--instruction-file", str(inst_f), "--app-dir", str(root / "c3")]) == 0
+
+        # 5. Blocked calibration diagnostic report also emits output/governance_appendix.md with calibration-blocked prefix
+        app6 = root / "a6"
+
+        def b6(*, tag: str, **_: object) -> dict[str, object]:
+            (app6 / "output").mkdir(parents=True, exist_ok=True)
+            (app6 / "model").mkdir(parents=True, exist_ok=True)
+            if tag == "stage1_acquire_eda":
+                (app6 / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  c_pol: Strategy A reduces burden by 40%.\n", encoding="utf-8",
+                )
+            elif tag == "stage5_blocked_diagnostic_report":
+                txt = "# BLOCKED — DO NOT USE FOR POLICY DECISION\n\n## Diagnostic Summary\n\n" + ("Verified data detail. " * 40)
+                (app6 / "output" / "publication_brief.md").write_text(txt, encoding="utf-8")
+                (app6 / "output" / "report.md").write_text(txt, encoding="utf-8")
+            return {"rc": 0, "cost_usd": 0.2, "final_text": "ok"}
+
+        meta6 = V3Orchestrator(
+            V3Config(
+                app_dir=app6, log_dir=root / "l6", state_dir=root / "s6",
+                enable_holdout_seal=False, enable_stage125_gate=False,
+                enable_g1_structural_autopsy=False, max_cal_repairs=0,
+            ),
+            builder_runner=b6,
+            critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'},
+            verify_runner=lambda **kw: {"stage": kw["stage"], "ok": False, "hard_failures": ["coupling failed"], "hard_codes": ["COUPLING_FAIL"], "metrics": {}},
+        ).run("Blocked appendix test")
+        assert meta6["status"] == "blocked_calibration"
+        gov6 = app6 / "output" / "governance_appendix.md"
+        assert gov6.is_file()
+        gov6_txt = gov6.read_text(encoding="utf-8")
+        assert f"{brief_format.BLOCKED_CLAIM_PREFIX} Strategy A reduces burden by 40%." in gov6_txt
+

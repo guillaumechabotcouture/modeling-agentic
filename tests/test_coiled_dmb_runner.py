@@ -291,6 +291,159 @@ def test_bare_agent_staging_blob_sanitization_and_linux_repro() -> None:
         assert rc_unk == 1, rc_unk
 
 
+def test_coiled_upfront_lab_and_prepared_intake_passthrough() -> None:
+    """Verify --prepared-intake-dir, --stop-after consortium, --max-upfront-lab-rounds, and blinding guards."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        instr = root / "instruction.md"
+        instr.write_text("# Policy Commission\nCompare strategies A and B.\n", encoding="utf-8")
+
+        # 1. dmb_vm_entrypoint.build_v3_command forwards --prepared-intake, --stop-after, --max-upfront-lab-rounds, --no-upfront-lab, --consortium-timeout
+        ep_args = vm_ep.parse_args([
+            "--instruction-file", str(instr),
+            "--task-id", "tier3-demo-2026",
+            "--stop-after", "consortium",
+            "--max-upfront-lab-rounds", "2",
+            "--no-upfront-lab",
+            "--consortium-timeout", "900",
+            "--prepared-intake-dir", ".dmb_payload/prepared_intake",
+        ])
+        cmd = vm_ep.build_v3_command(
+            ep_args,
+            app_dir=root / "app",
+            log_dir=root / "v3_logs",
+            state_dir=root / "state",
+        )
+        assert "--stop-after" in cmd and cmd[cmd.index("--stop-after") + 1] == "consortium"
+        assert "--max-upfront-lab-rounds" in cmd and cmd[cmd.index("--max-upfront-lab-rounds") + 1] == "2"
+        assert "--no-upfront-lab" in cmd
+        assert "--consortium-timeout" in cmd and cmd[cmd.index("--consortium-timeout") + 1] == "900"
+        assert "--prepared-intake" in cmd
+
+        # 2. stage_prepared_intake_into_app copies ONLY data_collected/ and decision_contract.yaml (model/ & output/ stay empty!)
+        src_app = root / "src_app"
+        (src_app / "data_collected").mkdir(parents=True)
+        (src_app / "model").mkdir(parents=True)
+        (src_app / "output").mkdir(parents=True)
+        (src_app / "data_collected" / "series.csv").write_text("year,cases\n2018,100\n", encoding="utf-8")
+        (src_app / "decision_contract.yaml").write_text("question: Demo\n", encoding="utf-8")
+        (src_app / "model" / "stale_model.py").write_text("x = 1\n", encoding="utf-8")
+        (src_app / "output" / "stale_report.md").write_text("# Old\n", encoding="utf-8")
+
+        dst_app = root / "dst_app"
+        (dst_app / "model").mkdir(parents=True)
+        (dst_app / "output").mkdir(parents=True)
+        (dst_app / "model" / "leftover.py").write_text("y = 2\n", encoding="utf-8")
+        vm_ep.stage_prepared_intake_into_app(src_app, dst_app)
+        assert (dst_app / "data_collected" / "series.csv").is_file()
+        assert (dst_app / "decision_contract.yaml").is_file()
+        assert list((dst_app / "model").iterdir()) == []
+        assert list((dst_app / "output").iterdir()) == []
+
+        # 3. stage_blinded_payload with prepared_intake_src stages ONLY data_collected/ + decision_contract.yaml & checks blinding
+        fake_repo = root / "repo"
+        (fake_repo / "v3").mkdir(parents=True)
+        (fake_repo / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        staged = sweep.stage_blinded_payload(
+            repo_tree=fake_repo,
+            instruction_path=instr,
+            dest_dir=root / "staged_prep",
+            prepared_intake_src=src_app,
+        )
+        prep_dir = staged / ".dmb_payload" / "prepared_intake"
+        assert (prep_dir / "data_collected" / "series.csv").is_file()
+        assert (prep_dir / "decision_contract.yaml").is_file()
+        assert not (prep_dir / "model").exists()
+        assert not (prep_dir / "output").exists()
+
+        # Forbidden truth file inside prepared_intake data_collected/ fails closed!
+        (src_app / "data_collected" / "dossier.yaml").write_text("leak: true\n", encoding="utf-8")
+        try:
+            sweep.stage_blinded_payload(
+                repo_tree=fake_repo,
+                instruction_path=instr,
+                dest_dir=root / "staged_bad",
+                prepared_intake_src=src_app,
+            )
+            raise AssertionError("forbidden dossier.yaml in prepared_intake must trigger BLINDING VIOLATION")
+        except RuntimeError as exc:
+            assert "BLINDING VIOLATION" in str(exc)
+        (src_app / "data_collected" / "dossier.yaml").unlink()
+
+        # 4. parse_prepared_intake_map supports repeatable, comma-separated, and JSON file formats + dry-run sweep launch
+        map_json = root / "prep_map.json"
+        map_json.write_text(json.dumps({"tier3-demo-2026": str(src_app)}), encoding="utf-8")
+        assert sweep.parse_prepared_intake_map([str(map_json)])["tier3-demo-2026"] == src_app.resolve()
+        parsed_multi = sweep.parse_prepared_intake_map([f"t1={src_app},t2={src_app}"])
+        assert set(parsed_multi.keys()) == {"t1", "t2"}
+
+        vm_cmd = sweep.build_vm_job_command(
+            cluster_prefix="ev-dmb-demo",
+            job_id="demo-1234",
+            task_id="tier3-demo-2026",
+            staged_dir=staged,
+            vm_job_out=root / "vm_out",
+            store_prefix="outputs/dmb/sw/demo-1234",
+            cpu=8,
+            memory="32 GiB",
+            pin_vm_type=None,
+            cap_usd=20.0,
+            budget_scope="ev",
+            max_hours=4.0,
+            mode="deep",
+            builder_model="claude-fable-5-2",
+            critic_model="gpt-rosalind-astra",
+            critic_fallback_model="gpt-6.2-sol-healthcare",
+            run_deadline_s=7200,
+            secret_env_names=["OPENAI_API_KEY"],
+            stop_after="consortium",
+            max_upfront_lab_rounds=2,
+            consortium_timeout_s=900,
+            prepared_intake_rel_dir=".dmb_payload/prepared_intake",
+        )
+        _, right = vm_job.split_command(vm_cmd[2:])
+        assert "--stop-after" in right and right[right.index("--stop-after") + 1] == "consortium"
+        assert "--max-upfront-lab-rounds" in right and right[right.index("--max-upfront-lab-rounds") + 1] == "2"
+        assert "--consortium-timeout" in right and right[right.index("--consortium-timeout") + 1] == "900"
+        assert "--prepared-intake-dir" in right and right[right.index("--prepared-intake-dir") + 1] == ".dmb_payload/prepared_intake"
+
+        # 5. dmb_vm_entrypoint.main records upfront_lab in vm_run_summary.json and returns 0 vs 1 cleanly
+        for meta_status, proc_rc, expected_rc in (
+            ("stopped_after_consortium", 0, 0),
+            ("consortium_execution_failed", 1, 1),
+        ):
+            job_out = root / f"jout_{meta_status}"
+            log_d = job_out / "v3_logs"
+            log_d.mkdir(parents=True, exist_ok=True)
+            (log_d / "v3_run_meta.json").write_text(
+                json.dumps({"status": meta_status, "verify_ok": False, "upfront_lab": {"triggered": True, "status": "ready"}}),
+                encoding="utf-8",
+            )
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdout = iter(["[v3] done\n"])
+                def wait(self) -> int:
+                    return proc_rc
+
+            with mock.patch.object(vm_ep.subprocess, "Popen", return_value=_FakeProc()):
+                got_rc = vm_ep.main([
+                    "--instruction-file", str(instr),
+                    "--task-id", "tier3-demo-2026",
+                    "--job-out", str(job_out),
+                    "--state-dir", str(root / f"st_{meta_status}"),
+                    "--stop-after", "consortium",
+                    "--max-upfront-lab-rounds", "2",
+                    "--prepared-intake-dir", str(src_app),
+                    "--skip-cli-bootstrap",
+                ])
+            assert got_rc == expected_rc, (meta_status, got_rc, expected_rc)
+            summary = json.loads((job_out / "vm_run_summary.json").read_text(encoding="utf-8"))
+            assert summary["upfront_lab"] == {"triggered": True, "status": "ready"}
+            assert (job_out / "app" / "data_collected" / "series.csv").is_file()
+            assert list((job_out / "app" / "model").iterdir()) == []
+
+
 def main() -> int:
     with no_cloud.refusing():
         for fn in (
@@ -299,6 +452,7 @@ def main() -> int:
             test_vm_job_command_construction_and_dry_run,
             test_harbor_trial_assembly_and_vm_entrypoint_omp_sizing,
             test_bare_agent_staging_blob_sanitization_and_linux_repro,
+            test_coiled_upfront_lab_and_prepared_intake_passthrough,
         ):
             fn()
             print(f"PASS {fn.__name__}")

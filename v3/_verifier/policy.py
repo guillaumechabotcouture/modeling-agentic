@@ -59,7 +59,18 @@ _TAIL_EXCLUDE = frozenset({
     "usd", "dollars", "dollar", "ppp", "change", "pct", "percent", "rate", "rates", "prevalence",
     "share", "prob", "probability", "odds", "rr", "hr", "or",
 })
-_TAIL_SKIP = frozenset({"identifiability", "parameters", "calibrated_parameters", "fixed_parameters", "priors", "compute_telemetry", "stages", "sampler", "ensemble_stacking", "numerical_integrity"})
+_TAIL_HIST_ATTEMPT_KEYS = frozenset({
+    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
+    "failed_attempts", "superseded_attempts", "ess_history", "adaptation_history",
+    "attempt_history", "run_history",
+})
+_TAIL_HIST_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
+_TAIL_CORE_BLOCKS = frozenset({
+    "posterior_predictive", "ppc", "predictive_summary", "predictive_checks", "predictive",
+    "pre_lock_sanity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
+    "scalar_outputs", "scenarios",
+})
+_TAIL_SKIP = frozenset({"identifiability", "parameters", "calibrated_parameters", "fixed_parameters", "priors", "compute_telemetry", "stages", "sampler", "ensemble_stacking", "numerical_integrity"}) | _TAIL_HIST_ATTEMPT_KEYS
 _TAIL_PPC = frozenset({"posterior_predictive", "ppc", "predictive_summary", "predictive_checks", "predictive", "scenario_summaries", "forecast_summary", "projections", "burden_summary"})
 
 
@@ -85,10 +96,17 @@ def _check_tail_explosion(
     return None
 
 
-def _scan_dict_tail_explosion(obj: Any, prefix: str, out: list[str], *, in_ppc_ctx: bool = False) -> None:
+def _scan_dict_tail_explosion(
+    obj: Any, prefix: str, out: list[str], *, in_ppc_ctx: bool = False, in_list_item: bool = False,
+) -> None:
     if isinstance(obj, dict):
-        if obj.get("discarded") is True or str(obj.get("status") or "").strip().lower() in ("discarded", "excluded", "warmup"):
-            return
+        leaf_k = prefix.split(".")[-1].split("[", 1)[0].lower() if prefix else ""
+        st_l = str(obj.get("status") or "").strip().lower()
+        if leaf_k not in _TAIL_CORE_BLOCKS:
+            if obj.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
+                return
+            if in_list_item and st_l in _TAIL_HIST_STATUSES:
+                return
         mean_v = _to_float(obj.get("mean"))
         med_v = next((_to_float(obj[k]) for k in ("median", "p50", "q50") if k in obj and _to_float(obj[k]) is not None), None)
         p95_v = next((_to_float(obj[k]) for k in ("p95", "q95", "ci_high", "p975", "q975", "upper") if k in obj and _to_float(obj[k]) is not None), None)
@@ -102,11 +120,17 @@ def _scan_dict_tail_explosion(obj: Any, prefix: str, out: list[str], *, in_ppc_c
         for k, v in obj.items():
             kl = str(k).lower()
             if kl not in _TAIL_SKIP and isinstance(v, (dict, list)):
-                _scan_dict_tail_explosion(v, f"{prefix}.{k}", out, in_ppc_ctx=in_ppc_ctx or kl in _TAIL_PPC)
+                _scan_dict_tail_explosion(v, f"{prefix}.{k}", out, in_ppc_ctx=in_ppc_ctx or kl in _TAIL_PPC, in_list_item=False)
     elif isinstance(obj, list):
         for idx, it in enumerate(obj[:30]):
             if isinstance(it, dict):
-                _scan_dict_tail_explosion(it, f"{prefix}[{it.get('metric') or it.get('scenario') or it.get('strategy') or it.get('name') or idx}]", out, in_ppc_ctx=in_ppc_ctx)
+                _scan_dict_tail_explosion(
+                    it,
+                    f"{prefix}[{it.get('metric') or it.get('scenario') or it.get('strategy') or it.get('name') or idx}]",
+                    out,
+                    in_ppc_ctx=in_ppc_ctx,
+                    in_list_item=True,
+                )
 
 
 def _extract_report_numbers(txt: str) -> list[float]:
