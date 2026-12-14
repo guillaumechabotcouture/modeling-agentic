@@ -28,6 +28,7 @@ from v3.prompts import (
     STAGE2A_AUTOPSY_PROMPT,
     STAGE2A_CONSORTIUM_CHARTER_PROMPT,
     STAGE2A_LAB_SYNTHESIS_AUTOPSY_PROMPT,
+    STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT,
     STAGE2A_UPFRONT_LAB_PROMPT,
 )
 from v3.snapshots import _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost
@@ -59,7 +60,6 @@ _DATA_STANDALONE_TOKENS = frozenset({"obs"})
 _SEVERE_FAILURE_PREFIXES = (
     "step_halving_nonconvergence",
     "conservation_failure",
-    "calendar_hack_suspected",
     "damping_masked",
     "probe_scoring_error",
 )
@@ -549,9 +549,8 @@ def evaluate_lab_readiness(entry: dict[str, Any]) -> tuple[bool, list[str]]:
     )
     if n_train_rows >= 4 and n_train_periods >= 3 and n_rolling_rows == 0 and not has_reported_rolling:
         failures.append("missing_rolling_origin_evaluation")
-    hyg_warns = entry.get("hygiene_warnings") or entry.get("overfit_hack_flags")
-    if isinstance(hyg_warns, list) and any(str(w).strip() for w in hyg_warns):
-        failures.append("calendar_hack_suspected")
+    # Hygiene warnings (check_lab_probe_hygiene) are advisory metadata for the independent Autopsy critic,
+    # never a hard AST disqualification (avoids false positives on empirical survey/campaign calendar dates).
     if rep.get("damping_masked") is True or audit.get("damping_masked") is True:
         failures.append("damping_masked")
 
@@ -1020,18 +1019,20 @@ def _shared_grid_comparison(
     }
 
 
-def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, int, int, float, float]:
+def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float, float]:
     pm = entry.get("pre_holdout_metrics") or {}
     rw = _to_float_safe(pm.get("rolling_wape"))
     fw = _to_float_safe(pm.get("reported_free_run_wape"))
     tw = _to_float_safe(pm.get("train_wape"))
     is_ready = bool(entry.get("eligible_winner") and entry.get("ready_for_calibration", True))
+    has_ev = bool(entry.get("evidence_available"))
     n_hacks = len(entry.get("overfit_hack_flags") or [])
     n_rfails = len(entry.get("readiness_failures") or [])
     return (
         0 if is_ready else 1,
-        n_hacks,
+        0 if has_ev else 1,
         n_rfails,
+        n_hacks,
         rw if rw is not None else (fw if fw is not None else 999.0),
         tw if tw is not None else 999.0,
     )
@@ -1357,8 +1358,14 @@ def _default_lab_hypotheses(bakeoff: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _parse_lab_hypotheses(autopsy_text: str, bakeoff: dict[str, Any]) -> list[dict[str, Any]]:
-    """Parse strict `lab_hypotheses` JSON block (2-3 items) from autopsy text, with deterministic fallback."""
+def _parse_lab_hypotheses(
+    autopsy_text: str,
+    bakeoff: dict[str, Any],
+    *,
+    fallback: bool = True,
+    known_bases: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse strict `lab_hypotheses` JSON block (2-3 items) from autopsy text, with optional deterministic fallback."""
     candidates: list[Any] = []
     txt = (autopsy_text or "").strip()
     if txt:
@@ -1388,6 +1395,7 @@ def _parse_lab_hypotheses(autopsy_text: str, bakeoff: dict[str, Any]) -> list[di
     has_a, has_b = bool(sa.get("model_py_files")), bool(sb.get("model_py_files"))
     rfails = [str(x) for x in (bakeoff.get("readiness_failures") or []) if x]
     default_fail = rfails[0] if rfails else "structural_free_run_failure"
+    known_lower = {str(k).strip().lower(): str(k).strip() for k in (known_bases or ()) if str(k).strip()}
 
     parsed: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1409,6 +1417,10 @@ def _parse_lab_hypotheses(autopsy_text: str, bakeoff: dict[str, Any]) -> list[di
             base = "A"
         elif base_u == "B" and has_b:
             base = "B"
+        elif raw_base.lower() in known_lower:
+            base = known_lower[raw_base.lower()]
+        elif raw_base and raw_base.lower() != "scratch" and (raw_base.startswith("w") or raw_base.lower().startswith("lab")):
+            base = raw_base
         else:
             base = "scratch"
         raw_sc = item.get("forbidden_shortcuts")
@@ -1430,7 +1442,7 @@ def _parse_lab_hypotheses(autopsy_text: str, bakeoff: dict[str, Any]) -> list[di
             "forbidden_shortcuts": shortcuts,
         })
 
-    if len(parsed) >= 2:
+    if not fallback or len(parsed) >= 2:
         return parsed[:3]
     fallbacks = _default_lab_hypotheses(bakeoff)
     for fb in fallbacks:
@@ -1541,9 +1553,6 @@ def _severe_failure_codes(entry: dict[str, Any]) -> set[str]:
         for pref in _SEVERE_FAILURE_PREFIXES:
             if s == pref or s.startswith(pref + ":"):
                 out.add(pref)
-    hyg = entry.get("hygiene_warnings") or entry.get("overfit_hack_flags")
-    if isinstance(hyg, list) and any(str(w).strip() for w in hyg):
-        out.add("calendar_hack_suspected")
     return out
 
 
@@ -1560,8 +1569,7 @@ def _probe_improved_enough(
         return False, "no_usable_wave_probes"
     valid_base = [e for e in baseline_entries if e.get("evidence_available")]
     if not valid_base:
-        clean_wave = [e for e in valid_wave if "calendar_hack_suspected" not in _severe_failure_codes(e)]
-        return (True, "produced_usable_evidence") if clean_wave else (False, "calendar_hack_only")
+        return True, "produced_usable_evidence"
 
     base_min_fail = min(len(e.get("readiness_failures") or []) for e in valid_base)
     base_severe_union = set().union(*(_severe_failure_codes(e) for e in valid_base))
@@ -1570,8 +1578,6 @@ def _probe_improved_enough(
         if len(p.get("readiness_failures") or []) > base_min_fail:
             continue
         p_sev = _severe_failure_codes(p)
-        if "calendar_hack_suspected" in p_sev:
-            continue
         if p_sev - base_severe_union:
             continue
         non_regressing_wave.append(p)
@@ -1599,6 +1605,76 @@ def _probe_improved_enough(
             return True, f"free_run_r2_improved:{b_r2:.3f}->{w_r2:.3f}"
 
     return False, "plateau_below_15pct_gain"
+
+
+def _plan_wave2_with_autopsy(
+    orch: Any,
+    instruction: str,
+    bakeoff: dict[str, Any],
+    wave1_probes: list[dict[str, Any]],
+    *,
+    timeout_s: int,
+) -> list[dict[str, Any]]:
+    """Ask the independent read-only critic to synthesize 2 Wave-2 probes from Wave-1 evidence (fallback to deterministic)."""
+    compact = {
+        "round1_readiness_failures": list(bakeoff.get("readiness_failures") or []),
+        "wave1_probes": [
+            {
+                "probe_key": p.get("probe_key"),
+                "hypothesis_id": p.get("hypothesis_id"),
+                "work_dir": p.get("work_dir"),
+                "evidence_available": p.get("evidence_available"),
+                "single_mechanism_change": (p.get("hypothesis") or {}).get("single_mechanism_change"),
+                "train_r2": (p.get("pre_holdout_metrics") or {}).get("train_r2"),
+                "free_run_train_r2": (p.get("reported_diagnostics") or {}).get("free_run_train_r2"),
+                "rolling_wape": (p.get("pre_holdout_metrics") or {}).get("rolling_wape"),
+                "naive_persistence_wape": (p.get("pre_holdout_metrics") or {}).get("naive_persistence_wape"),
+                "rolling_beats_persistence": (p.get("pre_holdout_metrics") or {}).get("rolling_beats_persistence"),
+                "benchmark_pass_rate": (p.get("reported_diagnostics") or {}).get("benchmark_pass_rate"),
+                "readiness_failures": p.get("readiness_failures"),
+                "advisory_hygiene_warnings": p.get("hygiene_warnings"),
+            }
+            for p in wave1_probes
+        ],
+    }
+    imgs = [str(p["diagnostic_png"]) for p in wave1_probes if p.get("diagnostic_png") and Path(str(p["diagnostic_png"])).is_file()]
+    known_bases = {
+        str(k)
+        for p in wave1_probes
+        for k in (p.get("probe_key"), p.get("hypothesis_id"), p.get("charter"))
+        if k
+    }
+    w1_kw: dict[str, Any] = {
+        "stage_label": "stage2a_lab_wave1_autopsy",
+        "images": imgs,
+        "budget": 1.5,
+        "home_suffix": "_lab_w1_autopsy",
+    }
+    if _accepts_kwarg(orch._run_guarded_critic, "timeout_s"):
+        w1_kw["timeout_s"] = min(180, max(45, int(timeout_s)))
+    try:
+        res, _, _ = orch._run_guarded_critic(
+            "stage2a_lab_wave1_autopsy",
+            STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT.format(
+                instruction=instruction,
+                wave1_summary_json=json.dumps(compact, indent=2),
+            ),
+            **w1_kw,
+        )
+        raw_txt = str(res.get("final_text") or "").strip()
+        if raw_txt:
+            try:
+                arch_dir = getattr(orch, "log_dir", None)
+                if arch_dir is not None:
+                    (Path(arch_dir) / "consortium" / "lab" / "wave1_autopsy.txt").write_text(raw_txt + "\n", encoding="utf-8")
+            except OSError:
+                pass
+            parsed = _parse_lab_hypotheses(raw_txt, bakeoff, fallback=False, known_bases=known_bases)[:2]
+            if len(parsed) >= 2:
+                return parsed
+    except Exception:
+        pass
+    return _build_wave2_hypotheses(wave1_probes)
 
 
 def _build_wave2_hypotheses(wave1_probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1817,12 +1893,20 @@ def run_upfront_lab(
             host_key = f"w{wave}_p{idx}_{safe_slug}"
             probe_dir = cons_root / f"lab_{host_key}"
             base_dir: Path | None = None
+            raw_bc = str(hyp.get("base_charter") or "").strip()
             if hyp.get("base_work_dir") and Path(str(hyp["base_work_dir"])).is_dir():
                 base_dir = Path(str(hyp["base_work_dir"]))
-            elif hyp.get("base_charter") == "A":
+            elif raw_bc in all_probes and Path(str(all_probes[raw_bc].get("work_dir") or "")).is_dir():
+                base_dir = Path(str(all_probes[raw_bc]["work_dir"]))
+            elif raw_bc == "A":
                 base_dir = work_a
-            elif hyp.get("base_charter") == "B":
+            elif raw_bc == "B":
                 base_dir = work_b
+            else:
+                for p_entry in all_probes.values():
+                    if str(p_entry.get("hypothesis_id") or "").lower() == raw_bc.lower() and Path(str(p_entry.get("work_dir") or "")).is_dir():
+                        base_dir = Path(str(p_entry["work_dir"]))
+                        break
             prepare_lab_probe_workspace(orch.app_dir, probe_dir, base_dir)
             prompt = STAGE2A_UPFRONT_LAB_PROMPT.format(
                 probe_id=host_key,
@@ -1992,7 +2076,13 @@ def run_upfront_lab(
             stop_reason = imp_reason
             break
 
-        wave_hyps = _build_wave2_hypotheses(wave_entries)
+        w1_autopsy_rem = _lab_remaining_s()
+        if w1_autopsy_rem >= 180.0:
+            wave_hyps = _plan_wave2_with_autopsy(
+                orch, instruction, bakeoff, wave_entries, timeout_s=int(min(180.0, w1_autopsy_rem - 120.0)),
+            )
+        else:
+            wave_hyps = _build_wave2_hypotheses(wave_entries)
 
     ranked_all = sorted(all_probes.values(), key=_prototype_rank_key) if all_probes else []
     best_probe = winning_probe or (ranked_all[0] if ranked_all else None)

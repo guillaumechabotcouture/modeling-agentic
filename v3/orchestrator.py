@@ -597,12 +597,12 @@ class V3Orchestrator:
 
     def _run_guarded_critic(
         self, tag: str, prompt: str, *, stage_label: str, images: list[str] | None = None,
-        budget: float = 4.0, home_suffix: str = "",
+        budget: float = 4.0, home_suffix: str = "", timeout_s: int | None = None,
     ) -> tuple[dict[str, Any], bool, dict[str, str]]:
         guard_snap = self.state_dir / "critic_guard_snapshot"
         self._save_snapshot(target_dir=guard_snap)
         before = self._hash_locked_files(include_publication=True)
-        response = self._call_critic(tag, prompt, images=images, budget=budget, home_suffix=home_suffix)
+        response = self._call_critic(tag, prompt, images=images, timeout_s=timeout_s, budget=budget, home_suffix=home_suffix)
         after = self._hash_locked_files(include_publication=True)
         if changed := [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]:
             response["read_only_mutations"] = sorted(set(response.get("read_only_mutations") or []) | set(changed))

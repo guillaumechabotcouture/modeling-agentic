@@ -485,6 +485,46 @@ STAGE2A_UPFRONT_LAB_PROMPT = """**Conditional Upfront Experimentation Lab — Pr
    - `output/fit_diagnostic.png` (2–3 clean panels via `v3.lib.plots.apply_pub_style()`).
 """
 
+STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT = """Independent cross-family **Upfront Lab Wave-1 -> Wave-2 Synthesis Designer**. Strictly **READ-ONLY**.
+
+## Policy Commission
+{instruction}
+
+## Round-1 Baseline & Wave-1 Probe Results (Pre-Holdout Only)
+```json
+{wave1_summary_json}
+```
+
+Inspect the Wave-1 probe workspaces listed above (`model/*.py`, `output/prototype_diagnostics.json`, attached `fit_diagnostic.png` plots) and note any advisory hygiene warnings (distinguish legitimate data-dated campaign/survey calendar logic from ad-hoc year multiplier hacks).
+
+Design **exactly 2 orthogonal Wave-2 synthesis probes** (`<= 120s` compute each) that combine the strongest working mechanisms from Wave 1 to close the remaining pre-holdout readiness failures. Set `base_charter` to a Wave-1 `probe_key` (preferred, e.g. `"w1_p2_Lab_2"`), `"A"`, `"B"`, or `"scratch"`.
+
+Respond ONLY with valid JSON:
+```json
+{{
+  "wave1_synthesis_note": "<2-3 sentence diagnosis of what worked vs failed in Wave 1>",
+  "lab_hypotheses": [
+    {{
+      "id": "Lab_W2_1",
+      "base_charter": "<w1_p*_... | A | B | scratch>",
+      "target_failure_code": "<remaining failure>",
+      "single_mechanism_change": "<exact synthesis change combining winning Wave-1 mechanism + closing remaining failure>",
+      "expected_observable_signature": "<pre-holdout quantitative criterion>",
+      "forbidden_shortcuts": ["no hardcoded single-year multiplier dummies", "no observation-noise inflation", "no holdout access"]
+    }},
+    {{
+      "id": "Lab_W2_2",
+      "base_charter": "<w1_p*_... | A | B | scratch>",
+      "target_failure_code": "<remaining failure>",
+      "single_mechanism_change": "<orthogonal second synthesis hypothesis>",
+      "expected_observable_signature": "<pre-holdout quantitative criterion>",
+      "forbidden_shortcuts": ["no hardcoded single-year multiplier dummies", "no observation-noise inflation", "no holdout access"]
+    }}
+  ]
+}}
+```
+"""
+
 STAGE2A_LAB_SYNTHESIS_AUTOPSY_PROMPT = """Independent cross-family **Upfront Lab Synthesis Auditor**. Strictly **READ-ONLY**.
 
 ## Policy Commission

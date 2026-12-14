@@ -558,11 +558,10 @@ def test_run_upfront_lab_wave1_ready_wave2_improve_plateau_cap_and_holdout_zero(
         sb_a = run_upfront_lab(orch_a, "Test", work_a=wa, work_b=wb, bakeoff=bo_a, autopsy_md="fallback")
         assert sb_a["triggered"] is True and sb_a["status"] == "ready"
         assert sb_a["waves_executed"] == 1
-        assert sb_a["winning_probe_id"] == "w1_p2_Lab_2"  # clean probe outranks calendar-hacked Lab_1!
+        assert sb_a["winning_probe_id"] == "w1_p2_Lab_2"  # clean probe outranks hygiene-flagged Lab_1 via tie-breaker!
         assert sb_a["winning_hypothesis_id"] == "Lab_2"
         assert "w1_p1_Lab_1" in sb_a["hygiene_warnings"]
-        assert "calendar_hack_suspected" in sb_a["probes"]["w1_p1_Lab_1"]["readiness_failures"]
-        assert sb_a["probes"]["w1_p1_Lab_1"]["ready_for_calibration"] is False
+        assert "calendar_hack_suspected" not in sb_a["probes"]["w1_p1_Lab_1"]["readiness_failures"]
         assert sb_a["lab_unresolved_mechanisms"] is False
         assert sb_a["holdout_looks"] == 0
         # Synthesis autopsy cost ($0.15) is charged into final lab_cost_usd (> $2.00 probe cost)
@@ -1044,8 +1043,13 @@ def test_p1_p2_hygiene_hardening_and_wave2_improvement_math() -> None:
             encoding="utf-8",
         )
         sc_sn = _score_single_prototype(sneaky, "Sneaky")
-        assert sc_sn["ready_for_calibration"] is False
-        assert "calendar_hack_suspected" in sc_sn["readiness_failures"]
+        # Hygiene warnings are advisory metadata for the independent Autopsy critic, not a hard AST disqualification
+        assert sc_sn["hygiene_warnings"] and "calendar_hack_suspected" not in sc_sn["readiness_failures"]
+        # Scored probes strictly outrank empty/unscored probes in _prototype_rank_key
+        from v3.consortium import _prototype_rank_key
+        empty_probe = {"eligible_winner": False, "evidence_available": False, "readiness_failures": ["missing_prototype_diagnostics"], "pre_holdout_metrics": {}}
+        scored_probe = {"eligible_winner": False, "evidence_available": True, "readiness_failures": ["negative_free_run_train_r2:-1.633", "low_benchmark_pass_rate:0.33"], "pre_holdout_metrics": {"rolling_wape": 0.98}}
+        assert _prototype_rank_key(scored_probe) < _prototype_rank_key(empty_probe)
 
         # Legitimate word-bounded data tables remain clean
         clean = root / "clean_data"
@@ -1280,6 +1284,85 @@ def test_p1_p2_lab_wall_cap_spend_cap_fallback_execution_failed_and_prompts() ->
     assert "n_benchmarks_scored" in STAGE2A_CONSORTIUM_CHARTER_PROMPT and "`benchmarks`" in STAGE2A_CONSORTIUM_CHARTER_PROMPT
     assert "n_benchmarks_scored" in STAGE2A_UPFRONT_LAB_PROMPT and "`benchmarks`" in STAGE2A_UPFRONT_LAB_PROMPT
     assert "[NOT EVALUATED — CALIBRATION BLOCKED]" in STAGE5_BLOCKED_DIAGNOSTIC_PROMPT
+
+
+def test_upfront_lab_wave1_autopsy_critic_synthesis_and_base_copy() -> None:
+    """Verify Wave-1 -> Wave-2 critic autopsy runs with timeout_s, parses custom/probe_key bases, and copies Wave-1 model code."""
+    w1_improved_rows = [
+        "train,2015,cases,all,100,150,110,190",
+        "train,2016,cases,all,130,145,105,185",
+        "train,2017,cases,all,160,140,100,180",
+        "train,2018,cases,all,190,135,95,175",
+        "rolling_fold1,2019,cases,all,220,145,105,185",
+    ]
+    w2_ready_rows = [
+        "train,2015,cases,all,100,101,85,120",
+        "train,2016,cases,all,130,128,105,155",
+        "train,2017,cases,all,160,162,130,195",
+        "train,2018,cases,all,190,188,155,220",
+        "rolling_fold1,2019,cases,all,220,218,180,255",
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        critic_calls: list[dict[str, Any]] = []
+        w2_copied_markers: dict[str, bool] = {}
+
+        def critic_fn(*, tag: str, prompt: str, timeout_s: int | None = None, **_: Any) -> dict[str, Any]:
+            critic_calls.append({"tag": tag, "timeout_s": timeout_s, "prompt": prompt})
+            if tag == "stage2a_lab_wave1_autopsy":
+                payload = {
+                    "wave1_synthesis_note": "Wave 1 p1 fixed forcing crosswalk; combine with p2 dispersion.",
+                    "lab_hypotheses": [
+                        {
+                            "id": "Synth_Alpha",
+                            "base_charter": "w1_p1_Lab_1",
+                            "target_failure_code": "negative_free_run_train_r2",
+                            "single_mechanism_change": "Add susceptible replenishment coupling on top of w1_p1_Lab_1.",
+                            "expected_observable_signature": "Positive train R2 and rolling WAPE < persistence.",
+                            "forbidden_shortcuts": ["no holdout access"],
+                        },
+                        {
+                            "id": "Synth_Beta",
+                            "base_charter": "Lab_2",
+                            "target_failure_code": "rolling_loses_to_persistence",
+                            "single_mechanism_change": "Combine Lab_2 stochastic forcing with empirical seasonality.",
+                            "expected_observable_signature": "Rolling WAPE beats persistence.",
+                            "forbidden_shortcuts": ["no holdout access"],
+                        },
+                    ],
+                }
+                return {"rc": 0, "cost_usd": 0.25, "final_text": "```json\n" + json.dumps(payload) + "\n```"}
+            return {"rc": 0, "cost_usd": 0.2, "final_text": "## Upfront Lab Winning Synthesis\nCleared."}
+
+        def builder_fn(*, tag: str, cwd: Path, **_: Any) -> dict[str, Any]:
+            if "_w1_p1_" in tag:
+                _write_proto(cwd, w1_improved_rows, {"charter": tag, "filtering_used": False, "free_run_train_r2": -0.40})
+                (cwd / "model" / "w1_p1_marker.py").write_text("W1_P1 = True\n", encoding="utf-8")
+            elif "_w1_p2_" in tag:
+                _write_proto(cwd, w1_improved_rows, {"charter": tag, "filtering_used": False, "free_run_train_r2": -0.45})
+                (cwd / "model" / "w1_p2_marker.py").write_text("W1_P2 = True\n", encoding="utf-8")
+            else:
+                w2_copied_markers[tag] = (
+                    (cwd / "model" / "w1_p1_marker.py").is_file()
+                    if "Synth_Alpha" in tag
+                    else (cwd / "model" / "w1_p2_marker.py").is_file()
+                )
+                _write_proto(cwd, w2_ready_rows, {"charter": tag, "filtering_used": False, "free_run_train_r2": 0.96})
+            return {"rc": 0, "cost_usd": 1.0, "final_text": "ok"}
+
+        orch, wa, wb, bo = _make_lab_orch(root / "w1_autopsy", max_rounds=2, builder_fn=builder_fn, critic_fn=critic_fn)
+        sb = run_upfront_lab(orch, "Test", work_a=wa, work_b=wb, bakeoff=bo, autopsy_md="fallback")
+
+        assert sb["waves_executed"] == 2
+        assert sb["status"] == "ready"
+        w1_critic = [c for c in critic_calls if c["tag"] == "stage2a_lab_wave1_autopsy"]
+        assert len(w1_critic) == 1
+        assert w1_critic[0]["timeout_s"] is not None and 45 <= w1_critic[0]["timeout_s"] <= 180
+        assert "advisory_hygiene_warnings" in w1_critic[0]["prompt"]
+        assert any("Synth_Alpha" in k for k in sb["probes"])
+        assert any("Synth_Beta" in k for k in sb["probes"])
+        assert w2_copied_markers and all(w2_copied_markers.values()), w2_copied_markers
+        assert (orch.log_dir / "consortium" / "lab" / "wave1_autopsy.txt").is_file()
 
 
 def test_zero_domain_literals_in_v42_modified_modules() -> None:
