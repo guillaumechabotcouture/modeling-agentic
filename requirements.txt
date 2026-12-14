@@ -1,7 +1,7 @@
-# Core runtime dependencies for modeling-agentic v3 (Python 3.10 - 3.14).
+# Core runtime dependencies for modeling-agentic v4.1 (Python 3.10 - 3.14).
 # Cloud VM/Coiled extras live in requirements-cloud.txt.
 
-# --- v3 Core & Scientific Exoskeleton ---
+# --- v4 Core & Scientific Exoskeleton ---
 numpy>=1.26,<3
 scipy>=1.11,<2
 pandas>=2.1,<4
@@ -11,6 +11,8 @@ Pillow>=10.0,<13
 requests>=2.31,<3
 python-dotenv>=1.0,<2
 python-docx>=1.1,<2
+pypdf>=4.0,<7
+pdfplumber>=0.11,<1
 
 # --- Local Process Watchdog & Cloud Burst / Signed Budget Guard ---
 psutil>=5.9,<8
