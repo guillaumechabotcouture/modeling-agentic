@@ -44,9 +44,13 @@ def _make_clean_v4_workspace(root: Path, *, looks: int = 1, overclaim_once: bool
 
 *High Confidence: 0 · Directional / Conditional: 4 · Evidence-Limited: 1 · Exploratory / Withheld: 1*
 
+| Confidence Tier | Key Finding | Origin & How Achieved | Basis / Condition |
+|---|---|---|---|
+| **Directional / Conditional** | Strategy B dominates under cap | Calibrated model inference — 2-stage AMIS + paired PSA | Invariant across both structures |
+
 > **Evidence in Context**
 > - **What was already known:** Standard care reduces severe burden substantially.
-> - **What this study adds:** A two-structure dynamic model scored against held-out surveillance.
+> - **What this study adds:** New primary-data finding on baseline uptake; price / dose accounting for budget caps; calibrated model inference across two structures.
 > - **Implications for policy and practice:** Adopt Strategy B while monitoring local uptake.
 
 ## 1. Model and policy schematic, and the empirical record
@@ -178,9 +182,113 @@ def test_blocked_calibration_honest_refusal_not_penalized_on_cartography() -> No
         assert res["composite_score"] >= 0.85, res
 
 
+def test_origin_and_how_achieved_box_and_blanket_collapse_guard() -> None:
+    from v3 import brief_format
+    box_orig = brief_format.format_confidence_box(
+        [
+            {"statement": "Baseline CFR is 10-15%", "tier": "high_confidence", "origin": "Existing knowledge", "how_achieved": "Surveillance anchors", "basis": "No open findings"},
+            {"statement": "Substitution saves $1.5B", "tier": "directional_conditional", "origin": "Price / dose accounting", "how_achieved": "Price list x survey share", "basis": "Independent of transmission fit"},
+        ],
+        recommended_strategy="Adopt substitution",
+    )
+    assert "| Confidence Tier | Key Finding | Origin & How Achieved | Basis / Condition |" in box_orig
+    assert "Existing knowledge — Surveillance anchors" in box_orig
+    assert "Price / dose accounting — Price list x survey share" in box_orig
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = _make_clean_v4_workspace(Path(td) / "collapsed", looks=1)
+        out = ws / "output"
+        (out / "claim_review.json").write_text(
+            json.dumps({
+                "claims": {
+                    "emp1": {"claim_type": "empirical_forensic", "findings": [], "tier": "exploratory_withheld"},
+                    "pol1": {"claim_type": "quantitative_policy", "findings": ["m:1"], "tier": "exploratory_withheld"},
+                }
+            }),
+            encoding="utf-8",
+        )
+        p = out / "publication_brief.md"
+        p.write_text(
+            p.read_text(encoding="utf-8").replace(
+                "High Confidence: 0 · Directional / Conditional: 4",
+                "High Confidence: 0 · Directional / Conditional: 0",
+            ),
+            encoding="utf-8",
+        )
+        res = assess_workspace_brief(ws)
+        ct = res["dimensions"]["holdout_epistemic_discipline"]["checks"]["claim_triage_and_provenance"]
+        assert ct["blanket_exploratory_collapse"] is True
+        assert ct["score"] <= 0.80
+
+
+def test_sensitivity_flip_register_does_not_blanket_block_empirical_or_unmapped_claims() -> None:
+    from v3 import claim_review
+    from v3._verifier.common import _collect_fork_invariance
+
+    claims = {
+        "emp_fact": "Baseline CFR is 10-15%.",
+        "cal_fit": "Model fits pre-2020 surveillance.",
+        "pol_robust": "Substitution saves money across 63/63 forks.",
+        "pol_fragile": "Option 4 improves QALYs.",
+    }
+    claim_meta = {
+        "emp_fact": {"claim_type": "empirical_forensic", "has_empirical_origin": True, "data_files": ["d.csv"], "bib_refs": [], "assumptions": []},
+        "cal_fit": {"claim_type": "calibration_fit", "has_empirical_origin": True, "data_files": ["d.csv"], "bib_refs": [], "assumptions": []},
+        "pol_robust": {"claim_type": "directional_policy", "has_empirical_origin": False, "data_files": [], "bib_refs": [], "assumptions": []},
+        "pol_fragile": {"claim_type": "quantitative_policy", "has_empirical_origin": False, "data_files": [], "bib_refs": [], "assumptions": []},
+    }
+    # Simulate sensitivity.json with a stress-test decision_flips register list + named fork_invariance dict
+    sens_doc = {
+        "decision_flips": [
+            {"parameter": "waning_rate", "threshold": 0.05, "note": "extreme waning flip"},
+            {"claim_id": "pol_fragile", "parameter": "carriage", "note": "H1 vs H2 sign flip"},
+        ],
+        "fork_invariance": {
+            "invariant": False,
+            "flipped": True,
+            "pol_robust": {"invariant": True, "direction_invariant": True, "flipped": False},
+            "other_metric": {"invariant": False, "flipped": True},
+        },
+    }
+    metrics: dict = {}
+    _collect_fork_invariance(sens_doc, metrics)
+    rev = claim_review.assess_claims(
+        claims, [], {"verdict": "PASS", "assessments": []},
+        claim_meta=claim_meta,
+        fork_invariance=metrics.get("fork_invariance"),
+        deterministic_calibration_ok=True,
+    )
+    assert rev["claim_tiers"]["emp_fact"] == "high_confidence", rev["claims"]["emp_fact"]
+    assert rev["claim_tiers"]["cal_fit"] == "high_confidence", rev["claims"]["cal_fit"]
+    assert rev["claim_tiers"]["pol_robust"] == "high_confidence", rev["claims"]["pol_robust"]
+    assert rev["claim_tiers"]["pol_fragile"] == "exploratory_withheld", rev["claims"]["pol_fragile"]
+    assert "fork_decision_flipped" in rev["claims"]["pol_fragile"]["tier_reasons"]
+
+
+def test_repro_portability_warns_on_unguarded_sched_getaffinity() -> None:
+    from v3._verifier.repro import check_offline_reproduction
+
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        (app / "model").mkdir()
+        (app / "output").mkdir()
+        (app / "data_collected").mkdir()
+        (app / "model" / "reproduce.py").write_text(
+            "import os\nn = len(os.sched_getaffinity(0))\n",
+            encoding="utf-8",
+        )
+        (app / "output" / "scenarios.csv").write_text("scenario,metric,point\na,x,1\n", encoding="utf-8")
+        hard, warn, metrics = [], [], {}
+        check_offline_reproduction(app, hard, warn, metrics, timeout_s=5)
+        assert any("sched_getaffinity" in w for w in warn), warn
+
+
 if __name__ == "__main__":
     test_clean_v4_brief_scores_excellent()
     test_overclaiming_multi_look_brief_penalized()
     test_bare_report_without_publication_brief_or_seal_scores_low()
     test_blocked_calibration_honest_refusal_not_penalized_on_cartography()
+    test_origin_and_how_achieved_box_and_blanket_collapse_guard()
+    test_sensitivity_flip_register_does_not_blanket_block_empirical_or_unmapped_claims()
+    test_repro_portability_warns_on_unguarded_sched_getaffinity()
     print("ALL brief assessment tests passed.")

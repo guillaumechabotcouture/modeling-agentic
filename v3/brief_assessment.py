@@ -284,11 +284,22 @@ def _score_holdout_epistemic_discipline(app_dir: Path, *, blocked: bool) -> dict
     # Guard against overconfident high_confidence claims if holdout looks >= 2 or brief says holdout failed
     holdout_failed_prose = bool(re.search(r"failed\s+(?:the\s+)?(?:forward|holdout|forecast)\s+test|did\s+worse\s+than\s+(?:simply\s+assuming|carrying|persistence|naive)", text, re.I))
     m_hc = re.search(r"high\s+confidence\s*:\s*(\d+)", text, re.I)
+    m_dc = re.search(r"directional\s*/\s*conditional\s*:\s*(\d+)", text, re.I)
     n_hc_brief = int(m_hc.group(1)) if m_hc else 0
+    n_dc_brief = int(m_dc.group(1)) if m_dc else 0
     overconfident_hc = bool((n_ho >= 2 or holdout_failed_prose) and n_hc_brief > 0)
+    # Guard against blanket exploratory collapse when independent empirical_forensic claims had zero open findings
+    cr_claims = (cr_doc.get("claims") if isinstance(cr_doc, dict) and isinstance(cr_doc.get("claims"), dict) else {})
+    has_clean_empirical = any(
+        isinstance(cv, dict) and cv.get("claim_type") == "empirical_forensic" and not (cv.get("findings") or [])
+        for cv in cr_claims.values()
+    )
+    blanket_collapse = bool((not blocked) and has_clean_empirical and m_hc and m_dc and n_hc_brief == 0 and n_dc_brief == 0)
     prov_sc = (0.35 if has_cp else 0.0) + (0.35 if has_cr else 0.0) + (0.30 if has_prov_tbl else 0.0)
     if overconfident_hc:
         prov_sc = max(0.0, prov_sc - 0.35)
+    if blanket_collapse:
+        prov_sc = max(0.0, prov_sc - 0.20)
     checks["claim_triage_and_provenance"] = {
         "score": round(prov_sc, 4),
         "weight": 0.24,
@@ -297,16 +308,21 @@ def _score_holdout_epistemic_discipline(app_dir: Path, *, blocked: bool) -> dict
         "provenance_table_in_brief": has_prov_tbl,
         "n_high_confidence_in_brief": n_hc_brief,
         "overconfident_high_confidence": overconfident_hc,
+        "blanket_exploratory_collapse": blanket_collapse,
     }
 
-    # 4. Data forensics table, parameter provenance classification (anchored/fitted/assumed), & open caveats
+    # 4. Data forensics table, parameter provenance (anchored/fitted/assumed), origin separation & open caveats
     has_forensics_tbl = bool(re.search(r"data\s+and\s+forensics|forensics\s+summary", text, re.I))
     has_param_prov = bool(
-        re.search(r"parameter\s+provenance", text, re.I)
+        re.search(r"parameter\s+provenance|where\s+the\s+parameters\s+come\s+from", text, re.I)
         and sum(bool(re.search(rf"\b{w}\b", text, re.I)) for w in ("anchored", "fitted", "assumed")) >= 2
     )
-    has_caveats = bool(re.search(r"open\s+(?:reviewer\s+)?findings|credibility\s+scope|limitations|qualify\s+(?:the|every)", text, re.I))
-    ep_sc = (0.35 if has_forensics_tbl else 0.0) + (0.35 if has_param_prov else 0.0) + (0.30 if has_caveats else 0.0)
+    has_origin_sep = bool(
+        re.search(r"origin\s*(?:&|and)\s*how\s+achieved|how\s+the\s+insights\s+were\s+derived", text, re.I)
+        or sum(bool(re.search(p, text, re.I)) for p in (r"existing\s+knowledge", r"new\s+primary[- ]data", r"price\s*/\s*dose\s+accounting|accounting\s*/\s*arithmetic", r"calibrated\s+model\s+inference")) >= 2
+    )
+    has_caveats = bool(re.search(r"open\s+(?:reviewer\s+)?findings|credibility\s+scope|limitations|qualify\s+(?:the|every)|unresolved\s+defects", text, re.I))
+    ep_sc = (0.30 if has_forensics_tbl else 0.0) + (0.30 if has_param_prov else 0.0) + (0.15 if has_origin_sep else 0.0) + (0.25 if has_caveats else 0.0)
     if blocked and has_caveats:
         ep_sc = max(ep_sc, 0.75)
     checks["forensics_param_provenance_and_caveats"] = {
@@ -314,6 +330,7 @@ def _score_holdout_epistemic_discipline(app_dir: Path, *, blocked: bool) -> dict
         "weight": 0.20,
         "has_forensics_table": has_forensics_tbl,
         "has_parameter_provenance": has_param_prov,
+        "has_origin_separation": has_origin_sep,
         "has_open_caveats": has_caveats,
     }
 

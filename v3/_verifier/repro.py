@@ -456,6 +456,21 @@ def check_offline_reproduction(
     repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
     if not repro.is_file() or not orig_scen.is_file():
         return
+    # Cross-OS portability guard: warn if model/*.py calls Linux-only os.sched_getaffinity without hasattr guard
+    unguarded_aff: list[str] = []
+    for pyf in sorted((app_dir / "model").rglob("*.py")):
+        if "__pycache__" in pyf.parts or pyf.is_symlink():
+            continue
+        try:
+            src = pyf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "sched_getaffinity" in src and not re.search(r"hasattr\s*\([^)]*sched_getaffinity", src):
+            unguarded_aff.append(str(pyf.relative_to(app_dir)))
+    if unguarded_aff:
+        warn.append(
+            f"cross-OS portability: {', '.join(unguarded_aff[:4])} calls Linux-only os.sched_getaffinity without hasattr() fallback (use os.cpu_count() or 1)"
+        )
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
         tmp_root = Path(td).resolve()
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"

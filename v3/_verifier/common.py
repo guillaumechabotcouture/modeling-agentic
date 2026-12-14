@@ -404,7 +404,6 @@ def _collect_fork_invariance(doc: Any, metrics: dict[str, Any]) -> None:
                 if any(k in _FLIP_SUMMARY_KEYS or k in _FORK_STUDY_KEYS for k in df):
                     _add_study(_flip_to_entry(df, allow_list=False))
                     if isinstance(df.get("flips"), list):
-                        _add_study(_flip_to_entry(df["flips"], allow_list=True))
                         for it in df["flips"]:
                             if isinstance(it, dict) and (cid := str(it.get("claim") or it.get("claim_id") or "").strip()):
                                 _add_claim(cid, _flip_to_entry(True))
@@ -415,12 +414,13 @@ def _collect_fork_invariance(doc: Any, metrics: dict[str, Any]) -> None:
                     ckl = str(ck).strip().lower()
                     if ckl not in _FLIP_SUMMARY_KEYS and ckl not in _FORK_STUDY_KEYS and ckl not in _FLIP_META_KEYS:
                         _add_claim(str(ck), _flip_to_entry(cv, allow_list=False))
+            elif isinstance(df, list):
+                # Sensitivity flip registers list stress-test thresholds; only map items explicitly tagged to a claim_id.
+                for it in df:
+                    if isinstance(it, dict) and (cid := str(it.get("claim") or it.get("claim_id") or "").strip()):
+                        _add_claim(cid, _flip_to_entry(True))
             else:
-                _add_study(_flip_to_entry(df, allow_list=True))
-                if isinstance(df, list):
-                    for it in df:
-                        if isinstance(it, dict) and (cid := str(it.get("claim") or it.get("claim_id") or "").strip()):
-                            _add_claim(cid, _flip_to_entry(True))
+                _add_study(_flip_to_entry(df, allow_list=False))
         if isinstance(obj.get("unanimous_fork_concordance"), bool):
             _add_study(_norm_fork_item(obj["unanimous_fork_concordance"]))
         for k, v in obj.items():

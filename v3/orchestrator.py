@@ -650,15 +650,12 @@ class V3Orchestrator:
                 if raw > 0:
                     merged["decision_flipped"] = True
             elif isinstance(raw, list) and raw:
-                unmapped = False
+                # Sensitivity flip registers list stress-test conditions; only map items explicitly tagged to a valid claim_id
+                # so documenting sensitivity thresholds never blanket-withholds unrelated or empirical claims.
                 for it in raw:
                     cid = it.strip() if isinstance(it, str) else (str(it.get("claim_id") or it.get("claim") or "").strip() if isinstance(it, dict) else "")
                     if cid and cid in claims:
                         _put_entry(cid, {"flipped": True, "invariant": False, "direction_invariant": False})
-                    else:
-                        unmapped = True
-                if unmapped:
-                    merged["decision_flipped"] = True
             elif isinstance(raw, dict):
                 if any(raw.get(sk) is True for sk in ("flipped", "decision_flipped", "any_flip", "has_flip")) or (
                     isinstance(raw.get("n_flips"), (int, float)) and not isinstance(raw.get("n_flips"), bool) and raw["n_flips"] > 0

@@ -89,8 +89,19 @@ def validate_fork_invariance(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _fork_for_claim(fork_map: dict[str, dict[str, Any]], cid: str) -> dict[str, Any]:
-    return fork_map.get(cid) or fork_map.get("__study__") or {"checked": False, "invariant": None, "direction_invariant": None, "flipped": False, "magnitude_sensitive": False}
+_EMPTY_FORK: dict[str, Any] = {
+    "checked": False, "invariant": None, "direction_invariant": None, "flipped": False, "magnitude_sensitive": False,
+}
+
+
+def _fork_for_claim(fork_map: dict[str, dict[str, Any]], cid: str, claim_type: str = "") -> tuple[dict[str, Any], bool]:
+    if cid in fork_map:
+        return fork_map[cid], True
+    if claim_type in ("empirical_forensic", "calibration_fit"):
+        return dict(_EMPTY_FORK), False
+    if "__study__" in fork_map:
+        return fork_map["__study__"], False
+    return dict(_EMPTY_FORK), False
 
 def _format_claims_packet(claims: dict[str, str], claim_meta: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     if not claim_meta or not any((claim_meta.get(k) or {}).get("claim_type") for k in claims):
@@ -315,36 +326,45 @@ def assess_claims(
             else:
                 linked.append(it)
 
-        fork = _fork_for_claim(val_fork, key)
+        fork, fork_is_claim_specific = _fork_for_claim(val_fork, key, ctype)
+        has_named_forks = any(k != "__study__" for k in val_fork)
+        fork_can_promote = fork_is_claim_specific or (not has_named_forks and ctype not in ("empirical_forensic", "calibration_fit"))
+        # Only a claim-specific fork flip hard-blocks that claim; a study-wide flip flag (e.g. from a broad
+        # sensitivity sweep) grades unmapped policy claims as directional_conditional (`study_fork_sensitive`).
+        fork_blocks_claim = bool(fork["flipped"]) and fork_is_claim_specific
+        study_fork_sensitive = bool(fork["flipped"]) and not fork_is_claim_specific and ctype not in ("empirical_forensic", "calibration_fit")
+        claim_caveat_tags = [] if (ctype == "empirical_forensic" and meta.get("has_empirical_origin")) else caveat_tags
+
         pivotal_open, mag_caveats, fork_promoted = [], [], []
         for it in linked:
             if it["status"] == "open" and is_pivotal_impact(it["decision_impact"]) and it["root_cause"] == "fixable_formulation_or_data":
                 is_host_piv = it.get("review_source") == "pivotal_target"
-                if it["decision_impact"] == "pivotal_magnitude" and not is_host_piv and (ctype != "quantitative_policy" or fork["invariant"] is True):
+                if it["decision_impact"] == "pivotal_magnitude" and not is_host_piv and (ctype != "quantitative_policy" or (fork_can_promote and fork["invariant"] is True)):
                     mag_caveats.append(it["review_id"])
-                elif not is_host_piv and not fork["flipped"] and (fork["direction_invariant"] is True or fork["invariant"] is True) and ctype != "quantitative_policy":
+                elif not is_host_piv and fork_can_promote and not fork["flipped"] and (fork["direction_invariant"] is True or fork["invariant"] is True) and ctype != "quantitative_policy":
                     fork_promoted.append(it["review_id"])
                 else:
                     pivotal_open.append(it["review_id"])
 
         ev_limited = [it["review_id"] for it in linked if it["status"] == "evidence_limited" or it["root_cause"] == "data_non_identifiable"]
-        pivotal_blocked = bool((not det_cal_ok) or pivotal_open or fork["flipped"])
+        pivotal_blocked = bool((not det_cal_ok) or pivotal_open or fork_blocks_claim)
         magnitude_caveated = bool((mag_caveats or fork_promoted) and not pivotal_blocked)
 
         if not det_cal_ok:
             tier, tier_reasons = "exploratory_withheld", ["deterministic_calibration_failed"]
         elif pivotal_blocked:
             tier = "exploratory_withheld"
-            tier_reasons = (["pivotal_blocker"] if pivotal_open else []) + (["fork_decision_flipped"] if fork["flipped"] else [])
-        elif magnitude_caveated or ev_limited or linked or fork["magnitude_sensitive"] or caveat_tags:
+            tier_reasons = (["pivotal_blocker"] if pivotal_open else []) + (["fork_decision_flipped"] if fork_blocks_claim else [])
+        elif magnitude_caveated or ev_limited or linked or fork["magnitude_sensitive"] or study_fork_sensitive or claim_caveat_tags:
             tier = "directional_conditional"
             tier_reasons = (
                 (["magnitude_caveated"] if mag_caveats else []) + (["fork_direction_invariant"] if fork_promoted else [])
                 + (["evidence_limited"] if ev_limited else []) + (["fork_magnitude_sensitive"] if fork["magnitude_sensitive"] else [])
-                + (["open_non_pivotal_finding"] if (linked and not (mag_caveats or fork_promoted or ev_limited)) else []) + caveat_tags
+                + (["study_fork_sensitive"] if study_fork_sensitive else [])
+                + (["open_non_pivotal_finding"] if (linked and not (mag_caveats or fork_promoted or ev_limited)) else []) + claim_caveat_tags
             )
         else:
-            tier, tier_reasons = "high_confidence", (["fork_invariant"] if fork["invariant"] is True else ["no_open_findings"])
+            tier, tier_reasons = "high_confidence", (["fork_invariant"] if (fork_can_promote and fork["invariant"] is True) else ["no_open_findings"])
 
         status = "no_open_findings" if not linked else ("magnitude_caveated" if magnitude_caveated else ("exploratory" if any(it["status"] == "open" for it in linked) else "evidence_limited"))
         tier_counts[tier] += 1

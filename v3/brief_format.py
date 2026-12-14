@@ -7,6 +7,9 @@ from typing import Any, Mapping, Sequence
 CONFIDENCE_TIERS: tuple[str, ...] = (
     "High Confidence", "Directional / Conditional", "Evidence-Limited", "Exploratory / Withheld",
 )
+INSIGHT_ORIGINS: tuple[str, ...] = (
+    "Existing knowledge", "New primary-data finding", "Price / dose accounting", "Calibrated model inference",
+)
 
 # 1. Governance Preamble Separation
 _GOV_HEADING_RE = re.compile(
@@ -178,12 +181,18 @@ def format_confidence_box(
     fig1_caption: str = "Figure 1. Model Structure & Policy Levers",
 ) -> str:
     """Render Decision Summary by Confidence Tier + Evidence in Context box (+ optional Fig. 1 link)."""
-    grouped: dict[str, list[tuple[str, str]]] = {t: [] for t in CONFIDENCE_TIERS}
+    grouped: dict[str, list[tuple[str, str, str]]] = {t: [] for t in CONFIDENCE_TIERS}
+    has_origin = False
     for idx, item in enumerate(claims or []):
         if isinstance(item, Mapping):
             stmt = item.get("statement") or item.get("claim") or item.get("summary") or item.get("text") or item.get("title") or item.get("id") or f"Finding {idx + 1}"
+            orig = item.get("origin") or item.get("knowledge_origin") or ""
+            how = item.get("how_achieved") or item.get("derivation") or ""
+            orig_txt = f"{str(orig).strip()} — {str(how).strip()}" if (str(orig).strip() and str(how).strip()) else (str(orig).strip() or str(how).strip())
+            if orig_txt:
+                has_origin = True
             basis = item.get("basis") or item.get("rationale") or item.get("condition") or item.get("qualifier") or item.get("caveat") or item.get("evidence") or "—"
-            grouped[_normalize_confidence_tier(item)].append((_md_cell(stmt), _md_cell(basis)))
+            grouped[_normalize_confidence_tier(item)].append((_md_cell(stmt), _md_cell(orig_txt or "—"), _md_cell(basis)))
     lines = ["### Decision Summary by Confidence Tier", "", "*" + " · ".join(f"{t}: {len(grouped[t])}" for t in CONFIDENCE_TIERS) + "*", ""]
     has_act = bool(grouped["High Confidence"] or grouped["Directional / Conditional"])
     all_wh = bool(any(grouped.values())) and not has_act and not grouped["Evidence-Limited"]
@@ -193,8 +202,16 @@ def format_confidence_box(
         lines.extend([f"**Recommended strategy:** {rec}{qual}{(' — ' + cond) if cond else ''}", ""])
     elif all_wh:
         lines.extend(["**Recommended strategy:** Withheld pending calibration (exploratory only).", ""])
-    rows = [(tier, st, bs) for tier in CONFIDENCE_TIERS for st, bs in grouped[tier]]
-    lines.extend(["| Confidence Tier | Key Finding | Basis / Condition |", "| --- | --- | --- |"] + [f"| **{t}** | {st} | {bs} |" for t, st, bs in rows] if rows else ["*No graded decision claims provided.*"])
+    rows = [(tier, st, og, bs) for tier in CONFIDENCE_TIERS for st, og, bs in grouped[tier]]
+    if rows and has_origin:
+        lines.extend(
+            ["| Confidence Tier | Key Finding | Origin & How Achieved | Basis / Condition |", "| --- | --- | --- | --- |"]
+            + [f"| **{t}** | {st} | {og} | {bs} |" for t, st, og, bs in rows]
+        )
+    elif rows:
+        lines.extend(["| Confidence Tier | Key Finding | Basis / Condition |", "| --- | --- | --- |"] + [f"| **{t}** | {st} | {bs} |" for t, st, _, bs in rows])
+    else:
+        lines.append("*No graded decision claims provided.*")
     if isinstance(evidence_in_context, Mapping) and evidence_in_context:
         eic = ["> **Evidence in Context**"]
         for lbl, keys in (("What was already known", ("already_known", "what_was_already_known", "known")), ("What this study adds", ("study_adds", "what_this_study_adds", "adds")), ("Implications for policy and practice", ("implications", "implications_for_policy", "implications_for_policy_and_practice"))):
