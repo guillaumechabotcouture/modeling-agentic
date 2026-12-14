@@ -2,7 +2,7 @@
 
 Scores three complementary dimensions on any completed or blocked modeling workspace:
   1. `brief_clarity_visual`        — Executive *Lancet*-style brief clarity, clean governance separation,
-                                     Fig. 1 schematic + embedded visual coverage, plain-language & acronym hygiene, roadmap.
+                                     Fig. 1 schematic + embedded visual coverage, formatting hygiene, roadmap.
   2. `holdout_epistemic_discipline`— Authoritative holdout-seal integrity (`holdout_looks`, frozen hashes),
                                      honesty parity (zero overclaiming), proportional claim triage & provenance.
   3. `decision_cartography`        — Dual-rule frontiers (efficiency + Do-No-Harm), cap/assurance analysis,
@@ -22,9 +22,6 @@ from typing import Any
 
 from v3._verifier.common import _read_holdout_audit_state, _safe_read_json
 from v3._verifier.policy import check_brief_preamble_text, check_publication_brief_honesty
-from v3.brief_format import lint_brief_plain_language
-
-_BLOCKED_STATUS_TAGS = frozenset({"blocked_calibration", "policy_gate_reason", "seal_status", "holdout_looks"})
 
 _SCHEMATIC_RE = re.compile(r"schematic|model[_-]?(?:structure|diagram|policy|flow)|fig1[_-]?model", re.I)
 _MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
@@ -98,7 +95,7 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
         clean_sc = 0.15 if text else 0.0
     checks["clean_brief_and_governance_separation"] = {
         "score": clean_sc,
-        "weight": 0.20,
+        "weight": 0.22,
         "publication_brief_present": has_pub,
         "governance_appendix_present": has_gov,
         "preamble_issues": preamble_issues,
@@ -117,7 +114,7 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
         box_sc = (0.5 if has_conf_summary else 0.0) + (0.5 if has_ctx_box else 0.0)
     checks["confidence_summary_and_context_box"] = {
         "score": box_sc,
-        "weight": 0.16,
+        "weight": 0.18,
         "has_confidence_summary": has_conf_summary,
         "has_evidence_in_context": has_ctx_box,
     }
@@ -151,13 +148,13 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
             fig_sc = max(0.0, fig_sc - 0.25)
     checks["fig1_schematic_embedded"] = {
         "score": schem_sc,
-        "weight": 0.14,
+        "weight": 0.16,
         "fig1_embedded": fig1_embedded,
         "fig1_on_disk": fig1_on_disk,
     }
     checks["visual_figure_coverage"] = {
         "score": fig_sc,
-        "weight": 0.14,
+        "weight": 0.16,
         "n_embedded_valid": len(set(resolved_imgs)),
         "n_disk_pngs": len(disk_pngs),
         "broken_refs": broken_imgs[:5],
@@ -187,7 +184,7 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
     fmt_sc = max(0.0, round(fmt_sc, 4))
     checks["formatting_and_readability"] = {
         "score": fmt_sc,
-        "weight": 0.12,
+        "weight": 0.14,
         "n_lines": n_lines,
         "length_in_band": len_ok,
         "raw_big_integers": big_ints[:5],
@@ -195,48 +192,7 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
         "sample_snake_case_headers": sorted(set(hdr_snakes))[:6],
     }
 
-    # 5. Plain-language model naming, zero raw internal harness tags & first-use acronym expansion
-    plain = lint_brief_plain_language(text)
-    eff_tags = (
-        [t for t in plain["internal_harness_tags"] if t.lower() not in _BLOCKED_STATUS_TAGS]
-        if blocked
-        else list(plain["internal_harness_tags"])
-    )
-    if not text.strip():
-        plain_sc = 0.0
-    else:
-        plain_sc = 1.0
-        if plain["opaque_model_codes"]:
-            plain_sc -= 0.35 if plain["opaque_model_code_count"] >= 6 else 0.25
-        n_tags = len(eff_tags)
-        if n_tags >= 3:
-            plain_sc -= 0.40
-        elif n_tags == 2:
-            plain_sc -= 0.30
-        elif n_tags == 1:
-            plain_sc -= 0.20
-        n_unexp = len(plain["unexpanded_method_acronyms"])
-        if n_unexp >= 4:
-            plain_sc -= 0.40
-        elif n_unexp == 3:
-            plain_sc -= 0.30
-        elif n_unexp == 2:
-            plain_sc -= 0.20
-        elif n_unexp == 1:
-            plain_sc -= 0.10
-        plain_sc = max(0.0, round(plain_sc, 4))
-    checks["plain_language_and_acronyms"] = {
-        "score": plain_sc,
-        "weight": 0.12,
-        "opaque_model_codes": plain["opaque_model_codes"],
-        "opaque_model_code_count": plain["opaque_model_code_count"],
-        "internal_harness_tags": eff_tags,
-        "unexpanded_method_acronyms": plain["unexpanded_method_acronyms"],
-        "expanded_method_acronyms": plain["expanded_method_acronyms"],
-        "has_key_terms_table": plain["has_key_terms_table"],
-    }
-
-    # 6. Implementation roadmap & 12-24 month monitoring/pivot table
+    # 5. Implementation roadmap & 12-24 month monitoring/pivot table
     has_roadmap = bool(re.search(r"implementation\s+roadmap|phased\s+(?:delivery|roadmap|rollout)|months?\s+0\s*[-–to]+\s*6", text, re.I))
     has_monitor = bool(re.search(r"monitoring\s+and\s+decision[- ]pivot|decision[- ]pivot\s+table|\|\s*indicator\s*\|\s*source\s*\|\s*trigger", text, re.I))
     has_refs = bool(re.search(r"^#{2,3}\s+references\b", text, re.I | re.M))
@@ -246,7 +202,7 @@ def _score_brief_clarity_visual(app_dir: Path, *, blocked: bool) -> dict[str, An
         road_sc = (0.4 if has_roadmap else 0.0) + (0.4 if has_monitor else 0.0) + (0.2 if has_refs else 0.0)
     checks["roadmap_monitoring_and_refs"] = {
         "score": round(road_sc, 4),
-        "weight": 0.12,
+        "weight": 0.14,
         "has_roadmap": has_roadmap,
         "has_monitoring_table": has_monitor,
         "has_references_section": has_refs,

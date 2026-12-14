@@ -53,16 +53,6 @@ def _make_clean_v4_workspace(root: Path, *, looks: int = 1, overclaim_once: bool
 > - **What this study adds:** New primary-data finding on baseline uptake; price / dose accounting for budget caps; calibrated model inference across two structures.
 > - **Implications for policy and practice:** Adopt Strategy B while monitoring local uptake.
 
-### How to Read This Brief & Key Terms
-
-Two competing biological structures (slow-waning structure and fast-waning structure) were tested because historical surveillance alone cannot uniquely distinguish durability mechanisms.
-
-| Term / Abbreviation | Plain-English Meaning |
-| --- | --- |
-| **AMIS** | Adaptive multiple importance sampling used to calibrate model parameters |
-| **PSA** | Probabilistic sensitivity analysis propagating parameter uncertainty |
-| **EVPI** | Expected value of perfect information — maximum worth paying to resolve uncertainty |
-
 ## 1. Model and policy schematic, and the empirical record
 
 ![Figure 1. Model structure and policy levers (schematic)](fig1_model_policy_schematic.png)
@@ -293,43 +283,6 @@ def test_repro_portability_warns_on_unguarded_sched_getaffinity() -> None:
         assert any("sched_getaffinity" in w for w in warn), warn
 
 
-def test_plain_language_and_acronyms_clarity_axis() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        clean_ws = _make_clean_v4_workspace(Path(td) / "clean_plain", looks=1)
-        clean_res = assess_workspace_brief(clean_ws)
-        clean_ax1 = clean_res["dimensions"]["brief_clarity_visual"]
-        clean_pl = clean_ax1["checks"]["plain_language_and_acronyms"]
-        assert clean_pl["score"] == 1.0, clean_pl
-        assert clean_pl["opaque_model_codes"] == []
-        assert clean_pl["internal_harness_tags"] == []
-        assert clean_pl["unexpanded_method_acronyms"] == []
-        assert clean_pl["has_key_terms_table"] is True
-        assert clean_ax1["score"] == 1.0, clean_ax1
-
-        jargon_ws = _make_clean_v4_workspace(Path(td) / "jargon_heavy", looks=1)
-        pub_p = jargon_ws / "output" / "publication_brief.md"
-        orig = pub_p.read_text(encoding="utf-8")
-        # Remove Key Terms EVPI definition and inject bare H1/H2, raw internal tags, and unexpanded WAPE/EVPI/ICER
-        mutated = (
-            orig.replace("Value of information (EVPI)", "EVPI")
-            .replace("| **EVPI** | Expected value of perfect information — maximum worth paying to resolve uncertainty |", "")
-            + "\nUnder H1, Strategy B wins; under H2, Strategy C leads. "
-            "Triage flagged pivotal_blocker and study_fork_sensitive while calibration WAPE was 18%, "
-            "EVPI was $1.4M, and ICER (US$) was $2,800.\n"
-        )
-        pub_p.write_text(mutated, encoding="utf-8")
-        jargon_res = assess_workspace_brief(jargon_ws)
-        jargon_ax1 = jargon_res["dimensions"]["brief_clarity_visual"]
-        jargon_pl = jargon_ax1["checks"]["plain_language_and_acronyms"]
-        assert jargon_pl["opaque_model_codes"] == ["H1", "H2"], jargon_pl
-        assert "pivotal_blocker" in jargon_pl["internal_harness_tags"], jargon_pl
-        assert "study_fork_sensitive" in jargon_pl["internal_harness_tags"], jargon_pl
-        for acr in ("WAPE", "EVPI", "ICER"):
-            assert acr in jargon_pl["unexpanded_method_acronyms"], jargon_pl
-        assert jargon_pl["score"] <= 0.25, jargon_pl
-        assert jargon_ax1["score"] < clean_ax1["score"] - 0.08, (jargon_ax1["score"], clean_ax1["score"])
-
-
 if __name__ == "__main__":
     test_clean_v4_brief_scores_excellent()
     test_overclaiming_multi_look_brief_penalized()
@@ -338,5 +291,4 @@ if __name__ == "__main__":
     test_origin_and_how_achieved_box_and_blanket_collapse_guard()
     test_sensitivity_flip_register_does_not_blanket_block_empirical_or_unmapped_claims()
     test_repro_portability_warns_on_unguarded_sched_getaffinity()
-    test_plain_language_and_acronyms_clarity_axis()
     print("ALL brief assessment tests passed.")

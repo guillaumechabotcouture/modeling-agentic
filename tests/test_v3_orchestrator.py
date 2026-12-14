@@ -175,7 +175,7 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
         b_cost, c_cost, t_cost = compute_exact_total_cost(meta["stages"], "claude")
         assert abs(meta["builder_cost_usd"] - b_cost) < 1e-6
         assert abs(meta["critic_cost_usd"] - c_cost) < 1e-6
-        assert abs(c_cost - (0.10 + 0.10 + 0.25 + 0.10 + 0.30 + 0.35 + 0.30 + 0.15 + 0.20)) < 1e-4
+        assert abs(c_cost - (0.10 + 0.10 + 0.25 + 0.10 + 0.30 + 0.35 + 0.30 + 0.15 + 0.20 + 0.10)) < 1e-4
         assert abs(meta["total_cost_usd"] - t_cost) < 1e-6
 
 
@@ -425,10 +425,10 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
 
         # Verify EXACT multi-session cost accounting:
         # Builder = S1 (4.0) + S1.5 sealed (1.5) + Thread A (3.25) + Thread B (1.75) + max(S2: 11.0, 24.0, 27.5) = 38.00
-        # Critic  = stage125 (0.10) + phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) = 1.25
+        # Critic  = stage125 (0.10) + phys (0.20) + autopsy (0.45) + stage2a.5 (0.10 + 0.10) + stage4a (0.10*3) + cold_reader (0.10) = 1.35
         assert abs(meta["builder_cost_usd"] - 38.00) < 1e-4, meta["builder_cost_usd"]
-        assert abs(meta["critic_cost_usd"] - 1.25) < 1e-4, meta["critic_cost_usd"]
-        assert abs(meta["total_cost_usd"] - 39.25) < 1e-4, meta["total_cost_usd"]
+        assert abs(meta["critic_cost_usd"] - 1.35) < 1e-4, meta["critic_cost_usd"]
+        assert abs(meta["total_cost_usd"] - 39.35) < 1e-4, meta["total_cost_usd"]
 
         # Verify backward-compatible legacy cost accounting (no session_id keys)
         lb, lc, lt = compute_exact_total_cost(
@@ -1231,6 +1231,79 @@ def test_cli_preflight_check_and_dotenv_loading() -> None:
         assert iso_no is False and iso_yes is True and "oauth" in iso_yes_desc, (iso_no, iso_yes, iso_yes_desc)
 
 
+def test_stage5_cold_reader_isolated_polish_and_lock() -> None:
+    """Zero-context Stage 5 Cold Reader runs in an empty isolated dir, triggers 1 bounded polish, and preserves SHA-256 lock."""
+    from v3.orchestrator import _RunContext
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app, logs, state = root / "app", root / "logs", root / "state"
+        (app / "model").mkdir(parents=True)
+        (app / "output").mkdir(parents=True)
+        (app / "data_collected").mkdir(parents=True)
+        (app / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
+        (app / "output" / "answer.json").write_text('{"recommended_strategy": "S1"}\n', encoding="utf-8")
+        (app / "output" / "report.md").write_text("# Report\nLocked working report.\n", encoding="utf-8")
+
+        seen_cold_cwds: list[Path] = []
+        seen_builder_tags: list[str] = []
+        mutate_on_polish = False
+
+        def fake_builder(tag: str, prompt: str, **_: Any) -> dict[str, Any]:
+            seen_builder_tags.append(tag)
+            if tag == "stage5_publish_imrad":
+                (app / "output" / "publication_brief.md").write_text(
+                    "# Executive Brief\n\n" + ("H1 outperforms H2 under WAPE and Q-P-B. " * 140) + "\n",
+                    encoding="utf-8",
+                )
+            elif tag == "stage5_cold_read_polish":
+                assert "opaque" in prompt.lower() or "H1" in prompt
+                (app / "output" / "publication_brief.md").write_text(
+                    "# Executive Brief\n\n" + ("The latency model outperforms the clearance-only model in plain English. " * 90) + "\n",
+                    encoding="utf-8",
+                )
+                if mutate_on_polish:
+                    (app / "output" / "answer.json").write_text('{"recommended_strategy": "TAMPERED"}\n', encoding="utf-8")
+            return {"rc": 0, "cost_usd": 0.2, "final_text": "done"}
+
+        def fake_critic(tag: str, prompt: str, *, cwd: Path | None = None, **_: Any) -> dict[str, Any]:
+            if tag == "stage5_cold_reader":
+                assert cwd is not None and cwd.is_dir()
+                assert cwd.resolve() != app.resolve() and app.resolve() not in cwd.resolve().parents
+                assert list(cwd.iterdir()) == [], f"Cold reader dir must be empty, got {list(cwd.iterdir())}"
+                seen_cold_cwds.append(cwd)
+                return {
+                    "rc": 0,
+                    "cost_usd": 0.1,
+                    "final_text": json.dumps({
+                        "verdict": "REVISE",
+                        "summary": "Opaque shorthand needs plain-English names.",
+                        "opaque_items": [{"location": "Summary", "text": "H1 / H2 / Q-P-B", "why_unclear": "Unexplained internal codes"}],
+                    }),
+                }
+            return {"rc": 0, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","critical_issues":[]}'}
+
+        orch = V3Orchestrator(
+            V3Config(app_dir=app, log_dir=logs, state_dir=state, enable_holdout_seal=False),
+            builder_runner=fake_builder,
+            critic_runner=fake_critic,
+        )
+        ctx = _RunContext(instruction="Test", t_start=0.0, is_deep=True, budget_scale=1.0, comp_st={}, cloud_addendum="")
+        _, info = orch._publish(ctx, "s2", {"ok": True, "hard_failures": [], "metrics": {}}, "", True)
+        assert len(seen_cold_cwds) == 1
+        assert seen_builder_tags == ["stage5_publish_imrad", "stage5_cold_read_polish"]
+        assert info["stage5_cold_reader"] == {"ran": True, "verdict": "REVISE", "n_opaque": 1, "polished": True}
+        assert info["stage5_pub_brief_ok"] is True
+        assert "latency model" in (app / "output" / "publication_brief.md").read_text(encoding="utf-8")
+
+        # Mutating a locked working file during cold-read polish must trigger SHA-256 rejection & rollback
+        mutate_on_polish = True
+        _, info_tamper = orch._publish(ctx, "s2", {"ok": True, "hard_failures": [], "metrics": {}}, "", True)
+        assert info_tamper["stage5_rejected_mutated"] is True
+        assert info_tamper["stage5_cold_reader"]["polished"] is False
+        assert json.loads((app / "output" / "answer.json").read_text(encoding="utf-8"))["recommended_strategy"] == "S1"
+
+
 def run_self_tests() -> None:
     tests = [
         test_full_pipeline_stage2a5_cap_and_cost_accounting,
@@ -1246,6 +1319,7 @@ def run_self_tests() -> None:
         test_v341_codex_fallback_workspace_write_claude_timeout_cost_and_thread_b_fallback,
         test_zero_domain_literals_across_all_v3,
         test_cli_preflight_check_and_dotenv_loading,
+        test_stage5_cold_reader_isolated_polish_and_lock,
     ]
     for fn in tests:
         fn()

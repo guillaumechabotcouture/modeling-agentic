@@ -25,7 +25,8 @@ from v3.prompts import (
     STAGE1_PROMPT, STAGE2A5_PIVOTAL_BACKTRACK_PROMPT, STAGE2A_AUTOPSY_PROMPT, STAGE2A_BOXLOOP_V2_PROMPT,
     STAGE2A_CONSORTIUM_CHARTER_PROMPT, STAGE2A_G1_AUTOPSY_PROMPT, STAGE2A_G1_REPAIR_PROMPT,
     STAGE2A_MECH_CRITIC_PROMPT, STAGE2A_PROMPT, STAGE2A_REPAIR_PROMPT, STAGE2B_PROMPT,
-    STAGE3_REPAIR_PROMPT, STAGE4B_SYNC_PROMPT, STAGE4_REPAIR_PROMPT, STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_PUBLISH_PROMPT,
+    STAGE3_REPAIR_PROMPT, STAGE4B_SYNC_PROMPT, STAGE4_REPAIR_PROMPT,
+    STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_COLD_READER_PROMPT, STAGE5_PUBLISH_PROMPT,
 )
 from v3.snapshots import (
     _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost,
@@ -80,6 +81,7 @@ class V3Config:
     allow_unreviewed_publish: bool = False
     enable_stage125_gate: bool = True
     enable_stage2a5_mech_gate: bool = True
+    enable_stage5_cold_reader: bool = True
     consolidate_stage2a5_repairs: bool | None = None
     export_docx: bool = False
     repro_timeout_s: int = 420
@@ -532,11 +534,12 @@ class V3Orchestrator:
 
     def _call_critic(
         self, tag: str, prompt: str, *, images: list[str] | None = None, timeout_s: int | None = None,
-        budget: float = 4.0, home_suffix: str = "",
+        budget: float = 4.0, home_suffix: str = "", cwd: Path | None = None,
     ) -> dict[str, Any]:
         lp = self.log_dir / f"{tag}.log"
         eff_tmo = self._clamp_stage_timeout(timeout_s, reserve_s=60, min_s=45)
         critic_idle = int(self.cfg.idle_timeout_s) if self.cfg.idle_timeout_s else None
+        run_cwd = cwd if cwd is not None else self.app_dir
         critic_env = {
             "MA_ACQUIRE_CACHE": "off",
             "MA_ACQUIRE_CACHE_LOCKED": "1",
@@ -549,16 +552,18 @@ class V3Orchestrator:
             ckw: dict[str, Any] = {"tag": tag, "prompt": prompt, "images": images or [], "timeout_s": eff_tmo, "budget": budget}
             if accepts_kwarg(self._critic_runner, "extra_env"):
                 ckw["extra_env"] = critic_env
+            if cwd is not None and accepts_kwarg(self._critic_runner, "cwd"):
+                ckw["cwd"] = run_cwd
             res = self._critic_runner(**ckw)
         elif self.cfg.critic == "codex":
             res = run_codex(
-                prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=self.app_dir,
+                prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=run_cwd,
                 codex_home=self.state_dir / f"codex_critic{home_suffix}", log_path=lp, resume=False, read_only=True,
                 images=images, timeout_s=eff_tmo, idle_timeout_s=critic_idle, extra_env=critic_env,
             )
         else:
             res = run_claude(
-                prompt, model=self.cfg.critic_model, cwd=self.app_dir, cfg_dir=self.state_dir / f"claude_critic{home_suffix}",
+                prompt, model=self.cfg.critic_model, cwd=run_cwd, cfg_dir=self.state_dir / f"claude_critic{home_suffix}",
                 log_path=lp, resume=False, read_only=True, max_budget_usd=self._resolve_cli_budget(budget),
                 timeout_s=eff_tmo, idle_timeout_s=critic_idle, extra_env=critic_env,
             )
@@ -1911,6 +1916,7 @@ class V3Orchestrator:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Stage 5: Strictly read-only IMRaD publication brief + SHA-256 lock + honesty verification."""
         pub_ok, pub_bytes, mutated, honesty_issues, rejected, docx_info, bundle_info = False, 0, [], [], False, None, None
+        cold_reader_info: dict[str, Any] = {"ran": False, "verdict": "SKIPPED", "n_opaque": 0, "polished": False}
         can_pub = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
         handoff.write_handoff(self.app_dir, verification=vrep, publication="pending")
         rem_s5 = self._remaining_run_s()
@@ -1944,22 +1950,61 @@ class V3Orchestrator:
                 pub_p.unlink(missing_ok=True)
                 rejected, vrep = True, self._run_verify(stage="full")
             elif pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
-                honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
-                if honesty_issues and ((rem_h := self._remaining_run_s()) is None or rem_h > 120):
-                    self._call_builder(
-                        "stage5_publish_honesty_fix",
-                        "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following holdout-audit contradiction(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
-                        resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s2_session, effort="medium",
-                    )
-                    post_fix_hashes = self._hash_locked_files()
-                    fix_mut = sorted(k for k in set(pre_hashes) | set(post_fix_hashes) if pre_hashes.get(k) != post_fix_hashes.get(k))
-                    if fix_mut:
-                        mutated, rejected, honesty_issues = fix_mut, True, []
-                        self._restore_snapshot()
-                        pub_p.unlink(missing_ok=True)
-                        vrep = self._run_verify(stage="full")
-                    else:
-                        honesty_issues = ["output/publication_brief.md became a symlink after honesty fix"] if (pub_p.is_symlink() or pub_p.parent.is_symlink()) else verifier.check_publication_brief_honesty(self.app_dir)
+                # Zero-context Cold-Reader boundary: fresh critic sees ONLY publication_brief.md inside an empty dir.
+                if (
+                    self.cfg.enable_stage5_cold_reader
+                    and pub_p.stat().st_size > 1500
+                    and ((rem_cr := self._remaining_run_s()) is None or rem_cr > 240)
+                ):
+                    brief_txt = pub_p.read_text(encoding="utf-8", errors="replace")
+                    with tempfile.TemporaryDirectory(prefix="v3_cold_reader_") as cold_td:
+                        cr_res = self._call_critic(
+                            "stage5_cold_reader",
+                            STAGE5_COLD_READER_PROMPT.format(brief_markdown=brief_txt),
+                            budget=1.5, home_suffix="_cold_reader", cwd=Path(cold_td),
+                        )
+                    cr_obj = extract_json_object(cr_res.get("final_text") or "") or {}
+                    cr_verdict = str(cr_obj.get("verdict") or "CLEAR").strip().upper()
+                    opaque_items = [it for it in (cr_obj.get("opaque_items") or []) if it][:6]
+                    cold_reader_info = {
+                        "ran": True, "verdict": cr_verdict, "n_opaque": len(opaque_items), "polished": False,
+                    }
+                    if cr_verdict == "REVISE" and opaque_items and ((rem_p := self._remaining_run_s()) is None or rem_p > 180):
+                        self._call_builder(
+                            "stage5_cold_read_polish",
+                            "A fresh senior policy reader with ZERO access to your code, data, or appendix read `output/publication_brief.md` cold and flagged these unclear spots:\n"
+                            f"```json\n{json.dumps(opaque_items, indent=2)}\n```\n"
+                            "Edit ONLY `output/publication_brief.md` to make each flagged item self-explanatory in plain English. "
+                            "Keep EVERY number, confidence interval, table value, and caveat identical — do NOT touch any locked file in `model/`, `data_collected/`, or `output/`.",
+                            resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0),
+                            session_id=s2_session, effort="low",
+                        )
+                        post_cr_hashes = self._hash_locked_files()
+                        cr_mut = sorted(k for k in set(pre_hashes) | set(post_cr_hashes) if pre_hashes.get(k) != post_cr_hashes.get(k))
+                        if cr_mut:
+                            mutated, rejected = cr_mut, True
+                            self._restore_snapshot()
+                            pub_p.unlink(missing_ok=True)
+                            vrep = self._run_verify(stage="full")
+                        else:
+                            cold_reader_info["polished"] = True
+                if not rejected and pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
+                    honesty_issues = verifier.check_publication_brief_honesty(self.app_dir)
+                    if honesty_issues and ((rem_h := self._remaining_run_s()) is None or rem_h > 120):
+                        self._call_builder(
+                            "stage5_publish_honesty_fix",
+                            "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following holdout-audit contradiction(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
+                            resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s2_session, effort="medium",
+                        )
+                        post_fix_hashes = self._hash_locked_files()
+                        fix_mut = sorted(k for k in set(pre_hashes) | set(post_fix_hashes) if pre_hashes.get(k) != post_fix_hashes.get(k))
+                        if fix_mut:
+                            mutated, rejected, honesty_issues = fix_mut, True, []
+                            self._restore_snapshot()
+                            pub_p.unlink(missing_ok=True)
+                            vrep = self._run_verify(stage="full")
+                        else:
+                            honesty_issues = ["output/publication_brief.md became a symlink after honesty fix"] if (pub_p.is_symlink() or pub_p.parent.is_symlink()) else verifier.check_publication_brief_honesty(self.app_dir)
                 if not rejected and pub_p.is_file() and not pub_p.is_symlink() and not pub_p.parent.is_symlink():
                     try:
                         bundle_info = publish.prepare_clean_publication_bundle(self.app_dir, review_notice=review_notice)
@@ -1983,6 +2028,7 @@ class V3Orchestrator:
             "stage5_pub_honesty_issues": honesty_issues, "stage5_rejected_mutated": rejected,
             "stage5_governance_appendix_path": (bundle_info or {}).get("governance_appendix_path"),
             "stage5_brief_lint": (bundle_info or {}).get("lint"),
+            "stage5_cold_reader": cold_reader_info,
             "stage5_docx": docx_info, "docx_export_status": export_status,
             "benchmark_grade": "external", "modeling_handoff": handoff.HANDOFF,
         }

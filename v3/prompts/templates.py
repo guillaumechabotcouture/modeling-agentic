@@ -39,7 +39,7 @@ STAGE125_DATA_CRITIC_PROMPT = """You are an independent, cross-family **Pre-Seal
 Inspect ONLY `decision_contract.yaml`, `data_collected/manifest.json`, `data_collected/data_forensics.md`, and CSV headers/row counts (NEVER holdout outcomes). Flag ONLY concrete, high-impact Stage-1 gaps fixable while web fetch is open (max 3 `HIGH`):
 1. Fetchable primary data (local unit costs, severity/hospitalization/CFR registries, sub-annual/subnational streams, subgroup anchors) left as placeholders.
 2. Missing `claim_evidence` (`claim_type`, manifest-verified `data_files`, `bib_refs`), missing `pivotal_targets`, or unreconciled denominator/estimand mismatches.
-3. Dry-run `holdout_seal` defects (`unsealed`, `partially_sealed`, `residual_leak_warnings`, non-CSV targets not extracted, or outcome files mislisted in `exempt_files`).
+3. Dry-run `holdout_seal` defects (`unsealed`, `partially_sealed`, `residual_leak_warnings`, non-CSV targets not extracted, or outcome files mislisted in `exempt_files`), or weak holdout splits that trivial interpolation or carry-forward could pass without testing the policy mechanism (e.g., interleaved/alternating bins — require a contiguous temporal tail, leave-one-study/site-out, or post-intervention holdout instead).
 4. Raw search dumps in `data_collected/`, omitted finer granularity, or missing comparators/deliverables.
 
 Respond ONLY with valid JSON:
@@ -305,30 +305,23 @@ STAGE5_PUBLISH_PROMPT = """Your analysis, code, figures, and `output/report.md` 
 ## Clean Journal Brief & Governance Separation (ZERO Raw Telemetry Above `# Title`!)
 - **Line 1 of `output/publication_brief.md` MUST be `# <Clean Plain-English Title>`.**
 - Strip ALL raw status banners (`STATUS: PASS`), JSON ledgers, sandbox logs, holdout-seal dumps, and specialist finding checklists out of `publication_brief.md` and route them cleanly into `output/governance_appendix.md` via `v3.brief_format` (`separate_governance_preamble`, `format_confidence_box`, `build_governance_appendix`, `lint_brief_and_report`).
-- Plain English ONLY: zero `snake_case` slugs, zero unformatted >=8-digit raw integers, proper commas/units/rounding everywhere.
-
-## Plain-Language, Acronym Discipline & Self-Contained Pivotal Caveats
-- **First-Use Acronym Rule:** Expand EVERY policy, health-economics, epidemiological, and arm-code acronym on first use (`full name (ACRONYM)`).
-- **Ban Opaque Internal Harness Jargon:** Never print bare `H1`/`H2`/`H3`, raw `snake_case` triage/verifier enums (`pivotal_blocker`, `study_fork_sensitive`, `evidence_limited`, `holdout_looks`, `looks = 1`, `EVPI_structure`, `blocked_calibration`, `admit_scoped`), or unexpanded technical/scoring acronyms (`WAPE`, `ESS`, `R-hat`, `AMIS`, `SMC`, `PSA`, `CEAC`, `NMB`, `ICER`, `EVPI`) in the Executive Summary or tables. Translate into plain English (*"held back pending model repair"*, *"sensitive to durability assumptions"*, *"weighted forecast error"*, *"evaluated once on the sealed holdout"*) and keep raw technical telemetry and `H1`/`H2` code mappings strictly inside `output/governance_appendix.md`.
-- **Self-Contained Pivotal Caveats:** Never drop unexplained site/study/ratio shorthand (e.g., *"Site X intervention-arm failure (0.09 vs 0.42)"*) in the Executive Summary or *Evidence in Context*. Whenever a pivotal validation failure or limiting caveat is cited up front, explain in one plain-English sentence: **(a) what real-world test was checked**, **(b) what the model predicted vs. what was observed (with units and meaning)**, and **(c) which conclusions are held back vs. unaffected**.
-- **Clean Evidence Separation:** Keep **model validation gaps/failures** strictly separate from *New primary-data findings* — report validation findings under a distinct *Validation limits* / *Calibration audit* bullet, never mixed into primary-data discoveries.
+- Write for a senior policy leader reading this brief cold (zero knowledge of your code, internal model IDs, or intermediate files): plain English only (no raw `snake_case` slugs or unformatted >=8-digit integers), self-explanatory model names, expanded acronyms, self-contained pivotal validation caveats separated cleanly from new primary-data findings, and proper commas/units/rounding everywhere.
 
 ## Structure (`output/publication_brief.md`, ~20–35 KB)
-1. **Title, Decision Summary by Confidence Tier, Evidence in Context & Key Terms (Right Below `# Title`):**
-   - Compact **Decision Summary by Confidence Tier** separating `High Confidence`, `Directional / Conditional`, `Evidence-Limited`, and `Exploratory / Withheld` **with an explicit `Origin & How Achieved` column** tagging every finding as **`Existing knowledge`**, **`New primary-data finding`**, **`Price / dose accounting`**, or **`Calibrated model inference`** plus a 1-phrase plain-English derivation path. Keep epistemic tiers strictly **claim-specific** (NEVER blanket-downgrade independent empirical forensics or pure price/dose accounting claims to `Exploratory / Withheld` when a separate dynamical forecast fails, and **NEVER force `"Recommended strategy: none"` when `Directional / Conditional` or `High Confidence` claims exist** — state the directional/conditional recommendation clearly with its binding conditions!).
-   - **Evidence in Context** box (~130–180 words): *What was already known*, *What this study adds* (**explicitly separating new primary-data/forensic discoveries, price/budget accounting results, and dynamical model inferences — never just reciting the model architecture, and keeping validation failures in a separate *Validation limits* / *Calibration audit* bullet**), and *Implications for policy and practice*.
-   - **How to Read This Brief & Key Terms** box immediately after *Evidence in Context*: 1–2 plain-English sentences explaining why competing model structures were tested (where applicable) plus a tight 5–8 row **Key Terms & Abbreviations** table defining the key domain, economic, and comparator abbreviations used in the brief.
+1. **Title, Decision Summary by Confidence Tier & Evidence in Context (Right Below `# Title`):**
+   - Compact **Decision Summary by Confidence Tier** separating `High Confidence`, `Directional / Conditional`, `Evidence-Limited`, and `Exploratory / Withheld` **with an explicit `Origin & How Achieved` column** tagging every finding as **`Existing knowledge`**, **`New primary-data finding`**, **`Price / dose accounting`**, or **`Calibrated model inference`** plus a 1-phrase derivation path. Keep epistemic tiers strictly **claim-specific** (NEVER blanket-downgrade independent empirical forensics or pure price/dose accounting claims to `Exploratory / Withheld` when a separate dynamical forecast fails, and **NEVER force `"Recommended strategy: none"` when `Directional / Conditional` or `High Confidence` claims exist** — state the directional/conditional recommendation clearly with its binding conditions!).
+   - **Evidence in Context** box (~130–180 words): *What was already known*, *What this study adds* (**explicitly separating new primary-data/forensic discoveries, price/budget accounting results, and dynamical model inferences — never just reciting the model architecture**), and *Implications for policy and practice*.
 2. **1. Model & Policy Schematic (`Figure 1` First) + Empirical Reality:**
    - Embed the mandatory **Fig. 1 schematic** (`v3.lib.plots.draw_compartment_schematic` PNG) showing compartments and grouped policy levers before quantitative curves, followed by the historical surveillance record and compact **Data & Forensics Summary Table**.
 3. **2. Biological Grounding, Calibration Credibility & Claim Provenance:**
    - Include a crisp **"How the Insights Were Derived"** paragraph tracing which primary data streams constrained which parameters, what remained prior-dominated, and which conclusions came from direct data/arithmetic versus dynamical simulation.
    - Compact **Parameter Provenance Table** (*Anchored* / *Fitted* / *Assumed*), external benchmark replay (`fig2_model_credibility.png`), in-sample free-run + rolling-origin + holdout evaluation (`fig1_data_and_fit.png`), and **Claim Provenance & Confidence Table** (`output/claim_provenance.json`).
 4. **3. Epidemiological Impact & Dual Decision-Rule Economics:**
-   - Health impact before dollars, then a crisp **Executive Decision Table** (<= 7 columns) presenting **BOTH** the incremental cost-effectiveness ratio / net monetary benefit (ICER/NMB) efficiency frontier AND the **Do-No-Harm non-inferiority frontier**, 95% budget-cap affordability ceilings, risk-gradient switch curves, 2D strategy phase maps, and **"What Flips the Decision?"**.
+   - Health impact before dollars, then a crisp **Executive Decision Table** (<= 7 columns) presenting **BOTH** the ICER/NMB efficiency frontier AND the **Do-No-Harm non-inferiority frontier**, 95% budget-cap affordability ceilings, risk-gradient switch curves, 2D strategy phase maps, and **"What Flips the Decision?"**.
 5. **4. Implementation Roadmap, Monitoring Triggers & References:**
    - Phased delivery/equity milestones, a 3–5 row **12–24 Month Monitoring & Decision-Pivot Table**, numbered verified bibliography, and concise Technical Appendix pointing to `output/governance_appendix.md`.
 
-Every number MUST trace to locked artifacts; report the exact holdout evaluation count and seal status from `output/holdout_seal_audit.json` honestly in plain English (with exact `holdout_looks` and `seal_status` fields logged in `output/governance_appendix.md`).
+Every number MUST trace to locked artifacts; report exact `holdout_looks` and `seal_status` from `output/holdout_seal_audit.json` honestly.
 """
 
 DEEP_STAGE1_ADDENDUM = """
@@ -354,10 +347,25 @@ DEEP_STAGE2B_ADDENDUM = """
 """
 
 DEEP_STAGE5_ADDENDUM = """
-## Deep Mode Publication Note — Plain-English Competing-Model Framing
-- **NEVER use bare `H1` / `H2` / `H3` labels in `publication_brief.md` prose or tables.** Name each competing model structure by a short, descriptive **plain-English mechanism label** everywhere in the brief (e.g., *"Structure A (slow-waning model)"* or the domain-specific biological mechanism name); keep the `H1`/`H2` mapping strictly inside `output/governance_appendix.md` and JSON/code.
-- Explain briefly in plain English *why* two competing model structures were tested (because historical surveillance data alone cannot uniquely distinguish between rival biological mechanisms) and what *"value of knowing which model structure is right"* (structural Expected Value of Perfect Information, EVPI — expanded on first use) means in dollars (the maximum worth paying for a study that identifies which biological structure holds before committing resources).
-- Include a concise **Structural Uncertainty & Competing-Model Comparison** table comparing each plain-English named model structure and the Stacked Ensemble on pre-holdout weight, holdout fit, optimal strategy, share of decision variance from model structure, value of knowing which model structure is right (structural EVPI), and minimax-regret choice.
+## Deep Mode Publication Note
+Name competing model structures by short plain-English mechanism labels in `publication_brief.md` (keep `H1`/`H2` mappings in `output/governance_appendix.md`), briefly explain why competing structures were tested, and include a concise **Structural Uncertainty & Competing-Model Comparison** table (pre-holdout weight, holdout fit, optimal strategy, structural variance share, structural value of information, and minimax-regret choice).
+"""
+
+STAGE5_COLD_READER_PROMPT = """You are a senior health-policy leader reading this executive brief cold, with zero access to the underlying code, data, or technical appendix.
+
+Read ONLY the brief below and identify genuinely opaque spots that would lose a first-time executive reader (max 6 items): unexplained shorthand, acronyms, arm codes, cryptic model labels, unexplained site/study/number caveats, or jumps in logic. Do NOT ask for new analyses, new models, or different numbers.
+
+Respond ONLY with valid JSON:
+```json
+{{
+  "verdict": "CLEAR" | "REVISE",
+  "summary": "<1-sentence cold-read impression>",
+  "opaque_items": [{{"location": "<section/table>", "text": "<quoted phrase>", "why_unclear": "<what a cold reader cannot infer>"}}]
+}}
+```
+
+---
+{brief_markdown}
 """
 
 CLOUD_BURST_ADDENDUM = """
@@ -462,7 +470,7 @@ Policy counterfactuals were withheld (`policy_gate_reason={gate_reason}`; author
 
 ## Required Deliverables (ONLY in `output/`)
 1. `output/report.md` (starting with `# STATUS: BLOCKED — CALIBRATION GATE NOT PASSED (DO NOT USE FOR POLICY DECISION)`): verified empirical/forensic findings (including unblocked `empirical_forensic` claims), attempted model & pre-holdout calibration summary (`pivotal_target_checks.json`), exact blocking defects, and concrete path to decision-readiness.
-2. `output/publication_brief.md` (starting with the prominent `# BLOCKED — DO NOT USE FOR POLICY DECISION` banner): plain-English verified primary data summary (expanding acronyms on first use, avoiding bare `H1`/`H2` or raw `snake_case` harness codes in executive prose, keeping validation failures separate from primary-data findings), a self-contained explanation of each blocking calibration failure (what real-world test was checked, predicted vs. observed with units, and what is held back vs. unaffected), and **top 3 concrete next steps**.
+2. `output/publication_brief.md` (starting with the prominent `# BLOCKED — DO NOT USE FOR POLICY DECISION` banner): concise verified primary data summary, why counterfactual policy guidance is withheld, and **top 3 concrete next steps**.
 3. `output/model_spec.yaml` *(MANDATORY if absent; leave untouched if already on disk)*, `output/bibliography.json` (`{{"papers": [...], "parameters": [...]}}`), `output/answer.json` (`"decision_readiness": "blocked_calibration"`, `"policy_gate_reason": "{gate_reason}"`, `"policy_recommendation": null`, `"seal_status": "{seal_status}"`, `"holdout_looks": {holdout_looks}`, `"passing_pivotal_targets"`, `"blocking_issues"`), and `output/claim_provenance.json` (whenever `primary_claims` exist).
 
 ## Unresolved Verification Failures
