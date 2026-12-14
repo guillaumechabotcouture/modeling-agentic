@@ -1,7 +1,26 @@
 # Changelog
 
-Every phase ships Greek-letter-tagged sub-commits (α, β, γ, …), usually
-squash-merged as one PR. The letter is reused as a reference in code
+## v4.1.0 (2026-12-14) — Provenance Attribution, Brief Assessment, & Repo Cleanup
+- **Knowledge-Origin & Claim-Tier Attribution (`v3/brief_format.py`, `v3/brief_assessment.py`, `v3/prompts/templates.py`):** Explicitly distinguishes `Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, and `Calibrated model inference` in `output/publication_brief.md` and splits technical audit trails into a dedicated `output/governance_appendix.md`. Adds an orthogonal 3-axis supplementary brief rubric (`scripts/assess_briefs.py`: Executive Decision Clarity, Scientific Depth & Mechanistic Insight, Provenance & Epistemic Rigor).
+- **Pre-Policy Calibration Guards #1–#2 (`v3/_verifier/calibration.py`, `v3/orchestrator.py`):** Hard fail-closed enforcement on unresolved pre-holdout structural calibration failures (`blocked_calibration` with `holdout_looks = 0`, zero holdout leakage) and clean-room `reproduce.py` + `claim_provenance.json` parity.
+- **Persistent Stage-1 Acquisition Cache & Public-Health Connectors (`v3/lib/acquire.py`, `v3/lib/acquire_cache.py`, `v3/lib/acquire_connectors.py`, `v3/cli.py`):** Local L1/L2 HTTP acquisition cache (`--acquire-cache-dir`, `--acquire-cache-mode`), resilient OA PDF waterfall + OCR fallback, and vetted primary public-health connectors (WHO GHO, World Bank, DHS, Europe PMC JATS tables, ReliefWeb, GBD/UNPD).
+- **2026 Post-Cutoff Benchmark Milestone (`docs/BENCHMARKS.md`, `docs/benchmarks/results.json`):** Completed all `9 / 9` prospective Post-Cutoff 2026 blind human-study replications (`8/8` completed runs `100%` undefeated vs Bare on neutral `openai:gpt-6.2-sol` [`5W–0L–3T`]; `4/4` `v4-main-wave2` runs `0` failure modes and `18W–0L–2T` axes vs Bare; Global Typhoid all-time record `0.915 EXCELLENT`; `v4` brief scores `0.83–0.99` vs `0.15–0.18` Bare).
+- **Repository & Documentation Cleanup:** Unified version tags to `4.1.0`, updated `README.md`, `CLAUDE.md`, `docs/v4_architecture.md`, and `.github/workflows/ci.yml` (full `pytest -q tests/`), archived legacy `v1`/`v2`/`v3` docs under `docs/archive/`, and removed stale `v2` root clutter (`changes/`, `experiments/`, `prototype_runs/`, `spike/`, legacy Nigeria CSVs — all preserved on branch `v2`).
+
+## v4.0.0 (2026-12-13) — `v4-clean` Architecture Simplification & Modular Verifier
+- **Modular Verifier (`v3/_verifier/{common,contract,calibration,repro,policy}.py`):** Split the monolithic verifier into focused modules with stronger clean-room offline `reproduce.py` execution, typed `primary_claims`, and `pivotal_targets` validation.
+- **Publication & Scientific Upgrades:** Added deterministic Fig. 1 model schematics (`v3/schematic.py`), executive brief formatting (`v3/brief_format.py`), paired PSA / budget-feasibility frontier (`v3/lib/cea.py`), and streamlined `v3/lib/calib.py` & `v3/orchestrator.py`.
+- **Cloud Benchmark Runner (`cloud/dmb_coiled_sweep.py`, `cloud/dmb_vm_entrypoint.py`):** Clean Coiled Azure VM sweep runner with automated `PATH` setup, artifact upload, and teardown verification.
+
+## v3.0.0 – v3.7.1 (2026-12) — Interactive-Scientist Exoskeleton
+- Replaced `v2`'s ~135k-LOC YAML-DSL waterfall with a lean native-Python interactive-scientist exoskeleton (`v3/`): Stage 1 acquisition & forensics, Stage 1.25 cross-model Data-Sufficiency Gate, physical host-side holdout sealing (`v3/holdout_seal.py`), Stage 1.5 Pre-Code Physics Memo & Consortium Box's Loop (`--mode deep`, `v3/consortium.py`), Stage 2a.5 pre-policy visual/mechanistic gate, Stage 3 clean-room deterministic verifier, Stage 4a/4b 3-way parallel cross-family critics (Claude + Codex), Stage 5 SHA-256 read-only IMRaD `.docx` export (`v3/publish.py`), crash-safe `--state-dir` / `--resume-from` checkpoints, and the interactive Claude Desktop Cowork plugin (`cowork-plugin/`).
+
+---
+
+## Historical v2 Phase Commit Ledger (Archived on branch `v2`)
+
+Every phase in `v2` shipped Greek-letter-tagged sub-commits (α, β, γ, …), usually
+squash-merged as one PR. The letter is reused as a reference in `v2` code
 comments and skills (e.g., "Phase 9 Commit τ"). New rigor gates and
 skill changes are listed below; pure bug fixes usually are not.
 

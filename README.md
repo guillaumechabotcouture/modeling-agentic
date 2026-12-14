@@ -1,14 +1,14 @@
-# modeling-agentic (`v3.5.3`)
+# modeling-agentic (`v4.1.0`)
 
-Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`), `modeling-agentic` autonomously acquires primary empirical data, seals a physical out-of-sample holdout, builds and calibrates mechanistic transmission models, runs cross-family adversarial code/math/visual audits, verifies clean-room offline reproduction and claim-level provenance, and publishes an executive IMRaD brief (`publication_brief.md` / `.docx`).
+Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`), `modeling-agentic` autonomously acquires primary empirical data (with persistent L1/L2 HTTP caching, OA PDF waterfall, and vetted public-health connectors), seals a physical out-of-sample holdout, builds and calibrates mechanistic transmission models, runs cross-family adversarial code/math/visual audits, verifies clean-room offline reproduction and claim-level provenance, and publishes a *Lancet*-grade executive policy brief (`publication_brief.md` / `.docx`) plus a separate `governance_appendix.md` with explicit knowledge-origin attribution (`Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, `Calibrated model inference`).
 
 Two ways to run it:
-1. **Fully Autonomous Multi-Model CLI (Recommended First):** Unattended Claude + Codex multi-stage pipeline with physical holdout sealing, Consortium Box's Loop (`--mode deep`), 3-way parallel specialist critics, clean-room verifier, and crash-safe checkpoints.
+1. **Fully Autonomous Multi-Model CLI (Recommended First):** Unattended Claude + Codex multi-stage pipeline with persistent Stage-1 data caching & public-health connectors, physical holdout sealing, Consortium Box's Loop (`--mode deep`), 3-way parallel specialist critics, clean-room verifier, 3-axis supplementary brief assessment (`scripts/assess_briefs.py`), and crash-safe checkpoints.
 2. **Interactive Claude Desktop Cowork / Claude Code Plugin:** Stage-gated human-in-the-loop desktop workflow with interactive HTML5 decision-flip sliders ([`cowork-plugin/README.md`](cowork-plugin/README.md)).
 
-> **Living Benchmark Figures of Merit (`15` Tier-3 Tasks):** See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/benchmarks/results.json`](docs/benchmarks/results.json) for full per-task deterministic, 2-provider judge, and blinded H2H results. On the latest **`v3.5.3`** cohort (`4/4` complete so far: Global Cholera 2026, Pak–Afg Polio OOS, Brazil Dengue, Colombia 9vHPV 2026), `v3.5.3` is **`4W–0L` vs Bare** (`18–0–2`, zero axis losses out of 20 on neutral OpenAI!) and **`2W–0L–1T` vs prior `v3`** (`18–0` unanimous sweep of `data_forensics`, `model_structure`, and `uncertainty_uq`).
+> **Living Benchmark Figures of Merit (`18` Tier-3 Tasks — `9 / 9` Prospective Post-Cutoff 2026 Blind Human-Study Replications COMPLETE!):** See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/benchmarks/results.json`](docs/benchmarks/results.json) for full per-task deterministic, 2-provider judge, blinded H2H, and supplementary 3-axis brief scores. Across the merged **`v4`** validation waves (`9/9` Post-Cutoff 2026 studies: `0` contamination, `0` critic mutations, `8/9` completed Stage 5 + `1` honest `blocked_calibration` refusal on Tanzania Malaria with `holdout_looks = 0`), **`v4` is `8 / 8` (`100%`) UNDEFEATED vs Bare on strictly neutral `openai:gpt-6.2-sol` across all completed 2026 studies (`5W–0L–3T`)** — including **`4 / 4` (`100%`, `18W–0L–2T` axes, zero axis losses, `0` failure modes)** on `v4-main-wave2`, with Global Typhoid setting an all-time record (`0.915 EXCELLENT`, unanimous `data_forensics = EXCELLENT`, `5–0` shutout vs Bare) and `v4` briefs scoring **`0.83 – 0.99` (`EXCELLENT`)** vs `0.15 – 0.18` Bare.
 
-> **Note:** Historical `v2` YAML-DSL waterfall machinery is preserved on the `v2` branch (`v2-final` tag) for benchmark reproducibility.
+> **Note:** Historical `v2` YAML-DSL waterfall machinery is preserved on the `v2` branch for benchmark reproducibility.
 
 ---
 
@@ -124,6 +124,7 @@ caffeinate -i python main.py \
 | `--run-deadline SECONDS` | Optional total wall-clock cap (e.g., `14400` for 4h; cleanly clamps stage timeouts) |
 | `--export-docx` | Render styled Word report `output/publication_brief.docx` |
 | `--compute local\|auto\|coiled` | `local` forces `$0` cloud spend (default `auto` runs locally unless a Coiled cluster is configured) |
+| `--acquire-cache-dir PATH` | Persistent local/L1 HTTP data-acquisition cache directory (pairs with `--acquire-cache-mode readwrite\|readonly`) |
 
 > **Optional Paid Live Micro-Smoke (~$10–$15, ~20–30 min, zero Docker):** To test your live Claude + Codex credentials end-to-end on a tiny synthetic 2-stratum problem before running a real study:
 > ```bash
@@ -133,7 +134,7 @@ caffeinate -i python main.py \
 ---
 
 ### 6. What Happens Under the Hood (Pipeline Architecture)
-See [docs/v3_architecture.md](docs/v3_architecture.md) for the full design diagram. At a high level:
+See [`docs/v4_architecture.md`](docs/v4_architecture.md) for the full design diagram, package map, and checkpoint/resume guide. At a high level:
 1. **Stage 1 & Stage 1.25 (Acquire → Forensics → Contract → Data-Sufficiency Gate):** Decomposes claims into a required-data shopping list, fetches primary empirical streams (`v3.lib.acquire`), runs Python forensics, locks typed `primary_claims` (`empirical_forensic`, `calibration_fit`, `directional_policy`, `quantitative_policy`) + `pivotal_targets` + `holdout_seal` in `decision_contract.yaml`, and runs a cross-family data-sufficiency audit (+1 targeted top-up pass) **before** physically sealing holdout rows.
 2. **Stage 1.5 & Stage 2a (Physics Memo → Consortium Box's Loop → Bayesian Calibration):** Locks dynamical signatures before coding, prototypes two orthogonal mechanistic architectures in isolated workspaces (Claude + Codex in `--mode deep`), runs a multimodal Mechanism Autopsy, and fits `H1`/`H2` on training + rolling-origin splits strictly behind the sealed holdout.
 3. **Stage 2a.5 (Pre-Policy Mechanistic & Epistemic Gate):** Verifies `pivotal_targets`, visual calibration, and mechanism integrity *before* unlocking holdout. Classifies findings as `pivotal_direction`, `pivotal_magnitude`, or `non_pivotal`, runs one focused structural backtrack if needed, and blocks unsupported policy recommendations rather than letting a broken fit leak into policy conclusions.
@@ -172,6 +173,7 @@ Prefer an interactive desktop workflow where you steer assumptions at every chec
 - **`v3/lib/`**: Pure-Python scientific primitives (`acquire`, `calib`, `cea`, `ensemble`, `plots`, `compute`).
 - **`v3/verifier.py` & `v3/_verifier/`**: Modular deterministic exit verifier (`common`, `contract`, `calibration`, `repro`, `policy`).
 - **`v3/orchestrator.py`, `v3/consortium.py`, `v3/snapshots.py`, `v3/claim_review.py`, `v3/holdout_seal.py`**: Multi-stage autonomous controller, Consortium Box's Loop, SHA-256 snapshots, provenance/triage, and physical holdout seal.
+- **`v3/brief_format.py`, `v3/brief_assessment.py`, `v3/schematic.py`, `scripts/assess_briefs.py`**: *Lancet*-grade policy brief & Governance Appendix formatter with knowledge-origin attribution, Fig. 1 schematic generator, and orthogonal 3-axis supplementary brief scorer.
 - **`v3/adapters/`**: `claude_cli.py`, `codex_cli.py`, `_proc.py` (stall watchdog + process-tree CPU monitor).
 - **`v3/publish.py`** & **`v3/harbor_agent.py`**: IMRaD `.docx` publisher and Harbor benchmark adapter.
 - **`cowork-plugin/`** & **`scripts/build_cowork_plugin.py`**: Interactive Claude Cowork plugin and packager.

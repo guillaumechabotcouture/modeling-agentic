@@ -1,4 +1,4 @@
-"""modeling-agentic v3: Interactive Scientist + Pure-Python Exoskeleton + Cross-Family Audit."""
+"""modeling-agentic v4: Interactive Scientist + Pure-Python Exoskeleton + Cross-Family Audit."""
 from __future__ import annotations
 
-__version__ = "3.5.3"
+__version__ = "4.1.0"

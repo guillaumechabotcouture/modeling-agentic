@@ -1,11 +1,11 @@
-# Fast v3 + cloud burst self-tests on every pull request and push.
+# Fast v4 + cloud burst tests on every pull request and push.
 # No secrets: nothing here calls an LLM API or launches cloud VMs.
 name: ci
 
 on:
   pull_request:
   push:
-    branches: [main, v3]
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  v3-and-cloud-tests:
+  v4-and-cloud-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,42 +30,36 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-v3-${{ runner.os }}-3.12-${{ hashFiles('requirements.txt') }}
+          key: venv-v4-${{ runner.os }}-3.12-${{ hashFiles('requirements.txt') }}
 
       - name: Install dependencies
         run: |
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
             python -m venv .venv
             .venv/bin/pip install --upgrade pip
-            .venv/bin/pip install -r requirements.txt
+            .venv/bin/pip install -r requirements.txt pytest
+          elif [ ! -x .venv/bin/pytest ]; then
+            .venv/bin/pip install pytest
           fi
 
-      - name: Run v3 core, verifier, orchestrator, Harbor, and Deep Ensemble self-tests
+      - name: Run full pytest suite (v3/v4 core, verifier, acquisition, brief assessment, Cowork, cloud)
+        env:
+          MPLCONFIGDIR: /tmp/mpl-ci
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "2"
+        run: |
+          .venv/bin/pytest -q tests/
+
+      - name: Run CLI and retained cloud burst standalone self-tests
         env:
           MPLCONFIGDIR: /tmp/mpl-ci
           OPENBLAS_NUM_THREADS: "2"
           OMP_NUM_THREADS: "2"
         run: |
           .venv/bin/python main.py --self-test
-          .venv/bin/python tests/test_v3_lib.py --self-test
-          .venv/bin/python tests/test_v3_verifier.py --self-test
-          .venv/bin/python tests/test_v3_orchestrator.py --self-test
-          .venv/bin/python tests/test_v3_harbor_and_compute.py --self-test
-          .venv/bin/python tests/test_v3_ensemble.py --self-test
-          .venv/bin/python tests/test_v3_review_hardening.py --self-test
-          .venv/bin/python tests/test_v36_exoskeleton_upgrades.py --self-test
-          .venv/bin/python tests/test_cowork_plugin.py --self-test
-
-      - name: Run retained cloud burst infrastructure self-tests
-        env:
-          OPENBLAS_NUM_THREADS: "2"
-          OMP_NUM_THREADS: "2"
-        run: |
           .venv/bin/python cloud/budget.py --self-test
           .venv/bin/python cloud/coiled_ops.py --self-test
           .venv/bin/python cloud/no_cloud.py --self-test
           .venv/bin/python cloud/supervisor.py --self-test
           .venv/bin/python scripts/results_store.py --self-test
           .venv/bin/python scripts/lib/pipeline_id.py --self-test
-          .venv/bin/python tests/test_vm_job.py --self-test
-          .venv/bin/python tests/test_compute_dask.py --self-test
