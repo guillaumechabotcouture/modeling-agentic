@@ -421,6 +421,38 @@ class V3Orchestrator:
         )
 
     @staticmethod
+    def _format_local_inputs_inventory(ingested: list[dict[str, Any]], *, max_listed: int = 40) -> str:
+        """Render a concise Stage-1 prompt inventory of user-supplied local papers & datasets."""
+        if not ingested:
+            return ""
+        total_bytes = sum(int(item.get("bytes") or 0) for item in ingested)
+
+        def _fmt_sz(n: int) -> str:
+            if n >= 1_048_576:
+                return f"{n / 1_048_576:.1f} MB"
+            if n >= 1024:
+                return f"{n / 1024:.1f} KB"
+            return f"{n} B"
+
+        lines = [
+            "\n\n## User-Supplied Local Papers & Datasets (Pre-Ingested)",
+            f"{len(ingested)} file(s) ({_fmt_sz(total_bytes)} total) were pre-ingested into `data_collected/` and registered in `data_collected/manifest.json`:",
+        ]
+        for item in ingested[:max_listed]:
+            fn = str(item.get("filename") or "").strip()
+            sz = _fmt_sz(int(item.get("bytes") or 0))
+            if fn:
+                lines.append(f"- `data_collected/{fn}` ({sz})")
+        if len(ingested) > max_listed:
+            lines.append(f"- ... (+{len(ingested) - max_listed} more file(s); inspect `data_collected/manifest.json`)")
+        lines.append(
+            "Treat these user-supplied papers and datasets as primary evidence: inspect tabular datasets directly in Python, "
+            "extract text and structured tables from PDF papers via `extract_pdf_text_and_tables(...)`, reconcile them in "
+            "`data_collected/data_forensics.md`, and cite them in `decision_contract.yaml` and `output/bibliography.json`."
+        )
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
     def _validate_local_data_dir(raw_local: str | Path, *, app_dir: Path) -> Path:
         raw = Path(raw_local).expanduser()
         if raw.is_symlink():
@@ -1064,11 +1096,12 @@ class V3Orchestrator:
                 )
                 if has_explicit_exclusions:
                     from v3.lib.acquire import EvidenceStore
-                    EvidenceStore(
+                    ingested_local = EvidenceStore(
                         self.app_dir / "data_collected",
                         exclude_title_regex=self.cfg.local_data_exclude_regex,
                         exclude_ids=self.cfg.local_data_exclude_ids,
                     ).ingest_local_data(raw_local)
+                    s1_local_note = self._format_local_inputs_inventory(ingested_local)
                 elif _BLINDING_CLAUSE_RE.search(instruction):
                     s1_local_note = (
                         f"\n\n## Local Data Directory Pending Blinded Ingestion\n"
@@ -1081,7 +1114,8 @@ class V3Orchestrator:
                     )
                 else:
                     from v3.lib.acquire import EvidenceStore
-                    EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
+                    ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
+                    s1_local_note = self._format_local_inputs_inventory(ingested_local)
             s1_prompt = (
                 STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
                 + (DEEP_STAGE1_ADDENDUM if is_deep else "")

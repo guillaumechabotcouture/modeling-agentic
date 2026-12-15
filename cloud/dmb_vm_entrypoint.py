@@ -205,6 +205,16 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
         cmd.extend(["--consortium-timeout", str(args.consortium_timeout)])
     if getattr(args, "prepared_intake_dir", None):
         cmd.append("--prepared-intake")
+    if getattr(args, "local_data_dir", None):
+        raw_local = Path(args.local_data_dir).expanduser()
+        cand_local = raw_local if (raw_local.exists() or raw_local.is_symlink()) else (REPO_ROOT / raw_local)
+        if cand_local.is_symlink():
+            raise ValueError(f"--local-data-dir must not be a symlink: {cand_local}")
+        if not cand_local.is_dir():
+            raise FileNotFoundError(f"--local-data-dir does not exist or is not a directory: {cand_local}")
+        cmd.extend(["--local-data-dir", str(cand_local.resolve())])
+    if getattr(args, "local_data_exclude_regex", None):
+        cmd.extend(["--local-data-exclude-regex", str(args.local_data_exclude_regex)])
     if args.export_docx:
         cmd.append("--export-docx")
     return cmd
@@ -388,6 +398,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-upfront-lab-rounds", type=int, default=None)
     ap.add_argument("--consortium-timeout", type=int, default=None)
     ap.add_argument("--prepared-intake-dir", type=str, default=None)
+    ap.add_argument("--local-data-dir", type=str, default=None, help="Optional staged folder of local papers & datasets forwarded to main.py --v3")
+    ap.add_argument("--local-data-exclude-regex", type=str, default=None, help="Optional case-insensitive regex to exclude files/content during local data ingest")
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")
@@ -419,8 +431,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir):
-        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, or --prepared-intake-dir")
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, or --local-data-dir")
+    if args.prepared_intake_dir and args.local_data_dir:
+        raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-dir")
     t0 = time.monotonic()
     job_out = Path(args.job_out or (REPO_ROOT / "_vm_out")).resolve()
     app_dir = job_out / "app"

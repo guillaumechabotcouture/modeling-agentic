@@ -569,6 +569,148 @@ def test_dmb_coiled_sweep_forwards_acquire_cache_flags(tmp_path: Path) -> None:
     assert "--acquire-cache-blob-prefix" not in cmd_bare
 
 
+def test_local_papers_and_datasets_stage1_inventory_and_cloud_upload(tmp_path: Path) -> None:
+    """Verify Stage-1 prompt auto-inventory + Coiled payload bundling & VM forwarding for --local-data-dir & --instruction-file."""
+    # 1. Stage-1 auto-inventory formatting (bounded at max_listed, clean KB/MB sizes)
+    inv_empty = V3Orchestrator._format_local_inputs_inventory([])
+    assert inv_empty == ""
+    sample_ingested = [
+        {"filename": "local_inputs/papers/trial_2025.pdf", "bytes": 2_200_000},
+        {"filename": "local_inputs/data/surveillance.csv", "bytes": 18_432},
+        {"filename": "local_inputs/notes.txt", "bytes": 512},
+    ]
+    inv = V3Orchestrator._format_local_inputs_inventory(sample_ingested, max_listed=2)
+    assert "3 file(s)" in inv
+    assert "`data_collected/local_inputs/papers/trial_2025.pdf` (2.1 MB)" in inv
+    assert "`data_collected/local_inputs/data/surveillance.csv` (18.0 KB)" in inv
+    assert "+1 more file(s)" in inv
+    assert "extract_pdf_text_and_tables" in inv
+
+    # 2. Orchestrator appends auto-inventory to Stage 1 prompt when --local-data-dir is auto-ingested
+    local_dir = tmp_path / "my_papers_and_data"
+    (local_dir / "papers").mkdir(parents=True)
+    (local_dir / "papers" / "study_a.pdf").write_bytes(b"%PDF-1.4 fake pdf bytes")
+    (local_dir / "counts.csv").write_text("year,cases\n2020,100\n2021,120\n", encoding="utf-8")
+    (local_dir / ".hidden_secret").write_text("ignore me", encoding="utf-8")
+    ext_file = tmp_path / "outside.txt"
+    ext_file.write_text("outside", encoding="utf-8")
+    (local_dir / "escape_link.txt").symlink_to(ext_file)
+
+    captured_prompts: list[str] = []
+    app_dir = tmp_path / "app"
+    log_dir = tmp_path / "logs"
+    state_dir = tmp_path / "state"
+    orch = V3Orchestrator(
+        V3Config(
+            app_dir=app_dir,
+            log_dir=log_dir,
+            state_dir=state_dir,
+            local_data_dir=local_dir,
+            stop_after="intake",
+            enable_stage125_gate=False,
+            enable_holdout_seal=False,
+        )
+    )
+
+    def _fake_call_builder(tag: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        captured_prompts.append(prompt)
+        (app_dir / "decision_contract.yaml").write_text("question: test\ncomparators: [A, B]\n", encoding="utf-8")
+        (app_dir / "data_collected" / "data_forensics.md").write_text("# Forensics\n", encoding="utf-8")
+        return {"rc": 0, "cost_usd": 0.1, "final_text": "done"}
+
+    with mock.patch.object(orch, "_call_builder", side_effect=_fake_call_builder):
+        orch.run("Evaluate policy A vs B using our internal surveillance data.")
+    assert len(captured_prompts) == 1
+    assert "User-Supplied Local Papers & Datasets (Pre-Ingested)" in captured_prompts[0]
+    assert "local_inputs/papers/study_a.pdf" in captured_prompts[0]
+    assert "local_inputs/counts.csv" in captured_prompts[0]
+    assert ".hidden_secret" not in captured_prompts[0]
+    assert "escape_link.txt" not in captured_prompts[0]
+
+    # 3. Coiled payload staging bundles local_data_src cleanly (skipping dotfiles & symlinks) and rejects invalid combos
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "cloud").mkdir(parents=True)
+    (fake_repo / "scripts" / "lib").mkdir(parents=True)
+    (fake_repo / "v3").mkdir(parents=True)
+    (fake_repo / "v3" / "__init__.py").write_text("", encoding="utf-8")
+    instr_p = tmp_path / "custom_commission.md"
+    instr_p.write_text("# Custom Policy Commission\nCompare option A vs option B over 10 years.\n", encoding="utf-8")
+
+    staged = sweep.stage_blinded_payload(
+        repo_tree=fake_repo,
+        instruction_path=instr_p,
+        dest_dir=tmp_path / "staged_local",
+        agent_mode="v3",
+        local_data_src=local_dir,
+    )
+    assert (staged / ".dmb_payload" / "local_data" / "papers" / "study_a.pdf").is_file()
+    assert (staged / ".dmb_payload" / "local_data" / "counts.csv").is_file()
+    assert not (staged / ".dmb_payload" / "local_data" / ".hidden_secret").exists()
+    assert not (staged / ".dmb_payload" / "local_data" / "escape_link.txt").exists()
+
+    with pytest.raises(ValueError, match="cannot be used with agent_mode='bare'"):
+        sweep.stage_blinded_payload(
+            repo_tree=fake_repo, instruction_path=instr_p, dest_dir=tmp_path / "staged_bare",
+            agent_mode="bare", local_data_src=local_dir,
+        )
+
+    # 4. build_vm_job_command & dmb_vm_entrypoint.build_v3_command forward --local-data-dir & regex cleanly
+    cmd_cloud = sweep.build_vm_job_command(
+        cluster_prefix="ev-dmb-custom",
+        job_id="custom-1234",
+        task_id="custom-commission",
+        staged_dir=staged,
+        vm_job_out=tmp_path / "out",
+        store_prefix="outputs/dmb/s-custom/custom-1234",
+        cpu=16,
+        memory="64 GiB",
+        pin_vm_type="Standard_D16s_v5",
+        cap_usd=80.0,
+        budget_scope="ev",
+        max_hours=14.0,
+        mode="deep",
+        builder_model="claude-fable-5-2",
+        critic_model="gpt-rosalind-astra",
+        critic_fallback_model="gpt-6.2-sol-healthcare",
+        run_deadline_s=46800,
+        secret_env_names=["OPENAI_API_KEY"],
+        local_data_rel_dir=".dmb_payload/local_data",
+        local_data_exclude_regex="embargoed_trial",
+    )
+    assert cmd_cloud[cmd_cloud.index("--local-data-dir") + 1] == ".dmb_payload/local_data"
+    assert cmd_cloud[cmd_cloud.index("--local-data-exclude-regex") + 1] == "embargoed_trial"
+
+    ep_args = vm_ep.parse_args([
+        "--instruction-file", str(instr_p),
+        "--task-id", "custom-commission",
+        "--local-data-dir", str(staged / ".dmb_payload" / "local_data"),
+        "--local-data-exclude-regex", "embargoed_trial",
+    ])
+    v3_cmd = vm_ep.build_v3_command(ep_args, app_dir=tmp_path / "vm_app", log_dir=tmp_path / "vm_logs", state_dir=tmp_path / "vm_state")
+    assert v3_cmd[v3_cmd.index("--local-data-dir") + 1] == str((staged / ".dmb_payload" / "local_data").resolve())
+    assert v3_cmd[v3_cmd.index("--local-data-exclude-regex") + 1] == "embargoed_trial"
+
+    # 5. Custom --instruction-file + --local-data-dir works end-to-end in sweep dry-run without needing --tasks
+    parsed_custom = sweep.parse_args([
+        "launch",
+        "--sweep", "custom-test",
+        "--instruction-file", str(instr_p),
+        "--local-data-dir", str(local_dir),
+        "--tree", str(fake_repo),
+        "--out-root", str(tmp_path / "sweep_out"),
+        "--dry-run",
+    ])
+    rc_dry = sweep.cmd_launch(parsed_custom)
+    assert rc_dry == 0
+    manifest_p = tmp_path / "sweep_out" / "custom-test" / "sweep_manifest.json"
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert len(manifest["jobs"]) == 1
+    jmeta = next(iter(manifest["jobs"].values()))
+    assert jmeta["task_id"] == "custom-commission"
+    assert jmeta["dataset_dir"] is None
+    assert jmeta["local_data_src"] == str(local_dir.resolve())
+
+
 # ---------------------------------------------------------------------------
 # 6. Python 3.10 AST syntax check & zero-domain-literal guardrails
 # ---------------------------------------------------------------------------

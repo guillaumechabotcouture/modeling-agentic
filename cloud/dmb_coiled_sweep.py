@@ -153,6 +153,7 @@ def stage_blinded_payload(
     dest_dir: Path,
     agent_mode: str = "v3",
     prepared_intake_src: Path | None = None,
+    local_data_src: Path | None = None,
 ) -> Path:
     """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
 
@@ -230,6 +231,30 @@ def stage_blinded_payload(
             ],
         )
         shutil.copy2(src_contract, prep_dst / "decision_contract.yaml")
+    if local_data_src is not None:
+        if prepared_intake_src is not None:
+            raise ValueError("local_data_src cannot be combined with prepared_intake_src")
+        if agent_mode == "bare":
+            raise ValueError("local_data_src cannot be used with agent_mode='bare'")
+        raw_local = Path(local_data_src).expanduser()
+        if raw_local.is_symlink():
+            raise ValueError(f"local_data_src must not be a symlink: {raw_local}")
+        local_root = raw_local.resolve()
+        if not local_root.is_dir():
+            raise FileNotFoundError(f"local_data_src does not exist or is not a directory: {local_root}")
+        dest_res = dest_dir.resolve()
+        if local_root == dest_res or local_root in dest_res.parents or dest_res in local_root.parents:
+            raise ValueError(f"local_data_src ({local_root}) must not overlap staging dir ({dest_res})")
+        local_dst = payload_dir / "local_data"
+        shutil.copytree(
+            local_root,
+            local_dst,
+            symlinks=False,
+            ignore=lambda d, names: [
+                n for n in names
+                if n.startswith(".") or n == "__pycache__" or os.path.islink(os.path.join(d, n))
+            ],
+        )
     assert_payload_blinded(dest_dir)
     return dest_dir
 
@@ -312,6 +337,8 @@ def build_vm_job_command(
     max_upfront_lab_rounds: int | None = None,
     consortium_timeout_s: int | None = None,
     prepared_intake_rel_dir: str | None = None,
+    local_data_rel_dir: str | None = None,
+    local_data_exclude_regex: str | None = None,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -395,6 +422,10 @@ def build_vm_job_command(
             cmd.extend(["--consortium-timeout", str(consortium_timeout_s)])
         if prepared_intake_rel_dir:
             cmd.extend(["--prepared-intake-dir", str(prepared_intake_rel_dir)])
+        if local_data_rel_dir:
+            cmd.extend(["--local-data-dir", str(local_data_rel_dir)])
+        if local_data_exclude_regex:
+            cmd.extend(["--local-data-exclude-regex", str(local_data_exclude_regex)])
     return cmd
 
 
@@ -543,15 +574,33 @@ def cmd_launch(args: argparse.Namespace) -> int:
     env_file = Path(args.env_file).expanduser().resolve()
     tasks_dir_override = Path(args.tasks_dir).expanduser().resolve() if args.tasks_dir else None
 
-    task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()]
-    if not task_ids:
-        raise SystemExit("No task IDs provided via --tasks")
+    raw_tasks = getattr(args, "tasks", None) or ""
+    raw_instr = getattr(args, "instruction_file", None)
+    task_ids = [t.strip() for t in raw_tasks.split(",") if t.strip()]
+    if bool(task_ids) == bool(raw_instr):
+        raise SystemExit("Provide exactly one of --tasks or --instruction-file")
+
+    local_data_src: Path | None = None
+    if getattr(args, "local_data_dir", None):
+        raw_ld = Path(args.local_data_dir).expanduser()
+        if raw_ld.is_symlink():
+            raise SystemExit(f"--local-data-dir must not be a symlink: {raw_ld}")
+        if not raw_ld.is_dir():
+            raise SystemExit(f"--local-data-dir does not exist or is not a directory: {raw_ld}")
+        local_data_src = raw_ld.resolve()
+    if getattr(args, "local_data_exclude_regex", None):
+        try:
+            re.compile(str(args.local_data_exclude_regex), re.I)
+        except re.error as exc:
+            raise SystemExit(f"--local-data-exclude-regex invalid regex: {exc}") from exc
 
     child_env = load_dotenv_to_env(env_file)
     agent_mode = getattr(args, "agent", "v3")
     prep_map = parse_prepared_intake_map(getattr(args, "prepared_intake_map", None))
-    if agent_mode == "bare" and (args.canary_check or args.micro_smoke or getattr(args, "stop_after", None) or prep_map):
-        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, or --prepared-intake-map")
+    if agent_mode == "bare" and (args.canary_check or args.micro_smoke or getattr(args, "stop_after", None) or prep_map or local_data_src is not None):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-map, or --local-data-dir")
+    if prep_map and local_data_src is not None:
+        raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-map")
     secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
     for opt_k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
@@ -569,8 +618,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
     jobs_meta: dict[str, Any] = {}
     launch_plan: list[tuple[str, list[str], Path, Path]] = []
 
-    for tid in task_ids:
-        tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
+    if raw_instr:
+        instr_p = Path(raw_instr).expanduser().resolve()
+        if not instr_p.is_file():
+            raise SystemExit(f"--instruction-file does not exist: {instr_p}")
+        custom_tid = _slug(instr_p.stem, max_len=32) or "custom-study"
+        study_specs: list[tuple[str, Path, Path | None]] = [(custom_tid, instr_p, None)]
+    else:
+        study_specs = []
+        for tid in task_ids:
+            tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
+            study_specs.append((tid, tdir / "instruction.md", ds_dir))
+
+    for tid, instr_path, ds_dir in study_specs:
         short = _slug(tid.removeprefix("tier3-"), max_len=16)
         jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
         job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
@@ -578,10 +638,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
         prep_src = prep_map.get(tid)
         staged = stage_blinded_payload(
             repo_tree=repo_tree,
-            instruction_path=tdir / "instruction.md",
+            instruction_path=instr_path,
             dest_dir=sweep_dir / "staged" / job_id,
             agent_mode=agent_mode,
             prepared_intake_src=prep_src,
+            local_data_src=local_data_src,
         )
         vm_out_root = sweep_dir / "vm_jobs"
         store_prefix = f"outputs/dmb/{sweep}/{job_id}"
@@ -619,12 +680,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
             max_upfront_lab_rounds=getattr(args, "max_upfront_lab_rounds", None),
             consortium_timeout_s=getattr(args, "consortium_timeout", None),
             prepared_intake_rel_dir=".dmb_payload/prepared_intake" if prep_src is not None else None,
+            local_data_rel_dir=".dmb_payload/local_data" if local_data_src is not None else None,
+            local_data_exclude_regex=getattr(args, "local_data_exclude_regex", None),
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
         jobs_meta[job_id] = {
             "task_id": tid,
-            "dataset_dir": str(ds_dir),
+            "dataset_dir": str(ds_dir) if ds_dir is not None else None,
             "cluster_prefix": cluster_prefix,
             "job_id": job_id,
             "vm_job_out_root": str(vm_out_root),
@@ -632,6 +695,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "store_prefix": store_prefix,
             "log_path": str(log_p),
             "prepared_intake_src": str(prep_src) if prep_src is not None else None,
+            "local_data_src": str(local_data_src) if local_data_src is not None else None,
             "status": "dry_run" if args.dry_run else "launching",
             "returncode": None,
             "trial_dir": None,
@@ -790,7 +854,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     p_l = sub.add_parser("launch", help="Stage blinded payloads and launch N studies in parallel on Coiled VMs")
     p_l.add_argument("--sweep", required=True, help="Short sweep tag (e.g. v37-coiled-b1)")
-    p_l.add_argument("--tasks", required=True, help="Comma-separated DMB task IDs")
+    p_l.add_argument("--tasks", default=None, help="Comma-separated DMB task IDs (mutually exclusive with --instruction-file)")
+    p_l.add_argument("--instruction-file", default=None, help="Path to a custom study instruction markdown file (mutually exclusive with --tasks)")
+    p_l.add_argument("--local-data-dir", default=None, help="Optional local folder of scientific papers & datasets to bundle and upload to the VM")
+    p_l.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during local data ingest")
     p_l.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Run v3 exoskeleton or unconstrained bare Claude baseline")
     p_l.add_argument("--tree", default=str(REPO_ROOT), help="Clean git tree to ship")
     p_l.add_argument("--dmb-root", default=str(DEFAULT_DMB_ROOT))
