@@ -138,11 +138,13 @@ def _has_provider_auth(
             return (
                 False,
                 "not available inside isolated per-run CLAUDE_CONFIG_DIR (`claude login` is not inherited by "
-                "isolated runs; set ANTHROPIC_API_KEY in .env, or set CLAUDE_CODE_OAUTH_TOKEN via `claude setup-token`)",
+                "isolated runs; set ANTHROPIC_API_KEY in .env — or ANTHROPIC_AUTH_TOKEN when using a gateway/proxy "
+                "with ANTHROPIC_BASE_URL — or set CLAUDE_CODE_OAUTH_TOKEN via `claude setup-token`)",
             )
         return (
             False,
-            "missing (set ANTHROPIC_API_KEY in .env; note: `claude login` is not inherited by isolated per-run CLAUDE_CONFIG_DIR)",
+            "missing (set ANTHROPIC_API_KEY in .env, or ANTHROPIC_AUTH_TOKEN when using a gateway/proxy with "
+            "ANTHROPIC_BASE_URL; note: `claude login` is not inherited by isolated per-run CLAUDE_CONFIG_DIR)",
         )
     if cli_name == "codex":
         if env.get("OPENAI_API_KEY", "").strip():
@@ -209,6 +211,25 @@ def run_preflight_check(
         )
         ok = ok and auth_ok
         lines.append(f"[{'PASS' if auth_ok else 'FAIL'}] Auth for `{cli_name}`: {auth_desc}")
+        if (
+            cli_name == "claude"
+            and env_map.get("ANTHROPIC_BASE_URL", "").strip()
+            and env_map.get("ANTHROPIC_API_KEY", "").strip()
+        ):
+            if env_map.get("ANTHROPIC_AUTH_TOKEN", "").strip():
+                lines.append(
+                    "[WARN] Both `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are set with `ANTHROPIC_BASE_URL`: "
+                    "`ANTHROPIC_API_KEY` takes precedence in Claude Code and gateway/proxy keys in `ANTHROPIC_API_KEY` "
+                    "can fail with `Not logged in` inside isolated per-run `CLAUDE_CONFIG_DIR` sessions — unset "
+                    "`ANTHROPIC_API_KEY` and keep the gateway key only in `ANTHROPIC_AUTH_TOKEN`."
+                )
+            else:
+                lines.append(
+                    "[WARN] `ANTHROPIC_BASE_URL` is set with `ANTHROPIC_API_KEY` (`ANTHROPIC_AUTH_TOKEN` unset): "
+                    "gateway/proxy keys in `ANTHROPIC_API_KEY` can pass `claude auth status` yet fail with "
+                    "`Not logged in` inside isolated per-run `CLAUDE_CONFIG_DIR` sessions — move gateway keys to "
+                    "`ANTHROPIC_AUTH_TOKEN` and unset `ANTHROPIC_API_KEY`."
+                )
 
     lines.append(
         f"[INFO] Configured models: builder={builder}:{builder_model} | critic={critic}:{critic_model}"

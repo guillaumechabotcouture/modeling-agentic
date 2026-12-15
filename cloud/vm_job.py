@@ -228,11 +228,12 @@ def job_env(secrets: dict | None, name: str, job_id: str, account: str | None = 
 
 
 SECRET_ENV_ALLOWED = (
-    "GH_TOKEN",           # cloud/supervisor.py's merge train (W0-J)
-    "OPENAI_API_KEY",     # v3/v4 cross-family critic & peer builder
-    "GEMINI_API_KEY",     # v4 3rd-family builder/critic
-    "ANTHROPIC_BASE_URL", # optional provider proxy endpoint
-    "OPENAI_BASE_URL",    # optional provider proxy endpoint
+    "GH_TOKEN",             # cloud/supervisor.py's merge train (W0-J)
+    "OPENAI_API_KEY",       # v3/v4 cross-family critic & peer builder
+    "GEMINI_API_KEY",       # v4 3rd-family builder/critic
+    "ANTHROPIC_AUTH_TOKEN", # gateway/proxy bearer token for isolated claude runs (#517)
+    "ANTHROPIC_BASE_URL",   # optional provider proxy endpoint
+    "OPENAI_BASE_URL",      # optional provider proxy endpoint
 )
 
 

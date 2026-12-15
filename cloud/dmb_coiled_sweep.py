@@ -245,6 +245,7 @@ def build_vm_job_command(
     agent_mode: str = "v3",
     acquire_cache_mode: str = "",
     acquire_cache_blob_prefix: str = "",
+    include_anthropic_key: bool = True,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -272,8 +273,9 @@ def build_vm_job_command(
         "--shutdown-when-stored",
         "--every",
         str(every_s),
-        "--anthropic-key",
     ]
+    if include_anthropic_key:
+        cmd.append("--anthropic-key")
     if pin_vm_type:
         cmd.extend(["--pin-vm-type", pin_vm_type])
     if store_account:
@@ -474,9 +476,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
     if agent_mode == "bare" and (args.canary_check or args.micro_smoke):
         raise SystemExit("--agent bare cannot be combined with --canary-check or --micro-smoke")
     secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
-    for opt_k in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+    for opt_k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
             secret_names.append(opt_k)
+    use_anthropic_key = bool(child_env.get("ANTHROPIC_API_KEY") or not child_env.get("ANTHROPIC_AUTH_TOKEN"))
 
     # Prefix cluster names so cloud/budget.py maps them directly to the chosen scope
     scope_prefix_map = {"ev": "ev", "wmt": "wmt", "f6": "f6", "sv": "sv"}
@@ -531,6 +534,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             agent_mode=agent_mode,
             acquire_cache_mode=getattr(args, "acquire_cache_mode", ""),
             acquire_cache_blob_prefix=getattr(args, "acquire_cache_blob_prefix", ""),
+            include_anthropic_key=use_anthropic_key,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)

@@ -25,11 +25,11 @@ import vm_job  # noqa: E402
 
 
 def test_secret_env_allowlist_and_refusal() -> None:
-    for key in ("GH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+    for key in ("GH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
         assert key in vm_job.SECRET_ENV_ALLOWED, f"{key} missing from SECRET_ENV_ALLOWED"
-    with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-secret-123"}, clear=False):
-        got = vm_job.secret_env(["OPENAI_API_KEY"])
-        assert got == {"OPENAI_API_KEY": "sk-test-secret-123"}
+    with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-secret-123", "ANTHROPIC_AUTH_TOKEN": "gw-tok-456"}, clear=False):
+        got = vm_job.secret_env(["OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+        assert got == {"OPENAI_API_KEY": "sk-test-secret-123", "ANTHROPIC_AUTH_TOKEN": "gw-tok-456"}
     try:
         vm_job.secret_env(["AWS_SECRET_ACCESS_KEY"])
         raise AssertionError("unlisted secret must be refused")

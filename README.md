@@ -16,7 +16,7 @@ Two ways to run it:
 
 ### 1. Prerequisites (macOS / Linux; Windows via WSL2)
 - **Python `3.10–3.14`**
-- **Claude Code CLI** (`claude`) — authenticated via `ANTHROPIC_API_KEY` (required because every pipeline stage runs in an isolated per-run `CLAUDE_CONFIG_DIR` that does not inherit host `claude login`; `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` also works for isolated runs):
+- **Claude Code CLI** (`claude`) — authenticated via `ANTHROPIC_API_KEY` for direct Anthropic keys, or **`ANTHROPIC_AUTH_TOKEN`** when routing through a gateway/proxy (`ANTHROPIC_BASE_URL` set; do **not** put gateway keys in `ANTHROPIC_API_KEY`, as Claude Code ignores unapproved env API keys inside isolated per-run `CLAUDE_CONFIG_DIR` sessions and fails with `Not logged in`). `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` also works for isolated runs:
   ```bash
   curl -fsSL https://claude.ai/install.sh | bash
   ```
@@ -36,8 +36,8 @@ pip install --upgrade pip
 pip install -r requirements.txt
 
 cp .env.example .env
-# Edit .env to add ANTHROPIC_API_KEY (required for isolated Claude runs) and OPENAI_API_KEY (or use `codex login`),
-# and optionally set V3_BUILDER_MODEL / V3_CRITIC_MODEL for your org's available models.
+# Edit .env to add ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN + ANTHROPIC_BASE_URL for gateway/proxy setups)
+# and OPENAI_API_KEY (or use `codex login`), and optionally set V3_BUILDER_MODEL / V3_CRITIC_MODEL.
 ```
 
 > **Note on Model IDs:** By default `v3` uses `claude-fable-5-2` (builder) and `gpt-rosalind-astra` → `gpt-6.2-sol-healthcare` (critic/fallback). If your account uses standard public models, set these once in `.env`:
@@ -158,6 +158,7 @@ Inside `--app-dir` (e.g., `./runs/my_study/`):
 
 ### 8. Quick Troubleshooting
 - **Laptop went to sleep mid-run (macOS):** Always launch with `caffeinate -i python main.py ...` and `--state-dir`. If interrupted, resume cleanly with `--state-dir <same_dir> --resume-from calibration_review` (or `policy`).
+- **Gateway / proxy `Not logged in` error despite `--check` passing:** If `ANTHROPIC_BASE_URL` is set, move your gateway key from `ANTHROPIC_API_KEY` to `ANTHROPIC_AUTH_TOKEN` (and unset `ANTHROPIC_API_KEY`). Isolated per-run `CLAUDE_CONFIG_DIR` directories do not carry interactive approvals for non-standard `ANTHROPIC_API_KEY` values, whereas `ANTHROPIC_AUTH_TOKEN` works directly.
 - **`model does not exist` error:** Set `V3_BUILDER_MODEL` and `V3_CRITIC_MODEL` in `.env` to models enabled on your Anthropic/OpenAI accounts (e.g., `claude-opus-4-6` and `gpt-5.2`) and re-check with `python main.py --check`.
 - **Running with only one provider (e.g., Claude only, no OpenAI key yet):** Pass `--builder claude --critic claude --critic-model <claude-model>` (cross-family Claude + Codex is strongly preferred for independent auditing, but same-family works if you only have one provider today).
 - **Inspecting live progress:** Tail `<app-dir>/v3_logs/stage*.log` or check `<app-dir>/v3_logs/v3_run_meta.json` at any time.

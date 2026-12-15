@@ -1213,6 +1213,54 @@ def test_cli_preflight_check_and_dotenv_loading() -> None:
         joined_oauth = "\n".join(lines_oauth)
         assert ok_oauth is True and "[PASS] Auth for `claude`: CLAUDE_CODE_OAUTH_TOKEN" in joined_oauth, joined_oauth
 
+        # Issue #517 regression: gateway/proxy ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY emits [WARN] to use ANTHROPIC_AUTH_TOKEN
+        ok_gw_warn, lines_gw_warn = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={"ANTHROPIC_BASE_URL": "https://gateway.example.org/anthropic", "ANTHROPIC_API_KEY": "gw-key-123"},
+            home=host_claude_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "2.1.345"),
+        )
+        joined_gw_warn = "\n".join(lines_gw_warn)
+        assert ok_gw_warn is True, joined_gw_warn
+        assert "[WARN]" in joined_gw_warn and "ANTHROPIC_AUTH_TOKEN" in joined_gw_warn and "ANTHROPIC_BASE_URL" in joined_gw_warn, joined_gw_warn
+
+        # Both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN with ANTHROPIC_BASE_URL warns about API key precedence
+        ok_gw_both, lines_gw_both = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={
+                "ANTHROPIC_BASE_URL": "https://gateway.example.org/anthropic",
+                "ANTHROPIC_API_KEY": "gw-key-123",
+                "ANTHROPIC_AUTH_TOKEN": "gw-token-123",
+            },
+            home=host_claude_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "2.1.345"),
+        )
+        joined_gw_both = "\n".join(lines_gw_both)
+        assert ok_gw_both is True and "precedence" in joined_gw_both and "unset `ANTHROPIC_API_KEY`" in joined_gw_both, joined_gw_both
+
+        # Gateway/proxy with ANTHROPIC_AUTH_TOKEN only passes cleanly with zero gateway warning
+        ok_gw_clean, lines_gw_clean = v3_cli.run_preflight_check(
+            builder="claude",
+            builder_model="claude-opus-4-6",
+            critic="codex",
+            critic_model="gpt-5.2",
+            critic_fallback_model="gpt-5.2",
+            env={"ANTHROPIC_BASE_URL": "https://gateway.example.org/anthropic", "ANTHROPIC_AUTH_TOKEN": "gw-token-123"},
+            home=host_claude_home,
+            cli_prober=lambda b: (f"/usr/local/bin/{b}", "2.1.345"),
+        )
+        joined_gw_clean = "\n".join(lines_gw_clean)
+        assert ok_gw_clean is True and "[PASS] Auth for `claude`: ANTHROPIC_AUTH_TOKEN" in joined_gw_clean, joined_gw_clean
+        assert "ANTHROPIC_BASE_URL" not in joined_gw_clean, joined_gw_clean
+
         # Real _probe_claude_isolated_auth passes an isolated empty CLAUDE_CONFIG_DIR and parses JSON output
         stub_claude = root / "stub_claude.sh"
         stub_claude.write_text(
