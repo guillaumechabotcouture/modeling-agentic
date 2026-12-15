@@ -1365,6 +1365,43 @@ def test_upfront_lab_wave1_autopsy_critic_synthesis_and_base_copy() -> None:
         assert (orch.log_dir / "consortium" / "lab" / "wave1_autopsy.txt").is_file()
 
 
+def test_lab_readiness_rejects_zero_train_row_observation_only_probe() -> None:
+    """Regression: observation-only probes with n_train_rows=0 / missing fit CSV cannot pass ready_for_calibration."""
+    obs_only = {
+        "model_py_files": ["observation_only_probe.py"],
+        "diagnostics_present": True,
+        "fit_csv_present": False,
+        "pre_holdout_metrics": {"n_train_rows": 0, "n_train_periods": 0, "n_rolling_rows": 0},
+        "reported_diagnostics": {"probe_type": "observation_only", "free_run_train_r2": None, "n_benchmarks_scored": 0},
+    }
+    ok_obs, fails_obs = evaluate_lab_readiness(obs_only)
+    assert not ok_obs
+    assert "insufficient_train_fit_rows:0" in fails_obs, fails_obs
+
+    # Even if prose JSON claims positive R2, a scored probe with fit_csv_present=False & n_train_rows=0 fails
+    no_csv = {
+        "model_py_files": ["prototype_engine.py"],
+        "diagnostics_present": True,
+        "fit_csv_present": False,
+        "pre_holdout_metrics": {"n_train_rows": 0},
+        "reported_diagnostics": {"free_run_train_r2": 0.92},
+    }
+    ok_nocsv, fails_nocsv = evaluate_lab_readiness(no_csv)
+    assert not ok_nocsv
+    assert "insufficient_train_fit_rows:0" in fails_nocsv, fails_nocsv
+
+    # Synthetic dict omitting n_train_rows AND omitting all quantitative fit metrics also fails
+    empty_metrics = {
+        "model_py_files": ["prototype_engine.py"],
+        "diagnostics_present": True,
+        "pre_holdout_metrics": {},
+        "reported_diagnostics": {"notes": "no quantitative fit"},
+    }
+    ok_empty, fails_empty = evaluate_lab_readiness(empty_metrics)
+    assert not ok_empty
+    assert "missing_fit_evaluation" in fails_empty, fails_empty
+
+
 def test_zero_domain_literals_in_v42_modified_modules() -> None:
     """Guardrail: zero disease, pathogen, drug, vaccine, or country literals in v4.2 v3/ modules."""
     forbidden = re.compile(

@@ -281,6 +281,9 @@ def test_prior_ref_var_lazy_dispatch_tail_floor_exports_and_preview_csv() -> Non
         ("propagate_stage1_priors", calib),
         ("pre_lock_sanity_check", calib),
         ("run_smc_likelihood", calib),
+        ("tempered_smc_amis", calib),
+        ("parallel_pool", calib),
+        ("shutdown_parallel_pool", calib),
         ("draw_compartment_schematic", plots),
     ):
         assert getattr(v3_lib, name) is getattr(mod, name)
@@ -294,6 +297,163 @@ def test_prior_ref_var_lazy_dispatch_tail_floor_exports_and_preview_csv() -> Non
         p2 = st.preview_csv("surv.csv", cutoff_year=2022)
         assert p1["n_rows_visible"] == 2 and p1["n_rows_withheld_post_cutoff"] == 1
         assert p2 == p1
+
+
+def _worker_pid_echo(x: int) -> tuple[int, int]:
+    import os
+    return (os.getpid(), x * x)
+
+
+def test_probit_prior_transform_exact_jacobian_all_five_dists() -> None:
+    """Verify exact probit-prior bijection round-trip & Jacobian identity across all 5 PriorSpec distributions."""
+    priors = [
+        calib.PriorSpec("p_unif", "uniform", -2.5, 4.5),
+        calib.PriorSpec("p_norm", "normal", 1.2, 0.8, lo=-0.2, hi=3.5),
+        calib.PriorSpec("p_norm_open", "normal", -0.5, 1.5),
+        calib.PriorSpec("p_logn", "lognormal", 2.0, 0.5, lo=0.4, hi=10.0),
+        calib.PriorSpec("p_logn_open", "lognormal", 1.5, 0.4),
+        calib.PriorSpec("p_beta", "beta", 2.5, 5.0, lo=0.05, hi=0.85),
+        calib.PriorSpec("p_gamma", "gamma", 3.0, 0.4, lo=0.5, hi=9.0),
+    ]
+    xf = calib._ProbitPriorTransform(priors)
+    rng = np.random.default_rng(123)
+    Z = rng.normal(0.0, 1.5, size=(64, len(priors)))
+    X = xf.to_theta(Z)
+    Z_rt = xf.to_z(X)
+    assert np.all(np.isfinite(X)) and np.all(np.isfinite(Z_rt))
+    assert float(np.max(np.abs(Z_rt - Z))) < 1e-6
+
+    # Check exact pushforward Jacobian identity: log pi_0(T(z)) + log |dT/dz| == log N(z; 0, 1)
+    eps = 1e-6
+    z_grid = np.array([-2.2, -0.7, 0.0, 0.9, 2.3])
+    for j, p in enumerate(priors):
+        lo, hi = p._bounds()
+        Z_plus = np.zeros((len(z_grid), len(priors)))
+        Z_minus = np.zeros((len(z_grid), len(priors)))
+        Z_mid = np.zeros((len(z_grid), len(priors)))
+        Z_plus[:, j] = z_grid + eps
+        Z_minus[:, j] = z_grid - eps
+        Z_mid[:, j] = z_grid
+        x_mid = xf.to_theta(Z_mid)[:, j]
+        assert np.all(x_mid >= lo) and np.all(x_mid <= hi)
+        dT_dz = (xf.to_theta(Z_plus)[:, j] - xf.to_theta(Z_minus)[:, j]) / (2.0 * eps)
+        lhs = p.logpdf(x_mid) + np.log(np.abs(dT_dz))
+        rhs = stats.norm.logpdf(z_grid)
+        max_err = float(np.max(np.abs(lhs - rhs)))
+        assert max_err < 1e-5, f"Jacobian mismatch for {p.name}: max_err={max_err}"
+
+    # Verify exact vectorized multivariate Student-t logpdf against scipy.stats.multivariate_t
+    mu_t = np.array([0.3, -0.7, 1.1, 0.2])
+    A_t = rng.normal(0.0, 0.4, size=(4, 4))
+    S_t = A_t @ A_t.T + 0.3 * np.eye(4)
+    Z_t = calib._mvt_sample(rng, mu_t, S_t, df=6.0, size=32)
+    lp_ours = calib._mvt_logpdf(Z_t, mu_t, S_t, df=6.0)
+    lp_ref = stats.multivariate_t.logpdf(Z_t, loc=mu_t, shape=S_t, df=6.0)
+    assert float(np.max(np.abs(lp_ours - lp_ref))) < 1e-11
+
+
+def test_tempered_smc_amis_sharp_correlated_banana_and_edges() -> None:
+    """Verify tempered_smc_amis recovers sharp correlated 10D posteriors and curved 8D ridges with exact schema parity."""
+    # 1. Exact analytical 10D narrow correlated Gaussian posterior (conjugate Normal prior + Normal likelihood)
+    d = 10
+    mu_true = np.linspace(-1.2, 1.4, d)
+    sigma = 0.06
+    rho = 0.80
+    cov_lik = (sigma ** 2) * ((1.0 - rho) * np.eye(d) + rho * np.ones((d, d)))
+    prec_lik = np.linalg.inv(cov_lik)
+    # Prior: N(0, 2^2 I_d) -> exact posterior precision = prec_lik + 0.25 I_d
+    prec_post = prec_lik + 0.25 * np.eye(d)
+    cov_post_exact = np.linalg.inv(prec_post)
+    mu_post_exact = cov_post_exact @ (prec_lik @ mu_true)
+    sd_post_exact = np.sqrt(np.diag(cov_post_exact))
+
+    priors = [calib.PriorSpec(f"p{j}", "normal", 0.0, 2.0) for j in range(d)]
+
+    def ll_gauss(params: dict[str, np.ndarray]) -> np.ndarray:
+        X = np.column_stack([params[f"p{j}"] for j in range(d)])
+        diff = X - mu_true[None, :]
+        return -0.5 * np.sum((diff @ prec_lik) * diff, axis=1)
+
+    res = calib.tempered_smc_amis(
+        ll_gauss, priors,
+        n_particles=96, n_mh_steps=3, smc_max_evals=6000,
+        n_init=1500, n_steps=4, n_batch=800, n_post=500, ess_target=500.0, seed=11,
+    )
+    assert res["degenerate"] is False
+    assert res["smc_telemetry"]["reached_beta1"] is True
+    assert res["ess"] >= 450.0, res["ess"]
+    assert res["rhat_max"] <= 1.05, res["rhat_max"]
+    assert math.isnan(res["pareto_k"]) or res["pareto_k"] <= 0.7, res["pareto_k"]
+    assert res["n_lik_evals"] <= res["n_total_evals"]
+    assert len(res["posterior_draws"]["p0"]) == 500
+    # Check exact posterior mean & sd recovery (zero approximation bias!)
+    est_mu = np.array([float(np.mean(res["posterior_draws"][f"p{j}"])) for j in range(d)])
+    est_sd = np.array([float(np.std(res["posterior_draws"][f"p{j}"])) for j in range(d)])
+    assert float(np.max(np.abs(est_mu - mu_post_exact) / sd_post_exact)) < 0.35, (est_mu, mu_post_exact)
+    assert float(np.max(np.abs(est_sd - sd_post_exact) / sd_post_exact)) < 0.25, (est_sd, sd_post_exact)
+    # Identifiability report compatibility
+    ident = calib.identifiability_report(priors, res["prior_draws"], res["all_draws"], res["weights"], n_train_obs=100)
+    assert ident["n_free_params"] == d and ident["n_data_constrained"] == d and ident["prior_dominated_params"] == []
+
+    # 2. Curved 8D banana target where untempered amis_imis collapses while tempered_smc_amis converges
+    priors_b = [calib.PriorSpec(f"b{j}", "uniform", -4.0, 4.0) for j in range(8)]
+
+    def ll_banana(params: dict[str, np.ndarray]) -> np.ndarray:
+        x0 = params["b0"]
+        x1 = params["b1"]
+        rest = np.column_stack([params[f"b{j}"] for j in range(2, 8)])
+        return (
+            -0.5 * ((x0 - 1.5) / 0.5) ** 2
+            - 0.5 * ((x1 - 0.4 * (x0 ** 2 - 2.25)) / 0.12) ** 2
+            - 0.5 * np.sum(((rest - 0.5) / 0.15) ** 2, axis=1)
+        )
+
+    res_raw = calib.amis_imis(ll_banana, priors_b, n_init=1500, n_steps=3, n_batch=500, ess_target=500.0, seed=19)
+    res_smc = calib.tempered_smc_amis(
+        ll_banana, priors_b,
+        n_particles=96, n_mh_steps=3, smc_max_evals=5000,
+        n_init=1500, n_steps=4, n_batch=800, ess_target=400.0, seed=19,
+    )
+    assert res_smc["ess"] >= 250.0 and res_smc["ess"] > max(res_raw["ess"] * 5.0, 50.0), (res_raw["ess"], res_smc["ess"])
+    assert res_smc["rhat_max"] <= 1.08, res_smc["rhat_max"]
+
+    # 3. Graceful degenerate & max_wall_s=0.0 handling
+    priors_s = [calib.PriorSpec("theta", "normal", 0.0, 1.0)]
+    res_deg = calib.tempered_smc_amis(lambda p: np.full(len(p["theta"]), -np.inf), priors_s, n_particles=24, n_init=64, n_steps=1, seed=3)
+    assert res_deg["degenerate"] is True and res_deg["ess"] == 0.0 and res_deg["n_post"] == 0
+    res_wall = calib.tempered_smc_amis(
+        lambda p: -0.5 * (p["theta"] - 0.5) ** 2, priors_s,
+        n_particles=24, smc_max_evals=2000, n_init=200, n_steps=10, n_batch=100, ess_target=999999.0, max_wall_s=0.0, seed=3,
+    )
+    assert res_wall["stopped_reason"] == "max_wall_s" and res_wall["degenerate"] is False and len(res_wall["posterior_draws"]["theta"]) == 500
+
+
+def test_parallel_pool_reuse_and_lifecycle() -> None:
+    """Verify scope-managed persistent worker pool reuses PIDs, cleans up on exit, and supports non-picklable fallback."""
+    items = list(range(12))
+    with calib.parallel_pool(max_workers=2):
+        r1 = calib.run_parallel(_worker_pid_echo, items, max_workers=2)
+        r2 = calib.run_parallel(_worker_pid_echo, items, max_workers=2)
+    assert [v for _, v in r1] == [x * x for x in items]
+    assert [v for _, v in r2] == [x * x for x in items]
+    pids1 = {pid for pid, _ in r1}
+    pids2 = {pid for pid, _ in r2}
+    # Inside one parallel_pool scope, the exact same <=2 worker processes handle both batches (zero fresh fork/spawn)
+    assert (pids1 & pids2) and len(pids1 | pids2) <= 2, (pids1, pids2)
+    # Scope pool map cleaned up after context exit
+    assert calib._pool_scope_stack() == []
+
+    # Process-wide opt-in reuse_pool + explicit shutdown
+    r3 = calib.run_parallel(_worker_pid_echo, items, max_workers=2, reuse_pool=True)
+    r4 = calib.run_parallel(_worker_pid_echo, items, max_workers=2, reuse_pool=True)
+    pids3, pids4 = {pid for pid, _ in r3}, {pid for pid, _ in r4}
+    assert (pids3 & pids4) and len(pids3 | pids4) <= 2, (pids3, pids4)
+    calib.shutdown_parallel_pool()
+    assert len(calib._REUSE_POOLS) == 0
+
+    # Non-picklable closure safely falls back to sequential execution without raising
+    out_local = calib.run_parallel(lambda v: v + 3, [1, 2, 3, 4], max_workers=2)
+    assert out_local == [4, 5, 6, 7]
 
 
 def test_zero_domain_literals_in_v4_clean_owned_modules() -> None:
@@ -314,5 +474,8 @@ if __name__ == "__main__":
     test_propagate_stage1_priors_summaries_draws_and_boundary_guard()
     test_pre_lock_sanity_check_all_four_gates()
     test_run_smc_likelihood_kalman_accuracy_oscillatory_and_edges()
+    test_probit_prior_transform_exact_jacobian_all_five_dists()
+    test_tempered_smc_amis_sharp_correlated_banana_and_edges()
+    test_parallel_pool_reuse_and_lifecycle()
     test_zero_domain_literals_in_v4_clean_owned_modules()
-    print("test_v4_clean_calib: 4/4 PASS")
+    print("test_v4_clean_calib: 7/7 PASS")

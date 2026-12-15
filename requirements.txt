@@ -6,6 +6,7 @@ numpy>=1.26,<3
 scipy>=1.11,<2
 pandas>=2.1,<4
 matplotlib>=3.8,<4
+numba>=0.60,<1
 PyYAML>=6.0,<7
 Pillow>=10.0,<13
 requests>=2.31,<3

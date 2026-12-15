@@ -474,12 +474,12 @@ def test_dmb_vm_entrypoint_skips_cache_env_for_bare_and_installs_pdf_deps(
     py_bin = str(Path(sys.executable).resolve().parent)
     assert py_bin in path_parts and path_parts.index(py_bin) < path_parts.index("/usr/local/bin")
 
-    # 3. ensure_python_deps installs pdfplumber & pypdf when missing
+    # 3. ensure_python_deps installs pdfplumber, pypdf & optional numba when missing (and degrades cleanly if numba fails)
     installed_pkgs: list[str] = []
     real_import = __import__
 
     def _fake_import(name: str, *a: Any, **kw: Any) -> Any:
-        if name in ("pdfplumber", "pypdf"):
+        if name in ("pdfplumber", "pypdf", "numba"):
             raise ImportError(name)
         return real_import(name, *a, **kw)
 
@@ -491,6 +491,15 @@ def test_dmb_vm_entrypoint_skips_cache_env_for_bare_and_installs_pdf_deps(
         vm_ep.ensure_python_deps()
     assert "pdfplumber" in installed_pkgs
     assert "pypdf" in installed_pkgs
+    assert "numba" in installed_pkgs
+
+    def _fake_pip_opt_fail(cmd: list[str], **kwargs: Any) -> Any:
+        if "numba" in cmd:
+            return type("_CP", (), {"returncode": 1})()
+        return type("_CP", (), {"returncode": 0})()
+
+    with mock.patch("builtins.__import__", side_effect=_fake_import), mock.patch.object(vm_ep.subprocess, "run", _fake_pip_opt_fail):
+        vm_ep.ensure_python_deps()
 
 
 def test_dmb_coiled_sweep_forwards_acquire_cache_flags(tmp_path: Path) -> None:

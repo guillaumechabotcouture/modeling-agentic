@@ -1,13 +1,13 @@
 """Domain-agnostic vectorized Bayesian calibration, diagnostics, pre-lock sanity checks, and SMC likelihood."""
 from __future__ import annotations
 
-import concurrent.futures, csv, inspect, math, multiprocessing, os, pickle, sys, time
+import atexit, concurrent.futures, contextlib, csv, inspect, math, multiprocessing, os, pickle, sys, threading, time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
-from scipy import optimize, stats
+from scipy import linalg, optimize, special, stats
 
 
 def _wmean_var(x: np.ndarray, w: np.ndarray | None = None) -> tuple[float, float]:
@@ -196,21 +196,20 @@ def laplace_map_init(
     return {"map_params": {names[j]: float(best_x[j]) for j in range(d)}, "map_vector": best_x, "map_log_post": float(-best_val), "starts_summary": modes}
 
 
-def amis_imis(
-    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, priors: list[PriorSpec], *,
-    n_init: int = 8000, n_steps: int = 5, n_batch: int = 2000, n_post: int = 500, ess_target: float = 600.0,
-    max_wall_s: float | None = None, early_stop_flat_ess: bool = False, verbose: bool = False, seed: int = 42,
+def _make_loglik_evaluator(
+    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, *,
     loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
-    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None, _compute_module: Any | None = None,
-) -> dict[str, Any]:
-    """Vectorized Adaptive Mixture Importance Sampling (IMIS) with full convergence diagnostics."""
+    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None,
+    purpose_prefix: str = "amis_imis", _compute_module: Any | None = None,
+) -> tuple[Callable[[dict[str, np.ndarray], str], np.ndarray], list[dict[str, Any]]]:
     if loglik_fn is None and not (loglik_fn_spec and run_dir is not None):
-        raise ValueError("amis_imis requires either loglik_fn or (loglik_fn_spec + run_dir)")
-    rng, t_start, d, names = np.random.default_rng(seed), time.monotonic(), len(priors), [p.name for p in priors]
+        raise ValueError(f"{purpose_prefix} requires either loglik_fn or (loglik_fn_spec + run_dir)")
     compute_batches: list[dict[str, Any]] = []
 
     def _eval_loglik(params_dict: dict[str, np.ndarray], tag: str) -> np.ndarray:
         n_pts = len(next(iter(params_dict.values())))
+        if n_pts == 0:
+            return np.empty(0, dtype=float)
         if loglik_fn_spec and run_dir is not None:
             from v3.lib.compute import burst_map
             cs, pilot_n = max(1, int(chunk_size)), min(4, max(1, int(chunk_size)), n_pts)
@@ -219,13 +218,13 @@ def amis_imis(
             res_chunks, cmeta = burst_map(
                 loglik_fn_spec, chunks, run_dir=run_dir, mode=compute_mode, pilot_fn=None,
                 cpu_seconds_threshold=cpu_seconds_threshold, min_burst_items=4,
-                max_core_hours=max_core_hours, purpose=f"amis_imis:{tag}", _compute_module=_compute_module,
+                max_core_hours=max_core_hours, purpose=f"{purpose_prefix}:{tag}", _compute_module=_compute_module,
             )
             compute_batches.append({"stage": tag, **cmeta})
             parsed = [np.asarray(raw_r, dtype=float) for raw_r in res_chunks]
             for idx_c, (arr, (a, b)) in enumerate(zip(parsed, spans)):
                 if arr.ndim != 1 or arr.shape[0] != (b - a):
-                    raise ValueError(f"amis_imis chunk {idx_c} returned shape {arr.shape}, expected ({b - a},)")
+                    raise ValueError(f"{purpose_prefix} chunk {idx_c} returned shape {arr.shape}, expected ({b - a},)")
             return np.concatenate(parsed)
         assert loglik_fn is not None
         arr = np.asarray(loglik_fn(params_dict), dtype=float)
@@ -233,64 +232,83 @@ def amis_imis(
             raise ValueError(f"loglik_fn returned shape {arr.shape}, expected ({n_pts},)")
         return arr
 
-    X0 = np.column_stack([p.sample(n_init, rng) for p in priors])
-    prior_draws = {names[j]: X0[:, j].copy() for j in range(d)}
-    ll0, n_lik_evals = _eval_loglik(prior_draws, "init"), int(n_init)
-    lp0 = sum(priors[j].logpdf(X0[:, j]) for j in range(d))
-    scale_mu, scale_sd = X0.mean(axis=0), np.maximum(X0.std(axis=0), 1e-9)
-    X_all, ll_all, lp_all, comps, n_total = X0, ll0, lp0, [], n_init
+    return _eval_loglik, compute_batches
 
-    def _compute_weights() -> tuple[np.ndarray, np.ndarray, float]:
-        Z = (X_all - scale_mu) / scale_sd
-        log_jac = -float(np.sum(np.log(scale_sd)))
-        stacked = np.vstack([
-            lp_all + math.log(n_init / n_total),
-            *(stats.multivariate_normal.logpdf(Z, mean=mz, cov=cz, allow_singular=True) + log_jac + math.log(nk / n_total) for mz, cz, nk in comps),
-        ])
-        m = np.max(stacked, axis=0)
-        log_w = np.where(np.isfinite(ll_all) & np.isfinite(lp_all), lp_all + ll_all - (m + np.log(np.sum(np.exp(stacked - m), axis=0))), -np.inf)
-        lw_max = float(np.max(log_w))
-        if not math.isfinite(lw_max):
-            return np.zeros(len(log_w), dtype=float), log_w, 0.0
-        w = np.exp(log_w - lw_max)
-        if not (math.isfinite(w_sum := float(w.sum())) and w_sum > 0.0):
-            return np.zeros(len(log_w), dtype=float), log_w, 0.0
-        w /= w_sum
-        return w, log_w, float(1.0 / np.sum(w ** 2))
 
-    w, log_w, ess = _compute_weights()
-    ess_history = [round(ess, 2)]
-    stopped_reason = "zero_mass" if float(w.sum()) <= 0.0 else ("ess_target" if ess >= ess_target else "max_steps")
-    for step in range(n_steps):
-        if ess >= ess_target or float(w.sum()) <= 0.0:
-            stopped_reason = "ess_target" if ess >= ess_target else "zero_mass"
-            break
-        if max_wall_s is not None and (time.monotonic() - t_start) >= float(max_wall_s):
-            stopped_reason = "max_wall_s"
-            break
-        Z = (X_all - scale_mu) / scale_sd
-        mu_new = 0.5 * Z[int(np.argmax(w))] + 0.5 * np.sum(w[:, None] * Z, axis=0)
-        diff = Z - mu_new
-        cov_new = (diff.T * w) @ diff + 0.05 * np.eye(d)
-        cov_new = 0.5 * (cov_new + cov_new.T)
-        X_new = scale_mu + rng.multivariate_normal(mu_new, cov_new, size=n_batch) * scale_sd
-        lp_new = sum(priors[j].logpdf(X_new[:, j]) for j in range(d))
-        valid, ll_new = np.isfinite(lp_new), np.full(n_batch, -np.inf, dtype=float)
-        if np.any(valid):
-            ll_new[valid] = _eval_loglik({names[j]: X_new[valid, j] for j in range(d)}, f"step_{step + 1}")
-            n_lik_evals += int(np.sum(valid))
-        comps.append((mu_new, cov_new, n_batch))
-        n_total += n_batch
-        X_all, ll_all, lp_all = np.vstack([X_all, X_new]), np.concatenate([ll_all, ll_new]), np.concatenate([lp_all, lp_new])
+def amis_imis(
+    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, priors: list[PriorSpec], *,
+    n_init: int = 8000, n_steps: int = 5, n_batch: int = 2000, n_post: int = 500, ess_target: float = 600.0,
+    max_wall_s: float | None = None, early_stop_flat_ess: bool = False, verbose: bool = False, seed: int = 42,
+    loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
+    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None, _compute_module: Any | None = None,
+) -> dict[str, Any]:
+    """Vectorized Adaptive Mixture Importance Sampling (IMIS) with full convergence diagnostics."""
+    _eval_loglik, compute_batches = _make_loglik_evaluator(
+        loglik_fn, loglik_fn_spec=loglik_fn_spec, run_dir=run_dir, compute_mode=compute_mode,
+        chunk_size=chunk_size, cpu_seconds_threshold=cpu_seconds_threshold, max_core_hours=max_core_hours,
+        purpose_prefix="amis_imis", _compute_module=_compute_module,
+    )
+    rng, t_start, d, names = np.random.default_rng(seed), time.monotonic(), len(priors), [p.name for p in priors]
+
+    with parallel_pool():
+        X0 = np.column_stack([p.sample(n_init, rng) for p in priors])
+        prior_draws = {names[j]: X0[:, j].copy() for j in range(d)}
+        ll0, n_lik_evals = _eval_loglik(prior_draws, "init"), int(n_init)
+        lp0 = sum(priors[j].logpdf(X0[:, j]) for j in range(d))
+        scale_mu, scale_sd = X0.mean(axis=0), np.maximum(X0.std(axis=0), 1e-9)
+        X_all, ll_all, lp_all, comps, n_total = X0, ll0, lp0, [], n_init
+
+        def _compute_weights() -> tuple[np.ndarray, np.ndarray, float]:
+            Z = (X_all - scale_mu) / scale_sd
+            log_jac = -float(np.sum(np.log(scale_sd)))
+            stacked = np.vstack([
+                lp_all + math.log(n_init / n_total),
+                *(stats.multivariate_normal.logpdf(Z, mean=mz, cov=cz, allow_singular=True) + log_jac + math.log(nk / n_total) for mz, cz, nk in comps),
+            ])
+            m = np.max(stacked, axis=0)
+            log_w = np.where(np.isfinite(ll_all) & np.isfinite(lp_all), lp_all + ll_all - (m + np.log(np.sum(np.exp(stacked - m), axis=0))), -np.inf)
+            lw_max = float(np.max(log_w))
+            if not math.isfinite(lw_max):
+                return np.zeros(len(log_w), dtype=float), log_w, 0.0
+            w = np.exp(log_w - lw_max)
+            if not (math.isfinite(w_sum := float(w.sum())) and w_sum > 0.0):
+                return np.zeros(len(log_w), dtype=float), log_w, 0.0
+            w /= w_sum
+            return w, log_w, float(1.0 / np.sum(w ** 2))
+
         w, log_w, ess = _compute_weights()
-        ess_history.append(round(ess, 2))
-        elapsed = time.monotonic() - t_start
-        if verbose or elapsed >= 5.0:
-            print(f"[calib] step {step + 1}/{n_steps}: ess={ess:.1f} lik_evals={n_lik_evals} sec_per_1k={1000.0 * elapsed / max(n_lik_evals, 1):.2f} elapsed={elapsed:.1f}s", flush=True)
-        if early_stop_flat_ess and step >= 3 and len(ess_history) >= 4 and ess < 10.0 and max(ess_history[-3:]) <= max(ess_history[-4] * 1.10, 2.0):
-            stopped_reason = "flat_ess_stalled"
-            break
-    stopped_reason = "ess_target" if ess >= ess_target else ("zero_mass" if float(w.sum()) <= 0.0 else stopped_reason)
+        ess_history = [round(ess, 2)]
+        stopped_reason = "zero_mass" if float(w.sum()) <= 0.0 else ("ess_target" if ess >= ess_target else "max_steps")
+        for step in range(n_steps):
+            if ess >= ess_target or float(w.sum()) <= 0.0:
+                stopped_reason = "ess_target" if ess >= ess_target else "zero_mass"
+                break
+            if max_wall_s is not None and (time.monotonic() - t_start) >= float(max_wall_s):
+                stopped_reason = "max_wall_s"
+                break
+            Z = (X_all - scale_mu) / scale_sd
+            mu_new = 0.5 * Z[int(np.argmax(w))] + 0.5 * np.sum(w[:, None] * Z, axis=0)
+            diff = Z - mu_new
+            cov_new = (diff.T * w) @ diff + 0.05 * np.eye(d)
+            cov_new = 0.5 * (cov_new + cov_new.T)
+            X_new = scale_mu + rng.multivariate_normal(mu_new, cov_new, size=n_batch) * scale_sd
+            lp_new = sum(priors[j].logpdf(X_new[:, j]) for j in range(d))
+            valid, ll_new = np.isfinite(lp_new), np.full(n_batch, -np.inf, dtype=float)
+            if np.any(valid):
+                ll_new[valid] = _eval_loglik({names[j]: X_new[valid, j] for j in range(d)}, f"step_{step + 1}")
+                n_lik_evals += int(np.sum(valid))
+            comps.append((mu_new, cov_new, n_batch))
+            n_total += n_batch
+            X_all, ll_all, lp_all = np.vstack([X_all, X_new]), np.concatenate([ll_all, ll_new]), np.concatenate([lp_all, lp_new])
+            w, log_w, ess = _compute_weights()
+            ess_history.append(round(ess, 2))
+            elapsed = time.monotonic() - t_start
+            if verbose or elapsed >= 5.0:
+                print(f"[calib] step {step + 1}/{n_steps}: ess={ess:.1f} lik_evals={n_lik_evals} sec_per_1k={1000.0 * elapsed / max(n_lik_evals, 1):.2f} elapsed={elapsed:.1f}s", flush=True)
+            if early_stop_flat_ess and step >= 3 and len(ess_history) >= 4 and ess < 10.0 and max(ess_history[-3:]) <= max(ess_history[-4] * 1.10, 2.0):
+                stopped_reason = "flat_ess_stalled"
+                break
+        stopped_reason = "ess_target" if ess >= ess_target else ("zero_mass" if float(w.sum()) <= 0.0 else stopped_reason)
 
     degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
     if degenerate:
@@ -309,6 +327,470 @@ def amis_imis(
         "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
         "stopped_reason": stopped_reason, "ess_history": ess_history,
         "wall_seconds": round(elapsed_tot, 3), "sec_per_1k_evals": round(1000.0 * elapsed_tot / max(n_lik_evals, 1), 3),
+    }
+    if compute_batches:
+        out["compute_telemetry"] = compute_batches
+    return out
+
+
+class _ProbitPriorTransform:
+    """Exact truncated inverse-CDF bijection between z ~ N(0, I_d) and theta ~ prod_j PriorSpec_j."""
+
+    def __init__(self, priors: Sequence[PriorSpec]) -> None:
+        self.priors = list(priors)
+        self.names = [p.name for p in self.priors]
+        self.d = len(self.priors)
+        self._meta: list[tuple[Any, ...]] = []
+        for p in self.priors:
+            lo, hi = p._bounds()
+            if p.dist == "uniform":
+                self._meta.append(("uniform", lo, hi))
+            elif p.dist in ("normal", "lognormal"):
+                mu = p.a if p.dist == "normal" else math.log(p.a)
+                sd = p.b
+                a_p = ((lo - mu) / sd) if (p.dist == "normal" and math.isfinite(lo)) else (
+                    ((math.log(lo) - mu) / sd) if (p.dist == "lognormal" and lo > 0.0 and math.isfinite(lo)) else -np.inf
+                )
+                b_p = ((hi - mu) / sd) if (p.dist == "normal" and math.isfinite(hi)) else (
+                    ((math.log(hi) - mu) / sd) if (p.dist == "lognormal" and math.isfinite(hi)) else np.inf
+                )
+                self._meta.append((p.dist, lo, hi, mu, sd, a_p, b_p, math.isfinite(a_p) or math.isfinite(b_p)))
+            else:
+                rv, a_p, b_p, use_sf, has_lo, has_hi = p._trunc_rv()
+                s_lo = float(rv.sf(a_p)) if has_lo else 1.0
+                s_hi = float(rv.sf(b_p)) if has_hi else 0.0
+                c_lo = float(rv.cdf(a_p)) if has_lo else 0.0
+                c_hi = float(rv.cdf(b_p)) if has_hi else 1.0
+                if not use_sf and (c_hi - c_lo) <= 1e-15:
+                    raise ValueError(f"Prior {p.name} truncation [{lo}, {hi}] has negligible probability mass")
+                if use_sf and (s_lo - s_hi) <= 1e-15 and (c_hi - c_lo) <= 1e-15:
+                    raise ValueError(f"Prior {p.name} truncation [{lo}, {hi}] has negligible probability mass")
+                self._meta.append((p.dist, lo, hi, rv, use_sf and (s_lo - s_hi > 1e-15), s_lo, s_hi, c_lo, c_hi))
+
+    def to_theta(self, Z: np.ndarray) -> np.ndarray:
+        """Map unconstrained Z (n, d) ~ N(0, I) to exact natural-scale truncated prior coordinates."""
+        Z_arr = np.asarray(Z, dtype=float)
+        if Z_arr.ndim == 1:
+            Z_arr = Z_arr[None, :]
+        n = Z_arr.shape[0]
+        X = np.empty((n, self.d), dtype=float)
+        for j, meta in enumerate(self._meta):
+            zj = np.clip(Z_arr[:, j], -8.2, 8.2)
+            kind = meta[0]
+            if kind == "uniform":
+                _, lo, hi = meta
+                u = special.ndtr(zj)
+                X[:, j] = lo + u * (hi - lo)
+            elif kind in ("normal", "lognormal"):
+                _, lo, hi, mu, sd, a_p, b_p, is_trunc = meta
+                if not is_trunc:
+                    y = mu + sd * Z_arr[:, j]
+                else:
+                    y = np.empty(n, dtype=float)
+                    low_m = zj <= 0.0
+                    if np.any(low_m):
+                        y[low_m] = stats.truncnorm.ppf(np.clip(special.ndtr(zj[low_m]), 1e-16, 1.0 - 1e-16), a_p, b_p, loc=mu, scale=sd)
+                    if np.any(~low_m):
+                        y[~low_m] = stats.truncnorm.isf(np.clip(special.ndtr(-zj[~low_m]), 1e-16, 1.0 - 1e-16), a_p, b_p, loc=mu, scale=sd)
+                val = y if kind == "normal" else np.exp(np.clip(y, -700.0, 700.0))
+                if math.isfinite(lo):
+                    val = np.maximum(val, lo)
+                if math.isfinite(hi):
+                    val = np.minimum(val, hi)
+                X[:, j] = val
+            else:
+                _, lo, hi, rv, use_sf, s_lo, s_hi, c_lo, c_hi = meta
+                if use_sf:
+                    sv = np.clip(s_hi + special.ndtr(-zj) * (s_lo - s_hi), 1e-300, 1.0 - 1e-16)
+                    val = np.asarray(rv.isf(sv), dtype=float)
+                else:
+                    cv = np.clip(c_lo + special.ndtr(zj) * (c_hi - c_lo), 1e-16, 1.0 - 1e-16)
+                    val = np.asarray(rv.ppf(cv), dtype=float)
+                if math.isfinite(lo):
+                    val = np.maximum(val, lo)
+                if math.isfinite(hi):
+                    val = np.minimum(val, hi)
+                X[:, j] = val
+        return X
+
+    def to_z(self, X: np.ndarray) -> np.ndarray:
+        """Inverse map from natural-scale theta (n, d) to unconstrained Z ~ N(0, I)."""
+        X_arr = np.asarray(X, dtype=float)
+        if X_arr.ndim == 1:
+            X_arr = X_arr[None, :]
+        n = X_arr.shape[0]
+        Z = np.empty((n, self.d), dtype=float)
+        for j, meta in enumerate(self._meta):
+            xj = X_arr[:, j]
+            kind = meta[0]
+            if kind == "uniform":
+                _, lo, hi = meta
+                u = np.clip((xj - lo) / max(hi - lo, 1e-300), 1e-15, 1.0 - 1e-15)
+                Z[:, j] = special.ndtri(u)
+            elif kind in ("normal", "lognormal"):
+                _, lo, hi, mu, sd, a_p, b_p, is_trunc = meta
+                y = xj if kind == "normal" else np.log(np.maximum(xj, 1e-300))
+                if not is_trunc:
+                    Z[:, j] = (y - mu) / sd
+                else:
+                    u = np.clip(stats.truncnorm.cdf(y, a_p, b_p, loc=mu, scale=sd), 1e-15, 1.0 - 1e-15)
+                    Z[:, j] = special.ndtri(u)
+            else:
+                _, lo, hi, rv, use_sf, s_lo, s_hi, c_lo, c_hi = meta
+                if use_sf:
+                    s_val = np.asarray(rv.sf(xj), dtype=float)
+                    u = np.clip(1.0 - (s_val - s_hi) / max(s_lo - s_hi, 1e-300), 1e-15, 1.0 - 1e-15)
+                else:
+                    c_val = np.asarray(rv.cdf(xj), dtype=float)
+                    u = np.clip((c_val - c_lo) / max(c_hi - c_lo, 1e-300), 1e-15, 1.0 - 1e-15)
+                Z[:, j] = special.ndtri(u)
+        return Z
+
+    def to_dict(self, X: np.ndarray) -> dict[str, np.ndarray]:
+        return {self.names[j]: X[:, j] for j in range(self.d)}
+
+
+def _regularize_cov(cov: np.ndarray, *, min_eig_floor: float = 1e-7, rel_eig_floor: float = 0.005) -> np.ndarray:
+    """Symmetrize and eigenvalue-floor a covariance matrix for stable Cholesky / MVN density."""
+    c = 0.5 * (np.asarray(cov, dtype=float) + np.asarray(cov, dtype=float).T)
+    if not np.all(np.isfinite(c)):
+        return np.eye(c.shape[0], dtype=float)
+    evals, evecs = np.linalg.eigh(c)
+    pos = evals[evals > 0.0]
+    floor = max(float(min_eig_floor), float(rel_eig_floor) * (float(np.median(pos)) if pos.size else 1.0))
+    evals = np.maximum(evals, floor)
+    c_reg = (evecs * evals) @ evecs.T
+    return 0.5 * (c_reg + c_reg.T)
+
+
+def _shrink_cov(cov: np.ndarray, n_eff: float) -> np.ndarray:
+    """Light diagonal shrinkage countering Marchenko-Pastur eigenvalue distortion when d / n_eff is non-trivial."""
+    c = 0.5 * (np.asarray(cov, dtype=float) + np.asarray(cov, dtype=float).T)
+    d = c.shape[0]
+    if d <= 1 or not np.all(np.isfinite(c)):
+        return c
+    lam = min(0.25, float(d) / max(2.0 * float(n_eff), 1.0))
+    return (1.0 - lam) * c + lam * np.diag(np.maximum(np.diag(c), 0.0))
+
+
+def _mvt_sample(rng: np.random.Generator, mean: np.ndarray, scale_cov: np.ndarray, df: float, size: int) -> np.ndarray:
+    """Exact vectorized multivariate Student-t draws: mean + sqrt(df / chi2(df)) * N(0, scale_cov)."""
+    d = mean.shape[0]
+    L = np.linalg.cholesky(scale_cov)
+    chi2 = rng.chisquare(df, size=size)
+    scales = np.sqrt(df / np.maximum(chi2, 1e-30))
+    return mean[None, :] + scales[:, None] * (rng.standard_normal((size, d)) @ L.T)
+
+
+def _mvt_logpdf(Z: np.ndarray, mean: np.ndarray, scale_cov: np.ndarray, df: float) -> np.ndarray:
+    """Exact vectorized multivariate Student-t log-density via Cholesky triangular solve."""
+    d = Z.shape[1]
+    L = np.linalg.cholesky(scale_cov)
+    diff = Z - mean[None, :]
+    sol = linalg.solve_triangular(L, diff.T, lower=True, check_finite=False)
+    maha2 = np.sum(sol * sol, axis=0)
+    log_det = 2.0 * float(np.sum(np.log(np.diag(L))))
+    const = (
+        math.lgamma(0.5 * (df + d))
+        - math.lgamma(0.5 * df)
+        - 0.5 * d * math.log(df * math.pi)
+        - 0.5 * log_det
+    )
+    return const - 0.5 * (df + d) * np.log1p(maha2 / df)
+
+
+def _std_norm_logpdf_sum(Z: np.ndarray) -> np.ndarray:
+    d = Z.shape[1]
+    return -0.5 * d * math.log(2.0 * math.pi) - 0.5 * np.sum(Z * Z, axis=1)
+
+
+def _tempered_ess(ll: np.ndarray, delta: float) -> tuple[float, np.ndarray]:
+    lw = np.where(np.isfinite(ll), delta * ll, -np.inf)
+    m = float(np.max(lw))
+    if not math.isfinite(m):
+        return 0.0, np.zeros_like(ll, dtype=float)
+    w = np.exp(lw - m)
+    s = float(np.sum(w))
+    if not (math.isfinite(s) and s > 0.0):
+        return 0.0, np.zeros_like(ll, dtype=float)
+    w /= s
+    return float(1.0 / np.sum(w * w)), w
+
+
+def tempered_smc_amis(
+    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, priors: list[PriorSpec], *,
+    n_particles: int = 128, n_mh_steps: int = 3, ess_resample_frac: float = 0.55, smc_max_evals: int = 10000,
+    q_scale: float = 1.15, n_init: int = 2000, n_steps: int = 5, n_batch: int = 1000, n_post: int = 500,
+    ess_target: float = 600.0, max_wall_s: float | None = None, early_stop_flat_ess: bool = False,
+    verbose: bool = False, seed: int = 42,
+    loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
+    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None, _compute_module: Any | None = None,
+) -> dict[str, Any]:
+    """Adaptive Tempered Resample-Move SMC warm-start followed by exact importance-corrected AMIS in probit-prior space.
+
+    Phase 1 tempers beta: 0 -> 1 in exact unconstrained probit-prior coordinates z ~ N(0, I_d),
+    using batch-parallel covariance-adapted RW-MH moves (saturating multi-core CPU pools).
+    Phase 2 runs exact defensive AMIS in z-space centered on the SMC cloud targeting the exact
+    beta = 1.0 original posterior (zero approximation error even if Phase 1 stops at beta < 1).
+    Returns the exact same schema as `amis_imis(...)` plus `smc_telemetry`.
+    """
+    n_p = max(16, int(n_particles))
+    n_mh = max(1, int(n_mh_steps))
+    ess_frac = float(ess_resample_frac)
+    if not (0.1 <= ess_frac <= 0.99):
+        raise ValueError("tempered_smc_amis requires ess_resample_frac in [0.1, 0.99]")
+    _eval_loglik, compute_batches = _make_loglik_evaluator(
+        loglik_fn, loglik_fn_spec=loglik_fn_spec, run_dir=run_dir, compute_mode=compute_mode,
+        chunk_size=chunk_size, cpu_seconds_threshold=cpu_seconds_threshold, max_core_hours=max_core_hours,
+        purpose_prefix="tempered_smc_amis", _compute_module=_compute_module,
+    )
+    rng, t_start = np.random.default_rng(seed), time.monotonic()
+    xf = _ProbitPriorTransform(priors)
+    d, names = xf.d, xf.names
+    prior_draws = {names[j]: priors[j].sample(min(max(int(n_init), 500), 2000), rng) for j in range(d)}
+
+    def _eval_z(Z_pts: np.ndarray, tag: str) -> tuple[np.ndarray, np.ndarray]:
+        X_pts = xf.to_theta(Z_pts)
+        ll_pts = _eval_loglik(xf.to_dict(X_pts), tag)
+        return X_pts, ll_pts
+
+    with parallel_pool():
+        # --- Phase 1: Adaptive Tempered Resample-Move SMC in probit-prior z-space ---
+        t_smc_start = time.monotonic()
+        Z_p = rng.standard_normal((n_p, d))
+        _, ll_p = _eval_z(Z_p, "smc_init")
+        smc_evals = int(n_p)
+        fin_mask = np.isfinite(ll_p)
+        if int(np.sum(fin_mask)) < max(8, n_p // 4) and smc_evals + n_p <= max(int(smc_max_evals), 2 * n_p):
+            Z_extra = rng.standard_normal((n_p, d))
+            _, ll_extra = _eval_z(Z_extra, "smc_init_refill")
+            smc_evals += int(n_p)
+            Z_comb, ll_comb = np.vstack([Z_p, Z_extra]), np.concatenate([ll_p, ll_extra])
+            fin_idx = np.flatnonzero(np.isfinite(ll_comb))
+            if fin_idx.size > 0:
+                pick = fin_idx[rng.integers(0, fin_idx.size, size=n_p)] if fin_idx.size < n_p else fin_idx[:n_p]
+                Z_p, ll_p = Z_comb[pick].copy(), ll_comb[pick].copy()
+
+        beta = 0.0
+        n_temps = 0
+        acc_rates: list[float] = []
+        mh_scale = 2.38 / math.sqrt(max(d, 1))
+        smc_wall_limit = (0.55 * float(max_wall_s)) if max_wall_s is not None else None
+        smc_target_ess = ess_frac * n_p
+
+        if np.any(np.isfinite(ll_p)) and int(smc_max_evals) > smc_evals:
+            while beta < 1.0 - 1e-12:
+                if smc_evals + n_p > int(smc_max_evals):
+                    break
+                if smc_wall_limit is not None and (time.monotonic() - t_start) >= smc_wall_limit:
+                    break
+                rem = 1.0 - beta
+                ess_full, w_step = _tempered_ess(ll_p, rem)
+                if ess_full >= smc_target_ess:
+                    delta = rem
+                else:
+                    lo_d, hi_d = 0.0, rem
+                    for _ in range(40):
+                        mid = 0.5 * (lo_d + hi_d)
+                        ess_m, _ = _tempered_ess(ll_p, mid)
+                        if ess_m >= smc_target_ess:
+                            lo_d = mid
+                        else:
+                            hi_d = mid
+                    delta = max(lo_d, 1e-12)
+                    _, w_step = _tempered_ess(ll_p, delta)
+                if float(np.sum(w_step)) <= 0.0:
+                    break
+                beta = min(1.0, beta + delta)
+                n_temps += 1
+
+                # Systematic resampling
+                cdf = np.cumsum(w_step)
+                cdf[-1] = 1.0
+                anc = np.minimum(np.searchsorted(cdf, (rng.random() + np.arange(n_p)) / n_p, side="right"), n_p - 1)
+                Z_p, ll_p = Z_p[anc].copy(), ll_p[anc].copy()
+
+                # Empirical covariance in z-space (shrunk for high-d stability) for correlated RW-MH rejuvenation
+                z_cov = np.cov(Z_p, rowvar=False) if n_p > d + 2 else np.diag(np.maximum(np.var(Z_p, axis=0), 1e-4))
+                z_cov = _regularize_cov(_shrink_cov(np.atleast_2d(z_cov), float(n_p)), min_eig_floor=1e-7, rel_eig_floor=0.005)
+                L_chol = np.linalg.cholesky(z_cov)
+
+                # On the final beta=1.0 step, take extra settling moves so particles finish converging to the exact mode
+                is_final_beta = beta >= 1.0 - 1e-12
+                steps_here = (2 * n_mh) if is_final_beta else n_mh
+                k_step = 0
+                while k_step < steps_here:
+                    if smc_evals + n_p > int(smc_max_evals):
+                        break
+                    if smc_wall_limit is not None and (time.monotonic() - t_start) >= smc_wall_limit:
+                        break
+                    # Refresh Cholesky halfway through final beta=1.0 settling
+                    if is_final_beta and k_step == n_mh and n_p > d + 2:
+                        z_cov = _regularize_cov(_shrink_cov(np.atleast_2d(np.cov(Z_p, rowvar=False)), float(n_p)), min_eig_floor=1e-7, rel_eig_floor=0.005)
+                        L_chol = np.linalg.cholesky(z_cov)
+                    Z_prop = Z_p + mh_scale * (rng.standard_normal((n_p, d)) @ L_chol.T)
+                    _, ll_prop = _eval_z(Z_prop, f"smc_t{n_temps}_mh{k_step + 1}")
+                    smc_evals += int(n_p)
+                    lp_cur = -0.5 * np.sum(Z_p * Z_p, axis=1) + beta * ll_p
+                    lp_new = -0.5 * np.sum(Z_prop * Z_prop, axis=1) + beta * ll_prop
+                    log_acc = np.where(np.isfinite(ll_prop), lp_new - lp_cur, -np.inf)
+                    accept = np.log(rng.random(n_p)) < log_acc
+                    if np.any(accept):
+                        Z_p[accept] = Z_prop[accept]
+                        ll_p[accept] = ll_prop[accept]
+                    acc_rate = float(np.mean(accept))
+                    acc_rates.append(acc_rate)
+                    mh_scale = float(np.clip(mh_scale * math.exp(0.5 * (acc_rate - 0.25)), 0.05 / math.sqrt(max(d, 1)), 4.0 / math.sqrt(max(d, 1))))
+                    k_step += 1
+                    # If acceptance collapsed on the last planned non-final step, allow 1 adaptive recovery step
+                    if (not is_final_beta) and k_step == steps_here and steps_here == n_mh and acc_rate < 0.08:
+                        steps_here += 1
+
+                if verbose:
+                    el = time.monotonic() - t_start
+                    print(f"[calib:smc] temp {n_temps}: beta={beta:.5f} max_ll={float(np.nanmax(ll_p)):.2f} acc={acc_rates[-1] if acc_rates else 0.0:.2f} evals={smc_evals} elapsed={el:.1f}s", flush=True)
+
+        smc_wall_s = time.monotonic() - t_smc_start
+
+        # --- Phase 2: Exact Importance-Corrected Student-t Defensive AMIS in z-space (beta = 1.0 exact) ---
+        df_focus, df_wide = 8.0, 4.0
+        t_cov_to_scale_focus = (df_focus - 2.0) / df_focus
+        t_cov_to_scale_wide = (df_wide - 2.0) / df_wide
+        fin_p = np.isfinite(ll_p)
+        if int(np.sum(fin_p)) >= max(4, d + 2):
+            Zf = Z_p[fin_p]
+            llf = ll_p[fin_p]
+            n_cloud = float(Zf.shape[0])
+            if beta < 1.0 - 1e-6:
+                rem_w_ess, w_cloud = _tempered_ess(llf, min(1.0 - beta, 0.25))
+                if rem_w_ess >= max(4.0, 0.1 * n_cloud):
+                    mu_0 = np.sum(w_cloud[:, None] * Zf, axis=0)
+                    diff0 = Zf - mu_0
+                    cov_base = (diff0.T * w_cloud) @ diff0
+                    n_cloud = rem_w_ess
+                else:
+                    mu_0 = np.mean(Zf, axis=0)
+                    cov_base = np.cov(Zf, rowvar=False)
+            else:
+                mu_0 = np.mean(Zf, axis=0)
+                cov_base = np.cov(Zf, rowvar=False)
+            cov_base = _regularize_cov(_shrink_cov(np.atleast_2d(cov_base), n_cloud), min_eig_floor=1e-7, rel_eig_floor=0.005)
+            scale_focus = t_cov_to_scale_focus * (float(q_scale) ** 2) * cov_base
+            scale_wide = t_cov_to_scale_wide * ((2.0 * float(q_scale)) ** 2) * cov_base + 0.05 * np.eye(d)
+        elif np.any(fin_p):
+            mu_0 = np.mean(Z_p[fin_p], axis=0)
+            cov_base = np.eye(d, dtype=float)
+            scale_focus = t_cov_to_scale_focus * cov_base
+            scale_wide = t_cov_to_scale_wide * 4.0 * cov_base
+        else:
+            mu_0 = np.zeros(d, dtype=float)
+            cov_base = np.eye(d, dtype=float)
+            scale_focus = t_cov_to_scale_focus * cov_base
+            scale_wide = t_cov_to_scale_wide * 4.0 * cov_base
+
+        scale_focus = _regularize_cov(scale_focus, min_eig_floor=1e-7, rel_eig_floor=0.005)
+        scale_wide = _regularize_cov(scale_wide, min_eig_floor=1e-5, rel_eig_floor=0.005)
+
+        n0 = max(32, int(n_init))
+        n0_wide = max(1, int(round(0.10 * n0)))
+        n0_focus = n0 - n0_wide
+        Z0 = np.vstack([
+            _mvt_sample(rng, mu_0, scale_focus, df_focus, n0_focus),
+            _mvt_sample(rng, mu_0, scale_wide, df_wide, n0_wide),
+        ])
+        X0, ll0 = _eval_z(Z0, "amis_init")
+        Z_all, X_all, ll_all = Z0, X0, ll0
+        comps_z: list[tuple[np.ndarray, np.ndarray, float, int]] = [
+            (mu_0, scale_focus, df_focus, n0_focus),
+            (mu_0, scale_wide, df_wide, n0_wide),
+        ]
+        n_is_total = int(n0)
+        n_lik_evals = int(smc_evals + n0)
+
+        def _compute_weights_z() -> tuple[np.ndarray, np.ndarray, float]:
+            lp_z = _std_norm_logpdf_sum(Z_all)
+            stacked = np.vstack([
+                _mvt_logpdf(Z_all, mz, sz, dfz) + math.log(nk / n_is_total)
+                for mz, sz, dfz, nk in comps_z
+            ])
+            m = np.max(stacked, axis=0)
+            log_q = m + np.log(np.sum(np.exp(stacked - m), axis=0))
+            log_w = np.where(np.isfinite(ll_all), lp_z + ll_all - log_q, -np.inf)
+            lw_max = float(np.max(log_w))
+            if not math.isfinite(lw_max):
+                return np.zeros(len(log_w), dtype=float), log_w, 0.0
+            w = np.exp(log_w - lw_max)
+            if not (math.isfinite(w_sum := float(w.sum())) and w_sum > 0.0):
+                return np.zeros(len(log_w), dtype=float), log_w, 0.0
+            w /= w_sum
+            return w, log_w, float(1.0 / np.sum(w ** 2))
+
+        w, log_w, ess = _compute_weights_z()
+        ess_history = [round(ess, 2)]
+        stopped_reason = "zero_mass" if float(w.sum()) <= 0.0 else ("ess_target" if ess >= ess_target else "max_steps")
+        for step in range(int(n_steps)):
+            if ess >= ess_target or float(w.sum()) <= 0.0:
+                stopped_reason = "ess_target" if ess >= ess_target else "zero_mass"
+                break
+            if max_wall_s is not None and (time.monotonic() - t_start) >= float(max_wall_s):
+                stopped_reason = "max_wall_s"
+                break
+            mu_w = np.sum(w[:, None] * Z_all, axis=0)
+            z_best = Z_all[int(np.argmax(w))]
+            mu_new = (0.25 * z_best + 0.75 * mu_w) if ess >= 10.0 else (0.65 * z_best + 0.35 * mu_w)
+            diff = Z_all - mu_w
+            w_cov = (diff.T * w) @ diff
+            # Shrink low-ESS weighted covariance smoothly toward the well-conditioned SMC covariance
+            alpha_cov = float(ess) / (float(ess) + 2.0 * float(d))
+            cov_blend = alpha_cov * w_cov + (1.0 - alpha_cov) * cov_base
+            cov_blend = _regularize_cov(_shrink_cov(cov_blend, max(ess, float(n_p))), min_eig_floor=1e-7, rel_eig_floor=0.005)
+            zoom = 0.65 if ess < 5.0 else (0.85 if ess < 16.0 else 1.0)
+            scale_new = _regularize_cov(t_cov_to_scale_focus * ((zoom * float(q_scale)) ** 2) * cov_blend, min_eig_floor=1e-7, rel_eig_floor=0.005)
+            nb = max(16, int(n_batch))
+            Z_new = _mvt_sample(rng, mu_new, scale_new, df_focus, nb)
+            X_new, ll_new = _eval_z(Z_new, f"amis_step_{step + 1}")
+            n_lik_evals += nb
+            n_is_total += nb
+            comps_z.append((mu_new, scale_new, df_focus, nb))
+            Z_all = np.vstack([Z_all, Z_new])
+            X_all = np.vstack([X_all, X_new])
+            ll_all = np.concatenate([ll_all, ll_new])
+            w, log_w, ess = _compute_weights_z()
+            ess_history.append(round(ess, 2))
+            elapsed = time.monotonic() - t_start
+            if verbose or elapsed >= 5.0:
+                print(f"[calib:smc-amis] step {step + 1}/{n_steps}: ess={ess:.1f} lik_evals={n_lik_evals} sec_per_1k={1000.0 * elapsed / max(n_lik_evals, 1):.2f} elapsed={elapsed:.1f}s", flush=True)
+            if early_stop_flat_ess and step >= 3 and len(ess_history) >= 4 and ess < 10.0 and max(ess_history[-3:]) <= max(ess_history[-4] * 1.10, 2.0):
+                stopped_reason = "flat_ess_stalled"
+                break
+        stopped_reason = "ess_target" if ess >= ess_target else ("zero_mass" if float(w.sum()) <= 0.0 else stopped_reason)
+
+    degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
+    if degenerate:
+        post_draws, rhats, n_unique_post = {names[j]: np.array([], dtype=float) for j in range(d)}, np.full(d, float("nan"), dtype=float), 0
+    else:
+        idx = np.minimum(np.searchsorted(np.cumsum(w), (rng.random() + np.arange(n_post)) / n_post), len(w) - 1)
+        post_draws, rhats, n_unique_post = {names[j]: X_all[idx, j].copy() for j in range(d)}, _split_batch_rhat(X_all, w, rng=rng), int(len(np.unique(idx)))
+    rhat_max_val = float(np.nanmax(rhats)) if np.any(np.isfinite(rhats)) else (float("inf") if np.any(np.isposinf(rhats)) else float("nan"))
+    elapsed_tot = time.monotonic() - t_start
+    out = {
+        "degenerate": degenerate, "posterior_draws": post_draws, "prior_draws": prior_draws,
+        "all_draws": {names[j]: X_all[:, j] for j in range(d)}, "weights": w,
+        "ess": round(ess, 2), "n_total_evals": int(smc_evals + n_is_total), "n_lik_evals": int(n_lik_evals),
+        "n_post": int(0 if degenerate else n_post), "n_unique_post": n_unique_post, "pareto_k": _pareto_khat(log_w),
+        "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
+        "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
+        "stopped_reason": stopped_reason, "ess_history": ess_history,
+        "wall_seconds": round(elapsed_tot, 3), "sec_per_1k_evals": round(1000.0 * elapsed_tot / max(n_lik_evals, 1), 3),
+        "smc_telemetry": {
+            "beta_final": round(float(beta), 6),
+            "reached_beta1": bool(beta >= 1.0 - 1e-6),
+            "n_temps": int(n_temps),
+            "smc_evals": int(smc_evals),
+            "n_is_draws": int(n_is_total),
+            "smc_wall_s": round(float(smc_wall_s), 3),
+            "mean_acc_rate": round(float(np.mean(acc_rates)), 4) if acc_rates else 0.0,
+        },
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
@@ -668,20 +1150,178 @@ def _is_spawn_importable(fn: Callable[..., Any]) -> bool:
     return getattr(fn, "__module__", None) != "__main__" or bool(main_file and Path(str(main_file)).is_file())
 
 
-def run_parallel(fn: Callable[[Any], Any], items: list[Any], *, max_workers: int | None = None) -> list[Any]:
-    """Run independent compute items across CPU cores with safe sequential fallback."""
+_POOL_LOCK = threading.Lock()
+_REUSE_POOLS: dict[tuple[int, str, int], concurrent.futures.ProcessPoolExecutor] = {}
+_POOL_SCOPE_LOCAL = threading.local()
+
+
+def _pool_scope_stack() -> list[dict[str, Any]]:
+    stack = getattr(_POOL_SCOPE_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _POOL_SCOPE_LOCAL.stack = stack
+    return stack
+
+
+def _shutdown_executor_quiet(ex: concurrent.futures.ProcessPoolExecutor) -> None:
+    try:
+        ex.shutdown(wait=True, cancel_futures=False)
+    except Exception:
+        try:
+            ex.shutdown(wait=False)
+        except Exception:
+            pass
+
+
+def shutdown_parallel_pool() -> None:
+    """Cleanly shut down any process-wide cached `run_parallel(..., reuse_pool=True)` worker pools."""
+    pid = os.getpid()
+    with _POOL_LOCK:
+        stale = [k for k in _REUSE_POOLS if k[0] == pid]
+        pools = [_REUSE_POOLS.pop(k) for k in stale]
+    for ex in pools:
+        _shutdown_executor_quiet(ex)
+
+
+atexit.register(shutdown_parallel_pool)
+
+
+@contextlib.contextmanager
+def parallel_pool(max_workers: int | None = None) -> Iterator[None]:
+    """Scope-managed persistent worker pool for repeated `run_parallel()` batches (e.g., inside `amis_imis` / `tempered_smc_amis`).
+
+    Workers are forked/spawned lazily on the first `run_parallel()` call inside the scope, reused for all
+    subsequent batches in that scope (avoiding repeated fork/teardown overhead), and shut down cleanly on exit
+    so parent globals mutated between separate calibration folds are never stale across scopes.
+    Nested `parallel_pool()` scopes reuse the outermost active scope.
+    """
+    stack = _pool_scope_stack()
+    if stack:
+        yield
+        return
+    scope: dict[str, Any] = {
+        "pid": os.getpid(),
+        "default_max_workers": None if max_workers is None else max(1, int(max_workers)),
+        "pools": {},
+    }
+    stack.append(scope)
+    try:
+        yield
+    finally:
+        stack.pop()
+        if scope["pid"] == os.getpid():
+            for ex in scope["pools"].values():
+                _shutdown_executor_quiet(ex)
+        scope["pools"].clear()
+
+
+def _get_or_create_pool(
+    cache: dict[tuple[int, str, int], concurrent.futures.ProcessPoolExecutor],
+    key: tuple[int, str, int],
+    *,
+    locked: bool = False,
+) -> concurrent.futures.ProcessPoolExecutor:
+    _, sm, workers = key
+    if locked:
+        with _POOL_LOCK:
+            ex = cache.get(key)
+            if ex is None:
+                ex = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers,
+                    mp_context=multiprocessing.get_context(sm),
+                    initializer=_parallel_worker_init,
+                )
+                cache[key] = ex
+            return ex
+    ex = cache.get(key)
+    if ex is None:
+        ex = concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context(sm),
+            initializer=_parallel_worker_init,
+        )
+        cache[key] = ex
+    return ex
+
+
+def run_parallel(
+    fn: Callable[[Any], Any],
+    items: list[Any],
+    *,
+    max_workers: int | None = None,
+    chunksize: int | None = None,
+    reuse_pool: bool = False,
+) -> list[Any]:
+    """Run independent compute items across CPU cores with persistent-pool reuse and safe sequential fallback."""
     seq = list(items)
-    workers = min(len(seq), _available_cpus() if max_workers is None else max(1, int(max_workers)))
+    stack = _pool_scope_stack()
+    active_scope = stack[-1] if (stack and stack[-1]["pid"] == os.getpid()) else None
+    eff_max = max_workers if max_workers is not None else (active_scope["default_max_workers"] if active_scope else None)
+    workers = min(len(seq), _available_cpus() if eff_max is None else max(1, int(eff_max)))
     sm = multiprocessing.get_start_method(allow_none=True) or ("fork" if sys.platform.startswith("linux") else "spawn")
     if len(seq) <= 1 or workers <= 1 or (sm != "fork" and not _is_spawn_importable(fn)):
         return [fn(x) for x in seq]
     try:
-        pickle.dumps((fn, seq))
-        ex = concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_parallel_worker_init)
+        # O(1) picklability check on fn + representative item instead of serializing the whole batch twice
+        pickle.dumps((fn, seq[0]))
+    except Exception:
+        return [fn(x) for x in seq]
+
+    cs = max(1, int(chunksize)) if chunksize is not None else max(1, min(32, len(seq) // max(workers * 4, 1)))
+    key = (os.getpid(), sm, workers)
+
+    if active_scope is not None:
+        # Reuse a larger already-warm pool in the same scope if available to avoid spawning extra pools for smaller batches
+        ex = None
+        for (k_pid, k_sm, k_w), cand in active_scope["pools"].items():
+            if k_pid == key[0] and k_sm == key[1] and k_w >= workers:
+                ex = cand
+                key = (k_pid, k_sm, k_w)
+                break
+        if ex is None:
+            try:
+                ex = _get_or_create_pool(active_scope["pools"], key, locked=False)
+            except Exception:
+                return [fn(x) for x in seq]
+        try:
+            return list(ex.map(fn, seq, chunksize=cs))
+        except (concurrent.futures.process.BrokenProcessPool, OSError):
+            broken = active_scope["pools"].pop(key, None)
+            if broken is not None:
+                _shutdown_executor_quiet(broken)
+            return [fn(x) for x in seq]
+        except (pickle.PicklingError, TypeError, AttributeError):
+            return [fn(x) for x in seq]
+
+    if reuse_pool:
+        try:
+            ex = _get_or_create_pool(_REUSE_POOLS, key, locked=True)
+        except Exception:
+            return [fn(x) for x in seq]
+        try:
+            return list(ex.map(fn, seq, chunksize=cs))
+        except (concurrent.futures.process.BrokenProcessPool, OSError):
+            with _POOL_LOCK:
+                broken = _REUSE_POOLS.pop(key, None)
+            if broken is not None:
+                _shutdown_executor_quiet(broken)
+            return [fn(x) for x in seq]
+        except (pickle.PicklingError, TypeError, AttributeError):
+            return [fn(x) for x in seq]
+
+    try:
+        ex = concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context(sm),
+            initializer=_parallel_worker_init,
+        )
     except Exception:
         return [fn(x) for x in seq]
     with ex:
-        return list(ex.map(fn, seq))
+        try:
+            return list(ex.map(fn, seq, chunksize=cs))
+        except (pickle.PicklingError, TypeError, AttributeError):
+            return [fn(x) for x in seq]
 
 
 # --- v4 Lean Primitives: 2-Stage Prior Propagation, Pre-Lock Sanity Suite, & SMC ---

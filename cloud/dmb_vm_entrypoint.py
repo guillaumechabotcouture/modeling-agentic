@@ -98,7 +98,7 @@ def ensure_codex_cli(
 
 
 def ensure_python_deps() -> None:
-    """Ensure lightweight scientific & serialization deps exist in the active Python environment."""
+    """Ensure lightweight scientific, serialization, and JIT acceleration deps exist in the active Python env."""
     needed = [
         ("yaml", "PyYAML"),
         ("requests", "requests"),
@@ -121,6 +121,25 @@ def ensure_python_deps() -> None:
             check=True,
             timeout=600,
         )
+    # Optional native JIT accelerator (best-effort so wheel/arch edge cases never abort VM boot)
+    optional = [("numba", "numba")]
+    missing_opt = []
+    for mod, pkg in optional:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing_opt.append(pkg)
+    if missing_opt:
+        try:
+            cp = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", *missing_opt],
+                check=False,
+                timeout=300,
+            )
+            if getattr(cp, "returncode", 0) != 0:
+                print(f"[dmb-vm] optional dep install skipped ({missing_opt}, rc={cp.returncode})", flush=True)
+        except Exception as exc:
+            print(f"[dmb-vm] optional dep install skipped ({missing_opt}): {exc}", flush=True)
 
 
 def compute_default_omp_threads(cpu_count: int | None = None) -> int:

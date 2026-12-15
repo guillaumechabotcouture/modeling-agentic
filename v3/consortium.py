@@ -547,6 +547,8 @@ def evaluate_lab_readiness(entry: dict[str, Any]) -> tuple[bool, list[str]]:
         or _to_float_safe(pm.get("rolling_wape")) is not None
         or by_fold_has_wape
     )
+    if ("n_train_rows" in pm or entry.get("fit_csv_present") is False) and n_train_rows < 2:
+        failures.append(f"insufficient_train_fit_rows:{n_train_rows}")
     if n_train_rows >= 4 and n_train_periods >= 3 and n_rolling_rows == 0 and not has_reported_rolling:
         failures.append("missing_rolling_origin_evaluation")
     # Hygiene warnings (check_lab_probe_hygiene) are advisory metadata for the independent Autopsy critic,
@@ -560,6 +562,14 @@ def evaluate_lab_readiness(entry: dict[str, Any]) -> tuple[bool, list[str]]:
         free_r2 = _to_float_safe(audit["free_run"].get("r2"))
     if free_r2 is None:
         free_r2 = _to_float_safe(pm.get("train_r2"))
+    if (
+        "n_train_rows" not in pm
+        and entry.get("fit_csv_present") is not False
+        and free_r2 is None
+        and not has_reported_rolling
+        and pm.get("rolling_beats_persistence") is None
+    ):
+        failures.append("missing_fit_evaluation")
     if free_r2 is not None and free_r2 < 0.0:
         failures.append(f"negative_free_run_train_r2:{free_r2:.3f}")
 
