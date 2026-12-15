@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from v3.adapters._proc import accepts_kwarg, detect_timeout_reason, stream_popen
+from v3.adapters._proc import accepts_kwarg, build_cli_path, detect_timeout_reason, stream_popen
 
 DEFAULT_CODEX_MODEL = "gpt-rosalind-astra"
 DEFAULT_CODEX_FALLBACK_MODEL = "gpt-6.2-sol-healthcare"
@@ -261,7 +261,7 @@ def _run_codex_once(
         "OPENBLAS_NUM_THREADS": "2",
         "MKL_NUM_THREADS": "2",
         "NUMEXPR_NUM_THREADS": "2",
-        "PATH": f"/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}",
+        "PATH": build_cli_path(env.get("PATH"), include_local_bin=True),
     })
     if api_key and not use_host_login:
         env["OPENAI_API_KEY"] = api_key

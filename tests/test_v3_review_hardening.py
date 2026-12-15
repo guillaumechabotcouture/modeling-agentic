@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO_ROOT / "cloud"))
 
 from tests.test_v3_verifier import _write_valid_workspace
 from v3 import publish, verifier
-from v3.adapters._proc import detect_timeout_reason, stream_popen
+from v3.adapters._proc import build_cli_path, detect_timeout_reason, stream_popen
 from v3.adapters.claude_cli import run_claude
 from v3.adapters.codex_cli import _is_model_access_error, reset_unavailable_models, run_codex
 from v3.holdout_seal import HoldoutSealManager, _atomic_swap_dir
@@ -910,6 +910,73 @@ def test_overlayfs_swap_restores_backup_if_install_fails() -> None:
         assert not list(root.glob(".data_collected_stage_*"))
 
 
+def test_cli_adapters_preserve_active_python_env_ahead_of_usr_local_bin() -> None:
+    """Coiled/venv Python envs (e.g. /opt/coiled/env/bin with numba) must never be shadowed by /usr/local/bin."""
+    coiled_path = "/home/cloudenv/.local/bin:/opt/coiled/env/bin:/usr/local/bin:/usr/bin:/bin"
+
+    # 1. Direct helper checks across Coiled conda env, bare system python, and symlinked venv
+    p_coiled = build_cli_path(coiled_path, include_local_bin=True, python_executable="/opt/coiled/env/bin/python3")
+    parts_coiled = p_coiled.split(os.pathsep)
+    assert parts_coiled.index("/opt/coiled/env/bin") < parts_coiled.index("/usr/local/bin"), parts_coiled
+    assert parts_coiled.count("/usr/local/bin") == 1, parts_coiled
+
+    p_sys_exe = build_cli_path(coiled_path, include_local_bin=True, python_executable="/usr/local/bin/python3")
+    parts_sys = p_sys_exe.split(os.pathsep)
+    assert parts_sys.index("/opt/coiled/env/bin") < parts_sys.index("/usr/local/bin"), parts_sys
+
+    p_empty = build_cli_path("", include_local_bin=True, python_executable="/usr/local/bin/python3")
+    assert "/usr/local/bin" in p_empty.split(os.pathsep)
+    assert "/usr/bin" in p_empty.split(os.pathsep)
+
+    # Symlinked venv executable must keep the venv bin dir (never .resolve() away to system python)
+    with tempfile.TemporaryDirectory() as td:
+        venv_bin = Path(td) / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        fake_py = venv_bin / "python3"
+        fake_py.symlink_to(Path(sys.executable).resolve())
+        p_venv = build_cli_path("/usr/local/bin:/usr/bin:/bin", python_executable=fake_py)
+        parts_venv = p_venv.split(os.pathsep)
+        assert parts_venv[0] == str(venv_bin), parts_venv
+        assert parts_venv.index(str(venv_bin)) < parts_venv.index("/usr/local/bin"), parts_venv
+
+    # 2. End-to-end run_claude and run_codex env['PATH'] checks
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        seen_paths: dict[str, str] = {}
+
+        def fake_claude_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+            seen_paths["claude"] = env["PATH"]
+            return 0, ['{"type":"result","total_cost_usd":0.01,"num_turns":1,"result":"ok"}\n'], False
+
+        def fake_codex_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s):
+            seen_paths["codex"] = env["PATH"]
+            return 0, [], False
+
+        run_claude(
+            "hi",
+            model="claude-fable-5-2",
+            cwd=root,
+            cfg_dir=root / "claude_cfg",
+            log_path=root / "claude.log",
+            extra_env={"PATH": coiled_path},
+            popen_fn=fake_claude_popen,
+        )
+        run_codex(
+            "hi",
+            model="gpt-6.2-sol-healthcare",
+            cwd=root,
+            codex_home=root / "codex_home",
+            log_path=root / "codex.log",
+            extra_env={"PATH": coiled_path},
+            popen_fn=fake_codex_popen,
+        )
+        for label in ("claude", "codex"):
+            parts = seen_paths[label].split(os.pathsep)
+            assert "/opt/coiled/env/bin" in parts and "/usr/local/bin" in parts, (label, parts)
+            assert parts.index("/opt/coiled/env/bin") < parts.index("/usr/local/bin"), (label, parts)
+            assert parts.count("/usr/local/bin") == 1, (label, parts)
+
+
 def run_self_tests() -> None:
     tests = [
         test_p0_1_codex_auth_never_in_log_dir_and_cleaned_up,
@@ -923,6 +990,7 @@ def run_self_tests() -> None:
         test_holdout_seal_and_restore_on_overlayfs,
         test_holdout_withholds_archive_only_and_flags_missing_paths,
         test_overlayfs_swap_restores_backup_if_install_fails,
+        test_cli_adapters_preserve_active_python_env_ahead_of_usr_local_bin,
     ]
     for fn in tests:
         fn()

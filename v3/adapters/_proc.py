@@ -14,6 +14,44 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+_SYSTEM_BIN_DIRS = frozenset({"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"})
+
+
+def build_cli_path(
+    base_path: str | None,
+    *,
+    include_local_bin: bool = False,
+    python_executable: str | Path | None = None,
+) -> str:
+    """Build a subprocess PATH preserving the active Python env ahead of `/usr/local/bin`.
+
+    Prepending `/usr/local/bin` ahead of the inherited `PATH` shadows conda/venv
+    environments (e.g. Coiled's `/opt/coiled/env/bin` with `numba` and scientific
+    packages) with a bare system Python. Instead, keep any non-system active Python
+    `bin/` dir and the caller's existing `PATH` order first, and append `/usr/local/bin`
+    only as a fallback if missing.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        if entry and entry not in seen:
+            seen.add(entry)
+            ordered.append(entry)
+
+    py_raw = str(python_executable if python_executable is not None else sys.executable).strip()
+    py_bin = os.path.dirname(os.path.abspath(py_raw)) if py_raw else ""
+    if py_bin and py_bin not in _SYSTEM_BIN_DIRS:
+        _add(py_bin)
+    if include_local_bin:
+        _add(str(Path.home() / ".local" / "bin"))
+    for part in (base_path or "").split(os.pathsep):
+        _add(part)
+    for fallback in ("/usr/local/bin", "/usr/bin", "/bin"):
+        _add(fallback)
+    return os.pathsep.join(ordered)
+
+
 def _pg_alive(pgid: int) -> bool:
     """Return True if any process in process group `pgid` is still alive."""
     try:

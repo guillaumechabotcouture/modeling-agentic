@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     bin_dir = Path.home() / ".local" / "bin"
     _prepend_bin_path(env, Path("/usr/local/bin"))
-    _prepend_bin_path(env, Path(sys.executable).resolve().parent)
+    _prepend_bin_path(env, Path(os.path.abspath(sys.executable)).parent)
     _prepend_bin_path(env, bin_dir)
 
     omp = args.omp_threads if args.omp_threads > 0 else compute_default_omp_threads()

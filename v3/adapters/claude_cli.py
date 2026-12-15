@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from v3.adapters._proc import accepts_kwarg, detect_timeout_reason, stream_popen
+from v3.adapters._proc import accepts_kwarg, build_cli_path, detect_timeout_reason, stream_popen
 
 _SECRET_RE = re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,})\b")
 
@@ -166,7 +166,7 @@ def run_claude(
         "NUMEXPR_NUM_THREADS": "2",
         "BASH_DEFAULT_TIMEOUT_MS": "600000",
         "BASH_MAX_TIMEOUT_MS": "1800000",
-        "PATH": f"{os.path.expanduser('~')}/.local/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}",
+        "PATH": build_cli_path(env.get("PATH"), include_local_bin=True),
     })
     cmd = [
         "claude",
