@@ -561,9 +561,13 @@ def test_honesty_regex_polarity_and_lab_wave2_parent_regressions(tmp_path: Path)
 
 
 def test_calibration_dashboard_generation_holdout_hiding_and_tensions(tmp_path: Path) -> None:
-    """Verify domain-agnostic calibration_dashboard.html respects holdout seal and surfaces cross-stream tensions."""
+    """Verify domain-agnostic calibration_dashboard.html fails closed on holdout seal, blocks traversal/XSS, and stays leak-free."""
     import re
-    from v3.calibration_dashboard import render_calibration_dashboard
+    from v3.calibration_dashboard import build_critic_diagnostic_digest, render_calibration_dashboard
+
+    sentinel = "SENTINEL_SECRET_HOLDOUT_999888777"
+    outside_csv = tmp_path / "outside_secret.csv"
+    _write_csv(outside_csv, ["year", "secret"], [[2025, sentinel]])
 
     app = tmp_path / "dash_app"
     (app / "output").mkdir(parents=True)
@@ -572,57 +576,92 @@ def test_calibration_dashboard_generation_holdout_hiding_and_tensions(tmp_path: 
         json.dumps({"files": [
             {"filename": "surveillance_subnational.csv", "source": "registry", "url": "https://data.example.org/surv.csv", "description": "province cases"},
             {"filename": "bad_link.txt", "source": "test", "url": "javascript:alert(1)", "description": "unsafe scheme"},
+            {"filename": "../outside_secret.csv", "source": "traversal", "url": "https://data.example.org/t.csv", "description": "traversal"},
+            {"filename": str(outside_csv), "source": "abs_traversal", "url": "https://data.example.org/a.csv", "description": "abs path"},
         ]}),
         encoding="utf-8",
     )
-    _write_csv(app / "data_collected" / "surveillance_subnational.csv", ["year", "region", "cases"], [[2020, "region_a", 100]])
+    _write_csv(
+        app / "data_collected" / "surveillance_subnational.csv",
+        ["year", "region", "cases"],
+        [[2020, "region_a", 100], [2024, "region_a", sentinel]],
+    )
+    (app / "data_collected" / "data_forensics.md").write_text(f"Forensics note with {sentinel} <!-- <script>alert(1)</script>\n", encoding="utf-8")
     _write_csv(
         app / "output" / "calibration_fit.csv",
         ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high"],
         [
-            [2020, "region_a", "cases", "train", 100, 95, 80, 115],
-            [2021, "region_a", "cases", "train", 120, 110, 95, 130],
-            [2023, "region_a", "cases", "holdout", 250, 210, 180, 240],
+            ["2020<img src=x onerror=alert(1)>", "region_a", "cases", "train", 100, 95, 80, 115],
+            ["2021", "region_a", "cases", "pre_holdout", 120, 110, 95, 130],
+            ["2023", "region_a", "cases", "holdout", 999888777, 210, 180, 240],
+            ["2024", "region_a", "cases", "held_out", 999888777, 220, 190, 250],
+            ["2024", "region_a", "cases", "test", 999888777, 220, 190, 250],
+            ["2024", "region_a", "cases", "", 999888777, 220, 190, 250],
         ],
     )
+    # Deliberately omit holdout_seal_audit.json while agent-written calibration.json claims unlocked + has NaN/null convergence/list per_fold!
     (app / "output" / "calibration.json").write_text(
         json.dumps({
             "ess": 850.0,
             "rhat_max": 1.01,
-            "holdout_sealed": True,
-            "holdout_looks": 0,
+            "holdout_sealed": False,
+            "holdout_looks": 1,
+            "sampler": {"convergence": None, "likelihood": {"cases": "sqrt transform obs_sd=0.25. 10 cells."}},
+            "rolling_origin": {"per_fold": [{"wape": 0.3}]},
+            "fitted_parameters": {"H1<script>": {"p1": 1.0}},
             "convergence": {"H1": {"ess": 900.0, "rhat_max": 1.01, "ess_history": [100.0, 450.0, 900.0]}, "H2": {"ess": 850.0, "rhat_max": 1.01}},
             "ensemble_stacking": {"weights": {"H1": 0.65, "H2": 0.35}, "member_lpd": {"H1": -40.2, "H2": -42.1}, "stacked_lpd": -39.8, "effective_n_models": 1.83},
-            "benchmark_replay": {"H1": [{"benchmark_id": "ext_serosurvey", "label": "External serosurvey", "role": "held_out", "observed": 0.40, "modeled": 0.72, "pass": False}]},
+            "benchmark_replay": {"h1": [{"benchmark_id": "ext_serosurvey", "name": "External serosurvey", "role": "held_out", "target": 0.40, "engine": 0.72, "passed": False}]},
         }),
         encoding="utf-8",
     )
-    (app / "output" / "holdout_seal_audit.json").write_text(
-        json.dumps({"currently_sealed": True, "seal_status": "sealed", "holdout_looks": 0}),
-        encoding="utf-8",
-    )
 
+    # 1. Fail-closed with NO host holdout_seal_audit.json -> zero sentinel leakage across full HTML and critic digest!
     out_p = render_calibration_dashboard(app)
     assert out_p == app / "output" / "calibration_dashboard.html" and out_p.is_file()
     txt = out_p.read_text(encoding="utf-8")
+    assert sentinel not in txt and "999888777" not in txt, "Sealed holdout sentinel leaked into HTML!"
+    assert "onmousemove=" not in txt, "Unsafe inline onmousemove handler remained in HTML!"
     m = re.search(r"const DATA = (\{.*?\});\n", txt, re.S)
     assert m is not None
-    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    payload = json.loads(m.group(1))
     run_data = payload["runs"][0]
-    assert not any("holdout" in r["split"] for r in run_data["fit_summary"]), "Holdout rows leaked while sealed!"
+    assert run_data["seal_status"] == "sealed" and run_data["holdout_looks"] == 0
+    splits_seen = {r["split"] for r in run_data["fit_summary"]}
+    assert "train" in splits_seen and "pre_holdout" in splits_seen
+    assert not (splits_seen & {"holdout", "held_out", "test", "", "unspecified"})
     assert any(t["severity"] == "HIGH" and "External serosurvey" in t["item"] for t in run_data["tensions"])
     inv_files = {f["filename"]: f for f in run_data["data_inventory"]["files"]}
     assert inv_files["surveillance_subnational.csv"]["url"] == "https://data.example.org/surv.csv"
-    assert inv_files["surveillance_subnational.csv"]["n_rows"] == 1
+    assert inv_files["surveillance_subnational.csv"]["n_rows"] == 2
+    assert inv_files["surveillance_subnational.csv"]["preview_rows"] == []
+    assert inv_files["../outside_secret.csv"]["size_kb"] is None and inv_files[str(outside_csv)]["size_kb"] is None
     assert inv_files["bad_link.txt"]["url"] == ""
+    assert run_data["data_inventory"]["forensics_md"] == ""
 
-    # Once unlocked, holdout rows appear cleanly
+    digest = build_critic_diagnostic_digest(app)
+    assert len(digest) < 4800 and "cross_stream_tensions_preview" in digest and "External serosurvey" in digest
+    assert "raw_workspace_pointers" in digest and "NOT a complete view" in digest
+    assert sentinel not in digest and "999888777" not in digest
+
+    # 2. Host-authoritative sealed ledger overrides everything; falsy holdout_looks=0 preserved!
+    render_calibration_dashboard(app, seal_ledger={"configured": True, "currently_sealed": True, "seal_status": "sealed", "holdout_looks": 0})
+    txt_led = out_p.read_text(encoding="utf-8")
+    assert sentinel not in txt_led and "999888777" not in txt_led
+
+    # 3. Once host-authoritatively unlocked, holdout rows, CSV previews, and escaped forensics appear cleanly (and traversal stays blocked!)
     (app / "output" / "holdout_seal_audit.json").write_text(
         json.dumps({"currently_sealed": False, "seal_status": "unlocked", "holdout_looks": 1}),
         encoding="utf-8",
     )
     render_calibration_dashboard(app)
     txt2 = out_p.read_text(encoding="utf-8")
-    payload2 = json.loads(re.search(r"const DATA = (\{.*?\});\n", txt2, re.S).group(1).replace("<\\/", "</"))
+    assert "<!-- <script>" not in txt2, "Unescaped script/comment sequence leaked into JSON script block!"
+    payload2 = json.loads(re.search(r"const DATA = (\{.*?\});\n", txt2, re.S).group(1))
     assert any(r["split"] == "holdout" for r in payload2["runs"][0]["fit_summary"])
+    inv2 = {f["filename"]: f for f in payload2["runs"][0]["data_inventory"]["files"]}
+    assert len(inv2["surveillance_subnational.csv"]["preview_rows"]) == 2
+    assert inv2["../outside_secret.csv"]["preview_rows"] == [] and inv2[str(outside_csv)]["preview_rows"] == []
+    assert sentinel in payload2["runs"][0]["data_inventory"]["forensics_md"]
+
 

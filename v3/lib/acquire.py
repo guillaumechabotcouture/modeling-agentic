@@ -981,6 +981,10 @@ class EvidenceStore:
         from v3.lib import acquire_sources; return acquire_sources.who_wuenic_fetch(self, *args, **kwargs)
     def iarc_globocan_fetch(self, *args: Any, **kwargs: Any) -> Path:
         from v3.lib import acquire_sources; return acquire_sources.iarc_globocan_fetch(self, *args, **kwargs)
+    def who_iris_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.who_iris_search(self, *args, **kwargs)
+    def discover_document_links(self, *args: Any, **kwargs: Any) -> list[dict[str, str]]:
+        from v3.lib import acquire_sources; return acquire_sources.discover_document_links(self, *args, **kwargs)
     @staticmethod
     def list_vetted_sources() -> dict[str, dict[str, str]]:
         from v3.lib import acquire_sources; return acquire_sources.list_vetted_sources()
@@ -1088,11 +1092,4 @@ def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
     return re.sub(r"\s+", " ", "".join(p.title_parts)).strip(), p.tables, re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
 
 
-from v3.lib.acquire_scholarly import (  # noqa: E402, F401
-    _extract_openalex_work,
-    _parse_pubmed_efetch_xml,
-    _reconstruct_openalex_abstract,
-    parse_jats_sections,
-    parse_jats_tables,
-    write_bibliography,
-)
+from v3.lib.acquire_scholarly import _extract_openalex_work, _parse_pubmed_efetch_xml, _reconstruct_openalex_abstract, parse_jats_sections, parse_jats_tables, write_bibliography  # noqa: E402, F401

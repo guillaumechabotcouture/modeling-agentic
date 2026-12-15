@@ -1197,14 +1197,19 @@ def test_acquire_sources_delegation_loc_ast310_and_zero_domain_literals(tmp_path
 
 
 def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_path: Path) -> None:
-    """Verify who_iris_search (DSpace 7 metadata + PDF bitstreams + year/blinding filters) and discover_document_links."""
-    from v3.lib.acquire import EvidenceStore
-    from v3.lib.acquire_sources import discover_document_links, list_vetted_sources, who_iris_search
+    """Verify who_iris_search (DSpace 7 metadata + PDF bitstreams + year/blinding/origin guards) and discover_document_links."""
+    from v3.lib.acquire import BlindingBlockedError, EvidenceStore
+    from v3.lib.acquire_sources import list_vetted_sources
 
     cat = list_vetted_sources()
     assert "who_iris_search" in cat and "discover_document_links" in cat
 
     store = EvidenceStore(tmp_path / "data", cache_mode="off", exclude_title_regex=r"SecretModel2025")
+    assert hasattr(store, "who_iris_search") and hasattr(store, "discover_document_links")
+
+    # Excluded query string must be blocked BEFORE hitting WHO IRIS API
+    with pytest.raises(BlindingBlockedError):
+        store.who_iris_search("SecretModel2025 surveillance")
 
     iris_search_payload = {
         "_embedded": {
@@ -1227,10 +1232,10 @@ def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_pa
                         {
                             "_embedded": {
                                 "indexableObject": {
-                                    "uuid": "uuid-future-2025",
+                                    "uuid": "uuid-range-2021-2025",
                                     "metadata": {
-                                        "dc.title": [{"value": "Annual Bulletin 2025"}],
-                                        "dc.date.issued": [{"value": "2025-02-01"}],
+                                        "dc.title": [{"value": "Multi-year Report 2021-2025"}],
+                                        "dc.date.issued": [{"value": "2021-2025"}],
                                     },
                                 }
                             }
@@ -1238,10 +1243,32 @@ def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_pa
                         {
                             "_embedded": {
                                 "indexableObject": {
-                                    "uuid": "uuid-blinded",
+                                    "uuid": "uuid-undated",
                                     "metadata": {
-                                        "dc.title": [{"value": "SecretModel2025 Projection Study"}],
-                                        "dc.date.issued": [{"value": "2022-03-01"}],
+                                        "dc.title": [{"value": "Undated Technical Brief"}],
+                                    },
+                                }
+                            }
+                        },
+                        {
+                            "_embedded": {
+                                "indexableObject": {
+                                    "uuid": "uuid-blinded-author",
+                                    "metadata": {
+                                        "dc.title": [{"value": "Generic Regional Report 2021"}],
+                                        "dc.contributor.author": [{"value": "SecretModel2025 Consortium"}],
+                                        "dc.date.issued": [{"value": "2021-03-01"}],
+                                    },
+                                }
+                            }
+                        },
+                        {
+                            "_embedded": {
+                                "indexableObject": {
+                                    "uuid": "../escape",
+                                    "metadata": {
+                                        "dc.title": [{"value": "Bad UUID Item 2021"}],
+                                        "dc.date.issued": [{"value": "2021-03-01"}],
                                     },
                                 }
                             }
@@ -1264,6 +1291,8 @@ def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_pa
             "bitstreams": [
                 {"name": "tag_report_2021.pdf", "sizeBytes": 123456, "_links": {"content": {"href": "https://iris.who.int/server/api/core/bitstreams/bs1/content"}}},
                 {"name": "SecretModel2025_annex.pdf", "sizeBytes": 999, "_links": {"content": {"href": "https://iris.who.int/server/api/core/bitstreams/bs2/content"}}},
+                {"name": "offhost.pdf", "sizeBytes": 100, "_links": {"content": {"href": "https://evil.example.org/bs3/content"}}},
+                {"name": "thumb.jpg", "sizeBytes": 50, "_links": {"content": {"href": "https://iris.who.int/server/api/core/bitstreams/bs4/content"}}},
             ]
         }
     }
@@ -1278,30 +1307,42 @@ def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_pa
         raise AssertionError(f"Unexpected URL: {url}")
 
     with mock.patch("v3.lib.acquire.requests.request", side_effect=_fake_iris):
-        hits = who_iris_search(store, "Technical Advisory Group", before_year=2022)
-    assert len(hits) == 1
-    assert hits[0]["uuid"] == "uuid-good-2021" and hits[0]["year"] == 2021
-    assert len(hits[0]["files"]) == 1 and hits[0]["files"][0]["filename"] == "tag_report_2021.pdf"
+        hits = store.who_iris_search("Technical Advisory Group", before_year=2022)
+    # Multi-year 2021-2025, undated, and blinded-author items are excluded; bad uuid does not trigger bundles fetch
+    good_hits = [h for h in hits if h["uuid"] == "uuid-good-2021"]
+    assert len(good_hits) == 1 and good_hits[0]["year"] == 2021
+    assert len(good_hits[0]["files"]) == 1 and good_hits[0]["files"][0]["filename"] == "tag_report_2021.pdf"
+    assert not any(h["uuid"] in ("uuid-range-2021-2025", "uuid-undated", "uuid-blinded-author") for h in hits)
 
-    # discover_document_links harvests PDFs, CSVs, and optional figure images while obeying blinding
+    # discover_document_links harvests PDFs/CSVs/images, enforces scheme+SSRF+blinding (including percent-encoded), and unwraps Wayback base
     page_html = """
-    <html><body>
+    <html><head><title>Regional Surveillance Bulletins</title></head><body>
       <a href="/reports/advisory_2021.pdf">Advisory Report 2021</a>
       <a href="/reports/advisory_2021.pdf">Duplicate Link</a>
       <a href="https://example.org/data/monthly.csv">Monthly Cases CSV</a>
-      <a href="/reports/SecretModel2025.pdf">Excluded Model</a>
+      <a href="/reports/Secret%4dod%65l2025.pdf">Percent-Encoded Excluded Model</a>
+      <a href="JavaScript:alert(1).pdf">Mixed-Case JS</a>
+      <a href="file:///etc/passwd.csv">Local File Scheme</a>
+      <a href="http://169.254.169.254/latest/meta.csv">IMDS SSRF</a>
       <a href="/about.html">About Page</a>
       <img src="/figures/epi_curve_monthly.png" alt="Monthly Epi Curve" />
     </body></html>
     """
-    with mock.patch("v3.lib.acquire.requests.request", return_value=_MockHTTPResp(page_html, url="https://agency.example.org/bulletins/index.html")):
-        docs = discover_document_links(store, "https://agency.example.org/bulletins/index.html", include_images=True)
+    wb_resp = _MockHTTPResp(page_html, url="https://web.archive.org/web/20220501id_/https://agency.example.org/bulletins/index.html")
+    with mock.patch("v3.lib.acquire.requests.request", return_value=wb_resp):
+        docs = store.discover_document_links("https://agency.example.org/bulletins/index.html", include_images=True)
     urls = [d["url"] for d in docs]
     assert "https://agency.example.org/reports/advisory_2021.pdf" in urls
     assert "https://example.org/data/monthly.csv" in urls
     assert "https://agency.example.org/figures/epi_curve_monthly.png" in urls
-    assert not any("SecretModel2025" in u or "about.html" in u for u in urls)
     assert len(urls) == 3
+
+    # Blinded landing page title must block harvesting of all links on that page
+    blinded_page = "<html><head><title>SecretModel2025 Supplementary Material</title></head><body><a href='/supp.pdf'>Supp</a></body></html>"
+    with mock.patch("v3.lib.acquire.requests.request", return_value=_MockHTTPResp(blinded_page, url="https://journal.example.org/art/1")):
+        with pytest.raises(BlindingBlockedError):
+            store.discover_document_links("https://journal.example.org/art/1")
+
 
 
 if __name__ == "__main__":

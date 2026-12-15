@@ -1434,9 +1434,10 @@ class V3Orchestrator:
             if not cal_best_snap.is_dir():
                 self._save_snapshot(target_dir=cal_best_snap)
             amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
+            xray_blk = self._calibration_xray_prompt_block()
             g1_aut_res, _, _ = self._run_guarded_critic(
                 "stage2a_g1_structural_autopsy",
-                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(cal_rep, indent=2)) + amp_dir,
+                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(cal_rep, indent=2)) + amp_dir + xray_blk,
                 stage_label="stage2a_g1_autopsy", images=self._find_output_pngs(cal_only=True), budget=2.5, home_suffix="_g1_autopsy",
             )
             g1_md = ((g1_aut_res.get("final_text") or "").strip() or "Resolve every structural, convergence, discretization, or coupling hard failure in model/.") + amp_dir
@@ -1610,9 +1611,10 @@ class V3Orchestrator:
         guard_snap_2a5 = self.state_dir / "critic_guard_snapshot"
         self._save_snapshot(target_dir=guard_snap_2a5)
         cal_imgs, cal_vjson = self._find_output_pngs(cal_only=True), json.dumps(cal_rep, indent=2)
+        xray_blk = self._calibration_xray_prompt_block()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_vis = ex.submit(self._call_critic, "stage2a_visual_cal_critic", CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + claim_scope_prompt, images=cal_imgs, budget=2.0, home_suffix="_cal_vis")
-            f_mech = ex.submit(self._call_critic, "stage2a5_mech_benchmark_critic", STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + claim_scope_prompt, images=[], budget=2.5 if is_deep else 2.0, home_suffix="_cal_mech") if self.cfg.enable_stage2a5_mech_gate else None
+            f_vis = ex.submit(self._call_critic, "stage2a_visual_cal_critic", CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + xray_blk + claim_scope_prompt, images=cal_imgs, budget=2.0, home_suffix="_cal_vis")
+            f_mech = ex.submit(self._call_critic, "stage2a5_mech_benchmark_critic", STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + xray_blk + claim_scope_prompt, images=[], budget=2.5 if is_deep else 2.0, home_suffix="_cal_mech") if self.cfg.enable_stage2a5_mech_gate else None
             cal_vis_res, cal_mech_res = f_vis.result(), (f_mech.result() if f_mech is not None else {"final_text": ""})
 
         if self._handle_critic_mutations([("stage2a_visual_cal_critic", cal_vis_res), ("stage2a5_mech_benchmark_critic", cal_mech_res)], stage_label="stage2a5", restore_from_snapshot=False):
@@ -1881,11 +1883,21 @@ class V3Orchestrator:
             vrep = self._run_verify(stage="full")
         return vrep
 
+    def _calibration_xray_prompt_block(self) -> str:
+        """Best-effort compact (~2-3 KB) host orientation index for Stage-2a critics & G1 autopsy."""
+        try:
+            from v3.calibration_dashboard import build_critic_diagnostic_digest
+            led = self._seal_mgr.load_ledger() if self.cfg.enable_holdout_seal else {"configured": False, "currently_sealed": False, "seal_status": "not_configured"}
+            return build_critic_diagnostic_digest(self.app_dir, log_dir=self.log_dir, seal_ledger=led)
+        except Exception:
+            return ""
+
     def _write_calibration_dashboard(self) -> None:
         """Best-effort generation of standalone human-facing `output/calibration_dashboard.html`."""
         try:
             from v3.calibration_dashboard import render_calibration_dashboard
-            render_calibration_dashboard(self.app_dir, log_dir=self.log_dir)
+            led = self._seal_mgr.load_ledger() if self.cfg.enable_holdout_seal else {"configured": False, "currently_sealed": False, "seal_status": "not_configured"}
+            render_calibration_dashboard(self.app_dir, log_dir=self.log_dir, seal_ledger=led)
         except Exception:
             pass
 
@@ -1893,7 +1905,6 @@ class V3Orchestrator:
         claim_meta = self._active_claim_metadata()
         policy_admitted, gate_reason = self._policy_gate_decision(calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta)
         self._write_host_policy_gate_artifact(policy_admitted=policy_admitted, gate_reason=gate_reason, cal_rep=calibration.verification, review=calibration.review)
-        self._write_calibration_dashboard()
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
             seal_led_blk = self._seal_mgr.load_ledger()
@@ -1903,6 +1914,7 @@ class V3Orchestrator:
                     (self.log_dir / "holdout_seal_ledger.json").write_text(json.dumps(seal_led_blk, indent=2), encoding="utf-8")
                 except OSError:
                     pass
+            self._write_calibration_dashboard()
             self._write_claim_review_files(calibration.review)
             diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(context, calibration, gate_reason)
             handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
@@ -1919,6 +1931,7 @@ class V3Orchestrator:
             self._final_meta_written = True
             return meta
 
+        self._write_calibration_dashboard()
         instruction, is_deep, budget_scale = context.instruction, context.is_deep, context.budget_scale
         s2_session, primary_claims, pre_review = calibration.session, calibration.claims, calibration.review
         pre_notice = claim_review.publication_notice(pre_review)

@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from v3.lib import acquire_cache
 from v3.lib.acquire import BlindingBlockedError, _clean_text, _make_cache_key
@@ -731,9 +731,13 @@ def zenodo_search(
     return cleaned
 
 
-def _extract_year(val: str) -> int | None:
-    m = re.search(r"\b((?:19|20)\d{2})\b", str(val or ""))
-    return int(m.group(1)) if m else None
+def _extract_years(val: str) -> list[int]:
+    return [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", str(val or ""))]
+
+
+def _is_iris_api_url(url: str) -> bool:
+    sp = urlsplit(str(url or "").strip())
+    return sp.scheme.lower() == "https" and (sp.hostname or "").lower() == "iris.who.int"
 
 
 def who_iris_search(
@@ -748,11 +752,13 @@ def who_iris_search(
     save_filename: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query WHO IRIS DSpace 7 API for technical reports, advisory meetings, and regional bulletins (blinded in memory)."""
+    q_str = str(query)
+    _check_not_blocked(store, q_str, unquote(q_str))
     n_req = max(1, min(int(size), 50))
     r = store.http_request(
         "GET",
         f"{WHO_IRIS_API_BASE}/discover/search/objects",
-        params={"query": str(query), "size": str(n_req), "dsoType": "ITEM"},
+        params={"query": q_str, "size": str(n_req), "dsoType": "ITEM"},
         use_cache=False,
         _ignore_query_in_resp_url=True,
     )
@@ -760,6 +766,7 @@ def who_iris_search(
     objs = (((payload.get("_embedded") or {}).get("searchResult") or {}).get("_embedded") or {}).get("objects") or []
     cleaned: list[dict[str, Any]] = []
     pdf_lookups = 0
+    _doc_exts = (".pdf", ".csv", ".xlsx", ".xls", ".zip")
 
     for obj in objs:
         if not isinstance(obj, dict):
@@ -769,40 +776,65 @@ def who_iris_search(
             continue
         md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
 
-        def _md_first(*keys: str) -> str:
+        def _md_all(*keys: str) -> list[str]:
+            vals_out: list[str] = []
             for k in keys:
                 vals = md.get(k)
-                if isinstance(vals, list) and vals and isinstance(vals[0], dict) and vals[0].get("value"):
-                    return _clean_text(vals[0]["value"])
-            return ""
+                if isinstance(vals, list):
+                    for entry in vals:
+                        if isinstance(entry, dict) and entry.get("value"):
+                            vals_out.append(_clean_text(entry["value"]))
+            return vals_out
+
+        def _md_first(*keys: str) -> str:
+            vals = _md_all(*keys)
+            return vals[0] if vals else ""
 
         title = _md_first("dc.title")
-        date_str = _md_first("dc.date.issued", "dc.date.available")
-        pub_year = _extract_year(date_str)
-        if before_year is not None and pub_year is not None and pub_year > int(before_year):
+        date_vals = _md_all("dc.date.issued", "dc.date.available")
+        date_str = date_vals[0] if date_vals else ""
+        pub_years = _extract_years(" ".join(date_vals))
+        pub_year = max(pub_years) if pub_years else None
+        if before_year is not None and (not pub_years or max(pub_years) > int(before_year)):
             continue
-        if after_year is not None and pub_year is not None and pub_year < int(after_year):
+        if after_year is not None and (not pub_years or min(pub_years) < int(after_year)):
             continue
         handle_url = _md_first("dc.identifier.uri")
         abstract = _md_first("dc.description.abstract", "dc.description")
         uuid = str(item.get("uuid") or "").strip()
-        if store._is_blocked(title, abstract, handle_url, uuid):
+        blind_fields = _md_all(
+            "dc.title", "dc.title.alternative", "dc.contributor.author",
+            "dc.identifier.uri", "dc.identifier.doi", "dc.description.abstract", "dc.description",
+        )
+        blind_fields.extend([uuid, unquote(handle_url)])
+        if store._is_blocked(*blind_fields):
             continue
 
+        valid_uuid = ""
+        if uuid and ".." not in uuid:
+            try:
+                valid_uuid = _validate_path_token(uuid, "iris_uuid")
+            except ValueError:
+                valid_uuid = ""
+
         pdf_files: list[dict[str, Any]] = []
-        if resolve_pdfs and uuid and pdf_lookups < max(0, int(max_pdf_lookups)):
+        item_blocked = False
+        if resolve_pdfs and valid_uuid and pdf_lookups < max(0, int(max_pdf_lookups)):
             pdf_lookups += 1
             try:
                 rb = store.http_request(
-                    "GET", f"{WHO_IRIS_API_BASE}/core/items/{uuid}/bundles",
+                    "GET", f"{WHO_IRIS_API_BASE}/core/items/{valid_uuid}/bundles",
                     use_cache=False, _ignore_query_in_resp_url=True,
                 )
                 bundles = ((_response_json(rb).get("_embedded") or {}).get("bundles")) or []
                 for b in bundles:
                     if not isinstance(b, dict) or str(b.get("name") or "").upper() != "ORIGINAL":
                         continue
-                    bs_href = str(((b.get("_links") or {}).get("bitstreams") or {}).get("href") or "").strip()
-                    if not bs_href:
+                    raw_href = str(((b.get("_links") or {}).get("bitstreams") or {}).get("href") or "").strip()
+                    if not raw_href:
+                        continue
+                    bs_href = urljoin(WHO_IRIS_API_BASE + "/", raw_href)
+                    if not (_is_iris_api_url(bs_href) and bs_href.startswith(WHO_IRIS_API_BASE + "/")):
                         continue
                     rbs = store.http_request("GET", bs_href, use_cache=False, _ignore_query_in_resp_url=True)
                     bitstreams = ((_response_json(rbs).get("_embedded") or {}).get("bitstreams")) or []
@@ -810,18 +842,28 @@ def who_iris_search(
                         if not isinstance(bs, dict):
                             continue
                         bname = str(bs.get("name") or "").strip()
-                        burl = str(((bs.get("_links") or {}).get("content") or {}).get("href") or "").strip()
-                        if not burl or store._is_blocked(bname, burl):
+                        raw_burl = str(((bs.get("_links") or {}).get("content") or {}).get("href") or "").strip()
+                        if not raw_burl:
+                            continue
+                        burl = urljoin(WHO_IRIS_API_BASE + "/", raw_burl)
+                        if not _is_iris_api_url(burl):
+                            continue
+                        mime = str(bs.get("mimeType") or bs.get("format") or "").lower()
+                        if not (bname.lower().endswith(_doc_exts) or "pdf" in mime):
+                            continue
+                        if store._is_blocked(bname, burl, unquote(burl)):
                             continue
                         pdf_files.append({"filename": bname, "url": burl, "size": bs.get("sizeBytes")})
                     break
             except BlindingBlockedError:
-                raise
+                item_blocked = True
             except Exception:
                 pass
+        if item_blocked:
+            continue
 
         cleaned.append({
-            "uuid": uuid,
+            "uuid": valid_uuid or uuid,
             "title": title,
             "date": date_str,
             "year": pub_year,
@@ -831,8 +873,18 @@ def who_iris_search(
         })
 
     if save_filename:
-        store._write_search_cache(save_filename, query, cleaned)
+        store._write_search_cache(save_filename, q_str, cleaned)
     return cleaned
+
+
+def _unwrap_wayback_base_url(url: str, fallback: str) -> str:
+    sp = urlsplit(str(url or "").strip())
+    if (sp.hostname or "").lower() == "web.archive.org":
+        m = re.match(r"^/web/\d+[a-z_]*/(https?://.+)$", sp.path + (f"?{sp.query}" if sp.query else ""), re.I)
+        if m:
+            return m.group(1)
+        return fallback
+    return url
 
 
 def discover_document_links(
@@ -848,9 +900,10 @@ def discover_document_links(
     """Harvest resolved document (PDF/CSV/XLSX/ZIP) and optional figure-image links from an institutional HTML page."""
     from html.parser import HTMLParser
 
-    _check_not_blocked(store, page_url, page_url)
+    _check_not_blocked(store, page_url, unquote(page_url))
     r = store.http_request("GET", page_url, wayback_fallback=wayback_fallback, use_cache=False)
-    base_url = _final_url(r, page_url)
+    raw_base = _final_url(r, page_url)
+    base_url = _unwrap_wayback_base_url(raw_base, page_url) if (getattr(r, "from_wayback", False) or "web.archive.org" in raw_base.lower()) else raw_base
     html_text = r.text if hasattr(r, "text") else getattr(r, "content", b"").decode("utf-8", errors="replace")
 
     want_exts = tuple(str(e).strip().lower() for e in extensions if str(e).strip())
@@ -861,48 +914,93 @@ def discover_document_links(
         def __init__(self) -> None:
             super().__init__()
             self.raw_links: list[tuple[str, str, str]] = []
+            self.title_parts: list[str] = []
+            self.text_parts: list[str] = []
+            self._skip_depth = 0
+            self._in_title = False
             self._cur_href: str | None = None
             self._cur_text: list[str] = []
 
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            amap = {k.lower(): (v or "") for k, v in attrs}
-            if tag == "a" and amap.get("href"):
-                self._cur_href = amap["href"].strip()
+        def _flush_anchor(self) -> None:
+            if self._cur_href is not None:
+                self.raw_links.append(("a", self._cur_href, _clean_text(" ".join(self._cur_text))))
+                self._cur_href = None
                 self._cur_text = []
-            elif include_images and tag == "img":
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t in ("script", "style", "noscript"):
+                self._skip_depth += 1
+                return
+            if self._skip_depth:
+                return
+            amap = {k.lower(): (v or "") for k, v in attrs}
+            if t == "title":
+                self._in_title = True
+            elif t == "a" and amap.get("href"):
+                self._flush_anchor()
+                self._cur_href = amap["href"].strip()
+                self._cur_text = [x for x in (amap.get("title"), amap.get("aria-label")) if x]
+            elif include_images and t == "img":
                 src = (amap.get("src") or amap.get("data-src") or "").strip()
                 if src:
                     self.raw_links.append(("img", src, _clean_text(amap.get("alt") or amap.get("title") or "")))
 
         def handle_data(self, data: str) -> None:
+            if self._skip_depth:
+                return
+            if self._in_title:
+                self.title_parts.append(data)
+            elif len(self.text_parts) < 400 and data.strip():
+                self.text_parts.append(data.strip())
             if self._cur_href is not None:
                 self._cur_text.append(data)
 
         def handle_endtag(self, tag: str) -> None:
-            if tag == "a" and self._cur_href is not None:
-                self.raw_links.append(("a", self._cur_href, _clean_text(" ".join(self._cur_text))))
-                self._cur_href = None
-                self._cur_text = []
+            t = tag.lower()
+            if t in ("script", "style", "noscript"):
+                self._skip_depth = max(0, self._skip_depth - 1)
+                return
+            if t == "title":
+                self._in_title = False
+            elif t == "a":
+                self._flush_anchor()
+
+        def close(self) -> None:
+            self._flush_anchor()
+            super().close()
 
     parser = _DocLinkParser()
     parser.feed(html_text)
+    parser.close()
+
+    page_title = _clean_text(" ".join(parser.title_parts))
+    page_body = _clean_text(" ".join(parser.text_parts))[:4000]
+    _check_not_blocked(store, page_url, page_title, page_body)
 
     out: list[dict[str, str]] = []
     seen: set[str] = set()
     for tag, raw_u, text in parser.raw_links:
-        if raw_u.startswith(("#", "javascript:", "mailto:", "data:")):
+        if not raw_u or raw_u.startswith("#"):
             continue
         abs_u = urljoin(base_url, raw_u)
+        sp = urlsplit(abs_u)
+        if (sp.scheme or "").lower() not in ("http", "https"):
+            continue
+        try:
+            acquire_cache._assert_safe_fetch_url(abs_u)
+        except Exception:
+            continue
         if abs_u in seen:
             continue
-        path_low = (urlsplit(abs_u).path or "").lower()
+        path_low = (sp.path or "").lower()
         allowed = img_exts if tag == "img" else want_exts
         matched_ext = next((ext for ext in allowed if path_low.endswith(ext)), "")
         if not matched_ext:
             continue
         if pat is not None and not (pat.search(abs_u) or pat.search(text)):
             continue
-        if store._is_blocked(abs_u, text):
+        if store._is_blocked(abs_u, unquote(abs_u), text):
             continue
         seen.add(abs_u)
         out.append({"url": abs_u, "text": text[:200], "extension": matched_ext, "tag": tag})
