@@ -5,6 +5,7 @@ import csv
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import os
 import re
@@ -32,6 +33,33 @@ _WAYBACK_TS_RE = re.compile(r"/web/(\d{4,14})(?:[a-z_]*)/", re.I)
 
 _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key", "x-auth-token"})
 _CREDENTIAL_QUERY_KEYS = frozenset({"token", "api_key", "apikey", "key", "access_token", "sig", "signature", "auth", "password", "secret"})
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+    "fd00:ec2::254",
+})
+
+
+def _assert_safe_fetch_url(url: str) -> None:
+    """Block non-HTTP(S) schemes and cloud instance-metadata / link-local endpoints (defense-in-depth SSRF guard)."""
+    parts = urlsplit(str(url or "").strip())
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Blocked non-HTTP(S) URL scheme in acquire: {scheme!r}")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Blocked URL with empty hostname in acquire")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked cloud metadata host in acquire: {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f"Blocked link-local/non-routable IP in acquire: {host!r}")
 
 _TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
 _NON_OBSERVATION_TEMPORAL_TOKENS = (
@@ -254,6 +282,7 @@ def _http_request(
     validate_resp: Callable[[_CachedResponse], bool] | None = None,
 ) -> _CachedResponse:
     """Execute an HTTP request with L1/L2 caching, credential isolation, retry backoff, and optional Wayback failover."""
+    _assert_safe_fetch_url(url)
     method_u, retries_n = str(method or "GET").strip().upper(), max(1, int(retries))
     norm_before = _normalize_before_date(before_date)
     if _is_credentialed_request(url, params, headers):

@@ -9,13 +9,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from v3.adapters._proc import accepts_kwarg, build_cli_path, detect_timeout_reason, stream_popen
-
-_SECRET_RE = re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,})\b")
+from v3.adapters._proc import accepts_kwarg, build_cli_path, detect_timeout_reason, redact_secrets, stream_popen
 
 
-def _redact_secrets(text: str) -> str:
-    return _SECRET_RE.sub("[REDACTED_KEY]", text or "")
+def _redact_secrets(text: str, env: dict[str, str] | None = None) -> str:
+    return redact_secrets(text, env=env if env is not None else os.environ)
 
 
 def estimate_anthropic_cost(

@@ -8,6 +8,13 @@ workspace/
 .env
 .env.*
 !.env.example
+auth.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+.netrc
 watchdog.sh
 
 # Local run logs and scratch

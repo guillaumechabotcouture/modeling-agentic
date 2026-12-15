@@ -161,7 +161,7 @@ def run_job_impl(label, code, question, flags, anthropic_key, openai_key, max_ro
     work = f"{WORK}/{label}"
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
-    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(work)
+    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(work, filter="data")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "OPENAI", "AZ_", "AZURE_"))}
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
     env["ANTHROPIC_API_KEY"] = anthropic_key
@@ -860,7 +860,7 @@ def _run_to_disk(td, label, code, question, flags, anthropic_key, openai_key, la
     an idle VM is the one an autoscaling pool retires first. While main.py runs,
     a checkpoint of the run dir goes to storage every `checkpoint_s` (None: off)."""
     import io, json, os, re, subprocess, sys, tarfile
-    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(td)
+    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(td, filter="data")
     pins = [ln.split("#")[0].strip() for ln in open(os.path.join(td, "requirements.txt"))
             if re.match(r"\s*claude-agent-sdk==", ln)]
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pins], check=True, timeout=600)

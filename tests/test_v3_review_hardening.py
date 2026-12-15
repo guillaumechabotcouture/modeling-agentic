@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO_ROOT / "cloud"))
 
 from tests.test_v3_verifier import _write_valid_workspace
 from v3 import publish, verifier
-from v3.adapters._proc import build_cli_path, detect_timeout_reason, stream_popen
+from v3.adapters._proc import build_cli_path, detect_timeout_reason, redact_secrets, stream_popen
 from v3.adapters.claude_cli import run_claude
 from v3.adapters.codex_cli import _is_model_access_error, reset_unavailable_models, run_codex
 from v3.holdout_seal import HoldoutSealManager, _atomic_swap_dir
@@ -977,6 +977,55 @@ def test_cli_adapters_preserve_active_python_env_ahead_of_usr_local_bin() -> Non
             assert parts.count("/usr/local/bin") == 1, (label, parts)
 
 
+def test_security_log_secret_redaction_and_imds_ssrf_guard() -> None:
+    """Verify subprocess log scrubbing (including custom gateway tokens) and acquire.py IMDS/scheme SSRF blocking."""
+    from v3.lib import acquire
+
+    gw_tok = "gw_live_enterprise_secret_token_987654321"
+    raw = (
+        f"header={gw_tok} key=sk-ant-api03-abcdef1234567890 "
+        "gh=ghp_1234567890abcdefghij123456 "
+        "az=AccountKey=ABCDEF1234567890abcdef== "
+        "url=https://x.blob.core.windows.net/c/b?sp=r&sig=AbCdEf0123456789%2B%2F%3D"
+    )
+    cleaned = redact_secrets(raw, env={"ANTHROPIC_AUTH_TOKEN": gw_tok})
+    for leaked in (gw_tok, "sk-ant-api03", "ghp_1234567890", "ABCDEF1234567890", "AbCdEf0123456789"):
+        assert leaked not in cleaned, f"Secret leaked after redact_secrets: {leaked} in {cleaned}"
+    assert cleaned.count("[REDACTED_KEY]") >= 5, cleaned
+
+    # End-to-end stream_popen log scrubbing test
+    with tempfile.TemporaryDirectory() as td:
+        log_p = Path(td) / "stage.log"
+        rc, lines, timed_out = stream_popen(
+            [sys.executable, "-c", f"print('token={gw_tok}')"],
+            cwd=Path(td),
+            env={**os.environ, "ANTHROPIC_AUTH_TOKEN": gw_tok},
+            log_path=log_p,
+            timeout_s=15,
+        )
+        assert rc == 0 and not timed_out
+        disk_txt = log_p.read_text(encoding="utf-8")
+        assert gw_tok not in disk_txt and "[REDACTED_KEY]" in disk_txt, disk_txt
+        assert all(gw_tok not in ln for ln in lines), lines
+
+    # acquire.py IMDS / link-local / non-HTTP(S) scheme guard
+    for bad_url in (
+        "http://169.254.169.254/metadata/instance?api-version=2021-02-01",
+        "http://169.254.170.2/v2/credentials",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/secret",
+        "file:///etc/passwd",
+        "ftp://example.org/data.csv",
+    ):
+        try:
+            acquire._assert_safe_fetch_url(bad_url)
+            raise AssertionError(f"Expected ValueError for blocked URL: {bad_url}")
+        except ValueError:
+            pass
+    for ok_url in ("https://api.worldbank.org/v2/country", "http://127.0.0.1:8080/mock"):
+        acquire._assert_safe_fetch_url(ok_url)
+
+
 def run_self_tests() -> None:
     tests = [
         test_p0_1_codex_auth_never_in_log_dir_and_cleaned_up,
@@ -991,6 +1040,7 @@ def run_self_tests() -> None:
         test_holdout_withholds_archive_only_and_flags_missing_paths,
         test_overlayfs_swap_restores_backup_if_install_fails,
         test_cli_adapters_preserve_active_python_env_ahead_of_usr_local_bin,
+        test_security_log_secret_redaction_and_imds_ssrf_guard,
     ]
     for fn in tests:
         fn()

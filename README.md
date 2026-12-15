@@ -186,6 +186,7 @@ Inside `--app-dir` (e.g., `./runs/my_study/`):
 - **`model does not exist` error:** Set `V3_BUILDER_MODEL` and `V3_CRITIC_MODEL` in `.env` to models enabled on your Anthropic/OpenAI accounts (e.g., `claude-opus-4-6` and `gpt-5.2`) and re-check with `python main.py --check`.
 - **Running with only one provider (e.g., Claude only, no OpenAI key yet):** Pass `--builder claude --critic claude --critic-model <claude-model>` (cross-family Claude + Codex is strongly preferred for independent auditing, but same-family works if you only have one provider today).
 - **Inspecting live progress:** Tail `<app-dir>/v3_logs/stage*.log` or check `<app-dir>/v3_logs/v3_run_meta.json` at any time.
+- **Security & unattended isolation:** Autonomous runs invoke `claude`/`codex` with shell execution enabled while fetching external data; for unattended runs over untrusted web sources, prefer ephemeral Coiled VMs or containers over a personal laptop holding sensitive credentials. See [`SECURITY.md`](SECURITY.md).
 
 ---
 

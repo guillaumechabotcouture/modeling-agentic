@@ -5,6 +5,7 @@ import codecs
 import ctypes
 import inspect
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -15,6 +16,49 @@ from typing import Any, Callable
 
 
 _SYSTEM_BIN_DIRS = frozenset({"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"})
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:\bsk-ant-[A-Za-z0-9_-]{8,}\b"
+    r"|\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{24,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|AccountKey=[A-Za-z0-9+/=]{16,}"
+    r"|[?&]sig=[A-Za-z0-9%+/=]{16,})"
+)
+_SECRET_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "AZURE_STORAGE_CONNECTION_STRING",
+    "AZURE_STORAGE_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+)
+
+
+def _extract_env_secrets(env: dict[str, str] | None) -> tuple[str, ...]:
+    if not env:
+        return ()
+    vals: list[str] = []
+    seen: set[str] = set()
+    for k in _SECRET_ENV_KEYS:
+        v = str(env.get(k) or "").strip()
+        if len(v) >= 12 and v not in seen:
+            seen.add(v)
+            vals.append(v)
+    return tuple(sorted(vals, key=len, reverse=True))
+
+
+def redact_secrets(text: str, env: dict[str, str] | None = None, *, _env_secrets: tuple[str, ...] | None = None) -> str:
+    """Scrub known credential patterns and active env secret values before persisting logs or errors."""
+    out = _SECRET_TOKEN_RE.sub("[REDACTED_KEY]", text or "")
+    for sec in (_env_secrets if _env_secrets is not None else _extract_env_secrets(env)):
+        if sec in out:
+            out = out.replace(sec, "[REDACTED_KEY]")
+    return out
 
 
 def build_cli_path(
@@ -375,6 +419,7 @@ def stream_popen(
                 pass
 
     lines: list[str] = []
+    env_secrets = _extract_env_secrets(env)
     buf = ""
     utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
     timed_out = False
@@ -467,7 +512,7 @@ def stream_popen(
                         buf += text
                         while "\n" in buf:
                             ln, buf = buf.split("\n", 1)
-                            full_ln = ln + "\n"
+                            full_ln = redact_secrets(ln + "\n", _env_secrets=env_secrets)
                             lf.write(full_ln)
                             lines.append(full_ln)
                             if '"type":"result"' in full_ln or '"type": "result"' in full_ln:
@@ -487,8 +532,9 @@ def stream_popen(
             if tail_txt:
                 buf += tail_txt
             if buf:
-                lf.write(buf)
-                lines.append(buf)
+                safe_buf = redact_secrets(buf, _env_secrets=env_secrets)
+                lf.write(safe_buf)
+                lines.append(safe_buf)
             if timed_out:
                 if idle_stalled:
                     marker = (
