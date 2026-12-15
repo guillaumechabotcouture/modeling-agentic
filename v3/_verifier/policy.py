@@ -433,11 +433,11 @@ def _norm_dom_label(raw: Any) -> str | None:
 def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     from v3.lib.cea import efficiency_frontier
 
-    mism_hard, mism_warn, tables_checked = [], [], 0
+    mism_hard, mism_warn, icer_warn, tables_checked = [], [], [], 0
 
     def _inspect_list(rows: list[Any], src: str) -> None:
         nonlocal tables_checked
-        groups: dict[tuple[Any, ...], list[tuple[str, float, float, str | None]]] = {}
+        groups: dict[tuple[Any, ...], list[tuple[str, float, float, str | None, float | None, str]]] = {}
         for it in rows:
             if not isinstance(it, dict) or not (nm := str(it.get("strategy") or it.get("scenario") or it.get("name") or "").strip()):
                 continue
@@ -446,29 +446,52 @@ def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[s
             if cv is None or ev is None:
                 continue
             dom = _norm_dom_label(it.get("dominance_status") or it.get("frontier_status") or it.get("dominance") or it.get("status"))
+            rep_icer = next((v for k in ("icer", "incremental_icer", "frontier_icer") if k in it and (v := _to_float(it.get(k))) is not None and math.isfinite(v)), None)
+            comp_str = str(it.get("comparator") or "").strip().lower()
             sk = (ck, ek, tuple((c, str(it.get(c)).strip().lower()) for c in _CEA_SCOPE_COLS if it.get(c) not in (None, "")))
-            groups.setdefault(sk, []).append((nm, cv, ev, dom))
+            groups.setdefault(sk, []).append((nm, cv, ev, dom, rep_icer, comp_str))
         for entries in groups.values():
             names = [e[0] for e in entries]
-            if len(entries) < 2 or len(set(names)) != len(names) or not any(e[3] is not None for e in entries):
+            if len(entries) < 2 or len(set(names)) != len(names) or not any((e[3] is not None or e[4] is not None) for e in entries):
                 continue
             costs, effs = [e[1] for e in entries], [e[2] for e in entries]
             try:
-                ef_ex = {r["strategy"]: r for r in efficiency_frontier(names, costs, effs)}
+                ef_rows = efficiency_frontier(names, costs, effs)
+                ef_ex = {r["strategy"]: r for r in ef_rows}
                 ef_lo = {r["strategy"]: r for r in efficiency_frontier(names, costs, effs, tol=min(1e-4, 1e-4 * max(max(1.0, max(abs(x) for x in costs)) / max(1.0, max(abs(x) for x in effs)), 1.0)))}
             except Exception:
                 continue
             tables_checked += 1
-            for nm, _, _, decl in entries:
-                if decl is None or nm not in ef_ex or nm not in ef_lo:
-                    continue
-                ts, ls = str(ef_ex[nm]["status"]), str(ef_lo[nm]["status"])
-                if decl == "frontier" and ts == "strictly_dominated" and ls == "strictly_dominated":
-                    mism_hard.append(f"{src}:{nm} declared '{decl}' but strictly dominated by '{ef_ex[nm].get('dominated_by')}'")
-                elif decl == "frontier" and ts == "extendedly_dominated" and ls == "extendedly_dominated":
-                    mism_hard.append(f"{src}:{nm} declared '{decl}' but extendedly dominated on convex hull")
-                elif decl != ts and decl != ls:
-                    mism_warn.append(f"{src}:{nm} declared '{decl}' vs efficiency_frontier '{ts}'")
+            frontier_only = [r for r in ef_rows if r["status"] == "frontier"]
+            base_r = frontier_only[0] if len(frontier_only) >= 3 else None
+            for nm, cv, ev, decl, rep_icer, comp_str in entries:
+                if decl is not None and nm in ef_ex and nm in ef_lo:
+                    ts, ls = str(ef_ex[nm]["status"]), str(ef_lo[nm]["status"])
+                    if decl == "frontier" and ts == "strictly_dominated" and ls == "strictly_dominated":
+                        mism_hard.append(f"{src}:{nm} declared '{decl}' but strictly dominated by '{ef_ex[nm].get('dominated_by')}'")
+                    elif decl == "frontier" and ts == "extendedly_dominated" and ls == "extendedly_dominated":
+                        mism_hard.append(f"{src}:{nm} declared '{decl}' but extendedly dominated on convex hull")
+                    elif decl != ts and decl != ls:
+                        mism_warn.append(f"{src}:{nm} declared '{decl}' vs efficiency_frontier '{ts}'")
+                # Advisory warning when a non-adjacent frontier arm reports average bundle ICER vs baseline instead of incremental ICER
+                if base_r is not None and rep_icer is not None and nm in ef_ex and ef_ex[nm].get("status") == "frontier":
+                    fr = ef_ex[nm]
+                    true_icer = fr.get("icer")
+                    de_base = ev - base_r["effect"]
+                    base_nm_l = str(base_r["strategy"]).strip().lower()
+                    if (
+                        fr.get("comparator") not in (None, base_r["strategy"])
+                        and comp_str not in (base_nm_l, "baseline", "status_quo", "status quo")
+                        and true_icer is not None and math.isfinite(true_icer) and abs(true_icer) > 1e-9 and abs(de_base) > 1e-9
+                    ):
+                        avg_icer = (cv - base_r["cost"]) / de_base
+                        rel_vs_avg = abs(rep_icer - avg_icer) / max(abs(avg_icer), 1e-6)
+                        rel_vs_true = abs(rep_icer - true_icer) / max(abs(true_icer), 1e-6)
+                        if rel_vs_avg <= 0.05 and rel_vs_true > 0.25:
+                            icer_warn.append(
+                                f"{src}:{nm} icer={rep_icer:.4g} tracks average vs '{base_r['strategy']}' ({avg_icer:.4g}) "
+                                f"instead of incremental vs '{fr['comparator']}' ({true_icer:.4g})"
+                            )
 
     def _walk(obj: Any, path: str) -> None:
         if isinstance(obj, list):
@@ -490,6 +513,8 @@ def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[s
         hard.append(f"CEA efficiency_frontier dominance contradiction: {'; '.join(mism_hard[:4])}")
     if mism_warn:
         warn.append(f"CEA dominance label discrepancy vs v3.lib.cea.efficiency_frontier: {'; '.join(mism_warn[:4])}")
+    if icer_warn:
+        warn.append(f"FRONTIER_AVERAGE_ICER_MASKING: frontier ICER tracks average vs baseline instead of incremental comparator: {'; '.join(icer_warn[:4])}")
 
 
 def check_sensitivity_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
@@ -701,13 +726,41 @@ def check_brief_clean_preamble(app_dir: str | Path, warn: list[str] | None = Non
     return issues
 
 
+_RECOMMENDED_STRATEGY_RE = re.compile(
+    r"^\s*\*{0,2}Recommended\s+strategy\s*:?\*{0,2}\s*:?\s*(.+)$",
+    re.I | re.M,
+)
+_WITHHELD_REC_RE = re.compile(
+    r"\b(?:withheld|exploratory\s+only|do\s+not\s+(?:use|adopt|recommend|fund|scale|switch)|"
+    r"not\s+recommended|no\s+(?:validated\s+)?policy\s+recommendation|blocked|abstain(?:ed|ing)?|"
+    r"deferred|pending\s+(?:calibration|verification|replication|validation)|none\b)",
+    re.I,
+)
+
+
 def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
     root = Path(app_dir)
     issues = ["output/governance_appendix.md must not be a symlink"] if (root / "output" / "governance_appendix.md").is_symlink() else []
     pub_p = root / "output" / "publication_brief.md"
     if not pub_p.is_file() or pub_p.is_symlink():
         return issues
+    pub_txt = pub_p.read_text(encoding="utf-8", errors="replace")
     n_ho, seal_st, pre_seal = _read_holdout_audit_state(root)
-    if (n_ho >= 2 or seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")) and _UNTOUCHED_HOLDOUT_RE.search(pub_p.read_text(encoding="utf-8", errors="replace")):
+    if (n_ho >= 2 or seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")) and _UNTOUCHED_HOLDOUT_RE.search(pub_txt):
         issues.append(f"output/publication_brief.md claims 'scored once / untouched / single-look' holdout despite audit recording seal_status={seal_st or 'unknown'!r} and {n_ho} holdout evaluation(s)")
+
+    cr_doc = _safe_read_json(root / "output" / "claim_review.json")
+    if isinstance(cr_doc, dict):
+        study_adm = str(cr_doc.get("study_admission") or "").strip().lower()
+        all_pol_withheld = bool(cr_doc.get("all_policy_claims_withheld") or cr_doc.get("should_hard_block") or study_adm in ("block", "blocked"))
+        if all_pol_withheld:
+            for m in _RECOMMENDED_STRATEGY_RE.finditer(pub_txt):
+                rec_val = m.group(1).strip()
+                if rec_val and not _WITHHELD_REC_RE.search(rec_val):
+                    issues.append(
+                        f"POLICY_RECOMMENDATION_WITHHELD_BREACH: output/publication_brief.md recommends a policy action "
+                        f"('Recommended strategy: {rec_val[:120]}') despite all formal policy claims being "
+                        f"exploratory_withheld (or study_admission={study_adm or 'block'}); replace with an explicit withheld/exploratory statement"
+                    )
+                    break
     return issues

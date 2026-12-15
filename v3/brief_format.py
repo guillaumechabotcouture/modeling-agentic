@@ -241,30 +241,40 @@ def format_confidence_box(
     claims: Sequence[Mapping[str, Any]], *, recommended_strategy: str | None = None, binding_conditions: str = "",
     evidence_in_context: Mapping[str, str] | str = "", context_summary: str = "", fig1_path: str = "",
     fig1_caption: str = "Figure 1. Model Structure & Policy Levers",
+    all_policy_claims_withheld: bool | None = None,
 ) -> str:
     """Render Decision Summary by Confidence Tier + Evidence in Context box (+ optional Fig. 1 link)."""
     grouped: dict[str, list[tuple[str, str, str]]] = {t: [] for t in CONFIDENCE_TIERS}
     has_origin = False
+    policy_tiers_seen: list[str] = []
     for idx, item in enumerate(claims or []):
         if isinstance(item, Mapping):
-            stmt = item.get("statement") or item.get("claim") or item.get("summary") or item.get("text") or item.get("title") or item.get("id") or f"Finding {idx + 1}"
+            stmt = item.get("statement") or item.get("claim") or item.get("proposition") or item.get("summary") or item.get("text") or item.get("title") or item.get("id") or f"Finding {idx + 1}"
             stmt = _prefix_claim_statement(stmt, _classify_claim_prefix(item))
+            pol = str(item.get("verdict_polarity") or item.get("polarity") or "").strip().lower()
+            tier_label = _normalize_confidence_tier(item)
+            if pol == "refuted" and tier_label == "High Confidence" and "[refuted]" not in str(stmt).lower():
+                stmt = f"[Refuted — High Confidence] {stmt}"
             orig = item.get("origin") or item.get("knowledge_origin") or ""
             how = item.get("how_achieved") or item.get("derivation") or ""
             orig_txt = f"{str(orig).strip()} — {str(how).strip()}" if (str(orig).strip() and str(how).strip()) else (str(orig).strip() or str(how).strip())
             if orig_txt:
                 has_origin = True
             basis = item.get("basis") or item.get("rationale") or item.get("condition") or item.get("qualifier") or item.get("caveat") or item.get("evidence") or "—"
-            grouped[_normalize_confidence_tier(item)].append((_md_cell(stmt), _md_cell(orig_txt or "—"), _md_cell(basis)))
+            grouped[tier_label].append((_md_cell(stmt), _md_cell(orig_txt or "—"), _md_cell(basis)))
+            if str(item.get("claim_type") or "").strip().lower() in ("directional_policy", "quantitative_policy"):
+                policy_tiers_seen.append(tier_label)
     lines = ["### Decision Summary by Confidence Tier", "", "*" + " · ".join(f"{t}: {len(grouped[t])}" for t in CONFIDENCE_TIERS) + "*", ""]
     has_act = bool(grouped["High Confidence"] or grouped["Directional / Conditional"])
-    all_wh = bool(any(grouped.values())) and not has_act and not grouped["Evidence-Limited"]
+    inferred_policy_withheld = bool(policy_tiers_seen) and all(t == "Exploratory / Withheld" for t in policy_tiers_seen)
+    policy_withheld = bool(all_policy_claims_withheld) if all_policy_claims_withheld is not None else inferred_policy_withheld
+    all_wh = (bool(any(grouped.values())) and not has_act and not grouped["Evidence-Limited"]) or policy_withheld
     rec, cond = str(recommended_strategy or "").strip(), re.sub(r"\s+", " ", str(binding_conditions or "").strip())
     if rec and rec.lower() not in ("none", "null") and not all_wh:
         qual = "" if (grouped["High Confidence"] or not grouped["Directional / Conditional"]) else " *(directional / conditional)*"
         lines.extend([f"**Recommended strategy:** {rec}{qual}{(' — ' + cond) if cond else ''}", ""])
     elif all_wh:
-        lines.extend(["**Recommended strategy:** Withheld pending calibration (exploratory only).", ""])
+        lines.extend(["**Recommended strategy:** Withheld pending calibration / verification (all formal policy claims are exploratory only).", ""])
     rows = [(tier, st, og, bs) for tier in CONFIDENCE_TIERS for st, og, bs in grouped[tier]]
     if rows and has_origin:
         lines.extend(

@@ -304,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-acquire-cache", action="store_true", help="Disable Stage-1 HTTP acquisition cache (MA_ACQUIRE_CACHE=off)")
     ap.add_argument("--local-data-dir", type=Path, default=None, help="Optional local data directory to auto-ingest before Stage 1")
     ap.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during --local-data-dir auto-ingest")
+    ap.add_argument("--pre-access-holdout-seal", type=Path, default=None, help="Optional YAML/JSON holdout_seal spec applied by host BEFORE Stage 1 agent access")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
@@ -401,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         acquire_cache_dir=validated_cache_dir,
         local_data_dir=validated_local_dir,
         local_data_exclude_regex=args.local_data_exclude_regex,
+        pre_access_holdout_seal=args.pre_access_holdout_seal,
     )
     _set_orchestrator_process_name("v3-orch")
     meta = V3Orchestrator(cfg).run(instruction)

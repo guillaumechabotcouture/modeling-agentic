@@ -214,6 +214,14 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
         cmd.extend(["--local-data-dir", str(cand_local.resolve())])
     if getattr(args, "local_data_exclude_regex", None):
         cmd.extend(["--local-data-exclude-regex", str(args.local_data_exclude_regex)])
+    if getattr(args, "pre_access_holdout_seal", None):
+        raw_seal = Path(args.pre_access_holdout_seal).expanduser()
+        cand_seal = raw_seal if (raw_seal.exists() or raw_seal.is_symlink()) else (REPO_ROOT / raw_seal)
+        if cand_seal.is_symlink():
+            raise ValueError(f"--pre-access-holdout-seal must not be a symlink: {cand_seal}")
+        if not cand_seal.is_file():
+            raise FileNotFoundError(f"--pre-access-holdout-seal does not exist: {cand_seal}")
+        cmd.extend(["--pre-access-holdout-seal", str(cand_seal.resolve())])
     if args.export_docx:
         cmd.append("--export-docx")
     return cmd
@@ -400,6 +408,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--prepared-intake-dir", type=str, default=None)
     ap.add_argument("--local-data-dir", type=str, default=None, help="Optional staged folder of local papers & datasets forwarded to main.py --v3")
     ap.add_argument("--local-data-exclude-regex", type=str, default=None, help="Optional case-insensitive regex to exclude files/content during local data ingest")
+    ap.add_argument("--pre-access-holdout-seal", type=str, default=None, help="Optional host pre-access holdout_seal YAML/JSON forwarded to main.py --v3")
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")

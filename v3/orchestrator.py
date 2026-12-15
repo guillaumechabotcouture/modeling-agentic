@@ -100,6 +100,7 @@ class V3Config:
     local_data_dir: Path | None = None
     local_data_exclude_regex: str | None = None
     local_data_exclude_ids: tuple[str, ...] = ()
+    pre_access_holdout_seal: Path | str | dict[str, Any] | None = None
 
 
 @dataclass
@@ -271,6 +272,13 @@ class V3Orchestrator:
                     pass
 
     def _write_claim_review_files(self, review: dict[str, Any]) -> None:
+        prov_doc = verifier._safe_read_json(self.app_dir / "output" / "claim_provenance.json")
+        ans_doc = verifier._safe_read_json(self.app_dir / "output" / "answer.json")
+        claim_review.enrich_claim_polarities(
+            review,
+            provenance_doc=prov_doc if isinstance(prov_doc, dict) else None,
+            answer_doc=ans_doc if isinstance(ans_doc, dict) else None,
+        )
         raw = json.dumps(review, indent=2)
         try:
             (self.log_dir / "claim_review.json").write_text(raw, encoding="utf-8")
@@ -282,6 +290,32 @@ class V3Orchestrator:
                 out_p.write_text(raw, encoding="utf-8")
         except OSError:
             pass
+
+    def _load_pre_access_seal_cfg(self, validated_local: Path | None = None) -> dict[str, Any] | None:
+        raw_src = self.cfg.pre_access_holdout_seal
+        if isinstance(raw_src, dict):
+            return dict(raw_src.get("holdout_seal") if isinstance(raw_src.get("holdout_seal"), dict) else raw_src)
+        cand: Path | None = None
+        if isinstance(raw_src, (str, Path)) and str(raw_src).strip():
+            p = Path(raw_src).expanduser()
+            if p.is_symlink():
+                raise ValueError(f"pre_access_holdout_seal must not be a symlink: {p}")
+            if not p.is_file():
+                raise FileNotFoundError(f"pre_access_holdout_seal not found: {p}")
+            cand = p
+        elif validated_local is not None:
+            auto_p = validated_local / "holdout_seal.yaml"
+            if auto_p.is_file() and not auto_p.is_symlink():
+                cand = auto_p
+        if cand is None:
+            return None
+        import yaml as _yaml
+        loaded = _yaml.safe_load(cand.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
+        inner = loaded.get("holdout_seal")
+        cfg = inner if isinstance(inner, dict) else loaded
+        return dict(cfg) if cfg else None
 
     def _flush_partial_meta(self, *, status: str = "in_progress", **details: Any) -> dict[str, Any]:
         with self._stages_lock:
@@ -1163,6 +1197,7 @@ class V3Orchestrator:
                 raise ValueError("Prepared intake validation failed: " + "; ".join(hard))
         else:
             s1_local_note = ""
+            validated_local: Path | None = None
             if self.cfg.local_data_dir is not None:
                 raw_local = Path(self.cfg.local_data_dir).expanduser()
                 validated_local = self._validate_local_data_dir(raw_local, app_dir=self.app_dir)
@@ -1192,6 +1227,16 @@ class V3Orchestrator:
                     from v3.lib.acquire import EvidenceStore
                     ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
                     s1_local_note = self._format_local_inputs_inventory(ingested_local)
+            if self.cfg.enable_holdout_seal and (pre_seal_cfg := self._load_pre_access_seal_cfg(validated_local)):
+                pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
+                if pre_led.get("currently_sealed"):
+                    s1_local_note += (
+                        "\n\n## Host Pre-Access Holdout Seal Active\n"
+                        f"The host already stripped `{pre_led.get('n_rows_stripped', 0)}` holdout row(s) and quarantined "
+                        f"`{len(pre_led.get('quarantined_files') or [])}` file(s) from `data_collected/` BEFORE Stage 1 began "
+                        f"(`sealed_before_agent_access={bool(pre_led.get('sealed_before_agent_access'))}`). "
+                        "Keep these rules aligned in `decision_contract.yaml['holdout_seal']`.\n"
+                    )
             s1_prompt = (
                 STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
                 + (DEEP_STAGE1_ADDENDUM if is_deep else "")
@@ -2201,12 +2246,27 @@ class V3Orchestrator:
             pre_hashes = self._hash_locked_files()
             s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if context.is_deep else "")
             if isinstance(review, dict) and (review.get("claim_tiers") or review.get("tier_counts")):
-                tier_ctx = {
+                polarities = {
+                    cid: c.get("verdict_polarity")
+                    for cid, c in (review.get("claims") or {}).items()
+                    if isinstance(c, dict) and c.get("verdict_polarity")
+                }
+                tier_ctx: dict[str, Any] = {
                     "study_admission": review.get("study_admission"),
                     "tier_counts": dict(review.get("tier_counts") or {}),
                     "claim_tiers": dict(review.get("claim_tiers") or {}),
                 }
+                if review.get("policy_tier_counts"):
+                    tier_ctx["policy_tier_counts"] = dict(review["policy_tier_counts"])
+                    tier_ctx["all_policy_claims_withheld"] = bool(review.get("all_policy_claims_withheld"))
+                if polarities:
+                    tier_ctx["verdict_polarities"] = polarities
                 s5_prompt += "\n\n## Authoritative Claim Confidence Tiers (Carry Into In-Brief Decision Summary Box)\n" + json.dumps(tier_ctx, indent=2) + "\n"
+                if review.get("all_policy_claims_withheld"):
+                    s5_prompt += (
+                        "\n**Policy-Withholding Gate:** All formal policy claims are `exploratory_withheld` (or `study_admission=block`). "
+                        "In `output/publication_brief.md`, `**Recommended strategy:**` MUST state that policy recommendations are withheld / exploratory only.\n"
+                    )
             if review_notice:
                 s5_prompt += "\nThe following findings remain unresolved. Carry them into the credibility scope and qualify affected conclusions throughout (route raw governance/audit trace to `output/governance_appendix.md`, NOT above `# <Title>`). Keep other conclusions that have their own evidence.\n\n" + review_notice
             if not vrep.get("ok"):

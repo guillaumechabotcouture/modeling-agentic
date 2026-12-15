@@ -363,7 +363,167 @@ def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape
             metrics["train_max_abs_lag1_autocorr"] = round(max(ac_vals), 3)
 
 
-def _audit_holdout_streams(ho_primary: list[dict[str, str]], warn: list[str], metrics: dict[str, Any]) -> None:
+def _extract_disruption_periods(cal_doc: dict[str, Any] | None) -> set[float]:
+    if not isinstance(cal_doc, dict):
+        return set()
+    found: set[float] = set()
+    for key in ("disruption_years", "disruption_periods", "shock_years", "shock_periods", "pandemic_years"):
+        raw = cal_doc.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            for x in raw:
+                if (fv := _to_float(x)) is not None and math.isfinite(fv):
+                    found.add(float(fv))
+        elif (fv := _to_float(raw)) is not None and math.isfinite(fv):
+            found.add(float(fv))
+    return found
+
+
+def _fit_ols_line(pts: list[tuple[float, float]]) -> tuple[float, float] | None:
+    if len(pts) < 2:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    mx = statistics.fmean(xs)
+    my = statistics.fmean(ys)
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom <= 1e-12:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+    return my - slope * mx, slope
+
+
+def _compute_holdout_baselines(
+    ho_primary: list[dict[str, str]],
+    tr_primary: list[dict[str, str]],
+    cal_doc: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Compute host-authoritative naive holdout WAPEs (`flat_last_train`, `linear_trend`, and declared pre-disruption baselines)."""
+    tr_by: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for r in tr_primary:
+        obs, _ = _obs_mod(r)
+        per = _to_float(r.get("period") or r.get("year"))
+        if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
+            continue
+        k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+        tr_by.setdefault(k, []).append((float(per), float(obs)))
+    for vals in tr_by.values():
+        vals.sort(key=lambda t: t[0])
+
+    ho_by: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
+    for r in ho_primary:
+        obs, mod = _obs_mod(r)
+        per = _to_float(r.get("period") or r.get("year"))
+        if obs is None or mod is None or per is None or not (math.isfinite(obs) and math.isfinite(mod) and math.isfinite(per)):
+            continue
+        k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+        ho_by.setdefault(k, []).append((float(per), float(obs), float(mod)))
+
+    declared_disrupt = _extract_disruption_periods(cal_doc)
+    explicit_pre_anchor = _to_float((cal_doc or {}).get("pre_disruption_period") or (cal_doc or {}).get("pre_disruption_year")) if isinstance(cal_doc, dict) else None
+    has_declared_disruption = bool(
+        (explicit_pre_anchor is not None and math.isfinite(explicit_pre_anchor))
+        or declared_disrupt
+    )
+
+    tot_obs = tot_mod = tot_flat_last = tot_trend = tot_flat_pre = tot_pre_trend = 0.0
+    matched_rows = 0
+    anchor_periods: set[float] = set()
+    per_stream: dict[str, dict[str, Any]] = {}
+
+    for k, ho_pts in sorted(ho_by.items()):
+        ho_pts.sort(key=lambda t: t[0])
+        min_ho_p = ho_pts[0][0]
+        hist = [(p, o) for p, o in (tr_by.get(k) or []) if p < min_ho_p]
+        if not hist:
+            continue
+        last_val = hist[-1][1]
+        nonneg_series = all(o >= 0.0 for _, o in hist)
+        ols_full = _fit_ols_line(hist[-5:])
+
+        pre_hist: list[tuple[float, float]] | None = None
+        if explicit_pre_anchor is not None and math.isfinite(explicit_pre_anchor):
+            pre_hist = [(p, o) for p, o in hist if p <= explicit_pre_anchor] or hist
+        elif declared_disrupt:
+            earliest_d = min(declared_disrupt)
+            pre_hist = [(p, o) for p, o in hist if p < earliest_d] or hist
+
+        pre_anchor_v = pre_hist[-1][1] if pre_hist else None
+        if pre_hist:
+            anchor_periods.add(pre_hist[-1][0])
+        ols_pre = _fit_ols_line(pre_hist[-5:]) if (pre_hist and len(pre_hist) >= 2) else None
+
+        s_obs = s_mod = s_fl = s_tr = s_fp = s_ptr = 0.0
+        for p, o, m in ho_pts:
+            t_pred = (ols_full[0] + ols_full[1] * p) if ols_full is not None else last_val
+            if nonneg_series:
+                t_pred = max(0.0, t_pred)
+            s_obs += abs(o)
+            s_mod += abs(m - o)
+            s_fl += abs(last_val - o)
+            s_tr += abs(t_pred - o)
+            if pre_anchor_v is not None:
+                pt_pred = (ols_pre[0] + ols_pre[1] * p) if ols_pre is not None else pre_anchor_v
+                if nonneg_series:
+                    pt_pred = max(0.0, pt_pred)
+                s_fp += abs(pre_anchor_v - o)
+                s_ptr += abs(pt_pred - o)
+            matched_rows += 1
+        if s_obs > 1e-12:
+            mk, sk = k
+            lbl = f"{mk}[{sk}]" if (sk and sk not in ("national", "all", "total")) else mk
+            s_entry: dict[str, Any] = {
+                "n": len(ho_pts),
+                "model_wape": round(s_mod / s_obs, 4),
+                "flat_last_train_wape": round(s_fl / s_obs, 4),
+                "linear_trend_wape": round(s_tr / s_obs, 4),
+            }
+            if pre_hist is not None and pre_anchor_v is not None:
+                s_entry["pre_disruption_anchor_period"] = pre_hist[-1][0]
+                s_entry["flat_pre_disruption_wape"] = round(s_fp / s_obs, 4)
+                s_entry["pre_disruption_trend_wape"] = round(s_ptr / s_obs, 4)
+            per_stream[lbl] = s_entry
+            tot_obs += s_obs
+            tot_mod += s_mod
+            tot_flat_last += s_fl
+            tot_trend += s_tr
+            if pre_anchor_v is not None:
+                tot_flat_pre += s_fp
+                tot_pre_trend += s_ptr
+
+    if matched_rows == 0 or tot_obs <= 1e-12:
+        return None
+    m_w = tot_mod / tot_obs
+    fl_w = tot_flat_last / tot_obs
+    tr_w = tot_trend / tot_obs
+    out: dict[str, Any] = {
+        "n_rows_matched": matched_rows,
+        "disruption_declared": has_declared_disruption,
+        "model_wape": round(m_w, 4),
+        "flat_last_train_wape": round(fl_w, 4),
+        "linear_trend_wape": round(tr_w, 4),
+        "beats_flat_last_train": bool(m_w < fl_w - 1e-9),
+        "beats_linear_trend": bool(m_w < tr_w - 1e-9),
+        "streams": per_stream,
+    }
+    if has_declared_disruption and anchor_periods:
+        fp_w = tot_flat_pre / tot_obs
+        ptr_w = tot_pre_trend / tot_obs
+        out["pre_disruption_anchor_periods"] = sorted(anchor_periods)[:6]
+        out["flat_pre_disruption_wape"] = round(fp_w, 4)
+        out["pre_disruption_trend_wape"] = round(ptr_w, 4)
+        out["beats_flat_pre_disruption"] = bool(m_w < fp_w - 1e-9)
+        out["beats_pre_disruption_trend"] = bool(m_w < ptr_w - 1e-9)
+    return out
+
+
+def _audit_holdout_streams(
+    ho_primary: list[dict[str, str]],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    tr_primary: list[dict[str, str]] | None = None,
+    cal_doc: dict[str, Any] | None = None,
+) -> None:
     by_s: dict[str, list[tuple[float | None, float, float]]] = {}
     cov_tot = cov_in = 0
     for r in ho_primary:
@@ -401,6 +561,26 @@ def _audit_holdout_streams(ho_primary: list[dict[str, str]], warn: list[str], me
         warn.append(f"severe holdout stream bias (>35%) on {len(severe)} stream(s): {'; '.join(severe[:4])}")
     if cov_tot:
         metrics["holdout_ci_coverage"], metrics["holdout_ci_coverage_pct"] = f"{cov_in}/{cov_tot}", round(100.0 * cov_in / cov_tot, 2)
+    if tr_primary and ho_primary:
+        tb = _compute_holdout_baselines(ho_primary, tr_primary, cal_doc=cal_doc)
+        if tb is not None:
+            metrics["holdout_baseline_benchmarks"] = tb
+            beats_any = tb["beats_flat_last_train"] or tb["beats_linear_trend"] or bool(tb.get("beats_flat_pre_disruption")) or bool(tb.get("beats_pre_disruption_trend"))
+            if not beats_any:
+                extra = f", flat_pre_disruption={tb['flat_pre_disruption_wape']:.3f}" if "flat_pre_disruption_wape" in tb else ""
+                warn.append(
+                    f"HOLDOUT_UNDERPERFORMS_NAIVE_BASELINES: model holdout WAPE={tb['model_wape']:.3f} did not beat naive baselines "
+                    f"(flat_last_train={tb['flat_last_train_wape']:.3f}, linear_trend={tb['linear_trend_wape']:.3f}{extra})"
+                )
+            elif "flat_pre_disruption_wape" in tb and not tb["beats_flat_pre_disruption"] and tb["model_wape"] > 1.15 * tb["flat_pre_disruption_wape"]:
+                warn.append(
+                    f"HOLDOUT_BEATEN_BY_PRE_DISRUPTION_BASELINE: model holdout WAPE={tb['model_wape']:.3f} exceeds declared flat_pre_disruption={tb['flat_pre_disruption_wape']:.3f} "
+                    f"(even if beating flat_last_train={tb['flat_last_train_wape']:.3f}); disclose multi-baseline holdout sensitivity"
+                )
+    if isinstance(cal_doc, dict):
+        t2 = cal_doc.get("holdout_test2_conditional") or cal_doc.get("conditional_holdout_replay")
+        if isinstance(t2, dict) and t2:
+            metrics["holdout_test2_conditional_present"] = True
 
 
 def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
@@ -922,7 +1102,7 @@ def check_calibration_and_holdout(
 
     ro_usable = _audit_rolling_origin(ro_primary, ro_wape, hard, warn, metrics, tr_primary=tr_primary)
     _audit_training_streams_and_panels(tr_primary, tr_wape, hard, warn, metrics)
-    _audit_holdout_streams(ho_primary, warn, metrics)
+    _audit_holdout_streams(ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc)
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
     _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics)
     _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics)

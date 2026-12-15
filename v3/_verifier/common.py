@@ -81,6 +81,7 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("CONV_PARETO_K", ("pareto_k",)),
     ("NUM_STEP_HALVING", ("step-halving", "numerical_integrity", "discretization")),
     ("CEA_DOMINANCE_CONTRADICTION", ("efficiency_frontier", "dominance contradiction")),
+    ("POLICY_RECOMMENDATION_WITHHELD_BREACH", ("policy_recommendation_withheld_breach",)),
     ("COUPLING_FAIL", ("coupling",)),
     ("SATURATION_RATIO", ("saturation",)),
     ("SPEC_NOT_JSON_SAFE", ("not json-serializable", "non-json-serializable")),
