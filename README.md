@@ -1,6 +1,6 @@
-# modeling-agentic (`v4.1.0`)
+# modeling-agentic (`v4.3`)
 
-Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`), `modeling-agentic` autonomously acquires primary empirical data (with persistent L1/L2 HTTP caching, OA PDF waterfall, and vetted public-health connectors), seals a physical out-of-sample holdout, builds and calibrates mechanistic transmission models, runs cross-family adversarial code/math/visual audits, verifies clean-room offline reproduction and claim-level provenance, and publishes a *Lancet*-grade executive policy brief (`publication_brief.md` / `.docx`) plus a separate `governance_appendix.md` with explicit knowledge-origin attribution (`Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, `Calibrated model inference`).
+Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`) — and optionally your own folder of scientific papers and datasets (`--local-data-dir`) — `modeling-agentic` autonomously acquires primary empirical data (with persistent L1/L2 HTTP caching, OA PDF waterfall, and vetted public-health connectors), seals a physical out-of-sample holdout, prototypes and tests competing model structures in an **Upfront Model Lab** (`v4.2`), calibrates fast mechanistic models with **adaptive tempered SMC-AMIS**, **persistent worker pools**, and **`@numba.njit`** compilation (`v4.3`), runs cross-family adversarial code/math/visual audits, verifies clean-room offline reproduction and claim-level provenance, and publishes a *Lancet*-grade executive policy brief (`publication_brief.md` / `.docx`, reviewed by a zero-context Stage 5 Cold Reader) plus a separate `governance_appendix.md` with explicit knowledge-origin attribution (`Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, `Calibrated model inference`).
 
 Two ways to run it:
 1. **Fully Autonomous Multi-Model CLI (Recommended First):** Unattended Claude + Codex multi-stage pipeline with persistent Stage-1 data caching & public-health connectors, physical holdout sealing, Consortium Box's Loop (`--mode deep`), 3-way parallel specialist critics, clean-room verifier, 3-axis supplementary brief assessment (`scripts/assess_briefs.py`), and crash-safe checkpoints.
@@ -77,7 +77,28 @@ in [Country/Region].
   explicitly flag any claim not supported by the calibrated fit.
 ```
 
-*(Optional — Bringing Your Own Private/Local Data):* Drop CSV/JSON/Excel files into `<app-dir>/data_collected/` before starting, mention their filenames in `commission.md`, and pass `--state-dir` (or `--prepared-intake --state-dir` if you also supply `manifest.json` and `decision_contract.yaml` with `holdout_seal` rules so the host seals holdout rows before any agent touches them).
+### 4b. Bringing Your Own Folder of Scientific Papers & Datasets (`--local-data-dir`)
+Point `--local-data-dir` at any local folder (nested subfolders supported) containing PDF scientific papers, CSV/TSV/Excel/JSON datasets, or notes. `modeling-agentic` securely copies approved files into `data_collected/local_inputs/` (skipping dotfiles/symlinks, computing SHA-256 hashes into `manifest.json`, and honoring optional `--local-data-exclude-regex` blinding filters) and automatically injects a Stage-1 file inventory so the agent extracts PDF text/tables (`extract_pdf_text_and_tables`), runs Python forensics on your datasets, and cites them as primary evidence.
+
+```bash
+# Local run over a custom question + folder of papers & datasets:
+caffeinate -i python main.py \
+  --instruction-file ./commission.md \
+  --local-data-dir /path/to/papers_and_datasets \
+  --app-dir ./runs/my_study \
+  --state-dir ./runs/my_study_state \
+  --mode deep \
+  --export-docx
+
+# Dedicated 16-vCPU Azure Coiled VM run over the same custom question + folder:
+~/.venvs/ma-coiled/bin/python cloud/dmb_coiled_sweep.py launch \
+  --sweep my-study \
+  --instruction-file ./commission.md \
+  --local-data-dir /path/to/papers_and_datasets \
+  --mode deep
+```
+
+*(Note: `--local-data-dir` must live outside `--app-dir`. If you instead supply a pre-built `data_collected/` + `manifest.json` + `decision_contract.yaml` with `holdout_seal` rules, use `--prepared-intake --state-dir`.)*
 
 ---
 
@@ -96,8 +117,8 @@ caffeinate -i python main.py \
   --export-docx
 ```
 
-#### Flagship — Deep Research Mode (~4–9 hours, ~$50–$95)
-Adds **Stage 1.5 Pre-Code Physics Memo** + **Parallel Cross-Family Consortium** (Claude Charter A + Codex Charter B in isolated workspaces + multimodal Mechanism Autopsy) + **Fresh-Context Box's Loop** + **Competing-Hypothesis (`H1`/`H2`) Bayesian Stacking & `EVPI_structure`** + **Stage 2a.5 Pivotal Backtrack**:
+#### Flagship — Deep Research Mode (~3.5–8 hours, ~$50–$95)
+Adds **Stage 1.5 Pre-Code Physics Memo** + **Parallel Cross-Family Consortium & Bounded Upfront Model Lab** (Claude Charter A + Codex Charter B in isolated workspaces, multimodal Mechanism Autopsy, and up to `--max-upfront-lab-rounds 2` waves of rapid structural probes before full calibration) + **Tempered SMC-AMIS (`v3.lib.calib.tempered_smc_amis`), persistent worker pools, & optional `@numba.njit` kernels** + **Competing-Hypothesis (`H1`/`H2`) Bayesian Stacking & `EVPI_structure`** + **Stage 2a.5 Pivotal Backtrack**:
 
 ```bash
 caffeinate -i python main.py \
@@ -125,6 +146,9 @@ caffeinate -i python main.py \
 | `--export-docx` | Render styled Word report `output/publication_brief.docx` |
 | `--compute local\|auto\|coiled` | `local` forces `$0` cloud spend (default `auto` runs locally unless a Coiled cluster is configured) |
 | `--acquire-cache-dir PATH` | Persistent local/L1 HTTP data-acquisition cache directory (pairs with `--acquire-cache-mode readwrite\|readonly`) |
+| `--local-data-dir PATH` | Local folder of scientific papers (PDFs) & datasets (CSV/Excel/JSON) auto-ingested into `data_collected/local_inputs/` with a Stage-1 prompt inventory (also supported on Coiled via `cloud/dmb_coiled_sweep.py`) |
+| `--local-data-exclude-regex REGEX` | Case-insensitive regex excluding matching filenames or content during `--local-data-dir` ingestion |
+| `--max-upfront-lab-rounds N` | Max bounded Upfront Model Lab experimentation waves after Consortium bakeoff (`default: 2`, disable with `--no-upfront-lab`) |
 
 > **Optional Paid Live Micro-Smoke (~$10–$15, ~20–30 min, zero Docker):** To test your live Claude + Codex credentials end-to-end on a tiny synthetic 2-stratum problem before running a real study:
 > ```bash
@@ -135,11 +159,11 @@ caffeinate -i python main.py \
 
 ### 6. What Happens Under the Hood (Pipeline Architecture)
 See [`docs/v4_architecture.md`](docs/v4_architecture.md) for the full design diagram, package map, and checkpoint/resume guide. At a high level:
-1. **Stage 1 & Stage 1.25 (Acquire → Forensics → Contract → Data-Sufficiency Gate):** Decomposes claims into a required-data shopping list, fetches primary empirical streams (`v3.lib.acquire`), runs Python forensics, locks typed `primary_claims` (`empirical_forensic`, `calibration_fit`, `directional_policy`, `quantitative_policy`) + `pivotal_targets` + `holdout_seal` in `decision_contract.yaml`, and runs a cross-family data-sufficiency audit (+1 targeted top-up pass) **before** physically sealing holdout rows.
-2. **Stage 1.5 & Stage 2a (Physics Memo → Consortium Box's Loop → Bayesian Calibration):** Locks dynamical signatures before coding, prototypes two orthogonal mechanistic architectures in isolated workspaces (Claude + Codex in `--mode deep`), runs a multimodal Mechanism Autopsy, and fits `H1`/`H2` on training + rolling-origin splits strictly behind the sealed holdout.
+1. **Stage 1 & Stage 1.25 (Acquire → Forensics → Contract → Data-Sufficiency Gate):** Auto-ingests any `--local-data-dir` papers/datasets with a Stage-1 prompt inventory, decomposes claims into a required-data shopping list, fetches primary empirical streams (`v3.lib.acquire`), runs Python forensics, locks typed `primary_claims` (`empirical_forensic`, `calibration_fit`, `directional_policy`, `quantitative_policy`) + `pivotal_targets` + `holdout_seal` in `decision_contract.yaml`, and runs a cross-family data-sufficiency & holdout-quality audit (+1 targeted top-up pass) **before** physically sealing holdout rows.
+2. **Stage 1.5 & Stage 2a (Physics Memo → Consortium + Upfront Model Lab → Fast Bayesian Calibration):** Locks dynamical signatures before coding, prototypes two orthogonal mechanistic architectures in isolated workspaces (Claude + Codex in `--mode deep`), runs a multimodal Mechanism Autopsy + bounded Upfront Model Lab (testing structural fixes on cheap pre-holdout probes before full calibration), and fits `H1`/`H2` via `amis_imis` or `tempered_smc_amis` (backed by persistent `parallel_pool()` workers and optional `@numba.njit` stepping loops) strictly behind the sealed holdout.
 3. **Stage 2a.5 (Pre-Policy Mechanistic & Epistemic Gate):** Verifies `pivotal_targets`, visual calibration, and mechanism integrity *before* unlocking holdout. Classifies findings as `pivotal_direction`, `pivotal_magnitude`, or `non_pivotal`, runs one focused structural backtrack if needed, and blocks unsupported policy recommendations rather than letting a broken fit leak into policy conclusions.
 4. **Stage 2b & Stage 3 (Policy Counterfactuals & Deterministic Clean-Room Verifier):** Unlocks holdout, evaluates locked forecasts, runs paired PSA / efficiency frontier / budget caps / sensitivity sweeps, builds `model/reproduce.py`, and verifies clean-room offline reproduction (fresh empty output dir, network & workspace-escape blocked), numerical invariants, scalar traceability, and deterministic **`output/claim_provenance.json`** checking against SHA-256 `manifest.json` and `bibliography.json`.
-5. **Stage 4a, 4b & Stage 5 (3-Way Cross-Family Audit → Read-Only Publication Brief):** Runs 3 parallel read-only specialist auditors (math/code, multimodal visual calibration, policy/prose), repairs verified issues, SHA-256 locks every code/data/output artifact, and writes an honest IMRaD `output/publication_brief.md` (+ `.docx` via `--export-docx`).
+5. **Stage 4a, 4b & Stage 5 (3-Way Cross-Family Audit → Read-Only Publication Brief + Cold Reader):** Runs 3 parallel read-only specialist auditors (math/code, multimodal visual calibration, policy/prose), repairs verified issues, SHA-256 locks every code/data/output artifact, writes an honest IMRaD `output/publication_brief.md` (+ `.docx` via `--export-docx`), and runs a zero-context Stage 5 Cold Reader clarity pass to eliminate unexplained acronyms or opaque shorthand.
 
 ---
 

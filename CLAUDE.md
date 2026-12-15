@@ -1,10 +1,10 @@
-# CLAUDE.md — `modeling-agentic v4.1.0` Engineering Rules
+# CLAUDE.md — `modeling-agentic v4.3` Engineering Rules
 
 ## Core Design Principles
 1. **Zero Domain Literals in Core Harness:** Never hardcode disease, pathogen, country, or product names inside `v3/`, `cloud/`, `cowork-plugin/`, or `scripts/build_cowork_plugin.py` (enforced automatically by `tests/test_v3_*.py` and `tests/test_v4_*.py`).
-2. **No YAML Modeling DSL:** The modeling scientist writes clean, vectorized native Python directly and imports `v3.lib.{acquire,calib,cea,ensemble,plots,compute}` only where helpful.
+2. **No YAML Modeling DSL:** The modeling scientist writes clean, vectorized native Python directly (with optional `@numba.njit` on hot stepping loops, warmed up once before parallel fork) and imports `v3.lib.{acquire,calib,cea,ensemble,plots,compute}` (including `tempered_smc_amis` and scope-managed `parallel_pool`) only where helpful.
 3. **Hard Clean-Room Verification & Physical Holdout Seal:** Every completed run must pass `v3.verifier.verify_workspace(...)` (`v3/_verifier/{common,contract,calibration,repro,policy}`) — including `.py`-only offline `reproduce.py` with network proxy-blocked, zero cached-posterior shortcuts, sealed holdout integrity (`holdout_looks`), pre-policy calibration Guards #1–#2, and claim-level provenance (`claim_provenance.json`).
-4. **Working Format vs Human Publication Separation:** Never mutate verified working files (`report.md`, `answer.json`, `scenarios.csv`, `model_spec.yaml`, `calibration*`, `model/reproduce.py`) during Stage 5 IMRaD publication (`output/publication_brief.md` / `.docx` + `output/governance_appendix.md`). Separate existing knowledge, primary-data findings, accounting/price arithmetic, and calibrated model inference cleanly.
+4. **Working Format vs Human Publication Separation:** Never mutate verified working files (`report.md`, `answer.json`, `scenarios.csv`, `model_spec.yaml`, `calibration*`, `model/reproduce.py`) during Stage 5 IMRaD publication (`output/publication_brief.md` / `.docx` + `output/governance_appendix.md`) or the Stage 5 zero-context Cold Reader clarity pass. Separate existing knowledge, primary-data findings, accounting/price arithmetic, and calibrated model inference cleanly.
 5. **Cloud Burst Discipline (`cloud/`):** Keep local CPU (`--compute local` / `auto`) as the default. Never launch Coiled/Dask clusters without checking `cloud/budget.py` caps and verifying teardown (`0` live VMs).
 6. **Python `3.10+` Compatibility:** Keep all code under `v3/`, `cloud/`, and `scripts/` compatible with Python `3.10–3.14` (avoid `3.11+`-only syntax).
 
