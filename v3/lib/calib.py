@@ -1529,15 +1529,21 @@ def _positional_arity(fn: Callable[..., Any]) -> tuple[int, int, bool, list[str]
     return (sum(p.default is inspect.Parameter.empty for p in pos), len(pos), any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params), [p.name for p in pos])
 
 
-def _apply_score_transform(arr: np.ndarray, transform: str) -> np.ndarray:
+def _apply_score_transform(arr: np.ndarray, transform: str) -> np.ndarray | None:
     t = str(transform or "identity").strip().lower()
     if t in ("identity", "none", "linear"):
         return arr
     if t == "sqrt":
+        if np.any(arr < -1e-9):
+            return None
         return np.sqrt(np.maximum(arr, 0.0))
     if t == "log1p":
+        if np.any(arr < -1e-9):
+            return None
         return np.log1p(np.maximum(arr, 0.0))
-    if t in ("arcsine_sqrt", "asin_sqrt", "freeman_tukey"):
+    if t in ("arcsine_sqrt", "asin_sqrt"):
+        if np.any(arr < -1e-9) or np.any(arr > 1.0 + 1e-9):
+            return None
         return np.arcsin(np.sqrt(np.clip(arr, 0.0, 1.0)))
     raise ValueError(f"Unsupported transform={transform!r}; expected one of identity, sqrt, log1p, arcsine_sqrt")
 
@@ -1579,6 +1585,10 @@ def scoring_rule_loglik(
         raise ValueError("temperature must be finite and > 0")
     if n_effective_units is not None and (not math.isfinite(float(n_effective_units)) or float(n_effective_units) <= 0.0):
         raise ValueError("n_effective_units must be finite and > 0")
+    if not math.isfinite(float(shrinkage)) or not (0.0 <= float(shrinkage) <= 1.0):
+        raise ValueError("shrinkage must be finite and in [0, 1]")
+    if not math.isfinite(float(eps)) or float(eps) <= 0.0:
+        raise ValueError("eps must be finite and > 0")
 
     invalid_out = {
         "loglik": -float("inf"), "raw_score": float("inf"), "per_obs_score": np.full(k_obs, np.nan),
@@ -1589,6 +1599,10 @@ def scoring_rule_loglik(
 
     sx = _apply_score_transform(sims, transform)
     oy = _apply_score_transform(obs, transform)
+    if oy is None:
+        raise ValueError(f"observed contains out-of-domain values for transform={transform!r}")
+    if sx is None:
+        return invalid_out
     if obs_sd is not None:
         sd_arr = np.asarray(obs_sd, dtype=float)
         if sd_arr.ndim == 0:
@@ -1601,28 +1615,39 @@ def scoring_rule_loglik(
             raise ValueError("obs_sd must be finite and strictly positive")
         sx = sx / sd_vec[None, :]
         oy = oy / sd_vec
+        if not (np.all(np.isfinite(sx)) and np.all(np.isfinite(oy))):
+            return invalid_out
 
-    if temperature is not None:
-        weight = float(temperature)
-    elif n_effective_units is not None:
-        weight = min(1.0, float(n_effective_units) / float(k_obs))
-    else:
-        weight = 1.0
+    weight = float(temperature) if temperature is not None else 1.0
+    if n_effective_units is not None:
+        weight *= min(1.0, float(n_effective_units) / float(k_obs))
 
     if meth == "crps":
         # Exact O(M log M) fair CRPS per coordinate: mean(|X - y|) - (1 / (M*(M-1))) * sum_r (2r - M + 1) * X_(r)
-        term1 = np.mean(np.abs(sx - oy[None, :]), axis=0)
-        sx_sorted = np.sort(sx, axis=0)
+        scale_c = float(max(np.max(np.abs(sx)), np.max(np.abs(oy)), 1.0))
+        sxs, oys = sx / scale_c, oy / scale_c
+        term1 = np.mean(np.abs(sxs - oys[None, :]), axis=0)
+        sx_sorted = np.sort(sxs, axis=0)
         coeff = (2.0 * np.arange(m_rep, dtype=float) - float(m_rep) + 1.0)[:, None]
         term2 = np.sum(coeff * sx_sorted, axis=0) / float(m_rep * (m_rep - 1))
-        per_obs = np.maximum(0.0, term1 - term2)
+        diff_c = (term1 - term2) * scale_c
+        if not np.all(np.isfinite(diff_c)):
+            return invalid_out
+        per_obs = np.maximum(0.0, diff_c)
         raw_score = float(np.sum(per_obs))
         ll = -weight * raw_score
     elif meth == "energy":
-        d_obs = np.linalg.norm(sx - oy[None, :], axis=1)
-        diffs = sx[:, None, :] - sx[None, :, :]
+        scale_e = float(max(np.max(np.abs(sx)), np.max(np.abs(oy)), 1.0))
+        sxs, oys = sx / scale_e, oy / scale_e
+        d_obs = np.linalg.norm(sxs - oys[None, :], axis=1)
+        diffs = sxs[:, None, :] - sxs[None, :, :]
         d_pair = np.linalg.norm(diffs, axis=2)
-        raw_score = max(0.0, float(np.mean(d_obs) - 0.5 * np.sum(d_pair) / float(m_rep * (m_rep - 1))))
+        if not (np.all(np.isfinite(d_obs)) and np.all(np.isfinite(d_pair))):
+            return invalid_out
+        raw_unclamped = (float(np.mean(d_obs)) - 0.5 * float(np.sum(d_pair)) / float(m_rep * (m_rep - 1))) * scale_e
+        if not math.isfinite(raw_unclamped):
+            return invalid_out
+        raw_score = max(0.0, raw_unclamped)
         per_obs = np.full(k_obs, raw_score / float(k_obs))
         ll = -weight * raw_score
     else:
@@ -1687,8 +1712,11 @@ def run_smc_likelihood(
     n_p, ess_frac = int(n_particles), float(ess_resample_frac)
     if n_p < 2 or not (math.isfinite(ess_frac) and 0.0 <= ess_frac <= 1.0):
         raise ValueError("run_smc_likelihood requires n_particles >= 2 and ess_resample_frac in [0, 1]")
-    if adaptive_temper_ess_frac is not None and not (math.isfinite(float(adaptive_temper_ess_frac)) and 0.0 < float(adaptive_temper_ess_frac) <= 1.0):
-        raise ValueError("adaptive_temper_ess_frac must be in (0, 1]")
+    if adaptive_temper_ess_frac is not None:
+        if not (math.isfinite(float(adaptive_temper_ess_frac)) and 0.0 < float(adaptive_temper_ess_frac) <= 1.0):
+            raise ValueError("adaptive_temper_ess_frac must be in (0, 1]")
+        if rejuvenate_fn is None:
+            raise ValueError("adaptive_temper_ess_frac requires rejuvenate_fn")
     rng, T = np.random.default_rng(seed), len(observations)
     _, init_tot, init_var, _ = _positional_arity(init_particles_fn)
     tr_req, tr_tot, tr_var, tr_nm = _positional_arity(transition_fn)
@@ -1731,11 +1759,21 @@ def run_smc_likelihood(
         step_lse, lw_full, w_full, ess_full = _smc_log_normalize(log_w + safe_ll)
 
         if temper_trig is not None and ess_full < temper_trig and np.any(np.isfinite(safe_ll)):
-            # Adaptive bridge tempering across high-surprise observation steps with particle rejuvenation
-            gamma, cur_lw, cur_p, cur_ll = 0.0, log_w.copy(), particles, safe_ll
-            ess_bridge = max(2.0, min(thresh, 0.5 * n_p))
+            # Apply complete proposal correction ONCE before tempering ONLY the observation likelihood
+            if corr is not None:
+                safe_corr = np.where(fin & np.isfinite(corr), corr, -np.inf)
+                lse_corr, cur_lw, _, _ = _smc_log_normalize(log_w + safe_corr)
+                if not math.isfinite(lse_corr):
+                    total_ll, collapsed = -float("inf"), True
+                    break
+                step_acc = lse_corr
+            else:
+                cur_lw = log_w.copy()
+                step_acc = 0.0
+            gamma, cur_p = 0.0, particles
+            cur_ll = np.where(fin & np.isfinite(inc_ll), inc_ll, -np.inf)
+            ess_bridge = max(2.0, min(max(thresh, temper_trig), 0.5 * n_p))
             max_sub = max(2, int(max_temper_substeps))
-            step_acc = 0.0
             for sub_i in range(max_sub):
                 rem = 1.0 - gamma
                 lse_r, lw_r, w_r, ess_r = _smc_log_normalize(cur_lw + rem * cur_ll)
@@ -1774,6 +1812,8 @@ def run_smc_likelihood(
                         raise ValueError(f"rejuvenate_fn returned shape {cur_p.shape}, expected {(n_p, *sshape)}")
                     fin_s = np.all(np.isfinite(cur_p.reshape(n_p, -1)), axis=1)
                     inc_new = np.asarray(obs_loglik_fn(cur_p, observations[t], t) if ob_three else obs_loglik_fn(cur_p, observations[t]), dtype=float).ravel()
+                    if inc_new.shape != (n_p,):
+                        raise ValueError(f"obs_loglik_fn returned shape {inc_new.shape}, expected ({n_p},)")
                     cur_ll = np.where(fin_s & np.isfinite(inc_new), inc_new, -np.inf)
                 else:
                     particles, log_w, w, ess_t = cur_p, cur_lw, w_s, ess_s
@@ -1810,7 +1850,14 @@ def run_smc_likelihood(
     }
     if return_final_particles:
         out["final_particles"] = particles.copy()
-        w_fin = np.exp(log_w) if (not collapsed and np.all(np.isfinite(log_w))) else np.zeros(n_p)
-        s_fin = float(np.sum(w_fin))
-        out["final_weights"] = (w_fin / s_fin) if s_fin > 0.0 else np.zeros(n_p)
+        w_fin = np.zeros(n_p, dtype=float)
+        if not collapsed:
+            alive_fin = np.isfinite(log_w) & np.all(np.isfinite(particles.reshape(n_p, -1)), axis=1)
+            if np.any(alive_fin):
+                lw_a = log_w[alive_fin]
+                w_alive = np.exp(lw_a - float(np.max(lw_a)))
+                s_fin = float(np.sum(w_alive))
+                if math.isfinite(s_fin) and s_fin > 0.0:
+                    w_fin[alive_fin] = w_alive / s_fin
+        out["final_weights"] = w_fin
     return out

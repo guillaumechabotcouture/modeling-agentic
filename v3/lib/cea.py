@@ -361,7 +361,7 @@ def budget_feasible_strategies(
                     "p_within_cap_all_years": round(float(p_all_years_ok[j]), 4),
                     "median_feasible": bool(median_ok[j]),
                     "chance_feasible": bool(chance_ok[j]),
-                    "near_cliff": bool(0.0 <= float(p_all_years_ok[j]) < 1.0 and abs(float(p_all_years_ok[j]) - float(prob_threshold)) <= 0.02 + 1e-12),
+                    "near_cliff": bool(0.0 <= float(p_all_years_ok[j]) <= 1.0 and abs(float(p_all_years_ok[j]) - float(prob_threshold)) <= 0.02 + 1e-12),
                     "expected_nmb": float(mean_nmb[j]),
                 }
                 for j in range(S)
@@ -642,7 +642,7 @@ def budget_cap_affordability_grid(
             p_aff = float(cnt[j] / D)
             rec: dict[str, Any] = {
                 "p_affordable": p_aff, "feasible": bool(ok[j]),
-                "near_cliff": bool(0.0 <= p_aff < 1.0 and abs(p_aff - ass_f) <= 0.02 + 1e-12),
+                "near_cliff": bool(0.0 <= p_aff <= 1.0 and abs(p_aff - ass_f) <= 0.02 + 1e-12),
                 "expected_nmb": float(mean_nmb[j]), "mean_peak_cost": float(np.mean(peak_c[:, j])),
                 "assurance_peak_cost": float(np.partition(peak_c[:, j], req - 1)[req - 1]),
             }

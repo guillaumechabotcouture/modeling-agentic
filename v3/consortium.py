@@ -1570,6 +1570,7 @@ def _probe_improved_enough(
     baseline_entries: list[dict[str, Any]],
     wave_entries: list[dict[str, Any]],
     *,
+    parent_entries: list[dict[str, Any]] | None = None,
     min_rel_gain: float = 0.15,
     min_abs_r2_gain: float = 0.05,
 ) -> tuple[bool, str]:
@@ -1583,43 +1584,79 @@ def _probe_improved_enough(
 
     base_min_fail = min(len(e.get("readiness_failures") or []) for e in valid_base)
     base_severe_union = set().union(*(_severe_failure_codes(e) for e in valid_base))
-    base_by_id: dict[str, dict[str, Any]] = {}
+    base_rolls = [v for e in valid_base if (v := _entry_strict_rolling_wape(e)) is not None]
+    base_r2s = [v for e in valid_base if (v := _entry_primary_r2(e)) is not None]
+    base_by_id: dict[str, tuple[dict[str, Any], bool]] = {}
     for e in valid_base:
         for bk in (e.get("charter"), e.get("probe_key"), e.get("hypothesis_id")):
             if bk:
-                base_by_id[str(bk)] = e
-    non_regressing_wave: list[dict[str, Any]] = []
+                base_by_id[str(bk).strip().lower()] = (e, True)
+    for e in (parent_entries or ()):
+        if isinstance(e, dict) and e.get("evidence_available"):
+            for bk in (e.get("charter"), e.get("probe_key"), e.get("hypothesis_id")):
+                if bk and str(bk).strip().lower() not in base_by_id:
+                    base_by_id[str(bk).strip().lower()] = (e, False)
+    non_regressing_wave: list[tuple[dict[str, Any], dict[str, Any] | None, bool]] = []
     for p in valid_wave:
-        parent_key = str(
-            (p.get("hypothesis") or {}).get("base_charter")
-            or (p.get("reported_diagnostics") or {}).get("parent_charter")
-            or ""
-        ).strip()
-        parent_e = base_by_id.get(parent_key)
-        max_allowed_fails = len(parent_e.get("readiness_failures") or []) if parent_e is not None else base_min_fail
-        allowed_severe = _severe_failure_codes(parent_e) if parent_e is not None else base_severe_union
+        hyp = p.get("hypothesis") if isinstance(p.get("hypothesis"), dict) else {}
+        rep = p.get("reported_diagnostics") if isinstance(p.get("reported_diagnostics"), dict) else {}
+        parent_key = str(hyp.get("base_charter") or rep.get("parent_charter") or "").strip().lower()
+        hit = base_by_id.get(parent_key)
+        parent_e, is_base_parent = hit if hit is not None else (None, False)
+        if parent_e is not None:
+            p_f = len(parent_e.get("readiness_failures") or [])
+            max_allowed_fails = p_f if is_base_parent else min(p_f, base_min_fail)
+            allowed_severe = _severe_failure_codes(parent_e) if is_base_parent else (_severe_failure_codes(parent_e) & base_severe_union)
+        else:
+            max_allowed_fails, allowed_severe = base_min_fail, base_severe_union
         if len(p.get("readiness_failures") or []) > max_allowed_fails:
             continue
         p_sev = _severe_failure_codes(p)
         if p_sev - allowed_severe:
             continue
-        non_regressing_wave.append(p)
+        non_regressing_wave.append((p, parent_e, is_base_parent))
     if not non_regressing_wave:
         return False, "regressed_or_severe_new_failure"
 
-    wave_min_fail = min(len(e.get("readiness_failures") or []) for e in non_regressing_wave)
-    if wave_min_fail < base_min_fail:
-        return True, f"resolved_readiness_failures:{base_min_fail}->{wave_min_fail}"
+    for p, parent_e, is_base_parent in non_regressing_wave:
+        if parent_e is not None:
+            p_f = len(parent_e.get("readiness_failures") or [])
+            ref_fails = p_f if is_base_parent else min(p_f, base_min_fail)
+        else:
+            ref_fails = base_min_fail
+        cur_fails = len(p.get("readiness_failures") or [])
+        if cur_fails < ref_fails:
+            return True, f"resolved_readiness_failures:{ref_fails}->{cur_fails}"
 
-    base_rolls = [v for e in valid_base if (v := _entry_strict_rolling_wape(e)) is not None]
-    wave_rolls = [v for e in non_regressing_wave if (v := _entry_strict_rolling_wape(e)) is not None]
+    for p, parent_e, is_base_parent in non_regressing_wave:
+        if parent_e is not None:
+            p_roll = _entry_strict_rolling_wape(p)
+            ref_roll = _entry_strict_rolling_wape(parent_e)
+            if not is_base_parent and ref_roll is not None and base_rolls:
+                ref_roll = min(ref_roll, min(base_rolls))
+            if p_roll is not None and ref_roll is not None and ref_roll > 1e-6 and ((ref_roll - p_roll) / ref_roll) >= min_rel_gain:
+                return True, f"rolling_wape_improved:{ref_roll:.3f}->{p_roll:.3f}"
+
+    non_reg_list = [p for p, _, _ in non_regressing_wave]
+    wave_rolls = [v for e in non_reg_list if (v := _entry_strict_rolling_wape(e)) is not None]
     if base_rolls and wave_rolls:
         b_roll, w_roll = min(base_rolls), min(wave_rolls)
         if b_roll > 1e-6 and ((b_roll - w_roll) / b_roll) >= min_rel_gain:
             return True, f"rolling_wape_improved:{b_roll:.3f}->{w_roll:.3f}"
 
-    base_r2s = [v for e in valid_base if (v := _entry_primary_r2(e)) is not None]
-    wave_r2s = [v for e in non_regressing_wave if (v := _entry_primary_r2(e)) is not None]
+    for p, parent_e, is_base_parent in non_regressing_wave:
+        if parent_e is not None:
+            p_r2 = _entry_primary_r2(p)
+            ref_r2 = _entry_primary_r2(parent_e)
+            if not is_base_parent and ref_r2 is not None and base_r2s:
+                ref_r2 = max(ref_r2, max(base_r2s))
+            if p_r2 is not None and ref_r2 is not None:
+                abs_gain = p_r2 - ref_r2
+                rel_sse_reduction = abs_gain / max(1.0 - ref_r2, 1e-6)
+                if abs_gain >= min_abs_r2_gain and rel_sse_reduction >= min_rel_gain:
+                    return True, f"free_run_r2_improved:{ref_r2:.3f}->{p_r2:.3f}"
+
+    wave_r2s = [v for e in non_reg_list if (v := _entry_primary_r2(e)) is not None]
     if base_r2s and wave_r2s:
         b_r2, w_r2 = max(base_r2s), max(wave_r2s)
         abs_gain = w_r2 - b_r2
@@ -2083,7 +2120,8 @@ def run_upfront_lab(
             wave_entries.append(sc)
 
         ready_list = [p for p in wave_entries if p.get("eligible_winner") and p.get("ready_for_calibration")]
-        improved, imp_reason = _probe_improved_enough(baseline_entries, wave_entries)
+        prior_probes = [v for k, v in all_probes.items() if k not in {hkey for _, hkey, _, _, _, _, _ in probe_specs}]
+        improved, imp_reason = _probe_improved_enough(baseline_entries, wave_entries, parent_entries=prior_probes)
         waves_log.append({
             "wave": wave,
             "probe_ids": [hkey for _, hkey, _, _, _, _, _ in probe_specs],

@@ -21,7 +21,9 @@ _SECRET_TOKEN_RE = re.compile(
     r"|\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b"
     r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{24,}\b"
-    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}\b"
+    r"|Bearer\s+[A-Za-z0-9._~+/-]{20,}=*"
     r"|AccountKey=[A-Za-z0-9+/=]{16,}"
     r"|[?&]sig=[A-Za-z0-9%+/=]{16,})"
 )
@@ -31,11 +33,17 @@ _SECRET_ENV_KEYS = (
     "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "GH_TOKEN",
     "GITHUB_TOKEN",
+    "HF_TOKEN",
+    "COILED_TOKEN",
+    "DASK_COILED__TOKEN",
     "AZURE_STORAGE_CONNECTION_STRING",
     "AZURE_STORAGE_KEY",
+    "AZURE_STORAGE_SAS_TOKEN",
     "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
 )
 
 
@@ -46,19 +54,23 @@ def _extract_env_secrets(env: dict[str, str] | None) -> tuple[str, ...]:
     seen: set[str] = set()
     for k in _SECRET_ENV_KEYS:
         v = str(env.get(k) or "").strip()
-        if len(v) >= 12 and v not in seen:
+        if len(v) >= 8 and v not in seen:
             seen.add(v)
             vals.append(v)
+            esc = v.replace("\\", "\\\\").replace('"', '\\"')
+            if esc != v and esc not in seen:
+                seen.add(esc)
+                vals.append(esc)
     return tuple(sorted(vals, key=len, reverse=True))
 
 
 def redact_secrets(text: str, env: dict[str, str] | None = None, *, _env_secrets: tuple[str, ...] | None = None) -> str:
-    """Scrub known credential patterns and active env secret values before persisting logs or errors."""
-    out = _SECRET_TOKEN_RE.sub("[REDACTED_KEY]", text or "")
+    """Scrub exact active env secret values first, then known credential patterns, before persisting logs or errors."""
+    out = text or ""
     for sec in (_env_secrets if _env_secrets is not None else _extract_env_secrets(env)):
         if sec in out:
             out = out.replace(sec, "[REDACTED_KEY]")
-    return out
+    return _SECRET_TOKEN_RE.sub("[REDACTED_KEY]", out)
 
 
 def build_cli_path(
@@ -419,7 +431,7 @@ def stream_popen(
                 pass
 
     lines: list[str] = []
-    env_secrets = _extract_env_secrets(env)
+    env_secrets = _extract_env_secrets(env if env is not None else dict(os.environ))
     buf = ""
     utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
     timed_out = False

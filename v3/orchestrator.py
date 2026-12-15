@@ -281,6 +281,7 @@ class V3Orchestrator:
         )
         raw = json.dumps(review, indent=2)
         try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
             (self.log_dir / "claim_review.json").write_text(raw, encoding="utf-8")
             out_p = self.app_dir / "output" / "claim_review.json"
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -294,18 +295,26 @@ class V3Orchestrator:
     def _load_pre_access_seal_cfg(self, validated_local: Path | None = None) -> dict[str, Any] | None:
         raw_src = self.cfg.pre_access_holdout_seal
         if isinstance(raw_src, dict):
-            return dict(raw_src.get("holdout_seal") if isinstance(raw_src.get("holdout_seal"), dict) else raw_src)
+            if not raw_src:
+                raise ValueError("pre_access_holdout_seal mapping must not be empty")
+            inner = raw_src.get("holdout_seal")
+            cfg = inner if isinstance(inner, dict) else raw_src
+            if not cfg:
+                raise ValueError("pre_access_holdout_seal mapping must not be empty")
+            return dict(cfg)
         cand: Path | None = None
         if isinstance(raw_src, (str, Path)) and str(raw_src).strip():
             p = Path(raw_src).expanduser()
-            if p.is_symlink():
+            if p.is_symlink() or (p.parent.exists() and (p.parent.resolve() / p.name) != p.resolve()):
                 raise ValueError(f"pre_access_holdout_seal must not be a symlink: {p}")
             if not p.is_file():
                 raise FileNotFoundError(f"pre_access_holdout_seal not found: {p}")
             cand = p
         elif validated_local is not None:
             auto_p = validated_local / "holdout_seal.yaml"
-            if auto_p.is_file() and not auto_p.is_symlink():
+            if auto_p.is_symlink():
+                raise ValueError(f"Auto-detected holdout_seal.yaml must not be a symlink: {auto_p}")
+            if auto_p.is_file():
                 cand = auto_p
         if cand is None:
             return None
@@ -315,7 +324,9 @@ class V3Orchestrator:
             raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
         inner = loaded.get("holdout_seal")
         cfg = inner if isinstance(inner, dict) else loaded
-        return dict(cfg) if cfg else None
+        if not cfg:
+            raise ValueError(f"pre_access_holdout_seal must not be empty: {cand}")
+        return dict(cfg)
 
     def _flush_partial_meta(self, *, status: str = "in_progress", **details: Any) -> dict[str, Any]:
         with self._stages_lock:
@@ -1186,7 +1197,11 @@ class V3Orchestrator:
         s1_session = "builder_s1" if use_consortium else "builder_main"
         s2_session = "builder_s2" if use_consortium else "builder_main"
 
+        if self.cfg.pre_access_holdout_seal is not None and not self.cfg.enable_holdout_seal:
+            raise ValueError("pre_access_holdout_seal cannot be used when enable_holdout_seal is False")
         if self.cfg.prepared_intake:
+            if self.cfg.pre_access_holdout_seal is not None:
+                raise ValueError("pre_access_holdout_seal cannot be combined with prepared_intake")
             if self.cfg.local_data_dir is not None:
                 raise ValueError("local_data_dir cannot be combined with prepared_intake")
             if any(any((self.app_dir / sub).iterdir()) for sub in ("model", "output")):
@@ -1198,6 +1213,8 @@ class V3Orchestrator:
         else:
             s1_local_note = ""
             validated_local: Path | None = None
+            ingested_local: list[dict[str, Any]] | None = None
+            deferred_blinded_note = ""
             if self.cfg.local_data_dir is not None:
                 raw_local = Path(self.cfg.local_data_dir).expanduser()
                 validated_local = self._validate_local_data_dir(raw_local, app_dir=self.app_dir)
@@ -1212,9 +1229,8 @@ class V3Orchestrator:
                         exclude_title_regex=self.cfg.local_data_exclude_regex,
                         exclude_ids=self.cfg.local_data_exclude_ids,
                     ).ingest_local_data(raw_local)
-                    s1_local_note = self._format_local_inputs_inventory(ingested_local)
                 elif _BLINDING_CLAUSE_RE.search(instruction):
-                    s1_local_note = (
+                    deferred_blinded_note = (
                         f"\n\n## Local Data Directory Pending Blinded Ingestion\n"
                         f"A local data directory was provided at `{validated_local}`, but the commission contains "
                         f"blinding/exclusion constraints and no explicit pre-Stage-1 exclusion policy was supplied. "
@@ -1226,17 +1242,29 @@ class V3Orchestrator:
                 else:
                     from v3.lib.acquire import EvidenceStore
                     ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
-                    s1_local_note = self._format_local_inputs_inventory(ingested_local)
+            pre_led: dict[str, Any] | None = None
             if self.cfg.enable_holdout_seal and (pre_seal_cfg := self._load_pre_access_seal_cfg(validated_local)):
+                if deferred_blinded_note:
+                    raise ValueError("pre_access_holdout_seal cannot be used when local_data_dir ingestion is deferred due to missing blinding exclusions")
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
-                if pre_led.get("currently_sealed"):
-                    s1_local_note += (
-                        "\n\n## Host Pre-Access Holdout Seal Active\n"
-                        f"The host already stripped `{pre_led.get('n_rows_stripped', 0)}` holdout row(s) and quarantined "
-                        f"`{len(pre_led.get('quarantined_files') or [])}` file(s) from `data_collected/` BEFORE Stage 1 began "
-                        f"(`sealed_before_agent_access={bool(pre_led.get('sealed_before_agent_access'))}`). "
-                        "Keep these rules aligned in `decision_contract.yaml['holdout_seal']`.\n"
-                    )
+                if not pre_led.get("pre_access_seal_cfg"):
+                    raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
+                if ingested_local and not pre_led.get("currently_sealed") and pre_led.get("seal_status") != "literature_only":
+                    raise ValueError(f"Host pre-access holdout seal failed on ingested local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
+            if ingested_local is not None:
+                quar = set((pre_led or {}).get("quarantined_files") or [])
+                visible_ingested = [it for it in ingested_local if str(it.get("filename") or "") not in quar]
+                s1_local_note = self._format_local_inputs_inventory(visible_ingested)
+            elif deferred_blinded_note:
+                s1_local_note = deferred_blinded_note
+            if pre_led and pre_led.get("currently_sealed"):
+                s1_local_note += (
+                    "\n\n## Host Pre-Access Holdout Seal Active\n"
+                    f"The host already stripped `{pre_led.get('n_rows_stripped', 0)}` holdout row(s) and quarantined "
+                    f"`{len(pre_led.get('quarantined_files') or [])}` file(s) from `data_collected/` BEFORE Stage 1 began "
+                    f"(`sealed_before_agent_access={bool(pre_led.get('sealed_before_agent_access'))}`). "
+                    "Keep these rules aligned in `decision_contract.yaml['holdout_seal']`.\n"
+                )
             s1_prompt = (
                 STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
                 + (DEEP_STAGE1_ADDENDUM if is_deep else "")

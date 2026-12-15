@@ -216,11 +216,20 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
         cmd.extend(["--local-data-exclude-regex", str(args.local_data_exclude_regex)])
     if getattr(args, "pre_access_holdout_seal", None):
         raw_seal = Path(args.pre_access_holdout_seal).expanduser()
-        cand_seal = raw_seal if (raw_seal.exists() or raw_seal.is_symlink()) else (REPO_ROOT / raw_seal)
-        if cand_seal.is_symlink():
+        repo_res = REPO_ROOT.resolve()
+        cand_seal = raw_seal if (raw_seal.exists() or raw_seal.is_symlink()) else (repo_res / raw_seal)
+        if cand_seal.is_symlink() or (cand_seal.parent.exists() and (cand_seal.parent.resolve() / cand_seal.name) != cand_seal.resolve()):
             raise ValueError(f"--pre-access-holdout-seal must not be a symlink: {cand_seal}")
+        if not raw_seal.is_absolute():
+            cur_s = repo_res
+            for pt in raw_seal.parts:
+                cur_s = cur_s / pt
+                if cur_s.is_symlink():
+                    raise ValueError(f"--pre-access-holdout-seal must not traverse a symlink: {raw_seal}")
         if not cand_seal.is_file():
             raise FileNotFoundError(f"--pre-access-holdout-seal does not exist: {cand_seal}")
+        if not raw_seal.is_absolute() and repo_res not in cand_seal.resolve().parents:
+            raise ValueError(f"Relative --pre-access-holdout-seal escapes repository root: {raw_seal}")
         cmd.extend(["--pre-access-holdout-seal", str(cand_seal.resolve())])
     if args.export_docx:
         cmd.append("--export-docx")
@@ -440,8 +449,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir):
-        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, or --local-data-dir")
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir or getattr(args, "pre_access_holdout_seal", None)):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, --local-data-dir, or --pre-access-holdout-seal")
     if args.prepared_intake_dir and args.local_data_dir:
         raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-dir")
     t0 = time.monotonic()

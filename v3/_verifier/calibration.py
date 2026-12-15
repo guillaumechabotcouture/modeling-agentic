@@ -1,6 +1,7 @@
 """Calibration fit, pre-lock sanity gates, panel-strata, rolling-origin, holdout, convergence & step-halving verification."""
 from __future__ import annotations
 
+import datetime
 import math
 import re
 import statistics
@@ -137,12 +138,33 @@ def _parse_nonneg_int(val: Any, field: str, hard: list[str]) -> int | None:
     return int(fv)
 
 
-def _host_rolling_persistence_wape(ro_usable: list[dict[str, str]], tr_primary: list[dict[str, str]]) -> float | None:
-    """Host-computed carry-forward persistence WAPE for rolling-origin rows using strictly prior training observations."""
+_ISO_YM_RE = re.compile(r"^\s*(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?\s*$")
+
+
+def _parse_period_num(val: Any) -> float | None:
+    """Parse numeric periods or ISO date/year-month strings (`YYYY-MM-DD`, `YYYY-MM`) into ordered floats."""
+    if (fv := _to_float(val)) is not None and math.isfinite(fv):
+        return float(fv)
+    s = str(val or "").strip()
+    if (m := _ISO_YM_RE.match(s)):
+        yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)
+        if 1 <= mo <= 12 and 1 <= dy <= 31:
+            try:
+                d = datetime.date(yr, mo, dy)
+                y0 = datetime.date(yr, 1, 1)
+                y1 = datetime.date(yr + 1, 1, 1)
+                return float(yr) + float((d - y0).days) / float((y1 - y0).days)
+            except ValueError:
+                return float(yr) + (float(mo) - 1.0) / 12.0
+    return None
+
+
+def _host_rolling_persistence_wape(ro_usable: list[dict[str, str]], tr_primary: list[dict[str, str]]) -> tuple[float | None, float | None]:
+    """Host-computed carry-forward persistence WAPE and matched-row model WAPE for rolling-origin rows."""
     tr_series: dict[tuple[str, str], list[tuple[float, float]]] = {}
     for r in tr_primary:
         obs, _ = _obs_mod(r)
-        per = _to_float(r.get("period") or r.get("year"))
+        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
         if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
             continue
         k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
@@ -153,36 +175,36 @@ def _host_rolling_persistence_wape(ro_usable: list[dict[str, str]], tr_primary: 
     # Group by (split, metric, stratum) so multi-year folds anchor carry-forward at the fold origin (< min_period)
     fold_min_p: dict[tuple[str, str, str], float] = {}
     for r in ro_usable:
-        per = _to_float(r.get("period") or r.get("year"))
+        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
         if per is None or not math.isfinite(per):
             continue
         gk = (str(r.get("split") or "").strip().lower(), str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
         if gk not in fold_min_p or per < fold_min_p[gk]:
             fold_min_p[gk] = per
 
-    num = den = 0.0
+    num_p = num_m = den = 0.0
     matched = 0
     for r in ro_usable:
-        obs, _ = _obs_mod(r)
-        per = _to_float(r.get("period") or r.get("year"))
-        if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
+        obs, mod = _obs_mod(r)
+        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
+        if obs is None or mod is None or per is None or not (math.isfinite(obs) and math.isfinite(mod) and math.isfinite(per)):
             continue
         sp = str(r.get("split") or "").strip().lower()
         mk, sk = str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower()
         hist = tr_series.get((mk, sk))
         if not hist:
             continue
-        # If split names are per-fold (e.g. rolling_fold1), anchor at the fold start; if pooled 'rolling_origin', use strictly prior period
         cutoff = fold_min_p.get((sp, mk, sk), per) if sp not in ("rolling_origin", "rolling", "cv", "backtest") else per
         prev_vals = [val for tp, val in hist if tp < cutoff]
         if not prev_vals:
             continue
-        num += abs(prev_vals[-1] - obs)
+        num_p += abs(prev_vals[-1] - obs)
+        num_m += abs(mod - obs)
         den += abs(obs)
         matched += 1
     if matched < max(4, int(0.6 * len(ro_usable))) or den <= 1e-12:
-        return None
-    return num / den
+        return None, None
+    return num_p / den, num_m / den
 
 
 def _audit_rolling_origin(
@@ -208,16 +230,19 @@ def _audit_rolling_origin(
     ro_obs = [v for r in ro_usable if (v := _to_float(r.get("observed"))) is not None and math.isfinite(v)]
     ro_cv = (statistics.pstdev(ro_obs) / abs(statistics.fmean(ro_obs))) if (len(ro_obs) >= 3 and abs(statistics.fmean(ro_obs)) > 1e-12) else 0.0
     pos_obs = [abs(v) for v in ro_obs if abs(v) > 0.0]
-    dyn_range = (max(pos_obs) / max(min(pos_obs), 1.0)) if len(pos_obs) >= 2 else 1.0
-    host_naive_wape = _host_rolling_persistence_wape(ro_usable, tr_primary) if tr_primary else None
+    dyn_range = (max(pos_obs) / max(min(pos_obs), 1e-12)) if len(pos_obs) >= 2 else 1.0
+    host_naive_wape, matched_ro_wape = _host_rolling_persistence_wape(ro_usable, tr_primary) if tr_primary else (None, None)
     if host_naive_wape is not None:
         metrics["rolling_origin_host_persistence_wape"] = round(host_naive_wape, 4)
     is_vol_panel = (len(ro_strata) >= 4) or (ro_cv >= 1.5)
+    # Compare model vs persistence strictly on the SAME matched rows (preventing unmatched rows from masking a persistence loss)
     is_vol_regime_skilled = (
         not is_vol_panel
         and ((dyn_range >= 10.0) or (host_naive_wape is not None and host_naive_wape >= 1.0))
         and host_naive_wape is not None
+        and matched_ro_wape is not None
         and ro_wape is not None
+        and matched_ro_wape <= 0.80 * host_naive_wape
         and ro_wape <= 0.80 * host_naive_wape
         and col_frac < 0.40
     )
@@ -225,11 +250,12 @@ def _audit_rolling_origin(
         if not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
             hard.append(f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows)")
         elif (is_vol_panel or is_vol_regime_skilled) and ro_wape > 1.25:
-            hard.append(f"catastrophic rolling-origin out-of-sample calibration on volatile panel: rolling WAPE={ro_wape:.3f} (>1.25, {len(ro_strata)} strata)")
+            ctx_lbl = f"volatile panel ({len(ro_strata)} strata)" if is_vol_panel else f"high-volatility regime (dynamic range={dyn_range:.1f}x)"
+            hard.append(f"catastrophic rolling-origin out-of-sample calibration on {ctx_lbl}: rolling WAPE={ro_wape:.3f} (>1.25)")
         elif is_vol_regime_skilled and ro_wape > 0.75:
             warn.append(
                 f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.75, <=1.25) on high-volatility regime (dynamic range={dyn_range:.1f}x), "
-                f"beating host carry-forward persistence ({host_naive_wape:.3f}) by {100.0 * (1.0 - ro_wape / max(host_naive_wape, 1e-9)):.0f}%; disclose regime-shift forecast caveat"
+                f"beating host carry-forward persistence ({host_naive_wape:.3f}) by {100.0 * (1.0 - matched_ro_wape / max(host_naive_wape, 1e-9)):.0f}%; disclose regime-shift forecast caveat"
             )
         elif ro_wape > 0.50:
             warn.append(f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.50 across {len(ro_usable)} rows)")
@@ -268,8 +294,8 @@ def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape
         obs_cv = (statistics.pstdev(obs_vals) / abs(mean_o)) if abs(mean_o) > 1e-12 else 0.0
         mod_cv = (statistics.pstdev(mod_vals) / abs(mean_m)) if abs(mean_m) > 1e-12 else 0.0
         peak_ratio = (max(mod_vals) / max(obs_vals)) if max(obs_vals) > 1e-12 else 1.0
-        hi_vals = [x[4] for x in ordered if x[4] is not None and math.isfinite(x[4])]
-        peak_hi_ratio = (max(hi_vals) / max(obs_vals)) if (hi_vals and max(obs_vals) > 1e-12) else None
+        paired_hi = [x[4] for x in ordered if x[3] is not None and x[4] is not None and math.isfinite(x[3]) and math.isfinite(x[4]) and x[4] >= x[3]]
+        peak_hi_ratio = (max(paired_hi) / max(obs_vals)) if (len(paired_hi) >= max(3, int(0.5 * len(ordered))) and max(obs_vals) > 1e-12) else None
         lo_floor, hi_min = max(1e-6, 0.15 * abs(mean_o)), (3.0 if abs(mean_o) >= 5.0 else 0.1)
         pi_ratios = [hi / max(lo, lo_floor) for _, oi, _, lo, hi in ordered if lo is not None and hi is not None and hi > lo and hi > max(2.0 * abs(oi), hi_min)]
         rel_widths = [(hi - lo) / max(abs(oi), abs(mean_o), 1e-6) for _, oi, _, lo, hi in ordered if lo is not None and hi is not None and hi > lo]
@@ -401,7 +427,7 @@ def _compute_holdout_baselines(
     tr_by: dict[tuple[str, str], list[tuple[float, float]]] = {}
     for r in tr_primary:
         obs, _ = _obs_mod(r)
-        per = _to_float(r.get("period") or r.get("year"))
+        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
         if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
             continue
         k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
@@ -412,20 +438,22 @@ def _compute_holdout_baselines(
     ho_by: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
     for r in ho_primary:
         obs, mod = _obs_mod(r)
-        per = _to_float(r.get("period") or r.get("year"))
+        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
         if obs is None or mod is None or per is None or not (math.isfinite(obs) and math.isfinite(mod) and math.isfinite(per)):
             continue
         k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
         ho_by.setdefault(k, []).append((float(per), float(obs), float(mod)))
 
     declared_disrupt = _extract_disruption_periods(cal_doc)
-    explicit_pre_anchor = _to_float((cal_doc or {}).get("pre_disruption_period") or (cal_doc or {}).get("pre_disruption_year")) if isinstance(cal_doc, dict) else None
+    raw_pre_a = (cal_doc.get("pre_disruption_period") if cal_doc.get("pre_disruption_period") is not None else cal_doc.get("pre_disruption_year")) if isinstance(cal_doc, dict) else None
+    explicit_pre_anchor = _parse_period_num(raw_pre_a)
     has_declared_disruption = bool(
         (explicit_pre_anchor is not None and math.isfinite(explicit_pre_anchor))
         or declared_disrupt
     )
 
-    tot_obs = tot_mod = tot_flat_last = tot_trend = tot_flat_pre = tot_pre_trend = 0.0
+    tot_obs = tot_mod = tot_flat_last = tot_trend = 0.0
+    pre_obs = pre_mod = tot_flat_pre = tot_pre_trend = 0.0
     matched_rows = 0
     anchor_periods: set[float] = set()
     per_stream: dict[str, dict[str, Any]] = {}
@@ -440,12 +468,15 @@ def _compute_holdout_baselines(
         nonneg_series = all(o >= 0.0 for _, o in hist)
         ols_full = _fit_ols_line(hist[-5:])
 
+        # Only compute pre-disruption baseline for streams that actually have observations before the declared disruption
         pre_hist: list[tuple[float, float]] | None = None
         if explicit_pre_anchor is not None and math.isfinite(explicit_pre_anchor):
-            pre_hist = [(p, o) for p, o in hist if p <= explicit_pre_anchor] or hist
+            cand = [(p, o) for p, o in hist if p <= explicit_pre_anchor]
+            pre_hist = cand if cand else None
         elif declared_disrupt:
             earliest_d = min(declared_disrupt)
-            pre_hist = [(p, o) for p, o in hist if p < earliest_d] or hist
+            cand = [(p, o) for p, o in hist if p < earliest_d]
+            pre_hist = cand if cand else None
 
         pre_anchor_v = pre_hist[-1][1] if pre_hist else None
         if pre_hist:
@@ -468,9 +499,20 @@ def _compute_holdout_baselines(
                 s_fp += abs(pre_anchor_v - o)
                 s_ptr += abs(pt_pred - o)
             matched_rows += 1
+        # Accumulate pooled errors even for zero-valued observed streams so errors on zero-count streams are never dropped
+        tot_obs += s_obs
+        tot_mod += s_mod
+        tot_flat_last += s_fl
+        tot_trend += s_tr
+        if pre_anchor_v is not None:
+            pre_obs += s_obs
+            pre_mod += s_mod
+            tot_flat_pre += s_fp
+            tot_pre_trend += s_ptr
         if s_obs > 1e-12:
             mk, sk = k
-            lbl = f"{mk}[{sk}]" if (sk and sk not in ("national", "all", "total")) else mk
+            base_lbl = f"{mk}[{sk}]" if (sk and sk not in ("national", "all", "total")) else mk
+            lbl = base_lbl if base_lbl not in per_stream else f"{mk}[{sk}]"
             s_entry: dict[str, Any] = {
                 "n": len(ho_pts),
                 "model_wape": round(s_mod / s_obs, 4),
@@ -482,13 +524,6 @@ def _compute_holdout_baselines(
                 s_entry["flat_pre_disruption_wape"] = round(s_fp / s_obs, 4)
                 s_entry["pre_disruption_trend_wape"] = round(s_ptr / s_obs, 4)
             per_stream[lbl] = s_entry
-            tot_obs += s_obs
-            tot_mod += s_mod
-            tot_flat_last += s_fl
-            tot_trend += s_tr
-            if pre_anchor_v is not None:
-                tot_flat_pre += s_fp
-                tot_pre_trend += s_ptr
 
     if matched_rows == 0 or tot_obs <= 1e-12:
         return None
@@ -505,14 +540,16 @@ def _compute_holdout_baselines(
         "beats_linear_trend": bool(m_w < tr_w - 1e-9),
         "streams": per_stream,
     }
-    if has_declared_disruption and anchor_periods:
-        fp_w = tot_flat_pre / tot_obs
-        ptr_w = tot_pre_trend / tot_obs
+    if has_declared_disruption and anchor_periods and pre_obs > 1e-12:
+        pm_w = pre_mod / pre_obs
+        fp_w = tot_flat_pre / pre_obs
+        ptr_w = tot_pre_trend / pre_obs
         out["pre_disruption_anchor_periods"] = sorted(anchor_periods)[:6]
+        out["pre_disruption_model_wape"] = round(pm_w, 4)
         out["flat_pre_disruption_wape"] = round(fp_w, 4)
         out["pre_disruption_trend_wape"] = round(ptr_w, 4)
-        out["beats_flat_pre_disruption"] = bool(m_w < fp_w - 1e-9)
-        out["beats_pre_disruption_trend"] = bool(m_w < ptr_w - 1e-9)
+        out["beats_flat_pre_disruption"] = bool(pm_w < fp_w - 1e-9)
+        out["beats_pre_disruption_trend"] = bool(pm_w < ptr_w - 1e-9)
     return out
 
 
@@ -1106,6 +1143,9 @@ def check_calibration_and_holdout(
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
     _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics)
     _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics)
+    if isinstance(seal_aud := _safe_read_json(app_dir / "output" / "holdout_seal_audit.json"), dict):
+        if seal_aud.get("predictions_unchanged") is False:
+            hard.append("pre-unlock holdout prediction file was modified or deleted after holdout unlock (predictions_unchanged=False)")
     _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage)
 
 

@@ -244,6 +244,7 @@ def format_confidence_box(
     all_policy_claims_withheld: bool | None = None,
 ) -> str:
     """Render Decision Summary by Confidence Tier + Evidence in Context box (+ optional Fig. 1 link)."""
+    from v3.claim_review import normalize_verdict_polarity
     grouped: dict[str, list[tuple[str, str, str]]] = {t: [] for t in CONFIDENCE_TIERS}
     has_origin = False
     policy_tiers_seen: list[str] = []
@@ -251,10 +252,10 @@ def format_confidence_box(
         if isinstance(item, Mapping):
             stmt = item.get("statement") or item.get("claim") or item.get("proposition") or item.get("summary") or item.get("text") or item.get("title") or item.get("id") or f"Finding {idx + 1}"
             stmt = _prefix_claim_statement(stmt, _classify_claim_prefix(item))
-            pol = str(item.get("verdict_polarity") or item.get("polarity") or "").strip().lower()
+            pol = normalize_verdict_polarity(item.get("verdict_polarity") or item.get("polarity"))
             tier_label = _normalize_confidence_tier(item)
-            if pol == "refuted" and tier_label == "High Confidence" and "[refuted]" not in str(stmt).lower():
-                stmt = f"[Refuted — High Confidence] {stmt}"
+            if pol == "refuted" and "[refuted" not in str(stmt).lower():
+                stmt = f"[Refuted — {tier_label}] {stmt}"
             orig = item.get("origin") or item.get("knowledge_origin") or ""
             how = item.get("how_achieved") or item.get("derivation") or ""
             orig_txt = f"{str(orig).strip()} — {str(how).strip()}" if (str(orig).strip() and str(how).strip()) else (str(orig).strip() or str(how).strip())
@@ -271,7 +272,9 @@ def format_confidence_box(
     all_wh = (bool(any(grouped.values())) and not has_act and not grouped["Evidence-Limited"]) or policy_withheld
     rec, cond = str(recommended_strategy or "").strip(), re.sub(r"\s+", " ", str(binding_conditions or "").strip())
     if rec and rec.lower() not in ("none", "null") and not all_wh:
-        qual = "" if (grouped["High Confidence"] or not grouped["Directional / Conditional"]) else " *(directional / conditional)*"
+        has_high_policy = ("High Confidence" in policy_tiers_seen) if policy_tiers_seen else bool(grouped["High Confidence"])
+        has_dir_policy = ("Directional / Conditional" in policy_tiers_seen) if policy_tiers_seen else bool(grouped["Directional / Conditional"])
+        qual = "" if (has_high_policy or not has_dir_policy) else " *(directional / conditional)*"
         lines.extend([f"**Recommended strategy:** {rec}{qual}{(' — ' + cond) if cond else ''}", ""])
     elif all_wh:
         lines.extend(["**Recommended strategy:** Withheld pending calibration / verification (all formal policy claims are exploratory only).", ""])

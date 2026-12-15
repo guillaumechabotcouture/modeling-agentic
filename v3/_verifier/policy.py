@@ -446,7 +446,7 @@ def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[s
             if cv is None or ev is None:
                 continue
             dom = _norm_dom_label(it.get("dominance_status") or it.get("frontier_status") or it.get("dominance") or it.get("status"))
-            rep_icer = next((v for k in ("icer", "incremental_icer", "frontier_icer") if k in it and (v := _to_float(it.get(k))) is not None and math.isfinite(v)), None)
+            rep_icer = next((v for k in ("incremental_icer", "frontier_icer", "icer") if k in it and (v := _to_float(it.get(k))) is not None and math.isfinite(v)), None)
             comp_str = str(it.get("comparator") or "").strip().lower()
             sk = (ck, ek, tuple((c, str(it.get(c)).strip().lower()) for c in _CEA_SCOPE_COLS if it.get(c) not in (None, "")))
             groups.setdefault(sk, []).append((nm, cv, ev, dom, rep_icer, comp_str))
@@ -727,15 +727,18 @@ def check_brief_clean_preamble(app_dir: str | Path, warn: list[str] | None = Non
 
 
 _RECOMMENDED_STRATEGY_RE = re.compile(
-    r"^\s*\*{0,2}Recommended\s+strategy\s*:?\*{0,2}\s*:?\s*(.+)$",
+    r"^\s*(?:[-*+]\s+|>\s+)*\*{0,2}Recommended\s+strategy\s*(?::\*{0,2}|\*{0,2}\s*:)\s*(.+)$",
     re.I | re.M,
 )
 _WITHHELD_REC_RE = re.compile(
-    r"\b(?:withheld|exploratory\s+only|do\s+not\s+(?:use|adopt|recommend|fund|scale|switch)|"
-    r"not\s+recommended|no\s+(?:validated\s+)?policy\s+recommendation|blocked|abstain(?:ed|ing)?|"
-    r"deferred|pending\s+(?:calibration|verification|replication|validation)|none\b)",
+    r"(?:^\s*(?:none|n/?a|blocked)\b|\b(?:withheld|exploratory\s+only|do\s+not\s+(?:use|adopt|recommend|fund|scale|switch)|"
+    r"not\s+recommended|no\s+(?:validated\s+)?(?:policy\s+)?recommendation|"
+    r"no\s+\w+(?:\s+\w+)?\s+(?:can|should)\s+be\s+recommended|abstain(?:ed|ing)?|"
+    r"deferred|pending\s+(?:calibration|verification|replication|validation)|"
+    r"(?:policy|recommendation|calibration|study)\s+blocked|blocked\s+(?:by|pending|on))\b)",
     re.I,
 )
+_LEAD_ABBREV_RE = re.compile(r"\b(?:vs|e\.g|i\.e|approx|fig|dr|no|al)\.", re.I)
 
 
 def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
@@ -752,11 +755,20 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
     cr_doc = _safe_read_json(root / "output" / "claim_review.json")
     if isinstance(cr_doc, dict):
         study_adm = str(cr_doc.get("study_admission") or "").strip().lower()
-        all_pol_withheld = bool(cr_doc.get("all_policy_claims_withheld") or cr_doc.get("should_hard_block") or study_adm in ("block", "blocked"))
+        all_pol_withheld = bool(
+            cr_doc.get("all_policy_claims_withheld")
+            or cr_doc.get("should_hard_block")
+            or cr_doc.get("calibration_blocked")
+            or study_adm in ("block", "blocked", "blocked_calibration", "calibration_blocked")
+        )
         if all_pol_withheld:
             for m in _RECOMMENDED_STRATEGY_RE.finditer(pub_txt):
                 rec_val = m.group(1).strip()
-                if rec_val and not _WITHHELD_REC_RE.search(rec_val):
+                # Check leading recommendation clause before secondary caveats (e.g. "Adopt A. Do not fund B." fails)
+                masked = _LEAD_ABBREV_RE.sub(lambda mm: mm.group(0).replace(".", "_"), rec_val)
+                lead_parts = re.split(r"(?<=[.!?;])\s+(?=[A-Z0-9])", masked, maxsplit=1)
+                lead_clause = rec_val[: len(lead_parts[0])].strip() if lead_parts else rec_val
+                if rec_val and not _WITHHELD_REC_RE.search(lead_clause):
                     issues.append(
                         f"POLICY_RECOMMENDATION_WITHHELD_BREACH: output/publication_brief.md recommends a policy action "
                         f"('Recommended strategy: {rec_val[:120]}') despite all formal policy claims being "

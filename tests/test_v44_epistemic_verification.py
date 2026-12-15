@@ -320,3 +320,240 @@ def test_v44_touched_files_python310_ast_and_zero_domain_literals() -> None:
         ast.parse(src, filename=rel, feature_version=(3, 10))
         m = forbidden.search(src)
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"
+
+
+def test_pre_access_seal_manifest_preservation_downgrade_guard_and_tamper_looks(tmp_path: Path) -> None:
+    """Multi-model review regressions: raw manifest preserved across Stage-1 sync, no literature_only downgrade, YAML dates, prediction tamper increments holdout_looks."""
+    import datetime
+    import hashlib
+    from v3._verifier.common import _verify_manifest_files
+    from v3.lib.acquire import EvidenceStore
+
+    app_dir, state_dir = tmp_path / "app", tmp_path / "state"
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    _write_csv(local_dir / "surv.csv", ["date", "cases"], [["2021-01-01", 10], ["2022-06-01", 20], ["2023-06-01", 30]])
+    (local_dir / "ho_only.csv").write_text("date,cases\n2023-01-01,99\n", encoding="utf-8")
+    (local_dir / "holdout_seal.yaml").write_text("holdout_seal:\n  mode: tabular_filter\n", encoding="utf-8")
+
+    # 1. holdout_seal.yaml must NOT be ingested as a scientific dataset
+    ing = EvidenceStore(app_dir / "data_collected").ingest_local_data(local_dir)
+    assert all("holdout_seal.yaml" not in it["filename"] for it in ing)
+
+    # 2. Pre-access seal with unquoted YAML datetime.date cutoff + quarantined file
+    seal_cfg = {
+        "mode": "tabular_filter",
+        "rules": [{"glob": "*surv.csv", "column": "date", "op": ">=", "value": datetime.date(2023, 1, 1)}],
+        "withhold_files": ["*ho_only.csv"],
+    }
+    mgr = HoldoutSealManager(app_dir, state_dir)
+    led1 = mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=seal_cfg)
+    assert led1["seal_status"] == "sealed" and led1["sealed_before_agent_access"] is True
+
+    # 3. Stage 1 adds a new file and attempts to downgrade mode to literature_only -> host seal MUST hold
+    EvidenceStore(app_dir / "data_collected").save_bytes("web_extra.csv", b"date,v\n2021-01-01,5\n", source="web", url="https://example.org/w", description="w")
+    (app_dir / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"question": "T", "holdout_seal": {"mode": "literature_only"}}),
+        encoding="utf-8",
+    )
+    # Dry-run seal check against pre-access vault succeeds (does NOT falsely report unsealed!)
+    dr = mgr.dry_run_seal_check()
+    assert dr["ok"] is True and dr["predicted_seal_status"] == "sealed", dr
+
+    led2 = mgr.seal_from_contract(before_agent_access=False)
+    assert led2["seal_status"] == "sealed" and led2["currently_sealed"] is True
+
+    # 4. Unlock restores raw surv.csv + ho_only.csv + web_extra.csv with matching raw manifest SHA-256s!
+    (app_dir / "model").mkdir(parents=True)
+    (app_dir / "output").mkdir(parents=True)
+    (app_dir / "model" / "engine.py").write_text("def sim(x): return x\n", encoding="utf-8")
+    (app_dir / "output" / "calibration.json").write_text(json.dumps({"posterior_ess": 1200, "rhat_max": 1.01}), encoding="utf-8")
+    _write_csv(app_dir / "output" / "pre_unlock_holdout_predictions.csv", ["date", "pred"], [["2023-06-01", 28]])
+    mgr.unlock_for_holdout()
+
+    hard_m: list[str] = []
+    _verify_manifest_files(app_dir, hard_m)
+    assert hard_m == [], f"Manifest verification failed after pre-access unlock: {hard_m}"
+    man_files = {it["filename"] for it in json.loads((app_dir / "data_collected" / "manifest.json").read_text())["files"]}
+    assert "local_inputs/ho_only.csv" in man_files and "web_extra.csv" in man_files
+
+    # 5. Editing frozen code WITHOUT touching pre_unlock_holdout_predictions.csv must NOT trigger prediction-tamper hard failure!
+    eng_p = app_dir / "model" / "engine.py"
+    os.chmod(eng_p, 0o644)
+    eng_p.write_text("def sim(x): return x + 1\n", encoding="utf-8")
+    mgr.record_post_unlock_evaluation(label="code_only_edit")
+    _write_csv(
+        app_dir / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled"],
+        [[2021, "national", "cases", "train", 10, 10], [2023, "national", "cases", "holdout", 30, 30]],
+    )
+    hard_c_only, warn_c_only, met_c_only = [], [], {}
+    check_calibration_and_holdout(app_dir, hard_c_only, warn_c_only, met_c_only, stage="full")
+    assert not any("predictions_unchanged=False" in h for h in hard_c_only), hard_c_only
+    # Restore engine.py and verify legacy 4.4.0 ledger without freeze_digest_includes_preds stays compatible
+    eng_p.write_text("def sim(x): return x\n", encoding="utf-8")
+    legacy_led = mgr.load_ledger()
+    legacy_led.pop("freeze_digest_includes_preds", None)
+    _, _, legacy_dig, _ = mgr._compute_freeze_components(legacy_led)
+    legacy_led["pre_holdout_freeze_digest"] = legacy_dig
+    assert mgr.verify_frozen_integrity(legacy_led)["ok"] is True
+
+    # 6. Tampering with pre_unlock_holdout_predictions.csv increments holdout_looks AND fails calibration verifier!
+    pred_p = app_dir / "output" / "pre_unlock_holdout_predictions.csv"
+    os.chmod(pred_p, 0o644)
+    pred_p.write_text("date,pred\n2023-06-01,30\n", encoding="utf-8")
+    led_tamper = mgr.record_post_unlock_evaluation(label="tamper_test")
+    assert led_tamper["holdout_looks"] >= 3
+    hard_v, warn_v, met_v = [], [], {}
+    check_calibration_and_holdout(app_dir, hard_v, warn_v, met_v, stage="full")
+    assert any("predictions_unchanged=False" in h for h in hard_v), hard_v
+
+    # 7. Missing data_collected/ with pre-access seal config MUST persist pre_access_seal_cfg before Stage 1
+    empty_app = tmp_path / "empty_pre_app"
+    empty_app.mkdir()
+    empty_mgr = HoldoutSealManager(empty_app, state_dir=tmp_path / "empty_pre_state")
+    pre_def = empty_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override={"mode": "tabular_filter", "rules": [{"glob": "*.csv", "column": "year", "op": ">=", "value": 2023}]})
+    assert pre_def.get("pre_access_seal_cfg"), pre_def
+
+
+def test_smc_tempering_corr_final_weights_and_scoring_rule_domain_safety() -> None:
+    """Multi-model review regressions in v3/lib/calib.py."""
+    from v3.lib.calib import run_smc_likelihood, scoring_rule_loglik
+
+    # 1. proposal_fn + adaptive_temper_ess_frac must preserve exact log_corr (no dropped (1 - dg)*corr bias)
+    init_fn = lambda n, rng: np.zeros((n, 1))
+    step_fn = lambda x, t, rng: x
+    prop_fn = lambda x, y, t, rng: (x + rng.normal(0.0, 1.0, size=x.shape), np.full(x.shape[0], 5.0))
+    obs_ll = lambda x, y, t: -0.5 * ((float(y) - x[:, 0]) / 0.2) ** 2
+    rej_fn = lambda x, y, t, g, rng: x
+
+    r_no_t = run_smc_likelihood(init_fn, step_fn, obs_ll, [2.0], n_particles=32, seed=7, proposal_fn=prop_fn)
+    r_with_t = run_smc_likelihood(
+        init_fn, step_fn, obs_ll, [2.0], n_particles=32, seed=7,
+        proposal_fn=prop_fn, adaptive_temper_ess_frac=0.90, rejuvenate_fn=rej_fn,
+    )
+    assert abs(r_with_t["loglik"] - r_no_t["loglik"]) < 0.75, (r_with_t["loglik"], r_no_t["loglik"])
+
+    # 2. One dead -inf particle at t=T-1 must NOT zero out final_weights
+    def obs_one_dead(x, y, t):
+        out = np.zeros(x.shape[0])
+        out[0] = -np.inf
+        return out
+
+    r_dead = run_smc_likelihood(init_fn, step_fn, obs_one_dead, [1.0], n_particles=8, seed=1, return_final_particles=True)
+    assert not r_dead["collapsed"]
+    assert abs(float(np.sum(r_dead["final_weights"])) - 1.0) < 1e-6 and r_dead["final_weights"][0] == 0.0
+
+    # 3. adaptive_temper_ess_frac without rejuvenate_fn must fail fast
+    with pytest.raises(ValueError, match="rejuvenate_fn"):
+        run_smc_likelihood(init_fn, step_fn, obs_ll, [1.0], n_particles=16, adaptive_temper_ess_frac=0.2)
+
+    # 4. scoring_rule_loglik rejects negative values under sqrt, avoids overflow-NaN=0 in energy, and combines temperature * n_effective_units
+    r_neg = scoring_rule_loglik(np.array([[-100.0], [-100.0]]), np.array([0.0]), method="crps", transform="sqrt")
+    assert r_neg["valid"] is False
+    r_big = scoring_rule_loglik(np.array([[1e200], [2e200]]), np.array([0.0]), method="energy", transform="identity")
+    assert r_big["valid"] is True and r_big["raw_score"] > 1e199
+    r_comb = scoring_rule_loglik(np.array([[1.0, 2.0], [1.5, 2.5]]), np.array([1.2, 2.2]), temperature=2.0, n_effective_units=1.0)
+    assert abs(r_comb["scale_weight"] - 1.0) < 1e-9
+
+
+def test_ssrf_redirects_canonical_ipv6_and_secret_redaction_ordering() -> None:
+    """Multi-model review regressions in SSRF guard and log secret scrubbing."""
+    from v3.adapters._proc import redact_secrets
+    from v3.lib.acquire_cache import _assert_safe_fetch_url, _request_with_safe_redirects
+
+    for bad in (
+        "http://[fd00:0ec2::254]/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://2852039166/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+    ):
+        with pytest.raises(ValueError):
+            _assert_safe_fetch_url(bad)
+
+    # Redirect hop to IMDS must be blocked before fetching the redirect target
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str], url: str) -> None:
+            self.status_code, self.headers, self.url = status_code, headers, url
+
+    calls: list[str] = []
+    def _fake_req(method, url, **kwargs):
+        calls.append(url)
+        return _FakeResp(302, {"Location": "http://169.254.169.254/latest/meta-data/"}, url)
+
+    with pytest.raises(ValueError, match="Blocked"):
+        _request_with_safe_redirects(_fake_req, "GET", "https://example.org/redirect")
+    assert calls == ["https://example.org/redirect"]
+
+    # Blocked redirect in _http_request fails fast on attempt 1 (no retries, no Wayback)
+    from unittest import mock
+    from v3.lib import acquire as acq_mod
+    from v3.lib.acquire_cache import SSRFBlockedError
+    calls_fast: list[str] = []
+    def _fake_http(method, url, **kwargs):
+        calls_fast.append(url)
+        return _FakeResp(302, {"Location": "http://169.254.169.254/latest/meta-data/"}, url)
+    with mock.patch("v3.lib.acquire.requests.request", side_effect=_fake_http), mock.patch("v3.lib.acquire.time.sleep"):
+        with pytest.raises(SSRFBlockedError):
+            acq_mod._http_request("GET", "https://example.org/redir2", retries=3, wayback_fallback=True, use_cache=False)
+    assert calls_fast == ["https://example.org/redir2"]
+
+    # Exact active env secret overlapping a token pattern must scrub the ENTIRE secret (no suffix leak)
+    sec = "sk-ant-api03-shortprefix_PLUS_EXTRA_TAIL_999"
+    cleaned = redact_secrets(f"hdr={sec} g=AIzaSyA1234567890abcdefghijkLMNOPQRSTUV auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", env={"ANTHROPIC_AUTH_TOKEN": sec})
+    assert "EXTRA_TAIL_999" not in cleaned and "AIzaSyA" not in cleaned and "eyJhbGci" not in cleaned
+
+
+def test_honesty_regex_polarity_and_lab_wave2_parent_regressions(tmp_path: Path) -> None:
+    """Multi-model review regressions in policy.py, brief_format.py, claim_review.py, and consortium.py."""
+    from v3 import consortium
+
+    # 1. Stage-5 honesty: bullet + affirmative lead with negative second sentence caught; prose without colon NOT false-rejected
+    app = tmp_path / "h_app"
+    (app / "output").mkdir(parents=True)
+    (app / "output" / "claim_review.json").write_text(json.dumps({"all_policy_claims_withheld": True}), encoding="utf-8")
+    (app / "output" / "publication_brief.md").write_text("# T\n\n- **Recommended strategy:** Adopt A. Do not fund B.\n", encoding="utf-8")
+    assert any("POLICY_RECOMMENDATION_WITHHELD_BREACH" in s for s in check_publication_brief_honesty(app))
+
+    (app / "output" / "publication_brief.md").write_text("# T\n\nRecommended strategy evaluation requires prospective data.\n", encoding="utf-8")
+    assert check_publication_brief_honesty(app) == []
+    for ok_line in (
+        "Recommended strategy: Blocked — calibration failed.",
+        "Recommended strategy: No strategy can be recommended until holdout passes.",
+        "Recommended strategy: Option A vs. B comparison is withheld pending validation.",
+    ):
+        (app / "output" / "publication_brief.md").write_text(f"# T\n\n{ok_line}\n", encoding="utf-8")
+        assert check_publication_brief_honesty(app) == [], ok_line
+
+    # 2. brief_format prevents double [Refuted] prefixing and handles Directional / Conditional
+    box = brief_format.format_confidence_box([
+        {"statement": "[Refuted — High Confidence] H0 holds.", "tier": "high_confidence", "verdict_polarity": "refuted"},
+        {"statement": "Dose-sparing matches full dose.", "tier": "directional_conditional", "verdict_polarity": "refuted"},
+    ])
+    assert box.count("[Refuted — High Confidence]") == 1
+    assert "[Refuted — Directional / Conditional]" in box
+
+    # 3. incremental_icer prioritized ahead of generic icer
+    (app / "output" / "answer.json").write_text(
+        json.dumps({"frontier": [
+            {"strategy": "S0", "cost": 0, "effect": 0, "dominance_status": "frontier"},
+            {"strategy": "S1", "cost": 100, "effect": 10, "dominance_status": "frontier", "icer": 10},
+            {"strategy": "S2", "cost": 600, "effect": 15, "dominance_status": "frontier", "icer": 40, "incremental_icer": 100},
+        ]}),
+        encoding="utf-8",
+    )
+    h_c, w_c, m_c = [], [], {}
+    check_cea_dominance_consistency(app, h_c, w_c, m_c)
+    assert h_c == [] and w_c == []
+
+    # 4. Lab Wave-2 parent lookup via parent_entries enforces baseline floor (cannot improve solely vs a regressed Wave-1 parent)
+    base = [{"charter": "A", "evidence_available": True, "readiness_failures": ["f1"], "pre_holdout_metrics": {"rolling_wape": 0.90}}]
+    w1_reg = [{"charter": "w1_p1", "probe_key": "w1_p1", "evidence_available": True, "readiness_failures": ["f1", "f2", "f3"], "pre_holdout_metrics": {"rolling_wape": 2.0}}]
+    w2_still_bad = [{"charter": "w2_p1", "hypothesis": {"base_charter": "w1_p1"}, "evidence_available": True, "readiness_failures": ["f1", "f2"], "pre_holdout_metrics": {"rolling_wape": 1.0}}]
+    imp_bad, _ = consortium._probe_improved_enough(base, w2_still_bad, parent_entries=w1_reg)
+    assert imp_bad is False
+    w1_good = [{"charter": "w1_p2", "probe_key": "w1_p2", "evidence_available": True, "readiness_failures": ["f1"], "pre_holdout_metrics": {"rolling_wape": 0.85}}]
+    w2_good = [{"charter": "w2_p2", "hypothesis": {"base_charter": "w1_p2"}, "evidence_available": True, "readiness_failures": [], "pre_holdout_metrics": {"rolling_wape": 0.60}}]
+    imp_ok, rsn_ok = consortium._probe_improved_enough(base, w2_good, parent_entries=w1_good)
+    assert imp_ok is True and "resolved_readiness_failures:1->0" in rsn_ok, (imp_ok, rsn_ok)
+

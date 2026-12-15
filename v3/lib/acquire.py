@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import requests
 
 from v3.lib import acquire_cache
-from v3.lib.acquire_cache import _assert_safe_fetch_url
+from v3.lib.acquire_cache import SSRFBlockedError, _assert_safe_fetch_url, _request_with_safe_redirects
 
 USER_AGENT = "modeling-agentic-v3/3.0 (scientific-evidence-acquisition)"
 DEFAULT_TIMEOUT = 30
@@ -291,7 +291,7 @@ def _http_request(
 
     for attempt in range(retries_n):
         try:
-            r = requests.request(method_u, url, params=params, json=json_body, data=data, headers=hdrs, timeout=timeout)
+            r = _request_with_safe_redirects(requests.request, method_u, url, params=params, json_body=json_body, data=data, headers=hdrs, timeout=timeout)
             status = int(r.status_code)
             last_status = status
             if status in _TRANSIENT_HTTP_STATUS and attempt + 1 < retries_n:
@@ -308,7 +308,7 @@ def _http_request(
             _enforce_validate(resp)
             _cache_put_ok(eff_cache, live_key, url, resp)
             return resp
-        except BlindingBlockedError:
+        except (BlindingBlockedError, SSRFBlockedError):
             raise
         except Exception as exc:
             last_err, last_status = exc, None
@@ -340,7 +340,7 @@ def _http_request(
         wb_url = wayback_lookup(_append_query_params(url, params), before_date=norm_before, timeout=timeout)
         if wb_url:
             try:
-                wb_r = requests.request("GET", wb_url, headers=_wayback_headers(headers), timeout=timeout)
+                wb_r = _request_with_safe_redirects(requests.request, "GET", wb_url, headers=_wayback_headers(headers), timeout=timeout)
                 wb_final = str(getattr(wb_r, "url", None) or wb_url)
                 if int(wb_r.status_code) == 200 and wb_r.content and _wayback_url_ok_for_before_date(wb_final, norm_before):
                     resp = _CachedResponse(
@@ -351,7 +351,7 @@ def _http_request(
                     _enforce_validate(resp)
                     _cache_put_ok(eff_cache, wb_key, url, resp)
                     return resp
-            except BlindingBlockedError:
+            except (BlindingBlockedError, SSRFBlockedError):
                 raise
             except Exception:
                 pass
@@ -919,7 +919,7 @@ class EvidenceStore:
                 rel = entry.relative_to(src_root)
             except ValueError:
                 continue
-            if not rel.parts or any(part.startswith(".") for part in rel.parts):
+            if not rel.parts or any(part.startswith(".") for part in rel.parts) or rel.as_posix() == "holdout_seal.yaml":
                 continue
             cur = src_root
             if any((cur := cur / part).is_symlink() for part in rel.parts) or not entry.is_file() or resolved_root not in entry.resolve().parents:

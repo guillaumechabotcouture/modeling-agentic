@@ -374,6 +374,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         validated_local_dir = local_res
 
+    validated_pre_seal: Path | None = None
+    if args.pre_access_holdout_seal is not None:
+        if args.disable_holdout_seal:
+            raise SystemExit("--pre-access-holdout-seal cannot be combined with --disable-holdout-seal")
+        if args.prepared_intake:
+            raise SystemExit("--pre-access-holdout-seal cannot be combined with --prepared-intake")
+        raw_seal = Path(args.pre_access_holdout_seal).expanduser()
+        if raw_seal.is_symlink() or (raw_seal.parent.exists() and (raw_seal.parent.resolve() / raw_seal.name) != raw_seal.resolve()):
+            raise SystemExit(f"--pre-access-holdout-seal must not be a symlink: {raw_seal}")
+        if not raw_seal.is_file():
+            raise SystemExit(f"--pre-access-holdout-seal does not exist: {raw_seal}")
+        validated_pre_seal = raw_seal.resolve()
+
     app_dir.mkdir(parents=True, exist_ok=True)
     instruction = Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
     cfg = V3Config(
@@ -402,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         acquire_cache_dir=validated_cache_dir,
         local_data_dir=validated_local_dir,
         local_data_exclude_regex=args.local_data_exclude_regex,
-        pre_access_holdout_seal=args.pre_access_holdout_seal,
+        pre_access_holdout_seal=validated_pre_seal,
     )
     _set_orchestrator_process_name("v3-orch")
     meta = V3Orchestrator(cfg).run(instruction)

@@ -465,6 +465,7 @@ class HoldoutSealManager:
             "holdout_looks": int(led.get("holdout_looks", 0)), "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),
             "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"), "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
             "pre_unlock_predictions_sha256": dict(led.get("pre_unlock_predictions_sha256") or {}),
+            "predictions_unchanged": integ.get("predictions_unchanged") if isinstance(integ, dict) else None,
             "frozen_prediction_path_verified": integ.get("frozen_prediction_path_verified") if isinstance(integ, dict) else None,
             "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
             **{k: list(led.get(k) or []) for k in ("pre_access_sealed_files", "post_stage1_sealed_files", "stripped_files", "quarantined_files", "exempt_files", "unsealed_files", "residual_leak_warnings", "events")},
@@ -524,17 +525,30 @@ class HoldoutSealManager:
         return f_drop, len(drop_idxs), True, False
 
     @staticmethod
+    def _json_safe_cfg(obj: Any) -> Any:
+        if isinstance(obj, (datetime.datetime, datetime.date)):
+            return obj.isoformat()
+        if isinstance(obj, dict):
+            return {str(k): HoldoutSealManager._json_safe_cfg(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [HoldoutSealManager._json_safe_cfg(x) for x in obj]
+        return obj
+
+    @staticmethod
     def _merge_seal_cfgs(base: dict[str, Any] | None, extra: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(base, dict) or not base:
-            return dict(extra) if isinstance(extra, dict) else {}
+            return HoldoutSealManager._json_safe_cfg(dict(extra)) if isinstance(extra, dict) else {}
         if not isinstance(extra, dict) or not extra:
-            return dict(base)
-        merged = dict(base)
-        if extra.get("mode"):
-            merged["mode"] = extra["mode"]
+            return HoldoutSealManager._json_safe_cfg(dict(base))
+        merged = HoldoutSealManager._json_safe_cfg(dict(base))
+        base_mode = str(merged.get("mode") or "tabular_filter").strip().lower()
+        extra_mode = str(extra.get("mode") or "").strip().lower()
+        # Never allow Stage-1 contract to downgrade an active host pre-access seal to literature_only
+        if extra_mode and not (extra_mode == "literature_only" and base_mode != "literature_only"):
+            merged["mode"] = extra_mode
         for key in ("rules", "drop_columns_matching", "withhold_files", "exempt_files"):
-            b_list = list(base.get(key) or []) if isinstance(base.get(key), list) else []
-            e_list = list(extra.get(key) or []) if isinstance(extra.get(key), list) else []
+            b_list = list(merged.get(key) or []) if isinstance(merged.get(key), list) else []
+            e_list = HoldoutSealManager._json_safe_cfg(list(extra.get(key) or [])) if isinstance(extra.get(key), list) else []
             combined: list[Any] = list(b_list)
             seen = {json.dumps(x, sort_keys=True, default=str) for x in combined}
             for item in e_list:
@@ -546,24 +560,89 @@ class HoldoutSealManager:
                 merged[key] = combined
         return merged
 
+    @staticmethod
+    def _norm_manifest_rel(item: Any, hint: str | None = None) -> str | None:
+        raw_fn = (item.get("filename") or item.get("path") or item.get("file") or hint) if isinstance(item, dict) else hint
+        if not raw_fn:
+            return None
+        p_fn = Path(str(raw_fn).strip())
+        if p_fn.is_absolute() or ".." in p_fn.parts:
+            return None
+        return (Path(*p_fn.parts[1:]) if p_fn.parts and p_fn.parts[0] == "data_collected" else p_fn).as_posix()
+
+    @classmethod
+    def _merge_stage1_manifest_into_vault(cls, data_man_p: Path, vault_man_p: Path, protected_rels: set[str]) -> None:
+        """Append ONLY newly acquired Stage-1 manifest entries into `vault_dir/manifest.json` without overwriting vaulted originals."""
+        if not data_man_p.is_file() or data_man_p.is_symlink():
+            return
+        if not vault_man_p.is_file():
+            shutil.copy2(data_man_p, vault_man_p)
+            return
+        try:
+            d_man = json.loads(data_man_p.read_text(encoding="utf-8"))
+            v_man = json.loads(vault_man_p.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        changed = False
+        if isinstance(v_man, dict) and isinstance(d_man, dict):
+            for k in ("datasets", "files"):
+                d_ents = d_man.get(k)
+                if d_ents is None:
+                    continue
+                v_ents = v_man.get(k)
+                if isinstance(d_ents, list):
+                    if not isinstance(v_ents, list):
+                        v_ents = []
+                        v_man[k] = v_ents
+                    existing = {r for it in v_ents if (r := cls._norm_manifest_rel(it))}
+                    for it in d_ents:
+                        rel = cls._norm_manifest_rel(it)
+                        if rel and rel not in existing and rel not in protected_rels:
+                            v_ents.append(it)
+                            existing.add(rel)
+                            changed = True
+                elif isinstance(d_ents, dict):
+                    if not isinstance(v_ents, dict):
+                        v_ents = {}
+                        v_man[k] = v_ents
+                    existing = {r for ek, ev in v_ents.items() if (r := cls._norm_manifest_rel(ev, str(ek)))}
+                    for ek, ev in d_ents.items():
+                        rel = cls._norm_manifest_rel(ev, str(ek))
+                        if rel and rel not in existing and rel not in protected_rels:
+                            v_ents[ek] = ev
+                            existing.add(rel)
+                            changed = True
+        elif isinstance(v_man, list) and isinstance(d_man, list):
+            existing = {r for it in v_man if (r := cls._norm_manifest_rel(it))}
+            for it in d_man:
+                rel = cls._norm_manifest_rel(it)
+                if rel and rel not in existing and rel not in protected_rels:
+                    v_man.append(it)
+                    existing.add(rel)
+                    changed = True
+        if changed:
+            vault_man_p.write_text(json.dumps(v_man, indent=2), encoding="utf-8")
+
     def _sync_new_stage1_files_into_vault(self, data_dir: Path, prior_stripped: set[str], prior_quarantined: set[str]) -> list[str]:
-        """Copy newly fetched Stage-1 files from `data_collected/` into `vault_dir` without overwriting vaulted originals."""
+        """Copy newly fetched Stage-1 files from `data_collected/` into `vault_dir` without overwriting vaulted originals or raw manifest."""
         added: list[str] = []
         if not self.vault_dir.is_dir() or not data_dir.is_dir():
             return added
+        protected = set(prior_stripped) | set(prior_quarantined)
         for p in sorted(data_dir.rglob("*")):
             if not p.is_file() or p.is_symlink():
                 continue
             rel = p.relative_to(data_dir).as_posix()
-            if rel in prior_stripped or rel in prior_quarantined:
+            if rel in protected:
                 continue
             dst = self.vault_dir / rel
+            if rel == "manifest.json":
+                self._merge_stage1_manifest_into_vault(p, dst, protected)
+                continue
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(p, dst)
                 added.append(rel)
-            elif rel == "manifest.json":
-                shutil.copy2(p, dst)
         return added
 
     def _collect_pre_unlock_predictions(self) -> dict[str, str]:
@@ -583,6 +662,8 @@ class HoldoutSealManager:
         if led.get("ever_unlocked") or led.get("seal_status") == "unlocked" or int(led.get("holdout_looks", 0)) > 0:
             return self.enforce_seal_state()
         dc_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
+        if before_agent_access and isinstance(seal_cfg_override, dict) and seal_cfg_override and not data_dir.exists() and not data_dir.is_symlink():
+            data_dir.mkdir(parents=True, exist_ok=True)
         if not data_dir.is_dir() or data_dir.is_symlink():
             return led
 
@@ -595,16 +676,17 @@ class HoldoutSealManager:
             except Exception:
                 dc_seal_cfg = None
 
-        prior_pre_access = bool(led.get("sealed_before_agent_access")) and bool(led.get("currently_sealed"))
         prior_pre_cfg = led.get("pre_access_seal_cfg") if isinstance(led.get("pre_access_seal_cfg"), dict) else None
+        has_pre_cfg = bool(prior_pre_cfg)
+        prior_pre_ok = bool(led.get("pre_access_seal_ok")) or (bool(led.get("sealed_before_agent_access")) and bool(led.get("currently_sealed")))
         prior_pre_files = set(led.get("pre_access_sealed_files") or [])
 
         if isinstance(seal_cfg_override, dict) and seal_cfg_override:
             seal_cfg = self._merge_seal_cfgs(prior_pre_cfg, seal_cfg_override)
-        elif prior_pre_access:
+        elif has_pre_cfg:
             seal_cfg = self._merge_seal_cfgs(prior_pre_cfg, dc_seal_cfg)
         else:
-            seal_cfg = dc_seal_cfg
+            seal_cfg = self._json_safe_cfg(dc_seal_cfg) if isinstance(dc_seal_cfg, dict) else None
         if not isinstance(seal_cfg, dict) or not seal_cfg:
             return led
 
@@ -612,12 +694,26 @@ class HoldoutSealManager:
         rules = seal_cfg.get("rules") if isinstance(seal_cfg.get("rules"), list) else []
         drop_cols = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
         withhold_specs, exempt_specs = seal_cfg.get("withhold_files", []), seal_cfg.get("exempt_files", [])
+        if has_pre_cfg and not before_agent_access and isinstance(exempt_specs, list) and prior_pre_files:
+            exempt_specs = [ex for ex in exempt_specs if str(ex).strip().removeprefix("./").removeprefix("data_collected/") not in prior_pre_files]
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        has_non_manifest_data = any(
+            p.is_file() and not p.is_symlink() and p.relative_to(data_dir).as_posix() != "manifest.json"
+            for p in data_dir.rglob("*")
+        )
+        if before_agent_access:
+            led["pre_access_seal_cfg"] = self._json_safe_cfg(dict(seal_cfg))
         if not self.vault_dir.is_dir():
+            if before_agent_access and not has_non_manifest_data:
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                led.update({"configured": True, "mode": mode, "seal_status": "unsealed", "currently_sealed": False, "sealed_before_agent_access": False})
+                led["events"].append({"ts": ts, "action": "pre_access_deferred_empty_data"})
+                self._save_ledger(led)
+                return led
             self.vault_dir.parent.mkdir(parents=True, exist_ok=True)
             _atomic_swap_dir(data_dir, self.vault_dir)
-        elif prior_pre_access and not before_agent_access:
+        elif not before_agent_access:
             self._sync_new_stage1_files_into_vault(
                 data_dir,
                 set(led.get("stripped_files") or []),
@@ -625,8 +721,6 @@ class HoldoutSealManager:
             )
         raw_hashes, ts = hash_tree_recursive(self.vault_dir), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         led.update({"configured": True, "mode": mode})
-        if before_agent_access:
-            led["pre_access_seal_cfg"] = dict(seal_cfg)
         if mode == "literature_only":
             led.update({"seal_status": "literature_only", "currently_sealed": False})
             led["events"].append({"ts": ts, "action": "seal_literature_only", "description": str(seal_cfg.get("description") or "")})
@@ -699,13 +793,18 @@ class HoldoutSealManager:
                 pre_access_files = all_sealed_files
                 post_stage1_files: list[str] = []
                 eff_before_access = seal_st == "sealed"
-            elif prior_pre_access:
+                led["pre_access_seal_ok"] = eff_before_access
+                led["pre_access_n_rows_stripped"] = n_rows
+                led["pre_access_n_cols_stripped"] = n_cols
+            elif prior_pre_ok:
                 pre_access_files = sorted(prior_pre_files & set(all_sealed_files))
                 post_stage1_files = sorted(set(all_sealed_files) - prior_pre_files)
-                eff_before_access = (seal_st == "sealed") and (len(post_stage1_files) == 0)
+                pre_rows = int(led.get("pre_access_n_rows_stripped", n_rows))
+                pre_cols = int(led.get("pre_access_n_cols_stripped", n_cols))
+                eff_before_access = (seal_st == "sealed") and (len(post_stage1_files) == 0) and (n_rows <= pre_rows) and (n_cols <= pre_cols)
             else:
-                pre_access_files = []
-                post_stage1_files = all_sealed_files
+                pre_access_files = sorted(prior_pre_files & set(all_sealed_files)) if has_pre_cfg else []
+                post_stage1_files = sorted(set(all_sealed_files) - set(pre_access_files))
                 eff_before_access = False
             led.update({
                 "seal_status": seal_st, "currently_sealed": True, "sealed_before_agent_access": eff_before_access,
@@ -737,7 +836,14 @@ class HoldoutSealManager:
             eff_keys = sorted(pre_frozen | set(cur_cal))
         code_dig = hash_selected_files(model_dir, eff_keys) if (eff_keys or led.get("pre_holdout_freeze_digest") is not None) else tree_digest(model_dir)
         state_dig = calibration_state_digest(self.app_dir, frozen_state_files=led.get("pre_holdout_state_files"), frozen_cal_keys=led.get("pre_holdout_cal_json_keys")) if led.get("pre_holdout_cal_state_digest") is not None else None
-        frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest() if state_dig is not None else code_dig
+        base_preds = led.get("pre_unlock_predictions_sha256") if isinstance(led.get("pre_unlock_predictions_sha256"), dict) else {}
+        pred_dig = _hash_path_map(self._collect_pre_unlock_predictions()) if (base_preds and led.get("freeze_digest_includes_preds")) else None
+        if state_dig is not None and pred_dig is not None:
+            frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\npreds:{pred_dig}\n".encode("utf-8")).hexdigest()
+        elif state_dig is not None:
+            frozen_dig = hashlib.sha256(f"code:{code_dig}\nstate:{state_dig}\n".encode("utf-8")).hexdigest()
+        else:
+            frozen_dig = code_dig
         return code_dig, state_dig, frozen_dig, _hash_path_map(cur_drv)
 
     def verify_frozen_integrity(self, ledger: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -753,7 +859,7 @@ class HoldoutSealManager:
         preds_ok: bool | None = None
         if base_preds:
             cur_preds = self._collect_pre_unlock_predictions()
-            preds_ok = all(cur_preds.get(k) == v for k, v in base_preds.items())
+            preds_ok = (cur_preds == base_preds)
         ok = (cur_dig == base) and (preds_ok is not False)
         frozen_path_ok = (bool(ok) and bool(c_ok) and bool(s_ok) and bool(preds_ok)) if base_preds else None
         if ok:
@@ -775,9 +881,10 @@ class HoldoutSealManager:
         if led.get("currently_sealed") or led.get("seal_status") != "unlocked": return 0
         n_locked, app_root = 0, self.app_dir.resolve()
         pred_names = tuple((led.get("pre_unlock_predictions_sha256") or {}).keys())
+        out_rels = list(dict.fromkeys(list(led.get("pre_holdout_state_files") or ()) + list(pred_names)))
         for base, rels, check_cal in (
             (self.app_dir / "model", (led.get("pre_holdout_freeze_files") or {}).keys(), True),
-            (self.app_dir / "output", list(led.get("pre_holdout_state_files") or ()) + list(pred_names), False),
+            (self.app_dir / "output", out_rels, False),
         ):
             for rel in rels:
                 if (check_cal and not _is_calibration_freeze_file(str(rel))) or (not check_cal and any(str(rel).lower().endswith(s) for s in _STATE_IMG_DOC_SUFS)):
@@ -802,6 +909,7 @@ class HoldoutSealManager:
                 "pre_holdout_cal_json_keys": cal_keys,
                 "pre_holdout_cal_state_digest": calibration_state_digest(self.app_dir, frozen_state_files=state_files, frozen_cal_keys=cal_keys),
                 "pre_unlock_predictions_sha256": pred_hashes,
+                "freeze_digest_includes_preds": True,
             })
             code_dig, _, f_dig, d_dig = self._compute_freeze_components(led)
             led.update({"pre_holdout_code_digest": code_dig, "pre_holdout_freeze_digest": f_dig, "last_post_unlock_driver_digest": d_dig, "post_unlock_driver_edits": 0})
@@ -854,14 +962,47 @@ class HoldoutSealManager:
     def dry_run_seal_check(self) -> dict[str, Any]:
         """Read-only, zero-side-effect dry run of `seal_from_contract()` before sealing locks Stage 1."""
         contract_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
-        if not contract_p.is_file() or contract_p.is_symlink(): return {"configured": False, "predicted_seal_status": "not_configured", "ok": True}
+        live_led = self.load_ledger()
+        prior_pre_cfg = live_led.get("pre_access_seal_cfg") if isinstance(live_led.get("pre_access_seal_cfg"), dict) else None
+        if (not contract_p.is_file() or contract_p.is_symlink()) and not prior_pre_cfg:
+            return {"configured": False, "predicted_seal_status": "not_configured", "ok": True}
         try:
-            with tempfile.TemporaryDirectory(prefix="v3_seal_dryrun_") as td:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="v3_seal_dryrun_", dir=str(self.state_dir)) as td:
                 tmp_app, tmp_state = Path(td) / "app", Path(td) / "state"; tmp_app.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(contract_p, tmp_app / "decision_contract.yaml")
-                if data_dir.is_dir() and not data_dir.is_symlink(): shutil.copytree(data_dir, tmp_app / "data_collected", symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
-                else: (tmp_app / "data_collected").mkdir(parents=True, exist_ok=True)
-                led = HoldoutSealManager(tmp_app, tmp_state).seal_from_contract()
+                if contract_p.is_file() and not contract_p.is_symlink():
+                    shutil.copy2(contract_p, tmp_app / "decision_contract.yaml")
+                tmp_data = tmp_app / "data_collected"
+                if self.vault_dir.is_dir():
+                    shutil.copytree(self.vault_dir, tmp_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
+                    if data_dir.is_dir() and not data_dir.is_symlink():
+                        protected = set(live_led.get("stripped_files") or []) | set(live_led.get("quarantined_files") or [])
+                        for p in sorted(data_dir.rglob("*")):
+                            if not p.is_file() or p.is_symlink():
+                                continue
+                            rel = p.relative_to(data_dir).as_posix()
+                            if rel in protected:
+                                continue
+                            dst = tmp_data / rel
+                            if rel == "manifest.json":
+                                self._merge_stage1_manifest_into_vault(p, dst, protected)
+                            elif not dst.exists():
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(p, dst)
+                elif data_dir.is_dir() and not data_dir.is_symlink():
+                    shutil.copytree(data_dir, tmp_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
+                else:
+                    tmp_data.mkdir(parents=True, exist_ok=True)
+                dc_cfg = None
+                if (tmp_app / "decision_contract.yaml").is_file():
+                    try:
+                        dc_doc = yaml.safe_load((tmp_app / "decision_contract.yaml").read_text(encoding="utf-8")) or {}
+                        if isinstance(dc_doc, dict) and isinstance(dc_doc.get("holdout_seal"), dict):
+                            dc_cfg = dc_doc["holdout_seal"]
+                    except Exception:
+                        dc_cfg = None
+                merged_override = self._merge_seal_cfgs(prior_pre_cfg, dc_cfg) if prior_pre_cfg else None
+                led = HoldoutSealManager(tmp_app, tmp_state).seal_from_contract(seal_cfg_override=merged_override)
         except OSError as exc:
             return {"configured": True, "predicted_seal_status": "dry_run_error", "unsealed_files": [f"dry-run seal error: {exc}"], "residual_leak_warnings": [], "ok": False}
         configured, status = bool(led.get("configured")), str(led.get("seal_status") or "not_configured")

@@ -399,16 +399,7 @@ def assess_claims(
     all_claims_pivotal_blocked = bool(claims) and len(pivotal_blocked_claims) == len(claims)
     all_policy_claims_pivotal_blocked = bool(policy_or_model_claims) and all(claim_status[k]["pivotal_blocked"] for k in policy_or_model_claims)
     should_hard_block = bool((not det_cal_ok) or all_claims_pivotal_blocked or all_policy_claims_pivotal_blocked)
-    all_policy_claims_withheld = bool(
-        should_hard_block
-        or (n_policy_claims > 0 and policy_tier_counts["high_confidence"] == 0 and policy_tier_counts["directional_conditional"] == 0)
-        or (
-            n_policy_claims == 0
-            and bool(policy_or_model_claims)
-            and all(claim_status[k]["tier"] == "exploratory_withheld" for k in policy_or_model_claims if claim_status[k].get("claim_type") != "calibration_fit")
-            and any(claim_status[k].get("claim_type") != "calibration_fit" for k in policy_or_model_claims)
-        )
-    )
+    policy_tier_counts, n_policy_claims, all_policy_claims_withheld = _compute_policy_withholding(claim_status, study_blocked=should_hard_block)
     study_admission = "block" if should_hard_block else (
         "admit_scoped" if (tier_counts["directional_conditional"] > 0 or tier_counts["exploratory_withheld"] > 0 or has_unresolved or caveat_tags) else "admit"
     )
@@ -480,6 +471,30 @@ def publication_notice(review: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def _compute_policy_withholding(claims_map: dict[str, Any], *, study_blocked: bool) -> tuple[dict[str, int], int, bool]:
+    """Compute policy-tier counts and authoritative `all_policy_claims_withheld` flag from effective claim types."""
+    pol_counts: dict[str, int] = {t: 0 for t in CLAIM_TIERS}
+    n_policy = 0
+    untyped_non_emp: list[str] = []
+    for entry in claims_map.values():
+        if not isinstance(entry, dict):
+            continue
+        ctype = str(entry.get("claim_type") or "").strip().lower()
+        tier = str(entry.get("tier") or "").strip().lower()
+        if ctype in POLICY_CLAIM_TYPES:
+            n_policy += 1
+            if tier in pol_counts:
+                pol_counts[tier] += 1
+        elif ctype not in ("empirical_forensic", "calibration_fit"):
+            untyped_non_emp.append(tier)
+    all_withheld = bool(
+        study_blocked
+        or (n_policy > 0 and pol_counts["high_confidence"] == 0 and pol_counts["directional_conditional"] == 0)
+        or (n_policy == 0 and bool(untyped_non_emp) and all(t == "exploratory_withheld" for t in untyped_non_emp))
+    )
+    return pol_counts, n_policy, all_withheld
+
+
 def normalize_verdict_polarity(raw: Any) -> str | None:
     """Normalize an explicitly declared claim verdict polarity (never regex-guessed from prose)."""
     s = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
@@ -516,26 +531,24 @@ def enrich_claim_polarities(
     )
     study_adm = str(review.get("study_admission") or "").strip().lower()
     study_blocked = bool(review.get("should_hard_block") or review.get("calibration_blocked") or study_adm in ("block", "blocked", "blocked_calibration"))
-    pol_counts: dict[str, int] = {t: 0 for t in CLAIM_TIERS}
-    n_policy = 0
     polarities: dict[str, str] = {}
 
     for cid, entry in claims_map.items():
         if not isinstance(entry, dict):
             continue
         prov_e = prov_claims.get(cid) if isinstance(prov_claims.get(cid), dict) else {}
-        ans_e = ans_verdicts.get(cid) if isinstance(ans_verdicts.get(cid), dict) else {}
+        ans_raw = ans_verdicts.get(cid)
+        ans_e = ans_raw if isinstance(ans_raw, dict) else {}
+        ans_str_pol = ans_raw if isinstance(ans_raw, str) else None
         ctype = str(entry.get("claim_type") or prov_e.get("claim_type") or "").strip().lower()
+        if ctype in VALID_CLAIM_TYPES and not entry.get("claim_type"):
+            entry["claim_type"] = ctype
         tier = str(entry.get("tier") or "").strip().lower()
         reasons = [str(r) for r in (entry.get("tier_reasons") or [])]
-        if ctype in POLICY_CLAIM_TYPES:
-            n_policy += 1
-            if tier in pol_counts:
-                pol_counts[tier] += 1
 
         explicit_pol = (
             normalize_verdict_polarity(entry.get("verdict_polarity"))
-            or normalize_verdict_polarity(ans_e.get("verdict_polarity") or ans_e.get("polarity"))
+            or normalize_verdict_polarity(ans_e.get("verdict_polarity") or ans_e.get("polarity") or ans_str_pol)
             or normalize_verdict_polarity(prov_e.get("verdict_polarity") or prov_e.get("polarity"))
         )
         if study_blocked and ctype != "empirical_forensic":
@@ -550,11 +563,8 @@ def enrich_claim_polarities(
             entry["verdict_polarity"] = pol
             polarities[cid] = pol
 
-    if "all_policy_claims_withheld" not in review:
-        review["policy_tier_counts"] = pol_counts
-        review["n_policy_claims"] = n_policy
-        review["all_policy_claims_withheld"] = bool(
-            study_blocked
-            or (n_policy > 0 and pol_counts["high_confidence"] == 0 and pol_counts["directional_conditional"] == 0)
-        )
+    pol_counts, n_policy, all_withheld = _compute_policy_withholding(claims_map, study_blocked=study_blocked)
+    review["policy_tier_counts"] = pol_counts
+    review["n_policy_claims"] = n_policy
+    review["all_policy_claims_withheld"] = all_withheld
     return polarities

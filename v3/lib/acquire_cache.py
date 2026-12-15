@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "modeling-agentic" / "acquire"
 DEFAULT_BLOB_PREFIX = "outputs/acquire-cache"
@@ -45,31 +46,109 @@ _SENSITIVE_QUERY_PARAMS = frozenset({
 })
 _BLOCKED_METADATA_HOSTS = frozenset({
     "169.254.169.254",
+    "100.100.100.200",
     "metadata.google.internal",
     "metadata.goog",
     "metadata.azure.internal",
     "instance-data",
     "fd00:ec2::254",
 })
+_BLOCKED_METADATA_IPS = frozenset({
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
 
 
-def _assert_safe_fetch_url(url: str) -> None:
+class SSRFBlockedError(ValueError):
+    """Raised when an HTTP fetch or redirect targets a disallowed scheme, metadata host, or link-local IP."""
+
+
+def _check_safe_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, label: str) -> None:
+    ip = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise SSRFBlockedError(f"Blocked cloud metadata or link-local/non-routable IP in acquire: {label!r}")
+
+
+def _assert_safe_fetch_url(url: str, *, resolve_dns: bool = False) -> None:
     """Block non-HTTP(S) schemes and cloud instance-metadata / link-local endpoints (defense-in-depth SSRF guard)."""
     parts = urlsplit(str(url or "").strip())
     scheme = (parts.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise ValueError(f"Blocked non-HTTP(S) URL scheme in acquire: {scheme!r}")
+        raise SSRFBlockedError(f"Blocked non-HTTP(S) URL scheme in acquire: {scheme!r}")
     host = (parts.hostname or "").strip().lower().rstrip(".")
     if not host:
-        raise ValueError("Blocked URL with empty hostname in acquire")
+        raise SSRFBlockedError("Blocked URL with empty hostname in acquire")
     if host in _BLOCKED_METADATA_HOSTS:
-        raise ValueError(f"Blocked cloud metadata host in acquire: {host!r}")
+        raise SSRFBlockedError(f"Blocked cloud metadata host in acquire: {host!r}")
+    # Direct IP literal (including canonicalizing non-compressed IPv6 & IPv4-mapped IPv6)
     try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
+        _check_safe_ip(ipaddress.ip_address(host), host)
         return
-    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-        raise ValueError(f"Blocked link-local/non-routable IP in acquire: {host!r}")
+    except SSRFBlockedError:
+        raise
+    except ValueError:
+        pass
+    # Non-canonical numeric IPv4 literals (decimal/octal/hex/short forms like 2852039166 or 0xa9.0xfe.0xa9.0xfe)
+    try:
+        packed = socket.inet_aton(host)
+        _check_safe_ip(ipaddress.IPv4Address(packed), host)
+        return
+    except OSError:
+        pass
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, parts.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            return
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            try:
+                _check_safe_ip(ipaddress.ip_address(sockaddr[0]), f"{host}->{sockaddr[0]}")
+            except SSRFBlockedError:
+                raise
+            except ValueError:
+                pass
+
+
+def _request_with_safe_redirects(
+    req_fn: Any, method: str, url: str, *, params: Any = None, json_body: Any = None, data: Any = None,
+    headers: dict[str, str] | None = None, timeout: int = 30, max_redirects: int = 5,
+) -> Any:
+    """Invoke `requests.request` (preserving cookies via a Session when unmocked) with hop-by-hop SSRF validation on 3xx redirects."""
+    cur_url, cur_method, cur_params, cur_json, cur_data = url, method, params, json_body, data
+    cur_hdrs = dict(headers or {})
+    sess: Any = None
+    call_fn = req_fn
+    if getattr(req_fn, "__module__", "") == "requests.api":
+        import requests as _req
+        sess = _req.Session()
+        call_fn = sess.request
+    try:
+        for _ in range(max_redirects + 1):
+            _assert_safe_fetch_url(cur_url, resolve_dns=True)
+            r = call_fn(
+                cur_method, cur_url, params=cur_params, json=cur_json, data=cur_data,
+                headers=cur_hdrs, timeout=timeout, allow_redirects=False,
+            )
+            status = int(getattr(r, "status_code", 200))
+            loc = (getattr(r, "headers", None) or {}).get("Location") or (getattr(r, "headers", None) or {}).get("location")
+            if status in (301, 302, 303, 307, 308) and loc:
+                next_url = urljoin(cur_url, str(loc).strip())
+                _assert_safe_fetch_url(next_url, resolve_dns=True)
+                if (urlsplit(next_url).netloc or "").lower() != (urlsplit(cur_url).netloc or "").lower():
+                    cur_hdrs = {k: v for k, v in cur_hdrs.items() if k.strip().lower() not in _SENSITIVE_HEADERS}
+                if status in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                    cur_method, cur_json, cur_data = "GET", None, None
+                cur_url, cur_params = next_url, None
+                continue
+            final_u = getattr(r, "url", None)
+            if final_u and str(final_u) != cur_url:
+                _assert_safe_fetch_url(str(final_u), resolve_dns=False)
+            return r
+        raise ValueError(f"Too many redirects (>{max_redirects}) for url: {url!r}")
+    finally:
+        if sess is not None:
+            sess.close()
 _DEFAULT_CACHE_LOCK = threading.Lock()
 _DEFAULT_CACHES: dict[tuple[str, str, str, str], AcquireCache] = {}
 

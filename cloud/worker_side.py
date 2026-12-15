@@ -161,7 +161,18 @@ def run_job_impl(label, code, question, flags, anthropic_key, openai_key, max_ro
     work = f"{WORK}/{label}"
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
-    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(work, filter="data")
+    with tarfile.open(fileobj=io.BytesIO(code), mode="r:gz") as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(work, filter="data")
+        else:
+            root_r = os.path.realpath(work)
+            for m in tf.getmembers():
+                if m.issym() or m.islnk() or m.isdev() or m.isfifo() or os.path.isabs(m.name) or ".." in m.name.split("/"):
+                    raise ValueError(f"Unsafe tar member: {m.name!r}")
+                dst = os.path.realpath(os.path.join(root_r, m.name))
+                if dst != root_r and not dst.startswith(root_r + os.sep):
+                    raise ValueError(f"Tar path traversal rejected: {m.name!r}")
+            tf.extractall(work)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "OPENAI", "AZ_", "AZURE_"))}
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
     env["ANTHROPIC_API_KEY"] = anthropic_key
@@ -860,7 +871,18 @@ def _run_to_disk(td, label, code, question, flags, anthropic_key, openai_key, la
     an idle VM is the one an autoscaling pool retires first. While main.py runs,
     a checkpoint of the run dir goes to storage every `checkpoint_s` (None: off)."""
     import io, json, os, re, subprocess, sys, tarfile
-    tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(td, filter="data")
+    with tarfile.open(fileobj=io.BytesIO(code), mode="r:gz") as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(td, filter="data")
+        else:
+            root_r = os.path.realpath(td)
+            for m in tf.getmembers():
+                if m.issym() or m.islnk() or m.isdev() or m.isfifo() or os.path.isabs(m.name) or ".." in m.name.split("/"):
+                    raise ValueError(f"Unsafe tar member: {m.name!r}")
+                dst = os.path.realpath(os.path.join(root_r, m.name))
+                if dst != root_r and not dst.startswith(root_r + os.sep):
+                    raise ValueError(f"Tar path traversal rejected: {m.name!r}")
+            tf.extractall(td)
     pins = [ln.split("#")[0].strip() for ln in open(os.path.join(td, "requirements.txt"))
             if re.match(r"\s*claude-agent-sdk==", ln)]
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pins], check=True, timeout=600)
@@ -1786,7 +1808,18 @@ def _job_task(job_id, code, cmd, secrets, max_hours, setup_sdk, heartbeat_s, tok
         _job_write(d, st)
     try:
         if code:
-            tarfile.open(fileobj=io.BytesIO(code), mode="r:gz").extractall(work, filter="data")
+            with tarfile.open(fileobj=io.BytesIO(code), mode="r:gz") as tf:
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(work, filter="data")
+                else:
+                    root_r = os.path.realpath(work)
+                    for m in tf.getmembers():
+                        if m.issym() or m.islnk() or m.isdev() or m.isfifo() or os.path.isabs(m.name) or ".." in m.name.split("/"):
+                            raise ValueError(f"Unsafe tar member: {m.name!r}")
+                        dst = os.path.realpath(os.path.join(root_r, m.name))
+                        if dst != root_r and not dst.startswith(root_r + os.sep):
+                            raise ValueError(f"Tar path traversal rejected: {m.name!r}")
+                    tf.extractall(work)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "OPENAI", "AZ_", "AZURE_"))}
         env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "/usr/bin:/bin")
         env.update(secrets or {})
