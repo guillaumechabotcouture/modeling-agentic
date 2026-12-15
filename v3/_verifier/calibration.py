@@ -137,12 +137,64 @@ def _parse_nonneg_int(val: Any, field: str, hard: list[str]) -> int | None:
     return int(fv)
 
 
-def _audit_rolling_origin(ro_primary: list[dict[str, str]], ro_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> list[dict[str, str]]:
+def _host_rolling_persistence_wape(ro_usable: list[dict[str, str]], tr_primary: list[dict[str, str]]) -> float | None:
+    """Host-computed carry-forward persistence WAPE for rolling-origin rows using strictly prior training observations."""
+    tr_series: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for r in tr_primary:
+        obs, _ = _obs_mod(r)
+        per = _to_float(r.get("period") or r.get("year"))
+        if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
+            continue
+        k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+        tr_series.setdefault(k, []).append((per, obs))
+    for v in tr_series.values():
+        v.sort(key=lambda x: x[0])
+
+    # Group by (split, metric, stratum) so multi-year folds anchor carry-forward at the fold origin (< min_period)
+    fold_min_p: dict[tuple[str, str, str], float] = {}
+    for r in ro_usable:
+        per = _to_float(r.get("period") or r.get("year"))
+        if per is None or not math.isfinite(per):
+            continue
+        gk = (str(r.get("split") or "").strip().lower(), str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+        if gk not in fold_min_p or per < fold_min_p[gk]:
+            fold_min_p[gk] = per
+
+    num = den = 0.0
+    matched = 0
+    for r in ro_usable:
+        obs, _ = _obs_mod(r)
+        per = _to_float(r.get("period") or r.get("year"))
+        if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
+            continue
+        sp = str(r.get("split") or "").strip().lower()
+        mk, sk = str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower()
+        hist = tr_series.get((mk, sk))
+        if not hist:
+            continue
+        # If split names are per-fold (e.g. rolling_fold1), anchor at the fold start; if pooled 'rolling_origin', use strictly prior period
+        cutoff = fold_min_p.get((sp, mk, sk), per) if sp not in ("rolling_origin", "rolling", "cv", "backtest") else per
+        prev_vals = [val for tp, val in hist if tp < cutoff]
+        if not prev_vals:
+            continue
+        num += abs(prev_vals[-1] - obs)
+        den += abs(obs)
+        matched += 1
+    if matched < max(4, int(0.6 * len(ro_usable))) or den <= 1e-12:
+        return None
+    return num / den
+
+
+def _audit_rolling_origin(
+    ro_primary: list[dict[str, str]], ro_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, tr_primary: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
     ro_usable = [r for r in ro_primary if _usable_row(r)]
     if len(ro_usable) < 4:
         return ro_usable
     if ro_wape is not None:
         metrics["rolling_origin_wape"] = round(ro_wape, 4)
+    col_frac = 0.0
     nz_pos = [(o, m) for r in ro_usable for o, m in (_obs_mod(r),) if o is not None and m is not None and o > 2.0]
     if len(nz_pos) >= 3:
         n_col = sum(1 for o, m in nz_pos if m <= 0.10 * o)
@@ -155,12 +207,30 @@ def _audit_rolling_origin(ro_primary: list[dict[str, str]], ro_wape: float | Non
     ro_strata = {s for r in ro_usable if (s := str(r.get("stratum") or "").strip()) and s.lower() not in ("national", "all", "total")}
     ro_obs = [v for r in ro_usable if (v := _to_float(r.get("observed"))) is not None and math.isfinite(v)]
     ro_cv = (statistics.pstdev(ro_obs) / abs(statistics.fmean(ro_obs))) if (len(ro_obs) >= 3 and abs(statistics.fmean(ro_obs)) > 1e-12) else 0.0
-    is_vol = (len(ro_strata) >= 4) or (ro_cv >= 1.5)
+    pos_obs = [abs(v) for v in ro_obs if abs(v) > 0.0]
+    dyn_range = (max(pos_obs) / max(min(pos_obs), 1.0)) if len(pos_obs) >= 2 else 1.0
+    host_naive_wape = _host_rolling_persistence_wape(ro_usable, tr_primary) if tr_primary else None
+    if host_naive_wape is not None:
+        metrics["rolling_origin_host_persistence_wape"] = round(host_naive_wape, 4)
+    is_vol_panel = (len(ro_strata) >= 4) or (ro_cv >= 1.5)
+    is_vol_regime_skilled = (
+        not is_vol_panel
+        and ((dyn_range >= 10.0) or (host_naive_wape is not None and host_naive_wape >= 1.0))
+        and host_naive_wape is not None
+        and ro_wape is not None
+        and ro_wape <= 0.80 * host_naive_wape
+        and col_frac < 0.40
+    )
     if ro_wape is not None:
-        if not is_vol and ro_wape > 0.75:
+        if not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
             hard.append(f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows)")
-        elif is_vol and ro_wape > 1.25:
+        elif (is_vol_panel or is_vol_regime_skilled) and ro_wape > 1.25:
             hard.append(f"catastrophic rolling-origin out-of-sample calibration on volatile panel: rolling WAPE={ro_wape:.3f} (>1.25, {len(ro_strata)} strata)")
+        elif is_vol_regime_skilled and ro_wape > 0.75:
+            warn.append(
+                f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.75, <=1.25) on high-volatility regime (dynamic range={dyn_range:.1f}x), "
+                f"beating host carry-forward persistence ({host_naive_wape:.3f}) by {100.0 * (1.0 - ro_wape / max(host_naive_wape, 1e-9)):.0f}%; disclose regime-shift forecast caveat"
+            )
         elif ro_wape > 0.50:
             warn.append(f"elevated rolling-origin WAPE={ro_wape:.3f} (>0.50 across {len(ro_usable)} rows)")
     return ro_usable
@@ -198,6 +268,8 @@ def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape
         obs_cv = (statistics.pstdev(obs_vals) / abs(mean_o)) if abs(mean_o) > 1e-12 else 0.0
         mod_cv = (statistics.pstdev(mod_vals) / abs(mean_m)) if abs(mean_m) > 1e-12 else 0.0
         peak_ratio = (max(mod_vals) / max(obs_vals)) if max(obs_vals) > 1e-12 else 1.0
+        hi_vals = [x[4] for x in ordered if x[4] is not None and math.isfinite(x[4])]
+        peak_hi_ratio = (max(hi_vals) / max(obs_vals)) if (hi_vals and max(obs_vals) > 1e-12) else None
         lo_floor, hi_min = max(1e-6, 0.15 * abs(mean_o)), (3.0 if abs(mean_o) >= 5.0 else 0.1)
         pi_ratios = [hi / max(lo, lo_floor) for _, oi, _, lo, hi in ordered if lo is not None and hi is not None and hi > lo and hi > max(2.0 * abs(oi), hi_min)]
         rel_widths = [(hi - lo) / max(abs(oi), abs(mean_o), 1e-6) for _, oi, _, lo, hi in ordered if lo is not None and hi is not None and hi > lo]
@@ -210,6 +282,8 @@ def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape
         is_spor_panel = is_spor and len(elig_set) >= 4
 
         rec: dict[str, Any] = {"n": len(ordered), "train_wape": round(wape_tr, 3), "obs_cv": round(obs_cv, 3), "mod_cv": round(mod_cv, 3), "peak_ratio": round(peak_ratio, 3)}
+        if peak_hi_ratio is not None:
+            rec["peak_hi_ratio"] = round(peak_hi_ratio, 3)
         if med_pi is not None:
             rec["median_pi_ratio"] = round(med_pi, 2)
         ss_tot = sum((o - mean_o) ** 2 for o in obs_vals)
@@ -250,7 +324,19 @@ def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape
             warn.append(f"elevated in-sample training WAPE on '{sk}': train WAPE={wape_tr:.3f} (>0.45, obs_cv={obs_cv:.2f})")
 
         if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
-            _dispatch("amp_collapse", f"low-amplitude fit on panel sub-stratum '{sk}'", f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}'", f"flat-line / amplitude-collapse fit on volatile training series '{sk}': obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}", spor_all=True)
+            cv_ratio = mod_cv / max(obs_cv, 1e-9)
+            stochastic_phase_jitter = (
+                cv_ratio >= 0.35
+                and peak_hi_ratio is not None
+                and peak_hi_ratio >= 0.70
+            )
+            if stochastic_phase_jitter:
+                warn.append(
+                    f"stochastic peak-timing attenuation on volatile training series '{sk}': pointwise median peak_ratio={peak_ratio:.2f} (<0.35), "
+                    f"but mod_cv/obs_cv={cv_ratio:.2f} (>=0.35) and 95% PI upper peak_ratio={peak_hi_ratio:.2f} (>=0.70); disclose outbreak timing uncertainty"
+                )
+            else:
+                _dispatch("amp_collapse", f"low-amplitude fit on panel sub-stratum '{sk}'", f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}'", f"flat-line / amplitude-collapse fit on volatile training series '{sk}': obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}", spor_all=True)
 
         if med_pi is not None and med_pi > 12.0 and (med_rw is None or med_rw > 4.0):
             if is_panel or is_spor_panel or ((wape_tr > 0.35 or obs_cv < 0.80) and wape_tr > 0.25):
@@ -834,7 +920,7 @@ def check_calibration_and_holdout(
         if ho_wape > 0.50:
             warn.append(f"high holdout WAPE={ho_wape:.3f} (>0.50)")
 
-    ro_usable = _audit_rolling_origin(ro_primary, ro_wape, hard, warn, metrics)
+    ro_usable = _audit_rolling_origin(ro_primary, ro_wape, hard, warn, metrics, tr_primary=tr_primary)
     _audit_training_streams_and_panels(tr_primary, tr_wape, hard, warn, metrics)
     _audit_holdout_streams(ho_primary, warn, metrics)
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)

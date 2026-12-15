@@ -1402,6 +1402,41 @@ def test_lab_readiness_rejects_zero_train_row_observation_only_probe() -> None:
     assert "missing_fit_evaluation" in fails_empty, fails_empty
 
 
+def test_probe_improved_enough_uses_parent_charter_not_exploding_sibling() -> None:
+    """v4.4 regression: A Wave-1 probe cutting rolling WAPE -45% on Base A (3 fails) must NOT be discarded
+    because exploding sibling Base B had 2 fails with 13.9 rolling WAPE."""
+    base_a = {
+        "charter": "A",
+        "evidence_available": True,
+        "readiness_failures": ["negative_free_run_train_r2:-0.29", "rolling_loses_to_persistence", "amplitude_collapse:mod=12/obs=35"],
+        "pre_holdout_metrics": {"rolling_wape": 2.97, "train_wape": 0.80, "train_r2": 0.04},
+        "reported_diagnostics": {"free_run_train_r2": -0.29},
+    }
+    base_b = {
+        "charter": "B",
+        "evidence_available": True,
+        "readiness_failures": ["negative_free_run_train_r2:-5.75", "rolling_loses_to_persistence"],
+        "pre_holdout_metrics": {"rolling_wape": 13.89, "train_wape": 1.40, "train_r2": -5.75},
+        "reported_diagnostics": {"free_run_train_r2": -5.75},
+    }
+    probe_a_improved = {
+        "charter": "w1_p1_Lab_1",
+        "hypothesis": {"base_charter": "A"},
+        "evidence_available": True,
+        "readiness_failures": ["negative_free_run_train_r2:-0.05", "rolling_loses_to_persistence", "amplitude_collapse:mod=5/obs=35"],
+        "pre_holdout_metrics": {"rolling_wape": 1.62, "train_wape": 0.83, "train_r2": 0.23},
+        "reported_diagnostics": {"parent_charter": "A", "free_run_train_r2": -0.05},
+    }
+    improved, reason = _probe_improved_enough([base_a, base_b], [probe_a_improved])
+    assert improved is True and reason.startswith("rolling_wape_improved:"), (improved, reason)
+
+    # A probe that adds a NEW readiness failure relative to its OWN parent A (4 > 3) MUST still be rejected!
+    probe_a_regressed = dict(probe_a_improved)
+    probe_a_regressed["readiness_failures"] = list(probe_a_improved["readiness_failures"]) + ["tail_explosion:mean/med=9.0"]
+    imp_bad, rsn_bad = _probe_improved_enough([base_a, base_b], [probe_a_regressed])
+    assert imp_bad is False and rsn_bad == "regressed_or_severe_new_failure", (imp_bad, rsn_bad)
+
+
 def test_zero_domain_literals_in_v42_modified_modules() -> None:
     """Guardrail: zero disease, pathogen, drug, vaccine, or country literals in v4.2 v3/ modules."""
     forbidden = re.compile(

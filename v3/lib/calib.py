@@ -1529,15 +1529,166 @@ def _positional_arity(fn: Callable[..., Any]) -> tuple[int, int, bool, list[str]
     return (sum(p.default is inspect.Parameter.empty for p in pos), len(pos), any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params), [p.name for p in pos])
 
 
+def _apply_score_transform(arr: np.ndarray, transform: str) -> np.ndarray:
+    t = str(transform or "identity").strip().lower()
+    if t in ("identity", "none", "linear"):
+        return arr
+    if t == "sqrt":
+        return np.sqrt(np.maximum(arr, 0.0))
+    if t == "log1p":
+        return np.log1p(np.maximum(arr, 0.0))
+    if t in ("arcsine_sqrt", "asin_sqrt", "freeman_tukey"):
+        return np.arcsin(np.sqrt(np.clip(arr, 0.0, 1.0)))
+    raise ValueError(f"Unsupported transform={transform!r}; expected one of identity, sqrt, log1p, arcsine_sqrt")
+
+
+def scoring_rule_loglik(
+    sim_replicates: np.ndarray,
+    observed: np.ndarray,
+    *,
+    method: str = "crps",
+    transform: str = "sqrt",
+    obs_sd: np.ndarray | float | None = None,
+    n_effective_units: float | None = None,
+    temperature: float | None = None,
+    shrinkage: float = 0.10,
+    eps: float = 1e-6,
+) -> dict[str, Any]:
+    """Generalized-Bayes scoring-rule or shrinkage synthetic log-likelihood for stochastic free-run simulators.
+
+    Scores `M >= 2` stochastic free-run replicates `(M, K)` against observed vector `(K,)` without particle collapse:
+      - `method="crps"` (default): unbiased finite-ensemble Fair CRPS summed across `K` cells in O(M log M) time.
+      - `method="energy"`: multivariate Fair Energy Score preserving cross-cell correlation.
+      - `method="bsl"`: Wood shrinkage Bayesian Synthetic Likelihood (requires `M >= 4`).
+    Use Common Random Numbers (fixed RNG seed per evaluation batch) for smooth surfaces inside `tempered_smc_amis()`.
+    """
+    meth = str(method or "crps").strip().lower()
+    if meth not in ("crps", "energy", "bsl"):
+        raise ValueError(f"Unsupported method={method!r}; expected one of crps, energy, bsl")
+    sims = np.asarray(sim_replicates, dtype=float)
+    obs = np.asarray(observed, dtype=float).ravel()
+    if sims.ndim == 1:
+        sims = sims[:, None]
+    if sims.ndim != 2 or obs.size == 0 or sims.shape[1] != obs.size:
+        raise ValueError(f"sim_replicates shape {sims.shape} incompatible with observed shape {obs.shape}")
+    m_rep, k_obs = int(sims.shape[0]), int(obs.size)
+    min_rep = 4 if meth == "bsl" else 2
+    if m_rep < min_rep:
+        raise ValueError(f"scoring_rule_loglik(method={meth!r}) requires at least {min_rep} replicates, got {m_rep}")
+    if temperature is not None and (not math.isfinite(float(temperature)) or float(temperature) <= 0.0):
+        raise ValueError("temperature must be finite and > 0")
+    if n_effective_units is not None and (not math.isfinite(float(n_effective_units)) or float(n_effective_units) <= 0.0):
+        raise ValueError("n_effective_units must be finite and > 0")
+
+    invalid_out = {
+        "loglik": -float("inf"), "raw_score": float("inf"), "per_obs_score": np.full(k_obs, np.nan),
+        "scale_weight": 0.0, "n_replicates": m_rep, "n_obs": k_obs, "method": meth, "transform": str(transform), "valid": False,
+    }
+    if not (np.all(np.isfinite(sims)) and np.all(np.isfinite(obs))):
+        return invalid_out
+
+    sx = _apply_score_transform(sims, transform)
+    oy = _apply_score_transform(obs, transform)
+    if obs_sd is not None:
+        sd_arr = np.asarray(obs_sd, dtype=float)
+        if sd_arr.ndim == 0:
+            sd_vec = np.full(k_obs, float(sd_arr))
+        else:
+            sd_vec = sd_arr.ravel()
+            if sd_vec.size != k_obs:
+                raise ValueError(f"obs_sd length {sd_vec.size} != observed length {k_obs}")
+        if not np.all(np.isfinite(sd_vec)) or np.any(sd_vec <= 0.0):
+            raise ValueError("obs_sd must be finite and strictly positive")
+        sx = sx / sd_vec[None, :]
+        oy = oy / sd_vec
+
+    if temperature is not None:
+        weight = float(temperature)
+    elif n_effective_units is not None:
+        weight = min(1.0, float(n_effective_units) / float(k_obs))
+    else:
+        weight = 1.0
+
+    if meth == "crps":
+        # Exact O(M log M) fair CRPS per coordinate: mean(|X - y|) - (1 / (M*(M-1))) * sum_r (2r - M + 1) * X_(r)
+        term1 = np.mean(np.abs(sx - oy[None, :]), axis=0)
+        sx_sorted = np.sort(sx, axis=0)
+        coeff = (2.0 * np.arange(m_rep, dtype=float) - float(m_rep) + 1.0)[:, None]
+        term2 = np.sum(coeff * sx_sorted, axis=0) / float(m_rep * (m_rep - 1))
+        per_obs = np.maximum(0.0, term1 - term2)
+        raw_score = float(np.sum(per_obs))
+        ll = -weight * raw_score
+    elif meth == "energy":
+        d_obs = np.linalg.norm(sx - oy[None, :], axis=1)
+        diffs = sx[:, None, :] - sx[None, :, :]
+        d_pair = np.linalg.norm(diffs, axis=2)
+        raw_score = max(0.0, float(np.mean(d_obs) - 0.5 * np.sum(d_pair) / float(m_rep * (m_rep - 1))))
+        per_obs = np.full(k_obs, raw_score / float(k_obs))
+        ll = -weight * raw_score
+    else:
+        lam = float(np.clip(shrinkage, 0.0, 1.0))
+        mu = np.mean(sx, axis=0)
+        xc = sx - mu[None, :]
+        cov = (xc.T @ xc) / float(m_rep - 1)
+        diag_cov = np.diag(np.diag(cov))
+        reg_cov = (1.0 - lam) * cov + lam * diag_cov + float(max(eps, 1e-12)) * np.eye(k_obs)
+        try:
+            chol = np.linalg.cholesky(reg_cov)
+        except np.linalg.LinAlgError:
+            return invalid_out
+        diff = oy - mu
+        sol = np.linalg.solve(chol, diff)
+        quad = float(np.dot(sol, sol))
+        logdet = 2.0 * float(np.sum(np.log(np.diag(chol))))
+        raw_ll = -0.5 * (float(k_obs) * math.log(2.0 * math.pi) + logdet + quad)
+        raw_score = -raw_ll
+        per_obs = 0.5 * (sol * sol)
+        ll = weight * raw_ll
+
+    if not math.isfinite(ll):
+        return invalid_out
+    return {
+        "loglik": float(ll), "raw_score": float(raw_score), "per_obs_score": per_obs,
+        "scale_weight": float(weight), "n_replicates": m_rep, "n_obs": k_obs,
+        "method": meth, "transform": str(transform), "valid": True,
+    }
+
+
+def _smc_log_normalize(lw_u: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, float]:
+    lw_max = float(np.max(lw_u))
+    shifted = np.exp(lw_u - lw_max) if math.isfinite(lw_max) else np.zeros_like(lw_u)
+    s_sum = float(np.sum(shifted))
+    if not (math.isfinite(lw_max) and math.isfinite(s_sum) and s_sum > 0.0):
+        return -float("inf"), np.full_like(lw_u, -float("inf")), np.zeros_like(lw_u), 0.0
+    lse = lw_max + math.log(s_sum)
+    w = shifted / s_sum
+    ess = float(1.0 / np.sum(w * w))
+    return lse, lw_u - lse, w, ess
+
+
+def _smc_systematic_resample(particles: np.ndarray, w_alive: np.ndarray, alive: np.ndarray, n_p: int, rng: np.random.Generator) -> np.ndarray:
+    cdf = np.cumsum(w_alive)
+    cdf /= cdf[-1]
+    idx = alive[np.minimum(np.searchsorted(cdf, (rng.random() + np.arange(n_p)) / n_p, side="right"), alive.size - 1)]
+    return particles[idx].copy()
+
+
 def run_smc_likelihood(
     init_particles_fn: Callable[..., np.ndarray], transition_fn: Callable[..., np.ndarray],
     obs_loglik_fn: Callable[..., np.ndarray], observations: Sequence[Any] | np.ndarray, *,
     n_particles: int = 256, ess_resample_frac: float = 0.5, seed: int = 0,
+    proposal_fn: Callable[..., tuple[np.ndarray, np.ndarray]] | None = None,
+    rejuvenate_fn: Callable[..., np.ndarray] | None = None,
+    adaptive_temper_ess_frac: float | None = None,
+    max_temper_substeps: int = 12,
+    return_final_particles: bool = False,
 ) -> dict[str, Any]:
-    """Vectorized bootstrap SMC / particle-filter marginal log-likelihood with systematic resampling & ESS tracking."""
+    """Vectorized SMC / particle-filter marginal log-likelihood with optional guided proposals, crash-step tempering & origin-state export."""
     n_p, ess_frac = int(n_particles), float(ess_resample_frac)
     if n_p < 2 or not (math.isfinite(ess_frac) and 0.0 <= ess_frac <= 1.0):
         raise ValueError("run_smc_likelihood requires n_particles >= 2 and ess_resample_frac in [0, 1]")
+    if adaptive_temper_ess_frac is not None and not (math.isfinite(float(adaptive_temper_ess_frac)) and 0.0 < float(adaptive_temper_ess_frac) <= 1.0):
+        raise ValueError("adaptive_temper_ess_frac must be in (0, 1]")
     rng, T = np.random.default_rng(seed), len(observations)
     _, init_tot, init_var, _ = _positional_arity(init_particles_fn)
     tr_req, tr_tot, tr_var, tr_nm = _positional_arity(transition_fn)
@@ -1550,28 +1701,96 @@ def run_smc_likelihood(
     sshape = particles.shape[1:]
     if T == 0:
         empty = np.empty((0, *sshape), dtype=float)
-        return {"loglik": 0.0, "n_steps": 0, "n_particles": n_p, "min_ess": float(n_p), "mean_ess": float(n_p), "ess_history": np.empty(0, dtype=float), "resample_count": 0, "collapsed": False, "filtered_mean": empty, "filtered_q05": empty.copy(), "filtered_q95": empty.copy()}
+        res0: dict[str, Any] = {"loglik": 0.0, "n_steps": 0, "n_particles": n_p, "min_ess": float(n_p), "mean_ess": float(n_p), "ess_history": np.empty(0, dtype=float), "resample_count": 0, "temper_substeps": 0, "collapsed": False, "filtered_mean": empty, "filtered_q05": empty.copy(), "filtered_q95": empty.copy()}
+        if return_final_particles:
+            res0["final_particles"] = particles.copy()
+            res0["final_weights"] = np.full(n_p, 1.0 / n_p)
+        return res0
 
     f_mean, f_q05, f_q95 = np.full((T, *sshape), np.nan), np.full((T, *sshape), np.nan), np.full((T, *sshape), np.nan)
-    ess_hist, log_w, total_ll, resamples, collapsed, thresh = np.zeros(T), np.full(n_p, -math.log(n_p)), 0.0, 0, False, ess_frac * n_p
+    ess_hist, log_w, total_ll, resamples, temper_substeps, collapsed, thresh = np.zeros(T), np.full(n_p, -math.log(n_p)), 0.0, 0, 0, False, ess_frac * n_p
+    temper_trig = (float(adaptive_temper_ess_frac) * n_p) if (adaptive_temper_ess_frac is not None and rejuvenate_fn is not None) else None
     for t in range(T):
-        particles = np.asarray(transition_fn(particles, rng) if tr_two else transition_fn(particles, t, rng), dtype=float)
+        if proposal_fn is not None:
+            p_next, log_corr = proposal_fn(particles, observations[t], t, rng)
+            particles = np.asarray(p_next, dtype=float)
+            corr = np.asarray(log_corr, dtype=float).ravel()
+            if corr.shape != (n_p,):
+                raise ValueError(f"proposal_fn log_corr returned shape {corr.shape}, expected ({n_p},)")
+        else:
+            particles = np.asarray(transition_fn(particles, rng) if tr_two else transition_fn(particles, t, rng), dtype=float)
+            corr = None
         if particles.shape != (n_p, *sshape):
             raise ValueError(f"transition_fn returned shape {particles.shape}, expected {(n_p, *sshape)}")
         fin = np.all(np.isfinite(particles.reshape(n_p, -1)), axis=1)
         inc_ll = np.asarray(obs_loglik_fn(particles, observations[t], t) if ob_three else obs_loglik_fn(particles, observations[t]), dtype=float).ravel()
         if inc_ll.shape != (n_p,):
             raise ValueError(f"obs_loglik_fn returned shape {inc_ll.shape}, expected ({n_p},)")
-        lw_u = log_w + np.where(fin & np.isfinite(inc_ll), inc_ll, -np.inf)
-        lw_max = float(np.max(lw_u))
-        shifted = np.exp(lw_u - lw_max) if math.isfinite(lw_max) else np.zeros(n_p)
-        s_sum = float(np.sum(shifted))
-        if not (math.isfinite(lw_max) and math.isfinite(s_sum) and s_sum > 0.0):
-            total_ll, collapsed = -float("inf"), True
-            break
-        step_lse = lw_max + math.log(s_sum)
-        total_ll, log_w, w = total_ll + step_lse, lw_u - step_lse, shifted / s_sum
-        ess_hist[t] = ess_t = float(1.0 / np.sum(w * w))
+        eff_ll = inc_ll if corr is None else (inc_ll + corr)
+        safe_ll = np.where(fin & np.isfinite(eff_ll), eff_ll, -np.inf)
+        step_lse, lw_full, w_full, ess_full = _smc_log_normalize(log_w + safe_ll)
+
+        if temper_trig is not None and ess_full < temper_trig and np.any(np.isfinite(safe_ll)):
+            # Adaptive bridge tempering across high-surprise observation steps with particle rejuvenation
+            gamma, cur_lw, cur_p, cur_ll = 0.0, log_w.copy(), particles, safe_ll
+            ess_bridge = max(2.0, min(thresh, 0.5 * n_p))
+            max_sub = max(2, int(max_temper_substeps))
+            step_acc = 0.0
+            for sub_i in range(max_sub):
+                rem = 1.0 - gamma
+                lse_r, lw_r, w_r, ess_r = _smc_log_normalize(cur_lw + rem * cur_ll)
+                if ess_r >= ess_bridge or sub_i == max_sub - 1:
+                    dg, lse_s, lw_s, w_s, ess_s = rem, lse_r, lw_r, w_r, ess_r
+                else:
+                    lo_g, hi_g = 0.0, rem
+                    for _ in range(20):
+                        mid = 0.5 * (lo_g + hi_g)
+                        _, _, _, e_m = _smc_log_normalize(cur_lw + mid * cur_ll)
+                        if e_m >= ess_bridge:
+                            lo_g = mid
+                        else:
+                            hi_g = mid
+                    dg = max(lo_g, min(rem, 1e-3))
+                    lse_s, lw_s, w_s, ess_s = _smc_log_normalize(cur_lw + dg * cur_ll)
+                if not math.isfinite(lse_s):
+                    step_acc, collapsed = -float("inf"), True
+                    break
+                step_acc += lse_s
+                gamma = min(1.0, gamma + dg)
+                cur_lw = lw_s
+                if gamma < 1.0 - 1e-9:
+                    fin_s = np.all(np.isfinite(cur_p.reshape(n_p, -1)), axis=1)
+                    alive_s = np.flatnonzero((w_s > 0.0) & fin_s)
+                    if alive_s.size == 0:
+                        step_acc, collapsed = -float("inf"), True
+                        break
+                    w_as = w_s[alive_s] / float(np.sum(w_s[alive_s]))
+                    cur_p = _smc_systematic_resample(cur_p, w_as, alive_s, n_p, rng)
+                    cur_lw.fill(-math.log(n_p))
+                    resamples += 1
+                    temper_substeps += 1
+                    cur_p = np.asarray(rejuvenate_fn(cur_p, observations[t], t, gamma, rng), dtype=float)
+                    if cur_p.shape != (n_p, *sshape):
+                        raise ValueError(f"rejuvenate_fn returned shape {cur_p.shape}, expected {(n_p, *sshape)}")
+                    fin_s = np.all(np.isfinite(cur_p.reshape(n_p, -1)), axis=1)
+                    inc_new = np.asarray(obs_loglik_fn(cur_p, observations[t], t) if ob_three else obs_loglik_fn(cur_p, observations[t]), dtype=float).ravel()
+                    cur_ll = np.where(fin_s & np.isfinite(inc_new), inc_new, -np.inf)
+                else:
+                    particles, log_w, w, ess_t = cur_p, cur_lw, w_s, ess_s
+                    fin = np.all(np.isfinite(particles.reshape(n_p, -1)), axis=1)
+                    break
+            if collapsed or not math.isfinite(step_acc):
+                total_ll, collapsed = -float("inf"), True
+                break
+            total_ll += step_acc
+            ess_hist[t] = ess_t
+        else:
+            if not math.isfinite(step_lse):
+                total_ll, collapsed = -float("inf"), True
+                break
+            total_ll, log_w, w, ess_t = total_ll + step_lse, lw_full, w_full, ess_full
+            ess_hist[t] = ess_t
+
         alive = np.flatnonzero((w > 0.0) & fin)
         if alive.size == 0:
             total_ll, collapsed = -float("inf"), True
@@ -1580,9 +1799,18 @@ def run_smc_likelihood(
         f_mean[t] = np.tensordot(w_a, p_a, axes=(0, 0))
         f_q05[t], f_q95[t] = _weighted_quantiles(p_a, w_a, (0.05, 0.95))
         if ess_t < thresh:
-            cdf = np.cumsum(w_a)
-            cdf /= cdf[-1]
-            particles = particles[alive[np.minimum(np.searchsorted(cdf, (rng.random() + np.arange(n_p)) / n_p, side="right"), alive.size - 1)]].copy()
+            particles = _smc_systematic_resample(particles, w_a, alive, n_p, rng)
             log_w.fill(-math.log(n_p))
             resamples += 1
-    return {"loglik": float(total_ll), "n_steps": int(T), "n_particles": n_p, "min_ess": float(np.min(ess_hist)), "mean_ess": float(np.mean(ess_hist)), "ess_history": ess_hist, "resample_count": int(resamples), "collapsed": collapsed, "filtered_mean": f_mean, "filtered_q05": f_q05, "filtered_q95": f_q95}
+    out: dict[str, Any] = {
+        "loglik": float(total_ll), "n_steps": int(T), "n_particles": n_p,
+        "min_ess": float(np.min(ess_hist)), "mean_ess": float(np.mean(ess_hist)),
+        "ess_history": ess_hist, "resample_count": int(resamples), "temper_substeps": int(temper_substeps),
+        "collapsed": collapsed, "filtered_mean": f_mean, "filtered_q05": f_q05, "filtered_q95": f_q95,
+    }
+    if return_final_particles:
+        out["final_particles"] = particles.copy()
+        w_fin = np.exp(log_w) if (not collapsed and np.all(np.isfinite(log_w))) else np.zeros(n_p)
+        s_fin = float(np.sum(w_fin))
+        out["final_weights"] = (w_fin / s_fin) if s_fin > 0.0 else np.zeros(n_p)
+    return out

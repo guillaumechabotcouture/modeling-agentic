@@ -1583,12 +1583,25 @@ def _probe_improved_enough(
 
     base_min_fail = min(len(e.get("readiness_failures") or []) for e in valid_base)
     base_severe_union = set().union(*(_severe_failure_codes(e) for e in valid_base))
+    base_by_id: dict[str, dict[str, Any]] = {}
+    for e in valid_base:
+        for bk in (e.get("charter"), e.get("probe_key"), e.get("hypothesis_id")):
+            if bk:
+                base_by_id[str(bk)] = e
     non_regressing_wave: list[dict[str, Any]] = []
     for p in valid_wave:
-        if len(p.get("readiness_failures") or []) > base_min_fail:
+        parent_key = str(
+            (p.get("hypothesis") or {}).get("base_charter")
+            or (p.get("reported_diagnostics") or {}).get("parent_charter")
+            or ""
+        ).strip()
+        parent_e = base_by_id.get(parent_key)
+        max_allowed_fails = len(parent_e.get("readiness_failures") or []) if parent_e is not None else base_min_fail
+        allowed_severe = _severe_failure_codes(parent_e) if parent_e is not None else base_severe_union
+        if len(p.get("readiness_failures") or []) > max_allowed_fails:
             continue
         p_sev = _severe_failure_codes(p)
-        if p_sev - base_severe_union:
+        if p_sev - allowed_severe:
             continue
         non_regressing_wave.append(p)
     if not non_regressing_wave:
@@ -1635,9 +1648,20 @@ def _plan_wave2_with_autopsy(
                 "work_dir": p.get("work_dir"),
                 "evidence_available": p.get("evidence_available"),
                 "single_mechanism_change": (p.get("hypothesis") or {}).get("single_mechanism_change"),
+                "train_wape": (p.get("pre_holdout_metrics") or {}).get("train_wape"),
                 "train_r2": (p.get("pre_holdout_metrics") or {}).get("train_r2"),
                 "free_run_train_r2": (p.get("reported_diagnostics") or {}).get("free_run_train_r2"),
                 "rolling_wape": (p.get("pre_holdout_metrics") or {}).get("rolling_wape"),
+                "rolling_to_train_ratio": (
+                    round(float((p.get("pre_holdout_metrics") or {})["rolling_wape"]) / max(float((p.get("pre_holdout_metrics") or {})["train_wape"]), 1e-6), 2)
+                    if (_to_float_safe((p.get("pre_holdout_metrics") or {}).get("rolling_wape")) is not None and _to_float_safe((p.get("pre_holdout_metrics") or {}).get("train_wape")) is not None)
+                    else None
+                ),
+                "hindsight_overfit_warning": bool(
+                    _to_float_safe((p.get("pre_holdout_metrics") or {}).get("rolling_wape")) is not None
+                    and _to_float_safe((p.get("pre_holdout_metrics") or {}).get("train_wape")) is not None
+                    and float((p.get("pre_holdout_metrics") or {})["rolling_wape"]) > 2.5 * max(float((p.get("pre_holdout_metrics") or {})["train_wape"]), 0.05)
+                ),
                 "naive_persistence_wape": (p.get("pre_holdout_metrics") or {}).get("naive_persistence_wape"),
                 "rolling_beats_persistence": (p.get("pre_holdout_metrics") or {}).get("rolling_beats_persistence"),
                 "benchmark_pass_rate": (p.get("reported_diagnostics") or {}).get("benchmark_pass_rate"),

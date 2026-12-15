@@ -546,6 +546,92 @@ def test_bonus_fix1_anti_laundering_core_blocks_minor_only_ess_and_historical_ta
         assert not r_m["ok"] and "CONV_ESS" in r_m["hard_codes"], r_m
 
 
+def test_v44_stochastic_phase_jitter_and_scale_invariant_rolling_skill_gates() -> None:
+    """v4.4 verifier gates:
+    1) Stochastic peak-timing attenuation (mod_cv/obs_cv >= 0.35 and 95% PI upper peak_ratio >= 0.70) warns instead of hard-failing,
+       while truly damped flat-line models (low mod_cv/obs_cv OR flat ci_high) STILL hard-fail FIT_AMPLITUDE_COLLAPSE.
+    2) Volatile multi-order-of-magnitude regimes (dynamic range >= 10x) beating host-computed carry-forward persistence by >=20%
+       warn between 0.75 and 1.25 instead of hard-failing, while unskilled models failing persistence skill STILL hard-fail FIT_ROLLING_WAPE.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+
+        # 1a. Stochastic phase jitter -> warns, 0 hard failures
+        a_jit = base / "jit"
+        (a_jit / "output").mkdir(parents=True)
+        (a_jit / "output" / "calibration.json").write_text(json.dumps({
+            "sampler": {"method": "tempered_smc_amis", "ess": 700.0, "rhat_max": 1.01},
+            "identifiability": {"n_free_params": 2, "n_train_obs": 12},
+            "external_benchmarks": [{"name": "b1", "passed": True}],
+        }), encoding="utf-8")
+        # Volatile monthly-like outbreak peaking at 1000; phase-jittered pointwise median peaks at 300 (peak_ratio=0.30 < 0.35)
+        # with train WAPE < 0.55, mod_cv/obs_cv >= 0.35 and ci_high reaching 1200 (peak_hi_ratio=1.20)
+        obs_j = [120, 140, 200, 320, 1000, 450, 260, 180, 140, 120, 130, 125]
+        mod_j = [120, 145, 210, 280, 300, 290, 240, 175, 140, 125, 130, 125]
+        hi_j = [260, 300, 500, 800, 1200, 950, 600, 380, 300, 260, 280, 270]
+        rows_j = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        for i, (o, m, h) in enumerate(zip(obs_j, mod_j, hi_j), 1):
+            rows_j.append(f"{i},all,cases,train,{o},{m},{max(1.0, m*0.2)},{h}")
+        (a_jit / "output" / "calibration_fit.csv").write_text("\n".join(rows_j) + "\n", encoding="utf-8")
+        h_j, w_j, _ = [], [], {}
+        verifier.check_calibration_and_holdout(a_jit, h_j, w_j, {}, sealed_preholdout=True, stage="cal")
+        assert h_j == [], h_j
+        assert any("stochastic peak-timing attenuation" in w for w in w_j), w_j
+
+        # 1b. Truly flat deterministic model (mod_cv/obs_cv < 0.25 AND flat ci_high) MUST STILL hard-fail FIT_AMPLITUDE_COLLAPSE
+        rows_flat = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
+        for i, o in enumerate(obs_j, 1):
+            rows_flat.append(f"{i},all,cases,train,{o},150,100,250")
+        (a_jit / "output" / "calibration_fit.csv").write_text("\n".join(rows_flat) + "\n", encoding="utf-8")
+        h_f, w_f, _ = [], [], {}
+        verifier.check_calibration_and_holdout(a_jit, h_f, w_f, {}, sealed_preholdout=True, stage="cal")
+        assert any(verifier.classify_hard_failure_code(x) == "FIT_AMPLITUDE_COLLAPSE" for x in h_f), h_f
+
+        # 2a. Volatile 2-stratum crash regime beating host carry-forward persistence by >20% -> warns (0.85 <= 1.25)
+        a_vol = base / "vol"
+        (a_vol / "output").mkdir(parents=True)
+        (a_vol / "output" / "calibration.json").write_text(json.dumps({
+            "sampler": {"method": "tempered_smc_amis", "ess": 900.0, "rhat_max": 1.01},
+            "identifiability": {"n_free_params": 2, "n_train_obs": 16},
+            "external_benchmarks": [{"name": "b1", "passed": True}],
+        }), encoding="utf-8")
+        tr_lines = [
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high",
+            "2016,sA,cases,train,20,22,10,40", "2017,sA,cases,train,10,12,5,25", "2018,sA,cases,train,12,14,6,30",
+            "2019,sA,cases,train,150,145,80,220", "2020,sA,cases,train,85,80,40,140", "2021,sA,cases,train,1,4,0,15", "2022,sA,cases,train,20,22,5,60",
+            "2016,sB,cases,train,15,16,7,30", "2017,sB,cases,train,14,15,6,28", "2018,sB,cases,train,21,20,10,40",
+            "2019,sB,cases,train,30,32,15,60", "2020,sB,cases,train,55,50,25,95", "2021,sB,cases,train,4,6,1,18", "2022,sB,cases,train,2,5,0,16",
+        ]
+        # Rolling folds: host carry-forward WAPE = ~1.55; model achieves WAPE ~0.87 (beating persistence by ~44%) with 0% zero-collapse
+        ro_good = [
+            "2019,sA,cases,rolling_fold1,150,55,20,180", "2020,sA,cases,rolling_fold1,85,45,15,150",
+            "2019,sB,cases,rolling_fold1,30,22,10,60", "2020,sB,cases,rolling_fold1,55,20,8,70",
+            "2020,sA,cases,rolling_fold2,85,68,30,130", "2021,sA,cases,rolling_fold2,1,5,0,20",
+            "2020,sB,cases,rolling_fold2,55,25,10,80", "2021,sB,cases,rolling_fold2,4,3,0,15",
+            "2021,sA,cases,rolling_fold3,1,32,2,90", "2022,sA,cases,rolling_fold3,20,78,10,160",
+            "2021,sB,cases,rolling_fold3,4,28,2,80", "2022,sB,cases,rolling_fold3,2,50,5,120",
+        ]
+        (a_vol / "output" / "calibration_fit.csv").write_text("\n".join(tr_lines + ro_good) + "\n", encoding="utf-8")
+        h_vg, w_vg, m_vg = [], [], {}
+        verifier.check_calibration_and_holdout(a_vol, h_vg, w_vg, m_vg, sealed_preholdout=True, stage="cal")
+        assert h_vg == [], h_vg
+        assert m_vg.get("rolling_origin_host_persistence_wape", 0) > 1.3 and any("beating host carry-forward persistence" in w for w in w_vg), (m_vg, w_vg)
+
+        # 2b. Unskilled model (WAPE > 0.80 * host_persistence or > 1.25) MUST STILL hard-fail FIT_ROLLING_WAPE
+        ro_bad = [
+            "2019,sA,cases,rolling_fold1,150,15,5,40", "2020,sA,cases,rolling_fold1,85,15,5,40",
+            "2019,sB,cases,rolling_fold1,30,20,5,50", "2020,sB,cases,rolling_fold1,55,20,5,50",
+            "2020,sA,cases,rolling_fold2,85,150,50,250", "2021,sA,cases,rolling_fold2,1,150,50,250",
+            "2020,sB,cases,rolling_fold2,55,30,10,70", "2021,sB,cases,rolling_fold2,4,30,10,70",
+            "2021,sA,cases,rolling_fold3,1,85,20,160", "2022,sA,cases,rolling_fold3,20,85,20,160",
+            "2021,sB,cases,rolling_fold3,4,55,15,120", "2022,sB,cases,rolling_fold3,2,55,15,120",
+        ]
+        (a_vol / "output" / "calibration_fit.csv").write_text("\n".join(tr_lines + ro_bad) + "\n", encoding="utf-8")
+        h_vb, w_vb, _ = [], [], {}
+        verifier.check_calibration_and_holdout(a_vol, h_vb, w_vb, {}, sealed_preholdout=True, stage="cal")
+        assert any(verifier.classify_hard_failure_code(x) == "FIT_ROLLING_WAPE" for x in h_vb), h_vb
+
+
 def test_expanded_zero_domain_literals_in_verifier() -> None:
     """Strictly enforce zero disease/pathogen/country/task literals across v3/verifier.py and v3/_verifier/*.py."""
     forbidden = re.compile(

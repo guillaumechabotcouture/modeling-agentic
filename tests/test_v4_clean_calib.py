@@ -515,6 +515,163 @@ def test_run_parallel_spawn_env_override_and_cleanroom_env() -> None:
             os.environ["V3_PARALLEL_START_METHOD"] = prev
 
 
+def test_scoring_rule_loglik_and_stochastic_outbreak_recovery() -> None:
+    """Verify exact O(M log M) Fair CRPS, Energy Score, Shrinkage BSL, and CRN tempered_smc_amis parameter recovery on a stochastic crash-and-fadeout simulator."""
+    rng = np.random.default_rng(1234)
+    sims = rng.gamma(shape=3.0, scale=4.0, size=(16, 5))
+    obs = np.array([10.0, 25.0, 1.0, 0.0, 15.0])
+
+    # 1. Exact O(M log M) Fair CRPS matches explicit O(M^2) pairwise definition to < 1e-12
+    res_crps = calib.scoring_rule_loglik(sims, obs, method="crps", transform="sqrt")
+    assert res_crps["valid"] is True and res_crps["raw_score"] >= 0.0
+    sx, oy = np.sqrt(sims), np.sqrt(obs)
+    manual_crps = 0.0
+    for k in range(obs.size):
+        t1 = float(np.mean(np.abs(sx[:, k] - oy[k])))
+        pair = np.abs(sx[:, k:k + 1] - sx[:, k:k + 1].T)
+        t2 = float(np.sum(pair) / (2.0 * sims.shape[0] * (sims.shape[0] - 1)))
+        manual_crps += max(0.0, t1 - t2)
+    assert abs(res_crps["raw_score"] - manual_crps) < 1e-12, (res_crps["raw_score"], manual_crps)
+    assert abs(res_crps["loglik"] + manual_crps) < 1e-12
+
+    # 2. Composite scaling (n_effective_units) & Energy Score & Shrinkage BSL & arcsine_sqrt transform
+    res_scaled = calib.scoring_rule_loglik(sims, obs, method="crps", transform="sqrt", n_effective_units=2.5)
+    assert abs(res_scaled["scale_weight"] - 0.5) < 1e-12
+    assert abs(res_scaled["loglik"] - 0.5 * res_crps["loglik"]) < 1e-12
+
+    res_es = calib.scoring_rule_loglik(sims, obs, method="energy", transform="log1p", obs_sd=0.5)
+    assert res_es["valid"] is True and res_es["loglik"] <= 0.0
+
+    res_bsl = calib.scoring_rule_loglik(sims, obs, method="bsl", transform="sqrt", shrinkage=0.2)
+    assert res_bsl["valid"] is True and math.isfinite(res_bsl["loglik"])
+
+    p_sims = np.clip(rng.beta(2.0, 8.0, size=(12, 4)), 0.0, 1.0)
+    res_prop = calib.scoring_rule_loglik(p_sims, np.array([0.1, 0.25, 0.0, 0.4]), method="crps", transform="arcsine_sqrt")
+    assert res_prop["valid"] is True and math.isfinite(res_prop["loglik"])
+
+    # Non-finite replicate degrades gracefully to -inf (never crashes sampler)
+    bad_sims = sims.copy()
+    bad_sims[0, 0] = np.nan
+    assert calib.scoring_rule_loglik(bad_sims, obs)["loglik"] == -float("inf")
+
+    # 3. End-to-end synthetic stochastic outbreak + 35x crash + fade-out recovery with CRN tempered_smc_amis
+    # Model: 8-period discrete-time stochastic susceptible-depletion outbreak with documented driver drop at t=5..7
+    drivers = np.array([1.0, 1.0, 1.1, 1.35, 1.25, 0.25, 0.35, 0.45])
+    true_beta, true_disp = 1.65, 0.35
+
+    def _sim_replicates(beta: float, disp: float, n_rep: int, seed: int) -> np.ndarray:
+        r_loc = np.random.default_rng(seed)
+        s = np.full(n_rep, 1.0)
+        x = np.full(n_rep, 40.0)
+        out = np.zeros((n_rep, drivers.size))
+        for t in range(drivers.size):
+            # Multiplicative process shock + finite susceptible depletion + fade-out floor
+            shock = np.exp(r_loc.normal(-0.5 * disp * disp, disp, size=n_rep))
+            lam = np.maximum(0.2, x * beta * drivers[t] * s * shock)
+            y_t = r_loc.poisson(np.minimum(lam, 5000.0)).astype(float)
+            out[:, t] = y_t
+            s = np.clip(s * np.exp(-0.0012 * y_t) + 0.14 * (1.0 - s), 0.15, 1.0)
+            x = np.maximum(1.5, 0.45 * x + 0.55 * y_t)
+        return out
+
+    obs_synth = np.median(_sim_replicates(true_beta, true_disp, 200, seed=9001), axis=0)
+    assert float(np.max(obs_synth)) / max(float(np.min(obs_synth)), 1.0) >= 3.0
+
+    priors = [
+        calib.PriorSpec("beta", "uniform", 0.6, 3.0),
+        calib.PriorSpec("disp", "uniform", 0.05, 0.90),
+    ]
+
+    def _crn_loglik(params: dict[str, np.ndarray]) -> np.ndarray:
+        b_arr, d_arr = params["beta"], params["disp"]
+        lls = np.empty(b_arr.size, dtype=float)
+        for i in range(b_arr.size):
+            reps = _sim_replicates(float(b_arr[i]), float(d_arr[i]), 16, seed=4242)
+            lls[i] = calib.scoring_rule_loglik(
+                reps, obs_synth, method="crps", transform="sqrt", obs_sd=0.5, temperature=1.5
+            )["loglik"]
+        return lls
+
+    fit = calib.tempered_smc_amis(
+        _crn_loglik, priors,
+        n_particles=64, n_mh_steps=2, smc_max_evals=1500,
+        n_init=300, n_steps=2, n_batch=200, ess_target=250.0, seed=77,
+    )
+    assert fit["ess"] >= 200.0 and fit["rhat_max"] <= 1.08, (fit["ess"], fit["rhat_max"])
+    beta_hat = float(np.median(fit["posterior_draws"]["beta"]))
+    assert abs(beta_hat - true_beta) < 0.35, (beta_hat, true_beta)
+
+
+def test_run_smc_likelihood_guided_crash_tempering_and_origin_particles() -> None:
+    """Verify guided proposal_fn, adaptive crash-step bridge tempering, and return_final_particles for prefix-only forecasting."""
+    # 1. Guided proposal matches exact linear-Gaussian Kalman marginal log-likelihood with higher min_ess than bootstrap
+    phi, q_sd, r_sd = 0.85, 0.8, 0.4
+    obs = np.array([0.4, 1.2, 2.5, -1.8, -0.5, 0.9])
+
+    # Exact Kalman filter log-likelihood
+    m, P = 0.0, 1.0
+    exact_ll = 0.0
+    for y in obs:
+        m_p = phi * m
+        P_p = phi * phi * P + q_sd * q_sd
+        S = P_p + r_sd * r_sd
+        exact_ll += -0.5 * (math.log(2.0 * math.pi * S) + ((y - m_p) ** 2) / S)
+        K = P_p / S
+        m, P = m_p + K * (y - m_p), (1.0 - K) * P_p
+
+    def init_fn(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.normal(0.0, 1.0, size=(n, 1))
+
+    def trans_fn(p: np.ndarray, t: int, rng: np.random.Generator) -> np.ndarray:
+        return phi * p + rng.normal(0.0, q_sd, size=p.shape)
+
+    def obs_ll_fn(p: np.ndarray, y: float, t: int) -> np.ndarray:
+        return -0.5 * (math.log(2.0 * math.pi * r_sd * r_sd) + ((y - p[:, 0]) / r_sd) ** 2)
+
+    # Optimal locally-guided Gaussian proposal q(x_t | x_{t-1}, y_t)
+    post_var = 1.0 / (1.0 / (q_sd * q_sd) + 1.0 / (r_sd * r_sd))
+    post_sd = math.sqrt(post_var)
+
+    def guided_prop(p: np.ndarray, y: float, t: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+        mu_prior = phi * p[:, 0]
+        mu_q = post_var * (mu_prior / (q_sd * q_sd) + y / (r_sd * r_sd))
+        x_new = mu_q + rng.normal(0.0, post_sd, size=p.shape[0])
+        log_p = -0.5 * (math.log(2.0 * math.pi * q_sd * q_sd) + ((x_new - mu_prior) / q_sd) ** 2)
+        log_q = -0.5 * (math.log(2.0 * math.pi * post_var) + ((x_new - mu_q) / post_sd) ** 2)
+        return x_new[:, None], log_p - log_q
+
+    res_boot = calib.run_smc_likelihood(init_fn, trans_fn, obs_ll_fn, obs, n_particles=512, seed=11)
+    res_guided = calib.run_smc_likelihood(
+        init_fn, trans_fn, obs_ll_fn, obs, n_particles=512, seed=11,
+        proposal_fn=guided_prop, return_final_particles=True,
+    )
+    assert abs(res_guided["loglik"] - exact_ll) < 0.15, (res_guided["loglik"], exact_ll)
+    assert res_guided["min_ess"] > res_boot["min_ess"], (res_guided["min_ess"], res_boot["min_ess"])
+    assert res_guided["final_particles"].shape == (512, 1)
+    assert abs(float(np.sum(res_guided["final_weights"])) - 1.0) < 1e-9
+    w_mean = float(np.sum(res_guided["final_weights"] * res_guided["final_particles"][:, 0]))
+    assert abs(w_mean - m) < 0.25, (w_mean, m)
+
+    # 2. Adaptive crash-step bridge tempering prevents collapse on an abrupt shock observation
+    obs_crash = np.array([0.2, 0.3, 6.5, 6.2])
+
+    def rejuv_fn(p: np.ndarray, y: float, t: int, gamma: float, rng: np.random.Generator) -> np.ndarray:
+        # Simple Metropolis-Hastings random-walk rejuvenation targeting exp(gamma * obs_ll)
+        prop = p + rng.normal(0.0, 0.35, size=p.shape)
+        acc_log = gamma * (obs_ll_fn(prop, y, t) - obs_ll_fn(p, y, t))
+        keep = np.log(rng.random(p.shape[0])) < acc_log
+        out = p.copy()
+        out[keep] = prop[keep]
+        return out
+
+    res_temp = calib.run_smc_likelihood(
+        init_fn, trans_fn, obs_ll_fn, obs_crash, n_particles=128, seed=19,
+        rejuvenate_fn=rejuv_fn, adaptive_temper_ess_frac=0.25,
+    )
+    assert not res_temp["collapsed"] and res_temp["temper_substeps"] >= 1, res_temp
+    assert math.isfinite(res_temp["loglik"]) and res_temp["min_ess"] >= 15.0, res_temp
+
+
 def test_zero_domain_literals_in_v4_clean_owned_modules() -> None:
     """Guardrail: zero disease, pathogen, country, or task-specific literals in Worker 5 v3 modules."""
     forbidden = re.compile(
@@ -537,5 +694,7 @@ if __name__ == "__main__":
     test_tempered_smc_amis_sharp_correlated_banana_and_edges()
     test_parallel_pool_reuse_and_lifecycle()
     test_run_parallel_spawn_env_override_and_cleanroom_env()
+    test_scoring_rule_loglik_and_stochastic_outbreak_recovery()
+    test_run_smc_likelihood_guided_crash_tempering_and_origin_particles()
     test_zero_domain_literals_in_v4_clean_owned_modules()
-    print("test_v4_clean_calib: 8/8 PASS")
+    print("test_v4_clean_calib: 10/10 PASS")
