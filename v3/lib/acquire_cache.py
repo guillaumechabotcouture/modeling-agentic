@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -42,6 +43,33 @@ _SENSITIVE_QUERY_PARAMS = frozenset({
     "password",
     "secret",
 })
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+    "fd00:ec2::254",
+})
+
+
+def _assert_safe_fetch_url(url: str) -> None:
+    """Block non-HTTP(S) schemes and cloud instance-metadata / link-local endpoints (defense-in-depth SSRF guard)."""
+    parts = urlsplit(str(url or "").strip())
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Blocked non-HTTP(S) URL scheme in acquire: {scheme!r}")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Blocked URL with empty hostname in acquire")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked cloud metadata host in acquire: {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f"Blocked link-local/non-routable IP in acquire: {host!r}")
 _DEFAULT_CACHE_LOCK = threading.Lock()
 _DEFAULT_CACHES: dict[tuple[str, str, str, str], AcquireCache] = {}
 
