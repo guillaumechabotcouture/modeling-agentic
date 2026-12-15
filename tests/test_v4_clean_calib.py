@@ -456,6 +456,65 @@ def test_parallel_pool_reuse_and_lifecycle() -> None:
     assert out_local == [4, 5, 6, 7]
 
 
+_SPAWN_GLOBAL_STATE: dict[str, int] = {}
+
+
+def _worker_reads_fork_only_global(x: int) -> int:
+    return x + _SPAWN_GLOBAL_STATE["parent_only"]
+
+
+def _worker_stateless_item(item: tuple[int, int]) -> int:
+    return item[0] + item[1]
+
+
+def test_run_parallel_spawn_env_override_and_cleanroom_env() -> None:
+    """Verify V3_PARALLEL_START_METHOD=spawn enforces spawn on Linux and repro cleanroom sets it."""
+    import os
+    import tempfile
+    from unittest import mock
+    from v3._verifier import repro as _repro
+
+    # 1. Cleanroom repro env always forces V3_PARALLEL_START_METHOD=spawn so Linux catches fork-only globals
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        env = _repro._build_cleanroom_env(root / "app", root / "tmp", root / "tmp" / "model", root / "tmp" / "data", root / "tmp" / "out")
+        assert env.get("V3_PARALLEL_START_METHOD") == "spawn", env
+
+    # 2. V3_PARALLEL_START_METHOD=spawn overrides Linux fork default in run_parallel()
+    seen_methods: list[str] = []
+    real_get_context = calib.multiprocessing.get_context
+
+    def _spy_get_context(method: str | None = None):
+        if method is not None:
+            seen_methods.append(method)
+        return real_get_context(method)
+
+    prev = os.environ.get("V3_PARALLEL_START_METHOD")
+    try:
+        os.environ["V3_PARALLEL_START_METHOD"] = "spawn"
+        with mock.patch.object(calib.sys, "platform", "linux"), mock.patch.object(calib.multiprocessing, "get_context", side_effect=_spy_get_context):
+            res = calib.run_parallel(_worker_stateless_item, [(i, 10) for i in range(6)], max_workers=2)
+        assert res == [10, 11, 12, 13, 14, 15], res
+        if __name__ != "__main__":
+            assert seen_methods and all(m == "spawn" for m in seen_methods), seen_methods
+            # Parent-mutated module global is NOT inherited by spawned workers -> raises KeyError!
+            _SPAWN_GLOBAL_STATE["parent_only"] = 42
+            try:
+                raised_key_err = False
+                try:
+                    calib.run_parallel(_worker_reads_fork_only_global, [1, 2, 3, 4], max_workers=2)
+                except KeyError:
+                    raised_key_err = True
+                assert raised_key_err, "Expected KeyError from fork-only module global under V3_PARALLEL_START_METHOD=spawn"
+            finally:
+                _SPAWN_GLOBAL_STATE.clear()
+    finally:
+        if prev is None:
+            os.environ.pop("V3_PARALLEL_START_METHOD", None)
+        else:
+            os.environ["V3_PARALLEL_START_METHOD"] = prev
+
+
 def test_zero_domain_literals_in_v4_clean_owned_modules() -> None:
     """Guardrail: zero disease, pathogen, country, or task-specific literals in Worker 5 v3 modules."""
     forbidden = re.compile(
@@ -477,5 +536,6 @@ if __name__ == "__main__":
     test_probit_prior_transform_exact_jacobian_all_five_dists()
     test_tempered_smc_amis_sharp_correlated_banana_and_edges()
     test_parallel_pool_reuse_and_lifecycle()
+    test_run_parallel_spawn_env_override_and_cleanroom_env()
     test_zero_domain_literals_in_v4_clean_owned_modules()
-    print("test_v4_clean_calib: 7/7 PASS")
+    print("test_v4_clean_calib: 8/8 PASS")

@@ -338,6 +338,7 @@ def _run_bare_linux_repro_check(app_dir: Path, *, timeout_s: int = 180) -> dict[
                 "PYTHONUNBUFFERED": "1",
                 "DMB_DATA_DIR": str(tmp_data),
                 "DMB_OUT_DIR": str(tmp_out),
+                "V3_PARALLEL_START_METHOD": "spawn",
                 "OMP_NUM_THREADS": "2",
                 "OPENBLAS_NUM_THREADS": "2",
                 "HTTP_PROXY": "http://127.0.0.1:9",

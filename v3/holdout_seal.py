@@ -31,7 +31,7 @@ _CAL_PROTECTED_PHRASE_RE = re.compile(r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|
 _CAL_TOP_EPHEMERAL = frozenset(("stage", "phase"))
 _CAL_TOP_META = frozenset(("status", "notes", "caveats", "warnings"))
 _CAL_TEXT_META = frozenset("notes caveats warnings reason reasons blocking_reasons message".split())
-_CAL_EPHEMERAL_KEYS = frozenset("timestamp generated_at generated_utc updated_at updated_utc created_at created_utc wall_seconds runtime_seconds elapsed_seconds timing_seconds evaluation_timestamp".split())
+_CAL_EPHEMERAL_KEYS = frozenset("timestamp generated_at generated_utc generated_unix updated_at updated_utc created_at created_utc wall_seconds runtime_seconds elapsed_seconds timing_seconds evaluation_timestamp".split())
 _CAL_POST_META_KEYS = frozenset(
     "ready_for_policy_runs acceptance_gates_cleared gates_cleared policy_admitted admitted_for_policy policy_gate "
     "policy_gate_reason policy_ready policy_status stage2b_status stage2b_summary stage2b_metrics stage2b_exit stage2a_exit "
@@ -48,11 +48,16 @@ _STATE_BIN_SUFS = (".npz", ".npy", ".pkl", ".pickle", ".joblib", ".pt", ".pth", 
 _STATE_TOKENS = frozenset("posterior posteriors param params parameter parameters draws trace traces samples fit_state frozen theta smc mcmc amis laplace mle chains loglik log_lik refit stacking".split())
 _STATE_SUBSTRS = ("posterior", "mcmc", "draws", "chains", "trace", "stacking")
 _STATE_COMPOUND = ("fit_state", "calibration_state", "cal_state", "model_state", "frozen_")
-_BENIGN_HOLDOUT_COUNT_RE = re.compile(r"^(?:n|num)_(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draws|samples|sample_points)$|^(?:draw|sample)_count$|^sample_size$")
+_BENIGN_HOLDOUT_COUNT_RE = re.compile(
+    r"^(?:n|num)_[a-z0-9_]*?(?:draws|samples|sample_points)(?:_per_[a-z0-9_]+|_used|_evaluated)?$"
+    r"|^(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draw|draws|sample|samples)_(?:count|used|evaluated|per_[a-z0-9_]+)$"
+    r"|^sample_size$"
+)
 _BENIGN_HOLDOUT_PPC_RE = re.compile(
     r"^(?:posterior_predictive|ppc)(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes)(?:_\d+)?)?$"
 )
 _BENIGN_HOLDOUT_REF_RE = re.compile(r"^(?:frozen_posterior(?:_used|_unchanged|_verified)?|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label|frozen|unchanged))$")
+_BENIGN_HOLDOUT_NON_REFIT_RE = re.compile(r"^(?:was_|is_|parameters?_|posterior_|model_)?(?:refit|refitted|recalibrated|reestimated|retuned)$")
 _MUTATION_PAYLOAD_TOKENS = frozenset(
     "fitted param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo "
     "trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients "
@@ -128,6 +133,8 @@ def _is_mutation_payload_key(key: str, val: Any) -> bool:
     if _BENIGN_HOLDOUT_COUNT_RE.match(norm) and isinstance(val, (int, float)) and not isinstance(val, bool):
         return False
     if _BENIGN_HOLDOUT_PPC_RE.match(norm) or (_BENIGN_HOLDOUT_REF_RE.match(norm) and isinstance(val, (str, bool, type(None)))):
+        return False
+    if val is False and _BENIGN_HOLDOUT_NON_REFIT_RE.match(norm):
         return False
     if norm.startswith("map_") or bool(toks & _MUTATION_PAYLOAD_TOKENS) or bool(_MUTATION_PAYLOAD_PHRASE_RE.search(norm)):
         return True

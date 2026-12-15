@@ -471,7 +471,7 @@ def test_dmb_vm_entrypoint_skips_cache_env_for_bare_and_installs_pdf_deps(
     for k in ("MA_ACQUIRE_CACHE", "MA_ACQUIRE_CACHE_DIR", "MA_ACQUIRE_BLOB_ACCOUNT", "MA_ACQUIRE_BLOB_PREFIX"):
         assert k not in captured_bare_env
     path_parts = captured_bare_env.get("PATH", "").split(os.pathsep)
-    py_bin = str(Path(sys.executable).resolve().parent)
+    py_bin = os.path.dirname(os.path.abspath(sys.executable))
     assert py_bin in path_parts and path_parts.index(py_bin) < path_parts.index("/usr/local/bin")
 
     # 3. ensure_python_deps installs pdfplumber, pypdf & optional numba when missing (and degrades cleanly if numba fails)

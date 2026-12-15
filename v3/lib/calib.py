@@ -1258,7 +1258,11 @@ def run_parallel(
     active_scope = stack[-1] if (stack and stack[-1]["pid"] == os.getpid()) else None
     eff_max = max_workers if max_workers is not None else (active_scope["default_max_workers"] if active_scope else None)
     workers = min(len(seq), _available_cpus() if eff_max is None else max(1, int(eff_max)))
-    sm = multiprocessing.get_start_method(allow_none=True) or ("fork" if sys.platform.startswith("linux") else "spawn")
+    env_sm = os.environ.get("V3_PARALLEL_START_METHOD", "").strip().lower()
+    if env_sm in ("spawn", "fork", "forkserver"):
+        sm = env_sm
+    else:
+        sm = multiprocessing.get_start_method(allow_none=True) or ("fork" if sys.platform.startswith("linux") else "spawn")
     if len(seq) <= 1 or workers <= 1 or (sm != "fork" and not _is_spawn_importable(fn)):
         return [fn(x) for x in seq]
     try:

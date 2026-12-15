@@ -76,7 +76,7 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("INVALID_STACKING_METADATA", ("invalid ensemble_stacking count", "malformed ensemble_stacking")),
     ("STACKING_COLLAPSE", ("degenerate rolling-origin stacking", "no usable rolling-origin folds")),
     ("CONV_ESS", ("posterior ess", "low posterior ess", "fold ess", "low deep-mode posterior ess", "synthetic-recovery ess", "synthetic-recovery posterior")),
-    ("STAGE2A_STATUS_NOT_READY", ("stage2a_status explicitly reports",)),
+    ("STAGE2A_STATUS_NOT_READY", ("stage2a_status explicitly reports", "stage2a_verdict explicitly reports", "calibration_verdict explicitly reports")),
     ("CALIBRATION_STATUS_FAILED", ("calibration_status explicitly reports", "reports degenerate=true")),
     ("CONV_PARETO_K", ("pareto_k",)),
     ("NUM_STEP_HALVING", ("step-halving", "numerical_integrity", "discretization")),

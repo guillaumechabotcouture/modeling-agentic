@@ -546,13 +546,31 @@ def _audit_convergence_and_prelock(
     if stage == "cal":
         if (cst := str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower()) in ("failed", "invalid", "blocked", "unconverged", "degenerate"):
             hard.append(f"calibration.json calibration_status explicitly reports '{cst}'")
-        s2a = cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}
-        rv, rb = _parse_strict_bool(s2a.get("ready_for_policy_runs"))
-        av, ab = _parse_strict_bool(s2a.get("acceptance_gates_cleared"))
-        if rb or ab:
-            hard.append("calibration.json stage2a_status has malformed non-boolean ready_for_policy_runs/acceptance_gates_cleared")
-        elif rv is False or av is False:
-            hard.append("calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False")
+        for sk in ("stage2a_status", "stage2a_verdict", "calibration_verdict"):
+            s2a = cal_doc.get(sk) if isinstance(cal_doc.get(sk), dict) else {}
+            if not s2a:
+                continue
+            rv, rb = _parse_strict_bool(s2a.get("ready_for_policy_runs"))
+            av, ab = _parse_strict_bool(s2a.get("acceptance_gates_cleared"))
+            uv, ub = _parse_strict_bool(s2a.get("ready_for_holdout_unlock"))
+            hv, hb = _parse_strict_bool(s2a.get("holdout_unlock_ready"))
+            st_norm = str(s2a.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            st_bad = st_norm in ("not_ready", "failed", "invalid", "blocked", "unconverged", "degenerate", "incomplete", "not_admitted")
+            if rb or ab or ub or hb:
+                hard.append(f"calibration.json {sk} has malformed non-boolean ready_for_policy_runs/acceptance_gates_cleared")
+            elif sk == "stage2a_status" and (rv is False or av is False):
+                hard.append("calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False")
+            elif rv is False or av is False or uv is False or hv is False or st_bad:
+                reasons = [
+                    lbl for flag, lbl in (
+                        (rv is False, "ready_for_policy_runs=False"),
+                        (av is False, "acceptance_gates_cleared=False"),
+                        (uv is False, "ready_for_holdout_unlock=False"),
+                        (hv is False, "holdout_unlock_ready=False"),
+                        (st_bad, f"status='{st_norm}'"),
+                    ) if flag
+                ]
+                hard.append(f"calibration.json {sk} explicitly reports {', '.join(reasons)}")
 
     def _eval_rhat(items: list[tuple[str, float | None]], lbl: str, record_prod: bool) -> None:
         if (bad := [p for p, v in items if v is None or not math.isfinite(v)]):

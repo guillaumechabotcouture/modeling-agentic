@@ -842,6 +842,156 @@ def test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards() -> None:
         assert h_none == [] and "evidence_cutoff_year" not in m_none
 
 
+def test_v43_polish_holdout_benign_keys_stage2a_verdict_and_blocked_repro() -> None:
+    """v4.3 polish regressions:
+    1) Benign post-unlock holdout metadata (refit=False, n_draws_per_hypothesis, generated_unix) preserves holdout_looks=1,
+       while adversarial refit=True / posterior_draws still bumps holdout_looks=2.
+    2) calibration.json::stage2a_verdict (ready_for_holdout_unlock=False / status='NOT_READY') triggers STAGE2A_STATUS_NOT_READY
+       and blocks holdout unlock when rolling_origin_wape > 0.50, while admitting cleanly when WAPE <= 0.50.
+    3) Blocked calibration exits preserve Stage-2a model/reproduce.py untouched and keep holdout_looks=0.
+    """
+    from v3 import holdout_seal, verifier
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Holdout seal benign keys vs adversarial refit=True
+        app_h, state_h = root / "app_h", root / "state_h"
+        (app_h / "data_collected").mkdir(parents=True)
+        (app_h / "model").mkdir(parents=True)
+        (app_h / "output").mkdir(parents=True)
+        (app_h / "data_collected" / "series.csv").write_text("year,value\n2018,10\n2019,12\n2021,20\n", encoding="utf-8")
+        (app_h / "decision_contract.yaml").write_text(
+            "holdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: '*.csv'\n      column: year\n      op: '>='\n      value: 2021\n",
+            encoding="utf-8",
+        )
+        (app_h / "model" / "engine.py").write_text("def simulate(x): return x\n", encoding="utf-8")
+        base_cal = {
+            "stage": "2a",
+            "generated_unix": 1797313591.0,
+            "sampler": {"method": "tempered_smc_amis", "ess": 900.0, "rhat_max": 1.01},
+            "fitted_parameters": {"beta": 1.25},
+        }
+        (app_h / "output" / "calibration.json").write_text(json.dumps(base_cal), encoding="utf-8")
+        (app_h / "output" / "calibration_fit.csv").write_text(
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2018,all,cases,train,10,10.2,8,12\n",
+            encoding="utf-8",
+        )
+        mgr = holdout_seal.HoldoutSealManager(app_h, state_h)
+        assert mgr.seal_from_contract()["seal_status"] == "sealed"
+        assert mgr.unlock_for_holdout()["holdout_looks"] == 1
+
+        # Benign post-unlock holdout evaluation payload -> must stay holdout_looks == 1
+        benign_cal = dict(base_cal)
+        benign_cal["generated_unix"] = 1797319999.5
+        benign_cal["holdout"] = {
+            "wape": 0.14,
+            "refit": False,
+            "recalibrated": False,
+            "parameters_refitted": False,
+            "n_draws_per_hypothesis": 400,
+            "n_mw_draws": 1000,
+            "posterior_draws_used": 200,
+        }
+        (app_h / "output" / "calibration.json").write_text(json.dumps(benign_cal), encoding="utf-8")
+        led_ok = mgr.record_post_unlock_evaluation(label="verify_full")
+        assert led_ok["holdout_looks"] == 1, led_ok
+
+        # Adversarial refit=True inside holdout block -> MUST bump holdout_looks == 2
+        adv_cal = json.loads(json.dumps(benign_cal))
+        adv_cal["holdout"]["refit"] = True
+        (app_h / "output" / "calibration.json").write_text(json.dumps(adv_cal), encoding="utf-8")
+        led_adv = mgr.record_post_unlock_evaluation(label="verify_full")
+        assert led_adv["holdout_looks"] == 2, led_adv
+
+        # 2. stage2a_verdict NOT_READY detection + Guard #1 blocking when rolling_origin_wape > 0.50
+        app_v = root / "app_v"
+        (app_v / "output").mkdir(parents=True)
+        (app_v / "output" / "calibration_fit.csv").write_text(
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n"
+            "2018,all,cases,train,100,102,85,120\n2019,all,cases,train,110,108,90,130\n2020,all,cases,train,120,119,100,140\n",
+            encoding="utf-8",
+        )
+        verdict_cal = {
+            "stage2a_verdict": {
+                "ready_for_holdout_unlock": False,
+                "status": "NOT_READY",
+                "n_failed_checks": 25,
+            },
+            "sampler": {"method": "amis_imis", "ess": 662.0, "rhat_max": 1.01},
+            "identifiability": {"n_free_params": 2, "n_train_obs": 10},
+            "external_benchmarks": [{"name": "b1", "passed": True}],
+        }
+        (app_v / "output" / "calibration.json").write_text(json.dumps(verdict_cal), encoding="utf-8")
+        hv, wv, mv = [], [], {}
+        verifier.check_calibration_and_holdout(app_v, hv, wv, mv, sealed_preholdout=True, stage="cal")
+        assert len(hv) == 1 and verifier.classify_hard_failure_code(hv[0]) == "STAGE2A_STATUS_NOT_READY", hv
+
+        # Paired with rolling_origin_wape = 0.514 (> 0.50) -> BLOCKED before holdout unlock!
+        adm_hi, rsn_hi = V3Orchestrator._policy_gate_decision(
+            {"ok": False, "hard_failures": hv, "metrics": {"rolling_origin_wape": 0.514, "train_wape": 0.33}},
+            {"all_claims_pivotal_blocked": False, "all_policy_claims_pivotal_blocked": False},
+            {"c1": "Claim 1"},
+        )
+        assert adm_hi is False and rsn_hi == "generic_calibration_failed", (adm_hi, rsn_hi)
+
+        # Paired with clean WAPE = 0.15 (<= 0.50) -> still admits cleanly with caveat!
+        adm_lo, rsn_lo = V3Orchestrator._policy_gate_decision(
+            {"ok": False, "hard_failures": hv, "metrics": {"rolling_origin_wape": 0.15, "train_wape": 0.12}},
+            {"all_claims_pivotal_blocked": False, "all_policy_claims_pivotal_blocked": False},
+            {"c1": "Claim 1"},
+        )
+        assert adm_lo is True and rsn_lo == "admitted_stage2a_caveat", (adm_lo, rsn_lo)
+
+        # 3. Blocked calibration preserves Stage-2a model/reproduce.py untouched & keeps holdout_looks == 0
+        app_b = root / "app_b"
+        repro_src = "# Pre-holdout offline calibration reproduction script\n" + ("x = 1\n" * 260)
+
+        def b_blk(*, tag: str, **_: Any) -> dict[str, Any]:
+            (app_b / "data_collected").mkdir(parents=True, exist_ok=True)
+            (app_b / "model").mkdir(parents=True, exist_ok=True)
+            (app_b / "output").mkdir(parents=True, exist_ok=True)
+            if tag == "stage1_acquire_eda":
+                (app_b / "data_collected" / "series.csv").write_text("year,value\n2018,10\n2019,12\n2021,20\n", encoding="utf-8")
+                (app_b / "decision_contract.yaml").write_text(
+                    "primary_claims:\n  c1: Policy claim\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: '*.csv'\n      column: year\n      op: '>='\n      value: 2021\n",
+                    encoding="utf-8",
+                )
+            elif tag == "stage2a_model_calibrate":
+                (app_b / "model" / "engine.py").write_text("def simulate(x): return x\n", encoding="utf-8")
+                (app_b / "model" / "reproduce.py").write_text(repro_src, encoding="utf-8")
+                (app_b / "output" / "calibration.json").write_text(json.dumps({"stage": "2a"}), encoding="utf-8")
+            elif tag == "stage5_blocked_diagnostic_report":
+                (app_b / "output" / "report.md").write_text("# STATUS: BLOCKED\n\n" + ("Diagnostic details.\n" * 40), encoding="utf-8")
+                (app_b / "output" / "publication_brief.md").write_text("# BLOCKED — DO NOT USE FOR POLICY DECISION\n\n" + ("Summary.\n" * 40), encoding="utf-8")
+                (app_b / "output" / "answer.json").write_text(json.dumps({"decision_readiness": "blocked_calibration"}), encoding="utf-8")
+                (app_b / "output" / "bibliography.json").write_text(json.dumps({"papers": [], "parameters": []}), encoding="utf-8")
+                (app_b / "output" / "model_spec.yaml").write_text("model_type: mechanistic\npopulation: synthetic\n", encoding="utf-8")
+            return {"rc": 0, "cost_usd": 0.1, "final_text": "ok"}
+
+        meta_b = V3Orchestrator(
+            V3Config(
+                app_dir=app_b, log_dir=root / "logs_b", state_dir=root / "state_b", mode="standard",
+                consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False,
+                enable_holdout_seal=True, enable_stage125_gate=False,
+            ),
+            builder_runner=b_blk,
+            critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.05, "final_text": '{"verdict":"PASS","critical_issues":[]}'},
+            verify_runner=lambda *, stage, **_: {
+                "ok": False, "hard_failures": ["poor rolling-origin out-of-sample calibration: WAPE=0.88"],
+                "hard_codes": ["FIT_ROLLING_WAPE"], "metrics": {"rolling_origin_wape": 0.88},
+            },
+        ).run("Blocked exit reproduce.py preservation test")
+        assert meta_b["status"] == "blocked_calibration", meta_b
+        assert meta_b["stage5_blocked_diagnostic_ok"] is True, meta_b
+        assert meta_b["stage5_blocked_diagnostic_mutated_files"] == [], meta_b
+        audit_b = meta_b["blocked_diagnostic_audit"]
+        assert audit_b["reproduce_py_bytes"] == len(repro_src.encode("utf-8")) and audit_b["reproduce_py_thin_wrapper"] is False, audit_b
+        seal_b = json.loads((app_b / "output" / "holdout_seal_audit.json").read_text(encoding="utf-8"))
+        assert seal_b["seal_status"] == "sealed" and seal_b["holdout_looks"] == 0, seal_b
+        assert (app_b / "model" / "reproduce.py").read_text(encoding="utf-8") == repro_src
+
+
 if __name__ == "__main__":
     test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck_ids()
     test_bug2_conv_ess_soft_downgrade_and_three_tier_claim_promotion()
@@ -850,4 +1000,5 @@ if __name__ == "__main__":
     test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock()
     test_claim_review_reopen_bug_notice_ordering_and_fork_invariance_wiring()
     test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards()
+    test_v43_polish_holdout_benign_keys_stage2a_verdict_and_blocked_repro()
     print("ALL v4-clean gate tests passed.")
