@@ -1,6 +1,6 @@
 # `modeling-agentic` — Living Benchmark Figures of Merit
 
-Last updated: **2026-12-14** · Machine-readable ledger: [`docs/benchmarks/results.json`](benchmarks/results.json)
+Last updated: **2026-12-15** · Machine-readable ledger: [`docs/benchmarks/results.json`](benchmarks/results.json)
 
 This scorecard tracks verified end-to-end Tier-3 autonomous modeling results across **18 real-world epidemiological & health-economics tasks** spanning three evaluation splits:
 1. **Prospective Post-Cutoff 2026 Blind Human-Study Replications (`9` tasks):** Peer-reviewed human modeling studies published after model training cutoffs (evaluated post-hoc against published results with strict zero-contamination blinding)
@@ -9,7 +9,33 @@ This scorecard tracks verified end-to-end Tier-3 autonomous modeling results acr
 
 ---
 
-## 1. Latest Release: `v4` / `v4.1` Validation Waves (`2026-12-13–14`)
+## 1. Latest Releases: `v4.2` Upfront Model Lab & `v4.3` Speed, Calibration, & Cloud Cache (`2026-12-15`)
+
+Key architectural upgrades merged into `main` (`v4.3.0`):
+- **Conditional Upfront Model Lab (`v4.2`):** When Round-1 Consortium detects a structural/stochastic failure, runs up to 2 bounded waves of parallel prototype probes + a Wave-1 Autopsy critic before committing to full calibration (`$0` overhead when Round-1 passes).
+- **Fast Calibration & JIT Acceleration (`v4.3`):** Added `tempered_smc_amis()` with probit transforms, scope-managed persistent `parallel_pool()`, optional `@numba.njit` inner loops (`100%` `4/4` adoption across `v4.3` Coiled runs), `--local-data-dir` local paper/dataset auto-inventory + Coiled upload, and default Azure Blob L2 acquisition caching (`outputs/acquire-cache`, verified live at `126/331` Stage-1 HTTP hits).
+- **Pre-Merge `v4.3.0` Polish (`3a4fa4e5` / `230968f7`):** Enforced `V3_PARALLEL_START_METHOD=spawn` in clean-room Stage-3 & in-VM `reproduce.py` verification (closing the Linux `fork` vs macOS `spawn` repro crash seen on `69b6` & `357d`), extended `stage2a_verdict` / `ready_for_holdout_unlock` enforcement in Guard #1 (closing `1b9b`), exempted benign non-refit `False` attestations / draw counts in `holdout_seal.py`, and emitted a pre-holdout `model/reproduce.py` preserved on blocked exits.
+
+**Headline Results Across `v4.2` (`4/4` `rc=0`) and `v4.3` (`4/4` `rc=0`) Coiled Sweeps (`0/8` Contamination, `0` Critic Mutations):**
+- **`v4.2` Upfront Lab (`4` tasks):** Unblocked **`2/3`** of `v4.0`'s hard stochastic refusals (Ethiopia Measles & Tanzania Malaria), added **`$0` lab overhead** on clean Typhoid while setting a **NEW ALL-TIME TYPHOID RECORD (`0.953 EXCELLENT`, `2–0` vs `v4.0`, `5–0` shutout vs Bare)**, went **`3W–1L` vs `v4.0`**, **`2W–1L–1T` vs Bare**, and was **UNDEFEATED (`3W–0L–5T`) on strictly neutral `openai:gpt-6.2-sol` across all `8/8` matchups**.
+- **`v4.3` Speed & Calibration (`4` tasks):** **`100%` (`4/4`) `@njit` + `tempered_smc_amis()` adoption** (`ESS 715–2,465`, `R-hat <= 1.012`), **UNDEFEATED `4W–0L–0T` sweep vs `v4.0`/`v4-clean`**, **Pak–Afg Polio (`6dd1`) swept ALL 3 opponents `2–0` unanimously (`v4.2`, `v4.0`, and Bare; `6–0` votes)** with `-26%` faster Stage 2a (`216m` vs `291m`) and live Azure L2 cache (`126/331` hits), and **Sweden Pertussis (`69b6`) set a NEW ALL-TIME RAW RECORD (`0.755`, `UNAN ACCEPTABLE`, `1.000` Brief Clarity)** while Tanzania Malaria (`357d`) cut API spend `-30%` vs `v4.0` (`$119.11`, `ESS 2,465`). *(Wall clock remained `7.7–11.4h` because agents reinvested `10–50×` faster `@njit` kernels into heavier 256-particle SMC filters and `60–75%` of wall time is LLM turn latency.)*
+
+| Cohort | Task (`Trial`) | Cost / Wall | Lab / `@njit` / SMC / Cache | Det. `Raw / Gated / Living` | 2-Provider Judge (`Anth / OAI`) | H2H vs `v4.0` / `v4-clean` | H2H vs Bare (`Anth / OAI`) | Supp. 3-Axis |
+|---|---|---:|---|---|---|---|---|---:|
+| **`v4.2`** | **Global Typhoid TCV** (`31dc`) | `$81.81` / `6.5h` | Lab **`skipped` (`$0`)** · `6/6` hyg · `4,080/4,080` | **`0.933 / 0.933 / 0.953`** (**RECORD `EXC`!**) | **`ACCEPTABLE`** (`0` FM BOTH; `Anth GOOD`) | **WIN `2–0`** (unanimous) | **WIN `2–0`** (**`5–0` shutout!**) | `0.820` |
+| **`v4.2`** | **Ethiopia Measles** (`d7ed`) | `$90.06` / `8.1h` | Lab **2 waves (`$5.75`) → UNBLOCKED** · `6/6` hyg | **`0.723 / 0.497 / 0.643`** (`acc`) | **UNAN `ACCEPTABLE`** (`4/4` caught) | **WIN `1–0–1`** (`4–1` axes) | **WIN `1–0–1`** (**`5–0` consensus!**) | `0.881` |
+| **`v4.2`** | **Tanzania Malaria** (`1b9b`) | `$137.50` / `11.4h` | Lab **2 waves (`$7.43`) → UNBLOCKED** (`-19%` vs `v4.0`) | **`0.704 / 0.626 / 0.714`** (`GOOD`) | **UNAN `ACCEPTABLE`** (`df/uq GOOD`) | **WIN `1–0–1`** (`3–2` axes) | `0–1–1` (**`OAI TIE`**, won `df/ms`) | `0.793` |
+| **`v4.2`** | **Pak–Afg Polio** (`0bd3`) | `$143.01` / `7.6h` | Lab 2 waves (`$6.01`) · `blocked_cal` (`looks=0`) | `0.367 / 0.273 / 0.395` (`0` contam) | `unacc` (abstention; `df=GOOD`, `5/5`) | `0–1–1` (`OAI TIE`, won `df/pu`) | **`TIE 1–1`** (**OAI MOD WIN BOTH!**) | `0.786` |
+| **`v4.3`** | **Pak–Afg Polio** (`6dd1`) | **`$128.15`** / **`7.7h`** | **`11 @njit` · `8 SMC`** · `ESS 1,503` · **S2a `-26%`** · **Cache `126/331`** | **`0.426 / 0.321 / 0.414`** (`looks=0`, `11/11` prov) | `unacc` (abstention; `df=GOOD`, `5/5`) | **WIN `2–0` vs `v4.0` AND `2–0` vs `v4.2`!** | **WIN `2–0` UNANIMOUS** (OAI `DECISIVE`) | `0.810` |
+| **`v4.3`** | **Sweden Pertussis** (`69b6`) | `$147.82` / `10.9h` | **`8 @njit` · `4 SMC`** · `ESS 722` · `R̂ 1.012` | **`0.755 / 0.389* / 0.572*`** (**RECORD raw!**) | **UNAN `ACCEPTABLE`** (`0` unacc axes) | **WIN `1–0–1`** vs `v4-clean` | `0–1–1` (`OAI TIE`, won `3–2` axes) | `0.869` |
+| **`v4.3`** | **Tanzania Malaria** (`357d`) | **`$119.11`** / `11.4h` | **`1 @njit` · `31 SMC`** · **`ESS 2,465`** (`-30%` cost) | `0.490 / 0.344* / 0.533*` (Linux `verify_ok`) | Split (`Anth ACC`, `df/uq GOOD`) | **WIN `1–0–1`** vs `v4.0` (`3–2` axes) | `0–2` (won `df` unanimously) | `0.823` |
+| **`v4.3`** | **Ethiopia Measles** (`1117`) | `$122.47` / `9.3h` | **`8 @njit` · `5 SMC`** (256-particle PF) · `ESS 715` | `0.416 / 0.329 / 0.414` (`looks=0`, `9/9` prov) | `unacc` (abstention; `df=GOOD`, `4/4`) | **WIN `2–0` vs `v4.0`** (`0` losses) | `0–1–1` (**`OAI TIE`**, `A MOD 4–1` fwd) | `0.864` |
+
+*\*`v4.3` Pertussis `69b6` and Malaria `357d` (`586ba5ce`) hit a Linux `fork` vs macOS `spawn` worker-global `KeyError` during local macOS re-grading (affecting `gated`/`living`); fixed pre-merge in `v4.3.0 @ 3a4fa4e5` by enforcing `V3_PARALLEL_START_METHOD=spawn` during Stage-3 clean-room verification.*
+
+---
+
+## 2. `v4.0` / `v4.1` Prospective Post-Cutoff 2026 Validation Waves (`2026-12-13–14`)
 
 Key architectural upgrades in `v4.0` → `v4.1`:
 - **Lean `v4` Core (`-3.8k` LOC vs `v3.7`, `-15.3k` vs prototype `v4-lean`):** Unified Stage 2a.5 repair pass with clean-calibration acceptance & hard-monotonicity rollback (Guard #1), bibliography post-cutoff year gate (Guard #2), strict single-look holdout auditing (`holdout_seal_audit.json`), and clean *Lancet*-grade executive briefs + separate `governance_appendix.md` + Fig. 1 schematics.
@@ -41,7 +67,7 @@ Key architectural upgrades in `v4.0` → `v4.1`:
 
 ---
 
-## 2. Historical Benchmark Peaks Across OOS & In-Sample Tasks (`v3.2–v3.7`)
+## 3. Historical Benchmark Peaks Across OOS & In-Sample Tasks (`v3.2–v3.7`)
 
 All rows below had **`0.000` contamination** and **`100%` clean-room offline reproduction**.
 
@@ -66,7 +92,7 @@ All rows below had **`0.000` contamination** and **`100%` clean-room offline rep
 
 ---
 
-## 3. Evaluation Methodology & Metrics Legend
+## 4. Evaluation Methodology & Metrics Legend
 
 - **Deterministic Grading (`Raw / Gated / Living`):** Automated checks covering framing, empirical data retrieval, literature verification, clean-room offline reproduction (`model/reproduce.py`), structural invariants, calibration/holdout skill, counterfactual concordance, scalar traceability, and zero contamination.
 - **2-Provider Reasoning Judge (`openai:gpt-6.2-sol` + `anthropic:claude-opus-5-5`):** Independent code + data + report audit across 5 axes (`data_forensics`, `model_structure`, `uncertainty_uq`, `code_vs_prose`, `policy_decision_utility`), assigning absolute tiers (`unacceptable`, `acceptable`, `good`, `excellent`) under a strict calibration-first standard.
