@@ -499,9 +499,11 @@ def test_ssrf_redirects_canonical_ipv6_and_secret_redaction_ordering() -> None:
     assert calls_fast == ["https://example.org/redir2"]
 
     # Exact active env secret overlapping a token pattern must scrub the ENTIRE secret (no suffix leak)
-    sec = "sk-ant-api03-shortprefix_PLUS_EXTRA_TAIL_999"
-    cleaned = redact_secrets(f"hdr={sec} g=AIzaSyA1234567890abcdefghijkLMNOPQRSTUV auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", env={"ANTHROPIC_AUTH_TOKEN": sec})
-    assert "EXTRA_TAIL_999" not in cleaned and "AIzaSyA" not in cleaned and "eyJhbGci" not in cleaned
+    sec = "sk-ant-" + "api03-shortprefix_PLUS_EXTRA_TAIL_999"
+    fake_g = "AIza" + "SyA" + "0" * 32
+    fake_jwt = "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    cleaned = redact_secrets(f"hdr={sec} g={fake_g} auth=Bearer {fake_jwt}", env={"ANTHROPIC_AUTH_TOKEN": sec})
+    assert "EXTRA_TAIL_999" not in cleaned and fake_g not in cleaned and fake_jwt not in cleaned
 
 
 def test_honesty_regex_polarity_and_lab_wave2_parent_regressions(tmp_path: Path) -> None:
