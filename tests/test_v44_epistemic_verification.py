@@ -559,3 +559,70 @@ def test_honesty_regex_polarity_and_lab_wave2_parent_regressions(tmp_path: Path)
     imp_ok, rsn_ok = consortium._probe_improved_enough(base, w2_good, parent_entries=w1_good)
     assert imp_ok is True and "resolved_readiness_failures:1->0" in rsn_ok, (imp_ok, rsn_ok)
 
+
+def test_calibration_dashboard_generation_holdout_hiding_and_tensions(tmp_path: Path) -> None:
+    """Verify domain-agnostic calibration_dashboard.html respects holdout seal and surfaces cross-stream tensions."""
+    import re
+    from v3.calibration_dashboard import render_calibration_dashboard
+
+    app = tmp_path / "dash_app"
+    (app / "output").mkdir(parents=True)
+    (app / "data_collected").mkdir(parents=True)
+    (app / "data_collected" / "manifest.json").write_text(
+        json.dumps({"files": [
+            {"filename": "surveillance_subnational.csv", "source": "registry", "url": "https://data.example.org/surv.csv", "description": "province cases"},
+            {"filename": "bad_link.txt", "source": "test", "url": "javascript:alert(1)", "description": "unsafe scheme"},
+        ]}),
+        encoding="utf-8",
+    )
+    _write_csv(app / "data_collected" / "surveillance_subnational.csv", ["year", "region", "cases"], [[2020, "region_a", 100]])
+    _write_csv(
+        app / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high"],
+        [
+            [2020, "region_a", "cases", "train", 100, 95, 80, 115],
+            [2021, "region_a", "cases", "train", 120, 110, 95, 130],
+            [2023, "region_a", "cases", "holdout", 250, 210, 180, 240],
+        ],
+    )
+    (app / "output" / "calibration.json").write_text(
+        json.dumps({
+            "ess": 850.0,
+            "rhat_max": 1.01,
+            "holdout_sealed": True,
+            "holdout_looks": 0,
+            "convergence": {"H1": {"ess": 900.0, "rhat_max": 1.01, "ess_history": [100.0, 450.0, 900.0]}, "H2": {"ess": 850.0, "rhat_max": 1.01}},
+            "ensemble_stacking": {"weights": {"H1": 0.65, "H2": 0.35}, "member_lpd": {"H1": -40.2, "H2": -42.1}, "stacked_lpd": -39.8, "effective_n_models": 1.83},
+            "benchmark_replay": {"H1": [{"benchmark_id": "ext_serosurvey", "label": "External serosurvey", "role": "held_out", "observed": 0.40, "modeled": 0.72, "pass": False}]},
+        }),
+        encoding="utf-8",
+    )
+    (app / "output" / "holdout_seal_audit.json").write_text(
+        json.dumps({"currently_sealed": True, "seal_status": "sealed", "holdout_looks": 0}),
+        encoding="utf-8",
+    )
+
+    out_p = render_calibration_dashboard(app)
+    assert out_p == app / "output" / "calibration_dashboard.html" and out_p.is_file()
+    txt = out_p.read_text(encoding="utf-8")
+    m = re.search(r"const DATA = (\{.*?\});\n", txt, re.S)
+    assert m is not None
+    payload = json.loads(m.group(1).replace("<\\/", "</"))
+    run_data = payload["runs"][0]
+    assert not any("holdout" in r["split"] for r in run_data["fit_summary"]), "Holdout rows leaked while sealed!"
+    assert any(t["severity"] == "HIGH" and "External serosurvey" in t["item"] for t in run_data["tensions"])
+    inv_files = {f["filename"]: f for f in run_data["data_inventory"]["files"]}
+    assert inv_files["surveillance_subnational.csv"]["url"] == "https://data.example.org/surv.csv"
+    assert inv_files["surveillance_subnational.csv"]["n_rows"] == 1
+    assert inv_files["bad_link.txt"]["url"] == ""
+
+    # Once unlocked, holdout rows appear cleanly
+    (app / "output" / "holdout_seal_audit.json").write_text(
+        json.dumps({"currently_sealed": False, "seal_status": "unlocked", "holdout_looks": 1}),
+        encoding="utf-8",
+    )
+    render_calibration_dashboard(app)
+    txt2 = out_p.read_text(encoding="utf-8")
+    payload2 = json.loads(re.search(r"const DATA = (\{.*?\});\n", txt2, re.S).group(1).replace("<\\/", "</"))
+    assert any(r["split"] == "holdout" for r in payload2["runs"][0]["fit_summary"])
+

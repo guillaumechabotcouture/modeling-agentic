@@ -1196,5 +1196,113 @@ def test_acquire_sources_delegation_loc_ast310_and_zero_domain_literals(tmp_path
         assert m is None, f"Forbidden domain literal {m.group(0)!r} found in {rel}"
 
 
+def test_who_iris_search_and_discover_document_links_blinding_and_filters(tmp_path: Path) -> None:
+    """Verify who_iris_search (DSpace 7 metadata + PDF bitstreams + year/blinding filters) and discover_document_links."""
+    from v3.lib.acquire import EvidenceStore
+    from v3.lib.acquire_sources import discover_document_links, list_vetted_sources, who_iris_search
+
+    cat = list_vetted_sources()
+    assert "who_iris_search" in cat and "discover_document_links" in cat
+
+    store = EvidenceStore(tmp_path / "data", cache_mode="off", exclude_title_regex=r"SecretModel2025")
+
+    iris_search_payload = {
+        "_embedded": {
+            "searchResult": {
+                "_embedded": {
+                    "objects": [
+                        {
+                            "_embedded": {
+                                "indexableObject": {
+                                    "uuid": "uuid-good-2021",
+                                    "metadata": {
+                                        "dc.title": [{"value": "Regional Technical Advisory Group Surveillance Report 2021"}],
+                                        "dc.date.issued": [{"value": "2021-06-15"}],
+                                        "dc.identifier.uri": [{"value": "https://iris.who.int/handle/10665/111111"}],
+                                        "dc.description.abstract": [{"value": "Monthly subnational surveillance and serosurvey review."}],
+                                    },
+                                }
+                            }
+                        },
+                        {
+                            "_embedded": {
+                                "indexableObject": {
+                                    "uuid": "uuid-future-2025",
+                                    "metadata": {
+                                        "dc.title": [{"value": "Annual Bulletin 2025"}],
+                                        "dc.date.issued": [{"value": "2025-02-01"}],
+                                    },
+                                }
+                            }
+                        },
+                        {
+                            "_embedded": {
+                                "indexableObject": {
+                                    "uuid": "uuid-blinded",
+                                    "metadata": {
+                                        "dc.title": [{"value": "SecretModel2025 Projection Study"}],
+                                        "dc.date.issued": [{"value": "2022-03-01"}],
+                                    },
+                                }
+                            }
+                        },
+                    ]
+                }
+            }
+        }
+    }
+    bundles_payload = {
+        "_embedded": {
+            "bundles": [
+                {"name": "THUMBNAIL", "_links": {"bitstreams": {"href": "https://iris.who.int/server/api/core/bundles/b0/bitstreams"}}},
+                {"name": "ORIGINAL", "_links": {"bitstreams": {"href": "https://iris.who.int/server/api/core/bundles/b1/bitstreams"}}},
+            ]
+        }
+    }
+    bitstreams_payload = {
+        "_embedded": {
+            "bitstreams": [
+                {"name": "tag_report_2021.pdf", "sizeBytes": 123456, "_links": {"content": {"href": "https://iris.who.int/server/api/core/bitstreams/bs1/content"}}},
+                {"name": "SecretModel2025_annex.pdf", "sizeBytes": 999, "_links": {"content": {"href": "https://iris.who.int/server/api/core/bitstreams/bs2/content"}}},
+            ]
+        }
+    }
+
+    def _fake_iris(method, url, **kwargs):
+        if "discover/search/objects" in url:
+            return _MockHTTPResp(json.dumps(iris_search_payload), url=url)
+        if "/items/uuid-good-2021/bundles" in url:
+            return _MockHTTPResp(json.dumps(bundles_payload), url=url)
+        if "/bundles/b1/bitstreams" in url:
+            return _MockHTTPResp(json.dumps(bitstreams_payload), url=url)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with mock.patch("v3.lib.acquire.requests.request", side_effect=_fake_iris):
+        hits = who_iris_search(store, "Technical Advisory Group", before_year=2022)
+    assert len(hits) == 1
+    assert hits[0]["uuid"] == "uuid-good-2021" and hits[0]["year"] == 2021
+    assert len(hits[0]["files"]) == 1 and hits[0]["files"][0]["filename"] == "tag_report_2021.pdf"
+
+    # discover_document_links harvests PDFs, CSVs, and optional figure images while obeying blinding
+    page_html = """
+    <html><body>
+      <a href="/reports/advisory_2021.pdf">Advisory Report 2021</a>
+      <a href="/reports/advisory_2021.pdf">Duplicate Link</a>
+      <a href="https://example.org/data/monthly.csv">Monthly Cases CSV</a>
+      <a href="/reports/SecretModel2025.pdf">Excluded Model</a>
+      <a href="/about.html">About Page</a>
+      <img src="/figures/epi_curve_monthly.png" alt="Monthly Epi Curve" />
+    </body></html>
+    """
+    with mock.patch("v3.lib.acquire.requests.request", return_value=_MockHTTPResp(page_html, url="https://agency.example.org/bulletins/index.html")):
+        docs = discover_document_links(store, "https://agency.example.org/bulletins/index.html", include_images=True)
+    urls = [d["url"] for d in docs]
+    assert "https://agency.example.org/reports/advisory_2021.pdf" in urls
+    assert "https://example.org/data/monthly.csv" in urls
+    assert "https://agency.example.org/figures/epi_curve_monthly.png" in urls
+    assert not any("SecretModel2025" in u or "about.html" in u for u in urls)
+    assert len(urls) == 3
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

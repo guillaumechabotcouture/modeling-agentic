@@ -1881,10 +1881,19 @@ class V3Orchestrator:
             vrep = self._run_verify(stage="full")
         return vrep
 
+    def _write_calibration_dashboard(self) -> None:
+        """Best-effort generation of standalone human-facing `output/calibration_dashboard.html`."""
+        try:
+            from v3.calibration_dashboard import render_calibration_dashboard
+            render_calibration_dashboard(self.app_dir, log_dir=self.log_dir)
+        except Exception:
+            pass
+
     def _run_policy(self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool) -> dict[str, Any]:
         claim_meta = self._active_claim_metadata()
         policy_admitted, gate_reason = self._policy_gate_decision(calibration.verification, calibration.review, calibration.claims, claim_meta=claim_meta)
         self._write_host_policy_gate_artifact(policy_admitted=policy_admitted, gate_reason=gate_reason, cal_rep=calibration.verification, review=calibration.review)
+        self._write_calibration_dashboard()
         if not policy_admitted:
             self._publication_status = "blocked_calibration"
             seal_led_blk = self._seal_mgr.load_ledger()
@@ -2373,6 +2382,7 @@ class V3Orchestrator:
                     pub_bytes = int(pub_p.stat().st_size)
                     pub_ok = pub_bytes > 4000 and not honesty_issues
         self._publication_status = ("published_with_caveats" if (review_notice or not vrep.get("ok")) else "published") if pub_ok else ("rejected_mutated_files" if rejected else ("deadline_skipped_verified" if dl_skip else "skipped_or_blocked"))
+        self._write_calibration_dashboard()
         handoff.write_handoff(self.app_dir, verification=vrep, publication=self._publication_status)
         export_status = "not_requested"
         if self.cfg.export_docx:

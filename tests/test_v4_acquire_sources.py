@@ -357,6 +357,8 @@ def test_list_vetted_sources_catalog_and_defensive_copy() -> None:
         "un_wpp_fetch",
         "who_wuenic_fetch",
         "iarc_globocan_fetch",
+        "who_iris_search",
+        "discover_document_links",
     }
     assert set(cat.keys()) == expected
     for name, info in cat.items():
@@ -609,7 +611,7 @@ def test_cowork_plugin_bundles_acquire_sources_scholarly_and_cache(tmp_path: Pat
         [
             sys.executable,
             "-c",
-            "import sys; sys.path.insert(0, sys.argv[1]); import v3.lib.acquire_sources as s, v3.lib.acquire_scholarly as sc; assert len(s.list_vetted_sources()) == 6 and hasattr(sc, 'scholarly_search')",
+            "import sys; sys.path.insert(0, sys.argv[1]); import v3.lib.acquire_sources as s, v3.lib.acquire_scholarly as sc; assert len(s.list_vetted_sources()) == 8 and hasattr(sc, 'scholarly_search')",
             str(scripts_dir),
         ],
         capture_output=True,

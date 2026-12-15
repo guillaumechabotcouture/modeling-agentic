@@ -25,6 +25,7 @@ CDC_ATLASPLUS_URL = "https://gis.cdc.gov/api/AtlasPlus/qtOutputData"
 UN_WPP_API_BASE = "https://population.un.org/dataportalapi/api/v1/data"
 WHO_GHO_API_BASE = "https://ghoapi.azureedge.net/api"
 IARC_GLOBOCAN_BASE = "https://canapi.iarc.who.int/api/globocan/v3"
+WHO_IRIS_API_BASE = "https://iris.who.int/server/api"
 
 _ECDC_ENDPOINT_RE = re.compile(r"^(?:post/)?[A-Za-z][A-Za-z0-9_]*$")
 _BAD_PATH_CHARS_RE = re.compile(r"[/\\?#\s]")
@@ -64,6 +65,16 @@ _VETTED_SOURCES: dict[str, dict[str, str]] = {
         "method": "GET",
         "base_url": IARC_GLOBOCAN_BASE,
         "notes": "IARC Global Cancer Observatory REST API (data queries with cancer_code and singular population factsheets, Wayback fallback).",
+    },
+    "who_iris_search": {
+        "method": "GET",
+        "base_url": WHO_IRIS_API_BASE,
+        "notes": "WHO Institutional Repository for Information Sharing (IRIS) DSpace 7 search for regional surveillance bulletins, weekly epidemiological records, and technical advisory/monitoring PDFs (unauthenticated, resolves PDF bitstreams).",
+    },
+    "discover_document_links": {
+        "method": "GET",
+        "base_url": "https://<institutional-portal>",
+        "notes": "Harvest resolved PDF/CSV/XLSX/ZIP (and optional figure image) links from institutional bulletin, ministry, or advisory-board HTML index pages with SSRF and blinding guards.",
     },
 }
 
@@ -720,6 +731,186 @@ def zenodo_search(
     return cleaned
 
 
+def _extract_year(val: str) -> int | None:
+    m = re.search(r"\b((?:19|20)\d{2})\b", str(val or ""))
+    return int(m.group(1)) if m else None
+
+
+def who_iris_search(
+    store: Any,
+    query: str,
+    *,
+    size: int = 10,
+    before_year: int | None = None,
+    after_year: int | None = None,
+    resolve_pdfs: bool = True,
+    max_pdf_lookups: int = 8,
+    save_filename: str | None = None,
+) -> list[dict[str, Any]]:
+    """Query WHO IRIS DSpace 7 API for technical reports, advisory meetings, and regional bulletins (blinded in memory)."""
+    n_req = max(1, min(int(size), 50))
+    r = store.http_request(
+        "GET",
+        f"{WHO_IRIS_API_BASE}/discover/search/objects",
+        params={"query": str(query), "size": str(n_req), "dsoType": "ITEM"},
+        use_cache=False,
+        _ignore_query_in_resp_url=True,
+    )
+    payload = _response_json(r)
+    objs = (((payload.get("_embedded") or {}).get("searchResult") or {}).get("_embedded") or {}).get("objects") or []
+    cleaned: list[dict[str, Any]] = []
+    pdf_lookups = 0
+
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        item = (obj.get("_embedded") or {}).get("indexableObject")
+        if not isinstance(item, dict):
+            continue
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+
+        def _md_first(*keys: str) -> str:
+            for k in keys:
+                vals = md.get(k)
+                if isinstance(vals, list) and vals and isinstance(vals[0], dict) and vals[0].get("value"):
+                    return _clean_text(vals[0]["value"])
+            return ""
+
+        title = _md_first("dc.title")
+        date_str = _md_first("dc.date.issued", "dc.date.available")
+        pub_year = _extract_year(date_str)
+        if before_year is not None and pub_year is not None and pub_year > int(before_year):
+            continue
+        if after_year is not None and pub_year is not None and pub_year < int(after_year):
+            continue
+        handle_url = _md_first("dc.identifier.uri")
+        abstract = _md_first("dc.description.abstract", "dc.description")
+        uuid = str(item.get("uuid") or "").strip()
+        if store._is_blocked(title, abstract, handle_url, uuid):
+            continue
+
+        pdf_files: list[dict[str, Any]] = []
+        if resolve_pdfs and uuid and pdf_lookups < max(0, int(max_pdf_lookups)):
+            pdf_lookups += 1
+            try:
+                rb = store.http_request(
+                    "GET", f"{WHO_IRIS_API_BASE}/core/items/{uuid}/bundles",
+                    use_cache=False, _ignore_query_in_resp_url=True,
+                )
+                bundles = ((_response_json(rb).get("_embedded") or {}).get("bundles")) or []
+                for b in bundles:
+                    if not isinstance(b, dict) or str(b.get("name") or "").upper() != "ORIGINAL":
+                        continue
+                    bs_href = str(((b.get("_links") or {}).get("bitstreams") or {}).get("href") or "").strip()
+                    if not bs_href:
+                        continue
+                    rbs = store.http_request("GET", bs_href, use_cache=False, _ignore_query_in_resp_url=True)
+                    bitstreams = ((_response_json(rbs).get("_embedded") or {}).get("bitstreams")) or []
+                    for bs in bitstreams:
+                        if not isinstance(bs, dict):
+                            continue
+                        bname = str(bs.get("name") or "").strip()
+                        burl = str(((bs.get("_links") or {}).get("content") or {}).get("href") or "").strip()
+                        if not burl or store._is_blocked(bname, burl):
+                            continue
+                        pdf_files.append({"filename": bname, "url": burl, "size": bs.get("sizeBytes")})
+                    break
+            except BlindingBlockedError:
+                raise
+            except Exception:
+                pass
+
+        cleaned.append({
+            "uuid": uuid,
+            "title": title,
+            "date": date_str,
+            "year": pub_year,
+            "handle_url": handle_url,
+            "abstract": abstract[:600],
+            "files": pdf_files,
+        })
+
+    if save_filename:
+        store._write_search_cache(save_filename, query, cleaned)
+    return cleaned
+
+
+def discover_document_links(
+    store: Any,
+    page_url: str,
+    *,
+    extensions: Sequence[str] = (".pdf", ".csv", ".xlsx", ".xls", ".zip"),
+    filter_regex: str | None = None,
+    include_images: bool = False,
+    wayback_fallback: bool = True,
+    max_links: int = 50,
+) -> list[dict[str, str]]:
+    """Harvest resolved document (PDF/CSV/XLSX/ZIP) and optional figure-image links from an institutional HTML page."""
+    from html.parser import HTMLParser
+
+    _check_not_blocked(store, page_url, page_url)
+    r = store.http_request("GET", page_url, wayback_fallback=wayback_fallback, use_cache=False)
+    base_url = _final_url(r, page_url)
+    html_text = r.text if hasattr(r, "text") else getattr(r, "content", b"").decode("utf-8", errors="replace")
+
+    want_exts = tuple(str(e).strip().lower() for e in extensions if str(e).strip())
+    img_exts = (".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")
+    pat = re.compile(filter_regex, re.I) if filter_regex else None
+
+    class _DocLinkParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raw_links: list[tuple[str, str, str]] = []
+            self._cur_href: str | None = None
+            self._cur_text: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            amap = {k.lower(): (v or "") for k, v in attrs}
+            if tag == "a" and amap.get("href"):
+                self._cur_href = amap["href"].strip()
+                self._cur_text = []
+            elif include_images and tag == "img":
+                src = (amap.get("src") or amap.get("data-src") or "").strip()
+                if src:
+                    self.raw_links.append(("img", src, _clean_text(amap.get("alt") or amap.get("title") or "")))
+
+        def handle_data(self, data: str) -> None:
+            if self._cur_href is not None:
+                self._cur_text.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "a" and self._cur_href is not None:
+                self.raw_links.append(("a", self._cur_href, _clean_text(" ".join(self._cur_text))))
+                self._cur_href = None
+                self._cur_text = []
+
+    parser = _DocLinkParser()
+    parser.feed(html_text)
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for tag, raw_u, text in parser.raw_links:
+        if raw_u.startswith(("#", "javascript:", "mailto:", "data:")):
+            continue
+        abs_u = urljoin(base_url, raw_u)
+        if abs_u in seen:
+            continue
+        path_low = (urlsplit(abs_u).path or "").lower()
+        allowed = img_exts if tag == "img" else want_exts
+        matched_ext = next((ext for ext in allowed if path_low.endswith(ext)), "")
+        if not matched_ext:
+            continue
+        if pat is not None and not (pat.search(abs_u) or pat.search(text)):
+            continue
+        if store._is_blocked(abs_u, text):
+            continue
+        seen.add(abs_u)
+        out.append({"url": abs_u, "text": text[:200], "extension": matched_ext, "tag": tag})
+        if len(out) >= max(1, int(max_links)):
+            break
+    return out
+
+
 def list_vetted_sources() -> dict[str, dict[str, str]]:
     """Return a copy of the vetted primary-source API connector catalog."""
     return {name: dict(meta) for name, meta in _VETTED_SOURCES.items()}
@@ -733,6 +924,7 @@ __all__ = [
     "UN_WPP_API_BASE",
     "WHO_GHO_API_BASE",
     "IARC_GLOBOCAN_BASE",
+    "WHO_IRIS_API_BASE",
     "eurostat_fetch",
     "ecdc_atlas_fetch",
     "cdc_atlasplus_fetch",
@@ -746,5 +938,7 @@ __all__ = [
     "dhs_fetch",
     "hdx_search",
     "zenodo_search",
+    "who_iris_search",
+    "discover_document_links",
     "list_vetted_sources",
 ]
