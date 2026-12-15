@@ -7,6 +7,7 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "modeling-agentic" / "acquire"
+DEFAULT_BLOB_PREFIX = "outputs/acquire-cache"
 _VALID_MODES = frozenset({"readwrite", "readonly", "off"})
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _BLOB_ACCOUNT_RE = re.compile(r"^[a-z0-9]{3,24}$")
@@ -222,7 +224,7 @@ def _resolve_config(
 ) -> tuple[str, Path, str, str]:
     eff_dir = _coerce_cache_dir(cache_dir)
     raw_pfx = (blob_prefix if blob_prefix is not None else os.environ.get("MA_ACQUIRE_BLOB_PREFIX", "")).strip().strip("/")
-    eff_pfx = raw_pfx or "cache/acquire"
+    eff_pfx = raw_pfx or DEFAULT_BLOB_PREFIX
 
     if _is_seal_locked():
         return "off", eff_dir, "", eff_pfx
@@ -331,10 +333,12 @@ class AcquireCache:
         )
         self.default_ttl_s = int(default_ttl_s)
         self._lock = threading.Lock()
-        self._hits = self._misses = self._writes = self._blob_hits = 0
+        self._hits = self._misses = self._writes = self._blob_hits = self._blob_errors = 0
         self._blob_svc: Any = None
         self._blob_import_failed = False
         self._blob_retry_after = 0.0
+        self._blob_warned = False
+        self._last_blob_error = ""
 
     def _entry_paths(self, key: str) -> tuple[Path, Path, Path]:
         shard = self.cache_dir / key[:2]
@@ -439,6 +443,48 @@ class AcquireCache:
                 self._blob_retry_after = time.monotonic() + 300.0
                 return None
 
+    def _maybe_warn_blob_error(self, op: str, exc: Exception) -> None:
+        """Emit a single stderr warning for structural L2 errors (missing container / auth), ignoring normal cache misses."""
+        err_code = str(getattr(exc, "error_code", "") or "")
+        msg = f"{type(exc).__name__}: {exc}"
+        low = f"{err_code} {msg}".lower()
+        is_normal_miss = (
+            isinstance(exc, KeyError)
+            or ("blobnotfound" in low and "containernotfound" not in low)
+            or (type(exc).__name__ == "ResourceNotFoundError" and "containernotfound" not in low)
+        )
+        if is_normal_miss:
+            return
+        with self._lock:
+            self._blob_errors += 1
+            self._last_blob_error = msg[:300]
+            if self._blob_warned:
+                return
+            is_structural = any(
+                tok in low
+                for tok in (
+                    "containernotfound",
+                    "authorization",
+                    "authentication",
+                    "credential",
+                    "403",
+                    "401",
+                    "invalidresource",
+                    "invaliduri",
+                )
+            )
+            if not is_structural:
+                return
+            self._blob_warned = True
+        print(
+            f"[acquire-cache] WARNING: L2 Azure Blob {op} failed for "
+            f"{self.blob_account}/{self.blob_prefix} ({msg[:220]}); "
+            f"falling back to local L1 / live HTTP. Check that the container exists "
+            f"(e.g. {DEFAULT_BLOB_PREFIX!r}).",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _blob_download(self, key: str, *, now: float, eff_ttl: int) -> tuple[bytes, dict[str, Any]] | None:
         svc = self._get_blob_service()
         if svc is None:
@@ -458,7 +504,8 @@ class AcquireCache:
                 return None
             data = _dl(".bin", 30)
             return (data, meta) if _validate_entry(data, meta, now=now, eff_ttl=eff_ttl) else None
-        except Exception:
+        except Exception as exc:
+            self._maybe_warn_blob_error("download", exc)
             return None
 
     def _blob_upload(self, key: str, data: bytes, meta_bytes: bytes) -> None:
@@ -473,7 +520,8 @@ class AcquireCache:
                     cl.upload_blob(payload, overwrite=True, timeout=30)
                 except TypeError:
                     cl.upload_blob(payload, overwrite=True)
-            except Exception:
+            except Exception as exc:
+                self._maybe_warn_blob_error("upload", exc)
                 return
 
     def get(self, key: str, *, ttl_s: int | None = None) -> tuple[bytes, dict[str, Any]] | None:
@@ -496,7 +544,9 @@ class AcquireCache:
                         meta = None
                     if _validate_entry(bin_raw, meta, now=now, eff_ttl=eff_ttl):
                         self._hits += 1
-                        return bin_raw, dict(meta)
+                        out_meta = dict(meta)
+                        out_meta["_cache_tier"] = "l1"
+                        return bin_raw, out_meta
         if self.blob_account:
             l2 = self._blob_download(key, now=now, eff_ttl=eff_ttl)
             if l2 is not None:
@@ -507,7 +557,9 @@ class AcquireCache:
                         self._atomic_write_bytes(bin_p, data) and self._atomic_write_bytes(meta_p, meta_bytes)
                     self._hits += 1
                     self._blob_hits += 1
-                return data, dict(meta)
+                out_meta = dict(meta)
+                out_meta["_cache_tier"] = "l2_blob"
+                return data, out_meta
         with self._lock:
             self._misses += 1
         return None
@@ -618,6 +670,114 @@ class AcquireCache:
                 "mode": self.mode,
                 "cache_dir": str(self.cache_dir),
             }
+
+    def l2_health(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "blob_account": self.blob_account,
+                "blob_prefix": self.blob_prefix,
+                "blob_errors": self._blob_errors,
+                "last_blob_error": self._last_blob_error,
+            }
+
+
+def record_http_cache_event(event_dir: Path, resp: Any, *, eff_cache: Any | None) -> None:
+    """Append a compact best-effort JSONL cache event outside data_dir for Stage-1 telemetry."""
+    try:
+        event_dir.mkdir(parents=True, exist_ok=True)
+        fc = bool(getattr(resp, "from_cache", False))
+        fw = bool(getattr(resp, "from_wayback", False))
+        tier = str(getattr(resp, "cache_tier", "") or ("l1" if fc else "live"))
+        ev = {
+            "from_cache": fc,
+            "from_wayback": fw,
+            "tier": tier,
+            "mode": str(getattr(eff_cache, "mode", "") or ""),
+            "blob_account": str(getattr(eff_cache, "blob_account", "") or ""),
+            "blob_prefix": str(getattr(eff_cache, "blob_prefix", "") or ""),
+            "blob_errors": int(getattr(eff_cache, "_blob_errors", 0) or 0),
+        }
+        line = (json.dumps(ev, separators=(",", ":")) + "\n").encode("utf-8")
+        ev_path = event_dir / "http_cache_events.jsonl"
+        fd = os.open(str(ev_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def check_blob_container(
+    blob_account: str,
+    blob_prefix: str,
+    *,
+    service: Any | None = None,
+) -> tuple[str, str]:
+    """Validate `<container>/<prefix>` syntax and verify the Azure Blob container exists.
+
+    Returns `(status, detail)` where status is one of:
+      - `"ok"`: container exists and is reachable
+      - `"invalid_prefix"`: missing `<container>/<prefix>` structure or invalid storage account
+      - `"missing_container"`: Azure confirmed the container does not exist
+      - `"unchecked"`: Azure SDK or credentials unavailable in this environment
+    """
+    acct = str(blob_account or "").strip()
+    pfx_clean = str(blob_prefix or "").strip().strip("/")
+    if not acct or not _BLOB_ACCOUNT_RE.match(acct):
+        return "invalid_prefix", f"invalid Azure storage account: {acct!r}"
+    if "/" not in pfx_clean:
+        return (
+            "invalid_prefix",
+            f"blob prefix {blob_prefix!r} must include '<container>/<prefix>' (e.g. {DEFAULT_BLOB_PREFIX!r})",
+        )
+    container, _, sub = pfx_clean.partition("/")
+    if not container or not sub:
+        return (
+            "invalid_prefix",
+            f"blob prefix {blob_prefix!r} must include non-empty '<container>/<prefix>' (e.g. {DEFAULT_BLOB_PREFIX!r})",
+        )
+    svc = service
+    if svc is None:
+        try:
+            for mod_name in ("scripts.lib.results_store", "scripts.results_store"):
+                try:
+                    rs = __import__(mod_name, fromlist=["_service"])
+                    if hasattr(rs, "_service"):
+                        svc = rs._service(acct)
+                        break
+                except ImportError:
+                    continue
+            if svc is None:
+                from azure.identity import DefaultAzureCredential  # type: ignore[import-not-found]
+                from azure.storage.blob import BlobServiceClient  # type: ignore[import-not-found]
+                svc = BlobServiceClient(
+                    f"https://{acct}.blob.core.windows.net",
+                    credential=DefaultAzureCredential(exclude_interactive_browser_credential=True),
+                    connection_timeout=10,
+                    read_timeout=15,
+                )
+        except Exception as exc:
+            return "unchecked", f"{type(exc).__name__}: {exc}"
+    try:
+        cc = svc.get_container_client(container)
+        exists = bool(cc.exists())
+        if not exists:
+            return (
+                "missing_container",
+                f"container {container!r} does not exist on storage account {acct!r} "
+                f"(expected e.g. {DEFAULT_BLOB_PREFIX!r})",
+            )
+        return "ok", f"{acct}/{pfx_clean}"
+    except Exception as exc:
+        low = f"{getattr(exc, 'error_code', '')} {exc}".lower()
+        if "containernotfound" in low:
+            return (
+                "missing_container",
+                f"container {container!r} does not exist on storage account {acct!r} "
+                f"(expected e.g. {DEFAULT_BLOB_PREFIX!r})",
+            )
+        return "unchecked", f"{type(exc).__name__}: {exc}"
 
 
 def get_default_cache() -> AcquireCache:

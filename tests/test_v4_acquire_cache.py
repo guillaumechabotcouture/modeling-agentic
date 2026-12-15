@@ -497,8 +497,8 @@ def test_blob_account_validation_cooldown_and_l2_readwrite_vs_readonly(
     c_writer._blob_svc = fake_svc
     key = make_cache_key("GET", "https://data.example.test/shared")
     assert c_writer.put(key, b"shared-payload", meta={"url": "https://data.example.test/shared"})
-    assert ("cache", f"acquire/{key[:2]}/{key}.bin") in fake_svc.store
-    assert ("cache", f"acquire/{key[:2]}/{key}.meta.json") in fake_svc.store
+    assert ("outputs", f"acquire-cache/{key[:2]}/{key}.bin") in fake_svc.store
+    assert ("outputs", f"acquire-cache/{key[:2]}/{key}.meta.json") in fake_svc.store
 
     # Reader in readonly mode hits L2 in memory without writing to L1 disk
     ro_dir = tmp_path / "l1_ro"
@@ -532,10 +532,10 @@ def test_blob_account_validation_cooldown_and_l2_readwrite_vs_readonly(
 
     # Corrupt L2 blob payload must be rejected and never poison L1
     corrupt_svc = _FakeBlobService()
-    corrupt_svc.store[("cache", f"acquire/{key[:2]}/{key}.meta.json")] = fake_svc.store[
-        ("cache", f"acquire/{key[:2]}/{key}.meta.json")
+    corrupt_svc.store[("outputs", f"acquire-cache/{key[:2]}/{key}.meta.json")] = fake_svc.store[
+        ("outputs", f"acquire-cache/{key[:2]}/{key}.meta.json")
     ]
-    corrupt_svc.store[("cache", f"acquire/{key[:2]}/{key}.bin")] = b"corrupted-l2-bytes"
+    corrupt_svc.store[("outputs", f"acquire-cache/{key[:2]}/{key}.bin")] = b"corrupted-l2-bytes"
     corrupt_dir = tmp_path / "l1_corrupt_l2"
     c_corrupt = AcquireCache(corrupt_dir, mode="readwrite", blob_account="validacct123")
     c_corrupt._blob_svc = corrupt_svc
@@ -544,10 +544,10 @@ def test_blob_account_validation_cooldown_and_l2_readwrite_vs_readonly(
 
     # Expired L2 blob must be rejected and never poison L1
     expired_svc = _FakeBlobService()
-    expired_meta = json.loads(fake_svc.store[("cache", f"acquire/{key[:2]}/{key}.meta.json")].decode("utf-8"))
+    expired_meta = json.loads(fake_svc.store[("outputs", f"acquire-cache/{key[:2]}/{key}.meta.json")].decode("utf-8"))
     expired_meta["cached_at_epoch"] = time.time() - 999999
-    expired_svc.store[("cache", f"acquire/{key[:2]}/{key}.meta.json")] = json.dumps(expired_meta).encode("utf-8")
-    expired_svc.store[("cache", f"acquire/{key[:2]}/{key}.bin")] = b"shared-payload"
+    expired_svc.store[("outputs", f"acquire-cache/{key[:2]}/{key}.meta.json")] = json.dumps(expired_meta).encode("utf-8")
+    expired_svc.store[("outputs", f"acquire-cache/{key[:2]}/{key}.bin")] = b"shared-payload"
     expired_dir = tmp_path / "l1_expired_l2"
     c_expired = AcquireCache(expired_dir, mode="readwrite", default_ttl_s=60, blob_account="validacct123")
     c_expired._blob_svc = expired_svc

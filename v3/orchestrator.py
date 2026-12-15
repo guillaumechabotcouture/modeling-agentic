@@ -164,6 +164,7 @@ class V3Orchestrator:
         self._g1_repair_status, self._publication_status = "not_needed", "pending"
         self._last_checkpoint: str | None = None
         self._stage125_summary: dict[str, Any] = {}
+        self._acquire_cache_summary: dict[str, Any] = {}
         self._evidence_cutoff_year: int | None = None
         self._prior_attempt_stages: list[dict[str, Any]] = []
         self._prior_attempt_cost_usd: float = 0.0
@@ -292,6 +293,7 @@ class V3Orchestrator:
             "last_checkpoint": self._last_checkpoint, "mode": self.cfg.mode, "launcher": self.cfg.launcher,
             "seal_status": seal_led.get("seal_status", "not_configured"), "holdout_looks": int(seal_led.get("holdout_looks", 0)),
             "g1_repair_status": self._g1_repair_status, "stage125_data_gate": dict(self._stage125_summary),
+            "acquire_cache": dict(self._acquire_cache_summary),
             "publication_status": self._publication_status,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
             "critic": f"{self.cfg.critic}:{self.cfg.critic_model}",
@@ -473,6 +475,80 @@ class V3Orchestrator:
                 f"local_data_dir ({local_res}) must not overlap workspace ({app_res}) or data_collected ({data_res})"
             )
         return local_res
+
+    def _summarize_acquire_cache_telemetry(self) -> dict[str, Any]:
+        """Aggregate Stage-1 HTTP cache hits/misses (L1, Azure L2, live, Wayback) from event log + manifest.json."""
+        data_dir = self.app_dir / "data_collected"
+        summary: dict[str, Any] = {
+            "mode": str(self.cfg.acquire_cache_mode or os.environ.get("MA_ACQUIRE_CACHE") or "readwrite").strip(),
+            "blob_account": str(os.environ.get("MA_ACQUIRE_BLOB_ACCOUNT") or "").strip(),
+            "blob_prefix": str(os.environ.get("MA_ACQUIRE_BLOB_PREFIX") or "").strip(),
+            "http_calls": 0,
+            "l1_hits": 0,
+            "l2_blob_hits": 0,
+            "live_calls": 0,
+            "wayback_calls": 0,
+            "blob_errors": 0,
+            "manifest_files": 0,
+            "manifest_raw_http": 0,
+            "manifest_from_cache": 0,
+            "manifest_l2_blob": 0,
+            "manifest_from_wayback": 0,
+        }
+        try:
+            ws_tag = hashlib.sha256(str(data_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+            ev_path = Path(tempfile.gettempdir()) / f"v3_search_cache_{ws_tag}" / "http_cache_events.jsonl"
+            if ev_path.is_file() and not ev_path.is_symlink():
+                for raw_line in ev_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        ev = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    summary["http_calls"] += 1
+                    tier = str(ev.get("tier") or ("l1" if ev.get("from_cache") else "live"))
+                    if tier == "l2_blob":
+                        summary["l2_blob_hits"] += 1
+                    elif tier == "l1" or ev.get("from_cache"):
+                        summary["l1_hits"] += 1
+                    else:
+                        summary["live_calls"] += 1
+                    if ev.get("from_wayback"):
+                        summary["wayback_calls"] += 1
+                    if ev.get("mode"):
+                        summary["mode"] = str(ev["mode"])
+                    if ev.get("blob_account"):
+                        summary["blob_account"] = str(ev["blob_account"])
+                    if ev.get("blob_prefix"):
+                        summary["blob_prefix"] = str(ev["blob_prefix"])
+                    summary["blob_errors"] = max(summary["blob_errors"], int(ev.get("blob_errors") or 0))
+        except OSError:
+            pass
+        man_p = data_dir / "manifest.json"
+        if man_p.is_file() and not man_p.is_symlink():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8", errors="ignore"))
+                files = man if isinstance(man, list) else ((man.get("files") or man.get("datasets") or []) if isinstance(man, dict) else [])
+                if isinstance(files, list):
+                    summary["manifest_files"] = len(files)
+                    for item in files:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("raw_http"):
+                            summary["manifest_raw_http"] += 1
+                        if item.get("from_cache") is True:
+                            summary["manifest_from_cache"] += 1
+                        if item.get("cache_tier") == "l2_blob":
+                            summary["manifest_l2_blob"] += 1
+                        if item.get("from_wayback") is True:
+                            summary["manifest_from_wayback"] += 1
+            except (OSError, ValueError):
+                pass
+        return summary
 
     def _acquire_cache_stage_env(self, tag: str) -> dict[str, str]:
         if self._seal_active:
@@ -980,7 +1056,7 @@ class V3Orchestrator:
         self._final_meta_written = False
         self._critic_mutations, self._repair_progress_log, self.stages = [], [], []
         self._reset_builder_cost_window()
-        self._publication_status, self._last_checkpoint, self._stage125_summary = "pending", None, {}
+        self._publication_status, self._last_checkpoint, self._stage125_summary, self._acquire_cache_summary = "pending", None, {}, {}
         self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
         self._evidence_cutoff_year = verifier.extract_evidence_cutoff_year(instruction)
         try:
@@ -1124,6 +1200,19 @@ class V3Orchestrator:
             self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session)
             if self.cfg.enable_stage125_gate:
                 self._stage125_summary = self._run_stage125_data_gate(instruction, is_deep=is_deep, budget_scale=budget_scale, s1_session=s1_session)
+            self._acquire_cache_summary = self._summarize_acquire_cache_telemetry()
+            if self._acquire_cache_summary.get("http_calls") or self._acquire_cache_summary.get("manifest_files"):
+                ac = self._acquire_cache_summary
+                pfx_lbl = f"{ac['blob_account']}/{ac['blob_prefix']}" if ac.get("blob_account") and ac.get("blob_prefix") else (ac.get("blob_prefix") or "local-only")
+                warn_bit = f" blob_errors={ac['blob_errors']}" if ac.get("blob_errors") else ""
+                print(
+                    f"[v3] Stage-1 acquire cache: mode={ac['mode']} l2={pfx_lbl} | "
+                    f"http={ac['http_calls']} (l1_hits={ac['l1_hits']}, l2_blob_hits={ac['l2_blob_hits']}, "
+                    f"live={ac['live_calls']}, wayback={ac['wayback_calls']}{warn_bit}) | "
+                    f"manifest_files={ac['manifest_files']} (raw_http={ac['manifest_raw_http']}, "
+                    f"from_cache={ac['manifest_from_cache']}, l2_blob={ac['manifest_l2_blob']})",
+                    flush=True,
+                )
 
         self._lock_intake_contract()
         primary_claims = claim_review.read_primary_claims(self.app_dir / "decision_contract.yaml")

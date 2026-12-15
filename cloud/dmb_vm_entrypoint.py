@@ -32,10 +32,9 @@ DEFAULT_CODEX_VERSION = "0.163.0"
 
 def _prepend_bin_path(env: dict[str, str], bin_dir: Path) -> None:
     cur = env.get("PATH", "")
-    parts = [p for p in cur.split(os.pathsep) if p]
     b = str(bin_dir)
-    if b not in parts:
-        env["PATH"] = os.pathsep.join([b] + parts)
+    parts = [p for p in cur.split(os.pathsep) if p and p != b]
+    env["PATH"] = os.pathsep.join([b] + parts)
 
 
 def ensure_claude_cli(env: dict[str, str], bin_dir: Path) -> str:

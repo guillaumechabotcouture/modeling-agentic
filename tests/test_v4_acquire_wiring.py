@@ -711,6 +711,196 @@ def test_local_papers_and_datasets_stage1_inventory_and_cloud_upload(tmp_path: P
     assert jmeta["local_data_src"] == str(local_dir.resolve())
 
 
+def test_acquire_cache_default_prefix_container_preflight_telemetry_and_path_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify outputs/acquire-cache default, container preflight, ContainerNotFound warning, manifest/Stage-1 cache telemetry, and VM PATH precedence."""
+    from v3.lib.acquire import EvidenceStore
+    from v3.lib.acquire_cache import AcquireCache, DEFAULT_BLOB_PREFIX, check_blob_container, make_cache_key
+
+    # 1. Default blob prefix is outputs/acquire-cache
+    monkeypatch.delenv("MA_ACQUIRE_BLOB_PREFIX", raising=False)
+    monkeypatch.delenv("MA_ACQUIRE_CACHE", raising=False)
+    cache_default = AcquireCache(cache_dir=tmp_path / "l1_default")
+    assert DEFAULT_BLOB_PREFIX == "outputs/acquire-cache"
+    assert cache_default.blob_prefix == "outputs/acquire-cache"
+
+    # 2. ContainerNotFound emits a single loud stderr warning & increments blob_errors; normal BlobNotFound stays silent
+    class _MissingContainerBlobClient:
+        def download_blob(self, timeout: int | None = None) -> Any:
+            err = RuntimeError("The specified container does not exist. ErrorCode:ContainerNotFound")
+            setattr(err, "error_code", "ContainerNotFound")
+            raise err
+
+    class _NormalMissBlobClient:
+        def download_blob(self, timeout: int | None = None) -> Any:
+            err = RuntimeError("The specified blob does not exist. ErrorCode:BlobNotFound")
+            setattr(err, "error_code", "BlobNotFound")
+            raise err
+
+    class _FakeSvc:
+        def __init__(self, *, container_exists: bool, blob_client_cls: Any) -> None:
+            self._exists = container_exists
+            self._cls = blob_client_cls
+
+        def get_blob_client(self, container: str, name: str) -> Any:
+            return self._cls()
+
+        def get_container_client(self, container: str) -> Any:
+            return type("_CC", (), {"exists": lambda _self: self._exists})()
+
+    c_warn = AcquireCache(
+        cache_dir=tmp_path / "l1_warn",
+        mode="readonly",
+        blob_account="modelingagentic",
+        blob_prefix="acquire-cache/v1",
+    )
+    c_warn._blob_svc = _FakeSvc(container_exists=False, blob_client_cls=_MissingContainerBlobClient)
+    k = make_cache_key("GET", "https://example.org/data.csv")
+    assert c_warn.get(k) is None
+    assert c_warn.get(k) is None
+    err_txt = capsys.readouterr().err
+    assert err_txt.count("[acquire-cache] WARNING:") == 1
+    assert "outputs/acquire-cache" in err_txt
+    assert c_warn.l2_health()["blob_errors"] == 2
+
+    c_miss = AcquireCache(
+        cache_dir=tmp_path / "l1_miss",
+        mode="readonly",
+        blob_account="modelingagentic",
+        blob_prefix="outputs/acquire-cache",
+    )
+    c_miss._blob_svc = _FakeSvc(container_exists=True, blob_client_cls=_NormalMissBlobClient)
+    assert c_miss.get(k) is None
+    assert capsys.readouterr().err == ""
+    assert c_miss.l2_health()["blob_errors"] == 0
+
+    # 3. check_blob_container + sweep.validate_acquire_cache_blob_prefix preflight
+    st_ok, _ = check_blob_container("modelingagentic", "outputs/acquire-cache", service=_FakeSvc(container_exists=True, blob_client_cls=_NormalMissBlobClient))
+    assert st_ok == "ok"
+    st_miss, detail_miss = check_blob_container("modelingagentic", "acquire-cache/v1", service=_FakeSvc(container_exists=False, blob_client_cls=_MissingContainerBlobClient))
+    assert st_miss == "missing_container" and "outputs/acquire-cache" in detail_miss
+    st_bad, _ = check_blob_container("modelingagentic", "noslash")
+    assert st_bad == "invalid_prefix"
+
+    with pytest.raises(SystemExit, match="<container>/<prefix>"):
+        sweep.validate_acquire_cache_blob_prefix("noslash", "modelingagentic", check_remote=False)
+    with pytest.raises(SystemExit, match="outputs/acquire-cache"):
+        sweep.validate_acquire_cache_blob_prefix(
+            "acquire-cache/v1",
+            "modelingagentic",
+            check_remote=True,
+            service=_FakeSvc(container_exists=False, blob_client_cls=_MissingContainerBlobClient),
+        )
+    assert sweep.validate_acquire_cache_blob_prefix(
+        "outputs/acquire-cache",
+        "modelingagentic",
+        check_remote=True,
+        service=_FakeSvc(container_exists=True, blob_client_cls=_NormalMissBlobClient),
+    ) == "outputs/acquire-cache"
+
+    # 4. L1 + L2 cache hits record from_cache & cache_tier in manifest.json AND Stage-1 telemetry summary
+    l2_store: dict[tuple[str, str], bytes] = {}
+    url_l2 = "https://example.org/l2.csv"
+    k_l2 = make_cache_key("GET", url_l2)
+    payload_l2 = b"year,val\n2020,42\n"
+    import hashlib as _hl
+    import time as _tm
+    meta_l2 = json.dumps({
+        "sha256": _hl.sha256(payload_l2).hexdigest(),
+        "bytes": len(payload_l2),
+        "cached_at_epoch": _tm.time(),
+        "cached_at_utc": "2026-12-15T00:00:00+00:00",
+        "url": url_l2,
+        "final_url": url_l2,
+        "status_code": 200,
+        "content_type": "text/csv",
+        "headers": {},
+        "from_wayback": False,
+    }).encode("utf-8")
+    l2_store[("outputs", f"acquire-cache/{k_l2[:2]}/{k_l2}.bin")] = payload_l2
+    l2_store[("outputs", f"acquire-cache/{k_l2[:2]}/{k_l2}.meta.json")] = meta_l2
+
+    class _MemBlobClient:
+        def __init__(self, key_pair: tuple[str, str]) -> None:
+            self._kp = key_pair
+
+        def download_blob(self, timeout: int | None = None) -> Any:
+            if self._kp not in l2_store:
+                raise KeyError(self._kp)
+            raw = l2_store[self._kp]
+            return type("_DL", (), {"readall": lambda _self: raw})()
+
+    class _MemBlobSvc:
+        def get_blob_client(self, container: str, name: str) -> Any:
+            return _MemBlobClient((container, name))
+
+    app_dir = tmp_path / "app_tel"
+    cache_tel = AcquireCache(
+        cache_dir=tmp_path / "l1_tel",
+        mode="readwrite",
+        blob_account="modelingagentic",
+        blob_prefix="outputs/acquire-cache",
+    )
+    cache_tel._blob_svc = _MemBlobSvc()
+    store = EvidenceStore(app_dir / "data_collected", cache=cache_tel)
+    # First fetch hits L2 Azure Blob and promotes to L1
+    store.fetch_url(url_l2, "from_l2.csv", source="Test L2", description="L2 hit")
+    # Second fetch hits local L1
+    store.fetch_url(url_l2, "from_l1.csv", source="Test L1", description="L1 hit")
+
+    man = json.loads((app_dir / "data_collected" / "manifest.json").read_text(encoding="utf-8"))
+    by_fn = {f["filename"]: f for f in man["files"]}
+    assert by_fn["from_l2.csv"]["from_cache"] is True
+    assert by_fn["from_l2.csv"]["cache_tier"] == "l2_blob"
+    assert by_fn["from_l1.csv"]["from_cache"] is True
+    assert by_fn["from_l1.csv"]["cache_tier"] == "l1"
+
+    orch = V3Orchestrator(V3Config(app_dir=app_dir, log_dir=tmp_path / "logs", state_dir=tmp_path / "state"))
+    tel = orch._summarize_acquire_cache_telemetry()
+    assert tel["http_calls"] == 2
+    assert tel["l2_blob_hits"] == 1
+    assert tel["l1_hits"] == 1
+    assert tel["live_calls"] == 0
+    assert tel["manifest_from_cache"] == 2
+    assert tel["manifest_l2_blob"] == 1
+
+    # 5. cmd_launch auto-defaults --acquire-cache-blob-prefix to outputs/acquire-cache when readonly/readwrite
+    fake_repo = tmp_path / "fake_repo2"
+    (fake_repo / "v3").mkdir(parents=True)
+    (fake_repo / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    instr_p = tmp_path / "study.md"
+    instr_p.write_text("# Commission\nAnalyze primary surveillance trends carefully.\n", encoding="utf-8")
+    parsed_def = sweep.parse_args([
+        "launch",
+        "--sweep", "def-cache",
+        "--instruction-file", str(instr_p),
+        "--tree", str(fake_repo),
+        "--out-root", str(tmp_path / "sw_def"),
+        "--acquire-cache-mode", "readonly",
+        "--dry-run",
+    ])
+    captured_cmds: list[list[str]] = []
+    orig_build = sweep.build_vm_job_command
+
+    def _spy_build(*args: Any, **kwargs: Any) -> list[str]:
+        cmd = orig_build(*args, **kwargs)
+        captured_cmds.append(cmd)
+        return cmd
+
+    monkeypatch.setattr(sweep, "build_vm_job_command", _spy_build)
+    assert sweep.cmd_launch(parsed_def) == 0
+    assert captured_cmds and "--acquire-cache-blob-prefix" in captured_cmds[0]
+    assert captured_cmds[0][captured_cmds[0].index("--acquire-cache-blob-prefix") + 1] == "outputs/acquire-cache"
+
+    # 6. _prepend_bin_path moves existing entries to index 0 so /opt/coiled/env/bin always beats /usr/local/bin
+    env_p = {"PATH": "/usr/local/bin:/opt/coiled/env/bin:/usr/bin"}
+    vm_ep._prepend_bin_path(env_p, Path("/usr/local/bin"))
+    vm_ep._prepend_bin_path(env_p, Path("/opt/coiled/env/bin"))
+    vm_ep._prepend_bin_path(env_p, Path("/root/.local/bin"))
+    assert env_p["PATH"].split(os.pathsep)[:3] == ["/root/.local/bin", "/opt/coiled/env/bin", "/usr/local/bin"]
+
+
 # ---------------------------------------------------------------------------
 # 6. Python 3.10 AST syntax check & zero-domain-literal guardrails
 # ---------------------------------------------------------------------------
@@ -724,6 +914,8 @@ def test_python310_ast_and_zero_domain_literals_wiring() -> None:
     )
     checked = (
         "v3/lib/__init__.py",
+        "v3/lib/acquire.py",
+        "v3/lib/acquire_sources.py",
         "v3/lib/acquire_cache.py",
         "scripts/seed_acquire_cache.py",
         "v3/cli.py",

@@ -181,14 +181,12 @@ class _CachedResponse:
 
     def __init__(
         self, content: bytes, *, url: str, status_code: int = 200, headers: Mapping[str, str] | None = None,
-        from_cache: bool = False, from_wayback: bool = False, encoding: str | None = None,
+        from_cache: bool = False, from_wayback: bool = False, cache_tier: str | None = None, encoding: str | None = None,
     ) -> None:
-        self.content = bytes(content)
-        self.url = str(url)
-        self.status_code = int(status_code)
+        self.content, self.url, self.status_code = bytes(content), str(url), int(status_code)
         self.headers: dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items()}
-        self.from_cache = bool(from_cache)
-        self.from_wayback = bool(from_wayback)
+        self.from_cache, self.from_wayback = bool(from_cache), bool(from_wayback)
+        self.cache_tier = str(cache_tier or ("l1" if self.from_cache else "live"))
         self.encoding = encoding or "utf-8"
 
     @property
@@ -280,7 +278,7 @@ def _http_request(
                     raw_bytes, url=str(meta.get("final_url") or meta.get("url") or url),
                     status_code=int(meta.get("status_code") or 200),
                     headers=meta.get("headers") if isinstance(meta.get("headers"), Mapping) else {},
-                    from_cache=True, from_wayback=False,
+                    from_cache=True, from_wayback=False, cache_tier=str(meta.get("_cache_tier") or "l1"),
                 )
                 _enforce_validate(resp)
                 return resp
@@ -333,7 +331,7 @@ def _http_request(
                         resp = _CachedResponse(
                             raw_bytes, url=wb_final, status_code=int(meta.get("status_code") or 200),
                             headers=meta.get("headers") if isinstance(meta.get("headers"), Mapping) else {},
-                            from_cache=True, from_wayback=True,
+                            from_cache=True, from_wayback=True, cache_tier=str(meta.get("_cache_tier") or "l1"),
                         )
                         _enforce_validate(resp)
                         return resp
@@ -653,6 +651,7 @@ class EvidenceStore:
     def save_bytes(
         self, filename: str, content: bytes, *, source: str, url: str, description: str,
         raw_http: bool = True, http_method: str = "GET", derived_from: str | None = None,
+        from_cache: bool | None = None, cache_tier: str | None = None, from_wayback: bool | None = None,
     ) -> Path:
         if self._is_blocked(filename, url, description):
             raise BlindingBlockedError(f"Refused saving blinded/excluded source: {filename!r}")
@@ -666,8 +665,7 @@ class EvidenceStore:
             "retrieved_at": datetime.now(timezone.utc).isoformat(), "description": description,
             "raw_http": bool(raw_http), "http_method": str(http_method or "GET").upper(),
         }
-        if derived_from is not None:
-            rec["derived_from"] = str(derived_from)
+        rec.update({k: v for k, v in (("derived_from", None if derived_from is None else str(derived_from)), ("from_cache", None if from_cache is None else bool(from_cache)), ("cache_tier", str(cache_tier) if cache_tier else None), ("from_wayback", None if from_wayback is None else bool(from_wayback))) if v is not None})
         with self._lock:
             self._files[rel_name] = rec
             self._flush_manifest()
@@ -749,20 +747,20 @@ class EvidenceStore:
             return True if validate_resp is None else bool(validate_resp(resp))
 
         method_u = str(method or "GET").strip().upper()
+        eff_cache = cache if cache is not None else self.cache
         req_kw: dict[str, Any] = dict(
             params=params, json_body=json_body, data=data, timeout=timeout, retries=retries, headers=headers,
             wayback_fallback=wayback_fallback, before_date=before_date, use_cache=use_cache, force_refresh=force_refresh,
-            cache_ttl_s=cache_ttl_s, cache=cache if cache is not None else self.cache, validate_resp=_validate,
+            cache_ttl_s=cache_ttl_s, cache=eff_cache, validate_resp=_validate,
         )
         if method_u == "GET" and _http_get is not _ORIG_HTTP_GET:
-            r = _http_get(url, **req_kw)
-            _validate(r)
-            return r
-        if method_u == "POST" and _http_post is not _ORIG_HTTP_POST:
-            r = _http_post(url, **req_kw)
-            _validate(r)
-            return r
-        return _http_request(method_u, url, **req_kw)
+            r = _http_get(url, **req_kw); _validate(r)
+        elif method_u == "POST" and _http_post is not _ORIG_HTTP_POST:
+            r = _http_post(url, **req_kw); _validate(r)
+        else:
+            r = _http_request(method_u, url, **req_kw)
+        acquire_cache.record_http_cache_event(self.search_cache_dir, r, eff_cache=eff_cache)
+        return r
 
     def preview_csv(
         self, filename: str, *, max_rows: int = 10, holdout_cutoff_year: int | None = None, cutoff_year: int | None = None, op: str = ">=",
@@ -804,7 +802,8 @@ class EvidenceStore:
         resp_url = str(getattr(r, "url", None) or url)
         if self._is_blocked(resp_url, unquote(resp_url)):
             raise BlindingBlockedError(f"Refused redirected blinded/excluded URL: {filename!r}")
-        return self.save_bytes(filename, r.content, source=source, url=resp_url, description=description, raw_http=True)
+        fc = bool(getattr(r, "from_cache", False))
+        return self.save_bytes(filename, r.content, source=source, url=resp_url, description=description, raw_http=True, from_cache=fc, cache_tier=str(getattr(r, "cache_tier", "") or ("l1" if fc else "live")), from_wayback=bool(getattr(r, "from_wayback", False)))
 
     def _process_html_document(
         self, html_text: str, *, url: str, final_url: str, prefix: str, source: str, table_source: str,
@@ -817,8 +816,8 @@ class EvidenceStore:
         csv_paths = self._save_tables_csv(tables, pfx, table_source, final_url, lambda tbl: f"{title[:80]} — {tbl['label']}: {tbl['caption'][:100]}") if (save_tables_csv and tables) else []
         text_path: str | None = None
         if save_text and body_text:
-            text_path = f"{pfx}_text.txt"
-            self.save_bytes(text_path, body_text[:max_text_chars].encode("utf-8"), source=source, url=final_url, description=f"{text_desc_prefix} {title[:120]}".strip(), raw_http=False)
+            text_path, ex = f"{pfx}_text.txt", (extra or {})
+            self.save_bytes(text_path, body_text[:max_text_chars].encode("utf-8"), source=source, url=final_url, description=f"{text_desc_prefix} {title[:120]}".strip(), raw_http=False, from_cache=(bool(ex["from_cache"]) if "from_cache" in ex else None), cache_tier=(str(ex.get("cache_tier") or "") or None), from_wayback=(bool(ex["from_wayback"]) if "from_wayback" in ex else None))
         return {"url": url, "final_url": final_url, "title": title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "text_file": text_path, **(extra or {})}
 
     def fetch_html_tables(
@@ -842,7 +841,7 @@ class EvidenceStore:
                 r.text, url=url, final_url=str(getattr(r, "url", None) or url), prefix=prefix, source=source,
                 table_source=f"{source} (HTML Table Extraction)", text_desc_prefix="Extracted text for",
                 save_tables_csv=save_tables_csv, save_text=save_text, max_text_chars=max_text_chars,
-                extra={"from_cache": bool(getattr(r, "from_cache", False)), "from_wayback": bool(getattr(r, "from_wayback", False))},
+                extra={"from_cache": bool(getattr(r, "from_cache", False)), "cache_tier": str(getattr(r, "cache_tier", "") or ("l1" if getattr(r, "from_cache", False) else "live")), "from_wayback": bool(getattr(r, "from_wayback", False))},
             )
         except BlindingBlockedError:
             return {"url": url, "blocked": True, "n_tables": 0, "tables": [], "table_csvs": []}

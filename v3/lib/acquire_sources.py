@@ -99,6 +99,15 @@ def _response_json(resp: Any) -> Any:
     return json.loads(raw.decode("utf-8"))
 
 
+def _cache_provenance(resp: Any) -> dict[str, Any]:
+    fc = bool(getattr(resp, "from_cache", False))
+    return {
+        "from_cache": fc,
+        "cache_tier": str(getattr(resp, "cache_tier", "") or ("l1" if fc else "live")),
+        "from_wayback": bool(getattr(resp, "from_wayback", False)),
+    }
+
+
 def _final_url(resp: Any, fallback: str) -> str:
     return str(getattr(resp, "url", "") or fallback)
 
@@ -131,7 +140,7 @@ def eurostat_fetch(
     resp = store.http_request("GET", url, params=params)
     furl = _final_url(resp, url)
     _check_not_blocked(store, fn, furl)
-    return store.save_bytes(fn, resp.content, source="Eurostat Dissemination SDMX 2.1 API", url=furl, description=desc, raw_http=True, http_method="GET")
+    return store.save_bytes(fn, resp.content, source="Eurostat Dissemination SDMX 2.1 API", url=furl, description=desc, raw_http=True, http_method="GET", **_cache_provenance(resp))
 
 
 def ecdc_atlas_fetch(
@@ -219,7 +228,7 @@ def ecdc_atlas_fetch(
         raise RuntimeError(f"Unexpected ECDC Atlas payload from {furl}: expected JSON object or array")
     return store.save_bytes(
         fn, resp.content, source="ECDC Surveillance Atlas REST API", url=furl,
-        description=desc, http_method=http_method, raw_http=raw_http,
+        description=desc, http_method=http_method, raw_http=raw_http, **_cache_provenance(resp),
     )
 
 
@@ -253,7 +262,7 @@ def cdc_atlasplus_fetch(
         raise RuntimeError("Unexpected CDC AtlasPlus payload: expected JSON object")
     return store.save_bytes(
         fn, resp.content, source="CDC AtlasPlus API", url=furl,
-        description=desc, http_method="POST", raw_http=False,
+        description=desc, http_method="POST", raw_http=False, **_cache_provenance(resp),
     )
 
 
@@ -457,7 +466,7 @@ def iarc_globocan_fetch(
         raise RuntimeError(f"Empty or invalid IARC GLOBOCAN dataset response from {furl}")
     return store.save_bytes(
         fn, resp.content, source="IARC Global Cancer Observatory API", url=furl,
-        description=desc, raw_http=True, http_method="GET",
+        description=desc, raw_http=True, http_method="GET", **_cache_provenance(resp),
     )
 
 
@@ -521,10 +530,10 @@ def who_gho_fetch(
         break
 
     if pages_fetched == 1 and not truncated and first_resp is not None:
-        store.save_bytes(fn, first_resp.content, source="WHO Global Health Observatory OData API", url=first_url, description=desc, raw_http=True)
+        store.save_bytes(fn, first_resp.content, source="WHO Global Health Observatory OData API", url=first_url, description=desc, raw_http=True, **_cache_provenance(first_resp))
     else:
         merged = {"indicator_code": code, "country_iso3": iso, "pages_fetched": pages_fetched, "truncated": truncated, "value": all_rows}
-        store.save_bytes(fn, json.dumps(merged, indent=2).encode("utf-8"), source="WHO Global Health Observatory OData API", url=first_url, description=desc, raw_http=False)
+        store.save_bytes(fn, json.dumps(merged, indent=2).encode("utf-8"), source="WHO Global Health Observatory OData API", url=first_url, description=desc, raw_http=False, **(_cache_provenance(first_resp) if first_resp is not None else {}))
     return all_rows
 
 
@@ -541,7 +550,7 @@ def world_bank_fetch(
     j = _response_json(r)
     if not isinstance(j, list) or len(j) < 2 or (isinstance(j[0], Mapping) and "message" in j[0]) or (j[1] is not None and not isinstance(j[1], list)):
         raise RuntimeError(f"Unexpected World Bank WDI payload for {iso}/{code}")
-    store.save_bytes(fn, r.content, source="World Bank WDI API", url=_final_url(r, url), description=desc, raw_http=True)
+    store.save_bytes(fn, r.content, source="World Bank WDI API", url=_final_url(r, url), description=desc, raw_http=True, **_cache_provenance(r))
     out: dict[int, float] = {}
     for row in (j[1] or []):
         if isinstance(row, Mapping) and row.get("value") is not None and row.get("date"):
@@ -647,7 +656,7 @@ def dhs_fetch(
     }
     fn = filename or _safe_filename(f"dhs_{country_ids}_{indicator_ids}_{eff_b}.json")
     desc = description or f"DHS {indicator_ids} for {country_ids} ({eff_b}; {len(all_rows)} rows, {pages_fetched}/{total_pages} pages)"
-    store.save_bytes(fn, json.dumps(combined, indent=2).encode("utf-8"), source="DHS Program Indicator API", url=_final_url(r, url), description=desc, raw_http=False)
+    store.save_bytes(fn, json.dumps(combined, indent=2).encode("utf-8"), source="DHS Program Indicator API", url=_final_url(r, url), description=desc, raw_http=False, **_cache_provenance(r))
     return all_rows
 
 

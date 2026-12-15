@@ -43,6 +43,7 @@ VM_JOB_PY = REPO_ROOT / "cloud" / "vm_job.py"
 DEFAULT_DMB_ROOT = Path(os.environ.get("DMB_ROOT", str(Path.home() / "disease-model-benchmark")))
 DEFAULT_OUT_ROOT = Path(os.environ.get("MA_COILED_SWEEP_OUT", str(Path.home() / "modeling-agentic-keep" / "coiled_dmb")))
 DEFAULT_ENV_FILE = Path(os.environ.get("MA_ENV_FILE", str(Path.home() / "modeling-agentic" / ".env")))
+DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX = "outputs/acquire-cache"
 
 DEFAULT_TASK_SETS = (
     "tasks_e2e_v2_postcutoff_2026",
@@ -566,6 +567,46 @@ def _write_manifest(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def validate_acquire_cache_blob_prefix(
+    blob_prefix: str,
+    store_account: str,
+    *,
+    check_remote: bool = True,
+    service: Any | None = None,
+) -> str:
+    """Validate `<container>/<prefix>` syntax and (when live-launching) verify the Azure Blob container exists."""
+    cleaned = str(blob_prefix or "").strip().strip("/")
+    if not cleaned:
+        return ""
+    if "/" not in cleaned or not cleaned.partition("/")[0] or not cleaned.partition("/")[2]:
+        raise SystemExit(
+            f"--acquire-cache-blob-prefix={blob_prefix!r} must be '<container>/<prefix>' "
+            f"(e.g. {DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX!r})"
+        )
+    if not check_remote:
+        return cleaned
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from v3.lib.acquire_cache import check_blob_container
+
+    status, detail = check_blob_container(store_account, cleaned, service=service)
+    if status == "invalid_prefix":
+        raise SystemExit(f"Invalid --acquire-cache-blob-prefix: {detail}")
+    if status == "missing_container":
+        raise SystemExit(
+            f"Azure Blob L2 cache misconfigured: {detail}. "
+            f"Pass e.g. --acquire-cache-blob-prefix {DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX}"
+        )
+    if status == "unchecked":
+        print(
+            f"[WARN] Could not verify Azure Blob L2 cache container for {store_account}/{cleaned} ({detail}); continuing.",
+            flush=True,
+        )
+    else:
+        print(f"[ACQUIRE-CACHE] Verified Azure Blob L2 container: {detail}", flush=True)
+    return cleaned
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     sweep = _slug(args.sweep, max_len=28)
     dmb_root = Path(args.dmb_root).expanduser().resolve()
@@ -601,6 +642,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
         raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-map, or --local-data-dir")
     if prep_map and local_data_src is not None:
         raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-map")
+    eff_cache_mode = str(getattr(args, "acquire_cache_mode", "") or "").strip()
+    eff_cache_prefix = str(getattr(args, "acquire_cache_blob_prefix", "") or "").strip()
+    if agent_mode != "bare" and eff_cache_mode in ("readonly", "readwrite") and not eff_cache_prefix:
+        eff_cache_prefix = DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX
+    if agent_mode != "bare" and eff_cache_prefix and eff_cache_mode != "off":
+        eff_cache_prefix = validate_acquire_cache_blob_prefix(
+            eff_cache_prefix,
+            args.store_account,
+            check_remote=not args.dry_run,
+        )
     secret_names = [] if agent_mode == "bare" else ["OPENAI_API_KEY"]
     for opt_k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OPENAI_BASE_URL"):
         if child_env.get(opt_k):
@@ -672,8 +723,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             canary_check=args.canary_check,
             micro_smoke=args.micro_smoke,
             agent_mode=agent_mode,
-            acquire_cache_mode=getattr(args, "acquire_cache_mode", ""),
-            acquire_cache_blob_prefix=getattr(args, "acquire_cache_blob_prefix", ""),
+            acquire_cache_mode=eff_cache_mode,
+            acquire_cache_blob_prefix=eff_cache_prefix,
             include_anthropic_key=use_anthropic_key,
             stop_after=getattr(args, "stop_after", None),
             no_upfront_lab=bool(getattr(args, "no_upfront_lab", False)),
@@ -899,7 +950,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument(
         "--acquire-cache-blob-prefix",
         default="",
-        help="Optional Azure Blob L2 acquisition cache prefix forwarded to dmb_vm_entrypoint.py",
+        help=(
+            "Azure Blob L2 acquisition cache '<container>/<prefix>' forwarded to dmb_vm_entrypoint.py "
+            f"(defaults to {DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX!r} when --acquire-cache-mode is readonly/readwrite)"
+        ),
     )
     p_l.add_argument("--coiled-python", default=None, help="Python executable with `coiled` installed")
     p_l.add_argument("--dry-run", action="store_true", help="Stage blinded payloads & print commands without calling Coiled")
