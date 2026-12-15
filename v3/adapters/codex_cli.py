@@ -299,7 +299,8 @@ def _run_codex_once(
     valid_imgs = [p for p in (images or []) if Path(p).is_file()][:6]
     for img in valid_imgs:
         cmd += ["--image", img]
-    cmd += ["--", prompt]
+    # Pass prompt via stdin (`-`) rather than argv so >128 KB prompts never hit Linux MAX_ARG_STRLEN (Errno 7).
+    cmd.append("-")
 
     pre_snap = _snapshot_dir_hashes(Path(cwd)) if use_ro_hash_guard else {}
     t0 = time.monotonic()
@@ -315,7 +316,7 @@ def _run_codex_once(
         "cwd": str(cwd),
         "env": env,
         "log_path": log_path,
-        "stdin_text": None,
+        "stdin_text": prompt,
         "timeout_s": timeout_s,
     }
     if idle_timeout_s is not None and accepts_kwarg(popen_fn, "idle_timeout_s"):

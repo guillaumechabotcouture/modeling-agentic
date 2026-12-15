@@ -1026,6 +1026,53 @@ def test_security_log_secret_redaction_and_imds_ssrf_guard() -> None:
         acquire._assert_safe_fetch_url(ok_url)
 
 
+def test_codex_passes_large_prompt_via_stdin_not_argv() -> None:
+    """Codex CLI must pass prompts via stdin (`-`) so >128 KB prompts never hit Linux MAX_ARG_STRLEN (Errno 7)."""
+    big_prompt = "Audit this workspace carefully.\n" + ("X" * 250_000)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ch = root / "codex_home"
+        img = root / "fig1.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        seen: list[tuple[list[str], str | None]] = []
+
+        def fake_popen(cmd, *, cwd, env, log_path, stdin_text, timeout_s, idle_timeout_s=None):
+            seen.append((list(cmd), stdin_text))
+            return 0, ['{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'], False
+
+        for resume in (False, True):
+            run_codex(
+                big_prompt,
+                model="gpt-6.2-sol-healthcare",
+                cwd=root,
+                codex_home=ch,
+                log_path=root / f"c_{resume}.log",
+                resume=resume,
+                read_only=True,
+                images=[str(img)],
+                popen_fn=fake_popen,
+            )
+
+        assert len(seen) == 2
+        for cmd, stdin_txt in seen:
+            assert cmd[-1] == "-", cmd[-4:]
+            assert big_prompt not in cmd
+            assert max(len(a) for a in cmd) < 1024, "CLI argv must stay tiny even for 250 KB prompts"
+            assert stdin_txt == big_prompt
+
+        # End-to-end non-blocking pipe check: stream_popen must deliver 250 KB stdin without deadlocking
+        rc, lines, timed_out = stream_popen(
+            [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+            cwd=str(root),
+            env=dict(os.environ),
+            log_path=root / "big_stdin.log",
+            stdin_text=big_prompt,
+            timeout_s=15,
+        )
+        assert rc == 0 and not timed_out
+        assert any(str(len(big_prompt)) in ln for ln in lines), lines
+
+
 def run_self_tests() -> None:
     tests = [
         test_p0_1_codex_auth_never_in_log_dir_and_cleaned_up,
@@ -1041,6 +1088,7 @@ def run_self_tests() -> None:
         test_overlayfs_swap_restores_backup_if_install_fails,
         test_cli_adapters_preserve_active_python_env_ahead_of_usr_local_bin,
         test_security_log_secret_redaction_and_imds_ssrf_guard,
+        test_codex_passes_large_prompt_via_stdin_not_argv,
     ]
     for fn in tests:
         fn()
