@@ -1114,13 +1114,20 @@ def check_calibration_and_holdout(
     ho_usable, tr_usable = [r for r in ho_rows if _usable_row(r)], [r for r in tr_rows if _usable_row(r)]
     metrics["n_train_usable_rows"], metrics["n_holdout_usable_rows"] = len(tr_usable), len(ho_usable)
     has_non_temp = any(bool(cal_doc.get(k)) for k in ("cross_sectional_validation", "external_benchmarks", "benchmark_replay", "empirical_benchmarks"))
+    is_phase2_recal = (
+        isinstance(metrics.get("intervention_contract"), dict)
+        and str(metrics["intervention_contract"].get("study_phase") or "").strip().lower() == "phase2_unblinded_recalibration"
+    )
     if sealed_preholdout and stage == "cal":
         if not [r for r in ro_rows if _usable_row(r)] and not has_non_temp:
             hard.append("sealed pre-holdout Stage 2a missing pre-holdout out-of-sample checks (rolling_origin rows or external/benchmark validation)")
         if ho_usable:
             warn.append(f"sealed pre-holdout Stage 2a unexpectedly emitted {len(ho_usable)} split='holdout' row(s) before unlock")
     elif not ho_usable and not _has_numeric_holdout_struct(cal_doc.get("holdout")):
-        hard.append("no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') or structured calibration.json['holdout']")
+        if is_phase2_recal and ([r for r in ro_rows if _usable_row(r)] or has_non_temp):
+            metrics["phase2_unblinded_recalibration_oos_via_rolling_or_benchmark"] = True
+        else:
+            hard.append("no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') or structured calibration.json['holdout']")
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 

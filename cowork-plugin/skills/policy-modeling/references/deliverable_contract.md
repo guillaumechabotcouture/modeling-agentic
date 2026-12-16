@@ -2,7 +2,7 @@
 
 Every completed workspace conforms to these exact paths and schemas:
 
-1. **`decision_contract.yaml`**: `question`, `mode` (`standard`|`deep`), `comparators`, `primary_datasets`, `train_holdout_split`, `holdout_seal`, `heldout_benchmarks`, `primary_claims` (with `claim_type`: `empirical_forensic | calibration_fit | directional_policy | quantitative_policy`), `claim_evidence`, `pivotal_targets`, `perspectives`, `horizons`, `budget_caps`, and (Deep Mode) `competing_hypotheses` + `rolling_origin_folds`.
+1. **`decision_contract.yaml`** *(+ optional shared **`intervention_contract.yaml`**)*: `question`, `mode` (`standard`|`deep`), `comparators` (recommended `<= 3–4` structurally distinct active levers per coupled engine), `primary_datasets`, `train_holdout_split`, `holdout_seal`, `heldout_benchmarks`, `primary_claims` (with `claim_type`: `empirical_forensic | calibration_fit | directional_policy | quantitative_policy`), `claim_evidence`, `pivotal_targets`, `perspectives`, `horizons`, `budget_caps`, and (Deep Mode) `competing_hypotheses` + `rolling_origin_folds`. When an optional `intervention_contract.yaml` is present (shared across sibling studies via `--intervention-contract` or workspace root), `v3.verifier` validates its `interventions` (`lever_id`, `target_eligibility_denominator`, `unit_cost_basis`), `economic_basis`, and optional `study_phase` / `phase2_recalibration_handoff` schema.
 2. **`data_collected/manifest.json`**: lists every primary raw file with `filename`, `source`, `source_url`/`url` (`http://` or `https://`), `sha256`, and `description`.
 3. **`model/reproduce.py`**:
    - Reads `DMB_DATA_DIR` (default `data_collected/`) and writes `DMB_OUT_DIR` (default `output/`).

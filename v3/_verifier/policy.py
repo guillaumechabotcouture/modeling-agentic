@@ -578,6 +578,41 @@ def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], met
         hard.append(f"cross-file posterior mismatch between model_spec.yaml and calibration.json: {'; '.join(drifts[:5])}")
 
 
+_PHASE2_DISCLOSURE_RE = re.compile(
+    r"\b(?:unblinded(?:\s+post[- ]falsification)?\s+recalibrat(?:ion|ed)|"
+    r"post[- ]falsification\s+recalibrat(?:ion|ed)|"
+    r"phase[- ]?2\s+unblinded|conditioned\s+on\s+(?:the\s+)?unblinded)\b",
+    re.I,
+)
+
+
+def _read_ic_phase_and_anchors(app_dir: Path) -> tuple[str, list[str]]:
+    ic_p = app_dir / "intervention_contract.yaml"
+    if not ic_p.is_file() or ic_p.is_symlink():
+        return "", []
+    doc = _safe_read_yaml(ic_p)
+    if not isinstance(doc, dict):
+        return "", []
+    phase = str(doc.get("study_phase") or "").strip().lower()
+    ho = doc.get("phase2_recalibration_handoff") if isinstance(doc.get("phase2_recalibration_handoff"), dict) else {}
+    raw_a = ho.get("unblinded_anchors") if isinstance(ho.get("unblinded_anchors"), list) else []
+    anchors = [str(a).strip() for a in raw_a if isinstance(a, str) and a.strip()]
+    return phase, anchors
+
+
+def _anchor_claimed_untouched(text: str, anchors: list[str]) -> str | None:
+    """Return anchor name if text makes an untouched/single-look holdout claim within 240 chars of an unblinded anchor."""
+    if not text or not anchors:
+        return None
+    for m in _UNTOUCHED_HOLDOUT_RE.finditer(text):
+        window = text[max(0, m.start() - 240): min(len(text), m.end() + 240)].casefold()
+        for anc in anchors:
+            parts = [p for p in re.split(r"[\s_\-]+", anc.casefold()) if p]
+            if parts and re.search(r"(?<![\w\-])" + r"[\s_\-]+".join(re.escape(p) for p in parts) + r"(?![\w\-])", window):
+                return anc
+    return None
+
+
 def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     rep_p, bib_p, ans_p = app_dir / "output" / "report.md", app_dir / "output" / "bibliography.json", app_dir / "output" / "answer.json"
     if not rep_p.is_file():
@@ -594,16 +629,32 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
     for k, v in (("holdout_seal_status", seal_st), ("holdout_pre_unlock_seal_status", pre_seal), ("holdout_eval_looks_logged", n_ho)):
         if v:
             metrics[k] = v
+    ic_phase, p2_anchors = _read_ic_phase_and_anchors(app_dir)
+    has_independent_seal = seal_st == "sealed" or pre_seal == "sealed"
+    p2_unsealed = ic_phase == "phase2_unblinded_recalibration" and not has_independent_seal
     exposed = seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")
     if exposed and _UNTOUCHED_HOLDOUT_RE.search(txt):
         hard.append(f"report.md claims a 'sealed/untouched/unseen/scored-once' holdout despite holdout_seal_audit.json seal_status={seal_st!r}")
     if n_ho >= 2 and _UNTOUCHED_HOLDOUT_RE.search(txt):
         hard.append(f"report.md describes the holdout as 'untouched/unseen/scored-once/single-look' despite audit log recording {n_ho} holdout evaluations")
+    if ic_phase == "phase2_unblinded_recalibration":
+        if not _PHASE2_DISCLOSURE_RE.search(txt):
+            hard.append("INTERVENTION_CONTRACT_INVALID: report.md must explicitly disclose that this is an unblinded post-falsification recalibration (study_phase='phase2_unblinded_recalibration')")
+        if p2_unsealed and _UNTOUCHED_HOLDOUT_RE.search(txt):
+            hard.append("INTERVENTION_CONTRACT_INVALID: report.md claims an 'untouched/single-look/blinded' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
+        elif (bad_anc := _anchor_claimed_untouched(txt, p2_anchors)):
+            hard.append(f"INTERVENTION_CONTRACT_INVALID: report.md claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
     for lbl, ap in (("model/reproduce.py", app_dir / "model" / "reproduce.py"), ("output/publication_brief.md", app_dir / "output" / "publication_brief.md")):
-        if (n_ho >= 2 or exposed) and ap.is_file() and not ap.is_symlink():
+        if ap.is_file() and not ap.is_symlink():
             try:
-                if _UNTOUCHED_HOLDOUT_RE.search(ap.read_text(encoding="utf-8", errors="replace")):
+                ap_txt = ap.read_text(encoding="utf-8", errors="replace")
+                if (n_ho >= 2 or exposed) and _UNTOUCHED_HOLDOUT_RE.search(ap_txt):
                     hard.append(f"{lbl} claims 'scored once / untouched / single-look' holdout despite audit recording seal_status={seal_st or 'unknown'!r} and {n_ho} holdout evaluation(s)")
+                if ic_phase == "phase2_unblinded_recalibration":
+                    if p2_unsealed and _UNTOUCHED_HOLDOUT_RE.search(ap_txt):
+                        hard.append(f"INTERVENTION_CONTRACT_INVALID: {lbl} claims 'scored once / untouched / single-look' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
+                    elif (bad_anc := _anchor_claimed_untouched(ap_txt, p2_anchors)):
+                        hard.append(f"INTERVENTION_CONTRACT_INVALID: {lbl} claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
             except OSError:
                 pass
 
@@ -614,8 +665,8 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
         for lbl, cv in (("answer.json", ans_doc.get("holdout_looks")), ("answer.json.holdout", hd.get("holdout_looks")), ("answer.json.scope_declarations", sd.get("holdout_looks"))):
             if n_ho >= 2 and (al := _to_float(cv)) is not None and math.isfinite(al) and int(al) < n_ho:
                 hard.append(f"{lbl} reports holdout_looks={int(al)} contradicting authoritative audit count {n_ho}")
-        if exposed and sd.get("physically_sealed_holdout") is True:
-            hard.append(f"answer.json claims physically_sealed_holdout=True despite holdout_seal_audit.json seal_status={seal_st!r}")
+        if (exposed or p2_unsealed) and sd.get("physically_sealed_holdout") is True:
+            hard.append(f"answer.json claims physically_sealed_holdout=True despite holdout_seal_audit.json seal_status={seal_st or ic_phase!r}")
 
     if isinstance(ea := metrics.get("ensemble_stacking_audit"), dict) and int(ea.get("n_models") or 0) >= 1 and ea.get("n_nonzero_weights") == 1:
         am = str((ans_doc or {}).get("ensemble_mode") or ((ans_doc or {}).get("scope_declarations") or {}).get("ensemble_mode") or "").strip().lower() if isinstance(ans_doc, dict) else ""
@@ -751,6 +802,14 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
     n_ho, seal_st, pre_seal = _read_holdout_audit_state(root)
     if (n_ho >= 2 or seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")) and _UNTOUCHED_HOLDOUT_RE.search(pub_txt):
         issues.append(f"output/publication_brief.md claims 'scored once / untouched / single-look' holdout despite audit recording seal_status={seal_st or 'unknown'!r} and {n_ho} holdout evaluation(s)")
+    ic_phase, p2_anchors = _read_ic_phase_and_anchors(root)
+    if ic_phase == "phase2_unblinded_recalibration":
+        if not _PHASE2_DISCLOSURE_RE.search(pub_txt):
+            issues.append("INTERVENTION_CONTRACT_INVALID: output/publication_brief.md must explicitly disclose unblinded post-falsification recalibration (study_phase='phase2_unblinded_recalibration')")
+        if seal_st != "sealed" and pre_seal != "sealed" and _UNTOUCHED_HOLDOUT_RE.search(pub_txt):
+            issues.append("INTERVENTION_CONTRACT_INVALID: output/publication_brief.md claims 'scored once / untouched / single-look' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
+        elif (bad_anc := _anchor_claimed_untouched(pub_txt, p2_anchors)):
+            issues.append(f"INTERVENTION_CONTRACT_INVALID: output/publication_brief.md claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
 
     cr_doc = _safe_read_json(root / "output" / "claim_review.json")
     if isinstance(cr_doc, dict):

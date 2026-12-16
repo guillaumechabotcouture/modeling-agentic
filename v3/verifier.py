@@ -33,9 +33,10 @@ from v3._verifier.common import (
 )
 from v3._verifier.contract import (
     _bib_ref_resolves, _build_bib_index, _evidence_contract_issues,
-    _extract_contract_claim_types, _normalize_pivotal_contract_spec,
+    _extract_contract_claim_types, _load_yaml_strict_unique, _normalize_pivotal_contract_spec,
     _pivotal_targets_contract_issues, check_bibliography_cutoff, check_claim_provenance,
-    check_data_and_contract, check_pivotal_targets, extract_evidence_cutoff_year,
+    check_data_and_contract, check_intervention_contract, check_pivotal_targets,
+    extract_evidence_cutoff_year, validate_intervention_contract_doc,
 )
 from v3._verifier.policy import (
     _collect_answer_scalars, _extract_report_numbers, _num_in_report,
@@ -52,9 +53,10 @@ __all__ = [
     "check_brief_clean_preamble", "check_brief_preamble_text", "check_calibration_and_holdout",
     "check_calibration_stage_deliverables", "check_cea_dominance_consistency",
     "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_data_and_contract",
-    "check_deliverables", "check_invariants_and_policy", "check_offline_reproduction",
+    "check_deliverables", "check_intervention_contract", "check_invariants_and_policy", "check_offline_reproduction",
     "check_pivotal_targets", "check_publication_brief_honesty", "check_report_audit",
-    "check_sensitivity_audit", "extract_evidence_cutoff_year", "verify_workspace", "main",
+    "check_sensitivity_audit", "extract_evidence_cutoff_year", "validate_intervention_contract_doc",
+    "verify_workspace", "main",
 ]
 
 
@@ -69,6 +71,7 @@ def verify_workspace(
     sealed_preholdout: bool = False,
     forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
+    locked_intervention_contract_path: str | Path | None = None,
     is_deep: bool = False,
     evidence_cutoff_year: int | None = None,
 ) -> dict[str, Any]:
@@ -79,6 +82,9 @@ def verify_workspace(
     metrics: dict[str, Any] = {}
 
     check_data_and_contract(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
+    check_intervention_contract(
+        root, hard, warn, metrics, locked_intervention_contract_path=locked_intervention_contract_path,
+    )
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
         check_calibration_and_holdout(
@@ -130,8 +136,12 @@ def main() -> int:
     ap.add_argument("--stage", choices=["cal", "full"], default="full")
     ap.add_argument("--skip-repro", action="store_true")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "300")))
+    ap.add_argument("--locked-intervention-contract", default=None, help="Optional host-locked intervention_contract.yaml path for immutability check")
     args = ap.parse_args()
-    rep = verify_workspace(args.app_dir, stage=args.stage, run_repro=not args.skip_repro, repro_timeout_s=args.repro_timeout)
+    rep = verify_workspace(
+        args.app_dir, stage=args.stage, run_repro=not args.skip_repro, repro_timeout_s=args.repro_timeout,
+        locked_intervention_contract_path=args.locked_intervention_contract,
+    )
     print(json.dumps(rep, indent=2), flush=True)
     return 0 if rep["ok"] else 1
 

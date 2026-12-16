@@ -155,6 +155,7 @@ def stage_blinded_payload(
     agent_mode: str = "v3",
     prepared_intake_src: Path | None = None,
     local_data_src: Path | None = None,
+    intervention_contract_src: Path | None = None,
 ) -> Path:
     """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
 
@@ -232,6 +233,11 @@ def stage_blinded_payload(
             ],
         )
         shutil.copy2(src_contract, prep_dst / "decision_contract.yaml")
+        src_prep_ic = src_root / "intervention_contract.yaml"
+        if src_prep_ic.is_symlink():
+            raise ValueError(f"Prepared intake intervention_contract.yaml must not be a symlink: {src_prep_ic}")
+        if src_prep_ic.is_file():
+            shutil.copy2(src_prep_ic, prep_dst / "intervention_contract.yaml")
     if local_data_src is not None:
         if prepared_intake_src is not None:
             raise ValueError("local_data_src cannot be combined with prepared_intake_src")
@@ -256,6 +262,23 @@ def stage_blinded_payload(
                 if n.startswith(".") or n == "__pycache__" or os.path.islink(os.path.join(d, n))
             ],
         )
+    if intervention_contract_src is not None:
+        if agent_mode == "bare":
+            raise ValueError("intervention_contract_src cannot be used with agent_mode='bare'")
+        raw_ic = Path(intervention_contract_src).expanduser()
+        cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
+        mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+        while True:
+            if cur_p.is_symlink() and str(cur_p) not in mac_sys_links:
+                raise ValueError(f"intervention_contract_src must not be or traverse a symlink: {raw_ic}")
+            if cur_p.parent == cur_p:
+                break
+            cur_p = cur_p.parent
+        if raw_ic.name.lower() in FORBIDDEN_PAYLOAD_NAMES:
+            raise ValueError(f"BLINDING VIOLATION: intervention_contract_src uses forbidden name: {raw_ic.name}")
+        if not raw_ic.is_file():
+            raise FileNotFoundError(f"intervention_contract_src does not exist: {raw_ic}")
+        shutil.copy2(raw_ic.resolve(), payload_dir / "intervention_contract.yaml")
     assert_payload_blinded(dest_dir)
     return dest_dir
 
@@ -340,6 +363,7 @@ def build_vm_job_command(
     prepared_intake_rel_dir: str | None = None,
     local_data_rel_dir: str | None = None,
     local_data_exclude_regex: str | None = None,
+    intervention_contract_rel_path: str | None = None,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -427,6 +451,8 @@ def build_vm_job_command(
             cmd.extend(["--local-data-dir", str(local_data_rel_dir)])
         if local_data_exclude_regex:
             cmd.extend(["--local-data-exclude-regex", str(local_data_exclude_regex)])
+        if intervention_contract_rel_path:
+            cmd.extend(["--intervention-contract", str(intervention_contract_rel_path)])
     return cmd
 
 
@@ -635,11 +661,37 @@ def cmd_launch(args: argparse.Namespace) -> int:
         except re.error as exc:
             raise SystemExit(f"--local-data-exclude-regex invalid regex: {exc}") from exc
 
+    intervention_contract_src: Path | None = None
+    if getattr(args, "intervention_contract", None):
+        raw_ic = Path(args.intervention_contract).expanduser()
+        cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
+        mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+        while True:
+            if cur_p.is_symlink() and str(cur_p) not in mac_sys_links:
+                raise SystemExit(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
+            if cur_p.parent == cur_p:
+                break
+            cur_p = cur_p.parent
+        if raw_ic.name.lower() in FORBIDDEN_PAYLOAD_NAMES:
+            raise SystemExit(f"BLINDING VIOLATION: --intervention-contract uses forbidden file name: {raw_ic.name}")
+        if not raw_ic.is_file():
+            raise SystemExit(f"--intervention-contract does not exist: {raw_ic}")
+        try:
+            sys.path.insert(0, str(repo_tree))
+            from v3 import verifier as _v3_verifier
+            ic_doc = _v3_verifier._load_yaml_strict_unique(raw_ic.read_text(encoding="utf-8"))
+            ic_hard, _, _ = _v3_verifier.validate_intervention_contract_doc(ic_doc)
+        except Exception as exc:
+            raise SystemExit(f"--intervention-contract parse/validation error ({raw_ic}): {exc}") from exc
+        if ic_hard:
+            raise SystemExit(f"--intervention-contract schema invalid: {'; '.join(ic_hard)}")
+        intervention_contract_src = raw_ic.resolve()
+
     child_env = load_dotenv_to_env(env_file)
     agent_mode = getattr(args, "agent", "v3")
     prep_map = parse_prepared_intake_map(getattr(args, "prepared_intake_map", None))
-    if agent_mode == "bare" and (args.canary_check or args.micro_smoke or getattr(args, "stop_after", None) or prep_map or local_data_src is not None):
-        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-map, or --local-data-dir")
+    if agent_mode == "bare" and (args.canary_check or args.micro_smoke or getattr(args, "stop_after", None) or prep_map or local_data_src is not None or intervention_contract_src is not None):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-map, --local-data-dir, or --intervention-contract")
     if prep_map and local_data_src is not None:
         raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-map")
     eff_cache_mode = str(getattr(args, "acquire_cache_mode", "") or "").strip()
@@ -694,6 +746,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             agent_mode=agent_mode,
             prepared_intake_src=prep_src,
             local_data_src=local_data_src,
+            intervention_contract_src=intervention_contract_src,
         )
         vm_out_root = sweep_dir / "vm_jobs"
         store_prefix = f"outputs/dmb/{sweep}/{job_id}"
@@ -733,6 +786,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             prepared_intake_rel_dir=".dmb_payload/prepared_intake" if prep_src is not None else None,
             local_data_rel_dir=".dmb_payload/local_data" if local_data_src is not None else None,
             local_data_exclude_regex=getattr(args, "local_data_exclude_regex", None),
+            intervention_contract_rel_path=".dmb_payload/intervention_contract.yaml" if intervention_contract_src is not None else None,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -747,6 +801,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "log_path": str(log_p),
             "prepared_intake_src": str(prep_src) if prep_src is not None else None,
             "local_data_src": str(local_data_src) if local_data_src is not None else None,
+            "intervention_contract_src": str(intervention_contract_src) if intervention_contract_src is not None else None,
             "status": "dry_run" if args.dry_run else "launching",
             "returncode": None,
             "trial_dir": None,
@@ -909,6 +964,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--instruction-file", default=None, help="Path to a custom study instruction markdown file (mutually exclusive with --tasks)")
     p_l.add_argument("--local-data-dir", default=None, help="Optional local folder of scientific papers & datasets to bundle and upload to the VM")
     p_l.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during local data ingest")
+    p_l.add_argument("--intervention-contract", default=None, help="Optional shared intervention_contract.yaml to stage & validate across sibling studies")
     p_l.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Run v3 exoskeleton or unconstrained bare Claude baseline")
     p_l.add_argument("--tree", default=str(REPO_ROOT), help="Clean git tree to ship")
     p_l.add_argument("--dmb-root", default=str(DEFAULT_DMB_ROOT))

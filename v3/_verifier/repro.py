@@ -105,9 +105,10 @@ def _stage_cleanroom_workspace(
         metrics["repro_sha_mismatch_files"] = sha_mismatch
         warn.append(f"clean-room skipped {len(sha_mismatch)} manifest file(s) due to SHA-256 mismatch: {', '.join(sha_mismatch[:5])}")
 
-    dc_src = app_dir / "decision_contract.yaml"
-    if dc_src.is_file() and not dc_src.is_symlink():
-        shutil.copy2(dc_src, tmp_root / "decision_contract.yaml")
+    for c_name in ("decision_contract.yaml", "intervention_contract.yaml"):
+        c_src = app_dir / c_name
+        if c_src.is_file() and not c_src.is_symlink():
+            shutil.copy2(c_src, tmp_root / c_name)
     for pkg in ("ma_lib", "v3"):
         pkg_src = app_dir / pkg
         if pkg_src.is_dir() and not pkg_src.is_symlink():

@@ -305,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--local-data-dir", type=Path, default=None, help="Optional local data directory to auto-ingest before Stage 1")
     ap.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during --local-data-dir auto-ingest")
     ap.add_argument("--pre-access-holdout-seal", type=Path, default=None, help="Optional YAML/JSON holdout_seal spec applied by host BEFORE Stage 1 agent access")
+    ap.add_argument("--intervention-contract", type=Path, default=None, help="Optional shared intervention_contract.yaml defining common eligibility, costing, and study phase")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
     ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
@@ -387,6 +388,30 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"--pre-access-holdout-seal does not exist: {raw_seal}")
         validated_pre_seal = raw_seal.resolve()
 
+    validated_ic: Path | None = None
+    if args.intervention_contract is not None:
+        raw_ic = Path(args.intervention_contract).expanduser()
+        cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
+        _mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+        check_p = cur_p
+        while True:
+            if check_p.is_symlink() and str(check_p) not in _mac_sys_links:
+                raise SystemExit(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
+            if check_p.parent == check_p:
+                break
+            check_p = check_p.parent
+        if not raw_ic.is_file():
+            raise SystemExit(f"--intervention-contract does not exist: {raw_ic}")
+        from v3 import verifier as _v3_verifier
+        try:
+            ic_doc = _v3_verifier._load_yaml_strict_unique(raw_ic.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"--intervention-contract parse error ({raw_ic}): {exc}") from exc
+        ic_hard, _, _ = _v3_verifier.validate_intervention_contract_doc(ic_doc)
+        if ic_hard:
+            raise SystemExit(f"--intervention-contract schema invalid: {'; '.join(ic_hard)}")
+        validated_ic = raw_ic.resolve()
+
     app_dir.mkdir(parents=True, exist_ok=True)
     instruction = Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
     cfg = V3Config(
@@ -416,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
         local_data_dir=validated_local_dir,
         local_data_exclude_regex=args.local_data_exclude_regex,
         pre_access_holdout_seal=validated_pre_seal,
+        intervention_contract=validated_ic,
     )
     _set_orchestrator_process_name("v3-orch")
     meta = V3Orchestrator(cfg).run(instruction)

@@ -63,6 +63,7 @@ _VALID_CLAIM_TYPES = frozenset({"empirical_forensic", "calibration_fit", "direct
 _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("PIVOTAL_CHECKS_INVALID", ("pivotal_targets", "pivotal_target_checks.json", "altered observed_anchor", "invalid ci ordering", "non-finite modeled_point")),
     ("CLAIM_PROVENANCE_INVALID", ("claim_provenance.json", "claim_evidence.", "no citable origin", "unresolved bib_ref", "not found in data_collected/manifest.json", "claim_type altered")),
+    ("INTERVENTION_CONTRACT_INVALID", ("intervention_contract_invalid", "intervention_contract.yaml")),
     ("TAIL_EXPLOSION", ("tail_explosion", "explosive predictive tail", "explosive tail")),
     ("SOLVER_NON_CONSERVATION", ("solver_non_conservation", "mass/population non-conservation", "conservation_ok", "conservation error")),
     ("NEGATIVE_TRAIN_R2", ("negative_train_r2", "negative training explained-variance", "negative train r2")),
@@ -101,12 +102,12 @@ def classify_hard_failure_code(msg: str) -> str:
     ml = str(msg or "").lower().strip()
     if ml.startswith(("clean-room offline reproduce.py", "offline reproduce.py")) or "reproduce.py" in ml.split(":", 1)[0]:
         return "REPRO_FAIL"
-    for code, toks in _FAILURE_CODE_RULES[:2]:
+    for code, toks in _FAILURE_CODE_RULES[:3]:
         if any(t in ml for t in toks):
             return code
     if ml.startswith("pivotal target '"):
         return "PIVOTAL_TARGET_MISS"
-    for code, toks in _FAILURE_CODE_RULES[2:]:
+    for code, toks in _FAILURE_CODE_RULES[3:]:
         if any(t in ml for t in toks):
             return code
     if "degenerate" in ml and "ci" in ml:

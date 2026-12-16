@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -24,6 +25,7 @@ from v3._verifier.common import (
     _safe_read_json,
     _safe_read_yaml,
     _to_float,
+    _validate_json_safe_tree,
     _verify_manifest_files,
 )
 
@@ -601,3 +603,432 @@ def check_data_and_contract(
     if fx_outliers:
         metrics["input_conversion_dispersion_flags"] = fx_outliers[:5]
         warn.append(f"extreme (>100x) conversion/FX factor dispersion in data_collected/: {', '.join(fx_outliers[:4])}")
+
+
+_VALID_STUDY_PHASES = frozenset({"standard", "phase1_blinded_falsification", "phase2_unblinded_recalibration"})
+_DC_COMP_KEYS = ("policy_levers", "levers", "interventions", "comparators", "strategies", "scenarios", "arms")
+_DC_ID_FIELDS = ("id", "lever_id", "arm_id", "strategy_id", "scenario_id", "comparator_id", "code", "key", "name", "label", "title")
+_DC_PROSE_FIELDS = frozenset({"description", "notes", "note", "rationale", "justification", "details", "summary", "comment", "comments"})
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys rather than silently overwriting them."""
+
+
+def _construct_unique_mapping(loader: _UniqueKeySafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            dup = key in mapping
+        except TypeError:
+            raise ValueError(f"unhashable YAML mapping key {key!r}")
+        if dup:
+            raise ValueError(f"duplicate YAML key {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
+
+
+def _load_yaml_strict_unique(text: str) -> Any:
+    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+
+
+def _has_cycle(obj: Any, _seen: set[int] | None = None) -> bool:
+    if not isinstance(obj, (dict, list, tuple)):
+        return False
+    seen = set() if _seen is None else _seen
+    oid = id(obj)
+    if oid in seen:
+        return True
+    seen.add(oid)
+    try:
+        if isinstance(obj, dict):
+            return any(_has_cycle(k, seen) or _has_cycle(v, seen) for k, v in obj.items())
+        return any(_has_cycle(v, seen) for v in obj)
+    finally:
+        seen.discard(oid)
+
+
+def _strict_nonempty_str(val: Any) -> str | None:
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def _strict_finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        fv = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _normalize_lever_id(lid: str) -> str:
+    return re.sub(r"[^\w]+", "_", lid.casefold()).strip("_")
+
+
+def _canonical_typed_obj(obj: Any, _seen: set[int] | None = None) -> Any:
+    """Encode Python values with explicit type tags so `True != 1` and `1 != 1.0` in lock comparisons."""
+    if obj is None:
+        return ["null", None]
+    if isinstance(obj, bool):
+        return ["bool", obj]
+    if isinstance(obj, int):
+        return ["int", str(obj)]
+    if isinstance(obj, float):
+        return ["float", repr(obj)]
+    if isinstance(obj, str):
+        return ["str", obj]
+    seen = set() if _seen is None else _seen
+    oid = id(obj)
+    if oid in seen:
+        raise ValueError("cyclic structure in intervention_contract.yaml")
+    seen.add(oid)
+    try:
+        if isinstance(obj, list):
+            return ["list", [_canonical_typed_obj(v, seen) for v in obj]]
+        if isinstance(obj, dict):
+            items = [(_canonical_typed_obj(k, seen), _canonical_typed_obj(v, seen)) for k, v in obj.items()]
+            items.sort(key=lambda kv: json.dumps(kv[0], sort_keys=True, ensure_ascii=False))
+            return ["dict", items]
+        return ["other", type(obj).__name__, str(obj)]
+    finally:
+        seen.discard(oid)
+
+
+def _canonical_ic_digest(doc: Any) -> str:
+    payload = json.dumps(_canonical_typed_obj(doc), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _extract_dc_comparator_tokens(dc_doc: dict[str, Any]) -> list[str]:
+    """Extract structured comparator/lever identifiers and labels from decision_contract.yaml (no wrapper keys or prose)."""
+    out: list[str] = []
+    seen: set[int] = set()
+
+    def _walk(node: Any, *, depth: int = 0) -> None:
+        if depth > 6 or node is None:
+            return
+        if isinstance(node, str):
+            if node.strip():
+                out.append(node.strip())
+            return
+        if not isinstance(node, (dict, list)):
+            return
+        oid = id(node)
+        if oid in seen:
+            return
+        seen.add(oid)
+        try:
+            if isinstance(node, list):
+                for item in node:
+                    _walk(item, depth=depth + 1)
+            else:
+                has_id_field = False
+                for fk in _DC_ID_FIELDS:
+                    val = node.get(fk)
+                    if isinstance(val, str) and val.strip():
+                        out.append(val.strip())
+                        has_id_field = True
+                for k, v in node.items():
+                    ks = k.strip() if isinstance(k, str) else ""
+                    kl = ks.casefold()
+                    if kl in _DC_PROSE_FIELDS:
+                        continue
+                    if isinstance(v, (dict, list)):
+                        if ks and kl not in _DC_ID_FIELDS and kl not in _DC_COMP_KEYS:
+                            out.append(ks)
+                        _walk(v, depth=depth + 1)
+                    elif not has_id_field and ks and kl not in _DC_ID_FIELDS:
+                        out.append(ks)
+        finally:
+            seen.discard(oid)
+
+    for top_k in _DC_COMP_KEYS:
+        if top_k in dc_doc:
+            _walk(dc_doc[top_k], depth=0)
+    return out
+
+
+def _lever_id_matches_candidates(lid: str, candidates: list[str]) -> bool:
+    """Match a lever_id against structured comparator identifiers without matching L1 inside L10 or L1_variant."""
+    parts = [p for p in re.split(r"[\s_\-]+", lid.casefold()) if p]
+    if not parts:
+        return False
+    inner = r"[\s_\-]+".join(re.escape(p) for p in parts)
+    pat = re.compile(r"(?<![\w\-])" + inner + r"(?![\w\-])")
+    for cand in candidates:
+        if pat.search(cand.casefold()):
+            return True
+    return False
+
+
+def _normalize_ic_interventions(raw: Any) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Normalize `interventions` list or dict in `intervention_contract.yaml`."""
+    errs: list[str] = []
+    out: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw, list):
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                errs.append(f"intervention_contract.yaml interventions[{idx}] must be a mapping")
+                continue
+            raw_id = item.get("lever_id") if "lever_id" in item else item.get("id")
+            lid = _strict_nonempty_str(raw_id)
+            if lid is None:
+                errs.append(f"intervention_contract.yaml interventions[{idx}] missing non-empty string 'lever_id'")
+                continue
+            out.append((lid, item))
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            lid = _strict_nonempty_str(k)
+            if lid is None or not isinstance(v, dict):
+                errs.append(f"intervention_contract.yaml interventions[{k!r}] must map string lever_id to a mapping")
+                continue
+            out.append((lid, v))
+    else:
+        errs.append("intervention_contract.yaml requires non-empty 'interventions' list or mapping")
+    return out, errs
+
+
+def validate_intervention_contract_doc(doc: Any) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Validate optional shared `intervention_contract.yaml` document. Returns `(hard_errors, warnings, summary)`."""
+    hard: list[str] = []
+    warn: list[str] = []
+    summary: dict[str, Any] = {}
+    if not isinstance(doc, dict) or not doc:
+        return ["INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml must be a non-empty YAML mapping"], warn, summary
+    if _has_cycle(doc):
+        return ["INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml contains cyclic YAML aliases"], warn, summary
+    try:
+        j_errs = _validate_json_safe_tree(doc)
+    except Exception as exc:
+        return [f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml validation error: {exc}"], warn, summary
+    if j_errs:
+        hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml not JSON-serializable: {'; '.join(j_errs[:3])}")
+    try:
+        json.dumps(doc, allow_nan=False, ensure_ascii=False)
+    except Exception as exc:
+        hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml JSON encoding error: {exc}")
+
+    raw_phase = doc.get("study_phase")
+    if raw_phase is None:
+        study_phase = "standard"
+    else:
+        sp = _strict_nonempty_str(raw_phase)
+        study_phase = sp.lower() if sp is not None else ""
+        if study_phase not in _VALID_STUDY_PHASES:
+            hard.append(
+                f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml study_phase={raw_phase!r} "
+                f"must be one of {sorted(_VALID_STUDY_PHASES)}"
+            )
+    summary["study_phase"] = study_phase if study_phase in _VALID_STUDY_PHASES else "invalid"
+
+    if "contract_id" in doc and doc["contract_id"] is not None:
+        cid = _strict_nonempty_str(doc["contract_id"])
+        if cid is None:
+            hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml 'contract_id' must be a non-empty string")
+        else:
+            summary["contract_id"] = cid
+
+    if "strict_contract_alignment" in doc and doc["strict_contract_alignment"] is not None:
+        if not isinstance(doc["strict_contract_alignment"], bool):
+            hard.append(
+                f"INTERVENTION_CONTRACT_INVALID: strict_contract_alignment must be a boolean (got {doc['strict_contract_alignment']!r})"
+            )
+            summary["strict_contract_alignment"] = False
+        else:
+            summary["strict_contract_alignment"] = doc["strict_contract_alignment"]
+    else:
+        summary["strict_contract_alignment"] = False
+
+    handoff_raw = doc.get("phase2_recalibration_handoff")
+    if study_phase == "phase2_unblinded_recalibration":
+        if not isinstance(handoff_raw, dict):
+            hard.append(
+                "INTERVENTION_CONTRACT_INVALID: study_phase='phase2_unblinded_recalibration' requires a "
+                "'phase2_recalibration_handoff' mapping linking to the Phase-1 blinded falsification study"
+            )
+        else:
+            parent_id = _strict_nonempty_str(handoff_raw.get("parent_phase1_study_id"))
+            if parent_id is None:
+                hard.append(
+                    "INTERVENTION_CONTRACT_INVALID: phase2_recalibration_handoff requires non-empty string 'parent_phase1_study_id'"
+                )
+            if "falsification_summary" in handoff_raw and handoff_raw["falsification_summary"] is not None:
+                if _strict_nonempty_str(handoff_raw["falsification_summary"]) is None:
+                    hard.append(
+                        "INTERVENTION_CONTRACT_INVALID: phase2_recalibration_handoff.falsification_summary must be a non-empty string"
+                    )
+            anchors = _check_str_list(handoff_raw.get("unblinded_anchors"))
+            if not anchors:
+                hard.append(
+                    "INTERVENTION_CONTRACT_INVALID: phase2_recalibration_handoff requires non-empty string list 'unblinded_anchors'"
+                )
+            else:
+                summary["unblinded_anchors"] = [str(a).strip() for a in handoff_raw["unblinded_anchors"]]
+    elif handoff_raw is not None:
+        hard.append(
+            f"INTERVENTION_CONTRACT_INVALID: phase2_recalibration_handoff is only valid when "
+            f"study_phase='phase2_unblinded_recalibration' (got study_phase={study_phase!r})"
+        )
+
+    econ = doc.get("economic_basis")
+    if econ is not None:
+        if not isinstance(econ, dict):
+            hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml 'economic_basis' must be a mapping")
+        else:
+            if "horizon_years" in econ and econ["horizon_years"] is not None:
+                hy = _strict_finite_num(econ["horizon_years"])
+                if hy is None or hy <= 0.0:
+                    hard.append(f"INTERVENTION_CONTRACT_INVALID: economic_basis.horizon_years must be a finite number > 0 (got {econ['horizon_years']!r})")
+            if "discount_rates" in econ and econ["discount_rates"] is not None:
+                drs = econ["discount_rates"]
+                if not isinstance(drs, list) or not drs or any((fv := _strict_finite_num(x)) is None or not (0.0 <= fv <= 0.25) for x in drs):
+                    hard.append("INTERVENTION_CONTRACT_INVALID: economic_basis.discount_rates must be a non-empty list of numbers in [0, 0.25]")
+            if "perspectives" in econ and econ["perspectives"] is not None and not _check_str_list(econ["perspectives"]):
+                hard.append("INTERVENTION_CONTRACT_INVALID: economic_basis.perspectives must be a non-empty list of strings")
+            if "currency" in econ and econ["currency"] is not None and _strict_nonempty_str(econ["currency"]) is None:
+                hard.append("INTERVENTION_CONTRACT_INVALID: economic_basis.currency must be a non-empty string")
+            if "price_year" in econ and econ["price_year"] is not None:
+                py_v = econ["price_year"]
+                if isinstance(py_v, bool) or not isinstance(py_v, int) or not (1950 <= py_v <= 2100):
+                    hard.append(f"INTERVENTION_CONTRACT_INVALID: economic_basis.price_year must be an integer in [1950, 2100] (got {py_v!r})")
+
+    items, i_errs = _normalize_ic_interventions(doc.get("interventions"))
+    for e in i_errs:
+        hard.append(f"INTERVENTION_CONTRACT_INVALID: {e}")
+    if not items and not i_errs:
+        hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml 'interventions' must define at least 1 lever")
+
+    seen_ids: dict[str, str] = {}
+    lever_ids: list[str] = []
+    for lid, entry in items:
+        lk = _normalize_lever_id(lid)
+        if not lk or not re.search(r"[^\W_]", lk):
+            hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention lever_id {lid!r} must contain at least one alphanumeric character")
+            continue
+        if lk in seen_ids:
+            hard.append(f"INTERVENTION_CONTRACT_INVALID: duplicate intervention lever_id {lid!r} in intervention_contract.yaml")
+            continue
+        seen_ids[lk] = lid
+        lever_ids.append(lid)
+        if _strict_nonempty_str(entry.get("target_eligibility_denominator")) is None:
+            hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention '{lid}' missing non-empty string 'target_eligibility_denominator'")
+        if _strict_nonempty_str(entry.get("unit_cost_basis")) is None:
+            hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention '{lid}' missing non-empty string 'unit_cost_basis'")
+        for num_k, allow_zero, max_v in (
+            ("unit_cost", True, None),
+            ("delivery_duration_years", False, None),
+            ("persons_per_billed_unit", False, None),
+            ("coverage_target", True, 1.0),
+        ):
+            if num_k in entry and entry[num_k] is not None:
+                fv = _strict_finite_num(entry[num_k])
+                bad = fv is None or (fv < 0.0 if allow_zero else fv <= 0.0) or (max_v is not None and fv > max_v)
+                if bad:
+                    hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention '{lid}' has invalid numeric {num_k}={entry[num_k]!r}")
+
+    active_lever_ids = list(lever_ids)
+    if "study_active_levers" in doc and doc["study_active_levers"] is not None:
+        raw_act = doc["study_active_levers"]
+        if not _check_str_list(raw_act):
+            hard.append("INTERVENTION_CONTRACT_INVALID: 'study_active_levers' must be a non-empty list of lever_id strings")
+        else:
+            resolved_act: list[str] = []
+            seen_act: set[str] = set()
+            for a_raw in raw_act:
+                a_s = str(a_raw).strip()
+                ak = _normalize_lever_id(a_s)
+                if ak not in seen_ids:
+                    hard.append(f"INTERVENTION_CONTRACT_INVALID: study_active_levers entry {a_s!r} not declared in 'interventions'")
+                elif ak not in seen_act:
+                    seen_act.add(ak)
+                    resolved_act.append(seen_ids[ak])
+            if resolved_act:
+                active_lever_ids = resolved_act
+
+    summary["lever_ids"] = lever_ids
+    summary["active_lever_ids"] = active_lever_ids
+    summary["n_interventions"] = len(lever_ids)
+    summary["n_active_interventions"] = len(active_lever_ids)
+    if len(active_lever_ids) > 4:
+        warn.append(
+            f"intervention_contract.yaml declares {len(active_lever_ids)} active interventions (>4 recommended cap per coupled engine); "
+            "consider splitting into modular <=3-4 lever studies sharing this contract (or declare study_active_levers)"
+        )
+    return hard, warn, summary
+
+
+def check_intervention_contract(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    locked_intervention_contract_path: str | Path | None = None,
+) -> None:
+    """Validate optional `intervention_contract.yaml` when present and verify lock immutability & alignment."""
+    ws_p = app_dir / "intervention_contract.yaml"
+    locked_p = Path(locked_intervention_contract_path) if locked_intervention_contract_path is not None else None
+    lock_expected = locked_p is not None
+    if not ws_p.exists() and not ws_p.is_symlink() and not lock_expected:
+        return
+
+    if ws_p.is_symlink():
+        hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml must not be a symlink")
+        return
+    if not ws_p.is_file():
+        hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml was removed after host contract lock")
+        return
+
+    try:
+        ws_doc = _load_yaml_strict_unique(ws_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        hard.append(f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml parse error: {exc}")
+        return
+
+    ic_hard, ic_warn, summary = validate_intervention_contract_doc(ws_doc)
+    hard.extend(ic_hard)
+    warn.extend(ic_warn)
+    metrics["intervention_contract"] = summary
+
+    auth_doc = ws_doc
+    if lock_expected and locked_p is not None:
+        if locked_p.is_symlink() or not locked_p.is_file():
+            hard.append("INTERVENTION_CONTRACT_INVALID: host locked intervention contract is missing or symlinked")
+        else:
+            try:
+                locked_doc = _load_yaml_strict_unique(locked_p.read_text(encoding="utf-8"))
+                locked_hard, _, _ = validate_intervention_contract_doc(locked_doc)
+                if locked_hard:
+                    hard.append("INTERVENTION_CONTRACT_INVALID: host locked intervention contract failed schema validation")
+                else:
+                    auth_doc = locked_doc
+                    if _canonical_ic_digest(ws_doc) != _canonical_ic_digest(locked_doc):
+                        hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml was altered after host intake lock")
+            except Exception as exc:
+                hard.append(f"INTERVENTION_CONTRACT_INVALID: host locked intervention contract unreadable or corrupt: {exc}")
+
+    # Cross-check declared active lever_ids & phase alignment against decision_contract.yaml if present
+    dc_doc = _safe_read_yaml(app_dir / "decision_contract.yaml")
+    active_levers = summary.get("active_lever_ids") or summary.get("lever_ids") or []
+    if isinstance(dc_doc, dict):
+        if summary.get("study_phase") == "phase1_blinded_falsification" and not isinstance(dc_doc.get("holdout_seal"), dict):
+            warn.append("intervention_contract.yaml declares study_phase='phase1_blinded_falsification' but decision_contract.yaml has no 'holdout_seal' block")
+        if active_levers:
+            dc_cands = _extract_dc_comparator_tokens(dc_doc)
+            missing = [lid for lid in active_levers if not _lever_id_matches_candidates(lid, dc_cands)]
+            if missing:
+                msg = (
+                    f"INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml lever(s) not reflected in "
+                    f"decision_contract.yaml comparators/levers: {', '.join(missing[:6])}"
+                )
+                if isinstance(auth_doc, dict) and auth_doc.get("strict_contract_alignment") is True:
+                    hard.append(msg)
+                else:
+                    warn.append(msg.removeprefix("INTERVENTION_CONTRACT_INVALID: "))
