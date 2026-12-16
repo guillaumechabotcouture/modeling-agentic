@@ -1165,21 +1165,44 @@ def cmd_down(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_live_sweep_arg(raw: str, out_root: Path) -> Path:
+    """Resolve a `--sweep` argument without CWD shadowing, symlink traversal, or out_root escape."""
+    text = str(raw or "").strip()
+    if not text:
+        raise SystemExit("Empty --sweep value")
+    is_path_like = ("/" in text) or ("\\" in text) or text.startswith((".", "~"))
+    if is_path_like:
+        p = Path(text).expanduser()
+        if p.is_symlink() or not p.is_dir():
+            raise SystemExit(f"Sweep directory not found or is a symlink: {p}")
+        return p
+    slug = _slug(text, max_len=28)
+    for rel_name in (slug, text):
+        if "/" in rel_name or "\\" in rel_name or rel_name in (".", ".."):
+            continue
+        cand = out_root / rel_name
+        if cand.is_symlink():
+            raise SystemExit(f"Refusing symlinked sweep directory: {cand}")
+        if cand.is_dir():
+            try:
+                if not cand.resolve().is_relative_to(out_root.resolve()):
+                    raise SystemExit(f"Sweep path escapes --out-root: {cand}")
+            except OSError as exc:
+                raise SystemExit(f"Invalid sweep path {cand}: {exc}") from exc
+            return cand
+    raise SystemExit(f"Sweep directory not found under {out_root}: {text}")
+
+
 def cmd_live(args: argparse.Namespace) -> int:
-    out_root = Path(args.out_root).expanduser().resolve()
+    raw_out = Path(args.out_root).expanduser()
+    if raw_out.is_symlink():
+        raise SystemExit(f"Refusing symlinked --out-root: {raw_out}")
+    out_root = raw_out
     raw_sweeps = list(getattr(args, "sweep", None) or [])
     watch_all = bool(getattr(args, "all", False))
     sweep_dirs: list[Path] = []
     for raw in raw_sweeps:
-        p = Path(str(raw)).expanduser()
-        cand = p.resolve() if p.is_dir() else (out_root / _slug(str(raw), max_len=28))
-        if not cand.is_dir():
-            cand_raw = out_root / str(raw).strip()
-            if cand_raw.is_dir():
-                cand = cand_raw
-            else:
-                raise SystemExit(f"Sweep directory not found: {cand}")
-        sweep_dirs.append(cand)
+        sweep_dirs.append(_resolve_live_sweep_arg(str(raw), out_root))
     sweeps_root: Path | None = None
     if watch_all or not sweep_dirs:
         if not out_root.is_dir():

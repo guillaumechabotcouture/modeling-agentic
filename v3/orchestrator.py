@@ -1499,6 +1499,7 @@ class V3Orchestrator:
                 if not (ic_phase_now == "phase2_unblinded_recalibration" and seal_led.get("seal_status") in (None, "", "not_configured")):
                     raise ValueError(f"Prepared intake requires a complete holdout seal, got {seal_led.get('seal_status')}")
             self._seal_active = bool(seal_led.get("currently_sealed"))
+            self._export_host_seal_ledger(seal_led)
             if self._seal_active and not use_consortium:
                 s2_session = "builder_s2_sealed"
                 self._reset_builder_cost_window()
@@ -1624,9 +1625,9 @@ class V3Orchestrator:
             prev_cal_timed_out = bool(cal_res.get("timed_out"))
             cal_rep = self._run_verify(stage="cal")
             should_stop, cal_best_score, cal_rep, cal_stop_reason = self._evaluate_ratchet_step(
-                "stage2a_cal", cal_i, cal_best_score, cal_best_snap, cal_rep, cal_res, "cal",
+                "stage2a_cal", cal_i, cal_best_score, cal_best_snap, cal_rep, cal_res, "cal", record_trace=True,
             )
-            self._write_calibration_dashboard()
+            self._write_calibration_dashboard(mid_run=True)
             if should_stop:
                 break
 
@@ -1693,8 +1694,8 @@ class V3Orchestrator:
                 "consortium_bakeoff": consortium_bakeoff, "upfront_lab": upfront_lab_summary,
             },
         )
-        self._write_calibration_dashboard()
         self._checkpoint("calibration_review", context, calibration)
+        self._write_calibration_dashboard(mid_run=True)
         if self.cfg.stop_after == "calibration_review":
             self._record_decision("stop_after", "stop", reason="stopped_after_calibration_review")
             meta = self._flush_partial_meta(
@@ -1795,7 +1796,7 @@ class V3Orchestrator:
             candidate={"after_ok": after_ok, "after_hards": after_hards, "after_open_pivotal": sorted(new_open_real), "after_blocked_claims": sorted(new_blk), "evidence_limited_ids": list(post_rev.get("evidence_limited_ids") or [])},
         )
         if accepted:
-            self._write_calibration_dashboard()
+            self._write_calibration_dashboard(mid_run=True)
             return post_rev, cal_after, bool(is_pivotal_pass)
 
         self._restore_snapshot(snap_p, exact=True)
@@ -1809,7 +1810,7 @@ class V3Orchestrator:
             fork_invariance=r_fork or None, deterministic_calibration_ok=r_det_ok,
             soft_caveats=r_cavs, preserve_existing_statuses=True,
         )
-        self._write_calibration_dashboard()
+        self._write_calibration_dashboard(mid_run=True)
         return rolled_rev, cal_restored, True
 
     def _review_calibration(self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool) -> dict[str, Any]:
@@ -2103,12 +2104,41 @@ class V3Orchestrator:
         except Exception:
             return ""
 
-    def _write_calibration_dashboard(self) -> None:
-        """Best-effort generation of standalone human-facing `output/calibration_dashboard.html`."""
+    def _export_host_seal_ledger(self, seal_led: dict[str, Any] | None = None) -> None:
+        """Atomically persist the authoritative host holdout-seal ledger into `log_dir` for live observers."""
+        try:
+            led = seal_led if isinstance(seal_led, dict) else self._seal_mgr.load_ledger()
+            if not isinstance(led, dict):
+                return
+            dst = self.log_dir / "holdout_seal_ledger.json"
+            if self.log_dir.is_symlink() or dst.is_symlink():
+                return
+            fd, tmp_name = tempfile.mkstemp(prefix=".seal_led_", suffix=".tmp", dir=str(self.log_dir))
+            tmp_p = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(led, indent=2))
+                os.replace(str(tmp_p), str(dst))
+            finally:
+                if tmp_p.exists():
+                    try:
+                        tmp_p.unlink()
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def _write_calibration_dashboard(self, *, mid_run: bool = False) -> None:
+        """Best-effort generation of standalone human-facing calibration dashboard HTML.
+
+        When `mid_run=True`, writes to host-private `log_dir/calibration_dashboard.html` so host
+        logs/decision traces are never written into the agent-writable workspace mid-stage.
+        """
         try:
             from v3.calibration_dashboard import render_calibration_dashboard
             led = self._seal_mgr.load_ledger() if self.cfg.enable_holdout_seal else {"configured": False, "currently_sealed": False, "seal_status": "not_configured"}
-            render_calibration_dashboard(self.app_dir, log_dir=self.log_dir, seal_ledger=led)
+            out_p = (self.log_dir / "calibration_dashboard.html") if mid_run else None
+            render_calibration_dashboard(self.app_dir, log_dir=self.log_dir, out_path=out_p, seal_ledger=led)
         except Exception:
             pass
 
@@ -2152,6 +2182,7 @@ class V3Orchestrator:
         if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
             ul = self._seal_mgr.unlock_for_holdout()
             self._seal_active = False
+            self._export_host_seal_ledger(ul)
             holdout_notice = self._seal_mgr.validation_notice(ul)
             unlock_header = (
                 f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` and posterior state files in `output/` "

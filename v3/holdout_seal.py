@@ -386,9 +386,18 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         rels.append(rel)
     return rels
 
+_EXPLICIT_HOLDOUT_TOKENS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "post_unlock", "sealed_eval", "unblinded")
+
+
 def _is_holdout_fit_split(sp: str) -> bool:
     s = sp.strip().lower()
-    return bool(s) and not any(t in s for t in _PREHOLDOUT_SPLITS) and any(t in s for t in _HOLDOUT_SPLITS)
+    if not s:
+        return False
+    if s.startswith(("pre_holdout", "preholdout", "pre-holdout")):
+        return False
+    if any(t in s for t in _EXPLICIT_HOLDOUT_TOKENS):
+        return True
+    return not any(t in s for t in _PREHOLDOUT_SPLITS) and any(t in s for t in _HOLDOUT_SPLITS)
 
 def calibration_state_digest(app_dir: Path, *, frozen_state_files: list[str] | None = None, frozen_cal_keys: list[str] | None = None) -> str:
     """Hash frozen pre-holdout calibration state (`calibration.json` core payload, pre-holdout CSV rows, posterior files)."""

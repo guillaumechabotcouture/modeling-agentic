@@ -26,7 +26,7 @@ def artifact_hashes(root: Path, *, include_brief: bool = True) -> dict[str, str]
             files[contract.name] = hashlib.sha256(contract.read_bytes()).hexdigest()
     for name in ARTIFACT_DIRS:
         for path, digest in hash_tree_recursive(root / name, exclude_names=frozenset()).items():
-            if name == "output" and Path(path).name == "publication_brief.docx":
+            if name == "output" and Path(path).name in ("publication_brief.docx", "calibration_dashboard.html"):
                 continue
             if name == "output" and not include_brief and Path(path).name in ("publication_brief.md", "governance_appendix.md"):
                 continue

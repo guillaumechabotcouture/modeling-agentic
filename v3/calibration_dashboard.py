@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import gzip
 import json
 import math
@@ -35,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from v3.adapters._proc import redact_secrets as _proc_redact_secrets
 from v3.holdout_seal import _PREHOLDOUT_SPLITS, _is_holdout_fit_split
 
 
@@ -81,23 +83,54 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
-def _safe_json(p: Path) -> dict[str, Any]:
-    if not p.is_file() or p.is_symlink():
-        return {}
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _is_confined_dir(root: Path, target: Path) -> bool:
+    """Return True iff `target` is a directory strictly inside `root` with zero symlink components along the path."""
+    if not root.is_dir() or root.is_symlink():
+        return False
     try:
-        d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-        return d if isinstance(d, dict) else {}
+        rel = target.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    for pt in rel.parts:
+        cur = cur / pt
+        if cur.is_symlink():
+            return False
+    try:
+        if not cur.resolve().is_relative_to(root.resolve()):
+            return False
+    except OSError:
+        return False
+    return cur.is_dir() and not cur.is_symlink()
+
+
+def _read_json_status(p: Path) -> tuple[str, Any]:
+    """Read a regular non-symlink JSON file, distinguishing missing vs invalid/truncated vs valid."""
+    try:
+        if p.is_symlink() or p.parent.is_symlink():
+            return "invalid", None
+        if not p.exists():
+            return "missing", None
+        if not p.is_file():
+            return "invalid", None
+        obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        return "ok", obj
     except Exception:
-        return {}
+        return "invalid", None
+
+
+def _safe_json(p: Path) -> dict[str, Any]:
+    st, obj = _read_json_status(p)
+    return obj if (st == "ok" and isinstance(obj, dict)) else {}
 
 
 def _safe_json_any(p: Path) -> Any:
-    if not p.is_file() or p.is_symlink():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        return None
+    st, obj = _read_json_status(p)
+    return obj if st == "ok" else None
 
 
 _SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -106,8 +139,16 @@ _SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|CONNECTION_STRING|SAS)\s*[=:]\s*)([^\s\"'`,;}{]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(AccountKey=)([^;\s\"']{8,})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\b(?:x-api-key|api[_-]?key|authorization)\s*:\s*[\"']?)([^\s\"'`,;}{]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(--(?:token|api[-_]?key|secret|password|passwd|auth)\s*(?:=|\s)\s*[\"']?)([^\s\"'`,;}{]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([\"']?[A-Z0-9_-]*(?:API[_-]?KEY|_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|CONNECTION_STRING|SAS)[\"']?\s*[=:]\s*[\"']?)([^\s\"'`,;}{]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(https?://[^/\s:@]{1,80}:)([^/\s@]{3,})(@)"), r"\1[REDACTED]\3"),
     (re.compile(r"(?i)([?&]sig=)([^&\s\"']{8,})"), r"\1[REDACTED]"),
 )
 
@@ -115,31 +156,59 @@ _HOLDOUT_KEY_RE = re.compile(
     r"(?:^|_)(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded)(?:$|_)",
     re.I,
 )
+_HOLDOUT_DISCLOSURE_RE = re.compile(
+    r"(?i)(?<!pre[-_ ])\b(?:holdout|held[-_ ]?out|out[-_ ]?of[-_ ]?sample|post[-_ ]?unlock|unblinded)\b"
+)
+_POST_UNLOCK_STAGE_PREFIXES = (
+    "stage2b", "stage3", "stage4", "stage5_pub", "stage5_final", "stage5_brief", "stage5_report", "stage5_cold",
+)
+
+
+def _is_post_unlock_stage_name(stage_name: str) -> bool:
+    low = str(stage_name or "").strip().lower()
+    if not low or low.startswith("stage5_blocked"):
+        return False
+    if low.startswith(_POST_UNLOCK_STAGE_PREFIXES):
+        return True
+    return bool(_HOLDOUT_DISCLOSURE_RE.search(low))
+
+
+def _contains_holdout_disclosure(text: str) -> bool:
+    return bool(_HOLDOUT_DISCLOSURE_RE.search(str(text or "")))
 
 
 def _mask_secrets(text: str) -> str:
-    """Scrub secret-like API keys, bearer tokens, and SAS signatures before rendering."""
+    """Scrub secret-like API keys, bearer/basic tokens, Azure keys, URL creds, and SAS signatures."""
     out = str(text or "")
     if not out:
         return ""
+    out = _proc_redact_secrets(out)
     for pat, repl in _SECRET_TOKEN_PATTERNS:
         out = pat.sub(repl, out)
     return out
 
 
-def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 16 * 1024 * 1024) -> str:
-    """Read at most the trailing `max_bytes` of a `.log` or `.log.gz` file without slurping huge logs."""
-    if not path.is_file() or path.is_symlink():
-        return ""
+def _read_log_tail_info(
+    path: Path,
+    max_bytes: int = 131072,
+    max_gz_bytes: int = 256 * 1024 * 1024,
+) -> tuple[str, bool]:
+    """Read trailing `max_bytes` of a `.log` / `.log.gz` / `.jsonl(.gz)` file; return `(text, cap_hit)`."""
+    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+        return "", False
     try:
         if path.name.lower().endswith(".gz"):
             chunks: deque[bytes] = deque()
             kept = 0
             total_read = 0
             truncated = False
+            cap_hit = False
             with gzip.open(path, "rb") as fh:
                 while total_read < max_gz_bytes:
-                    blk = fh.read(min(65536, max_gz_bytes - total_read))
+                    try:
+                        blk = fh.read(min(65536, max_gz_bytes - total_read))
+                    except (EOFError, OSError):
+                        break
                     if not blk:
                         break
                     total_read += len(blk)
@@ -149,14 +218,24 @@ def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 16 *
                         dropped = chunks.popleft()
                         kept -= len(dropped)
                         truncated = True
+                else:
+                    try:
+                        if fh.read(1):
+                            cap_hit = True
+                    except (EOFError, OSError):
+                        pass
+            if cap_hit:
+                return "", True
             raw = b"".join(chunks)
             if len(raw) > max_bytes:
                 raw = raw[-max_bytes:]
                 truncated = True
             txt = raw.decode("utf-8", errors="replace")
-            if truncated and "\n" in txt:
+            if truncated:
+                if "\n" not in txt:
+                    return "", False
                 txt = txt.split("\n", 1)[1]
-            return txt
+            return txt, False
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
@@ -164,11 +243,18 @@ def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 16 *
             fh.seek(start)
             raw = fh.read(max_bytes)
         txt = raw.decode("utf-8", errors="replace")
-        if start > 0 and "\n" in txt:
+        if start > 0:
+            if "\n" not in txt:
+                return "", False
             txt = txt.split("\n", 1)[1]
-        return txt
+        return txt, False
     except Exception:
-        return ""
+        return "", False
+
+
+def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 256 * 1024 * 1024) -> str:
+    txt, _cap = _read_log_tail_info(path, max_bytes=max_bytes, max_gz_bytes=max_gz_bytes)
+    return txt
 
 
 def _to_float(v: Any) -> float | None:
@@ -225,64 +311,59 @@ def _iter_stage_logs(log_dir: Path, prefix: str = "") -> list[tuple[float, Path]
     return sorted((mt, p) for mt, _r, p in best_by_stem.values())
 
 
-def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
-    """Extract chronological SMC tempering & AMIS ESS trajectories from stage2a_*.log(.gz) files."""
-    if log_dir is None or not log_dir.is_dir() or log_dir.is_symlink():
-        return []
-    smc_re = re.compile(
-        r"\[calib:smc\]\s+temp\s+(\d+):\s+beta=([0-9.eE+-]+)\s+max_ll=([0-9.eE+-]+)\s+"
-        r"acc=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
-    )
-    wf_smc_re = re.compile(
-        r"\[calib:wf-smc\]\s+t=(\d+)\s+betas=\[([^\]]+)\]\s+acc=([0-9.eE+-]+)\s+"
-        r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
-    )
-    surr_smc_re = re.compile(
-        r"\[calib:surr-smc\]\s+t=(\d+)\s+beta=([0-9.eE+-]+)\s+acc=([0-9.eE+-]+)\s+"
-        r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
-    )
-    amis_re = re.compile(
-        r"\[calib:smc-amis\]\s+step\s+(\d+)/(\d+):\s+ess=([0-9.eE+-]+)\s+"
-        r"lik_evals=(\d+)\s+sec_per_1k=([0-9.eE+-]+)\s+elapsed=([0-9.eE+-]+)s"
-    )
-    runs: list[dict[str, Any]] = []
-    stage_files = _iter_stage_logs(log_dir, prefix="stage2a")
-    for _mt, lp in stage_files:
-        clean = _read_text_maybe_gz(lp).replace("\\n", "\n")
-        stage_name = _stage_name_from_log(lp)
+_SMC_TRACE_RE = re.compile(
+    r"\[calib:smc\]\s+temp\s+(\d+):\s+beta=([0-9.eE+-]+)\s+max_ll=([0-9.eE+-]+)\s+"
+    r"acc=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
+)
+_WF_SMC_TRACE_RE = re.compile(
+    r"\[calib:wf-smc\]\s+t=(\d+)\s+betas=\[([^\]]+)\]\s+acc=([0-9.eE+-]+)\s+"
+    r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
+)
+_SURR_SMC_TRACE_RE = re.compile(
+    r"\[calib:surr-smc\]\s+t=(\d+)\s+beta=([0-9.eE+-]+)\s+acc=([0-9.eE+-]+)\s+"
+    r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
+)
+_AMIS_TRACE_RE = re.compile(
+    r"\[calib:smc-amis\]\s+step\s+(\d+)/(\d+):\s+ess=([0-9.eE+-]+)\s+"
+    r"lik_evals=(\d+)\s+sec_per_1k=([0-9.eE+-]+)\s+elapsed=([0-9.eE+-]+)s"
+)
 
-        smc_matches: list[tuple[int, dict[str, Any]]] = []
-        for m in smc_re.finditer(clean):
+
+@functools.lru_cache(maxsize=256)
+def _parse_single_log_traces_cached(path_str: str, mtime_ns: int, size: int) -> tuple[dict[str, Any], ...]:
+    """Stream-parse SMC/AMIS trajectories from one stage log (cached by path, mtime_ns, size)."""
+    _ = (mtime_ns, size)
+    lp = Path(path_str)
+    if not lp.is_file() or lp.is_symlink() or lp.parent.is_symlink():
+        return ()
+    stage_name = _stage_name_from_log(lp)
+    smc_matches: list[tuple[int, dict[str, Any]]] = []
+    amis_segs: list[list[dict[str, Any]]] = []
+    seen_amis: set[tuple[Any, ...]] = set()
+    seq_idx = 0
+
+    def _scan_line(raw_line: str) -> None:
+        nonlocal seq_idx
+        if "[calib:" not in raw_line:
+            return
+        clean = raw_line.replace("\\n", "\n")
+        base_seq = seq_idx
+        seq_idx += 100000
+        for m in _SMC_TRACE_RE.finditer(clean):
             beta, max_ll, acc, el = _to_float(m.group(2)), _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
             if beta is not None and max_ll is not None and acc is not None and el is not None:
-                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": max_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
-        for m in wf_smc_re.finditer(clean):
+                smc_matches.append((base_seq + m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": max_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        for m in _WF_SMC_TRACE_RE.finditer(clean):
             b_vals = [v for tok in m.group(2).split(",") if (v := _to_float(tok.strip())) is not None]
             beta = min(b_vals) if b_vals else None
             acc, med_ll, el = _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
             if beta is not None and med_ll is not None and acc is not None and el is not None:
-                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
-        for m in surr_smc_re.finditer(clean):
+                smc_matches.append((base_seq + m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        for m in _SURR_SMC_TRACE_RE.finditer(clean):
             beta, acc, med_ll, el = _to_float(m.group(2)), _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
             if beta is not None and med_ll is not None and acc is not None and el is not None:
-                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
-        smc_matches.sort(key=lambda pair: pair[0])
-
-        smc_segs: list[list[dict[str, Any]]] = []
-        seen_smc: set[tuple[Any, ...]] = set()
-        for _pos, pt in smc_matches:
-            sig = (pt["temp"], pt["evals"], round(pt["beta"], 5), round(pt["elapsed_s"], 1))
-            if sig in seen_smc:
-                continue
-            seen_smc.add(sig)
-            if not smc_segs or pt["temp"] <= smc_segs[-1][-1]["temp"]:
-                smc_segs.append([pt])
-            else:
-                smc_segs[-1].append(pt)
-
-        amis_segs: list[list[dict[str, Any]]] = []
-        seen_amis: set[tuple[Any, ...]] = set()
-        for m in amis_re.finditer(clean):
+                smc_matches.append((base_seq + m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        for m in _AMIS_TRACE_RE.finditer(clean):
             ess, sp1k, el = _to_float(m.group(3)), _to_float(m.group(5)), _to_float(m.group(6))
             if ess is None or sp1k is None or el is None:
                 continue
@@ -296,12 +377,57 @@ def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
             else:
                 amis_segs[-1].append(pt)
 
-        for i, seg in enumerate(smc_segs, 1):
-            if len(seg) >= 2:
-                runs.append({"kind": "smc", "stage": stage_name, "label": f"{stage_name} · SMC #{i} (β→{seg[-1]['beta']:.2f})", "points": seg})
-        for i, seg in enumerate(amis_segs, 1):
-            if len(seg) >= 2:
-                runs.append({"kind": "amis", "stage": stage_name, "label": f"{stage_name} · AMIS #{i} (ESS={seg[-1]['ess']:.1f})", "points": seg})
+    try:
+        if lp.name.lower().endswith(".gz"):
+            with gzip.open(lp, "rt", encoding="utf-8", errors="replace") as fh:
+                try:
+                    for ln in fh:
+                        _scan_line(ln)
+                except (EOFError, OSError):
+                    pass
+        else:
+            with lp.open("rt", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    _scan_line(ln)
+    except Exception:
+        return ()
+
+    smc_matches.sort(key=lambda pair: pair[0])
+    smc_segs: list[list[dict[str, Any]]] = []
+    seen_smc: set[tuple[Any, ...]] = set()
+    for _pos, pt in smc_matches:
+        sig = (pt["temp"], pt["evals"], round(pt["beta"], 5), round(pt["elapsed_s"], 1))
+        if sig in seen_smc:
+            continue
+        seen_smc.add(sig)
+        if not smc_segs or pt["temp"] <= smc_segs[-1][-1]["temp"]:
+            smc_segs.append([pt])
+        else:
+            smc_segs[-1].append(pt)
+
+    out: list[dict[str, Any]] = []
+    for i, seg in enumerate(smc_segs, 1):
+        if len(seg) >= 2:
+            out.append({"kind": "smc", "stage": stage_name, "label": f"{stage_name} · SMC #{i} (β→{seg[-1]['beta']:.2f})", "points": seg})
+    for i, seg in enumerate(amis_segs, 1):
+        if len(seg) >= 2:
+            out.append({"kind": "amis", "stage": stage_name, "label": f"{stage_name} · AMIS #{i} (ESS={seg[-1]['ess']:.1f})", "points": seg})
+    return tuple(out)
+
+
+def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
+    """Extract chronological SMC tempering & AMIS ESS trajectories from stage2a*.log(.gz) files."""
+    if log_dir is None or not log_dir.is_dir() or log_dir.is_symlink():
+        return []
+    runs: list[dict[str, Any]] = []
+    stage_files = _iter_stage_logs(log_dir, prefix="stage2a")
+    for _mt, lp in stage_files:
+        try:
+            st = lp.stat()
+        except OSError:
+            continue
+        for item in _parse_single_log_traces_cached(str(lp), st.st_mtime_ns, st.st_size):
+            runs.append(dict(item))
     return runs
 
 
@@ -399,35 +525,38 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
             csv_files.append((extra, tag))
 
     for fp, pref in csv_files:
-        with fp.open(encoding="utf-8", errors="replace") as fh:
-            for row in csv.DictReader(fh):
-                split = str(row.get("split") or "").strip()
-                if not allow_holdout:
-                    low_sp = split.lower()
-                    if not split or _is_holdout_fit_split(split) or not any(tok in low_sp for tok in _PREHOLDOUT_SPLITS):
+        try:
+            with fp.open(encoding="utf-8", errors="replace") as fh:
+                for row in csv.DictReader(fh):
+                    split = str(row.get("split") or "").strip()
+                    if not allow_holdout:
+                        low_sp = split.lower()
+                        if not split or _is_holdout_fit_split(split) or not any(tok in low_sp for tok in _PREHOLDOUT_SPLITS):
+                            continue
+                    elif not split:
+                        split = "unspecified"
+                    raw_metric = str(row.get("metric") or "series").strip()
+                    stratum = str(row.get("stratum") or "all").strip()
+                    period = str(row.get("period") or "").strip()
+                    base_m, mtag = _strip_hyp_suffix(raw_metric)
+                    if pref and not base_m.startswith(pref):
+                        base_m = pref + base_m
+                    obs = _to_float(row.get("observed"))
+                    mod = _to_float(row.get("modeled"))
+                    lo = _to_float(row.get("ci_low"))
+                    hi = _to_float(row.get("ci_high"))
+                    if obs is None and mod is None:
                         continue
-                elif not split:
-                    split = "unspecified"
-                raw_metric = str(row.get("metric") or "series").strip()
-                stratum = str(row.get("stratum") or "all").strip()
-                period = str(row.get("period") or "").strip()
-                base_m, mtag = _strip_hyp_suffix(raw_metric)
-                if pref and not base_m.startswith(pref):
-                    base_m = pref + base_m
-                obs = _to_float(row.get("observed"))
-                mod = _to_float(row.get("modeled"))
-                lo = _to_float(row.get("ci_low"))
-                hi = _to_float(row.get("ci_high"))
-                if obs is None and mod is None:
-                    continue
-                key = (split, base_m, stratum)
-                rec = grouped[key].setdefault(period, {"period": period, "obs": obs})
-                if rec["obs"] is None and obs is not None:
-                    rec["obs"] = obs
-                if mtag == "stacked":
-                    rec["stacked"], rec["ci_low"], rec["ci_high"] = mod, lo, hi
-                else:
-                    rec[mtag] = mod
+                    key = (split, base_m, stratum)
+                    rec = grouped[key].setdefault(period, {"period": period, "obs": obs})
+                    if rec["obs"] is None and obs is not None:
+                        rec["obs"] = obs
+                    if mtag == "stacked":
+                        rec["stacked"], rec["ci_low"], rec["ci_high"] = mod, lo, hi
+                    else:
+                        rec[mtag] = mod
+        except (OSError, csv.Error):
+            continue
 
     def _period_sort_key(p: str) -> tuple[int, float, str]:
         f = _to_float(p)
@@ -576,7 +705,12 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, 
             continue
         p = _confine_regular_file(data_dir, fn)
         ext = Path(fn).suffix.lower().lstrip(".") or "file"
-        size_kb = round(p.stat().st_size / 1024.0, 1) if p is not None else None
+        size_kb: float | None = None
+        if p is not None:
+            try:
+                size_kb = round(p.stat().st_size / 1024.0, 1)
+            except OSError:
+                p = None
         n_rows: int | None = None
         cols: list[str] = []
         preview_rows: list[list[str]] = []
@@ -637,7 +771,10 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, 
     if allow_holdout:
         f_p = _confine_regular_file(data_dir, "data_forensics.md")
         if f_p is not None:
-            forensics_md = f_p.read_text(encoding="utf-8", errors="replace")[:18000]
+            try:
+                forensics_md = f_p.read_text(encoding="utf-8", errors="replace")[:18000]
+            except OSError:
+                forensics_md = ""
 
     return {"files": items, "claim_map": claim_map, "forensics_md": forensics_md, "sealed_redacted": not allow_holdout}
 
@@ -760,10 +897,33 @@ def _build_generic_data_audit(app_dir: Path, cal: dict[str, Any], fit_summary: l
     return audit, len(files)
 
 
+def _clean_metric_scalar(val: Any) -> Any:
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, float):
+        return round(val, 4) if math.isfinite(val) else None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        return _mask_secrets(val)[:120]
+    return None
+
+
 def _summarize_verify_report(raw: dict[str, Any], *, allow_holdout: bool) -> dict[str, Any]:
     """Build a compact, holdout-seal-safe summary of a verifier report JSON."""
     if not raw:
-        return {"present": False, "ok": None, "stage": "", "hard_codes": [], "hard_failures": [], "warnings": [], "key_metrics": {}}
+        return {
+            "present": False,
+            "ok": None,
+            "stage": "",
+            "hard_codes": [],
+            "hard_failures": [],
+            "warnings": [],
+            "n_hard_failures_total": 0,
+            "n_warnings_total": 0,
+            "withheld_while_sealed": 0,
+            "key_metrics": {},
+        }
     metrics_raw = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
     safe_keys = (
         "train_wape",
@@ -786,31 +946,60 @@ def _summarize_verify_report(raw: dict[str, Any], *, allow_holdout: bool) -> dic
     )
     key_metrics: dict[str, Any] = {}
     for k in safe_keys:
-        if k in metrics_raw and not _HOLDOUT_KEY_RE.search(k):
+        if k in metrics_raw:
             v = metrics_raw.get(k)
             if isinstance(v, (bool, str, int, float)) or v is None:
-                key_metrics[k] = round(v, 4) if isinstance(v, float) and math.isfinite(v) else (v if not isinstance(v, float) else None)
+                cv = _clean_metric_scalar(v)
+                if not allow_holdout and isinstance(cv, str) and _contains_holdout_disclosure(cv):
+                    continue
+                key_metrics[k] = cv
     if allow_holdout:
         for k in holdout_keys:
             if k in metrics_raw:
                 v = metrics_raw.get(k)
                 if isinstance(v, (bool, str, int, float)) or v is None:
-                    key_metrics[k] = round(v, 4) if isinstance(v, float) and math.isfinite(v) else (v if not isinstance(v, float) else None)
-    hfs = [_mask_secrets(str(x))[:400] for x in (raw.get("hard_failures") or []) if x is not None][:30]
-    warns = [_mask_secrets(str(x))[:360] for x in (raw.get("warnings") or []) if x is not None][:30]
-    hcodes = [str(x) for x in (raw.get("hard_codes") or []) if x is not None][:30]
+                    key_metrics[k] = _clean_metric_scalar(v)
+
+    raw_hfs = [str(x) for x in _as_list(raw.get("hard_failures")) if x is not None]
+    raw_warns = [str(x) for x in _as_list(raw.get("warnings")) if x is not None]
+    raw_codes = [str(x) for x in _as_list(raw.get("hard_codes")) if x is not None]
+
+    withheld = 0
+    if allow_holdout:
+        hfs = [_mask_secrets(x)[:400] for x in raw_hfs]
+        warns = [_mask_secrets(x)[:360] for x in raw_warns]
+        hcodes = raw_codes
+    else:
+        hfs = []
+        for x in raw_hfs:
+            if _contains_holdout_disclosure(x):
+                withheld += 1
+                hfs.append("[withheld while holdout seal active]")
+            else:
+                hfs.append(_mask_secrets(x)[:400])
+        warns = []
+        for x in raw_warns:
+            if _contains_holdout_disclosure(x):
+                withheld += 1
+            else:
+                warns.append(_mask_secrets(x)[:360])
+        hcodes = [c for c in raw_codes if not _contains_holdout_disclosure(c)]
+
     return {
         "present": True,
         "ok": raw.get("ok") if isinstance(raw.get("ok"), bool) else None,
         "stage": str(raw.get("stage") or ""),
-        "hard_codes": hcodes,
-        "hard_failures": hfs,
-        "warnings": warns,
+        "hard_codes": hcodes[:30],
+        "hard_failures": hfs[:30],
+        "warnings": warns[:30],
+        "n_hard_failures_total": len(raw_hfs),
+        "n_warnings_total": len(warns),
+        "withheld_while_sealed": withheld,
         "key_metrics": key_metrics,
     }
 
 
-def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25) -> dict[str, Any]:
+def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25, allow_holdout: bool = True) -> dict[str, Any]:
     """Extract latest heartbeat and last `max_events` non-heartbeat human-readable events from a stage log tail."""
     try:
         mt = log_path.stat().st_mtime
@@ -818,13 +1007,18 @@ def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25) -> dict[st
         mt = 0.0
     now = time.time()
     log_age_s = round(max(0.0, now - mt), 1) if mt > 0 else None
-    tail = _read_log_tail(log_path, max_bytes=131072)
+    tail, cap_hit = _read_log_tail_info(log_path, max_bytes=131072)
     events: list[dict[str, str]] = []
     heartbeat: dict[str, Any] | None = None
     last_was_heartbeat = False
 
     def _push(kind: str, text: str) -> None:
-        cleaned = _mask_secrets(" ".join(str(text or "").split()))[:280]
+        raw_one = " ".join(str(text or "").split())
+        if not raw_one:
+            return
+        if not allow_holdout and _contains_holdout_disclosure(raw_one):
+            return
+        cleaned = _mask_secrets(raw_one)[:280]
         if cleaned:
             events.append({"kind": kind, "text": cleaned})
 
@@ -832,93 +1026,96 @@ def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25) -> dict[st
         ln = raw_ln.strip()
         if not ln:
             continue
-        if ln.startswith("{") and ln.endswith("}"):
+        if ln.startswith("{"):
+            if not ln.endswith("}"):
+                # Discard truncated/incomplete JSON lines so partial user/tool_result records never leak
+                continue
             try:
                 obj = json.loads(ln)
             except Exception:
-                obj = None
-            if isinstance(obj, dict):
-                ev_type = str(obj.get("type") or "")
-                if ev_type == "tool_progress":
-                    el = _to_float(obj.get("elapsed_time_seconds"))
-                    heartbeat = {
-                        "tool_name": str(obj.get("tool_name") or "tool"),
-                        "elapsed_s": round(el, 1) if el is not None else None,
-                        "age_s": log_age_s,
-                        "stale": bool(log_age_s is not None and log_age_s > 180.0),
-                    }
-                    last_was_heartbeat = True
-                    continue
-                last_was_heartbeat = False
-                if ev_type == "assistant":
-                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                    for blk in (msg.get("content") or []):
-                        if not isinstance(blk, dict):
-                            continue
-                        btype = str(blk.get("type") or "")
-                        if btype == "tool_use":
-                            tname = str(blk.get("name") or "tool")
-                            tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                            arg_preview = str(
-                                tinp.get("command")
-                                or tinp.get("file_path")
-                                or tinp.get("path")
-                                or tinp.get("pattern")
-                                or tinp.get("description")
-                                or ""
-                            )
-                            _push("TOOL", f"{tname}: {arg_preview}" if arg_preview else tname)
-                        elif btype == "text":
-                            txt = str(blk.get("text") or "").strip()
-                            if txt:
-                                _push("MSG", txt[:240])
-                    continue
-                if ev_type == "result":
-                    sub = str(obj.get("subtype") or "done")
-                    dur = _to_float(obj.get("duration_ms"))
-                    cost = _to_float(obj.get("total_cost_usd"))
-                    parts = [f"stage result: {sub}"]
-                    if obj.get("is_error"):
-                        parts.append("ERROR")
-                    if dur is not None:
-                        parts.append(f"{dur / 1000.0:.1f}s")
-                    if cost is not None:
-                        parts.append(f"${cost:.2f}")
-                    _push("RESULT", " · ".join(parts))
-                    continue
-                if ev_type in ("item.started", "item.completed"):
-                    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
-                    itype = str(item.get("type") or "")
-                    tag = "CMD" if ev_type == "item.started" else "DONE"
-                    if itype == "command_execution":
-                        cmd_txt = str(item.get("command") or "")
-                        ec = item.get("exit_code")
-                        suffix = f" [rc={ec}]" if (ev_type == "item.completed" and ec is not None) else ""
-                        _push(tag, f"{cmd_txt[:220]}{suffix}")
-                    elif itype == "agent_message" and ev_type == "item.completed":
-                        _push("MSG", str(item.get("text") or "")[:240])
-                    elif itype == "file_change" and ev_type == "item.completed":
-                        ch = [str(c.get("path") or "") for c in (item.get("changes") or []) if isinstance(c, dict)]
-                        _push("EDIT", ", ".join(ch[:6]) or "file_change")
-                    continue
-                if ev_type == "turn.completed":
-                    usg = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
-                    _push("RESULT", f"turn completed (in={usg.get('input_tokens', 0)}, out={usg.get('output_tokens', 0)})")
-                    continue
-                if ev_type == "system":
-                    sub = str(obj.get("subtype") or "")
-                    if sub:
-                        _push("SYS", f"system:{sub}")
-                    continue
-                # Skip verbose user/tool_result blobs unless they contain explicit errors
-                if ev_type == "user":
-                    continue
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev_type = str(obj.get("type") or "")
+            if ev_type == "tool_progress":
+                el = _to_float(obj.get("elapsed_time_seconds"))
+                heartbeat = {
+                    "tool_name": str(obj.get("tool_name") or "tool"),
+                    "elapsed_s": round(el, 1) if el is not None else None,
+                    "age_s": log_age_s,
+                    "stale": bool(log_age_s is not None and log_age_s > 180.0),
+                }
+                last_was_heartbeat = True
+                continue
+            last_was_heartbeat = False
+            if ev_type == "assistant":
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                for blk in _as_list(msg.get("content")):
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = str(blk.get("type") or "")
+                    if btype == "tool_use":
+                        tname = str(blk.get("name") or "tool")
+                        tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                        arg_preview = str(
+                            tinp.get("command")
+                            or tinp.get("file_path")
+                            or tinp.get("path")
+                            or tinp.get("pattern")
+                            or tinp.get("description")
+                            or ""
+                        )
+                        _push("TOOL", f"{tname}: {arg_preview}" if arg_preview else tname)
+                    elif btype == "text":
+                        txt = str(blk.get("text") or "").strip()
+                        if txt:
+                            _push("MSG", txt)
+                continue
+            if ev_type == "result":
+                sub = str(obj.get("subtype") or "done")
+                dur = _to_float(obj.get("duration_ms"))
+                cost = _to_float(obj.get("total_cost_usd"))
+                parts = [f"stage result: {sub}"]
+                if obj.get("is_error"):
+                    parts.append("ERROR")
+                if dur is not None:
+                    parts.append(f"{dur / 1000.0:.1f}s")
+                if cost is not None:
+                    parts.append(f"${cost:.2f}")
+                _push("RESULT", " · ".join(parts))
+                continue
+            if ev_type in ("item.started", "item.completed"):
+                item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                itype = str(item.get("type") or "")
+                tag = "CMD" if ev_type == "item.started" else "DONE"
+                if itype == "command_execution":
+                    cmd_txt = str(item.get("command") or "")
+                    ec = item.get("exit_code")
+                    suffix = f" [rc={ec}]" if (ev_type == "item.completed" and ec is not None) else ""
+                    masked_cmd = _mask_secrets(" ".join(cmd_txt.split()))
+                    _push(tag, f"{masked_cmd[:240]}{suffix}")
+                elif itype == "agent_message" and ev_type == "item.completed":
+                    _push("MSG", str(item.get("text") or ""))
+                elif itype == "file_change" and ev_type == "item.completed":
+                    ch = [str(c.get("path") or "") for c in _as_list(item.get("changes")) if isinstance(c, dict)]
+                    _push("EDIT", ", ".join(ch[:6]) or "file_change")
+                continue
+            if ev_type == "turn.completed":
+                usg = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+                _push("RESULT", f"turn completed (in={usg.get('input_tokens', 0)}, out={usg.get('output_tokens', 0)})")
+                continue
+            if ev_type == "system":
+                sub = str(obj.get("subtype") or "")
+                if sub:
+                    _push("SYS", f"system:{sub}")
+                continue
+            continue
         last_was_heartbeat = False
         if "[calib:" in ln:
             _push("CALIB", ln)
         elif ln.startswith("[v3]") or "TIMEOUT" in ln or "ERROR" in ln or "Traceback" in ln:
             _push("WARN", ln)
-        elif not ln.startswith("{"):
+        else:
             _push("LOG", ln)
 
     if heartbeat is not None:
@@ -928,47 +1125,82 @@ def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25) -> dict[st
         "log_stage": _stage_name_from_log(log_path),
         "log_age_s": log_age_s,
         "heartbeat": heartbeat,
+        "tail_truncated": bool(cap_hit),
         "recent_events": events[-max_events:],
     }
+
+
+_PRE_POLICY_CRITIC_SOURCES = frozenset({
+    "pre_policy_visual",
+    "pre_policy_mechanistic",
+    "pre_policy_mech",
+    "calibration_verifier",
+    "pivotal_target",
+    "pivotal_targets",
+    "stage2a5_finding_recheck",
+    "stage2a5_pivotal_backtrack_recheck",
+})
+
+
+def _canonical_critic_source(src: str) -> str:
+    low = str(src or "").strip().lower()
+    if low in ("pre_policy_mech", "mech", "mechanistic"):
+        return "pre_policy_mechanistic"
+    if low in ("visual",):
+        return "pre_policy_visual"
+    return low or "critic"
+
+
+def _is_pre_policy_finding_source(src: str) -> bool:
+    low = _canonical_critic_source(src)
+    if low in _PRE_POLICY_CRITIC_SOURCES:
+        return True
+    return low.startswith(("pre_policy_", "pivotal_target", "stage2a", "calibration_"))
 
 
 def _extract_live_debug(
     app_dir: Path,
     log_dir: Path | None,
-    job_dir: Path | None,
     *,
     allow_holdout: bool,
 ) -> dict[str, Any]:
     """Extract holdout-seal-safe live progress, verifier gates, pivotal checks, critic findings & decision trace."""
+    out_ok = (app_dir / "output").is_dir() and not (app_dir / "output").is_symlink()
+    log_ok = log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink()
+
     # 1. Policy gate artifact (pre-holdout decision)
-    pg_raw = _safe_json(app_dir / "output" / "policy_gate.json")
-    policy_gate: dict[str, Any] = {}
+    pg_raw = _safe_json(app_dir / "output" / "policy_gate.json") if out_ok else {}
+    policy_gate: dict[str, Any]
     if pg_raw:
+        pg_reason = _mask_secrets(str(pg_raw.get("policy_gate_reason") or ""))[:180]
+        if not allow_holdout and _contains_holdout_disclosure(pg_reason):
+            pg_reason = "[withheld while holdout seal active]"
+        pg_codes = [str(c) for c in _as_list(pg_raw.get("hard_codes")) if c is not None and (allow_holdout or not _contains_holdout_disclosure(str(c)))][:20]
+        pg_cavs = [_mask_secrets(str(c))[:180] for c in _as_list(pg_raw.get("soft_caveats")) if c is not None and (allow_holdout or not _contains_holdout_disclosure(str(c)))][:20]
         policy_gate = {
             "present": True,
             "policy_admitted": pg_raw.get("policy_admitted"),
             "ready_for_policy_runs": pg_raw.get("ready_for_policy_runs"),
-            "policy_gate_reason": str(pg_raw.get("policy_gate_reason") or ""),
+            "policy_gate_reason": pg_reason,
             "study_admission": str(pg_raw.get("study_admission") or ""),
-            "hard_codes": [str(c) for c in (pg_raw.get("hard_codes") or []) if c is not None][:20],
-            "soft_caveats": [str(c) for c in (pg_raw.get("soft_caveats") or []) if c is not None][:20],
+            "hard_codes": pg_codes,
+            "soft_caveats": pg_cavs,
         }
     else:
         policy_gate = {"present": False}
 
     # 2. Verifier reports (cal is pre-holdout; full is post-holdout and redacted while sealed)
     vcal_raw = _safe_json(app_dir / "v3_verify_cal_report.json")
-    if not vcal_raw and log_dir is not None:
+    if not vcal_raw and log_ok and log_dir is not None:
         vcal_raw = _safe_json(log_dir / "v3_verify_cal_report.json")
     verify_cal = _summarize_verify_report(vcal_raw, allow_holdout=allow_holdout)
 
-    vfull_candidates = [
-        app_dir / "v3_verify_report.json",
-        app_dir / "output" / "verifier_report.json",
-    ]
-    if log_dir is not None:
+    vfull_candidates = [app_dir / "v3_verify_report.json"]
+    if out_ok:
+        vfull_candidates.append(app_dir / "output" / "verifier_report.json")
+    if log_ok and log_dir is not None:
         vfull_candidates.append(log_dir / "v3_verify_report.json")
-    vfull_exists = any(p.is_file() and not p.is_symlink() for p in vfull_candidates)
+    vfull_exists = any(p.is_file() and not p.is_symlink() and not p.parent.is_symlink() for p in vfull_candidates)
     if allow_holdout:
         vfull_raw: dict[str, Any] = {}
         for p in vfull_candidates:
@@ -985,12 +1217,22 @@ def _extract_live_debug(
             "hard_codes": [],
             "hard_failures": [],
             "warnings": [],
+            "n_hard_failures_total": 0,
+            "n_warnings_total": 0,
+            "withheld_while_sealed": 0,
             "key_metrics": {},
         }
 
-    # 3. Pivotal target checks (merge output/pivotal_target_checks.json with verify_cal.metrics.pivotal_target_results)
+    # 3. Pivotal target checks (authoritative verifier results FIRST, then agent-written checks fill missing detail)
     piv_by_id: dict[str, dict[str, Any]] = {}
-    piv_file = _safe_json_any(app_dir / "output" / "pivotal_target_checks.json")
+    vcal_piv = ((vcal_raw.get("metrics") or {}).get("pivotal_target_results") if isinstance(vcal_raw.get("metrics"), dict) else None)
+    vcal_piv_list: list[Any] = []
+    if isinstance(vcal_piv, list):
+        vcal_piv_list = vcal_piv
+    elif isinstance(vcal_piv, dict):
+        vcal_piv_list = [{"target_id": k, **v} for k, v in vcal_piv.items() if isinstance(v, dict)]
+
+    piv_file = _safe_json_any(app_dir / "output" / "pivotal_target_checks.json") if out_ok else None
     piv_list: list[Any] = []
     if isinstance(piv_file, list):
         piv_list = piv_file
@@ -1002,19 +1244,17 @@ def _extract_live_debug(
         else:
             piv_list = [{"target_id": k, **v} for k, v in piv_file.items() if isinstance(v, dict)]
 
-    vcal_piv = ((vcal_raw.get("metrics") or {}).get("pivotal_target_results") if isinstance(vcal_raw.get("metrics"), dict) else None)
-    vcal_piv_list: list[Any] = []
-    if isinstance(vcal_piv, list):
-        vcal_piv_list = vcal_piv
-    elif isinstance(vcal_piv, dict):
-        vcal_piv_list = [{"target_id": k, **v} for k, v in vcal_piv.items() if isinstance(v, dict)]
-
-    for src_item in piv_list + vcal_piv_list:
+    for is_authoritative, src_item in [(True, x) for x in vcal_piv_list] + [(False, x) for x in piv_list]:
         if not isinstance(src_item, dict):
             continue
         tid = str(src_item.get("target_id") or src_item.get("id") or src_item.get("name") or "").strip()
         if not tid:
             continue
+        if not allow_holdout:
+            fit_ref = str(src_item.get("fit_row_ref") or "")
+            sp_tag = str(src_item.get("split") or "")
+            if _HOLDOUT_KEY_RE.search(tid) or _contains_holdout_disclosure(tid) or _contains_holdout_disclosure(fit_ref) or (sp_tag and _is_holdout_fit_split(sp_tag)):
+                continue
         cur = piv_by_id.setdefault(tid, {"target_id": tid})
         if cur.get("observed") is None:
             cur["observed"] = _to_float(_first_not_none(src_item.get("observed_anchor"), src_item.get("observed"), src_item.get("target_value")))
@@ -1028,16 +1268,16 @@ def _extract_live_debug(
             cur["abs_error"] = _to_float(src_item.get("abs_error"))
         if cur.get("max_abs_error") is None:
             cur["max_abs_error"] = _to_float(_first_not_none(src_item.get("max_abs_error"), src_item.get("tolerance"), src_item.get("tol")))
-        if cur.get("passed") is None:
-            p_val = _first_not_none(src_item.get("within_tolerance"), src_item.get("passed"), src_item.get("ok"))
-            if isinstance(p_val, bool):
-                cur["passed"] = p_val
-        if cur.get("ci_covers_anchor") is None and isinstance(src_item.get("ci_covers_anchor"), bool):
-            cur["ci_covers_anchor"] = src_item["ci_covers_anchor"]
+        p_val = _first_not_none(src_item.get("passed"), src_item.get("within_tolerance"), src_item.get("ok"))
+        if isinstance(p_val, bool) and (is_authoritative or cur.get("passed") is None):
+            cur["passed"] = p_val
+        ci_cov = _first_not_none(src_item.get("ci_covers_anchor"), src_item.get("ci_covers"))
+        if isinstance(ci_cov, bool) and (is_authoritative or cur.get("ci_covers_anchor") is None):
+            cur["ci_covers_anchor"] = ci_cov
         if not cur.get("units") and src_item.get("units"):
-            cur["units"] = str(src_item.get("units"))[:100]
-        claims_raw = src_item.get("affected_claims") or src_item.get("claims") or []
-        if isinstance(claims_raw, list) and claims_raw and not cur.get("claims"):
+            cur["units"] = _mask_secrets(str(src_item.get("units")))[:100]
+        claims_raw = _as_list(src_item.get("affected_claims")) or _as_list(src_item.get("claims"))
+        if claims_raw and not cur.get("claims"):
             cur["claims"] = [str(c) for c in claims_raw if c][:10]
     pivotal_targets: list[dict[str, Any]] = []
     for item in piv_by_id.values():
@@ -1050,21 +1290,25 @@ def _extract_live_debug(
         pivotal_targets.append(item)
     pivotal_targets.sort(key=lambda r: (0 if r.get("passed") is False else (1 if r.get("passed") is None else 2), r["target_id"]))
 
-    # 4. Critic HIGH findings & claim review summary
+    # 4. Critic HIGH findings & claim review summary (strictly pre-policy only while sealed)
     critic_findings: list[dict[str, Any]] = []
-    seen_crit: set[tuple[str, str]] = set()
+    seen_crit_ids: set[tuple[str, str]] = set()
+    seen_crit_text: set[tuple[str, str]] = set()
 
     def _add_critic_obj(source: str, obj: dict[str, Any]) -> None:
         if not isinstance(obj, dict):
             return
+        canon_src = _canonical_critic_source(source)
+        if not allow_holdout and not _is_pre_policy_finding_source(canon_src):
+            return
         verdict = str(obj.get("verdict") or "")
-        for iss in (obj.get("critical_issues") or []):
+        for iss in _as_list(obj.get("critical_issues")):
             if not isinstance(iss, dict):
                 continue
             sev = str(iss.get("severity") or "HIGH").upper()
             if sev not in ("HIGH", "CRITICAL"):
                 continue
-            cid = str(iss.get("id") or iss.get("review_id") or "")
+            cid = str(iss.get("id") or iss.get("review_id") or "").strip()
             summary_txt = str(
                 iss.get("claim")
                 or iss.get("issue")
@@ -1077,19 +1321,26 @@ def _extract_live_debug(
                 summary_txt = "; ".join(f"{k}: {v}" for k, v in list(iss["claim_links"].items())[:2])
             if not summary_txt:
                 summary_txt = str(obj.get("summary") or "")
-            sig = (source, (cid or summary_txt[:80]).lower())
-            if sig in seen_crit:
+            if not allow_holdout and _contains_holdout_disclosure(summary_txt):
                 continue
-            seen_crit.add(sig)
+            norm_txt = " ".join(summary_txt.lower().split())[:100]
+            id_sig = (canon_src, cid.lower()) if cid else None
+            txt_sig = (canon_src, norm_txt) if norm_txt else None
+            if (id_sig and id_sig in seen_crit_ids) or (txt_sig and txt_sig in seen_crit_text):
+                continue
+            if id_sig:
+                seen_crit_ids.add(id_sig)
+            if txt_sig:
+                seen_crit_text.add(txt_sig)
             critic_findings.append({
-                "source": source,
+                "source": canon_src,
                 "verdict": verdict,
                 "id": cid,
                 "severity": sev,
                 "axis": str(iss.get("axis") or ""),
                 "decision_impact": str(iss.get("decision_impact") or ""),
                 "root_cause": str(iss.get("root_cause") or ""),
-                "affected_claims": [str(c) for c in (iss.get("affected_claims") or []) if c][:8],
+                "affected_claims": [str(c) for c in _as_list(iss.get("affected_claims")) if c][:8],
                 "summary": _mask_secrets(summary_txt)[:320],
             })
 
@@ -1097,17 +1348,31 @@ def _extract_live_debug(
     if pre_crit:
         _add_critic_obj("pre_policy_visual", pre_crit.get("visual") or {})
         _add_critic_obj("pre_policy_mechanistic", pre_crit.get("mechanistic") or {})
-        for mh in (pre_crit.get("merged_high") or []):
+        for mh in _as_list(pre_crit.get("merged_high")):
             if isinstance(mh, dict):
-                _add_critic_obj(f"pre_policy_{mh.get('pre_policy_gate') or 'merged'}", {"verdict": "REVISE", "critical_issues": [mh]})
+                gate_tag = _canonical_critic_source(str(mh.get("pre_policy_gate") or "merged"))
+                if not gate_tag.startswith("pre_policy_"):
+                    gate_tag = f"pre_policy_{gate_tag}"
+                _add_critic_obj(gate_tag, {"verdict": "REVISE", "critical_issues": [mh]})
     if allow_holdout:
         cm_crit = _safe_json(app_dir / "cross_model_critique.json")
         if cm_crit:
             _add_critic_obj("cross_model", cm_crit)
 
-    claim_rev = _safe_json(app_dir / "output" / "claim_review.json")
-    if not claim_rev and log_dir is not None:
-        claim_rev = _safe_json(log_dir / "pre_policy_claim_review.json") or _safe_json(log_dir / "claim_review.json")
+    claim_rev: dict[str, Any] = {}
+    if allow_holdout:
+        claim_rev = _safe_json(app_dir / "output" / "claim_review.json") if out_ok else {}
+        if not claim_rev and log_ok and log_dir is not None:
+            claim_rev = _safe_json(log_dir / "claim_review.json") or _safe_json(log_dir / "pre_policy_claim_review.json")
+    else:
+        if log_ok and log_dir is not None:
+            claim_rev = _safe_json(log_dir / "pre_policy_claim_review.json")
+        if not claim_rev and out_ok:
+            cand_cr = _safe_json(app_dir / "output" / "claim_review.json")
+            src_tag = str(cand_cr.get("source") or "").lower()
+            if cand_cr and (not src_tag or src_tag.startswith(("pre_policy", "stage2a"))):
+                claim_rev = cand_cr
+
     tier_counts: dict[str, int] = {}
     if isinstance(claim_rev.get("claims"), dict):
         for cinfo in claim_rev["claims"].values():
@@ -1118,7 +1383,7 @@ def _extract_live_debug(
         for t in pg_raw["claim_tiers"].values():
             ts = str(t or "unknown")
             tier_counts[ts] = tier_counts.get(ts, 0) + 1
-    for cr_f in (claim_rev.get("findings") or []):
+    for cr_f in _as_list(claim_rev.get("findings")):
         if not isinstance(cr_f, dict):
             continue
         if str(cr_f.get("status") or "").lower() in ("resolved", "closed"):
@@ -1126,29 +1391,48 @@ def _extract_live_debug(
         sev = str(cr_f.get("severity") or "HIGH").upper()
         if sev not in ("HIGH", "CRITICAL"):
             continue
-        rid = str(cr_f.get("review_id") or "")
-        src = str(cr_f.get("review_source") or "claim_review")
-        sig = (src, (rid or str(cr_f.get("claim") or "")[:80]).lower())
-        if sig in seen_crit:
+        canon_src = _canonical_critic_source(str(cr_f.get("review_source") or "claim_review"))
+        if not allow_holdout and not _is_pre_policy_finding_source(canon_src):
             continue
-        seen_crit.add(sig)
+        claim_txt = str(cr_f.get("claim") or "")
+        if not allow_holdout and _contains_holdout_disclosure(claim_txt):
+            continue
+        rid = str(cr_f.get("review_id") or "").strip()
+        norm_txt = " ".join(claim_txt.lower().split())[:100]
+        id_sig = (canon_src, rid.lower()) if rid else None
+        txt_sig = (canon_src, norm_txt) if norm_txt else None
+        if (id_sig and id_sig in seen_crit_ids) or (txt_sig and txt_sig in seen_crit_text):
+            continue
+        if id_sig:
+            seen_crit_ids.add(id_sig)
+        if txt_sig:
+            seen_crit_text.add(txt_sig)
         critic_findings.append({
-            "source": src,
+            "source": canon_src,
             "verdict": str(cr_f.get("status") or "open"),
             "id": rid,
             "severity": sev,
             "axis": str(cr_f.get("axis") or ""),
             "decision_impact": str(cr_f.get("decision_impact") or ""),
             "root_cause": str(cr_f.get("root_cause") or ""),
-            "affected_claims": [str(c) for c in (cr_f.get("affected_claims") or []) if c][:8],
-            "summary": _mask_secrets(str(cr_f.get("claim") or ""))[:320],
+            "affected_claims": [str(c) for c in _as_list(cr_f.get("affected_claims")) if c][:8],
+            "summary": _mask_secrets(claim_txt)[:320],
         })
 
-    # 5. Orchestrator decision trace (decision_trace.jsonl)
+    # 5. Orchestrator decision trace (decision_trace.jsonl OR decision_trace.jsonl.gz; newest valid wins)
     repair_decisions: list[dict[str, Any]] = []
-    if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
-        dt_path = log_dir / "decision_trace.jsonl"
-        if dt_path.is_file() and not dt_path.is_symlink():
+    if log_ok and log_dir is not None:
+        dt_cands: list[tuple[float, int, Path]] = []
+        for pref_rank, name in ((1, "decision_trace.jsonl.gz"), (0, "decision_trace.jsonl")):
+            cand = log_dir / name
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    dt_cands.append((cand.stat().st_mtime, pref_rank, cand))
+                except OSError:
+                    continue
+        if dt_cands:
+            dt_cands.sort(reverse=True)
+            dt_path = dt_cands[0][2]
             for ln in _read_log_tail(dt_path, max_bytes=131072).splitlines():
                 ln = ln.strip()
                 if not ln:
@@ -1159,41 +1443,63 @@ def _extract_live_debug(
                     continue
                 if not isinstance(rec, dict):
                     continue
+                gate = str(rec.get("gate") or "")
+                reason_raw = str(rec.get("reason") or "")
+                if not allow_holdout and (_is_post_unlock_stage_name(gate) or _contains_holdout_disclosure(gate) or _contains_holdout_disclosure(reason_raw)):
+                    continue
                 inp = rec.get("inputs") if isinstance(rec.get("inputs"), dict) else {}
                 cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else {}
                 details: list[str] = []
+                prev_sc = inp.get("prev_score") if isinstance(inp.get("prev_score"), dict) else (inp.get("prev_best") if isinstance(inp.get("prev_best"), dict) else None)
+                curr_sc = cand.get("curr_score") if isinstance(cand.get("curr_score"), dict) else None
                 if "prev_hards" in inp and "after_hards" in cand:
                     details.append(f"hards {inp.get('prev_hards')} -> {cand.get('after_hards')}")
-                elif isinstance(inp.get("prev_score"), dict) and isinstance(cand.get("curr_score"), dict):
-                    details.append(f"hards {inp['prev_score'].get('n_hard')} -> {cand['curr_score'].get('n_hard')}")
+                elif prev_sc is not None and curr_sc is not None:
+                    details.append(f"hards {prev_sc.get('n_hard')} -> {curr_sc.get('n_hard')}")
                 if isinstance(inp.get("before_open_pivotal"), list) and isinstance(cand.get("after_open_pivotal"), list):
                     details.append(f"open_pivotal {len(inp['before_open_pivotal'])} -> {len(cand['after_open_pivotal'])}")
                 if cand.get("waves_executed") is not None:
                     details.append(f"waves={cand.get('waves_executed')}, probes={cand.get('n_probes_run')}")
                 if isinstance(inp.get("hard_codes"), list) and inp["hard_codes"]:
-                    details.append("codes=" + ",".join(str(c) for c in inp["hard_codes"][:5]))
+                    safe_codes = [str(c) for c in inp["hard_codes"][:5] if allow_holdout or not _contains_holdout_disclosure(str(c))]
+                    if safe_codes:
+                        details.append("codes=" + ",".join(safe_codes))
+                detail_str = _mask_secrets(" · ".join(details))[:240]
+                if not allow_holdout and _contains_holdout_disclosure(detail_str):
+                    detail_str = ""
                 repair_decisions.append({
                     "ts": str(rec.get("ts") or ""),
-                    "gate": str(rec.get("gate") or ""),
+                    "gate": gate,
                     "decision": str(rec.get("decision") or ""),
-                    "reason": _mask_secrets(str(rec.get("reason") or ""))[:180],
+                    "reason": _mask_secrets(reason_raw)[:180],
                     "elapsed_s": _to_float(rec.get("elapsed_s")),
                     "total_cost_usd": _to_float(rec.get("total_cost_usd")),
-                    "detail": _mask_secrets(" · ".join(details))[:240],
+                    "detail": detail_str,
                 })
     repair_decisions = repair_decisions[-40:]
 
-    # 6. Live activity tail from newest stage log
-    live_activity: dict[str, Any] = {"active_log": "", "log_stage": "", "log_age_s": None, "heartbeat": None, "recent_events": []}
-    if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
+    # 6. Live activity tail from newest allowed stage log (excludes post-unlock logs while sealed)
+    live_activity: dict[str, Any] = {
+        "active_log": "",
+        "log_stage": "",
+        "log_age_s": None,
+        "heartbeat": None,
+        "tail_truncated": False,
+        "recent_events": [],
+    }
+    if log_ok and log_dir is not None:
         logs = _iter_stage_logs(log_dir)
+        if not allow_holdout:
+            logs = [(mt, p) for mt, p in logs if not _is_post_unlock_stage_name(_stage_name_from_log(p))]
         if logs:
-            live_activity = _parse_log_tail_activity(logs[-1][1], max_events=25)
+            live_activity = _parse_log_tail_activity(logs[-1][1], max_events=25, allow_holdout=allow_holdout)
 
     active_verify = verify_full if (allow_holdout and verify_full.get("present")) else verify_cal
-    n_hard = len(active_verify.get("hard_failures") or [])
-    n_warn = len(active_verify.get("warnings") or [])
+    n_hard = int(active_verify.get("n_hard_failures_total") or len(active_verify.get("hard_failures") or []))
+    n_warn = int(active_verify.get("n_warnings_total") or len(active_verify.get("warnings") or []))
+    n_piv_pass = sum(1 for r in pivotal_targets if r.get("passed") is True)
     n_piv_miss = sum(1 for r in pivotal_targets if r.get("passed") is False)
+    n_piv_unknown = sum(1 for r in pivotal_targets if r.get("passed") is None)
     n_rollbacks = sum(1 for d in repair_decisions if "rollback" in str(d.get("decision") or "").lower())
 
     return {
@@ -1210,12 +1516,117 @@ def _extract_live_debug(
             "verifier_stage": active_verify.get("stage") or "",
             "n_hard_failures": n_hard,
             "n_warnings": n_warn,
+            "n_pivotal_pass": n_piv_pass,
             "n_pivotal_miss": n_piv_miss,
+            "n_pivotal_unknown": n_piv_unknown,
             "n_pivotal_total": len(pivotal_targets),
             "n_critic_high": len(critic_findings),
             "n_rollbacks": n_rollbacks,
         },
     }
+
+
+def _resolve_holdout_seal(
+    app_dir: Path,
+    log_dir: Path | None,
+    seal_ledger: dict[str, Any] | None,
+) -> tuple[str, bool, int, bool]:
+    """Fail-closed, conflict-safe holdout seal resolution.
+
+    Returns `(seal_status, currently_sealed, holdout_looks, allow_holdout)`.
+    - Trusts an explicitly passed in-memory `seal_ledger` from `V3Orchestrator`.
+    - For disk-discovered workspaces, distinguishes missing vs invalid/truncated JSON, fails closed on
+      any invalid or conflicting sealed signal, and never lets agent-writable `holdout_seal_audit.json`
+      unlock a workspace when host `log_dir` exists.
+    """
+    unlock_statuses = ("unlocked", "not_configured", "literature_only")
+    sealed_statuses = ("sealed", "partially_sealed", "unknown")
+
+    if isinstance(seal_ledger, dict) and seal_ledger:
+        st = str(seal_ledger.get("seal_status") or "").strip().lower() or "sealed"
+        if "currently_sealed" in seal_ledger and seal_ledger.get("configured", True):
+            cs = bool(seal_ledger["currently_sealed"])
+        else:
+            cs = st not in unlock_statuses
+        if st in sealed_statuses:
+            cs = True
+        lf = _to_float(seal_ledger.get("holdout_looks"))
+        looks = int(round(lf)) if lf is not None else 0
+        return st, cs, looks, (not cs) and (st in unlock_statuses)
+
+    out_dir = app_dir / "output"
+    if app_dir.is_symlink() or out_dir.is_symlink():
+        return "sealed", True, 0, False
+    if log_dir is not None and log_dir.is_symlink():
+        return "sealed", True, 0, False
+
+    led_st, led_obj = _read_json_status(log_dir / "holdout_seal_ledger.json") if (log_dir is not None and log_dir.is_dir()) else ("missing", None)
+    meta_st, meta_obj = _read_json_status(log_dir / "v3_run_meta.json") if (log_dir is not None and log_dir.is_dir()) else ("missing", None)
+    aud_st, aud_obj = _read_json_status(out_dir / "holdout_seal_audit.json") if out_dir.is_dir() else ("missing", None)
+
+    # Fail closed on ANY malformed/truncated/symlinked seal file
+    if "invalid" in (led_st, meta_st, aud_st):
+        return "sealed", True, 0, False
+
+    led = led_obj if isinstance(led_obj, dict) else {}
+    meta = meta_obj if isinstance(meta_obj, dict) else {}
+    aud = aud_obj if isinstance(aud_obj, dict) else {}
+
+    # Fail closed if ANY present source signals sealed / partially_sealed / unknown
+    for src in (led, meta, aud):
+        if not src:
+            continue
+        s_status = str(src.get("seal_status") or "").strip().lower()
+        if s_status in sealed_statuses:
+            lf = _to_float(_first_not_none(led.get("holdout_looks"), meta.get("holdout_looks"), aud.get("holdout_looks")))
+            return s_status, True, (int(round(lf)) if lf is not None else 0), False
+        if src.get("currently_sealed") is True and src.get("configured", True):
+            lf = _to_float(_first_not_none(led.get("holdout_looks"), meta.get("holdout_looks"), aud.get("holdout_looks")))
+            return (s_status or "sealed"), True, (int(round(lf)) if lf is not None else 0), False
+
+    # Require positive authoritative unlock evidence:
+    # - When log_dir exists, host-owned `led` or `meta` MUST explicitly confirm unlock (agent `aud` cannot unlock alone).
+    # - When log_dir is omitted (standalone single-app inspection), require explicit unlocked `aud`.
+    has_host_dir = log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink()
+    if has_host_dir:
+        host_src = led if led.get("seal_status") or ("currently_sealed" in led) else meta
+        h_status = str(host_src.get("seal_status") or "").strip().lower()
+        h_sealed = bool(host_src.get("currently_sealed")) if ("currently_sealed" in host_src and host_src.get("configured", True)) else (h_status not in unlock_statuses)
+        lf = _to_float(_first_not_none(led.get("holdout_looks"), meta.get("holdout_looks"), aud.get("holdout_looks")))
+        looks = int(round(lf)) if lf is not None else 0
+        if (not h_sealed) and (h_status in unlock_statuses):
+            return h_status, False, looks, True
+        return (h_status or "sealed"), True, looks, False
+
+    a_status = str(aud.get("seal_status") or "").strip().lower()
+    a_sealed = bool(aud.get("currently_sealed")) if "currently_sealed" in aud else (a_status not in unlock_statuses)
+    lf = _to_float(aud.get("holdout_looks"))
+    looks = int(round(lf)) if lf is not None else 0
+    if (not a_sealed) and (a_status in unlock_statuses):
+        return a_status, False, looks, True
+    return (a_status or "sealed"), True, looks, False
+
+
+def _pooled_split_wape(series_map: dict[str, Any], fit_summary: list[dict[str, Any]], split_pred: Any) -> float | None:
+    """Compute pooled observation-weighted WAPE matching verifier semantics: sum(|obs-mod|) / sum(|obs|)."""
+    abs_err = 0.0
+    abs_obs = 0.0
+    n_pts = 0
+    for r in fit_summary:
+        if not split_pred(str(r.get("split") or "")):
+            continue
+        ser = series_map.get(r["id"]) or {}
+        for pt in _as_list(ser.get("points")):
+            if not isinstance(pt, dict):
+                continue
+            o, m = pt.get("obs"), pt.get("stacked")
+            if isinstance(o, (int, float)) and isinstance(m, (int, float)) and math.isfinite(o) and math.isfinite(m):
+                abs_err += abs(float(o) - float(m))
+                abs_obs += abs(float(o))
+                n_pts += 1
+    if n_pts == 0 or abs_obs <= 1e-12:
+        return None
+    return round(abs_err / abs_obs, 4)
 
 
 def extract_workspace_payload(
@@ -1227,32 +1638,15 @@ def extract_workspace_payload(
     seal_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extract all calibration, weighting, model evolution, tension, debug, and time-series data for one workspace."""
-    cal = _safe_json(app_dir / "output" / "calibration.json")
-    seal_aud = _safe_json(app_dir / "output" / "holdout_seal_audit.json")
-    led = seal_ledger if isinstance(seal_ledger, dict) else {}
-    if not led and log_dir is not None:
-        led = _safe_json(log_dir / "holdout_seal_ledger.json")
-    meta = _safe_json((log_dir / "v3_run_meta.json") if log_dir is not None else Path("/nonexistent"))
-    state = _safe_json((job_dir / "state.json") if job_dir is not None else Path("/nonexistent"))
-    cap = _safe_json((job_dir / "cap_projection.json") if job_dir is not None else Path("/nonexistent"))
+    safe_log_dir = log_dir if (log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink()) else None
+    safe_job_dir = job_dir if (job_dir is not None and job_dir.is_dir() and not job_dir.is_symlink()) else None
 
-    # Authoritative host-only holdout seal resolution (fail-closed; NEVER consult agent-written calibration.json)
-    raw_status = _first_not_none(led.get("seal_status"), seal_aud.get("seal_status"), meta.get("seal_status"))
-    seal_status = str(raw_status or "").strip().lower() or "sealed"
-    if "currently_sealed" in led and led.get("configured", True):
-        currently_sealed = bool(led["currently_sealed"])
-    elif "currently_sealed" in seal_aud:
-        currently_sealed = bool(seal_aud["currently_sealed"])
-    elif seal_status in ("unlocked", "not_configured", "literature_only"):
-        currently_sealed = False
-    else:
-        currently_sealed = True
-    if seal_status in ("sealed", "partially_sealed", "unknown"):
-        currently_sealed = True
-    raw_looks = _first_not_none(led.get("holdout_looks"), seal_aud.get("holdout_looks"), meta.get("holdout_looks"))
-    looks_f = _to_float(raw_looks)
-    holdout_looks = int(round(looks_f)) if looks_f is not None else 0
-    allow_holdout = (not currently_sealed) and seal_status in ("unlocked", "not_configured", "literature_only")
+    seal_status, currently_sealed, holdout_looks, allow_holdout = _resolve_holdout_seal(app_dir, log_dir, seal_ledger)
+
+    cal = _safe_json(app_dir / "output" / "calibration.json")
+    meta = _safe_json(safe_log_dir / "v3_run_meta.json") if safe_log_dir is not None else {}
+    state = _safe_json(safe_job_dir / "state.json") if safe_job_dir is not None else {}
+    cap = _safe_json(safe_job_dir / "cap_projection.json") if safe_job_dir is not None else {}
 
     ens = cal.get("ensemble_stacking") if isinstance(cal.get("ensemble_stacking"), dict) else {}
     conv = cal.get("convergence") if isinstance(cal.get("convergence"), dict) else (cal.get("hypotheses") if isinstance(cal.get("hypotheses"), dict) else {})
@@ -1261,9 +1655,13 @@ def extract_workspace_payload(
     cal_m = cal.get("calibration_method") if isinstance(cal.get("calibration_method"), dict) else {}
 
     active_stage = str(meta.get("last_checkpoint") or cal.get("stage") or "stage2a")
+    if not allow_holdout and _is_post_unlock_stage_name(active_stage):
+        active_stage = "stage2a"
     newest_mt = 0.0
-    if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
-        logs = _iter_stage_logs(log_dir)
+    if safe_log_dir is not None:
+        logs = _iter_stage_logs(safe_log_dir)
+        if not allow_holdout:
+            logs = [(mt, p) for mt, p in logs if not _is_post_unlock_stage_name(_stage_name_from_log(p))]
         if logs:
             newest_mt, newest_p = logs[-1]
             active_stage = _stage_name_from_log(newest_p)
@@ -1276,8 +1674,8 @@ def extract_workspace_payload(
             "rc": s.get("rc"),
             "timed_out": bool(s.get("timed_out")),
         }
-        for s in (meta.get("stages") or [])
-        if isinstance(s, dict)
+        for s in _as_list(meta.get("stages"))
+        if isinstance(s, dict) and (allow_holdout or not _is_post_unlock_stage_name(str(s.get("stage") or "")))
     ]
     if active_stage and (not stages or stages[-1]["stage"] != active_stage) and active_stage.startswith("stage") and state.get("state") == "running":
         started_ts = _to_float(state.get("started")) or time.time()
@@ -1287,7 +1685,7 @@ def extract_workspace_payload(
             "cost_usd": None, "rc": None, "timed_out": False, "active": True,
         })
 
-    traces = _parse_calib_traces(log_dir)
+    traces = _parse_calib_traces(safe_log_dir)
     for hk in ("H1", "H2", "H3"):
         eh_raw = (conv.get(hk) or {}).get("ess_history") if isinstance(conv.get(hk), dict) else None
         eh = [v for x in eh_raw if (v := _to_float(x)) is not None] if isinstance(eh_raw, list) else []
@@ -1298,12 +1696,12 @@ def extract_workspace_payload(
             })
 
     series_map, fit_summary = _load_fit_series(app_dir, allow_holdout=allow_holdout)
-    models = _extract_models_evolution(log_dir, cal, fit_summary)
+    models = _extract_models_evolution(safe_log_dir, cal, fit_summary)
     lik_weights = _extract_likelihood_weights(cal, fit_summary)
     benchmarks = _extract_benchmarks(cal)
     data_audit, n_manifest = _build_generic_data_audit(app_dir, cal, fit_summary, benchmarks)
     data_inventory = _extract_data_inventory(app_dir, allow_holdout=allow_holdout)
-    debug_info = _extract_live_debug(app_dir, log_dir, job_dir, allow_holdout=allow_holdout)
+    debug_info = _extract_live_debug(app_dir, safe_log_dir, allow_holdout=allow_holdout)
 
     # Post-fitting Cross-Stream Tension Ranking (provenance reported only when explicitly tagged)
     tensions: list[dict[str, Any]] = []
@@ -1356,15 +1754,11 @@ def extract_workspace_payload(
     train_wape_ov = _to_float(vcal_km.get("train_wape"))
     roll_wape_ov = _to_float(vcal_km.get("rolling_origin_wape"))
     if train_wape_ov is None:
-        tw_vals = [r["wape_stacked"] for r in fit_summary if r["split"] == "train" and r.get("wape_stacked") is not None]
-        if tw_vals:
-            train_wape_ov = round(sum(tw_vals) / len(tw_vals), 4)
+        train_wape_ov = _pooled_split_wape(series_map, fit_summary, lambda sp: sp == "train")
     if roll_wape_ov is None:
-        rw_vals = [r["wape_stacked"] for r in fit_summary if r["split"].startswith("rolling") and r.get("wape_stacked") is not None]
-        if rw_vals:
-            roll_wape_ov = round(sum(rw_vals) / len(rw_vals), 4)
+        roll_wape_ov = _pooled_split_wape(series_map, fit_summary, lambda sp: sp.startswith("rolling"))
 
-    run_id = job_dir.name if job_dir is not None else app_dir.parent.name
+    run_id = safe_job_dir.name if safe_job_dir is not None else app_dir.parent.name
     return {
         "job_id": run_id,
         "title": title or run_id,
@@ -1374,6 +1768,7 @@ def extract_workspace_payload(
         "vm_cap_usd": _to_float(cap.get("cap_usd")),
         "llm_cost_usd": _to_float(meta.get("total_cost_usd")),
         "active_stage": active_stage,
+        "last_sync_epoch": round(newest_mt, 1) if newest_mt else None,
         "last_sync_local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(newest_mt)) if newest_mt else time.strftime("%Y-%m-%d %H:%M:%S"),
         "seal_status": seal_status,
         "holdout_looks": holdout_looks,
@@ -1535,18 +1930,21 @@ let POLL_MS = __POLL_MS__;
 let livePaused = false;
 let liveTimer = null;
 let liveInFlight = false;
+let livePendingForce = false;
+let liveAbort = null;
 let liveLastErr = "";
 let liveLastOkAt = "";
 const COLORS = ["#2563eb","#0d9488","#ea580c","#7c3aed","#d97706","#db2777","#0891b2","#4f46e5"];
 const tip = document.getElementById("tooltip");
-let currentTab = DATA.runs.length ? DATA.runs[0].job_id : "compare";
+let currentTab = DATA.runs.length ? DATA.runs[0].job_id : "";
 let currentSubView = "calib";
 const dvUiByRun = {};
 const fitUiByRun = {};
+const openDetailsState = {};
 function fmt(v,d=3){ return (v===null||v===undefined||Number.isNaN(v))?"—":Number(v).toFixed(d); }
 function fmtPct(v){ return (v===null||v===undefined||Number.isNaN(v))?"—":(Number(v)*100).toFixed(1)+"%"; }
 function fmtAge(sec){ if(sec===null||sec===undefined||Number.isNaN(sec)) return "—"; const s=Math.max(0,Math.round(Number(sec))); if(s<60) return s+"s"; const m=Math.floor(s/60), r=s%60; if(m<60) return m+"m "+r+"s"; const h=Math.floor(m/60); return h+"h "+(m%60)+"m"; }
-function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
 let _TIPS = [];
 function addTip(lines){ _TIPS.push(lines); return _TIPS.length - 1; }
 function showTip(e, idx){
@@ -1782,18 +2180,22 @@ function renderDataView(run){
   drawTable();
 }
 
-function renderVerifyBlock(title, v){
+function renderVerifyBlock(title, v, detKey){
   if(!v || !v.present){
     if(v && v.redacted_while_sealed) return `<div class="note-box"><b>${esc(title)}:</b> Withheld while holdout seal is active.</div>`;
     return `<div style="color:#64748b;font-size:12.5px;padding:6px 0">${esc(title)}: not generated yet.</div>`;
   }
-  const okPill = v.ok === true ? '<span class="pill pill-ok">PASS</span>' : (v.ok === false ? `<span class="pill pill-bad">FAIL (${(v.hard_failures||[]).length} hard)</span>` : '<span class="pill pill-gray">UNKNOWN</span>');
+  const nHardTot = v.n_hard_failures_total != null ? v.n_hard_failures_total : (v.hard_failures||[]).length;
+  const nWarnTot = v.n_warnings_total != null ? v.n_warnings_total : (v.warnings||[]).length;
+  const okPill = v.ok === true ? '<span class="pill pill-ok">PASS</span>' : (v.ok === false ? `<span class="pill pill-bad">FAIL (${nHardTot} hard)</span>` : '<span class="pill pill-gray">UNKNOWN</span>');
+  const whPill = v.withheld_while_sealed ? ` <span class="pill pill-blue">${v.withheld_while_sealed} holdout note(s) withheld while sealed</span>` : "";
   const codes = (v.hard_codes||[]).map(c => `<span class="pill pill-bad" style="margin-right:4px">${esc(c)}</span>`).join("");
   const km = Object.entries(v.key_metrics||{});
   const kmHtml = km.length ? `<div class="metric-chips">${km.map(([k,val]) => `<span class="metric-chip"><span style="color:#64748b">${esc(k)}:</span> <b>${esc(val===null?"—":String(val))}</b></span>`).join("")}</div>` : "";
   const hfHtml = (v.hard_failures||[]).length ? `<ul class="fail-list">${v.hard_failures.map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : `<div style="font-size:12px;color:#166534;margin-top:6px">Zero hard failures.</div>`;
-  const wHtml = (v.warnings||[]).length ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;font-weight:600;color:#92400e">Warnings (${v.warnings.length})</summary><ul class="warn-list">${v.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></details>` : "";
-  return `<div style="margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><b>${esc(title)}</b> ${okPill} ${codes}</div>${kmHtml}${hfHtml}${wHtml}</div>`;
+  const isOpen = !!openDetailsState[detKey];
+  const wHtml = (v.warnings||[]).length ? `<details data-det-key="${esc(detKey)}" ${isOpen?'open':''} style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;font-weight:600;color:#92400e">Warnings (${nWarnTot})</summary><ul class="warn-list">${v.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></details>` : "";
+  return `<div style="margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><b>${esc(title)}</b> ${okPill}${whPill} ${codes}</div>${kmHtml}${hfHtml}${wHtml}</div>`;
 }
 
 function renderDebugView(run){
@@ -1807,31 +2209,34 @@ function renderDebugView(run){
   const decs = dbg.repair_decisions || [];
   const tiers = dbg.claim_tier_counts || {};
   const tierTxt = Object.entries(tiers).map(([k,v]) => `${k}: ${v}`).join(" · ") || "—";
+  const pivPass = sum.n_pivotal_pass != null ? sum.n_pivotal_pass : piv.filter(p => p.passed === true).length;
+  const pivBadgeCls = sum.n_pivotal_miss ? 'pill-bad' : (piv.length && pivPass === piv.length ? 'pill-ok' : (piv.length ? 'pill-warn' : 'pill-gray'));
 
   const hbVal = hb ? `${esc(hb.tool_name)} (${fmtAge(hb.elapsed_s)})` : (run.vm_state === "running" ? "Active (no tool heartbeat)" : "Idle / finished");
   const hbPill = hb ? (hb.active ? '<span class="pill pill-ok">LIVE</span>' : (hb.stale ? '<span class="pill pill-warn">STALE</span>' : '<span class="pill pill-gray">LAST</span>')) : '';
   const pgLabel = pg.present ? (pg.policy_admitted ? '<span class="pill pill-ok">ADMITTED</span>' : `<span class="pill pill-bad">BLOCKED</span>`) : '<span class="pill pill-gray">PENDING</span>';
   const vOkPill = sum.verifier_ok === true ? '<span class="pill pill-ok">PASS</span>' : (sum.verifier_ok === false ? `<span class="pill pill-bad">${sum.n_hard_failures||0} HARD</span>` : '<span class="pill pill-gray">PENDING</span>');
+  const tailNotice = act.tail_truncated ? ' <span class="pill pill-warn">Compressed log exceeded tail scan cap</span>' : '';
 
   const pane = document.getElementById("subview-pane");
   pane.innerHTML = `
     <div class="kpi-grid">
       <div class="kpi"><div class="lbl">Active Stage Log</div><div class="val" style="font-size:14.5px;word-break:break-all">${esc(act.active_log || run.active_stage || "—")}</div><div class="meta">Updated ${act.log_age_s != null ? fmtAge(act.log_age_s) + " ago" : "—"}</div></div>
       <div class="kpi"><div class="lbl">Tool Heartbeat</div><div class="val" style="font-size:15px">${hbVal} ${hbPill}</div><div class="meta">${hb && hb.age_s != null ? "Log age: " + fmtAge(hb.age_s) : "State: " + esc(run.vm_state)}</div></div>
-      <div class="kpi"><div class="lbl">Verifier Gates</div><div class="val" style="font-size:16px">${vOkPill} <span class="pill pill-warn">${sum.n_warnings||0} warn</span></div><div class="meta">Pivotal misses: ${sum.n_pivotal_miss||0}/${sum.n_pivotal_total||0} · Rollbacks: ${sum.n_rollbacks||0}</div></div>
+      <div class="kpi"><div class="lbl">Verifier Gates</div><div class="val" style="font-size:16px">${vOkPill} <span class="pill pill-warn">${sum.n_warnings||0} warn</span></div><div class="meta">Pivotal: ${pivPass}/${piv.length} pass (${sum.n_pivotal_miss||0} miss) · Rollbacks: ${sum.n_rollbacks||0}</div></div>
       <div class="kpi"><div class="lbl">Policy Gate &amp; Claim Tiers</div><div class="val" style="font-size:15px">${pgLabel}</div><div class="meta">${esc(pg.policy_gate_reason || tierTxt)}</div></div>
     </div>
 
     <div class="card">
       <h2>Verifier Gates &amp; Blockers <span class="pill pill-blue">${esc(sum.verifier_stage || "cal")}</span></h2>
-      ${renderVerifyBlock("Pre-Holdout Calibration Verifier (v3_verify_cal_report.json)", dbg.verify_cal)}
-      ${(dbg.verify_full && (dbg.verify_full.present || dbg.verify_full.redacted_while_sealed)) ? `<hr style="border:none;border-top:1px solid var(--border);margin:12px 0"/>` + renderVerifyBlock("Post-Unlock Full Verifier (v3_verify_report.json)", dbg.verify_full) : ""}
+      ${renderVerifyBlock("Pre-Holdout Calibration Verifier (v3_verify_cal_report.json)", dbg.verify_cal, run.job_id + ":vcal")}
+      ${(dbg.verify_full && (dbg.verify_full.present || dbg.verify_full.redacted_while_sealed)) ? `<hr style="border:none;border-top:1px solid var(--border);margin:12px 0"/>` + renderVerifyBlock("Post-Unlock Full Verifier (v3_verify_report.json)", dbg.verify_full, run.job_id + ":vfull") : ""}
     </div>
 
     <div class="card">
-      <h2>Pivotal Target Checks <span class="pill ${sum.n_pivotal_miss ? 'pill-bad' : (piv.length ? 'pill-ok' : 'pill-gray')}">${piv.length - (sum.n_pivotal_miss||0)}/${piv.length} pass</span></h2>
-      <p class="desc">Contractual pivotal calibration anchors from <code>output/pivotal_target_checks.json</code> and verifier metrics. Missed targets appear first.</p>
-      ${piv.length ? `<div class="scroll-tbl"><table>
+      <h2>Pivotal Target Checks <span class="pill ${pivBadgeCls}">${pivPass}/${piv.length} pass${sum.n_pivotal_unknown ? ' · ' + sum.n_pivotal_unknown + ' n/a' : ''}</span></h2>
+      <p class="desc">Contractual pivotal calibration anchors from verifier metrics and <code>output/pivotal_target_checks.json</code>. Missed targets appear first.</p>
+      ${piv.length ? `<div class="scroll-tbl" data-scroll-key="dbg-piv"><table>
         <thead><tr><th>Status</th><th>Target ID</th><th class="num">Observed</th><th class="num">Modeled (95% CI)</th><th class="num">Abs Err / Tol</th><th>CI Covers</th><th>Affected Claims</th></tr></thead>
         <tbody>${piv.map(p => `<tr>
           <td>${p.passed === true ? '<span class="pill pill-ok">PASS</span>' : (p.passed === false ? '<span class="pill pill-bad">MISS</span>' : '<span class="pill pill-gray">N/A</span>')}</td>
@@ -1847,9 +2252,9 @@ function renderDebugView(run){
 
     <div class="grid-2">
       <div class="card" style="margin-bottom:0">
-        <h2>Critic HIGH Findings <span class="pill ${crits.length ? 'pill-warn' : 'pill-ok'}">${crits.length}</span></h2>
+        <h2>Critic HIGH Findings <span class="pill ${sum.n_critic_high ? 'pill-warn' : 'pill-ok'}">${sum.n_critic_high||crits.length}</span></h2>
         <p class="desc">Pre-policy visual/mechanistic critics, open claim-review findings${run.seal_status==='unlocked'||run.seal_status==='not_configured'||run.seal_status==='literature_only'?', and cross-model critique':''}.</p>
-        ${crits.length ? `<div class="scroll-tbl"><table>
+        ${crits.length ? `<div class="scroll-tbl" data-scroll-key="dbg-crit"><table>
           <thead><tr><th>Source</th><th>Impact / Axis</th><th>Summary &amp; Affected Claims</th></tr></thead>
           <tbody>${crits.map(c => `<tr>
             <td><b>${esc(c.source)}</b><div><span class="pill pill-bad">${esc(c.severity)}</span> ${c.id ? `<span class="col-chip">${esc(c.id)}</span>` : ""}</div></td>
@@ -1860,8 +2265,8 @@ function renderDebugView(run){
       </div>
       <div class="card" style="margin-bottom:0">
         <h2>Gate &amp; Repair Decisions <span class="pill pill-blue">${decs.length}</span></h2>
-        <p class="desc">Host orchestrator keep/rollback/gate trail from <code>decision_trace.jsonl</code> (claim tiers: ${esc(tierTxt)}).</p>
-        ${decs.length ? `<div class="scroll-tbl"><table>
+        <p class="desc">Host orchestrator keep/rollback/gate trail from <code>decision_trace.jsonl(.gz)</code> (claim tiers: ${esc(tierTxt)}).</p>
+        ${decs.length ? `<div class="scroll-tbl" data-scroll-key="dbg-dec"><table>
           <thead><tr><th>Gate</th><th>Decision</th><th>Reason &amp; Delta</th><th class="num">Elapsed / Cost</th></tr></thead>
           <tbody>${decs.slice().reverse().map(d => {
             const decLow = String(d.decision||"").toLowerCase();
@@ -1878,10 +2283,13 @@ function renderDebugView(run){
     </div>
 
     <div class="card">
-      <h2>Live Activity Tail <span class="pill pill-gray">${(act.recent_events||[]).length} recent events</span></h2>
+      <h2>Live Activity Tail <span class="pill pill-gray">${(act.recent_events||[]).length} recent events</span>${tailNotice}</h2>
       <p class="desc">Last ${(act.recent_events||[]).length} non-heartbeat events from <code>${esc(act.active_log || "active log")}</code> (tail-bounded read; secrets redacted).</p>
-      ${(act.recent_events||[]).length ? `<div class="console-tail">${act.recent_events.map(ev => `<div class="ev-row"><span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span><span>${esc(ev.text)}</span></div>`).join("")}</div>` : `<div style="color:#64748b;font-size:12.5px">No stage log events available yet.</div>`}
+      ${(act.recent_events||[]).length ? `<div class="console-tail" id="dbg-console" data-scroll-key="dbg-console">${act.recent_events.map(ev => `<div class="ev-row"><span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span><span>${esc(ev.text)}</span></div>`).join("")}</div>` : `<div style="color:#64748b;font-size:12.5px">${act.tail_truncated ? "Compressed log exceeded tail scan cap; inspect raw log on disk." : "No stage log events available yet."}</div>`}
     </div>`;
+  pane.querySelectorAll("details[data-det-key]").forEach(el => {
+    el.addEventListener("toggle", () => { openDetailsState[el.getAttribute("data-det-key")] = el.open; });
+  });
 }
 
 function renderRun(run){
@@ -2029,7 +2437,8 @@ function renderCompare(){
         : (ds.verifier_ok === false
           ? `<span class="pill pill-bad">${ds.n_hard_failures||0} hard</span> <span class="pill pill-warn">${ds.n_warnings||0}w</span>`
           : '<span class="pill pill-gray">Pending</span>');
-      const pivTag = ds.n_pivotal_total ? `<div style="font-size:10.5px;color:${ds.n_pivotal_miss?'#991b1b':'#166534'};margin-top:2px">Pivotal: ${ds.n_pivotal_total - (ds.n_pivotal_miss||0)}/${ds.n_pivotal_total}</div>` : "";
+      const pivPass = ds.n_pivotal_pass != null ? ds.n_pivotal_pass : (ds.n_pivotal_total ? Math.max(0, ds.n_pivotal_total - (ds.n_pivotal_miss||0) - (ds.n_pivotal_unknown||0)) : 0);
+      const pivTag = ds.n_pivotal_total ? `<div style="font-size:10.5px;color:${ds.n_pivotal_miss?'#991b1b':(pivPass===ds.n_pivotal_total?'#166534':'#92400e')};margin-top:2px">Pivotal: ${pivPass}/${ds.n_pivotal_total}</div>` : "";
       const tw = r.wape_summary?.train, rw = r.wape_summary?.rolling;
       return `<tr class="clickable" data-cmp-job="${esc(r.job_id)}">
         <td><b>${esc(r.title)}</b><div style="font-size:10.5px;color:#64748b">${esc(r.last_sync_local)}</div></td>
@@ -2048,6 +2457,13 @@ function renderCompare(){
   });
 }
 
+function newestSyncAgeLabel(){
+  const epochs = (DATA.runs || []).map(r => r.last_sync_epoch).filter(v => typeof v === "number" && Number.isFinite(v));
+  if (!epochs.length) return "";
+  const ageSec = Math.max(0, Date.now() / 1000 - Math.max(...epochs));
+  return ` · data ${fmtAge(ageSec)} ago`;
+}
+
 function updateLiveBar(){
   if (!LIVE_MODE) return;
   const bar = document.getElementById("live-bar");
@@ -2057,49 +2473,112 @@ function updateLiveBar(){
   const tgl = document.getElementById("live-toggle");
   const upd = document.getElementById("live-updated");
   const sel = document.getElementById("live-interval");
-  if (sel && Array.from(sel.options).some(o => Number(o.value) === POLL_MS)) sel.value = String(POLL_MS);
+  if (sel) {
+    if (!Array.from(sel.options).some(o => Number(o.value) === POLL_MS)) {
+      const opt = document.createElement("option");
+      opt.value = String(POLL_MS);
+      opt.textContent = Math.round(POLL_MS / 1000) + "s";
+      sel.appendChild(opt);
+    }
+    sel.value = String(POLL_MS);
+  }
   dot.className = "live-dot" + (liveLastErr ? " err" : (livePaused ? " paused" : ""));
-  lbl.textContent = liveLastErr ? "RETRYING" : (livePaused ? "PAUSED" : "LIVE");
+  lbl.textContent = liveLastErr ? (livePaused ? "PAUSED" : "RETRYING") : (livePaused ? "PAUSED" : "LIVE");
   tgl.textContent = livePaused ? "Resume" : "Pause";
-  upd.textContent = liveLastErr ? liveLastErr : (liveLastOkAt ? `Updated ${liveLastOkAt}` : `Every ${Math.round(POLL_MS/1000)}s`);
+  upd.textContent = liveLastErr
+    ? (livePaused ? "Disconnected (paused)" : liveLastErr)
+    : ((liveLastOkAt ? `Polled ${liveLastOkAt}` : `Every ${Math.round(POLL_MS/1000)}s`) + newestSyncAgeLabel());
+}
+
+function captureInnerScrolls(){
+  const saved = {};
+  document.querySelectorAll("[data-scroll-key]").forEach(el => {
+    const k = el.getAttribute("data-scroll-key");
+    const atBottom = (el.scrollHeight - el.clientHeight - el.scrollTop) < 12;
+    saved[k] = { top: el.scrollTop, atBottom };
+  });
+  return saved;
+}
+
+function restoreInnerScrolls(saved){
+  document.querySelectorAll("[data-scroll-key]").forEach(el => {
+    const k = el.getAttribute("data-scroll-key");
+    const rec = saved[k];
+    if (!rec) return;
+    if (k === "dbg-console" && rec.atBottom) el.scrollTop = el.scrollHeight;
+    else el.scrollTop = rec.top;
+  });
 }
 
 async function refreshLive(force){
-  if (!LIVE_MODE || liveInFlight) return;
+  if (!LIVE_MODE) return;
+  if (liveInFlight) {
+    if (force) livePendingForce = true;
+    return;
+  }
+  if (!force && (livePaused || document.hidden)) {
+    scheduleLivePoll();
+    return;
+  }
   liveInFlight = true;
+  const startedPaused = livePaused;
+  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  liveAbort = ctrl;
+  const tmoId = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch(_e){} }, 15000) : null;
   try {
-    const resp = await fetch(force ? "/api/data?force=1" : "/api/data", { cache: "no-store" });
+    const fetchOpts = { cache: "no-store" };
+    if (ctrl) fetchOpts.signal = ctrl.signal;
+    const resp = await fetch(force ? "/api/data?force=1" : "/api/data", fetchOpts);
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const fresh = await resp.json();
     if (!fresh || !Array.isArray(fresh.runs)) throw new Error("Invalid payload");
+    if (!force && !startedPaused && livePaused) return;
     const scrollY = window.scrollY;
+    const innerScrolls = captureInnerScrolls();
     const ae = document.activeElement;
     const keepInput = ae && ae.id === "dv-q" ? { start: ae.selectionStart, end: ae.selectionEnd } : null;
     Object.assign(DATA, fresh);
-    if (currentTab !== "compare" && !DATA.runs.some(r => r.job_id === currentTab)) {
-      currentTab = DATA.runs.length ? DATA.runs[0].job_id : "compare";
+    if (!DATA.runs.length) {
+      currentTab = "";
+    } else if (currentTab === "compare" && DATA.runs.length <= 1) {
+      currentTab = DATA.runs[0].job_id;
+    } else if (currentTab !== "compare" && !DATA.runs.some(r => r.job_id === currentTab)) {
+      currentTab = DATA.runs[0].job_id;
     }
     liveLastErr = "";
     liveLastOkAt = new Date().toLocaleTimeString();
     render();
+    restoreInnerScrolls(innerScrolls);
     window.scrollTo(0, scrollY);
     if (keepInput) {
       const inp = document.getElementById("dv-q");
-      if (inp) { inp.focus(); try { inp.setSelectionRange(keepInput.start, keepInput.end); } catch(_e){} }
+      if (inp) {
+        try { inp.focus({ preventScroll: true }); } catch(_e) { inp.focus(); }
+        try { inp.setSelectionRange(keepInput.start, keepInput.end); } catch(_e){}
+      }
     }
   } catch (err) {
-    liveLastErr = "Disconnected — retrying";
+    if (!(err && err.name === "AbortError" && livePaused)) {
+      liveLastErr = "Disconnected — retrying";
+    }
   } finally {
+    if (tmoId) clearTimeout(tmoId);
+    if (liveAbort === ctrl) liveAbort = null;
     liveInFlight = false;
     updateLiveBar();
-    scheduleLivePoll();
+    if (livePendingForce) {
+      livePendingForce = false;
+      refreshLive(true);
+    } else {
+      scheduleLivePoll();
+    }
   }
 }
 
 function scheduleLivePoll(){
   if (!LIVE_MODE) return;
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
-  if (!livePaused) {
+  if (!livePaused && !document.hidden) {
     liveTimer = setTimeout(() => refreshLive(false), POLL_MS);
   }
 }
@@ -2109,15 +2588,37 @@ function initLiveMode(){
   const tgl = document.getElementById("live-toggle");
   const ref = document.getElementById("live-refresh");
   const sel = document.getElementById("live-interval");
-  if (tgl) tgl.onclick = () => { livePaused = !livePaused; updateLiveBar(); scheduleLivePoll(); };
+  if (tgl) tgl.onclick = () => {
+    livePaused = !livePaused;
+    if (livePaused && liveAbort) { try { liveAbort.abort(); } catch(_e){} }
+    updateLiveBar();
+    scheduleLivePoll();
+  };
   if (ref) ref.onclick = () => { refreshLive(true); };
   if (sel) sel.onchange = e => { POLL_MS = Math.max(2000, Number(e.target.value) || 15000); updateLiveBar(); scheduleLivePoll(); };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !livePaused) refreshLive(false);
+    else scheduleLivePoll();
+  });
   liveLastOkAt = new Date().toLocaleTimeString();
   updateLiveBar();
   scheduleLivePoll();
 }
 
-function render(){ renderTabs(); if(currentTab==="compare") renderCompare(); else { const r=DATA.runs.find(x=>x.job_id===currentTab)||DATA.runs[0]; if(r) renderRun(r); else document.getElementById("app").innerHTML='<div class="card"><h2>Waiting for runs...</h2><p class="desc">No workspaces discovered yet under the watched path.</p></div>'; } }
+function render(){
+  renderTabs();
+  if (!DATA.runs.length) {
+    document.getElementById("app").innerHTML='<div class="card"><h2>Waiting for runs...</h2><p class="desc">No workspaces discovered yet under the watched path.</p></div>';
+    return;
+  }
+  if (currentTab === "compare" && DATA.runs.length > 1) {
+    renderCompare();
+    return;
+  }
+  const r = DATA.runs.find(x => x.job_id === currentTab) || DATA.runs[0];
+  currentTab = r.job_id;
+  renderRun(r);
+}
 render();
 initLiveMode();
 </script>
@@ -2141,11 +2642,12 @@ def render_html_string(
         .replace("\u2029", "\\u2029")
     )
     poll_ms = max(2, int(poll_interval_s)) * 1000
+    # Substitute scalar config tokens BEFORE inserting payload JSON so payload text is never rewritten
     return (
         _HTML_TEMPLATE
-        .replace("__PAYLOAD_JSON__", clean_json)
         .replace("__LIVE_MODE__", "true" if live_mode else "false")
         .replace("__POLL_MS__", str(poll_ms))
+        .replace("__PAYLOAD_JSON__", clean_json)
     )
 
 
@@ -2304,7 +2806,8 @@ def discover_sweep_job_dirs(
 ) -> list[tuple[str, Path]]:
     """Discover `(sweep_name, job_dir)` pairs across explicit sweep dirs and/or a sweeps root.
 
-    Running jobs sort first, then newest activity mtime descending. Symlinked sweep/job directories are skipped.
+    Enforces zero-symlink confinement along every path segment (`vm_jobs/<cluster>/<job>/out/app`).
+    Selects the most active/recent `max_runs` (running jobs first), then sorts stably to prevent UI tab jitter.
     """
     candidates: list[tuple[str, Path]] = []
 
@@ -2312,13 +2815,11 @@ def discover_sweep_job_dirs(
         if not sw_p.is_dir() or sw_p.is_symlink():
             return
         vm_jobs = sw_p / "vm_jobs"
-        if vm_jobs.is_dir() and not vm_jobs.is_symlink():
+        if _is_confined_dir(sw_p, vm_jobs):
             for jd in vm_jobs.glob("*/*"):
-                if jd.is_dir() and not jd.is_symlink():
-                    app_p = jd / "out" / "app"
-                    if app_p.is_dir() and not app_p.is_symlink():
-                        candidates.append((sw_p.name, jd))
-        elif (sw_p / "out" / "app").is_dir() and not (sw_p / "out" / "app").is_symlink():
+                if _is_confined_dir(vm_jobs, jd) and _is_confined_dir(jd, jd / "out" / "app"):
+                    candidates.append((sw_p.name, jd))
+        elif _is_confined_dir(sw_p, sw_p / "out" / "app"):
             candidates.append((sw_p.parent.name or sw_p.name, sw_p))
 
     for sw in (sweep_dirs or []):
@@ -2328,7 +2829,7 @@ def discover_sweep_job_dirs(
         root_p = Path(sweeps_root)
         if root_p.is_dir() and not root_p.is_symlink():
             for child in sorted(root_p.iterdir()):
-                if child.is_dir() and not child.is_symlink() and (child / "vm_jobs").is_dir():
+                if _is_confined_dir(root_p, child) and _is_confined_dir(child, child / "vm_jobs"):
                     _collect_from_sweep(child)
 
     deduped: list[tuple[str, Path]] = []
@@ -2343,11 +2844,15 @@ def discover_sweep_job_dirs(
         seen.add(key)
         deduped.append((sname, jd))
 
-    ranked = sorted(
-        deduped,
-        key=lambda pair: (-_job_activity_rank(pair[1])[0], -_job_activity_rank(pair[1])[1], pair[0], pair[1].name),
-    )
-    return ranked[:max_runs] if max_runs and max_runs > 0 else ranked
+    # Compute activity rank ONCE per job, select top `max_runs`, then sort stably by (running, sweep, cluster, job)
+    scored: list[tuple[int, float, str, Path]] = []
+    for sname, jd in deduped:
+        is_run, newest = _job_activity_rank(jd)
+        scored.append((is_run, newest, sname, jd))
+    scored.sort(key=lambda t: (-t[0], -t[1], t[2], t[3].parent.name, t[3].name))
+    selected = scored[:max_runs] if max_runs and max_runs > 0 else scored
+    selected.sort(key=lambda t: (-t[0], t[2], t[3].parent.name, t[3].name))
+    return [(sname, jd) for _r, _m, sname, jd in selected]
 
 
 def build_dashboard_payload(
@@ -2364,16 +2869,64 @@ def build_dashboard_payload(
     if sweep_dirs or sweeps_root is not None:
         pairs = discover_sweep_job_dirs(sweep_dirs=sweep_dirs, sweeps_root=sweeps_root, max_runs=max_runs)
         sweep_names = list(dict.fromkeys(sn for sn, _ in pairs))
-        multi_sweep = len(sweep_names) > 1 or (sweeps_root is not None and len(pairs) > 0)
-        raw_ids = [jd.name for _, jd in pairs]
-        has_dup_ids = len(raw_ids) != len(set(raw_ids))
+        # Derive sweep-prefix stability from inputs (not currently discovered count) so IDs never flip mid-session
+        multi_sweep = (len(sweep_dirs or []) > 1) or (sweeps_root is not None)
+        per_sweep_job_counts: dict[tuple[str, str], int] = defaultdict(int)
+        for sname, jd in pairs:
+            per_sweep_job_counts[(sname, jd.name)] += 1
+
         runs: list[dict[str, Any]] = []
         for sname, jd in pairs:
-            run = extract_workspace_payload(jd / "out" / "app", log_dir=jd / "out" / "v3_logs", job_dir=jd)
+            app_p = jd / "out" / "app"
+            raw_log_p = jd / "out" / "v3_logs"
+            safe_log_p = raw_log_p if _is_confined_dir(jd, raw_log_p) else None
+            try:
+                run = extract_workspace_payload(app_p, log_dir=safe_log_p, job_dir=jd)
+            except Exception as exc:
+                run = {
+                    "job_id": jd.name,
+                    "title": jd.name,
+                    "vm_state": "syncing",
+                    "elapsed_hours": None,
+                    "vm_cost_usd": None,
+                    "vm_cap_usd": None,
+                    "llm_cost_usd": None,
+                    "active_stage": "syncing",
+                    "last_sync_epoch": None,
+                    "last_sync_local": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "seal_status": "sealed",
+                    "holdout_looks": 0,
+                    "param_counts": {},
+                    "ess_summary": {"H1": None, "H2": None, "overall": None},
+                    "rhat_summary": {"H1": None, "H2": None, "overall": None},
+                    "wape_summary": {"train": None, "rolling": None},
+                    "calibration_method": {"sampler": "pending", "likelihood": "", "n_train_obs": None},
+                    "ensemble_stacking": {"weights": {}, "regularized_weights": {}, "pseudo_bma_weights": {}, "member_lpd": {}, "stacked_lpd": None, "effective_n_models": None, "ensemble_mode": "unknown", "stacking_reliability": "unknown", "method": "", "benchmark_pass_rates": {}},
+                    "stages": [], "traces": [], "models": [], "likelihood_weights": [], "data_audit": [],
+                    "data_inventory": {"files": [], "claim_map": [], "forensics_md": "", "sealed_redacted": True},
+                    "benchmarks": [], "tensions": [], "tensions_total": 0, "manifest_file_count": 0,
+                    "fit_summary": [], "fit_series": {},
+                    "debug": {
+                        "policy_gate": {"present": False},
+                        "verify_cal": {"present": False, "ok": None, "stage": "", "hard_codes": [], "hard_failures": [], "warnings": [], "n_hard_failures_total": 0, "n_warnings_total": 0, "withheld_while_sealed": 0, "key_metrics": {}},
+                        "verify_full": {"present": False, "redacted_while_sealed": False, "ok": None, "stage": "", "hard_codes": [], "hard_failures": [], "warnings": [], "n_hard_failures_total": 0, "n_warnings_total": 0, "withheld_while_sealed": 0, "key_metrics": {}},
+                        "pivotal_targets": [], "critic_findings": [], "claim_tier_counts": {}, "repair_decisions": [],
+                        "live_activity": {"active_log": "", "log_stage": "", "log_age_s": None, "heartbeat": None, "tail_truncated": False, "recent_events": [{"kind": "WARN", "text": f"Transient read error while syncing: {_mask_secrets(str(exc))[:180]}"}]},
+                        "summary": {"verifier_ok": None, "verifier_stage": "", "n_hard_failures": 0, "n_warnings": 0, "n_pivotal_pass": 0, "n_pivotal_miss": 0, "n_pivotal_unknown": 0, "n_pivotal_total": 0, "n_critic_high": 0, "n_rollbacks": 0},
+                    },
+                }
             run["sweep_name"] = sname
-            if multi_sweep or has_dup_ids:
-                run["job_id"] = f"{sname}/{run['job_id']}"
-                run["title"] = f"{sname} · {run['title']}"
+            cluster_name = jd.parent.name
+            dup_in_sweep = per_sweep_job_counts[(sname, jd.name)] > 1
+            if multi_sweep and dup_in_sweep:
+                run["job_id"] = f"{sname}/{cluster_name}/{jd.name}"
+                run["title"] = f"{sname} · {cluster_name}/{jd.name}"
+            elif multi_sweep:
+                run["job_id"] = f"{sname}/{jd.name}"
+                run["title"] = f"{sname} · {jd.name}"
+            elif dup_in_sweep:
+                run["job_id"] = f"{cluster_name}/{jd.name}"
+                run["title"] = f"{cluster_name} · {jd.name}"
             runs.append(run)
         if title:
             scope_name = title
@@ -2427,7 +2980,7 @@ def render_sweep_calibration_dashboard(
     *,
     out_path: str | Path,
     sweeps_root: str | Path | None = None,
-    max_runs: int = 16,
+    max_runs: int = 0,
 ) -> Path:
     """Render a multi-run comparative calibration dashboard from one or more sweep directories (`vm_jobs/*/*`)."""
     sw_list = list(sweep_dir) if isinstance(sweep_dir, (list, tuple)) else [sweep_dir]
@@ -2471,81 +3024,141 @@ def create_live_server(
 
     poll_s = max(2, int(poll_interval_s))
     ttl_s = max(0.0, float(cache_ttl_s))
-    lock = threading.Lock()
+    build_lock = threading.Lock()
     cache_state: dict[str, Any] = {"ts": 0.0, "payload": None}
+    bound_info: dict[str, int] = {"port": int(port)}
 
     def _get_payload(force: bool = False) -> dict[str, Any]:
+        min_refresh = min(0.25, ttl_s) if force else ttl_s
         now = time.monotonic()
-        with lock:
-            cached = cache_state["payload"]
-            age = now - float(cache_state["ts"])
-            min_refresh = 0.25 if force else ttl_s
-            if cached is not None and age < min_refresh:
-                return cached
-        fresh = _sanitize_json(
-            build_dashboard_payload(
-                app_dir=app_dir,
-                log_dir=log_dir,
-                title=title,
-                sweep_dirs=sweep_dirs,
-                sweeps_root=sweeps_root,
-                max_runs=max_runs,
+        cached = cache_state["payload"]
+        if cached is not None and (now - float(cache_state["ts"])) < min_refresh:
+            return cached
+        with build_lock:
+            now2 = time.monotonic()
+            cached2 = cache_state["payload"]
+            if cached2 is not None and (now2 - float(cache_state["ts"])) < min_refresh:
+                return cached2
+            fresh = _sanitize_json(
+                build_dashboard_payload(
+                    app_dir=app_dir,
+                    log_dir=log_dir,
+                    title=title,
+                    sweep_dirs=sweep_dirs,
+                    sweeps_root=sweeps_root,
+                    max_runs=max_runs,
+                )
             )
-        )
-        with lock:
             cache_state["payload"] = fresh
             cache_state["ts"] = time.monotonic()
-        return fresh
+            return fresh
 
     csp_hdr = (
         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-        "connect-src 'self'; img-src data:;"
+        "connect-src 'self'; img-src data:; frame-ancestors 'none';"
     )
 
-    def _dispatch(method: str, raw_path: str) -> tuple[int, str, bytes, dict[str, str]]:
+    def _validate_request_headers(
+        route: str,
+        req_headers: list[tuple[str, str]] | dict[str, str] | None,
+    ) -> tuple[int, bytes] | None:
+        if req_headers is None:
+            return None
+        pairs = list(req_headers.items()) if isinstance(req_headers, dict) else list(req_headers)
+        host_vals = [str(v).strip().lower() for k, v in pairs if str(k).lower() == "host"]
+        if len(host_vals) != 1 or not host_vals[0]:
+            return 400, b'{"error":"invalid_host_header"}'
+        p_num = bound_info["port"]
+        allowed_hosts = {f"127.0.0.1:{p_num}", f"localhost:{p_num}", f"[::1]:{p_num}"}
+        if p_num == 80:
+            allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
+        if host_vals[0] not in allowed_hosts:
+            return 403, b'{"error":"forbidden_host"}'
+        if route.startswith("/api/"):
+            allowed_origins = {f"http://{h}" for h in allowed_hosts}
+            for k, v in pairs:
+                kl = str(k).lower()
+                vl = str(v).strip().lower()
+                if kl == "origin" and vl and vl not in allowed_origins:
+                    return 403, b'{"error":"forbidden_origin"}'
+                if kl == "sec-fetch-site" and vl == "cross-site":
+                    return 403, b'{"error":"forbidden_cross_site"}'
+        return None
+
+    def _dispatch(
+        method: str,
+        raw_path: str,
+        req_headers: list[tuple[str, str]] | dict[str, str] | None = None,
+    ) -> tuple[int, str, bytes, dict[str, str]]:
         headers = {
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
         }
         if str(method).upper() not in ("GET", "HEAD"):
             return 405, "application/json; charset=utf-8", b'{"error":"method_not_allowed"}', headers
-        parsed = urllib.parse.urlsplit(raw_path)
+        target = str(raw_path or "")
+        if not target.startswith("/") or target.startswith("//"):
+            return 400, "application/json; charset=utf-8", b'{"error":"invalid_request_target"}', headers
+        try:
+            parsed = urllib.parse.urlsplit(target)
+        except ValueError:
+            return 400, "application/json; charset=utf-8", b'{"error":"invalid_request_target"}', headers
+        if parsed.scheme or parsed.netloc:
+            return 400, "application/json; charset=utf-8", b'{"error":"invalid_request_target"}', headers
         route = parsed.path
+        hdr_err = _validate_request_headers(route, req_headers)
+        if hdr_err is not None:
+            return hdr_err[0], "application/json; charset=utf-8", hdr_err[1], headers
         qs = urllib.parse.parse_qs(parsed.query)
         force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
         try:
-            if route in ("/", "/index.html"):
-                payload = _get_payload(force=force)
-                html_bytes = render_html_string(payload, live_mode=True, poll_interval_s=poll_s).encode("utf-8")
-                headers["Content-Security-Policy"] = csp_hdr
-                return 200, "text/html; charset=utf-8", html_bytes, headers
-            if route == "/api/data":
-                payload = _get_payload(force=force)
-                data_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
-                return 200, "application/json; charset=utf-8", data_bytes, headers
             if route == "/api/health":
-                payload = _get_payload(force=False)
+                cached = cache_state["payload"]
+                if cached is None:
+                    cached = _get_payload(force=False)
                 health = {
                     "ok": True,
                     "live": True,
-                    "sweep_name": payload.get("sweep_name", ""),
-                    "n_runs": len(payload.get("runs") or []),
-                    "generated_at": payload.get("generated_at", ""),
+                    "sweep_name": cached.get("sweep_name", ""),
+                    "n_runs": len(cached.get("runs") or []),
+                    "generated_at": cached.get("generated_at", ""),
                     "poll_interval_s": poll_s,
                 }
                 return 200, "application/json; charset=utf-8", json.dumps(health).encode("utf-8"), headers
+            if route in ("/", "/index.html"):
+                headers["Content-Security-Policy"] = csp_hdr
+                if str(method).upper() == "HEAD":
+                    return 200, "text/html; charset=utf-8", b"", headers
+                payload = _get_payload(force=force)
+                html_bytes = render_html_string(payload, live_mode=True, poll_interval_s=poll_s).encode("utf-8")
+                return 200, "text/html; charset=utf-8", html_bytes, headers
+            if route == "/api/data":
+                if str(method).upper() == "HEAD":
+                    return 200, "application/json; charset=utf-8", b"", headers
+                payload = _get_payload(force=force)
+                data_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
+                return 200, "application/json; charset=utf-8", data_bytes, headers
             return 404, "application/json; charset=utf-8", b'{"error":"not_found"}', headers
         except Exception as exc:
             err_body = json.dumps({"error": "internal_error", "detail": _mask_secrets(str(exc))[:200]}).encode("utf-8")
             return 500, "application/json; charset=utf-8", err_body, headers
 
     class _Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(10.0)
+            except OSError:
+                pass
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _handle_any(self, method: str) -> None:
-            status, ctype, body, hdrs = _dispatch(method, self.path)
+            req_hdrs = list(self.headers.items())
+            status, ctype, body, hdrs = _dispatch(method, self.path, req_hdrs)
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -2572,8 +3185,9 @@ def create_live_server(
 
     srv_cls = _LiveDashboardHTTPServerV6 if ":" in bind_host else _LiveDashboardHTTPServer
     httpd = srv_cls((bind_host, int(port)), _Handler)
-    httpd.dispatch_request = _dispatch  # type: ignore[attr-defined]
     actual_port = int(httpd.server_address[1])
+    bound_info["port"] = actual_port
+    httpd.dispatch_request = _dispatch  # type: ignore[attr-defined]
     url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
     return httpd, f"http://{url_host}:{actual_port}/"
 
@@ -2635,7 +3249,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Root directory containing multiple Coiled sweep folders (auto-discovers active/recent runs)",
     )
-    ap.add_argument("--max-runs", type=int, default=16, help="Maximum runs to display when discovering across sweeps")
+    ap.add_argument("--max-runs", type=int, default=None, help="Maximum runs to display (default: 16 for --serve/--sweeps-root, unlimited for static --sweep-dir)")
     ap.add_argument("--out", type=Path, default=None, help="Output HTML path (static offline mode)")
     ap.add_argument("--serve", action="store_true", help="Run a local read-only live HTTP server with auto-refresh")
     ap.add_argument("--host", default="127.0.0.1", help="Loopback bind host for --serve (default: 127.0.0.1)")
@@ -2648,6 +3262,7 @@ def main(argv: list[str] | None = None) -> int:
     if not has_sweeps and args.app_dir is None:
         ap.error("Provide --app-dir, --sweep-dir, or --sweeps-root")
 
+    eff_max_runs = args.max_runs if args.max_runs is not None else (16 if (args.serve or args.sweeps_root is not None) else 0)
     if args.serve:
         return serve_live_dashboard(
             app_dir=args.app_dir,
@@ -2655,7 +3270,7 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title,
             sweep_dirs=args.sweep_dir or None,
             sweeps_root=args.sweeps_root,
-            max_runs=args.max_runs,
+            max_runs=eff_max_runs,
             host=args.host,
             port=args.port,
             poll_interval_s=args.interval,
@@ -2675,7 +3290,7 @@ def main(argv: list[str] | None = None) -> int:
             sweep_dirs=args.sweep_dir or None,
             sweeps_root=args.sweeps_root,
             title=args.title,
-            max_runs=args.max_runs,
+            max_runs=eff_max_runs,
         )
         res = _write_html(payload, out)
     else:
