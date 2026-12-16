@@ -2229,19 +2229,28 @@ class V3Orchestrator:
         policy_levers = extract_contract_policy_levers(
             self.app_dir, contract_path=locked_dc_4a if locked_dc_4a.is_file() else None,
         )
+        has_policy_levers = len(policy_levers) >= 1
         multi_lever = len(policy_levers) > 3
         math_cap = min(len(policy_levers) + 2, 10) if multi_lever else 3
         math_prompt = SPEC_MATH_PROMPT.format(
             instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p), max_high=math_cap,
         )
-        if multi_lever:
-            math_prompt += (
-                f"\n\n## Multi-Lever Per-Lever Denominator & Pool Alignment Audit ({len(policy_levers)} levers detected)\n"
+        if has_policy_levers:
+            cap_note = (
                 f"Because `decision_contract.yaml` defines >3 active policy levers ({', '.join(policy_levers)}), "
-                f"do NOT stop after 3 defects (up to {math_cap} HIGH bugs): check EVERY unblocked lever for post-freeze bolt-ons and "
-                "`treated_flow` vs. `billed_flow` denominator/pool alignment, tag each lever-specific defect with `\"lever_id\"`, and include a top-level "
-                '`"lever_audit_status": {"<lever_id>": {"status": "audited_ok" | "defect_found" | "blocked", "denominator_note": "<1-line check>"}}` '
-                "key covering EVERY declared lever in your JSON response.\n"
+                f"do NOT stop after 3 defects (up to {math_cap} HIGH bugs): "
+                if multi_lever
+                else f"Active policy lever(s) declared ({', '.join(policy_levers)}): "
+            )
+            math_prompt += (
+                f"\n\n## Per-Lever Denominator, Free-Rider & Cost-Billing Audit ({len(policy_levers)} levers detected)\n"
+                + cap_note
+                + "check EVERY unblocked lever for post-freeze bolt-ons, unbilled-stock free-rider hazard modifiers on pre-existing compartments, "
+                "`treated_flow` vs. `billed_flow` & `cost_lines()` parity (no double-multiplied sensitivity/coverage), and false-positive costs on "
+                "`specificity < 1.0` levers. Tag each lever-specific defect with `\"lever_id\"`, and include a top-level "
+                '`"lever_audit_status": {"<lever_id>": {"status": "audited_ok" | "defect_found" | "blocked", '
+                '"ode_effect_loc": "<file.py:line>", "cost_billing_loc": "<file.py:line>", "denominator_note": "<1-line check>"}}` '
+                "key covering EVERY declared lever with concrete `file:line` receipts for BOTH the ODE transition and the billing formula.\n"
             )
         s4a_specs = (
             ("math", "stage4a_critic_math", math_prompt, [], "_math"),
@@ -2272,19 +2281,21 @@ class V3Orchestrator:
 
         lever_audit: dict[str, dict[str, Any]] = {}
         unaudited_levers: list[str] = []
-        if multi_lever and str(spec_objs["math"].get("verdict") or "").upper() != "ERROR":
-            lever_audit = build_per_lever_audit_summary(policy_levers, spec_objs["math"])
+        if has_policy_levers and str(spec_objs["math"].get("verdict") or "").upper() != "ERROR":
+            lever_audit = build_per_lever_audit_summary(
+                policy_levers, spec_objs["math"], app_dir=self.app_dir, require_loc_receipts=True,
+            )
             unaudited_levers = [lv for lv, rec in lever_audit.items() if rec.get("status") == "unaudited"]
             if unaudited_levers and ((rem_lr := self._remaining_run_s()) is None or rem_lr > 360):
                 retry_prompt = (
                     math_prompt
                     + f"\n\n## Targeted Lever-Audit Completion Retry\n"
-                    f"Your previous response left {len(unaudited_levers)} declared lever(s) unaudited or malformed: "
+                    f"Your previous response left {len(unaudited_levers)} declared lever(s) unaudited, malformed, or missing concrete `file:line` receipts: "
                     f"{', '.join(unaudited_levers)}.\n"
                     "Inspect ONLY these missing levers in `model/*.py`, `output/sensitivity.json`, and the ledger, "
                     "and return valid JSON containing `verdict`, `summary`, any `critical_issues` (with `lever_id`), "
                     "and `lever_audit_status` mapping EVERY missing lever to "
-                    '`{"status": "audited_ok" | "defect_found" | "blocked", "denominator_note": "<1-line check>"}`.'
+                    '`{"status": "audited_ok" | "defect_found" | "blocked", "ode_effect_loc": "<file.py:line>", "cost_billing_loc": "<file.py:line>", "denominator_note": "<1-line check>"}`.'
                 )
                 lr_res, lr_mut, _ = self._run_guarded_critic(
                     "stage4a_critic_math_lever_retry", retry_prompt + claim_scope_prompt,
@@ -2307,7 +2318,9 @@ class V3Orchestrator:
                         spec_objs["math"]["critical_issues"] = list(spec_objs["math"].get("critical_issues") or []) + list(lr_obj["critical_issues"])
                     if str(lr_obj.get("verdict") or "").upper() == "REVISE":
                         spec_objs["math"]["verdict"] = "REVISE"
-                    lever_audit = build_per_lever_audit_summary(policy_levers, spec_objs["math"])
+                    lever_audit = build_per_lever_audit_summary(
+                        policy_levers, spec_objs["math"], app_dir=self.app_dir, require_loc_receipts=True,
+                    )
                     unaudited_levers = [lv for lv, rec in lever_audit.items() if rec.get("status") == "unaudited"]
 
             # Convert any explicit defect_found in lever_audit_status into an actionable HIGH issue BEFORE verdict/merge
@@ -2338,7 +2351,7 @@ class V3Orchestrator:
             elif any(rec.get("status") == "defect_found" for rec in lever_audit.values()):
                 spec_objs["math"]["verdict"] = "REVISE"
 
-        if multi_lever:
+        if has_policy_levers:
             eff_math_cap = max(math_cap, sum(1 for rec in lever_audit.values() if rec.get("status") == "defect_found"))
             high_issues, med_chart_issues = merge_specialist_issues(
                 spec_objs,
@@ -2362,14 +2375,16 @@ class V3Orchestrator:
             "specialist_verdicts": {k: spec_objs[k].get("verdict") for k in spec_objs},
             "critical_issues": merged_issues, "raw_specialists": spec_objs,
         }
-        if multi_lever:
-            crit_obj["per_lever_denominator_audit"] = lever_audit or build_per_lever_audit_summary(policy_levers, spec_objs.get("math") or {})
+        if has_policy_levers:
+            crit_obj["per_lever_denominator_audit"] = lever_audit or build_per_lever_audit_summary(
+                policy_levers, spec_objs.get("math") or {}, app_dir=self.app_dir, require_loc_receipts=True,
+            )
         (self.app_dir / "cross_model_critique.json").write_text(json.dumps(crit_obj, indent=2), encoding="utf-8")
 
         signoff_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
         if crit_obj["verdict"] == "REVISE" and merged_issues:
             repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
-            if multi_lever and crit_obj.get("per_lever_denominator_audit"):
+            if has_policy_levers and crit_obj.get("per_lever_denominator_audit"):
                 repair_payload["per_lever_denominator_audit"] = crit_obj["per_lever_denominator_audit"]
             s4a_res = self._call_builder(
                 "stage4a_critic_repair",
@@ -2402,12 +2417,12 @@ class V3Orchestrator:
         for skey, sobj in spec_objs.items():
             if str(sobj.get("verdict") or "").upper() == "ERROR":
                 findings.append({"review_id": f"stage4a_critic_{skey}:error", "review_source": f"stage4a_critic_{skey}", "severity": "HIGH", "claim": f"Mandatory Stage 4a specialist critic '{skey}' unavailable (ERROR); final audit incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
-        if multi_lever and unaudited_levers:
+        if has_policy_levers and unaudited_levers:
             findings.append({
                 "review_id": "stage4a_critic_math:unaudited_levers",
                 "review_source": "stage4a_critic_math",
                 "severity": "HIGH",
-                "claim": f"Stage 4a math critic left {len(unaudited_levers)} declared active policy lever(s) unaudited ({', '.join(unaudited_levers)}); per-lever denominator audit incomplete.",
+                "claim": f"Stage 4a math critic left {len(unaudited_levers)} declared active policy lever(s) unaudited or missing file:line receipts ({', '.join(unaudited_levers)}); per-lever denominator audit incomplete.",
                 "scope_known": False,
                 "decision_impact": "non_pivotal",
                 "root_cause": "review_unavailable",

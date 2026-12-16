@@ -926,6 +926,7 @@ def validate_intervention_contract_doc(doc: Any) -> tuple[list[str], list[str], 
             ("delivery_duration_years", False, None),
             ("persons_per_billed_unit", False, None),
             ("coverage_target", True, 1.0),
+            ("specificity", True, 1.0),
         ):
             if num_k in entry and entry[num_k] is not None:
                 fv = _strict_finite_num(entry[num_k])

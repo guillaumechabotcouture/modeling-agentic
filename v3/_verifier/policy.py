@@ -1045,6 +1045,70 @@ def _detect_workspace_v44(app_dir: Path) -> bool:
     return False
 
 
+_PROGRAM_COST_METRIC_RE = re.compile(
+    r"(?:^|_)(?:(?:incremental_|net_|delta_|total_)?(?:intervention|program|programme|delivery|procurement|commodity|drug|vaccine|screening|treatment|prophylaxis)_costs?(?:_usd|_ppp)?)(?:$|_)",
+    re.I,
+)
+_BASELINE_SCEN_KEYS = frozenset({"soc", "status_quo", "baseline", "standard_of_care", "s0", "no_intervention", "current_practice"})
+_COST_DISCOUNT_EXCL_RE = re.compile(r"(?:averted|saving|offset|per_|ratio|icer|threshold|wtp|unit_cost|price)", re.I)
+
+
+def _extract_scenario_program_costs(app_dir: Path) -> dict[str, list[dict[str, Any]]]:
+    """Extract per-scenario intervention/program cost rows from output/scenarios.csv for lever_flow_audit reconciliation."""
+    scen_p = app_dir / "output" / "scenarios.csv"
+    if not scen_p.is_file() or scen_p.is_symlink():
+        return {}
+    rows = _load_csv_rows(scen_p)
+    if not rows:
+        return {}
+
+    def _scope_key(r: dict[str, str], metric_low: str) -> tuple[str, ...]:
+        return (
+            metric_low,
+            str(r.get("perspective") or "").strip().lower(),
+            str(r.get("horizon") or r.get("horizon_years") or "").strip().lower(),
+            str(r.get("discount_rate") or "").strip().lower(),
+            str(r.get("currency") or "").strip().lower(),
+        )
+
+    baseline_by_scope: dict[tuple[str, ...], float] = {}
+    raw_entries: list[tuple[str, str, tuple[str, ...], float, bool, bool]] = []
+    for r in rows:
+        scen = str(r.get("scenario") or r.get("strategy") or "").strip()
+        met = str(r.get("metric") or "").strip()
+        if not scen or not met:
+            continue
+        ml = met.lower()
+        if not _PROGRAM_COST_METRIC_RE.search(ml) or _COST_DISCOUNT_EXCL_RE.search(ml):
+            continue
+        pt = _to_float(r.get("point") if "point" in r else r.get("value"))
+        if pt is None or not math.isfinite(pt) or pt < 0.0:
+            continue
+        snk = _norm_audit_lever_key(scen)
+        skey = _scope_key(r, ml)
+        is_inc = ml.startswith(("incremental_", "delta_", "net_"))
+        dr_raw = str(r.get("discount_rate") or "").strip().lower()
+        is_undisc = (dr_raw in ("", "0", "0.0", "0%", "none", "undiscounted")) and ("disc" not in ml or "undisc" in ml)
+        if snk in _BASELINE_SCEN_KEYS:
+            baseline_by_scope[skey] = float(pt)
+            continue
+        raw_entries.append((snk, met, skey, float(pt), is_inc, is_undisc))
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for snk, met, skey, pt, is_inc, is_undisc in raw_entries:
+        cands = out.setdefault(snk, [])
+        cands.append({"metric": met, "value": pt, "incremental": is_inc, "undiscounted": is_undisc})
+        if not is_inc and skey in baseline_by_scope:
+            inc_v = pt - baseline_by_scope[skey]
+            if inc_v >= 0.0:
+                cands.append({"metric": f"{met}(minus_baseline)", "value": inc_v, "incremental": True, "undiscounted": is_undisc})
+    return out
+
+
+def _has_nonempty_text(entry: dict[str, Any], keys: tuple[str, ...], min_len: int = 8) -> bool:
+    return any(isinstance(entry.get(k), str) and len(str(entry.get(k)).strip()) >= min_len for k in keys)
+
+
 def audit_lever_flow_map(
     lever_map: Any,
     source_label: str,
@@ -1054,16 +1118,27 @@ def audit_lever_flow_map(
     *,
     records_out: dict[str, list[dict[str, Any]]] | None = None,
     seen_hard: set[tuple[str, str]] | None = None,
+    seen_warn: set[tuple[str, str]] | None = None,
     contract_ppu_limits: dict[str, float] | None = None,
+    contract_unit_costs: dict[str, float] | None = None,
+    contract_specificities: dict[str, float] | None = None,
+    scenario_program_costs: dict[str, list[dict[str, Any]]] | None = None,
 ) -> int:
-    """Audit per-lever Treated-Flow vs. Billed-Flow conservation and frozen-engine mechanism parity."""
+    """Audit per-lever Treated-Flow vs. Billed-Flow conservation, unbilled-stock attribution, cost reconciliation, and false-positive cost accounting."""
     dedup_hard = seen_hard if seen_hard is not None else set()
+    dedup_warn = seen_warn if seen_warn is not None else set()
 
     def _emit_hard(code: str, nk: str, msg: str) -> None:
         sig = (code, nk)
         if sig not in dedup_hard:
             dedup_hard.add(sig)
             hard.append(msg)
+
+    def _emit_warn(code: str, nk: str, msg: str) -> None:
+        sig = (code, nk)
+        if sig not in dedup_warn:
+            dedup_warn.add(sig)
+            warn.append(msg)
 
     items = _normalize_lever_flow_payload(lever_map, source_label, hard, dedup_hard)
     valid_levers: set[str] = set()
@@ -1086,6 +1161,43 @@ def audit_lever_flow_map(
                 f"post_freeze_operator_split={entry.get('post_freeze_operator_split')!r}; "
                 f"every active policy lever mechanism must live inside the frozen Stage-2a engine",
             )
+
+        # Issue #526: Unbilled-stock attribution fields inside lever_flow_audit
+        unbilled_aff, unbilled_aff_ok = _parse_strict_bool_flag(entry.get("unbilled_stock_affected"))
+        if not unbilled_aff_ok or unbilled_aff is True:
+            entry_bad = True
+            bad_levers.append(lever_id)
+            _emit_hard(
+                "TREATED_BILLED_MISMATCH",
+                f"unbilled_stock_{nk}",
+                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) reports "
+                f"unbilled_stock_affected={entry.get('unbilled_stock_affected')!r} "
+                "(pre-existing unbilled compartment stock received protection without billed compartment routing)",
+            )
+        pcr, pcr_ok = _parse_strict_bool_flag(entry.get("protected_compartment_routed"))
+        is_stock_mod = entry.get("stock_modifying") is True or str(entry.get("lever_type") or entry.get("mechanism") or "").strip().lower() in ("prophylactic", "vaccine", "stock_modifying", "prophylaxis")
+        if not pcr_ok or (pcr is False and (is_stock_mod or entry.get("stock_modifying") is not False)):
+            entry_bad = True
+            bad_levers.append(lever_id)
+            _emit_hard(
+                "TREATED_BILLED_MISMATCH",
+                f"unbilled_route_{nk}",
+                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) reports "
+                f"protected_compartment_routed={entry.get('protected_compartment_routed')!r} "
+                "(stock-modifying lever must route billed enrollees into a dedicated protected compartment)",
+            )
+        for zu_k in ("zero_uptake_max_rel_diff", "unbilled_stock_hazard_rel_diff", "preexisting_stock_hazard_rel_diff"):
+            if entry.get(zu_k) is not None:
+                zu_f = _to_float(entry.get(zu_k))
+                if zu_f is None or not math.isfinite(zu_f) or zu_f < 0.0 or zu_f > 1e-4:
+                    entry_bad = True
+                    bad_levers.append(lever_id)
+                    _emit_hard(
+                        "TREATED_BILLED_MISMATCH",
+                        f"unbilled_diff_{nk}",
+                        f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) failed unbilled-stock invariance "
+                        f"{zu_k}={entry.get(zu_k)!r} (must be finite in [0, 1e-4])",
+                    )
 
         has_tf = "treated_flow" in entry or "treated_volume" in entry
         has_bf = "billed_flow" in entry or "billed_volume" in entry
@@ -1136,6 +1248,7 @@ def audit_lever_flow_map(
             )
             continue
 
+        # 1. Under-billing check: treated_flow > 1.10 * eff_bf without quantitative spillover derivation
         if tf > 0.0 and (eff_bf <= 0.0 or tf > _TREATED_BILLED_TOL * eff_bf) and not _valid_spillover_derivation(entry, tf, eff_bf):
             entry_bad = True
             bad_levers.append(lever_id)
@@ -1150,10 +1263,193 @@ def audit_lever_flow_map(
         elif eff_bf > 0.0 and tf == 0.0:
             zes, _ = _parse_strict_bool_flag(entry.get("zero_effect_sensitivity"))
             if zes is not True:
-                warn.append(f"lever '{lever_id}' ({source_label}) bills effective billed_flow={eff_bf:.4g} while treated_flow=0")
+                _emit_warn("zero_treated_flow", nk, f"lever '{lever_id}' ({source_label}) bills effective billed_flow={eff_bf:.4g} while treated_flow=0")
+        # 2. Symmetric over-billing check (Issue #526): unexplained eff_bf > 1.10 * tf (or independent cost_lines divergence)
+        elif tf > 0.0 and eff_bf > 0.0 and (eff_bf - tf) / max(tf, eff_bf) > 0.10:
+            zes, _ = _parse_strict_bool_flag(entry.get("zero_effect_sensitivity"))
+            b_ode, b_ode_ok = _parse_strict_bool_flag(entry.get("billing_from_ode_flux"))
+            adj_tf = tf
+            if entry.get("wastage_factor") is not None:
+                wf = _to_float(entry.get("wastage_factor"))
+                if wf is not None and math.isfinite(wf) and wf >= 1.0:
+                    adj_tf *= wf
+            if entry.get("false_positive_flow") is not None:
+                fpf, fp_ok = _extract_flow_total(entry.get("false_positive_flow"))
+                if fp_ok and fpf is not None:
+                    adj_tf += fpf
+            still_over = eff_bf > adj_tf and ((eff_bf - adj_tf) / max(adj_tf, eff_bf) > 0.10)
+            has_over_just = _has_nonempty_text(
+                entry, ("billing_reconciliation", "overbilling_justification", "wastage_reconciliation", "screening_denominator_reconciliation"),
+            )
+            if still_over and zes is not True:
+                if (b_ode_ok and b_ode is False) or (not has_over_just and not (b_ode_ok and b_ode is True)):
+                    entry_bad = True
+                    bad_levers.append(lever_id)
+                    _emit_hard(
+                        "TREATED_BILLED_MISMATCH",
+                        f"overbill_{nk}",
+                        f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) over-bills "
+                        f"effective billed_flow={eff_bf:.4g} vs treated_flow={tf:.4g} "
+                        f"({(eff_bf - adj_tf) / max(adj_tf, eff_bf):.1%} > 10%) without documented wastage/screening/ODE-flux reconciliation",
+                    )
+
+        # 3. Cost Reconciliation (Issue #526): billed_flow * unit_cost vs reported_incremental_intervention_cost & scenarios.csv
+        uc_raw = entry.get("unit_cost")
+        unit_cost: float | None = None
+        if uc_raw is not None:
+            uc_f = _to_float(uc_raw)
+            if uc_f is None or not math.isfinite(uc_f) or uc_f < 0.0:
+                entry_bad = True
+                bad_levers.append(lever_id)
+                _emit_hard(
+                    "TREATED_BILLED_MISMATCH",
+                    f"bad_uc_{nk}",
+                    f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) has invalid unit_cost={uc_raw!r}",
+                )
+            else:
+                unit_cost = float(uc_f)
+        elif contract_unit_costs and nk in contract_unit_costs:
+            unit_cost = float(contract_unit_costs[nk])
+
+        rep_cost_raw = next(
+            (entry.get(k) for k in ("reported_incremental_intervention_cost", "incremental_intervention_cost", "reported_program_cost", "scenario_intervention_cost") if entry.get(k) is not None),
+            None,
+        )
+        rep_cost: float | None = None
+        if rep_cost_raw is not None:
+            rc_f = _to_float(rep_cost_raw)
+            if rc_f is None or not math.isfinite(rc_f) or rc_f < 0.0:
+                entry_bad = True
+                bad_levers.append(lever_id)
+                _emit_hard(
+                    "TREATED_BILLED_MISMATCH",
+                    f"bad_rc_{nk}",
+                    f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) has invalid reported_incremental_intervention_cost={rep_cost_raw!r}",
+                )
+            else:
+                rep_cost = float(rc_f)
+
+        scen_lookup_key = _norm_audit_lever_key(str(entry.get("scenario_name") or entry.get("scenario") or lever_id))
+        scen_cands = (scenario_program_costs or {}).get(scen_lookup_key) or (scenario_program_costs or {}).get(nk) or []
+        has_cost_reconcil = _has_nonempty_text(
+            entry, ("cost_reconciliation", "discounting_reconciliation", "cost_offset_reconciliation"),
+        )
+        if unit_cost is not None and unit_cost > 0.0 and bf > 0.0:
+            expected_cost = bf * unit_cost
+            if entry.get("discount_factor") is not None:
+                df_f = _to_float(entry.get("discount_factor"))
+                if df_f is None or not math.isfinite(df_f) or not (0.0 < df_f <= 1.05):
+                    entry_bad = True
+                    bad_levers.append(lever_id)
+                    _emit_hard(
+                        "TREATED_BILLED_MISMATCH",
+                        f"bad_df_{nk}",
+                        f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) has invalid discount_factor={entry.get('discount_factor')!r}",
+                    )
+                else:
+                    expected_cost *= float(df_f)
+            if math.isfinite(expected_cost) and expected_cost > 0.0:
+                reconcil_rec: dict[str, Any] = {"expected_billed_cost": round(expected_cost, 2), "unit_cost": unit_cost}
+                if rep_cost is not None:
+                    reconcil_rec["reported_incremental_intervention_cost"] = round(rep_cost, 2)
+                    rel_dev = abs(expected_cost - rep_cost) / max(expected_cost, rep_cost, 1e-9)
+                    reconcil_rec["reported_rel_dev"] = round(rel_dev, 4)
+                    if rel_dev > 0.10:
+                        msg_rc = (
+                            f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) cost reconciliation diverged: "
+                            f"billed_flow*unit_cost={expected_cost:.4g} vs reported_incremental_intervention_cost={rep_cost:.4g} "
+                            f"({rel_dev:.1%} > 10%; check cost_lines() for double-multiplied sensitivity/coverage)"
+                        )
+                        if has_cost_reconcil and rel_dev <= 0.50:
+                            _emit_warn("cost_reconcil_rep", nk, msg_rc.replace("TREATED_BILLED_MISMATCH: ", "cost reconciliation note: "))
+                        else:
+                            entry_bad = True
+                            bad_levers.append(lever_id)
+                            _emit_hard("TREATED_BILLED_MISMATCH", f"cost_rep_{nk}", msg_rc)
+                if scen_cands:
+                    undisc = [c for c in scen_cands if c.get("undiscounted")]
+                    pool = undisc or scen_cands
+                    best_c = min(pool, key=lambda c: abs(expected_cost - float(c["value"])) / max(expected_cost, float(c["value"]), 1e-9))
+                    best_val = float(best_c["value"])
+                    scen_dev = abs(expected_cost - best_val) / max(expected_cost, best_val, 1e-9)
+                    reconcil_rec["scenarios_csv_metric"] = best_c["metric"]
+                    reconcil_rec["scenarios_csv_cost"] = round(best_val, 2)
+                    reconcil_rec["scenarios_csv_rel_dev"] = round(scen_dev, 4)
+                    if scen_dev > 0.10:
+                        msg_sc = (
+                            f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) cost reconciliation against scenarios.csv diverged: "
+                            f"billed_flow*unit_cost={expected_cost:.4g} vs scenarios.csv[{best_c['metric']}]={best_val:.4g} "
+                            f"({scen_dev:.1%} > 10%; verify cost_lines() matches ODE treated transitions without double-counting)"
+                        )
+                        if has_cost_reconcil and scen_dev <= 0.50:
+                            _emit_warn("cost_reconcil_scen", nk, msg_sc.replace("TREATED_BILLED_MISMATCH: ", "cost reconciliation note: "))
+                        else:
+                            entry_bad = True
+                            bad_levers.append(lever_id)
+                            _emit_hard("TREATED_BILLED_MISMATCH", f"cost_scen_{nk}", msg_sc)
+                    if rep_cost is not None:
+                        rep_sc_best = min(scen_cands, key=lambda c: abs(rep_cost - float(c["value"])) / max(rep_cost, float(c["value"]), 1e-9))
+                        rs_dev = abs(rep_cost - float(rep_sc_best["value"])) / max(rep_cost, float(rep_sc_best["value"]), 1e-9)
+                        if rs_dev > 0.10:
+                            entry_bad = True
+                            bad_levers.append(lever_id)
+                            _emit_hard(
+                                "TREATED_BILLED_MISMATCH",
+                                f"cost_rep_vs_scen_{nk}",
+                                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) reported_incremental_intervention_cost={rep_cost:.4g} "
+                                f"contradicts scenarios.csv[{rep_sc_best['metric']}]={float(rep_sc_best['value']):.4g} ({rs_dev:.1%} > 10%)",
+                            )
+                metrics.setdefault("lever_cost_reconciliation", {})[lever_id] = reconcil_rec
+
+        # 4. Imperfect-test false-positive cost accounting (Issue #527)
+        spec_raw = next(
+            (entry.get(k) for k in ("specificity", "test_specificity", "diagnostic_specificity") if entry.get(k) is not None),
+            None,
+        )
+        spec_v: float | None = None
+        if spec_raw is not None:
+            sf = _to_float(spec_raw)
+            if sf is None or not math.isfinite(sf) or not (0.0 <= sf <= 1.0):
+                _emit_warn("bad_spec", nk, f"imperfect-test audit: lever '{lever_id}' ({source_label}) has invalid specificity={spec_raw!r}")
+            else:
+                spec_v = float(sf)
+        elif contract_specificities and nk in contract_specificities:
+            spec_v = float(contract_specificities[nk])
+
+        if spec_v is not None and spec_v < 1.0:
+            fp_inc, fp_inc_ok = _parse_strict_bool_flag(entry.get("false_positive_cost_included"))
+            has_fp_just = _has_nonempty_text(
+                entry, ("false_positive_justification", "false_positive_cost_justification", "false_positive_note", "fp_justification"),
+            )
+            fp_flow_v, fp_flow_ok = _extract_flow_total(entry.get("false_positive_flow")) if "false_positive_flow" in entry else (None, False)
+            fp_cost_v = _to_float(entry.get("false_positive_cost")) if entry.get("false_positive_cost") is not None else None
+            fp_issue: str | None = None
+            if not fp_inc_ok or fp_inc is None:
+                fp_issue = (
+                    f"imperfect-test false-positive cost audit: lever '{lever_id}' ({source_label}) declares specificity={spec_v:.4g} (<1.0) "
+                    "without boolean 'false_positive_cost_included'; confirm confirmatory/overtreatment costs for false positives"
+                )
+            elif fp_inc is False and not has_fp_just:
+                fp_issue = (
+                    f"imperfect-test false-positive cost audit: lever '{lever_id}' ({source_label}) declares specificity={spec_v:.4g} (<1.0) "
+                    "with false_positive_cost_included=False and no documented justification (false_positive_justification)"
+                )
+            elif fp_inc is True:
+                has_pos_fp = (fp_flow_ok and fp_flow_v is not None and fp_flow_v > 0.0) or (fp_cost_v is not None and math.isfinite(fp_cost_v) and fp_cost_v > 0.0)
+                zero_fp_ok = fp_flow_ok and fp_flow_v == 0.0 and has_fp_just
+                if not has_pos_fp and not zero_fp_ok:
+                    fp_issue = (
+                        f"imperfect-test false-positive cost audit: lever '{lever_id}' ({source_label}) sets false_positive_cost_included=True "
+                        f"with specificity={spec_v:.4g} (<1.0) but omits positive 'false_positive_flow' (or documented justification if 0)"
+                    )
+            if fp_issue is not None:
+                _emit_warn("imperfect_test_fp", nk, fp_issue)
+                fp_list = metrics.setdefault("imperfect_test_fp_cost_issues", [])
+                if lever_id not in fp_list:
+                    fp_list.append(lever_id)
 
         if not str(entry.get("target_population") or "").strip():
-            warn.append(f"lever '{lever_id}' ({source_label}) omits target_population definition in lever_flow_audit")
+            _emit_warn("missing_target_pop", nk, f"lever '{lever_id}' ({source_label}) omits target_population definition in lever_flow_audit")
 
         valid_levers.add(nk)
         if records_out is not None:
@@ -1188,18 +1484,26 @@ def check_lever_flow_audit(
     metrics: dict[str, Any],
     *,
     locked_contract_path: str | Path | None = None,
+    locked_intervention_contract_path: str | Path | None = None,
 ) -> None:
-    """Verify per-lever Treated-Flow vs. Billed-Flow alignment, cross-source/clean-room parity, and contract coverage."""
+    """Verify per-lever Treated-Flow vs. Billed-Flow alignment, cost reconciliation, false-positive costs, clean-room parity, and contract coverage."""
     from v3.snapshots import extract_contract_policy_levers
 
     seen_hard: set[tuple[str, str]] = set()
+    seen_warn: set[tuple[str, str]] = set()
     records_by_lever: dict[str, list[dict[str, Any]]] = {}
     shipped_keys: set[str] = set()
     regen_keys: set[str] = set()
     any_raw_audit = False
 
     contract_ppu_limits: dict[str, float] = {}
-    ic_p = app_dir / "intervention_contract.yaml"
+    contract_unit_costs: dict[str, float] = {}
+    contract_specificities: dict[str, float] = {}
+    ic_p = (
+        Path(locked_intervention_contract_path)
+        if locked_intervention_contract_path is not None and Path(locked_intervention_contract_path).is_file()
+        else (app_dir / "intervention_contract.yaml")
+    )
     if ic_p.is_file() and not ic_p.is_symlink():
         ic_doc = _safe_read_yaml(ic_p)
         if isinstance(ic_doc, dict):
@@ -1214,9 +1518,18 @@ def check_lever_flow_audit(
                     if isinstance(k_i, str) and isinstance(v_i, dict):
                         ic_pairs.append((k_i.strip(), v_i))
             for lid_i, ent_i in ic_pairs:
+                nk_i = _norm_audit_lever_key(lid_i)
                 ppu_c = _to_float(ent_i.get("persons_per_billed_unit"))
                 if ppu_c is not None and math.isfinite(ppu_c) and ppu_c > 0.0:
-                    contract_ppu_limits[_norm_audit_lever_key(lid_i)] = float(ppu_c)
+                    contract_ppu_limits[nk_i] = float(ppu_c)
+                uc_c = _to_float(ent_i.get("unit_cost"))
+                if uc_c is not None and math.isfinite(uc_c) and uc_c > 0.0:
+                    contract_unit_costs[nk_i] = float(uc_c)
+                sp_c = _to_float(ent_i.get("specificity") if ent_i.get("specificity") is not None else ent_i.get("test_specificity"))
+                if sp_c is not None and math.isfinite(sp_c) and 0.0 <= sp_c <= 1.0:
+                    contract_specificities[nk_i] = float(sp_c)
+
+    scenario_program_costs = _extract_scenario_program_costs(app_dir)
 
     # 1. Shipped output/sensitivity.json & output/answer.json
     for fn in ("sensitivity.json", "answer.json"):
@@ -1225,7 +1538,11 @@ def check_lever_flow_audit(
             any_raw_audit = True
             audit_lever_flow_map(
                 raw, src_lbl, hard, warn, metrics,
-                records_out=records_by_lever, seen_hard=seen_hard, contract_ppu_limits=contract_ppu_limits or None,
+                records_out=records_by_lever, seen_hard=seen_hard, seen_warn=seen_warn,
+                contract_ppu_limits=contract_ppu_limits or None,
+                contract_unit_costs=contract_unit_costs or None,
+                contract_specificities=contract_specificities or None,
+                scenario_program_costs=scenario_program_costs or None,
             )
             for nk, recs in records_by_lever.items():
                 if any(r["source"] == src_lbl for r in recs):
@@ -1238,7 +1555,11 @@ def check_lever_flow_audit(
         any_raw_audit = True
         audit_lever_flow_map(
             raw, src_lbl, hard, warn, metrics,
-            records_out=records_by_lever, seen_hard=seen_hard, contract_ppu_limits=contract_ppu_limits or None,
+            records_out=records_by_lever, seen_hard=seen_hard, seen_warn=seen_warn,
+            contract_ppu_limits=contract_ppu_limits or None,
+            contract_unit_costs=contract_unit_costs or None,
+            contract_specificities=contract_specificities or None,
+            scenario_program_costs=scenario_program_costs or None,
         )
         if src_lbl.startswith("cleanroom/"):
             for nk, recs in records_by_lever.items():

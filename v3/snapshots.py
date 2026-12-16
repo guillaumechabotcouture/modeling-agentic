@@ -197,8 +197,60 @@ def _issue_targets_lever(issue: dict[str, Any], lever_id: str, norm_lv: str) -> 
     return bool(re.search(rf"(?<![\w-]){flex_pat}(?![\w-])", claim_txt, re.I))
 
 
-def build_per_lever_audit_summary(policy_levers: list[str], math_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Build fail-closed per-lever denominator/pool alignment status from the math critic output."""
+_FILE_LINE_RECEIPT_RE = re.compile(
+    r"([A-Za-z0-9_./-]+\.(?:py|ya?ml|json|csv))\s*:\s*L?(\d+)(?:\s*[-–]\s*L?(\d+))?",
+    re.I,
+)
+
+
+def _validate_code_loc_receipt(raw: Any, app_dir: Path | None = None) -> tuple[str, bool, str]:
+    """Validate a concrete `file:line` code receipt (e.g. `model/engine.py:42` or `reproduce.py:L110-L125`)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return "", False, "missing"
+    txt = raw.strip()[:160]
+    m = _FILE_LINE_RECEIPT_RE.search(txt)
+    if not m:
+        return txt, False, "invalid format (expected '<file.py>:<line>')"
+    rel_str, l_start_s, l_end_s = m.group(1).strip(), m.group(2), m.group(3)
+    if rel_str.startswith("/") or ".." in Path(rel_str).parts or "\\" in rel_str:
+        return txt, False, "path escapes workspace"
+    l_start = int(l_start_s)
+    l_end = int(l_end_s) if l_end_s else l_start
+    if l_start < 1 or l_end < l_start:
+        return txt, False, "invalid line number"
+    if app_dir is not None and (app_dir / "model").is_dir():
+        has_py = any(p.is_file() for p in (app_dir / "model").rglob("*.py"))
+        if has_py:
+            root_r = app_dir.resolve()
+            resolved: Path | None = None
+            for cand in (app_dir / rel_str, app_dir / "model" / rel_str):
+                if cand.is_file() and not cand.is_symlink():
+                    try:
+                        cr = cand.resolve()
+                        if cr.is_relative_to(root_r):
+                            resolved = cr
+                            break
+                    except OSError:
+                        continue
+            if resolved is None:
+                return txt, False, f"cited file '{rel_str}' not found in workspace"
+            try:
+                n_lines = sum(1 for _ in resolved.open(encoding="utf-8", errors="replace"))
+                if n_lines > 0 and l_start > n_lines:
+                    return txt, False, f"line {l_start} exceeds {rel_str} length ({n_lines} lines)"
+            except OSError:
+                pass
+    return txt, True, ""
+
+
+def build_per_lever_audit_summary(
+    policy_levers: list[str],
+    math_obj: dict[str, Any],
+    *,
+    app_dir: Path | None = None,
+    require_loc_receipts: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Build fail-closed per-lever denominator/pool alignment status (with file:line receipts) from the math critic output."""
     raw_map = math_obj.get("lever_audit_status") if isinstance(math_obj.get("lever_audit_status"), dict) else {}
     norm_raw: dict[str, Any] = {}
     for k, v in raw_map.items():
@@ -217,9 +269,17 @@ def build_per_lever_audit_summary(policy_levers: list[str], math_obj: dict[str, 
         kl = _norm_lever_key(lv)
         rec = norm_raw.get(kl)
         note = ""
+        ode_loc = ""
+        cost_loc = ""
+        ode_ok = False
+        cost_ok = False
+        ode_err = "missing"
+        cost_err = "missing"
         if isinstance(rec, dict):
             st = _canonical_audit_status(rec.get("status"))
             note = str(rec.get("denominator_note") or rec.get("note") or "").strip()[:240]
+            ode_loc, ode_ok, ode_err = _validate_code_loc_receipt(rec.get("ode_effect_loc"), app_dir=app_dir)
+            cost_loc, cost_ok, cost_err = _validate_code_loc_receipt(rec.get("cost_billing_loc"), app_dir=app_dir)
             if st == "unaudited" and not note:
                 note = f"missing or unrecognized lever_audit_status ({rec.get('status')!r})"
         elif isinstance(rec, str) and rec.strip():
@@ -235,7 +295,24 @@ def build_per_lever_audit_summary(policy_levers: list[str], math_obj: dict[str, 
             st = "defect_found"
             if not note or note.startswith(("not explicitly", "missing or unrecognized")):
                 note = str(matched_issue.get("claim") or "referenced in math critical_issues").strip()[:240]
-        out[lv] = {"status": st, "denominator_note": note}
+
+        if require_loc_receipts and st == "audited_ok" and not (ode_ok and cost_ok):
+            missing_parts = []
+            if not ode_ok:
+                missing_parts.append(f"ode_effect_loc ({ode_err})")
+            if not cost_ok:
+                missing_parts.append(f"cost_billing_loc ({cost_err})")
+            st = "unaudited"
+            rcpt_msg = f"missing/invalid file:line receipt(s): {', '.join(missing_parts)}"
+            note = f"{note}; {rcpt_msg}"[:240] if note else rcpt_msg
+
+        out[lv] = {
+            "status": st,
+            "ode_effect_loc": ode_loc,
+            "cost_billing_loc": cost_loc,
+            "receipts_complete": bool(ode_ok and cost_ok),
+            "denominator_note": note,
+        }
     return out
 
 

@@ -539,7 +539,7 @@ def test_issue_522_lever_extraction_dedup_and_fail_closed_summary(tmp_path: Path
                 {"id": "M-1", "severity": "HIGH", "claim": "Denominator mismatch in L1-alt", "evidence": "reproduce.py:L1-L40"},
             ],
             "lever_audit_status": {
-                "L1": {"status": "audited_ok", "denominator_note": "matched"},
+                "L1": {"status": "audited_ok", "ode_effect_loc": "model/engine.py:12", "cost_billing_loc": "model/reproduce.py:44", "denominator_note": "matched"},
                 "mass_drug_admin": {"status": "fail", "denominator_note": "5x ratio"},
                 "L3": {},  # missing status -> MUST fail closed to unaudited, NOT audited_ok!
                 "L4": {"status": "unrecognized_garbage"},
@@ -607,7 +607,7 @@ def test_issue_522_orchestrator_end_to_end_blocks_silent_pass_on_defect_and_unau
                     "lever_audit_status": {
                         "L1": {"status": "defect_found", "denominator_note": "10x treated/billed mismatch"},
                         "L2": {"status": "bogus_status"},
-                        "L4": {"status": "audited_ok", "denominator_note": "matched"},
+                        "L4": {"status": "audited_ok", "ode_effect_loc": "model/reproduce.py:1", "cost_billing_loc": "model/reproduce.py:1", "denominator_note": "matched"},
                     },
                 }),
             }
@@ -621,7 +621,7 @@ def test_issue_522_orchestrator_end_to_end_blocks_silent_pass_on_defect_and_unau
                     "summary": "Audited L2",
                     "critical_issues": [],
                     "lever_audit_status": {
-                        "L2": {"status": "audited_ok", "denominator_note": "verified on retry"},
+                        "L2": {"status": "audited_ok", "ode_effect_loc": "model/reproduce.py:1", "cost_billing_loc": "model/reproduce.py:1", "denominator_note": "verified on retry"},
                     },
                 }),
             }

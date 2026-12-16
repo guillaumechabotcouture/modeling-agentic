@@ -48,8 +48,10 @@ from v3._verifier.policy import (
 from v3._verifier.repro import (
     _collect_prob_draw_counts,
     check_offline_reproduction,
+    check_policy_driver_advisories,
     check_post_freeze_boltons,
     check_pre_unlock_frozen_probe,
+    check_unbilled_stock_freeriders,
 )
 
 __all__ = [
@@ -60,7 +62,8 @@ __all__ = [
     "check_calibration_stage_deliverables", "check_cea_dominance_consistency",
     "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_data_and_contract",
     "check_deliverables", "check_intervention_contract", "check_invariants_and_policy", "check_lever_flow_audit",
-    "check_offline_reproduction", "check_post_freeze_boltons", "check_pre_unlock_frozen_probe",
+    "check_offline_reproduction", "check_policy_driver_advisories", "check_post_freeze_boltons",
+    "check_pre_unlock_frozen_probe", "check_unbilled_stock_freeriders",
     "check_pivotal_targets", "check_publication_brief_honesty", "check_report_audit",
     "check_sensitivity_audit", "extract_evidence_cutoff_year", "validate_intervention_contract_doc",
     "verify_workspace", "main",
@@ -105,11 +108,13 @@ def verify_workspace(
             root, hard, warn, metrics,
             locked_contract_path=locked_contract_path, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
         )
+        check_unbilled_stock_freeriders(root, hard, warn, metrics)
         out_p = root / "v3_verify_cal_report.json"
     else:
         check_deliverables(root, hard, warn, metrics)
         check_invariants_and_policy(root, hard, warn, metrics)
         check_post_freeze_boltons(root, hard, warn, metrics)
+        check_policy_driver_advisories(root, warn, metrics)
         check_cea_dominance_consistency(root, hard, warn, metrics)
         check_sensitivity_audit(root, hard, warn, metrics)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
@@ -118,7 +123,12 @@ def verify_workspace(
                 timeout_s=repro_timeout_s, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
                 locked_contract_path=locked_contract_path,
             )
-        check_lever_flow_audit(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
+        check_unbilled_stock_freeriders(root, hard, warn, metrics)
+        check_lever_flow_audit(
+            root, hard, warn, metrics,
+            locked_contract_path=locked_contract_path,
+            locked_intervention_contract_path=locked_intervention_contract_path,
+        )
         check_calibration_and_holdout(
             root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full", is_deep=is_deep,
         )
