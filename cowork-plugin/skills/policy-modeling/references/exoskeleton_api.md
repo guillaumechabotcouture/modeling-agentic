@@ -15,6 +15,9 @@ Import with `PYTHONPATH="<skill_dir>/scripts"`:
 ## 2. Bayesian Calibration & Identifiability (`v3.lib.calib`)
 - `PriorSpec(name, dist="uniform"|"normal"|"lognormal"|"beta", a=..., b=..., lo=..., hi=...)`
 - `amis_imis(loglik_fn, priors, n_init=8000, n_steps=5, n_batch=2000, n_post=500, ess_target=600.0, max_wall_s=None, seed=42)` → returns posterior draws, weights, `ess`, `rhat_max`, `pareto_k`, `stopped_reason`, `wall_seconds`.
+- `tempered_smc_amis(loglik_fn, priors, ...)` → probit-space adaptive tempered SMC warm-start + exact Student-t defensive AMIS for sharp or correlated posteriors.
+- `waste_free_smc_mcmc(loglik_fn, priors, ...)` → multi-cloud Waste-Free Tempered SMC + strictly independent local DE-MC / shrunk Cov-RW for noisy stochastic or cliff-bounded posteriors where importance weighting stalls (exact for deterministic, fixed-CRN, or unbiased non-negative likelihood estimators; Vehtari rank-normalized split-Rhat and FFT bulk-ESS).
+- `surrogate_smc_calib(loglik_fn, priors, fresh_loglik_fn=..., ...)` → Waste-Free Tempered SMC + active-refined noise-aware Matérn-5/2 GP (pessimistic constant mean + basin-scaled cliff classifier) + independent-ensemble in-RAM MCMC + simulator fidelity audit (`surrogate_audit`, `surrogate_approximation: True`; verified by the host convergence audit).
 - `identifiability_report(original_priors, prior_draws, all_draws, weights, n_train_obs=...)` → **ALWAYS pass the original pre-data `PriorSpec` list!** Classifies each parameter as `data_constrained` vs `prior_dominated` and flags boundary pileup (`>=80%` near bound).
 - `score_holdout(observed, modeled, ci_low, ci_high)` & `ratio_persistence_baseline(...)` → WAPE, MAPE, RMSE, 95% PI coverage vs. naive persistence.
 
