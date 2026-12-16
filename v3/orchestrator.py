@@ -2145,104 +2145,137 @@ class V3Orchestrator:
         """Residual-focused handoff packet across Stage-2a/2a.5 repair rounds (strictly pre-holdout safe).
 
         Gives each repair round a clear view of what remains unsolved without dictating edits:
-          - Posterior flags (boundary crowding >=10%, R-hat>1.05, ESS<200, |r|>=0.70 collinear pairs, flagged chains)
+          - Posterior flags (degenerate state, boundary crowding >=10%, R-hat>1.05/inf, ESS<200, Tail-ESS<100, |r|>=0.70 collinear pairs, flagged chains)
           - Hardest-to-fit pre-holdout streams (top 6 by WAPE + 95% CI coverage & out-of-band misses)
-          - Hypothesis-level pivotal target values (observed vs stacked vs H1 vs H2)
+          - Hypothesis-level pivotal target values (observed vs stacked vs H1 vs H2, preserving all periods)
           - Prior repair rounds & rollback history (so round k+1 targets remaining residuals instead of repeating rolled-back edits)
         """
         out: dict[str, Any] = {}
         try:
-            from v3.calibration_dashboard import _extract_posterior_diagnostics, _load_fit_series
+            from v3.calibration_dashboard import (
+                _confine_regular_file,
+                _extract_posterior_diagnostics,
+                _is_confined_dir,
+                _load_fit_series,
+                _safe_json,
+            )
+        except Exception:
+            return out
 
-            out_dir = self.app_dir / "output"
-            cal_p = out_dir / "calibration.json"
-            cal_d = json.loads(cal_p.read_text(encoding="utf-8")) if (cal_p.is_file() and not cal_p.is_symlink()) else {}
-            if not isinstance(cal_d, dict):
-                cal_d = {}
+        out_dir = self.app_dir / "output"
+        # 1. Posterior identifiability, convergence, collinearity & chain flags (isolated; symlink-confined; allow_holdout=False)
+        try:
+            if _is_confined_dir(self.app_dir, out_dir):
+                cal_p = _confine_regular_file(out_dir, "calibration.json")
+                cal_d = _safe_json(cal_p) if cal_p is not None else {}
+                post = _extract_posterior_diagnostics(self.app_dir, cal_d, allow_holdout=False)
+                if post.get("present") and isinstance(post.get("hypotheses"), dict):
+                    hyp_brief: dict[str, Any] = {}
+                    for hl, hd in post["hypotheses"].items():
+                        if not isinstance(hd, dict):
+                            continue
+                        params = hd.get("parameters") or []
+                        b_crowd = [
+                            f"{p['name']} ({float(p.get('boundary_mass') or 0.0):.0%})"
+                            for p in params
+                            if isinstance(p, dict) and (p.get("boundary_mass") or 0.0) >= 0.10
+                        ][:8]
+                        bad_rhat = [
+                            f"{p['name']} (Rhat={'inf' if p.get('rhat_inf') else p.get('rhat')})"
+                            for p in params
+                            if isinstance(p, dict) and (p.get("rhat_inf") or (isinstance(p.get("rhat"), (int, float)) and float(p["rhat"]) > 1.05))
+                        ][:8]
+                        low_ess = [
+                            f"{p['name']} (ESS={p.get('ess')})"
+                            for p in params
+                            if isinstance(p, dict) and isinstance(p.get("ess"), (int, float)) and float(p["ess"]) < 200.0
+                        ][:8]
+                        low_tess = [
+                            f"{p['name']} (TailESS={p.get('tail_ess')})"
+                            for p in params
+                            if isinstance(p, dict) and isinstance(p.get("tail_ess"), (int, float)) and float(p["tail_ess"]) < 100.0
+                        ][:8]
+                        collin = [
+                            f"{c.get('p1')}~{c.get('p2')} (r={c.get('r')})"
+                            for c in (hd.get("collinear_pairs") or [])[:6]
+                            if isinstance(c, dict)
+                        ]
+                        flagged_ch = sum(1 for c in (hd.get("chain_loglik_agreement") or []) if isinstance(c, dict) and c.get("flagged"))
+                        rec: dict[str, Any] = {}
+                        if hd.get("degenerate"):
+                            rec["degenerate"] = True
+                            if hd.get("stopped_reason"):
+                                rec["stopped_reason"] = str(hd["stopped_reason"])
+                        if hd.get("stacking_weight") is not None:
+                            rec["stacking_weight"] = hd["stacking_weight"]
+                        if b_crowd:
+                            rec["boundary_crowded_ge_10pct"] = b_crowd
+                        if bad_rhat:
+                            rec["high_rhat_gt_1p05"] = bad_rhat
+                        if low_ess:
+                            rec["low_ess_lt_200"] = low_ess
+                        if low_tess:
+                            rec["low_tail_ess_lt_100"] = low_tess
+                        if collin:
+                            rec["collinear_pairs_ge_0p70"] = collin
+                        if flagged_ch:
+                            rec["flagged_chains"] = flagged_ch
+                        if rec:
+                            hyp_brief[str(hl)] = rec
+                    if hyp_brief:
+                        out["posterior_flags_by_hypothesis"] = hyp_brief
+        except Exception:
+            pass
 
-            # 1. Posterior identifiability, convergence, collinearity & chain flags (never touches holdout)
-            post = _extract_posterior_diagnostics(self.app_dir, cal_d, allow_holdout=False)
-            if post.get("present") and isinstance(post.get("hypotheses"), dict):
-                hyp_brief: dict[str, Any] = {}
-                for hl, hd in post["hypotheses"].items():
-                    if not isinstance(hd, dict):
+        # 2. Hardest pre-holdout fitted streams + per-hypothesis pivotal targets (isolated; strictly allow_holdout=False)
+        try:
+            if _is_confined_dir(self.app_dir, out_dir):
+                series_map, fit_summary = _load_fit_series(self.app_dir, allow_holdout=False)
+                hard_streams = [
+                    {
+                        "stream": f"{r['metric']}[{r['stratum']}] ({r['split']})",
+                        "n": r["n_obs"],
+                        "wape": r["wape_stacked"],
+                        "ci95_cov": r["ci_cov"],
+                        "out_of_band": r["n_out_of_band"],
+                    }
+                    for r in sorted(
+                        (x for x in fit_summary if x.get("wape_stacked") is not None and x.get("role_group") != "pivotal"),
+                        key=lambda x: -(float(x["wape_stacked"]) + 0.5 * float(x.get("n_out_of_band") or 0) / max(1, int(x.get("n_obs") or 1))),
+                    )[:6]
+                ]
+                if hard_streams:
+                    out["hardest_pre_holdout_streams"] = hard_streams
+
+                piv_entries: list[tuple[float, str, dict[str, Any]]] = []
+                for sid, ser in sorted(series_map.items()):
+                    if str(ser.get("split") or "").lower() != "pivotal_target":
                         continue
-                    params = hd.get("parameters") or []
-                    b_crowd = [
-                        f"{p['name']} ({float(p.get('boundary_mass') or 0.0):.0%})"
-                        for p in params
-                        if isinstance(p, dict) and (p.get("boundary_mass") or 0.0) >= 0.10
-                    ][:8]
-                    bad_rhat = [
-                        f"{p['name']} (Rhat={p.get('rhat')})"
-                        for p in params
-                        if isinstance(p, dict) and isinstance(p.get("rhat"), (int, float)) and float(p["rhat"]) > 1.05
-                    ][:8]
-                    low_ess = [
-                        f"{p['name']} (ESS={p.get('ess')})"
-                        for p in params
-                        if isinstance(p, dict) and isinstance(p.get("ess"), (int, float)) and float(p["ess"]) < 200.0
-                    ][:8]
-                    collin = [
-                        f"{c.get('p1')}~{c.get('p2')} (r={c.get('r')})"
-                        for c in (hd.get("collinear_pairs") or [])[:6]
-                        if isinstance(c, dict)
-                    ]
-                    flagged_ch = sum(1 for c in (hd.get("chain_loglik_agreement") or []) if isinstance(c, dict) and c.get("flagged"))
-                    rec: dict[str, Any] = {}
-                    if hd.get("stacking_weight") is not None:
-                        rec["stacking_weight"] = hd["stacking_weight"]
-                    if b_crowd:
-                        rec["boundary_crowded_ge_10pct"] = b_crowd
-                    if bad_rhat:
-                        rec["high_rhat_gt_1p05"] = bad_rhat
-                    if low_ess:
-                        rec["low_ess_lt_200"] = low_ess
-                    if collin:
-                        rec["collinear_pairs_ge_0p70"] = collin
-                    if flagged_ch:
-                        rec["flagged_chains"] = flagged_ch
-                    if rec:
-                        hyp_brief[str(hl)] = rec
-                if hyp_brief:
-                    out["posterior_flags_by_hypothesis"] = hyp_brief
+                    pts = ser.get("points") or []
+                    if not pts:
+                        continue
+                    multi_p = len(pts) > 1
+                    for pt in pts:
+                        k_base = f"{ser.get('metric')}[{ser.get('stratum')}]"
+                        k = f"{k_base}@{pt.get('period')}" if multi_p else k_base
+                        obs_v = pt.get("obs")
+                        st_v = pt.get("stacked")
+                        ent: dict[str, Any] = {"observed": obs_v, "stacked": st_v}
+                        if multi_p:
+                            ent["period"] = pt.get("period")
+                        for hk in ("h1", "h2", "h3"):
+                            if pt.get(hk) is not None:
+                                ent[hk] = pt.get(hk)
+                        gap = abs(float(obs_v) - float(st_v)) if (obs_v is not None and st_v is not None) else -1.0
+                        piv_entries.append((gap, k, ent))
+                if piv_entries:
+                    piv_entries.sort(key=lambda item: (-item[0], item[1]))
+                    out["pivotal_targets_by_hypothesis"] = {k: ent for _, k, ent in piv_entries[:12]}
+        except Exception:
+            pass
 
-            # 2. Hardest pre-holdout fitted streams + per-hypothesis pivotal targets (strictly allow_holdout=False)
-            series_map, fit_summary = _load_fit_series(self.app_dir, allow_holdout=False)
-            hard_streams = [
-                {
-                    "stream": f"{r['metric']}[{r['stratum']}] ({r['split']})",
-                    "n": r["n_obs"],
-                    "wape": r["wape_stacked"],
-                    "ci95_cov": r["ci_cov"],
-                    "out_of_band": r["n_out_of_band"],
-                }
-                for r in sorted(
-                    (x for x in fit_summary if x.get("wape_stacked") is not None and x.get("role_group") != "pivotal"),
-                    key=lambda x: -(float(x["wape_stacked"]) + 0.5 * float(x.get("n_out_of_band") or 0) / max(1, int(x.get("n_obs") or 1))),
-                )[:6]
-            ]
-            if hard_streams:
-                out["hardest_pre_holdout_streams"] = hard_streams
-
-            piv_by_m: dict[str, dict[str, Any]] = {}
-            for sid, ser in sorted(series_map.items()):
-                if str(ser.get("split") or "").lower() != "pivotal_target":
-                    continue
-                pts = ser.get("points") or []
-                if not pts:
-                    continue
-                pt = pts[0]
-                k = f"{ser.get('metric')}[{ser.get('stratum')}]"
-                ent: dict[str, Any] = {"observed": pt.get("obs"), "stacked": pt.get("stacked")}
-                for hk in ("h1", "h2", "h3"):
-                    if pt.get(hk) is not None:
-                        ent[hk] = pt.get(hk)
-                piv_by_m[k] = ent
-            if piv_by_m:
-                out["pivotal_targets_by_hypothesis"] = piv_by_m
-
-            # 3. Prior repair rounds & rollback ledger (residual memory across iterations)
+        # 3. Prior repair rounds & rollback ledger (isolated residual memory across iterations)
+        try:
             prior_rounds: list[dict[str, Any]] = []
             for entry in (self._repair_progress_log or [])[-6:]:
                 if not isinstance(entry, dict):

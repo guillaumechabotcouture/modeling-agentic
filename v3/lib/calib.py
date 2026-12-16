@@ -1,7 +1,7 @@
 """Domain-agnostic vectorized Bayesian calibration, diagnostics, pre-lock sanity checks, and SMC likelihood."""
 from __future__ import annotations
 
-import atexit, concurrent.futures, contextlib, csv, inspect, json, math, multiprocessing, os, pickle, sys, tempfile, threading, time
+import atexit, concurrent.futures, contextlib, csv, inspect, json, math, multiprocessing, os, pickle, sys, tempfile, threading, time, warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -280,7 +280,11 @@ def _sanitize_json_obj(obj: Any) -> Any:
 def _is_ess_and_mcse_by_param(
     X_all: np.ndarray, w: np.ndarray, names: Sequence[str], global_ess: float,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Parameter-specific importance-sampling ESS (Owen 2013) and exact weighted-mean MCSE."""
+    """Collapse-safe parameter-specific importance-sampling ESS and leave-one-out jackknife SNIS MCSE.
+
+    Prevents finite-sample leverage blow-up under weight collapse (w_0 -> 1) by computing
+    unbiased weighted variance + jackknife SNIS variance and capping per-param ESS at global Kish ESS.
+    """
     n, d = X_all.shape
     w_arr = np.asarray(w, dtype=float)
     w_sum = float(np.sum(w_arr))
@@ -291,19 +295,37 @@ def _is_ess_and_mcse_by_param(
         )
     wn = w_arr / w_sum
     w2 = wn * wn
+    denom = 1.0 - float(np.sum(w2))
+    g_ess = max(0.0, float(global_ess)) if math.isfinite(float(global_ess)) else 0.0
+    if denom <= 1e-9 or g_ess <= 1.05:
+        return (
+            {str(names[j]): round(min(g_ess, 1.0), 2) for j in range(d)},
+            {str(names[j]): float("nan") for j in range(d)},
+        )
+    inv_one_minus_w = 1.0 / np.maximum(1.0 - wn, 1e-12)
+    not_single = wn < (1.0 - 1e-9)
     ess_map: dict[str, float] = {}
     mcse_map: dict[str, float] = {}
     for j in range(d):
         xj = X_all[:, j]
         mu, var = _wmean_var(xj, wn)
-        mcse2 = float(np.sum(w2 * ((xj - mu) ** 2)))
-        mcse_j = math.sqrt(max(mcse2, 0.0))
-        if var > 1e-24 and mcse2 > 1e-30:
-            ess_j = float(np.clip(var / mcse2, 0.0, float(n)))
+        var_unb = max(var / denom, 0.0)
+        if np.any(not_single):
+            resid = (wn[not_single] * (xj[not_single] - mu)) * inv_one_minus_w[not_single]
+            mcse2_jk = float(np.sum(resid * resid))
         else:
-            ess_j = float(max(0.0, global_ess))
+            mcse2_jk = float("nan")
+        if var_unb > 1e-24 and math.isfinite(mcse2_jk) and mcse2_jk > 1e-30:
+            ess_raw = float(np.clip(var_unb / mcse2_jk, 0.0, float(n)))
+            ess_j = min(ess_raw, g_ess)
+        else:
+            ess_j = g_ess
+        mcse_jk = math.sqrt(max(mcse2_jk, 0.0)) if math.isfinite(mcse2_jk) else 0.0
+        mcse_floor = math.sqrt(var_unb / max(ess_j, 1e-12)) if var_unb > 0.0 else 0.0
+        mcse_j = max(mcse_jk, mcse_floor)
         ess_map[str(names[j])] = round(ess_j, 2)
-        mcse_map[str(names[j])] = round(mcse_j, 6)
+        mcse_sig = _round_sig(mcse_j, 6)
+        mcse_map[str(names[j])] = float(mcse_sig) if mcse_sig is not None else float("nan")
     return ess_map, mcse_map
 
 
@@ -425,34 +447,50 @@ def build_posterior_diagnostics(
 
         po_sd = math.sqrt(max(po_var, 0.0)) if math.isfinite(po_var) else float("nan")
         contraction = max(0.0, 1.0 - (po_var / pr_var)) if (math.isfinite(po_var) and pr_var > 1e-24) else None
-        rhat_v = _clean_diag_float(rhat_map.get(p.name), 4)
+        raw_rhat = rhat_map.get(p.name)
+        rhat_inf = False
+        try:
+            rf = float(raw_rhat) if raw_rhat is not None else float("nan")
+            if math.isinf(rf) and rf > 0.0:
+                rhat_inf = True
+                rhat_v: float | None = 999.0
+            else:
+                rhat_v = _clean_diag_float(rf, 4)
+        except (TypeError, ValueError):
+            rhat_v = None
         ess_v = _clean_diag_float(ess_map.get(p.name), 2)
         tail_ess_v = _clean_diag_float(tail_ess_map.get(p.name), 2)
-        mcse_v = _clean_diag_float(mcse_map.get(p.name), 6)
+        raw_mcse = mcse_map.get(p.name)
+        mcse_v = _round_sig(float(raw_mcse), 6) if (raw_mcse is not None and isinstance(raw_mcse, (int, float, np.floating)) and math.isfinite(float(raw_mcse))) else None
         if mcse_v is None and ess_v is not None and ess_v > 0.0 and math.isfinite(po_sd):
-            mcse_v = _clean_diag_float(po_sd / math.sqrt(ess_v), 6)
+            mcse_v = _round_sig(po_sd / math.sqrt(ess_v), 6)
 
+        q025_s, q25_s, q50_s, q75_s, q975_s = (
+            (_round_sig(v, 6) if math.isfinite(v) else None)
+            for v in (q025, q25, q50, q75, q975)
+        )
         per_param[p.name] = {
             "dist": p.dist,
-            "lo": _clean_diag_float(lo, 6),
-            "hi": _clean_diag_float(hi, 6),
+            "lo": _round_sig(lo, 6) if math.isfinite(lo) else None,
+            "hi": _round_sig(hi, 6) if math.isfinite(hi) else None,
             "source": str(p.source or "")[:160],
-            "prior_mean": _clean_diag_float(pr_mean, 6),
-            "prior_sd": _clean_diag_float(math.sqrt(max(pr_var, 0.0)), 6),
-            "prior_q025": _clean_diag_float(pr_q025, 6),
-            "prior_median": _clean_diag_float(pr_q50, 6),
-            "prior_q975": _clean_diag_float(pr_q975, 6),
-            "post_mean": _clean_diag_float(po_mean, 6),
-            "post_median": _clean_diag_float(q50, 6),
-            "post_sd": _clean_diag_float(po_sd, 6),
-            "post_q025": _clean_diag_float(q025, 6),
-            "post_q25": _clean_diag_float(q25, 6),
-            "post_q75": _clean_diag_float(q75, 6),
-            "post_q975": _clean_diag_float(q975, 6),
-            "post_95ci": [_clean_diag_float(q025, 6), _clean_diag_float(q975, 6)],
+            "prior_mean": _round_sig(pr_mean, 6),
+            "prior_sd": _round_sig(math.sqrt(max(pr_var, 0.0)), 6),
+            "prior_q025": _round_sig(pr_q025, 6),
+            "prior_median": _round_sig(pr_q50, 6),
+            "prior_q975": _round_sig(pr_q975, 6),
+            "post_mean": _round_sig(po_mean, 6) if math.isfinite(po_mean) else None,
+            "post_median": q50_s,
+            "post_sd": _round_sig(po_sd, 6) if math.isfinite(po_sd) else None,
+            "post_q025": q025_s,
+            "post_q25": q25_s,
+            "post_q75": q75_s,
+            "post_q975": q975_s,
+            "post_95ci": [q025_s, q975_s],
             "variance_contraction": _clean_diag_float(contraction, 3) if contraction is not None else None,
             "boundary_mass": _clean_diag_float(b_mass, 3),
             "rhat": rhat_v,
+            "rhat_inf": rhat_inf,
             "ess": ess_v,
             "tail_ess": tail_ess_v,
             "mcse": mcse_v,
@@ -488,14 +526,32 @@ def build_posterior_diagnostics(
             for j, nm in enumerate(keep_names):
                 vals_out[nm] = [_round_sig(float(v), 5) for v in full_mat[sel, j]]
             draws_block = {"n": int(sel.size), "columns": keep_names, "values": vals_out}
-            raw_cids = res.get("posterior_chain_ids")
+            raw_cids = res.get("posterior_group_ids") if res.get("posterior_group_ids") is not None else res.get("posterior_chain_ids")
             if raw_cids is not None:
                 cids = np.asarray(raw_cids).ravel()
                 if cids.size >= n_avail:
                     draws_block["chain"] = [int(cids[i]) for i in sel]
+                    draws_block["group"] = [int(cids[i]) for i in sel]
+            raw_wids = res.get("posterior_walker_ids")
+            if raw_wids is not None:
+                wids = np.asarray(raw_wids).ravel()
+                if wids.size >= n_avail:
+                    draws_block["walker"] = [int(wids[i]) for i in sel]
 
     chain_agree_raw = res.get("chain_loglik_agreement")
     chain_agree = _sanitize_json_obj(chain_agree_raw[:64]) if isinstance(chain_agree_raw, list) else []
+
+    raw_rmax = res.get("rhat_max")
+    rhat_max_inf = False
+    try:
+        rmf = float(raw_rmax) if raw_rmax is not None else float("nan")
+        if math.isinf(rmf) and rmf > 0.0:
+            rhat_max_inf = True
+            rhat_max_out: float | None = 999.0
+        else:
+            rhat_max_out = _clean_diag_float(rmf, 4)
+    except (TypeError, ValueError):
+        rhat_max_out = None
 
     return _sanitize_json_obj({
         "schema": 1,
@@ -503,7 +559,8 @@ def build_posterior_diagnostics(
         "sampler": sampler_name,
         "degenerate": bool(res.get("degenerate", False)),
         "ess": _clean_diag_float(res.get("ess"), 2),
-        "rhat_max": _clean_diag_float(res.get("rhat_max"), 4),
+        "rhat_max": rhat_max_out,
+        "rhat_max_inf": rhat_max_inf,
         "pareto_k": _clean_diag_float(res.get("pareto_k"), 3),
         "n_lik_evals": int(res.get("n_lik_evals") or 0),
         "stopped_reason": str(res.get("stopped_reason") or ""),
@@ -522,42 +579,107 @@ def write_posterior_diagnostics(
 ) -> Path:
     """Atomically write or merge a hypothesis entry into `output/posterior_diagnostics.json`.
 
-    Refuses writing through a symlink and strips non-finite floats so JSON is strictly RFC-8259 valid.
+    Refuses writing through a symlink or symlinked parent directory, serializes concurrent writers
+    via an interprocess lock file, and strips non-finite floats so JSON is strictly RFC-8259 valid.
     """
     p = Path(out_path)
+    _mac_sys = frozenset({"/tmp", "/var", "/etc"})
     if p.is_symlink():
         raise ValueError(f"Refusing to write posterior diagnostics through symlink: {p}")
-    p.parent.mkdir(parents=True, exist_ok=True)
+    parent = p.parent
+    # Check immediate parent and non-system ancestors for symlink traversal
+    for anc in (parent, *parent.parents):
+        if str(anc) in _mac_sys or anc == anc.parent:
+            break
+        if anc.is_symlink():
+            raise ValueError(f"Refusing to write posterior diagnostics through symlinked directory: {anc}")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink() and str(parent) not in _mac_sys:
+        raise ValueError(f"Refusing to write posterior diagnostics through symlinked directory: {parent}")
+
     clean_diag = _sanitize_json_obj(dict(diag))
     eff_label = str(label or clean_diag.get("label") or "H1")
     clean_diag["label"] = eff_label
 
-    payload: dict[str, Any] = {"schema": 1, "hypotheses": {}}
-    if p.exists() and not p.is_symlink():
-        try:
-            existing = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(existing, dict) and isinstance(existing.get("hypotheses"), dict):
-                payload["hypotheses"].update(existing["hypotheses"])
-            elif isinstance(existing, dict) and isinstance(existing.get("parameters"), dict):
-                old_lbl = str(existing.get("label") or "H1")
-                payload["hypotheses"][old_lbl] = existing
-        except Exception:
-            pass
-    payload["hypotheses"][eff_label] = clean_diag
-    raw_txt = json.dumps(_sanitize_json_obj(payload), indent=2, allow_nan=False)
+    lock_path = parent / f".{p.name}.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing to lock symlinked lockfile: {lock_path}")
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".posterior_diag_", suffix=".tmp", dir=str(p.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(raw_txt)
-        os.replace(tmp_name, p)
-    except Exception:
+    @contextlib.contextmanager
+    def _file_lock() -> Iterator[None]:
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            import fcntl  # type: ignore[import-not-found]
+        except ImportError:
+            yield
+            return
+        lf = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            finally:
+                os.close(lf)
+
+    with _file_lock():
+        if p.is_symlink():
+            raise ValueError(f"Refusing to write posterior diagnostics through symlink: {p}")
+        payload: dict[str, Any] = {"schema": 1, "hypotheses": {}}
+        if p.exists() and not p.is_symlink():
+            try:
+                existing = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and isinstance(existing.get("hypotheses"), dict):
+                    payload["hypotheses"].update(existing["hypotheses"])
+                elif isinstance(existing, dict) and isinstance(existing.get("parameters"), dict):
+                    old_lbl = str(existing.get("label") or "H1")
+                    payload["hypotheses"][old_lbl] = existing
+            except Exception:
+                pass
+        payload["hypotheses"][eff_label] = clean_diag
+        raw_txt = json.dumps(_sanitize_json_obj(payload), indent=2, allow_nan=False)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".posterior_diag_", suffix=".tmp", dir=str(parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(raw_txt)
+            if p.is_symlink():
+                raise ValueError(f"Refusing to replace symlinked posterior diagnostics path: {p}")
+            os.replace(tmp_name, p)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return p
+
+
+def _emit_posterior_sidecar(
+    out: dict[str, Any],
+    priors: Sequence[PriorSpec],
+    *,
+    diagnostics_out_path: str | Path | None,
+    diagnostics_label: str = "H1",
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Best-effort sidecar emission so a filesystem or symlink error NEVER discards a finished posterior."""
+    if diagnostics_out_path is None:
+        return out
+    try:
+        write_posterior_diagnostics(
+            diagnostics_out_path,
+            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
+            label=diagnostics_label,
+        )
+    except Exception as exc:
+        out["diagnostics_sidecar_error"] = repr(exc)[:240]
+        warnings.warn(
+            f"posterior_diagnostics sidecar write skipped ({diagnostics_out_path}): {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return out
 
 
 def amis_imis(
@@ -662,13 +784,9 @@ def amis_imis(
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
-    if diagnostics_out_path is not None:
-        write_posterior_diagnostics(
-            diagnostics_out_path,
-            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
-            label=diagnostics_label,
-        )
-    return out
+    return _emit_posterior_sidecar(
+        out, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+    )
 
 
 class _ProbitPriorTransform:
@@ -1139,13 +1257,9 @@ def tempered_smc_amis(
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
-    if diagnostics_out_path is not None:
-        write_posterior_diagnostics(
-            diagnostics_out_path,
-            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
-            label=diagnostics_label,
-        )
-    return out
+    return _emit_posterior_sidecar(
+        out, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+    )
 
 
 def identifiability_report(

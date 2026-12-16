@@ -258,10 +258,29 @@ def _vehtari_bulk_ess_chains(chains: np.ndarray) -> tuple[np.ndarray, float, flo
     return ess_d, (float(np.min(ess_d)) if D else 0.0), (float(np.median(ess_d)) if D else 0.0)
 
 
-def _vehtari_tail_ess_chains(chains: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Vehtari et al. (2021 Eq. 15) split tail ESS: min(ESS(I(x <= q05)), ESS(I(x <= q95))).
+def _vehtari_raw_ess_chains(chains: np.ndarray) -> np.ndarray:
+    """Split-chain FFT raw-scale ESS on parameter-scale trajectories for accurate mean MCSE."""
+    M, S, D = chains.shape
+    half = S // 2
+    if M < 1 or half < 4:
+        return np.zeros(D, dtype=float)
+    split = np.concatenate([chains[:, :half, :], chains[:, half : 2 * half, :]], axis=0)
+    n_sp = split.shape[1]
+    n_fft = 1 << (2 * n_sp - 1).bit_length()
+    ess_d = np.empty(D, dtype=float)
+    for j in range(D):
+        x_raw = split[:, :, j]
+        if not np.all(np.isfinite(x_raw)) or float(np.mean(np.var(x_raw, axis=1, ddof=1))) <= 1e-24:
+            ess_d[j] = 0.0
+            continue
+        ess_d[j] = _split_chain_ess_raw_1d(x_raw, n_fft)
+    return ess_d
 
-    Requires S >= 8 (at least 4 sweeps per split half). Frozen/constant chains return 0.0.
+
+def _vehtari_tail_ess_chains(chains: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Vehtari et al. (2021 Eq. 15) split tail ESS: min(ESS(I(x <= q05)), ESS(I(x >= q95))).
+
+    Symmetric under sign reflection (X -> -X) even with boundary ties. Requires S >= 8.
     """
     M, S, D = chains.shape
     half = S // 2
@@ -283,7 +302,7 @@ def _vehtari_tail_ess_chains(chains: np.ndarray) -> tuple[np.ndarray, float, flo
         q05 = float(np.quantile(x_raw, 0.05))
         q95 = float(np.quantile(x_raw, 0.95))
         e_lo = _split_chain_ess_raw_1d((x_raw <= q05).astype(float), n_fft)
-        e_hi = _split_chain_ess_raw_1d((x_raw <= q95).astype(float), n_fft)
+        e_hi = _split_chain_ess_raw_1d((x_raw >= q95).astype(float), n_fft)
         tess_d[j] = min(e_lo, e_hi)
     return tess_d, (float(np.min(tess_d)) if D else 0.0), (float(np.median(tess_d)) if D else 0.0)
 
@@ -294,11 +313,12 @@ def _compute_chain_loglik_agreement(
     *,
     group_size: int | None = None,
     max_rows: int = 64,
+    density_kind: str = "exact_loglik",
 ) -> list[dict[str, Any]]:
-    """Per-chain mean log-likelihood agreement and frozen-chain detector (camdl-scope diagnostic).
+    """Per-chain mean log-likelihood agreement and frozen/non-finite chain detector (camdl-scope diagnostic).
 
-    Flags any chain whose parameter trajectory is frozen (zero range across sweeps), non-finite,
-    or whose mean log-likelihood deviates from other chains by |z| > 3.0.
+    Flags any chain whose parameter trajectory is frozen (zero range across sweeps), contains any
+    non-finite stationary likelihood draw, or deviates from other chains by |z| > 3.0.
     """
     ll_arr = np.asarray(ll_chains, dtype=float)
     if ll_arr.ndim != 2 or ll_arr.shape[0] == 0 or ll_arr.shape[1] == 0:
@@ -307,12 +327,14 @@ def _compute_chain_loglik_agreement(
     means: list[float | None] = []
     sds: list[float | None] = []
     n_fins: list[int] = []
+    n_invs: list[int] = []
     frozens: list[bool] = []
     for i in range(M):
         row = ll_arr[i]
         fin = row[np.isfinite(row)]
         n_f = int(fin.size)
         n_fins.append(n_f)
+        n_invs.append(int(S - n_f))
         if n_f == 0:
             means.append(None)
             sds.append(None)
@@ -337,11 +359,14 @@ def _compute_chain_loglik_agreement(
         mi = means[i]
         sdi = sds[i]
         frz = frozens[i]
+        n_inv = n_invs[i]
         if mi is None:
             rows.append({
                 "chain": i,
                 "group": grp,
                 "n_draws": 0,
+                "n_invalid": n_inv,
+                "density_kind": density_kind,
                 "mean_ll": None,
                 "sd_ll": None,
                 "delta_ll": None,
@@ -365,11 +390,13 @@ def _compute_chain_loglik_agreement(
         else:
             delta = 0.0
             z_val = 0.0
-        flagged = bool(frz or (math.isfinite(z_val) and abs(z_val) > 3.0))
+        flagged = bool(frz or n_inv > 0 or (math.isfinite(z_val) and abs(z_val) > 3.0))
         rows.append({
             "chain": i,
             "group": grp,
             "n_draws": n_fins[i],
+            "n_invalid": n_inv,
+            "density_kind": density_kind,
             "mean_ll": round(mi, 3),
             "sd_ll": round(sdi, 3) if sdi is not None else None,
             "delta_ll": round(delta, 3),
@@ -774,6 +801,8 @@ def _sample_surrogate_mcmc(
         return {
             "Z_flat": np.empty((0, d), dtype=float),
             "group_ids_flat": np.empty(0, dtype=int),
+            "walker_ids_flat": np.empty(0, dtype=int),
+            "chains_t": np.empty((0, 0, d), dtype=float),
             "ess_vec": np.zeros(d, dtype=float),
             "ess_min": 0.0,
             "ess_med": 0.0,
@@ -790,21 +819,33 @@ def _sample_surrogate_mcmc(
             "burn_applied": n_burn,
         }
 
+    from v3.lib.calib import _std_norm_logpdf_sum
+
     chains_t = np.transpose(post, (1, 2, 0, 3)).reshape(n_tot_chains, -1, d)
     lp_chains_t = np.transpose(post_lp, (1, 2, 0)).reshape(n_tot_chains, -1)
+    # Subtract probit standard-normal log-prior so chain agreement reflects surrogate log-likelihood only
+    prior_lp_t = _std_norm_logpdf_sum(chains_t.reshape(-1, d)).reshape(n_tot_chains, -1)
+    ll_surr_chains_t = np.where(np.isfinite(lp_chains_t), lp_chains_t - prior_lp_t, lp_chains_t)
     ess_vec, ess_min, ess_med = _vehtari_bulk_ess_chains(chains_t)
     tail_ess_vec, tail_ess_min, tail_ess_med = _vehtari_tail_ess_chains(chains_t)
     rhat_ch_vec = _vehtari_split_rhat_per_param(chains_t)
     grp_means = np.transpose(np.mean(post, axis=2), (1, 0, 2))
     rhat_grp_vec = _vehtari_split_rhat_per_param(grp_means)
-    chain_ll_agreement = _compute_chain_loglik_agreement(lp_chains_t, chains_t, group_size=nc)
+    chain_ll_agreement = _compute_chain_loglik_agreement(
+        ll_surr_chains_t, chains_t, group_size=nc, density_kind="surrogate_loglik",
+    )
     flat = post.reshape(-1, d)
     group_ids_flat = np.broadcast_to(
         np.arange(ng, dtype=int)[None, :, None], (post.shape[0], ng, nc)
     ).reshape(-1).copy()
+    walker_ids_flat = np.broadcast_to(
+        np.arange(n_tot_chains, dtype=int).reshape(1, ng, nc), (post.shape[0], ng, nc)
+    ).reshape(-1).copy()
     return {
         "Z_flat": flat,
         "group_ids_flat": group_ids_flat,
+        "walker_ids_flat": walker_ids_flat,
+        "chains_t": chains_t,
         "ess_vec": ess_vec,
         "ess_min": round(ess_min, 2),
         "ess_med": round(ess_med, 2),
@@ -1265,14 +1306,10 @@ def waste_free_smc_mcmc(
                 elapsed_tot=elapsed_tot, stopped_reason=stopped_reason, compute_batches=compute_batches,
                 extra={"sampler": "waste_free_smc_mcmc"},
             )
-            if diagnostics_out_path is not None:
-                from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-                write_posterior_diagnostics(
-                    diagnostics_out_path,
-                    build_posterior_diagnostics(out_deg_fb, priors, label=diagnostics_label, seed=seed),
-                    label=diagnostics_label,
-                )
-            return out_deg_fb
+            from v3.lib.calib import _emit_posterior_sidecar
+            return _emit_posterior_sidecar(
+                out_deg_fb, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+            )
         w_fb /= ws
         X_fb = xf.to_theta(Z_fb)
         idx_p = _systematic_resample(w_fb, int(n_post), rng, permute=True)
@@ -1311,14 +1348,10 @@ def waste_free_smc_mcmc(
         }
         if compute_batches:
             out_fb["compute_telemetry"] = _aggregate_compute_telemetry(compute_batches)
-        if diagnostics_out_path is not None:
-            from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-            write_posterior_diagnostics(
-                diagnostics_out_path,
-                build_posterior_diagnostics(out_fb, priors, label=diagnostics_label, seed=seed),
-                label=diagnostics_label,
-            )
-        return out_fb
+        from v3.lib.calib import _emit_posterior_sidecar
+        return _emit_posterior_sidecar(
+            out_fb, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
 
     trace_Z = np.stack(trace_Z_list, axis=0)  # (S, nc_clouds, n_ch, d)
     trace_ll = np.stack(trace_ll_list, axis=0)
@@ -1332,14 +1365,10 @@ def waste_free_smc_mcmc(
             elapsed_tot=elapsed_tot, stopped_reason="zero_mass", compute_batches=compute_batches,
             extra={"sampler": "waste_free_smc_mcmc"},
         )
-        if diagnostics_out_path is not None:
-            from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-            write_posterior_diagnostics(
-                diagnostics_out_path,
-                build_posterior_diagnostics(out_deg_p2, priors, label=diagnostics_label, seed=seed),
-                label=diagnostics_label,
-            )
-        return out_deg_p2
+        from v3.lib.calib import _emit_posterior_sidecar
+        return _emit_posterior_sidecar(
+            out_deg_p2, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
 
     # Compute diagnostics strictly on valid stationary trajectories; fail R-hat if any cloud has 0 finite draws
     all_clouds_valid = all(bool(np.any(fin_post[:, c, :])) for c in range(nc_clouds))
@@ -1350,14 +1379,19 @@ def waste_free_smc_mcmc(
         chains_diag = chains_all[valid_chain_mask]
         ess_vec, ess_min, ess_med = _vehtari_bulk_ess_chains(chains_diag)
         tail_ess_vec, tail_ess_min, tail_ess_med = _vehtari_tail_ess_chains(chains_diag)
+        theta_chains_diag = xf.to_theta(chains_diag.reshape(-1, d)).reshape(chains_diag.shape)
+        raw_ess_vec = _vehtari_raw_ess_chains(theta_chains_diag)
         rhat_ch_vec = _vehtari_split_rhat_per_param(chains_diag)
     else:
         ess_vec = np.zeros(d, dtype=float)
         tail_ess_vec = np.zeros(d, dtype=float)
+        raw_ess_vec = np.zeros(d, dtype=float)
         ess_min, ess_med = 0.0, 0.0
         tail_ess_min, tail_ess_med = 0.0, 0.0
         rhat_ch_vec = np.full(d, float("inf"), dtype=float)
-    chain_ll_agreement = _compute_chain_loglik_agreement(ll_chains, chains_all, group_size=n_ch)
+    chain_ll_agreement = _compute_chain_loglik_agreement(
+        ll_chains, chains_all, group_size=n_ch, density_kind="exact_loglik",
+    )
 
     if all_clouds_valid:
         # Preserve sweep axis strictly: per-sweep mean of finite walkers in each independent cloud (nc_clouds, S_kept, d)
@@ -1385,19 +1419,23 @@ def waste_free_smc_mcmc(
     flat_ll = post_ll[fin_post]
     flat_X = xf.to_theta(flat_Z)
     cloud_grid = np.broadcast_to(np.arange(nc_clouds, dtype=int)[None, :, None], post_ll.shape)
+    walker_grid = np.broadcast_to(np.arange(M_p2, dtype=int).reshape(1, nc_clouds, n_ch), post_ll.shape)
     flat_clouds = cloud_grid[fin_post]
+    flat_walkers = walker_grid[fin_post]
     n_flat = len(flat_X)
     n_p_out = int(n_post)
     pick = rng.choice(n_flat, size=n_p_out, replace=(n_p_out > n_flat))
     X_post_out = flat_X[pick].copy()
-    post_chain_ids = flat_clouds[pick].copy()
+    post_group_ids = flat_clouds[pick].copy()
+    post_walker_ids = flat_walkers[pick].copy()
     w_unif = np.full(n_flat, 1.0 / float(n_flat), dtype=float)
     ess_by_param = {names[j]: round(float(ess_vec[j]), 2) for j in range(d)}
     tail_ess_by_param = {names[j]: round(float(tail_ess_vec[j]), 2) for j in range(d)}
+    from v3.lib.calib import _round_sig
     mcse_by_param = {
         names[j]: (
-            round(float(np.std(flat_X[:, j])) / math.sqrt(float(ess_vec[j])), 6)
-            if float(ess_vec[j]) > 0.0
+            float(_round_sig(float(np.std(flat_X[:, j])) / math.sqrt(float(raw_ess_vec[j])), 6) or 0.0)
+            if float(raw_ess_vec[j]) > 0.0
             else float("nan")
         )
         for j in range(d)
@@ -1409,7 +1447,9 @@ def waste_free_smc_mcmc(
         "sampler": "waste_free_smc_mcmc",
         "degenerate": False,
         "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
-        "posterior_chain_ids": post_chain_ids,
+        "posterior_chain_ids": post_group_ids,
+        "posterior_group_ids": post_group_ids,
+        "posterior_walker_ids": post_walker_ids,
         "prior_draws": prior_draws,
         "all_draws": {names[j]: flat_X[:, j] for j in range(d)},
         "weights": w_unif,
@@ -1462,14 +1502,10 @@ def waste_free_smc_mcmc(
     }
     if compute_batches:
         out["compute_telemetry"] = _aggregate_compute_telemetry(compute_batches)
-    if diagnostics_out_path is not None:
-        from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-        write_posterior_diagnostics(
-            diagnostics_out_path,
-            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
-            label=diagnostics_label,
-        )
-    return out
+    from v3.lib.calib import _emit_posterior_sidecar
+    return _emit_posterior_sidecar(
+        out, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+    )
 
 
 def surrogate_smc_calib(
@@ -1618,6 +1654,12 @@ def surrogate_smc_calib(
         is_active_log.append(np.full(len(Z_pts), bool(active_wave), dtype=bool))
         return ll_pts
 
+    def _finish_surr(res_dict: dict[str, Any]) -> dict[str, Any]:
+        from v3.lib.calib import _emit_posterior_sidecar
+        return _emit_posterior_sidecar(
+            res_dict, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
+
     smc_cap = max(int(smc_max_evals), N_smc)
     stopped_reason = "completed"
 
@@ -1636,15 +1678,16 @@ def surrogate_smc_calib(
                 Z_pool, ll_pool = Zc[pick].copy(), lc[pick].copy()
 
         if not np.any(np.isfinite(ll_pool)):
-            return _degenerate_result(
+            return _finish_surr(_degenerate_result(
                 names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
                 elapsed_tot=time.monotonic() - t_start, stopped_reason="zero_mass",
                 compute_batches=compute_batches,
                 extra={
+                    "sampler": "surrogate_smc_calib",
                     "surrogate_approximation": True,
                     "surrogate_audit": {"n_verified": 0, "fidelity_status": "verified_failed", "surrogate_warning": "zero finite likelihood support in prior"},
                 },
-            )
+            ))
 
         inv_sqrt_d = 1.0 / math.sqrt(max(d, 1))
         rw_lo, rw_hi = 0.03 * inv_sqrt_d, 4.0 * inv_sqrt_d
@@ -1764,15 +1807,16 @@ def surrogate_smc_calib(
 
         gp, clf, Z_init_basin, y_init_basin, ll_max_all, valid_frac, n_basin_pts = _fit_basin()
         if len(Z_init_basin) < max(4, d + 1):
-            return _degenerate_result(
+            return _finish_surr(_degenerate_result(
                 names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
                 elapsed_tot=time.monotonic() - t_start, stopped_reason="insufficient_valid_points",
                 compute_batches=compute_batches,
                 extra={
+                    "sampler": "surrogate_smc_calib",
                     "surrogate_approximation": True,
                     "surrogate_audit": {"n_verified": 0, "fidelity_status": "verified_failed", "surrogate_warning": "insufficient finite valid points for GP surrogate"},
                 },
-            )
+            ))
 
         def _make_surr_ll(g_obj: _Matern52GP, c_obj: _CliffClassifier, v_pen: float) -> Callable[[np.ndarray], np.ndarray]:
             def _fn(Z_q: np.ndarray) -> np.ndarray:
@@ -1865,26 +1909,29 @@ def surrogate_smc_calib(
         ram_wall_s = time.monotonic() - t_ram
         Z_flat = fin_mc["Z_flat"]
         if len(Z_flat) == 0:
-            return _degenerate_result(
+            return _finish_surr(_degenerate_result(
                 names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
                 elapsed_tot=time.monotonic() - t_start, stopped_reason="max_wall_s_ram",
                 compute_batches=compute_batches,
                 extra={
+                    "sampler": "surrogate_smc_calib",
                     "surrogate_approximation": True,
                     "surrogate_audit": {"n_verified": 0, "fidelity_status": "verified_failed", "surrogate_warning": "surrogate MCMC terminated before completing stationary sweeps"},
                 },
-            )
+            ))
 
         n_flat = len(Z_flat)
         pool_n = min(n_flat, max(int(n_post), 2000))
         pool_idx = rng.choice(n_flat, size=pool_n, replace=False) if pool_n < n_flat else np.arange(n_flat)
         Z_pool_out = Z_flat[pool_idx]
         group_pool_out = fin_mc["group_ids_flat"][pool_idx]
+        walker_pool_out = fin_mc["walker_ids_flat"][pool_idx]
         X_pool_out = xf.to_theta(Z_pool_out)
         n_p_out = int(n_post)
         post_pick = rng.choice(len(Z_pool_out), size=n_p_out, replace=(n_p_out > len(Z_pool_out)))
         X_post_out = X_pool_out[post_pick].copy()
-        post_chain_ids = group_pool_out[post_pick].copy()
+        post_group_ids = group_pool_out[post_pick].copy()
+        post_walker_ids = walker_pool_out[post_pick].copy()
 
         # --- Phase 4: Simulator Fidelity Verification Audit ---
         gp_noise_sd = float(gp.sn * gp.y_scale)
@@ -1978,32 +2025,28 @@ def surrogate_smc_calib(
     elapsed_tot = time.monotonic() - t_start
     total_lik_evals = int(evals + verify_evals)
     if audit_degenerate:
-        out_deg_s = _degenerate_result(
+        return _finish_surr(_degenerate_result(
             names, prior_draws, n_total_evals=total_lik_evals, n_lik_evals=total_lik_evals,
             elapsed_tot=elapsed_tot, stopped_reason="surrogate_verify_failed",
             compute_batches=all_batches,
             extra={"sampler": "surrogate_smc_calib", "surrogate_approximation": True, "surrogate_audit": surr_audit, "active_waves_history": active_history},
-        )
-        if diagnostics_out_path is not None:
-            from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-            write_posterior_diagnostics(
-                diagnostics_out_path,
-                build_posterior_diagnostics(out_deg_s, priors, label=diagnostics_label, seed=seed),
-                label=diagnostics_label,
-            )
-        return out_deg_s
+        ))
 
     rhats_vec = fin_mc["rhat_vec"]
     rhat_max_val = fin_mc["rhat_max"]
     ess_vec_s = fin_mc["ess_vec"]
     tail_ess_vec_s = fin_mc["tail_ess_vec"]
+    ch_t = fin_mc["chains_t"]
+    theta_ch_t = xf.to_theta(ch_t.reshape(-1, d)).reshape(ch_t.shape) if ch_t.size else np.empty((0, 0, d), dtype=float)
+    raw_ess_vec_s = _vehtari_raw_ess_chains(theta_ch_t) if theta_ch_t.size else np.zeros(d, dtype=float)
     w_unif = np.full(len(X_pool_out), 1.0 / float(len(X_pool_out)), dtype=float)
     ess_by_param = {names[j]: round(float(ess_vec_s[j]), 2) for j in range(d)}
     tail_ess_by_param = {names[j]: round(float(tail_ess_vec_s[j]), 2) for j in range(d)}
+    from v3.lib.calib import _round_sig
     mcse_by_param = {
         names[j]: (
-            round(float(np.std(X_pool_out[:, j])) / math.sqrt(float(ess_vec_s[j])), 6)
-            if float(ess_vec_s[j]) > 0.0
+            float(_round_sig(float(np.std(X_pool_out[:, j])) / math.sqrt(float(raw_ess_vec_s[j])), 6) or 0.0)
+            if float(raw_ess_vec_s[j]) > 0.0
             else float("nan")
         )
         for j in range(d)
@@ -2014,7 +2057,9 @@ def surrogate_smc_calib(
         "degenerate": False,
         "surrogate_approximation": True,
         "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
-        "posterior_chain_ids": post_chain_ids,
+        "posterior_chain_ids": post_group_ids,
+        "posterior_group_ids": post_group_ids,
+        "posterior_walker_ids": post_walker_ids,
         "prior_draws": prior_draws,
         "all_draws": {names[j]: X_pool_out[:, j] for j in range(d)},
         "weights": w_unif,
@@ -2063,11 +2108,4 @@ def surrogate_smc_calib(
     }
     if all_batches:
         out["compute_telemetry"] = _aggregate_compute_telemetry(all_batches)
-    if diagnostics_out_path is not None:
-        from v3.lib.calib import build_posterior_diagnostics, write_posterior_diagnostics
-        write_posterior_diagnostics(
-            diagnostics_out_path,
-            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
-            label=diagnostics_label,
-        )
-    return out
+    return _finish_surr(out)

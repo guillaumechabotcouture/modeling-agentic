@@ -431,6 +431,9 @@ def calibration_state_digest(app_dir: Path, *, frozen_state_files: list[str] | N
                         _canon_csv_num(r.get("observed")), _canon_csv_num(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted")),
                         _canon_csv_num(r.get("ci_low") or r.get("modeled_low") or r.get("ci_lo") or r.get("lower") or r.get("q025")),
                         _canon_csv_num(r.get("ci_high") or r.get("modeled_high") or r.get("ci_hi") or r.get("upper") or r.get("q975")),
+                        _canon_csv_num(r.get("ci50_low") or r.get("pi50_low") or r.get("q25")),
+                        _canon_csv_num(r.get("ci50_high") or r.get("pi50_high") or r.get("q75")),
+                        _canon_csv_num(r.get("pit") if r.get("pit") not in (None, "") else r.get("pit_value")),
                     ), ensure_ascii=True)
                     for r in csv.DictReader(fh)
                     if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(r.get("split") or "")
