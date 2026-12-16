@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
 import math
 import os
@@ -99,8 +100,46 @@ def _strip_hyp_suffix(metric: str) -> tuple[str, str]:
     return m, "stacked"
 
 
+def _read_text_maybe_gz(path: Path) -> str:
+    try:
+        if path.name.lower().endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        return path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _stage_name_from_log(path: Path) -> str:
+    nm = path.name
+    if nm.lower().endswith(".log.gz"):
+        return nm[:-7]
+    if nm.lower().endswith(".jsonl.gz"):
+        return nm[:-9]
+    return path.stem
+
+
+def _iter_stage_logs(log_dir: Path, prefix: str = "") -> list[tuple[float, Path]]:
+    """Prefer complete compressed .log.gz over any stale raw .log; preserve chronological mtime order."""
+    seen_stems: set[str] = set()
+    cands: list[tuple[float, Path]] = []
+    for pat in (f"{prefix}*.log.gz", f"{prefix}*.log"):
+        for p in log_dir.glob(pat):
+            if not p.is_file() or p.is_symlink():
+                continue
+            st = _stage_name_from_log(p)
+            if st in seen_stems:
+                continue
+            seen_stems.add(st)
+            try:
+                cands.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+    return sorted(cands)
+
+
 def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
-    """Extract chronological SMC tempering & AMIS ESS trajectories from stage2a_*.log files."""
+    """Extract chronological SMC tempering & AMIS ESS trajectories from stage2a_*.log(.gz) files."""
     if log_dir is None or not log_dir.is_dir() or log_dir.is_symlink():
         return []
     smc_re = re.compile(
@@ -112,10 +151,10 @@ def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
         r"lik_evals=(\d+)\s+sec_per_1k=([0-9.eE+-]+)\s+elapsed=([0-9.eE+-]+)s"
     )
     runs: list[dict[str, Any]] = []
-    stage_files = sorted((p.stat().st_mtime, p) for p in log_dir.glob("stage2a_*.log") if p.is_file() and not p.is_symlink())
+    stage_files = _iter_stage_logs(log_dir, prefix="stage2a_")
     for _mt, lp in stage_files:
-        clean = lp.read_text(encoding="utf-8", errors="replace").replace("\\n", "\n")
-        stage_name = lp.stem
+        clean = _read_text_maybe_gz(lp).replace("\\n", "\n")
+        stage_name = _stage_name_from_log(lp)
 
         smc_segs: list[list[dict[str, Any]]] = []
         seen_smc: set[tuple[Any, ...]] = set()
@@ -656,10 +695,10 @@ def extract_workspace_payload(
     active_stage = str(meta.get("last_checkpoint") or cal.get("stage") or "stage2a")
     newest_mt = 0.0
     if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
-        logs = sorted((p.stat().st_mtime, p) for p in log_dir.glob("*.log") if p.is_file() and not p.is_symlink())
+        logs = _iter_stage_logs(log_dir)
         if logs:
             newest_mt, newest_p = logs[-1]
-            active_stage = newest_p.stem
+            active_stage = _stage_name_from_log(newest_p)
 
     stages = [
         {

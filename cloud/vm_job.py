@@ -137,9 +137,13 @@ CHUNK = 8 * 2**20
 DONE = ("done", "failed", "timed_out", "refused")
 
 
-def files_to_fetch(remote: dict, index: dict) -> list[str]:
+def files_to_fetch(remote: dict, index: dict, *, include_scratch_cache: bool = False) -> list[str]:
     """Remote files that are new or changed (size or mtime) since the last fetch."""
-    return sorted(rel for rel, sig in (remote or {}).items() if list(index.get(rel) or []) != list(sig))
+    return sorted(
+        rel for rel, sig in (remote or {}).items()
+        if list(index.get(rel) or []) != list(sig)
+        and (include_scratch_cache or rel == "job.log" or not ws.is_scratch_cache_path(rel))
+    )
 
 
 def split_command(argv: list) -> tuple[list, list]:
@@ -155,12 +159,19 @@ def local_dir(name: str, job_id: str, root: str = OUT) -> str:
     return os.path.join(root, name, job_id)
 
 
-def sync_outputs(run, job_id: str, dest: str) -> dict:
+def sync_outputs(run, job_id: str, dest: str, *, include_scratch_cache: bool = False) -> dict:
     """One poll: the job's state, then every new or changed output file into `dest`
     (written to a temporary name and renamed, so a partial download never replaces a
     good copy). `run(fn, *args)` calls a worker_side function on the job's VM."""
     os.makedirs(dest, exist_ok=True)
-    st = run(ws.job_state, job_id)
+    if include_scratch_cache:
+        try:
+            st = run(ws.job_state, job_id, True)
+        except TypeError:
+            # Older worker_side.job_state(job_id) already returned all files including scratch caches
+            st = run(ws.job_state, job_id)
+    else:
+        st = run(ws.job_state, job_id)
     ip = os.path.join(dest, ".manifest.json")
     index = json.load(open(ip)) if os.path.exists(ip) else {}
     sp = os.path.join(dest, ".fetched_sha256.json")       # rel -> sha256 of the bytes downloaded (copy provenance)
@@ -169,26 +180,57 @@ def sync_outputs(run, job_id: str, dest: str) -> dict:
     except ValueError:
         fetched_sha = {}
     got = []
-    for rel in files_to_fetch(st["files"], index):
-        size = st["files"][rel][0]
+    dest_real = os.path.realpath(dest)
+    for rel in files_to_fetch(st["files"], index, include_scratch_cache=include_scratch_cache):
+        size, remote_mtime = st["files"][rel][0], st["files"][rel][1]
         target = os.path.join(dest, rel)
-        if not os.path.realpath(target).startswith(os.path.realpath(dest) + os.sep):
+        if not os.path.realpath(target).startswith(dest_real + os.sep):
             continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
         tmp, have = target + ".part", 0
         h = hashlib.sha256()
-        with open(tmp, "wb") as f:
-            while have < size:
-                b = run(ws.job_chunk, job_id, rel, have, min(CHUNK, size - have))
-                if not b:
-                    break
-                f.write(b)
-                h.update(b)
-                have += len(b)
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "wb") as f:
+                while have < size:
+                    b = run(ws.job_chunk, job_id, rel, have, min(CHUNK, size - have))
+                    if not b:
+                        break
+                    f.write(b)
+                    h.update(b)
+                    have += len(b)
+            os.replace(tmp, target)
+            try:
+                os.utime(target, (float(remote_mtime), float(remote_mtime)))
+            except (OSError, TypeError, ValueError):
+                pass
+        except FileNotFoundError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            continue
         index[rel] = st["files"][rel]
         fetched_sha[rel] = h.hexdigest()
         got.append(rel)
+    # Retire stale local uncompressed transcripts (.log / .jsonl) once their .gz replacement is verified locally
+    remote_files = st.get("files") or {}
+    for rel in list(remote_files):
+        if not (rel.endswith(".log.gz") or rel.endswith(".jsonl.gz")):
+            continue
+        raw_rel = rel[:-3]
+        if raw_rel in remote_files:
+            continue
+        gz_local = os.path.join(dest, rel)
+        raw_local = os.path.join(dest, raw_rel)
+        if os.path.isfile(gz_local) and os.path.isfile(raw_local) and not os.path.islink(raw_local):
+            if os.path.realpath(raw_local).startswith(dest_real + os.sep):
+                try:
+                    os.remove(raw_local)
+                    index.pop(raw_rel, None)
+                    fetched_sha.pop(raw_rel, None)
+                except OSError:
+                    pass
     # the digests first, then the markers, then the manifest last: a poll interrupted before the manifest is saved
     # fetches those files again, so no downloaded record is left unmarked (Codex round 4 of #256)
     _write_json(sp, fetched_sha)                          # atomic: an interrupted write keeps the earlier digests
@@ -619,12 +661,23 @@ def cmd_start(a, cluster=None):
     if not token:
         raise SystemExit(f"{a.job_id} is queued or running on {a.name}; pick another id")
     shell = " ".join(cmd) if len(cmd) == 1 else cmd
+    include_cache = bool(getattr(a, "include_scratch_cache", False))
     store = {"prefix": a.store.rstrip("/"), "account": account} if a.store else None
-    fut = c.submit(ws.job_task, a.job_id, code, shell, secrets, a.max_hours, a.setup_sdk, token=token,
-                   cluster_compute=a.cluster_compute, store=store, shutdown_when_stored=a.shutdown_when_stored,
-                   shutdown_grace_s=getattr(a, "shutdown_grace_s", 0),
-                   shutdown_always=getattr(a, "shutdown_always", False), workers=[w], allow_other_workers=False,
-                   pure=False, key=f"job-{a.job_id}-{int(time.time())}")
+    submit_kw = {
+        "token": token,
+        "cluster_compute": a.cluster_compute,
+        "store": store,
+        "shutdown_when_stored": a.shutdown_when_stored,
+        "shutdown_grace_s": getattr(a, "shutdown_grace_s", 0),
+        "shutdown_always": getattr(a, "shutdown_always", False),
+        "workers": [w],
+        "allow_other_workers": False,
+        "pure": False,
+        "key": f"job-{a.job_id}-{int(time.time())}",
+    }
+    if include_cache:
+        submit_kw["include_scratch_cache"] = True
+    fut = c.submit(ws.job_task, a.job_id, code, shell, secrets, a.max_hours, a.setup_sdk, **submit_kw)
     fire_and_forget(fut)
     if cluster is None:                 # interactive start returns at once: hold the client until the job runs
         _await_claim(_runner(c, w), a.job_id)   # (`run` polls the job itself)
@@ -635,8 +688,8 @@ def cmd_start(a, cluster=None):
                "cluster_id": getattr(cluster, "cluster_id", None) if cluster is not None else None,
                "worker": w, "job_id": a.job_id, "cmd": cmd, "submitted": time.strftime("%F %T"),
                "max_hours": a.max_hours, "cluster_compute": a.cluster_compute, "store": store,
-               "shutdown_when_stored": a.shutdown_when_stored, "pipeline": lrec["pipeline"],
-               "commit": lrec["commit"], "launch_id": lrec["launch_id"]},
+               "shutdown_when_stored": a.shutdown_when_stored, "include_scratch_cache": include_cache,
+               "pipeline": lrec["pipeline"], "commit": lrec["commit"], "launch_id": lrec["launch_id"]},
               open(os.path.join(dest, "job.json"), "w"), indent=1)
     tail = (f"; outputs go to {store['prefix']}/ and the cluster stops itself once they are verified there"
             if a.shutdown_when_stored else "")
@@ -669,10 +722,19 @@ def _print(st, dest):
     print("  " + "\n  ".join(st["log_tail"].strip().splitlines()[-5:]), flush=True)
 
 
+def _want_scratch_cache(a, dest: str) -> bool:
+    if getattr(a, "include_scratch_cache", False):
+        return True
+    try:
+        return bool(_job_record(dest).get("include_scratch_cache"))
+    except Exception:
+        return False
+
+
 def cmd_status(a):
     dest = local_dir(a.name, a.job_id, a.out)
     c, w = _client(_job_cluster(dest, a.name), want=_job_worker(dest))
-    st = sync_outputs(_runner(c, w), a.job_id, dest)
+    st = sync_outputs(_runner(c, w), a.job_id, dest, include_scratch_cache=_want_scratch_cache(a, dest))
     _print(st, dest)
     return st
 
@@ -704,7 +766,7 @@ def _poll(a, dest, gone_ok=False, deadline=None, cluster=None, cid=None, meter=N
                             "fetched": [], "log_tail": ""}
                 raise
             gone_polls = 0
-            st = sync_outputs(_runner(c, w), a.job_id, dest)
+            st = sync_outputs(_runner(c, w), a.job_id, dest, include_scratch_cache=_want_scratch_cache(a, dest))
             _print(st, dest)
             cap()
             checked = True
@@ -1027,6 +1089,8 @@ def main(argv=None) -> int:
                        "$COILED_STORAGE_ACCOUNT, then the worker's configured one)")
         p.add_argument("--shutdown-when-stored", action="store_true",
                        help="the job stops its cluster once it is done and every output is verified in storage")
+        p.add_argument("--include-scratch-cache", action="store_true",
+                       help="include ephemeral _cache/*.pkl, __pycache__, *.nbc/*.nbi/*.pyc in poll syncs and --store uploads")
 
     def budget_args(p):
         p.add_argument("--cap-usd", type=float, required=True, help="the cluster's spend cap (USD): crossings are warned about and alerted, never a stop")
@@ -1052,6 +1116,8 @@ def main(argv=None) -> int:
         p = sub.add_parser(nm)
         p.add_argument("name")
         p.add_argument("job_id")
+        p.add_argument("--include-scratch-cache", action="store_true",
+                       help="include ephemeral _cache/*.pkl, __pycache__, *.nbc/*.nbi/*.pyc in poll syncs")
         if nm == "wait":
             p.add_argument("--every", type=float, default=300)
             p.add_argument("--cap-usd", type=float, default=None,

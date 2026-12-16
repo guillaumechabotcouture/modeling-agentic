@@ -89,11 +89,23 @@ def _sha256_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+_FREEZE_IGNORE_DIRS = frozenset({"__pycache__", "_cache", ".numba_cache", ".pytest_cache", ".mypy_cache"})
+_FREEZE_IGNORE_SUFS = (".nbc", ".nbi", ".pyc", ".pyo")
+
+
 def hash_tree_recursive(root: Path, *, ignore_pycache: bool = True, exclude_names: frozenset[str] = frozenset({"holdout_evaluations_log.json"})) -> dict[str, str]:
     """Return sorted relative-path -> SHA-256 map for regular files under `root`."""
     if not root.is_dir() or root.is_symlink():
         return {}
-    return {p.relative_to(root).as_posix(): _sha256_file(p) for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink() and not (ignore_pycache and "__pycache__" in p.parts) and p.name not in exclude_names}
+    out: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink() or p.name in exclude_names:
+            continue
+        rel_parts = p.relative_to(root).parts
+        if ignore_pycache and (any(part in _FREEZE_IGNORE_DIRS for part in rel_parts[:-1]) or p.name.lower().endswith(_FREEZE_IGNORE_SUFS)):
+            continue
+        out[p.relative_to(root).as_posix()] = _sha256_file(p)
+    return out
 
 def _is_calibration_freeze_file(rel: str) -> bool:
     low = rel.replace("\\", "/").strip().lower()

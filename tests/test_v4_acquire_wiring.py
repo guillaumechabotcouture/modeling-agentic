@@ -455,10 +455,25 @@ def test_dmb_vm_entrypoint_skips_cache_env_for_bare_and_installs_pdf_deps(
         captured_bare_env.update(kwargs.get("env") or {})
         return type("_CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
+    class _FakePopen:
+        pid = 42424
+
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            captured_bare_env.update(kwargs.get("env") or {})
+
+        def wait(self, timeout: Any = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
     monkeypatch.setenv("MA_ACQUIRE_CACHE", "readwrite")
     monkeypatch.setenv("MA_ACQUIRE_BLOB_ACCOUNT", "acctdemo123")
     monkeypatch.setenv("MA_ACQUIRE_BLOB_PREFIX", "cache/shared")
-    with mock.patch.object(vm_ep.subprocess, "run", _fake_subproc_run):
+    with (
+        mock.patch.object(vm_ep.subprocess, "run", _fake_subproc_run),
+        mock.patch.object(vm_ep.subprocess, "Popen", _FakePopen),
+    ):
         rc = vm_ep.main([
             "--agent", "bare",
             "--instruction-file", str(instr),

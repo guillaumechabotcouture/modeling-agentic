@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -340,6 +342,7 @@ def build_vm_job_command(
     prepared_intake_rel_dir: str | None = None,
     local_data_rel_dir: str | None = None,
     local_data_exclude_regex: str | None = None,
+    include_scratch_cache: bool = False,
 ) -> list[str]:
     """Construct the exact `cloud/vm_job.py run` invocation for one dedicated Coiled VM study."""
     cmd = [
@@ -376,6 +379,8 @@ def build_vm_job_command(
         cmd.extend(["--store-account", store_account])
     if keep_on_failure:
         cmd.append("--keep-on-failure")
+    if include_scratch_cache:
+        cmd.append("--include-scratch-cache")
     for sname in secret_env_names:
         cmd.extend(["--secret-env", sname])
 
@@ -406,6 +411,8 @@ def build_vm_job_command(
         cmd.append("--canary-check")
     if micro_smoke:
         cmd.append("--micro-smoke")
+    if include_scratch_cache:
+        cmd.append("--include-scratch-cache")
     if agent_mode != "bare":
         eff_cache_mode = str(acquire_cache_mode or "").strip()
         eff_cache_prefix = str(acquire_cache_blob_prefix or "").strip()
@@ -431,12 +438,14 @@ def build_vm_job_command(
 
 
 def _rmtree_safe(path: Path) -> None:
-    if not path.exists():
+    if not path.exists() or path.is_symlink():
         return
     def _on_err(func: Any, p: str, _exc: Any) -> None:
         try:
-            os.chmod(os.path.dirname(p), 0o700)
-            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            if not os.path.islink(os.path.dirname(p)):
+                os.chmod(os.path.dirname(p), 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
             func(p)
         except OSError:
             pass
@@ -553,6 +562,157 @@ def grade_assembled_trial(
     }
     (ver_dir / "reward.json").write_text(json.dumps(reward, indent=2) + "\n", encoding="utf-8")
     return rep
+
+
+def _git_head_sha(repo_tree: Path) -> str | None:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_tree), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        sha = (cp.stdout or "").strip()
+        return sha if (cp.returncode == 0 and len(sha) >= 7) else None
+    except Exception:
+        return None
+
+
+def _git_is_dirty(repo_tree: Path) -> bool | None:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_tree), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return bool((cp.stdout or "").strip()) if cp.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _tree_payload_digest(root: Path) -> str:
+    """Deterministic SHA-256 digest of regular files under `root` for manifest provenance before staged/ pruning."""
+    h = hashlib.sha256()
+    if not root.is_dir() or root.is_symlink():
+        return h.hexdigest()
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        fh = hashlib.sha256()
+        with p.open("rb") as f:
+            while chunk := f.read(1024 * 1024):
+                fh.update(chunk)
+        h.update(f"{rel}:{fh.hexdigest()}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _job_storage_verified(vm_local_dir: Path, rc: int | None) -> bool:
+    """Fail-closed check: True ONLY when rc==0, state.json exists (non-symlink), state=='done', and stored.verified is True."""
+    if rc != 0 or vm_local_dir.is_symlink():
+        return False
+    st_p = vm_local_dir / "state.json"
+    if not st_p.is_file() or st_p.is_symlink():
+        return False
+    try:
+        st = json.loads(st_p.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(st, dict) or st.get("state") != "done":
+        return False
+    stored = st.get("stored")
+    return isinstance(stored, dict) and stored.get("verified") is True
+
+
+def prune_staged_tree(sweep_dir: Path, *, job_ids: list[str] | tuple[str, ...] | None = None) -> dict[str, int]:
+    """Remove ONLY the specified verified `sweep_dir/staged/<job_id>` directories (never wiping sibling/concurrent launches)."""
+    staged_root = sweep_dir / "staged"
+    if not staged_root.is_dir() or staged_root.is_symlink():
+        return {"files_removed": 0, "bytes_freed": 0}
+    targets = (
+        [staged_root / jid for jid in job_ids if jid and "/" not in jid and jid not in (".", "..")]
+        if job_ids is not None
+        else [p for p in sorted(staged_root.iterdir()) if p.is_dir() and not p.is_symlink()]
+    )
+    files_removed = 0
+    bytes_freed = 0
+    for tdir in targets:
+        if not tdir.is_dir() or tdir.is_symlink():
+            continue
+        for p in tdir.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    bytes_freed += p.stat().st_size
+                    files_removed += 1
+                except OSError:
+                    pass
+        _rmtree_safe(tdir)
+    # Remove empty staged/ parent only when no other launches' dirs remain
+    try:
+        if staged_root.is_dir() and not any(staged_root.iterdir()):
+            staged_root.rmdir()
+    except OSError:
+        pass
+    return {"files_removed": files_removed, "bytes_freed": bytes_freed}
+
+
+def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == stop_at or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def deduplicate_sweep_data_collected(jobs_meta: dict[str, Any]) -> dict[str, int]:
+    """Hardlink byte-identical `app/data_collected/` files across DISTINCT completed sibling studies, marking shared inodes read-only."""
+    stats = {"files_hardlinked": 0, "bytes_saved": 0}
+    seen_by_key: dict[tuple[int, int, str], tuple[str, Path]] = {}
+    for jid in sorted(jobs_meta):
+        info = jobs_meta[jid]
+        if info.get("status") != "completed":
+            continue
+        vm_local = Path(info["vm_local_dir"])
+        data_dir = vm_local / "out" / "app" / "data_collected"
+        if not data_dir.is_dir() or _has_symlink_ancestor(data_dir, vm_local):
+            continue
+        for p in sorted(data_dir.rglob("*")):
+            if not p.is_file() or p.is_symlink() or _has_symlink_ancestor(p.parent, data_dir):
+                continue
+            try:
+                st = p.stat()
+                if st.st_size < 4096:
+                    continue
+                h = hashlib.sha256()
+                with p.open("rb") as fh:
+                    while chunk := fh.read(1024 * 1024):
+                        h.update(chunk)
+                mode_perm = stat.S_IMODE(st.st_mode)
+                key = (st.st_dev, mode_perm, h.hexdigest())
+                canon_ent = seen_by_key.get(key)
+                if canon_ent is None:
+                    seen_by_key[key] = (jid, p)
+                    continue
+                canon_jid, canon = canon_ent
+                # Never hardlink two files within the same study
+                if canon_jid == jid or os.path.samefile(canon, p):
+                    continue
+                tmp_lnk = p.parent / f".hl.{secrets.token_hex(6)}.tmp"
+                try:
+                    os.link(canon, tmp_lnk)
+                    # Clear write bits on shared inode so accidental local edits cannot silently mutate sibling studies
+                    os.chmod(canon, mode_perm & ~0o222)
+                    os.replace(tmp_lnk, p)
+                    stats["files_hardlinked"] += 1
+                    if st.st_nlink == 1:
+                        stats["bytes_saved"] += st.st_size
+                except OSError:
+                    try:
+                        tmp_lnk.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except OSError:
+                continue
+    return stats
 
 
 def _manifest_path(out_root: Path, sweep: str) -> Path:
@@ -695,6 +855,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             prepared_intake_src=prep_src,
             local_data_src=local_data_src,
         )
+        payload_sha = _tree_payload_digest(staged / ".dmb_payload")
+        include_cache = bool(getattr(args, "include_scratch_cache", False))
         vm_out_root = sweep_dir / "vm_jobs"
         store_prefix = f"outputs/dmb/{sweep}/{job_id}"
         cmd = build_vm_job_command(
@@ -733,6 +895,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             prepared_intake_rel_dir=".dmb_payload/prepared_intake" if prep_src is not None else None,
             local_data_rel_dir=".dmb_payload/local_data" if local_data_src is not None else None,
             local_data_exclude_regex=getattr(args, "local_data_exclude_regex", None),
+            include_scratch_cache=include_cache,
         )
         log_p = sweep_dir / "logs" / f"{job_id}.log"
         log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -745,6 +908,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "vm_local_dir": str(vm_out_root / cluster_prefix / job_id),
             "store_prefix": store_prefix,
             "log_path": str(log_p),
+            "payload_sha256": payload_sha,
             "prepared_intake_src": str(prep_src) if prep_src is not None else None,
             "local_data_src": str(local_data_src) if local_data_src is not None else None,
             "status": "dry_run" if args.dry_run else "launching",
@@ -758,6 +922,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "agent": agent_mode,
         "created_at": _utc_now(),
         "repo_tree": str(repo_tree),
+        "repo_git_sha": _git_head_sha(repo_tree),
+        "repo_git_dirty": _git_is_dirty(repo_tree),
         "dmb_root": str(dmb_root),
         "vm_spec": {"cpu": args.cpu, "memory": args.memory, "pin_vm_type": args.pin_vm_type},
         "budget_scope": args.budget_scope,
@@ -765,6 +931,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "max_hours": args.max_hours,
         "builder_model": args.builder_model,
         "critic_model": args.critic_model,
+        "include_scratch_cache": bool(getattr(args, "include_scratch_cache", False)),
+        "keep_staged": bool(getattr(args, "keep_staged", False)),
         "jobs": jobs_meta,
     }
     _write_manifest(mpath, manifest)
@@ -796,6 +964,33 @@ def cmd_launch(args: argparse.Namespace) -> int:
             print(f"[COILED-SWEEP] {jid} ({manifest['jobs'][jid]['task_id']}): rc={rc} in {dt}s", flush=True)
             if rc != 0:
                 rc_all = 1
+
+    # Deduplicate identical data_collected/ files across sibling completed studies in the sweep
+    dedup_stats = deduplicate_sweep_data_collected(manifest["jobs"])
+    if dedup_stats["files_hardlinked"]:
+        manifest["data_collected_dedup"] = dedup_stats
+        print(
+            f"[COILED-SWEEP] Deduplicated {dedup_stats['files_hardlinked']} identical data_collected/ file(s) "
+            f"({dedup_stats['bytes_saved'] / 1e6:.1f} MB saved via hardlinks)",
+            flush=True,
+        )
+
+    # Auto-prune ONLY this launch's staged/<job_id> dirs once verified in storage (skip if --keep-staged or dirty tree)
+    verified_jids = [
+        jid for jid, info in manifest["jobs"].items()
+        if _job_storage_verified(Path(info["vm_local_dir"]), info.get("returncode"))
+    ]
+    all_verified = rc_all == 0 and bool(manifest["jobs"]) and len(verified_jids) == len(manifest["jobs"])
+    if all_verified and not getattr(args, "keep_staged", False) and manifest.get("repo_git_dirty") is not True:
+        pruned = prune_staged_tree(sweep_dir, job_ids=verified_jids)
+        manifest["staged_pruned_at"] = _utc_now()
+        manifest["staged_pruned"] = pruned
+        print(
+            f"[COILED-SWEEP] Pruned staged/ for {len(verified_jids)} verified job(s) ({pruned['files_removed']} files, "
+            f"{pruned['bytes_freed'] / 1e6:.1f} MB freed; provenance saved in sweep_manifest.json)",
+            flush=True,
+        )
+    _write_manifest(mpath, manifest)
     return rc_all
 
 
@@ -854,9 +1049,23 @@ def cmd_collect(args: argparse.Namespace) -> int:
         info["trial_dir"] = str(trial_dir)
         print(f"[COLLECT] {jid} -> {trial_dir}")
         if not args.skip_grade:
-            # Grade against the exact staged code snapshot shipped to this job (and ZERO v3 path for bare trials!)
+            # Grade against the exact staged code snapshot if kept, else fall back to recorded repo_tree (verifying git SHA!)
             staged_tree = out_root / sweep / "staged" / jid
-            grade_tree = None if agent_mode == "bare" else (staged_tree if staged_tree.is_dir() else None)
+            fallback_tree = Path(doc["repo_tree"]) if doc.get("repo_tree") else REPO_ROOT
+            if agent_mode == "bare":
+                grade_tree = None
+            elif staged_tree.is_dir():
+                grade_tree = staged_tree
+            else:
+                grade_tree = fallback_tree if fallback_tree.is_dir() else REPO_ROOT
+                want_sha = doc.get("repo_git_sha")
+                cur_sha = _git_head_sha(grade_tree)
+                if want_sha and cur_sha and cur_sha != want_sha:
+                    print(
+                        f"  [WARN] staged/{jid} was pruned and fallback tree {grade_tree} is at {cur_sha[:10]} "
+                        f"!= launch git SHA {str(want_sha)[:10]}; pass --keep-staged if grading dirty/drifted trees",
+                        flush=True,
+                    )
             try:
                 rep = grade_assembled_trial(
                     trial_dir=trial_dir,
@@ -929,6 +1138,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--poll-every", type=int, default=90)
     p_l.add_argument("--store-account", default="modelingagentic")
     p_l.add_argument("--keep-on-failure", action="store_true")
+    p_l.add_argument("--include-scratch-cache", action="store_true", help="Opt-in: keep & sync model/_cache/*.pkl and compiled cache artifacts")
+    p_l.add_argument("--keep-staged", action="store_true", help="Opt-in: retain staged/ directory after a verified sweep finishes")
     p_l.add_argument("--canary-check", action="store_true", help="Run fast ~5m VM infra/auth/prctl canary instead of full study")
     p_l.add_argument("--micro-smoke", action="store_true", help="Run full 5-stage synthetic E2E micro-smoke on Coiled VM")
     p_l.add_argument("--stop-after", choices=("intake", "consortium", "calibration_review"), default=None)
