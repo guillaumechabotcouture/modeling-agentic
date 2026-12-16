@@ -511,6 +511,59 @@ def _extract_likelihood_weights(cal: dict[str, Any], fit_summary: list[dict[str,
     return streams
 
 
+_SAFE_PREHOLDOUT_SPLITS: tuple[str, ...] = tuple(_PREHOLDOUT_SPLITS) + ("pivotal_target", "stage1", "benchmark")
+_SEALED_EXCLUDED_MODEL_SCRIPT_RE = re.compile(
+    r"(?:holdout|held_?out|score_holdout|policy|cea|sensitivity|stage2b|reproduce|unblind)",
+    re.I,
+)
+_HOLDOUT_DATA_FILE_RE = re.compile(
+    r"(?:^|[/_.-])(?:holdout|held_?out|unblind|post_?cutoff|test_split|oos)(?:[/_.-]|$)",
+    re.I,
+)
+
+
+def _binomial_expected_coverage_95(n: int, p: float = 0.95) -> tuple[float | None, float | None]:
+    """Exact 95% expected empirical-coverage interval [q025, q975] for K/n where K ~ Binomial(n, p).
+
+    Pure-stdlib log-recurrence (exact up to n <= 5000, normal approximation beyond) so short streams
+    display wide expected bars instead of misleading model-uncertainty signals.
+    """
+    if n <= 0 or not (0.0 < p < 1.0):
+        return None, None
+    if n > 5000:
+        se = math.sqrt(p * (1.0 - p) / float(n))
+        return round(max(0.0, p - 1.959964 * se), 4), round(min(1.0, p + 1.959964 * se), 4)
+    # Overflow-free log-PMF around mode k0
+    k0 = min(n, max(0, int(round(n * p))))
+    odds = p / (1.0 - p)
+    log_odds = math.log(odds)
+    log_p = [0.0] * (n + 1)
+    for k in range(k0 + 1, n + 1):
+        log_p[k] = log_p[k - 1] + math.log(float(n - k + 1) / float(k)) + log_odds
+    for k in range(k0 - 1, -1, -1):
+        log_p[k] = log_p[k + 1] - math.log(float(n - k) / float(k + 1)) - log_odds
+    m = max(log_p)
+    weights = [math.exp(v - m) for v in log_p]
+    total = sum(weights)
+    if total <= 0.0:
+        return None, None
+    cdf = 0.0
+    lo_k: int | None = None
+    hi_k: int | None = None
+    for k, w in enumerate(weights):
+        cdf += w / total
+        if lo_k is None and cdf >= 0.025:
+            lo_k = k
+        if hi_k is None and cdf >= 0.975:
+            hi_k = k
+            break
+    if lo_k is None:
+        lo_k = 0
+    if hi_k is None:
+        hi_k = n
+    return round(float(lo_k) / float(n), 4), round(float(hi_k) / float(n), 4)
+
+
 def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Load calibration_fit.csv and any sibling calibration_fit_*.csv grouped by (split, base_metric, stratum)."""
     grouped: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
@@ -522,6 +575,8 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
         csv_files.append((main_p, ""))
     for extra in sorted(out_dir.glob("calibration_fit_*.csv")):
         if extra.is_file() and not extra.is_symlink():
+            if not allow_holdout and _HOLDOUT_DATA_FILE_RE.search(extra.name):
+                continue
             tag = extra.stem.removeprefix("calibration_fit_") + "_"
             csv_files.append((extra, tag))
 
@@ -532,7 +587,7 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                     split = str(row.get("split") or "").strip()
                     if not allow_holdout:
                         low_sp = split.lower()
-                        if not split or _is_holdout_fit_split(split) or not any(tok in low_sp for tok in _PREHOLDOUT_SPLITS):
+                        if not split or _is_holdout_fit_split(split) or not any(tok in low_sp for tok in _SAFE_PREHOLDOUT_SPLITS):
                             continue
                     elif not split:
                         split = "unspecified"
@@ -546,6 +601,9 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                     mod = _to_float(row.get("modeled"))
                     lo = _to_float(row.get("ci_low"))
                     hi = _to_float(row.get("ci_high"))
+                    lo50 = _to_float(_first_not_none(row.get("ci50_low"), row.get("pi50_low"), row.get("q25")))
+                    hi50 = _to_float(_first_not_none(row.get("ci50_high"), row.get("pi50_high"), row.get("q75")))
+                    pit_v = _to_float(_first_not_none(row.get("pit"), row.get("pit_value")))
                     if obs is None and mod is None:
                         continue
                     key = (split, base_m, stratum)
@@ -554,6 +612,10 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                         rec["obs"] = obs
                     if mtag == "stacked":
                         rec["stacked"], rec["ci_low"], rec["ci_high"] = mod, lo, hi
+                        if lo50 is not None and hi50 is not None:
+                            rec["ci50_low"], rec["ci50_high"] = min(lo50, hi50), max(lo50, hi50)
+                        if pit_v is not None and 0.0 <= pit_v <= 1.0:
+                            rec["pit"] = round(pit_v, 4)
                     else:
                         rec[mtag] = mod
         except (OSError, csv.Error):
@@ -563,16 +625,62 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
         f = _to_float(p)
         if f is not None:
             return (0, f, p)
-        m = re.match(r"^(\d{4})[-/](\d{1,2})", p)
+        m = re.match(r"^(\d{4})[-/:](\d{1,2})(?:[-/:](\d{1,2}))?", p)
         if m:
             return (0, int(m.group(1)) + (int(m.group(2)) - 1) / 12.0, p)
+        mq = re.match(r"^(\d{4})[-_\s]?[Qq]([1-4])", p)
+        if mq:
+            return (0, int(mq.group(1)) + (int(mq.group(2)) - 1) / 4.0, p)
         return (1, 0.0, p)
+
+    def _role_group(split: str) -> str:
+        sl = split.lower()
+        if "pivotal" in sl:
+            return "pivotal"
+        if _is_holdout_fit_split(split):
+            return "holdout"
+        if sl.startswith("rolling"):
+            return "rolling"
+        if any(tok in sl for tok in ("unit", "cell", "native", "subnat", "monthly", "weekly")):
+            return "likelihood_cell"
+        if sl.startswith("train") or "pre_holdout" in sl:
+            return "aggregate_train"
+        return "other"
 
     series_map: dict[str, Any] = {}
     summary_rows: list[dict[str, Any]] = []
     for (split, metric, stratum), pmap in sorted(grouped.items()):
         pts = sorted(pmap.values(), key=lambda r: _period_sort_key(r["period"]))
         sid = f"{split}|{metric}|{stratum}"
+
+        n_cov_eval = 0
+        n_in_band = 0
+        n_out_of_band = 0
+        has_ci50 = False
+        has_pit = False
+        for r in pts:
+            o = r.get("obs")
+            lo = r.get("ci_low")
+            hi = r.get("ci_high")
+            st = r.get("stacked")
+            if r.get("ci50_low") is not None and r.get("ci50_high") is not None:
+                has_ci50 = True
+            if r.get("pit") is not None:
+                has_pit = True
+            if o is not None and lo is not None and hi is not None:
+                n_cov_eval += 1
+                lo_c, hi_c = (lo, hi) if lo <= hi else (hi, lo)
+                in_b = (lo_c - 1e-9 <= o <= hi_c + 1e-9)
+                r["out_of_band"] = not in_b
+                if in_b:
+                    n_in_band += 1
+                else:
+                    n_out_of_band += 1
+                if st is not None and (hi_c - lo_c) > 1e-12:
+                    sd_est = (hi_c - lo_c) / 3.919928
+                    z_val = (o - st) / sd_est
+                    if math.isfinite(z_val):
+                        r["z_resid"] = round(max(-12.0, min(12.0, z_val)), 3)
 
         def _wape(field: str) -> float | None:
             pairs = [(r["obs"], r.get(field)) for r in pts if r.get("obs") is not None and r.get(field) is not None]
@@ -581,18 +689,34 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
             denom = sum(abs(o) for o, _ in pairs)
             return round(sum(abs(m - o) for o, m in pairs) / denom, 4) if denom > 1e-12 else None
 
-        cov_pairs = [(r["obs"], r.get("ci_low"), r.get("ci_high")) for r in pts if r.get("obs") is not None and r.get("ci_low") is not None and r.get("ci_high") is not None]
-        ci_cov = round(sum(1 for o, lo, hi in cov_pairs if lo <= o <= hi) / len(cov_pairs), 3) if cov_pairs else None
+        ci_cov = round(n_in_band / n_cov_eval, 3) if n_cov_eval else None
+        exp_lo, exp_hi = _binomial_expected_coverage_95(n_cov_eval, 0.95) if n_cov_eval else (None, None)
+        cov_flagged = bool(
+            ci_cov is not None
+            and exp_lo is not None
+            and exp_hi is not None
+            and (ci_cov < exp_lo - 1e-9 or ci_cov > exp_hi + 1e-9)
+        )
         obs_vals = [r["obs"] for r in pts if r.get("obs") is not None]
         st_pairs = [(r["obs"], r.get("stacked")) for r in pts if r.get("obs") is not None and r.get("stacked") is not None]
         bias = round(sum(m - o for o, m in st_pairs) / len(st_pairs), 3) if st_pairs else None
+        rgrp = _role_group(split)
 
-        series_map[sid] = {"id": sid, "split": split, "metric": metric, "stratum": stratum, "n_obs": len(pts), "points": pts}
+        series_map[sid] = {
+            "id": sid, "split": split, "metric": metric, "stratum": stratum,
+            "role_group": rgrp, "n_obs": len(pts), "n_cov_eval": n_cov_eval,
+            "n_out_of_band": n_out_of_band, "has_ci50": has_ci50, "has_pit": has_pit,
+            "points": pts,
+        }
         summary_rows.append({
-            "id": sid, "split": split, "metric": metric, "stratum": stratum, "n_obs": len(pts),
+            "id": sid, "split": split, "metric": metric, "stratum": stratum,
+            "role_group": rgrp, "n_obs": len(pts),
             "obs_mean": round(sum(obs_vals) / len(obs_vals), 2) if obs_vals else None,
             "wape_stacked": _wape("stacked"), "wape_h1": _wape("h1"), "wape_h2": _wape("h2"),
-            "ci_cov": ci_cov, "bias": bias,
+            "ci_cov": ci_cov, "n_cov_eval": n_cov_eval, "n_in_band": n_in_band,
+            "n_out_of_band": n_out_of_band, "exp_cov_low": exp_lo, "exp_cov_high": exp_hi,
+            "cov_flagged": cov_flagged, "has_ci50": has_ci50, "has_pit": has_pit,
+            "bias": bias,
         })
     return series_map, summary_rows
 
@@ -694,12 +818,156 @@ def _safe_http_url(url: Any) -> str:
     return s if (s.startswith("https://") or s.startswith("http://")) else ""
 
 
-def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, Any]:
-    """Extract gathered/extracted file catalog with source links, CSV schemas, claim links, and forensics text."""
+def _normalize_stream_role(raw_role: str) -> str:
+    rl = str(raw_role or "").strip().upper()
+    if not rl:
+        return "UNMAPPED"
+    if "LIKELIHOOD" in rl or "FITTED" in rl:
+        return "LIKELIHOOD"
+    if "FORCING" in rl:
+        return "FORCING"
+    if "ANCHOR" in rl or "STAGE-1" in rl or "STAGE 1" in rl or "PRIOR" in rl:
+        return "STAGE-1 ANCHOR"
+    if "BENCHMARK" in rl or "HELD" in rl:
+        return "BENCHMARK"
+    if "DERIVED" in rl or "CHECK" in rl:
+        return "DERIVED CHECK"
+    if "NOT USED" in rl or "UNUSED" in rl or "DROP" in rl or "STAGE 2B" in rl:
+        return "NOT USED"
+    return rl[:22]
+
+
+def _extract_stream_accounting(cal: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract normalized stream_accounting entries from calibration.json."""
+    raw = cal.get("stream_accounting")
+    entries: list[dict[str, str]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                st = str(item.get("stream") or item.get("file") or item.get("name") or "").strip()
+                if not st:
+                    continue
+                role_raw = str(item.get("role") or item.get("status") or "").strip()
+                entries.append({
+                    "stream": st[:200],
+                    "role_raw": role_raw[:60],
+                    "role": _normalize_stream_role(role_raw),
+                    "treatment": str(item.get("treatment") or item.get("note") or item.get("reason") or "")[:320],
+                })
+    elif isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                role_raw = str(v.get("role") or v.get("status") or "").strip()
+                entries.append({
+                    "stream": str(k)[:200],
+                    "role_raw": role_raw[:60],
+                    "role": _normalize_stream_role(role_raw),
+                    "treatment": str(v.get("treatment") or v.get("note") or "")[:320],
+                })
+            elif isinstance(v, str):
+                entries.append({
+                    "stream": str(k)[:200],
+                    "role_raw": "",
+                    "role": _normalize_stream_role(v),
+                    "treatment": v[:320],
+                })
+    return entries
+
+
+def _match_file_to_accounting(filename: str, accounting: list[dict[str, str]]) -> tuple[str, str]:
+    """Match a manifest filename against calibration.json stream_accounting entries."""
+    fn_l = filename.lower()
+    stem_l = Path(filename).stem.lower()
+    for ent in accounting:
+        st_l = ent["stream"].lower()
+        if fn_l in st_l or (len(stem_l) >= 6 and stem_l in st_l):
+            return ent["role"], ent["treatment"]
+    # Prefix wildcard match (e.g., mmwr_vdpv_*)
+    for ent in accounting:
+        for pat in re.findall(r"([a-z0-9_]+)\*", ent["stream"].lower()):
+            if len(pat) >= 4 and fn_l.startswith(pat):
+                return ent["role"], ent["treatment"]
+    return "UNMAPPED", ""
+
+
+def _build_csv_plot_sample(
+    path: Path,
+    *,
+    allow_holdout: bool,
+    max_rows: int = 100,
+    max_cols: int = 8,
+) -> dict[str, Any] | None:
+    """Build a compact columnar sample of a regular CSV for inline Data View empirical plotting."""
+    try:
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return None
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            rd = csv.reader(fh)
+            hdr = [str(c).strip() for c in next(rd, [])]
+            if not hdr:
+                return None
+            split_idx = next((i for i, h in enumerate(hdr) if h.lower() == "split"), None)
+            all_rows: list[list[str]] = []
+            for idx_r, row in enumerate(rd):
+                if idx_r >= 4000:
+                    break
+                if not allow_holdout and split_idx is not None and split_idx < len(row):
+                    if _is_holdout_fit_split(str(row[split_idx])):
+                        continue
+                all_rows.append(row)
+    except (OSError, csv.Error):
+        return None
+    if not all_rows:
+        return None
+
+    # Thin evenly to at most max_rows
+    n_tot = len(all_rows)
+    if n_tot > max_rows:
+        step = float(n_tot - 1) / float(max_rows - 1)
+        sampled = [all_rows[int(round(i * step))] for i in range(max_rows)]
+    else:
+        sampled = all_rows
+
+    # Classify columns (numeric vs text) and pick up to max_cols informative columns
+    ncols = min(len(hdr), max_cols)
+    cols = hdr[:ncols]
+    num_cols: list[str] = []
+    cat_cols: list[str] = []
+    col_vals: dict[str, list[Any]] = {}
+    for j, cname in enumerate(cols):
+        raw_c = [str(r[j]).strip() if j < len(r) else "" for r in sampled]
+        parsed_nums = [_to_float(v) for v in raw_c]
+        n_nonempty = sum(1 for v in raw_c if v != "")
+        n_num = sum(1 for v in parsed_nums if v is not None)
+        if n_nonempty > 0 and n_num >= max(1, int(0.75 * n_nonempty)):
+            num_cols.append(cname)
+            col_vals[cname] = [round(v, 5) if v is not None else None for v in parsed_nums]
+        else:
+            cat_cols.append(cname)
+            col_vals[cname] = [_mask_secrets(v)[:36] for v in raw_c]
+    if not num_cols:
+        return None
+    return {
+        "n_sampled": len(sampled),
+        "n_total": n_tot,
+        "columns": cols,
+        "numeric_cols": num_cols,
+        "categorical_cols": cat_cols,
+        "values": col_vals,
+    }
+
+
+def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool, cal: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract gathered/extracted file catalog with source links, stream accounting roles, CSV schemas/plots, and forensics."""
     data_dir = app_dir / "data_collected"
     man = _safe_json(data_dir / "manifest.json") if (data_dir.is_dir() and not data_dir.is_symlink()) else {}
     raw_files = [f for f in (man.get("files") or []) if isinstance(f, dict)]
+    accounting = _extract_stream_accounting(cal or {})
+    role_counts: dict[str, int] = defaultdict(int)
     items: list[dict[str, Any]] = []
+    plot_budget_files = 0
+    max_plot_files = 18
+
     for f in raw_files:
         fn = str(f.get("filename") or "").strip()
         if not fn:
@@ -712,23 +980,45 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, 
                 size_kb = round(p.stat().st_size / 1024.0, 1)
             except OSError:
                 p = None
+        model_role, model_treatment = _match_file_to_accounting(fn, accounting)
+        role_counts[model_role] += 1
+
+        # Holdout safety: when sealed, NEVER read arbitrary unblinded CSV rows (e.g., surveillance_subnational.csv);
+        # only explicitly pre-split `*_train.csv` files (non-holdout) get safe previews & inline plots while sealed.
+        is_explicit_train_csv = (
+            ext == "csv"
+            and fn.lower().endswith("_train.csv")
+            and not _HOLDOUT_DATA_FILE_RE.search(fn)
+        )
+        can_preview_csv = (ext == "csv" and p is not None) and (allow_holdout or is_explicit_train_csv)
+
         n_rows: int | None = None
         cols: list[str] = []
         preview_rows: list[list[str]] = []
+        plot_data: dict[str, Any] | None = None
         if ext == "csv" and p is not None:
             try:
                 with p.open(encoding="utf-8", errors="replace") as fh:
                     rd = csv.reader(fh)
                     hdr = next(rd, [])
                     cols = [str(c).strip() for c in hdr[:14]]
+                    split_idx = next((i for i, h in enumerate(cols) if h.lower() == "split"), None)
                     cnt = 0
                     for row in rd:
                         cnt += 1
-                        if allow_holdout and len(preview_rows) < 3:
-                            preview_rows.append([str(c)[:48] for c in row[:10]])
+                        if can_preview_csv and len(preview_rows) < 8:
+                            if not allow_holdout and split_idx is not None and split_idx < len(row):
+                                if _is_holdout_fit_split(str(row[split_idx])):
+                                    continue
+                            preview_rows.append([_mask_secrets(str(c))[:48] for c in row[:10]])
                     n_rows = cnt
             except Exception:
                 pass
+            if can_preview_csv and plot_budget_files < max_plot_files and (n_rows or 0) >= 2:
+                plot_data = _build_csv_plot_sample(p, allow_holdout=allow_holdout)
+                if plot_data is not None:
+                    plot_budget_files += 1
+
         src_url = _safe_http_url(f.get("source_url") or f.get("url"))
         items.append({
             "filename": fn,
@@ -741,6 +1031,9 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, 
             "n_rows": n_rows,
             "cols": cols,
             "preview_rows": preview_rows,
+            "plot_data": plot_data,
+            "model_role": model_role,
+            "model_treatment": model_treatment,
             "from_wayback": bool(f.get("from_wayback")),
             "cache_tier": str(f.get("cache_tier") or ""),
         })
@@ -773,15 +1066,22 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool) -> dict[str, 
         f_p = _confine_regular_file(data_dir, "data_forensics.md")
         if f_p is not None:
             try:
-                forensics_md = f_p.read_text(encoding="utf-8", errors="replace")[:18000]
+                forensics_md = _mask_secrets(f_p.read_text(encoding="utf-8", errors="replace")[:18000])
             except OSError:
                 forensics_md = ""
 
-    return {"files": items, "claim_map": claim_map, "forensics_md": forensics_md, "sealed_redacted": not allow_holdout}
+    return {
+        "files": items,
+        "claim_map": claim_map,
+        "stream_accounting": accounting,
+        "role_summary": dict(role_counts),
+        "forensics_md": forensics_md,
+        "sealed_redacted": not allow_holdout,
+    }
 
 
-def _extract_benchmarks(cal: dict[str, Any]) -> list[dict[str, Any]]:
-    """Parse benchmark_replay across both dict ({H1/h1: [...], H2/h2: [...]}) and top-level list schemas."""
+def _extract_benchmarks(cal: dict[str, Any], *, series_map: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Parse benchmark_replay, Stage-1 micro anchors, and cross-hypothesis pivotal checks."""
     raw_br = cal.get("benchmark_replay")
     h1_list: list[dict[str, Any]] = []
     h2_map: dict[str, dict[str, Any]] = {}
@@ -828,7 +1128,683 @@ def _extract_benchmarks(cal: dict[str, Any]) -> list[dict[str, Any]]:
             "h2_modeled": _to_float(_first_not_none(b2.get("modeled"), b2.get("engine"))),
             "h2_pass": _pass_flag(b2),
         })
+
+    # Also surface Stage-1 micro-calibration anchors when benchmark_replay is empty
+    s1 = cal.get("stage1_micro_calibration")
+    if not out and isinstance(s1, dict):
+        for pname, meta in s1.items():
+            if not isinstance(meta, dict):
+                continue
+            s1_mu = _to_float(_first_not_none(meta.get("stage1_mean"), meta.get("mean")))
+            s1_sd = _to_float(_first_not_none(meta.get("stage1_sd"), meta.get("sd")))
+            arms = meta.get("arms") if isinstance(meta.get("arms"), list) else []
+            if s1_mu is None:
+                continue
+            out.append({
+                "id": f"stage1_{pname}",
+                "label": f"Stage-1 micro anchor: {pname}" + (f" ({len(arms)} trial arms)" if arms else ""),
+                "role": "stage1_anchor",
+                "provenance": ", ".join(str(a)[:48] for a in arms[:2]) or "Stage-1 micro-calibration",
+                "observed": s1_mu,
+                "obs_low": (s1_mu - 1.96 * s1_sd) if s1_sd is not None else None,
+                "obs_high": (s1_mu + 1.96 * s1_sd) if s1_sd is not None else None,
+                "h1_modeled": None,
+                "h1_pass": None,
+                "h2_modeled": None,
+                "h2_pass": None,
+            })
+
+    # Include hypothesis-level pivotal target series from calibration_fit.csv when present
+    if series_map:
+        seen_ids = {b["id"] for b in out}
+        for sid, ser in sorted(series_map.items()):
+            if str(ser.get("split") or "").lower() != "pivotal_target":
+                continue
+            pts = ser.get("points") or []
+            if not pts:
+                continue
+            pt = pts[0]
+            bid = f"pivotal_{ser.get('metric')}_{ser.get('stratum')}"
+            if bid in seen_ids:
+                continue
+            seen_ids.add(bid)
+            out.append({
+                "id": bid,
+                "label": f"{ser.get('metric')} [{ser.get('stratum')}] ({pt.get('period')})",
+                "role": "pivotal_target",
+                "provenance": "Target-geography pivotal check",
+                "observed": pt.get("obs"),
+                "obs_low": None,
+                "obs_high": None,
+                "stacked_modeled": pt.get("stacked"),
+                "h1_modeled": pt.get("h1"),
+                "h1_pass": None,
+                "h2_modeled": pt.get("h2"),
+                "h2_pass": None,
+            })
     return out
+
+
+def _pure_python_collinear_pairs(
+    cols: list[str],
+    values: dict[str, list[float | None]],
+    *,
+    min_abs_r: float = 0.70,
+    max_pairs: int = 12,
+) -> list[dict[str, Any]]:
+    """Pure-stdlib Pearson correlation scan over columnar draw arrays (zero NumPy required)."""
+    d = len(cols)
+    if d < 2:
+        return []
+    pairs: list[dict[str, Any]] = []
+    for i in range(d):
+        xi = values.get(cols[i]) or []
+        for j in range(i + 1, d):
+            xj = values.get(cols[j]) or []
+            n_pair = min(len(xi), len(xj))
+            xs: list[float] = []
+            ys: list[float] = []
+            for k in range(n_pair):
+                a, b = xi[k], xj[k]
+                if a is not None and b is not None and math.isfinite(a) and math.isfinite(b):
+                    xs.append(a)
+                    ys.append(b)
+            n_ok = len(xs)
+            if n_ok < 8:
+                continue
+            mx = sum(xs) / float(n_ok)
+            my = sum(ys) / float(n_ok)
+            sxx = sum((a - mx) * (a - mx) for a in xs)
+            syy = sum((b - my) * (b - my) for b in ys)
+            if sxx <= 1e-18 or syy <= 1e-18:
+                continue
+            r = sum((a - mx) * (b - my) for a, b in zip(xs, ys)) / math.sqrt(sxx * syy)
+            if math.isfinite(r) and abs(r) >= min_abs_r:
+                pairs.append({"p1": cols[i], "p2": cols[j], "r": round(r, 3)})
+    pairs.sort(key=lambda item: -abs(float(item["r"])))
+    return pairs[:max_pairs]
+
+
+def _load_draws_csv_sample(
+    path: Path,
+    *,
+    max_draws: int = 300,
+    max_cols: int = 24,
+) -> dict[str, Any] | None:
+    """Load a compact thinned sample from an output/posterior_draws*.csv file (strictly regular, <=16 MiB)."""
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
+            return None
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            rd = csv.reader(fh)
+            hdr = [str(c).strip() for c in next(rd, [])]
+            if not hdr:
+                return None
+            rows: list[list[str]] = []
+            for idx_r, row in enumerate(rd):
+                if idx_r >= 5000:
+                    break
+                rows.append(row)
+    except (OSError, csv.Error):
+        return None
+    if not rows:
+        return None
+
+    # Detect optional chain/cloud column
+    chain_idx = next((i for i, h in enumerate(hdr) if h.lower() in ("chain", "chain_id", "cloud", "group")), None)
+    skip_cols = {"draw", "draw_id", "sample", "index", "idx", "weight", "log_weight", "logw", "loglik", "log_lik", "lp", "chain", "chain_id", "cloud", "group"}
+    cand_indices = [i for i, h in enumerate(hdr) if h and h.lower() not in skip_cols]
+
+    n_tot = len(rows)
+    if n_tot > max_draws:
+        step = float(n_tot - 1) / float(max_draws - 1)
+        sampled = [rows[int(round(i * step))] for i in range(max_draws)]
+    else:
+        sampled = rows
+
+    keep_cols: list[str] = []
+    values: dict[str, list[float | None]] = {}
+    for j in cand_indices:
+        if len(keep_cols) >= max_cols:
+            break
+        col_name = hdr[j]
+        vals = [_to_float(r[j]) if j < len(r) else None for r in sampled]
+        fin_vals = [v for v in vals if v is not None]
+        if len(fin_vals) < max(2, int(0.5 * len(sampled))):
+            continue
+        keep_cols.append(col_name)
+        values[col_name] = [float(f"{v:.5g}") if v is not None else None for v in vals]
+
+    if not keep_cols:
+        return None
+    out: dict[str, Any] = {
+        "n": len(sampled),
+        "n_total": n_tot,
+        "columns": keep_cols,
+        "values": values,
+        "source_file": path.name,
+    }
+    if chain_idx is not None:
+        ch_vals: list[int] = []
+        ok_ch = True
+        for r in sampled:
+            v = _to_float(r[chain_idx]) if chain_idx < len(r) else None
+            if v is None:
+                ok_ch = False
+                break
+            ch_vals.append(int(round(v)))
+        if ok_ch and len(set(ch_vals)) >= 2:
+            out["chain"] = ch_vals
+    return out
+
+
+def _extract_posterior_diagnostics(
+    app_dir: Path,
+    cal: dict[str, Any],
+    *,
+    allow_holdout: bool,
+) -> dict[str, Any]:
+    """Extract per-parameter posteriors, R-hat/ESS/Tail-ESS/MCSE, chain agreement & thinned draws.
+
+    Priority:
+      1. Phase-2 sidecar `output/posterior_diagnostics.json` (rich Vehtari diagnostics + chains + draws)
+      2. Fallback for ALL existing runs: `calibration.json` (`identifiability`, `hypotheses`, `convergence`,
+         `fitted_parameters`) + `output/posterior_draws_summary.json` + confined non-holdout
+         `output/posterior_draws*.csv` (<=300 rows x <=24 numeric columns).
+    """
+    out_dir = app_dir / "output"
+    hyps: dict[str, dict[str, Any]] = {}
+
+    def _finalize_hyp(
+        label: str,
+        *,
+        source: str,
+        sampler: str,
+        ess: float | None,
+        rhat_max: float | None,
+        pareto_k: float | None,
+        stacking_weight: float | None,
+        params_map: dict[str, dict[str, Any]],
+        chain_agree: list[dict[str, Any]],
+        draws: dict[str, Any] | None,
+        collinear: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        param_list: list[dict[str, Any]] = []
+        n_bad_rhat = n_low_ess = n_low_tess = n_boundary = 0
+        for pname, pm in params_map.items():
+            if not isinstance(pm, dict):
+                continue
+            rhat = _to_float(pm.get("rhat"))
+            ess_p = _to_float(pm.get("ess"))
+            tess_p = _to_float(pm.get("tail_ess"))
+            mcse_p = _to_float(pm.get("mcse"))
+            bm = _to_float(pm.get("boundary_mass"))
+            vc = _to_float(pm.get("variance_contraction"))
+            ci95 = pm.get("post_95ci") if isinstance(pm.get("post_95ci"), (list, tuple)) and len(pm["post_95ci"]) == 2 else None
+            po_q025 = _to_float(_first_not_none(pm.get("post_q025"), ci95[0] if ci95 else None))
+            po_q975 = _to_float(_first_not_none(pm.get("post_q975"), ci95[1] if ci95 else None))
+            po_med = _to_float(_first_not_none(pm.get("post_median"), pm.get("post_mean")))
+            po_mean = _to_float(_first_not_none(pm.get("post_mean"), po_med))
+            po_sd = _to_float(pm.get("post_sd"))
+            pr_mean = _to_float(pm.get("prior_mean"))
+            pr_sd = _to_float(pm.get("prior_sd"))
+            lo = _to_float(pm.get("lo"))
+            hi = _to_float(pm.get("hi"))
+            pr_q025 = _to_float(pm.get("prior_q025"))
+            pr_q975 = _to_float(pm.get("prior_q975"))
+            prior_approx = False
+            if (pr_q025 is None or pr_q975 is None) and pr_mean is not None and pr_sd is not None and pr_sd > 0.0:
+                pr_q025 = pr_mean - 1.96 * pr_sd
+                pr_q975 = pr_mean + 1.96 * pr_sd
+                if lo is not None:
+                    pr_q025 = max(lo, pr_q025)
+                if hi is not None:
+                    pr_q975 = min(hi, pr_q975)
+                prior_approx = True
+
+            if rhat is not None and rhat > 1.05:
+                n_bad_rhat += 1
+            if ess_p is not None and ess_p < 200.0:
+                n_low_ess += 1
+            if tess_p is not None and tess_p < 100.0:
+                n_low_tess += 1
+            if bm is not None and bm >= 0.10:
+                n_boundary += 1
+
+            param_list.append({
+                "name": str(pname),
+                "prior_mean": pr_mean,
+                "prior_sd": pr_sd,
+                "prior_q025": round(pr_q025, 6) if pr_q025 is not None else None,
+                "prior_q975": round(pr_q975, 6) if pr_q975 is not None else None,
+                "prior_approx": prior_approx,
+                "lo": lo,
+                "hi": hi,
+                "post_mean": po_mean,
+                "post_median": po_med,
+                "post_sd": po_sd,
+                "post_q025": po_q025,
+                "post_q25": _to_float(pm.get("post_q25")),
+                "post_q75": _to_float(pm.get("post_q75")),
+                "post_q975": po_q975,
+                "variance_contraction": vc,
+                "boundary_mass": bm,
+                "rhat": rhat,
+                "ess": ess_p,
+                "tail_ess": tess_p,
+                "mcse": mcse_p,
+                "identifiability": str(pm.get("identifiability") or ""),
+                "source": _mask_secrets(str(pm.get("source") or ""))[:140],
+            })
+
+        draws_clean = draws if (isinstance(draws, dict) and (draws.get("n") or 0) > 0 and (draws.get("columns") or [])) else {"n": 0, "columns": [], "values": {}}
+        if collinear is None and draws_clean["n"] >= 8:
+            collinear = _pure_python_collinear_pairs(draws_clean["columns"], draws_clean["values"], min_abs_r=0.70, max_pairs=12)
+        collinear_list = [c for c in (collinear or []) if isinstance(c, dict)]
+        n_flag_ch = sum(1 for c in chain_agree if isinstance(c, dict) and c.get("flagged"))
+
+        return {
+            "label": label,
+            "source": source,
+            "sampler": sampler,
+            "ess": ess,
+            "rhat_max": rhat_max,
+            "pareto_k": pareto_k,
+            "stacking_weight": stacking_weight,
+            "parameters": param_list,
+            "collinear_pairs": collinear_list,
+            "chain_loglik_agreement": chain_agree,
+            "draws": draws_clean,
+            "flags_summary": {
+                "n_params": len(param_list),
+                "n_bad_rhat": n_bad_rhat,
+                "n_low_ess": n_low_ess,
+                "n_low_tail_ess": n_low_tess,
+                "n_boundary": n_boundary,
+                "n_collinear": len(collinear_list),
+                "n_flagged_chains": n_flag_ch,
+            },
+        }
+
+    # 1. Preferred Phase-2 sidecar: output/posterior_diagnostics.json
+    pd_p = _confine_regular_file(out_dir, "posterior_diagnostics.json") if out_dir.is_dir() else None
+    if pd_p is not None:
+        raw_pd = _safe_json(pd_p)
+        raw_hyps = (
+            raw_pd.get("hypotheses")
+            if isinstance(raw_pd.get("hypotheses"), dict)
+            else ({str(raw_pd.get("label") or "H1"): raw_pd} if isinstance(raw_pd.get("parameters"), dict) else {})
+        )
+        ens_w = ((cal.get("ensemble_stacking") or {}).get("weights") or {}) if isinstance(cal.get("ensemble_stacking"), dict) else {}
+        for hkey, hdata in raw_hyps.items():
+            if not isinstance(hdata, dict):
+                continue
+            params_d = hdata.get("parameters") if isinstance(hdata.get("parameters"), dict) else {}
+            if not params_d:
+                continue
+            hyps[str(hkey)] = _finalize_hyp(
+                str(hkey),
+                source="output/posterior_diagnostics.json",
+                sampler=str(hdata.get("sampler") or ""),
+                ess=_to_float(hdata.get("ess")),
+                rhat_max=_to_float(hdata.get("rhat_max")),
+                pareto_k=_to_float(hdata.get("pareto_k")),
+                stacking_weight=_to_float(ens_w.get(hkey)),
+                params_map=params_d,
+                chain_agree=[c for c in (hdata.get("chain_loglik_agreement") or []) if isinstance(c, dict)],
+                draws=hdata.get("draws") if isinstance(hdata.get("draws"), dict) else None,
+                collinear=hdata.get("collinear_pairs") if isinstance(hdata.get("collinear_pairs"), list) else None,
+            )
+
+    # 2. Fallback / supplement from calibration.json + posterior_draws_summary.json + posterior_draws*.csv
+    if not hyps:
+        # Discover non-holdout posterior draw CSVs
+        draw_csvs: dict[str, dict[str, Any]] = {}
+        if out_dir.is_dir() and not out_dir.is_symlink():
+            for fp in sorted(out_dir.glob("posterior_draws*.csv")):
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                nl = fp.name.lower()
+                if "fold" in nl:
+                    continue
+                if not allow_holdout and _HOLDOUT_DATA_FILE_RE.search(fp.name):
+                    continue
+                if len(draw_csvs) >= 4:
+                    break
+                sample = _load_draws_csv_sample(fp)
+                if sample is not None:
+                    stem = fp.stem.removeprefix("posterior_draws").lstrip("_") or "H1"
+                    draw_csvs[stem] = sample
+
+        cal_hyps = cal.get("hypotheses") if isinstance(cal.get("hypotheses"), dict) else {}
+        cal_conv = cal.get("convergence") if isinstance(cal.get("convergence"), dict) else {}
+        cal_ident = cal.get("identifiability") if isinstance(cal.get("identifiability"), dict) else {}
+        cal_fp = cal.get("fitted_parameters") if isinstance(cal.get("fitted_parameters"), dict) else {}
+        ens_w = ((cal.get("ensemble_stacking") or {}).get("weights") or {}) if isinstance(cal.get("ensemble_stacking"), dict) else {}
+        pds_p = _confine_regular_file(out_dir, "posterior_draws_summary.json") if out_dir.is_dir() else None
+        pds = _safe_json(pds_p) if pds_p is not None else {}
+
+        # Collect hypothesis keys cleanly
+        hyp_keys: list[str] = []
+        for src_d in (cal_hyps, cal_fp, {k: v for k, v in pds.items() if isinstance(v, dict) and "names" in v}, draw_csvs):
+            for k in src_d:
+                if str(k) not in hyp_keys:
+                    hyp_keys.append(str(k))
+        if not hyp_keys and isinstance(cal_ident.get("parameters"), dict):
+            hyp_keys.append(str(cal_ident.get("hypothesis") or "H1"))
+
+        ident_primary_h = str(cal_ident.get("hypothesis") or "")
+        ident_by_h = cal_ident.get("by_hypothesis") if isinstance(cal_ident.get("by_hypothesis"), dict) else {}
+
+        def _match_key_ci(d: dict[str, Any], target: str) -> Any:
+            if target in d:
+                return d[target]
+            tl = target.lower()
+            aliases = {tl}
+            if tl == "hyp_1":
+                aliases.add("h1")
+            elif tl == "hyp_2":
+                aliases.add("h2")
+            elif tl == "h1":
+                aliases.add("hyp_1")
+            elif tl == "h2":
+                aliases.add("hyp_2")
+            for k, v in d.items():
+                if str(k).lower() in aliases:
+                    return v
+            return None
+
+        for hk in hyp_keys:
+            h_meta = _match_key_ci(cal_hyps, hk) or {}
+            c_meta = _match_key_ci(cal_conv, hk) or {}
+            fp_meta = _match_key_ci(cal_fp, hk) or {}
+            pds_meta = _match_key_ci(pds, hk) if isinstance(pds, dict) else None
+            draws_d = _match_key_ci(draw_csvs, hk)
+            if draws_d is None and len(draw_csvs) == 1 and len(hyp_keys) == 1:
+                draws_d = next(iter(draw_csvs.values()))
+
+            # Resolve identifiability parameter map for this hypothesis
+            ident_params: dict[str, Any] = {}
+            sub_id = _match_key_ci(ident_by_h, hk)
+            if isinstance(sub_id, dict) and isinstance(sub_id.get("parameters"), dict):
+                ident_params = sub_id["parameters"]
+            elif (not ident_primary_h or ident_primary_h.lower() == hk.lower() or len(hyp_keys) == 1) and isinstance(cal_ident.get("parameters"), dict):
+                ident_params = cal_ident["parameters"]
+
+            rhat_map = (h_meta.get("rhat_by_param") if isinstance(h_meta, dict) and isinstance(h_meta.get("rhat_by_param"), dict) else None) or (
+                c_meta.get("rhat_by_param") if isinstance(c_meta, dict) and isinstance(c_meta.get("rhat_by_param"), dict) else {}
+            )
+            ess_map = (h_meta.get("ess_by_param") if isinstance(h_meta, dict) and isinstance(h_meta.get("ess_by_param"), dict) else None) or (
+                c_meta.get("ess_by_param") if isinstance(c_meta, dict) and isinstance(c_meta.get("ess_by_param"), dict) else {}
+            )
+            tess_map = (h_meta.get("tail_ess_by_param") if isinstance(h_meta, dict) and isinstance(h_meta.get("tail_ess_by_param"), dict) else {})
+            mcse_map = (h_meta.get("mcse_by_param") if isinstance(h_meta, dict) and isinstance(h_meta.get("mcse_by_param"), dict) else {})
+
+            merged_params: dict[str, dict[str, Any]] = {}
+            for pn, pm in ident_params.items():
+                if isinstance(pm, dict):
+                    merged_params[str(pn)] = dict(pm)
+
+            # Supplement from fitted_parameters
+            if isinstance(fp_meta, dict):
+                for pn, pv in fp_meta.items():
+                    ent = merged_params.setdefault(str(pn), {})
+                    if isinstance(pv, dict):
+                        for k_src, k_dst in (("median", "post_median"), ("mean", "post_mean"), ("sd", "post_sd"), ("q025", "post_q025"), ("q975", "post_q975"), ("ci_low", "post_q025"), ("ci_high", "post_q975")):
+                            if ent.get(k_dst) is None and pv.get(k_src) is not None:
+                                ent[k_dst] = pv[k_src]
+                    else:
+                        v = _to_float(pv)
+                        if v is not None and ent.get("post_median") is None:
+                            ent["post_median"] = v
+
+            # Supplement from posterior_draws_summary.json
+            if isinstance(pds_meta, dict):
+                p_meds = pds_meta.get("posterior_median") if isinstance(pds_meta.get("posterior_median"), dict) else {}
+                p_q025 = pds_meta.get("q025") if isinstance(pds_meta.get("q025"), dict) else {}
+                p_q975 = pds_meta.get("q975") if isinstance(pds_meta.get("q975"), dict) else {}
+                for pn in (pds_meta.get("names") or list(p_meds.keys())):
+                    ent = merged_params.setdefault(str(pn), {})
+                    if ent.get("post_median") is None and pn in p_meds:
+                        ent["post_median"] = p_meds[pn]
+                    if ent.get("post_q025") is None and pn in p_q025:
+                        ent["post_q025"] = p_q025[pn]
+                    if ent.get("post_q975") is None and pn in p_q975:
+                        ent["post_q975"] = p_q975[pn]
+
+            # Supplement quantiles directly from posterior_draws*.csv when missing
+            if isinstance(draws_d, dict) and draws_d.get("values"):
+                for pn, arr in draws_d["values"].items():
+                    fin = sorted(v for v in arr if v is not None and math.isfinite(v))
+                    if len(fin) < 4:
+                        continue
+                    ent = merged_params.setdefault(str(pn), {})
+                    n_f = len(fin)
+                    if ent.get("post_median") is None:
+                        ent["post_median"] = fin[n_f // 2]
+                    if ent.get("post_mean") is None:
+                        ent["post_mean"] = round(sum(fin) / float(n_f), 6)
+                    if ent.get("post_q025") is None and not ent.get("post_95ci"):
+                        ent["post_q025"] = fin[max(0, int(0.025 * (n_f - 1)))]
+                        ent["post_q975"] = fin[min(n_f - 1, int(0.975 * (n_f - 1)))]
+                    if ent.get("post_sd") is None:
+                        mu_f = sum(fin) / float(n_f)
+                        ent["post_sd"] = round(math.sqrt(sum((v - mu_f) ** 2 for v in fin) / float(n_f)), 6)
+
+            # Attach per-param diagnostics where recorded
+            for pn, ent in merged_params.items():
+                if ent.get("rhat") is None and pn in rhat_map:
+                    ent["rhat"] = rhat_map[pn]
+                if ent.get("ess") is None and pn in ess_map:
+                    ent["ess"] = ess_map[pn]
+                if ent.get("tail_ess") is None and pn in tess_map:
+                    ent["tail_ess"] = tess_map[pn]
+                if ent.get("mcse") is None and pn in mcse_map:
+                    ent["mcse"] = mcse_map[pn]
+
+            if not merged_params and not draws_d:
+                continue
+
+            src_tags = ["calibration.json"]
+            if draws_d is not None:
+                src_tags.append(str(draws_d.get("source_file") or "posterior_draws.csv"))
+            hyps[hk] = _finalize_hyp(
+                hk,
+                source=" + ".join(src_tags),
+                sampler=str((cal.get("sampler") or {}).get("method") if isinstance(cal.get("sampler"), dict) else (cal.get("sampler") or "")),
+                ess=_to_float(_first_not_none(h_meta.get("ess") if isinstance(h_meta, dict) else None, c_meta.get("ess") if isinstance(c_meta, dict) else None, cal.get("ess") if len(hyp_keys) == 1 else None)),
+                rhat_max=_to_float(_first_not_none(h_meta.get("rhat_max") if isinstance(h_meta, dict) else None, c_meta.get("rhat_max") if isinstance(c_meta, dict) else None, cal.get("rhat_max") if len(hyp_keys) == 1 else None)),
+                pareto_k=_to_float(_first_not_none(h_meta.get("pareto_k") if isinstance(h_meta, dict) else None, cal.get("pareto_k") if len(hyp_keys) == 1 else None)),
+                stacking_weight=_to_float(_first_not_none(h_meta.get("stacking_weight") if isinstance(h_meta, dict) else None, _match_key_ci(ens_w, hk))),
+                params_map=merged_params,
+                chain_agree=[c for c in (h_meta.get("chain_loglik_agreement") or []) if isinstance(h_meta, dict) and isinstance(c, dict)],
+                draws=draws_d,
+            )
+
+    tot_flags = sum(
+        (h["flags_summary"]["n_bad_rhat"] + h["flags_summary"]["n_low_ess"] + h["flags_summary"]["n_low_tail_ess"] + h["flags_summary"]["n_boundary"] + h["flags_summary"]["n_flagged_chains"])
+        for h in hyps.values()
+    )
+    return {
+        "present": bool(hyps),
+        "hypothesis_order": list(hyps.keys()),
+        "hypotheses": hyps,
+        "total_flags": tot_flags,
+    }
+
+
+def _extract_model_sources(app_dir: Path, *, allow_holdout: bool) -> dict[str, Any]:
+    """Read-only, confined, secret-scrubbed model & contract source files for the Model Source tab."""
+    max_files = 14
+    max_bytes = 20 * 1024
+    files_out: list[dict[str, Any]] = []
+    excluded_sealed = 0
+
+    def _add_file(rel: str, kind: str) -> None:
+        if len(files_out) >= max_files:
+            return
+        fp = _confine_regular_file(app_dir, rel)
+        if fp is None:
+            return
+        try:
+            raw_bytes = fp.read_bytes()
+        except OSError:
+            return
+        truncated = len(raw_bytes) > max_bytes
+        text = _mask_secrets(raw_bytes[:max_bytes].decode("utf-8", errors="replace"))
+        files_out.append({
+            "path": rel,
+            "kind": kind,
+            "size_kb": round(len(raw_bytes) / 1024.0, 1),
+            "n_lines": text.count("\n") + (1 if text and not text.endswith("\n") else 0),
+            "truncated": truncated,
+            "content": text,
+        })
+
+    for rel in ("decision_contract.yaml", "intervention_contract.yaml", "output/model_spec.yaml", "model_spec.yaml"):
+        if any(f["path"] == rel for f in files_out):
+            continue
+        _add_file(rel, "yaml")
+
+    model_dir = app_dir / "model"
+    if _is_confined_dir(app_dir, model_dir):
+        for p in sorted(model_dir.rglob("*.py")):
+            if len(files_out) >= max_files:
+                break
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(app_dir).as_posix()
+            if "__pycache__" in rel or "_bak" in rel or not _is_confined_dir(model_dir, p.parent):
+                continue
+            if not allow_holdout and _SEALED_EXCLUDED_MODEL_SCRIPT_RE.search(p.name):
+                excluded_sealed += 1
+                continue
+            _add_file(rel, "py")
+
+    return {
+        "present": bool(files_out),
+        "files": files_out,
+        "excluded_while_sealed": excluded_sealed,
+    }
+
+
+def _extract_policy_quantities(app_dir: Path, *, allow_holdout: bool) -> dict[str, Any]:
+    """Extract unlocked policy answer, scenario comparisons, PSA summary & publication brief.
+
+    Strictly withheld whenever the holdout seal is active (`not allow_holdout`).
+    """
+    if not allow_holdout:
+        return {"present": False, "redacted_while_sealed": True}
+
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return {"present": False, "redacted_while_sealed": False}
+
+    # 1. answer.json
+    answer_summary: dict[str, Any] = {}
+    ans_p = _confine_regular_file(out_dir, "answer.json")
+    if ans_p is not None:
+        ans = _safe_json(ans_p)
+        if ans:
+            scalars: dict[str, Any] = {}
+            for k, v in ans.items():
+                if k in ("recommended_strategy", "recommended_strategy_description", "decision_readiness", "headline_recommendation", "executive_summary", "status", "verdict"):
+                    if isinstance(v, (str, int, float, bool)):
+                        answer_summary[k] = _mask_secrets(str(v))[:400] if isinstance(v, str) else v
+                elif isinstance(v, (int, float, bool)):
+                    scalars[str(k)] = _clean_metric_scalar(v)
+            answer_summary["scalars"] = scalars
+            sw = ans.get("stacking_weights")
+            if isinstance(sw, dict):
+                answer_summary["stacking_weights"] = {str(k): _to_float(v) for k, v in sw.items()}
+            cavs = ans.get("caveats") or ans.get("limitations") or ans.get("key_uncertainties")
+            if isinstance(cavs, list):
+                answer_summary["caveats"] = [_mask_secrets(str(x))[:220] for x in cavs[:8]]
+
+    # 2. scenarios.csv
+    scenarios_block: dict[str, Any] = {"rows": [], "metrics": [], "perspectives": [], "scenarios": []}
+    sc_p = _confine_regular_file(out_dir, "scenarios.csv")
+    if sc_p is not None:
+        try:
+            with sc_p.open(encoding="utf-8", errors="replace") as fh:
+                rd = csv.DictReader(fh)
+                rows_sc: list[dict[str, Any]] = []
+                seen_m: list[str] = []
+                seen_p: list[str] = []
+                seen_s: list[str] = []
+                for idx_r, r in enumerate(rd):
+                    if idx_r >= 400:
+                        break
+                    sc = str(r.get("scenario") or r.get("strategy") or "").strip()
+                    met = str(r.get("metric") or r.get("outcome") or "").strip()
+                    pers = str(r.get("perspective") or "all").strip()
+                    pt = _to_float(_first_not_none(r.get("point"), r.get("value"), r.get("median"), r.get("mean")))
+                    lo = _to_float(_first_not_none(r.get("ci_low"), r.get("q025"), r.get("lower")))
+                    hi = _to_float(_first_not_none(r.get("ci_high"), r.get("q975"), r.get("upper")))
+                    if not sc or not met or pt is None:
+                        continue
+                    if met not in seen_m:
+                        seen_m.append(met)
+                    if pers not in seen_p:
+                        seen_p.append(pers)
+                    if sc not in seen_s:
+                        seen_s.append(sc)
+                    rows_sc.append({
+                        "scenario": sc,
+                        "metric": met,
+                        "perspective": pers,
+                        "point": round(pt, 6),
+                        "ci_low": round(lo, 6) if lo is not None else None,
+                        "ci_high": round(hi, 6) if hi is not None else None,
+                        "horizon": str(r.get("horizon") or "").strip(),
+                        "units": str(r.get("units") or "").strip(),
+                    })
+                scenarios_block = {"rows": rows_sc, "metrics": seen_m, "perspectives": seen_p, "scenarios": seen_s}
+        except (OSError, csv.Error):
+            pass
+
+    # 3. sensitivity.json
+    sens_summary: dict[str, Any] = {}
+    sens_p = _confine_regular_file(out_dir, "sensitivity.json")
+    if sens_p is not None:
+        sens = _safe_json(sens_p)
+        if sens:
+            if isinstance(sens.get("psa_design"), dict):
+                sens_summary["psa_design"] = {
+                    str(k): _clean_metric_scalar(v)
+                    for k, v in list(sens["psa_design"].items())[:12]
+                    if _clean_metric_scalar(v) is not None
+                }
+            for k in ("evpi", "n_psa_draws", "n_draws", "willingness_to_pay", "wtp_threshold", "dominant_strategy", "optimal_strategy"):
+                if k in sens and _clean_metric_scalar(sens[k]) is not None:
+                    sens_summary[k] = _clean_metric_scalar(sens[k])
+            if isinstance(sens.get("strategies"), dict):
+                sens_summary["n_strategies"] = len(sens["strategies"])
+            elif isinstance(sens.get("strategies"), list):
+                sens_summary["n_strategies"] = len(sens["strategies"])
+
+    # 4. publication_brief.md
+    brief_md = ""
+    brief_trunc = False
+    br_p = _confine_regular_file(out_dir, "publication_brief.md")
+    if br_p is not None:
+        try:
+            raw_b = br_p.read_bytes()
+            brief_trunc = len(raw_b) > 24 * 1024
+            brief_md = _mask_secrets(raw_b[: 24 * 1024].decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    present = bool(answer_summary or scenarios_block["rows"] or sens_summary or brief_md)
+    return {
+        "present": present,
+        "redacted_while_sealed": False,
+        "answer": answer_summary,
+        "scenarios": scenarios_block,
+        "sensitivity": sens_summary,
+        "brief_md": brief_md,
+        "brief_truncated": brief_trunc,
+    }
 
 
 def _build_generic_data_audit(app_dir: Path, cal: dict[str, Any], fit_summary: list[dict[str, Any]], benchmarks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
@@ -1699,9 +2675,12 @@ def extract_workspace_payload(
     series_map, fit_summary = _load_fit_series(app_dir, allow_holdout=allow_holdout)
     models = _extract_models_evolution(safe_log_dir, cal, fit_summary)
     lik_weights = _extract_likelihood_weights(cal, fit_summary)
-    benchmarks = _extract_benchmarks(cal)
+    benchmarks = _extract_benchmarks(cal, series_map=series_map)
     data_audit, n_manifest = _build_generic_data_audit(app_dir, cal, fit_summary, benchmarks)
-    data_inventory = _extract_data_inventory(app_dir, allow_holdout=allow_holdout)
+    data_inventory = _extract_data_inventory(app_dir, allow_holdout=allow_holdout, cal=cal)
+    posterior_diag = _extract_posterior_diagnostics(app_dir, cal, allow_holdout=allow_holdout)
+    model_sources = _extract_model_sources(app_dir, allow_holdout=allow_holdout)
+    policy_quantities = _extract_policy_quantities(app_dir, allow_holdout=allow_holdout)
     debug_info = _extract_live_debug(app_dir, safe_log_dir, allow_holdout=allow_holdout)
 
     # Post-fitting Cross-Stream Tension Ranking (provenance reported only when explicitly tagged)
@@ -1806,6 +2785,9 @@ def extract_workspace_payload(
         "manifest_file_count": n_manifest,
         "fit_summary": fit_summary,
         "fit_series": series_map,
+        "posterior": posterior_diag,
+        "model_sources": model_sources,
+        "policy": policy_quantities,
         "debug": debug_info,
     }
 
@@ -1897,15 +2879,36 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .fail-list li { margin-bottom:4px; }
   .warn-list { margin:8px 0 0; padding-left:18px; font-size:12px; color:#92400e; }
   .warn-list li { margin-bottom:4px; }
+  .subtabs { display:flex; gap:7px; flex-wrap:wrap; margin-bottom:16px; border-bottom:2px solid var(--border); padding-bottom:8px; }
+  .mode-pills { display:inline-flex; gap:4px; background:#e2e8f0; padding:3px; border-radius:7px; }
+  .mode-pill { border:none; background:transparent; color:#334155; padding:4px 10px; border-radius:5px; font-size:12px; font-weight:600; cursor:pointer; }
+  .mode-pill.active { background:#fff; color:#0f172a; box-shadow:0 1px 2px rgba(15,23,42,0.12); }
+  .dl-btn { background:#fff; color:#334155; border:1px solid #cbd5e1; border-radius:6px; padding:4px 9px; font-size:11.5px; font-weight:600; cursor:pointer; }
+  .dl-btn:hover { border-color:var(--accent); color:var(--accent); }
+  .diag-bad { color:#b91c1c; font-weight:700; }
+  .diag-warn { color:#b45309; font-weight:700; }
+  .diag-muted { color:#64748b; }
+  .warn-banner { background:#fef3c7; border:1px solid #f59e0b; color:#92400e; padding:10px 14px; border-radius:8px; font-size:12.5px; margin-bottom:14px; }
+  .code-shell { background:#0f172a; color:#e2e8f0; border-radius:8px; overflow:auto; max-height:620px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; line-height:1.48; }
+  .code-tbl { width:100%; border-collapse:collapse; font-family:inherit; font-size:inherit; }
+  .code-tbl td { border:none; padding:1px 10px; vertical-align:top; white-space:pre; }
+  .code-ln { width:48px; text-align:right; color:#64748b; user-select:none; border-right:1px solid rgba(148,163,184,0.2) !important; }
+  .file-pills { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px; }
+  .file-pill { background:#f8fafc; border:1px solid var(--border); color:#334155; padding:5px 10px; border-radius:7px; font-size:12px; font-weight:600; cursor:pointer; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .file-pill.active { background:#0f172a; color:#fff; border-color:#0f172a; }
+  .param-chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 10px; }
+  .param-chip { display:inline-flex; align-items:center; gap:5px; background:#f8fafc; border:1px solid var(--border); padding:4px 8px; border-radius:6px; font-size:11.5px; cursor:pointer; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .param-chip.checked { background:#eff6ff; border-color:#2563eb; color:#1e40af; font-weight:600; }
+  .role-bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>Calibration, Model Evolution &amp; Weighting Dashboard</h1>
+    <h1>Calibration, Model Evolution &amp; Diagnostics Microscope</h1>
     <div class="sub" id="header-sub">Loading...</div>
   </div>
-  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
     <div class="live-bar" id="live-bar">
       <span class="live-dot" id="live-dot"></span>
       <b id="live-label">LIVE</b>
@@ -1919,6 +2922,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       </select>
       <span id="live-updated" style="color:#cbd5e1;font-size:11.5px"></span>
     </div>
+    <button class="live-btn" id="copy-link-btn" title="Copy deep link to current run &amp; tab">Copy Link</button>
     <div class="run-tabs" id="run-tabs"></div>
   </div>
 </header>
@@ -1936,16 +2940,86 @@ let liveAbort = null;
 let liveLastErr = "";
 let liveLastOkAt = "";
 const COLORS = ["#2563eb","#0d9488","#ea580c","#7c3aed","#d97706","#db2777","#0891b2","#4f46e5"];
+const VALID_SUBVIEWS = ["calib","posterior","data","model","policy","debug"];
 const tip = document.getElementById("tooltip");
 let currentTab = DATA.runs.length ? DATA.runs[0].job_id : "";
 let currentSubView = "calib";
+let deepLinkNotice = "";
 const dvUiByRun = {};
 const fitUiByRun = {};
+const postUiByRun = {};
+const modelUiByRun = {};
+const policyUiByRun = {};
 const openDetailsState = {};
-function fmt(v,d=3){ return (v===null||v===undefined||Number.isNaN(v))?"—":Number(v).toFixed(d); }
-function fmtPct(v){ return (v===null||v===undefined||Number.isNaN(v))?"—":(Number(v)*100).toFixed(1)+"%"; }
+function fmt(v,d=3){ return (v===null||v===undefined||Number.isNaN(Number(v)))?"—":Number(v).toFixed(d); }
+function fmtSig(v){ if(v===null||v===undefined||!Number.isFinite(Number(v))) return "—"; const x=Number(v); const ax=Math.abs(x); if(ax===0) return "0"; if(ax>=1000||ax<0.001) return x.toExponential(2); if(ax>=100) return x.toFixed(1); if(ax>=10) return x.toFixed(2); return x.toFixed(3); }
+function fmtPct(v){ return (v===null||v===undefined||Number.isNaN(Number(v)))?"—":(Number(v)*100).toFixed(1)+"%"; }
 function fmtAge(sec){ if(sec===null||sec===undefined||Number.isNaN(sec)) return "—"; const s=Math.max(0,Math.round(Number(sec))); if(s<60) return s+"s"; const m=Math.floor(s/60), r=s%60; if(m<60) return m+"m "+r+"s"; const h=Math.floor(m/60); return h+"h "+(m%60)+"m"; }
 function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
+function downloadSvgFrom(containerId, filename){
+  const host = document.getElementById(containerId);
+  const svg = host ? host.querySelector("svg") : null;
+  if (!svg) return;
+  const clone = svg.cloneNode(true);
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  const blob = new Blob([new XMLSerializer().serializeToString(clone)], {type:"image/svg+xml;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename || "chart.svg";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function resolveInitialDeepLink(){
+  try {
+    const sp = new URLSearchParams(window.location.search || "");
+    const t = (sp.get("tab") || "").trim().toLowerCase();
+    if (VALID_SUBVIEWS.includes(t)) currentSubView = t;
+    const rq = (sp.get("run") || "").trim();
+    if (!rq || !DATA.runs.length) return;
+    if (rq === "compare" && DATA.runs.length > 1) { currentTab = "compare"; return; }
+    const exact = DATA.runs.filter(r => r.job_id === rq || r.title === rq);
+    if (exact.length === 1) { currentTab = exact[0].job_id; return; }
+    const low = rq.toLowerCase();
+    const sub = DATA.runs.filter(r => (r.job_id || "").toLowerCase().includes(low) || (r.title || "").toLowerCase().includes(low));
+    if (sub.length === 1) { currentTab = sub[0].job_id; return; }
+    if (sub.length > 1) {
+      deepLinkNotice = `Deep link ?run=${rq} is ambiguous (${sub.length} runs matched: ${sub.slice(0,4).map(r=>r.job_id).join(", ")}). Showing default run — pass a unique run ID.`;
+    } else {
+      deepLinkNotice = `Deep link ?run=${rq} matched 0 runs in this scope. Showing default run.`;
+    }
+  } catch(_e) {}
+}
+function syncUrlState(){
+  try {
+    if (!window.history || !window.history.replaceState) return;
+    if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+    const u = new URL(window.location.href);
+    if (currentTab) u.searchParams.set("run", currentTab);
+    if (currentSubView && currentTab !== "compare") u.searchParams.set("tab", currentSubView);
+    else u.searchParams.delete("tab");
+    window.history.replaceState(null, "", u.toString());
+  } catch(_e) {}
+}
+function bindCopyLink(){
+  const btn = document.getElementById("copy-link-btn");
+  if (!btn) return;
+  btn.onclick = () => {
+    syncUrlState();
+    let targetUrl = window.location.href;
+    try {
+      const u = new URL(window.location.href);
+      if (currentTab) u.searchParams.set("run", currentTab);
+      if (currentSubView && currentTab !== "compare") u.searchParams.set("tab", currentSubView);
+      targetUrl = u.toString();
+    } catch(_e) {}
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(targetUrl).then(() => {
+        const old = btn.textContent; btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = old; }, 1400);
+      }).catch(() => {});
+    }
+  };
+}
 let _TIPS = [];
 function addTip(lines){ _TIPS.push(lines); return _TIPS.length - 1; }
 function showTip(e, idx){
@@ -1987,8 +3061,8 @@ document.addEventListener("mouseleave", hideTip);
 function renderTabs(){
   document.getElementById("header-sub").textContent=`Scope: ${DATA.sweep_name} · Generated: ${DATA.generated_at}`;
   const box=document.getElementById("run-tabs"); box.innerHTML="";
-  DATA.runs.forEach(r=>{ const b=document.createElement("button"); b.className="run-tab"+(currentTab===r.job_id?" active":""); b.textContent=r.title; b.onclick=()=>{currentTab=r.job_id;render();}; box.appendChild(b); });
-  if(DATA.runs.length>1){ const b=document.createElement("button"); b.className="run-tab"+(currentTab==="compare"?" active":""); b.textContent="Side-by-Side Comparison"; b.onclick=()=>{currentTab="compare";render();}; box.appendChild(b); }
+  DATA.runs.forEach(r=>{ const b=document.createElement("button"); b.className="run-tab"+(currentTab===r.job_id?" active":""); b.textContent=r.title; b.onclick=()=>{currentTab=r.job_id;deepLinkNotice="";syncUrlState();render();}; box.appendChild(b); });
+  if(DATA.runs.length>1){ const b=document.createElement("button"); b.className="run-tab"+(currentTab==="compare"?" active":""); b.textContent="Side-by-Side Comparison"; b.onclick=()=>{currentTab="compare";deepLinkNotice="";syncUrlState();render();}; box.appendChild(b); }
 }
 
 function makeLineChartSVG(seriesList, opts){
@@ -2047,39 +3121,293 @@ function makeMiniChartSVG(series){
   svg+=`<text x="${pad.l-4}" y="${pad.t+9}" text-anchor="end" font-size="9" fill="#64748b">${ymax>=100?Math.round(ymax):ymax.toFixed(ymax<2?2:0)}</text><text x="${pad.l-4}" y="${pad.t+ih}" text-anchor="end" font-size="9" fill="#64748b">0</text>`;
   svg+=`<text x="${pad.l}" y="${H-4}" font-size="8.5" fill="#64748b">${esc(pts[0].period)}</text><text x="${W-pad.r}" y="${H-4}" text-anchor="end" font-size="8.5" fill="#64748b">${esc(pts[pts.length-1].period)}</text>`;
   const ci=pts.map((p,i)=>({i,lo:p.ci_low,hi:p.ci_high})).filter(r=>r.lo!=null&&r.hi!=null);
-  if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.18)"/>`; }
+  if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.16)"/>`; }
+  const ci50=pts.map((p,i)=>({i,lo:p.ci50_low,hi:p.ci50_high})).filter(r=>r.lo!=null&&r.hi!=null);
+  if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.28)"/>`; }
   const st=pts.map((p,i)=>({i,v:p.stacked})).filter(r=>r.v!=null);
   if(st.length>=2) svg+=`<path d="${st.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="#2563eb" stroke-width="1.8"/>`;
-  const ob=pts.map((p,i)=>({i,v:p.obs})).filter(r=>r.v!=null);
-  if(ob.length>=2) svg+=`<path d="${ob.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="#0f172a" stroke-width="1.2"/>`;
-  ob.forEach(r=>{ svg+=`<circle cx="${sx(r.i).toFixed(1)}" cy="${sy(r.v).toFixed(1)}" r="${ob.length>35?1.5:2.3}" fill="#0f172a"/>`; });
+  const ob=pts.map((p,i)=>({i,v:p.obs,oob:!!p.out_of_band})).filter(r=>r.v!=null);
+  if(ob.length>=2) svg+=`<path d="${ob.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="#0f172a" stroke-width="1.15" stroke-opacity="0.75"/>`;
+  ob.forEach(r=>{ svg+=`<circle cx="${sx(r.i).toFixed(1)}" cy="${sy(r.v).toFixed(1)}" r="${r.oob?(ob.length>35?2.2:3.1):(ob.length>35?1.5:2.3)}" fill="${r.oob?'#dc2626':'#0f172a'}" ${r.oob?'stroke="#fff" stroke-width="0.7"':''}/>`; });
   return svg+`</svg>`;
 }
 
 function makeFitExplorerSVG(series, opts){
   const pts=series?.points||[]; if(!pts.length) return `<div style="padding:24px;color:#64748b">Select a stream to plot.</div>`;
-  const W=940,H=300,pad={l:58,r:22,t:18,b:44},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b, ty=v=>opts.sqrtY?Math.sqrt(Math.max(0,v)):v, ys=[];
-  pts.forEach(p=>{ if(opts.showObs&&p.obs!=null)ys.push(ty(p.obs)); if(opts.showStacked){if(p.stacked!=null)ys.push(ty(p.stacked));if(p.ci_low!=null)ys.push(ty(p.ci_low));if(p.ci_high!=null)ys.push(ty(p.ci_high));} if(opts.showH1&&p.h1!=null)ys.push(ty(p.h1)); if(opts.showH2&&p.h2!=null)ys.push(ty(p.h2)); });
-  if(!ys.length) return `<div style="padding:24px;color:#64748b">No finite points.</div>`;
-  const ymax=Math.max(...ys)*1.08||1, sx=i=>pad.l+(pts.length===1?iw/2:(i/(pts.length-1))*iw), sy=v=>pad.t+ih-(ty(v)/ymax)*ih;
+  const W=940,H=310,pad={l:62,r:22,t:18,b:44},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
+  const rawVals=[];
+  pts.forEach(p=>{
+    if(opts.showObs&&p.obs!=null) rawVals.push(p.obs);
+    if(opts.showStacked){
+      if(p.stacked!=null) rawVals.push(p.stacked);
+      if(p.ci_low!=null) rawVals.push(p.ci_low);
+      if(p.ci_high!=null) rawVals.push(p.ci_high);
+    }
+    if(opts.showH1&&p.h1!=null) rawVals.push(p.h1);
+    if(opts.showH2&&p.h2!=null) rawVals.push(p.h2);
+  });
+  if(!rawVals.length) return `<div style="padding:24px;color:#64748b">No finite points.</div>`;
+  let ymin, ymax, sy, tickVal;
+  if(opts.logY){
+    const pos = rawVals.filter(v => v > 0);
+    const minPos = pos.length ? Math.min(...pos) : 1e-3;
+    const maxPos = pos.length ? Math.max(...pos) : 1;
+    const floorV = Math.max(1e-6, minPos * 0.5);
+    ymin = Math.log10(floorV);
+    ymax = Math.log10(Math.max(maxPos * 1.25, floorV * 10));
+    sy = v => pad.t + ih - ((Math.log10(Math.max(v, floorV)) - ymin) / Math.max(ymax - ymin, 1e-9)) * ih;
+    tickVal = f => Math.pow(10, ymin + f * (ymax - ymin));
+  } else if(opts.sqrtY){
+    const ty = v => Math.sqrt(Math.max(0, v));
+    ymax = Math.max(...rawVals.map(ty)) * 1.08 || 1;
+    ymin = 0;
+    sy = v => pad.t + ih - (ty(v) / ymax) * ih;
+    tickVal = f => Math.pow(f * ymax, 2);
+  } else {
+    const loVal = Math.min(...rawVals, 0), hiVal = Math.max(...rawVals);
+    const sp = (hiVal - loVal) || 1;
+    ymin = loVal < 0 ? loVal - 0.08 * sp : 0;
+    ymax = hiVal + 0.08 * sp;
+    sy = v => pad.t + ih - ((v - ymin) / Math.max(ymax - ymin, 1e-9)) * ih;
+    tickVal = f => ymin + f * (ymax - ymin);
+  }
+  const sx=i=>pad.l+(pts.length===1?iw/2:(i/(pts.length-1))*iw);
   let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:${H}px;display:block">`;
-  for(let i=0;i<=4;i++){ const v=(i/4)*ymax, rv=opts.sqrtY?v*v:v, yy=pad.t+ih-(i/4)*ih; svg+=`<line x1="${pad.l}" y1="${yy}" x2="${W-pad.r}" y2="${yy}" stroke="#e2e8f0"/><text x="${pad.l-7}" y="${yy+4}" text-anchor="end" font-size="10.5" fill="#64748b">${rv>=100?Math.round(rv):rv.toFixed(rv<1?2:1)}</text>`; }
+  for(let i=0;i<=4;i++){ const f=i/4, rv=tickVal(f), yy=pad.t+ih-f*ih; svg+=`<line x1="${pad.l}" y1="${yy}" x2="${W-pad.r}" y2="${yy}" stroke="#e2e8f0"/><text x="${pad.l-7}" y="${yy+4}" text-anchor="end" font-size="10.5" fill="#64748b">${fmtSig(rv)}</text>`; }
   const step=Math.max(1,Math.ceil(pts.length/10));
   pts.forEach((p,i)=>{ if(i%step===0||i===pts.length-1) svg+=`<text x="${sx(i).toFixed(1)}" y="${H-14}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(p.period)}</text>`; });
-  if(opts.showStacked){ const ci=pts.map((p,i)=>({i,lo:p.ci_low,hi:p.ci_high})).filter(r=>r.lo!=null&&r.hi!=null); if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.16)"/>`; } }
+  if(opts.showStacked){
+    const ci=pts.map((p,i)=>({i,lo:p.ci_low,hi:p.ci_high})).filter(r=>r.lo!=null&&r.hi!=null);
+    if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.14)"/>`; }
+    else if(ci.length===1){ const r=ci[0]; svg+=`<line x1="${sx(r.i).toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${sx(r.i).toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="5" stroke-opacity="0.35"/>`; }
+    const ci50=pts.map((p,i)=>({i,lo:p.ci50_low,hi:p.ci50_high})).filter(r=>r.lo!=null&&r.hi!=null);
+    if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.28)"/>`; }
+  }
   const addL=(k,c,dash,w)=>{ const v=pts.map((p,i)=>({i,val:p[k]})).filter(r=>r.val!=null); if(v.length>=2) svg+=`<path d="${v.map((r,j)=>`${j===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.val).toFixed(1)}`).join(" ")}" fill="none" stroke="${c}" stroke-width="${w}" ${dash?`stroke-dasharray="${dash}"`:""}/>`; };
-  if(opts.showH1) addL("h1","#0d9488","5,3",1.9); if(opts.showH2) addL("h2","#ea580c","3,3",1.9); if(opts.showStacked) addL("stacked","#2563eb","",2.4); if(opts.showObs) addL("obs","#0f172a","",1.5);
+  if(opts.showH1) addL("h1","#0d9488","5,3",1.9); if(opts.showH2) addL("h2","#ea580c","3,3",1.9); if(opts.showStacked) addL("stacked","#2563eb","",2.4); if(opts.showObs) addL("obs","#0f172a","",1.4);
   pts.forEach((p,i)=>{
+    const oob = !!p.out_of_band;
     const lines=[{text:`Period ${p.period}`,bold:true}];
-    if(p.obs!=null) lines.push({label:"Observed: ",text:fmt(p.obs,2),bold:true});
-    if(p.stacked!=null) lines.push({label:"Stacked: ",color:"#93c5fd",bold:true,text:fmt(p.stacked,2)+(p.ci_low!=null&&p.ci_high!=null?` [${fmt(p.ci_low,1)}, ${fmt(p.ci_high,1)}]`:``)});
-    if(p.h1!=null) lines.push({label:"H1: ",color:"#5eead4",text:fmt(p.h1,2)});
-    if(p.h2!=null) lines.push({label:"H2: ",color:"#fdba74",text:fmt(p.h2,2)});
+    if(p.obs!=null) lines.push({label:"Observed: ",color:oob?"#fca5a5":"",text:fmtSig(p.obs)+(oob?" (OUTSIDE 95% CI)":""),bold:true});
+    if(p.stacked!=null) lines.push({label:"Stacked: ",color:"#93c5fd",bold:true,text:fmtSig(p.stacked)+(p.ci_low!=null&&p.ci_high!=null?` [${fmtSig(p.ci_low)}, ${fmtSig(p.ci_high)}]`:``)});
+    if(p.ci50_low!=null&&p.ci50_high!=null) lines.push({label:"50% CI: ",color:"#bfdbfe",text:`[${fmtSig(p.ci50_low)}, ${fmtSig(p.ci50_high)}]`});
+    if(p.h1!=null) lines.push({label:"H1: ",color:"#5eead4",text:fmtSig(p.h1)});
+    if(p.h2!=null) lines.push({label:"H2: ",color:"#fdba74",text:fmtSig(p.h2)});
+    if(p.z_resid!=null) lines.push({label:"Std residual Z: ",text:fmt(p.z_resid,2)});
+    if(p.pit!=null) lines.push({label:"PIT: ",text:fmt(p.pit,3)});
     const tid=addTip(lines);
-    const yv=(opts.showObs&&p.obs!=null)?p.obs:p.stacked;
-    if(yv!=null) svg+=`<circle cx="${sx(i).toFixed(1)}" cy="${sy(yv).toFixed(1)}" r="${pts.length>40?2.8:4.2}" fill="${opts.showObs&&p.obs!=null?'#0f172a':'#2563eb'}" stroke="#fff" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    if(opts.showObs&&p.obs!=null){
+      svg+=`<circle cx="${sx(i).toFixed(1)}" cy="${sy(p.obs).toFixed(1)}" r="${oob?(pts.length>40?3.6:5.2):(pts.length>40?2.8:4.1)}" fill="${oob?'#dc2626':'#0f172a'}" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    } else if(p.stacked!=null){
+      svg+=`<circle cx="${sx(i).toFixed(1)}" cy="${sy(p.stacked).toFixed(1)}" r="${pts.length>40?2.8:4.1}" fill="#2563eb" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    }
   });
   return svg+`</svg>`;
+}
+
+function makePredVsObsSVG(series, opts){
+  const pts=(series?.points||[]).filter(p=>p.obs!=null&&p.stacked!=null);
+  if(!pts.length) return `<div style="padding:24px;color:#64748b">No paired observed/modeled points in this stream.</div>`;
+  const W=680,H=340,pad={l:64,r:28,t:20,b:46},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
+  const allV=[];
+  pts.forEach(p=>{ allV.push(p.obs,p.stacked); if(p.ci_low!=null) allV.push(p.ci_low); if(p.ci_high!=null) allV.push(p.ci_high); });
+  let mapV, ticks, vmin, vmax;
+  if(opts.logY){
+    const pos=allV.filter(v=>v>0);
+    const lo=Math.max(1e-6,(pos.length?Math.min(...pos):1e-3)*0.6);
+    const hi=Math.max((pos.length?Math.max(...pos):1)*1.3,lo*10);
+    vmin=Math.log10(lo); vmax=Math.log10(hi);
+    mapV=v=>(Math.log10(Math.max(v,lo))-vmin)/Math.max(vmax-vmin,1e-9);
+    ticks=[0,0.25,0.5,0.75,1].map(f=>({f,val:Math.pow(10,vmin+f*(vmax-vmin))}));
+  } else {
+    const lo0=Math.min(...allV,0), hi0=Math.max(...allV);
+    const sp=(hi0-lo0)||1;
+    vmin=lo0<0?lo0-0.06*sp:0; vmax=hi0+0.08*sp;
+    mapV=v=>(v-vmin)/Math.max(vmax-vmin,1e-9);
+    ticks=[0,0.25,0.5,0.75,1].map(f=>({f,val:vmin+f*(vmax-vmin)}));
+  }
+  const sx=v=>pad.l+mapV(v)*iw, sy=v=>pad.t+ih-mapV(v)*ih;
+  let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:720px;max-height:${H}px;display:block">`;
+  ticks.forEach(t=>{
+    const xx=pad.l+t.f*iw, yy=pad.t+ih-t.f*ih;
+    svg+=`<line x1="${pad.l}" y1="${yy}" x2="${W-pad.r}" y2="${yy}" stroke="#e2e8f0"/>`;
+    svg+=`<line x1="${xx}" y1="${pad.t}" x2="${xx}" y2="${pad.t+ih}" stroke="#f1f5f9"/>`;
+    svg+=`<text x="${pad.l-7}" y="${yy+4}" text-anchor="end" font-size="10" fill="#64748b">${fmtSig(t.val)}</text>`;
+    svg+=`<text x="${xx}" y="${pad.t+ih+15}" text-anchor="middle" font-size="10" fill="#64748b">${fmtSig(t.val)}</text>`;
+  });
+  svg+=`<line x1="${pad.l}" y1="${pad.t+ih}" x2="${W-pad.r}" y2="${pad.t}" stroke="#94a3b8" stroke-dasharray="5,4" stroke-width="1.4"/>`;
+  svg+=`<text x="${pad.l+iw/2}" y="${H-6}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Observed${opts.logY?' (log10)':''}</text>`;
+  svg+=`<text x="16" y="${pad.t+ih/2}" text-anchor="middle" transform="rotate(-90 16 ${pad.t+ih/2})" font-size="11" font-weight="600" fill="#334155">Predicted Median &amp; 95% CI</text>`;
+  pts.forEach(p=>{
+    const x=sx(p.obs), y=sy(p.stacked), oob=!!p.out_of_band;
+    if(p.ci_low!=null&&p.ci_high!=null){
+      svg+=`<line x1="${x.toFixed(1)}" y1="${sy(p.ci_low).toFixed(1)}" x2="${x.toFixed(1)}" y2="${sy(p.ci_high).toFixed(1)}" stroke="${oob?'rgba(220,38,38,0.45)':'rgba(37,99,235,0.35)'}" stroke-width="1.6"/>`;
+    }
+    const tid=addTip([{text:`Period ${p.period}`,bold:true},`Observed: ${fmtSig(p.obs)}`,`Predicted: ${fmtSig(p.stacked)}`+(p.ci_low!=null?` [${fmtSig(p.ci_low)}, ${fmtSig(p.ci_high)}]`:""),oob?{label:"Status: ",color:"#fca5a5",text:"Outside 95% CI",bold:true}:"Inside 95% CI"]);
+    svg+=`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${oob?4.8:3.8}" fill="${oob?'#dc2626':'#2563eb'}" stroke="#fff" stroke-width="1.1" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+  });
+  return svg+`</svg>`;
+}
+
+function makeCoverageCalibrationSVG(rows){
+  const valid = (rows||[]).filter(r => r.n_cov_eval > 0 && r.ci_cov != null);
+  if (!valid.length) return `<div style="padding:20px;color:#64748b;font-size:12.5px">No streams with 95% predictive intervals in this filter.</div>`;
+  const list = valid.slice(0, 24);
+  const rowH = 22, W = 560, pad = {l:195, r:48, t:22, b:36}, H = Math.max(170, pad.t + pad.b + list.length * rowH);
+  const iw = W - pad.l - pad.r;
+  const sx = p => pad.l + Math.max(0, Math.min(1, p)) * iw;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">`;
+  [0, 0.25, 0.5, 0.75, 0.95, 1.0].forEach(p => {
+    const xx = sx(p);
+    svg += `<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H-pad.b}" stroke="${p===0.95?'#dc2626':'#e2e8f0'}" ${p===0.95?'stroke-dasharray="4,3" stroke-width="1.5"':''}/>`;
+    svg += `<text x="${xx.toFixed(1)}" y="${H-pad.b+14}" text-anchor="middle" font-size="9.5" fill="${p===0.95?'#dc2626':'#64748b'}" font-weight="${p===0.95?'700':'400'}">${Math.round(p*100)}%</text>`;
+  });
+  svg += `<text x="${sx(0.95).toFixed(1)}" y="${pad.t-6}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#dc2626">Nominal 95%</text>`;
+  list.forEach((r, idx) => {
+    const cy = pad.t + (idx + 0.5) * rowH;
+    const lbl = `${r.metric} [${r.stratum}]`;
+    svg += `<text x="${pad.l-8}" y="${cy+3.5}" text-anchor="end" font-size="10" fill="#334155">${esc(lbl.length>29?lbl.slice(0,28)+"…":lbl)}</text>`;
+    if (r.exp_cov_low != null && r.exp_cov_high != null) {
+      const x0 = sx(r.exp_cov_low), x1 = sx(r.exp_cov_high);
+      svg += `<rect x="${x0.toFixed(1)}" y="${(cy-5).toFixed(1)}" width="${Math.max(2, x1-x0).toFixed(1)}" height="10" rx="3" fill="rgba(37,99,235,0.22)" stroke="rgba(37,99,235,0.45)" stroke-width="0.8"/>`;
+    }
+    const cx = sx(r.ci_cov);
+    const flagged = !!r.cov_flagged;
+    const tid = addTip([
+      {text:`${r.metric} [${r.stratum}] (${r.split})`, bold:true},
+      `Observed 95% CI coverage: ${fmtPct(r.ci_cov)} (${r.n_in_band}/${r.n_cov_eval})`,
+      r.exp_cov_low!=null ? `Expected Binomial(n=${r.n_cov_eval}, 0.95): ${fmtPct(r.exp_cov_low)} – ${fmtPct(r.exp_cov_high)}` : "",
+      flagged ? {label:"Flag: ", color:"#fca5a5", text:"Outside binomial 95% expected range", bold:true} : "Within binomial sampling expectation"
+    ].filter(Boolean));
+    svg += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2" fill="${flagged?'#dc2626':'#0f172a'}" stroke="#fff" stroke-width="1" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    svg += `<text x="${W-pad.r+6}" y="${cy+3.5}" font-size="9.5" fill="#64748b">n=${r.n_cov_eval}</text>`;
+  });
+  svg += `<text x="${pad.l+iw/2}" y="${H-4}" text-anchor="middle" font-size="10" fill="#475569">Empirical 95% CI Coverage (blue = exact Binomial(n, 0.95) expected bar)</text></svg>`;
+  return svg;
+}
+
+function makePitOrZHistSVG(run, rows){
+  const pits = [], zs = [];
+  (rows||[]).forEach(r => {
+    const ser = run.fit_series?.[r.id];
+    (ser?.points||[]).forEach(p => {
+      if (p.pit != null && Number.isFinite(p.pit)) pits.push(Number(p.pit));
+      if (p.z_resid != null && Number.isFinite(p.z_resid)) zs.push(Number(p.z_resid));
+    });
+  });
+  const W = 500, H = 250, pad = {l:46, r:18, t:26, b:40}, iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+  if (pits.length >= 6) {
+    const nBins = 10, counts = new Array(nBins).fill(0);
+    pits.forEach(u => { const b = Math.min(nBins - 1, Math.max(0, Math.floor(u * nBins))); counts[b]++; });
+    const dens = counts.map(c => (c / pits.length) * nBins);
+    const sorted = pits.slice().sort((a,b)=>a-b);
+    let ks = 0; sorted.forEach((u,i)=>{ ks = Math.max(ks, Math.abs((i+1)/sorted.length - u), Math.abs(u - i/sorted.length)); });
+    const ymax = Math.max(...dens, 1.5) * 1.15;
+    const bw = iw / nBins, sy = d => pad.t + ih - (d / ymax) * ih;
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">`;
+    svg += `<text x="${pad.l}" y="15" font-size="11.5" font-weight="700" fill="#0f172a">Pooled PIT Distribution (n=${pits.length}, KS=${ks.toFixed(3)})</text>`;
+    const yUnif = sy(1.0);
+    svg += `<line x1="${pad.l}" y1="${yUnif.toFixed(1)}" x2="${W-pad.r}" y2="${yUnif.toFixed(1)}" stroke="#dc2626" stroke-dasharray="5,4" stroke-width="1.5"/>`;
+    counts.forEach((c, b) => {
+      const x = pad.l + b * bw + 2, y = sy(dens[b]), h = Math.max(1, pad.t + ih - y);
+      const tid = addTip([`PIT bin [${(b/nBins).toFixed(1)}, ${((b+1)/nBins).toFixed(1)}]`, `Count: ${c} / ${pits.length} (density ${dens[b].toFixed(2)})`]);
+      svg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(4, bw-4).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="rgba(37,99,235,0.65)" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    });
+    [0,0.2,0.4,0.6,0.8,1.0].forEach(u=>{ svg+=`<text x="${(pad.l+u*iw).toFixed(1)}" y="${H-22}" text-anchor="middle" font-size="9.5" fill="#64748b">${u.toFixed(1)}</text>`; });
+    svg += `<text x="${pad.l+iw/2}" y="${H-6}" text-anchor="middle" font-size="10" fill="#475569">PIT quantile u (ideal = red uniform line at 1.0)</text></svg>`;
+    return svg;
+  }
+  if (zs.length < 3) return `<div style="padding:20px;color:#64748b;font-size:12.5px">Insufficient points with 95% intervals to compute residual calibration histogram.</div>`;
+  const zMin = -4, zMax = 4, nBins = 16, step = (zMax - zMin) / nBins, counts = new Array(nBins).fill(0);
+  let in196 = 0;
+  zs.forEach(z => {
+    if (Math.abs(z) <= 1.96) in196++;
+    const zc = Math.max(zMin, Math.min(zMax - 1e-6, z));
+    counts[Math.floor((zc - zMin) / step)]++;
+  });
+  const dens = counts.map(c => c / (zs.length * step));
+  const ymax = Math.max(...dens, 0.45) * 1.15;
+  const sx = z => pad.l + ((z - zMin) / (zMax - zMin)) * iw;
+  const sy = d => pad.t + ih - (d / ymax) * ih;
+  const bw = iw / nBins;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">`;
+  svg += `<text x="${pad.l}" y="15" font-size="11.5" font-weight="700" fill="#0f172a">Standardized Residual Z-Scores (n=${zs.length} · ${(100*in196/zs.length).toFixed(1)}% within ±1.96)</text>`;
+  counts.forEach((c, b) => {
+    const zMid = zMin + (b + 0.5) * step;
+    const oob = Math.abs(zMid) > 1.96;
+    const x = pad.l + b * bw + 1.5, y = sy(dens[b]), h = Math.max(0.5, pad.t + ih - y);
+    const tid = addTip([`Z bin [${(zMin+b*step).toFixed(1)}, ${(zMin+(b+1)*step).toFixed(1)}]`, `Count: ${c} / ${zs.length}`]);
+    svg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(3, bw-3).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${oob?'rgba(220,38,38,0.68)':'rgba(37,99,235,0.62)'}" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+  });
+  // Standard Normal N(0,1) reference curve
+  const normPts = [];
+  for (let i = 0; i <= 48; i++) {
+    const z = zMin + (i / 48) * (zMax - zMin);
+    const pdf = Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+    normPts.push(`${i===0?"M":"L"}${sx(z).toFixed(1)},${sy(pdf).toFixed(1)}`);
+  }
+  svg += `<path d="${normPts.join(" ")}" fill="none" stroke="#dc2626" stroke-dasharray="4,3" stroke-width="1.6"/>`;
+  [-4,-2,0,2,4].forEach(z => { svg += `<text x="${sx(z).toFixed(1)}" y="${H-22}" text-anchor="middle" font-size="9.5" fill="#64748b">${z}</text>`; });
+  svg += `<text x="${pad.l+iw/2}" y="${H-6}" text-anchor="middle" font-size="10" fill="#475569">Z = (obs − median) / (CI95 / 3.92) · red curve = N(0,1)</text></svg>`;
+  return svg;
+}
+
+function makeEmpiricalCsvSVG(plotData, xCol, yCol, grpCol){
+  if (!plotData || !plotData.values) return "";
+  const xv = plotData.values[xCol] || [], yv = plotData.values[yCol] || [], gv = grpCol ? (plotData.values[grpCol] || []) : null;
+  const n = Math.min(xv.length, yv.length);
+  if (!n) return `<div style="padding:14px;color:#64748b">No data rows to plot.</div>`;
+  const groups = new Map();
+  let xIsNum = true;
+  for (let i = 0; i < n; i++) {
+    if (yv[i] == null || !Number.isFinite(Number(yv[i]))) continue;
+    const g = gv ? String(gv[i] ?? "all") : "all";
+    if (!groups.has(g)) groups.set(g, []);
+    const xn = Number(xv[i]);
+    if (xv[i] === "" || xv[i] == null || !Number.isFinite(xn)) xIsNum = false;
+    groups.get(g).push({ xRaw: String(xv[i] ?? i), xNum: Number.isFinite(xn) ? xn : i, y: Number(yv[i]), i });
+  }
+  const gEntries = Array.from(groups.entries()).slice(0, 8);
+  if (!gEntries.length) return `<div style="padding:14px;color:#64748b">Selected Y column has no finite numeric values.</div>`;
+  const W = 860, H = 250, pad = {l:58, r:20, t:16, b:40}, iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+  const allPts = gEntries.flatMap(([,pts]) => pts);
+  const allY = allPts.map(p => p.y);
+  let ymin = Math.min(...allY, 0), ymax = Math.max(...allY);
+  const ysp = (ymax - ymin) || 1;
+  ymin = ymin < 0 ? ymin - 0.06 * ysp : 0; ymax += 0.08 * ysp;
+  const sy = v => pad.t + ih - ((v - ymin) / Math.max(ymax - ymin, 1e-9)) * ih;
+  let sx, xTicks = [];
+  if (xIsNum) {
+    const xs = allPts.map(p => p.xNum);
+    let xmin = Math.min(...xs), xmax = Math.max(...xs);
+    if (xmin === xmax) { xmin -= 1; xmax += 1; }
+    sx = p => pad.l + ((p.xNum - xmin) / (xmax - xmin)) * iw;
+    for (let k = 0; k <= 4; k++) { const v = xmin + (k / 4) * (xmax - xmin); xTicks.push({x: pad.l + (k/4)*iw, lbl: fmtSig(v)}); }
+  } else {
+    const cats = [...new Set(allPts.map(p => p.xRaw))];
+    const cIdx = new Map(cats.map((c,i)=>[c,i]));
+    sx = p => pad.l + (cats.length <= 1 ? iw/2 : (cIdx.get(p.xRaw) / (cats.length - 1)) * iw);
+    const step = Math.max(1, Math.ceil(cats.length / 8));
+    cats.forEach((c,i)=>{ if(i%step===0||i===cats.length-1) xTicks.push({x: pad.l + (cats.length<=1?iw/2:(i/(cats.length-1))*iw), lbl: c.slice(0,14)}); });
+  }
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:${H}px;display:block">`;
+  for (let i = 0; i <= 4; i++) {
+    const v = ymin + (i/4)*(ymax-ymin), yy = sy(v);
+    svg += `<line x1="${pad.l}" y1="${yy}" x2="${W-pad.r}" y2="${yy}" stroke="#e2e8f0"/><text x="${pad.l-6}" y="${yy+4}" text-anchor="end" font-size="10" fill="#64748b">${fmtSig(v)}</text>`;
+  }
+  xTicks.forEach(t => { svg += `<text x="${t.x.toFixed(1)}" y="${H-16}" text-anchor="middle" font-size="9.5" fill="#64748b">${esc(t.lbl)}</text>`; });
+  svg += `<text x="${pad.l+iw/2}" y="${H-3}" text-anchor="middle" font-size="10" fill="#475569">${esc(xCol)} vs ${esc(yCol)}${grpCol?" (by "+esc(grpCol)+")":""}</text>`;
+  gEntries.forEach(([gName, pts], gi) => {
+    const col = COLORS[gi % COLORS.length];
+    const ord = xIsNum ? pts.slice().sort((a,b)=>a.xNum-b.xNum) : pts;
+    if (ord.length >= 2) svg += `<path d="${ord.map((p,k)=>`${k===0?"M":"L"}${sx(p).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ")}" fill="none" stroke="${col}" stroke-width="1.8" stroke-opacity="0.85"/>`;
+    ord.forEach(p => {
+      const tid = addTip([grpCol ? {text:`${grpCol}: ${gName}`, bold:true} : null, `${xCol}: ${p.xRaw}`, `${yCol}: ${fmtSig(p.y)}`].filter(Boolean));
+      svg += `<circle cx="${sx(p).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="${ord.length>45?2.2:3.4}" fill="${col}" stroke="#fff" stroke-width="0.8" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    });
+  });
+  const leg = gEntries.length > 1 ? `<div class="legend" style="margin:4px 0 6px">${gEntries.map(([g],i)=>`<span class="legend-item"><span class="swatch" style="background:${COLORS[i%COLORS.length]}"></span>${esc(g)}</span>`).join("")}${groups.size>8?`<span class="mini-sub">(+${groups.size-8} more groups)</span>`:""}</div>` : "";
+  return leg + svg + `</svg>`;
 }
 
 function renderWeightBar(obj, title){
@@ -2090,31 +3418,49 @@ function renderWeightBar(obj, title){
 }
 
 function renderDataView(run){
-  const inv = run.data_inventory || { files: [], claim_map: [], forensics_md: "" };
+  const inv = run.data_inventory || { files: [], claim_map: [], stream_accounting: [], role_summary: {}, forensics_md: "" };
   const files = inv.files || [];
+  const acct = inv.stream_accounting || [];
+  const roleSum = inv.role_summary || {};
   const exts = ["ALL", ...new Set(files.map(f => f.ext.toUpperCase()))];
+  const roles = ["ALL", ...new Set(files.map(f => f.model_role || "UNMAPPED"))];
   const nCsv = files.filter(f => f.ext === "csv").length;
   const nPdf = files.filter(f => f.ext === "pdf").length;
   const nXml = files.filter(f => f.ext === "xml").length;
   const nLinked = files.filter(f => f.url).length;
-  if (!dvUiByRun[run.job_id]) dvUiByRun[run.job_id] = { ext: "ALL", q: "", previewFile: "" };
+  if (!dvUiByRun[run.job_id]) dvUiByRun[run.job_id] = { ext: "ALL", role: "ALL", q: "", previewFile: "", xCol: "", yCol: "", grpCol: "" };
   const dvState = dvUiByRun[run.job_id];
   if (!exts.includes(dvState.ext)) dvState.ext = "ALL";
+  if (!roles.includes(dvState.role)) dvState.role = "ALL";
 
+  const rolePillCls = r => r==="LIKELIHOOD"?"pill-ok":(r==="FORCING"?"pill-blue":(r==="STAGE-1 ANCHOR"||r==="BENCHMARK"?"pill-warn":"pill-gray"));
   const pane = document.getElementById("subview-pane");
   pane.innerHTML = `
     <div class="kpi-grid">
       <div class="kpi"><div class="lbl">Total Gathered Files</div><div class="val">${files.length}</div><div class="meta">${nLinked} with direct clickable source URLs</div></div>
-      <div class="kpi"><div class="lbl">Extracted CSV Tables</div><div class="val">${nCsv}</div><div class="meta">Structured tabular datasets in data_collected/</div></div>
+      <div class="kpi"><div class="lbl">Extracted CSV Tables</div><div class="val">${nCsv}</div><div class="meta">${files.filter(f=>(f.preview_rows||[]).length).length} inspectable/plottable here</div></div>
       <div class="kpi"><div class="lbl">PDF &amp; Institutional Reports</div><div class="val">${nPdf}</div><div class="meta">Primary reports, bulletins &amp; economic docs</div></div>
       <div class="kpi"><div class="lbl">Scholarly XML Full-Text</div><div class="val">${nXml}</div><div class="meta">Open-access journal full-text &amp; tables</div></div>
     </div>
+    ${acct.length ? `<div class="card">
+      <h2>Data → Model Pipeline Accounting <span class="pill pill-blue">${acct.length} mapped evidence streams</span></h2>
+      <p class="desc">Explains exactly how the ${files.length} scraped files map into likelihood cells, simulation forcing inputs, Stage-1 trial anchors, held-out external benchmarks, or unused/Stage-2b tables.</p>
+      <div class="role-bar">${Object.entries(roleSum).map(([r,c])=>`<span class="pill ${rolePillCls(r)}">${esc(r)}: ${c}</span>`).join("")}</div>
+      <details data-det-key="${esc(run.job_id)}:dv-acct" ${openDetailsState[run.job_id+":dv-acct"]!==false?'open':''}>
+        <summary style="cursor:pointer;font-weight:600;font-size:12.5px;margin-bottom:8px">Show stream-by-stream accounting table</summary>
+        <div class="scroll-tbl" style="max-height:290px"><table>
+          <thead><tr><th>Role</th><th>Scraped Stream(s)</th><th>Treatment in Model</th></tr></thead>
+          <tbody>${acct.map(a=>`<tr><td><span class="pill ${rolePillCls(a.role)}">${esc(a.role_raw||a.role)}</span></td><td><b><code>${esc(a.stream)}</code></b></td><td style="font-size:12px;color:#334155">${esc(a.treatment)}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </details>
+    </div>` : ""}
     <div class="card">
-      <h2>Gathered &amp; Extracted Evidence Catalog (with Source Links)</h2>
-      <p class="desc">Every file recorded in <code>data_collected/manifest.json</code> with its upstream source URL, extracted schema/row count, and provenance.${inv.sealed_redacted ? " <b>Holdout seal active:</b> CSV row previews and forensics notes are withheld until unlock." : " Click any CSV row to preview extracted sample rows."}</p>
+      <h2>Gathered &amp; Extracted Evidence Catalog (with Source Links &amp; Inline CSV Plotter)</h2>
+      <p class="desc">Every file recorded in <code>data_collected/manifest.json</code> with its upstream source URL, model role, extracted schema/row count, and provenance.${inv.sealed_redacted ? " <b>Holdout seal active:</b> only explicitly pre-split <code>*_train.csv</code> files show row previews/plots while sealed; full CSV previews &amp; forensics unlock after Stage 2b." : " Click any CSV row to inspect extracted rows and plot its empirical time series."}</p>
       <div class="controls">
+        <label>Role: <select id="dv-role">${roles.map(r => `<option value="${esc(r)}" ${r===dvState.role?'selected':''}>${esc(r)}</option>`).join("")}</select></label>
         <label>Type: <select id="dv-ext">${exts.map(e => `<option value="${esc(e)}" ${e===dvState.ext?'selected':''}>${esc(e)}</option>`).join("")}</select></label>
-        <label>Search: <input class="search-inp" id="dv-q" value="${esc(dvState.q)}" placeholder="Filter by filename, source, column, or URL..." /></label>
+        <label>Search: <input class="search-inp" id="dv-q" value="${esc(dvState.q)}" placeholder="Filter by filename, source, role, column, or URL..." /></label>
         <span id="dv-count" style="color:#64748b;font-size:12px"></span>
       </div>
       <div id="dv-preview"></div>
@@ -2135,50 +3481,507 @@ function renderDataView(run){
     </div>` : ""}
     ${inv.forensics_md ? `<div class="card">
       <h2>Stage 1 Data Forensics Report (<code>data_collected/data_forensics.md</code>)</h2>
-      <details open><summary style="cursor:pointer;font-weight:600;font-size:13px;margin-bottom:8px">Toggle full forensics notes</summary>
+      <details data-det-key="${esc(run.job_id)}:dv-for" ${openDetailsState[run.job_id+":dv-for"]?'open':''}><summary style="cursor:pointer;font-weight:600;font-size:13px;margin-bottom:8px">Toggle full forensics notes</summary>
       <pre class="forensics">${esc(inv.forensics_md)}</pre></details>
     </div>` : ""}
   `;
+  pane.querySelectorAll("details[data-det-key]").forEach(el => {
+    el.addEventListener("toggle", () => { openDetailsState[el.getAttribute("data-det-key")] = el.open; });
+  });
 
   function drawTable(){
     const ql = dvState.q.trim().toLowerCase();
     const flt = files.filter(f => {
       if (dvState.ext !== "ALL" && f.ext.toUpperCase() !== dvState.ext) return false;
+      if (dvState.role !== "ALL" && (f.model_role || "UNMAPPED") !== dvState.role) return false;
       if (!ql) return true;
-      return (f.filename + " " + f.source + " " + f.description + " " + f.url + " " + (f.cols||[]).join(" ")).toLowerCase().includes(ql);
+      return (f.filename + " " + f.source + " " + (f.model_role||"") + " " + (f.model_treatment||"") + " " + f.description + " " + f.url + " " + (f.cols||[]).join(" ")).toLowerCase().includes(ql);
     });
     document.getElementById("dv-count").textContent = `Showing ${flt.length} of ${files.length} files`;
     const pv = files.find(f => f.filename === dvState.previewFile);
-    document.getElementById("dv-preview").innerHTML = (pv && (pv.preview_rows||[]).length) ? `<div class="note-box" style="margin:0 0 12px">
-      <b>CSV Preview: <code>${esc(pv.filename)}</code></b> (${pv.n_rows} rows) — <a href="#" id="dv-close-pv" style="color:#1e40af">close</a>
-      <div style="overflow-x:auto;margin-top:6px"><table style="background:#fff">
-        <thead><tr>${(pv.cols||[]).slice(0,10).map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>
-        <tbody>${pv.preview_rows.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody>
-      </table></div>
-    </div>` : "";
-    const closeBtn = document.getElementById("dv-close-pv");
-    if (closeBtn) closeBtn.onclick = e => { e.preventDefault(); dvState.previewFile = ""; drawTable(); };
+    const pvHost = document.getElementById("dv-preview");
+    if (pv && ((pv.preview_rows||[]).length || pv.plot_data)) {
+      const pd = pv.plot_data;
+      let plotSection = "";
+      if (pd && (pd.numeric_cols||[]).length) {
+        const allCols = pd.columns || [];
+        const numCols = pd.numeric_cols || [];
+        const catCols = pd.categorical_cols || [];
+        const defaultX = allCols.find(c => /year|period|date|month|week|time/i.test(c)) || allCols[0];
+        const defaultY = numCols.find(c => !/year|month|day|id$/i.test(c)) || numCols[0];
+        const defaultG = catCols.find(c => /region|stratum|country|province|unit|corridor|indicator/i.test(c)) || "";
+        if (!allCols.includes(dvState.xCol)) dvState.xCol = defaultX;
+        if (!numCols.includes(dvState.yCol)) dvState.yCol = defaultY;
+        if (dvState.grpCol && !allCols.includes(dvState.grpCol)) dvState.grpCol = defaultG;
+        if (dvState.grpCol === "" && defaultG && dvState._lastPlotFile !== pv.filename) dvState.grpCol = defaultG;
+        dvState._lastPlotFile = pv.filename;
+        plotSection = `<div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0">
+          <div class="controls" style="margin-bottom:8px">
+            <label>X: <select id="dv-px">${allCols.map(c=>`<option value="${esc(c)}" ${c===dvState.xCol?'selected':''}>${esc(c)}</option>`).join("")}</select></label>
+            <label>Y: <select id="dv-py">${numCols.map(c=>`<option value="${esc(c)}" ${c===dvState.yCol?'selected':''}>${esc(c)}</option>`).join("")}</select></label>
+            <label>Group: <select id="dv-pg"><option value="">(none)</option>${allCols.map(c=>`<option value="${esc(c)}" ${c===dvState.grpCol?'selected':''}>${esc(c)}</option>`).join("")}</select></label>
+            <button class="dl-btn" id="dv-dl-svg">Download SVG</button>
+            <span class="mini-sub">Sampled ${pd.n_sampled} of ${pd.n_total} rows</span>
+          </div>
+          <div class="svg-wrap" id="dv-plot-svg">${makeEmpiricalCsvSVG(pd, dvState.xCol, dvState.yCol, dvState.grpCol)}</div>
+        </div>`;
+      }
+      pvHost.innerHTML = `<div class="note-box" style="margin:0 0 12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span><b>CSV Inspector: <code>${esc(pv.filename)}</code></b> (${pv.n_rows} rows) <span class="pill ${rolePillCls(pv.model_role)}">${esc(pv.model_role||"UNMAPPED")}</span></span>
+          <a href="#" id="dv-close-pv" style="color:#1e40af;font-weight:600">Close inspector</a>
+        </div>
+        ${pv.model_treatment ? `<div style="font-size:11.5px;margin-top:4px;color:#1e3a8a"><b>Model treatment:</b> ${esc(pv.model_treatment)}</div>` : ""}
+        ${plotSection}
+        ${(pv.preview_rows||[]).length ? `<div style="overflow-x:auto;margin-top:6px"><table style="background:#fff">
+          <thead><tr>${(pv.cols||[]).slice(0,10).map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+          <tbody>${pv.preview_rows.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody>
+        </table></div>` : ""}
+      </div>`;
+      const closeBtn = document.getElementById("dv-close-pv");
+      if (closeBtn) closeBtn.onclick = e => { e.preventDefault(); dvState.previewFile = ""; drawTable(); };
+      const px = document.getElementById("dv-px"), py = document.getElementById("dv-py"), pg = document.getElementById("dv-pg"), dl = document.getElementById("dv-dl-svg");
+      if (px) px.onchange = e => { dvState.xCol = e.target.value; drawTable(); };
+      if (py) py.onchange = e => { dvState.yCol = e.target.value; drawTable(); };
+      if (pg) pg.onchange = e => { dvState.grpCol = e.target.value; drawTable(); };
+      if (dl) dl.onclick = () => downloadSvgFrom("dv-plot-svg", pv.filename.replace(/\.csv$/i,"") + ".svg");
+    } else {
+      pvHost.innerHTML = "";
+    }
 
     document.getElementById("dv-table").innerHTML = `<table>
-      <thead><tr><th>File</th><th>Type</th><th class="num">Size / Rows</th><th>Source &amp; Link</th><th>Description &amp; Extracted Columns</th></tr></thead>
-      <tbody>` + flt.map(f => `<tr class="${(f.preview_rows||[]).length ? 'clickable' : ''} ${f.filename===dvState.previewFile?'selected':''}" data-fn="${esc(f.filename)}">
-        <td><b><code>${esc(f.filename)}</code></b><div style="font-size:10.5px;color:#64748b">sha256: ${esc(f.sha256 || "—")}${f.from_wayback ? ' · <span class="pill pill-warn">Wayback</span>' : ''}</div></td>
-        <td><span class="pill ${f.ext==='csv'?'pill-ok':(f.ext==='pdf'?'pill-blue':'pill-gray')}">${esc(f.ext.toUpperCase())}</span></td>
-        <td class="num">${f.size_kb != null ? f.size_kb + " KB" : "—"}${f.n_rows != null ? `<div style="font-size:11px;color:#0f172a"><b>${f.n_rows}</b> rows</div>` : ""}</td>
-        <td style="max-width:260px"><div style="font-weight:600;font-size:12px">${esc(f.source || "—")}</div>${f.url ? `<a class="src-link" href="${esc(f.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${esc(f.url)}</a>` : `<span style="font-size:11px;color:#94a3b8">No URL recorded</span>`}</td>
-        <td><div style="font-size:11.5px;color:#334155">${esc(f.description || "—")}</div>${(f.cols||[]).length ? `<div style="margin-top:3px">${f.cols.slice(0,8).map(c => `<span class="col-chip">${esc(c)}</span>`).join("")}${f.cols.length > 8 ? `<span class="col-chip">+${f.cols.length - 8}</span>` : ""}</div>` : ""}</td>
-      </tr>`).join("") + `</tbody></table>`;
+      <thead><tr><th>File</th><th>Role / Type</th><th class="num">Size / Rows</th><th>Source &amp; Link</th><th>Description &amp; Extracted Columns</th></tr></thead>
+      <tbody>` + flt.map(f => {
+        const canOpen = (f.preview_rows||[]).length > 0 || !!f.plot_data;
+        return `<tr class="${canOpen ? 'clickable' : ''} ${f.filename===dvState.previewFile?'selected':''}" data-fn="${esc(f.filename)}">
+          <td><b><code>${esc(f.filename)}</code></b><div style="font-size:10.5px;color:#64748b">sha256: ${esc(f.sha256 || "—")}${canOpen ? ' · <span style="color:#2563eb;font-weight:600">click to inspect/plot</span>' : ''}${f.from_wayback ? ' · <span class="pill pill-warn">Wayback</span>' : ''}</div></td>
+          <td><div><span class="pill ${rolePillCls(f.model_role)}">${esc(f.model_role||"UNMAPPED")}</span></div><div style="margin-top:3px"><span class="pill ${f.ext==='csv'?'pill-ok':(f.ext==='pdf'?'pill-blue':'pill-gray')}">${esc(f.ext.toUpperCase())}</span></div></td>
+          <td class="num">${f.size_kb != null ? f.size_kb + " KB" : "—"}${f.n_rows != null ? `<div style="font-size:11px;color:#0f172a"><b>${f.n_rows}</b> rows</div>` : ""}</td>
+          <td style="max-width:250px"><div style="font-weight:600;font-size:12px">${esc(f.source || "—")}</div>${f.url ? `<a class="src-link" href="${esc(f.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${esc(f.url)}</a>` : `<span style="font-size:11px;color:#94a3b8">No URL recorded</span>`}</td>
+          <td><div style="font-size:11.5px;color:#334155">${esc(f.description || "—")}</div>${f.model_treatment ? `<div style="font-size:11px;color:#1e40af;margin-top:2px"><b>Model:</b> ${esc(f.model_treatment)}</div>` : ""}${(f.cols||[]).length ? `<div style="margin-top:3px">${f.cols.slice(0,8).map(c => `<span class="col-chip">${esc(c)}</span>`).join("")}${f.cols.length > 8 ? `<span class="col-chip">+${f.cols.length - 8}</span>` : ""}</div>` : ""}</td>
+        </tr>`;
+      }).join("") + `</tbody></table>`;
     document.querySelectorAll("#dv-table tr[data-fn]").forEach(tr => {
       tr.onclick = () => {
         const fn = tr.getAttribute("data-fn");
         const hit = files.find(x => x.filename === fn);
-        if (hit && (hit.preview_rows||[]).length) { dvState.previewFile = (dvState.previewFile === fn ? "" : fn); drawTable(); }
+        if (hit && ((hit.preview_rows||[]).length || hit.plot_data)) { dvState.previewFile = (dvState.previewFile === fn ? "" : fn); drawTable(); }
       };
     });
   }
+  document.getElementById("dv-role").onchange = e => { dvState.role = e.target.value; drawTable(); };
   document.getElementById("dv-ext").onchange = e => { dvState.ext = e.target.value; drawTable(); };
   document.getElementById("dv-q").oninput = e => { dvState.q = e.target.value; drawTable(); };
   drawTable();
+}
+
+function makeForestSparkSVG(p, showPrior){
+  const W = 210, H = 22, pad = 8, iw = W - 2 * pad;
+  const vals = [];
+  if (p.post_q025 != null) vals.push(p.post_q025);
+  if (p.post_q975 != null) vals.push(p.post_q975);
+  if (p.post_median != null) vals.push(p.post_median);
+  if (showPrior) {
+    if (p.prior_q025 != null) vals.push(p.prior_q025);
+    if (p.prior_q975 != null) vals.push(p.prior_q975);
+    if (p.lo != null) vals.push(p.lo);
+    if (p.hi != null) vals.push(p.hi);
+  }
+  if (!vals.length) return `<span class="diag-muted">—</span>`;
+  let xmin = Math.min(...vals), xmax = Math.max(...vals);
+  if (xmin === xmax) { xmin -= 0.5; xmax += 0.5; }
+  const sp = xmax - xmin; xmin -= 0.06 * sp; xmax += 0.06 * sp;
+  const sx = v => pad + Math.max(0, Math.min(1, (v - xmin) / (xmax - xmin))) * iw;
+  const flagged = (p.rhat != null && p.rhat > 1.05) || (p.boundary_mass != null && p.boundary_mass >= 0.10);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="display:block;vertical-align:middle">`;
+  svg += `<line x1="${pad}" y1="${H/2}" x2="${W-pad}" y2="${H/2}" stroke="#e2e8f0" stroke-width="1"/>`;
+  if (showPrior && p.lo != null) svg += `<line x1="${sx(p.lo).toFixed(1)}" y1="2" x2="${sx(p.lo).toFixed(1)}" y2="${H-2}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1"/>`;
+  if (showPrior && p.hi != null) svg += `<line x1="${sx(p.hi).toFixed(1)}" y1="2" x2="${sx(p.hi).toFixed(1)}" y2="${H-2}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1"/>`;
+  if (showPrior && p.prior_q025 != null && p.prior_q975 != null) {
+    const x0 = sx(p.prior_q025), x1 = sx(p.prior_q975);
+    svg += `<rect x="${x0.toFixed(1)}" y="6" width="${Math.max(2, x1-x0).toFixed(1)}" height="10" rx="2" fill="rgba(148,163,184,0.32)"/>`;
+  }
+  if (p.post_q025 != null && p.post_q975 != null) {
+    svg += `<line x1="${sx(p.post_q025).toFixed(1)}" y1="${H/2}" x2="${sx(p.post_q975).toFixed(1)}" y2="${H/2}" stroke="${flagged?'#dc2626':'#2563eb'}" stroke-width="3.2" stroke-linecap="round"/>`;
+  }
+  if (p.post_q25 != null && p.post_q75 != null) {
+    svg += `<line x1="${sx(p.post_q25).toFixed(1)}" y1="${H/2}" x2="${sx(p.post_q75).toFixed(1)}" y2="${H/2}" stroke="${flagged?'#991b1b':'#1e3a8a'}" stroke-width="6" stroke-linecap="round"/>`;
+  }
+  if (p.post_median != null) {
+    const tid = addTip([
+      {text: p.name, bold:true},
+      `Posterior median: ${fmtSig(p.post_median)}` + (p.post_q025!=null ? ` [${fmtSig(p.post_q025)}, ${fmtSig(p.post_q975)}]` : ""),
+      p.prior_q025!=null ? `Prior 95%${p.prior_approx?" (approx)":""}: [${fmtSig(p.prior_q025)}, ${fmtSig(p.prior_q975)}]` : "",
+      p.variance_contraction!=null ? `Variance contraction: ${(p.variance_contraction*100).toFixed(1)}%` : "",
+      p.boundary_mass!=null ? `Boundary mass: ${(p.boundary_mass*100).toFixed(1)}%` : ""
+    ].filter(Boolean));
+    svg += `<circle cx="${sx(p.post_median).toFixed(1)}" cy="${H/2}" r="4.2" fill="${flagged?'#dc2626':'#0f172a'}" stroke="#fff" stroke-width="1" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+  }
+  return svg + `</svg>`;
+}
+
+function makeCornerPlotSVG(hyp, selParams, opts){
+  const draws = hyp?.draws || { n: 0, columns: [], values: {} };
+  const k = selParams.length;
+  if (!draws.n || k < 2) return `<div style="padding:18px;color:#64748b;font-size:12.5px">Select at least 2 parameters with persisted posterior draws to render the Pair / Corner Plot.</div>`;
+  const cell = k <= 4 ? 175 : (k <= 5 ? 148 : 124);
+  const gap = 10, padL = 56, padB = 34, padT = 16, padR = 14;
+  const W = padL + k * cell + (k - 1) * gap + padR;
+  const H = padT + k * cell + (k - 1) * gap + padB;
+  const pMetaByName = {};
+  (hyp.parameters || []).forEach(p => { pMetaByName[p.name] = p; });
+  const chains = (opts.colorByChain && Array.isArray(draws.chain) && draws.chain.length === draws.n) ? draws.chain : null;
+  const uniqChains = chains ? [...new Set(chains)].sort((a,b)=>a-b) : [];
+
+  const ranges = {};
+  selParams.forEach(nm => {
+    const arr = (draws.values[nm] || []).filter(v => v != null && Number.isFinite(v));
+    let lo = arr.length ? Math.min(...arr) : 0, hi = arr.length ? Math.max(...arr) : 1;
+    const pm = pMetaByName[nm];
+    if (opts.showPrior && pm) {
+      if (pm.prior_q025 != null) lo = Math.min(lo, pm.prior_q025);
+      if (pm.prior_q975 != null) hi = Math.max(hi, pm.prior_q975);
+      if (pm.lo != null) lo = Math.min(lo, pm.lo);
+      if (pm.hi != null) hi = Math.max(hi, pm.hi);
+    }
+    const sp = (hi - lo) || 1;
+    ranges[nm] = [lo - 0.05 * sp, hi + 0.05 * sp];
+  });
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${Math.min(W, 980)}px;display:block">`;
+  for (let row = 0; row < k; row++) {
+    const yName = selParams[row];
+    const yArr = draws.values[yName] || [];
+    const [ylo, yhi] = ranges[yName];
+    const y0 = padT + row * (cell + gap);
+    for (let col = 0; col <= row; col++) {
+      const xName = selParams[col];
+      const xArr = draws.values[xName] || [];
+      const [xlo, xhi] = ranges[xName];
+      const x0 = padL + col * (cell + gap);
+      svg += `<rect x="${x0}" y="${y0}" width="${cell}" height="${cell}" fill="#fcfdff" stroke="#cbd5e1" stroke-width="1"/>`;
+      if (row === col) {
+        // Diagonal marginal histogram + posterior median + optional prior range bar
+        const nBins = 14, bins = new Array(nBins).fill(0);
+        const fin = xArr.filter(v => v != null && Number.isFinite(v));
+        fin.forEach(v => {
+          const b = Math.min(nBins - 1, Math.max(0, Math.floor(((v - xlo) / Math.max(xhi - xlo, 1e-12)) * nBins)));
+          bins[b]++;
+        });
+        const bMax = Math.max(...bins, 1);
+        const bw = (cell - 8) / nBins;
+        const pm = pMetaByName[xName];
+        if (opts.showPrior && pm && pm.prior_q025 != null && pm.prior_q975 != null) {
+          const px0 = x0 + 4 + Math.max(0, Math.min(1, (pm.prior_q025 - xlo) / (xhi - xlo))) * (cell - 8);
+          const px1 = x0 + 4 + Math.max(0, Math.min(1, (pm.prior_q975 - xlo) / (xhi - xlo))) * (cell - 8);
+          svg += `<rect x="${px0.toFixed(1)}" y="${y0+4}" width="${Math.max(2, px1-px0).toFixed(1)}" height="7" rx="2" fill="rgba(148,163,184,0.45)"/>`;
+        }
+        bins.forEach((cnt, b) => {
+          const bh = (cnt / bMax) * (cell - 26);
+          svg += `<rect x="${(x0+4+b*bw).toFixed(1)}" y="${(y0+cell-4-bh).toFixed(1)}" width="${Math.max(2, bw-1).toFixed(1)}" height="${bh.toFixed(1)}" fill="rgba(37,99,235,0.62)"/>`;
+        });
+        if (pm && pm.post_median != null) {
+          const mx = x0 + 4 + Math.max(0, Math.min(1, (pm.post_median - xlo) / (xhi - xlo))) * (cell - 8);
+          svg += `<line x1="${mx.toFixed(1)}" y1="${y0+14}" x2="${mx.toFixed(1)}" y2="${y0+cell-4}" stroke="#0f172a" stroke-width="1.4" stroke-dasharray="3,2"/>`;
+        }
+        svg += `<text x="${x0+cell/2}" y="${y0+15}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">${esc(xName.slice(0,16))}</text>`;
+      } else {
+        // Lower-triangle scatter + Pearson r badge
+        let sxSum = 0, sySum = 0, nPair = 0;
+        const pts = [];
+        for (let i = 0; i < draws.n; i++) {
+          const xv = xArr[i], yv = yArr[i];
+          if (xv == null || yv == null || !Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+          pts.push({ x: xv, y: yv, c: chains ? chains[i] : 0 });
+          sxSum += xv; sySum += yv; nPair++;
+        }
+        let rVal = null;
+        if (nPair >= 6) {
+          const mx = sxSum / nPair, my = sySum / nPair;
+          let sxx = 0, syy = 0, sxy = 0;
+          pts.forEach(pt => { const dx = pt.x - mx, dy = pt.y - my; sxx += dx*dx; syy += dy*dy; sxy += dx*dy; });
+          if (sxx > 1e-18 && syy > 1e-18) rVal = sxy / Math.sqrt(sxx * syy);
+        }
+        pts.forEach(pt => {
+          const px = x0 + 5 + Math.max(0, Math.min(1, (pt.x - xlo) / Math.max(xhi - xlo, 1e-12))) * (cell - 10);
+          const py = y0 + cell - 5 - Math.max(0, Math.min(1, (pt.y - ylo) / Math.max(yhi - ylo, 1e-12))) * (cell - 10);
+          const ci = chains ? uniqChains.indexOf(pt.c) : 0;
+          svg += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="2.0" fill="${COLORS[Math.max(0,ci)%COLORS.length]}" fill-opacity="0.52"/>`;
+        });
+        if (rVal != null && Number.isFinite(rVal)) {
+          const absR = Math.abs(rVal);
+          const rCol = absR >= 0.85 ? "#dc2626" : (absR >= 0.70 ? "#d97706" : "#64748b");
+          const rBg = absR >= 0.85 ? "#fee2e2" : (absR >= 0.70 ? "#fef3c7" : "rgba(241,245,249,0.85)");
+          svg += `<rect x="${x0+cell-52}" y="${y0+4}" width="48" height="15" rx="3" fill="${rBg}"/><text x="${x0+cell-28}" y="${y0+14.5}" text-anchor="middle" font-size="9.5" font-weight="${absR>=0.70?'700':'500'}" fill="${rCol}">r=${rVal.toFixed(2)}</text>`;
+        }
+      }
+      if (col === 0 && row > 0) {
+        svg += `<text x="${padL-6}" y="${y0+cell/2+3}" text-anchor="end" font-size="9.5" font-weight="600" fill="#334155">${esc(yName.slice(0,10))}</text>`;
+      }
+      if (row === k - 1) {
+        svg += `<text x="${x0+4}" y="${y0+cell+12}" font-size="8.5" fill="#64748b">${fmtSig(xlo)}</text>`;
+        svg += `<text x="${x0+cell-4}" y="${y0+cell+12}" text-anchor="end" font-size="8.5" fill="#64748b">${fmtSig(xhi)}</text>`;
+        svg += `<text x="${x0+cell/2}" y="${y0+cell+25}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">${esc(xName.slice(0,14))}</text>`;
+      }
+    }
+  }
+  svg += `</svg>`;
+  const leg = chains ? `<div class="legend" style="margin:4px 0 8px">${uniqChains.map((c,i)=>`<span class="legend-item"><span class="swatch" style="background:${COLORS[i%COLORS.length]}"></span>Chain/Cloud ${esc(c)}</span>`).join("")}</div>` : "";
+  return leg + svg;
+}
+
+function renderPosteriorView(run){
+  const post = run.posterior || { present: false, hypothesis_order: [], hypotheses: {}, total_flags: 0 };
+  const pane = document.getElementById("subview-pane");
+  if (!post.present || !(post.hypothesis_order || []).length) {
+    pane.innerHTML = `<div class="card"><h2>Posterior Diagnostics &amp; Corner Plot</h2><p class="desc">No posterior parameter summaries or draws recorded yet for this run. Once Stage 2a writes <code>output/posterior_diagnostics.json</code>, <code>output/calibration.json</code>, or <code>output/posterior_draws*.csv</code>, parameter forest plots, convergence metrics, and interactive corner plots appear here automatically.</p></div>`;
+    return;
+  }
+  if (!postUiByRun[run.job_id]) {
+    postUiByRun[run.job_id] = { hyp: post.hypothesis_order[0], showPrior: true, colorByChain: true, selectedParams: null };
+  }
+  const pui = postUiByRun[run.job_id];
+  if (!post.hypotheses[pui.hyp]) { pui.hyp = post.hypothesis_order[0]; pui.selectedParams = null; }
+  const hyp = post.hypotheses[pui.hyp];
+  const params = hyp.parameters || [];
+  const draws = hyp.draws || { n: 0, columns: [], values: {} };
+  const fs = hyp.flags_summary || {};
+  const collin = hyp.collinear_pairs || [];
+  const chains = hyp.chain_loglik_agreement || [];
+
+  // Default top 5 interesting params for corner plot (flagged / collinear / highest contraction)
+  const availCols = draws.columns || [];
+  if (!Array.isArray(pui.selectedParams) || !pui.selectedParams.every(c => availCols.includes(c))) {
+    const colSet = new Set();
+    collin.slice(0, 3).forEach(cp => { if (availCols.includes(cp.p1)) colSet.add(cp.p1); if (availCols.includes(cp.p2)) colSet.add(cp.p2); });
+    const ranked = params.slice().sort((a,b) => {
+      const fa = ((a.rhat||0)>1.05?4:0) + ((a.boundary_mass||0)>=0.10?2:0) + (colSet.has(a.name)?3:0) + (a.variance_contraction||0);
+      const fb = ((b.rhat||0)>1.05?4:0) + ((b.boundary_mass||0)>=0.10?2:0) + (colSet.has(b.name)?3:0) + (b.variance_contraction||0);
+      return fb - fa;
+    }).map(p => p.name).filter(n => availCols.includes(n));
+    const initSel = [];
+    ranked.forEach(n => { if (initSel.length < 5 && !initSel.includes(n)) initSel.push(n); });
+    availCols.forEach(n => { if (initSel.length < 5 && !initSel.includes(n)) initSel.push(n); });
+    pui.selectedParams = initSel;
+  }
+
+  const nFlagTot = (fs.n_bad_rhat||0) + (fs.n_low_ess||0) + (fs.n_low_tail_ess||0) + (fs.n_boundary||0) + (fs.n_flagged_chains||0);
+  pane.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi"><div class="lbl">Hypothesis &amp; Source</div><div class="val" style="font-size:16px">${esc(hyp.label)} ${hyp.stacking_weight!=null?`<span class="pill pill-blue">${fmtPct(hyp.stacking_weight)}</span>`:""}</div><div class="meta">${esc(hyp.source||"")}</div></div>
+      <div class="kpi"><div class="lbl">Free Parameters</div><div class="val">${params.length}</div><div class="meta">${fs.n_boundary||0} boundary-crowded (≥10%)</div></div>
+      <div class="kpi"><div class="lbl">Convergence Flags</div><div class="val">${nFlagTot===0?'<span class="pill pill-ok">0 flagged</span>':`<span class="pill pill-bad">${nFlagTot} flagged</span>`}</div><div class="meta">R̂&gt;1.05: ${fs.n_bad_rhat||0} · ESS&lt;200: ${fs.n_low_ess||0} · Tail&lt;100: ${fs.n_low_tail_ess||0}</div></div>
+      <div class="kpi"><div class="lbl">Collinear Pairs (|r|≥0.70)</div><div class="val">${collin.length?`<span class="pill pill-warn">${collin.length} pairs</span>`:'<span class="pill pill-ok">0</span>'}</div><div class="meta">Draws persisted: ${draws.n||0}${draws.chain?' (chain IDs available)':''}</div></div>
+    </div>
+    ${post.hypothesis_order.length > 1 ? `<div class="controls"><b>Hypothesis:</b> <div class="mode-pills" id="post-hyp-pills">${post.hypothesis_order.map(hk=>`<button class="mode-pill ${hk===pui.hyp?'active':''}" data-phyp="${esc(hk)}">${esc(hk)}</button>`).join("")}</div></div>` : ""}
+    ${collin.length ? `<div class="card">
+      <h2>Strongly Collinear Parameter Pairs (|r| ≥ 0.70) <span class="pill pill-warn">${collin.length}</span></h2>
+      <p class="desc">High posterior correlations indicate structural trade-offs (e.g., transmission vs. reporting or take vs. reach) that can stall samplers or explain trial-vs-macro tensions.</p>
+      <div class="metric-chips">${collin.map(c=>`<span class="metric-chip" style="border-color:${Math.abs(c.r)>=0.85?'#fca5a5':'#fcd34d'};background:${Math.abs(c.r)>=0.85?'#fef2f2':'#fffbeb'}"><code>${esc(c.p1)}</code> ↔ <code>${esc(c.p2)}</code>: <b class="${Math.abs(c.r)>=0.85?'diag-bad':'diag-warn'}">r = ${c.r>=0?'+':''}${fmt(c.r,3)}</b></span>`).join("")}</div>
+    </div>` : ""}
+    <div class="card">
+      <h2>Parameter Forest Plot &amp; Diagnostics <span style="display:inline-flex;gap:8px;align-items:center"><div class="mode-pills"><button class="mode-pill ${!pui.showPrior?'active':''}" id="pf-post">Fit to posterior</button><button class="mode-pill ${pui.showPrior?'active':''}" id="pf-prior">Show prior breadth</button></div></span></h2>
+      <p class="desc">Passive diagnostics rule: cells remain muted neutral when healthy or unrecorded (<code>—</code>) and are highlighted <b>only</b> where flagged (red <code>R̂ &gt; 1.05</code> or <code>boundary ≥ 10%</code>; amber <code>ESS &lt; 200</code> or <code>Tail-ESS &lt; 100</code>).</p>
+      <div class="scroll-tbl" style="max-height:540px"><table>
+        <thead><tr><th>Parameter</th><th>Prior / Posterior 95% CI</th><th class="num">Median [95% CI]</th><th class="num">Contraction</th><th class="num">Boundary</th><th class="num">R̂</th><th class="num">Bulk ESS</th><th class="num">Tail ESS</th><th class="num">MCSE</th></tr></thead>
+        <tbody>${params.map(p => {
+          const rCls = p.rhat == null ? "diag-muted" : (p.rhat > 1.05 ? "diag-bad" : "diag-muted");
+          const eCls = p.ess == null ? "diag-muted" : (p.ess < 200 ? "diag-warn" : "diag-muted");
+          const tCls = p.tail_ess == null ? "diag-muted" : (p.tail_ess < 100 ? "diag-warn" : "diag-muted");
+          const bCls = p.boundary_mass == null ? "diag-muted" : (p.boundary_mass >= 0.10 ? "diag-bad" : "diag-muted");
+          return `<tr>
+            <td><b><code>${esc(p.name)}</code></b>${p.source?`<div style="font-size:10.5px;color:#64748b;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.source)}">${esc(p.source)}</div>`:""}</td>
+            <td>${makeForestSparkSVG(p, pui.showPrior)}</td>
+            <td class="num"><b>${fmtSig(p.post_median)}</b>${p.post_q025!=null?`<div style="font-size:10.5px;color:#64748b">[${fmtSig(p.post_q025)}, ${fmtSig(p.post_q975)}]</div>`:""}</td>
+            <td class="num">${p.variance_contraction!=null?fmtPct(p.variance_contraction):'<span class="diag-muted">—</span>'}</td>
+            <td class="num ${bCls}">${p.boundary_mass!=null?fmtPct(p.boundary_mass):"—"}</td>
+            <td class="num ${rCls}">${p.rhat!=null?fmt(p.rhat,4):"—"}</td>
+            <td class="num ${eCls}">${p.ess!=null?fmt(p.ess,1):"—"}</td>
+            <td class="num ${tCls}">${p.tail_ess!=null?fmt(p.tail_ess,1):"—"}</td>
+            <td class="num diag-muted">${p.mcse!=null?fmtSig(p.mcse):"—"}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>
+    </div>
+    ${chains.length ? `<div class="card">
+      <h2>Chain Log-Likelihood Agreement <span class="pill ${fs.n_flagged_chains?'pill-bad':'pill-ok'}">${fs.n_flagged_chains||0} flagged / ${chains.length} chains</span></h2>
+      <p class="desc">Compares each chain's stationary mean log-likelihood against the leave-one-out median of other chains to catch frozen walkers or chains trapped in worse local modes.</p>
+      <div class="scroll-tbl" style="max-height:280px"><table>
+        <thead><tr><th>Chain / Group</th><th class="num">Draws</th><th class="num">Mean LL ± SD</th><th class="num">Δ vs Others</th><th class="num">Z-Score</th><th>Status</th></tr></thead>
+        <tbody>${chains.slice().sort((a,b)=>(b.flagged?1:0)-(a.flagged?1:0)||a.chain-b.chain).map(c=>`<tr style="${c.flagged?'background:#fef2f2':''}">
+          <td><b>Chain ${esc(c.chain)}</b> <span class="mini-sub">(group ${esc(c.group)})</span></td>
+          <td class="num">${esc(c.n_draws)}</td>
+          <td class="num">${c.mean_ll!=null?fmt(c.mean_ll,2):"—"} ± ${c.sd_ll!=null?fmt(c.sd_ll,2):"—"}</td>
+          <td class="num ${c.flagged?'diag-bad':'diag-muted'}">${c.delta_ll!=null?(c.delta_ll>=0?'+':'')+fmt(c.delta_ll,2):"—"}</td>
+          <td class="num ${c.flagged?'diag-bad':'diag-muted'}">${c.z_score!=null?fmt(c.z_score,2):"—"}</td>
+          <td>${c.frozen?'<span class="pill pill-bad">FROZEN</span>':(c.flagged?'<span class="pill pill-bad">OUTLIER</span>':'<span class="diag-muted">OK</span>')}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>
+    </div>` : ""}
+    <div class="card">
+      <h2>Interactive Pair / Corner Plot <span style="display:inline-flex;gap:8px;align-items:center">${draws.n?`<button class="dl-btn" id="corner-dl-svg">Download SVG</button>`:""}</span></h2>
+      ${draws.n ? `
+        <p class="desc">Select 2–7 parameters to inspect marginal histograms (diagonal) and 2D posterior correlations (lower triangle). Correlation badges highlight <b>only</b> when <code>|r| ≥ 0.70</code>.</p>
+        <div class="controls">
+          <div class="mode-pills"><button class="mode-pill ${!pui.showPrior?'active':''}" id="cp-post">Fit to posterior</button><button class="mode-pill ${pui.showPrior?'active':''}" id="cp-prior">Show prior breadth</button></div>
+          ${draws.chain ? `<label><input type="checkbox" id="cp-chain" ${pui.colorByChain?'checked':''}/> Color by chain/cloud</label>` : `<span class="mini-sub">Single-sample draws (no chain IDs persisted)</span>`}
+          <span class="mini-sub">Showing ${pui.selectedParams.length} / ${availCols.length} params · ${draws.n} thinned draws</span>
+        </div>
+        <div class="param-chips" id="cp-params">${availCols.map(c=>{ const chk=pui.selectedParams.includes(c); return `<label class="param-chip ${chk?'checked':''}"><input type="checkbox" data-cp-param="${esc(c)}" ${chk?'checked':''}/> ${esc(c)}</label>`; }).join("")}</div>
+        <div class="svg-wrap" id="corner-svg">${makeCornerPlotSVG(hyp, pui.selectedParams, pui)}</div>
+      ` : `<p class="desc">No draw sample persisted for this hypothesis — pair/corner plot unavailable (pass <code>diagnostics_out_path="output/posterior_diagnostics.json"</code> or save <code>output/posterior_draws*.csv</code> to enable).</p>`}
+    </div>
+  `;
+
+  pane.querySelectorAll("[data-phyp]").forEach(b => { b.onclick = () => { pui.hyp = b.getAttribute("data-phyp"); pui.selectedParams = null; renderPosteriorView(run); }; });
+  const pfPost = document.getElementById("pf-post"), pfPrior = document.getElementById("pf-prior");
+  if (pfPost) pfPost.onclick = () => { pui.showPrior = false; renderPosteriorView(run); };
+  if (pfPrior) pfPrior.onclick = () => { pui.showPrior = true; renderPosteriorView(run); };
+  const cpPost = document.getElementById("cp-post"), cpPrior = document.getElementById("cp-prior"), cpChain = document.getElementById("cp-chain"), cpDl = document.getElementById("corner-dl-svg");
+  if (cpPost) cpPost.onclick = () => { pui.showPrior = false; renderPosteriorView(run); };
+  if (cpPrior) cpPrior.onclick = () => { pui.showPrior = true; renderPosteriorView(run); };
+  if (cpChain) cpChain.onchange = e => { pui.colorByChain = e.target.checked; renderPosteriorView(run); };
+  if (cpDl) cpDl.onclick = () => downloadSvgFrom("corner-svg", `${run.job_id}_${pui.hyp}_corner.svg`);
+  pane.querySelectorAll("[data-cp-param]").forEach(inp => {
+    inp.onchange = () => {
+      const nm = inp.getAttribute("data-cp-param");
+      if (inp.checked) {
+        if (!pui.selectedParams.includes(nm)) {
+          if (pui.selectedParams.length >= 7) { inp.checked = false; return; }
+          pui.selectedParams.push(nm);
+        }
+      } else {
+        pui.selectedParams = pui.selectedParams.filter(x => x !== nm);
+      }
+      renderPosteriorView(run);
+    };
+  });
+}
+
+function renderModelView(run){
+  const ms = run.model_sources || { present: false, files: [], excluded_while_sealed: 0 };
+  const files = ms.files || [];
+  const pane = document.getElementById("subview-pane");
+  if (!ms.present || !files.length) {
+    pane.innerHTML = `<div class="card"><h2>Model &amp; Contract Source</h2><p class="desc">No model or contract files available in this workspace yet.</p></div>`;
+    return;
+  }
+  if (!modelUiByRun[run.job_id]) modelUiByRun[run.job_id] = { path: files[0].path };
+  const mui = modelUiByRun[run.job_id];
+  if (!files.some(f => f.path === mui.path)) mui.path = files[0].path;
+  const active = files.find(f => f.path === mui.path) || files[0];
+  const lines = String(active.content || "").split("\n");
+  pane.innerHTML = `<div class="card">
+    <h2>Model &amp; Contract Source <span style="display:inline-flex;gap:8px;align-items:center"><span class="pill pill-gray">${files.length} files</span>${ms.excluded_while_sealed?`<span class="pill pill-blue">${ms.excluded_while_sealed} Stage-2b+ script(s) hidden while sealed</span>`:""}<button class="dl-btn" id="model-copy-btn">Copy Source</button></span></h2>
+    <p class="desc">Read-only, secret-scrubbed view of contracts and <code>model/*.py</code> sources (${active.n_lines} lines · ${active.size_kb} KB${active.truncated?' · truncated at 20 KiB':''}).</p>
+    <div class="file-pills">${files.map(f=>`<button class="file-pill ${f.path===active.path?'active':''}" data-mfile="${esc(f.path)}">${esc(f.path)}</button>`).join("")}</div>
+    <div class="code-shell" data-scroll-key="model-src"><table class="code-tbl"><tbody>${lines.map((ln,i)=>`<tr><td class="code-ln">${i+1}</td><td>${esc(ln)}</td></tr>`).join("")}</tbody></table></div>
+  </div>`;
+  pane.querySelectorAll("[data-mfile]").forEach(b => { b.onclick = () => { mui.path = b.getAttribute("data-mfile"); renderModelView(run); }; });
+  const cpBtn = document.getElementById("model-copy-btn");
+  if (cpBtn) cpBtn.onclick = () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(active.content || "").then(() => {
+        const old = cpBtn.textContent; cpBtn.textContent = "Copied!";
+        setTimeout(() => { cpBtn.textContent = old; }, 1400);
+      }).catch(() => {});
+    }
+  };
+}
+
+function makeScenarioBarSVG(rows, metric){
+  if (!rows.length) return `<div style="padding:16px;color:#64748b">No scenarios for this filter.</div>`;
+  const rowH = 30, W = 780, pad = {l:210, r:90, t:18, b:32}, H = Math.max(140, pad.t + pad.b + rows.length * rowH);
+  const iw = W - pad.l - pad.r;
+  const allV = [0];
+  rows.forEach(r => { allV.push(r.point); if (r.ci_low != null) allV.push(r.ci_low); if (r.ci_high != null) allV.push(r.ci_high); });
+  let vmin = Math.min(...allV), vmax = Math.max(...allV);
+  const sp = (vmax - vmin) || 1;
+  vmin = vmin < 0 ? vmin - 0.08 * sp : 0; vmax += 0.10 * sp;
+  const sx = v => pad.l + ((v - vmin) / Math.max(vmax - vmin, 1e-9)) * iw;
+  const x0 = sx(0);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block">`;
+  for (let i = 0; i <= 4; i++) {
+    const v = vmin + (i/4)*(vmax-vmin), xx = sx(v);
+    svg += `<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H-pad.b}" stroke="#e2e8f0"/><text x="${xx.toFixed(1)}" y="${H-12}" text-anchor="middle" font-size="9.5" fill="#64748b">${fmtSig(v)}</text>`;
+  }
+  svg += `<line x1="${x0.toFixed(1)}" y1="${pad.t}" x2="${x0.toFixed(1)}" y2="${H-pad.b}" stroke="#64748b" stroke-width="1.2"/>`;
+  rows.forEach((r, idx) => {
+    const cy = pad.t + (idx + 0.5) * rowH;
+    const xp = sx(r.point), bx = Math.min(x0, xp), bw = Math.max(2, Math.abs(xp - x0));
+    const col = COLORS[idx % COLORS.length];
+    const tid = addTip([{text:`${r.scenario} · ${metric}`, bold:true}, `Point: ${fmtSig(r.point)}`, r.ci_low!=null?`95% CI: [${fmtSig(r.ci_low)}, ${fmtSig(r.ci_high)}]`:"", r.perspective?`Perspective: ${r.perspective}`:""].filter(Boolean));
+    svg += `<text x="${pad.l-8}" y="${cy+4}" text-anchor="end" font-size="11" font-weight="600" fill="#334155">${esc(r.scenario.slice(0,28))}</text>`;
+    svg += `<rect x="${bx.toFixed(1)}" y="${(cy-8).toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="3" fill="${col}" fill-opacity="0.72" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    if (r.ci_low != null && r.ci_high != null) {
+      const xl = sx(r.ci_low), xh = sx(r.ci_high);
+      svg += `<line x1="${xl.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${xh.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#0f172a" stroke-width="1.6"/>`;
+      svg += `<line x1="${xl.toFixed(1)}" y1="${(cy-4).toFixed(1)}" x2="${xl.toFixed(1)}" y2="${(cy+4).toFixed(1)}" stroke="#0f172a" stroke-width="1.4"/>`;
+      svg += `<line x1="${xh.toFixed(1)}" y1="${(cy-4).toFixed(1)}" x2="${xh.toFixed(1)}" y2="${(cy+4).toFixed(1)}" stroke="#0f172a" stroke-width="1.4"/>`;
+    }
+    svg += `<text x="${Math.max(xp, r.ci_high!=null?sx(r.ci_high):xp)+6}" y="${cy+4}" font-size="10" font-weight="600" fill="#0f172a">${fmtSig(r.point)}</text>`;
+  });
+  return svg + `</svg>`;
+}
+
+function renderPolicyView(run){
+  const pol = run.policy || { present: false, redacted_while_sealed: true };
+  const pane = document.getElementById("subview-pane");
+  if (pol.redacted_while_sealed) {
+    pane.innerHTML = `<div class="card"><h2>Policy Quantities, Scenarios &amp; Publication Brief <span class="pill pill-blue">SEALED</span></h2><div class="note-box"><b>Holdout seal active:</b> Policy scenarios (<code>scenarios.csv</code>), decision answer (<code>answer.json</code>), PSA sensitivity, and publication brief are strictly withheld while the holdout seal is active. They appear automatically once Stage 2b unlocks and completes.</div></div>`;
+    return;
+  }
+  if (!pol.present) {
+    pane.innerHTML = `<div class="card"><h2>Policy Quantities, Scenarios &amp; Publication Brief</h2><p class="desc">No Stage-2b policy outputs (<code>answer.json</code>, <code>scenarios.csv</code>, <code>publication_brief.md</code>) written yet.</p></div>`;
+    return;
+  }
+  const ans = pol.answer || {}, sc = pol.scenarios || { rows: [], metrics: [], perspectives: [] }, sens = pol.sensitivity || {};
+  if (!policyUiByRun[run.job_id]) policyUiByRun[run.job_id] = { metric: sc.metrics[0] || "", perspective: sc.perspectives[0] || "ALL" };
+  const pui = policyUiByRun[run.job_id];
+  if (sc.metrics.length && !sc.metrics.includes(pui.metric)) pui.metric = sc.metrics[0];
+  if (pui.perspective !== "ALL" && !sc.perspectives.includes(pui.perspective)) pui.perspective = sc.perspectives[0] || "ALL";
+  const fltSc = (sc.rows || []).filter(r => (!pui.metric || r.metric === pui.metric) && (pui.perspective === "ALL" || r.perspective === pui.perspective));
+
+  pane.innerHTML = `
+    <div class="card">
+      <h2>Recommended Policy &amp; Decision Summary (<code>output/answer.json</code>)</h2>
+      <div class="kpi-grid" style="margin-top:8px">
+        <div class="kpi"><div class="lbl">Recommended Strategy</div><div class="val" style="font-size:16px">${esc(ans.recommended_strategy || ans.headline_recommendation || "—")}</div><div class="meta">${esc(ans.recommended_strategy_description || "")}</div></div>
+        <div class="kpi"><div class="lbl">Decision Readiness</div><div class="val" style="font-size:16px">${esc(ans.decision_readiness || ans.status || ans.verdict || "—")}</div><div class="meta">${Object.entries(ans.stacking_weights||{}).map(([k,v])=>`${esc(k)} ${fmtPct(v)}`).join(" / ")}</div></div>
+        ${Object.entries(ans.scalars||{}).slice(0,4).map(([k,v])=>`<div class="kpi"><div class="lbl">${esc(k)}</div><div class="val">${typeof v==="number"?fmtSig(v):esc(v)}</div></div>`).join("")}
+      </div>
+      ${(ans.caveats||[]).length ? `<div class="note-box"><b>Key Caveats:</b><ul style="margin:4px 0 0;padding-left:18px">${ans.caveats.map(c=>`<li>${esc(c)}</li>`).join("")}</ul></div>` : ""}
+    </div>
+    ${(sc.rows||[]).length ? `<div class="card">
+      <h2>Scenario Comparison Explorer (<code>output/scenarios.csv</code>) <button class="dl-btn" id="pol-dl-svg">Download SVG</button></h2>
+      <div class="controls">
+        <label>Metric: <select id="pol-met">${sc.metrics.map(m=>`<option value="${esc(m)}" ${m===pui.metric?'selected':''}>${esc(m)}</option>`).join("")}</select></label>
+        <label>Perspective: <select id="pol-pers"><option value="ALL" ${pui.perspective==='ALL'?'selected':''}>ALL</option>${sc.perspectives.map(p=>`<option value="${esc(p)}" ${p===pui.perspective?'selected':''}>${esc(p)}</option>`).join("")}</select></label>
+        <span class="mini-sub">${fltSc.length} rows shown</span>
+      </div>
+      <div class="svg-wrap" id="pol-bar-svg">${makeScenarioBarSVG(fltSc, pui.metric)}</div>
+      <div class="scroll-tbl" style="margin-top:10px;max-height:320px"><table>
+        <thead><tr><th>Scenario</th><th>Metric</th><th>Perspective</th><th class="num">Point</th><th class="num">95% CI</th><th>Horizon / Units</th></tr></thead>
+        <tbody>${fltSc.map(r=>`<tr><td><b>${esc(r.scenario)}</b></td><td>${esc(r.metric)}</td><td><span class="pill pill-gray">${esc(r.perspective)}</span></td><td class="num"><b>${fmtSig(r.point)}</b></td><td class="num">${r.ci_low!=null?`[${fmtSig(r.ci_low)}, ${fmtSig(r.ci_high)}]`:'—'}</td><td style="font-size:11.5px;color:#64748b">${esc([r.horizon,r.units].filter(Boolean).join(" · ")||"—")}</td></tr>`).join("")}</tbody>
+      </table></div>
+    </div>` : ""}
+    ${Object.keys(sens).length ? `<div class="card">
+      <h2>Probabilistic Sensitivity Analysis (<code>output/sensitivity.json</code>)</h2>
+      <div class="metric-chips">${Object.entries(sens.psa_design||{}).map(([k,v])=>`<span class="metric-chip"><span style="color:#64748b">${esc(k)}:</span> <b>${esc(v)}</b></span>`).join("")}${Object.entries(sens).filter(([k])=>k!=="psa_design").map(([k,v])=>`<span class="metric-chip"><span style="color:#64748b">${esc(k)}:</span> <b>${esc(v)}</b></span>`).join("")}</div>
+    </div>` : ""}
+    ${pol.brief_md ? `<div class="card">
+      <h2>Publication Brief (<code>output/publication_brief.md</code>${pol.brief_truncated?' · truncated at 24 KiB':''})</h2>
+      <details data-det-key="${esc(run.job_id)}:pol-brief" ${openDetailsState[run.job_id+":pol-brief"]?'open':''}><summary style="cursor:pointer;font-weight:600;font-size:13px;margin-bottom:8px">Toggle publication brief</summary>
+      <pre class="forensics">${esc(pol.brief_md)}</pre></details>
+    </div>` : ""}
+  `;
+  pane.querySelectorAll("details[data-det-key]").forEach(el => {
+    el.addEventListener("toggle", () => { openDetailsState[el.getAttribute("data-det-key")] = el.open; });
+  });
+  const pm = document.getElementById("pol-met"), pp = document.getElementById("pol-pers"), pdl = document.getElementById("pol-dl-svg");
+  if (pm) pm.onchange = e => { pui.metric = e.target.value; renderPolicyView(run); };
+  if (pp) pp.onchange = e => { pui.perspective = e.target.value; renderPolicyView(run); };
+  if (pdl) pdl.onclick = () => downloadSvgFrom("pol-bar-svg", `${run.job_id}_scenarios.svg`);
 }
 
 function renderVerifyBlock(title, v, detKey){
@@ -2302,25 +4105,41 @@ function renderRun(run){
   const dbgBadge = nBlk > 0
     ? ` <span class="pill pill-bad">${dsum.n_hard_failures||0} hard${dsum.n_pivotal_miss ? ' · ' + dsum.n_pivotal_miss + ' miss' : ''}</span>`
     : (dsum.verifier_ok === true ? ' <span class="pill pill-ok">PASS</span>' : (run.vm_state === "running" ? ' <span class="pill pill-warn">LIVE</span>' : ''));
-  document.getElementById("app").innerHTML=`
+  const postMeta = run.posterior || {};
+  const postBadge = postMeta.total_flags > 0 ? ` <span class="pill pill-warn">${postMeta.total_flags} flag</span>` : (postMeta.present ? ` <span class="pill pill-gray">${(postMeta.hypothesis_order||[]).length}H</span>` : "");
+  const modelCnt = (run.model_sources?.files || []).length;
+  const polMeta = run.policy || {};
+  const polBadge = polMeta.redacted_while_sealed ? ' <span class="pill pill-blue">SEALED</span>' : (polMeta.present ? ' <span class="pill pill-ok">READY</span>' : '');
+  const noticeHtml = deepLinkNotice ? `<div class="warn-banner">${esc(deepLinkNotice)}</div>` : "";
+  document.getElementById("app").innerHTML=`${noticeHtml}
     <div class="kpi-grid">
       <div class="kpi"><div class="lbl">Stage &amp; State</div><div class="val" style="font-size:15px">${esc(run.active_stage)}</div><div class="meta">${esc(run.vm_state)} · ${esc(run.last_sync_local)}</div></div>
       <div class="kpi"><div class="lbl">Elapsed &amp; Cost</div><div class="val">${run.elapsed_hours!=null?run.elapsed_hours+"h":"—"}</div><div class="meta">${run.vm_cost_usd!=null?`VM $${fmt(run.vm_cost_usd,2)} · `:""}LLM $${fmt(run.llm_cost_usd,2)}</div></div>
       <div class="kpi"><div class="lbl">Posterior ESS</div><div class="val">${fmt(essOv,1)} ${essOv!=null?(essOv>=200?'<span class="pill pill-ok">PASS</span>':'<span class="pill pill-warn">LOW</span>'):""}</div><div class="meta">H1: ${fmt(run.ess_summary?.H1,1)} · H2: ${fmt(run.ess_summary?.H2,1)}</div></div>
       <div class="kpi"><div class="lbl">Max R-hat &amp; Dim</div><div class="val">${fmt(rhatOv,4)}</div><div class="meta">${Object.entries(run.param_counts||{}).map(([k,v])=>esc(k)+":"+esc(v)+"D").join(" · ")||"—"}</div></div>
       <div class="kpi"><div class="lbl">Ensemble Split</div><div class="val" style="font-size:16px">${esc(ensTxt)}</div><div class="meta">${esc(ens.ensemble_mode)} · ${esc(ens.stacking_reliability)}</div></div>
-      <div class="kpi"><div class="lbl">Holdout Seal</div><div class="val" style="font-size:16px">${esc(run.seal_status)} <span class="pill pill-blue">looks=${run.holdout_looks}</span></div><div class="meta">Holdout rows hidden while sealed</div></div>
+      <div class="kpi"><div class="lbl">Holdout Seal</div><div class="val" style="font-size:16px">${esc(run.seal_status)} <span class="pill pill-blue">looks=${run.holdout_looks}</span></div><div class="meta">Holdout &amp; policy hidden while sealed</div></div>
     </div>
     <div class="subtabs">
-      <button class="subtab ${currentSubView==='calib'?'active':''}" id="btn-sv-calib">Calibration, Models &amp; Weighting</button>
-      <button class="subtab ${currentSubView==='data'?'active':''}" id="btn-sv-data">Data View (${run.manifest_file_count||0} Gathered &amp; Extracted Files)</button>
+      <button class="subtab ${currentSubView==='calib'?'active':''}" id="btn-sv-calib">Calibration &amp; Fit</button>
+      <button class="subtab ${currentSubView==='posterior'?'active':''}" id="btn-sv-posterior">Posterior &amp; Corner${postBadge}</button>
+      <button class="subtab ${currentSubView==='data'?'active':''}" id="btn-sv-data">Data View (${run.manifest_file_count||0})</button>
+      <button class="subtab ${currentSubView==='model'?'active':''}" id="btn-sv-model">Model Source (${modelCnt})</button>
+      <button class="subtab ${currentSubView==='policy'?'active':''}" id="btn-sv-policy">Policy &amp; Brief${polBadge}</button>
       <button class="subtab ${currentSubView==='debug'?'active':''}" id="btn-sv-debug">Live Debug &amp; Blockers${dbgBadge}</button>
     </div>
     <div id="subview-pane"></div>`;
-  document.getElementById("btn-sv-calib").onclick = () => { currentSubView = "calib"; renderRun(run); };
-  document.getElementById("btn-sv-data").onclick = () => { currentSubView = "data"; renderRun(run); };
-  document.getElementById("btn-sv-debug").onclick = () => { currentSubView = "debug"; renderRun(run); };
+  const bindSv = (id, key) => { const el = document.getElementById(id); if (el) el.onclick = () => { currentSubView = key; syncUrlState(); renderRun(run); }; };
+  bindSv("btn-sv-calib", "calib");
+  bindSv("btn-sv-posterior", "posterior");
+  bindSv("btn-sv-data", "data");
+  bindSv("btn-sv-model", "model");
+  bindSv("btn-sv-policy", "policy");
+  bindSv("btn-sv-debug", "debug");
+  if (currentSubView === "posterior") { renderPosteriorView(run); return; }
   if (currentSubView === "data") { renderDataView(run); return; }
+  if (currentSubView === "model") { renderModelView(run); return; }
+  if (currentSubView === "policy") { renderPolicyView(run); return; }
   if (currentSubView === "debug") { renderDebugView(run); return; }
   document.getElementById("subview-pane").innerHTML=`
     <div class="card">
@@ -2342,7 +4161,7 @@ function renderRun(run){
     </div>
     <div class="grid-2">
       <div class="card" style="margin-bottom:0"><h2>4A. Collected vs. Fitted Data Audit <span class="pill pill-gray">${run.manifest_file_count||0} manifest files</span></h2><div id="data-audit-table"></div></div>
-      <div class="card" style="margin-bottom:0"><h2>4B. External Benchmark Replay</h2><div class="scroll-tbl" id="benchmark-table"></div></div>
+      <div class="card" style="margin-bottom:0"><h2>4B. Benchmarks, Stage-1 Anchors &amp; Pivotal Targets</h2><div class="scroll-tbl" id="benchmark-table"></div></div>
     </div>
     <div class="card">
       <h2>4C. Hardest-to-Fit Data &amp; Cross-Stream Tension Ranking <span class="pill pill-warn">Data Regularity &amp; Transferability</span></h2>
@@ -2350,10 +4169,11 @@ function renderRun(run){
       <div class="scroll-tbl" id="tension-table"></div>
     </div>
     <div class="card">
-      <h2>5. All Fitted Data Streams — Multi-Panel Overview &amp; Interactive Explorer</h2>
+      <h2>5. All Fitted Data Streams — Multi-Panel Overview &amp; Calibration Microscope <span style="display:inline-flex;gap:8px;align-items:center"><div class="mode-pills" id="fit-mode-pills"></div><button class="dl-btn" id="fit-dl-svg">Download SVG</button></span></h2>
+      <div class="controls" id="fit-role-bar" style="margin-bottom:10px"></div>
       <div class="small-grid" id="small-multiples"></div>
       <div class="controls" id="fit-controls"></div>
-      <div class="legend"><span class="legend-item"><span class="swatch" style="background:#0f172a"></span>Observed</span><span class="legend-item"><span class="swatch" style="background:#2563eb"></span>Stacked + 95% CI</span><span class="legend-item"><span class="swatch" style="background:#0d9488"></span>H1</span><span class="legend-item"><span class="swatch" style="background:#ea580c"></span>H2</span></div>
+      <div class="legend" id="fit-legend"></div>
       <div class="svg-wrap" id="fit-chart"></div><div class="scroll-tbl" style="margin-top:12px" id="fit-table"></div>
     </div>`;
 
@@ -2384,44 +4204,79 @@ function renderRun(run){
 
   const sp=st=>st==="COLLECTED"?`<span class="pill pill-blue">COLLECTED</span>`:(st==="NONE_COLLECTED"?`<span class="pill pill-warn">NONE</span>`:`<span class="pill pill-gray">${esc(st)}</span>`);
   document.getElementById("data-audit-table").innerHTML=(run.data_audit||[]).length?`<table><thead><tr><th>Category</th><th class="num">Files</th><th>Status</th><th>Details</th></tr></thead><tbody>`+run.data_audit.map(a=>`<tr><td><b>${esc(a.category)}</b></td><td class="num">${a.n_files}</td><td>${sp(a.status)}</td><td style="font-size:11.5px;color:#334155">${esc(a.detail)}</td></tr>`).join("")+`</tbody></table>`:`<div style="color:#64748b">No manifest files found.</div>`;
-  document.getElementById("benchmark-table").innerHTML=(run.benchmarks||[]).length?`<table><thead><tr><th>Benchmark</th><th>Role</th><th class="num">Obs</th><th class="num">H1</th><th class="num">H2</th></tr></thead><tbody>`+run.benchmarks.map(b=>`<tr><td><b>${esc(b.label)}</b></td><td><span class="pill pill-gray">${esc(b.role)}</span></td><td class="num"><b>${fmt(b.observed,3)}</b></td><td class="num">${fmt(b.h1_modeled,3)} ${b.h1_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h1_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td><td class="num">${fmt(b.h2_modeled,3)} ${b.h2_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h2_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td></tr>`).join("")+`</tbody></table>`:`<div style="padding:14px;color:#64748b">No benchmark replays logged.</div>`;
+  document.getElementById("benchmark-table").innerHTML=(run.benchmarks||[]).length?`<table><thead><tr><th>Benchmark / Target</th><th>Role</th><th class="num">Obs</th><th class="num">Stacked</th><th class="num">H1</th><th class="num">H2</th></tr></thead><tbody>`+run.benchmarks.map(b=>`<tr><td><b>${esc(b.label)}</b></td><td><span class="pill ${b.role==='pivotal_target'?'pill-blue':(b.role==='stage1_anchor'?'pill-warn':'pill-gray')}">${esc(b.role||"bench")}</span></td><td class="num"><b>${fmtSig(b.observed)}</b></td><td class="num">${fmtSig(b.stacked_modeled)}</td><td class="num">${fmtSig(b.h1_modeled)} ${b.h1_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h1_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td><td class="num">${fmtSig(b.h2_modeled)} ${b.h2_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h2_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td></tr>`).join("")+`</tbody></table>`:`<div style="padding:14px;color:#64748b">No benchmark replays logged.</div>`;
   document.getElementById("tension-table").innerHTML=(run.tensions||[]).length?`<table><thead><tr><th>Tension</th><th>Item</th><th>Provenance</th><th>Discrepancy</th><th>Diagnostic</th></tr></thead><tbody>`+run.tensions.map(t=>`<tr><td><span class="pill ${t.severity==='HIGH'?'pill-bad':(t.severity==='MED'?'pill-warn':'pill-ok')}">${esc(t.severity)}</span></td><td><b>${esc(t.item)}</b><div style="font-size:10.5px;color:#64748b">${esc(t.kind)}</div></td><td><span class="pill pill-blue">${esc(t.provenance)}</span></td><td><b>${esc(t.metric_str)}</b></td><td style="font-size:11.5px;color:#334155">${esc(t.note)}</td></tr>`).join("")+`</tbody></table>`:`<div style="padding:14px;color:#64748b">No tension diagnostics computed yet.</div>`;
 
   const summary=run.fit_summary||[], splits=["ALL",...new Set(summary.map(r=>r.split))], metrics=["ALL",...new Set(summary.map(r=>r.metric))];
-  const pref=[...summary.filter(r=>r.split.includes("native")),...summary.filter(r=>r.split==="train"),...summary.filter(r=>r.split.includes("holdout")),...summary.filter(r=>r.split.startsWith("rolling"))];
-  const seenP=new Set(), gridOrder=pref.filter(r=>{if(seenP.has(r.id))return false;seenP.add(r.id);return true;});
+  const roleOrder = { likelihood_cell: 0, aggregate_train: 1, holdout: 2, rolling: 3, pivotal: 4, other: 5 };
+  const roleLabels = { ALL: "All Streams", likelihood_cell: "Likelihood / Subnational Cells", aggregate_train: "Aggregate / Train", rolling: "Rolling-Origin", holdout: "Holdout", pivotal: "Pivotal Targets", other: "Other" };
+  const presentRoles = ["ALL", ...[...new Set(summary.map(r => r.role_group || "other"))].sort((a,b)=>(roleOrder[a]??9)-(roleOrder[b]??9))];
+  const gridOrder = summary.slice().sort((a,b) => ((roleOrder[a.role_group]??9)-(roleOrder[b.role_group]??9)) || a.id.localeCompare(b.id));
   if (!fitUiByRun[run.job_id]) {
-    fitUiByRun[run.job_id] = {split:"ALL",metric:"ALL",selectedId:gridOrder[0]?.id||summary[0]?.id||"",showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false};
+    fitUiByRun[run.job_id] = {role:"ALL",split:"ALL",metric:"ALL",mode:"ts",selectedId:gridOrder[0]?.id||summary[0]?.id||"",showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false,logY:false};
   }
   const ui = fitUiByRun[run.job_id];
+  if (!presentRoles.includes(ui.role)) ui.role = "ALL";
   if (!splits.includes(ui.split)) ui.split = "ALL";
   if (!metrics.includes(ui.metric)) ui.metric = "ALL";
+  if (!["ts","pvo","cal"].includes(ui.mode)) ui.mode = "ts";
   if (!ui.selectedId || !summary.some(r=>r.id===ui.selectedId)) ui.selectedId = gridOrder[0]?.id||summary[0]?.id||"";
+
   function drawFit(){
-    document.getElementById("small-multiples").innerHTML=gridOrder.slice(0,15).map(r=>`<div class="mini-card ${r.id===ui.selectedId?'selected':''}" data-mini="${esc(r.id)}"><div class="mini-hdr"><span>${esc(r.metric)} [${esc(r.stratum)}]</span><span class="mini-sub">${esc(r.split)} · n=${r.n_obs}</span></div>${makeMiniChartSVG(run.fit_series[r.id])}<div class="mini-sub" style="display:flex;justify-content:space-between"><span>WAPE: <b>${fmt(r.wape_stacked,2)}</b></span><span>95% CI: <b>${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</b></span></div></div>`).join("");
-    document.querySelectorAll("#small-multiples [data-mini]").forEach(el=>{el.onclick=()=>{ui.selectedId=el.getAttribute("data-mini");drawFit();};});
-    const flt=summary.filter(r=>(ui.split==="ALL"||r.split===ui.split)&&(ui.metric==="ALL"||r.metric===ui.metric));
+    const modeDefs = [["ts","Time series"],["pvo","Pred vs Obs"],["cal","Calibration"]];
+    document.getElementById("fit-mode-pills").innerHTML = modeDefs.map(([k,lbl]) => `<button class="mode-pill ${ui.mode===k?'active':''}" data-fmode="${k}">${lbl}</button>`).join("");
+    document.querySelectorAll("#fit-mode-pills [data-fmode]").forEach(b => { b.onclick = () => { ui.mode = b.getAttribute("data-fmode"); drawFit(); }; });
+    document.getElementById("fit-dl-svg").onclick = () => downloadSvgFrom("fit-chart", `${run.job_id}_${ui.mode}_${(ui.selectedId||"fit").replace(/[^a-zA-Z0-9_-]+/g,"_")}.svg`);
+
+    document.getElementById("fit-role-bar").innerHTML = `<b>View Group:</b> <div class="mode-pills">${presentRoles.map(rg => {
+      const cnt = rg === "ALL" ? summary.length : summary.filter(r => (r.role_group||"other") === rg).length;
+      return `<button class="mode-pill ${ui.role===rg?'active':''}" data-frole="${esc(rg)}">${esc(roleLabels[rg]||rg)} (${cnt})</button>`;
+    }).join("")}</div>`;
+    document.querySelectorAll("#fit-role-bar [data-frole]").forEach(b => { b.onclick = () => { ui.role = b.getAttribute("data-frole"); drawFit(); }; });
+
+    const flt=gridOrder.filter(r=>(ui.role==="ALL"||(r.role_group||"other")===ui.role)&&(ui.split==="ALL"||r.split===ui.split)&&(ui.metric==="ALL"||r.metric===ui.metric));
     if(flt.length&&!flt.some(r=>r.id===ui.selectedId)) ui.selectedId=flt[0].id;
+    document.getElementById("small-multiples").innerHTML=flt.slice(0,24).map(r=>`<div class="mini-card ${r.id===ui.selectedId?'selected':''}" data-mini="${esc(r.id)}"><div class="mini-hdr"><span>${esc(r.metric)} [${esc(r.stratum)}]</span><span class="mini-sub">${esc(r.split)} · n=${r.n_obs}</span></div>${makeMiniChartSVG(run.fit_series[r.id])}<div class="mini-sub" style="display:flex;justify-content:space-between"><span>WAPE: <b>${fmt(r.wape_stacked,2)}</b></span><span>95% CI: <b class="${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</b>${r.n_out_of_band?` <span style="color:#dc2626">(${r.n_out_of_band} out)</span>`:""}</span></div></div>`).join("");
+    document.querySelectorAll("#small-multiples [data-mini]").forEach(el=>{el.onclick=()=>{ui.selectedId=el.getAttribute("data-mini");drawFit();};});
+
     document.getElementById("fit-controls").innerHTML=`
       <label>Split: <select id="s-sp">${splits.map(s=>`<option value="${esc(s)}" ${s===ui.split?'selected':''}>${esc(s)}</option>`).join("")}</select></label>
       <label>Metric: <select id="s-me">${metrics.map(m=>`<option value="${esc(m)}" ${m===ui.metric?'selected':''}>${esc(m)}</option>`).join("")}</select></label>
       <label>Stream: <select id="s-st">${flt.map(r=>`<option value="${esc(r.id)}" ${r.id===ui.selectedId?'selected':''}>${esc(r.split)} · ${esc(r.metric)} [${esc(r.stratum)}] (n=${r.n_obs})</option>`).join("")}</select></label>
-      <label><input type="checkbox" id="c-ob" ${ui.showObs?'checked':''}/> Obs</label>
-      <label><input type="checkbox" id="c-st" ${ui.showStacked?'checked':''}/> Stacked+CI</label>
-      <label><input type="checkbox" id="c-h1" ${ui.showH1?'checked':''}/> H1</label>
-      <label><input type="checkbox" id="c-h2" ${ui.showH2?'checked':''}/> H2</label>
-      <label><input type="checkbox" id="c-sq" ${ui.sqrtY?'checked':''}/> √Y</label>`;
+      ${ui.mode==="ts" ? `
+        <label><input type="checkbox" id="c-ob" ${ui.showObs?'checked':''}/> Obs</label>
+        <label><input type="checkbox" id="c-st" ${ui.showStacked?'checked':''}/> Stacked+CI</label>
+        <label><input type="checkbox" id="c-h1" ${ui.showH1?'checked':''}/> H1</label>
+        <label><input type="checkbox" id="c-h2" ${ui.showH2?'checked':''}/> H2</label>
+        <label><input type="checkbox" id="c-sq" ${ui.sqrtY?'checked':''}/> √Y</label>
+        <label><input type="checkbox" id="c-lg" ${ui.logY?'checked':''}/> Log Y</label>
+      ` : (ui.mode==="pvo" ? `<label><input type="checkbox" id="c-lg" ${ui.logY?'checked':''}/> Log axes</label>` : `<span class="mini-sub">Pooled across ${flt.length} filtered stream(s)</span>`)}`;
     document.getElementById("s-sp").onchange=e=>{ui.split=e.target.value;drawFit();};
     document.getElementById("s-me").onchange=e=>{ui.metric=e.target.value;drawFit();};
     document.getElementById("s-st").onchange=e=>{ui.selectedId=e.target.value;drawFit();};
-    document.getElementById("c-ob").onchange=e=>{ui.showObs=e.target.checked;drawFit();};
-    document.getElementById("c-st").onchange=e=>{ui.showStacked=e.target.checked;drawFit();};
-    document.getElementById("c-h1").onchange=e=>{ui.showH1=e.target.checked;drawFit();};
-    document.getElementById("c-h2").onchange=e=>{ui.showH2=e.target.checked;drawFit();};
-    document.getElementById("c-sq").onchange=e=>{ui.sqrtY=e.target.checked;drawFit();};
-    document.getElementById("fit-chart").innerHTML=makeFitExplorerSVG(run.fit_series[ui.selectedId],ui);
-    document.getElementById("fit-table").innerHTML=`<table><thead><tr><th>Split</th><th>Metric</th><th>Stratum</th><th class="num">n</th><th class="num">Obs Mean</th><th class="num">Stacked WAPE</th><th class="num">H1 WAPE</th><th class="num">H2 WAPE</th><th class="num">95% CI</th><th class="num">Bias</th></tr></thead><tbody>`+
-      flt.map(r=>`<tr class="clickable ${r.id===ui.selectedId?'selected':''}" data-sid="${esc(r.id)}"><td><span class="pill pill-blue">${esc(r.split)}</span></td><td><b>${esc(r.metric)}</b></td><td>${esc(r.stratum)}</td><td class="num">${r.n_obs}</td><td class="num">${fmt(r.obs_mean,2)}</td><td class="num"><b>${fmt(r.wape_stacked,3)}</b></td><td class="num">${fmt(r.wape_h1,3)}</td><td class="num">${fmt(r.wape_h2,3)}</td><td class="num">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</td><td class="num">${fmt(r.bias,2)}</td></tr>`).join("")+`</tbody></table>`;
+    const bindChk = (id, key, fn) => { const el = document.getElementById(id); if (el) el.onchange = e => { ui[key] = e.target.checked; if (fn) fn(e.target.checked); drawFit(); }; };
+    bindChk("c-ob", "showObs");
+    bindChk("c-st", "showStacked");
+    bindChk("c-h1", "showH1");
+    bindChk("c-h2", "showH2");
+    bindChk("c-sq", "sqrtY", v => { if (v) ui.logY = false; });
+    bindChk("c-lg", "logY", v => { if (v) ui.sqrtY = false; });
+
+    const fitLeg = document.getElementById("fit-legend");
+    const fitChart = document.getElementById("fit-chart");
+    if (ui.mode === "ts") {
+      fitLeg.innerHTML = `<span class="legend-item"><span class="swatch" style="background:#0f172a"></span>Observed (in 95% CI)</span><span class="legend-item"><span class="swatch" style="background:#dc2626"></span>Outside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#2563eb"></span>Stacked + 95% CI${run.fit_series[ui.selectedId]?.has_ci50?' (inner 50% CI)':''}</span><span class="legend-item"><span class="swatch" style="background:#0d9488"></span>H1</span><span class="legend-item"><span class="swatch" style="background:#ea580c"></span>H2</span>`;
+      fitChart.innerHTML = makeFitExplorerSVG(run.fit_series[ui.selectedId], ui);
+    } else if (ui.mode === "pvo") {
+      fitLeg.innerHTML = `<span class="legend-item"><span class="swatch" style="background:#2563eb"></span>Inside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#dc2626"></span>Outside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#94a3b8"></span>1:1 Identity</span>`;
+      fitChart.innerHTML = makePredVsObsSVG(run.fit_series[ui.selectedId], ui);
+    } else {
+      fitLeg.innerHTML = `<span class="mini-sub"><b>Calibration Microscope:</b> Wide blue bars reflect short streams (small n), not an uncertain model. Red dots flag coverage outside the exact Binomial(n, 0.95) 95% expectation.</span>`;
+      fitChart.innerHTML = `<div class="grid-2" style="margin-bottom:0"><div>${makeCoverageCalibrationSVG(flt)}</div><div>${makePitOrZHistSVG(run, flt)}</div></div>`;
+    }
+
+    document.getElementById("fit-table").innerHTML=`<table><thead><tr><th>Split</th><th>Metric</th><th>Stratum</th><th class="num">n</th><th class="num">Obs Mean</th><th class="num">Stacked WAPE</th><th class="num">H1 WAPE</th><th class="num">H2 WAPE</th><th class="num">95% CI (Out)</th><th class="num">Bias</th></tr></thead><tbody>`+
+      flt.map(r=>`<tr class="clickable ${r.id===ui.selectedId?'selected':''}" data-sid="${esc(r.id)}"><td><span class="pill pill-blue">${esc(r.split)}</span></td><td><b>${esc(r.metric)}</b></td><td>${esc(r.stratum)}</td><td class="num">${r.n_obs}</td><td class="num">${fmtSig(r.obs_mean)}</td><td class="num"><b>${fmt(r.wape_stacked,3)}</b></td><td class="num">${fmt(r.wape_h1,3)}</td><td class="num">${fmt(r.wape_h2,3)}</td><td class="num ${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}${r.n_out_of_band?` <span class="diag-bad">(${r.n_out_of_band})</span>`:""}</td><td class="num">${fmtSig(r.bias)}</td></tr>`).join("")+`</tbody></table>`;
     document.querySelectorAll("#fit-table [data-sid]").forEach(tr=>{tr.onclick=()=>{ui.selectedId=tr.getAttribute("data-sid");drawFit();};});
   }
   drawFit();
@@ -2454,7 +4309,7 @@ function renderCompare(){
       </tr>`;
     }).join("")+`</tbody></table></div></div>`;
   document.querySelectorAll("[data-cmp-job]").forEach(tr => {
-    tr.onclick = () => { currentTab = tr.getAttribute("data-cmp-job"); render(); };
+    tr.onclick = () => { currentTab = tr.getAttribute("data-cmp-job"); deepLinkNotice = ""; syncUrlState(); render(); };
   });
 }
 
@@ -2620,6 +4475,8 @@ function render(){
   currentTab = r.job_id;
   renderRun(r);
 }
+resolveInitialDeepLink();
+bindCopyLink();
 render();
 initLiveMode();
 </script>
@@ -2716,12 +4573,34 @@ def build_critic_diagnostic_digest(
     ]
     all_lik = payload.get("likelihood_weights") or []
     all_tens = payload.get("tensions") or []
+    post_block = payload.get("posterior") or {}
+    post_flags: dict[str, Any] = {}
+    if post_block.get("present") and isinstance(post_block.get("hypotheses"), dict):
+        for hk, hd in list(post_block["hypotheses"].items())[:3]:
+            if not isinstance(hd, dict):
+                continue
+            fs = hd.get("flags_summary") or {}
+            collin = [f"{c.get('p1')}~{c.get('p2')}(r={c.get('r')})" for c in (hd.get("collinear_pairs") or [])[:4]]
+            bcrowd = [
+                f"{p.get('name')}({int(round(100*float(p.get('boundary_mass') or 0)))}%)"
+                for p in (hd.get("parameters") or [])
+                if (p.get("boundary_mass") or 0) >= 0.10
+            ][:4]
+            if collin or bcrowd or (fs.get("n_bad_rhat") or 0) or (fs.get("n_low_ess") or 0) or (fs.get("n_flagged_chains") or 0):
+                post_flags[str(hk)] = {
+                    "n_bad_rhat": fs.get("n_bad_rhat", 0),
+                    "n_low_ess": fs.get("n_low_ess", 0),
+                    "n_flagged_chains": fs.get("n_flagged_chains", 0),
+                    "boundary_ge_10pct": bcrowd,
+                    "collinear_ge_0p70": collin,
+                }
     compact = {
         "seal_status": payload.get("seal_status"),
         "holdout_looks": payload.get("holdout_looks"),
         "raw_workspace_pointers": [
             "output/calibration.json",
             "output/calibration_fit.csv",
+            "output/posterior_diagnostics.json",
             "data_collected/manifest.json",
             "data_collected/data_forensics.md",
             "decision_contract.yaml",
@@ -2752,10 +4631,13 @@ def build_critic_diagnostic_digest(
         "recent_smc_traces": all_smc[-4:],
         "recent_amis_traces": all_amis[-5:],
     }
+    if post_flags:
+        compact["posterior_flags_preview"] = post_flags
     raw = json.dumps(_sanitize_json(compact), indent=2, allow_nan=False)
     if len(raw) > max_chars:
         compact["cross_stream_tensions_preview"] = compact["cross_stream_tensions_preview"][:5]
         compact["recent_amis_traces"] = compact["recent_amis_traces"][-3:]
+        compact.pop("posterior_flags_preview", None) if len(json.dumps(_sanitize_json(compact), indent=2, allow_nan=False)) > max_chars else None
         raw = json.dumps(_sanitize_json(compact), indent=2, allow_nan=False)[:max_chars]
     return (
         "\n\n## Host Workspace Orientation Index (Optional Starting Glance)\n"
@@ -2904,9 +4786,12 @@ def build_dashboard_payload(
                     "calibration_method": {"sampler": "pending", "likelihood": "", "n_train_obs": None},
                     "ensemble_stacking": {"weights": {}, "regularized_weights": {}, "pseudo_bma_weights": {}, "member_lpd": {}, "stacked_lpd": None, "effective_n_models": None, "ensemble_mode": "unknown", "stacking_reliability": "unknown", "method": "", "benchmark_pass_rates": {}},
                     "stages": [], "traces": [], "models": [], "likelihood_weights": [], "data_audit": [],
-                    "data_inventory": {"files": [], "claim_map": [], "forensics_md": "", "sealed_redacted": True},
+                    "data_inventory": {"files": [], "claim_map": [], "stream_accounting": [], "role_summary": {}, "forensics_md": "", "sealed_redacted": True},
                     "benchmarks": [], "tensions": [], "tensions_total": 0, "manifest_file_count": 0,
                     "fit_summary": [], "fit_series": {},
+                    "posterior": {"present": False, "hypothesis_order": [], "hypotheses": {}, "total_flags": 0},
+                    "model_sources": {"present": False, "files": [], "excluded_while_sealed": 0},
+                    "policy": {"present": False, "redacted_while_sealed": True},
                     "debug": {
                         "policy_gate": {"present": False},
                         "verify_cal": {"present": False, "ok": None, "stage": "", "hard_codes": [], "hard_failures": [], "warnings": [], "n_hard_failures_total": 0, "n_warnings_total": 0, "withheld_while_sealed": 0, "key_metrics": {}},
@@ -3160,14 +5045,17 @@ def create_live_server(
         def _handle_any(self, method: str) -> None:
             req_hdrs = list(self.headers.items())
             status, ctype, body, hdrs = _dispatch(method, self.path, req_hdrs)
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            for hk, hv in hdrs.items():
-                self.send_header(hk, hv)
-            self.end_headers()
-            if method != "HEAD":
-                self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for hk, hv in hdrs.items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                return
 
         def do_GET(self) -> None:
             self._handle_any("GET")
@@ -3534,7 +5422,10 @@ def pack_run_bundle(
                             skipped_counts["binary_cache"] += 1
                             continue
                         if not allow_holdout:
-                            if nl in ("verifier_report.json",):
+                            if nl in ("verifier_report.json", "answer.json", "scenarios.csv", "sensitivity.json", "publication_brief.md", "holdout_eval.json"):
+                                skipped_counts["sealed_redacted"] += 1
+                                continue
+                            if _HOLDOUT_DATA_FILE_RE.search(nl):
                                 skipped_counts["sealed_redacted"] += 1
                                 continue
                             if nl == "claim_review.json":
@@ -3564,6 +5455,9 @@ def pack_run_bundle(
                         nl = p.name.lower()
                         if _is_secret_filename(nl):
                             skipped_counts["secret_name"] += 1
+                            continue
+                        if not allow_holdout and _SEALED_EXCLUDED_MODEL_SCRIPT_RE.search(nl):
+                            skipped_counts["sealed_redacted"] += 1
                             continue
                         if nl.endswith(_BUNDLE_SKIP_SUFS) or ("_cache" in rel.parts[:-1] and not nl.endswith(".py")):
                             skipped_counts["binary_cache"] += 1

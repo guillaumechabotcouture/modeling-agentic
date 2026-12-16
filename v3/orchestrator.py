@@ -1610,7 +1610,10 @@ class V3Orchestrator:
             if rem_run is not None and rem_run < cal_reserve:
                 cal_stop_reason = "run_deadline_reserve"
                 break
-            cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_rep, indent=2))
+            cal_packet = dict(cal_rep)
+            if resid_brief := self._calibration_residual_brief():
+                cal_packet["calibration_residual_brief"] = resid_brief
+            cal_fix_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(cal_packet, indent=2))
             if prev_cal_timed_out:
                 cal_fix_prompt = (
                     "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2a pass stopped mid-flight after editing files on disk. "
@@ -1644,9 +1647,12 @@ class V3Orchestrator:
                 self._save_snapshot(target_dir=cal_best_snap)
             amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
             xray_blk = self._calibration_xray_prompt_block()
+            g1_packet = dict(cal_rep)
+            if resid_brief := self._calibration_residual_brief():
+                g1_packet["calibration_residual_brief"] = resid_brief
             g1_aut_res, _, _ = self._run_guarded_critic(
                 "stage2a_g1_structural_autopsy",
-                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(cal_rep, indent=2)) + amp_dir + xray_blk,
+                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(g1_packet, indent=2)) + amp_dir + xray_blk,
                 stage_label="stage2a_g1_autopsy", images=self._find_output_pngs(cal_only=True), budget=2.5, home_suffix="_g1_autopsy",
             )
             g1_md = ((g1_aut_res.get("final_text") or "").strip() or "Resolve every structural, convergence, discretization, or coupling hard failure in model/.") + amp_dir
@@ -1658,7 +1664,7 @@ class V3Orchestrator:
             g1_budget = self._builder_cap(16.0, budget_scale, min_headroom=6.0)
             g1_res = self._call_builder(
                 "stage2a_g1_structural_repair",
-                STAGE2A_G1_REPAIR_PROMPT.format(app_dir=str(self.app_dir), verify_json=json.dumps(cal_rep, indent=2), autopsy_md=g1_md),
+                STAGE2A_G1_REPAIR_PROMPT.format(app_dir=str(self.app_dir), verify_json=json.dumps(g1_packet, indent=2), autopsy_md=g1_md),
                 resume=False, budget=g1_budget, timeout_s=self._cal_stage_timeout(max_share_of_run=0.18, downstream_reserve_share=0.35),
                 session_id=s2_session,
             )
@@ -1865,9 +1871,14 @@ class V3Orchestrator:
 
         # Unified Stage 2a.5 pre-policy repair (duplicate stage2a5_finding_repair removed; >=35% reserve enforced!)
         if need_pre_repair and self._has_stage2a5_budget():
-            pre_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps({
-                "visual_summary": cal_vis_obj.get("summary"), "mechanistic_summary": cal_mech_obj.get("summary"), "critical_issues": pre_policy_high[:4],
-            }, indent=2))
+            pre_packet: dict[str, Any] = {
+                "visual_summary": cal_vis_obj.get("summary"),
+                "mechanistic_summary": cal_mech_obj.get("summary"),
+                "critical_issues": pre_policy_high[:4],
+            }
+            if resid_brief := self._calibration_residual_brief():
+                pre_packet["calibration_residual_brief"] = resid_brief
+            pre_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(pre_packet, indent=2))
             pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
                 context, calibration, "stage2a5_pre_policy_repair", "stage2a5_finding_recheck", pre_prompt,
                 use_fresh_frame=fresh_session, is_pivotal_pass=False, base_rev=baseline_review,
@@ -1886,6 +1897,8 @@ class V3Orchestrator:
                 "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
                 "calibration_hard_failures": cal_rep.get("hard_failures") or [],
             }
+            if resid_brief := self._calibration_residual_brief():
+                bt_packet["calibration_residual_brief"] = resid_brief
             pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
                 context, calibration, "stage2a5_pivotal_backtrack", "stage2a5_pivotal_backtrack_recheck",
                 STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2)),
@@ -2127,6 +2140,132 @@ class V3Orchestrator:
                         pass
         except Exception:
             pass
+
+    def _calibration_residual_brief(self) -> dict[str, Any]:
+        """Residual-focused handoff packet across Stage-2a/2a.5 repair rounds (strictly pre-holdout safe).
+
+        Gives each repair round a clear view of what remains unsolved without dictating edits:
+          - Posterior flags (boundary crowding >=10%, R-hat>1.05, ESS<200, |r|>=0.70 collinear pairs, flagged chains)
+          - Hardest-to-fit pre-holdout streams (top 6 by WAPE + 95% CI coverage & out-of-band misses)
+          - Hypothesis-level pivotal target values (observed vs stacked vs H1 vs H2)
+          - Prior repair rounds & rollback history (so round k+1 targets remaining residuals instead of repeating rolled-back edits)
+        """
+        out: dict[str, Any] = {}
+        try:
+            from v3.calibration_dashboard import _extract_posterior_diagnostics, _load_fit_series
+
+            out_dir = self.app_dir / "output"
+            cal_p = out_dir / "calibration.json"
+            cal_d = json.loads(cal_p.read_text(encoding="utf-8")) if (cal_p.is_file() and not cal_p.is_symlink()) else {}
+            if not isinstance(cal_d, dict):
+                cal_d = {}
+
+            # 1. Posterior identifiability, convergence, collinearity & chain flags (never touches holdout)
+            post = _extract_posterior_diagnostics(self.app_dir, cal_d, allow_holdout=False)
+            if post.get("present") and isinstance(post.get("hypotheses"), dict):
+                hyp_brief: dict[str, Any] = {}
+                for hl, hd in post["hypotheses"].items():
+                    if not isinstance(hd, dict):
+                        continue
+                    params = hd.get("parameters") or []
+                    b_crowd = [
+                        f"{p['name']} ({float(p.get('boundary_mass') or 0.0):.0%})"
+                        for p in params
+                        if isinstance(p, dict) and (p.get("boundary_mass") or 0.0) >= 0.10
+                    ][:8]
+                    bad_rhat = [
+                        f"{p['name']} (Rhat={p.get('rhat')})"
+                        for p in params
+                        if isinstance(p, dict) and isinstance(p.get("rhat"), (int, float)) and float(p["rhat"]) > 1.05
+                    ][:8]
+                    low_ess = [
+                        f"{p['name']} (ESS={p.get('ess')})"
+                        for p in params
+                        if isinstance(p, dict) and isinstance(p.get("ess"), (int, float)) and float(p["ess"]) < 200.0
+                    ][:8]
+                    collin = [
+                        f"{c.get('p1')}~{c.get('p2')} (r={c.get('r')})"
+                        for c in (hd.get("collinear_pairs") or [])[:6]
+                        if isinstance(c, dict)
+                    ]
+                    flagged_ch = sum(1 for c in (hd.get("chain_loglik_agreement") or []) if isinstance(c, dict) and c.get("flagged"))
+                    rec: dict[str, Any] = {}
+                    if hd.get("stacking_weight") is not None:
+                        rec["stacking_weight"] = hd["stacking_weight"]
+                    if b_crowd:
+                        rec["boundary_crowded_ge_10pct"] = b_crowd
+                    if bad_rhat:
+                        rec["high_rhat_gt_1p05"] = bad_rhat
+                    if low_ess:
+                        rec["low_ess_lt_200"] = low_ess
+                    if collin:
+                        rec["collinear_pairs_ge_0p70"] = collin
+                    if flagged_ch:
+                        rec["flagged_chains"] = flagged_ch
+                    if rec:
+                        hyp_brief[str(hl)] = rec
+                if hyp_brief:
+                    out["posterior_flags_by_hypothesis"] = hyp_brief
+
+            # 2. Hardest pre-holdout fitted streams + per-hypothesis pivotal targets (strictly allow_holdout=False)
+            series_map, fit_summary = _load_fit_series(self.app_dir, allow_holdout=False)
+            hard_streams = [
+                {
+                    "stream": f"{r['metric']}[{r['stratum']}] ({r['split']})",
+                    "n": r["n_obs"],
+                    "wape": r["wape_stacked"],
+                    "ci95_cov": r["ci_cov"],
+                    "out_of_band": r["n_out_of_band"],
+                }
+                for r in sorted(
+                    (x for x in fit_summary if x.get("wape_stacked") is not None and x.get("role_group") != "pivotal"),
+                    key=lambda x: -(float(x["wape_stacked"]) + 0.5 * float(x.get("n_out_of_band") or 0) / max(1, int(x.get("n_obs") or 1))),
+                )[:6]
+            ]
+            if hard_streams:
+                out["hardest_pre_holdout_streams"] = hard_streams
+
+            piv_by_m: dict[str, dict[str, Any]] = {}
+            for sid, ser in sorted(series_map.items()):
+                if str(ser.get("split") or "").lower() != "pivotal_target":
+                    continue
+                pts = ser.get("points") or []
+                if not pts:
+                    continue
+                pt = pts[0]
+                k = f"{ser.get('metric')}[{ser.get('stratum')}]"
+                ent: dict[str, Any] = {"observed": pt.get("obs"), "stacked": pt.get("stacked")}
+                for hk in ("h1", "h2", "h3"):
+                    if pt.get(hk) is not None:
+                        ent[hk] = pt.get(hk)
+                piv_by_m[k] = ent
+            if piv_by_m:
+                out["pivotal_targets_by_hypothesis"] = piv_by_m
+
+            # 3. Prior repair rounds & rollback ledger (residual memory across iterations)
+            prior_rounds: list[dict[str, Any]] = []
+            for entry in (self._repair_progress_log or [])[-6:]:
+                if not isinstance(entry, dict):
+                    continue
+                sc = entry.get("score") if isinstance(entry.get("score"), dict) else {}
+                rec_r: dict[str, Any] = {
+                    "loop": str(entry.get("loop") or ""),
+                    "iter": entry.get("iter"),
+                    "action": str(entry.get("action") or ""),
+                    "reason": str(entry.get("reason") or ""),
+                }
+                if sc.get("n_hard") is not None:
+                    rec_r["n_hard"] = sc["n_hard"]
+                if sc.get("primary_wape") is not None:
+                    rec_r["primary_wape"] = sc["primary_wape"]
+                if entry.get("after_open_pivotal") is not None:
+                    rec_r["after_open_pivotal"] = list(entry["after_open_pivotal"])[:6]
+                prior_rounds.append(rec_r)
+            if prior_rounds:
+                out["prior_repair_rounds"] = prior_rounds
+        except Exception:
+            pass
+        return out
 
     def _write_calibration_dashboard(self, *, mid_run: bool = False) -> None:
         """Best-effort generation of standalone human-facing calibration dashboard HTML.

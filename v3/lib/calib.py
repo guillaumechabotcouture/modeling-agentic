@@ -1,7 +1,7 @@
 """Domain-agnostic vectorized Bayesian calibration, diagnostics, pre-lock sanity checks, and SMC likelihood."""
 from __future__ import annotations
 
-import atexit, concurrent.futures, contextlib, csv, inspect, math, multiprocessing, os, pickle, sys, threading, time
+import atexit, concurrent.futures, contextlib, csv, inspect, json, math, multiprocessing, os, pickle, sys, tempfile, threading, time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -235,12 +235,339 @@ def _make_loglik_evaluator(
     return _eval_loglik, compute_batches
 
 
+def _clean_diag_float(val: Any, ndigits: int | None = 6) -> float | None:
+    """Convert numeric value to finite Python float (or None for NaN/Inf/invalid)."""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return round(f, ndigits) if ndigits is not None else f
+
+
+def _round_sig(val: float, sig: int = 5) -> float | None:
+    """Round a finite float to `sig` significant digits for compact JSON draw arrays."""
+    if not math.isfinite(val):
+        return None
+    if val == 0.0:
+        return 0.0
+    return float(f"{val:.{sig}g}")
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None and NumPy scalars/arrays with JSON types."""
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    if isinstance(obj, np.ndarray):
+        return [_sanitize_json_obj(x) for x in obj.tolist()]
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(x) for x in obj]
+    return str(obj)
+
+
+def _is_ess_and_mcse_by_param(
+    X_all: np.ndarray, w: np.ndarray, names: Sequence[str], global_ess: float,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Parameter-specific importance-sampling ESS (Owen 2013) and exact weighted-mean MCSE."""
+    n, d = X_all.shape
+    w_arr = np.asarray(w, dtype=float)
+    w_sum = float(np.sum(w_arr))
+    if n == 0 or w_sum <= 0.0 or not math.isfinite(w_sum):
+        return (
+            {str(names[j]): 0.0 for j in range(d)},
+            {str(names[j]): float("nan") for j in range(d)},
+        )
+    wn = w_arr / w_sum
+    w2 = wn * wn
+    ess_map: dict[str, float] = {}
+    mcse_map: dict[str, float] = {}
+    for j in range(d):
+        xj = X_all[:, j]
+        mu, var = _wmean_var(xj, wn)
+        mcse2 = float(np.sum(w2 * ((xj - mu) ** 2)))
+        mcse_j = math.sqrt(max(mcse2, 0.0))
+        if var > 1e-24 and mcse2 > 1e-30:
+            ess_j = float(np.clip(var / mcse2, 0.0, float(n)))
+        else:
+            ess_j = float(max(0.0, global_ess))
+        ess_map[str(names[j])] = round(ess_j, 2)
+        mcse_map[str(names[j])] = round(mcse_j, 6)
+    return ess_map, mcse_map
+
+
+def _top_correlated_pairs(
+    cols: Sequence[str], mat: np.ndarray, *, min_abs_r: float = 0.70, max_pairs: int = 12,
+) -> list[dict[str, Any]]:
+    """Identify strongly collinear parameter pairs (|r| >= min_abs_r) from posterior draws."""
+    if mat.ndim != 2 or mat.shape[0] < 8 or mat.shape[1] < 2:
+        return []
+    d = mat.shape[1]
+    sds = np.std(mat, axis=0)
+    valid = np.isfinite(sds) & (sds > 1e-12)
+    pairs: list[dict[str, Any]] = []
+    for i in range(d):
+        if not valid[i]:
+            continue
+        xi = mat[:, i] - float(np.mean(mat[:, i]))
+        for j in range(i + 1, d):
+            if not valid[j]:
+                continue
+            xj = mat[:, j] - float(np.mean(mat[:, j]))
+            denom = float(np.sqrt(np.sum(xi * xi) * np.sum(xj * xj)))
+            if denom <= 1e-18:
+                continue
+            r = float(np.sum(xi * xj) / denom)
+            if math.isfinite(r) and abs(r) >= float(min_abs_r):
+                pairs.append({"p1": str(cols[i]), "p2": str(cols[j]), "r": round(r, 3)})
+    pairs.sort(key=lambda item: -abs(float(item["r"])))
+    return pairs[:max_pairs]
+
+
+def build_posterior_diagnostics(
+    res: Mapping[str, Any],
+    priors: Sequence[PriorSpec],
+    *,
+    label: str = "H1",
+    max_draws: int = 300,
+    max_draw_params: int = 24,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build a compact (~50-100 KB), JSON-safe posterior diagnostics sidecar for dashboards & audits.
+
+    Combines prior/posterior intervals, variance contraction, boundary mass, per-parameter
+    R-hat / bulk ESS / tail ESS / MCSE, chain log-likelihood agreement, high-|r| collinear pairs,
+    and a thinned draw sample (<= max_draws) for interactive pair/corner plots.
+    """
+    rng = np.random.default_rng(seed)
+    sampler_name = str(res.get("sampler") or "")
+    if not sampler_name:
+        if res.get("surrogate_approximation"):
+            sampler_name = "surrogate_smc_calib"
+        elif "mcmc_telemetry" in res:
+            sampler_name = "waste_free_smc_mcmc"
+        elif "smc_telemetry" in res:
+            sampler_name = "tempered_smc_amis"
+        else:
+            sampler_name = "amis_imis"
+
+    prior_draws = res.get("prior_draws") if isinstance(res.get("prior_draws"), Mapping) else {}
+    all_draws = res.get("all_draws") if isinstance(res.get("all_draws"), Mapping) else {}
+    post_draws = res.get("posterior_draws") if isinstance(res.get("posterior_draws"), Mapping) else {}
+    raw_w = res.get("weights")
+    w_norm: np.ndarray | None = None
+    if raw_w is not None:
+        w_arr = np.asarray(raw_w, dtype=float).ravel()
+        if w_arr.size > 0 and np.all(np.isfinite(w_arr)) and np.all(w_arr >= 0.0) and float(np.sum(w_arr)) > 0.0:
+            w_norm = w_arr / float(np.sum(w_arr))
+
+    rhat_map = res.get("rhat_by_param") if isinstance(res.get("rhat_by_param"), Mapping) else {}
+    ess_map = res.get("ess_by_param") if isinstance(res.get("ess_by_param"), Mapping) else {}
+    tail_ess_map = res.get("tail_ess_by_param") if isinstance(res.get("tail_ess_by_param"), Mapping) else {}
+    mcse_map = res.get("mcse_by_param") if isinstance(res.get("mcse_by_param"), Mapping) else {}
+
+    per_param: dict[str, dict[str, Any]] = {}
+    for p in priors:
+        lo, hi = p._bounds()
+        xp_raw = prior_draws.get(p.name)
+        xp = np.asarray(xp_raw, dtype=float).ravel() if xp_raw is not None else p.sample(2000, rng)
+        xp = xp[np.isfinite(xp)]
+        if xp.size < 2:
+            xp = p.sample(2000, rng)
+        pr_mean, pr_var = _wmean_var(xp)
+        pr_q025, pr_q50, pr_q975 = (float(x) for x in np.quantile(xp, [0.025, 0.50, 0.975]))
+
+        xa_raw = all_draws.get(p.name)
+        xo_raw = post_draws.get(p.name)
+        xa = np.asarray(xa_raw, dtype=float).ravel() if xa_raw is not None else np.array([], dtype=float)
+        xo = np.asarray(xo_raw, dtype=float).ravel() if xo_raw is not None else np.array([], dtype=float)
+
+        use_weighted = (w_norm is not None and xa.size == w_norm.size and xa.size > 0 and np.all(np.isfinite(xa)))
+        if use_weighted:
+            assert w_norm is not None
+            po_mean, po_var = _wmean_var(xa, w_norm)
+            order = np.argsort(xa)
+            cdf, last = np.cumsum(w_norm[order]), len(xa) - 1
+            q025, q25, q50, q75, q975 = (
+                float(xa[order[min(int(np.searchsorted(cdf, q)), last)]])
+                for q in (0.025, 0.25, 0.50, 0.75, 0.975)
+            )
+            b_mass = 0.0
+            if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
+                span = hi - lo
+                b_mass = max(
+                    float(np.sum(w_norm[xa <= lo + 0.02 * span])),
+                    float(np.sum(w_norm[xa >= hi - 0.02 * span])),
+                )
+        elif xo.size > 0 and np.any(np.isfinite(xo)):
+            xof = xo[np.isfinite(xo)]
+            po_mean, po_var = _wmean_var(xof)
+            q025, q25, q50, q75, q975 = (float(x) for x in np.quantile(xof, [0.025, 0.25, 0.50, 0.75, 0.975]))
+            b_mass = 0.0
+            if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
+                span = hi - lo
+                b_mass = max(float(np.mean(xof <= lo + 0.02 * span)), float(np.mean(xof >= hi - 0.02 * span)))
+        else:
+            po_mean = po_var = float("nan")
+            q025 = q25 = q50 = q75 = q975 = float("nan")
+            b_mass = 0.0
+
+        po_sd = math.sqrt(max(po_var, 0.0)) if math.isfinite(po_var) else float("nan")
+        contraction = max(0.0, 1.0 - (po_var / pr_var)) if (math.isfinite(po_var) and pr_var > 1e-24) else None
+        rhat_v = _clean_diag_float(rhat_map.get(p.name), 4)
+        ess_v = _clean_diag_float(ess_map.get(p.name), 2)
+        tail_ess_v = _clean_diag_float(tail_ess_map.get(p.name), 2)
+        mcse_v = _clean_diag_float(mcse_map.get(p.name), 6)
+        if mcse_v is None and ess_v is not None and ess_v > 0.0 and math.isfinite(po_sd):
+            mcse_v = _clean_diag_float(po_sd / math.sqrt(ess_v), 6)
+
+        per_param[p.name] = {
+            "dist": p.dist,
+            "lo": _clean_diag_float(lo, 6),
+            "hi": _clean_diag_float(hi, 6),
+            "source": str(p.source or "")[:160],
+            "prior_mean": _clean_diag_float(pr_mean, 6),
+            "prior_sd": _clean_diag_float(math.sqrt(max(pr_var, 0.0)), 6),
+            "prior_q025": _clean_diag_float(pr_q025, 6),
+            "prior_median": _clean_diag_float(pr_q50, 6),
+            "prior_q975": _clean_diag_float(pr_q975, 6),
+            "post_mean": _clean_diag_float(po_mean, 6),
+            "post_median": _clean_diag_float(q50, 6),
+            "post_sd": _clean_diag_float(po_sd, 6),
+            "post_q025": _clean_diag_float(q025, 6),
+            "post_q25": _clean_diag_float(q25, 6),
+            "post_q75": _clean_diag_float(q75, 6),
+            "post_q975": _clean_diag_float(q975, 6),
+            "post_95ci": [_clean_diag_float(q025, 6), _clean_diag_float(q975, 6)],
+            "variance_contraction": _clean_diag_float(contraction, 3) if contraction is not None else None,
+            "boundary_mass": _clean_diag_float(b_mass, 3),
+            "rhat": rhat_v,
+            "ess": ess_v,
+            "tail_ess": tail_ess_v,
+            "mcse": mcse_v,
+        }
+
+    # Build compact thinned draw table + collinearity alerts
+    p_names = [p.name for p in priors if p.name in post_draws]
+    n_avail = min((len(np.asarray(post_draws[nm]).ravel()) for nm in p_names), default=0)
+    draws_block: dict[str, Any] = {"n": 0, "columns": [], "values": {}}
+    collinear_pairs: list[dict[str, Any]] = []
+    if p_names and n_avail > 0:
+        if len(p_names) > max_draw_params:
+            def _param_rank(nm: str) -> tuple[float, float, str]:
+                meta = per_param.get(nm, {})
+                r_pen = float(meta.get("rhat") or 1.0)
+                b_pen = float(meta.get("boundary_mass") or 0.0)
+                c_val = float(meta.get("variance_contraction") or 0.0)
+                return (-(1.0 if r_pen > 1.05 or b_pen >= 0.10 else 0.0), -c_val, nm)
+            keep_names = sorted(p_names, key=_param_rank)[:max_draw_params]
+        else:
+            keep_names = list(p_names)
+        full_mat = np.column_stack([np.asarray(post_draws[nm], dtype=float).ravel()[:n_avail] for nm in keep_names])
+        fin_rows = np.all(np.isfinite(full_mat), axis=1)
+        fin_idx = np.flatnonzero(fin_rows)
+        if fin_idx.size > 0:
+            collinear_pairs = _top_correlated_pairs(keep_names, full_mat[fin_idx], min_abs_r=0.70, max_pairs=12)
+            n_take = min(int(max(1, max_draws)), int(fin_idx.size))
+            if n_take < fin_idx.size:
+                sel = np.sort(rng.choice(fin_idx, size=n_take, replace=False))
+            else:
+                sel = fin_idx
+            vals_out: dict[str, list[float | None]] = {}
+            for j, nm in enumerate(keep_names):
+                vals_out[nm] = [_round_sig(float(v), 5) for v in full_mat[sel, j]]
+            draws_block = {"n": int(sel.size), "columns": keep_names, "values": vals_out}
+            raw_cids = res.get("posterior_chain_ids")
+            if raw_cids is not None:
+                cids = np.asarray(raw_cids).ravel()
+                if cids.size >= n_avail:
+                    draws_block["chain"] = [int(cids[i]) for i in sel]
+
+    chain_agree_raw = res.get("chain_loglik_agreement")
+    chain_agree = _sanitize_json_obj(chain_agree_raw[:64]) if isinstance(chain_agree_raw, list) else []
+
+    return _sanitize_json_obj({
+        "schema": 1,
+        "label": str(label),
+        "sampler": sampler_name,
+        "degenerate": bool(res.get("degenerate", False)),
+        "ess": _clean_diag_float(res.get("ess"), 2),
+        "rhat_max": _clean_diag_float(res.get("rhat_max"), 4),
+        "pareto_k": _clean_diag_float(res.get("pareto_k"), 3),
+        "n_lik_evals": int(res.get("n_lik_evals") or 0),
+        "stopped_reason": str(res.get("stopped_reason") or ""),
+        "parameters": per_param,
+        "collinear_pairs": collinear_pairs,
+        "chain_loglik_agreement": chain_agree,
+        "draws": draws_block,
+    })
+
+
+def write_posterior_diagnostics(
+    out_path: str | Path,
+    diag: Mapping[str, Any],
+    *,
+    label: str | None = None,
+) -> Path:
+    """Atomically write or merge a hypothesis entry into `output/posterior_diagnostics.json`.
+
+    Refuses writing through a symlink and strips non-finite floats so JSON is strictly RFC-8259 valid.
+    """
+    p = Path(out_path)
+    if p.is_symlink():
+        raise ValueError(f"Refusing to write posterior diagnostics through symlink: {p}")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    clean_diag = _sanitize_json_obj(dict(diag))
+    eff_label = str(label or clean_diag.get("label") or "H1")
+    clean_diag["label"] = eff_label
+
+    payload: dict[str, Any] = {"schema": 1, "hypotheses": {}}
+    if p.exists() and not p.is_symlink():
+        try:
+            existing = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("hypotheses"), dict):
+                payload["hypotheses"].update(existing["hypotheses"])
+            elif isinstance(existing, dict) and isinstance(existing.get("parameters"), dict):
+                old_lbl = str(existing.get("label") or "H1")
+                payload["hypotheses"][old_lbl] = existing
+        except Exception:
+            pass
+    payload["hypotheses"][eff_label] = clean_diag
+    raw_txt = json.dumps(_sanitize_json_obj(payload), indent=2, allow_nan=False)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".posterior_diag_", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw_txt)
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return p
+
+
 def amis_imis(
     loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, priors: list[PriorSpec], *,
     n_init: int = 8000, n_steps: int = 5, n_batch: int = 2000, n_post: int = 500, ess_target: float = 600.0,
     max_wall_s: float | None = None, early_stop_flat_ess: bool = False, verbose: bool = False, seed: int = 42,
     loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
-    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None, _compute_module: Any | None = None,
+    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None,
+    diagnostics_out_path: str | Path | None = None, diagnostics_label: str = "H1",
+    _compute_module: Any | None = None,
 ) -> dict[str, Any]:
     """Vectorized Adaptive Mixture Importance Sampling (IMIS) with full convergence diagnostics."""
     _eval_loglik, compute_batches = _make_loglik_evaluator(
@@ -313,15 +640,20 @@ def amis_imis(
     degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
     if degenerate:
         post_draws, rhats, n_unique_post = {names[j]: np.array([], dtype=float) for j in range(d)}, np.full(d, float("nan"), dtype=float), 0
+        ess_by_param = {names[j]: 0.0 for j in range(d)}
+        mcse_by_param = {names[j]: float("nan") for j in range(d)}
     else:
         idx = np.minimum(np.searchsorted(np.cumsum(w), (rng.random() + np.arange(n_post)) / n_post), len(w) - 1)
         post_draws, rhats, n_unique_post = {names[j]: X_all[idx, j].copy() for j in range(d)}, _split_batch_rhat(X_all, w, rng=rng), int(len(np.unique(idx)))
+        ess_by_param, mcse_by_param = _is_ess_and_mcse_by_param(X_all, w, names, ess)
     rhat_max_val = float(np.nanmax(rhats)) if np.any(np.isfinite(rhats)) else (float("inf") if np.any(np.isposinf(rhats)) else float("nan"))
     elapsed_tot = time.monotonic() - t_start
     out: dict[str, Any] = {
+        "sampler": "amis_imis",
         "degenerate": degenerate, "posterior_draws": post_draws, "prior_draws": prior_draws,
         "all_draws": {names[j]: X_all[:, j] for j in range(d)}, "weights": w,
-        "ess": round(ess, 2), "n_total_evals": int(n_total), "n_lik_evals": int(n_lik_evals),
+        "ess": round(ess, 2), "ess_by_param": ess_by_param, "mcse_by_param": mcse_by_param,
+        "n_total_evals": int(n_total), "n_lik_evals": int(n_lik_evals),
         "n_post": int(0 if degenerate else n_post), "n_unique_post": n_unique_post, "pareto_k": _pareto_khat(log_w),
         "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
         "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
@@ -330,6 +662,12 @@ def amis_imis(
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
+    if diagnostics_out_path is not None:
+        write_posterior_diagnostics(
+            diagnostics_out_path,
+            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
+            label=diagnostics_label,
+        )
     return out
 
 
@@ -524,7 +862,9 @@ def tempered_smc_amis(
     ess_target: float = 600.0, max_wall_s: float | None = None, early_stop_flat_ess: bool = False,
     verbose: bool = False, seed: int = 42,
     loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
-    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None, _compute_module: Any | None = None,
+    chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None,
+    diagnostics_out_path: str | Path | None = None, diagnostics_label: str = "H1",
+    _compute_module: Any | None = None,
 ) -> dict[str, Any]:
     """Adaptive Tempered Resample-Move SMC warm-start followed by exact importance-corrected AMIS in probit-prior space.
 
@@ -768,15 +1108,20 @@ def tempered_smc_amis(
     degenerate = float(w.sum()) <= 0.0 or ess <= 0.0
     if degenerate:
         post_draws, rhats, n_unique_post = {names[j]: np.array([], dtype=float) for j in range(d)}, np.full(d, float("nan"), dtype=float), 0
+        ess_by_param = {names[j]: 0.0 for j in range(d)}
+        mcse_by_param = {names[j]: float("nan") for j in range(d)}
     else:
         idx = np.minimum(np.searchsorted(np.cumsum(w), (rng.random() + np.arange(n_post)) / n_post), len(w) - 1)
         post_draws, rhats, n_unique_post = {names[j]: X_all[idx, j].copy() for j in range(d)}, _split_batch_rhat(X_all, w, rng=rng), int(len(np.unique(idx)))
+        ess_by_param, mcse_by_param = _is_ess_and_mcse_by_param(X_all, w, names, ess)
     rhat_max_val = float(np.nanmax(rhats)) if np.any(np.isfinite(rhats)) else (float("inf") if np.any(np.isposinf(rhats)) else float("nan"))
     elapsed_tot = time.monotonic() - t_start
     out = {
+        "sampler": "tempered_smc_amis",
         "degenerate": degenerate, "posterior_draws": post_draws, "prior_draws": prior_draws,
         "all_draws": {names[j]: X_all[:, j] for j in range(d)}, "weights": w,
-        "ess": round(ess, 2), "n_total_evals": int(smc_evals + n_is_total), "n_lik_evals": int(n_lik_evals),
+        "ess": round(ess, 2), "ess_by_param": ess_by_param, "mcse_by_param": mcse_by_param,
+        "n_total_evals": int(smc_evals + n_is_total), "n_lik_evals": int(n_lik_evals),
         "n_post": int(0 if degenerate else n_post), "n_unique_post": n_unique_post, "pareto_k": _pareto_khat(log_w),
         "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
         "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
@@ -794,6 +1139,12 @@ def tempered_smc_amis(
     }
     if compute_batches:
         out["compute_telemetry"] = compute_batches
+    if diagnostics_out_path is not None:
+        write_posterior_diagnostics(
+            diagnostics_out_path,
+            build_posterior_diagnostics(out, priors, label=diagnostics_label, seed=seed),
+            label=diagnostics_label,
+        )
     return out
 
 

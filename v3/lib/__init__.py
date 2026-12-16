@@ -25,6 +25,7 @@ _SUBMODULES = frozenset({
     "plots",
 })
 _ATTR_MAP: dict[str, tuple[str, str]] = {
+    "build_posterior_diagnostics": ("v3.lib.calib", "build_posterior_diagnostics"),
     "parallel_pool": ("v3.lib.calib", "parallel_pool"),
     "pre_lock_sanity_check": ("v3.lib.calib", "pre_lock_sanity_check"),
     "propagate_stage1_priors": ("v3.lib.calib", "propagate_stage1_priors"),
@@ -34,6 +35,7 @@ _ATTR_MAP: dict[str, tuple[str, str]] = {
     "surrogate_smc_calib": ("v3.lib.calib_samplers", "surrogate_smc_calib"),
     "tempered_smc_amis": ("v3.lib.calib", "tempered_smc_amis"),
     "waste_free_smc_mcmc": ("v3.lib.calib_samplers", "waste_free_smc_mcmc"),
+    "write_posterior_diagnostics": ("v3.lib.calib", "write_posterior_diagnostics"),
     "budget_cap_affordability_grid": ("v3.lib.cea", "budget_cap_affordability_grid"),
     "do_no_harm_frontier": ("v3.lib.cea", "do_no_harm_frontier"),
     "risk_gradient_policy_curve": ("v3.lib.cea", "risk_gradient_policy_curve"),
@@ -48,6 +50,7 @@ __all__ = [
     "compute",
     "ensemble",
     "plots",
+    "build_posterior_diagnostics",
     "parallel_pool",
     "propagate_stage1_priors",
     "pre_lock_sanity_check",
@@ -57,6 +60,7 @@ __all__ = [
     "surrogate_smc_calib",
     "tempered_smc_amis",
     "waste_free_smc_mcmc",
+    "write_posterior_diagnostics",
     "draw_compartment_schematic",
     "do_no_harm_frontier",
     "budget_cap_affordability_grid",
