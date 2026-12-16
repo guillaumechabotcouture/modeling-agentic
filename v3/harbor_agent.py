@@ -216,7 +216,7 @@ if _HARBOR_AVAILABLE:
             return "modeling-agentic-v3"
 
         def version(self) -> str:
-            return "4.4.0"
+            return "4.4.1"
 
         def _opts(self) -> V3AgentOptions:
             assert isinstance(self.options, V3AgentOptions)
