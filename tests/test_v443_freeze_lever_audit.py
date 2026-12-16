@@ -193,6 +193,24 @@ def test_issue_523_pre_unlock_trial_replay_stays_frozen_and_strict_single_look_e
         cal_p.write_text(json.dumps(d, indent=2), encoding="utf-8")
         assert mgr.verify_frozen_integrity()["ok"] is False, f"Pre-unlock mutation #{idx} bypassed freeze!"
 
+    # Benign provenance string "posterior": "frozen Stage-2a draws, scored once, no refit" keeps holdout_looks=1,
+    # while dict/list/refit-claiming "posterior" still fails frozen integrity!
+    d_ok = json.loads(json.dumps(orig))
+    d_ok["holdout_eval"] = {"split": "holdout", "n_rows": 6, "posterior": "frozen Stage-2a draws, scored once, no refit"}
+    cal_p.write_text(json.dumps(d_ok, indent=2), encoding="utf-8")
+    led_ok = mgr.record_post_unlock_evaluation(label="verify_posterior_str_note")
+    assert led_ok["holdout_looks"] == 1 and mgr.verify_frozen_integrity()["ok"] is True, led_ok
+
+    d_refit = json.loads(json.dumps(d_ok))
+    d_refit["holdout_eval"]["posterior"] = "refitted on 2021-2023 holdout"
+    cal_p.write_text(json.dumps(d_refit, indent=2), encoding="utf-8")
+    assert mgr.verify_frozen_integrity()["ok"] is False
+
+    d_dict = json.loads(json.dumps(d_ok))
+    d_dict["holdout_eval"]["posterior"] = {"beta": 0.42}
+    cal_p.write_text(json.dumps(d_dict, indent=2), encoding="utf-8")
+    assert mgr.verify_frozen_integrity()["ok"] is False
+
     # Replay-local fork_invariance / convergence keys must NOT pollute verifier metrics
     ws_met = tmp_path / "ws_metrics"
     _write_valid_workspace(ws_met)
@@ -260,6 +278,29 @@ def test_issue_522_frozen_probe_precedence_shadowing_and_pre_unlock_gate(tmp_pat
     assert "POST_FREEZE_BOLTON" in full_rep["hard_codes"], full_rep
     joined = " | ".join(full_rep["hard_failures"])
     assert "shadow" in joined and "L2=False" in joined, full_rep["hard_failures"]
+
+    # 3. Pre-unlock stage='cal' catches list-typed or mismatched-key status_quo_train_modeled BEFORE holdout freeze!
+    ws_list = tmp_path / "ws_probe_list"
+    _write_valid_workspace(ws_list)
+    (ws_list / "model" / "engine.py").write_text(
+        "def simulate(x):\n    return x\n"
+        "def v3_coupling_probe(data_dir):\n"
+        "    return {'same_engine_verified': True, 'status_quo_train_modeled': [100.0, 110.0], 'status_quo_scenarios': ['S0']}\n",
+        encoding="utf-8",
+    )
+    cal_list = verifier.verify_workspace(ws_list, stage="cal", write_report=False)
+    assert not cal_list["ok"]
+    assert any("without a non-empty dict for 'status_quo_train_modeled'" in m for m in cal_list["hard_failures"]), cal_list
+
+    (ws_list / "model" / "engine.py").write_text(
+        "def simulate(x):\n    return x\n"
+        "def v3_coupling_probe(data_dir):\n"
+        "    return {'same_engine_verified': True, 'status_quo_train_modeled': {'wrong_key_2020': 100.0}}\n",
+        encoding="utf-8",
+    )
+    cal_badk = verifier.verify_workspace(ws_list, stage="cal", write_report=False)
+    assert not cal_badk["ok"]
+    assert any("matching 0 numeric split='train' rows" in m for m in cal_badk["hard_failures"]), cal_badk
 
 
 def test_issue_522_post_freeze_bolton_detection_bypasses_and_zero_false_positives(tmp_path: Path) -> None:

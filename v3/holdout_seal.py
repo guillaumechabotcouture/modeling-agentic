@@ -70,7 +70,13 @@ _BENIGN_HOLDOUT_PPC_RE = re.compile(
     r"^(?:(?:holdout|held_?out|trial|rct|prospective|unblinded)_)?(?:posterior_predictive|ppc)"
     r"(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes|median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|lower|upper|lo|hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975|pred|preds|prediction|predictions|forecast|forecasts|point|value|rr|ve|irr|hr|or)(?:_(?:median|mean|sd|std|ci|95_?ci|90_?ci|low|high|lower|upper|lo|hi|q025|q05|q50|q95|q975|p025|p05|p50|p95|p975|\d+))?)?$"
 )
-_BENIGN_HOLDOUT_REF_RE = re.compile(r"^posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label)$")
+_BENIGN_HOLDOUT_REF_RE = re.compile(
+    r"^(?:posterior|frozen_posterior|posterior_draws_source|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label))$"
+)
+_UNNEGATED_REFIT_TEXT_RE = re.compile(
+    r"(?<!no\s)(?<!not\s)(?<!without\s)(?<!never\s)\b(?:refit|refitted|recalibrated|reestimated|retuned)\b",
+    re.I,
+)
 _BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
     r"^(?:no_refit|uses_frozen_posterior|frozen_parameters|fitted_model_unchanged|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
 )
@@ -233,7 +239,11 @@ def _is_mutation_payload_key(key: str, val: Any) -> bool:
     if _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm):
         return val is not True
     if _BENIGN_HOLDOUT_REF_RE.match(norm):
-        return not isinstance(val, (str, type(None)))
+        if val is None:
+            return False
+        if isinstance(val, str) and len(val) <= 300 and not _UNNEGATED_REFIT_TEXT_RE.search(val):
+            return False
+        return True
     if norm in _MUTATION_PAYLOAD_EXACT:
         return True
     if _BENIGN_HOLDOUT_COUNT_RE.match(norm):

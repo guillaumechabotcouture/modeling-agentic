@@ -648,6 +648,31 @@ def check_pre_unlock_frozen_probe(
                 return
             if pobj.get("same_engine_verified") is False:
                 hard.append(f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} reported same_engine_verified=False")
+            sq_train, sq_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios")
+            has_train = isinstance(sq_train, dict) and bool(sq_train)
+            has_scen = isinstance(sq_scen, dict) and bool(sq_scen)
+            if pobj.get("same_engine_verified") is True and not has_train and not has_scen:
+                hard.append(
+                    f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} returned same_engine_verified=True "
+                    "without a non-empty dict for 'status_quo_train_modeled' (mapping '<metric>|<stratum>|<period>' -> float) "
+                    "or 'status_quo_scenarios' (mapping '<scenario>|<metric>' -> float); fix before holdout freeze"
+                )
+            elif has_train and (cal_csv := app_dir / "output" / "calibration_fit.csv").is_file():
+                train_keys: set[str] = set()
+                for r in _load_csv_rows(cal_csv):
+                    if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
+                        continue
+                    train_keys.add(f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}")
+                    if r.get("row_id"):
+                        train_keys.add(str(r["row_id"]))
+                if train_keys and not any(
+                    str(pk) in train_keys and _to_float(pv) is not None for pk, pv in sq_train.items()
+                ):
+                    hard.append(
+                        f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} returned 'status_quo_train_modeled' "
+                        "keys matching 0 numeric split='train' rows in output/calibration_fit.csv "
+                        "(use '<metric>|<stratum>|<period>' -> float keys matching calibration_fit.csv)"
+                    )
             _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})")
             if "lever_flow_audit" in pobj and pobj.get("lever_flow_audit") is not None:
                 from v3._verifier.policy import audit_lever_flow_map
