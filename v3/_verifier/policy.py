@@ -33,7 +33,10 @@ from v3._verifier.common import (
 from v3._verifier.repro import _collect_prob_draw_counts
 
 _UNIT_MULTS = {"thousand": 1e3, "million": 1e6, "billion": 1e9, "k": 1e3, "m": 1e6, "b": 1e9}
-_AUX_TOP_KEYS = frozenset({"auxiliary_outputs", "aux_outputs", "diagnostics", "diagnostic_outputs"})
+_AUX_TOP_KEYS = frozenset({
+    "auxiliary_outputs", "aux_outputs", "diagnostics", "diagnostic_outputs",
+    "lever_flow_audit", "per_lever_flow_audit", "treated_vs_billed_audit",
+})
 _SUBVARIANT_RE = re.compile(r"^(.+?)(?:__(?:h\d+|hyp\w*|sens_\w*|tier_\w*|base|ref))$", re.I)
 _CURR_USD_RE = re.compile(r"(?:^|_)(?:usd|us_?dollars?)(?:\d{4})?(?:_|$)", re.I)
 _CURR_PPP_RE = re.compile(r"(?:^|_)(?:ppp|intd|intl|int_?dollars?|international_?dollars?)(?:\d{4})?(?:_|$)", re.I)
@@ -594,6 +597,23 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
     for k, v in (("holdout_seal_status", seal_st), ("holdout_pre_unlock_seal_status", pre_seal), ("holdout_eval_looks_logged", n_ho)):
         if v:
             metrics[k] = v
+    sa_doc = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    frozen_int_ok = sa_doc.get("frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("frozen_integrity_ok"), bool) else None
+    if frozen_int_ok is not None:
+        metrics["holdout_frozen_integrity_ok"] = frozen_int_ok
+    dc_holdout = _safe_read_yaml(app_dir / "decision_contract.yaml")
+    hs_cfg = dc_holdout.get("holdout_seal") if isinstance(dc_holdout, dict) and isinstance(dc_holdout.get("holdout_seal"), dict) else {}
+    strict_single = hs_cfg.get("strict_single_look") is True
+    if strict_single and (n_ho >= 2 or frozen_int_ok is False):
+        hard.append(
+            f"HOLDOUT_LOOKS_MISMATCH: strict_single_look contract violated "
+            f"(holdout_looks={n_ho}, frozen_integrity_ok={frozen_int_ok!r})"
+        )
+    elif frozen_int_ok is False:
+        warn.append(
+            f"holdout_seal_audit.json reports frozen_integrity_ok=False (holdout_looks={n_ho}); "
+            "frozen Stage-2a model/state diverged after unlock"
+        )
     exposed = seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")
     if exposed and _UNTOUCHED_HOLDOUT_RE.search(txt):
         hard.append(f"report.md claims a 'sealed/untouched/unseen/scored-once' holdout despite holdout_seal_audit.json seal_status={seal_st!r}")
@@ -776,3 +796,394 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
                     )
                     break
     return issues
+
+
+_TREATED_BILLED_TOL = 1.10  # 10% allowance for cohort rounding / wastage before spillover derivation is required
+_LEVER_AUDIT_KEYS = ("lever_flow_audit", "per_lever_flow_audit", "treated_vs_billed_audit")
+
+
+def _norm_audit_lever_key(raw: Any) -> str:
+    return re.sub(r"[^\w]+", "_", str(raw or "").strip().lower()).strip("_")
+
+
+def _parse_strict_bool_flag(val: Any) -> tuple[bool | None, bool]:
+    if val is None:
+        return None, True
+    if isinstance(val, bool):
+        return val, True
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val), True
+    if isinstance(val, str):
+        sl = val.strip().lower()
+        if sl in ("true", "yes", "1"):
+            return True, True
+        if sl in ("false", "no", "0"):
+            return False, True
+    return None, False
+
+
+def _extract_flow_total(raw: Any) -> tuple[float | None, bool]:
+    """Parse non-negative finite flow scalar, per-period list, or per-stratum/period dict."""
+    if raw is None or isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, (int, float, str)):
+        fv = _to_float(raw)
+        if fv is None or not math.isfinite(fv) or fv < 0.0:
+            return None, False
+        return fv, True
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None, False
+        tot = 0.0
+        for item in raw:
+            iv, ok = _extract_flow_total(item)
+            if not ok or iv is None:
+                return None, False
+            tot += iv
+            if not math.isfinite(tot):
+                return None, False
+        return tot, True
+    if isinstance(raw, dict):
+        if not raw:
+            return None, False
+        if "total" in raw and len(raw) >= 1:
+            return _extract_flow_total(raw["total"])
+        tot = 0.0
+        for v in raw.values():
+            iv, ok = _extract_flow_total(v)
+            if not ok or iv is None:
+                return None, False
+            tot += iv
+            if not math.isfinite(tot):
+                return None, False
+        return tot, True
+    return None, False
+
+
+def _normalize_lever_flow_payload(
+    raw: Any,
+    source_label: str,
+    hard: list[str],
+    seen_hard: set[tuple[str, str]],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Normalize dict, wrapped-dict, or list[dict] lever_flow_audit payloads; hard-fail malformed items."""
+    def _emit(code: str, lk: str, msg: str) -> None:
+        sig = (code, lk)
+        if sig not in seen_hard:
+            seen_hard.add(sig)
+            hard.append(msg)
+
+    if raw is None:
+        return []
+    payload = raw
+    if isinstance(payload, dict):
+        for wk in ("levers", "entries", "items", "audit", "records"):
+            if wk in payload and len(payload) == 1 and isinstance(payload[wk], (dict, list)):
+                payload = payload[wk]
+                break
+    out: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            lid = str(k).strip()
+            nk = _norm_audit_lever_key(lid)
+            if not lid or not nk or not isinstance(v, dict):
+                _emit(
+                    "TREATED_BILLED_MISMATCH",
+                    nk or f"malformed_{source_label}",
+                    f"TREATED_BILLED_MISMATCH: malformed lever_flow_audit entry {k!r} in {source_label} (must map lever_id to a dict)",
+                )
+                continue
+            out.append((lid, v))
+    elif isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            if not isinstance(item, dict):
+                _emit(
+                    "TREATED_BILLED_MISMATCH",
+                    f"malformed_idx_{idx}",
+                    f"TREATED_BILLED_MISMATCH: malformed non-dict lever_flow_audit[{idx}] in {source_label}",
+                )
+                continue
+            lid = str(
+                item.get("lever_id") or item.get("lever") or item.get("id")
+                or item.get("name") or item.get("strategy") or item.get("scenario") or ""
+            ).strip()
+            nk = _norm_audit_lever_key(lid)
+            if not lid or not nk:
+                _emit(
+                    "TREATED_BILLED_MISMATCH",
+                    f"missing_id_{idx}",
+                    f"TREATED_BILLED_MISMATCH: lever_flow_audit[{idx}] in {source_label} omits lever_id",
+                )
+                continue
+            out.append((lid, item))
+    else:
+        _emit(
+            "TREATED_BILLED_MISMATCH",
+            f"bad_type_{source_label}",
+            f"TREATED_BILLED_MISMATCH: lever_flow_audit in {source_label} must be a dict or list of dicts (got {type(payload).__name__})",
+        )
+    return out
+
+
+def _valid_spillover_derivation(entry: dict[str, Any], tf: float, eff_bf: float) -> bool:
+    sp_flag, sp_ok = _parse_strict_bool_flag(entry.get("spillover_audited"))
+    if not sp_ok or sp_flag is not True or eff_bf <= 0.0:
+        return False
+    deriv = entry.get("spillover_derivation")
+    if not isinstance(deriv, str) or len(deriv.strip()) < 20 or len(re.findall(r"[A-Za-z]{2,}", deriv)) < 4:
+        return False
+    mult_raw = (
+        entry.get("spillover_multiplier") if "spillover_multiplier" in entry
+        else (entry.get("spillover_factor") if "spillover_factor" in entry else entry.get("indirect_multiplier"))
+    )
+    if mult_raw is not None:
+        mv = _to_float(mult_raw)
+        if mv is None or not math.isfinite(mv) or mv < 1.0 or tf > _TREATED_BILLED_TOL * eff_bf * mv:
+            return False
+    if "direct_treated_flow" in entry and entry["direct_treated_flow"] is not None:
+        dtf, d_ok = _extract_flow_total(entry["direct_treated_flow"])
+        if not d_ok or dtf is None or dtf > _TREATED_BILLED_TOL * eff_bf:
+            return False
+    return True
+
+
+def _detect_workspace_v44(app_dir: Path) -> bool:
+    for mp in (app_dir / "v3_run_meta.json", app_dir / "output" / "holdout_seal_audit.json"):
+        if isinstance(doc := _safe_read_json(mp), dict):
+            parts = [int(x) for x in re.findall(r"\d+", str(doc.get("version") or doc.get("schema_version") or ""))[:3]]
+            if len(parts) >= 2 and tuple(parts[:2]) >= (4, 4):
+                return True
+    return False
+
+
+def audit_lever_flow_map(
+    lever_map: Any,
+    source_label: str,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    records_out: dict[str, list[dict[str, Any]]] | None = None,
+    seen_hard: set[tuple[str, str]] | None = None,
+) -> int:
+    """Audit per-lever Treated-Flow vs. Billed-Flow conservation and frozen-engine mechanism parity."""
+    dedup_hard = seen_hard if seen_hard is not None else set()
+
+    def _emit_hard(code: str, nk: str, msg: str) -> None:
+        sig = (code, nk)
+        if sig not in dedup_hard:
+            dedup_hard.add(sig)
+            hard.append(msg)
+
+    items = _normalize_lever_flow_payload(lever_map, source_label, hard, dedup_hard)
+    valid_levers: set[str] = set()
+    bad_levers: list[str] = []
+
+    for lever_id, entry in items:
+        nk = _norm_audit_lever_key(lever_id)
+        in_fe, in_fe_ok = _parse_strict_bool_flag(entry.get("in_frozen_engine"))
+        pf_split, pf_split_ok = _parse_strict_bool_flag(entry.get("post_freeze_operator_split"))
+        entry_bad = False
+
+        if not in_fe_ok or not pf_split_ok or in_fe is False or pf_split is True:
+            entry_bad = True
+            bad_levers.append(lever_id)
+            _emit_hard(
+                "POST_FREEZE_BOLTON",
+                nk,
+                f"POST_FREEZE_BOLTON: lever '{lever_id}' ({source_label}) reports "
+                f"in_frozen_engine={entry.get('in_frozen_engine')!r} / "
+                f"post_freeze_operator_split={entry.get('post_freeze_operator_split')!r}; "
+                f"every active policy lever mechanism must live inside the frozen Stage-2a engine",
+            )
+
+        has_tf = "treated_flow" in entry or "treated_volume" in entry
+        has_bf = "billed_flow" in entry or "billed_volume" in entry
+        tf_raw = entry.get("treated_flow") if "treated_flow" in entry else entry.get("treated_volume")
+        bf_raw = entry.get("billed_flow") if "billed_flow" in entry else entry.get("billed_volume")
+        tf, tf_ok = _extract_flow_total(tf_raw) if has_tf else (None, False)
+        bf, bf_ok = _extract_flow_total(bf_raw) if has_bf else (None, False)
+
+        ppu_raw = entry.get("persons_per_billed_unit")
+        ppu = 1.0
+        ppu_ok = True
+        if ppu_raw is not None:
+            ppu_f = _to_float(ppu_raw)
+            if ppu_f is None or not math.isfinite(ppu_f) or ppu_f <= 0.0:
+                ppu_ok = False
+            else:
+                ppu = ppu_f
+
+        if not (tf_ok and bf_ok and ppu_ok and tf is not None and bf is not None):
+            entry_bad = True
+            bad_levers.append(lever_id)
+            _emit_hard(
+                "TREATED_BILLED_MISMATCH",
+                nk,
+                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) has missing or malformed "
+                f"treated_flow={tf_raw!r}, billed_flow={bf_raw!r}"
+                + (f", persons_per_billed_unit={ppu_raw!r}" if not ppu_ok else ""),
+            )
+            continue
+
+        eff_bf = bf * ppu
+        if not math.isfinite(eff_bf):
+            entry_bad = True
+            bad_levers.append(lever_id)
+            _emit_hard(
+                "TREATED_BILLED_MISMATCH",
+                nk,
+                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) effective billed flow overflowed",
+            )
+            continue
+
+        if tf > 0.0 and (eff_bf <= 0.0 or tf > _TREATED_BILLED_TOL * eff_bf) and not _valid_spillover_derivation(entry, tf, eff_bf):
+            entry_bad = True
+            bad_levers.append(lever_id)
+            ratio_s = f"{tf / eff_bf:.2f}x" if eff_bf > 0.0 else "inf (billed_flow=0)"
+            _emit_hard(
+                "TREATED_BILLED_MISMATCH",
+                nk,
+                f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) applies transitions to "
+                f"treated_flow={tf:.4g} vs effective billed_flow={eff_bf:.4g} ({ratio_s} > {_TREATED_BILLED_TOL:.2f}x) "
+                f"without a verified quantitative spillover derivation",
+            )
+        elif eff_bf > 0.0 and tf == 0.0:
+            zes, _ = _parse_strict_bool_flag(entry.get("zero_effect_sensitivity"))
+            if zes is not True:
+                warn.append(f"lever '{lever_id}' ({source_label}) bills effective billed_flow={eff_bf:.4g} while treated_flow=0")
+
+        if not str(entry.get("target_population") or "").strip():
+            warn.append(f"lever '{lever_id}' ({source_label}) omits target_population definition in lever_flow_audit")
+
+        valid_levers.add(nk)
+        if records_out is not None:
+            records_out.setdefault(nk, []).append({
+                "lever_id": lever_id,
+                "source": source_label,
+                "treated_flow": tf,
+                "billed_flow": bf,
+                "effective_billed": eff_bf,
+                "in_frozen_engine": in_fe,
+                "had_error": entry_bad,
+            })
+
+    prior_set = set(metrics.get("_lever_flow_audited_keys") or []) | valid_levers
+    metrics["_lever_flow_audited_keys"] = sorted(prior_set)
+    metrics["lever_flow_audit_count"] = len(prior_set)
+    if bad_levers:
+        metrics["lever_flow_audit_failed_levers"] = sorted(set(metrics.get("lever_flow_audit_failed_levers") or []) | set(bad_levers))
+    return len(valid_levers)
+
+
+def _extract_doc_lever_audits(doc: Any, base_label: str) -> list[tuple[str, Any]]:
+    if not isinstance(doc, dict):
+        return []
+    return [(f"{base_label}:{k}", doc[k]) for k in _LEVER_AUDIT_KEYS if k in doc and doc[k] is not None]
+
+
+def check_lever_flow_audit(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    locked_contract_path: str | Path | None = None,
+) -> None:
+    """Verify per-lever Treated-Flow vs. Billed-Flow alignment, cross-source/clean-room parity, and contract coverage."""
+    from v3.snapshots import extract_contract_policy_levers
+
+    seen_hard: set[tuple[str, str]] = set()
+    records_by_lever: dict[str, list[dict[str, Any]]] = {}
+    shipped_keys: set[str] = set()
+    regen_keys: set[str] = set()
+    any_raw_audit = False
+
+    # 1. Shipped output/sensitivity.json & output/answer.json
+    for fn in ("sensitivity.json", "answer.json"):
+        doc = _safe_read_json(app_dir / "output" / fn)
+        for src_lbl, raw in _extract_doc_lever_audits(doc, f"output/{fn}"):
+            any_raw_audit = True
+            audit_lever_flow_map(raw, src_lbl, hard, warn, metrics, records_out=records_by_lever, seen_hard=seen_hard)
+            for nk, recs in records_by_lever.items():
+                if any(r["source"] == src_lbl for r in recs):
+                    shipped_keys.add(nk)
+
+    # 2. Clean-room regenerated sensitivity.json / answer.json & host-run v3_coupling_probe() captured during repro
+    repro_audits = metrics.pop("_repro_lever_flow_audits", None) or []
+    repro_completed = bool(metrics.get("repro_matched_rows") is not None)
+    for src_lbl, raw in repro_audits:
+        any_raw_audit = True
+        audit_lever_flow_map(raw, src_lbl, hard, warn, metrics, records_out=records_by_lever, seen_hard=seen_hard)
+        if src_lbl.startswith("cleanroom/"):
+            for nk, recs in records_by_lever.items():
+                if any(r["source"] == src_lbl for r in recs):
+                    regen_keys.add(nk)
+
+    # 3. Cross-source & clean-room parity reconciliation
+    for nk, recs in records_by_lever.items():
+        if len(recs) < 2:
+            continue
+        ref = recs[0]
+        lid = ref["lever_id"]
+        for other in recs[1:]:
+            if ref["in_frozen_engine"] is not None and other["in_frozen_engine"] is not None and ref["in_frozen_engine"] != other["in_frozen_engine"]:
+                sig = ("POST_FREEZE_BOLTON", f"conflict_{nk}")
+                if sig not in seen_hard:
+                    seen_hard.add(sig)
+                    hard.append(
+                        f"POST_FREEZE_BOLTON: conflicting in_frozen_engine flags for lever '{lid}' "
+                        f"({ref['source']}={ref['in_frozen_engine']!r} vs {other['source']}={other['in_frozen_engine']!r})"
+                    )
+            for fld in ("treated_flow", "effective_billed"):
+                v0, v1 = float(ref[fld]), float(other[fld])
+                if abs(v0 - v1) > max(1e-4, 0.05 * max(abs(v0), abs(v1), 1.0)):
+                    sig = ("TREATED_BILLED_MISMATCH", f"conflict_{nk}_{fld}")
+                    if sig not in seen_hard:
+                        seen_hard.add(sig)
+                        hard.append(
+                            f"TREATED_BILLED_MISMATCH: contradictory {fld} for lever '{lid}' across sources "
+                            f"({ref['source']}={v0:.4g} vs {other['source']}={v1:.4g})"
+                        )
+
+    if repro_completed and shipped_keys:
+        missing_regen = sorted(shipped_keys - regen_keys)
+        if missing_regen:
+            hard.append(
+                f"TREATED_BILLED_MISMATCH: clean-room reproduced sensitivity/answer omitted lever_flow_audit for lever(s): "
+                f"{', '.join(missing_regen[:6])}"
+            )
+
+    # 4. Contract active-lever coverage enforcement
+    dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+    contract_levers = extract_contract_policy_levers(app_dir, contract_path=dc_p)
+    audited_keys = set(records_by_lever.keys()) | set(metrics.pop("_lever_flow_audited_keys", []) or [])
+    metrics["lever_flow_audit_count"] = len(audited_keys)
+    if contract_levers:
+        metrics["lever_flow_audit_contract_levers"] = contract_levers
+    uncovered = [lv for lv in contract_levers if _norm_audit_lever_key(lv) not in audited_keys]
+
+    dc_doc = _safe_read_yaml(dc_p if dc_p.is_file() else (app_dir / "decision_contract.yaml"))
+    has_explicit_levers = isinstance(dc_doc, dict) and any(dc_doc.get(k) for k in ("policy_levers", "levers", "interventions"))
+    has_probe_knobs = bool(metrics.get("host_coupling_lever_knobs"))
+
+    if uncovered and (any_raw_audit or has_probe_knobs):
+        hard.append(
+            f"TREATED_BILLED_MISMATCH: lever_flow_audit omits declared active contract lever(s): "
+            f"{', '.join(uncovered[:8])}"
+        )
+    elif len(audited_keys) == 0 and len(contract_levers) >= 2:
+        if len(contract_levers) >= 4 or _detect_workspace_v44(app_dir) or has_explicit_levers:
+            hard.append(
+                f"TREATED_BILLED_MISMATCH: study declares {len(contract_levers)} active policy levers "
+                f"({', '.join(contract_levers[:6])}) but omits mandatory structured 'lever_flow_audit' "
+                f"(treated_flow vs. billed_flow & target_population per lever)"
+            )
+        elif _detect_workspace_v352(app_dir):
+            warn.append("multi-arm study omits structured 'lever_flow_audit' (treated_flow vs. billed_flow & target_population per lever)")
+    elif len(audited_keys) == 0 and _detect_workspace_v352(app_dir):
+        scen_rows = _load_csv_rows(app_dir / "output" / "scenarios.csv") if (app_dir / "output" / "scenarios.csv").is_file() else []
+        arms = {str(r.get("scenario") or r.get("strategy") or "").strip().lower() for r in scen_rows if str(r.get("scenario") or r.get("strategy") or "").strip()}
+        if len(arms) >= 3:
+            warn.append("multi-arm study omits structured 'lever_flow_audit' (treated_flow vs. billed_flow & target_population per lever)")
+

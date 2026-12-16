@@ -10,9 +10,214 @@ from v3 import handoff, verifier
 _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
     "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "NUM_STEP_HALVING",
     "COUPLING_FAIL", "REPRO_FAIL", "DELIVERABLE_MISSING", "HOLDOUT_LOOKS_MISMATCH",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
     "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
+_BASELINE_LEVER_RE = re.compile(
+    r"^(?:s0|arm_?0|l0|status_?quo(?:_only)?|baseline|bau|business_?as_?usual|"
+    r"no_?intervention|reference|comparator_?0|control|soc|standard_?of_?care|"
+    r"do_?nothing|current_?practice)$",
+    re.I,
+)
+_BASELINE_ROLES = frozenset({
+    "baseline", "status_quo", "comparator_baseline", "reference", "control",
+    "soc", "standard_of_care", "do_nothing", "current_practice",
+})
+_CONTRACT_META_KEYS = frozenset({
+    "backbone", "clinical_backbone", "shared_backbone", "historical_intervention_status",
+    "notes", "note", "description", "summary", "baseline", "status_quo", "reference",
+    "control", "metadata", "horizon", "perspective", "discount_rate", "budget_cap",
+})
+_NESTED_LEVER_CONTAINER_KEYS = ("policy_levers", "levers", "interventions", "active_arms", "arms", "strategies", "options")
+_SHORT_CODE_PREFIX_RE = re.compile(r"^[A-Za-z]{1,4}\d+[A-Za-z0-9_]*$")
+_AUDIT_OK_STATUSES = frozenset({"audited_ok", "ok", "pass", "passed", "verified", "clean"})
+_AUDIT_DEFECT_STATUSES = frozenset({"defect_found", "defect", "fail", "failed", "mismatch", "revise", "issue", "violation", "error", "bug"})
+_AUDIT_BLOCKED_STATUSES = frozenset({"blocked", "withheld", "quarantined"})
+
+
+def _norm_lever_key(raw: Any) -> str:
+    return re.sub(r"[^\w]+", "_", str(raw or "").strip().lower()).strip("_")
+
+
+def _clean_lever_id(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.split(r"[:\u2014\u2013]\s+", s, maxsplit=1)
+    if len(m) == 2 and m[0].strip():
+        cand = m[0].strip()
+    else:
+        m_dash = re.split(r"\s+-\s+", s, maxsplit=1)
+        cand = m_dash[0].strip() if (len(m_dash) == 2 and _SHORT_CODE_PREFIX_RE.match(m_dash[0].strip())) else s
+    return cand[:120]
+
+
+def _is_baseline_lever_text(raw: Any) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    full_norm = _norm_lever_key(s)
+    if not full_norm or _BASELINE_LEVER_RE.match(full_norm):
+        return True
+    cand_norm = _norm_lever_key(_clean_lever_id(s))
+    if not cand_norm or _BASELINE_LEVER_RE.match(cand_norm):
+        return True
+    # Check description tail after separator (e.g. "S1: Baseline / Status Quo"), without dropping "status_quo_plus"
+    parts = re.split(r"[:\u2014\u2013]\s+", s, maxsplit=1)
+    if len(parts) == 2:
+        tail_segs = [_norm_lever_key(seg) for seg in re.split(r"[/,;()]+", parts[1]) if seg.strip()]
+        if tail_segs and all(_BASELINE_LEVER_RE.match(seg) for seg in tail_segs):
+            return True
+    return False
+
+
+def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None = None) -> list[str]:
+    """Extract non-baseline declared policy lever / comparator IDs from locked or workspace `decision_contract.yaml`."""
+    dc_p = Path(contract_path) if contract_path is not None else (app_dir / "decision_contract.yaml")
+    if not dc_p.is_file() or dc_p.is_symlink():
+        dc_p = app_dir / "decision_contract.yaml"
+    if not dc_p.is_file() or dc_p.is_symlink():
+        return []
+    try:
+        import yaml
+        doc = yaml.safe_load(dc_p.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    if not isinstance(doc, dict):
+        return []
+    seen: list[str] = []
+    seen_l: set[str] = set()
+
+    def _add(raw_id: Any, *, raw_desc: Any = None) -> None:
+        if raw_id is None:
+            return
+        if _is_baseline_lever_text(raw_id):
+            return
+        if raw_desc is not None and _is_baseline_lever_text(f"{raw_id}: {raw_desc}"):
+            return
+        cand = _clean_lever_id(raw_id)
+        low = _norm_lever_key(cand)
+        if not low or low in seen_l:
+            return
+        seen_l.add(low)
+        seen.append(cand)
+
+    def _ingest_collection(val: Any) -> None:
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    role = _norm_lever_key(item.get("role") or item.get("type") or "")
+                    if role in _BASELINE_ROLES:
+                        continue
+                    rid = item.get("lever_id") or item.get("id") or item.get("code") or item.get("name") or item.get("label")
+                    rdesc = item.get("name") or item.get("label") or item.get("description")
+                    _add(rid, raw_desc=rdesc if rdesc != rid else None)
+                else:
+                    _add(item)
+        elif isinstance(val, dict):
+            nested_found = False
+            for nk in _NESTED_LEVER_CONTAINER_KEYS:
+                if nk in val and isinstance(val[nk], (list, dict)):
+                    _ingest_collection(val[nk])
+                    nested_found = True
+            if nested_found:
+                return
+            for k, v in val.items():
+                kn = _norm_lever_key(k)
+                if not kn or kn in _CONTRACT_META_KEYS or _BASELINE_LEVER_RE.match(kn):
+                    continue
+                if isinstance(v, dict):
+                    role = _norm_lever_key(v.get("role") or v.get("type") or "")
+                    if role in _BASELINE_ROLES:
+                        continue
+                    rid = v.get("lever_id") or v.get("id") or k
+                    _add(rid, raw_desc=v.get("name") or v.get("label"))
+                else:
+                    _add(k)
+
+    # Prefer explicit structural lever declarations; fall back to comparator/strategy portfolios if absent.
+    for group in (("policy_levers", "levers", "interventions"), ("comparators", "strategies", "scenarios", "arms")):
+        for key in group:
+            if key in doc:
+                _ingest_collection(doc.get(key))
+        if seen:
+            break
+    return seen
+
+
+def _canonical_audit_status(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "unaudited"
+    st = _norm_lever_key(raw)
+    if st in _AUDIT_OK_STATUSES:
+        return "audited_ok"
+    if st in _AUDIT_DEFECT_STATUSES:
+        return "defect_found"
+    if st in _AUDIT_BLOCKED_STATUSES:
+        return "blocked"
+    return "unaudited"
+
+
+def _issue_targets_lever(issue: dict[str, Any], lever_id: str, norm_lv: str) -> bool:
+    for fk in ("lever_id", "lever"):
+        fv = issue.get(fk)
+        if isinstance(fv, str) and fv.strip() and _norm_lever_key(fv) == norm_lv:
+            return True
+        if isinstance(fv, list) and any(isinstance(x, str) and _norm_lever_key(x) == norm_lv for x in fv):
+            return True
+    if len(norm_lv) < 2:
+        return False
+    claim_txt = str(issue.get("claim") or "")
+    if not claim_txt:
+        return False
+    raw_pat = re.escape(lever_id.strip())
+    if raw_pat and re.search(rf"(?<![\w-]){raw_pat}(?![\w-])", claim_txt, re.I):
+        return True
+    flex_pat = re.sub(r"\\_", r"[\\s_-]+", re.escape(norm_lv))
+    return bool(re.search(rf"(?<![\w-]){flex_pat}(?![\w-])", claim_txt, re.I))
+
+
+def build_per_lever_audit_summary(policy_levers: list[str], math_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build fail-closed per-lever denominator/pool alignment status from the math critic output."""
+    raw_map = math_obj.get("lever_audit_status") if isinstance(math_obj.get("lever_audit_status"), dict) else {}
+    norm_raw: dict[str, Any] = {}
+    for k, v in raw_map.items():
+        nk = _norm_lever_key(k)
+        if nk:
+            norm_raw[nk] = v
+        ck = _norm_lever_key(_clean_lever_id(k))
+        if ck and ck not in norm_raw:
+            norm_raw[ck] = v
+    high_issues = [
+        it for it in (math_obj.get("critical_issues") or [])
+        if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"
+    ]
+    out: dict[str, dict[str, Any]] = {}
+    for lv in policy_levers:
+        kl = _norm_lever_key(lv)
+        rec = norm_raw.get(kl)
+        note = ""
+        if isinstance(rec, dict):
+            st = _canonical_audit_status(rec.get("status"))
+            note = str(rec.get("denominator_note") or rec.get("note") or "").strip()[:240]
+            if st == "unaudited" and not note:
+                note = f"missing or unrecognized lever_audit_status ({rec.get('status')!r})"
+        elif isinstance(rec, str) and rec.strip():
+            st = _canonical_audit_status(rec)
+            if st == "unaudited":
+                note = f"unrecognized lever_audit_status ({rec!r})"
+        else:
+            st = "unaudited"
+            note = "not explicitly reported in math critic lever_audit_status"
+
+        matched_issue = next((it for it in high_issues if _issue_targets_lever(it, lv, kl)), None)
+        if matched_issue is not None and st != "blocked":
+            st = "defect_found"
+            if not note or note.startswith(("not explicitly", "missing or unrecognized")):
+                note = str(matched_issue.get("claim") or "referenced in math critical_issues").strip()[:240]
+        out[lv] = {"status": st, "denominator_note": note}
+    return out
 
 
 def _is_verdict_dict(obj: Any) -> bool:
@@ -100,6 +305,10 @@ def write_study_ledger(app_dir: Path, out_path: Path) -> Path:
                 obj = json.loads(raw)
                 s = json.dumps(obj, indent=1)
                 ledger[key] = obj if len(s) <= cap else s[:cap] + "... [truncated]"
+                if isinstance(obj, dict):
+                    for lfk in ("lever_flow_audit", "per_lever_flow_audit", "treated_vs_billed_audit"):
+                        if obj.get(lfk):
+                            ledger.setdefault("lever_flow_audit", {})[f"{fn}:{lfk}"] = obj[lfk]
             except Exception:
                 ledger[key] = raw[:cap]
 
@@ -162,9 +371,11 @@ def merge_specialist_issues(
         for it in (spec_objs.get(skey, {}).get("critical_issues") or []):
             if not isinstance(it, dict):
                 continue
-            raw_claim = next((it.get(k) for k in ("claim", "issue", "description", "summary", "title") if it.get(k)), None) or json.dumps(it, sort_keys=True)
-            sig = re.sub(r"\W+", " ", str(raw_claim).lower()).strip()[:60]
-            if not sig or sig in seen:
+            raw_claim = next((it.get(k) for k in ("claim", "issue", "description", "summary", "title") if it.get(k)), None) or json.dumps(it, sort_keys=True, ensure_ascii=False)
+            lv_tag = _norm_lever_key(it.get("lever_id") or it.get("lever") or "")
+            claim_norm = re.sub(r"\W+", " ", str(raw_claim).lower()).strip()
+            sig = f"{lv_tag}|{claim_norm}" if lv_tag else claim_norm
+            if not claim_norm or sig in seen:
                 continue
             sev = str(it.get("severity") or "HIGH").upper()
             entry = {**it, "specialist": skey, "claim": it.get("claim") or str(raw_claim)[:240]}

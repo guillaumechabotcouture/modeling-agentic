@@ -24,6 +24,7 @@ from v3._verifier.common import (
     _load_manifest_entries,
     _normalize_rel_data_path,
     _safe_read_json,
+    _safe_read_yaml,
     _sha256,
     _to_float,
 )
@@ -295,23 +296,145 @@ def _verify_cleanroom_outputs_parity(
     return repro_rows, regen_cal_csv
 
 
-def _run_cleanroom_coupling_probe(
-    tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
-    repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
-    hard: list[str], warn: list[str], metrics: dict[str, Any],
-) -> None:
-    probe_file: Path | None = None
+def _file_defines_coupling_probe(py_path: Path) -> bool:
+    if not py_path.is_file() or py_path.is_symlink():
+        return False
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8", errors="replace"))
+        return any(isinstance(n, ast.FunctionDef) and n.name == "v3_coupling_probe" for n in tree.body)
+    except Exception:
+        return False
+
+
+def _resolve_frozen_and_unfrozen_py(app_dir: Path) -> tuple[list[str], list[str], bool]:
+    """Resolve `(frozen_py, unfrozen_py, authoritative_seal)` relative to `app_dir/model`."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink():
+        return [], [], False
+    from v3.holdout_seal import select_calibration_freeze_files
+
+    cal_f, drv_f = select_calibration_freeze_files(model_dir)
+    all_py = {
+        p.relative_to(model_dir).as_posix()
+        for p in sorted(model_dir.rglob("*.py"))
+        if "__pycache__" not in p.parts and not p.is_symlink()
+    }
+    seal_aud = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    auth_seal = (
+        isinstance(seal_aud, dict)
+        and seal_aud.get("configured") is True
+        and isinstance(seal_aud.get("pre_holdout_freeze_digest"), str)
+        and len(seal_aud["pre_holdout_freeze_digest"].strip()) >= 16
+        and isinstance(seal_aud.get("pre_holdout_freeze_files"), list)
+        and bool(seal_aud["pre_holdout_freeze_files"])
+    )
+    if auth_seal:
+        # Intersect with calibration-eligible filenames so spoofed driver entries cannot empty unfrozen_py
+        frozen_set = {str(x) for x in seal_aud["pre_holdout_freeze_files"] if str(x) in all_py and str(x) in cal_f}
+        frozen_py = sorted(k for k in frozen_set if k.endswith(".py") and Path(k).name != "__init__.py")
+        unfrozen_py = sorted(
+            k for k in all_py
+            if k not in frozen_set and Path(k).name != "__init__.py"
+            and not k.startswith("acquisition/") and not Path(k).name.startswith("stage1_")
+        )
+    else:
+        frozen_py = sorted(k for k in cal_f if k.endswith(".py") and Path(k).name != "__init__.py")
+        unfrozen_py = sorted(
+            k for k in drv_f
+            if k.endswith(".py") and Path(k).name != "__init__.py"
+            and not k.startswith("acquisition/") and not Path(k).name.startswith("stage1_")
+        )
+    return frozen_py, unfrozen_py, auth_seal
+
+
+def _discover_coupling_probe_file(
+    app_dir: Path, tmp_model: Path, hard: list[str],
+) -> Path | None:
+    """Prefer frozen Stage-2a modules defining v3_coupling_probe(); reject unfrozen probe shadowing."""
+    frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
+    frozen_set = set(frozen_py)
+
+    frozen_probes: list[str] = []
+    # Prefer engine.py first among frozen modules
+    ordered_frozen = (["engine.py"] if "engine.py" in frozen_set else []) + [k for k in frozen_py if k != "engine.py"]
+    for rel in ordered_frozen:
+        if _file_defines_coupling_probe(tmp_model / rel):
+            frozen_probes.append(rel)
+
+    unfrozen_probes: list[str] = []
+    for cand in ("engine_probe.py", "reproduce.py"):
+        if cand in unfrozen_py and _file_defines_coupling_probe(tmp_model / cand):
+            unfrozen_probes.append(cand)
+    for rel in unfrozen_py:
+        if rel not in unfrozen_probes and (rel.endswith("_probe.py") or rel in ("probe.py", "coupling_probe.py")) and _file_defines_coupling_probe(tmp_model / rel):
+            unfrozen_probes.append(rel)
+
+    if frozen_probes:
+        chosen = frozen_probes[0]
+        shadowers = [u for u in unfrozen_probes if u.endswith("_probe.py") or u in ("probe.py", "coupling_probe.py")]
+        if shadowers:
+            hard.append(
+                f"POST_FREEZE_BOLTON: unfrozen probe driver(s) ({', '.join(shadowers[:3])}) shadow "
+                f"frozen Stage-2a v3_coupling_probe() in '{chosen}'"
+            )
+        return tmp_model / chosen
+
     for cand_name in ("engine_probe.py", "engine.py", "reproduce.py"):
         cp = tmp_model / cand_name
-        if not cp.is_file():
-            continue
-        try:
-            tree = ast.parse(cp.read_text(encoding="utf-8", errors="replace"))
-            if any(isinstance(n, ast.FunctionDef) and n.name == "v3_coupling_probe" for n in tree.body):
-                probe_file = cp
-                break
-        except Exception:
-            continue
+        if _file_defines_coupling_probe(cp):
+            return cp
+    return None
+
+
+def _audit_probe_lever_knobs(
+    pobj: dict[str, Any],
+    app_dir: Path,
+    locked_contract_path: str | Path | None,
+    hard: list[str],
+    metrics: dict[str, Any],
+    *,
+    label: str = "host-run v3_coupling_probe()",
+) -> None:
+    from v3._verifier.policy import _norm_audit_lever_key, _parse_strict_bool_flag
+    from v3.snapshots import extract_contract_policy_levers
+
+    lkn = pobj.get("lever_knobs_in_frozen_engine")
+    if lkn is None:
+        return
+    if not isinstance(lkn, dict):
+        hard.append(f"POST_FREEZE_BOLTON: {label} returned malformed non-dict lever_knobs_in_frozen_engine ({type(lkn).__name__})")
+        return
+    parsed_knobs: dict[str, bool | None] = {}
+    missing_or_false: list[str] = []
+    for k, v in lkn.items():
+        bval, bok = _parse_strict_bool_flag(v)
+        parsed_knobs[str(k)] = bval if bok else None
+        if not bok or bval is not True:
+            missing_or_false.append(f"{k}={v!r}")
+    metrics["host_coupling_lever_knobs"] = parsed_knobs
+    if missing_or_false:
+        hard.append(
+            f"POST_FREEZE_BOLTON: {label} reports in_frozen_engine!=True for lever(s): {', '.join(missing_or_false[:6])}"
+        )
+    dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+    contract_levers = extract_contract_policy_levers(app_dir, contract_path=dc_p)
+    if contract_levers:
+        knob_norms = {_norm_audit_lever_key(k) for k, v in parsed_knobs.items() if v is True}
+        uncovered = [lv for lv in contract_levers if _norm_audit_lever_key(lv) not in knob_norms]
+        if uncovered:
+            hard.append(
+                f"POST_FREEZE_BOLTON: {label} lever_knobs_in_frozen_engine omits/fails declared active contract lever(s): "
+                f"{', '.join(uncovered[:6])}"
+            )
+
+
+def _run_cleanroom_coupling_probe(
+    app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
+    repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
+    hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, locked_contract_path: str | Path | None = None,
+) -> None:
+    probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard)
     if probe_file is None:
         return
 
@@ -434,24 +557,108 @@ def _run_cleanroom_coupling_probe(
                 warn.append("host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map")
         if pobj.get("same_engine_verified") is True and (has_train or has_scen) and (tr_chk + sc_sq_chk) == 0:
             hard.append("host-run v3_coupling_probe() matched 0 rows in calibration_fit.csv and scenarios.csv (unverifiable probe keys rejected)")
+        if "lever_flow_audit" in pobj and pobj.get("lever_flow_audit") is not None:
+            metrics.setdefault("_repro_lever_flow_audits", []).append(
+                ("v3_coupling_probe:lever_flow_audit", pobj.get("lever_flow_audit"))
+            )
+        _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics)
     except Exception as exc:
         hard.append(f"host-run v3_coupling_probe() error: {exc}")
 
 
-def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str]) -> None:
+def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str], metrics: dict[str, Any]) -> None:
     s0, s1 = _safe_read_json(app_dir / "output" / "sensitivity.json"), _safe_read_json(tmp_out / "sensitivity.json")
-    if s0 is None or s1 is None:
+    if s0 is not None and s1 is not None:
+        d0, d1 = _collect_prob_draw_counts(s0), _collect_prob_draw_counts(s1)
+        if d0 and d1:
+            m0, m1 = min(v for _, v in d0), min(v for _, v in d1)
+            if abs(m0 - m1) > max(10, int(0.25 * max(m0, m1))):
+                hard.append(f"sensitivity.json draw-count mismatch between shipped ({m0}) and clean-room reproduced ({m1})")
+    for fn in ("sensitivity.json", "answer.json"):
+        doc = _safe_read_json(tmp_out / fn)
+        if isinstance(doc, dict):
+            for lfk in ("lever_flow_audit", "per_lever_flow_audit", "treated_vs_billed_audit"):
+                if lfk in doc and doc[lfk] is not None:
+                    metrics.setdefault("_repro_lever_flow_audits", []).append((f"cleanroom/{fn}:{lfk}", doc[lfk]))
+
+
+def check_pre_unlock_frozen_probe(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, locked_contract_path: str | Path | None = None, extra_pythonpath: str | None = None,
+    forbidden_roots: Sequence[str | Path] | None = None,
+) -> None:
+    """Pre-unlock (Stage 2a) check of frozen-module v3_coupling_probe() so missing lever knobs fail BEFORE holdout unlock."""
+    model_dir, data_dir = app_dir / "model", app_dir / "data_collected"
+    if not model_dir.is_dir() or not data_dir.is_dir():
         return
-    d0, d1 = _collect_prob_draw_counts(s0), _collect_prob_draw_counts(s1)
-    if d0 and d1:
-        m0, m1 = min(v for _, v in d0), min(v for _, v in d1)
-        if abs(m0 - m1) > max(10, int(0.25 * max(m0, m1))):
-            hard.append(f"sensitivity.json draw-count mismatch between shipped ({m0}) and clean-room reproduced ({m1})")
+    frozen_py, _, _ = _resolve_frozen_and_unfrozen_py(app_dir)
+    ordered = (["engine.py"] if "engine.py" in frozen_py else []) + [k for k in frozen_py if k != "engine.py"]
+    frozen_probe_rel = next((rel for rel in ordered if _file_defines_coupling_probe(model_dir / rel)), None)
+    if frozen_probe_rel is None:
+        from v3.snapshots import extract_contract_policy_levers
+        dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+        levers = extract_contract_policy_levers(app_dir, contract_path=dc_p)
+        dc_doc = _safe_read_yaml(dc_p if dc_p.is_file() else (app_dir / "decision_contract.yaml"))
+        has_explicit = isinstance(dc_doc, dict) and any(dc_doc.get(k) for k in ("policy_levers", "levers", "interventions"))
+        if len(levers) >= 2 and has_explicit:
+            warn.append(
+                f"pre-unlock frozen engine defines no v3_coupling_probe() to verify {len(levers)} declared policy lever knobs before unlock"
+            )
+        return
+    with tempfile.TemporaryDirectory(prefix="v3_cal_probe_") as td:
+        tmp_root = Path(td).resolve()
+        tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
+        for d in (tmp_data, tmp_model, tmp_out):
+            d.mkdir(parents=True, exist_ok=True)
+        # Stage ONLY frozen calibration modules + data_collected (ensuring pre-unlock probe depends solely on frozen code)
+        for rel in frozen_py:
+            src_f = model_dir / rel
+            if src_f.is_file() and not src_f.is_symlink():
+                dst_f = tmp_model / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+        for init_f in sorted(model_dir.rglob("__init__.py")):
+            if "__pycache__" not in init_f.parts and not init_f.is_symlink():
+                dst_f = tmp_model / init_f.relative_to(model_dir)
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(init_f, dst_f)
+        for df in sorted(data_dir.rglob("*")):
+            if df.is_file() and not df.is_symlink():
+                dst_f = tmp_data / df.relative_to(data_dir)
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(df, dst_f)
+        env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
+        probe_file = tmp_model / frozen_probe_rel
+        probe_runner = (
+            "import importlib.util, json\nimport sitecustomize  # noqa: F401\n"
+            f"spec = importlib.util.spec_from_file_location('_v3_cal_probe_mod', {str(probe_file)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r})))\n"
+        )
+        try:
+            p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=60)
+            if p_res.returncode != 0:
+                hard.append(f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
+                return
+            marker = "__V3_PROBE_JSON__"
+            jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+            pobj = json.loads(jline) if jline else {}
+            if not isinstance(pobj, dict):
+                return
+            if pobj.get("same_engine_verified") is False:
+                hard.append(f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} reported same_engine_verified=False")
+            _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})")
+            if "lever_flow_audit" in pobj and pobj.get("lever_flow_audit") is not None:
+                from v3._verifier.policy import audit_lever_flow_map
+                audit_lever_flow_map(pobj.get("lever_flow_audit"), f"pre_unlock_probe:{frozen_probe_rel}", hard, warn, metrics)
+        except Exception as exc:
+            hard.append(f"pre-unlock frozen v3_coupling_probe() error: {exc}")
 
 
 def check_offline_reproduction(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
     timeout_s: int = 300, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block."""
     repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
@@ -517,5 +724,270 @@ def check_offline_reproduction(
             hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
             return
         repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
-        _run_cleanroom_coupling_probe(tmp_root, tmp_model, tmp_data, env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics)
-        _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard)
+        _run_cleanroom_coupling_probe(
+            app_dir, tmp_root, tmp_model, tmp_data, env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
+            locked_contract_path=locked_contract_path,
+        )
+        _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+
+
+_BOLTON_FUNC_RE = re.compile(
+    r"(?:^|_)(?:operator_?split|bolton|bolt_on|post_?freeze_?(?:step|ode|split|rhs)|rk4_?step|ode_?rhs|euler_?step)(?:$|_)",
+    re.I,
+)
+_REPORTING_FUNC_PREFIXES = ("report_", "plot_", "fig_", "table_", "format_", "summarize_", "summary_", "print_", "log_", "render_")
+_ENGINE_STEM_RE = re.compile(r"(?:engine|model|sim|ode|dynamics|mechanis|calibrat|transmission|compartment|epidemic)", re.I)
+_ENGINE_PATCH_ATTRS = frozenset({
+    "rhs", "deriv", "derivatives", "step", "ode", "ode_rhs", "transitions", "simulate",
+    "rk4_step", "run_sim", "run_simulation", "compute_foi", "foi", "force_of_infection",
+    "params", "parameters", "defaults", "config", "rates", "transition_matrix",
+})
+_ODE_SOLVER_UNCOND = frozenset({"solve_ivp", "odeint"})
+_ODE_SOLVER_SCIPY = frozenset({"solve_ivp", "odeint", "ode", "RK45", "RK23", "DOP853", "Radau", "BDF", "LSODA"})
+
+
+def _looks_like_engine_module(fp: Path) -> bool:
+    """True when a frozen .py file defines non-trivial simulation/dynamics/calibration logic (excludes empty/data helpers)."""
+    if not fp.is_file() or fp.is_symlink() or fp.name == "__init__.py":
+        return False
+    try:
+        src = fp.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=fp.name)
+    except (OSError, SyntaxError):
+        return False
+    has_def = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in tree.body)
+    if not has_def:
+        return False
+    if _ENGINE_STEM_RE.search(fp.stem):
+        return True
+    src_l = src.lower()
+    return any(tok in src_l for tok in ("solve_ivp", "odeint", "def simulate", "def rhs", "def step", "def deriv", "def log_likelihood", "def run_sim", "v3_coupling_probe"))
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        return f"{base}.{node.attr}" if base else None
+    return None
+
+
+def _collect_target_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: set[str] = set()
+        for elt in node.elts:
+            out |= _collect_target_names(elt)
+        return out
+    return set()
+
+
+def _scope_has_rk4_pattern(stmts: list[ast.AST]) -> bool:
+    """Detect genuine inline 4-stage RK4 (k1..k4 assigned in same scope AND combined arithmetically or inside a loop)."""
+    assigned: set[str] = set()
+    in_loop_assigned: set[str] = set()
+    arith_refs: set[str] = set()
+
+    def _visit(node: ast.AST, in_loop: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            in_loop = True
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                ns = _collect_target_names(t)
+                assigned.update(ns)
+                if in_loop:
+                    in_loop_assigned.update(ns)
+        elif isinstance(node, ast.AnnAssign):
+            ns = _collect_target_names(node.target)
+            assigned.update(ns)
+            if in_loop:
+                in_loop_assigned.update(ns)
+        elif isinstance(node, ast.BinOp):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and sub.id in ("k1", "k2", "k3", "k4"):
+                    arith_refs.add(sub.id)
+        for ch in ast.iter_child_nodes(node):
+            _visit(ch, in_loop)
+
+    for st in stmts:
+        _visit(st, False)
+    rk = {"k1", "k2", "k3", "k4"}
+    return rk <= assigned and (len(arith_refs & rk) >= 3 or rk <= in_loop_assigned)
+
+
+def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+    """Detect state-mutating ODE / operator-split bolt-ons or frozen-engine monkey-patches in unfrozen Stage-2b drivers."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink():
+        return
+
+    frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
+    frozen_engine_py = [k for k in frozen_py if _looks_like_engine_module(model_dir / k)]
+    # Only applies when a dedicated frozen Stage-2a engine module exists separately from Stage-2b drivers
+    if not frozen_engine_py or not unfrozen_py:
+        return
+
+    frozen_stems = {Path(k).stem for k in frozen_engine_py}
+    frozen_rel_mods = {k[:-3].replace("/", ".") for k in frozen_engine_py}
+    hits: list[str] = []
+    warn_hits: list[str] = []
+
+    for rel in unfrozen_py:
+        fp = model_dir / rel
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
+        except SyntaxError:
+            continue
+
+        # Track local module aliases (including dotted chains like `model.engine`), imported frozen symbols, and ODE solver aliases
+        frozen_mod_refs: set[str] = set()
+        frozen_sym_refs: set[str] = set()
+        ode_solver_aliases: set[str] = set(_ODE_SOLVER_UNCOND)
+        local_func_names: set[str] = {
+            n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    parts = al.name.split(".")
+                    if al.name == "scipy.integrate" or al.name.endswith(".integrate"):
+                        ode_solver_aliases |= _ODE_SOLVER_SCIPY
+                    if parts[-1] in frozen_stems or al.name in frozen_rel_mods or al.name.removeprefix("model.") in frozen_rel_mods:
+                        frozen_mod_refs.add(al.asname or al.name)
+                        if not al.asname:
+                            frozen_mod_refs.add(parts[-1])
+            elif isinstance(node, ast.ImportFrom):
+                mod = (node.module or "").strip(".")
+                mod_parts = mod.split(".") if mod else []
+                if mod == "scipy.integrate" or mod.endswith(".integrate"):
+                    for al in node.names:
+                        if al.name == "*":
+                            ode_solver_aliases |= _ODE_SOLVER_SCIPY
+                        elif al.name in _ODE_SOLVER_SCIPY:
+                            ode_solver_aliases.add(al.asname or al.name)
+                if mod_parts and (mod_parts[-1] in frozen_stems or mod in frozen_rel_mods or mod.removeprefix("model.") in frozen_rel_mods):
+                    for al in node.names:
+                        if al.name != "*":
+                            alias = al.asname or al.name
+                            frozen_sym_refs.add(alias)
+                            if al.name in frozen_stems:
+                                frozen_mod_refs.add(alias)
+                else:
+                    for al in node.names:
+                        if al.name in frozen_stems:
+                            frozen_mod_refs.add(al.asname or al.name)
+
+        # Single-hop local rebinding: `e = engine`, `e = model.engine`, `e = importlib.import_module("model.engine")`
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                dn = _dotted_name(node.value)
+                if dn and dn in frozen_mod_refs:
+                    frozen_mod_refs.add(node.targets[0].id)
+                elif dn and dn in frozen_sym_refs:
+                    frozen_sym_refs.add(node.targets[0].id)
+                elif (
+                    isinstance(node.value, ast.Call)
+                    and (_dotted_name(node.value.func) or "").endswith("import_module")
+                    and node.value.args
+                    and isinstance(node.value.args[0], ast.Constant)
+                    and isinstance(node.value.args[0].value, str)
+                    and node.value.args[0].value.split(".")[-1] in frozen_stems
+                ):
+                    frozen_mod_refs.add(node.targets[0].id)
+
+        all_frozen_targets = frozen_mod_refs | frozen_sym_refs
+
+        def _is_frozen_ref_expr(expr: ast.AST) -> str | None:
+            dn = _dotted_name(expr)
+            if dn and dn in all_frozen_targets:
+                return dn
+            return None
+
+        def _is_frozen_rhs_arg(arg: ast.AST) -> bool:
+            dn = _dotted_name(arg)
+            if not dn:
+                return False
+            if dn in frozen_sym_refs:
+                return True
+            if "." in dn:
+                head = dn.rsplit(".", 1)[0]
+                return head in frozen_mod_refs or head in frozen_sym_refs
+            return False
+
+        file_findings: list[str] = []
+        file_warns: list[str] = []
+
+        if _scope_has_rk4_pattern(list(tree.body)):
+            file_findings.append("implements top-level inline RK4 integrator (k1..k4)")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                cname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                # getattr(scipy.integrate, "solve_ivp")(...)
+                if (
+                    isinstance(fn, ast.Call)
+                    and isinstance(fn.func, ast.Name) and fn.func.id == "getattr"
+                    and len(fn.args) >= 2
+                    and isinstance(fn.args[1], ast.Constant) and str(fn.args[1].value) in _ODE_SOLVER_SCIPY
+                ):
+                    cname = str(fn.args[1].value)
+                    ode_solver_aliases.add(cname)
+                if cname in ode_solver_aliases:
+                    first_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg in ("fun", "func")), None)
+                    if first_arg is not None and _is_frozen_rhs_arg(first_arg):
+                        file_warns.append(f"calls ODE solver {cname}() on frozen engine RHS (prefer exposing simulate() inside frozen engine)")
+                    else:
+                        file_findings.append(f"calls ODE solver {cname}() outside frozen Stage-2a engine")
+                elif cname == "setattr" and len(node.args) >= 2:
+                    if (ft := _is_frozen_ref_expr(node.args[0])) is not None:
+                        file_findings.append(f"monkey-patches frozen target '{ft}' via setattr()")
+                elif cname in ("exec", "eval"):
+                    file_warns.append(f"uses dynamic {cname}() inside unfrozen driver (requires Stage-4a math critic review)")
+
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                low_fn = node.name.lower()
+                if not low_fn.startswith(_REPORTING_FUNC_PREFIXES) and _BOLTON_FUNC_RE.search(node.name):
+                    file_findings.append(f"defines post-freeze operator split / integrator '{node.name}()'")
+                if _scope_has_rk4_pattern(list(node.body)):
+                    file_findings.append(f"implements inline RK4 integrator (k1..k4) inside '{node.name}()'")
+
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                rhs_val = node.value
+                rhs_is_callable = isinstance(rhs_val, ast.Lambda) or (isinstance(rhs_val, ast.Name) and rhs_val.id in local_func_names)
+                for tgt in targets:
+                    if isinstance(tgt, ast.Attribute):
+                        if (ft := _is_frozen_ref_expr(tgt.value)) is not None:
+                            if tgt.attr.lower() in _ENGINE_PATCH_ATTRS or rhs_is_callable or ft in frozen_mod_refs:
+                                file_findings.append(f"monkey-patches frozen target attribute '{ft}.{tgt.attr}'")
+                    elif isinstance(tgt, ast.Subscript):
+                        # e.g., engine.__dict__["rhs"] = ... or engine.PARAMS["beta"] = ... or PARAMS["beta"] *= 0.5
+                        if (ft := _is_frozen_ref_expr(tgt.value)) is not None:
+                            file_findings.append(f"mutates frozen container '{ft}[...]'")
+                        elif isinstance(tgt.value, ast.Attribute) and (ft := _is_frozen_ref_expr(tgt.value.value)) is not None:
+                            file_findings.append(f"mutates frozen module attribute '{ft}.{tgt.value.attr}[...]'")
+
+        if file_findings:
+            dedup = list(dict.fromkeys(file_findings))
+            hits.append(f"{rel}: {'; '.join(dedup[:3])}")
+        if file_warns:
+            dedup_w = list(dict.fromkeys(file_warns))
+            warn_hits.append(f"{rel}: {'; '.join(dedup_w[:2])}")
+
+    metrics["post_freeze_bolton_hits"] = hits
+    if warn_hits:
+        warn.append(f"unfrozen Stage-2b driver advisory (inspect in math critic): {' | '.join(warn_hits[:3])}")
+    if hits:
+        hard.append(
+            f"POST_FREEZE_BOLTON: unfrozen Stage-2b driver(s) inject post-freeze epidemiological bolt-on "
+            f"outside frozen Stage-2a engine ({', '.join(frozen_engine_py[:3])}): {' | '.join(hits[:3])}"
+        )
+

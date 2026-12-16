@@ -30,6 +30,9 @@ _TREND_OK_KEYS = ("trend_sign_ok", "trend_sign_match", "trend_match", "sign_matc
 _TREND_REV_KEYS = ("trend_reversed", "trend_sign_reversed", "wrong_sign_trend", "inverted_trend")
 _NON_CONVERGENCE_SKIP_KEYS = frozenset({
     "compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks",
+    "holdout_eval", "holdout_evaluation", "trial_replay", "trial_replays", "rct_replay", "rct_replays",
+    "rct_validation", "rct_evaluation", "prospective_eval", "prospective_replay", "unblinded_eval",
+    "unblinded_replay", "empirical_benchmarks",
 })
 _CORE_PROD_BLOCKS = frozenset({
     "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
