@@ -14,11 +14,19 @@ from v3._verifier.common import (
     _POST_UNLOCK_REPLAY_SKIP_KEYS,
     _RHAT_KEYS,
     _SYNTH_ESS_KEYS,
+    _audit_contracted_sweep_variance,
+    _build_target_matcher,
     _collect_fork_invariance,
     _detect_workspace_v352,
+    _detect_workspace_v45,
+    _extract_declared_ordering_constraints,
+    _first_finite_float,
     _infer_expected_replicate_specs,
     _load_csv_rows,
+    _load_draw_columns_from_output,
+    _match_target_name,
     _safe_read_json,
+    _safe_read_yaml,
     _scan_json_replicate_balance,
     _scan_posterior_files_replicate_balance,
     _to_float,
@@ -570,6 +578,35 @@ def _compute_holdout_baselines(
     return out
 
 
+def _sanitize_json_summary(val: Any, *, _depth: int = 0) -> Any:
+    """Bound and sanitize agent-written JSON payloads so NaN/Inf or huge nested blobs cannot pollute verifier metrics."""
+    if _depth > 3:
+        return None
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        return val[:200]
+    if isinstance(val, dict):
+        return {str(k)[:80]: _sanitize_json_summary(v, _depth=_depth + 1) for k, v in list(val.items())[:12]}
+    if isinstance(val, list):
+        return [_sanitize_json_summary(v, _depth=_depth + 1) for v in val[:12]]
+    return None
+
+
+def _has_valid_decomp_value(val: Any) -> bool:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return math.isfinite(float(val))
+    if isinstance(val, dict) and val:
+        return any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            for v in val.values()
+        )
+    return False
+
+
 def _audit_holdout_streams(
     ho_primary: list[dict[str, str]],
     warn: list[str],
@@ -577,6 +614,11 @@ def _audit_holdout_streams(
     *,
     tr_primary: list[dict[str, str]] | None = None,
     cal_doc: dict[str, Any] | None = None,
+    app_dir: Path | None = None,
+    hard: list[str] | None = None,
+    stage: str = "full",
+    sealed_preholdout: bool = False,
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     by_s: dict[str, list[tuple[float | None, float, float]]] = {}
     cov_tot = cov_in = 0
@@ -635,6 +677,77 @@ def _audit_holdout_streams(
         t2 = cal_doc.get("holdout_test2_conditional") or cal_doc.get("conditional_holdout_replay")
         if isinstance(t2, dict) and t2:
             metrics["holdout_test2_conditional_present"] = True
+    ho_eval_doc = _safe_read_json(app_dir / "output" / "holdout_eval.json") if app_dir is not None else None
+    p_err_valid: Any = None
+    s_err_valid: Any = None
+    p_cond_found = False
+
+    def _scan_decomp_src(src_d: Any, *, allow_top_level: bool) -> None:
+        nonlocal p_err_valid, s_err_valid, p_cond_found
+        if not isinstance(src_d, dict):
+            return
+        containers: list[dict[str, Any]] = []
+        for subk in ("holdout_decomposition", "program_conditioned_holdout", "holdout"):
+            if isinstance(sv := src_d.get(subk), dict):
+                containers.append(sv)
+                if subk == "program_conditioned_holdout" and sv:
+                    p_cond_found = True
+        if allow_top_level:
+            containers.append(src_d)
+        for c in containers:
+            if p_err_valid is None and _has_valid_decomp_value(c.get("programmatic_shift_error")):
+                p_err_valid = _sanitize_json_summary(c.get("programmatic_shift_error"))
+            if s_err_valid is None and _has_valid_decomp_value(c.get("structural_dynamics_error")):
+                s_err_valid = _sanitize_json_summary(c.get("structural_dynamics_error"))
+
+    # Canonical location is output/holdout_eval.json; in calibration.json only inspect nested holdout blocks
+    # (never top-level calibration.json keys that would collide with holdout_seal frozen-state digest).
+    _scan_decomp_src(ho_eval_doc, allow_top_level=True)
+    _scan_decomp_src(cal_doc, allow_top_level=False)
+
+    if p_err_valid is not None or s_err_valid is not None or p_cond_found:
+        dec_rec: dict[str, Any] = {}
+        if p_err_valid is not None:
+            dec_rec["programmatic_shift_error"] = p_err_valid
+        if s_err_valid is not None:
+            dec_rec["structural_dynamics_error"] = s_err_valid
+        if dec_rec:
+            metrics["holdout_error_decomposition"] = dec_rec
+        if p_err_valid is not None and s_err_valid is not None and len(ho_primary) > 0:
+            metrics["holdout_program_conditioned_present"] = True
+        elif p_err_valid is not None and s_err_valid is not None and hard is None:
+            # Direct unit-level invocation without full holdout table still records decomposition presence
+            metrics["holdout_program_conditioned_present"] = True
+
+    # Enforce contract-declared holdout_design.mode == "program_conditioned" on unlocked full verification (#534)
+    if app_dir is not None and stage == "full" and not sealed_preholdout:
+        dc_doc = None
+        for dp in (Path(locked_contract_path) if locked_contract_path is not None else None, app_dir / "decision_contract.yaml"):
+            if dp is not None and dp.is_file() and not dp.is_symlink():
+                dc_doc = _safe_read_yaml(dp)
+                if isinstance(dc_doc, dict):
+                    break
+        hd_cfg = dc_doc.get("holdout_design") if isinstance(dc_doc, dict) and isinstance(dc_doc.get("holdout_design"), dict) else None
+        if hd_cfg and str(hd_cfg.get("mode") or "").strip().lower() == "program_conditioned":
+            missing_parts: list[str] = []
+            if len(ho_primary) == 0:
+                missing_parts.append("0 scored holdout rows in output/calibration_fit.csv")
+            else:
+                ind_targets = [str(x).strip().lower() for x in (hd_cfg.get("independent_burden_targets") or []) if str(x).strip()]
+                if ind_targets:
+                    ho_metrics = {str(r.get("metric") or "").strip().lower() for r in ho_primary}
+                    if not any(any(t in hm or hm in t for hm in ho_metrics) for t in ind_targets):
+                        missing_parts.append(f"none of declared independent_burden_targets {ind_targets[:4]} scored in holdout rows")
+            if p_err_valid is None:
+                missing_parts.append("missing finite programmatic_shift_error")
+            if s_err_valid is None:
+                missing_parts.append("missing finite structural_dynamics_error")
+            if missing_parts:
+                msg = f"program-conditioned holdout incomplete (output/holdout_eval.json): {'; '.join(missing_parts)}"
+                if hard is not None:
+                    hard.append(msg)
+                else:
+                    warn.append(msg)
 
 
 def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
@@ -1022,6 +1135,82 @@ def _audit_surrogate_entries(
             break
 
 
+def _iter_active_hypothesis_blocks(cal_doc: dict[str, Any], w_map: dict[str, float]) -> list[tuple[str, dict[str, Any]]]:
+    """Yield active (label, sub_dict) pairs for Deep Mode `hypotheses` / `models` containers."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for map_k in ("hypotheses", "models"):
+        if not isinstance(hyps := cal_doc.get(map_k), dict):
+            continue
+        for hk, hv in hyps.items():
+            if not isinstance(hv, dict):
+                continue
+            hkl = str(hk).strip().lower()
+            if hkl in seen or _is_legit_disqualified(hkl, hv, w_map):
+                continue
+            seen.add(hkl)
+            out.append((f"{map_k}.{hk}", hv))
+    return out
+
+
+def _audit_single_step_halving(
+    nb: dict[str, Any],
+    lbl: str,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    is_primary: bool = True,
+) -> None:
+    td = str(nb.get("time_discretization") or "fixed_dt").strip().lower()
+    if td in ("structural", "exact_discrete") or (td == "adaptive" and nb.get("applicable") is False):
+        return
+    if nb.get("passed") is False:
+        hard.append(f"calibration.json {lbl} step-halving gate reported passed=False")
+    vb, vh = nb.get("values_base"), nb.get("values_half")
+    if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
+        return
+    if not (ck := sorted(set(vb) & set(vh))):
+        hard.append(f"invalid step-halving {lbl}: values_base and values_half share 0 overlapping metric keys")
+    dtb, dth = _to_float(nb.get("dt_base")), _to_float(nb.get("dt_half"))
+    if dtb is None or dth is None or not (math.isfinite(dtb) and math.isfinite(dth) and dtb > 0 and dth > 0):
+        if "dt_base" in nb or "dt_half" in nb:
+            hard.append(f"invalid step-halving discretization ({lbl}): dt_base={dtb!r}, dt_half={dth!r}")
+    elif (td == "fixed_dt" and not (0.45 <= dth / dtb <= 0.55)) or (td == "adaptive" and dth / dtb >= 0.90):
+        hard.append(f"invalid step-halving discretization ({lbl}): dt_half/dt_base={dth / dtb:.3f}")
+    rr, ra = _to_float(nb.get("rtol")), _to_float(nb.get("atol"))
+    if (rr is not None and (not math.isfinite(rr) or rr < 0)) or (ra is not None and (not math.isfinite(ra) or ra < 0 or ra > 1.0)):
+        hard.append(f"invalid step-halving {lbl} tolerances: rtol={rr!r}, atol={ra!r}")
+    rtol = min(rr, 0.10) if (rr is not None and math.isfinite(rr) and rr >= 0) else 0.10
+    atol = min(ra, 1.0) if (ra is not None and math.isfinite(ra) and ra >= 0) else 1e-6
+    dm, mcse_m = _to_float(nb.get("decision_margin")), (nb.get("mcse_by_metric") if isinstance(nb.get("mcse_by_metric"), dict) else {})
+    bad, rmax, has_nonfinite, n_nonzero = [], 0.0, False, 0
+    for mk in ck:
+        v0, v1 = _to_float(vb[mk]), _to_float(vh[mk])
+        if v0 is None or v1 is None or not (math.isfinite(v0) and math.isfinite(v1)):
+            bad.append(f"{mk}=non-finite")
+            has_nonfinite = True
+            continue
+        adiff, sc = abs(v1 - v0), max(abs(v0), abs(v1))
+        if sc > atol:
+            n_nonzero += 1
+        rmax = max(rmax, rd := (adiff / sc) if sc > atol else 0.0)
+        mc = v if ((v := _to_float(mcse_m.get(mk))) is not None and math.isfinite(v) and v > 0.0) else 0.0
+        if not (adiff <= (atol + rtol * sc + 3.0 * mc) or (dm is not None and math.isfinite(dm) and abs(dm) > atol and adiff / abs(dm) <= 0.20)):
+            bad.append(f"{mk} (rel={rd:.1%})")
+    if is_primary:
+        metrics["step_halving_recomputed_max_rel_diff"] = round(rmax, 4)
+        if not has_nonfinite and ck and n_nonzero > 0:
+            metrics["dt_halving_max_rel_diff"] = round(rmax, 6)
+            metrics["_dt_halving_max_rel_diff_exact"] = rmax
+            if dtb is not None and math.isfinite(dtb) and dtb > 0:
+                metrics["_dt_halving_dt_base"] = dtb
+    if bad:
+        hard.append(f"step-halving numerical discretization non-convergence ({lbl}, host-recomputed): {'; '.join(bad[:4])}")
+    elif rmax > 0.01:
+        warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
+
+
 def _audit_step_halving(cal_doc: dict[str, Any], app_dir: Path, w_map: dict[str, float], hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     for sk_n, sv_n in (cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}).items():
         if "numerical_gate_pass" not in str(sk_n).lower():
@@ -1031,57 +1220,346 @@ def _audit_step_halving(cal_doc: dict[str, Any], app_dir: Path, w_map: dict[str,
         elif isinstance(sv_n, dict) and (failed := [hk for hk, hv in sv_n.items() if hv is False and not (w_map and w_map.get(str(hk).lower(), 1.0) <= 1e-6)]):
             hard.append(f"calibration.json reports failed numerical step-halving gate ({sk_n}) on {', '.join(failed)}")
     nb = cal_doc.get("numerical_integrity") or cal_doc.get("step_halving") or cal_doc.get("numerics")
-    if not isinstance(nb, dict):
-        if _detect_workspace_v352(app_dir):
-            warn.append("calibration.json missing 'numerical_integrity' step-halving/discretization record")
+    found_any = False
+    if isinstance(nb, dict):
+        found_any = True
+        _audit_single_step_halving(nb, "numerical_integrity", hard, warn, metrics, is_primary=True)
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map):
+        h_nb = h_sub.get("numerical_integrity") or h_sub.get("step_halving") or h_sub.get("numerics")
+        if isinstance(h_nb, dict):
+            found_any = True
+            _audit_single_step_halving(h_nb, f"{h_lbl}.numerical_integrity", hard, warn, metrics, is_primary=(not isinstance(nb, dict)))
+    if not found_any and _detect_workspace_v352(app_dir):
+        warn.append("calibration.json missing 'numerical_integrity' step-halving/discretization record")
+
+
+_BURNIN_RESULT_KEYS = frozenset({
+    "burnin_stationarity_max_rel_drift", "burnin_dt_matches_prod_dt", "per_metric", "passed", "non_stationary_justified",
+})
+
+
+def _extract_burnin_block(doc: dict[str, Any]) -> tuple[Any, bool]:
+    """Return (burnin_block, explicitly_present_key) without mistaking a config-only `burnin: {years: 50}` dict for a result."""
+    if "burnin_equilibrium" in doc:
+        return doc.get("burnin_equilibrium"), True
+    nb = doc.get("numerical_integrity") if isinstance(doc.get("numerical_integrity"), dict) else {}
+    if "burnin_equilibrium" in nb:
+        return nb.get("burnin_equilibrium"), True
+    if isinstance(b_alt := doc.get("burnin"), dict) and any(k in b_alt for k in _BURNIN_RESULT_KEYS):
+        return b_alt, True
+    if any(k in doc for k in ("burnin_stationarity_max_rel_drift", "burnin_dt_matches_prod_dt")):
+        return doc, True
+    return None, False
+
+
+def _audit_single_burnin_block(
+    bi: Any,
+    lbl: str,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    is_primary: bool = True,
+) -> None:
+    if not isinstance(bi, dict):
+        hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): malformed burnin_equilibrium payload (expected dict, got {type(bi).__name__})")
         return
-    td = str(nb.get("time_discretization") or "fixed_dt").strip().lower()
-    if td in ("structural", "exact_discrete") or (td == "adaptive" and nb.get("applicable") is False):
+
+    ns_just_flag, ns_bad = _parse_strict_bool(bi.get("non_stationary_justified"))
+    if ns_bad:
+        hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): malformed non_stationary_justified={bi.get('non_stationary_justified')!r}")
         return
-    if nb.get("passed") is False:
-        hard.append("calibration.json numerical_integrity step-halving gate reported passed=False")
-    vb, vh = nb.get("values_base"), nb.get("values_half")
-    if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
+    raw_ns = bi.get("non_stationary_justification") if "non_stationary_justification" in bi else bi.get("justification")
+    ns_text = raw_ns.strip() if isinstance(raw_ns, str) else ""
+    valid_nonstat = bool(ns_just_flag is True and len(ns_text) >= 15 and len(re.findall(r"[A-Za-z]{2,}", ns_text)) >= 3)
+
+    # Strictly validate atol in [0, 1.0] (matching _audit_step_halving so atol=1e9/nan cannot suppress drift)
+    if "atol" in bi and bi.get("atol") is not None:
+        atol_b = _to_float(bi.get("atol"))
+        if atol_b is None or not math.isfinite(atol_b) or atol_b < 0.0 or atol_b > 1.0:
+            hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): invalid atol={bi.get('atol')!r} (must be finite in [0.0, 1.0])")
+            return
+        atol_v = atol_b
+    else:
+        atol_v = 1e-6
+
+    rep_drift = _to_float(bi.get("burnin_stationarity_max_rel_drift"))
+    recomp_drift: float | None = None
+    nonfinite_metric = False
+    metric_failed_flag = False
+    if isinstance(pm := bi.get("per_metric"), dict) and pm:
+        for mv in pm.values():
+            if not isinstance(mv, dict):
+                nonfinite_metric = True
+                continue
+            if mv.get("finite") is False:
+                nonfinite_metric = True
+                continue
+            if mv.get("passed") is False:
+                metric_failed_flag = True
+            # Reject any non-finite value on any present numeric field
+            for fk in ("min", "max", "start", "end", "rel_drift", "cycle_mean_min", "cycle_mean_max", "cycle_peak_min", "cycle_peak_max"):
+                if fk in mv and mv.get(fk) is not None:
+                    fv = _to_float(mv.get(fk))
+                    if fv is None or not math.isfinite(fv):
+                        nonfinite_metric = True
+            if nonfinite_metric:
+                continue
+            lo_v, hi_v = _to_float(mv.get("min")), _to_float(mv.get("max"))
+            st_v, en_v = _to_float(mv.get("start")), _to_float(mv.get("end"))
+            rd_v = _to_float(mv.get("rel_drift"))
+            cm_lo, cm_hi = _to_float(mv.get("cycle_mean_min")), _to_float(mv.get("cycle_mean_max"))
+            cp_lo, cp_hi = _to_float(mv.get("cycle_peak_min")), _to_float(mv.get("cycle_peak_max"))
+            if mv.get("cycle_averaged") is True and cm_lo is not None and cm_hi is not None:
+                cm_sc = max(abs(cm_lo), abs(cm_hi))
+                cur = abs(cm_hi - cm_lo) / cm_sc if cm_sc > atol_v else 0.0
+                if cp_lo is not None and cp_hi is not None:
+                    cp_sc = max(abs(cp_lo), abs(cp_hi))
+                    cur = max(cur, abs(cp_hi - cp_lo) / cp_sc if cp_sc > atol_v else 0.0)
+                recomp_drift = cur if recomp_drift is None else max(recomp_drift, cur)
+            elif lo_v is not None and hi_v is not None:
+                sc = max(abs(lo_v), abs(hi_v), abs(st_v) if st_v is not None else 0.0, abs(en_v) if en_v is not None else 0.0)
+                cur = abs(hi_v - lo_v) / sc if sc > atol_v else 0.0
+                recomp_drift = cur if recomp_drift is None else max(recomp_drift, cur)
+            elif st_v is not None and en_v is not None:
+                sc = max(abs(st_v), abs(en_v))
+                cur = abs(en_v - st_v) / sc if sc > atol_v else 0.0
+                recomp_drift = cur if recomp_drift is None else max(recomp_drift, cur)
+            elif rd_v is not None:
+                recomp_drift = abs(rd_v) if recomp_drift is None else max(recomp_drift, abs(rd_v))
+
+    eff_drift: float | None = None
+    if rep_drift is not None and math.isfinite(rep_drift) and rep_drift >= 0.0:
+        eff_drift = rep_drift
+    if recomp_drift is not None and math.isfinite(recomp_drift):
+        eff_drift = recomp_drift if eff_drift is None else max(eff_drift, recomp_drift)
+
+    # Strictly validate dt_prod / dt_burnin when present
+    if "dt_prod" in bi and bi.get("dt_prod") is not None:
+        dt_p = _to_float(bi.get("dt_prod"))
+        if dt_p is None or not math.isfinite(dt_p) or dt_p <= 0.0:
+            hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): invalid dt_prod={bi.get('dt_prod')!r}")
+            return
+    else:
+        dt_p = None
+    if "dt_burnin" in bi and bi.get("dt_burnin") is not None:
+        dt_b = _to_float(bi.get("dt_burnin"))
+        if dt_b is None or not math.isfinite(dt_b) or dt_b <= 0.0:
+            hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): invalid dt_burnin={bi.get('dt_burnin')!r}")
+            return
+    else:
+        dt_b = None
+
+    dt_match, dt_bad = _parse_strict_bool(bi.get("burnin_dt_matches_prod_dt"))
+    if dt_bad:
+        hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): malformed burnin_dt_matches_prod_dt={bi.get('burnin_dt_matches_prod_dt')!r}")
         return
-    if not (ck := sorted(set(vb) & set(vh))):
-        hard.append("invalid step-halving numerical_integrity: values_base and values_half share 0 overlapping metric keys")
-    dtb, dth = _to_float(nb.get("dt_base")), _to_float(nb.get("dt_half"))
-    if dtb is None or dth is None or not (math.isfinite(dtb) and math.isfinite(dth) and dtb > 0 and dth > 0):
-        if "dt_base" in nb or "dt_half" in nb:
-            hard.append(f"invalid step-halving discretization: dt_base={dtb!r}, dt_half={dth!r}")
-    elif (td == "fixed_dt" and not (0.45 <= dth / dtb <= 0.55)) or (td == "adaptive" and dth / dtb >= 0.90):
-        hard.append(f"invalid step-halving discretization: dt_half/dt_base={dth / dtb:.3f}")
-    rr, ra = _to_float(nb.get("rtol")), _to_float(nb.get("atol"))
-    if (rr is not None and (not math.isfinite(rr) or rr < 0)) or (ra is not None and (not math.isfinite(ra) or ra < 0 or ra > 1.0)):
-        hard.append(f"invalid step-halving numerical_integrity tolerances: rtol={rr!r}, atol={ra!r}")
-    rtol = min(rr, 0.10) if (rr is not None and math.isfinite(rr) and rr >= 0) else 0.10
-    atol = min(ra, 1.0) if (ra is not None and math.isfinite(ra) and ra >= 0) else 1e-6
-    dm, mcse_m = _to_float(nb.get("decision_margin")), (nb.get("mcse_by_metric") if isinstance(nb.get("mcse_by_metric"), dict) else {})
-    bad, rmax = [], 0.0
-    for mk in ck:
-        v0, v1 = _to_float(vb[mk]), _to_float(vh[mk])
-        if v0 is None or v1 is None or not (math.isfinite(v0) and math.isfinite(v1)):
-            bad.append(f"{mk}=non-finite")
-            continue
-        adiff, sc = abs(v1 - v0), max(abs(v0), abs(v1))
-        rmax = max(rmax, rd := (adiff / sc) if sc > atol else 0.0)
-        mc = v if ((v := _to_float(mcse_m.get(mk))) is not None and math.isfinite(v) and v > 0.0) else 0.0
-        if not (adiff <= (atol + rtol * sc + 3.0 * mc) or (dm is not None and math.isfinite(dm) and abs(dm) > atol and adiff / abs(dm) <= 0.20)):
-            bad.append(f"{mk} (rel={rd:.1%})")
-    metrics["step_halving_recomputed_max_rel_diff"] = round(rmax, 4)
-    if bad:
-        hard.append(f"step-halving numerical discretization non-convergence (host-recomputed): {'; '.join(bad[:4])}")
+    if dt_p is not None and dt_b is not None:
+        dt_match = abs(dt_b - dt_p) <= 1e-3 * max(dt_b, dt_p)
+
+    if is_primary:
+        if eff_drift is not None:
+            metrics["burnin_stationarity_max_rel_drift"] = round(eff_drift, 6)
+        if dt_match is not None:
+            metrics["burnin_dt_matches_prod_dt"] = dt_match
+    elif eff_drift is not None:
+        prev_d = _to_float(metrics.get("burnin_stationarity_max_rel_drift"))
+        metrics["burnin_stationarity_max_rel_drift"] = round(max(prev_d, eff_drift) if prev_d is not None else eff_drift, 6)
+
+    tol_raw = _to_float(bi.get("max_rel_drift_tol"))
+    tol = min(max(tol_raw, 0.0), 0.05) if (tol_raw is not None and math.isfinite(tol_raw) and tol_raw >= 0.0) else 0.05
+
+    passed_flag, p_bad = _parse_strict_bool(bi.get("passed"))
+    if nonfinite_metric or (bi.get("burnin_stationarity_max_rel_drift") is not None and (rep_drift is None or not math.isfinite(rep_drift) or rep_drift < 0.0)):
+        hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): burn-in stationarity trajectory contains non-finite or invalid drift values")
+        return
+    if eff_drift is None and not valid_nonstat:
+        hard.append(f"BURNIN_NON_EQUILIBRIUM ({lbl}): burnin_equilibrium block contains no finite drift measurement (empty or stub record)")
+        return
+    if p_bad or ((passed_flag is False or metric_failed_flag) and not valid_nonstat):
+        hard.append(
+            f"BURNIN_NON_EQUILIBRIUM ({lbl}): burn-in equilibrium check reported passed={bi.get('passed')!r} "
+            f"(max_rel_drift={eff_drift if eff_drift is not None else 'unknown'})"
+        )
+        return
+    if eff_drift is not None and eff_drift > tol:
+        if not valid_nonstat:
+            hard.append(
+                f"BURNIN_NON_EQUILIBRIUM ({lbl}): burn-in stationarity max_rel_drift={eff_drift:.4f} (>{tol:.2%}) at production dt "
+                "without documented non-stationary historical baseline justification"
+            )
+            return
+        metrics["burnin_non_stationary_justified"] = True
+        warn.append(
+            f"BURNIN_NON_STATIONARY_EXEMPTED ({lbl}): burn-in drift={eff_drift:.4f} (>{tol:.2%}) exempted via documented "
+            f"non_stationary_justification ({ns_text[:100]}); disclose explicitly in report.md"
+        )
+    if dt_match is False:
+        # Require strictly host-recomputed non-negative dt_halving_max_rel_diff <= 2% (never self-reported bi value)
+        dt_halv = _to_float(metrics.get("_dt_halving_max_rel_diff_exact"))
+        if dt_halv is None:
+            dt_halv = _to_float(metrics.get("dt_halving_max_rel_diff"))
+        dt_halv_base = _to_float(metrics.get("_dt_halving_dt_base"))
+        dt_scale_ok = True
+        if dt_halv_base is not None and dt_p is not None and dt_b is not None:
+            dt_scale_ok = dt_halv_base <= max(dt_p, dt_b) * 1.05
+        if dt_halv is None or not math.isfinite(dt_halv) or dt_halv < 0.0 or dt_halv > 0.02 or not dt_scale_ok:
+            hard.append(
+                f"BURNIN_NON_EQUILIBRIUM ({lbl}): burn-in timestep differs from production dt (burnin_dt_matches_prod_dt=False) "
+                f"without host-verified dt-halving invariance <= 2% at relevant dt (dt_halving_max_rel_diff={dt_halv!r})"
+            )
+        else:
+            warn.append(
+                f"burn-in timestep differs from production dt ({lbl}, burnin_dt_matches_prod_dt=False, dt_halving_max_rel_diff={dt_halv:.4f}); "
+                "prefer running burn-in at production dt until equilibrium"
+            )
+
+
+def _audit_burnin_equilibrium(
+    cal_doc: dict[str, Any],
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    stage: str = "full",
+    w_map: dict[str, float] | None = None,
+) -> None:
+    """Verify pre-calibration burn-in stationarity at production dt and burn-in/production dt consistency (#531)."""
+    top_bi, top_present = _extract_burnin_block(cal_doc)
+    found_any = False
+    if top_present:
+        found_any = True
+        _audit_single_burnin_block(top_bi, "calibration.json", hard, warn, metrics, is_primary=True)
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+        h_bi, h_present = _extract_burnin_block(h_sub)
+        if h_present:
+            found_any = True
+            _audit_single_burnin_block(h_bi, h_lbl, hard, warn, metrics, is_primary=(not top_present))
+    if not found_any and _detect_workspace_v45(app_dir):
+        warn.append("calibration.json missing 'burnin_equilibrium' stationarity check; use v3.lib.calib.check_burnin_equilibrium(...)")
+
+
+def _audit_parameter_ordering(
+    cal_doc: dict[str, Any],
+    app_dir: Path,
+    hard: list[str],
+    metrics: dict[str, Any],
+    *,
+    locked_contract_path: str | Path | None = None,
+    w_map: dict[str, float] | None = None,
+) -> None:
+    """Enforce declarative physical/biological parameter ordering constraints across posterior draws (#532)."""
+    viols: list[str] = []
+
+    def _check_ord_block(ord_blk: Any, src_lbl: str) -> None:
+        if ord_blk is None:
+            return
+        if not isinstance(ord_blk, dict):
+            viols.append(f"{src_lbl}: malformed parameter_ordering payload")
+            return
+        p_ok, p_bad = _parse_strict_bool(ord_blk.get("passed"))
+        if p_bad or p_ok is False:
+            viols.append(f"{src_lbl} reported passed={ord_blk.get('passed')!r}")
+        nv = _to_float(ord_blk.get("n_violated"))
+        if nv is not None and math.isfinite(nv) and nv > 0.0:
+            viols.append(f"{src_lbl} reported n_violated={int(nv)}")
+        if isinstance(mp := ord_blk.get("missing_parameters"), list) and mp:
+            viols.append(f"{src_lbl} missing parameter(s): {', '.join(str(x) for x in mp[:4])}")
+        if isinstance(c_list := ord_blk.get("constraints"), list):
+            for it in c_list:
+                if not isinstance(it, dict):
+                    continue
+                vc = _to_float(it.get("violation_count"))
+                vf = _to_float(it.get("violation_frac"))
+                cp_ok, cp_bad = _parse_strict_bool(it.get("passed"))
+                if cp_bad or cp_ok is False or (vc is not None and vc > 0.0) or (vf is not None and vf > 0.0):
+                    viols.append(f"{src_lbl}: {it.get('constraint') or 'constraint'} (violations={it.get('violation_count')}, frac={it.get('violation_frac')})")
+
+    _check_ord_block(cal_doc.get("parameter_ordering") if "parameter_ordering" in cal_doc else cal_doc.get("physical_ordering"), "calibration.json parameter_ordering")
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+        if "parameter_ordering" in h_sub or "physical_ordering" in h_sub:
+            _check_ord_block(h_sub.get("parameter_ordering") if "parameter_ordering" in h_sub else h_sub.get("physical_ordering"), f"{h_lbl} parameter_ordering")
+
+    declared = _extract_declared_ordering_constraints(app_dir, locked_contract_path=locked_contract_path)
+    if declared:
+        metrics["physical_ordering_constraints_declared"] = len(declared)
+        needed = {nm for lhs, _, rhs in declared for nm in (lhs, rhs)}
+        checked_triples: set[tuple[str, str, str]] = set()
+        # 1. Independently evaluate against frozen posterior draw tables
+        for src, cols in _load_draw_columns_from_output(app_dir, needed, file_mode="cal"):
+            for lhs, op, rhs in declared:
+                if lhs not in cols or rhs not in cols:
+                    continue
+                xs, ys = cols[lhs], cols[rhs]
+                n_cmp = min(len(xs), len(ys))
+                if n_cmp == 0:
+                    continue
+                checked_triples.add((lhs, op, rhs))
+                bad_n = 0
+                for a, b in zip(xs[:n_cmp], ys[:n_cmp]):
+                    if not (math.isfinite(a) and math.isfinite(b)):
+                        bad_n += 1
+                    elif (op == "<" and not (a < b)) or (op == "<=" and not (a <= b)) or (op == ">" and not (a > b)) or (op == ">=" and not (a >= b)):
+                        bad_n += 1
+                if bad_n > 0:
+                    viols.append(f"{src}: '{lhs} {op} {rhs}' violated in {bad_n}/{n_cmp} draws")
+        # 2. Independently evaluate against calibration.json identifiability posterior medians (top-level + Deep Mode)
+        pdict_sources: list[tuple[str, dict[str, Any]]] = []
+        ident = cal_doc.get("identifiability") if isinstance(cal_doc.get("identifiability"), dict) else {}
+        if isinstance(ident.get("parameters"), dict) and ident["parameters"]:
+            pdict_sources.append(("calibration.json medians", ident["parameters"]))
+        if isinstance(by_h := ident.get("by_hypothesis"), dict):
+            for hk, hv in by_h.items():
+                if isinstance(hv, dict) and isinstance(hv.get("parameters"), dict) and hv["parameters"]:
+                    if not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
+                        pdict_sources.append((f"identifiability.by_hypothesis.{hk} medians", hv["parameters"]))
+        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+            hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
+            if isinstance(hi.get("parameters"), dict) and hi["parameters"]:
+                pdict_sources.append((f"{h_lbl} medians", hi["parameters"]))
+
+        exact_n, norm_n = _build_target_matcher(needed)
+        for src_lbl, pdict in pdict_sources:
+            resolved_p: dict[str, dict[str, Any]] = {}
+            for k, v in pdict.items():
+                if isinstance(v, dict) and (hit := _match_target_name(str(k), exact_n, norm_n)) is not None:
+                    resolved_p[hit] = v
+            for lhs, op, rhs in declared:
+                lp, rp = resolved_p.get(lhs), resolved_p.get(rhs)
+                if not (isinstance(lp, dict) and isinstance(rp, dict)):
+                    continue
+                lv = _first_finite_float(lp, ("post_median", "post_mean"))
+                rv = _first_finite_float(rp, ("post_median", "post_mean"))
+                if lv is None or rv is None:
+                    continue
+                checked_triples.add((lhs, op, rhs))
+                if (op == "<" and not (lv < rv)) or (op == "<=" and not (lv <= rv)) or (op == ">" and not (lv > rv)) or (op == ">=" and not (lv >= rv)):
+                    viols.append(f"{src_lbl}: '{lhs} {op} {rhs}' violated ({lv:.6g} vs {rv:.6g})")
+
+        # Prevent vacuous pass when declared constraints could not be verified against any draw file or calibration summary
+        unverified = [f"'{lhs} {op} {rhs}'" for (lhs, op, rhs) in declared if (lhs, op, rhs) not in checked_triples]
+        if unverified:
+            viols.append(f"declared ordering constraint(s) unverified (missing/unreadable parameters in draws and calibration.json): {', '.join(unverified[:4])}")
+
+    dedup = list(dict.fromkeys(viols))
+    if dedup:
+        metrics["physical_ordering_violations"] = dedup[:10]
+        hard.append(f"PHYSICAL_ORDERING_VIOLATION: physical/biological parameter ordering violated: {'; '.join(dedup[:4])}")
 
 
 def _audit_identifiability_and_saturation(
     cal_doc: dict[str, Any], app_dir: Path, tr_primary: list[dict[str, str]], tr_usable: list[dict[str, str]],
     ro_usable: list[dict[str, str]], tr_wape: float | None, ro_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, w_map: dict[str, float] | None = None,
 ) -> None:
     if isinstance(ident := cal_doc.get("identifiability"), dict):
         pdict = ident.get("parameters") if isinstance(ident.get("parameters"), dict) else {}
         nf, no = (len(pdict) if pdict else ident.get("n_free_params")), ident.get("n_train_obs")
         opp = round(float(no) / nf, 2) if (isinstance(no, (int, float)) and isinstance(nf, int) and nf > 0) else ident.get("obs_per_param")
-        fpd, pdl, bh = ident.get("fraction_prior_dominated"), ident.get("prior_dominated_params") or [], ident.get("boundary_hits") or []
+        fpd = ident.get("fraction_prior_dominated")
+        pdl = ident.get("prior_dominated_params") if isinstance(ident.get("prior_dominated_params"), list) else []
+        bh = ident.get("boundary_hits") if isinstance(ident.get("boundary_hits"), list) else []
         metrics["identifiability"] = {"n_free_params": ident.get("n_free_params"), "n_free_params_host_counted": nf, "n_train_obs": no, "obs_per_param": opp, "n_data_constrained": ident.get("n_data_constrained"), "n_prior_dominated": ident.get("n_prior_dominated"), "fraction_prior_dominated": fpd, "prior_dominated_params": pdl[:10], "boundary_hits": bh[:6]}
         if isinstance(opp, (int, float)) and opp < 1.5:
             warn.append(f"under-determined calibration: {no} obs for {nf} params (obs_per_param={opp:.2f} < 1.5)")
@@ -1089,6 +1567,85 @@ def _audit_identifiability_and_saturation(
             warn.append(f"{100.0 * fpd:.0f}% of calibrated parameters are prior-dominated: {', '.join(str(x) for x in pdl[:6])}")
         if bh:
             warn.append(f"posterior boundary crowding on parameter(s): {', '.join(str(x) for x in bh[:5])}")
+        # Issue #532: Host recomputation of prior-vs-posterior tension & mislabeled prior-dominated check
+        # Walk top-level identifiability + Deep Mode by_hypothesis / hypotheses blocks.
+        tension_by_name: dict[str, dict[str, Any]] = {}
+        mislabeled_pd: list[str] = []
+
+        def _scan_ident_params(pmap: Any, pd_names: set[str], hyp_tag: str = "") -> None:
+            if not isinstance(pmap, dict):
+                return
+            for pname, prec in pmap.items():
+                if not isinstance(prec, dict):
+                    continue
+                pr_m = _to_float(prec.get("prior_mean"))
+                pr_sd = _to_float(prec.get("prior_sd"))
+                po_m = _first_finite_float(prec, ("post_mean", "post_median"))
+                z_rep_raw = _to_float(prec.get("z_shift"))
+                z_rep = abs(z_rep_raw) if (z_rep_raw is not None and math.isfinite(z_rep_raw)) else None
+                z_calc: float | None = None
+                if pr_m is not None and po_m is not None and math.isfinite(pr_m) and math.isfinite(po_m) and pr_sd is not None and math.isfinite(pr_sd):
+                    if pr_sd > 1e-12:
+                        z_calc = abs(po_m - pr_m) / pr_sd
+                    elif abs(po_m - pr_m) > 1e-12:
+                        z_calc = 999.0
+                z_eff = max(x for x in (z_rep, z_calc) if x is not None and math.isfinite(x)) if any(x is not None and math.isfinite(x) for x in (z_rep, z_calc)) else None
+                out95 = _to_float(prec.get("outside_prior_95_frac"))
+                out95_fin = out95 if (out95 is not None and math.isfinite(out95)) else None
+                is_tens = bool(
+                    prec.get("prior_posterior_tension") is True
+                    or (z_eff is not None and z_eff > 2.5)
+                    or (out95_fin is not None and out95_fin > 0.50)
+                )
+                if is_tens:
+                    p_key = str(pname)
+                    rec = {
+                        "name": p_key,
+                        "z_shift": round(z_eff, 3) if z_eff is not None else None,
+                        "outside_prior_95_frac": round(out95_fin, 3) if out95_fin is not None else None,
+                    }
+                    if hyp_tag:
+                        rec["hypothesis"] = hyp_tag
+                    prev = tension_by_name.get(p_key)
+                    if prev is None or ((rec["z_shift"] or 0.0) > (prev.get("z_shift") or 0.0)):
+                        tension_by_name[p_key] = rec
+                lbl_id = str(prec.get("identifiability") or prec.get("classification") or "").strip().lower()
+                is_pd_lbl = (lbl_id == "prior_dominated") or (str(pname) in pd_names)
+                if is_pd_lbl and ((z_eff is not None and z_eff > 1.5) or (out95_fin is not None and out95_fin > 0.25)):
+                    if z_eff is not None and z_eff > 1.5:
+                        mislabeled_pd.append(f"{pname} (z_shift={z_eff:.2f})")
+                    else:
+                        mislabeled_pd.append(f"{pname} (outside_prior_95={out95_fin:.0%})")
+
+        _scan_ident_params(pdict, {str(x) for x in pdl})
+        if isinstance(by_h := ident.get("by_hypothesis"), dict):
+            for hk, hv in by_h.items():
+                if isinstance(hv, dict) and not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
+                    hpdl = {str(x) for x in (hv.get("prior_dominated_params") if isinstance(hv.get("prior_dominated_params"), list) else [])}
+                    _scan_ident_params(hv.get("parameters"), hpdl, hyp_tag=str(hk))
+        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+            hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
+            if isinstance(hi.get("parameters"), dict):
+                hpdl = {str(x) for x in (hi.get("prior_dominated_params") if isinstance(hi.get("prior_dominated_params"), list) else [])}
+                _scan_ident_params(hi.get("parameters"), hpdl, hyp_tag=h_lbl)
+
+        tension_list = list(tension_by_name.values())
+        if tension_list:
+            metrics["prior_posterior_tension_params"] = tension_list
+            t_desc = ", ".join(
+                f"{t['name']} (z={t['z_shift']}, out95={t['outside_prior_95_frac']})"
+                for t in tension_list[:6]
+            )
+            warn.append(
+                f"PRIOR_POSTERIOR_TENSION: posterior shifted substantially outside prior support on {len(tension_list)} parameter(s): "
+                f"{t_desc}; document an explicit mechanistic explanation in report.md and Stage 5 brief"
+            )
+        dedup_pd = list(dict.fromkeys(mislabeled_pd))
+        if dedup_pd:
+            warn.append(
+                f"identifiability mislabeled location-shifted parameter(s) as 'prior_dominated': {', '.join(dedup_pd[:5])} "
+                "(use v3.lib.calib.identifiability_report accounting for z_shift and outside_prior_95_frac)"
+            )
     else:
         hard.append("calibration.json missing 'identifiability' block; use v3.lib.calib.identifiability_report(...)")
 
@@ -1208,6 +1765,7 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
 def check_calibration_and_holdout(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
     *, sealed_preholdout: bool = False, stage: str = "full", is_deep: bool = False,
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     fit_p, cal_p = app_dir / "output" / "calibration_fit.csv", app_dir / "output" / "calibration.json"
     if not fit_p.is_file():
@@ -1260,10 +1818,18 @@ def check_calibration_and_holdout(
 
     ro_usable = _audit_rolling_origin(ro_primary, ro_wape, hard, warn, metrics, tr_primary=tr_primary)
     _audit_training_streams_and_panels(tr_primary, tr_wape, hard, warn, metrics)
-    _audit_holdout_streams(ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc)
+    _audit_holdout_streams(
+        ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc, app_dir=app_dir,
+        hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
+    )
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
     _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics)
-    _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics)
+    _audit_burnin_equilibrium(cal_doc, app_dir, hard, warn, metrics, stage=stage, w_map=w_map)
+    _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics, w_map=w_map)
+    _audit_parameter_ordering(cal_doc, app_dir, hard, metrics, locked_contract_path=locked_contract_path, w_map=w_map)
+    _audit_contracted_sweep_variance(
+        app_dir, hard, metrics, warn=warn, cal_doc=cal_doc, file_mode="cal", locked_contract_path=locked_contract_path,
+    )
     if isinstance(seal_aud := _safe_read_json(app_dir / "output" / "holdout_seal_audit.json"), dict):
         if seal_aud.get("predictions_unchanged") is False:
             hard.append("pre-unlock holdout prediction file was modified or deleted after holdout unlock (predictions_unchanged=False)")

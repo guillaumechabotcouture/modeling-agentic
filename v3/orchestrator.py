@@ -39,7 +39,9 @@ CHECKPOINTS = ("calibration_review", "policy")
 STOP_AFTER_POINTS = ("intake", "consortium", "calibration_review")
 _CATASTROPHIC_CAL_CODES = frozenset({
     "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
-    "CONV_RHAT", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING", "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
+    "CONV_RHAT", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING",
+    "BURNIN_NON_EQUILIBRIUM", "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
+    "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "INTERVENTION_CONTRACT_INVALID",
 })
 _SCOPED_TOLERABLE_CODES = frozenset({"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"})
@@ -2224,6 +2226,69 @@ class V3Orchestrator:
                             hyp_brief[str(hl)] = rec
                     if hyp_brief:
                         out["posterior_flags_by_hypothesis"] = hyp_brief
+                if isinstance(cal_d, dict):
+                    pt_flags: list[str] = []
+                    seen_pt: set[str] = set()
+
+                    def _collect_pt(pmap: Any) -> None:
+                        if not isinstance(pmap, dict):
+                            return
+                        for pn, pr in pmap.items():
+                            if not isinstance(pr, dict) or str(pn) in seen_pt:
+                                continue
+                            z_s = pr.get("z_shift")
+                            z_val = abs(float(z_s)) if (isinstance(z_s, (int, float)) and not isinstance(z_s, bool) and math.isfinite(float(z_s))) else None
+                            pr_m, pr_sd = pr.get("prior_mean"), pr.get("prior_sd")
+                            po_m = pr.get("post_mean") if pr.get("post_mean") is not None else pr.get("post_median")
+                            if (
+                                isinstance(pr_m, (int, float)) and not isinstance(pr_m, bool) and math.isfinite(float(pr_m))
+                                and isinstance(pr_sd, (int, float)) and not isinstance(pr_sd, bool) and math.isfinite(float(pr_sd))
+                                and isinstance(po_m, (int, float)) and not isinstance(po_m, bool) and math.isfinite(float(po_m))
+                            ):
+                                z_calc = abs(float(po_m) - float(pr_m)) / float(pr_sd) if float(pr_sd) > 1e-12 else (999.0 if abs(float(po_m) - float(pr_m)) > 1e-12 else 0.0)
+                                z_val = max(z_val, z_calc) if z_val is not None else z_calc
+                            o95 = pr.get("outside_prior_95_frac")
+                            o_bad = isinstance(o95, (int, float)) and not isinstance(o95, bool) and math.isfinite(float(o95)) and float(o95) > 0.50
+                            if pr.get("prior_posterior_tension") is True or (z_val is not None and z_val > 2.5) or o_bad:
+                                seen_pt.add(str(pn))
+                                pt_flags.append(f"{pn} (z={round(z_val, 2) if z_val is not None else None}, out95={o95})")
+
+                    ident_d = cal_d.get("identifiability") if isinstance(cal_d.get("identifiability"), dict) else {}
+                    _collect_pt(ident_d.get("parameters"))
+                    if isinstance(by_h := ident_d.get("by_hypothesis"), dict):
+                        for hv in by_h.values():
+                            if isinstance(hv, dict):
+                                _collect_pt(hv.get("parameters"))
+                    bi_cands: list[dict[str, Any]] = []
+                    if isinstance(cal_d.get("burnin_equilibrium"), dict):
+                        bi_cands.append(cal_d["burnin_equilibrium"])
+                    for map_k in ("hypotheses", "models"):
+                        if isinstance(hyps := cal_d.get(map_k), dict):
+                            for hv in hyps.values():
+                                if isinstance(hv, dict):
+                                    hi = hv.get("identifiability") if isinstance(hv.get("identifiability"), dict) else {}
+                                    _collect_pt(hi.get("parameters"))
+                                    if isinstance(hv.get("burnin_equilibrium"), dict):
+                                        bi_cands.append(hv["burnin_equilibrium"])
+                    if pt_flags:
+                        out["prior_posterior_tension_flags"] = pt_flags[:12]
+                    for bi_d in bi_cands:
+                        dr_raw = bi_d.get("burnin_stationarity_max_rel_drift")
+                        dr_v = float(dr_raw) if (isinstance(dr_raw, (int, float)) and not isinstance(dr_raw, bool) and math.isfinite(float(dr_raw))) else None
+                        if isinstance(pm_b := bi_d.get("per_metric"), dict):
+                            for mv in pm_b.values():
+                                if isinstance(mv, dict) and isinstance(mv.get("min"), (int, float)) and isinstance(mv.get("max"), (int, float)):
+                                    lo_b, hi_b = float(mv["min"]), float(mv["max"])
+                                    sc_b = max(abs(lo_b), abs(hi_b))
+                                    if sc_b > 1e-6:
+                                        rd_b = abs(hi_b - lo_b) / sc_b
+                                        dr_v = max(dr_v, rd_b) if dr_v is not None else rd_b
+                        if bi_d.get("passed") is False or (dr_v is not None and dr_v > 0.05) or bi_d.get("burnin_dt_matches_prod_dt") is False:
+                            out["burnin_non_equilibrium"] = {
+                                "max_rel_drift": round(dr_v, 6) if dr_v is not None else dr_raw,
+                                "dt_matches_prod": bi_d.get("burnin_dt_matches_prod_dt"),
+                            }
+                            break
         except Exception:
             pass
 
@@ -2827,17 +2892,19 @@ class V3Orchestrator:
         repro_p = self.app_dir / "model" / "reproduce.py"
         repro_bytes = int(repro_p.stat().st_size) if (repro_p.is_file() and not repro_p.is_symlink()) else 0
         repro_broken = bool(repro_bytes and not (self.app_dir / "ma_lib").is_dir() and re.search(r"^\s*(?:from|import)\s+ma_lib\b", repro_p.read_text(encoding="utf-8", errors="replace"), re.M))
+        diag_honesty = verifier.check_publication_brief_honesty(self.app_dir) if pub_p.is_file() and not pub_p.is_symlink() else []
         diag_audit = {
             "model_spec_present": bool(ms_p.is_file() and not ms_p.is_symlink() and ms_p.stat().st_size > 20),
             "model_spec_valid": model_spec_valid, "model_spec_error": model_spec_err or None,
             "claim_provenance_present": cp_present, "claim_provenance_summary": cp_metric,
             "claim_provenance_verified": cp_verified, "claim_provenance_hard_failures": prov_hard[:6],
+            "publication_brief_honesty_issues": diag_honesty[:6],
             "reproduce_py_bytes": repro_bytes, "reproduce_py_thin_wrapper": bool(0 < repro_bytes < 1200),
             "reproduce_py_broken_ma_lib_import": repro_broken,
         }
         pub_bytes = int(pub_p.stat().st_size) if (pub_p.is_file() and not pub_p.is_symlink()) else 0
         has_report = pub_bytes > 500 or (rep_p.is_file() and not rep_p.is_symlink() and rep_p.stat().st_size > 500)
-        diag_ok = bool(has_report and ((not ms_p.exists() and not ms_p.is_symlink()) or model_spec_valid) and (cp_verified is not False))
+        diag_ok = bool(has_report and not diag_honesty and ((not ms_p.exists() and not ms_p.is_symlink()) or model_spec_valid) and (cp_verified is not False))
         return diag_ok, pub_bytes, [], diag_audit
 
     def _publish(
@@ -2875,11 +2942,34 @@ class V3Orchestrator:
                 if polarities:
                     tier_ctx["verdict_polarities"] = polarities
                 s5_prompt += "\n\n## Authoritative Claim Confidence Tiers (Carry Into In-Brief Decision Summary Box)\n" + json.dumps(tier_ctx, indent=2) + "\n"
-                if review.get("all_policy_claims_withheld"):
-                    s5_prompt += (
-                        "\n**Policy-Withholding Gate:** All formal policy claims are `exploratory_withheld` (or `study_admission=block`). "
-                        "In `output/publication_brief.md`, `**Recommended strategy:**` MUST state that policy recommendations are withheld / exploratory only.\n"
-                    )
+            rev_adm = str(review.get("study_admission") or "").strip().lower() if isinstance(review, dict) else ""
+            if isinstance(review, dict) and (
+                review.get("all_policy_claims_withheld")
+                or review.get("should_hard_block")
+                or review.get("calibration_blocked")
+                or rev_adm in ("block", "blocked", "blocked_calibration", "calibration_blocked")
+            ):
+                s5_prompt += (
+                    "\n**Policy-Withholding Gate:** All formal policy claims are `exploratory_withheld` (or `study_admission=block`). "
+                    "In `output/publication_brief.md`, `**Recommended strategy:**` MUST state that policy recommendations are withheld / exploratory only, "
+                    "and modeled policy ICERs / intervention rankings MUST be omitted from all headline sections and tables (confine any exploratory diagnostics "
+                    "strictly inside a trailing `## Quarantined Diagnostics — Do Not Use for Policy` section).\n"
+                )
+            if isinstance(vrep.get("metrics"), dict) and vrep["metrics"].get("prior_posterior_tension_params"):
+                tp_list = [t for t in vrep["metrics"]["prior_posterior_tension_params"] if isinstance(t, dict)][:15]
+                if tp_list:
+                    tp_lines = []
+                    for t in tp_list:
+                        safe_nm = re.sub(r"[^A-Za-z0-9_.\-/ ]", "", str(t.get("name") or ""))[:64]
+                        if safe_nm:
+                            tp_lines.append(f"- `{safe_nm}` (z_shift={t.get('z_shift')}, outside_prior_95_frac={t.get('outside_prior_95_frac')})")
+                    if tp_lines:
+                        s5_prompt += (
+                            "\n\n## Mandatory Prior-vs-Posterior Tension Disclosure\n"
+                            "The following parameters shifted substantially outside prior support (`PRIOR_POSTERIOR_TENSION`) and MUST be explicitly explained in the brief:\n"
+                            + "\n".join(tp_lines)
+                            + "\n"
+                        )
             if review_notice:
                 s5_prompt += "\nThe following findings remain unresolved. Carry them into the credibility scope and qualify affected conclusions throughout (route raw governance/audit trace to `output/governance_appendix.md`, NOT above `# <Title>`). Keep other conclusions that have their own evidence.\n\n" + review_notice
             if not vrep.get("ok"):
@@ -2938,7 +3028,7 @@ class V3Orchestrator:
                     if honesty_issues and ((rem_h := self._remaining_run_s()) is None or rem_h > 120):
                         self._call_builder(
                             "stage5_publish_honesty_fix",
-                            "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following holdout-audit contradiction(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
+                            "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following publication-brief honesty/governance issue(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
                             resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s2_session, effort="medium",
                         )
                         post_fix_hashes = self._hash_locked_files()

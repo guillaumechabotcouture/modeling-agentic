@@ -26,6 +26,8 @@ _SUBMODULES = frozenset({
 })
 _ATTR_MAP: dict[str, tuple[str, str]] = {
     "build_posterior_diagnostics": ("v3.lib.calib", "build_posterior_diagnostics"),
+    "check_burnin_equilibrium": ("v3.lib.calib", "check_burnin_equilibrium"),
+    "check_parameter_ordering": ("v3.lib.calib", "check_parameter_ordering"),
     "parallel_pool": ("v3.lib.calib", "parallel_pool"),
     "pre_lock_sanity_check": ("v3.lib.calib", "pre_lock_sanity_check"),
     "propagate_stage1_priors": ("v3.lib.calib", "propagate_stage1_priors"),
@@ -53,6 +55,8 @@ __all__ = [
     "ensemble",
     "plots",
     "build_posterior_diagnostics",
+    "check_burnin_equilibrium",
+    "check_parameter_ordering",
     "parallel_pool",
     "propagate_stage1_priors",
     "pre_lock_sanity_check",

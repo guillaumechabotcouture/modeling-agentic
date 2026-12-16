@@ -1262,38 +1262,86 @@ def tempered_smc_amis(
     )
 
 
+def _round_sig(val: float, decimals: int = 6) -> float:
+    """Round ordinary magnitudes cleanly while retaining 8 significant figures for tiny non-zero numbers."""
+    f = float(val)
+    if not math.isfinite(f) or f == 0.0:
+        return f
+    if abs(f) >= 1e-3:
+        return round(f, decimals)
+    return float(f"{f:.8g}")
+
+
 def identifiability_report(
     priors: list[PriorSpec], prior_draws: dict[str, np.ndarray], all_draws: dict[str, np.ndarray],
     weights: np.ndarray, *, n_train_obs: int, n_effective_streams: int | None = None,
 ) -> dict[str, Any]:
-    """Audit parameter parsimony and prior-to-posterior variance contraction (1 - Var_post/Var_prior)."""
+    """Audit parameter parsimony, prior-to-posterior variance contraction, and location-shift prior tension."""
     w = np.asarray(weights, dtype=float)
     if w.ndim != 1 or w.size == 0 or not np.all(np.isfinite(w)) or np.any(w < 0) or float(np.sum(w)) <= 0.0:
         raise ValueError("identifiability_report requires finite, non-negative weights with positive total mass")
     w = w / float(np.sum(w))
-    per_param, constrained, partial, prior_dom, bound_hits = {}, [], [], [], []
+    pos_w = w > 0.0
+    w_pos = w[pos_w]
+    per_param, constrained, partial, prior_dom, bound_hits, tension_params = {}, [], [], [], [], []
     for p in priors:
-        xp, xa = np.asarray(prior_draws[p.name], dtype=float), np.asarray(all_draws[p.name], dtype=float)
+        xp_raw = np.asarray(prior_draws[p.name], dtype=float)
+        xa_raw = np.asarray(all_draws[p.name], dtype=float)
+        xp = xp_raw.reshape(-1)
+        xa = xa_raw.reshape(-1)
+        if xp.size == 0 or not np.all(np.isfinite(xp)):
+            raise ValueError(f"identifiability_report requires finite non-empty prior_draws for '{p.name}'")
+        if xa.size != w.size:
+            raise ValueError(f"identifiability_report draw length mismatch for '{p.name}': {xa.size} vs weights {w.size}")
+        xa_pos = xa[pos_w]
+        if xa_pos.size == 0 or not np.all(np.isfinite(xa_pos)):
+            raise ValueError(f"identifiability_report requires finite posterior draws on all positive-weight samples for '{p.name}'")
         pr_mean, pr_var = _wmean_var(xp)
-        po_mean, po_var = _wmean_var(xa, w)
+        po_mean, po_var = _wmean_var(xa_pos, w_pos)
+        pr_sd = math.sqrt(max(pr_var, 0.0))
+        po_sd = math.sqrt(max(po_var, 0.0))
         contraction = max(0.0, 1.0 - (po_var / pr_var)) if pr_var > 1e-24 else 0.0
-        order = np.argsort(xa)
-        cdf, last = np.cumsum(w[order]), len(xa) - 1
-        q025, q50, q975 = (float(xa[order[min(int(np.searchsorted(cdf, q)), last)]]) for q in (0.025, 0.50, 0.975))
+        sd_contraction = max(0.0, 1.0 - (po_sd / pr_sd)) if pr_sd > 1e-12 else 0.0
+        if pr_sd > 1e-12:
+            z_shift = abs(po_mean - pr_mean) / pr_sd
+        elif abs(po_mean - pr_mean) > 1e-12:
+            z_shift = 999.0
+        else:
+            z_shift = 0.0
+        if xp.size >= 2:
+            pr_q025, pr_q975 = (float(x) for x in np.quantile(xp, [0.025, 0.975]))
+        else:
+            pr_q025 = pr_q975 = pr_mean
+        outside_pr95 = float(np.sum(w_pos[(xa_pos < pr_q025) | (xa_pos > pr_q975)]))
+        order = np.argsort(xa_pos)
+        cdf, last = np.cumsum(w_pos[order]), len(xa_pos) - 1
+        q025, q50, q975 = (float(xa_pos[order[min(int(np.searchsorted(cdf, q)), last)]]) for q in (0.025, 0.50, 0.975))
         lo, hi = p._bounds()
         b_mass = 0.0
         if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
             span = hi - lo
-            b_mass = max(float(np.sum(w[xa <= lo + 0.02 * span])), float(np.sum(w[xa >= hi - 0.02 * span])))
+            b_mass = max(float(np.sum(w_pos[xa_pos <= lo + 0.02 * span])), float(np.sum(w_pos[xa_pos >= hi - 0.02 * span])))
             if b_mass >= 0.25:
                 bound_hits.append(f"{p.name} ({b_mass:.0%} near bound)")
-        status, bucket = ("data_constrained", constrained) if contraction >= 0.50 else (("partially_identified", partial) if contraction >= 0.20 else ("prior_dominated", prior_dom))
+        prior_tension = bool(z_shift > 2.5 or outside_pr95 > 0.50)
+        location_shifted = bool(z_shift > 1.5 or outside_pr95 > 0.25)
+        if prior_tension:
+            tension_params.append(p.name)
+        if contraction >= 0.50 or prior_tension:
+            status, bucket = "data_constrained", constrained
+        elif contraction >= 0.20 or location_shifted:
+            status, bucket = "partially_identified", partial
+        else:
+            status, bucket = "prior_dominated", prior_dom
         bucket.append(p.name)
         per_param[p.name] = {
-            "prior_mean": round(pr_mean, 6), "prior_sd": round(math.sqrt(max(pr_var, 0.0)), 6),
-            "post_mean": round(po_mean, 6), "post_median": round(q50, 6),
-            "post_sd": round(math.sqrt(max(po_var, 0.0)), 6), "post_95ci": [round(q025, 6), round(q975, 6)],
-            "variance_contraction": round(contraction, 3), "boundary_mass": round(b_mass, 3),
+            "prior_mean": _round_sig(pr_mean, 6), "prior_sd": _round_sig(pr_sd, 6),
+            "prior_95ci": [_round_sig(pr_q025, 6), _round_sig(pr_q975, 6)],
+            "post_mean": _round_sig(po_mean, 6), "post_median": _round_sig(q50, 6),
+            "post_sd": _round_sig(po_sd, 6), "post_95ci": [_round_sig(q025, 6), _round_sig(q975, 6)],
+            "variance_contraction": round(contraction, 3), "sd_contraction": round(sd_contraction, 3),
+            "z_shift": round(z_shift, 3), "outside_prior_95_frac": round(outside_pr95, 3),
+            "prior_posterior_tension": prior_tension, "boundary_mass": round(b_mass, 3),
             "identifiability": status, "source": p.source,
         }
     n_free = len(priors)
@@ -1303,6 +1351,7 @@ def identifiability_report(
         "obs_per_param": round(n_train_obs / max(n_free, 1), 2),
         "n_data_constrained": len(constrained), "n_partially_identified": len(partial),
         "n_prior_dominated": len(prior_dom), "fraction_prior_dominated": round(len(prior_dom) / max(n_free, 1), 3),
+        "n_prior_tension": len(tension_params), "prior_tension_params": tension_params,
         "data_constrained_params": constrained, "partially_identified_params": partial,
         "prior_dominated_params": prior_dom, "boundary_hits": bound_hits, "parameters": per_param,
     }
@@ -1573,7 +1622,10 @@ def check_step_halving_convergence(
         "time_discretization": td_mode, "applicable": True, "dt_base": dt_b, "dt_half": dt_h,
         "rtol": float(rtol), "atol": float(atol), "compared_metrics": common,
         "values_base": {k: per_metric[k]["base"] for k in common}, "values_half": {k: per_metric[k]["half"] for k in common},
-        "per_metric": per_metric, "max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else float("inf"), "passed": bool(all_ok),
+        "per_metric": per_metric,
+        "max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else float("inf"),
+        "dt_halving_max_rel_diff": round(max_rel, 6) if math.isfinite(max_rel) else float("inf"),
+        "passed": bool(all_ok),
     }
     if decision_margin is not None and math.isfinite(float(decision_margin)):
         out["decision_margin"] = float(decision_margin)
@@ -1585,6 +1637,291 @@ def check_step_halving_convergence(
     if note:
         out["note"] = note
     return out
+
+
+def check_burnin_equilibrium(
+    trajectory_or_fn: Callable[[float], Mapping[str, Sequence[float] | np.ndarray]] | Mapping[str, Sequence[float] | np.ndarray],
+    dt_prod: float | None = None,
+    *,
+    dt_burnin: float | None = None,
+    dt_halving_max_rel_diff: float | None = None,
+    stability_window_years: float = 20.0,
+    cycle_period_years: float = 1.0,
+    max_rel_drift_tol: float = 0.05,
+    max_rel_drift: float | None = None,
+    atol: float = 1e-6,
+    non_stationary_justified: bool = False,
+    non_stationary_justification: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Verify end-of-burn-in stationarity at production timestep `dt_prod` with initial-year drivers held fixed.
+
+    Accepts either a callable `fn(dt_prod) -> {metric: 1D trajectory}` or a pre-computed trajectory dict.
+    For sub-annual stepping with >= 2 complete cycles inside `stability_window_years`, evaluates cycle-averaged
+    mean & peak drift across complete periods (`cycle_period_years`) so seasonal limit cycles pass cleanly.
+    Persists `burnin_stationarity_max_rel_drift` and `burnin_dt_matches_prod_dt` for Stage 2a / 2a.5 auditing.
+    """
+    import re as _re
+
+    raw_tol = max_rel_drift if max_rel_drift is not None else max_rel_drift_tol
+    if isinstance(raw_tol, bool) or not (math.isfinite(float(raw_tol)) and 0.0 <= float(raw_tol) <= 0.05):
+        raise ValueError(f"max_rel_drift_tol must be a finite float in [0.0, 0.05] (got {raw_tol!r})")
+    tol = float(raw_tol)
+    if isinstance(atol, bool) or not (math.isfinite(float(atol)) and 0.0 <= float(atol) <= 1.0):
+        raise ValueError(f"atol must be a finite float in [0.0, 1.0] (got {atol!r})")
+    atol_f = float(atol)
+    if isinstance(stability_window_years, bool) or not (math.isfinite(float(stability_window_years)) and float(stability_window_years) > 0.0):
+        raise ValueError(f"stability_window_years must be finite and > 0 (got {stability_window_years!r})")
+    win_yrs = float(stability_window_years)
+    if isinstance(cycle_period_years, bool) or not (math.isfinite(float(cycle_period_years)) and float(cycle_period_years) > 0.0):
+        raise ValueError(f"cycle_period_years must be finite and > 0 (got {cycle_period_years!r})")
+    cyc_yrs = float(cycle_period_years)
+    if dt_prod is not None and (isinstance(dt_prod, bool) or not (math.isfinite(float(dt_prod)) and float(dt_prod) > 0.0)):
+        raise ValueError(f"dt_prod must be finite and > 0 (got {dt_prod!r})")
+    if dt_burnin is not None and (isinstance(dt_burnin, bool) or not (math.isfinite(float(dt_burnin)) and float(dt_burnin) > 0.0)):
+        raise ValueError(f"dt_burnin must be finite and > 0 (got {dt_burnin!r})")
+    if dt_halving_max_rel_diff is not None:
+        if isinstance(dt_halving_max_rel_diff, bool):
+            raise ValueError(f"dt_halving_max_rel_diff must be a finite float >= 0 (got {dt_halving_max_rel_diff!r})")
+        try:
+            dt_halv_val = float(dt_halving_max_rel_diff)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"dt_halving_max_rel_diff must be a finite float >= 0 (got {dt_halving_max_rel_diff!r})") from exc
+        if not (math.isfinite(dt_halv_val) and dt_halv_val >= 0.0):
+            raise ValueError(f"dt_halving_max_rel_diff must be finite and >= 0 (got {dt_halving_max_rel_diff!r})")
+    else:
+        dt_halv_val = None
+
+    was_callable = callable(trajectory_or_fn)
+    if was_callable:
+        if dt_prod is None:
+            raise ValueError("dt_prod is required when passing a callable to check_burnin_equilibrium")
+        trajs = trajectory_or_fn(float(dt_prod))
+    else:
+        trajs = trajectory_or_fn
+    if not isinstance(trajs, Mapping) or not trajs:
+        raise ValueError("check_burnin_equilibrium requires a non-empty mapping of {metric: 1D trajectory}")
+
+    dt_p = float(dt_prod) if dt_prod is not None else None
+    dt_b = float(dt_burnin) if dt_burnin is not None else None
+    dt_matches: bool | None
+    if dt_p is not None and dt_b is not None:
+        dt_matches = abs(dt_b - dt_p) <= 1e-3 * max(dt_b, dt_p)
+    elif dt_p is not None and was_callable:
+        dt_matches = True
+    else:
+        dt_matches = None
+
+    per_metric: dict[str, dict[str, Any]] = {}
+    max_drift = 0.0
+    all_finite = True
+    n_win_limit = max(2, int(round(win_yrs / dt_p)) + 1) if (dt_p is not None and dt_p > 0.0) else None
+    steps_per_cycle = int(round(cyc_yrs / dt_p)) if (dt_p is not None and dt_p > 0.0 and cyc_yrs > dt_p * 1.5) else 0
+    for mk, raw_seq in sorted((str(k), v) for k, v in trajs.items()):
+        arr = np.asarray(raw_seq, dtype=float)
+        if arr.ndim != 1:
+            raise ValueError(f"burn-in trajectory for '{mk}' must be 1D (got shape {arr.shape})")
+        if arr.size < 2:
+            raise ValueError(f"burn-in trajectory for '{mk}' must contain at least 2 time points (got {arr.size})")
+        win = arr[-n_win_limit:] if (n_win_limit is not None and arr.size > n_win_limit) else arr
+        if not np.all(np.isfinite(win)):
+            all_finite = False
+            max_drift = float("inf")
+            per_metric[mk] = {
+                "n_points": int(win.size),
+                "total_points": int(arr.size),
+                "finite": False,
+                "rel_drift": None,
+                "passed": False,
+            }
+            continue
+        start_v, end_v = float(win[0]), float(win[-1])
+        lo_v, hi_v = float(np.min(win)), float(np.max(win))
+        scale = max(abs(start_v), abs(end_v), float(np.max(np.abs(win))))
+        raw_rel_drift = ((hi_v - lo_v) / scale) if scale > atol_f else 0.0
+        end_rel = ((end_v - start_v) / scale) if scale > atol_f else 0.0
+
+        cycle_averaged = False
+        cycle_meta: dict[str, Any] = {}
+        rel_drift = raw_rel_drift
+        if steps_per_cycle >= 2 and (win.size // steps_per_cycle) >= 2:
+            n_cyc = int(win.size // steps_per_cycle)
+            blocks = win[-(n_cyc * steps_per_cycle) :].reshape(n_cyc, steps_per_cycle)
+            c_means = np.mean(blocks, axis=1)
+            c_peaks = np.max(blocks, axis=1)
+            cm_lo, cm_hi = float(np.min(c_means)), float(np.max(c_means))
+            cp_lo, cp_hi = float(np.min(c_peaks)), float(np.max(c_peaks))
+            cm_sc = max(abs(cm_lo), abs(cm_hi), float(np.max(np.abs(c_means))))
+            cp_sc = max(abs(cp_lo), abs(cp_hi), float(np.max(np.abs(c_peaks))))
+            cm_drift = ((cm_hi - cm_lo) / cm_sc) if cm_sc > atol_f else 0.0
+            cp_drift = ((cp_hi - cp_lo) / cp_sc) if cp_sc > atol_f else 0.0
+            rel_drift = max(cm_drift, cp_drift)
+            cycle_averaged = True
+            cycle_meta = {
+                "cycle_averaged": True,
+                "n_cycles": n_cyc,
+                "cycle_period_years": cyc_yrs,
+                "cycle_mean_min": _round_sig(cm_lo, 8),
+                "cycle_mean_max": _round_sig(cm_hi, 8),
+                "cycle_peak_min": _round_sig(cp_lo, 8),
+                "cycle_peak_max": _round_sig(cp_hi, 8),
+                "raw_rel_drift": _round_sig(raw_rel_drift, 6),
+            }
+
+        max_drift = max(max_drift, rel_drift)
+        rec_m: dict[str, Any] = {
+            "n_points": int(win.size),
+            "total_points": int(arr.size),
+            "start": _round_sig(start_v, 8),
+            "end": _round_sig(end_v, 8),
+            "min": _round_sig(lo_v, 8),
+            "max": _round_sig(hi_v, 8),
+            "rel_drift": _round_sig(rel_drift, 6),
+            "end_rel_change": _round_sig(end_rel, 6),
+            "passed": bool(rel_drift <= tol),
+        }
+        if cycle_averaged:
+            rec_m.update(cycle_meta)
+        per_metric[mk] = rec_m
+
+    just_clean = non_stationary_justification.strip() if isinstance(non_stationary_justification, str) else ""
+    valid_nonstat = bool(
+        non_stationary_justified is True
+        and len(just_clean) >= 15
+        and len(_re.findall(r"[A-Za-z]{2,}", just_clean)) >= 3
+    )
+    dt_ok = (dt_matches is not False) or (dt_halv_val is not None and 0.0 <= dt_halv_val <= 0.02)
+    passed = bool(all_finite and (max_drift <= tol or valid_nonstat) and dt_ok)
+    out: dict[str, Any] = {
+        "burnin_stationarity_max_rel_drift": _round_sig(max_drift, 6) if math.isfinite(max_drift) else None,
+        "burnin_dt_matches_prod_dt": dt_matches,
+        "dt_prod": dt_p,
+        "dt_burnin": dt_b,
+        "stability_window_years": win_yrs,
+        "max_rel_drift_tol": tol,
+        "atol": atol_f,
+        "non_stationary_justified": bool(non_stationary_justified is True),
+        "non_stationary_justification": just_clean,
+        "per_metric": per_metric,
+        "passed": passed,
+    }
+    if dt_halv_val is not None:
+        out["dt_halving_max_rel_diff"] = _round_sig(dt_halv_val, 6)
+    if note:
+        out["note"] = str(note)
+    return out
+
+
+def check_parameter_ordering(
+    draws: Mapping[str, Sequence[float] | np.ndarray],
+    constraints: Sequence[str | Mapping[str, Any]],
+    *,
+    weights: Sequence[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Evaluate declarative physical/biological ordering inequalities (e.g. `'a < b'`) across posterior draws."""
+    import re as _re
+
+    if not isinstance(draws, Mapping) or not draws:
+        raise ValueError("check_parameter_ordering requires a non-empty mapping of parameter draws")
+    order_re = _re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|<|>)\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+    w_arr: np.ndarray | None = None
+    if weights is not None:
+        w_arr = np.asarray(weights, dtype=float).ravel()
+        if w_arr.size == 0 or not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0) or float(np.sum(w_arr)) <= 0.0:
+            raise ValueError("weights must be finite, non-negative, and sum to > 0")
+        w_arr = w_arr / float(np.sum(w_arr))
+
+    results: list[dict[str, Any]] = []
+    missing_params: list[str] = []
+    n_violated = 0
+    for item in constraints:
+        if isinstance(item, str):
+            m = order_re.match(item)
+            if not m:
+                raise ValueError(f"invalid ordering constraint expression {item!r}; expected '<param_a> <op> <param_b>'")
+            lhs, op, rhs = m.group(1), m.group(2), m.group(3)
+            expr = f"{lhs} {op} {rhs}"
+            rationale = ""
+        elif isinstance(item, Mapping):
+            c_str = item.get("constraint")
+            if isinstance(c_str, str) and c_str.strip() and not (item.get("lhs") and item.get("rhs")):
+                m = order_re.match(c_str)
+                if not m:
+                    raise ValueError(f"invalid ordering constraint expression {c_str!r}")
+                lhs, op, rhs = m.group(1), m.group(2), m.group(3)
+            else:
+                lhs = str(item.get("lhs") or "").strip()
+                op = str(item.get("op") or "").strip()
+                rhs = str(item.get("rhs") or "").strip()
+            if not lhs or not rhs or op not in ("<", "<=", ">", ">="):
+                raise ValueError(f"invalid ordering constraint mapping {dict(item)!r}")
+            expr = f"{lhs} {op} {rhs}"
+            rationale = str(item.get("rationale") or "").strip()
+        else:
+            raise ValueError(f"unsupported ordering constraint type: {type(item).__name__}")
+
+        if lhs not in draws or rhs not in draws:
+            for nm in (lhs, rhs):
+                if nm not in draws and nm not in missing_params:
+                    missing_params.append(nm)
+            n_violated += 1
+            results.append({"constraint": expr, "lhs": lhs, "op": op, "rhs": rhs, "passed": False, "error": "missing_parameter"})
+            continue
+
+        a = np.asarray(draws[lhs], dtype=float).ravel()
+        b = np.asarray(draws[rhs], dtype=float).ravel()
+        if a.size == 0 or a.size != b.size:
+            raise ValueError(f"draw length mismatch for '{expr}': {a.size} vs {b.size}")
+        if w_arr is not None and w_arr.size != a.size:
+            raise ValueError(f"weights length ({w_arr.size}) != draw length ({a.size}) for '{expr}'")
+        if w_arr is not None:
+            active = w_arr > 0.0
+            a_ev, b_ev, w_ev = a[active], b[active], w_arr[active]
+        else:
+            a_ev, b_ev, w_ev = a, b, None
+        fin = np.isfinite(a_ev) & np.isfinite(b_ev)
+        if op == "<":
+            ok_mask = fin & (a_ev < b_ev)
+            margin = b_ev - a_ev
+        elif op == "<=":
+            ok_mask = fin & (a_ev <= b_ev)
+            margin = b_ev - a_ev
+        elif op == ">":
+            ok_mask = fin & (a_ev > b_ev)
+            margin = a_ev - b_ev
+        else:
+            ok_mask = fin & (a_ev >= b_ev)
+            margin = a_ev - b_ev
+        viol_mask = ~ok_mask
+        v_cnt = int(np.sum(viol_mask))
+        v_frac = float(np.sum(w_ev[viol_mask])) if w_ev is not None else float(v_cnt / a_ev.size)
+        fin_m = margin[fin]
+        min_m = float(np.min(fin_m)) if fin_m.size else None
+        passed_c = (v_cnt == 0)
+        if not passed_c:
+            n_violated += 1
+        rec: dict[str, Any] = {
+            "constraint": expr,
+            "lhs": lhs,
+            "op": op,
+            "rhs": rhs,
+            "n_draws": int(a_ev.size),
+            "violation_count": v_cnt,
+            "violation_frac": round(v_frac, 6),
+            "min_margin": _round_sig(min_m, 6) if (min_m is not None and math.isfinite(min_m)) else None,
+            "passed": passed_c,
+        }
+        if rationale:
+            rec["rationale"] = rationale
+        results.append(rec)
+
+    return {
+        "n_constraints": len(results),
+        "n_violated": n_violated,
+        "missing_parameters": missing_params,
+        "constraints": results,
+        "passed": bool(n_violated == 0 and not missing_params),
+    }
 
 
 def project_sweep_seconds(sec_per_1k_evals: float, n_evals: int, *, n_jobs: int = 1, n_workers: int = 1) -> float:

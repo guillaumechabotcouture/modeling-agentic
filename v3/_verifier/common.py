@@ -44,7 +44,9 @@ HOLDOUT_SPLIT_ALIASES = frozenset({"holdout", "test", "validation", "oos"})
 HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecast")
 CAVEAT_PUBLISHABLE_CODES = frozenset({"FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_NOISE_SPONGE", "PIVOTAL_TARGET_MISS"})
 STRUCTURAL_REPAIR_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "COUPLING_FAIL", "SATURATION_RATIO",
+    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
+    "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
+    "COUPLING_FAIL", "SATURATION_RATIO",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
     "FIT_ROLLING_COLLAPSE", "PIVOTAL_TARGET_MISS", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
@@ -92,6 +94,11 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("CONV_PARETO_K", ("pareto_k",)),
     ("SURROGATE_FIDELITY", ("surrogate_fidelity", "surrogate calibration", "surrogate fidelity")),
     ("NUM_STEP_HALVING", ("step-halving", "numerical_integrity", "discretization")),
+    ("BURNIN_NON_EQUILIBRIUM", ("burnin_non_equilibrium", "burn-in stationarity", "burn-in equilibrium", "burnin_stationarity_max_rel_drift")),
+    ("PHYSICAL_ORDERING_VIOLATION", ("physical_ordering_violation", "parameter ordering", "physical ordering")),
+    ("CONTRACTED_SWEEP_ZERO_VARIANCE", ("contracted_sweep_zero_variance", "contracted sweep", "zero variance across draws")),
+    ("PRIOR_POSTERIOR_TENSION", ("prior_posterior_tension",)),
+    ("FAILED_VALIDATION_HEADLINE_ICER", ("failed_validation_headline_icer",)),
     ("CEA_DOMINANCE_CONTRADICTION", ("efficiency_frontier", "dominance contradiction")),
     ("POLICY_RECOMMENDATION_WITHHELD_BREACH", ("policy_recommendation_withheld_breach",)),
     ("POST_FREEZE_BOLTON", ("post_freeze_bolton", "post-freeze epidemiological bolt-on", "post-freeze operator split", "monkey-patch", "in_frozen_engine=false")),
@@ -183,6 +190,444 @@ def _safe_read_yaml(path: Path) -> Any | None:
         return None
 
 
+def _detect_workspace_v45(app_dir: Path) -> bool:
+    for mp in (app_dir / "v3_run_meta.json", app_dir / "output" / "holdout_seal_audit.json"):
+        if isinstance(doc := _safe_read_json(mp), dict):
+            parts = [int(x) for x in re.findall(r"\d+", str(doc.get("version") or doc.get("schema_version") or ""))[:3]]
+            if len(parts) >= 2 and tuple(parts[:2]) >= (4, 5):
+                return True
+    return False
+
+
+_ORDER_CONSTRAINT_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|<|>)\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_SWEEP_CONTRACT_KEYS = ("uncertain_parameters", "swept_parameters", "contracted_sweeps", "sensitivity_sweeps", "parameter_sweeps")
+_CAL_SWEEP_CONTRACT_KEYS = ("uncertain_parameters", "swept_parameters", "contracted_sweeps")
+_ORDER_CONTRACT_KEYS = ("physical_ordering_constraints", "parameter_ordering_constraints", "ordering_constraints")
+_DIST_SPEC_STR_RE = re.compile(r"^\s*(?:uniform|normal|lognormal|beta|gamma|triangular|loguniform|truncnorm)\s*\(", re.I)
+
+
+def _first_finite_float(d: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        if k in d:
+            v = _to_float(d.get(k))
+            if v is not None and math.isfinite(v):
+                return v
+    return None
+
+
+def _norm_param_key(name: str) -> str:
+    return re.sub(r"[\s\-]+", "_", str(name).strip().lower())
+
+
+def _build_target_matcher(target_names: set[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (exact_map, unambiguous_norm_map) so distinct case-sensitive names (e.g. 'a' vs 'A') never collide."""
+    exact = {t: t for t in target_names if t}
+    buckets: dict[str, list[str]] = {}
+    for t in target_names:
+        if t:
+            buckets.setdefault(_norm_param_key(t), []).append(t)
+    norm = {nk: vals[0] for nk, vals in buckets.items() if len(vals) == 1}
+    return exact, norm
+
+
+def _match_target_name(raw: str, exact: dict[str, str], norm: dict[str, str]) -> str | None:
+    s = str(raw or "").strip()
+    if s in exact:
+        return exact[s]
+    return norm.get(_norm_param_key(s))
+
+
+def _parse_ordering_constraints(raw: Any) -> list[tuple[str, str, str]]:
+    """Parse declarative ordering constraints (`'a < b'`, `{constraint: 'a < b'}`, or `{lhs, op, rhs}`) safely without eval."""
+    out: list[tuple[str, str, str]] = []
+    if not isinstance(raw, list):
+        return out
+    for it in raw:
+        if isinstance(it, str):
+            if (m := _ORDER_CONSTRAINT_RE.match(it)):
+                out.append((m.group(1), m.group(2), m.group(3)))
+        elif isinstance(it, dict):
+            c_str = it.get("constraint")
+            if isinstance(c_str, str) and c_str.strip() and not (it.get("lhs") and it.get("rhs")):
+                if (m := _ORDER_CONSTRAINT_RE.match(c_str)):
+                    out.append((m.group(1), m.group(2), m.group(3)))
+                continue
+            lhs = str(it.get("lhs") or "").strip()
+            op = str(it.get("op") or "").strip()
+            rhs = str(it.get("rhs") or "").strip()
+            if lhs and rhs and op in ("<", "<=", ">", ">="):
+                out.append((lhs, op, rhs))
+    return out
+
+
+def _extract_declared_ordering_constraints(app_dir: Path, *, locked_contract_path: str | Path | None = None) -> list[tuple[str, str, str]]:
+    """Collect declared physical ordering inequalities from decision_contract.yaml, intervention_contract.yaml, and model_spec.yaml."""
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    cands = [
+        Path(locked_contract_path) if locked_contract_path is not None else None,
+        app_dir / "decision_contract.yaml",
+        app_dir / "intervention_contract.yaml",
+        app_dir / "output" / "model_spec.yaml",
+    ]
+    for p in cands:
+        if p is None or not p.is_file() or p.is_symlink():
+            continue
+        doc = _safe_read_yaml(p)
+        if not isinstance(doc, dict):
+            continue
+        for k in _ORDER_CONTRACT_KEYS:
+            for trip in _parse_ordering_constraints(doc.get(k)):
+                if trip not in seen:
+                    seen.add(trip)
+                    found.append(trip)
+    return found
+
+
+def _extract_contracted_sweep_params(
+    app_dir: Path,
+    *,
+    locked_contract_path: str | Path | None = None,
+    file_mode: str = "psa",
+) -> list[str]:
+    """Extract parameter names explicitly declared as uncertain/swept (non-degenerate range) in contract/spec YAML(s)."""
+    found: list[str] = []
+    seen: set[str] = set()
+    active_keys = _CAL_SWEEP_CONTRACT_KEYS if file_mode == "cal" else _SWEEP_CONTRACT_KEYS
+
+    def _add(nm: str) -> None:
+        s = str(nm or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            found.append(s)
+
+    def _has_nondeg_spec(spec: Any) -> bool:
+        if spec is None:
+            return True
+        if isinstance(spec, str):
+            return bool(_DIST_SPEC_STR_RE.match(spec))
+        if isinstance(spec, (list, tuple)):
+            nums = [_to_float(x) for x in spec]
+            fin = [x for x in nums if x is not None and math.isfinite(x)]
+            return len(fin) >= 2 and (max(fin) - min(fin) > 1e-12)
+        if isinstance(spec, dict):
+            if spec.get("fixed") is True or spec.get("constant") is True:
+                return False
+            if "values" in spec and isinstance(spec["values"], list):
+                return _has_nondeg_spec(spec["values"])
+            for rk in ("range", "bounds", "sweep", "interval"):
+                if rk in spec and isinstance(spec[rk], (list, tuple)):
+                    return _has_nondeg_spec(spec[rk])
+            lo = _first_finite_float(spec, ("low", "min", "lo"))
+            hi = _first_finite_float(spec, ("high", "max", "hi"))
+            if lo is not None and hi is not None:
+                return (hi - lo) > 1e-12
+            sd = _first_finite_float(spec, ("sd", "std"))
+            if sd is not None:
+                return sd > 1e-12
+            if isinstance(spec.get("dist"), str) and spec["dist"].strip():
+                return True
+            if "value" in spec and len(spec) <= 2:
+                return False
+            return True
+        return False
+
+    def _scan_container(container: Any) -> None:
+        if not isinstance(container, dict):
+            return
+        for ck in active_keys:
+            raw = container.get(ck)
+            if isinstance(raw, list):
+                for it in raw:
+                    if isinstance(it, str) and it.strip():
+                        _add(it)
+                    elif isinstance(it, dict):
+                        nm = str(it.get("name") or it.get("parameter") or it.get("param") or it.get("id") or "").strip()
+                        if nm and _has_nondeg_spec(it):
+                            _add(nm)
+            elif isinstance(raw, dict):
+                for k, v in raw.items():
+                    if str(k).strip() and _has_nondeg_spec(v):
+                        _add(str(k))
+
+    cands = [
+        Path(locked_contract_path) if locked_contract_path is not None else None,
+        app_dir / "decision_contract.yaml",
+        app_dir / "intervention_contract.yaml",
+        app_dir / "output" / "model_spec.yaml",
+    ]
+    for p in cands:
+        if p is None or not p.is_file() or p.is_symlink():
+            continue
+        doc = _safe_read_yaml(p)
+        if not isinstance(doc, dict):
+            continue
+        _scan_container(doc)
+        if isinstance(intervs := doc.get("interventions"), dict):
+            for iv in intervs.values():
+                _scan_container(iv)
+        elif isinstance(intervs, list):
+            for iv in intervs:
+                _scan_container(iv)
+    return found
+
+
+def _load_draw_columns_from_output(
+    app_dir: Path,
+    target_names: set[str],
+    *,
+    file_mode: str = "cal",
+) -> list[tuple[str, dict[str, list[float]]]]:
+    """Load row-aligned numeric columns matching `target_names` from frozen posterior or PSA `.npz`/`.csv` files."""
+    out_dir = app_dir / "output"
+    if not target_names or not out_dir.is_dir() or out_dir.is_symlink():
+        return []
+    try:
+        out_res = out_dir.resolve()
+    except OSError:
+        return []
+    exact_t, norm_t = _build_target_matcher(target_names)
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except Exception:
+        np = None
+    loaded: list[tuple[str, dict[str, list[float]]]] = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        try:
+            if not p.resolve().is_relative_to(out_res):
+                continue
+        except (OSError, ValueError):
+            continue
+        nl = p.name.lower()
+        suf = p.suffix.lower()
+        if suf not in (".npz", ".csv"):
+            continue
+        rel = p.relative_to(out_dir).as_posix()
+        rel_l = rel.lower()
+        if file_mode == "cal":
+            if not any(tok in nl for tok in ("posterior", "draws", "samples")):
+                continue
+            rel_no_pre = rel_l.replace("pre_holdout", "").replace("pre-holdout", "")
+            if any(tok in rel_no_pre for tok in ("trial_replay", "rct_replay", "holdout", "psa", "sensitivity", "calibration_fit")):
+                continue
+        else:
+            if any(tok in rel_l for tok in ("grid", "tornado", "one_way", "oneway", "phase_map", "threshold", "deterministic")):
+                continue
+            if not (any(t in rel_l for t in ("psa", "sensitivity", "monte_carlo", "mc_draws")) and any(tok in nl for tok in ("draws", "posterior", "samples", "params", "parameters", "inputs"))):
+                continue
+        try:
+            fsize = p.stat().st_size
+        except OSError:
+            continue
+        if fsize <= 0 or fsize > (50 * 1024 * 1024 if suf == ".npz" else 25 * 1024 * 1024):
+            continue
+        cols: dict[str, list[float]] = {}
+        if suf == ".npz" and np is not None:
+            try:
+                with np.load(p, allow_pickle=False) as zf:
+                    # First check packed 2D matrix (n_draws, n_params) + param_names
+                    names_key = next((fk for fk in zf.files if _norm_param_key(fk) in ("param_names", "parameter_names", "names", "columns")), None)
+                    mat_key = next((fk for fk in zf.files if _norm_param_key(fk) in ("draws", "samples", "posterior", "posterior_draws", "theta")), None)
+                    if names_key and mat_key:
+                        try:
+                            nm_arr = [str(x) for x in np.asarray(zf[names_key]).reshape(-1).tolist()]
+                            mat = np.asarray(zf[mat_key], dtype=float)
+                            if mat.ndim == 2 and mat.shape[1] == len(nm_arr) and 4 <= mat.shape[0] <= 500_000:
+                                for j, nm in enumerate(nm_arr):
+                                    hit = _match_target_name(nm, exact_t, norm_t)
+                                    if hit is not None:
+                                        cols[hit] = [float(x) for x in mat[:, j].tolist()]
+                            elif mat.ndim == 3 and mat.shape[2] == len(nm_arr) and 4 <= mat.shape[0] * mat.shape[1] <= 2_000_000:
+                                flat_m = mat.reshape(-1, mat.shape[2])
+                                for j, nm in enumerate(nm_arr):
+                                    hit = _match_target_name(nm, exact_t, norm_t)
+                                    if hit is not None:
+                                        cols[hit] = [float(x) for x in flat_m[:, j].tolist()]
+                        except Exception:
+                            pass
+                    # Then check per-parameter 1D or 2D (n_chains, n_draws) arrays
+                    for fk in zf.files:
+                        hit = _match_target_name(str(fk), exact_t, norm_t)
+                        if hit is None or hit in cols:
+                            continue
+                        try:
+                            arr = np.asarray(zf[fk], dtype=float)
+                        except Exception:
+                            continue
+                        if arr.ndim in (1, 2) and 4 <= arr.size <= 2_000_000:
+                            cols[hit] = [float(x) for x in arr.reshape(-1).tolist()]
+            except Exception:
+                continue
+        elif suf == ".csv":
+            try:
+                with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                    reader = csv.DictReader(fh)
+                    if not reader.fieldnames:
+                        continue
+                    matched_cols: dict[str, str] = {}
+                    for c in reader.fieldnames:
+                        if not c:
+                            continue
+                        hit = _match_target_name(c, exact_t, norm_t)
+                        if hit is not None and hit not in matched_cols.values():
+                            matched_cols[c] = hit
+                    if not matched_cols:
+                        continue
+                    buf: dict[str, list[float]] = {orig: [] for orig in matched_cols.values()}
+                    for row in reader:
+                        for c, orig in matched_cols.items():
+                            fv = _to_float(row.get(c))
+                            buf[orig].append(float(fv) if (fv is not None and math.isfinite(fv)) else float("nan"))
+                    for orig, vals in buf.items():
+                        if len(vals) >= 4:
+                            cols[orig] = vals
+            except Exception:
+                continue
+        if cols:
+            loaded.append((f"output/{rel}", cols))
+    return loaded
+
+
+def _audit_contracted_sweep_variance(
+    app_dir: Path,
+    hard: list[str],
+    metrics: dict[str, Any],
+    *,
+    warn: list[str] | None = None,
+    cal_doc: dict[str, Any] | None = None,
+    sens_doc: dict[str, Any] | None = None,
+    file_mode: str = "cal",
+    locked_contract_path: str | Path | None = None,
+) -> None:
+    """Hard-fail if any contract-declared uncertain/swept parameter has zero variance across posterior/PSA draws."""
+    swept = _extract_contracted_sweep_params(
+        app_dir, locked_contract_path=locked_contract_path, file_mode=file_mode
+    )
+    if not swept:
+        return
+    prev_p = list(metrics.get("contracted_sweep_params") or [])
+    metrics["contracted_sweep_params"] = list(dict.fromkeys([*prev_p, *swept]))[:25]
+    exact_s, norm_s = _build_target_matcher(set(swept))
+    # Track per-parameter variance evidence so Deep Mode single-factor ablation arms don't false-fail
+    # when another active hypothesis/PSA table genuinely sweeps the parameter.
+    pos_var_params: set[str] = set()
+    zero_by_param: dict[str, list[str]] = {}
+    seen_params: set[str] = set()
+
+    def _record_zero(pname: str, desc: str) -> None:
+        seen_params.add(pname)
+        zero_by_param.setdefault(pname, []).append(desc)
+
+    def _record_pos(pname: str) -> None:
+        seen_params.add(pname)
+        pos_var_params.add(pname)
+
+    # 1. Inspect draw tables (.npz / .csv)
+    for src, cols in _load_draw_columns_from_output(app_dir, set(swept), file_mode=file_mode):
+        for pname, vals in cols.items():
+            fin = [x for x in vals if math.isfinite(x)]
+            if len(fin) >= 4:
+                if (max(fin) - min(fin)) <= 1e-12:
+                    _record_zero(pname, f"{src}:{pname} (constant={fin[0]:.6g} across {len(fin)} draws)")
+                else:
+                    _record_pos(pname)
+
+    # 2. Inspect summary dicts (or list-of-dicts) in calibration.json or sensitivity.json
+    def _check_param_summary(pobj: Any, src_lbl: str, *, allow_scalar_const: bool = False) -> None:
+        items: list[tuple[str, Any]] = []
+        if isinstance(pobj, dict):
+            items = [(str(k), v) for k, v in pobj.items()]
+        elif isinstance(pobj, list):
+            for it in pobj:
+                if isinstance(it, dict):
+                    nm = str(it.get("name") or it.get("parameter") or it.get("param") or "").strip()
+                    if nm:
+                        items.append((nm, it))
+        for k, v in items:
+            pname = _match_target_name(k, exact_s, norm_s)
+            if pname is None:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                if allow_scalar_const:
+                    _record_zero(pname, f"{src_lbl}:{k} (scalar constant={float(v):.6g})")
+                continue
+            if not isinstance(v, dict):
+                continue
+            sd_v = _first_finite_float(v, ("post_sd", "sd", "std"))
+            if sd_v is not None:
+                if sd_v <= 1e-12:
+                    _record_zero(pname, f"{src_lbl}:{k} (sd={sd_v})")
+                else:
+                    _record_pos(pname)
+                continue
+            ci_v = v.get("post_95ci") if isinstance(v.get("post_95ci"), list) else (v.get("ci95") if isinstance(v.get("ci95"), list) else None)
+            if ci_v and len(ci_v) == 2:
+                lo_c, hi_c = _to_float(ci_v[0]), _to_float(ci_v[1])
+                if lo_c is not None and hi_c is not None and math.isfinite(lo_c) and math.isfinite(hi_c):
+                    if abs(hi_c - lo_c) <= 1e-12:
+                        _record_zero(pname, f"{src_lbl}:{k} (95% CI collapsed at {lo_c:.6g})")
+                    else:
+                        _record_pos(pname)
+
+    def _walk_cal_ident(doc: dict[str, Any]) -> None:
+        ident = doc.get("identifiability") if isinstance(doc.get("identifiability"), dict) else {}
+        _check_param_summary(ident.get("parameters"), "calibration.json:identifiability.parameters")
+        if isinstance(by_h := ident.get("by_hypothesis"), dict):
+            for hk, hv in by_h.items():
+                if isinstance(hv, dict):
+                    _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.by_hypothesis.{hk}.parameters")
+        _check_param_summary(doc.get("parameters"), "calibration.json:parameters")
+        for map_k in ("hypotheses", "models"):
+            if isinstance(hyps := doc.get(map_k), dict):
+                for hk, hv in hyps.items():
+                    if isinstance(hv, dict):
+                        hi = hv.get("identifiability") if isinstance(hv.get("identifiability"), dict) else {}
+                        _check_param_summary(hi.get("parameters"), f"calibration.json:{map_k}.{hk}.identifiability.parameters")
+                        _check_param_summary(hv.get("parameters"), f"calibration.json:{map_k}.{hk}.parameters")
+
+    if isinstance(cal_doc, dict):
+        _walk_cal_ident(cal_doc)
+    if isinstance(sens_doc, dict):
+        for sk in ("parameters", "psa_parameters", "parameter_summaries"):
+            _check_param_summary(sens_doc.get(sk), f"sensitivity.json:{sk}", allow_scalar_const=(sk == "psa_parameters"))
+        if isinstance(psa := sens_doc.get("paired_psa_summary"), dict):
+            _check_param_summary(psa.get("parameters"), "sensitivity.json:paired_psa_summary.parameters", allow_scalar_const=True)
+        for map_k in ("hypotheses", "models", "by_hypothesis"):
+            if isinstance(hyps := sens_doc.get(map_k), dict):
+                for hk, hv in hyps.items():
+                    if isinstance(hv, dict):
+                        for sk in ("parameters", "psa_parameters", "parameter_summaries"):
+                            _check_param_summary(hv.get(sk), f"sensitivity.json:{map_k}.{hk}.{sk}", allow_scalar_const=(sk == "psa_parameters"))
+
+    # Keep track of swept parameters with verified non-zero variance across stages
+    prev_pos = set(metrics.get("_contracted_sweep_pos_var") or [])
+    all_pos = prev_pos | pos_var_params
+    metrics["_contracted_sweep_pos_var"] = sorted(all_pos)
+
+    # Emit hard failure for any parameter observed ONLY with zero variance (never swept with >0 variance)
+    zero_hits: list[str] = []
+    for pname, hits in zero_by_param.items():
+        if pname not in pos_var_params:
+            zero_hits.extend(hits)
+    dedup = list(dict.fromkeys(zero_hits))
+    if dedup:
+        prev_hits = list(metrics.get("contracted_sweep_zero_variance_hits") or [])
+        merged = list(dict.fromkeys([*prev_hits, *dedup]))
+        metrics["contracted_sweep_zero_variance_hits"] = merged[:12]
+        hard.append(
+            f"CONTRACTED_SWEEP_ZERO_VARIANCE: contracted uncertain/swept parameter(s) exhibit zero variance across draws "
+            f"(silently frozen scalar constant suspected): {'; '.join(dedup[:4])}"
+        )
+    elif file_mode == "psa" and warn is not None:
+        unverified = [p for p in swept if p not in seen_params and p not in all_pos]
+        if unverified:
+            warn.append(
+                f"contracted sweep parameter(s) had no inspectable draw or SD summary in calibration/PSA outputs: {', '.join(unverified[:6])}"
+            )
+
+
 def _detect_workspace_v352(app_dir: Path) -> bool:
     for mp in (app_dir / "v3_run_meta.json", app_dir / "output" / "holdout_seal_audit.json"):
         if isinstance(doc := _safe_read_json(mp), dict):
@@ -231,7 +676,7 @@ def _is_ambiguous_burden_metric(metric: str) -> bool:
 
 
 def _load_csv_rows(path: Path) -> list[dict[str, str]]:
-    with path.open(newline="", encoding="utf-8") as f:
+    with path.open(newline="", encoding="utf-8", errors="replace") as f:
         return list(csv.DictReader(f))
 
 

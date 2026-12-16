@@ -39,7 +39,8 @@ def _collect_prob_draw_counts(sens_doc: Any) -> list[tuple[str, int]]:
         is_p = in_prob or any(pt in str(obj.get("method") or obj.get("type") or "").lower() for pt in _PROB_SENS_TOKENS)
         if is_p:
             if isinstance(dids := (obj.get("draw_ids") or obj.get("posterior_draw_ids")), list) and dids:
-                found.append((f"{path}.draw_ids(unique)", len(set(dids))))
+                uniq_dids = {json.dumps(x, sort_keys=True, default=str) if isinstance(x, (dict, list)) else x for x in dids}
+                found.append((f"{path}.draw_ids(unique)", len(uniq_dids)))
             for dk in ("n_draws", "n_draws_per_hypothesis", "psa_draws", "psa_draws_per_hypothesis", "n_mc_draws"):
                 if dk in obj and (fv := _to_float(obj.get(dk))) is not None and math.isfinite(fv) and fv > 0:
                     found.append((f"{path}.{dk}".lstrip("."), int(round(fv))))

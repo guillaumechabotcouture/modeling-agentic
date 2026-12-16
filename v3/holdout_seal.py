@@ -897,7 +897,7 @@ class HoldoutSealManager:
             except Exception:
                 pass
         return {
-            "schema_version": "4.4", "configured": False, "seal_status": "not_configured", "currently_sealed": False,
+            "schema_version": "4.5", "configured": False, "seal_status": "not_configured", "currently_sealed": False,
             "ever_unlocked": False, "pre_unlock_seal_status": None, "sealed_before_agent_access": False,
             "holdout_looks": 0, "post_unlock_driver_edits": 0, "seen_post_unlock_frozen_digests": [],
             "pre_holdout_freeze_digest": None, "pre_holdout_freeze_files": {}, "pre_unlock_predictions_sha256": {},
@@ -923,7 +923,7 @@ class HoldoutSealManager:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         integ = self.verify_frozen_integrity(led) if led.get("pre_holdout_freeze_digest") is not None else None
         payload = {
-            "schema_version": led.get("schema_version", "4.4"), "configured": bool(led.get("configured")),
+            "schema_version": led.get("schema_version", "4.5"), "configured": bool(led.get("configured")),
             "seal_status": led.get("seal_status"), "pre_unlock_seal_status": led.get("pre_unlock_seal_status"),
             "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")), "currently_sealed": bool(led.get("currently_sealed")),
             "holdout_looks": int(led.get("holdout_looks", 0)), "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),

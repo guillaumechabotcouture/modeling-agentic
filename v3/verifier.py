@@ -102,6 +102,7 @@ def verify_workspace(
         check_calibration_stage_deliverables(root, hard, warn, metrics)
         check_calibration_and_holdout(
             root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="cal", is_deep=is_deep,
+            locked_contract_path=locked_contract_path,
         )
         check_pivotal_targets(root, hard, warn, metrics, stage="cal", locked_contract_path=locked_contract_path)
         check_pre_unlock_frozen_probe(
@@ -118,7 +119,7 @@ def verify_workspace(
         check_post_freeze_boltons(root, hard, warn, metrics)
         check_policy_driver_advisories(root, warn, metrics)
         check_cea_dominance_consistency(root, hard, warn, metrics)
-        check_sensitivity_audit(root, hard, warn, metrics)
+        check_sensitivity_audit(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
             check_offline_reproduction(
                 root, hard, warn, metrics,
@@ -133,6 +134,7 @@ def verify_workspace(
         )
         check_calibration_and_holdout(
             root, hard, warn, metrics, sealed_preholdout=sealed_preholdout, stage="full", is_deep=is_deep,
+            locked_contract_path=locked_contract_path,
         )
         check_pivotal_targets(root, hard, warn, metrics, stage="full", locked_contract_path=locked_contract_path)
         check_claim_provenance(root, hard, warn, metrics, locked_contract_path=locked_contract_path)

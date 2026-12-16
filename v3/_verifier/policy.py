@@ -18,8 +18,10 @@ from v3._verifier.common import (
     _LABEL_REF_RE,
     _SCEN_VALUE_COLS,
     _UNTOUCHED_HOLDOUT_RE,
+    _audit_contracted_sweep_variance,
     _collect_fork_invariance,
     _detect_workspace_v352,
+    _detect_workspace_v45,
     _infer_expected_replicate_specs,
     _is_ambiguous_burden_metric,
     _is_signed_metric,
@@ -258,6 +260,19 @@ def check_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics:
                         js_errs.append(str(exc))
                 if js_errs:
                     hard.append(f"output/model_spec.yaml is not JSON-serializable: {'; '.join(js_errs[:3])}")
+                if _detect_workspace_v45(app_dir):
+                    has_fixed_prov = any(
+                        k in k_map and isinstance(k_map[k], (list, dict)) and len(k_map[k]) > 0
+                        for k in ("fixed_parameters", "parameter_provenance", "fixed_parameter_provenance")
+                    )
+                    if not has_fixed_prov:
+                        warn.append("output/model_spec.yaml missing explicit fixed-parameter provenance ('fixed_parameters' non-empty list/dict with values, sources, and rationale)")
+                    has_topo_rat = any(
+                        k in k_map and isinstance(k_map[k], str) and len(k_map[k].strip()) >= 15 and len(re.findall(r"[A-Za-z]{2,}", k_map[k])) >= 3
+                        for k in ("base_topology_rationale", "topology_rationale", "compartment_topology_rationale")
+                    )
+                    if not has_topo_rat:
+                        warn.append("output/model_spec.yaml missing concise 'base_topology_rationale' explaining base compartment structure")
         except Exception as e:
             hard.append(f"invalid YAML in output/model_spec.yaml: {e}")
 
@@ -523,17 +538,21 @@ def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[s
         warn.append(f"FRONTIER_AVERAGE_ICER_MASKING: frontier ICER tracks average vs baseline instead of incremental comparator: {'; '.join(icer_warn[:4])}")
 
 
-def check_sensitivity_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+def check_sensitivity_audit(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, locked_contract_path: str | Path | None = None,
+) -> None:
     cal_doc = _safe_read_json(app_dir / "output" / "calibration.json")
     exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
     psa_rep_summary: list[dict[str, Any]] = []
-    if isinstance(doc := _safe_read_json(app_dir / "output" / "sensitivity.json"), dict):
-        _collect_fork_invariance(doc, metrics)
+    sens_doc = _safe_read_json(app_dir / "output" / "sensitivity.json")
+    if isinstance(sens_doc, dict):
+        _collect_fork_invariance(sens_doc, metrics)
         _scan_json_replicate_balance(
-            doc, "output/sensitivity.json", hard, psa_rep_summary,
+            sens_doc, "output/sensitivity.json", hard, psa_rep_summary,
             fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map,
         )
-        if (entries := _collect_prob_draw_counts(doc)):
+        if (entries := _collect_prob_draw_counts(sens_doc)):
             metrics["sensitivity_min_prob_draws"], metrics["sensitivity_prob_blocks_checked"] = min(v for _, v in entries), len(entries)
             if (low_h := [(p, n) for p, n in entries if n < 100 and "secondary" not in p.lower()]):
                 hard.append(f"insufficient Monte Carlo sensitivity draws (<100 unique draws in probabilistic block): {', '.join(f'{p}={n}' for p, n in low_h[:4])}")
@@ -545,6 +564,11 @@ def check_sensitivity_audit(app_dir: Path, hard: list[str], warn: list[str], met
     )
     if psa_rep_summary:
         metrics["sensitivity_replicate_balance"] = psa_rep_summary[:10]
+    _audit_contracted_sweep_variance(
+        app_dir, hard, metrics, warn=warn, cal_doc=None,
+        sens_doc=sens_doc if isinstance(sens_doc, dict) else None,
+        file_mode="psa", locked_contract_path=locked_contract_path,
+    )
 
 
 def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
@@ -758,6 +782,29 @@ def check_report_audit(
             hard.append(f"decision_contract.yaml required_deliverables artifact(s) missing: {', '.join(md[:5])}")
     if re.search(r"\b(?:not\s+implemented|left\s+unimplemented|omitted\s+from\s+(?:the\s+)?(?:code|model|reproduce\.py))\b", txt, re.I):
         warn.append("report.md notes a requested mechanism or deliverable was 'not implemented / omitted from code'")
+    if isinstance(tens_p := metrics.get("prior_posterior_tension_params"), list) and tens_p:
+        unexp: list[str] = []
+        for t in tens_p:
+            if not (isinstance(t, dict) and t.get("name")):
+                continue
+            nm = str(t["name"]).strip()
+            nm_sp = nm.replace("_", " ")
+            pat = re.compile(rf"(?<![A-Za-z0-9_])(?:{re.escape(nm)}|{re.escape(nm_sp)})(?![A-Za-z0-9_-])", re.I)
+            if not pat.search(txt):
+                unexp.append(nm)
+        has_tension_prose = bool(
+            re.search(
+                r"\b(?:prior(?:[- ]+(?:vs\.?|to))?[- ]+posterior\s+(?:tension|shift|conflict|divergence)|"
+                r"prior\s+tension|shifted\s+(?:outside|away\s+from)\s+(?:its\s+|the\s+)?prior|z[-_ ]?shift)\b",
+                txt,
+                re.I,
+            )
+        )
+        if unexp or not has_tension_prose:
+            warn.append(
+                f"PRIOR_POSTERIOR_TENSION: report.md should explicitly discuss mechanistic cause of prior-vs-posterior shift "
+                f"for {', '.join(unexp[:5] or [str(t.get('name')) for t in tens_p[:5]])}"
+            )
 
     if bib_p.is_file():
         try:
@@ -870,6 +917,120 @@ _WITHHELD_REC_RE = re.compile(
 _LEAD_ABBREV_RE = re.compile(r"\b(?:vs|e\.g|i\.e|approx|fig|dr|no|al)\.", re.I)
 
 
+_MD_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
+_QUARANTINED_SECTION_TITLE_RE = re.compile(
+    r"\b(?:quarantined\s+(?:diagnostics|exploratory|outputs|appendix)|exploratory\s+diagnostics\s*[—–-]\s*do\s+not\s+use)\b",
+    re.I,
+)
+_ICER_TABLE_HEADER_RE = re.compile(
+    r"(?:\b(?:icer|cost\s*(?:/|per)\s*(?:daly|qaly)|nmb|inmb|net\s+monetary\s+benefit|efficiency\s+frontier|"
+    r"(?:policy|model|strategy)\s+rank(?:ing)?)\b|(?<!\w)(?:us\$|int\$|\$|usd)\s*/\s*(?:daly|qaly)\b)",
+    re.I,
+)
+_WTP_OR_LIT_HEADER_RE = re.compile(
+    r"\b(?:wtp|willingness[- ]to[- ]pay|threshold|published|prior\s+(?:study|studies|estimate|icer)|literature|reference|author)\b",
+    re.I,
+)
+_STRATEGY_HEADER_RE = re.compile(r"\b(?:strategy|arm|scenario|intervention|comparator|option|portfolio)\b", re.I)
+_PLACEHOLDER_CELL_RE = re.compile(
+    r"^\s*(?:—|–|-+|n/?a|withheld|quarantined|omitted|none|tbd|not\s+(?:calculated|reported|evaluated|applicable)|suppressed)\s*$",
+    re.I,
+)
+_ICER_NUMERIC_CELL_RE = re.compile(
+    r"(?:(?:us\$|int\$|usd|[$€£])\s*[-+]?\d[\d,]*(?:\.\d+)?|"
+    r"[-+]?\d[\d,]*(?:\.\d+)?\s*(?:usd|us\$|int\$|ppp)?\s*/\s*(?:daly|qaly)\b|"
+    r"^\s*[*_`]*[-+]?\d[\d,]*(?:\.\d+)?(?:\s*[kmb%])?[*_`]*\s*$|"
+    r"^\s*#?\d+(?:st|nd|rd|th)?\s*$|"
+    r"\b(?:cost[- ]saving|(?:strictly\s+|extendedly\s+)?dominated|non[- ]dominated|on\s+frontier|optimal)\b)",
+    re.I,
+)
+_STRIP_INLINE_WTP_CLAUSE_RE = re.compile(
+    r"(?:,?\s*(?:well\s+|far\s+)?(?:below|above|under|over|at|vs\.?|versus)\s+(?:the\s+|a\s+)?"
+    r"(?:(?:us\$|int\$|usd|[$€£])\s*\d[\d,]*(?:\.\d+)?(?:\s*/\s*(?:daly|qaly))?\s+)?"
+    r"(?:wtp|willingness[- ]to[- ]pay)(?:\s+threshold)?[^.;\n]*)",
+    re.I,
+)
+_HEADLINE_ICER_PROSE_RE = re.compile(
+    r"(?:\b(?:icer|incremental\s+cost[- ]effectiveness\s+ratio|nmb|inmb|net\s+monetary\s+benefit)\b"
+    r"(?:(?![.;\n]\s)[^\n]){0,55}?(?:=|of|at|:|is|was)\s*(?:~|approx\.?\s*)?[*_`]*[-+]?(?:us\$|int\$|usd\s*|[$€£])\s*[-+]?\d[\d,]*(?:\.\d+)?(?:\s*[kmb])?(?:\s*/\s*(?:daly|qaly))?|"
+    r"\bcosts?\s+[*_`]*[-+]?(?:us\$|int\$|usd\s*|[$€£])\s*\d[\d,]*(?:\.\d+)?\s*(?:/|per)\s*(?:daly|qaly)\b|"
+    r"^\s*[-*]\s+\*\*[^*\n]{1,50}\*\*:?\s*(?:us\$|int\$|usd\s*|[$€£])\s*[-+]?\d[\d,]*(?:\.\d+)?\s*/\s*(?:daly|qaly)\b)",
+    re.I,
+)
+_NEGATED_OR_LIT_PROSE_RE = re.compile(
+    r"(?:\b(?:no|zero|without)\s+(?:modeled\s+|headline\s+)?(?:icer|nmb)\b|"
+    r"\b(?:icers?|nmbs?)\s+(?:are|were|is)\s+(?:withheld|quarantined|omitted|suppressed|not\s+(?:calculated|reported|shown|used))\b|"
+    r"\bet\s+al\.?\s*\(\d{4}\)|\b(?:published|prior|previous|neighboring)\s+(?:study|studies|literature|estimates?|icer)\b)",
+    re.I,
+)
+
+
+def _strip_quarantined_sections(pub_txt: str) -> list[str]:
+    """Return non-quarantined Markdown lines only.
+
+    Only H2/H3 headings explicitly naming a quarantined diagnostics section enter quarantine
+    (never H1 titles like `# STATUS: BLOCKED ... DO NOT USE FOR POLICY DECISION`), and any
+    subsequent heading of equal or higher level exits quarantine so later executive sections
+    cannot be hidden behind an early quarantined heading.
+    """
+    out: list[str] = []
+    q_level: int | None = None
+    for ln in pub_txt.splitlines():
+        if (m := _MD_HEADING_RE.match(ln)):
+            lvl = len(m.group(1))
+            title = m.group(2)
+            if q_level is not None and lvl <= q_level:
+                q_level = None
+            if 2 <= lvl <= 3 and _QUARANTINED_SECTION_TITLE_RE.search(title):
+                q_level = lvl
+                continue
+        if q_level is None:
+            out.append(ln)
+    return out
+
+
+def _find_headline_icer_table_violation(pub_txt: str) -> str | None:
+    """Detect modeled ICER/NMB/ranking tables or prose outside quarantined diagnostics sections when policy claims are withheld."""
+    lines = _strip_quarantined_sections(pub_txt)
+    i = 0
+    while i < len(lines) - 1:
+        ln = lines[i].strip()
+        nxt = lines[i + 1].strip()
+        if "|" in ln and re.match(r"^\|?[\s:\-|]+\|[\s:\-|]*$", nxt) and "-" in nxt:
+            hdr_cells = [c.strip() for c in ln.strip("|").split("|")]
+            hdr_joined = " ".join(hdr_cells)
+            is_lit_or_wtp_table = bool(_WTP_OR_LIT_HEADER_RE.search(hdr_joined) and not _STRATEGY_HEADER_RE.search(hdr_joined))
+            icer_cols = [
+                idx for idx, c in enumerate(hdr_cells)
+                if _ICER_TABLE_HEADER_RE.search(c) and not _WTP_OR_LIT_HEADER_RE.search(c)
+            ]
+            j = i + 2
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                row_cells = [c.strip() for c in lines[j].strip().strip("|").split("|")]
+                if not is_lit_or_wtp_table:
+                    for ci in icer_cols:
+                        if ci < len(row_cells) and not _PLACEHOLDER_CELL_RE.match(row_cells[ci]) and _ICER_NUMERIC_CELL_RE.search(row_cells[ci]):
+                            return f"{hdr_cells[ci]}={row_cells[ci][:40]}"
+                    # Also detect key-value tables (`| Metric | Value |` with row label `ICER (A vs SQ)`)
+                    if len(row_cells) >= 2 and _ICER_TABLE_HEADER_RE.search(row_cells[0]) and not _WTP_OR_LIT_HEADER_RE.search(row_cells[0]):
+                        for val_c in row_cells[1:]:
+                            if not _PLACEHOLDER_CELL_RE.match(val_c) and _ICER_NUMERIC_CELL_RE.search(val_c):
+                                return f"{row_cells[0][:30]}={val_c[:40]}"
+                j += 1
+            i = j
+            continue
+        i += 1
+    for ln in lines:
+        if _NEGATED_OR_LIT_PROSE_RE.search(ln):
+            continue
+        cleaned = _STRIP_INLINE_WTP_CLAUSE_RE.sub("", ln)
+        if re.search(r"^\s*(?:wtp|willingness[- ]to[- ]pay)\s+threshold", cleaned, re.I):
+            continue
+        if _HEADLINE_ICER_PROSE_RE.search(cleaned):
+            return ln.strip()[:80]
+    return None
+
+
 def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
     root = Path(app_dir)
     issues = ["output/governance_appendix.md must not be a symlink"] if (root / "output" / "governance_appendix.md").is_symlink() else []
@@ -890,28 +1051,39 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
             issues.append(f"INTERVENTION_CONTRACT_INVALID: output/publication_brief.md claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
 
     cr_doc = _safe_read_json(root / "output" / "claim_review.json")
-    if isinstance(cr_doc, dict):
-        study_adm = str(cr_doc.get("study_admission") or "").strip().lower()
-        all_pol_withheld = bool(
+    ans_doc = _safe_read_json(root / "output" / "answer.json")
+    study_adm = str(cr_doc.get("study_admission") or "").strip().lower() if isinstance(cr_doc, dict) else ""
+    ans_ready = str(ans_doc.get("decision_readiness") or "").strip().lower() if isinstance(ans_doc, dict) else ""
+    all_pol_withheld = bool(
+        (isinstance(cr_doc, dict) and (
             cr_doc.get("all_policy_claims_withheld")
             or cr_doc.get("should_hard_block")
             or cr_doc.get("calibration_blocked")
             or study_adm in ("block", "blocked", "blocked_calibration", "calibration_blocked")
-        )
-        if all_pol_withheld:
-            for m in _RECOMMENDED_STRATEGY_RE.finditer(pub_txt):
-                rec_val = m.group(1).strip()
-                # Check leading recommendation clause before secondary caveats (e.g. "Adopt A. Do not fund B." fails)
-                masked = _LEAD_ABBREV_RE.sub(lambda mm: mm.group(0).replace(".", "_"), rec_val)
-                lead_parts = re.split(r"(?<=[.!?;])\s+(?=[A-Z0-9])", masked, maxsplit=1)
-                lead_clause = rec_val[: len(lead_parts[0])].strip() if lead_parts else rec_val
-                if rec_val and not _WITHHELD_REC_RE.search(lead_clause):
-                    issues.append(
-                        f"POLICY_RECOMMENDATION_WITHHELD_BREACH: output/publication_brief.md recommends a policy action "
-                        f"('Recommended strategy: {rec_val[:120]}') despite all formal policy claims being "
-                        f"exploratory_withheld (or study_admission={study_adm or 'block'}); replace with an explicit withheld/exploratory statement"
-                    )
-                    break
+        ))
+        or ans_ready in ("blocked_calibration", "calibration_blocked", "blocked")
+    )
+    if all_pol_withheld:
+        for m in _RECOMMENDED_STRATEGY_RE.finditer(pub_txt):
+            rec_val = m.group(1).strip()
+            # Check leading recommendation clause before secondary caveats (e.g. "Adopt A. Do not fund B." fails)
+            masked = _LEAD_ABBREV_RE.sub(lambda mm: mm.group(0).replace(".", "_"), rec_val)
+            lead_parts = re.split(r"(?<=[.!?;])\s+(?=[A-Z0-9])", masked, maxsplit=1)
+            lead_clause = rec_val[: len(lead_parts[0])].strip() if lead_parts else rec_val
+            if rec_val and not _WITHHELD_REC_RE.search(lead_clause):
+                issues.append(
+                    f"POLICY_RECOMMENDATION_WITHHELD_BREACH: output/publication_brief.md recommends a policy action "
+                    f"('Recommended strategy: {rec_val[:120]}') despite all formal policy claims being "
+                    f"exploratory_withheld (or study_admission={study_adm or ans_ready or 'block'}); replace with an explicit withheld/exploratory statement"
+                )
+                break
+        if (icer_hit := _find_headline_icer_table_violation(pub_txt)):
+            issues.append(
+                f"FAILED_VALIDATION_HEADLINE_ICER: output/publication_brief.md displays modeled policy ICER/ranking table values "
+                f"({icer_hit}) in headline sections despite all formal policy claims being withheld "
+                f"(study_admission={study_adm or ans_ready or 'block'}); remove modeled ICERs/rankings from headline sections and confine "
+                "exploratory diagnostics strictly inside a trailing '## Quarantined Diagnostics — Do Not Use for Policy' section"
+            )
     return issues
 
 
