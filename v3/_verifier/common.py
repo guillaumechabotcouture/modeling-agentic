@@ -45,6 +45,7 @@ HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecas
 CAVEAT_PUBLISHABLE_CODES = frozenset({"FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_NOISE_SPONGE", "PIVOTAL_TARGET_MISS"})
 STRUCTURAL_REPAIR_CODES = frozenset({
     "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "COUPLING_FAIL", "SATURATION_RATIO",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "FIT_ROLLING_COLLAPSE", "PIVOTAL_TARGET_MISS", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
 _RHAT_KEYS = frozenset({"rhat", "rhat_max", "r_hat", "r_hat_max", "psrf", "split_rhat", "gelman_rubin"})
@@ -83,6 +84,8 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("NUM_STEP_HALVING", ("step-halving", "numerical_integrity", "discretization")),
     ("CEA_DOMINANCE_CONTRADICTION", ("efficiency_frontier", "dominance contradiction")),
     ("POLICY_RECOMMENDATION_WITHHELD_BREACH", ("policy_recommendation_withheld_breach",)),
+    ("POST_FREEZE_BOLTON", ("post_freeze_bolton", "post-freeze epidemiological bolt-on", "post-freeze operator split", "monkey-patch", "in_frozen_engine=false")),
+    ("TREATED_BILLED_MISMATCH", ("treated_billed_mismatch",)),
     ("COUPLING_FAIL", ("coupling",)),
     ("SATURATION_RATIO", ("saturation",)),
     ("SPEC_NOT_JSON_SAFE", ("not json-serializable", "non-json-serializable")),
@@ -97,9 +100,21 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+_KNOWN_FAILURE_CODES = frozenset(
+    {code for code, _ in _FAILURE_CODE_RULES}
+    | set(STRUCTURAL_REPAIR_CODES)
+    | set(CAVEAT_PUBLISHABLE_CODES)
+    | {"POLICY_RECOMMENDATION_WITHHELD_BREACH", "SURROGATE_FIDELITY", "UQ_DEGENERATE_INTERVAL", "SENS_LOW_DRAWS"}
+)
+_EXPLICIT_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]{2,}):")
+
+
 def classify_hard_failure_code(msg: str) -> str:
-    """Deterministic failure-code classifier (checks fixed prefixes before free-text tails)."""
-    ml = str(msg or "").lower().strip()
+    """Deterministic failure-code classifier (checks explicit CODE: prefixes before free-text tails)."""
+    raw = str(msg or "").strip()
+    if (m := _EXPLICIT_CODE_PREFIX_RE.match(raw)) and m.group(1) in _KNOWN_FAILURE_CODES:
+        return m.group(1)
+    ml = raw.lower()
     if ml.startswith(("clean-room offline reproduce.py", "offline reproduce.py")) or "reproduce.py" in ml.split(":", 1)[0]:
         return "REPRO_FAIL"
     for code, toks in _FAILURE_CODE_RULES[:2]:
@@ -168,13 +183,16 @@ def _to_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        try:
+            return float(val)
+        except OverflowError:
+            return None
     s = str(val).strip().replace(",", "")
     if not s or s.lower() in ("na", "n/a", "nan", "none", "null", "—", "-"):
         return None
     try:
         return float(s)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -427,7 +445,13 @@ def _collect_fork_invariance(doc: Any, metrics: dict[str, Any]) -> None:
             _add_study(_norm_fork_item(obj["unanimous_fork_concordance"]))
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl not in ("fork_invariance", "decision_flips", "decision_flip", "compute_telemetry", "priors", "fixed_parameters", "stages") and isinstance(v, (dict, list)):
+            if kl not in (
+                "fork_invariance", "decision_flips", "decision_flip", "compute_telemetry", "priors",
+                "fixed_parameters", "stages", "holdout_eval", "holdout_evaluation", "trial_replay",
+                "trial_replays", "rct_replay", "rct_replays", "rct_validation", "rct_evaluation",
+                "prospective_eval", "prospective_replay", "unblinded_eval", "unblinded_replay",
+                "empirical_benchmarks",
+            ) and isinstance(v, (dict, list)):
                 _walk(v)
 
     _walk(doc)

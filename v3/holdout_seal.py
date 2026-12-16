@@ -42,29 +42,51 @@ _CAL_EPHEMERAL_SUBSTRS = ("wall_sec", "wall_time", "runtime_s", "runtime_sec", "
 _CAL_PROTECTED_TOKENS = frozenset("fitted posterior posteriors param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo draws draw samples sample trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients hyperparam hyperparams hyperparameter hyperparameters".split())
 _CAL_CORE_TOKENS = _CAL_PROTECTED_TOKENS | frozenset("sampler samplers ess rhat pareto train training rolling stacking hypothesis hypotheses weight weights refit".split())
 _STATUS_PARENT_META = frozenset("status reason reasons blocking_reasons message notes caveats warnings admitted completed".split())
-_POST_UNLOCK_ADDONS = frozenset(("empirical_benchmarks",))
+_POST_UNLOCK_ADDONS = frozenset((
+    "empirical_benchmarks", "trial_replay", "trial_replays", "rct_replay", "rct_replays",
+    "rct_validation", "rct_evaluation", "rct_confrontation", "holdout_eval", "holdout_evaluation",
+    "prospective_eval", "prospective_evaluation", "prospective_replay",
+))
+_POST_UNLOCK_ADDON_RE = re.compile(
+    r"^(?:empirical_benchmarks|"
+    r"(?:holdout|held_?out|trial|rct|prospective|unblinded|external|out_of_sample|oos|post_?unlock)_"
+    r"(?:eval|evaluation|replay|replays|validation|confrontation|benchmark|benchmarks|results|scoring|metrics|summary|check|checks)s?)$"
+)
+_STANDALONE_REPLAY_JSON_RE = re.compile(
+    r"^(?:holdout_eval|trial_replay|rct_replay|prospective_eval|unblinded_eval)[a-z0-9_-]*\.json$"
+)
 _STATE_IMG_DOC_SUFS = (".png", ".pdf", ".svg", ".jpg", ".jpeg", ".md", ".txt", ".log", ".html", ".geojson", ".topojson", ".docx")
 _STATE_BIN_SUFS = (".npz", ".npy", ".pkl", ".pickle", ".joblib", ".pt", ".pth", ".h5", ".hdf5", ".nc", ".rds", ".rdata")
 _STATE_TOKENS = frozenset("posterior posteriors param params parameter parameters draws trace traces samples fit_state frozen theta smc mcmc amis laplace mle chains loglik log_lik refit stacking".split())
 _STATE_SUBSTRS = ("posterior", "mcmc", "draws", "chains", "trace", "stacking")
 _STATE_COMPOUND = ("fit_state", "calibration_state", "cal_state", "model_state", "frozen_")
 _BENIGN_HOLDOUT_COUNT_RE = re.compile(
-    r"^(?:n|num)_[a-z0-9_]*?(?:draws|samples|sample_points)(?:_per_[a-z0-9_]+|_used|_evaluated)?$"
-    r"|^(?:posterior_|ppc_|mc_|eval_|holdout_)?(?:draw|draws|sample|samples)_(?:count|used|evaluated|per_[a-z0-9_]+)$"
-    r"|^sample_size$"
+    r"^(?:(?:holdout|trial|rct|replay|prospective|unblinded|eval|ppc|mc)_)*"
+    r"(?:n|num)_[a-z0-9_]*?(?:draws|samples|sample_points)(?:_per_[a-z0-9_]+|_used|_evaluated|_scored)?$"
+    r"|^(?:posterior_|ppc_|mc_|eval_|holdout_|trial_|rct_|replay_|prospective_|control_|intervention_|arm_)?(?:draw|draws|sample|samples)_(?:count|size|used|evaluated|scored|per_[a-z0-9_]+)$"
+    r"|^(?:(?:holdout|trial|rct|replay|prospective|control|intervention|arm|eval|cohort|study|total|per_arm)_)?sample_size$"
 )
 _BENIGN_HOLDOUT_PPC_RE = re.compile(
-    r"^(?:posterior_predictive|ppc)(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes)(?:_\d+)?)?$"
+    r"^(?:(?:holdout|held_?out|trial|rct|prospective|unblinded)_)?(?:posterior_predictive|ppc)"
+    r"(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes|median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|lower|upper|lo|hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975|pred|preds|prediction|predictions|forecast|forecasts|point|value|rr|ve|irr|hr|or)(?:_(?:median|mean|sd|std|ci|95_?ci|90_?ci|low|high|lower|upper|lo|hi|q025|q05|q50|q95|q975|p025|p05|p50|p95|p975|\d+))?)?$"
 )
-_BENIGN_HOLDOUT_REF_RE = re.compile(r"^(?:frozen_posterior(?:_used|_unchanged|_verified)?|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label|frozen|unchanged))$")
-_BENIGN_HOLDOUT_NON_REFIT_RE = re.compile(r"^(?:was_|is_|parameters?_|posterior_|model_)?(?:refit|refitted|recalibrated|reestimated|retuned)$")
+_BENIGN_HOLDOUT_REF_RE = re.compile(r"^posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label)$")
+_BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
+    r"^(?:no_refit|uses_frozen_posterior|frozen_parameters|fitted_model_unchanged|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
+)
+_BENIGN_HOLDOUT_NON_REFIT_RE = re.compile(r"^(?:was_|is_|parameters?_|posterior_|model_)?(?:refit|refitted|recalibrated|reestimated|retuned)(?:_performed|_status)?$")
 _MUTATION_PAYLOAD_TOKENS = frozenset(
     "fitted param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo "
     "trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients "
-    "hyperparam hyperparams hyperparameter hyperparameters refit recalibrated".split()
+    "hyperparam hyperparams hyperparameter hyperparameters refit refitted recalibrated reestimated retuned "
+    "rhat psrf ess pareto stacking".split()
 )
+_MUTATION_PAYLOAD_EXACT = frozenset({
+    "effective_sample_size", "fork_invariance", "decision_flips", "decision_flip", "unanimous_fork_concordance",
+    "stacking_weights",
+})
 _MUTATION_PAYLOAD_PHRASE_RE = re.compile(
-    r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters)(?:$|_)"
+    r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters|effective_sample_size|r_hat)(?:$|_)"
 )
 _STATE_SKIP = frozenset("calibration.json calibration_fit.csv holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
 _PRE_UNLOCK_PRED_NAMES = (
@@ -73,8 +95,8 @@ _PRE_UNLOCK_PRED_NAMES = (
     "frozen_holdout_predictions.csv",
     "frozen_holdout_predictions.json",
 )
-_DOWNSTREAM_EXCL = frozenset("policy scenario scenarios cea holdout intervention interventions counterfactual counterfactuals strategy strategies psa sensitivity tornado econ economic economics budget frontier evpi".split())
-_HOLDOUT_SPLITS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val", "post_unlock", "sealed_eval", "forecast", "prospective", "projection")
+_DOWNSTREAM_EXCL = frozenset("policy scenario scenarios cea holdout intervention interventions counterfactual counterfactuals strategy strategies psa sensitivity tornado econ economic economics budget frontier evpi replay replays prospective rct".split())
+_HOLDOUT_SPLITS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val", "post_unlock", "sealed_eval", "forecast", "prospective", "projection", "unblinded")
 _PREHOLDOUT_SPLITS = ("train", "rolling", "cv", "cross_val", "fold", "backtest", "pre_holdout", "preholdout", "in_sample")
 
 
@@ -132,18 +154,84 @@ def _is_protected_param_key(key: str) -> bool:
         return False
     return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_PROTECTED_TOKENS) or bool(_CAL_PROTECTED_PHRASE_RE.search(norm)))
 
+def _is_valid_nonneg_count(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val >= 0
+    if isinstance(val, float):
+        return val == val and abs(val) != float("inf") and val >= 0.0 and val.is_integer()
+    if isinstance(val, dict) and 0 < len(val) <= 20:
+        return all(
+            isinstance(k, str) and not isinstance(v, bool)
+            and (
+                (isinstance(v, int) and v >= 0)
+                or (isinstance(v, float) and v == v and abs(v) != float("inf") and v >= 0.0 and v.is_integer())
+            )
+            for k, v in val.items()
+        )
+    return False
+
+
+def _is_safe_ppc_summary(val: Any, *, _depth: int = 0) -> bool:
+    if val is None or isinstance(val, (bool, str, int)):
+        return True
+    if isinstance(val, float):
+        return val == val and abs(val) != float("inf")
+    if _depth >= 2:
+        return False
+    if isinstance(val, list):
+        # Allow only 2-element numeric/string credible interval bounds [lo, hi], never raw draw arrays or matrices
+        return len(val) <= 2 and all(
+            (isinstance(x, (int, str)) and not isinstance(x, bool))
+            or (isinstance(x, float) and x == x and abs(x) != float("inf"))
+            for x in val
+        )
+    if isinstance(val, dict):
+        if len(val) > 24:
+            return False
+        for k, v in val.items():
+            if _is_mutation_payload_key(str(k), v):
+                return False
+            if not _is_safe_ppc_summary(v, _depth=_depth + 1):
+                return False
+        return True
+    return False
+
+
+def _is_post_unlock_addon_key(key: str) -> bool:
+    _, norm = _key_tokens(key)
+    return bool(norm) and (norm in _POST_UNLOCK_ADDONS or bool(_POST_UNLOCK_ADDON_RE.match(norm)))
+
+
+_COUNT_BLOCK_TOKENS = frozenset(
+    "effective refit refitted recalibrated reestimated retuned mcmc smc amis "
+    "rhat psrf ess pareto train training fitted rolling stacking".split()
+)
+
+
 def _is_mutation_payload_key(key: str, val: Any) -> bool:
     toks, norm = _key_tokens(key)
     if not norm:
         return False
-    if _BENIGN_HOLDOUT_COUNT_RE.match(norm) and isinstance(val, (int, float)) and not isinstance(val, bool):
-        return False
-    if _BENIGN_HOLDOUT_PPC_RE.match(norm) or (_BENIGN_HOLDOUT_REF_RE.match(norm) and isinstance(val, (str, bool, type(None)))):
-        return False
-    if val is False and _BENIGN_HOLDOUT_NON_REFIT_RE.match(norm):
-        return False
+    if _BENIGN_HOLDOUT_NON_REFIT_RE.match(norm):
+        if val is False or (isinstance(val, str) and val.strip().lower() in ("none", "no", "false")):
+            return False
+        return True
+    if _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm):
+        return val is not True
+    if _BENIGN_HOLDOUT_REF_RE.match(norm):
+        return not isinstance(val, (str, type(None)))
+    if norm in _MUTATION_PAYLOAD_EXACT:
+        return True
+    if _BENIGN_HOLDOUT_COUNT_RE.match(norm):
+        if toks & _COUNT_BLOCK_TOKENS:
+            return True
+        return not _is_valid_nonneg_count(val)
     if norm.startswith("map_") or bool(toks & _MUTATION_PAYLOAD_TOKENS) or bool(_MUTATION_PAYLOAD_PHRASE_RE.search(norm)):
         return True
+    if _BENIGN_HOLDOUT_PPC_RE.match(norm):
+        return not _is_safe_ppc_summary(val)
     norm_no_oos = re.sub(r"(?:^|_)out_of_sample(?:$|_)", "_", norm).strip("_")
     toks_no_oos = set(norm_no_oos.split("_")) if norm_no_oos else set()
     return bool(toks_no_oos & {"posterior", "posteriors", "draws", "draw", "samples", "sample"})
@@ -167,10 +255,12 @@ def is_post_unlock_metadata_key(key: str, *, depth: int = 0, parent_key: str = "
     if any(t in kl for t in _CAL_EPHEMERAL_SUBSTRS) or _CAL_EPHEMERAL_RE.search(norm):
         return True
     has_pre = bool(_CAL_PREHOLDOUT_RE.search(norm))
+    if in_cv_subtree:
+        return False
     rem = re.sub(r"_+", "_", re.sub(r"(?:^|_)(?:pre_?holdout|pre_?unlock)(?=$|_)", "_", norm)).strip("_")
     if rem and _CAL_HOLDOUT_RE.search(rem):
         return True
-    return False if (has_pre or in_cv_subtree or bool(_CAL_PREHOLDOUT_CV_RE.search(norm))) else bool(_CAL_POST_META_RE.search(norm))
+    return False if (has_pre or bool(_CAL_PREHOLDOUT_CV_RE.search(norm))) else bool(_CAL_POST_META_RE.search(norm))
 
 def strip_post_unlock_metadata(obj: Any, *, _depth: int = 0, _parent_key: str = "", _in_protected: bool = False, _in_cv: bool = False) -> Any:
     """Recursively strip post-unlock holdout/gate/timing metadata while preserving core calibration payloads."""
@@ -227,6 +317,15 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         rel = p.relative_to(out_dir).as_posix()
         if rel.lower() in _STATE_SKIP:
             continue
+        if _STANDALONE_REPLAY_JSON_RE.match(nl):
+            try:
+                rdoc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                rels.append(rel)
+                continue
+            if not isinstance(rdoc, dict) or _contains_mutation_payload(rdoc):
+                rels.append(rel)
+            continue
         stem_t = {t for t in re.split(r"[^a-z0-9]+", p.stem.lower()) if t}
         path_t = {t for t in re.split(r"[^a-z0-9]+", rel.lower()) if t}
         is_bin = any(nl.endswith(s) for s in _STATE_BIN_SUFS)
@@ -258,7 +357,7 @@ def calibration_state_digest(app_dir: Path, *, frozen_state_files: list[str] | N
                 if frozen_cal_keys is not None:
                     uncond = _CAL_TOP_EPHEMERAL | _CAL_EPHEMERAL_KEYS | _CAL_POST_META_KEYS
                     valid_f = {k for k in frozen_cal_keys if k.strip().lower() not in uncond}
-                    cur_k = {k for k, v in pre_doc.items() if not (k not in valid_f and k.strip().lower() in _POST_UNLOCK_ADDONS and not _contains_mutation_payload(v))}
+                    cur_k = {k for k, v in pre_doc.items() if not (k not in valid_f and _is_post_unlock_addon_key(k) and not _contains_mutation_payload(v))}
                     pre_doc = {k: pre_doc.get(k, "<MISSING>") for k in sorted(valid_f | cur_k)}
                 h.update(("calibration.json:" + json.dumps(pre_doc, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8"))
             else:
@@ -317,7 +416,7 @@ def _atomic_swap_dir(src_dir: Path, target: Path) -> None:
         if retain and not dst.exists() and not dst.is_symlink():
             try: old_bak.rename(dst); retain = False
             except OSError: pass
-        if retain: exc.add_note(f"Previous directory contents retained at {old_bak}")
+        if retain and hasattr(exc, "add_note"): exc.add_note(f"Previous directory contents retained at {old_bak}")
         else: shutil.rmtree(stage, ignore_errors=True)
         raise
     else:
@@ -464,6 +563,8 @@ class HoldoutSealManager:
             "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")), "currently_sealed": bool(led.get("currently_sealed")),
             "holdout_looks": int(led.get("holdout_looks", 0)), "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),
             "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"), "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
+            "pre_holdout_freeze_files": sorted((led.get("pre_holdout_freeze_files") or {}).keys()),
+            "frozen_integrity_ok": integ.get("ok") if isinstance(integ, dict) else None,
             "pre_unlock_predictions_sha256": dict(led.get("pre_unlock_predictions_sha256") or {}),
             "predictions_unchanged": integ.get("predictions_unchanged") if isinstance(integ, dict) else None,
             "frozen_prediction_path_verified": integ.get("frozen_prediction_path_verified") if isinstance(integ, dict) else None,

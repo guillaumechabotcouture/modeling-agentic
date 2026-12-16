@@ -29,8 +29,9 @@ from v3.prompts import (
     STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_COLD_READER_PROMPT, STAGE5_PUBLISH_PROMPT,
 )
 from v3.snapshots import (
-    _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost,
-    evaluate_repair_progress, extract_json_object, merge_specialist_issues,
+    _ignore_symlinks, _issue_targets_lever, _norm_lever_key, _parse_critic_verdict, _to_float_safe,
+    build_per_lever_audit_summary, compute_exact_total_cost, evaluate_repair_progress,
+    extract_contract_policy_levers, extract_json_object, merge_specialist_issues,
     restore_workspace_snapshot, save_workspace_snapshot, score_workspace_state, write_study_ledger,
 )
 
@@ -2015,8 +2016,26 @@ class V3Orchestrator:
         ledger_p = self.state_dir / "v3_study_ledger.json"
         write_study_ledger(self.app_dir, ledger_p)
         all_imgs, vjson = self._find_output_pngs(cal_only=False), json.dumps(vrep, indent=2)
+        locked_dc_4a = self._locked_contract_path()
+        policy_levers = extract_contract_policy_levers(
+            self.app_dir, contract_path=locked_dc_4a if locked_dc_4a.is_file() else None,
+        )
+        multi_lever = len(policy_levers) > 3
+        math_cap = min(len(policy_levers) + 2, 10) if multi_lever else 3
+        math_prompt = SPEC_MATH_PROMPT.format(
+            instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p), max_high=math_cap,
+        )
+        if multi_lever:
+            math_prompt += (
+                f"\n\n## Multi-Lever Per-Lever Denominator & Pool Alignment Audit ({len(policy_levers)} levers detected)\n"
+                f"Because `decision_contract.yaml` defines >3 active policy levers ({', '.join(policy_levers)}), "
+                f"do NOT stop after 3 defects (up to {math_cap} HIGH bugs): check EVERY unblocked lever for post-freeze bolt-ons and "
+                "`treated_flow` vs. `billed_flow` denominator/pool alignment, tag each lever-specific defect with `\"lever_id\"`, and include a top-level "
+                '`"lever_audit_status": {"<lever_id>": {"status": "audited_ok" | "defect_found" | "blocked", "denominator_note": "<1-line check>"}}` '
+                "key covering EVERY declared lever in your JSON response.\n"
+            )
         s4a_specs = (
-            ("math", "stage4a_critic_math", SPEC_MATH_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), [], "_math"),
+            ("math", "stage4a_critic_math", math_prompt, [], "_math"),
             ("visual_cal", "stage4a_critic_visual_cal", SPEC_VISUAL_CAL_PROMPT.format(instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p)), all_imgs, "_vis"),
             ("policy_prose", "stage4a_critic_policy_prose", SPEC_POLICY_PROSE_PROMPT.format(instruction=instruction, verify_json=vjson), [], "_pol"),
         )
@@ -2042,7 +2061,78 @@ class V3Orchestrator:
                     if str(r_obj.get("verdict") or "").upper() != "ERROR":
                         spec_objs[skey] = r_obj
 
-        high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
+        lever_audit: dict[str, dict[str, Any]] = {}
+        unaudited_levers: list[str] = []
+        if multi_lever and str(spec_objs["math"].get("verdict") or "").upper() != "ERROR":
+            lever_audit = build_per_lever_audit_summary(policy_levers, spec_objs["math"])
+            unaudited_levers = [lv for lv, rec in lever_audit.items() if rec.get("status") == "unaudited"]
+            if unaudited_levers and ((rem_lr := self._remaining_run_s()) is None or rem_lr > 360):
+                retry_prompt = (
+                    math_prompt
+                    + f"\n\n## Targeted Lever-Audit Completion Retry\n"
+                    f"Your previous response left {len(unaudited_levers)} declared lever(s) unaudited or malformed: "
+                    f"{', '.join(unaudited_levers)}.\n"
+                    "Inspect ONLY these missing levers in `model/*.py`, `output/sensitivity.json`, and the ledger, "
+                    "and return valid JSON containing `verdict`, `summary`, any `critical_issues` (with `lever_id`), "
+                    "and `lever_audit_status` mapping EVERY missing lever to "
+                    '`{"status": "audited_ok" | "defect_found" | "blocked", "denominator_note": "<1-line check>"}`.'
+                )
+                lr_res, lr_mut, _ = self._run_guarded_critic(
+                    "stage4a_critic_math_lever_retry", retry_prompt + claim_scope_prompt,
+                    stage_label="stage4a_lever_retry", images=[], home_suffix="_math_lr",
+                )
+                if lr_mut:
+                    vrep = self._run_verify(stage="full")
+                lr_obj = _parse_critic_verdict(lr_res, "math")
+                if str(lr_obj.get("verdict") or "").upper() != "ERROR":
+                    cur_lmap = dict(spec_objs["math"].get("lever_audit_status") or {}) if isinstance(spec_objs["math"].get("lever_audit_status"), dict) else {}
+                    if isinstance(lr_obj.get("lever_audit_status"), dict):
+                        cur_lmap.update(lr_obj["lever_audit_status"])
+                    spec_objs["math"]["lever_audit_status"] = cur_lmap
+                    if isinstance(lr_obj.get("critical_issues"), list) and lr_obj["critical_issues"]:
+                        spec_objs["math"]["critical_issues"] = list(spec_objs["math"].get("critical_issues") or []) + list(lr_obj["critical_issues"])
+                    if str(lr_obj.get("verdict") or "").upper() == "REVISE":
+                        spec_objs["math"]["verdict"] = "REVISE"
+                    lever_audit = build_per_lever_audit_summary(policy_levers, spec_objs["math"])
+                    unaudited_levers = [lv for lv, rec in lever_audit.items() if rec.get("status") == "unaudited"]
+
+            # Convert any explicit defect_found in lever_audit_status into an actionable HIGH issue BEFORE verdict/merge
+            math_issues = list(spec_objs["math"].get("critical_issues") or [])
+            high_math_issues = [it for it in math_issues if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
+            synth_added = 0
+            for idx_lv, (lv, rec) in enumerate(lever_audit.items(), 1):
+                if rec.get("status") != "defect_found":
+                    continue
+                if any(_issue_targets_lever(it, lv, _norm_lever_key(lv)) for it in high_math_issues):
+                    continue
+                synth_added += 1
+                note = rec.get("denominator_note") or "treated-vs-billed denominator or frozen-engine defect reported"
+                syn_lv = {
+                    "id": f"M-LEVER-{idx_lv:02d}",
+                    "severity": "HIGH",
+                    "axis": "math_sampler",
+                    "lever_id": lv,
+                    "claim": f"Lever '{lv}' denominator/pool alignment defect: {note}",
+                    "evidence": f"stage4a_critic_math:lever_audit_status[{lv}]",
+                    "fix": f"Fix treated_flow vs billed_flow / frozen-engine attribution for lever '{lv}' and re-run model/reproduce.py",
+                }
+                math_issues.append(syn_lv)
+                high_math_issues.append(syn_lv)
+            if synth_added:
+                spec_objs["math"]["critical_issues"] = math_issues
+                spec_objs["math"]["verdict"] = "REVISE"
+            elif any(rec.get("status") == "defect_found" for rec in lever_audit.values()):
+                spec_objs["math"]["verdict"] = "REVISE"
+
+        if multi_lever:
+            eff_math_cap = max(math_cap, sum(1 for rec in lever_audit.values() if rec.get("status") == "defect_found"))
+            high_issues, med_chart_issues = merge_specialist_issues(
+                spec_objs,
+                caps_high=(("math", eff_math_cap), ("visual_cal", 1), ("policy_prose", 2)),
+                max_total_high=eff_math_cap + 3,
+            )
+        else:
+            high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
         any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)
@@ -2052,25 +2142,30 @@ class V3Orchestrator:
                     syn = {"id": f"{k.upper()}-01", "severity": "HIGH", "specialist": k, "claim": str(spec_objs[k].get("summary") or f"{k} specialist requested revision")[:240], "evidence": f"stage4a_critic_{k}", "fix": "Address specialist revision summary and re-run model/reproduce.py"}
                     high_issues.append(syn)
                     merged_issues.append(syn)
-        crit_obj = {
+        crit_obj: dict[str, Any] = {
             "verdict": "REVISE" if any_revise else ("ERROR" if any_error else "PASS"),
             "summary": " | ".join(f"{k}: {spec_objs[k].get('summary', '')}" for k in ("math", "visual_cal", "policy_prose")),
             "specialist_verdicts": {k: spec_objs[k].get("verdict") for k in spec_objs},
             "critical_issues": merged_issues, "raw_specialists": spec_objs,
         }
+        if multi_lever:
+            crit_obj["per_lever_denominator_audit"] = lever_audit or build_per_lever_audit_summary(policy_levers, spec_objs.get("math") or {})
         (self.app_dir / "cross_model_critique.json").write_text(json.dumps(crit_obj, indent=2), encoding="utf-8")
 
         signoff_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
         if crit_obj["verdict"] == "REVISE" and merged_issues:
+            repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
+            if multi_lever and crit_obj.get("per_lever_denominator_audit"):
+                repair_payload["per_lever_denominator_audit"] = crit_obj["per_lever_denominator_audit"]
             s4a_res = self._call_builder(
                 "stage4a_critic_repair",
-                STAGE4_REPAIR_PROMPT.format(critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2)),
+                STAGE4_REPAIR_PROMPT.format(critique_json=json.dumps(repair_payload, indent=2)),
                 resume=True, budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0), session_id=s2_session,
             )
             vrep = self._run_verify_fix_and_commit("stage4a_post_repair_verify_fix", self._run_verify(stage="full"), s2_session, 41.0, budget_scale, 4.0, timed_out_handoff=bool(s4a_res.get("timed_out")))
             so_res, so_mut, _ = self._run_guarded_critic(
                 "stage4b_critic_signoff",
-                CRITIC_SIGNOFF_PROMPT.format(prior_critique_json=json.dumps({"summary": crit_obj.get("summary"), "critical_issues": merged_issues}, indent=2), verify_json=json.dumps(vrep, indent=2)) + claim_scope_prompt,
+                CRITIC_SIGNOFF_PROMPT.format(prior_critique_json=json.dumps(repair_payload, indent=2), verify_json=json.dumps(vrep, indent=2)) + claim_scope_prompt,
                 stage_label="stage4b", images=self._find_output_pngs(cal_only=False)[:4], budget=2.0, home_suffix="_signoff",
             )
             if so_mut:
@@ -2079,7 +2174,8 @@ class V3Orchestrator:
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
-                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:3]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s2_session, effort="medium")
+                sync_cap = math_cap if multi_lever else 3
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s2_session, effort="medium")
                 vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s2_session, 46.0, budget_scale, 3.0)
 
         current_hashes = self._hash_locked_files(include_publication=True)
@@ -2092,6 +2188,16 @@ class V3Orchestrator:
         for skey, sobj in spec_objs.items():
             if str(sobj.get("verdict") or "").upper() == "ERROR":
                 findings.append({"review_id": f"stage4a_critic_{skey}:error", "review_source": f"stage4a_critic_{skey}", "severity": "HIGH", "claim": f"Mandatory Stage 4a specialist critic '{skey}' unavailable (ERROR); final audit incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
+        if multi_lever and unaudited_levers:
+            findings.append({
+                "review_id": "stage4a_critic_math:unaudited_levers",
+                "review_source": "stage4a_critic_math",
+                "severity": "HIGH",
+                "claim": f"Stage 4a math critic left {len(unaudited_levers)} declared active policy lever(s) unaudited ({', '.join(unaudited_levers)}); per-lever denominator audit incomplete.",
+                "scope_known": False,
+                "decision_impact": "non_pivotal",
+                "root_cause": "review_unavailable",
+            })
         _, _, cal_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
         review, vrep = self._recheck_findings(
             "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
@@ -2102,7 +2208,12 @@ class V3Orchestrator:
         self._write_claim_review_files(review)
         review_notice = claim_review.publication_notice(review) + self._seal_mgr.validation_notice(self._seal_mgr.load_ledger())
 
-        critic_review_complete = bool(not any_error and str(crit_obj.get("verdict") or "").upper() != "ERROR" and str(signoff_obj.get("verdict") or "").upper() != "ERROR")
+        critic_review_complete = bool(
+            not any_error
+            and not unaudited_levers
+            and str(crit_obj.get("verdict") or "").upper() != "ERROR"
+            and str(signoff_obj.get("verdict") or "").upper() != "ERROR"
+        )
         vrep, publication = self._publish(context, s2_session, vrep, review_notice, critic_review_complete, review=review)
         seal_led_final = self._seal_mgr.load_ledger()
         if self.cfg.enable_holdout_seal and seal_led_final.get("configured"):
