@@ -403,7 +403,7 @@ def build_vm_job_command(
         cmd.extend(["--store-account", store_account])
     if keep_on_failure:
         cmd.append("--keep-on-failure")
-    if include_scratch_cache:
+    if include_scratch_cache or agent_mode == "bare":
         cmd.append("--include-scratch-cache")
     for sname in secret_env_names:
         cmd.extend(["--secret-env", sname])
@@ -693,6 +693,7 @@ def deduplicate_sweep_data_collected(jobs_meta: dict[str, Any]) -> dict[str, int
     """Hardlink byte-identical `app/data_collected/` files across DISTINCT completed sibling studies, marking shared inodes read-only."""
     stats = {"files_hardlinked": 0, "bytes_saved": 0}
     seen_by_key: dict[tuple[int, int, str], tuple[str, Path]] = {}
+    linked_in_study: set[tuple[str, tuple[int, int, str]]] = set()
     for jid in sorted(jobs_meta):
         info = jobs_meta[jid]
         if info.get("status") != "completed":
@@ -719,8 +720,8 @@ def deduplicate_sweep_data_collected(jobs_meta: dict[str, Any]) -> dict[str, int
                     seen_by_key[key] = (jid, p)
                     continue
                 canon_jid, canon = canon_ent
-                # Never hardlink two files within the same study
-                if canon_jid == jid or os.path.samefile(canon, p):
+                # Never hardlink two files within the same study (even transitively through another study's canonical file)
+                if canon_jid == jid or (jid, key) in linked_in_study or os.path.samefile(canon, p):
                     continue
                 tmp_lnk = p.parent / f".hl.{secrets.token_hex(6)}.tmp"
                 try:
@@ -728,6 +729,7 @@ def deduplicate_sweep_data_collected(jobs_meta: dict[str, Any]) -> dict[str, int
                     # Clear write bits on shared inode so accidental local edits cannot silently mutate sibling studies
                     os.chmod(canon, mode_perm & ~0o222)
                     os.replace(tmp_lnk, p)
+                    linked_in_study.add((jid, key))
                     stats["files_hardlinked"] += 1
                     if st.st_nlink == 1:
                         stats["bytes_saved"] += st.st_size

@@ -429,6 +429,80 @@ def _audit_probe_lever_knobs(
             )
 
 
+def _finite_float(val: Any) -> float | None:
+    fv = _to_float(val)
+    return float(fv) if (fv is not None and math.isfinite(fv)) else None
+
+
+def _validate_probe_common(
+    pobj: Any,
+    hard: list[str],
+    *,
+    label: str,
+) -> tuple[bool, bool]:
+    """Shared strict schema & invariance validator for v3_coupling_probe() across Stage 2a and Stage 3."""
+    if not isinstance(pobj, dict) or not pobj:
+        hard.append(f"COUPLING_FAIL: {label} returned empty or non-dict output (expected JSON object)")
+        return False, False
+    sev = pobj.get("same_engine_verified")
+    if sev is not None and not isinstance(sev, bool):
+        hard.append(f"COUPLING_FAIL: {label} returned non-boolean same_engine_verified={sev!r}")
+    elif sev is False:
+        hard.append(f"COUPLING_FAIL: {label} reported same_engine_verified=False")
+    zve_ok = pobj.get("zero_ve_invariance_ok")
+    if zve_ok is not None and not isinstance(zve_ok, bool):
+        hard.append(f"COUPLING_FAIL: {label} returned non-boolean zero_ve_invariance_ok={zve_ok!r}")
+    elif zve_ok is False:
+        hard.append(f"COUPLING_FAIL: {label} reported zero_ve_invariance_ok=False (zero-efficacy/coverage arm diverged from status quo)")
+    for zv_k in ("zero_ve_max_rel_diff", "zero_intervention_max_rel_diff"):
+        if pobj.get(zv_k) is not None:
+            zv_f = _finite_float(pobj.get(zv_k))
+            if zv_f is None:
+                hard.append(f"COUPLING_FAIL: {label} reported invalid/non-finite {zv_k}={pobj.get(zv_k)!r} (must be finite >= 0)")
+            elif zv_f < 0.0:
+                hard.append(f"COUPLING_FAIL: {label} reported invalid/negative {zv_k}={pobj.get(zv_k)!r} (must be finite >= 0)")
+            elif zv_f > 1e-4:
+                hard.append(f"COUPLING_FAIL: {label} failed zero-efficacy invariance: {zv_k}={zv_f:.4g} (>1e-4)")
+    if pobj.get("historical_intervention_present") is True and pobj.get("expected_effect_within_window", True) is not False:
+        if pobj.get("counterfactual_direction_ok") is False:
+            hard.append(f"COUPLING_FAIL: {label} failed counterfactual_direction_ok (check baseline anchoring)")
+        if pobj.get("max_rel_diff_zero_vs_observed") is not None:
+            zdiff = _finite_float(pobj.get("max_rel_diff_zero_vs_observed"))
+            if zdiff is None or zdiff < 0.0:
+                hard.append(f"COUPLING_FAIL: {label} reported non-finite/negative max_rel_diff_zero_vs_observed={pobj.get('max_rel_diff_zero_vs_observed')!r}")
+            elif zdiff < 0.01:
+                hard.append(f"COUPLING_FAIL: {label} detected decoupled intervention engine: max_rel_diff_zero_vs_observed={zdiff:.4g} (<0.01)")
+
+    sq_train = pobj.get("status_quo_train_modeled")
+    sq_scen = pobj.get("status_quo_scenarios")
+    has_train = False
+    has_scen = False
+    if sq_train is not None:
+        if not isinstance(sq_train, dict) or not sq_train:
+            hard.append(f"COUPLING_FAIL: {label} 'status_quo_train_modeled' must be a non-empty dict mapping '<metric>|<stratum>|<period>' -> finite float (got {type(sq_train).__name__})")
+        else:
+            bad_vals = [str(k) for k, v in sq_train.items() if _finite_float(v) is None]
+            if bad_vals:
+                hard.append(f"COUPLING_FAIL: {label} 'status_quo_train_modeled' has non-finite/non-numeric value(s) at {', '.join(bad_vals[:4])}")
+            else:
+                has_train = True
+    if sq_scen is not None:
+        if not isinstance(sq_scen, dict) or not sq_scen:
+            hard.append(f"COUPLING_FAIL: {label} 'status_quo_scenarios' must be a non-empty dict mapping '<scenario>|<metric>' -> finite float (got {type(sq_scen).__name__})")
+        else:
+            bad_svals = [str(k) for k, v in sq_scen.items() if _finite_float(v) is None]
+            if bad_svals:
+                hard.append(f"COUPLING_FAIL: {label} 'status_quo_scenarios' has non-finite/non-numeric value(s) at {', '.join(bad_svals[:4])}")
+            else:
+                has_scen = True
+    if sev is True and not has_train and not has_scen:
+        hard.append(
+            f"COUPLING_FAIL: {label} returned same_engine_verified=True without verifiable "
+            "status_quo_train_modeled or status_quo_scenarios finite numeric dict outputs (literal stub probe rejected)"
+        )
+    return has_train, has_scen
+
+
 def _run_cleanroom_coupling_probe(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
     repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
@@ -443,7 +517,7 @@ def _run_cleanroom_coupling_probe(
         "import importlib.util, json, sys\nimport sitecustomize  # noqa: F401\n"
         f"spec = importlib.util.spec_from_file_location('_v3_probe_mod', {str(probe_file)!r})\n"
         "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
-        f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r})))\n"
+        f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r}), allow_nan=False))\n"
     )
     try:
         p_res = subprocess.run(
@@ -451,39 +525,21 @@ def _run_cleanroom_coupling_probe(
             capture_output=True, text=True, timeout=min(120, max(30, int(timeout_s // 2))),
         )
         if p_res.returncode != 0:
-            hard.append(f"host-run v3_coupling_probe() failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-400:].strip()}")
+            hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-400:].strip()}")
             return
         marker = "__V3_PROBE_JSON__"
         jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
-        pobj = json.loads(jline) if jline else {}
+        pobj = json.loads(jline) if jline else None
         probe_keys = (
             "same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed",
             "counterfactual_direction_ok", "zero_ve_invariance_ok", "zero_ve_max_rel_diff", "zero_intervention_max_rel_diff",
         )
-        metrics["host_coupling_probe"] = {k: pobj.get(k) for k in probe_keys if k in pobj}
-        if pobj.get("same_engine_verified") is False:
-            hard.append("host-run v3_coupling_probe() reported same_engine_verified=False")
-        if pobj.get("zero_ve_invariance_ok") is False:
-            hard.append("host-run v3_coupling_probe() reported zero_ve_invariance_ok=False (zero-efficacy/coverage arm diverged from status quo)")
-        for zv_k in ("zero_ve_max_rel_diff", "zero_intervention_max_rel_diff"):
-            if pobj.get(zv_k) is not None:
-                zv_f = _to_float(pobj.get(zv_k))
-                if zv_f is None or not math.isfinite(zv_f) or zv_f < 0.0:
-                    hard.append(f"host-run v3_coupling_probe() reported invalid/negative {zv_k}={pobj.get(zv_k)!r} (must be finite >= 0)")
-                elif zv_f > 1e-4:
-                    hard.append(f"host-run v3_coupling_probe() failed zero-efficacy invariance: {zv_k}={zv_f:.4g} (>1e-4)")
-        if pobj.get("historical_intervention_present") is True and pobj.get("expected_effect_within_window", True) is not False:
-            if pobj.get("counterfactual_direction_ok") is False:
-                hard.append("host-run v3_coupling_probe() failed counterfactual_direction_ok (check baseline anchoring)")
-            zdiff = _to_float(pobj.get("max_rel_diff_zero_vs_observed"))
-            if zdiff is not None and zdiff < 0.01:
-                hard.append(f"host-run v3_coupling_probe() detected decoupled intervention engine: max_rel_diff_zero_vs_observed={zdiff:.4g} (<0.01)")
-
+        if isinstance(pobj, dict):
+            metrics["host_coupling_probe"] = {k: pobj.get(k) for k in probe_keys if k in pobj}
+        has_train, has_scen = _validate_probe_common(pobj, hard, label="host-run v3_coupling_probe()")
+        if not isinstance(pobj, dict):
+            return
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
-        has_train = isinstance(sq_train, dict) and bool(sq_train)
-        has_scen = isinstance(sq_scen, dict) and bool(sq_scen)
-        if pobj.get("same_engine_verified") is True and not has_train and not has_scen:
-            hard.append("host-run v3_coupling_probe() returned same_engine_verified=True without verifiable status_quo_train_modeled or status_quo_scenarios outputs (literal stub probe rejected)")
 
         tr_chk = 0
         if has_train and regen_cal_csv.is_file():
@@ -497,8 +553,8 @@ def _run_cleanroom_coupling_probe(
                     regen_tr[str(r["row_id"])] = mv
             tr_mism: list[str] = []
             for pk, pv in sq_train.items():
-                pf, rv = _to_float(pv), regen_tr.get(pk)
-                if pf is None or rv is None:
+                pf, rv = _finite_float(pv), regen_tr.get(pk)
+                if pf is None or rv is None or not math.isfinite(rv):
                     continue
                 tr_chk += 1
                 if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
@@ -526,17 +582,17 @@ def _run_cleanroom_coupling_probe(
                 sc_mism: list[str] = []
                 sc_chk = 0
                 for pk, pv in pdict.items():
-                    pf = _to_float(pv)
+                    pf = _finite_float(pv)
                     if pf is None:
                         continue
                     if pk in scen_full:
                         sc_chk += 1
                         rv = scen_full[pk]
-                        if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
+                        if not math.isfinite(rv) or abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
                             sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
                     elif pk in scen_multi:
                         sc_chk += 1
-                        vals = scen_multi[pk]
+                        vals = [rv for rv in scen_multi[pk] if math.isfinite(rv)]
                         if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
                             sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
                 metrics[metric_key] = sc_chk
@@ -564,7 +620,7 @@ def _run_cleanroom_coupling_probe(
             )
         _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics)
     except Exception as exc:
-        hard.append(f"host-run v3_coupling_probe() error: {exc}")
+        hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() error: {exc}")
 
 
 def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str], metrics: dict[str, Any]) -> None:
@@ -581,6 +637,10 @@ def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list
             for lfk in ("lever_flow_audit", "per_lever_flow_audit", "treated_vs_billed_audit"):
                 if lfk in doc and doc[lfk] is not None:
                     metrics.setdefault("_repro_lever_flow_audits", []).append((f"cleanroom/{fn}:{lfk}", doc[lfk]))
+    regen_cal = _safe_read_json(tmp_out / "calibration.json")
+    if isinstance(regen_cal, dict):
+        from v3._verifier.calibration import _audit_surrogate_entries
+        _audit_surrogate_entries(regen_cal, hard, [], {}, label_prefix="cleanroom/calibration.json")
 
 
 def check_pre_unlock_frozen_probe(
@@ -628,48 +688,49 @@ def check_pre_unlock_frozen_probe(
                 dst_f = tmp_data / df.relative_to(data_dir)
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(df, dst_f)
+        for c_name in ("decision_contract.yaml", "intervention_contract.yaml"):
+            c_src = app_dir / c_name
+            if c_src.is_file() and not c_src.is_symlink():
+                shutil.copy2(c_src, tmp_root / c_name)
+        for pkg in ("ma_lib", "v3"):
+            pkg_src = app_dir / pkg
+            if pkg_src.is_dir() and not pkg_src.is_symlink():
+                _copy_py_tree(pkg_src, tmp_root / pkg)
         env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
         probe_file = tmp_model / frozen_probe_rel
         probe_runner = (
             "import importlib.util, json\nimport sitecustomize  # noqa: F401\n"
             f"spec = importlib.util.spec_from_file_location('_v3_cal_probe_mod', {str(probe_file)!r})\n"
             "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
-            f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r})))\n"
+            f"print('__V3_PROBE_JSON__' + json.dumps(mod.v3_coupling_probe({str(tmp_data)!r}), allow_nan=False))\n"
         )
         try:
             p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=60)
             if p_res.returncode != 0:
-                hard.append(f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
                 return
             marker = "__V3_PROBE_JSON__"
             jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
-            pobj = json.loads(jline) if jline else {}
+            pobj = json.loads(jline) if jline else None
+            has_train, _ = _validate_probe_common(pobj, hard, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})")
             if not isinstance(pobj, dict):
                 return
-            if pobj.get("same_engine_verified") is False:
-                hard.append(f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} reported same_engine_verified=False")
-            sq_train, sq_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios")
-            has_train = isinstance(sq_train, dict) and bool(sq_train)
-            has_scen = isinstance(sq_scen, dict) and bool(sq_scen)
-            if pobj.get("same_engine_verified") is True and not has_train and not has_scen:
-                hard.append(
-                    f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} returned same_engine_verified=True "
-                    "without a non-empty dict for 'status_quo_train_modeled' (mapping '<metric>|<stratum>|<period>' -> float) "
-                    "or 'status_quo_scenarios' (mapping '<scenario>|<metric>' -> float); fix before holdout freeze"
-                )
-            elif has_train and (cal_csv := app_dir / "output" / "calibration_fit.csv").is_file():
+            sq_train = pobj.get("status_quo_train_modeled")
+            if has_train and isinstance(sq_train, dict) and (cal_csv := app_dir / "output" / "calibration_fit.csv").is_file():
                 train_keys: set[str] = set()
                 for r in _load_csv_rows(cal_csv):
                     if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
+                        continue
+                    if _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted")) is None:
                         continue
                     train_keys.add(f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}")
                     if r.get("row_id"):
                         train_keys.add(str(r["row_id"]))
                 if train_keys and not any(
-                    str(pk) in train_keys and _to_float(pv) is not None for pk, pv in sq_train.items()
+                    str(pk) in train_keys and _finite_float(pv) is not None for pk, pv in sq_train.items()
                 ):
                     hard.append(
-                        f"pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} returned 'status_quo_train_modeled' "
+                        f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} returned 'status_quo_train_modeled' "
                         "keys matching 0 numeric split='train' rows in output/calibration_fit.csv "
                         "(use '<metric>|<stratum>|<period>' -> float keys matching calibration_fit.csv)"
                     )
@@ -678,7 +739,7 @@ def check_pre_unlock_frozen_probe(
                 from v3._verifier.policy import audit_lever_flow_map
                 audit_lever_flow_map(pobj.get("lever_flow_audit"), f"pre_unlock_probe:{frozen_probe_rel}", hard, warn, metrics)
         except Exception as exc:
-            hard.append(f"pre-unlock frozen v3_coupling_probe() error: {exc}")
+            hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() error: {exc}")
 
 
 def check_offline_reproduction(
@@ -750,8 +811,13 @@ def check_offline_reproduction(
             hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
             return
         repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
+        # Re-stage an independent clean copy of app_dir/model before running v3_coupling_probe() so mutable reproduce.py cannot alter frozen probe sources
+        tmp_probe_model = tmp_root / "_probe_model"
+        tmp_probe_model.mkdir(parents=True, exist_ok=True)
+        _copy_py_tree(app_dir / "model", tmp_probe_model)
+        probe_env = _build_cleanroom_env(app_dir, tmp_root, tmp_probe_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
         _run_cleanroom_coupling_probe(
-            app_dir, tmp_root, tmp_model, tmp_data, env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
+            app_dir, tmp_root, tmp_probe_model, tmp_data, probe_env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
             locked_contract_path=locked_contract_path,
         )
         _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)

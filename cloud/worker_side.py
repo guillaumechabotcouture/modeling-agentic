@@ -1698,10 +1698,39 @@ def _is_atomic_temp_name(name: str) -> bool:
     return (nl.startswith(".") and nl.endswith(".tmp")) or nl.endswith(".part")
 
 
-def is_scratch_cache_path(rel: str) -> bool:
+def _load_protected_out_rels(out_root: str) -> set[str]:
+    """Return out-relative paths protected by holdout_seal_audit.json or v3_handoff.json (never dropped as scratch)."""
+    import json, os
+    prot: set[str] = set()
+    for base in (os.path.join(out_root, "app"), out_root):
+        pfx = "app/" if base != out_root else ""
+        sa_p = os.path.join(base, "output", "holdout_seal_audit.json")
+        if os.path.isfile(sa_p) and not os.path.islink(sa_p):
+            try:
+                doc = json.load(open(sa_p, encoding="utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("pre_holdout_freeze_files"), list):
+                    for rel in doc["pre_holdout_freeze_files"]:
+                        if isinstance(rel, str) and rel.strip():
+                            prot.add(f"{pfx}model/{rel.strip().lstrip('/')}")
+            except Exception:
+                pass
+        ho_p = os.path.join(base, "v3_handoff.json")
+        if os.path.isfile(ho_p) and not os.path.islink(ho_p):
+            try:
+                hdoc = json.load(open(ho_p, encoding="utf-8"))
+                if isinstance(hdoc, dict) and isinstance(hdoc.get("files"), dict):
+                    for rel in hdoc["files"]:
+                        if isinstance(rel, str) and rel.strip():
+                            prot.add(f"{pfx}{rel.strip().lstrip('/')}")
+            except Exception:
+                pass
+    return prot
+
+
+def is_scratch_cache_path(rel: str, *, protected_rels: set[str] | None = None) -> bool:
     """True for ephemeral scratch/compiled cache artifacts excluded from poll syncs & --store uploads by default.
 
-    Preserves everything under `data_collected/`, `output/*.pkl` (frozen posterior state), and non-model outputs.
+    Preserves everything under `data_collected/`, `output/*.pkl` (frozen posterior state), `.py` sources, and protected frozen/handoff files.
     """
     norm = str(rel or "").replace("\\", "/")
     while norm.startswith("./"):
@@ -1709,6 +1738,8 @@ def is_scratch_cache_path(rel: str) -> bool:
     norm = norm.lstrip("/")
     if norm.startswith("out/"):
         norm = norm[4:]
+    if protected_rels and norm in protected_rels:
+        return False
     parts = [p for p in norm.split("/") if p]
     if not parts:
         return False
@@ -1718,13 +1749,15 @@ def is_scratch_cache_path(rel: str) -> bool:
     # Never exclude empirical datasets or files under data_collected/
     if "data_collected" in parents:
         return False
-    # Compiled Python/Numba caches anywhere outside data_collected/
+    name_l = name.lower()
+    if "__pycache__" in parents or name_l.endswith(SCRATCH_CACHE_COMPILED_EXTS):
+        return True
+    # Never drop executable .py source files inside _cache / .numba_cache / etc.
+    if name_l.endswith(".py"):
+        return False
     if any(p in COMPILED_CACHE_DIRS for p in parents):
         return True
-    name_l = name.lower()
-    if name_l.endswith(SCRATCH_CACHE_COMPILED_EXTS):
-        return True
-    # Model scratch _cache/ directories and model/*.pkl scratch pickles ONLY (never output/*.pkl!)
+    # Model scratch _cache/ non-.py files and unfrozen model/*.pkl scratch pickles ONLY (never output/*.pkl!)
     in_model = "model" in parents
     if in_model and ("_cache" in parents or name_l.endswith(SCRATCH_CACHE_PICKLE_EXTS)):
         return True
@@ -1744,12 +1777,12 @@ def store_outputs(out, prefix, account, store, beat=None, include_scratch_cache=
         if os.path.islink(out):
             rec["why"] = "output root must not be a symlink"
             return rec
+        protected_rels = _load_protected_out_rels(out)
         rels = []
         for root, dirs, fns in os.walk(out):
             rel_dir = os.path.relpath(root, out).replace(os.sep, "/")
             dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.split("/") if p]
             in_data = "data_collected" in dir_parts
-            in_model = "model" in dir_parts
             kept_dirs = []
             for dn in sorted(dirs):
                 dp = os.path.join(root, dn)
@@ -1757,7 +1790,7 @@ def store_outputs(out, prefix, account, store, beat=None, include_scratch_cache=
                 if os.path.islink(dp):
                     rec["skipped"].append(sub_rel + "/")
                     continue
-                if not include_scratch_cache and not in_data and (dn in COMPILED_CACHE_DIRS or (in_model and dn == "_cache")):
+                if not include_scratch_cache and not in_data and dn == "__pycache__":
                     rec["skipped"].append(sub_rel + "/")
                     skipped_scratch += 1
                     continue
@@ -1768,7 +1801,7 @@ def store_outputs(out, prefix, account, store, beat=None, include_scratch_cache=
                 rel = os.path.relpath(p, out).replace(os.sep, "/")
                 if os.path.islink(p) or store.is_sensitive_path(rel) or _is_atomic_temp_name(fn):
                     rec["skipped"].append(rel)
-                elif not include_scratch_cache and is_scratch_cache_path(rel):
+                elif not include_scratch_cache and is_scratch_cache_path(rel, protected_rels=protected_rels):
                     rec["skipped"].append(rel)
                     skipped_scratch += 1
                 else:
@@ -2007,15 +2040,15 @@ def job_state(job_id, include_scratch_cache=False):
         files["job.log"] = [s.st_size, s.st_mtime]
     out_root = os.path.join(d, "out")
     if os.path.isdir(out_root) and not os.path.islink(out_root):
+        protected_rels = _load_protected_out_rels(out_root)
         for root, dirs, fns in os.walk(out_root):
             rel_dir = os.path.relpath(root, out_root).replace(os.sep, "/")
             dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.split("/") if p]
             in_data = "data_collected" in dir_parts
-            in_model = "model" in dir_parts
             dirs[:] = [
                 dn for dn in dirs
                 if not os.path.islink(os.path.join(root, dn))
-                and (include_scratch_cache or in_data or not (dn in COMPILED_CACHE_DIRS or (in_model and dn == "_cache")))
+                and (include_scratch_cache or in_data or dn != "__pycache__")
             ]
             for fn in fns:
                 if _is_atomic_temp_name(fn):
@@ -2024,7 +2057,7 @@ def job_state(job_id, include_scratch_cache=False):
                 if os.path.islink(p):
                     continue
                 rel_out = os.path.relpath(p, out_root).replace(os.sep, "/")
-                if not include_scratch_cache and is_scratch_cache_path(rel_out):
+                if not include_scratch_cache and is_scratch_cache_path(rel_out, protected_rels=protected_rels):
                     continue
                 try:
                     s = os.stat(p)

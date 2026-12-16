@@ -73,10 +73,30 @@ _BENIGN_HOLDOUT_PPC_RE = re.compile(
 _BENIGN_HOLDOUT_REF_RE = re.compile(
     r"^(?:posterior|frozen_posterior|posterior_draws_source|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label))$"
 )
-_UNNEGATED_REFIT_TEXT_RE = re.compile(
-    r"(?<!no\s)(?<!not\s)(?<!without\s)(?<!never\s)\b(?:refit|refitted|recalibrated|reestimated|retuned)\b",
+_REFIT_STEM_RE = re.compile(
+    r"(?:^|(?<=[^a-z0-9]))re[-_\s]?(?:fit(?:ted|ting|s)?|calibrat(?:ed|ing|ion|e|es)?|estimat(?:ed|ing|ion|e|es)?|tun(?:ed|ing|e|es)?)(?=$|[^a-z0-9])",
     re.I,
 )
+_REFIT_CLAUSE_NEG_RE = re.compile(r"\b(?:no|not|without|never|non|zero)\b", re.I)
+_REFIT_SUFFIX_NEG_RE = re.compile(r"^(?:-free\b|\s*[:=]\s*(?:false|no|none|0)\b)", re.I)
+_POSTERIOR_KV_DUMP_RE = re.compile(r"[\{\}\[\]]|[a-z_][a-z0-9_]*\s*[:=]\s*[-+]?\d", re.I)
+
+
+def _is_benign_posterior_ref_string(val: Any) -> bool:
+    if val is None:
+        return True
+    if not isinstance(val, str) or len(val) > 300:
+        return False
+    if _POSTERIOR_KV_DUMP_RE.search(val):
+        return False
+    for m in _REFIT_STEM_RE.finditer(val):
+        prefix = val[max(0, m.start() - 48): m.start()]
+        # Split prefix at the last clause boundary so "no refit; later refitted" does NOT carry negation across clauses
+        clause = re.split(r"[;,.(:]", prefix)[-1]
+        suffix = val[m.end(): m.end() + 24]
+        if not (_REFIT_CLAUSE_NEG_RE.search(clause) or _REFIT_SUFFIX_NEG_RE.match(suffix)):
+            return False
+    return True
 _BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
     r"^(?:no_refit|uses_frozen_posterior|frozen_parameters|fitted_model_unchanged|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
 )
@@ -130,8 +150,13 @@ def hash_tree_recursive(root: Path, *, ignore_pycache: bool = True, exclude_name
         if not p.is_file() or p.is_symlink() or p.name in exclude_names:
             continue
         rel_parts = p.relative_to(root).parts
-        if ignore_pycache and (any(part in _FREEZE_IGNORE_DIRS for part in rel_parts[:-1]) or p.name.lower().endswith(_FREEZE_IGNORE_SUFS)):
-            continue
+        if ignore_pycache:
+            low_n = p.name.lower()
+            if "__pycache__" in rel_parts[:-1] or low_n.endswith(_FREEZE_IGNORE_SUFS):
+                continue
+            # Never skip executable .py source files inside _cache / .numba_cache / etc. (prevents freeze & handoff bypass)
+            if not low_n.endswith(".py") and any(part in _FREEZE_IGNORE_DIRS for part in rel_parts[:-1]):
+                continue
         out[p.relative_to(root).as_posix()] = _sha256_file(p)
     return out
 
@@ -237,13 +262,13 @@ def _is_mutation_payload_key(key: str, val: Any) -> bool:
             return False
         return True
     if _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm):
-        return val is not True
-    if _BENIGN_HOLDOUT_REF_RE.match(norm):
-        if val is None:
-            return False
-        if isinstance(val, str) and len(val) <= 300 and not _UNNEGATED_REFIT_TEXT_RE.search(val):
-            return False
+        if isinstance(val, bool):
+            return val is not True
+        if _BENIGN_HOLDOUT_REF_RE.match(norm):
+            return not _is_benign_posterior_ref_string(val)
         return True
+    if _BENIGN_HOLDOUT_REF_RE.match(norm):
+        return not _is_benign_posterior_ref_string(val)
     if norm in _MUTATION_PAYLOAD_EXACT:
         return True
     if _BENIGN_HOLDOUT_COUNT_RE.match(norm):
@@ -584,6 +609,7 @@ class HoldoutSealManager:
             "seal_status": led.get("seal_status"), "pre_unlock_seal_status": led.get("pre_unlock_seal_status"),
             "sealed_before_agent_access": bool(led.get("sealed_before_agent_access")), "currently_sealed": bool(led.get("currently_sealed")),
             "holdout_looks": int(led.get("holdout_looks", 0)), "post_unlock_driver_edits": int(led.get("post_unlock_driver_edits", 0)),
+            "strict_single_look": bool(led.get("strict_single_look")),
             "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"), "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
             "pre_holdout_freeze_files": sorted((led.get("pre_holdout_freeze_files") or {}).keys()),
             "frozen_integrity_ok": integ.get("ok") if isinstance(integ, dict) else None,
@@ -843,7 +869,12 @@ class HoldoutSealManager:
                 set(led.get("quarantined_files") or []),
             )
         raw_hashes, ts = hash_tree_recursive(self.vault_dir), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        led.update({"configured": True, "mode": mode})
+        strict_sl = bool(
+            led.get("strict_single_look")
+            or (isinstance(seal_cfg, dict) and seal_cfg.get("strict_single_look") is True)
+            or (isinstance(prior_pre_cfg, dict) and prior_pre_cfg.get("strict_single_look") is True)
+        )
+        led.update({"configured": True, "mode": mode, "strict_single_look": strict_sl})
         if mode == "literature_only":
             led.update({"seal_status": "literature_only", "currently_sealed": False})
             led["events"].append({"ts": ts, "action": "seal_literature_only", "description": str(seal_cfg.get("description") or "")})

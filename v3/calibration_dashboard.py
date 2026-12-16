@@ -120,22 +120,21 @@ def _stage_name_from_log(path: Path) -> str:
 
 
 def _iter_stage_logs(log_dir: Path, prefix: str = "") -> list[tuple[float, Path]]:
-    """Prefer complete compressed .log.gz over any stale raw .log; preserve chronological mtime order."""
-    seen_stems: set[str] = set()
-    cands: list[tuple[float, Path]] = []
-    for pat in (f"{prefix}*.log.gz", f"{prefix}*.log"):
+    """Select newest log per stage stem (preferring .log.gz on mtime ties); preserve chronological mtime order."""
+    best_by_stem: dict[str, tuple[float, int, Path]] = {}
+    for pref_rank, pat in ((1, f"{prefix}*.log.gz"), (0, f"{prefix}*.log")):
         for p in log_dir.glob(pat):
             if not p.is_file() or p.is_symlink():
                 continue
             st = _stage_name_from_log(p)
-            if st in seen_stems:
-                continue
-            seen_stems.add(st)
             try:
-                cands.append((p.stat().st_mtime, p))
+                mt = p.stat().st_mtime
             except OSError:
                 continue
-    return sorted(cands)
+            prev = best_by_stem.get(st)
+            if prev is None or (mt, pref_rank) > (prev[0], prev[1]):
+                best_by_stem[st] = (mt, pref_rank, p)
+    return sorted((mt, p) for mt, _r, p in best_by_stem.values())
 
 
 def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
@@ -145,6 +144,14 @@ def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
     smc_re = re.compile(
         r"\[calib:smc\]\s+temp\s+(\d+):\s+beta=([0-9.eE+-]+)\s+max_ll=([0-9.eE+-]+)\s+"
         r"acc=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
+    )
+    wf_smc_re = re.compile(
+        r"\[calib:wf-smc\]\s+t=(\d+)\s+betas=\[([^\]]+)\]\s+acc=([0-9.eE+-]+)\s+"
+        r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
+    )
+    surr_smc_re = re.compile(
+        r"\[calib:surr-smc\]\s+t=(\d+)\s+beta=([0-9.eE+-]+)\s+acc=([0-9.eE+-]+)\s+"
+        r"med_ll=([0-9.eE+-]+)\s+evals=(\d+)\s+elapsed=([0-9.eE+-]+)s"
     )
     amis_re = re.compile(
         r"\[calib:smc-amis\]\s+step\s+(\d+)/(\d+):\s+ess=([0-9.eE+-]+)\s+"
@@ -156,13 +163,26 @@ def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
         clean = _read_text_maybe_gz(lp).replace("\\n", "\n")
         stage_name = _stage_name_from_log(lp)
 
-        smc_segs: list[list[dict[str, Any]]] = []
-        seen_smc: set[tuple[Any, ...]] = set()
+        smc_matches: list[tuple[int, dict[str, Any]]] = []
         for m in smc_re.finditer(clean):
             beta, max_ll, acc, el = _to_float(m.group(2)), _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
-            if beta is None or max_ll is None or acc is None or el is None:
-                continue
-            pt = {"temp": int(m.group(1)), "beta": beta, "max_ll": max_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}
+            if beta is not None and max_ll is not None and acc is not None and el is not None:
+                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": max_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        for m in wf_smc_re.finditer(clean):
+            b_vals = [v for tok in m.group(2).split(",") if (v := _to_float(tok.strip())) is not None]
+            beta = min(b_vals) if b_vals else None
+            acc, med_ll, el = _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
+            if beta is not None and med_ll is not None and acc is not None and el is not None:
+                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        for m in surr_smc_re.finditer(clean):
+            beta, acc, med_ll, el = _to_float(m.group(2)), _to_float(m.group(3)), _to_float(m.group(4)), _to_float(m.group(6))
+            if beta is not None and med_ll is not None and acc is not None and el is not None:
+                smc_matches.append((m.start(), {"temp": int(m.group(1)), "beta": beta, "max_ll": med_ll, "acc": acc, "evals": int(m.group(5)), "elapsed_s": el}))
+        smc_matches.sort(key=lambda pair: pair[0])
+
+        smc_segs: list[list[dict[str, Any]]] = []
+        seen_smc: set[tuple[Any, ...]] = set()
+        for _pos, pt in smc_matches:
             sig = (pt["temp"], pt["evals"], round(pt["beta"], 5), round(pt["elapsed_s"], 1))
             if sig in seen_smc:
                 continue

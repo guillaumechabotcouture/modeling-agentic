@@ -290,7 +290,8 @@ def test_issue_522_frozen_probe_precedence_shadowing_and_pre_unlock_gate(tmp_pat
     )
     cal_list = verifier.verify_workspace(ws_list, stage="cal", write_report=False)
     assert not cal_list["ok"]
-    assert any("without a non-empty dict for 'status_quo_train_modeled'" in m for m in cal_list["hard_failures"]), cal_list
+    assert "COUPLING_FAIL" in cal_list["hard_codes"], cal_list
+    assert any("status_quo_train_modeled" in m and "non-empty dict" in m for m in cal_list["hard_failures"]), cal_list
 
     (ws_list / "model" / "engine.py").write_text(
         "def simulate(x):\n    return x\n"

@@ -79,6 +79,7 @@ def verify_workspace(
     forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
     locked_intervention_contract_path: str | Path | None = None,
+    locked_intervention_contract_absent: bool = False,
     is_deep: bool = False,
     evidence_cutoff_year: int | None = None,
 ) -> dict[str, Any]:
@@ -90,7 +91,9 @@ def verify_workspace(
 
     check_data_and_contract(root, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
     check_intervention_contract(
-        root, hard, warn, metrics, locked_intervention_contract_path=locked_intervention_contract_path,
+        root, hard, warn, metrics,
+        locked_intervention_contract_path=locked_intervention_contract_path,
+        locked_intervention_contract_absent=locked_intervention_contract_absent,
     )
     if stage == "cal":
         check_calibration_stage_deliverables(root, hard, warn, metrics)
@@ -122,7 +125,7 @@ def verify_workspace(
         check_pivotal_targets(root, hard, warn, metrics, stage="full", locked_contract_path=locked_contract_path)
         check_claim_provenance(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         check_cross_file_parity(root, hard, warn, metrics)
-        check_report_audit(root, hard, warn, metrics)
+        check_report_audit(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         check_bibliography_cutoff(root, hard, metrics, evidence_cutoff_year=evidence_cutoff_year)
         check_brief_clean_preamble(root, warn, metrics)
         out_p = root / "v3_verify_report.json"

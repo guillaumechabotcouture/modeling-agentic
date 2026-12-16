@@ -87,6 +87,19 @@ def _has_numeric_holdout_struct(ho: Any) -> bool:
     return any((isinstance(v, dict) and _has_numeric_holdout_struct(v)) or (isinstance(v, list) and any(isinstance(it, dict) and _has_numeric_holdout_struct(it) for it in v[:5])) for v in ho.values())
 
 
+def _has_benchmark_struct(obj: Any) -> bool:
+    """Require structured numeric or explicit boolean pass/fail benchmark evidence (reject bare strings like 'not run')."""
+    if isinstance(obj, list):
+        return any(isinstance(it, dict) and _has_benchmark_struct(it) for it in obj[:20])
+    if not isinstance(obj, dict) or not obj:
+        return False
+    if _has_numeric_holdout_struct(obj):
+        return True
+    if any(isinstance(obj.get(bk), bool) for bk in ("passed", "pass", "ok", "within_ci", "reproduced")):
+        return True
+    return any(isinstance(v, (dict, list)) and _has_benchmark_struct(v) for v in obj.values())
+
+
 def _primary_rows(rlist: list[dict[str, str]]) -> tuple[list[dict[str, str]], int]:
     all_mets = {str(r.get("metric") or "").strip() for r in rlist}
     kept, skipped = [], set()
@@ -745,7 +758,12 @@ def _audit_convergence_and_prelock(
         id_rh = _to_float(obj.get("identified_rhat_max") or obj.get("summary_rhat_max"))
         if not cur_hist_attempt and lbl_sw and id_rh is not None:
             (synth_rhat.append((f"{path}.identified_rhat_max".lstrip("."), id_rh)) if in_synth else rhat_ent.append((f"{path}.identified_rhat_max".lstrip("."), id_rh, minor_w)))
-        if not in_fold and not cur_hist_attempt and not in_synth and (obj.get("surrogate_approximation") is True or isinstance(obj.get("surrogate_audit"), dict)):
+        is_surr_obj = (
+            obj.get("surrogate_approximation") is True
+            or isinstance(obj.get("surrogate_audit"), dict)
+            or bool(_SURROGATE_METHOD_RE.search(str(obj.get("method") or obj.get("sampler_type") or "")))
+        )
+        if not in_fold and not cur_hist_attempt and not in_synth and is_surr_obj:
             surr_ent.append((path or "calibration.json", obj, minor_w))
         for k, v in obj.items():
             kl, cp = str(k).lower(), f"{path}.{k}".lstrip(".")
@@ -915,43 +933,92 @@ def _audit_convergence_and_prelock(
     # Surrogate calibration fidelity audit (blocks unverified or failed GP surrogates from passing silently)
     active_surr = [(sp, sobj) for sp, sobj, mw in surr_ent if not mw]
     if active_surr:
-        metrics["surrogate_approximation"] = True
-        worst_blowup: float | None = None
-        statuses: list[str] = []
-        for sp, sobj in active_surr:
-            sa = sobj.get("surrogate_audit")
-            if not isinstance(sa, dict):
-                statuses.append("unverified")
-                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} missing surrogate_audit")
-                continue
-            n_ver = _to_float(sa.get("n_verified"))
-            f_stat = str(sa.get("fidelity_status") or "").strip().lower()
-            blowup = _to_float(sa.get("true_blowup_pct"))
-            swarn = sa.get("surrogate_warning")
-            indep = sa.get("independent_fresh_seed")
-            if blowup is not None and math.isfinite(blowup):
-                worst_blowup = blowup if worst_blowup is None else max(worst_blowup, blowup)
-            if n_ver is None or not math.isfinite(n_ver) or n_ver < 1 or f_stat == "unverified":
-                statuses.append("unverified")
-                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} skipped simulator verification (n_verified={n_ver})")
-            elif f_stat == "verified_failed" or (blowup is not None and math.isfinite(blowup) and blowup > 20.0):
-                statuses.append("verified_failed")
-                detail = str(swarn).strip() if isinstance(swarn, str) and swarn.strip() else f"blowup_pct={blowup}"
-                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} failed simulator fidelity audit ({detail})")
-            elif f_stat == "verified_warn" or (isinstance(swarn, str) and swarn.strip()):
-                statuses.append("verified_warn")
-                warn.append(f"surrogate fidelity caveat at {sp}: {swarn or f_stat}")
-            else:
-                statuses.append(f_stat or "verified_ok")
-            if indep is False and (n_ver is not None and n_ver >= 1) and f_stat != "verified_failed":
-                warn.append(f"surrogate verification at {sp} reused the training evaluator (independent_fresh_seed=False); pass an independent fresh_loglik_fn for stochastic models")
-        if worst_blowup is not None:
-            metrics["surrogate_blowup_pct"] = round(worst_blowup, 2)
-        for st_ord in ("verified_failed", "unverified", "verified_warn", "verified_ok"):
-            if st_ord in statuses:
-                metrics["surrogate_fidelity_status"] = st_ord
-                break
+        _audit_surrogate_entries(cal_doc, hard, warn, metrics, active_surr=active_surr)
     return w_map
+
+
+_SURROGATE_METHOD_RE = re.compile(r"\b(?:surrogate|surrogate_smc|gp_emulat|emulator)\b", re.I)
+_VALID_SURR_STATUSES = frozenset({"verified_ok", "verified_warn", "verified_failed", "unverified"})
+
+
+def _audit_surrogate_entries(
+    cal_doc: dict[str, Any],
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    active_surr: list[tuple[str, dict[str, Any]]] | None = None,
+    label_prefix: str = "",
+) -> None:
+    """Validate surrogate calibration audit blocks strictly (rejects missing/sparse audits and non-finite blowup)."""
+    entries = active_surr
+    if entries is None:
+        entries = []
+
+        def _collect(obj: Any, path: str) -> None:
+            if not isinstance(obj, dict):
+                return
+            is_s = (
+                obj.get("surrogate_approximation") is True
+                or isinstance(obj.get("surrogate_audit"), dict)
+                or bool(_SURROGATE_METHOD_RE.search(str(obj.get("method") or obj.get("sampler_type") or "")))
+            )
+            if is_s:
+                entries.append((f"{label_prefix}:{path}" if label_prefix else (path or "calibration.json"), obj))
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in _NON_CONVERGENCE_SKIP_KEYS or kl in _HIST_ATTEMPT_KEYS or "fold" in kl or "rolling" in kl:
+                    continue
+                if isinstance(v, dict):
+                    _collect(v, f"{path}.{k}".lstrip("."))
+
+        _collect(cal_doc, "")
+    if not entries:
+        return
+    metrics["surrogate_approximation"] = True
+    worst_blowup: float | None = None
+    statuses: list[str] = []
+    for sp, sobj in entries:
+        sa = sobj.get("surrogate_audit")
+        if not isinstance(sa, dict):
+            statuses.append("unverified")
+            hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} missing surrogate_audit")
+            continue
+        n_ver = _to_float(sa.get("n_verified"))
+        f_stat = str(sa.get("fidelity_status") or "").strip().lower()
+        blowup_raw = sa.get("true_blowup_pct")
+        blowup = _to_float(blowup_raw) if blowup_raw is not None else None
+        swarn = sa.get("surrogate_warning")
+        indep = sa.get("independent_fresh_seed")
+        if blowup_raw is not None and (blowup is None or not math.isfinite(blowup) or blowup < 0.0):
+            statuses.append("verified_failed")
+            hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} reported invalid/non-finite true_blowup_pct={blowup_raw!r}")
+            continue
+        if blowup is not None and math.isfinite(blowup):
+            worst_blowup = blowup if worst_blowup is None else max(worst_blowup, blowup)
+        if n_ver is None or not math.isfinite(n_ver) or n_ver < 1 or f_stat == "unverified":
+            statuses.append("unverified")
+            hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} skipped simulator verification (n_verified={n_ver})")
+        elif f_stat not in _VALID_SURR_STATUSES:
+            statuses.append("unverified")
+            hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} missing valid fidelity_status (got {sa.get('fidelity_status')!r})")
+        elif f_stat == "verified_failed" or (blowup is not None and blowup > 20.0):
+            statuses.append("verified_failed")
+            detail = str(swarn).strip() if isinstance(swarn, str) and swarn.strip() else f"blowup_pct={blowup}"
+            hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} failed simulator fidelity audit ({detail})")
+        elif f_stat == "verified_warn" or (isinstance(swarn, str) and swarn.strip()):
+            statuses.append("verified_warn")
+            warn.append(f"surrogate fidelity caveat at {sp}: {swarn or f_stat}")
+        else:
+            statuses.append(f_stat)
+        if indep is False and (n_ver is not None and n_ver >= 1) and f_stat != "verified_failed":
+            warn.append(f"surrogate verification at {sp} reused the training evaluator (independent_fresh_seed=False); pass an independent fresh_loglik_fn for stochastic models")
+    if worst_blowup is not None:
+        metrics["surrogate_blowup_pct"] = round(worst_blowup, 2)
+    for st_ord in ("verified_failed", "unverified", "verified_warn", "verified_ok"):
+        if st_ord in statuses:
+            metrics["surrogate_fidelity_status"] = st_ord
+            break
 
 
 def _audit_step_halving(cal_doc: dict[str, Any], app_dir: Path, w_map: dict[str, float], hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
@@ -1159,7 +1226,7 @@ def check_calibration_and_holdout(
     cal_doc = doc if isinstance(doc := _safe_read_json(cal_p), dict) else {}
     ho_usable, tr_usable = [r for r in ho_rows if _usable_row(r)], [r for r in tr_rows if _usable_row(r)]
     metrics["n_train_usable_rows"], metrics["n_holdout_usable_rows"] = len(tr_usable), len(ho_usable)
-    has_non_temp = any(bool(cal_doc.get(k)) for k in ("cross_sectional_validation", "external_benchmarks", "benchmark_replay", "empirical_benchmarks"))
+    has_non_temp = any(_has_benchmark_struct(cal_doc.get(k)) for k in ("cross_sectional_validation", "external_benchmarks", "benchmark_replay", "empirical_benchmarks"))
     is_phase2_recal = (
         isinstance(metrics.get("intervention_contract"), dict)
         and str(metrics["intervention_contract"].get("study_phase") or "").strip().lower() == "phase2_unblinded_recalibration"

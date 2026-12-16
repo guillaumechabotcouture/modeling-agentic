@@ -40,6 +40,7 @@ STOP_AFTER_POINTS = ("intake", "consortium", "calibration_review")
 _CATASTROPHIC_CAL_CODES = frozenset({
     "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
     "CONV_RHAT", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING", "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "INTERVENTION_CONTRACT_INVALID",
 })
 _SCOPED_TOLERABLE_CODES = frozenset({"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"})
 _SYNTH_FOLD_ESS_RE = re.compile(r"synthetic|recovery|\bsbc\b|\bfold\b|rolling|\bcv\b|pilot|benchmark", re.I)
@@ -162,6 +163,7 @@ class V3Orchestrator:
         self._run_deadline_mono: float | None = None
         self._final_meta_written = self._seal_active = False
         self._ic_lock_active = False
+        self._ic_intake_resolved = False
         self._critic_mutations: list[dict[str, Any]] = []
         self._repair_progress_log: list[dict[str, Any]] = []
         self._seal_mgr = HoldoutSealManager(self.app_dir, self.state_dir)
@@ -299,6 +301,7 @@ class V3Orchestrator:
                     if not blocked:
                         src = loc_cand.resolve()
         if src is None:
+            self._ic_intake_resolved = True
             return None
         try:
             raw_bytes = src.read_bytes()
@@ -328,6 +331,7 @@ class V3Orchestrator:
             Path(tmp_lock).unlink(missing_ok=True)
             raise
         self._ic_lock_active = True
+        self._ic_intake_resolved = True
         return summary
 
     def _format_intervention_contract_note(self) -> str:
@@ -945,6 +949,7 @@ class V3Orchestrator:
             extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
             forbidden_roots=forb_roots, locked_contract_path=locked_dc if locked_dc.is_file() else None,
             locked_intervention_contract_path=self._active_locked_ic_path(),
+            locked_intervention_contract_absent=bool(self._ic_intake_resolved and not self._ic_lock_active),
             is_deep=(self.cfg.mode == "deep"), evidence_cutoff_year=self._evidence_cutoff_year,
         )
 
@@ -1118,6 +1123,7 @@ class V3Orchestrator:
             if supplied_sha != expected_ic_sha:
                 raise ValueError("Checkpoint provenance mismatch: supplied intervention_contract differs from checkpoint lock")
         self._ic_lock_active = bool(expected_ic_sha)
+        self._ic_intake_resolved = True
         if name == "calibration_review" and ledger.get("ever_unlocked"):
             raise ValueError("Calibration review cannot be resumed after holdout unlock")
         if record.get("files") != self._hash_locked_files(snap, include_publication=True):
@@ -1481,8 +1487,17 @@ class V3Orchestrator:
         self._seal_active, self._g1_repair_status, self._publication_status = False, "not_needed", "pending"
         if self.cfg.enable_holdout_seal:
             seal_led = self._seal_mgr.seal_from_contract(before_agent_access=self.cfg.prepared_intake)
+            ic_phase_now = ""
+            if (ic_ws_p := self.app_dir / "intervention_contract.yaml").is_file() and not ic_ws_p.is_symlink():
+                try:
+                    ic_d = verifier._load_yaml_strict_unique(ic_ws_p.read_text(encoding="utf-8"))
+                    if isinstance(ic_d, dict):
+                        ic_phase_now = str(ic_d.get("study_phase") or "").strip().lower()
+                except Exception:
+                    ic_phase_now = ""
             if self.cfg.prepared_intake and seal_led.get("seal_status") != "sealed":
-                raise ValueError(f"Prepared intake requires a complete holdout seal, got {seal_led.get('seal_status')}")
+                if not (ic_phase_now == "phase2_unblinded_recalibration" and seal_led.get("seal_status") in (None, "", "not_configured")):
+                    raise ValueError(f"Prepared intake requires a complete holdout seal, got {seal_led.get('seal_status')}")
             self._seal_active = bool(seal_led.get("currently_sealed"))
             if self._seal_active and not use_consortium:
                 s2_session = "builder_s2_sealed"
@@ -2277,11 +2292,16 @@ class V3Orchestrator:
                 )
                 if lr_mut:
                     vrep = self._run_verify(stage="full")
-                lr_obj = _parse_critic_verdict(lr_res, "math")
+                    lr_obj = {"verdict": "ERROR", "summary": "Stage 4a lever-audit retry mutated protected workspace artifacts.", "critical_issues": []}
+                else:
+                    lr_obj = _parse_critic_verdict(lr_res, "math")
                 if str(lr_obj.get("verdict") or "").upper() != "ERROR":
                     cur_lmap = dict(spec_objs["math"].get("lever_audit_status") or {}) if isinstance(spec_objs["math"].get("lever_audit_status"), dict) else {}
+                    unaud_norm = {_norm_lever_key(u) for u in unaudited_levers}
                     if isinstance(lr_obj.get("lever_audit_status"), dict):
-                        cur_lmap.update(lr_obj["lever_audit_status"])
+                        for rk, rv in lr_obj["lever_audit_status"].items():
+                            if _norm_lever_key(rk) in unaud_norm:
+                                cur_lmap[rk] = rv
                     spec_objs["math"]["lever_audit_status"] = cur_lmap
                     if isinstance(lr_obj.get("critical_issues"), list) and lr_obj["critical_issues"]:
                         spec_objs["math"]["critical_issues"] = list(spec_objs["math"].get("critical_issues") or []) + list(lr_obj["critical_issues"])
@@ -2599,7 +2619,7 @@ class V3Orchestrator:
                 self._seal_mgr.export_audit_json()
             self._save_snapshot()
             pre_hashes = self._hash_locked_files()
-            s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if context.is_deep else "")
+            s5_prompt = STAGE5_PUBLISH_PROMPT + (DEEP_STAGE5_ADDENDUM if context.is_deep else "") + self._format_intervention_contract_note()
             if isinstance(review, dict) and (review.get("claim_tiers") or review.get("tier_counts")):
                 polarities = {
                     cid: c.get("verdict_polarity")

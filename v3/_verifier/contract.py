@@ -971,11 +971,16 @@ def check_intervention_contract(
     metrics: dict[str, Any],
     *,
     locked_intervention_contract_path: str | Path | None = None,
+    locked_intervention_contract_absent: bool = False,
 ) -> None:
     """Validate optional `intervention_contract.yaml` when present and verify lock immutability & alignment."""
     ws_p = app_dir / "intervention_contract.yaml"
     locked_p = Path(locked_intervention_contract_path) if locked_intervention_contract_path is not None else None
     lock_expected = locked_p is not None
+    if locked_intervention_contract_absent and not lock_expected:
+        if ws_p.exists() or ws_p.is_symlink():
+            hard.append("INTERVENTION_CONTRACT_INVALID: intervention_contract.yaml appeared after host intake lock when no contract was supplied")
+        return
     if not ws_p.exists() and not ws_p.is_symlink() and not lock_expected:
         return
 

@@ -603,20 +603,43 @@ def _read_ic_phase_and_anchors(app_dir: Path) -> tuple[str, list[str]]:
     return phase, anchors
 
 
+_BLINDED_HOLDOUT_CLAIM_RE = re.compile(
+    r"(?<!not\s)(?<!no\s)(?<!never\s)\b(?:blinded|unseen|untouched|sealed|single[- ]look)\s+(?:external\s+|trial\s+|rct\s+)?(?:holdout|validation|evaluation|benchmark)\b",
+    re.I,
+)
+
+
 def _anchor_claimed_untouched(text: str, anchors: list[str]) -> str | None:
-    """Return anchor name if text makes an untouched/single-look holdout claim within 240 chars of an unblinded anchor."""
+    """Return anchor name if the same sentence makes an untouched/blinded/single-look holdout claim about an unblinded anchor."""
     if not text or not anchors:
         return None
-    for m in _UNTOUCHED_HOLDOUT_RE.finditer(text):
-        window = text[max(0, m.start() - 240): min(len(text), m.end() + 240)].casefold()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+    for sent in sentences:
+        if not (_UNTOUCHED_HOLDOUT_RE.search(sent) or _BLINDED_HOLDOUT_CLAIM_RE.search(sent)):
+            continue
+        # If the sentence explicitly contrasts a separate secondary holdout, only flag if the anchor itself precedes/adjoins the holdout claim
+        low_s = sent.casefold()
         for anc in anchors:
             parts = [p for p in re.split(r"[\s_\-]+", anc.casefold()) if p]
-            if parts and re.search(r"(?<![\w\-])" + r"[\s_\-]+".join(re.escape(p) for p in parts) + r"(?![\w\-])", window):
-                return anc
+            if not parts:
+                continue
+            am = re.search(r"(?<![\w\-])" + r"[\s_\-]+".join(re.escape(p) for p in parts) + r"(?![\w\-])", low_s)
+            if not am:
+                continue
+            if re.search(r"\b(?:separate|independent|secondary)\s+(?:\S+\s+){0,3}(?:untouched|sealed|blinded|single[- ]look)\s+holdout\b", low_s):
+                continue
+            return anc
     return None
 
 
-def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+def check_report_audit(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    locked_contract_path: str | Path | None = None,
+) -> None:
     rep_p, bib_p, ans_p = app_dir / "output" / "report.md", app_dir / "output" / "bibliography.json", app_dir / "output" / "answer.json"
     if not rep_p.is_file():
         return
@@ -636,10 +659,17 @@ def check_report_audit(app_dir: Path, hard: list[str], warn: list[str], metrics:
     frozen_int_ok = sa_doc.get("frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("frozen_integrity_ok"), bool) else None
     if frozen_int_ok is not None:
         metrics["holdout_frozen_integrity_ok"] = frozen_int_ok
-    dc_holdout = _safe_read_yaml(app_dir / "decision_contract.yaml")
-    hs_cfg = dc_holdout.get("holdout_seal") if isinstance(dc_holdout, dict) and isinstance(dc_holdout.get("holdout_seal"), dict) else {}
-    strict_single = hs_cfg.get("strict_single_look") is True
-    if strict_single and (n_ho >= 2 or frozen_int_ok is False):
+    strict_single = bool(isinstance(sa_doc, dict) and sa_doc.get("strict_single_look") is True)
+    for dc_cand in (
+        Path(locked_contract_path) if locked_contract_path is not None else None,
+        app_dir / "decision_contract.yaml",
+    ):
+        if dc_cand is not None and dc_cand.is_file() and not dc_cand.is_symlink():
+            dc_doc_s = _safe_read_yaml(dc_cand)
+            hs_c = dc_doc_s.get("holdout_seal") if isinstance(dc_doc_s, dict) and isinstance(dc_doc_s.get("holdout_seal"), dict) else {}
+            if hs_c.get("strict_single_look") is True:
+                strict_single = True
+    if strict_single and (n_ho >= 2 or frozen_int_ok is not True):
         hard.append(
             f"HOLDOUT_LOOKS_MISMATCH: strict_single_look contract violated "
             f"(holdout_looks={n_ho}, frozen_integrity_ok={frozen_int_ok!r})"
@@ -1024,6 +1054,7 @@ def audit_lever_flow_map(
     *,
     records_out: dict[str, list[dict[str, Any]]] | None = None,
     seen_hard: set[tuple[str, str]] | None = None,
+    contract_ppu_limits: dict[str, float] | None = None,
 ) -> int:
     """Audit per-lever Treated-Flow vs. Billed-Flow conservation and frozen-engine mechanism parity."""
     dedup_hard = seen_hard if seen_hard is not None else set()
@@ -1072,6 +1103,15 @@ def audit_lever_flow_map(
                 ppu_ok = False
             else:
                 ppu = ppu_f
+                if contract_ppu_limits and nk in contract_ppu_limits and ppu > 1.05 * contract_ppu_limits[nk]:
+                    entry_bad = True
+                    bad_levers.append(lever_id)
+                    _emit_hard(
+                        "TREATED_BILLED_MISMATCH",
+                        f"ppu_contract_{nk}",
+                        f"TREATED_BILLED_MISMATCH: lever '{lever_id}' ({source_label}) declares "
+                        f"persons_per_billed_unit={ppu:.4g} exceeding locked intervention_contract.yaml limit {contract_ppu_limits[nk]:.4g}",
+                    )
 
         if not (tf_ok and bf_ok and ppu_ok and tf is not None and bf is not None):
             entry_bad = True
@@ -1158,12 +1198,35 @@ def check_lever_flow_audit(
     regen_keys: set[str] = set()
     any_raw_audit = False
 
+    contract_ppu_limits: dict[str, float] = {}
+    ic_p = app_dir / "intervention_contract.yaml"
+    if ic_p.is_file() and not ic_p.is_symlink():
+        ic_doc = _safe_read_yaml(ic_p)
+        if isinstance(ic_doc, dict):
+            raw_ints = ic_doc.get("interventions")
+            ic_pairs: list[tuple[str, dict[str, Any]]] = []
+            if isinstance(raw_ints, list):
+                for it in raw_ints:
+                    if isinstance(it, dict) and isinstance(it.get("lever_id") or it.get("id"), str):
+                        ic_pairs.append((str(it.get("lever_id") or it.get("id")).strip(), it))
+            elif isinstance(raw_ints, dict):
+                for k_i, v_i in raw_ints.items():
+                    if isinstance(k_i, str) and isinstance(v_i, dict):
+                        ic_pairs.append((k_i.strip(), v_i))
+            for lid_i, ent_i in ic_pairs:
+                ppu_c = _to_float(ent_i.get("persons_per_billed_unit"))
+                if ppu_c is not None and math.isfinite(ppu_c) and ppu_c > 0.0:
+                    contract_ppu_limits[_norm_audit_lever_key(lid_i)] = float(ppu_c)
+
     # 1. Shipped output/sensitivity.json & output/answer.json
     for fn in ("sensitivity.json", "answer.json"):
         doc = _safe_read_json(app_dir / "output" / fn)
         for src_lbl, raw in _extract_doc_lever_audits(doc, f"output/{fn}"):
             any_raw_audit = True
-            audit_lever_flow_map(raw, src_lbl, hard, warn, metrics, records_out=records_by_lever, seen_hard=seen_hard)
+            audit_lever_flow_map(
+                raw, src_lbl, hard, warn, metrics,
+                records_out=records_by_lever, seen_hard=seen_hard, contract_ppu_limits=contract_ppu_limits or None,
+            )
             for nk, recs in records_by_lever.items():
                 if any(r["source"] == src_lbl for r in recs):
                     shipped_keys.add(nk)
@@ -1173,7 +1236,10 @@ def check_lever_flow_audit(
     repro_completed = bool(metrics.get("repro_matched_rows") is not None)
     for src_lbl, raw in repro_audits:
         any_raw_audit = True
-        audit_lever_flow_map(raw, src_lbl, hard, warn, metrics, records_out=records_by_lever, seen_hard=seen_hard)
+        audit_lever_flow_map(
+            raw, src_lbl, hard, warn, metrics,
+            records_out=records_by_lever, seen_hard=seen_hard, contract_ppu_limits=contract_ppu_limits or None,
+        )
         if src_lbl.startswith("cleanroom/"):
             for nk, recs in records_by_lever.items():
                 if any(r["source"] == src_lbl for r in recs):

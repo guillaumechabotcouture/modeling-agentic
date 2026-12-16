@@ -64,6 +64,7 @@ _VALID_CLAIM_TYPES = frozenset({"empirical_forensic", "calibration_fit", "direct
 _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("PIVOTAL_CHECKS_INVALID", ("pivotal_targets", "pivotal_target_checks.json", "altered observed_anchor", "invalid ci ordering", "non-finite modeled_point")),
     ("CLAIM_PROVENANCE_INVALID", ("claim_provenance.json", "claim_evidence.", "no citable origin", "unresolved bib_ref", "not found in data_collected/manifest.json", "claim_type altered")),
+    ("DELIVERABLE_MISSING", ("missing required deliverable", "missing decision_contract", "required_deliverables artifact(s) missing")),
     ("INTERVENTION_CONTRACT_INVALID", ("intervention_contract_invalid", "intervention_contract.yaml")),
     ("TAIL_EXPLOSION", ("tail_explosion", "explosive predictive tail", "explosive tail")),
     ("SOLVER_NON_CONSERVATION", ("solver_non_conservation", "mass/population non-conservation", "conservation_ok", "conservation error")),
@@ -94,10 +95,9 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("PHYS_BOUND_VIOLATION", ("physical bound", "exceeds comparator baseline")),
     ("K1_ENSEMBLE_MISLABEL", ("single-survivor", "k=1", "ensemble_mode")),
     ("PIVOTAL_TARGET_MISS", ("pivotal target",)),
-    ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "sealed holdout", "untouched/unseen", "scored-once", "scored once")),
+    ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "sealed holdout", "untouched/unseen", "scored-once", "scored once", "predictions_unchanged=false")),
     ("BIBLIOGRAPHY_POST_CUTOFF", ("post-cutoff entry", "post-cutoff entries")),
     ("REPRO_FAIL", ("reproduce.py",)),
-    ("DELIVERABLE_MISSING", ("missing required deliverable", "missing decision_contract")),
 )
 
 
@@ -116,6 +116,8 @@ def classify_hard_failure_code(msg: str) -> str:
     if (m := _EXPLICIT_CODE_PREFIX_RE.match(raw)) and m.group(1) in _KNOWN_FAILURE_CODES:
         return m.group(1)
     ml = raw.lower()
+    if any(t in ml for t in ("scored once", "scored-once", "untouched/unseen", "single-look", "holdout_looks", "predictions_unchanged=false")):
+        return "HOLDOUT_LOOKS_MISMATCH"
     if ml.startswith(("clean-room offline reproduce.py", "offline reproduce.py")) or "reproduce.py" in ml.split(":", 1)[0]:
         return "REPRO_FAIL"
     for code, toks in _FAILURE_CODE_RULES[:3]:

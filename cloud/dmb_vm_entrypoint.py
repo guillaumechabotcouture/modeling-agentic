@@ -387,9 +387,18 @@ def _prune_ephemeral_caches(
     files_removed = 0
     bytes_freed = 0
     frozen_model_rels = _load_frozen_model_paths(app_dir)
+    handoff_rels: set[str] = set()
+    ho_p = app_dir / "v3_handoff.json"
+    if ho_p.is_file() and not ho_p.is_symlink():
+        try:
+            hdoc = json.loads(ho_p.read_text(encoding="utf-8"))
+            if isinstance(hdoc, dict) and isinstance(hdoc.get("files"), dict):
+                handoff_rels = {str(k).lstrip("/") for k in hdoc["files"] if isinstance(k, str)}
+        except Exception:
+            pass
     prune_model_scratch = (agent_mode != "bare")
 
-    # 1. Remove compiled cache directories anywhere outside data_collected/, plus model/_cache (v3 only)
+    # 1. Remove compiled cache directories anywhere outside data_collected/, plus model/_cache (only if free of .py/frozen/handoff files)
     for d in sorted((p for p in app_dir.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
         rel_parts = d.relative_to(app_dir).parts
         if "data_collected" in rel_parts:
@@ -398,30 +407,40 @@ def _prune_ephemeral_caches(
         is_model_cache_dir = prune_model_scratch and d.name == "_cache" and len(rel_parts) >= 2 and rel_parts[0] == "model"
         if not (is_compiled_dir or is_model_cache_dir):
             continue
-        if is_model_cache_dir and frozen_model_rels:
-            # Never remove a directory containing a file explicitly frozen in an existing holdout ledger
-            prefix = Path(*rel_parts[1:]).as_posix() + "/"
-            if any(fp.startswith(prefix) for fp in frozen_model_rels):
+        if d.name != "__pycache__":
+            # Never remove a directory containing executable .py source files, frozen files, or v3_handoff.json-tracked files
+            rel_dir_pfx = Path(*rel_parts).as_posix() + "/"
+            has_py = any(f.is_file() and f.name.lower().endswith(".py") for f in d.rglob("*"))
+            has_ho = any(hp.startswith(rel_dir_pfx) for hp in handoff_rels)
+            has_fr = False
+            if is_model_cache_dir and frozen_model_rels:
+                prefix = Path(*rel_parts[1:]).as_posix() + "/"
+                has_fr = any(fp.startswith(prefix) for fp in frozen_model_rels)
+            if has_py or has_ho or has_fr:
                 continue
         sz, cnt = _dir_size_and_count(d)
         _rmtree_safe(d)
         bytes_freed += sz
         files_removed += cnt
 
-    # 2. Remove compiled bytecode / Numba binaries outside data_collected/, and model/**/*.pkl (v3 only, non-frozen)
+    # 2. Remove compiled bytecode / Numba binaries outside data_collected/, and unfrozen/untracked model/**/*.pkl (v3 only)
     for p in list(app_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
         rel_parts = p.relative_to(app_dir).parts
         if "data_collected" in rel_parts:
             continue
+        rel_posix = Path(*rel_parts).as_posix()
         nl = p.name.lower()
         is_compiled = nl.endswith(_COMPILED_CACHE_EXTS)
         is_model_pkl = prune_model_scratch and nl.endswith(_SCRATCH_PICKLE_EXTS) and (len(rel_parts) >= 2 and rel_parts[0] == "model")
-        if is_model_pkl and frozen_model_rels:
-            rel_in_model = Path(*rel_parts[1:]).as_posix()
-            if rel_in_model in frozen_model_rels:
+        if is_model_pkl:
+            if rel_posix in handoff_rels:
                 continue
+            if frozen_model_rels:
+                rel_in_model = Path(*rel_parts[1:]).as_posix()
+                if rel_in_model in frozen_model_rels:
+                    continue
         if is_compiled or is_model_pkl:
             try:
                 sz = p.stat().st_size
@@ -446,8 +465,14 @@ def _compress_log_archives(log_dir: Path) -> dict[str, int]:
         if not (nl.endswith(".jsonl") or nl.endswith(".log")):
             continue
         gz_p = p.with_name(p.name + ".gz")
-        if gz_p.exists() or gz_p.is_symlink():
+        if gz_p.is_symlink():
             continue
+        if gz_p.exists():
+            try:
+                if p.stat().st_mtime_ns <= gz_p.stat().st_mtime_ns:
+                    continue
+            except OSError:
+                continue
         tmp_gz: Path | None = None
         try:
             st0 = p.stat()

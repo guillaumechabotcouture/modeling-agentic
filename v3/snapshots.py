@@ -8,7 +8,7 @@ from typing import Any
 from v3 import handoff, verifier
 
 _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "NUM_STEP_HALVING",
+    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING",
     "COUPLING_FAIL", "REPRO_FAIL", "DELIVERABLE_MISSING", "HOLDOUT_LOOKS_MISMATCH",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
@@ -74,7 +74,18 @@ def _is_baseline_lever_text(raw: Any) -> bool:
 
 
 def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None = None) -> list[str]:
-    """Extract non-baseline declared policy lever / comparator IDs from locked or workspace `decision_contract.yaml`."""
+    """Extract non-baseline declared policy lever / comparator IDs from `intervention_contract.yaml` (if scoped) or `decision_contract.yaml`."""
+    ic_p = app_dir / "intervention_contract.yaml"
+    if ic_p.is_file() and not ic_p.is_symlink():
+        try:
+            import yaml
+            ic_doc = yaml.safe_load(ic_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(ic_doc, dict) and isinstance(ic_doc.get("study_active_levers"), list) and ic_doc["study_active_levers"]:
+                scoped = [str(x).strip() for x in ic_doc["study_active_levers"] if isinstance(x, str) and x.strip() and not _is_baseline_lever_text(x)]
+                if scoped:
+                    return list(dict.fromkeys(scoped))
+        except Exception:
+            pass
     dc_p = Path(contract_path) if contract_path is not None else (app_dir / "decision_contract.yaml")
     if not dc_p.is_file() or dc_p.is_symlink():
         dc_p = app_dir / "decision_contract.yaml"
@@ -111,7 +122,11 @@ def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None 
                     role = _norm_lever_key(item.get("role") or item.get("type") or "")
                     if role in _BASELINE_ROLES:
                         continue
-                    rid = item.get("lever_id") or item.get("id") or item.get("code") or item.get("name") or item.get("label")
+                    rid = (
+                        item.get("lever_id") or item.get("id") or item.get("arm_id")
+                        or item.get("strategy_id") or item.get("scenario_id") or item.get("comparator_id")
+                        or item.get("code") or item.get("name") or item.get("label")
+                    )
                     rdesc = item.get("name") or item.get("label") or item.get("description")
                     _add(rid, raw_desc=rdesc if rdesc != rid else None)
                 else:
@@ -132,7 +147,10 @@ def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None 
                     role = _norm_lever_key(v.get("role") or v.get("type") or "")
                     if role in _BASELINE_ROLES:
                         continue
-                    rid = v.get("lever_id") or v.get("id") or k
+                    rid = (
+                        v.get("lever_id") or v.get("id") or v.get("arm_id")
+                        or v.get("strategy_id") or v.get("scenario_id") or v.get("comparator_id") or k
+                    )
                     _add(rid, raw_desc=v.get("name") or v.get("label"))
                 else:
                     _add(k)
