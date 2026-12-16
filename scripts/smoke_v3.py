@@ -34,6 +34,22 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _dotenv_candidates() -> list[Path]:
+    """Repo `.env`, plus parent-repo `.env` files when invoked from a git worktree."""
+    return [p / ".env" for p in (REPO_ROOT, *list(REPO_ROOT.parents)[:3]) if (p / ".env").is_file()]
+
+
+def _load_repo_dotenv() -> list[str]:
+    """Load `.env` with the same loader as `main.py`, before CLI defaults read `V3_*` model variables.
+
+    Every KEY=VALUE is loaded (e.g. ANTHROPIC_AUTH_TOKEN for gateways, V3_BUILDER_MODEL), and
+    shell-exported variables are never overwritten.
+    """
+    from v3.cli import load_dotenv_files
+
+    return load_dotenv_files(_dotenv_candidates())
+
+
 def stage_synthetic_micro_workspace(app_dir: Path) -> tuple[str, Path]:
     """Populate a minimal, 100% synthetic disease-agnostic prepared-intake workspace for fast E2E smoke tests."""
     data_dir = app_dir / "data_collected"
@@ -351,7 +367,6 @@ def run_live_micro_smoke(
     critic_fallback_model: str = "gpt-6.2-sol-healthcare",
 ) -> int:
     """Live synthetic micro-E2E smoke (~$1-2, ~3-6m, zero Docker) exercising real Claude + Codex + seal + verifier."""
-    from v3 import harbor_agent
     from v3.orchestrator import V3Config, V3Orchestrator
 
     # Ensure ~/.local/bin and /opt/homebrew/bin are on PATH for local claude/codex binaries
@@ -359,15 +374,8 @@ def run_live_micro_smoke(
     cur_path = os.environ.get("PATH", "")
     os.environ["PATH"] = os.pathsep.join([b for b in extra_bins if b not in cur_path.split(os.pathsep)] + [cur_path])
 
-    # Load API keys from repo .env (and parent repo .env when invoked from a git worktree)
-    env_cands = tuple(
-        str(p / ".env")
-        for p in (REPO_ROOT, *list(REPO_ROOT.parents)[:3])
-        if (p / ".env").is_file()
-    )
-    loaded = harbor_agent.load_dotenv_keys(env_cands)
-    for k, v in loaded.items():
-        os.environ.setdefault(k, v)
+    # Load repo .env (and parent repo .env when invoked from a git worktree); idempotent with main().
+    _load_repo_dotenv()
 
     for req_bin in ("claude", "codex"):
         if not shutil.which(req_bin):
@@ -482,6 +490,8 @@ def run_live_micro_smoke(
 
 
 def main() -> int:
+    # Load .env before argparse so `--builder-model` etc. default to V3_* values from .env.
+    _load_repo_dotenv()
     ap = argparse.ArgumentParser(description="Fast pre-flight smoke runner for modeling-agentic v3")
     ap.add_argument("--mode", choices=["replay", "live-micro"], default="replay")
     ap.add_argument(
