@@ -2328,5 +2328,182 @@ def run_smc_likelihood(
     return out
 
 
+def thin_replicates_balanced(
+    draws: dict[str, np.ndarray] | np.ndarray,
+    replicate_ids: Sequence[Any] | np.ndarray,
+    n_target: int,
+) -> tuple[dict[str, np.ndarray] | np.ndarray, np.ndarray, dict[str, int]]:
+    """Deterministically thin multi-replicate posterior draws while preserving balanced replicate representation.
+
+    Selects evenly spaced draws within each active replicate using water-filling balanced allocation
+    and round-robin interleaves replicates so downstream slicing or PSA subsampling never drops a replicate.
+    Returns `(thinned_draws, thinned_replicate_ids, replicate_counts)`.
+    """
+    if isinstance(n_target, bool) or not isinstance(n_target, (int, np.integer)) or int(n_target) < 1:
+        raise ValueError(f"n_target must be a positive integer (got {n_target!r})")
+    n_tgt = int(n_target)
+    rep_arr = np.asarray(replicate_ids)
+    if rep_arr.ndim != 1 or rep_arr.size == 0:
+        raise ValueError(f"replicate_ids must be a non-empty 1D sequence (got shape {rep_arr.shape})")
+    n_total = int(rep_arr.size)
+    if rep_arr.dtype.kind == "f" and not np.all(np.isfinite(rep_arr)):
+        raise ValueError("replicate_ids must not contain NaN or Inf values")
+    if rep_arr.dtype == object:
+        for idx_r, rv in enumerate(rep_arr.tolist()):
+            if rv is None or (isinstance(rv, float) and not math.isfinite(rv)) or (isinstance(rv, str) and not rv.strip()):
+                raise ValueError(f"replicate_ids[{idx_r}] is missing/non-finite ({rv!r})")
+
+    if isinstance(draws, dict):
+        if not draws:
+            raise ValueError("draws dict must be non-empty")
+        draw_map = {str(k): np.asarray(v) for k, v in draws.items()}
+        for k, arr in draw_map.items():
+            if arr.ndim < 1 or arr.shape[0] != n_total:
+                raise ValueError(f"draws[{k!r}] has leading length {arr.shape[0] if arr.ndim >= 1 else 0}, expected {n_total}")
+        is_dict = True
+        draw_arr: np.ndarray | None = None
+    else:
+        draw_arr = np.asarray(draws)
+        if draw_arr.ndim < 1 or draw_arr.shape[0] != n_total:
+            raise ValueError(f"draws has leading length {draw_arr.shape[0] if draw_arr.ndim >= 1 else 0}, expected {n_total}")
+        is_dict = False
+        draw_map = {}
+
+    def _fmt_rep_key(rv: Any) -> str:
+        raw = rv.item() if isinstance(rv, np.generic) else rv
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace")
+        if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+            return str(int(raw))
+        return str(raw)
+
+    unique_reps = list(np.unique(rep_arr))
+    n_reps = len(unique_reps)
+    if n_tgt < n_reps:
+        raise ValueError(f"n_target={n_tgt} must be >= number of active replicates ({n_reps}) to avoid dropping replicates")
+
+    rep_indices = [np.flatnonzero(rep_arr == r) for r in unique_reps]
+    avail = [int(idx.size) for idx in rep_indices]
+    eff_target = min(n_tgt, n_total)
+    alloc = [0] * n_reps
+    while sum(alloc) < eff_target:
+        elig = [i for i in range(n_reps) if alloc[i] < avail[i]]
+        if not elig:
+            break
+        rem = eff_target - sum(alloc)
+        if rem >= len(elig):
+            step = rem // len(elig)
+            for i in elig:
+                alloc[i] += min(step, avail[i] - alloc[i])
+        else:
+            for i in elig[:rem]:
+                alloc[i] += 1
+
+    per_rep_sel: list[np.ndarray] = []
+    for idx_r, k_r in zip(rep_indices, alloc):
+        m_r = int(idx_r.size)
+        if k_r >= m_r:
+            local = np.arange(m_r, dtype=int)
+        else:
+            local = np.floor((np.arange(k_r, dtype=float) + 0.5) * (float(m_r) / float(k_r))).astype(int)
+            local = np.clip(local, 0, m_r - 1)
+        per_rep_sel.append(idx_r[local])
+
+    max_k = max((int(a.size) for a in per_rep_sel), default=0)
+    interleaved: list[int] = []
+    for pos in range(max_k):
+        for sel in per_rep_sel:
+            if pos < sel.size:
+                interleaved.append(int(sel[pos]))
+    sel_idx = np.asarray(interleaved, dtype=int)
+    out_reps = rep_arr[sel_idx]
+    rep_counts = {_fmt_rep_key(r): int(k) for r, k in zip(unique_reps, alloc)}
+    if is_dict:
+        out_draws: dict[str, np.ndarray] | np.ndarray = {k: arr[sel_idx] for k, arr in draw_map.items()}
+    else:
+        assert draw_arr is not None
+        out_draws = draw_arr[sel_idx]
+    return out_draws, out_reps, rep_counts
+
+
+def read_holdout_seal_audit(app_dir: str | Path = ".") -> dict[str, Any]:
+    """Read canonical `output/holdout_seal_audit.json` safely without ever defaulting missing ledgers to `holdout_looks=1`."""
+    p = Path(app_dir)
+    if p.suffix.lower() == ".json":
+        audit_p = p if (p.is_file() and not p.is_symlink()) else None
+        ws_root = p.parent.parent if p.parent.name == "output" else p.parent
+    elif p.name == "output":
+        cand = p / "holdout_seal_audit.json"
+        audit_p = cand if (cand.is_file() and not cand.is_symlink()) else None
+        ws_root = p.parent
+    else:
+        cand = p / "output" / "holdout_seal_audit.json"
+        audit_p = cand if (cand.is_file() and not cand.is_symlink()) else None
+        ws_root = p
+    unverified: dict[str, Any] = {
+        "holdout_looks": None,
+        "seal_status": "unverified",
+        "pre_unlock_seal_status": None,
+        "frozen_integrity_ok": None,
+        "core_frozen_integrity_ok": None,
+        "changed_scope": None,
+        "audit_present": False,
+        "audit_path": None,
+    }
+    if audit_p is None:
+        return unverified
+    try:
+        doc = json.loads(audit_p.read_text(encoding="utf-8"))
+    except Exception:
+        return unverified
+    if not isinstance(doc, dict):
+        return unverified
+    raw_hl = doc.get("holdout_looks")
+    hl: int | None = None
+    if isinstance(raw_hl, int) and not isinstance(raw_hl, bool) and raw_hl >= 0:
+        hl = int(raw_hl)
+    elif isinstance(raw_hl, float) and math.isfinite(raw_hl) and raw_hl >= 0.0 and raw_hl.is_integer():
+        hl = int(raw_hl)
+    # Cross-check holdout evaluation logs when present so reported looks never undercut the verifier
+    for lp in (ws_root / "model" / "holdout_evaluations_log.json", ws_root / "output" / "holdout_evaluations_log.json"):
+        if lp.is_file() and not lp.is_symlink():
+            try:
+                lobj = json.loads(lp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            log_n: int | None = None
+            if isinstance(lobj, list):
+                log_n = len(lobj)
+            elif isinstance(lobj, dict):
+                lens = [len(lobj[k]) for k in ("evaluations", "entries", "looks", "history") if isinstance(lobj.get(k), list)]
+                if lens:
+                    log_n = max(lens)
+                raw_ln = lobj.get("n_looks") if "n_looks" in lobj else (lobj.get("count") if "count" in lobj else lobj.get("holdout_looks"))
+                if isinstance(raw_ln, int) and not isinstance(raw_ln, bool) and raw_ln >= 0:
+                    log_n = max(log_n or 0, int(raw_ln))
+                elif isinstance(raw_ln, float) and math.isfinite(raw_ln) and raw_ln >= 0.0 and raw_ln.is_integer():
+                    log_n = max(log_n or 0, int(raw_ln))
+            if log_n is not None and hl is not None:
+                hl = max(hl, log_n)
+    raw_st = doc.get("seal_status")
+    st_clean = raw_st.strip() if isinstance(raw_st, str) and raw_st.strip() else "unverified"
+    raw_pre = doc.get("pre_unlock_seal_status")
+    pre_clean = raw_pre.strip() if isinstance(raw_pre, str) and raw_pre.strip() else None
+    raw_scope = doc.get("changed_scope")
+    scope_clean = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+    fio = doc.get("frozen_integrity_ok") if isinstance(doc.get("frozen_integrity_ok"), bool) else None
+    core_fio = doc.get("core_frozen_integrity_ok") if isinstance(doc.get("core_frozen_integrity_ok"), bool) else None
+    return {
+        "holdout_looks": hl,
+        "seal_status": st_clean,
+        "pre_unlock_seal_status": pre_clean,
+        "frozen_integrity_ok": fio,
+        "core_frozen_integrity_ok": core_fio,
+        "changed_scope": scope_clean,
+        "audit_present": True,
+        "audit_path": str(audit_p),
+    }
+
+
 from v3.lib.calib_samplers import surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
 

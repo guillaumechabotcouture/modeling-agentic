@@ -43,9 +43,11 @@ def _parse_frontmatter(path: Path) -> dict:
 
 
 def test_plugin_manifest_and_frontmatter() -> None:
+    from v3 import __version__
+
     man = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert man["name"] == "modeling-agentic"
-    assert man["version"] == "4.4.1"
+    assert man["version"] == __version__
     assert len(man["description"]) > 40
 
     cmds = sorted((PLUGIN_SRC / "commands").glob("*.md"))
@@ -202,7 +204,8 @@ def test_build_package_and_isolated_execution() -> None:
             assert "skills/policy-modeling/scripts/v3/claim_review.py" in names
             assert "skills/policy-modeling/scripts/v3/handoff.py" in names
             assert "skills/policy-modeling/scripts/v3/lib/ensemble.py" in names
-            assert "'4.4.1'" in zf.read("skills/policy-modeling/scripts/v3/__init__.py").decode("utf-8")
+            from v3 import __version__
+            assert repr(__version__) in zf.read("skills/policy-modeling/scripts/v3/__init__.py").decode("utf-8")
 
         # Unpack into completely separate directory and verify bundled dashboard + export scripts run standalone!
         unpack = tmp / "unpacked_plugin"
@@ -311,8 +314,9 @@ def test_mcp_server_stdio_jsonrpc_roundtrip() -> None:
         assert len(all_lines) == 8, all_lines
         assert all_lines[0]["error"]["code"] == -32600 and all_lines[1]["error"]["code"] == -32600
         lines = all_lines[2:]
+        from v3 import __version__
         assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "modeling-agentic"
-        assert lines[0]["result"]["serverInfo"]["version"] == "4.4.1"
+        assert lines[0]["result"]["serverInfo"]["version"] == __version__
         assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
         tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
         assert {

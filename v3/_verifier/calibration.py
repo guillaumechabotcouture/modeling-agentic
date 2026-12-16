@@ -11,12 +11,16 @@ from typing import Any
 from v3._verifier.common import (
     HOLDOUT_SPLIT_ALIASES,
     _ESS_KEYS,
+    _POST_UNLOCK_REPLAY_SKIP_KEYS,
     _RHAT_KEYS,
     _SYNTH_ESS_KEYS,
     _collect_fork_invariance,
     _detect_workspace_v352,
+    _infer_expected_replicate_specs,
     _load_csv_rows,
     _safe_read_json,
+    _scan_json_replicate_balance,
+    _scan_posterior_files_replicate_balance,
     _to_float,
 )
 from v3._verifier.policy import _scan_dict_tail_explosion
@@ -30,10 +34,7 @@ _TREND_OK_KEYS = ("trend_sign_ok", "trend_sign_match", "trend_match", "sign_matc
 _TREND_REV_KEYS = ("trend_reversed", "trend_sign_reversed", "wrong_sign_trend", "inverted_trend")
 _NON_CONVERGENCE_SKIP_KEYS = frozenset({
     "compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks",
-    "holdout_eval", "holdout_evaluation", "trial_replay", "trial_replays", "rct_replay", "rct_replays",
-    "rct_validation", "rct_evaluation", "prospective_eval", "prospective_replay", "unblinded_eval",
-    "unblinded_replay", "empirical_benchmarks",
-})
+}) | _POST_UNLOCK_REPLAY_SKIP_KEYS
 _CORE_PROD_BLOCKS = frozenset({
     "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
     "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
@@ -1236,11 +1237,11 @@ def check_calibration_and_holdout(
             hard.append("sealed pre-holdout Stage 2a missing pre-holdout out-of-sample checks (rolling_origin rows or external/benchmark validation)")
         if ho_usable:
             warn.append(f"sealed pre-holdout Stage 2a unexpectedly emitted {len(ho_usable)} split='holdout' row(s) before unlock")
-    elif not ho_usable and not _has_numeric_holdout_struct(cal_doc.get("holdout")):
+    elif not ho_usable and not _has_numeric_holdout_struct(cal_doc.get("holdout")) and not _has_numeric_holdout_struct(_safe_read_json(app_dir / "output" / "holdout_eval.json")):
         if is_phase2_recal and ([r for r in ro_rows if _usable_row(r)] or has_non_temp):
             metrics["phase2_unblinded_recalibration_oos_via_rolling_or_benchmark"] = True
         else:
-            hard.append("no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout') or structured calibration.json['holdout']")
+            hard.append("no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout'), calibration.json['holdout'], or output/holdout_eval.json")
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 
@@ -1267,6 +1268,18 @@ def check_calibration_and_holdout(
         if seal_aud.get("predictions_unchanged") is False:
             hard.append("pre-unlock holdout prediction file was modified or deleted after holdout unlock (predictions_unchanged=False)")
     _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage)
+    rep_summary: list[dict[str, Any]] = []
+    exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
+    _scan_json_replicate_balance(
+        cal_doc, "output/calibration.json", hard, rep_summary,
+        fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map,
+    )
+    _scan_posterior_files_replicate_balance(
+        app_dir, hard, rep_summary, file_mode="cal",
+        expected_n_replicates=exp_n_map, expected_ids=exp_ids_map,
+    )
+    if rep_summary:
+        metrics["calibration_replicate_balance"] = rep_summary[:10]
 
 
 def check_calibration_stage_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:

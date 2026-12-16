@@ -20,6 +20,7 @@ from v3._verifier.common import (
     _UNTOUCHED_HOLDOUT_RE,
     _collect_fork_invariance,
     _detect_workspace_v352,
+    _infer_expected_replicate_specs,
     _is_ambiguous_burden_metric,
     _is_signed_metric,
     _load_csv_rows,
@@ -27,6 +28,8 @@ from v3._verifier.common import (
     _read_holdout_audit_state,
     _safe_read_json,
     _safe_read_yaml,
+    _scan_json_replicate_balance,
+    _scan_posterior_files_replicate_balance,
     _to_float,
     _validate_json_safe_tree,
 )
@@ -521,16 +524,27 @@ def check_cea_dominance_consistency(app_dir: Path, hard: list[str], warn: list[s
 
 
 def check_sensitivity_audit(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
-    if not isinstance(doc := _safe_read_json(app_dir / "output" / "sensitivity.json"), dict):
-        return
-    _collect_fork_invariance(doc, metrics)
-    if not (entries := _collect_prob_draw_counts(doc)):
-        return
-    metrics["sensitivity_min_prob_draws"], metrics["sensitivity_prob_blocks_checked"] = min(v for _, v in entries), len(entries)
-    if (low_h := [(p, n) for p, n in entries if n < 100 and "secondary" not in p.lower()]):
-        hard.append(f"insufficient Monte Carlo sensitivity draws (<100 unique draws in probabilistic block): {', '.join(f'{p}={n}' for p, n in low_h[:4])}")
-    elif (low_w := [(p, n) for p, n in entries if 50 <= n < 100 and "secondary" in p.lower()]):
-        warn.append(f"moderate draw count (50-99) in secondary sensitivity block(s): {', '.join(f'{p}={n}' for p, n in low_w[:4])}")
+    cal_doc = _safe_read_json(app_dir / "output" / "calibration.json")
+    exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
+    psa_rep_summary: list[dict[str, Any]] = []
+    if isinstance(doc := _safe_read_json(app_dir / "output" / "sensitivity.json"), dict):
+        _collect_fork_invariance(doc, metrics)
+        _scan_json_replicate_balance(
+            doc, "output/sensitivity.json", hard, psa_rep_summary,
+            fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map,
+        )
+        if (entries := _collect_prob_draw_counts(doc)):
+            metrics["sensitivity_min_prob_draws"], metrics["sensitivity_prob_blocks_checked"] = min(v for _, v in entries), len(entries)
+            if (low_h := [(p, n) for p, n in entries if n < 100 and "secondary" not in p.lower()]):
+                hard.append(f"insufficient Monte Carlo sensitivity draws (<100 unique draws in probabilistic block): {', '.join(f'{p}={n}' for p, n in low_h[:4])}")
+            elif (low_w := [(p, n) for p, n in entries if 50 <= n < 100 and "secondary" in p.lower()]):
+                warn.append(f"moderate draw count (50-99) in secondary sensitivity block(s): {', '.join(f'{p}={n}' for p, n in low_w[:4])}")
+    _scan_posterior_files_replicate_balance(
+        app_dir, hard, psa_rep_summary, file_mode="psa",
+        expected_n_replicates=exp_n_map, expected_ids=exp_ids_map,
+    )
+    if psa_rep_summary:
+        metrics["sensitivity_replicate_balance"] = psa_rep_summary[:10]
 
 
 def check_cross_file_parity(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
@@ -657,8 +671,13 @@ def check_report_audit(
             metrics[k] = v
     sa_doc = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
     frozen_int_ok = sa_doc.get("frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("frozen_integrity_ok"), bool) else None
+    core_int_ok = sa_doc.get("core_frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("core_frozen_integrity_ok"), bool) else None
+    changed_scope = str(sa_doc.get("changed_scope") or "").strip().lower() if isinstance(sa_doc, dict) else ""
+    meta_viols = [str(x) for x in (sa_doc.get("metadata_schema_violations") or []) if x] if isinstance(sa_doc, dict) else []
     if frozen_int_ok is not None:
         metrics["holdout_frozen_integrity_ok"] = frozen_int_ok
+    if meta_viols:
+        metrics["holdout_metadata_schema_violations"] = meta_viols[:8]
     strict_single = bool(isinstance(sa_doc, dict) and sa_doc.get("strict_single_look") is True)
     for dc_cand in (
         Path(locked_contract_path) if locked_contract_path is not None else None,
@@ -669,10 +688,19 @@ def check_report_audit(
             hs_c = dc_doc_s.get("holdout_seal") if isinstance(dc_doc_s, dict) and isinstance(dc_doc_s.get("holdout_seal"), dict) else {}
             if hs_c.get("strict_single_look") is True:
                 strict_single = True
-    if strict_single and (n_ho >= 2 or frozen_int_ok is not True):
+    is_meta_schema_only = bool(changed_scope == "metadata_schema" and core_int_ok is True and n_ho <= 1)
+    if is_meta_schema_only:
+        v_txt = ", ".join(meta_viols[:4]) or "post-unlock replay file"
+        hard.append(
+            f"POST_UNLOCK_METADATA_SCHEMA: post-unlock holdout/replay metadata contains disallowed diagnostic-echo key(s) "
+            f"({v_txt}); remove them or move them to output/sensitivity.json (frozen model/posterior/predictions remain intact, holdout_looks={n_ho})"
+        )
+    elif strict_single and (n_ho >= 2 or frozen_int_ok is not True):
+        details = [str(x) for x in (sa_doc.get("changed_details") or []) if x] if isinstance(sa_doc, dict) else []
+        det_s = f", changed={details[:4]}" if details else ""
         hard.append(
             f"HOLDOUT_LOOKS_MISMATCH: strict_single_look contract violated "
-            f"(holdout_looks={n_ho}, frozen_integrity_ok={frozen_int_ok!r})"
+            f"(holdout_looks={n_ho}, frozen_integrity_ok={frozen_int_ok!r}{det_s})"
         )
     elif frozen_int_ok is False:
         warn.append(
@@ -954,6 +982,8 @@ def _normalize_lever_flow_payload(
     source_label: str,
     hard: list[str],
     seen_hard: set[tuple[str, str]],
+    *,
+    declared_lever_keys: set[str] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Normalize dict, wrapped-dict, or list[dict] lever_flow_audit payloads; hard-fail malformed items."""
     def _emit(code: str, lk: str, msg: str) -> None:
@@ -964,17 +994,22 @@ def _normalize_lever_flow_payload(
 
     if raw is None:
         return []
+    decl_set = declared_lever_keys or set()
     payload = raw
     if isinstance(payload, dict):
+        non_meta_top = [k for k in payload if (not str(k).strip().startswith("_")) or (_norm_audit_lever_key(str(k).strip()) in decl_set)]
         for wk in ("levers", "entries", "items", "audit", "records"):
-            if wk in payload and len(payload) == 1 and isinstance(payload[wk], (dict, list)):
+            if wk in payload and len(non_meta_top) == 1 and isinstance(payload[wk], (dict, list)):
                 payload = payload[wk]
                 break
     out: list[tuple[str, dict[str, Any]]] = []
     if isinstance(payload, dict):
+        non_meta_keys = [k for k in payload if (not str(k).strip().startswith("_")) or (_norm_audit_lever_key(str(k).strip()) in decl_set)]
         for k, v in payload.items():
             lid = str(k).strip()
             nk = _norm_audit_lever_key(lid)
+            if lid.startswith("_") and non_meta_keys and nk not in decl_set:
+                continue
             if not lid or not nk or not isinstance(v, dict):
                 _emit(
                     "TREATED_BILLED_MISMATCH",
@@ -1214,6 +1249,7 @@ def audit_lever_flow_map(
     contract_unit_costs: dict[str, float] | None = None,
     contract_specificities: dict[str, float] | None = None,
     scenario_program_costs: dict[str, list[dict[str, Any]]] | None = None,
+    declared_lever_keys: set[str] | None = None,
 ) -> int:
     """Audit per-lever Treated-Flow vs. Billed-Flow conservation, unbilled-stock attribution, cost reconciliation, and false-positive cost accounting."""
     dedup_hard = seen_hard if seen_hard is not None else set()
@@ -1231,7 +1267,9 @@ def audit_lever_flow_map(
             dedup_warn.add(sig)
             warn.append(msg)
 
-    items = _normalize_lever_flow_payload(lever_map, source_label, hard, dedup_hard)
+    items = _normalize_lever_flow_payload(
+        lever_map, source_label, hard, dedup_hard, declared_lever_keys=declared_lever_keys,
+    )
     valid_levers: set[str] = set()
     bad_levers: list[str] = []
 
@@ -1671,6 +1709,19 @@ def check_lever_flow_audit(
     regen_keys: set[str] = set()
     any_raw_audit = False
 
+    dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+    ic_p = (
+        Path(locked_intervention_contract_path)
+        if locked_intervention_contract_path is not None and Path(locked_intervention_contract_path).is_file()
+        else (app_dir / "intervention_contract.yaml")
+    )
+    contract_levers = extract_contract_policy_levers(
+        app_dir,
+        contract_path=dc_p,
+        intervention_contract_path=ic_p if ic_p.is_file() else None,
+    )
+    declared_norm_keys = {_norm_audit_lever_key(lv) for lv in contract_levers if _norm_audit_lever_key(lv)}
+
     contract_ppu_limits, contract_unit_costs, contract_specificities = _load_intervention_contract_constraints(
         app_dir, locked_intervention_contract_path,
     )
@@ -1689,6 +1740,7 @@ def check_lever_flow_audit(
                 contract_unit_costs=contract_unit_costs or None,
                 contract_specificities=contract_specificities or None,
                 scenario_program_costs=scenario_program_costs or None,
+                declared_lever_keys=declared_norm_keys or None,
             )
             for nk, recs in records_by_lever.items():
                 if any(r["source"] == src_lbl for r in recs):
@@ -1706,6 +1758,7 @@ def check_lever_flow_audit(
             contract_unit_costs=contract_unit_costs or None,
             contract_specificities=contract_specificities or None,
             scenario_program_costs=(repro_scenario_program_costs if src_lbl.startswith("cleanroom/") else scenario_program_costs) or None,
+            declared_lever_keys=declared_norm_keys or None,
         )
         if src_lbl.startswith("cleanroom/"):
             for nk, recs in records_by_lever.items():
@@ -1747,17 +1800,6 @@ def check_lever_flow_audit(
             )
 
     # 4. Contract active-lever coverage enforcement
-    dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
-    ic_p = (
-        Path(locked_intervention_contract_path)
-        if locked_intervention_contract_path is not None and Path(locked_intervention_contract_path).is_file()
-        else (app_dir / "intervention_contract.yaml")
-    )
-    contract_levers = extract_contract_policy_levers(
-        app_dir,
-        contract_path=dc_p,
-        intervention_contract_path=ic_p if ic_p.is_file() else None,
-    )
     audited_keys = set(records_by_lever.keys()) | set(metrics.pop("_lever_flow_audited_keys", []) or [])
     metrics["lever_flow_audit_count"] = len(audited_keys)
     if contract_levers:

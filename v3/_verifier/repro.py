@@ -758,16 +758,120 @@ def _run_cleanroom_coupling_probe(
 
         sc_sq_chk = 0
         if has_scen or (isinstance(int_scen, dict) and bool(int_scen)):
+            _SCEN_ID_COLS = ("scenario", "scenario_id", "strategy", "strategy_id", "arm", "arm_id")
+            _METRIC_ID_COLS = ("metric", "metric_name", "outcome")
+            _NON_ID_META_COLS = frozenset({"unit", "units", "note", "notes", "source", "description"})
+
+            def _norm_tok(s: Any) -> str:
+                return re.sub(r"[\s\-]+", "_", str(s or "").strip().lower()).strip("_")
+
+            def _pick_header(fieldnames: list[str], aliases: tuple[str, ...]) -> str | None:
+                low_map = {str(c).strip().lower(): str(c) for c in fieldnames if c}
+                for a in aliases:
+                    if a in low_map:
+                        return low_map[a]
+                return None
+
+            def _row_col(row: dict[str, Any], aliases: tuple[str, ...], preferred: str | None = None) -> str:
+                if preferred and preferred in row and str(row.get(preferred) or "").strip():
+                    return str(row.get(preferred) or "").strip()
+                for a in aliases:
+                    if a in row and str(row.get(a) or "").strip():
+                        return str(row.get(a) or "").strip()
+                row_l = {str(k).strip().lower(): v for k, v in row.items() if k}
+                for a in aliases:
+                    if a in row_l and str(row_l.get(a) or "").strip():
+                        return str(row_l.get(a) or "").strip()
+                return ""
+
+            headers = [str(c) for c in (repro_rows[0].keys() if repro_rows else []) if c]
+            scen_col = _pick_header(headers, _SCEN_ID_COLS)
+            metric_col = _pick_header(headers, _METRIC_ID_COLS)
+            _skip_dim_cols = set(_SCEN_VALUE_COLS) | _NON_ID_META_COLS
+            if scen_col:
+                _skip_dim_cols.add(scen_col.strip().lower())
+            if metric_col:
+                _skip_dim_cols.add(metric_col.strip().lower())
+            extra_dims = [c for c in headers if c.strip().lower() not in _skip_dim_cols]
+            extra_dims_norm = [_norm_tok(c) for c in extra_dims]
+
             scen_multi: dict[str, list[float]] = {}
-            scen_full: dict[str, float] = {}
-            extra_dims = [c for c in (repro_rows[0].keys() if repro_rows else []) if c and c.strip().lower() not in _SCEN_VALUE_COLS and c.strip().lower() not in ("scenario", "strategy", "metric")]
+            scen_multi_norm: dict[str, list[float]] = {}
+            scen_full: dict[str, list[float]] = {}
+            scen_full_norm: dict[str, list[float]] = {}
+            scen_rows_norm: dict[tuple[str, str], list[tuple[list[str], dict[str, str], float]]] = {}
+            known_perspectives: set[str] = set()
             for r in repro_rows:
-                sc_n, mt_n = str(r.get("scenario") or r.get("strategy") or "").strip(), str(r.get("metric") or "").strip()
-                pt_v = _to_float(r.get("point") if "point" in r else r.get("value"))
+                sc_n = _row_col(r, _SCEN_ID_COLS, scen_col)
+                mt_n = _row_col(r, _METRIC_ID_COLS, metric_col)
+                pt_v = _to_float(_row_col(r, ("point", "value")))
                 if sc_n and mt_n and pt_v is not None:
                     scen_multi.setdefault(f"{sc_n}|{mt_n}", []).append(pt_v)
+                    nsc, nmt = _norm_tok(sc_n), _norm_tok(mt_n)
+                    scen_multi_norm.setdefault(f"{nsc}|{nmt}", []).append(pt_v)
                     if extra_dims:
-                        scen_full[f"{sc_n}|{mt_n}|{'|'.join(str(r.get(c, '')).strip() for c in extra_dims)}"] = pt_v
+                        raw_dvals = [str(r.get(c, "")).strip() for c in extra_dims]
+                        scen_full.setdefault(f"{sc_n}|{mt_n}|{'|'.join(raw_dvals)}", []).append(pt_v)
+                        norm_dvals = [_norm_tok(v) for v in raw_dvals]
+                        scen_full_norm.setdefault(f"{nsc}|{nmt}|{'|'.join(norm_dvals)}", []).append(pt_v)
+                        dim_map = {cn: nv for cn, nv in zip(extra_dims_norm, norm_dvals) if nv}
+                        if "perspective" in dim_map:
+                            known_perspectives.add(dim_map["perspective"])
+                        scen_rows_norm.setdefault((nsc, nmt), []).append((norm_dvals, dim_map, pt_v))
+
+            def _distinct_col_match(tokens: list[str], dim_map: dict[str, str]) -> bool:
+                used: set[str] = set()
+                # Anchor known perspective tokens strictly to the 'perspective' column when present
+                rem_toks: list[str] = []
+                for t in tokens:
+                    if known_perspectives and "perspective" in dim_map and t in known_perspectives:
+                        if "perspective" in used or dim_map["perspective"] != t:
+                            return False
+                        used.add("perspective")
+                    else:
+                        rem_toks.append(t)
+                def _assign(idx: int) -> bool:
+                    if idx == len(rem_toks):
+                        return True
+                    t = rem_toks[idx]
+                    for cn, cv in dim_map.items():
+                        if cn not in used and cv == t:
+                            used.add(cn)
+                            if _assign(idx + 1):
+                                return True
+                            used.remove(cn)
+                    return False
+                return _assign(0)
+
+            def _lookup_scen_vals(pk: str) -> list[float] | None:
+                if pk in scen_full:
+                    return scen_full[pk]
+                if pk in scen_multi:
+                    return scen_multi[pk]
+                parts = [p.strip() for p in str(pk).split("|")]
+                if len(parts) < 2:
+                    return None
+                nparts = [_norm_tok(p) for p in parts]
+                if not nparts[0] or not nparts[1]:
+                    return None
+                nkey = "|".join(nparts)
+                if nkey in scen_full_norm:
+                    return scen_full_norm[nkey]
+                if len(nparts) == 2:
+                    return scen_multi_norm.get(nkey)
+                extra_toks = nparts[2:]
+                if any(not t for t in extra_toks) or len(set(extra_toks)) != len(extra_toks):
+                    return None
+                rows_for_pair = scen_rows_norm.get((nparts[0], nparts[1]), ())
+                if not rows_for_pair:
+                    return None
+                # 1. Prefer exact ordered prefix match on extra_dims
+                pref_vals = [pv for dvals, _, pv in rows_for_pair if len(dvals) >= len(extra_toks) and dvals[:len(extra_toks)] == extra_toks]
+                if pref_vals:
+                    return pref_vals
+                # 2. Fallback: distinct-column match with perspective-column anchoring
+                matched_vals = [pv for _, dmap, pv in rows_for_pair if _distinct_col_match(extra_toks, dmap)]
+                return matched_vals if matched_vals else None
 
             def _verify_scen_map(pdict: dict[str, Any], key_name: str, metric_key: str) -> int:
                 sc_mism: list[str] = []
@@ -776,16 +880,13 @@ def _run_cleanroom_coupling_probe(
                     pf = _finite_float(pv)
                     if pf is None:
                         continue
-                    if pk in scen_full:
-                        sc_chk += 1
-                        rv = scen_full[pk]
-                        if not math.isfinite(rv) or abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                            sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={rv:.4g}")
-                    elif pk in scen_multi:
-                        sc_chk += 1
-                        vals = [rv for rv in scen_multi[pk] if math.isfinite(rv)]
-                        if not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
-                            sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
+                    raw_vals = _lookup_scen_vals(str(pk))
+                    if raw_vals is None:
+                        continue
+                    sc_chk += 1
+                    vals = [rv for rv in raw_vals if math.isfinite(rv)]
+                    if not vals or not any(abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)) for rv in vals):
+                        sc_mism.append(f"{pk}: probe={pf:.4g} vs scenarios={vals[:3]}")
                 metrics[metric_key] = sc_chk
                 if sc_chk == 0:
                     warn.append(f"host-run v3_coupling_probe() returned {key_name} keys matching 0 rows in scenarios.csv")
@@ -796,12 +897,12 @@ def _run_cleanroom_coupling_probe(
             if has_scen:
                 sc_sq_chk = _verify_scen_map(sq_scen, "status_quo_scenarios", "host_coupling_policy_checked")
             if isinstance(int_scen, dict) and int_scen:
-                sq_arms = {str(k).split("|", 1)[0].strip().lower() for k in (sq_scen or {})}
-                int_arms = {str(k).split("|", 1)[0].strip().lower() for k in int_scen}
+                sq_arms = {_norm_tok(str(k).split("|", 1)[0]) for k in (sq_scen or {}) if str(k).strip()}
+                int_arms = {_norm_tok(str(k).split("|", 1)[0]) for k in int_scen if str(k).strip()}
                 if sq_arms and int_arms <= sq_arms:
                     hard.append("host-run v3_coupling_probe() 'intervention_scenarios' contains only status-quo arm(s); include an active non-baseline intervention scenario")
                 _verify_scen_map(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
-            elif len({str(r.get("scenario") or r.get("strategy") or "").strip() for r in repro_rows}) >= 2:
+            elif len({_norm_tok(_row_col(r, _SCEN_ID_COLS, scen_col)) for r in repro_rows if _row_col(r, _SCEN_ID_COLS, scen_col)}) >= 2:
                 warn.append("host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map")
         if pobj.get("same_engine_verified") is True and (has_train or has_scen) and (tr_chk + sc_sq_chk) == 0:
             hard.append("host-run v3_coupling_probe() matched 0 rows in calibration_fit.csv and scenarios.csv (unverifiable probe keys rejected)")
@@ -829,9 +930,29 @@ def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list
                 if lfk in doc and doc[lfk] is not None:
                     metrics.setdefault("_repro_lever_flow_audits", []).append((f"cleanroom/{fn}:{lfk}", doc[lfk]))
     regen_cal = _safe_read_json(tmp_out / "calibration.json")
+    from v3._verifier.common import _infer_expected_replicate_specs, _scan_json_replicate_balance, _scan_posterior_files_replicate_balance
+    exp_n_repro, exp_ids_repro = _infer_expected_replicate_specs(regen_cal if isinstance(regen_cal, dict) else _safe_read_json(app_dir / "output" / "calibration.json"))
+    repro_rep_summary: list[dict[str, Any]] = []
     if isinstance(regen_cal, dict):
         from v3._verifier.calibration import _audit_surrogate_entries
         _audit_surrogate_entries(regen_cal, hard, [], {}, label_prefix="cleanroom/calibration.json")
+        _scan_json_replicate_balance(
+            regen_cal, "cleanroom/calibration.json", hard, repro_rep_summary,
+            fallback_expected_n=exp_n_repro, fallback_expected_ids=exp_ids_repro,
+        )
+    if isinstance(s1, dict):
+        _scan_json_replicate_balance(
+            s1, "cleanroom/sensitivity.json", hard, repro_rep_summary,
+            fallback_expected_n=exp_n_repro, fallback_expected_ids=exp_ids_repro,
+        )
+    _scan_posterior_files_replicate_balance(
+        tmp_out.parent, hard, repro_rep_summary, file_mode="cal",
+        expected_n_replicates=exp_n_repro, expected_ids=exp_ids_repro,
+    )
+    _scan_posterior_files_replicate_balance(
+        tmp_out.parent, hard, repro_rep_summary, file_mode="psa",
+        expected_n_replicates=exp_n_repro, expected_ids=exp_ids_repro,
+    )
     if (tmp_out / "scenarios.csv").is_file():
         from v3._verifier.policy import _extract_scenario_program_costs
         repro_costs = _extract_scenario_program_costs(tmp_out.parent)

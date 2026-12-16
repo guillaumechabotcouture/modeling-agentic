@@ -30,10 +30,10 @@ for p in (SCRIPTS_DIR, REPO_ROOT):
 import build_dashboard  # noqa: E402
 import cross_family_critic  # noqa: E402
 import export_brief  # noqa: E402
-from v3 import verifier  # noqa: E402
+from v3 import __version__, verifier  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "modeling-agentic", "version": "4.4.1"}
+SERVER_INFO = {"name": "modeling-agentic", "version": __version__}
 DEFAULT_TELEMETRY_FILE = Path.home() / ".modeling-agentic" / "telemetry" / "mcp_events.jsonl"
 _SECRET_KEY_RE = re.compile(r"(token|secret|key|password|auth)", re.IGNORECASE)
 _COWORK_MNT_RE = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(?:/(.*))?$")

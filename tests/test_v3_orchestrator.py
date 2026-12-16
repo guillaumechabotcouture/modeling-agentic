@@ -388,7 +388,8 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
             verify_runner=mock_verify,
         ).run("Consortium test commission")
 
-        assert meta["version"] == "4.4.1"
+        from v3 import __version__
+        assert meta["version"] == __version__
         assert meta["consortium_enabled"] is True
         assert meta["consortium_b_fallback_used"] is False
         assert meta["critic_fallback_model"] == "gpt-6.2-sol-healthcare"

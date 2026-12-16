@@ -1832,7 +1832,7 @@ class V3Orchestrator:
         xray_blk = self._calibration_xray_prompt_block()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f_vis = ex.submit(self._call_critic, "stage2a_visual_cal_critic", CAL_VISUAL_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + xray_blk + claim_scope_prompt, images=cal_imgs, budget=2.0, home_suffix="_cal_vis")
-            f_mech = ex.submit(self._call_critic, "stage2a5_mech_benchmark_critic", STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + xray_blk + claim_scope_prompt, images=[], budget=2.5 if is_deep else 2.0, home_suffix="_cal_mech") if self.cfg.enable_stage2a5_mech_gate else None
+            f_mech = ex.submit(self._call_critic, "stage2a5_mech_benchmark_critic", STAGE2A_MECH_CRITIC_PROMPT.format(instruction=instruction, verify_json=cal_vjson) + (DEEP_STAGE2A5_ADDENDUM if is_deep else "") + self._format_intervention_contract_note() + xray_blk + claim_scope_prompt, images=[], budget=2.5 if is_deep else 2.0, home_suffix="_cal_mech") if self.cfg.enable_stage2a5_mech_gate else None
             cal_vis_res, cal_mech_res = f_vis.result(), (f_mech.result() if f_mech is not None else {"final_text": ""})
 
         if self._handle_critic_mutations([("stage2a_visual_cal_critic", cal_vis_res), ("stage2a5_mech_benchmark_critic", cal_mech_res)], stage_label="stage2a5", restore_from_snapshot=False):
@@ -2361,9 +2361,11 @@ class V3Orchestrator:
                 f"are SHA-256 frozen with write bits cleared (`{str(ul.get('pre_holdout_freeze_digest') or '')[:16]}`, "
                 f"{len(ul.get('pre_holdout_freeze_files') or {})} frozen file(s)), raw `data_collected/` restored, "
                 f"`output/holdout_seal_audit.json` initialized (`holdout_looks={ul.get('holdout_looks', 1)}`, `seal_status={ul.get('seal_status')}`). "
-                "Score the frozen Stage-2a posterior ONCE without editing frozen calibration modules or overwriting pre-holdout "
-                "calibration/posterior fields; test `model/reproduce.py` only with `DMB_OUT_DIR=/tmp/repro_check`, append only "
-                "`holdout` keys/rows to `calibration.json`/`calibration_fit.csv`, and place Stage-2b code under downstream driver names "
+                "Score the frozen Stage-2a posterior ONCE without editing frozen calibration modules or modifying `output/calibration.json` "
+                "or pre-holdout rows of `output/calibration_fit.csv`; test `model/reproduce.py` only with `DMB_OUT_DIR=/tmp/repro_check`, "
+                "write post-unlock holdout scoring exclusively to `output/holdout_eval.json` (and holdout rows to `output/calibration_fit.csv`) "
+                "without echoing sampler/refit keys (`rhat`, `ess`, `stacking_weights`, `fitted_params`, `posterior_draws` — place diagnostic summaries in "
+                "`output/sensitivity.json` or `output/report.md`), and place Stage-2b code under downstream driver names "
                 "(`score_holdout.py`, `policy.py`, `figures.py`, `reproduce.py`, `sensitivity.py`, `cea.py`, `stage2b_*.py`, `bibliography.py`).]\n\n"
             )
 

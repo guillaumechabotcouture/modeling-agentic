@@ -68,7 +68,7 @@ def build_plugin(out_dir: str | Path | None = None, *, include_mcp_bridge: bool 
     n_lib = _copy_py_tree(V3_SRC / "lib", v3_dst / "lib")
     if (V3_SRC / "_verifier").is_dir():
         _copy_py_tree(V3_SRC / "_verifier", v3_dst / "_verifier")
-    for core_mod in ("verifier.py", "publish.py", "brief_format.py", "holdout_seal.py", "claim_review.py", "handoff.py"):
+    for core_mod in ("verifier.py", "publish.py", "brief_format.py", "holdout_seal.py", "claim_review.py", "handoff.py", "snapshots.py"):
         shutil.copy2(V3_SRC / core_mod, v3_dst / core_mod)
 
     # 3. Write local Claude marketplace manifest so `claude plugin marketplace add <dist>` works cleanly
