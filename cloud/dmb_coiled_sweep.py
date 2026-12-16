@@ -1165,6 +1165,42 @@ def cmd_down(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_live(args: argparse.Namespace) -> int:
+    out_root = Path(args.out_root).expanduser().resolve()
+    raw_sweeps = list(getattr(args, "sweep", None) or [])
+    watch_all = bool(getattr(args, "all", False))
+    sweep_dirs: list[Path] = []
+    for raw in raw_sweeps:
+        p = Path(str(raw)).expanduser()
+        cand = p.resolve() if p.is_dir() else (out_root / _slug(str(raw), max_len=28))
+        if not cand.is_dir():
+            cand_raw = out_root / str(raw).strip()
+            if cand_raw.is_dir():
+                cand = cand_raw
+            else:
+                raise SystemExit(f"Sweep directory not found: {cand}")
+        sweep_dirs.append(cand)
+    sweeps_root: Path | None = None
+    if watch_all or not sweep_dirs:
+        if not out_root.is_dir():
+            raise SystemExit(f"Sweeps root directory not found: {out_root}")
+        sweeps_root = out_root
+
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from v3.calibration_dashboard import serve_live_dashboard
+
+    return serve_live_dashboard(
+        sweep_dirs=sweep_dirs or None,
+        sweeps_root=sweeps_root,
+        max_runs=int(getattr(args, "max_runs", 16)),
+        host=str(getattr(args, "host", "127.0.0.1")),
+        port=int(getattr(args, "port", 8765)),
+        poll_interval_s=int(getattr(args, "interval", 15)),
+        open_browser=bool(getattr(args, "open_browser", False)),
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Parallel Coiled VM benchmark runner for modeling-agentic v3.7/v4")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1244,6 +1280,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_d.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
     p_d.add_argument("--coiled-python", default=None)
 
+    p_lv = sub.add_parser("live", help="Launch a local read-only live progress & debug dashboard")
+    p_lv.add_argument("--sweep", action="append", default=[], help="Sweep name or directory to watch (repeatable)")
+    p_lv.add_argument("--all", action="store_true", help="Auto-discover active and recent sweeps under --out-root")
+    p_lv.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    p_lv.add_argument("--max-runs", type=int, default=16)
+    p_lv.add_argument("--host", default="127.0.0.1")
+    p_lv.add_argument("--port", type=int, default=8765)
+    p_lv.add_argument("--interval", type=int, default=15)
+    p_lv.add_argument("--open", dest="open_browser", action="store_true")
+
     return ap.parse_args(argv)
 
 
@@ -1254,6 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": cmd_status,
         "collect": cmd_collect,
         "down": cmd_down,
+        "live": cmd_live,
     }[args.cmd](args)
 
 

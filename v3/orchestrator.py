@@ -1626,6 +1626,7 @@ class V3Orchestrator:
             should_stop, cal_best_score, cal_rep, cal_stop_reason = self._evaluate_ratchet_step(
                 "stage2a_cal", cal_i, cal_best_score, cal_best_snap, cal_rep, cal_res, "cal",
             )
+            self._write_calibration_dashboard()
             if should_stop:
                 break
 
@@ -1692,6 +1693,7 @@ class V3Orchestrator:
                 "consortium_bakeoff": consortium_bakeoff, "upfront_lab": upfront_lab_summary,
             },
         )
+        self._write_calibration_dashboard()
         self._checkpoint("calibration_review", context, calibration)
         if self.cfg.stop_after == "calibration_review":
             self._record_decision("stop_after", "stop", reason="stopped_after_calibration_review")
@@ -1793,6 +1795,7 @@ class V3Orchestrator:
             candidate={"after_ok": after_ok, "after_hards": after_hards, "after_open_pivotal": sorted(new_open_real), "after_blocked_claims": sorted(new_blk), "evidence_limited_ids": list(post_rev.get("evidence_limited_ids") or [])},
         )
         if accepted:
+            self._write_calibration_dashboard()
             return post_rev, cal_after, bool(is_pivotal_pass)
 
         self._restore_snapshot(snap_p, exact=True)
@@ -1806,6 +1809,7 @@ class V3Orchestrator:
             fork_invariance=r_fork or None, deterministic_calibration_ok=r_det_ok,
             soft_caveats=r_cavs, preserve_existing_statuses=True,
         )
+        self._write_calibration_dashboard()
         return rolled_rev, cal_restored, True
 
     def _review_calibration(self, context: _RunContext, calibration: _CalibrationState, *, fresh_session: bool) -> dict[str, Any]:

@@ -1,15 +1,18 @@
-"""Domain-agnostic interactive HTML Calibration, Model Evolution & Weighting Dashboard.
+"""Domain-agnostic interactive HTML Calibration, Model Evolution & Live Debug Dashboard.
 
-Automatically rendered to ``output/calibration_dashboard.html`` after Stage 2a calibration
-(including blocked runs) and refreshed at Stage 5 completion so human reviewers can inspect:
+Automatically rendered to ``output/calibration_dashboard.html`` at Stage 2a checkpoints
+(including blocked runs) and refreshed at Stage 5 completion, and optionally served live
+over localhost (`--serve`) so human reviewers can inspect progress in real time:
   1. Fitting progression over time (stage timeline, Tempered SMC beta(t), AMIS ESS curves)
   2. Data-stream likelihood weighting & final model ensemble weighting (Stacking / Reg / BMA)
   3. Model evolution across Consortium charters, Upfront Lab waves, and full hypotheses
   4. Collected-vs-fitted data audit, external benchmark replay, and cross-stream tension ranking
   5. Small-multiples grid + interactive plot explorer across all fitted streams and folds
+  6. Live Debug & Blockers forensics (heartbeat, verifier gates, pivotal checks, critic findings, decision trace, log tail)
 
-Supports both single-workspace rendering (`render_calibration_dashboard`) and multi-run
-sweep comparison (`render_sweep_calibration_dashboard` / `python3 -m v3.calibration_dashboard`).
+Supports single-workspace rendering (`render_calibration_dashboard`), multi-run / multi-sweep
+comparison (`render_sweep_calibration_dashboard`), and read-only local live server mode
+(`serve_live_dashboard` / `python3 -m v3.calibration_dashboard --serve`).
 Zero external CDN or third-party dependencies; strictly respects holdout-seal status.
 """
 from __future__ import annotations
@@ -21,9 +24,14 @@ import json
 import math
 import os
 import re
+import socket
 import tempfile
+import threading
 import time
-from collections import defaultdict
+import urllib.parse
+import webbrowser
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +89,86 @@ def _safe_json(p: Path) -> dict[str, Any]:
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+def _safe_json_any(p: Path) -> Any:
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+_SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:sk-(?:ant|proj|live|test)?-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,})"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|CONNECTION_STRING|SAS)\s*[=:]\s*)([^\s\"'`,;}{]{6,})"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&]sig=)([^&\s\"']{8,})"), r"\1[REDACTED]"),
+)
+
+_HOLDOUT_KEY_RE = re.compile(
+    r"(?:^|_)(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded)(?:$|_)",
+    re.I,
+)
+
+
+def _mask_secrets(text: str) -> str:
+    """Scrub secret-like API keys, bearer tokens, and SAS signatures before rendering."""
+    out = str(text or "")
+    if not out:
+        return ""
+    for pat, repl in _SECRET_TOKEN_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 16 * 1024 * 1024) -> str:
+    """Read at most the trailing `max_bytes` of a `.log` or `.log.gz` file without slurping huge logs."""
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        if path.name.lower().endswith(".gz"):
+            chunks: deque[bytes] = deque()
+            kept = 0
+            total_read = 0
+            truncated = False
+            with gzip.open(path, "rb") as fh:
+                while total_read < max_gz_bytes:
+                    blk = fh.read(min(65536, max_gz_bytes - total_read))
+                    if not blk:
+                        break
+                    total_read += len(blk)
+                    chunks.append(blk)
+                    kept += len(blk)
+                    while kept > max_bytes and len(chunks) > 1:
+                        dropped = chunks.popleft()
+                        kept -= len(dropped)
+                        truncated = True
+            raw = b"".join(chunks)
+            if len(raw) > max_bytes:
+                raw = raw[-max_bytes:]
+                truncated = True
+            txt = raw.decode("utf-8", errors="replace")
+            if truncated and "\n" in txt:
+                txt = txt.split("\n", 1)[1]
+            return txt
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            raw = fh.read(max_bytes)
+        txt = raw.decode("utf-8", errors="replace")
+        if start > 0 and "\n" in txt:
+            txt = txt.split("\n", 1)[1]
+        return txt
+    except Exception:
+        return ""
 
 
 def _to_float(v: Any) -> float | None:
@@ -158,7 +246,7 @@ def _parse_calib_traces(log_dir: Path | None) -> list[dict[str, Any]]:
         r"lik_evals=(\d+)\s+sec_per_1k=([0-9.eE+-]+)\s+elapsed=([0-9.eE+-]+)s"
     )
     runs: list[dict[str, Any]] = []
-    stage_files = _iter_stage_logs(log_dir, prefix="stage2a_")
+    stage_files = _iter_stage_logs(log_dir, prefix="stage2a")
     for _mt, lp in stage_files:
         clean = _read_text_maybe_gz(lp).replace("\\n", "\n")
         stage_name = _stage_name_from_log(lp)
@@ -672,6 +760,464 @@ def _build_generic_data_audit(app_dir: Path, cal: dict[str, Any], fit_summary: l
     return audit, len(files)
 
 
+def _summarize_verify_report(raw: dict[str, Any], *, allow_holdout: bool) -> dict[str, Any]:
+    """Build a compact, holdout-seal-safe summary of a verifier report JSON."""
+    if not raw:
+        return {"present": False, "ok": None, "stage": "", "hard_codes": [], "hard_failures": [], "warnings": [], "key_metrics": {}}
+    metrics_raw = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
+    safe_keys = (
+        "train_wape",
+        "rolling_origin_wape",
+        "rolling_origin_host_persistence_wape",
+        "posterior_ess",
+        "posterior_pareto_k",
+        "max_rolling_fold_rhat",
+        "deep_ess_status",
+        "solver_conservation_ok",
+        "step_halving_recomputed_max_rel_diff",
+        "synthetic_recovery_min_ess",
+        "train_max_abs_lag1_autocorr",
+    )
+    holdout_keys = (
+        "holdout_wape",
+        "holdout_ci_coverage",
+        "holdout_r2",
+        "holdout_host_persistence_wape",
+    )
+    key_metrics: dict[str, Any] = {}
+    for k in safe_keys:
+        if k in metrics_raw and not _HOLDOUT_KEY_RE.search(k):
+            v = metrics_raw.get(k)
+            if isinstance(v, (bool, str, int, float)) or v is None:
+                key_metrics[k] = round(v, 4) if isinstance(v, float) and math.isfinite(v) else (v if not isinstance(v, float) else None)
+    if allow_holdout:
+        for k in holdout_keys:
+            if k in metrics_raw:
+                v = metrics_raw.get(k)
+                if isinstance(v, (bool, str, int, float)) or v is None:
+                    key_metrics[k] = round(v, 4) if isinstance(v, float) and math.isfinite(v) else (v if not isinstance(v, float) else None)
+    hfs = [_mask_secrets(str(x))[:400] for x in (raw.get("hard_failures") or []) if x is not None][:30]
+    warns = [_mask_secrets(str(x))[:360] for x in (raw.get("warnings") or []) if x is not None][:30]
+    hcodes = [str(x) for x in (raw.get("hard_codes") or []) if x is not None][:30]
+    return {
+        "present": True,
+        "ok": raw.get("ok") if isinstance(raw.get("ok"), bool) else None,
+        "stage": str(raw.get("stage") or ""),
+        "hard_codes": hcodes,
+        "hard_failures": hfs,
+        "warnings": warns,
+        "key_metrics": key_metrics,
+    }
+
+
+def _parse_log_tail_activity(log_path: Path, *, max_events: int = 25) -> dict[str, Any]:
+    """Extract latest heartbeat and last `max_events` non-heartbeat human-readable events from a stage log tail."""
+    try:
+        mt = log_path.stat().st_mtime
+    except OSError:
+        mt = 0.0
+    now = time.time()
+    log_age_s = round(max(0.0, now - mt), 1) if mt > 0 else None
+    tail = _read_log_tail(log_path, max_bytes=131072)
+    events: list[dict[str, str]] = []
+    heartbeat: dict[str, Any] | None = None
+    last_was_heartbeat = False
+
+    def _push(kind: str, text: str) -> None:
+        cleaned = _mask_secrets(" ".join(str(text or "").split()))[:280]
+        if cleaned:
+            events.append({"kind": kind, "text": cleaned})
+
+    for raw_ln in tail.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                obj = None
+            if isinstance(obj, dict):
+                ev_type = str(obj.get("type") or "")
+                if ev_type == "tool_progress":
+                    el = _to_float(obj.get("elapsed_time_seconds"))
+                    heartbeat = {
+                        "tool_name": str(obj.get("tool_name") or "tool"),
+                        "elapsed_s": round(el, 1) if el is not None else None,
+                        "age_s": log_age_s,
+                        "stale": bool(log_age_s is not None and log_age_s > 180.0),
+                    }
+                    last_was_heartbeat = True
+                    continue
+                last_was_heartbeat = False
+                if ev_type == "assistant":
+                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                    for blk in (msg.get("content") or []):
+                        if not isinstance(blk, dict):
+                            continue
+                        btype = str(blk.get("type") or "")
+                        if btype == "tool_use":
+                            tname = str(blk.get("name") or "tool")
+                            tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                            arg_preview = str(
+                                tinp.get("command")
+                                or tinp.get("file_path")
+                                or tinp.get("path")
+                                or tinp.get("pattern")
+                                or tinp.get("description")
+                                or ""
+                            )
+                            _push("TOOL", f"{tname}: {arg_preview}" if arg_preview else tname)
+                        elif btype == "text":
+                            txt = str(blk.get("text") or "").strip()
+                            if txt:
+                                _push("MSG", txt[:240])
+                    continue
+                if ev_type == "result":
+                    sub = str(obj.get("subtype") or "done")
+                    dur = _to_float(obj.get("duration_ms"))
+                    cost = _to_float(obj.get("total_cost_usd"))
+                    parts = [f"stage result: {sub}"]
+                    if obj.get("is_error"):
+                        parts.append("ERROR")
+                    if dur is not None:
+                        parts.append(f"{dur / 1000.0:.1f}s")
+                    if cost is not None:
+                        parts.append(f"${cost:.2f}")
+                    _push("RESULT", " · ".join(parts))
+                    continue
+                if ev_type in ("item.started", "item.completed"):
+                    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                    itype = str(item.get("type") or "")
+                    tag = "CMD" if ev_type == "item.started" else "DONE"
+                    if itype == "command_execution":
+                        cmd_txt = str(item.get("command") or "")
+                        ec = item.get("exit_code")
+                        suffix = f" [rc={ec}]" if (ev_type == "item.completed" and ec is not None) else ""
+                        _push(tag, f"{cmd_txt[:220]}{suffix}")
+                    elif itype == "agent_message" and ev_type == "item.completed":
+                        _push("MSG", str(item.get("text") or "")[:240])
+                    elif itype == "file_change" and ev_type == "item.completed":
+                        ch = [str(c.get("path") or "") for c in (item.get("changes") or []) if isinstance(c, dict)]
+                        _push("EDIT", ", ".join(ch[:6]) or "file_change")
+                    continue
+                if ev_type == "turn.completed":
+                    usg = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+                    _push("RESULT", f"turn completed (in={usg.get('input_tokens', 0)}, out={usg.get('output_tokens', 0)})")
+                    continue
+                if ev_type == "system":
+                    sub = str(obj.get("subtype") or "")
+                    if sub:
+                        _push("SYS", f"system:{sub}")
+                    continue
+                # Skip verbose user/tool_result blobs unless they contain explicit errors
+                if ev_type == "user":
+                    continue
+        last_was_heartbeat = False
+        if "[calib:" in ln:
+            _push("CALIB", ln)
+        elif ln.startswith("[v3]") or "TIMEOUT" in ln or "ERROR" in ln or "Traceback" in ln:
+            _push("WARN", ln)
+        elif not ln.startswith("{"):
+            _push("LOG", ln)
+
+    if heartbeat is not None:
+        heartbeat["active"] = bool(last_was_heartbeat and not heartbeat.get("stale"))
+    return {
+        "active_log": log_path.name,
+        "log_stage": _stage_name_from_log(log_path),
+        "log_age_s": log_age_s,
+        "heartbeat": heartbeat,
+        "recent_events": events[-max_events:],
+    }
+
+
+def _extract_live_debug(
+    app_dir: Path,
+    log_dir: Path | None,
+    job_dir: Path | None,
+    *,
+    allow_holdout: bool,
+) -> dict[str, Any]:
+    """Extract holdout-seal-safe live progress, verifier gates, pivotal checks, critic findings & decision trace."""
+    # 1. Policy gate artifact (pre-holdout decision)
+    pg_raw = _safe_json(app_dir / "output" / "policy_gate.json")
+    policy_gate: dict[str, Any] = {}
+    if pg_raw:
+        policy_gate = {
+            "present": True,
+            "policy_admitted": pg_raw.get("policy_admitted"),
+            "ready_for_policy_runs": pg_raw.get("ready_for_policy_runs"),
+            "policy_gate_reason": str(pg_raw.get("policy_gate_reason") or ""),
+            "study_admission": str(pg_raw.get("study_admission") or ""),
+            "hard_codes": [str(c) for c in (pg_raw.get("hard_codes") or []) if c is not None][:20],
+            "soft_caveats": [str(c) for c in (pg_raw.get("soft_caveats") or []) if c is not None][:20],
+        }
+    else:
+        policy_gate = {"present": False}
+
+    # 2. Verifier reports (cal is pre-holdout; full is post-holdout and redacted while sealed)
+    vcal_raw = _safe_json(app_dir / "v3_verify_cal_report.json")
+    if not vcal_raw and log_dir is not None:
+        vcal_raw = _safe_json(log_dir / "v3_verify_cal_report.json")
+    verify_cal = _summarize_verify_report(vcal_raw, allow_holdout=allow_holdout)
+
+    vfull_candidates = [
+        app_dir / "v3_verify_report.json",
+        app_dir / "output" / "verifier_report.json",
+    ]
+    if log_dir is not None:
+        vfull_candidates.append(log_dir / "v3_verify_report.json")
+    vfull_exists = any(p.is_file() and not p.is_symlink() for p in vfull_candidates)
+    if allow_holdout:
+        vfull_raw: dict[str, Any] = {}
+        for p in vfull_candidates:
+            vfull_raw = _safe_json(p)
+            if vfull_raw:
+                break
+        verify_full = _summarize_verify_report(vfull_raw, allow_holdout=True)
+    else:
+        verify_full = {
+            "present": False,
+            "redacted_while_sealed": bool(vfull_exists),
+            "ok": None,
+            "stage": "",
+            "hard_codes": [],
+            "hard_failures": [],
+            "warnings": [],
+            "key_metrics": {},
+        }
+
+    # 3. Pivotal target checks (merge output/pivotal_target_checks.json with verify_cal.metrics.pivotal_target_results)
+    piv_by_id: dict[str, dict[str, Any]] = {}
+    piv_file = _safe_json_any(app_dir / "output" / "pivotal_target_checks.json")
+    piv_list: list[Any] = []
+    if isinstance(piv_file, list):
+        piv_list = piv_file
+    elif isinstance(piv_file, dict):
+        for k in ("targets", "checks", "results", "pivotal_targets"):
+            if isinstance(piv_file.get(k), list):
+                piv_list = piv_file[k]
+                break
+        else:
+            piv_list = [{"target_id": k, **v} for k, v in piv_file.items() if isinstance(v, dict)]
+
+    vcal_piv = ((vcal_raw.get("metrics") or {}).get("pivotal_target_results") if isinstance(vcal_raw.get("metrics"), dict) else None)
+    vcal_piv_list: list[Any] = []
+    if isinstance(vcal_piv, list):
+        vcal_piv_list = vcal_piv
+    elif isinstance(vcal_piv, dict):
+        vcal_piv_list = [{"target_id": k, **v} for k, v in vcal_piv.items() if isinstance(v, dict)]
+
+    for src_item in piv_list + vcal_piv_list:
+        if not isinstance(src_item, dict):
+            continue
+        tid = str(src_item.get("target_id") or src_item.get("id") or src_item.get("name") or "").strip()
+        if not tid:
+            continue
+        cur = piv_by_id.setdefault(tid, {"target_id": tid})
+        if cur.get("observed") is None:
+            cur["observed"] = _to_float(_first_not_none(src_item.get("observed_anchor"), src_item.get("observed"), src_item.get("target_value")))
+        if cur.get("modeled") is None:
+            cur["modeled"] = _to_float(_first_not_none(src_item.get("modeled_point"), src_item.get("modeled"), src_item.get("modeled_value")))
+        if cur.get("ci_low") is None:
+            cur["ci_low"] = _to_float(src_item.get("ci_low"))
+        if cur.get("ci_high") is None:
+            cur["ci_high"] = _to_float(src_item.get("ci_high"))
+        if cur.get("abs_error") is None:
+            cur["abs_error"] = _to_float(src_item.get("abs_error"))
+        if cur.get("max_abs_error") is None:
+            cur["max_abs_error"] = _to_float(_first_not_none(src_item.get("max_abs_error"), src_item.get("tolerance"), src_item.get("tol")))
+        if cur.get("passed") is None:
+            p_val = _first_not_none(src_item.get("within_tolerance"), src_item.get("passed"), src_item.get("ok"))
+            if isinstance(p_val, bool):
+                cur["passed"] = p_val
+        if cur.get("ci_covers_anchor") is None and isinstance(src_item.get("ci_covers_anchor"), bool):
+            cur["ci_covers_anchor"] = src_item["ci_covers_anchor"]
+        if not cur.get("units") and src_item.get("units"):
+            cur["units"] = str(src_item.get("units"))[:100]
+        claims_raw = src_item.get("affected_claims") or src_item.get("claims") or []
+        if isinstance(claims_raw, list) and claims_raw and not cur.get("claims"):
+            cur["claims"] = [str(c) for c in claims_raw if c][:10]
+    pivotal_targets: list[dict[str, Any]] = []
+    for item in piv_by_id.values():
+        if item.get("abs_error") is None and item.get("observed") is not None and item.get("modeled") is not None:
+            item["abs_error"] = round(abs(item["modeled"] - item["observed"]), 4)
+        if item.get("passed") is None and item.get("abs_error") is not None and item.get("max_abs_error") is not None:
+            item["passed"] = bool(item["abs_error"] <= item["max_abs_error"] + 1e-12)
+        item.setdefault("claims", [])
+        item.setdefault("units", "")
+        pivotal_targets.append(item)
+    pivotal_targets.sort(key=lambda r: (0 if r.get("passed") is False else (1 if r.get("passed") is None else 2), r["target_id"]))
+
+    # 4. Critic HIGH findings & claim review summary
+    critic_findings: list[dict[str, Any]] = []
+    seen_crit: set[tuple[str, str]] = set()
+
+    def _add_critic_obj(source: str, obj: dict[str, Any]) -> None:
+        if not isinstance(obj, dict):
+            return
+        verdict = str(obj.get("verdict") or "")
+        for iss in (obj.get("critical_issues") or []):
+            if not isinstance(iss, dict):
+                continue
+            sev = str(iss.get("severity") or "HIGH").upper()
+            if sev not in ("HIGH", "CRITICAL"):
+                continue
+            cid = str(iss.get("id") or iss.get("review_id") or "")
+            summary_txt = str(
+                iss.get("claim")
+                or iss.get("issue")
+                or iss.get("description")
+                or iss.get("summary")
+                or iss.get("finding")
+                or ""
+            ).strip()
+            if not summary_txt and isinstance(iss.get("claim_links"), dict):
+                summary_txt = "; ".join(f"{k}: {v}" for k, v in list(iss["claim_links"].items())[:2])
+            if not summary_txt:
+                summary_txt = str(obj.get("summary") or "")
+            sig = (source, (cid or summary_txt[:80]).lower())
+            if sig in seen_crit:
+                continue
+            seen_crit.add(sig)
+            critic_findings.append({
+                "source": source,
+                "verdict": verdict,
+                "id": cid,
+                "severity": sev,
+                "axis": str(iss.get("axis") or ""),
+                "decision_impact": str(iss.get("decision_impact") or ""),
+                "root_cause": str(iss.get("root_cause") or ""),
+                "affected_claims": [str(c) for c in (iss.get("affected_claims") or []) if c][:8],
+                "summary": _mask_secrets(summary_txt)[:320],
+            })
+
+    pre_crit = _safe_json(app_dir / "cal_pre_policy_critique.json")
+    if pre_crit:
+        _add_critic_obj("pre_policy_visual", pre_crit.get("visual") or {})
+        _add_critic_obj("pre_policy_mechanistic", pre_crit.get("mechanistic") or {})
+        for mh in (pre_crit.get("merged_high") or []):
+            if isinstance(mh, dict):
+                _add_critic_obj(f"pre_policy_{mh.get('pre_policy_gate') or 'merged'}", {"verdict": "REVISE", "critical_issues": [mh]})
+    if allow_holdout:
+        cm_crit = _safe_json(app_dir / "cross_model_critique.json")
+        if cm_crit:
+            _add_critic_obj("cross_model", cm_crit)
+
+    claim_rev = _safe_json(app_dir / "output" / "claim_review.json")
+    if not claim_rev and log_dir is not None:
+        claim_rev = _safe_json(log_dir / "pre_policy_claim_review.json") or _safe_json(log_dir / "claim_review.json")
+    tier_counts: dict[str, int] = {}
+    if isinstance(claim_rev.get("claims"), dict):
+        for cinfo in claim_rev["claims"].values():
+            if isinstance(cinfo, dict):
+                t = str(cinfo.get("tier") or "unknown")
+                tier_counts[t] = tier_counts.get(t, 0) + 1
+    elif isinstance(pg_raw.get("claim_tiers"), dict):
+        for t in pg_raw["claim_tiers"].values():
+            ts = str(t or "unknown")
+            tier_counts[ts] = tier_counts.get(ts, 0) + 1
+    for cr_f in (claim_rev.get("findings") or []):
+        if not isinstance(cr_f, dict):
+            continue
+        if str(cr_f.get("status") or "").lower() in ("resolved", "closed"):
+            continue
+        sev = str(cr_f.get("severity") or "HIGH").upper()
+        if sev not in ("HIGH", "CRITICAL"):
+            continue
+        rid = str(cr_f.get("review_id") or "")
+        src = str(cr_f.get("review_source") or "claim_review")
+        sig = (src, (rid or str(cr_f.get("claim") or "")[:80]).lower())
+        if sig in seen_crit:
+            continue
+        seen_crit.add(sig)
+        critic_findings.append({
+            "source": src,
+            "verdict": str(cr_f.get("status") or "open"),
+            "id": rid,
+            "severity": sev,
+            "axis": str(cr_f.get("axis") or ""),
+            "decision_impact": str(cr_f.get("decision_impact") or ""),
+            "root_cause": str(cr_f.get("root_cause") or ""),
+            "affected_claims": [str(c) for c in (cr_f.get("affected_claims") or []) if c][:8],
+            "summary": _mask_secrets(str(cr_f.get("claim") or ""))[:320],
+        })
+
+    # 5. Orchestrator decision trace (decision_trace.jsonl)
+    repair_decisions: list[dict[str, Any]] = []
+    if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
+        dt_path = log_dir / "decision_trace.jsonl"
+        if dt_path.is_file() and not dt_path.is_symlink():
+            for ln in _read_log_tail(dt_path, max_bytes=131072).splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                inp = rec.get("inputs") if isinstance(rec.get("inputs"), dict) else {}
+                cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else {}
+                details: list[str] = []
+                if "prev_hards" in inp and "after_hards" in cand:
+                    details.append(f"hards {inp.get('prev_hards')} -> {cand.get('after_hards')}")
+                elif isinstance(inp.get("prev_score"), dict) and isinstance(cand.get("curr_score"), dict):
+                    details.append(f"hards {inp['prev_score'].get('n_hard')} -> {cand['curr_score'].get('n_hard')}")
+                if isinstance(inp.get("before_open_pivotal"), list) and isinstance(cand.get("after_open_pivotal"), list):
+                    details.append(f"open_pivotal {len(inp['before_open_pivotal'])} -> {len(cand['after_open_pivotal'])}")
+                if cand.get("waves_executed") is not None:
+                    details.append(f"waves={cand.get('waves_executed')}, probes={cand.get('n_probes_run')}")
+                if isinstance(inp.get("hard_codes"), list) and inp["hard_codes"]:
+                    details.append("codes=" + ",".join(str(c) for c in inp["hard_codes"][:5]))
+                repair_decisions.append({
+                    "ts": str(rec.get("ts") or ""),
+                    "gate": str(rec.get("gate") or ""),
+                    "decision": str(rec.get("decision") or ""),
+                    "reason": _mask_secrets(str(rec.get("reason") or ""))[:180],
+                    "elapsed_s": _to_float(rec.get("elapsed_s")),
+                    "total_cost_usd": _to_float(rec.get("total_cost_usd")),
+                    "detail": _mask_secrets(" · ".join(details))[:240],
+                })
+    repair_decisions = repair_decisions[-40:]
+
+    # 6. Live activity tail from newest stage log
+    live_activity: dict[str, Any] = {"active_log": "", "log_stage": "", "log_age_s": None, "heartbeat": None, "recent_events": []}
+    if log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
+        logs = _iter_stage_logs(log_dir)
+        if logs:
+            live_activity = _parse_log_tail_activity(logs[-1][1], max_events=25)
+
+    active_verify = verify_full if (allow_holdout and verify_full.get("present")) else verify_cal
+    n_hard = len(active_verify.get("hard_failures") or [])
+    n_warn = len(active_verify.get("warnings") or [])
+    n_piv_miss = sum(1 for r in pivotal_targets if r.get("passed") is False)
+    n_rollbacks = sum(1 for d in repair_decisions if "rollback" in str(d.get("decision") or "").lower())
+
+    return {
+        "policy_gate": policy_gate,
+        "verify_cal": verify_cal,
+        "verify_full": verify_full,
+        "pivotal_targets": pivotal_targets,
+        "critic_findings": critic_findings[:30],
+        "claim_tier_counts": tier_counts,
+        "repair_decisions": repair_decisions,
+        "live_activity": live_activity,
+        "summary": {
+            "verifier_ok": active_verify.get("ok"),
+            "verifier_stage": active_verify.get("stage") or "",
+            "n_hard_failures": n_hard,
+            "n_warnings": n_warn,
+            "n_pivotal_miss": n_piv_miss,
+            "n_pivotal_total": len(pivotal_targets),
+            "n_critic_high": len(critic_findings),
+            "n_rollbacks": n_rollbacks,
+        },
+    }
+
+
 def extract_workspace_payload(
     app_dir: Path,
     *,
@@ -680,10 +1226,12 @@ def extract_workspace_payload(
     title: str | None = None,
     seal_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Extract all calibration, weighting, model evolution, tension, and time-series data for one workspace."""
+    """Extract all calibration, weighting, model evolution, tension, debug, and time-series data for one workspace."""
     cal = _safe_json(app_dir / "output" / "calibration.json")
     seal_aud = _safe_json(app_dir / "output" / "holdout_seal_audit.json")
     led = seal_ledger if isinstance(seal_ledger, dict) else {}
+    if not led and log_dir is not None:
+        led = _safe_json(log_dir / "holdout_seal_ledger.json")
     meta = _safe_json((log_dir / "v3_run_meta.json") if log_dir is not None else Path("/nonexistent"))
     state = _safe_json((job_dir / "state.json") if job_dir is not None else Path("/nonexistent"))
     cap = _safe_json((job_dir / "cap_projection.json") if job_dir is not None else Path("/nonexistent"))
@@ -755,6 +1303,7 @@ def extract_workspace_payload(
     benchmarks = _extract_benchmarks(cal)
     data_audit, n_manifest = _build_generic_data_audit(app_dir, cal, fit_summary, benchmarks)
     data_inventory = _extract_data_inventory(app_dir, allow_holdout=allow_holdout)
+    debug_info = _extract_live_debug(app_dir, log_dir, job_dir, allow_holdout=allow_holdout)
 
     # Post-fitting Cross-Stream Tension Ranking (provenance reported only when explicitly tagged)
     tensions: list[dict[str, Any]] = []
@@ -803,6 +1352,18 @@ def extract_workspace_payload(
     tot_sec = _to_float(meta.get("total_seconds"))
     elapsed_h = round(((hb or time.time()) - started) / 3600.0, 2) if started else (round(tot_sec / 3600.0, 2) if tot_sec else None)
 
+    vcal_km = (debug_info.get("verify_cal") or {}).get("key_metrics") or {}
+    train_wape_ov = _to_float(vcal_km.get("train_wape"))
+    roll_wape_ov = _to_float(vcal_km.get("rolling_origin_wape"))
+    if train_wape_ov is None:
+        tw_vals = [r["wape_stacked"] for r in fit_summary if r["split"] == "train" and r.get("wape_stacked") is not None]
+        if tw_vals:
+            train_wape_ov = round(sum(tw_vals) / len(tw_vals), 4)
+    if roll_wape_ov is None:
+        rw_vals = [r["wape_stacked"] for r in fit_summary if r["split"].startswith("rolling") and r.get("wape_stacked") is not None]
+        if rw_vals:
+            roll_wape_ov = round(sum(rw_vals) / len(rw_vals), 4)
+
     run_id = job_dir.name if job_dir is not None else app_dir.parent.name
     return {
         "job_id": run_id,
@@ -819,6 +1380,7 @@ def extract_workspace_payload(
         "param_counts": param_counts,
         "ess_summary": {"H1": ess_h1, "H2": ess_h2, "overall": ess_ov},
         "rhat_summary": {"H1": rhat_h1, "H2": rhat_h2, "overall": rhat_ov},
+        "wape_summary": {"train": train_wape_ov, "rolling": roll_wape_ov},
         "calibration_method": {
             "sampler": cal_m.get("sampler") or ((cal.get("sampler") or {}).get("method") if isinstance(cal.get("sampler"), dict) else None) or "Bayesian calibration",
             "likelihood": cal_m.get("likelihood") or "",
@@ -848,6 +1410,7 @@ def extract_workspace_payload(
         "manifest_file_count": n_manifest,
         "fit_summary": fit_summary,
         "fit_series": series_map,
+        "debug": debug_info,
     }
 
 
@@ -915,6 +1478,29 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   a.src-link { color:var(--accent); text-decoration:none; word-break:break-all; font-size:11.5px; }
   a.src-link:hover { text-decoration:underline; }
   pre.forensics { background:#0f172a; color:#e2e8f0; padding:14px; border-radius:8px; font-size:11.5px; overflow-x:auto; max-height:420px; white-space:pre-wrap; }
+  .live-bar { display:none; align-items:center; gap:8px; flex-wrap:wrap; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); padding:6px 10px; border-radius:8px; font-size:12px; color:#e2e8f0; }
+  .live-bar.visible { display:flex; }
+  .live-dot { width:9px; height:9px; border-radius:50%; background:#22c55e; display:inline-block; box-shadow:0 0 0 0 rgba(34,197,94,0.7); animation:livePulse 1.8s infinite; }
+  .live-dot.paused { background:#f59e0b; animation:none; }
+  .live-dot.err { background:#ef4444; animation:none; }
+  @keyframes livePulse { 0%{box-shadow:0 0 0 0 rgba(34,197,94,0.7)} 70%{box-shadow:0 0 0 7px rgba(34,197,94,0)} 100%{box-shadow:0 0 0 0 rgba(34,197,94,0)} }
+  .live-btn { background:rgba(255,255,255,0.14); color:#fff; border:1px solid rgba(255,255,255,0.22); border-radius:6px; padding:3px 9px; font-size:11.5px; font-weight:600; cursor:pointer; }
+  .live-btn:hover { background:rgba(255,255,255,0.24); }
+  .live-sel { background:#0f172a; color:#fff; border:1px solid rgba(255,255,255,0.25); border-radius:6px; padding:2px 6px; font-size:11.5px; }
+  .console-tail { background:#0f172a; color:#e2e8f0; border-radius:8px; padding:10px 12px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; max-height:380px; overflow-y:auto; }
+  .ev-row { display:flex; gap:8px; align-items:flex-start; padding:3px 0; border-bottom:1px solid rgba(148,163,184,0.12); word-break:break-word; }
+  .ev-tag { flex:0 0 auto; font-size:10px; font-weight:700; padding:1px 6px; border-radius:4px; background:#334155; color:#e2e8f0; min-width:50px; text-align:center; }
+  .ev-tag.TOOL, .ev-tag.CMD { background:#1d4ed8; color:#dbeafe; }
+  .ev-tag.CALIB { background:#0f766e; color:#ccfbf1; }
+  .ev-tag.WARN { background:#991b1b; color:#fee2e2; }
+  .ev-tag.RESULT, .ev-tag.DONE { background:#166534; color:#dcfce7; }
+  .ev-tag.MSG { background:#6d28d9; color:#ede9fe; }
+  .metric-chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 10px; }
+  .metric-chip { background:#f8fafc; border:1px solid var(--border); border-radius:6px; padding:4px 8px; font-size:11.5px; }
+  .fail-list { margin:8px 0 0; padding-left:18px; font-size:12px; color:#991b1b; }
+  .fail-list li { margin-bottom:4px; }
+  .warn-list { margin:8px 0 0; padding-left:18px; font-size:12px; color:#92400e; }
+  .warn-list li { margin-bottom:4px; }
 </style>
 </head>
 <body>
@@ -923,18 +1509,43 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <h1>Calibration, Model Evolution &amp; Weighting Dashboard</h1>
     <div class="sub" id="header-sub">Loading...</div>
   </div>
-  <div class="run-tabs" id="run-tabs"></div>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <div class="live-bar" id="live-bar">
+      <span class="live-dot" id="live-dot"></span>
+      <b id="live-label">LIVE</b>
+      <button class="live-btn" id="live-toggle">Pause</button>
+      <button class="live-btn" id="live-refresh">Refresh</button>
+      <select class="live-sel" id="live-interval" title="Auto-refresh interval">
+        <option value="5000">5s</option>
+        <option value="15000">15s</option>
+        <option value="30000">30s</option>
+        <option value="60000">60s</option>
+      </select>
+      <span id="live-updated" style="color:#cbd5e1;font-size:11.5px"></span>
+    </div>
+    <div class="run-tabs" id="run-tabs"></div>
+  </div>
 </header>
 <main id="app"></main>
 <div class="tooltip" id="tooltip"></div>
 <script>
 const DATA = __PAYLOAD_JSON__;
+const LIVE_MODE = __LIVE_MODE__;
+let POLL_MS = __POLL_MS__;
+let livePaused = false;
+let liveTimer = null;
+let liveInFlight = false;
+let liveLastErr = "";
+let liveLastOkAt = "";
 const COLORS = ["#2563eb","#0d9488","#ea580c","#7c3aed","#d97706","#db2777","#0891b2","#4f46e5"];
 const tip = document.getElementById("tooltip");
 let currentTab = DATA.runs.length ? DATA.runs[0].job_id : "compare";
 let currentSubView = "calib";
+const dvUiByRun = {};
+const fitUiByRun = {};
 function fmt(v,d=3){ return (v===null||v===undefined||Number.isNaN(v))?"—":Number(v).toFixed(d); }
 function fmtPct(v){ return (v===null||v===undefined||Number.isNaN(v))?"—":(Number(v)*100).toFixed(1)+"%"; }
+function fmtAge(sec){ if(sec===null||sec===undefined||Number.isNaN(sec)) return "—"; const s=Math.max(0,Math.round(Number(sec))); if(s<60) return s+"s"; const m=Math.floor(s/60), r=s%60; if(m<60) return m+"m "+r+"s"; const h=Math.floor(m/60); return h+"h "+(m%60)+"m"; }
 function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 let _TIPS = [];
 function addTip(lines){ _TIPS.push(lines); return _TIPS.length - 1; }
@@ -1087,7 +1698,9 @@ function renderDataView(run){
   const nPdf = files.filter(f => f.ext === "pdf").length;
   const nXml = files.filter(f => f.ext === "xml").length;
   const nLinked = files.filter(f => f.url).length;
-  const dvState = { ext: "ALL", q: "", previewFile: "" };
+  if (!dvUiByRun[run.job_id]) dvUiByRun[run.job_id] = { ext: "ALL", q: "", previewFile: "" };
+  const dvState = dvUiByRun[run.job_id];
+  if (!exts.includes(dvState.ext)) dvState.ext = "ALL";
 
   const pane = document.getElementById("subview-pane");
   pane.innerHTML = `
@@ -1101,8 +1714,8 @@ function renderDataView(run){
       <h2>Gathered &amp; Extracted Evidence Catalog (with Source Links)</h2>
       <p class="desc">Every file recorded in <code>data_collected/manifest.json</code> with its upstream source URL, extracted schema/row count, and provenance.${inv.sealed_redacted ? " <b>Holdout seal active:</b> CSV row previews and forensics notes are withheld until unlock." : " Click any CSV row to preview extracted sample rows."}</p>
       <div class="controls">
-        <label>Type: <select id="dv-ext">${exts.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join("")}</select></label>
-        <label>Search: <input class="search-inp" id="dv-q" placeholder="Filter by filename, source, column, or URL..." /></label>
+        <label>Type: <select id="dv-ext">${exts.map(e => `<option value="${esc(e)}" ${e===dvState.ext?'selected':''}>${esc(e)}</option>`).join("")}</select></label>
+        <label>Search: <input class="search-inp" id="dv-q" value="${esc(dvState.q)}" placeholder="Filter by filename, source, column, or URL..." /></label>
         <span id="dv-count" style="color:#64748b;font-size:12px"></span>
       </div>
       <div id="dv-preview"></div>
@@ -1169,10 +1782,117 @@ function renderDataView(run){
   drawTable();
 }
 
+function renderVerifyBlock(title, v){
+  if(!v || !v.present){
+    if(v && v.redacted_while_sealed) return `<div class="note-box"><b>${esc(title)}:</b> Withheld while holdout seal is active.</div>`;
+    return `<div style="color:#64748b;font-size:12.5px;padding:6px 0">${esc(title)}: not generated yet.</div>`;
+  }
+  const okPill = v.ok === true ? '<span class="pill pill-ok">PASS</span>' : (v.ok === false ? `<span class="pill pill-bad">FAIL (${(v.hard_failures||[]).length} hard)</span>` : '<span class="pill pill-gray">UNKNOWN</span>');
+  const codes = (v.hard_codes||[]).map(c => `<span class="pill pill-bad" style="margin-right:4px">${esc(c)}</span>`).join("");
+  const km = Object.entries(v.key_metrics||{});
+  const kmHtml = km.length ? `<div class="metric-chips">${km.map(([k,val]) => `<span class="metric-chip"><span style="color:#64748b">${esc(k)}:</span> <b>${esc(val===null?"—":String(val))}</b></span>`).join("")}</div>` : "";
+  const hfHtml = (v.hard_failures||[]).length ? `<ul class="fail-list">${v.hard_failures.map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : `<div style="font-size:12px;color:#166534;margin-top:6px">Zero hard failures.</div>`;
+  const wHtml = (v.warnings||[]).length ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;font-weight:600;color:#92400e">Warnings (${v.warnings.length})</summary><ul class="warn-list">${v.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></details>` : "";
+  return `<div style="margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><b>${esc(title)}</b> ${okPill} ${codes}</div>${kmHtml}${hfHtml}${wHtml}</div>`;
+}
+
+function renderDebugView(run){
+  const dbg = run.debug || {};
+  const act = dbg.live_activity || {};
+  const hb = act.heartbeat || null;
+  const sum = dbg.summary || {};
+  const pg = dbg.policy_gate || {};
+  const piv = dbg.pivotal_targets || [];
+  const crits = dbg.critic_findings || [];
+  const decs = dbg.repair_decisions || [];
+  const tiers = dbg.claim_tier_counts || {};
+  const tierTxt = Object.entries(tiers).map(([k,v]) => `${k}: ${v}`).join(" · ") || "—";
+
+  const hbVal = hb ? `${esc(hb.tool_name)} (${fmtAge(hb.elapsed_s)})` : (run.vm_state === "running" ? "Active (no tool heartbeat)" : "Idle / finished");
+  const hbPill = hb ? (hb.active ? '<span class="pill pill-ok">LIVE</span>' : (hb.stale ? '<span class="pill pill-warn">STALE</span>' : '<span class="pill pill-gray">LAST</span>')) : '';
+  const pgLabel = pg.present ? (pg.policy_admitted ? '<span class="pill pill-ok">ADMITTED</span>' : `<span class="pill pill-bad">BLOCKED</span>`) : '<span class="pill pill-gray">PENDING</span>';
+  const vOkPill = sum.verifier_ok === true ? '<span class="pill pill-ok">PASS</span>' : (sum.verifier_ok === false ? `<span class="pill pill-bad">${sum.n_hard_failures||0} HARD</span>` : '<span class="pill pill-gray">PENDING</span>');
+
+  const pane = document.getElementById("subview-pane");
+  pane.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi"><div class="lbl">Active Stage Log</div><div class="val" style="font-size:14.5px;word-break:break-all">${esc(act.active_log || run.active_stage || "—")}</div><div class="meta">Updated ${act.log_age_s != null ? fmtAge(act.log_age_s) + " ago" : "—"}</div></div>
+      <div class="kpi"><div class="lbl">Tool Heartbeat</div><div class="val" style="font-size:15px">${hbVal} ${hbPill}</div><div class="meta">${hb && hb.age_s != null ? "Log age: " + fmtAge(hb.age_s) : "State: " + esc(run.vm_state)}</div></div>
+      <div class="kpi"><div class="lbl">Verifier Gates</div><div class="val" style="font-size:16px">${vOkPill} <span class="pill pill-warn">${sum.n_warnings||0} warn</span></div><div class="meta">Pivotal misses: ${sum.n_pivotal_miss||0}/${sum.n_pivotal_total||0} · Rollbacks: ${sum.n_rollbacks||0}</div></div>
+      <div class="kpi"><div class="lbl">Policy Gate &amp; Claim Tiers</div><div class="val" style="font-size:15px">${pgLabel}</div><div class="meta">${esc(pg.policy_gate_reason || tierTxt)}</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Verifier Gates &amp; Blockers <span class="pill pill-blue">${esc(sum.verifier_stage || "cal")}</span></h2>
+      ${renderVerifyBlock("Pre-Holdout Calibration Verifier (v3_verify_cal_report.json)", dbg.verify_cal)}
+      ${(dbg.verify_full && (dbg.verify_full.present || dbg.verify_full.redacted_while_sealed)) ? `<hr style="border:none;border-top:1px solid var(--border);margin:12px 0"/>` + renderVerifyBlock("Post-Unlock Full Verifier (v3_verify_report.json)", dbg.verify_full) : ""}
+    </div>
+
+    <div class="card">
+      <h2>Pivotal Target Checks <span class="pill ${sum.n_pivotal_miss ? 'pill-bad' : (piv.length ? 'pill-ok' : 'pill-gray')}">${piv.length - (sum.n_pivotal_miss||0)}/${piv.length} pass</span></h2>
+      <p class="desc">Contractual pivotal calibration anchors from <code>output/pivotal_target_checks.json</code> and verifier metrics. Missed targets appear first.</p>
+      ${piv.length ? `<div class="scroll-tbl"><table>
+        <thead><tr><th>Status</th><th>Target ID</th><th class="num">Observed</th><th class="num">Modeled (95% CI)</th><th class="num">Abs Err / Tol</th><th>CI Covers</th><th>Affected Claims</th></tr></thead>
+        <tbody>${piv.map(p => `<tr>
+          <td>${p.passed === true ? '<span class="pill pill-ok">PASS</span>' : (p.passed === false ? '<span class="pill pill-bad">MISS</span>' : '<span class="pill pill-gray">N/A</span>')}</td>
+          <td><b><code>${esc(p.target_id)}</code></b>${p.units ? `<div style="font-size:10.5px;color:#64748b">${esc(p.units)}</div>` : ""}</td>
+          <td class="num"><b>${fmt(p.observed, 3)}</b></td>
+          <td class="num">${fmt(p.modeled, 3)}${p.ci_low!=null&&p.ci_high!=null?`<div style="font-size:10.5px;color:#64748b">[${fmt(p.ci_low,3)}, ${fmt(p.ci_high,3)}]</div>`:""}</td>
+          <td class="num"><b>${fmt(p.abs_error, 3)}</b> / ${fmt(p.max_abs_error, 3)}</td>
+          <td>${p.ci_covers_anchor === true ? '<span class="pill pill-ok">YES</span>' : (p.ci_covers_anchor === false ? '<span class="pill pill-bad">NO</span>' : '—')}</td>
+          <td>${(p.claims||[]).map(c => `<span class="col-chip">${esc(c)}</span>`).join("") || "—"}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>` : `<div style="color:#64748b;font-size:12.5px">No pivotal target checks written yet.</div>`}
+    </div>
+
+    <div class="grid-2">
+      <div class="card" style="margin-bottom:0">
+        <h2>Critic HIGH Findings <span class="pill ${crits.length ? 'pill-warn' : 'pill-ok'}">${crits.length}</span></h2>
+        <p class="desc">Pre-policy visual/mechanistic critics, open claim-review findings${run.seal_status==='unlocked'||run.seal_status==='not_configured'||run.seal_status==='literature_only'?', and cross-model critique':''}.</p>
+        ${crits.length ? `<div class="scroll-tbl"><table>
+          <thead><tr><th>Source</th><th>Impact / Axis</th><th>Summary &amp; Affected Claims</th></tr></thead>
+          <tbody>${crits.map(c => `<tr>
+            <td><b>${esc(c.source)}</b><div><span class="pill pill-bad">${esc(c.severity)}</span> ${c.id ? `<span class="col-chip">${esc(c.id)}</span>` : ""}</div></td>
+            <td style="font-size:11.5px">${esc(c.decision_impact || c.verdict || "—")}${c.axis ? `<div style="color:#64748b">${esc(c.axis)}</div>` : ""}</td>
+            <td style="font-size:12px">${esc(c.summary)}${(c.affected_claims||[]).length ? `<div style="margin-top:3px">${c.affected_claims.map(x => `<span class="col-chip">${esc(x)}</span>`).join("")}</div>` : ""}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>` : `<div style="color:#64748b;font-size:12.5px">No HIGH critic findings logged yet.</div>`}
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h2>Gate &amp; Repair Decisions <span class="pill pill-blue">${decs.length}</span></h2>
+        <p class="desc">Host orchestrator keep/rollback/gate trail from <code>decision_trace.jsonl</code> (claim tiers: ${esc(tierTxt)}).</p>
+        ${decs.length ? `<div class="scroll-tbl"><table>
+          <thead><tr><th>Gate</th><th>Decision</th><th>Reason &amp; Delta</th><th class="num">Elapsed / Cost</th></tr></thead>
+          <tbody>${decs.slice().reverse().map(d => {
+            const decLow = String(d.decision||"").toLowerCase();
+            const dCls = decLow.includes("keep") || decLow.includes("admit") || decLow.includes("pass") ? "pill-ok" : (decLow.includes("rollback") || decLow.includes("block") || decLow.includes("fail") ? "pill-bad" : "pill-warn");
+            return `<tr>
+              <td><b><code>${esc(d.gate)}</code></b><div style="font-size:10.5px;color:#64748b">${esc(d.ts)}</div></td>
+              <td><span class="pill ${dCls}">${esc(d.decision)}</span></td>
+              <td style="font-size:11.5px"><b>${esc(d.reason)}</b>${d.detail ? `<div style="color:#475569">${esc(d.detail)}</div>` : ""}</td>
+              <td class="num" style="white-space:nowrap">${d.elapsed_s != null ? (d.elapsed_s/3600).toFixed(2)+"h" : "—"}${d.total_cost_usd != null ? `<div style="font-size:10.5px;color:#64748b">$${fmt(d.total_cost_usd,2)}</div>` : ""}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table></div>` : `<div style="color:#64748b;font-size:12.5px">No orchestrator gate decisions recorded yet.</div>`}
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Activity Tail <span class="pill pill-gray">${(act.recent_events||[]).length} recent events</span></h2>
+      <p class="desc">Last ${(act.recent_events||[]).length} non-heartbeat events from <code>${esc(act.active_log || "active log")}</code> (tail-bounded read; secrets redacted).</p>
+      ${(act.recent_events||[]).length ? `<div class="console-tail">${act.recent_events.map(ev => `<div class="ev-row"><span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span><span>${esc(ev.text)}</span></div>`).join("")}</div>` : `<div style="color:#64748b;font-size:12.5px">No stage log events available yet.</div>`}
+    </div>`;
+}
+
 function renderRun(run){
   _TIPS = [];
   const ens=run.ensemble_stacking||{}, essOv=run.ess_summary?.overall, rhatOv=run.rhat_summary?.overall;
   const ensTxt=Object.entries(ens.weights||{}).map(([k,v])=>`${k} ${(Number(v)*100).toFixed(0)}%`).join(" / ")||"Pending";
+  const dsum = run.debug?.summary || {};
+  const nBlk = (dsum.n_hard_failures || 0) + (dsum.n_pivotal_miss || 0);
+  const dbgBadge = nBlk > 0
+    ? ` <span class="pill pill-bad">${dsum.n_hard_failures||0} hard${dsum.n_pivotal_miss ? ' · ' + dsum.n_pivotal_miss + ' miss' : ''}</span>`
+    : (dsum.verifier_ok === true ? ' <span class="pill pill-ok">PASS</span>' : (run.vm_state === "running" ? ' <span class="pill pill-warn">LIVE</span>' : ''));
   document.getElementById("app").innerHTML=`
     <div class="kpi-grid">
       <div class="kpi"><div class="lbl">Stage &amp; State</div><div class="val" style="font-size:15px">${esc(run.active_stage)}</div><div class="meta">${esc(run.vm_state)} · ${esc(run.last_sync_local)}</div></div>
@@ -1185,11 +1905,14 @@ function renderRun(run){
     <div class="subtabs">
       <button class="subtab ${currentSubView==='calib'?'active':''}" id="btn-sv-calib">Calibration, Models &amp; Weighting</button>
       <button class="subtab ${currentSubView==='data'?'active':''}" id="btn-sv-data">Data View (${run.manifest_file_count||0} Gathered &amp; Extracted Files)</button>
+      <button class="subtab ${currentSubView==='debug'?'active':''}" id="btn-sv-debug">Live Debug &amp; Blockers${dbgBadge}</button>
     </div>
     <div id="subview-pane"></div>`;
   document.getElementById("btn-sv-calib").onclick = () => { currentSubView = "calib"; renderRun(run); };
   document.getElementById("btn-sv-data").onclick = () => { currentSubView = "data"; renderRun(run); };
+  document.getElementById("btn-sv-debug").onclick = () => { currentSubView = "debug"; renderRun(run); };
   if (currentSubView === "data") { renderDataView(run); return; }
+  if (currentSubView === "debug") { renderDebugView(run); return; }
   document.getElementById("subview-pane").innerHTML=`
     <div class="card">
       <h2>1. Fitting Progression Over Time <span class="pill pill-blue">${run.stages.length} stages · ${run.traces.length} SMC/AMIS trajectories</span></h2>
@@ -1258,7 +1981,13 @@ function renderRun(run){
   const summary=run.fit_summary||[], splits=["ALL",...new Set(summary.map(r=>r.split))], metrics=["ALL",...new Set(summary.map(r=>r.metric))];
   const pref=[...summary.filter(r=>r.split.includes("native")),...summary.filter(r=>r.split==="train"),...summary.filter(r=>r.split.includes("holdout")),...summary.filter(r=>r.split.startsWith("rolling"))];
   const seenP=new Set(), gridOrder=pref.filter(r=>{if(seenP.has(r.id))return false;seenP.add(r.id);return true;});
-  const ui={split:"ALL",metric:"ALL",selectedId:gridOrder[0]?.id||summary[0]?.id||"",showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false};
+  if (!fitUiByRun[run.job_id]) {
+    fitUiByRun[run.job_id] = {split:"ALL",metric:"ALL",selectedId:gridOrder[0]?.id||summary[0]?.id||"",showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false};
+  }
+  const ui = fitUiByRun[run.job_id];
+  if (!splits.includes(ui.split)) ui.split = "ALL";
+  if (!metrics.includes(ui.metric)) ui.metric = "ALL";
+  if (!ui.selectedId || !summary.some(r=>r.id===ui.selectedId)) ui.selectedId = gridOrder[0]?.id||summary[0]?.id||"";
   function drawFit(){
     document.getElementById("small-multiples").innerHTML=gridOrder.slice(0,15).map(r=>`<div class="mini-card ${r.id===ui.selectedId?'selected':''}" data-mini="${esc(r.id)}"><div class="mini-hdr"><span>${esc(r.metric)} [${esc(r.stratum)}]</span><span class="mini-sub">${esc(r.split)} · n=${r.n_obs}</span></div>${makeMiniChartSVG(run.fit_series[r.id])}<div class="mini-sub" style="display:flex;justify-content:space-between"><span>WAPE: <b>${fmt(r.wape_stacked,2)}</b></span><span>95% CI: <b>${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</b></span></div></div>`).join("");
     document.querySelectorAll("#small-multiples [data-mini]").forEach(el=>{el.onclick=()=>{ui.selectedId=el.getAttribute("data-mini");drawFit();};});
@@ -1290,15 +2019,134 @@ function renderRun(run){
 }
 
 function renderCompare(){
-  document.getElementById("app").innerHTML=`<div class="card"><h2>Side-by-Side Run Comparison</h2><table><thead><tr><th>Run</th><th>Stage</th><th class="num">Elapsed</th><th class="num">Params</th><th class="num">ESS (H1/H2)</th><th class="num">Max R-hat</th><th>Ensemble Split</th></tr></thead><tbody>`+
-    DATA.runs.map(r=>`<tr><td><b>${esc(r.title)}</b></td><td><span class="pill pill-blue">${esc(r.active_stage)}</span></td><td class="num">${r.elapsed_hours??"—"}h</td><td class="num">${Object.entries(r.param_counts||{}).map(([k,v])=>esc(k)+":"+esc(v)+"D").join(", ")||"—"}</td><td class="num"><b>${fmt(r.ess_summary?.H1,1)}</b> / ${fmt(r.ess_summary?.H2,1)}</td><td class="num">${fmt(r.rhat_summary?.overall,4)}</td><td><b>${Object.entries(r.ensemble_stacking?.weights||{}).map(([k,v])=>`${esc(k)}: ${(Number(v)*100).toFixed(1)}%`).join(" / ")||"—"}</b></td></tr>`).join("")+`</tbody></table></div>`;
+  document.getElementById("app").innerHTML=`<div class="card"><h2>Side-by-Side Run Comparison</h2><p class="desc">Click any run row to inspect its calibration trajectories, data view, and live debug blockers.</p><div class="scroll-tbl" style="max-height:none"><table><thead><tr><th>Run</th><th>State</th><th>Active Stage</th><th>Verifier &amp; Pivotal</th><th class="num">ESS (H1/H2)</th><th class="num">Max R-hat</th><th class="num">Train / Roll WAPE</th><th>Ensemble Split</th><th class="num">Elapsed / LLM Cost</th></tr></thead><tbody>`+
+    DATA.runs.map(r=>{
+      const ds = r.debug?.summary || {};
+      const stLow = String(r.vm_state||"").toLowerCase();
+      const stCls = stLow === "running" ? "pill-warn" : (stLow.includes("block") || stLow.includes("fail") ? "pill-bad" : "pill-ok");
+      const vBadge = ds.verifier_ok === true
+        ? '<span class="pill pill-ok">PASS</span>'
+        : (ds.verifier_ok === false
+          ? `<span class="pill pill-bad">${ds.n_hard_failures||0} hard</span> <span class="pill pill-warn">${ds.n_warnings||0}w</span>`
+          : '<span class="pill pill-gray">Pending</span>');
+      const pivTag = ds.n_pivotal_total ? `<div style="font-size:10.5px;color:${ds.n_pivotal_miss?'#991b1b':'#166534'};margin-top:2px">Pivotal: ${ds.n_pivotal_total - (ds.n_pivotal_miss||0)}/${ds.n_pivotal_total}</div>` : "";
+      const tw = r.wape_summary?.train, rw = r.wape_summary?.rolling;
+      return `<tr class="clickable" data-cmp-job="${esc(r.job_id)}">
+        <td><b>${esc(r.title)}</b><div style="font-size:10.5px;color:#64748b">${esc(r.last_sync_local)}</div></td>
+        <td><span class="pill ${stCls}">${esc(r.vm_state)}</span></td>
+        <td><span class="pill pill-blue">${esc(r.active_stage)}</span></td>
+        <td>${vBadge}${pivTag}</td>
+        <td class="num"><b>${fmt(r.ess_summary?.H1,1)}</b> / ${fmt(r.ess_summary?.H2,1)}</td>
+        <td class="num">${fmt(r.rhat_summary?.overall,4)}</td>
+        <td class="num"><b>${fmt(tw,3)}</b> / ${fmt(rw,3)}</td>
+        <td><b>${Object.entries(r.ensemble_stacking?.weights||{}).map(([k,v])=>`${esc(k)}: ${(Number(v)*100).toFixed(1)}%`).join(" / ")||"—"}</b></td>
+        <td class="num">${r.elapsed_hours!=null?r.elapsed_hours+"h":"—"}<div style="font-size:10.5px;color:#64748b">${r.llm_cost_usd!=null?"$"+fmt(r.llm_cost_usd,2):"—"}</div></td>
+      </tr>`;
+    }).join("")+`</tbody></table></div></div>`;
+  document.querySelectorAll("[data-cmp-job]").forEach(tr => {
+    tr.onclick = () => { currentTab = tr.getAttribute("data-cmp-job"); render(); };
+  });
 }
-function render(){ renderTabs(); if(currentTab==="compare") renderCompare(); else { const r=DATA.runs.find(x=>x.job_id===currentTab)||DATA.runs[0]; if(r) renderRun(r); } }
+
+function updateLiveBar(){
+  if (!LIVE_MODE) return;
+  const bar = document.getElementById("live-bar");
+  bar.classList.add("visible");
+  const dot = document.getElementById("live-dot");
+  const lbl = document.getElementById("live-label");
+  const tgl = document.getElementById("live-toggle");
+  const upd = document.getElementById("live-updated");
+  const sel = document.getElementById("live-interval");
+  if (sel && Array.from(sel.options).some(o => Number(o.value) === POLL_MS)) sel.value = String(POLL_MS);
+  dot.className = "live-dot" + (liveLastErr ? " err" : (livePaused ? " paused" : ""));
+  lbl.textContent = liveLastErr ? "RETRYING" : (livePaused ? "PAUSED" : "LIVE");
+  tgl.textContent = livePaused ? "Resume" : "Pause";
+  upd.textContent = liveLastErr ? liveLastErr : (liveLastOkAt ? `Updated ${liveLastOkAt}` : `Every ${Math.round(POLL_MS/1000)}s`);
+}
+
+async function refreshLive(force){
+  if (!LIVE_MODE || liveInFlight) return;
+  liveInFlight = true;
+  try {
+    const resp = await fetch(force ? "/api/data?force=1" : "/api/data", { cache: "no-store" });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const fresh = await resp.json();
+    if (!fresh || !Array.isArray(fresh.runs)) throw new Error("Invalid payload");
+    const scrollY = window.scrollY;
+    const ae = document.activeElement;
+    const keepInput = ae && ae.id === "dv-q" ? { start: ae.selectionStart, end: ae.selectionEnd } : null;
+    Object.assign(DATA, fresh);
+    if (currentTab !== "compare" && !DATA.runs.some(r => r.job_id === currentTab)) {
+      currentTab = DATA.runs.length ? DATA.runs[0].job_id : "compare";
+    }
+    liveLastErr = "";
+    liveLastOkAt = new Date().toLocaleTimeString();
+    render();
+    window.scrollTo(0, scrollY);
+    if (keepInput) {
+      const inp = document.getElementById("dv-q");
+      if (inp) { inp.focus(); try { inp.setSelectionRange(keepInput.start, keepInput.end); } catch(_e){} }
+    }
+  } catch (err) {
+    liveLastErr = "Disconnected — retrying";
+  } finally {
+    liveInFlight = false;
+    updateLiveBar();
+    scheduleLivePoll();
+  }
+}
+
+function scheduleLivePoll(){
+  if (!LIVE_MODE) return;
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  if (!livePaused) {
+    liveTimer = setTimeout(() => refreshLive(false), POLL_MS);
+  }
+}
+
+function initLiveMode(){
+  if (!LIVE_MODE) return;
+  const tgl = document.getElementById("live-toggle");
+  const ref = document.getElementById("live-refresh");
+  const sel = document.getElementById("live-interval");
+  if (tgl) tgl.onclick = () => { livePaused = !livePaused; updateLiveBar(); scheduleLivePoll(); };
+  if (ref) ref.onclick = () => { refreshLive(true); };
+  if (sel) sel.onchange = e => { POLL_MS = Math.max(2000, Number(e.target.value) || 15000); updateLiveBar(); scheduleLivePoll(); };
+  liveLastOkAt = new Date().toLocaleTimeString();
+  updateLiveBar();
+  scheduleLivePoll();
+}
+
+function render(){ renderTabs(); if(currentTab==="compare") renderCompare(); else { const r=DATA.runs.find(x=>x.job_id===currentTab)||DATA.runs[0]; if(r) renderRun(r); else document.getElementById("app").innerHTML='<div class="card"><h2>Waiting for runs...</h2><p class="desc">No workspaces discovered yet under the watched path.</p></div>'; } }
 render();
+initLiveMode();
 </script>
 </body>
 </html>
 """
+
+
+def render_html_string(
+    payload: dict[str, Any],
+    *,
+    live_mode: bool = False,
+    poll_interval_s: int = 15,
+) -> str:
+    """Render the complete dashboard HTML string from a payload dict (offline static or live-polling)."""
+    clean_json = (
+        json.dumps(_sanitize_json(payload), allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+    poll_ms = max(2, int(poll_interval_s)) * 1000
+    return (
+        _HTML_TEMPLATE
+        .replace("__PAYLOAD_JSON__", clean_json)
+        .replace("__LIVE_MODE__", "true" if live_mode else "false")
+        .replace("__POLL_MS__", str(poll_ms))
+    )
 
 
 def _write_html(payload: dict[str, Any], out_path: Path) -> Path:
@@ -1310,14 +2158,7 @@ def _write_html(payload: dict[str, Any], out_path: Path) -> Path:
         raise ValueError(f"Refusing to write calibration dashboard through symlinked directory: {parent}")
     if out_path.is_symlink():
         out_path.unlink()
-    clean_json = (
-        json.dumps(_sanitize_json(payload), allow_nan=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
-    html = _HTML_TEMPLATE.replace("__PAYLOAD_JSON__", clean_json)
+    html = render_html_string(payload, live_mode=False)
     fd, tmp_name = tempfile.mkstemp(prefix=".calib_dash_", suffix=".tmp", dir=str(parent))
     tmp_p = Path(tmp_name)
     try:
@@ -1423,6 +2264,149 @@ def build_critic_diagnostic_digest(
     )
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _job_activity_rank(job_dir: Path) -> tuple[int, float]:
+    """Return `(is_running, newest_mtime)` so active jobs sort first, then most recently updated."""
+    st = _safe_json(job_dir / "state.json")
+    is_running = 1 if str(st.get("state") or "").strip().lower() == "running" else 0
+    newest = 0.0
+    for cand in (
+        job_dir / "state.json",
+        job_dir / "out" / "v3_logs" / "v3_run_meta.json",
+        job_dir / "out" / "app" / "v3_verify_cal_report.json",
+        job_dir / "out" / "app" / "output" / "calibration.json",
+    ):
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                newest = max(newest, cand.stat().st_mtime)
+            except OSError:
+                pass
+    log_dir = job_dir / "out" / "v3_logs"
+    if log_dir.is_dir() and not log_dir.is_symlink():
+        logs = _iter_stage_logs(log_dir)
+        if logs:
+            newest = max(newest, logs[-1][0])
+    if newest <= 0.0:
+        try:
+            newest = job_dir.stat().st_mtime
+        except OSError:
+            newest = 0.0
+    return is_running, newest
+
+
+def discover_sweep_job_dirs(
+    sweep_dirs: list[str | Path] | None = None,
+    sweeps_root: str | Path | None = None,
+    *,
+    max_runs: int = 16,
+) -> list[tuple[str, Path]]:
+    """Discover `(sweep_name, job_dir)` pairs across explicit sweep dirs and/or a sweeps root.
+
+    Running jobs sort first, then newest activity mtime descending. Symlinked sweep/job directories are skipped.
+    """
+    candidates: list[tuple[str, Path]] = []
+
+    def _collect_from_sweep(sw_p: Path) -> None:
+        if not sw_p.is_dir() or sw_p.is_symlink():
+            return
+        vm_jobs = sw_p / "vm_jobs"
+        if vm_jobs.is_dir() and not vm_jobs.is_symlink():
+            for jd in vm_jobs.glob("*/*"):
+                if jd.is_dir() and not jd.is_symlink():
+                    app_p = jd / "out" / "app"
+                    if app_p.is_dir() and not app_p.is_symlink():
+                        candidates.append((sw_p.name, jd))
+        elif (sw_p / "out" / "app").is_dir() and not (sw_p / "out" / "app").is_symlink():
+            candidates.append((sw_p.parent.name or sw_p.name, sw_p))
+
+    for sw in (sweep_dirs or []):
+        _collect_from_sweep(Path(sw))
+
+    if sweeps_root is not None:
+        root_p = Path(sweeps_root)
+        if root_p.is_dir() and not root_p.is_symlink():
+            for child in sorted(root_p.iterdir()):
+                if child.is_dir() and not child.is_symlink() and (child / "vm_jobs").is_dir():
+                    _collect_from_sweep(child)
+
+    deduped: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for sname, jd in candidates:
+        try:
+            key = jd.resolve()
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((sname, jd))
+
+    ranked = sorted(
+        deduped,
+        key=lambda pair: (-_job_activity_rank(pair[1])[0], -_job_activity_rank(pair[1])[1], pair[0], pair[1].name),
+    )
+    return ranked[:max_runs] if max_runs and max_runs > 0 else ranked
+
+
+def build_dashboard_payload(
+    *,
+    app_dir: str | Path | None = None,
+    log_dir: str | Path | None = None,
+    title: str | None = None,
+    seal_ledger: dict[str, Any] | None = None,
+    sweep_dirs: list[str | Path] | None = None,
+    sweeps_root: str | Path | None = None,
+    max_runs: int = 16,
+) -> dict[str, Any]:
+    """Build a fresh dashboard JSON payload for a single workspace, explicit sweep(s), or sweeps root."""
+    if sweep_dirs or sweeps_root is not None:
+        pairs = discover_sweep_job_dirs(sweep_dirs=sweep_dirs, sweeps_root=sweeps_root, max_runs=max_runs)
+        sweep_names = list(dict.fromkeys(sn for sn, _ in pairs))
+        multi_sweep = len(sweep_names) > 1 or (sweeps_root is not None and len(pairs) > 0)
+        raw_ids = [jd.name for _, jd in pairs]
+        has_dup_ids = len(raw_ids) != len(set(raw_ids))
+        runs: list[dict[str, Any]] = []
+        for sname, jd in pairs:
+            run = extract_workspace_payload(jd / "out" / "app", log_dir=jd / "out" / "v3_logs", job_dir=jd)
+            run["sweep_name"] = sname
+            if multi_sweep or has_dup_ids:
+                run["job_id"] = f"{sname}/{run['job_id']}"
+                run["title"] = f"{sname} · {run['title']}"
+            runs.append(run)
+        if title:
+            scope_name = title
+        elif sweeps_root is not None and not sweep_dirs:
+            scope_name = f"{Path(sweeps_root).name} ({len(runs)} runs)"
+        elif len(sweep_names) == 1:
+            scope_name = sweep_names[0]
+        elif sweep_names:
+            scope_name = " vs ".join(sweep_names[:4]) + (f" (+{len(sweep_names) - 4})" if len(sweep_names) > 4 else "")
+        else:
+            scope_name = Path(sweep_dirs[0]).name if sweep_dirs else (Path(sweeps_root).name if sweeps_root else "live")
+        return {
+            "sweep_name": scope_name,
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "generated_epoch": round(time.time(), 2),
+            "runs": runs,
+        }
+
+    if app_dir is None:
+        raise ValueError("Provide app_dir, sweep_dirs, or sweeps_root")
+    app_p = Path(app_dir)
+    log_p = Path(log_dir) if log_dir is not None else None
+    runs_single: list[dict[str, Any]] = []
+    if app_p.is_dir() and not app_p.is_symlink():
+        runs_single.append(extract_workspace_payload(app_p, log_dir=log_p, title=title, seal_ledger=seal_ledger))
+    return {
+        "sweep_name": title or app_p.parent.name or app_p.name,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "generated_epoch": round(time.time(), 2),
+        "runs": runs_single,
+    }
+
+
 def render_calibration_dashboard(
     app_dir: str | Path,
     *,
@@ -1433,48 +2417,269 @@ def render_calibration_dashboard(
 ) -> Path:
     """Render a standalone human-facing calibration dashboard HTML for a single workspace."""
     app_p = Path(app_dir)
-    log_p = Path(log_dir) if log_dir is not None else None
-    run = extract_workspace_payload(app_p, log_dir=log_p, title=title, seal_ledger=seal_ledger)
-    payload = {
-        "sweep_name": title or app_p.parent.name or app_p.name,
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "runs": [run],
-    }
+    payload = build_dashboard_payload(app_dir=app_p, log_dir=log_dir, title=title, seal_ledger=seal_ledger)
     target = Path(out_path) if out_path is not None else (app_p / "output" / "calibration_dashboard.html")
     return _write_html(payload, target)
 
 
-def render_sweep_calibration_dashboard(sweep_dir: str | Path, *, out_path: str | Path) -> Path:
-    """Render a multi-run comparative calibration dashboard from a sweep directory (`vm_jobs/*/*`)."""
-    sw_p = Path(sweep_dir)
-    vm_jobs = sw_p / "vm_jobs"
-    job_dirs = sorted(p for p in vm_jobs.glob("*/*") if p.is_dir() and (p / "out" / "app").is_dir())
-    runs = [
-        extract_workspace_payload(jd / "out" / "app", log_dir=jd / "out" / "v3_logs", job_dir=jd)
-        for jd in job_dirs
-    ]
-    payload = {
-        "sweep_name": sw_p.name,
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "runs": runs,
-    }
+def render_sweep_calibration_dashboard(
+    sweep_dir: str | Path | list[str | Path],
+    *,
+    out_path: str | Path,
+    sweeps_root: str | Path | None = None,
+    max_runs: int = 16,
+) -> Path:
+    """Render a multi-run comparative calibration dashboard from one or more sweep directories (`vm_jobs/*/*`)."""
+    sw_list = list(sweep_dir) if isinstance(sweep_dir, (list, tuple)) else [sweep_dir]
+    payload = build_dashboard_payload(sweep_dirs=sw_list, sweeps_root=sweeps_root, max_runs=max_runs)
     return _write_html(payload, Path(out_path))
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Render standalone interactive calibration HTML dashboard.")
+class _LiveDashboardHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _LiveDashboardHTTPServerV6(_LiveDashboardHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def create_live_server(
+    *,
+    app_dir: str | Path | None = None,
+    log_dir: str | Path | None = None,
+    title: str | None = None,
+    sweep_dirs: list[str | Path] | None = None,
+    sweeps_root: str | Path | None = None,
+    max_runs: int = 16,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    poll_interval_s: int = 15,
+    cache_ttl_s: float = 2.0,
+) -> tuple[_LiveDashboardHTTPServer, str]:
+    """Create a read-only loopback HTTP server for live dashboard inspection.
+
+    Returns `(server, url)`. Call `server.serve_forever()` to run and `server.shutdown(); server.server_close()` to stop.
+    """
+    bind_host = str(host or "127.0.0.1").strip()
+    if bind_host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Live dashboard server only binds to loopback hosts ({sorted(_LOOPBACK_HOSTS)}), got: {bind_host!r}"
+        )
+    if app_dir is None and not sweep_dirs and sweeps_root is None:
+        raise ValueError("Provide at least one of app_dir, sweep_dirs, or sweeps_root")
+
+    poll_s = max(2, int(poll_interval_s))
+    ttl_s = max(0.0, float(cache_ttl_s))
+    lock = threading.Lock()
+    cache_state: dict[str, Any] = {"ts": 0.0, "payload": None}
+
+    def _get_payload(force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with lock:
+            cached = cache_state["payload"]
+            age = now - float(cache_state["ts"])
+            min_refresh = 0.25 if force else ttl_s
+            if cached is not None and age < min_refresh:
+                return cached
+        fresh = _sanitize_json(
+            build_dashboard_payload(
+                app_dir=app_dir,
+                log_dir=log_dir,
+                title=title,
+                sweep_dirs=sweep_dirs,
+                sweeps_root=sweeps_root,
+                max_runs=max_runs,
+            )
+        )
+        with lock:
+            cache_state["payload"] = fresh
+            cache_state["ts"] = time.monotonic()
+        return fresh
+
+    csp_hdr = (
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src data:;"
+    )
+
+    def _dispatch(method: str, raw_path: str) -> tuple[int, str, bytes, dict[str, str]]:
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        }
+        if str(method).upper() not in ("GET", "HEAD"):
+            return 405, "application/json; charset=utf-8", b'{"error":"method_not_allowed"}', headers
+        parsed = urllib.parse.urlsplit(raw_path)
+        route = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+        try:
+            if route in ("/", "/index.html"):
+                payload = _get_payload(force=force)
+                html_bytes = render_html_string(payload, live_mode=True, poll_interval_s=poll_s).encode("utf-8")
+                headers["Content-Security-Policy"] = csp_hdr
+                return 200, "text/html; charset=utf-8", html_bytes, headers
+            if route == "/api/data":
+                payload = _get_payload(force=force)
+                data_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
+                return 200, "application/json; charset=utf-8", data_bytes, headers
+            if route == "/api/health":
+                payload = _get_payload(force=False)
+                health = {
+                    "ok": True,
+                    "live": True,
+                    "sweep_name": payload.get("sweep_name", ""),
+                    "n_runs": len(payload.get("runs") or []),
+                    "generated_at": payload.get("generated_at", ""),
+                    "poll_interval_s": poll_s,
+                }
+                return 200, "application/json; charset=utf-8", json.dumps(health).encode("utf-8"), headers
+            return 404, "application/json; charset=utf-8", b'{"error":"not_found"}', headers
+        except Exception as exc:
+            err_body = json.dumps({"error": "internal_error", "detail": _mask_secrets(str(exc))[:200]}).encode("utf-8")
+            return 500, "application/json; charset=utf-8", err_body, headers
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _handle_any(self, method: str) -> None:
+            status, ctype, body, hdrs = _dispatch(method, self.path)
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for hk, hv in hdrs.items():
+                self.send_header(hk, hv)
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._handle_any("GET")
+
+        def do_HEAD(self) -> None:
+            self._handle_any("HEAD")
+
+        def do_POST(self) -> None:
+            self._handle_any("POST")
+
+        def do_PUT(self) -> None:
+            self._handle_any("PUT")
+
+        def do_DELETE(self) -> None:
+            self._handle_any("DELETE")
+
+    srv_cls = _LiveDashboardHTTPServerV6 if ":" in bind_host else _LiveDashboardHTTPServer
+    httpd = srv_cls((bind_host, int(port)), _Handler)
+    httpd.dispatch_request = _dispatch  # type: ignore[attr-defined]
+    actual_port = int(httpd.server_address[1])
+    url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    return httpd, f"http://{url_host}:{actual_port}/"
+
+
+def serve_live_dashboard(
+    *,
+    app_dir: str | Path | None = None,
+    log_dir: str | Path | None = None,
+    title: str | None = None,
+    sweep_dirs: list[str | Path] | None = None,
+    sweeps_root: str | Path | None = None,
+    max_runs: int = 16,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    poll_interval_s: int = 15,
+    open_browser: bool = False,
+    cache_ttl_s: float = 2.0,
+) -> int:
+    """Start the local read-only live dashboard HTTP server and block until Ctrl-C."""
+    httpd, url = create_live_server(
+        app_dir=app_dir,
+        log_dir=log_dir,
+        title=title,
+        sweep_dirs=sweep_dirs,
+        sweeps_root=sweeps_root,
+        max_runs=max_runs,
+        host=host,
+        port=port,
+        poll_interval_s=poll_interval_s,
+        cache_ttl_s=cache_ttl_s,
+    )
+    print(f"[LIVE DASHBOARD] Listening on {url} (poll={max(2, int(poll_interval_s))}s, read-only, Ctrl-C to stop)", flush=True)
+    if open_browser:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[LIVE DASHBOARD] Shutting down.", flush=True)
+    finally:
+        httpd.server_close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Render or live-serve the interactive calibration & debug dashboard.")
     ap.add_argument("--app-dir", type=Path, default=None, help="Single workspace app_dir")
     ap.add_argument("--log-dir", type=Path, default=None, help="Optional v3_logs directory for single workspace")
-    ap.add_argument("--sweep-dir", type=Path, default=None, help="Multi-run sweep directory containing vm_jobs/")
-    ap.add_argument("--out", type=Path, default=None, help="Output HTML path")
-    args = ap.parse_args()
-    if args.sweep_dir is not None:
-        out = args.out or (args.sweep_dir / "calibration_dashboard.html")
-        res = render_sweep_calibration_dashboard(args.sweep_dir, out_path=out)
-    elif args.app_dir is not None:
-        res = render_calibration_dashboard(args.app_dir, log_dir=args.log_dir, out_path=args.out)
+    ap.add_argument("--title", default=None, help="Optional dashboard title override")
+    ap.add_argument(
+        "--sweep-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Multi-run sweep directory containing vm_jobs/ (repeatable to compare across sweeps)",
+    )
+    ap.add_argument(
+        "--sweeps-root",
+        type=Path,
+        default=None,
+        help="Root directory containing multiple Coiled sweep folders (auto-discovers active/recent runs)",
+    )
+    ap.add_argument("--max-runs", type=int, default=16, help="Maximum runs to display when discovering across sweeps")
+    ap.add_argument("--out", type=Path, default=None, help="Output HTML path (static offline mode)")
+    ap.add_argument("--serve", action="store_true", help="Run a local read-only live HTTP server with auto-refresh")
+    ap.add_argument("--host", default="127.0.0.1", help="Loopback bind host for --serve (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8765, help="Port for --serve (default: 8765)")
+    ap.add_argument("--interval", type=int, default=15, help="Auto-refresh interval in seconds for --serve (default: 15)")
+    ap.add_argument("--open", dest="open_browser", action="store_true", help="Open the live dashboard URL in the default browser")
+    args = ap.parse_args(argv)
+
+    has_sweeps = bool(args.sweep_dir) or (args.sweeps_root is not None)
+    if not has_sweeps and args.app_dir is None:
+        ap.error("Provide --app-dir, --sweep-dir, or --sweeps-root")
+
+    if args.serve:
+        return serve_live_dashboard(
+            app_dir=args.app_dir,
+            log_dir=args.log_dir,
+            title=args.title,
+            sweep_dirs=args.sweep_dir or None,
+            sweeps_root=args.sweeps_root,
+            max_runs=args.max_runs,
+            host=args.host,
+            port=args.port,
+            poll_interval_s=args.interval,
+            open_browser=args.open_browser,
+        )
+
+    if has_sweeps:
+        if args.out is not None:
+            out = args.out
+        elif len(args.sweep_dir) == 1:
+            out = args.sweep_dir[0] / "calibration_dashboard.html"
+        elif args.sweeps_root is not None:
+            out = args.sweeps_root / "calibration_dashboard.html"
+        else:
+            out = Path("calibration_dashboard.html")
+        payload = build_dashboard_payload(
+            sweep_dirs=args.sweep_dir or None,
+            sweeps_root=args.sweeps_root,
+            title=args.title,
+            max_runs=args.max_runs,
+        )
+        res = _write_html(payload, out)
     else:
-        ap.error("Provide either --app-dir or --sweep-dir")
+        res = render_calibration_dashboard(args.app_dir, log_dir=args.log_dir, out_path=args.out, title=args.title)
     print(f"WROTE {res} ({round(res.stat().st_size / 1024, 1)} KB)")
     return 0
 
