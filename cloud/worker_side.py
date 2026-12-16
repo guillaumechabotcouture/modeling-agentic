@@ -1687,24 +1687,95 @@ def _job_shutdown(grace_s):
     _shutdown_cluster()
 
 
-def store_outputs(out, prefix, account, store, beat=None):
-    """Upload every file under `out` (no links; never a sensitive path: store.is_sensitive_path) to
-    <prefix>/<rel>, then read each back from storage and compare sha256 with the local file. Returns
+COMPILED_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".numba_cache"})
+SCRATCH_CACHE_DIRS = COMPILED_CACHE_DIRS | frozenset({"_cache"})
+SCRATCH_CACHE_COMPILED_EXTS = (".nbc", ".nbi", ".pyc", ".pyo")
+SCRATCH_CACHE_PICKLE_EXTS = (".pkl", ".pickle")
+
+
+def _is_atomic_temp_name(name: str) -> bool:
+    nl = str(name or "").lower()
+    return (nl.startswith(".") and nl.endswith(".tmp")) or nl.endswith(".part")
+
+
+def is_scratch_cache_path(rel: str) -> bool:
+    """True for ephemeral scratch/compiled cache artifacts excluded from poll syncs & --store uploads by default.
+
+    Preserves everything under `data_collected/`, `output/*.pkl` (frozen posterior state), and non-model outputs.
+    """
+    norm = str(rel or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if norm.startswith("out/"):
+        norm = norm[4:]
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    parents, name = parts[:-1], parts[-1]
+    if _is_atomic_temp_name(name):
+        return True
+    # Never exclude empirical datasets or files under data_collected/
+    if "data_collected" in parents:
+        return False
+    # Compiled Python/Numba caches anywhere outside data_collected/
+    if any(p in COMPILED_CACHE_DIRS for p in parents):
+        return True
+    name_l = name.lower()
+    if name_l.endswith(SCRATCH_CACHE_COMPILED_EXTS):
+        return True
+    # Model scratch _cache/ directories and model/*.pkl scratch pickles ONLY (never output/*.pkl!)
+    in_model = "model" in parents
+    if in_model and ("_cache" in parents or name_l.endswith(SCRATCH_CACHE_PICKLE_EXTS)):
+        return True
+    return False
+
+
+def store_outputs(out, prefix, account, store, beat=None, include_scratch_cache=False):
+    """Upload every file under `out` (no links; never a sensitive path: store.is_sensitive_path;
+    excluding ephemeral scratch caches unless `include_scratch_cache=True`) to <prefix>/<rel>,
+    then read each back from storage and compare sha256 with the local file. Returns
     {"prefix", "files": {rel: sha256}, "skipped", "verified", "why"}; any error is recorded, not raised."""
     import os, tempfile
     sha = _sha_file           # block by block: an output file is never read whole (v2 autonomy 1E-i)
     rec = {"prefix": prefix, "files": {}, "skipped": [], "verified": False, "why": ""}
+    skipped_scratch = 0
     try:
+        if os.path.islink(out):
+            rec["why"] = "output root must not be a symlink"
+            return rec
         rels = []
-        for root, _, fns in os.walk(out):
+        for root, dirs, fns in os.walk(out):
+            rel_dir = os.path.relpath(root, out).replace(os.sep, "/")
+            dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.split("/") if p]
+            in_data = "data_collected" in dir_parts
+            in_model = "model" in dir_parts
+            kept_dirs = []
+            for dn in sorted(dirs):
+                dp = os.path.join(root, dn)
+                sub_rel = f"{rel_dir}/{dn}" if dir_parts else dn
+                if os.path.islink(dp):
+                    rec["skipped"].append(sub_rel + "/")
+                    continue
+                if not include_scratch_cache and not in_data and (dn in COMPILED_CACHE_DIRS or (in_model and dn == "_cache")):
+                    rec["skipped"].append(sub_rel + "/")
+                    skipped_scratch += 1
+                    continue
+                kept_dirs.append(dn)
+            dirs[:] = kept_dirs
             for fn in sorted(fns):
                 p = os.path.join(root, fn)
                 rel = os.path.relpath(p, out).replace(os.sep, "/")
-                if os.path.islink(p) or store.is_sensitive_path(rel):
+                if os.path.islink(p) or store.is_sensitive_path(rel) or _is_atomic_temp_name(fn):
                     rec["skipped"].append(rel)
+                elif not include_scratch_cache and is_scratch_cache_path(rel):
+                    rec["skipped"].append(rel)
+                    skipped_scratch += 1
                 else:
                     rels.append(rel)
         rec["skipped"].sort()
+        if skipped_scratch:
+            rec["skipped_scratch_count"] = skipped_scratch
         _san = getattr(store, "sanitize_blob_path", None)
         blob_map = {}
         used_blobs = set()
@@ -1750,21 +1821,23 @@ def store_outputs(out, prefix, account, store, beat=None):
 
 def job_task(job_id, code, cmd, secrets=None, max_hours=24.0, setup_sdk=False, heartbeat_s=30, token=None,
              cluster_compute=False, store=None, shutdown_when_stored=False, store_mod=None,
-             shutdown_grace_s=0, shutdown_always=False):
+             shutdown_grace_s=0, shutdown_always=False, include_scratch_cache=False):
     """The job, as a dask task (see _job_task). With `shutdown_always`, a job that claimed its
     id and then ends in any way (an exception included, e.g. a state write on a full disk)
     requests its cluster's stop exactly once; a refused submission stops nothing."""
     ctl = {"claimed": False, "stopped": False}
     try:
         return _job_task(job_id, code, cmd, secrets, max_hours, setup_sdk, heartbeat_s, token, cluster_compute,
-                         store, shutdown_when_stored, store_mod, shutdown_grace_s, shutdown_always, ctl)
+                         store, shutdown_when_stored, store_mod, shutdown_grace_s, shutdown_always, ctl,
+                         include_scratch_cache=include_scratch_cache)
     finally:
         if shutdown_always and ctl["claimed"] and not ctl["stopped"]:
             _job_shutdown(shutdown_grace_s)
 
 
 def _job_task(job_id, code, cmd, secrets, max_hours, setup_sdk, heartbeat_s, token, cluster_compute, store,
-              shutdown_when_stored, store_mod, shutdown_grace_s, shutdown_always, ctl):
+              shutdown_when_stored, store_mod, shutdown_grace_s, shutdown_always, ctl,
+              include_scratch_cache=False):
     """The job, as a dask task: claim the id (the 'queued' record with this submission's
     token; with no token, an id that is neither queued nor running), unpack `code` (a
     tar.gz, or None), run `cmd` (a shell string or an argv list) in it with JOB_OUT set,
@@ -1887,7 +1960,10 @@ def _job_task(job_id, code, cmd, secrets, max_hours, setup_sdk, heartbeat_s, tok
             stored = {"prefix": store.get("prefix"), "verified": False,
                       "why": f"no results_store in the shipped tree ({type(e).__name__}: {e})"[:300]}
         else:
-            stored = store_outputs(out, store["prefix"], store.get("account"), smod, beat)
+            stored = store_outputs(
+                out, store["prefix"], store.get("account"), smod, beat,
+                include_scratch_cache=include_scratch_cache,
+            )
         finally:
             done_ev.set()
             t.join()
@@ -1920,7 +1996,7 @@ def job_view(st, now, stale_s=JOB_STALE_S, queued_stale_s=JOB_QUEUED_STALE_S):
     return v
 
 
-def job_state(job_id):
+def job_state(job_id, include_scratch_cache=False):
     """State, log tail, and the manifest of fetchable files ({rel: [size, mtime]})."""
     import os, time
     d = _job_dir(job_id)
@@ -1929,11 +2005,31 @@ def job_state(job_id):
     if os.path.exists(os.path.join(d, "job.log")):
         s = os.stat(os.path.join(d, "job.log"))
         files["job.log"] = [s.st_size, s.st_mtime]
-    for root, _, fns in os.walk(os.path.join(d, "out")):
-        for fn in fns:
-            p = os.path.join(root, fn)
-            if not os.path.islink(p):
-                s = os.stat(p)
+    out_root = os.path.join(d, "out")
+    if os.path.isdir(out_root) and not os.path.islink(out_root):
+        for root, dirs, fns in os.walk(out_root):
+            rel_dir = os.path.relpath(root, out_root).replace(os.sep, "/")
+            dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.split("/") if p]
+            in_data = "data_collected" in dir_parts
+            in_model = "model" in dir_parts
+            dirs[:] = [
+                dn for dn in dirs
+                if not os.path.islink(os.path.join(root, dn))
+                and (include_scratch_cache or in_data or not (dn in COMPILED_CACHE_DIRS or (in_model and dn == "_cache")))
+            ]
+            for fn in fns:
+                if _is_atomic_temp_name(fn):
+                    continue
+                p = os.path.join(root, fn)
+                if os.path.islink(p):
+                    continue
+                rel_out = os.path.relpath(p, out_root).replace(os.sep, "/")
+                if not include_scratch_cache and is_scratch_cache_path(rel_out):
+                    continue
+                try:
+                    s = os.stat(p)
+                except OSError:
+                    continue
                 files[os.path.relpath(p, d)] = [s.st_size, s.st_mtime]
     tail = ""
     if "job.log" in files:

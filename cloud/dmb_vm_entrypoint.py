@@ -12,14 +12,17 @@ Responsibilities on the worker VM:
 from __future__ import annotations
 
 import argparse
+import gzip
 import io
 import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -295,20 +298,165 @@ def configure_acquire_cache_env(args: argparse.Namespace, env: dict[str, str]) -
     return env
 
 
-def _prune_ephemeral_caches(app_dir: Path) -> None:
-    """Remove `__pycache__` trees before Azure Storage upload so only clean scientific artifacts sync."""
-    for pc in list(app_dir.rglob("__pycache__")):
-        if pc.is_dir():
-            shutil.rmtree(pc, ignore_errors=True)
+_COMPILED_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".numba_cache"})
+_COMPILED_CACHE_EXTS = (".nbc", ".nbi", ".pyc", ".pyo")
+_SCRATCH_PICKLE_EXTS = (".pkl", ".pickle")
+_EXEMPT_SMALL_JSONL = frozenset({"decision_trace.jsonl"})
+_EXEMPT_SMALL_JSONL_MAX_BYTES = 64 * 1024
+
+
+def _dir_size_and_count(path: Path) -> tuple[int, int]:
+    total_b, count = 0, 0
+    if path.is_file() and not path.is_symlink():
+        try:
+            return path.stat().st_size, 1
+        except OSError:
+            return 0, 0
+    if path.is_dir() and not path.is_symlink():
+        for p in path.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    total_b += p.stat().st_size
+                    count += 1
+                except OSError:
+                    pass
+    return total_b, count
+
+
+def _load_frozen_model_paths(app_dir: Path) -> set[str]:
+    """Read frozen model relative paths recorded in holdout_seal_audit.json so pruning never breaks freeze digests."""
+    aud_p = app_dir / "output" / "holdout_seal_audit.json"
+    if not aud_p.is_file() or aud_p.is_symlink():
+        return set()
+    try:
+        doc = json.loads(aud_p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(doc, dict) and isinstance(doc.get("pre_holdout_freeze_files"), list):
+            return {str(x).replace("\\", "/") for x in doc["pre_holdout_freeze_files"] if isinstance(x, str)}
+    except Exception:
+        pass
+    return set()
+
+
+def _prune_ephemeral_caches(
+    app_dir: Path,
+    *,
+    include_scratch_cache: bool = False,
+    agent_mode: str = "v3",
+) -> dict[str, int]:
+    """Remove compiled bytecode/Numba caches and (for v3 unless opted in) `model/_cache` & `model/*.pkl` scratch files.
+
+    Strictly preserves `data_collected/`, `output/`, frozen holdout-seal files, and bare-agent model pickles.
+    """
+    if include_scratch_cache or not app_dir.is_dir() or app_dir.is_symlink():
+        return {"files_removed": 0, "bytes_freed": 0}
+    files_removed = 0
+    bytes_freed = 0
+    frozen_model_rels = _load_frozen_model_paths(app_dir)
+    prune_model_scratch = (agent_mode != "bare")
+
+    # 1. Remove compiled cache directories anywhere outside data_collected/, plus model/_cache (v3 only)
+    for d in sorted((p for p in app_dir.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
+        rel_parts = d.relative_to(app_dir).parts
+        if "data_collected" in rel_parts:
+            continue
+        is_compiled_dir = d.name in _COMPILED_CACHE_DIRS
+        is_model_cache_dir = prune_model_scratch and d.name == "_cache" and len(rel_parts) >= 2 and rel_parts[0] == "model"
+        if not (is_compiled_dir or is_model_cache_dir):
+            continue
+        if is_model_cache_dir and frozen_model_rels:
+            # Never remove a directory containing a file explicitly frozen in an existing holdout ledger
+            prefix = Path(*rel_parts[1:]).as_posix() + "/"
+            if any(fp.startswith(prefix) for fp in frozen_model_rels):
+                continue
+        sz, cnt = _dir_size_and_count(d)
+        _rmtree_safe(d)
+        bytes_freed += sz
+        files_removed += cnt
+
+    # 2. Remove compiled bytecode / Numba binaries outside data_collected/, and model/**/*.pkl (v3 only, non-frozen)
+    for p in list(app_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel_parts = p.relative_to(app_dir).parts
+        if "data_collected" in rel_parts:
+            continue
+        nl = p.name.lower()
+        is_compiled = nl.endswith(_COMPILED_CACHE_EXTS)
+        is_model_pkl = prune_model_scratch and nl.endswith(_SCRATCH_PICKLE_EXTS) and (len(rel_parts) >= 2 and rel_parts[0] == "model")
+        if is_model_pkl and frozen_model_rels:
+            rel_in_model = Path(*rel_parts[1:]).as_posix()
+            if rel_in_model in frozen_model_rels:
+                continue
+        if is_compiled or is_model_pkl:
+            try:
+                sz = p.stat().st_size
+                os.chmod(p, 0o600)
+                p.unlink(missing_ok=True)
+                bytes_freed += sz
+                files_removed += 1
+            except OSError:
+                pass
+    return {"files_removed": files_removed, "bytes_freed": bytes_freed}
+
+
+def _compress_log_archives(log_dir: Path) -> dict[str, int]:
+    """Atomically gzip JSONL & stage .log transcripts inside `log_dir` on job completion, preserving original mtimes."""
+    stats = {"files_compressed": 0, "raw_bytes": 0, "gz_bytes": 0, "bytes_saved": 0}
+    if not log_dir.is_dir() or log_dir.is_symlink():
+        return stats
+    for p in sorted(log_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        nl = p.name.lower()
+        if not (nl.endswith(".jsonl") or nl.endswith(".log")):
+            continue
+        gz_p = p.with_name(p.name + ".gz")
+        if gz_p.exists() or gz_p.is_symlink():
+            continue
+        tmp_gz: Path | None = None
+        try:
+            st0 = p.stat()
+            if nl in _EXEMPT_SMALL_JSONL and st0.st_size < _EXEMPT_SMALL_JSONL_MAX_BYTES:
+                continue
+            fd, tmp_name = tempfile.mkstemp(prefix=".ma_gz_", suffix=".tmp", dir=str(p.parent))
+            tmp_gz = Path(tmp_name)
+            with os.fdopen(fd, "wb") as raw_fh, gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_fh, mtime=int(st0.st_mtime)) as dst_fh:
+                with p.open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            # Verify source was not concurrently modified by a stray writer before swapping & unlinking
+            st1 = p.stat()
+            if st1.st_size != st0.st_size or st1.st_mtime_ns != st0.st_mtime_ns:
+                raise OSError("source log modified during compression")
+            os.replace(tmp_gz, gz_p)
+            tmp_gz = None
+            try:
+                os.utime(gz_p, (st0.st_atime, st0.st_mtime))
+            except OSError:
+                pass
+            gz_sz = gz_p.stat().st_size
+            p.unlink(missing_ok=True)
+            stats["files_compressed"] += 1
+            stats["raw_bytes"] += st0.st_size
+            stats["gz_bytes"] += gz_sz
+            stats["bytes_saved"] += max(0, st0.st_size - gz_sz)
+        except OSError:
+            if tmp_gz is not None:
+                try:
+                    tmp_gz.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return stats
 
 
 def _rmtree_safe(path: Path) -> None:
-    if not path.exists():
+    if not path.exists() or path.is_symlink():
         return
     def _on_err(func: Any, p: str, _exc: Any) -> None:
         try:
-            os.chmod(os.path.dirname(p), 0o700)
-            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            if not os.path.islink(os.path.dirname(p)):
+                os.chmod(os.path.dirname(p), 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
             func(p)
         except OSError:
             pass
@@ -418,6 +566,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--local-data-dir", type=str, default=None, help="Optional staged folder of local papers & datasets forwarded to main.py --v3")
     ap.add_argument("--local-data-exclude-regex", type=str, default=None, help="Optional case-insensitive regex to exclude files/content during local data ingest")
     ap.add_argument("--pre-access-holdout-seal", type=str, default=None, help="Optional host pre-access holdout_seal YAML/JSON forwarded to main.py --v3")
+    ap.add_argument("--include-scratch-cache", action="store_true", help="Keep model/_cache/*.pkl scratch files on completion instead of pruning before upload")
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")
@@ -527,21 +676,33 @@ def main(argv: list[str] | None = None) -> int:
         ]
         print(f"[dmb-vm] Launching BARE task={args.task_id} model={args.builder_model} omp={omp} cpus={os.cpu_count()}", flush=True)
         timed_out = False
-        try:
-            with log_path.open("w", encoding="utf-8") as lf:
-                cp = subprocess.run(
-                    bare_cmd,
-                    cwd=str(app_link if use_app_link else app_dir),
-                    env=env,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    timeout=args.run_deadline,
-                )
-            bare_rc = cp.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            bare_rc = 124
-        _prune_ephemeral_caches(app_dir)
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc_b = subprocess.Popen(
+                bare_cmd,
+                cwd=str(app_link if use_app_link else app_dir),
+                env=env,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                bare_rc = proc_b.wait(timeout=args.run_deadline)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                bare_rc = 124
+                try:
+                    os.killpg(proc_b.pid, signal.SIGTERM)
+                    proc_b.wait(timeout=15)
+                except (ProcessLookupError, subprocess.TimeoutExpired, OSError):
+                    try:
+                        os.killpg(proc_b.pid, signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        proc_b.kill()
+                    proc_b.wait()
+        prune_stats = _prune_ephemeral_caches(
+            app_dir, include_scratch_cache=bool(getattr(args, "include_scratch_cache", False)), agent_mode="bare",
+        )
+        log_gz_stats = _compress_log_archives(bare_log_dir)
         rem_repro_s = min(180, max(30, int(args.run_deadline - (time.monotonic() - t0))))
         repro_res = _run_bare_linux_repro_check(app_dir, timeout_s=rem_repro_s) if not timed_out else {"ran": False, "ok": None, "reason": "bare_timed_out"}
         summary = {
@@ -552,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             "timed_out": timed_out,
             "elapsed_s": round(time.monotonic() - t0, 1),
             "linux_vm_repro": repro_res,
+            "storage_cleanup": {"pruned_cache": prune_stats, "compressed_logs": log_gz_stats},
             "cli_info": cli_info,
         }
         (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -686,7 +848,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(line)
                 sys.stdout.flush()
             rc = proc.wait()
-        _prune_ephemeral_caches(app_dir)
+        _prune_ephemeral_caches(app_dir, include_scratch_cache=bool(getattr(args, "include_scratch_cache", False)))
+        _compress_log_archives(log_dir)
         print(f"[dmb-vm] live-micro smoke done rc={rc} elapsed={round(time.monotonic() - t0, 1)}s summary_exists={summary_p.is_file()}", flush=True)
         return 0 if (rc == 0 and summary_p.is_file()) else (rc or 1)
 
@@ -708,7 +871,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
         rc = proc.wait()
 
-    _prune_ephemeral_caches(app_dir)
+    prune_stats = _prune_ephemeral_caches(app_dir, include_scratch_cache=bool(getattr(args, "include_scratch_cache", False)))
+    log_gz_stats = _compress_log_archives(log_dir)
 
     meta_path = log_dir / "v3_run_meta.json"
     meta: dict[str, Any] = {}
@@ -730,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
         "total_cost_usd": meta.get("total_cost_usd"),
         "holdout_looks": meta.get("holdout_looks"),
         "upfront_lab": meta.get("upfront_lab"),
+        "storage_cleanup": {"pruned_cache": prune_stats, "compressed_logs": log_gz_stats},
         "meta_present": meta_path.is_file(),
         "cli_info": cli_info,
     }
