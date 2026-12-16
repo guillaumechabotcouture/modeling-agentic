@@ -647,6 +647,7 @@ def _audit_convergence_and_prelock(
 
     ess_ent, synth_ess, synth_crash = [], [], []
     rhat_ent, synth_rhat, pk_ent = [], [], []
+    surr_ent: list[tuple[str, dict[str, Any], bool]] = []
     cons_viols, neg_r2_hits, tail_flag_hits = [], [], []
     cons_seen, max_cons_err = False, None
 
@@ -741,6 +742,8 @@ def _audit_convergence_and_prelock(
         id_rh = _to_float(obj.get("identified_rhat_max") or obj.get("summary_rhat_max"))
         if not cur_hist_attempt and lbl_sw and id_rh is not None:
             (synth_rhat.append((f"{path}.identified_rhat_max".lstrip("."), id_rh)) if in_synth else rhat_ent.append((f"{path}.identified_rhat_max".lstrip("."), id_rh, minor_w)))
+        if not in_fold and not cur_hist_attempt and not in_synth and (obj.get("surrogate_approximation") is True or isinstance(obj.get("surrogate_audit"), dict)):
+            surr_ent.append((path or "calibration.json", obj, minor_w))
         for k, v in obj.items():
             kl, cp = str(k).lower(), f"{path}.{k}".lstrip(".")
             if kl in _NON_CONVERGENCE_SKIP_KEYS:
@@ -905,6 +908,46 @@ def _audit_convergence_and_prelock(
             hard.append(f"unreliable importance sampling tail: pareto_k={pk_v:.3f} (>1.0) at {pk_p}")
         elif pk_v > 0.7:
             warn.append(f"elevated importance-sampling pareto_k={pk_v:.3f} (>0.7) at {pk_p}")
+
+    # Surrogate calibration fidelity audit (blocks unverified or failed GP surrogates from passing silently)
+    active_surr = [(sp, sobj) for sp, sobj, mw in surr_ent if not mw]
+    if active_surr:
+        metrics["surrogate_approximation"] = True
+        worst_blowup: float | None = None
+        statuses: list[str] = []
+        for sp, sobj in active_surr:
+            sa = sobj.get("surrogate_audit")
+            if not isinstance(sa, dict):
+                statuses.append("unverified")
+                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} missing surrogate_audit")
+                continue
+            n_ver = _to_float(sa.get("n_verified"))
+            f_stat = str(sa.get("fidelity_status") or "").strip().lower()
+            blowup = _to_float(sa.get("true_blowup_pct"))
+            swarn = sa.get("surrogate_warning")
+            indep = sa.get("independent_fresh_seed")
+            if blowup is not None and math.isfinite(blowup):
+                worst_blowup = blowup if worst_blowup is None else max(worst_blowup, blowup)
+            if n_ver is None or not math.isfinite(n_ver) or n_ver < 1 or f_stat == "unverified":
+                statuses.append("unverified")
+                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} skipped simulator verification (n_verified={n_ver})")
+            elif f_stat == "verified_failed" or (blowup is not None and math.isfinite(blowup) and blowup > 20.0):
+                statuses.append("verified_failed")
+                detail = str(swarn).strip() if isinstance(swarn, str) and swarn.strip() else f"blowup_pct={blowup}"
+                hard.append(f"SURROGATE_FIDELITY: surrogate calibration at {sp} failed simulator fidelity audit ({detail})")
+            elif f_stat == "verified_warn" or (isinstance(swarn, str) and swarn.strip()):
+                statuses.append("verified_warn")
+                warn.append(f"surrogate fidelity caveat at {sp}: {swarn or f_stat}")
+            else:
+                statuses.append(f_stat or "verified_ok")
+            if indep is False and (n_ver is not None and n_ver >= 1) and f_stat != "verified_failed":
+                warn.append(f"surrogate verification at {sp} reused the training evaluator (independent_fresh_seed=False); pass an independent fresh_loglik_fn for stochastic models")
+        if worst_blowup is not None:
+            metrics["surrogate_blowup_pct"] = round(worst_blowup, 2)
+        for st_ord in ("verified_failed", "unverified", "verified_warn", "verified_ok"):
+            if st_ord in statuses:
+                metrics["surrogate_fidelity_status"] = st_ord
+                break
     return w_map
 
 

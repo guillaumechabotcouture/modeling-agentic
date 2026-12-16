@@ -1861,3 +1861,7 @@ def run_smc_likelihood(
                     w_fin[alive_fin] = w_alive / s_fin
         out["final_weights"] = w_fin
     return out
+
+
+from v3.lib.calib_samplers import surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
+
