@@ -1,6 +1,6 @@
-# modeling-agentic (`v4.4.1`)
+# modeling-agentic (`v4.4.7`)
 
-Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`) — and optionally your own folder of scientific papers and datasets (`--local-data-dir`, with optional `--pre-access-holdout-seal`) — `modeling-agentic` autonomously acquires primary empirical data (with persistent L1/L2 HTTP caching, OA PDF waterfall, vetted public-health APIs, and WHO IRIS / institutional grey-literature connectors), flags target-vs-borrowed geographic provenance and pre-fitting cross-stream inconsistencies, seals a physical out-of-sample holdout, prototypes and tests competing model structures in an **Upfront Model Lab** (`v4.2`), calibrates fast mechanistic and stochastic models with **adaptive tempered SMC-AMIS**, **scoring-rule likelihoods (`scoring_rule_loglik`) / guided SMC**, **persistent worker pools**, and **`@numba.njit`** compilation (`v4.3–v4.4`), auto-emits a standalone human-facing **Calibration & Data View HTML Dashboard (`output/calibration_dashboard.html`)** (`v4.4.1`), runs cross-family adversarial code/math/visual audits, verifies clean-room offline reproduction and claim-level provenance, and publishes a *Lancet*-grade executive policy brief (`publication_brief.md` / `.docx`, reviewed by a zero-context Stage 5 Cold Reader) plus a separate `governance_appendix.md` with explicit knowledge-origin attribution (`Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, `Calibrated model inference`).
+Autonomous, multi-model quantitative epidemiological and health-economics modeling system. Given a plain-English policy commission (`commission.md`) — and optionally your own folder of scientific papers and datasets (`--local-data-dir`, with optional `--pre-access-holdout-seal`) — `modeling-agentic` autonomously acquires primary empirical data (with persistent L1/L2 HTTP caching, OA PDF waterfall, vetted public-health APIs, and WHO IRIS / institutional grey-literature connectors), flags target-vs-borrowed geographic provenance and pre-fitting cross-stream inconsistencies, seals a physical out-of-sample holdout, prototypes and tests competing model structures in an **Upfront Model Lab** (`v4.2`), calibrates fast mechanistic and stochastic models with **adaptive tempered SMC-AMIS**, **waste-free SMC-MCMC (`waste_free_smc_mcmc`) & surrogate-accelerated SMC** (`v4.4.2`), **scoring-rule likelihoods (`scoring_rule_loglik`) / guided SMC**, **persistent worker pools**, and **`@numba.njit`** compilation (`v4.3–v4.4`), auto-emits and live-serves a zero-dependency **Calibration, Data View & Live Debug HTML Dashboard** (`output/calibration_dashboard.html` + `--serve` / `pack`, `v4.4.1–v4.4.7`), runs cross-family adversarial code/math/visual audits with per-lever billing & zero-uptake invariance checks (`v4.4.3–v4.4.6`), verifies clean-room offline reproduction and claim-level provenance, and publishes a *Lancet*-grade executive policy brief (`publication_brief.md` / `.docx`, reviewed by a zero-context Stage 5 Cold Reader) plus a separate `governance_appendix.md` with explicit knowledge-origin attribution (`Existing knowledge`, `New primary-data finding`, `Price / dose accounting`, `Calibrated model inference`).
 
 Two ways to run it:
 1. **Fully Autonomous Multi-Model CLI (Recommended First):** Unattended Claude + Codex multi-stage pipeline with persistent Stage-1 data caching & public-health connectors, physical holdout sealing, Consortium Box's Loop (`--mode deep`), 3-way parallel specialist critics, clean-room verifier, 3-axis supplementary brief assessment (`scripts/assess_briefs.py`), and crash-safe checkpoints.
@@ -170,7 +170,7 @@ See [`docs/v4_architecture.md`](docs/v4_architecture.md) for the full design dia
 ### 7. Where to Look When a Run Finishes
 Inside `--app-dir` (e.g., `./runs/my_study/`):
 - **`output/publication_brief.md`** & **`output/publication_brief.docx`**: Executive IMRaD brief with inline figures, tables, and explicit scope/caveat banners.
-- **`output/calibration_dashboard.html`**: Standalone, zero-CDN, holdout-seal-safe interactive HTML dashboard with two views — **Calibration, Models & Weighting** (stage timeline, SMC $\beta(t)$ & AMIS ESS curves, data-stream likelihood weights, final ensemble stacking weights, Consortium → Upfront Lab → full-fit model evolution, hardest-to-fit cross-stream tension ranking, and interactive fit explorer) and **Data View** (searchable `manifest.json` file catalog with clickable verified source URLs, extracted schemas/row counts, claim-to-data map, and `data_forensics.md`). Also runnable standalone across a multi-run sweep via `python3 -m v3.calibration_dashboard --sweep-dir <dir> --out <path.html>`.
+- **`output/calibration_dashboard.html`**: Standalone, zero-CDN, holdout-seal-safe interactive HTML dashboard with three views — **Calibration, Models & Weighting** (stage timeline, SMC $\beta(t)$ & AMIS ESS curves, data-stream likelihood weights, final ensemble stacking weights, Consortium → Upfront Lab → full-fit model evolution, hardest-to-fit cross-stream tension ranking, and interactive fit explorer), **Data View** (searchable `manifest.json` file catalog with clickable verified source URLs, extracted schemas/row counts, claim-to-data map, and `data_forensics.md`), and **Live Debug & Blockers** (active stage heartbeat, verifier gates, pivotal target checks, critic HIGH findings, orchestrator `decision_trace.jsonl` keep/rollback trail, and secret-scrubbed log tail). See Section 7b below to run it live or share bundles with colleagues.
 - **`output/answer.json`**: Machine-readable headline scalars, optimal strategies, and scope declarations.
 - **`output/claim_provenance.json`** & **`output/bibliography.json`**: Claim-by-claim audit trail linking every claim to SHA-256 verified files in `data_collected/`, primary literature references, and output artifacts.
 - **`output/scenarios.csv`**, **`output/calibration_fit.csv`**, **`output/calibration.json`**, **`output/pivotal_target_checks.json`**, **`output/sensitivity.json`**: Full quantitative tables.
@@ -181,12 +181,55 @@ Inside `--app-dir` (e.g., `./runs/my_study/`):
   - `publication_status = "published_with_caveats"`: Clean-room verified, with specific claims scoped as directional-only or exploratory where calibration/identifiability limits applied.
   - `status = "blocked_calibration"`: Pre-holdout calibration could not support policy claims; outputs a diagnostic report with `policy_recommendation: null` and keeps the holdout sealed.
 
+### 7b. Live Progress Dashboard & Sharing Finished Run Bundles with Colleagues (`v4.4.7`)
+You can inspect both **in-progress (live)** and **finished** runs in a browser — either locally over a read-only loopback server (`127.0.0.1`, auto-refreshing in place while preserving tabs, filters, and scroll position) or via a zero-install standalone `.html` file.
+
+#### Watching Live or Finished Runs Locally
+```bash
+# Watch all active and recent Coiled sweeps side by side (auto-discovers running jobs first):
+python3 cloud/dmb_coiled_sweep.py live --all --open
+
+# Compare specific Coiled sweeps (live or finished):
+python3 cloud/dmb_coiled_sweep.py live --sweep run-a --sweep run-b --open
+
+# Inspect a single local main.py run (live or finished):
+python3 -m v3.calibration_dashboard --app-dir ./runs/my_study --log-dir ./runs/my_study/v3_logs --serve --open
+
+# Export a standalone offline multi-run comparison HTML (no server needed to view):
+python3 -m v3.calibration_dashboard --sweep-dir /path/to/run_a --sweep-dir /path/to/run_b --out ./comparison.html
+```
+
+#### Exporting a Clean, Secret-Free Run Bundle for Colleagues
+Pack any finished (or blocked) run or sweep into a compact, secret-scrubbed, holdout-seal-safe `.zip` (strips `.pkl`/`.numba_cache`/`__pycache__` caches, `.env`/secret files, and symlinks; includes a root `calibration_dashboard.html` plus `vm_jobs/.../out/{app,v3_logs}`):
+
+```bash
+# From a Coiled sweep (add --include-media to also bundle raw PDFs/XMLs from data_collected/):
+python3 cloud/dmb_coiled_sweep.py pack --sweep my-sweep-a --sweep my-sweep-b --out ./my_study_bundle.zip
+
+# Or from any local main.py run:
+python3 -m v3.calibration_dashboard --app-dir ./runs/my_study --log-dir ./runs/my_study/v3_logs --pack-bundle ./my_study_bundle.zip
+```
+
+#### Colleague Viewer Quickstart (Zero API Keys, Zero Claude/Codex CLI)
+After unzipping `my_study_bundle.zip` (`unzip my_study_bundle.zip`):
+- **Option A — Zero install:** Double-click `my_study_bundle/calibration_dashboard.html` in any browser (works completely offline with all 3 tabs: Calibration, Data View, and Debug & Blockers).
+- **Option B — Interactive local viewer (Python 3.10+, only `pyyaml` needed):**
+  ```bash
+  git clone https://github.com/guillaumechabotcouture/modeling-agentic.git
+  cd modeling-agentic
+  python3 -m venv .venv && source .venv/bin/activate
+  pip install pyyaml
+
+  # Open the unzipped bundle (or any shared <job_id>/ or sweep directory) in your browser:
+  python3 -m v3.calibration_dashboard --sweep-dir /path/to/my_study_bundle --serve --open
+  ```
+
 ### 8. Quick Troubleshooting
 - **Laptop went to sleep mid-run (macOS):** Always launch with `caffeinate -i python main.py ...` and `--state-dir`. If interrupted, resume cleanly with `--state-dir <same_dir> --resume-from calibration_review` (or `policy`).
 - **Gateway / proxy `Not logged in` error despite `--check` passing:** If `ANTHROPIC_BASE_URL` is set, move your gateway key from `ANTHROPIC_API_KEY` to `ANTHROPIC_AUTH_TOKEN` (and unset `ANTHROPIC_API_KEY`). Isolated per-run `CLAUDE_CONFIG_DIR` directories do not carry interactive approvals for non-standard `ANTHROPIC_API_KEY` values, whereas `ANTHROPIC_AUTH_TOKEN` works directly.
 - **`model does not exist` error:** Set `V3_BUILDER_MODEL` and `V3_CRITIC_MODEL` in `.env` to models enabled on your Anthropic/OpenAI accounts (e.g., `claude-opus-4-6` and `gpt-5.2`) and re-check with `python main.py --check`.
 - **Running with only one provider (e.g., Claude only, no OpenAI key yet):** Pass `--builder claude --critic claude --critic-model <claude-model>` (cross-family Claude + Codex is strongly preferred for independent auditing, but same-family works if you only have one provider today).
-- **Inspecting live progress:** Tail `<app-dir>/v3_logs/stage*.log` or check `<app-dir>/v3_logs/v3_run_meta.json` at any time.
+- **Inspecting live progress:** Run `python3 -m v3.calibration_dashboard --app-dir <app-dir> --log-dir <app-dir>/v3_logs --serve --open` (or `python3 cloud/dmb_coiled_sweep.py live --all --open` for Coiled sweeps), or tail `<app-dir>/v3_logs/stage*.log`.
 - **Security & unattended isolation:** Autonomous runs invoke `claude`/`codex` with shell execution enabled while fetching external data; for unattended runs over untrusted web sources, prefer ephemeral Coiled VMs or containers over a personal laptop holding sensitive credentials. See [`SECURITY.md`](SECURITY.md).
 
 ---

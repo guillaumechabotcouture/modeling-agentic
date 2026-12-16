@@ -1224,6 +1224,33 @@ def cmd_live(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_pack(args: argparse.Namespace) -> int:
+    raw_out = Path(args.out_root).expanduser()
+    if raw_out.is_symlink():
+        raise SystemExit(f"Refusing symlinked --out-root: {raw_out}")
+    raw_sweeps = list(getattr(args, "sweep", None) or [])
+    if not raw_sweeps:
+        raise SystemExit("Provide at least one --sweep to pack")
+    sweep_dirs = [_resolve_live_sweep_arg(str(raw), raw_out) for raw in raw_sweeps]
+    out_zip = Path(args.out).expanduser() if getattr(args, "out", None) else (Path.cwd() / f"{_slug('_'.join(d.name for d in sweep_dirs), max_len=48)}_bundle.zip")
+
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from v3.calibration_dashboard import pack_run_bundle
+
+    zip_path, man = pack_run_bundle(
+        out_zip,
+        sweep_dirs=sweep_dirs,
+        max_runs=int(getattr(args, "max_runs", 0)),
+        include_media=bool(getattr(args, "include_media", False)),
+    )
+    mb = round(zip_path.stat().st_size / (1024 * 1024), 2)
+    print(f"[PACK] Wrote {zip_path} ({mb} MB, {len(man['runs'])} run(s), {man['total_files']} files)", flush=True)
+    print(f"[PACK] Offline view: unzip {zip_path.name} && open {man['bundle_root']}/calibration_dashboard.html", flush=True)
+    print(f"[PACK] Local server: python3 -m v3.calibration_dashboard --sweep-dir ./{man['bundle_root']} --serve --open", flush=True)
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Parallel Coiled VM benchmark runner for modeling-agentic v3.7/v4")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1313,6 +1340,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_lv.add_argument("--interval", type=int, default=15)
     p_lv.add_argument("--open", dest="open_browser", action="store_true")
 
+    p_pk = sub.add_parser("pack", help="Export a clean, secret-free shareable .zip run bundle for colleagues")
+    p_pk.add_argument("--sweep", action="append", required=True, help="Sweep name or directory to pack (repeatable)")
+    p_pk.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    p_pk.add_argument("--out", default=None, help="Output .zip path (defaults to ./<sweep>_bundle.zip)")
+    p_pk.add_argument("--max-runs", type=int, default=0, help="Optional cap on runs packed (0 = all)")
+    p_pk.add_argument("--include-media", action="store_true", help="Also include PDFs/XMLs in data_collected/ (larger zip)")
+
     return ap.parse_args(argv)
 
 
@@ -1324,6 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
         "collect": cmd_collect,
         "down": cmd_down,
         "live": cmd_live,
+        "pack": cmd_pack,
     }[args.cmd](args)
 
 

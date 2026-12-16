@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -576,6 +577,87 @@ def test_coiled_sweep_live_cli_and_path_resolution(tmp_path: Path, monkeypatch: 
     (out_root / "sym_sw").symlink_to(cwd_dir)
     with pytest.raises(SystemExit, match="symlink"):
         dmb_coiled_sweep._resolve_live_sweep_arg("sym_sw", out_root)
+
+    # pack CLI parser
+    p_args = dmb_coiled_sweep.parse_args(["pack", "--sweep", "sw1", "--sweep", "sw2", "--out", "out.zip", "--include-media"])
+    assert p_args.cmd == "pack" and p_args.sweep == ["sw1", "sw2"] and p_args.out == "out.zip" and p_args.include_media is True
+
+
+def test_pack_run_bundle_scrubs_secrets_caches_holdout_and_roundtrips(tmp_path: Path) -> None:
+    sw_dir = tmp_path / "sweep-share"
+    job_dir, app_dir, log_dir = _make_workspace(sw_dir / "vm_jobs" / "cluster-a", job_id="job-share-1", vm_state="completed", sealed=True, verify_ok=False)
+
+    # Inject a token into state.json, a scratch .pkl, a .env file, model code, and a PDF media file
+    (job_dir / "state.json").write_text(
+        json.dumps({"job_id": "job-share-1", "state": "done", "token": "SUPER_SECRET_TOKEN_XYZ", "cmd": "python run.py --api-key sk-proj-secret1234567890ABCD"}),
+        encoding="utf-8",
+    )
+    (app_dir / "model").mkdir(exist_ok=True)
+    (app_dir / "model" / "engine.py").write_text("def step(): return 1\n", encoding="utf-8")
+    (app_dir / "model" / "_cache").mkdir(exist_ok=True)
+    (app_dir / "model" / "_cache" / "blob.pkl").write_bytes(b"pickle-bytes")
+    (app_dir / "output" / ".env").write_text("OPENAI_API_KEY=sk-proj-neverpackthis123456\n", encoding="utf-8")
+    (app_dir / "data_collected").mkdir(exist_ok=True)
+    (app_dir / "data_collected" / "manifest.json").write_text(json.dumps({"files": [{"filename": "series.csv", "source": "reg"}]}), encoding="utf-8")
+    (app_dir / "data_collected" / "series.csv").write_text("year,val\n2020,10\n", encoding="utf-8")
+    (app_dir / "data_collected" / "report.pdf").write_bytes(b"%PDF-1.4 fake pdf")
+    (app_dir / "data_collected" / "data_forensics.md").write_text("SENTINEL_FORENSICS_SEALED_123\n", encoding="utf-8")
+
+    out_zip = tmp_path / "shared_study.zip"
+    zip_p, man = cd.pack_run_bundle(out_zip, sweep_dirs=[sw_dir], include_media=False)
+    assert zip_p == out_zip and zip_p.is_file()
+    assert len(man["runs"]) == 1 and man["runs"][0]["currently_sealed"] is True
+
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        names = set(zf.namelist())
+        assert "shared_study/calibration_dashboard.html" in names
+        assert "shared_study/bundle_manifest.json" in names
+        assert any(n.endswith("out/app/model/engine.py") for n in names)
+        assert any(n.endswith("out/app/data_collected/series.csv") for n in names)
+        # Excluded: binary caches, secrets, raw PDF (include_media=False), and sealed post-unlock files
+        assert not any(n.endswith("blob.pkl") for n in names)
+        assert not any(n.endswith(".env") for n in names)
+        assert not any(n.endswith("report.pdf") for n in names)
+        assert not any(n.endswith("data_forensics.md") for n in names)
+        assert not any("v3_verify_report.json" in n or "cross_model_critique.json" in n or "stage2b_policy_report" in n for n in names)
+        # Scrubbed content across ALL text entries in the bundle!
+        full_text = "\n".join(
+            zf.read(n).decode("utf-8", errors="ignore")
+            for n in names
+            if not n.endswith(".png")
+        )
+        for forbidden in (
+            "SUPER_SECRET_TOKEN_XYZ",
+            "sk-proj-secret1234567890ABCD",
+            "sk-proj-neverpackthis123456",
+            "777666555",
+            "SENTINEL_HOLDOUT_WARN_9911",
+            "SENTINEL_CROSSMODEL_8822",
+            "SENTINEL_STAGE4_CLAIM_7733",
+            "SENTINEL_STAGE3_DECISION_6644",
+            "SENTINEL_POST_UNLOCK_LOG_5566",
+            "SENTINEL_FORENSICS_SEALED_123",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "VerySecretToken",
+        ):
+            assert forbidden not in full_text, f"Forbidden secret/holdout leaked into bundle: {forbidden}"
+
+        # Round-trip: unzipping the bundle and pointing build_dashboard_payload(--sweep-dir <unzipped>) works seamlessly!
+        extract_dir = tmp_path / "unzipped"
+        zf.extractall(extract_dir)
+    bundle_root = extract_dir / "shared_study"
+    rt_payload = cd.build_dashboard_payload(sweep_dirs=[bundle_root])
+    assert len(rt_payload["runs"]) == 1
+    rt_run = rt_payload["runs"][0]
+    assert rt_run["seal_status"] == "sealed"
+    assert len(rt_run["debug"]["repair_decisions"]) == 2
+    assert rt_run["debug"]["pivotal_targets"][0]["passed"] is False
+
+    # With include_media=True, PDFs are included cleanly
+    out_zip_media = tmp_path / "shared_media.zip"
+    cd.pack_run_bundle(out_zip_media, sweep_dirs=[sw_dir], include_media=True)
+    with zipfile.ZipFile(out_zip_media, "r") as zf2:
+        assert any(n.endswith("out/app/data_collected/report.pdf") for n in zf2.namelist())
 
 
 def test_py310_ast_and_no_pep701_fstrings() -> None:
