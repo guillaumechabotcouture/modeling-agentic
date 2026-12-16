@@ -106,7 +106,9 @@ def verify_workspace(
         check_pivotal_targets(root, hard, warn, metrics, stage="cal", locked_contract_path=locked_contract_path)
         check_pre_unlock_frozen_probe(
             root, hard, warn, metrics,
-            locked_contract_path=locked_contract_path, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+            locked_contract_path=locked_contract_path,
+            locked_intervention_contract_path=locked_intervention_contract_path,
+            extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
         )
         check_unbilled_stock_freeriders(root, hard, warn, metrics)
         out_p = root / "v3_verify_cal_report.json"

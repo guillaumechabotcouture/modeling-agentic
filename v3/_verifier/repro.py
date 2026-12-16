@@ -260,20 +260,31 @@ def _verify_cleanroom_outputs_parity(
 
     matched = 0
     mismatches: list[str] = []
+    prog_cost_mismatches: list[str] = []
+    _prog_cost_re = re.compile(r"(?:intervention|program|programme|delivery|procurement|commodity|vaccine|screening|prophylaxis)_costs?", re.I)
     for k, (v0, lo0, hi0) in orig_map.items():
         if v0 is None:
             continue
+        is_prog_cost = any(_prog_cost_re.search(str(part)) for part in k)
         if k not in repro_map or repro_map[k][0] is None:
             mismatches.append(f"missing key {k}")
+            if is_prog_cost:
+                prog_cost_mismatches.append(f"missing key {k}")
             continue
         v1, lo1, hi1 = repro_map[k]
         assert v1 is not None
         matched += 1
         if not (math.isfinite(v0) and math.isfinite(v1)):
-            mismatches.append(f"{k}(point): non-finite orig={v0!r} vs repro={v1!r}")
+            msg_nf = f"{k}(point): non-finite orig={v0!r} vs repro={v1!r}"
+            mismatches.append(msg_nf)
+            if is_prog_cost:
+                prog_cost_mismatches.append(msg_nf)
             continue
         if abs(v0 - v1) > max(1e-6, 0.05 * max(abs(v0), abs(v1), 1e-9)):
-            mismatches.append(f"{k}(point): orig={v0:.6g} vs repro={v1:.6g}")
+            msg_pt = f"{k}(point): orig={v0:.6g} vs repro={v1:.6g}"
+            mismatches.append(msg_pt)
+            if is_prog_cost:
+                prog_cost_mismatches.append(msg_pt)
             continue
         for lbl, b0, b1 in (("ci_low", lo0, lo1), ("ci_high", hi0, hi1)):
             if b0 is not None and b1 is not None:
@@ -290,6 +301,8 @@ def _verify_cleanroom_outputs_parity(
     metrics["repro_mismatches"] = len(mismatches)
     if matched == 0:
         hard.append("offline reproduce.py produced 0 matched numeric scenario rows")
+    elif prog_cost_mismatches:
+        hard.append(f"offline reproduce.py diverged on audited program-cost scenario row(s): {'; '.join(prog_cost_mismatches[:4])}")
     elif mismatches and (len(mismatches) / max(matched, 1)) > 0.02:
         hard.append(f"offline reproduce.py diverged on {len(mismatches)}/{matched} scenario rows: {'; '.join(mismatches[:4])}")
     elif elapsed > 180:
@@ -531,10 +544,13 @@ def _validate_probe_common(
                         "(pre-existing unbilled stock received protection without billed compartment routing)"
                     )
             l_pcr = lrec.get("protected_compartment_routed")
+            l_sm = lrec.get("stock_modifying")
+            l_lt = str(lrec.get("lever_type") or lrec.get("mechanism") or "").strip().lower()
+            is_stock_lv = (l_sm is True) or (l_lt in ("prophylactic", "prophylaxis", "vaccine", "vaccination", "stock_modifying", "immunization"))
             if l_pcr is not None:
                 if not isinstance(l_pcr, bool):
                     hard.append(f"TREATED_BILLED_MISMATCH: {label} {map_k}[{lid!r}] returned non-boolean protected_compartment_routed={l_pcr!r}")
-                elif l_pcr is False and lrec.get("stock_modifying", True) is not False:
+                elif l_pcr is False and is_stock_lv:
                     hard.append(
                         f"TREATED_BILLED_MISMATCH: {label} lever '{lid}' reported protected_compartment_routed=False "
                         "(stock-modifying lever multiplies pooled compartment directly instead of routing enrollees)"
@@ -591,7 +607,7 @@ def _validate_probe_common(
 def _build_probe_runner_code(probe_file: Path, tmp_data: Path, mod_name: str) -> str:
     """Build clean-room subprocess script running v3_coupling_probe() plus safe automatic zero-uptake free-rider check."""
     return (
-        "import importlib.util, inspect, json, math\n"
+        "import importlib.util, inspect, json, math, random, signal\n"
         "import sitecustomize  # noqa: F401\n"
         f"spec = importlib.util.spec_from_file_location({mod_name!r}, {str(probe_file)!r})\n"
         "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
@@ -599,9 +615,11 @@ def _build_probe_runner_code(probe_file: Path, tmp_data: Path, mod_name: str) ->
         "if isinstance(res, dict):\n"
         "    res = dict(res)\n"
         "    res.pop('_host_zero_uptake_probe', None)\n"
-        "def _flat_nums(obj, pfx=''):\n"
-        "    out = {}\n"
-        "    if isinstance(obj, bool) or obj is None:\n"
+        "_SKIP_EXACT = {'params', 'parameters', 'config', 'inputs', 'meta', 'metadata', 'args', 'kwargs', 'settings', 'knobs', 'diagnostics', 'timing'}\n"
+        "_SKIP_SUB = ('elapsed', 'runtime', 'timestamp', 'wall_s', 'duration', 'seconds', 'seed')\n"
+        "def _flat_nums(obj, pfx='', depth=0, skip_keys=(), out=None):\n"
+        "    if out is None: out = {}\n"
+        "    if depth > 5 or len(out) >= 2000 or isinstance(obj, bool) or obj is None:\n"
         "        return out\n"
         "    if isinstance(obj, (int, float)):\n"
         "        fv = float(obj)\n"
@@ -610,39 +628,73 @@ def _build_probe_runner_code(probe_file: Path, tmp_data: Path, mod_name: str) ->
         "        return out\n"
         "    if hasattr(obj, 'tolist') and callable(obj.tolist):\n"
         "        try:\n"
-        "            return _flat_nums(obj.tolist(), pfx)\n"
+        "            return _flat_nums(obj.tolist(), pfx, depth + 1, skip_keys, out)\n"
         "        except Exception:\n"
         "            return out\n"
         "    if isinstance(obj, dict):\n"
         "        for k, v in obj.items():\n"
-        "            out.update(_flat_nums(v, f'{pfx}.{k}' if pfx else str(k)))\n"
+        "            kl = str(k).strip().lower()\n"
+        "            if kl in _SKIP_EXACT or kl in skip_keys or any(s in kl for s in _SKIP_SUB):\n"
+        "                continue\n"
+        "            _flat_nums(v, f'{pfx}.{k}' if pfx else str(k), depth + 1, skip_keys, out)\n"
+        "            if len(out) >= 2000: break\n"
         "    elif isinstance(obj, (list, tuple)):\n"
         "        for i, v in enumerate(obj[:500]):\n"
-        "            out.update(_flat_nums(v, f'{pfx}[{i}]'))\n"
+        "            _flat_nums(v, f'{pfx}[{i}]', depth + 1, skip_keys, out)\n"
+        "            if len(out) >= 2000: break\n"
         "    return out\n"
+        "def _reseed():\n"
+        "    random.seed(0)\n"
+        "    try:\n"
+        "        import numpy as _np\n"
+        "        _np.random.seed(0)\n"
+        "    except Exception:\n"
+        "        pass\n"
         "if isinstance(res, dict) and callable(getattr(mod, 'simulate', None)):\n"
+        "    _old_alrm = None\n"
         "    try:\n"
         "        sig = inspect.signature(mod.simulate)\n"
         "        pnames = list(sig.parameters.keys())\n"
         "        eff_k = next((k for k in pnames if k.lower() in ('ve', 'efficacy', 'prophylaxis_efficacy', 'vaccine_efficacy', 'lever_efficacy', 'prot_efficacy', 'eff')), None)\n"
         "        up_k = next((k for k in pnames if k.lower() in ('uptake', 'coverage', 'enrollment', 'enroll_rate', 'prophylaxis_uptake', 'lever_uptake', 'uptake_rate')), None)\n"
-        "        if eff_k and up_k:\n"
+        "        seed_k = next((k for k in pnames if k.lower() in ('seed', 'random_state', 'rng_seed')), None)\n"
+        "        other_cov_nz = any(\n"
+        "            k not in (eff_k, up_k) and isinstance(p.default, (int, float)) and not isinstance(p.default, bool) and float(p.default) != 0.0\n"
+        "            and any(t in k.lower() for t in ('coverage', 'uptake', 'enroll', 'vacc', 'proph', 'hist'))\n"
+        "            for k, p in sig.parameters.items()\n"
+        "        )\n"
+        "        if eff_k and up_k and not other_cov_nz:\n"
         "            req_other = [k for k, p in sig.parameters.items() if k not in (eff_k, up_k) and p.default is inspect._empty and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)]\n"
         "            base_kw = {}\n"
         "            if len(req_other) == 1 and req_other[0].lower() in ('data_dir', 'data_path'):\n"
         f"                base_kw[req_other[0]] = {str(tmp_data)!r}\n"
         "                req_other = []\n"
+        "            if seed_k:\n"
+        "                base_kw[seed_k] = 0\n"
         "            if not req_other:\n"
+        "                def _alrm_h(_s, _f): raise TimeoutError('auto_probe_timeout')\n"
+        "                if hasattr(signal, 'SIGALRM'):\n"
+        "                    _old_alrm = signal.signal(signal.SIGALRM, _alrm_h)\n"
+        "                    signal.alarm(15)\n"
+        "                sk = (eff_k.lower(), up_k.lower())\n"
         "                kw0 = dict(base_kw); kw0[up_k] = 0.0; kw0[eff_k] = 0.0\n"
         "                kw1 = dict(base_kw); kw1[up_k] = 0.0; kw1[eff_k] = 0.5\n"
-        "                o0 = _flat_nums(mod.simulate(**kw0))\n"
-        "                o1 = _flat_nums(mod.simulate(**kw1))\n"
-        "                common_k = sorted(set(o0) & set(o1))\n"
-        "                if common_k:\n"
-        "                    mrd = max(abs(o1[k] - o0[k]) / max(abs(o0[k]), abs(o1[k]), 1e-9) for k in common_k)\n"
-        "                    res['_host_zero_uptake_probe'] = {'max_rel_diff': float(mrd), 'eff_param': eff_k, 'uptake_param': up_k, 'n_compared': len(common_k)}\n"
+        "                _reseed(); o0a = _flat_nums(mod.simulate(**kw0), skip_keys=sk)\n"
+        "                _reseed(); o0b = _flat_nums(mod.simulate(**kw0), skip_keys=sk)\n"
+        "                common_aa = sorted(set(o0a) & set(o0b))\n"
+        "                aa_diff = max((abs(o0b[k] - o0a[k]) / max(abs(o0a[k]), abs(o0b[k]), 1e-9) for k in common_aa), default=1.0)\n"
+        "                if common_aa and aa_diff <= 1e-4:\n"
+        "                    _reseed(); o1 = _flat_nums(mod.simulate(**kw1), skip_keys=sk)\n"
+        "                    common_k = sorted(set(o0a) & set(o1))\n"
+        "                    if common_k:\n"
+        "                        mrd = max(abs(o1[k] - o0a[k]) / max(abs(o0a[k]), abs(o1[k]), 1e-9) for k in common_k)\n"
+        "                        res['_host_zero_uptake_probe'] = {'max_rel_diff': float(mrd), 'eff_param': eff_k, 'uptake_param': up_k, 'n_compared': len(common_k)}\n"
         "    except Exception:\n"
         "        pass\n"
+        "    finally:\n"
+        "        if hasattr(signal, 'SIGALRM'):\n"
+        "            signal.alarm(0)\n"
+        "            if _old_alrm is not None: signal.signal(signal.SIGALRM, _old_alrm)\n"
         "print('__V3_PROBE_JSON__' + json.dumps(res, allow_nan=False))\n"
     )
 
@@ -780,11 +832,18 @@ def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list
     if isinstance(regen_cal, dict):
         from v3._verifier.calibration import _audit_surrogate_entries
         _audit_surrogate_entries(regen_cal, hard, [], {}, label_prefix="cleanroom/calibration.json")
+    if (tmp_out / "scenarios.csv").is_file():
+        from v3._verifier.policy import _extract_scenario_program_costs
+        repro_costs = _extract_scenario_program_costs(tmp_out.parent)
+        if repro_costs:
+            metrics["_repro_scenario_program_costs"] = repro_costs
 
 
 def check_pre_unlock_frozen_probe(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
-    *, locked_contract_path: str | Path | None = None, extra_pythonpath: str | None = None,
+    *, locked_contract_path: str | Path | None = None,
+    locked_intervention_contract_path: str | Path | None = None,
+    extra_pythonpath: str | None = None,
     forbidden_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """Pre-unlock (Stage 2a) check of frozen-module v3_coupling_probe() so missing lever knobs fail BEFORE holdout unlock."""
@@ -839,7 +898,7 @@ def check_pre_unlock_frozen_probe(
         probe_file = tmp_model / frozen_probe_rel
         probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_cal_probe_mod")
         try:
-            p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=60)
+            p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=90)
             if p_res.returncode != 0:
                 hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
                 return
@@ -870,8 +929,14 @@ def check_pre_unlock_frozen_probe(
                     )
             _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})")
             if "lever_flow_audit" in pobj and pobj.get("lever_flow_audit") is not None:
-                from v3._verifier.policy import audit_lever_flow_map
-                audit_lever_flow_map(pobj.get("lever_flow_audit"), f"pre_unlock_probe:{frozen_probe_rel}", hard, warn, metrics)
+                from v3._verifier.policy import _load_intervention_contract_constraints, audit_lever_flow_map
+                ppu_lim, uc_lim, sp_lim = _load_intervention_contract_constraints(app_dir, locked_intervention_contract_path)
+                audit_lever_flow_map(
+                    pobj.get("lever_flow_audit"), f"pre_unlock_probe:{frozen_probe_rel}", hard, warn, metrics,
+                    contract_ppu_limits=ppu_lim or None,
+                    contract_unit_costs=uc_lim or None,
+                    contract_specificities=sp_lim or None,
+                )
         except Exception as exc:
             hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() error: {exc}")
 
@@ -1219,26 +1284,38 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
 
 
 _EFFICACY_VAR_RE = re.compile(
-    r"(?:^|_)(?:ve|eff|efficacy|prot|proph_?eff|vac_?eff|protective_?eff|protect_?eff)(?:$|_)",
+    r"^(?:ve|eff|efficacy|prot_?eff(?:icacy)?|proph(?:ylaxis)?_?eff(?:icacy)?|vac(?:cine)?_?eff(?:icacy)?|"
+    r"lever_?eff(?:icacy)?|protective_?eff(?:icacy)?)$"
+    r"|(?:^|_)(?:ve|efficacy|proph_?eff|vac_?eff|protective_?eff|protect_?eff)(?:$|_)",
+    re.I,
+)
+_NON_INTERV_EFF_RE = re.compile(
+    r"(?:^|_)(?:nat|natural|imm|immunity|cross|prior|base|baseline|bg|background|treat|treatment|cov|coverage)(?:$|_)",
     re.I,
 )
 _RECOV_DERIV_RE = re.compile(r"^(?:d_?r|dr|d_?rec(?:overed)?|drec(?:overed)?|d_?immune)$", re.I)
 _RECOV_STOCK_RE = re.compile(r"^(?:r|rec|recovered|immune)$", re.I)
 _SUSC_DERIV_RE = re.compile(r"^(?:d_?s|ds|d_?susc(?:eptible)?|dsusc(?:eptible)?)$", re.I)
 _PROTECTED_RECOV_COMP_RE = re.compile(
-    r"^(?:d_?)?(?:r_(?:prot|protected|proph|vac|vacc|vaccinated|treated|tr|billed|p)|"
-    r"rprot|rproph|rvac|rp|prot_?r|proph_?r|vac_?r|recovered_?prot(?:ected)?|rec_?prot(?:ected)?)$",
+    r"^(?:d_?)?(?:r_(?:prot|protected|proph|prophylaxis|vac|vacc|vaccinated|billed|v)|"
+    r"rprot|rproph|rvac|prot_?r|proph_?r|vac_?r|recovered_?prot(?:ected)?|rec_?prot(?:ected)?)$",
     re.I,
 )
+_ALT_PROT_DERIV_RE = re.compile(r"^(?:d_?p|dp|d_?v|dv|d_?prot(?:ected)?|d_?proph(?:ylaxis)?|d_?vac(?:cinated)?)$", re.I)
 _EFFECT_RATIO_NAME_RE = re.compile(
-    r"(?:^|_)(?:hr|hazard_?ratio|rr|irr|or|odds_?ratio|rel_?risk|rate_?ratio|effect_?ratio)(?:$|_)|^hazard(?:_|$)",
+    r"(?:^|_)(?:hr|hazard_?ratio|rr|irr|odds_?ratio|rel_?risk|relative_?risk|rate_?ratio|effect_?ratio)(?:$|_)"
+    r"|^or_[a-z0-9]|(?:^|_)or_$",
     re.I,
 )
 _NET_GAIN_NAME_RE = re.compile(
-    r"(?:^|_)(?:nmb|inmb|net_?benefit|net_?monetary_?benefit|dalys?_?averted|qalys?_?gained|"
+    r"(?:^|_)(?:nmb|inmb|net_?benefit|net_?gain|net_?monetary_?benefit|dalys?_?averted|qalys?_?gained|"
     r"cases?_?averted|deaths?_?averted|health_?gain|incremental_?dalys?|incremental_?qalys?)(?:$|_)",
     re.I,
 )
+
+
+def _is_intervention_efficacy_name(nm: str) -> bool:
+    return bool(_EFFICACY_VAR_RE.search(nm)) and not bool(_NON_INTERV_EFF_RE.search(nm))
 
 
 def _ast_const_float(node: ast.AST | None) -> float | None:
@@ -1268,24 +1345,63 @@ def _ast_expr_names(node: ast.AST | None) -> list[str]:
     return names
 
 
-def _expr_has_one_minus_efficacy(node: ast.AST, eff_mult_vars: set[str]) -> str | None:
-    """Return efficacy identifier if AST node computes `(1 - <efficacy_expr>)` or references an assigned `(1 - eff)` var."""
+def _expr_one_minus_eff_root(node: ast.AST, eff_mult_vars: dict[str, str]) -> str | None:
+    """Return canonical root efficacy name if AST node computes `(1 - <interv_eff>)` or references an assigned `(1 - eff)` var."""
     for sub in ast.walk(node):
         if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Sub):
             lv = _ast_const_float(sub.left)
             if lv is not None and abs(lv - 1.0) <= 1e-9:
                 for nm in _ast_expr_names(sub.right):
-                    if _EFFICACY_VAR_RE.search(nm):
-                        return nm
+                    if _is_intervention_efficacy_name(nm):
+                        return nm.lower()
         elif isinstance(sub, ast.Name) and sub.id in eff_mult_vars:
-            return sub.id
+            return eff_mult_vars[sub.id]
     return None
+
+
+def _split_signed_add_terms(node: ast.AST, sign: int = 1) -> list[tuple[int, ast.AST]]:
+    """Decompose top-level `a + b - c` into signed additive terms `(sign, term_node)`."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _split_signed_add_terms(node.left, sign) + _split_signed_add_terms(node.right, sign)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+        return _split_signed_add_terms(node.left, sign) + _split_signed_add_terms(node.right, -sign)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return _split_signed_add_terms(node.operand, -sign)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _split_signed_add_terms(node.operand, sign)
+    return [(sign, node)]
+
+
+def _mult_factors(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return _mult_factors(node.left) + _mult_factors(node.right)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _mult_factors(node.left)
+    return [node]
+
+
+def _term_multiplies_eff_and_recov(
+    term: ast.AST, eff_mult_vars: dict[str, str], recov_flux_vars: dict[str, str],
+) -> str | None:
+    """Return root efficacy name iff `term` multiplies an intervention `(1 - eff)` factor with recovered stock `R` (directly or via 1-hop flux var)."""
+    for sub in ast.walk(term):
+        if isinstance(sub, ast.Name) and sub.id in recov_flux_vars:
+            return recov_flux_vars[sub.id]
+    factors = _mult_factors(term)
+    eff_root: str | None = None
+    has_recov = False
+    for fac in factors:
+        if eff_root is None:
+            eff_root = _expr_one_minus_eff_root(fac, eff_mult_vars)
+        if not has_recov and any(_RECOV_STOCK_RE.match(nm) for nm in _ast_expr_names(fac)):
+            has_recov = True
+    return eff_root if (eff_root is not None and has_recov) else None
 
 
 def check_unbilled_stock_freeriders(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> None:
-    """Detect frozen Stage-2a ODEs applying `(1 - efficacy)` directly to pooled recovered stock `R` without a protected compartment."""
+    """Detect frozen Stage-2a ODEs applying `(1 - efficacy)` directly to pooled recovered stock `R` outgoing flux without a protected compartment."""
     model_dir = app_dir / "model"
     if not model_dir.is_dir() or model_dir.is_symlink():
         return
@@ -1307,10 +1423,6 @@ def check_unbilled_stock_freeriders(
         except SyntaxError:
             continue
 
-        all_ids = set(_ast_expr_names(tree))
-        if any(_PROTECTED_RECOV_COMP_RE.match(nm) for nm in all_ids):
-            continue
-
         scopes: list[list[ast.AST]] = [list(tree.body)]
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1318,11 +1430,14 @@ def check_unbilled_stock_freeriders(
 
         seen_lines: set[int] = set()
         for stmts in scopes:
-            eff_mult_vars: set[str] = set()
+            eff_mult_vars: dict[str, str] = {}
+            recov_flux_vars: dict[str, str] = {}
             susc_eff_vars: set[str] = set()
             recov_assigns: list[tuple[int, str, ast.AST]] = []
+            scope_has_prot_comp = False
 
             def _scan_stmts(body: list[ast.AST]) -> None:
+                nonlocal scope_has_prot_comp
                 for st in body:
                     if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         continue
@@ -1331,78 +1446,77 @@ def check_unbilled_stock_freeriders(
                         rhs = st.value
                         if rhs is None:
                             continue
-                        eff_hit = _expr_has_one_minus_efficacy(rhs, eff_mult_vars)
+                        tnames: set[str] = set()
                         for tgt in tgts:
-                            tnames = _collect_target_names(tgt)
-                            for tn in tnames:
-                                if _SUSC_DERIV_RE.match(tn) and eff_hit:
-                                    susc_eff_vars.add(eff_hit)
-                                elif _RECOV_DERIV_RE.match(tn):
-                                    recov_assigns.append((getattr(st, "lineno", 1), tn, rhs))
-                                elif eff_hit and not _RECOV_DERIV_RE.match(tn):
-                                    # e.g., prot_mult = 1.0 - ve or reinf_hazard = foi * (1.0 - ve)
-                                    eff_mult_vars.add(tn)
+                            tnames |= _collect_target_names(tgt)
+                        if any(_PROTECTED_RECOV_COMP_RE.match(tn) for tn in tnames):
+                            scope_has_prot_comp = True
+                        if any(_ALT_PROT_DERIV_RE.match(tn) for tn in tnames) and _expr_one_minus_eff_root(rhs, eff_mult_vars):
+                            scope_has_prot_comp = True
+                        eff_root = _expr_one_minus_eff_root(rhs, eff_mult_vars)
+                        flux_root = next(
+                            (fr for _sgn, trm in _split_signed_add_terms(rhs) if (fr := _term_multiplies_eff_and_recov(trm, eff_mult_vars, recov_flux_vars)) is not None),
+                            None,
+                        )
+                        for tn in tnames:
+                            if _SUSC_DERIV_RE.match(tn) and eff_root:
+                                susc_eff_vars.add(eff_root)
+                            elif _RECOV_DERIV_RE.match(tn):
+                                recov_assigns.append((getattr(st, "lineno", 1), tn, rhs))
+                            elif flux_root:
+                                recov_flux_vars[tn] = flux_root
+                            elif eff_root:
+                                eff_mult_vars[tn] = eff_root
                     for attr in ("body", "orelse", "finalbody"):
                         sub_b = getattr(st, attr, None)
                         if isinstance(sub_b, list):
                             _scan_stmts(sub_b)
 
             _scan_stmts(stmts)
+            if scope_has_prot_comp:
+                continue
             for lineno, tn, rhs in recov_assigns:
                 if lineno in seen_lines:
                     continue
-                eff_hit = _expr_has_one_minus_efficacy(rhs, eff_mult_vars)
-                if not eff_hit or eff_hit in susc_eff_vars:
-                    continue
-                rhs_names = _ast_expr_names(rhs)
-                if any(_RECOV_STOCK_RE.match(nm) for nm in rhs_names):
-                    seen_lines.add(lineno)
-                    hits.append({
-                        "file": f"model/{rel}",
-                        "line": lineno,
-                        "location": f"model/{rel}:{lineno}",
-                        "target": tn,
-                        "efficacy_factor": eff_hit,
-                    })
+                # Only flag OUTGOING (subtracted) flux terms where (1 - eff) multiplies recovered stock R!
+                for sgn, trm in _split_signed_add_terms(rhs):
+                    if sgn >= 0:
+                        continue
+                    hit_root = _term_multiplies_eff_and_recov(trm, eff_mult_vars, recov_flux_vars)
+                    if hit_root and hit_root not in susc_eff_vars:
+                        seen_lines.add(lineno)
+                        hits.append({
+                            "file": f"model/{rel}",
+                            "line": lineno,
+                            "location": f"model/{rel}:{lineno}",
+                            "target": tn,
+                            "efficacy_factor": hit_root,
+                        })
+                        break
 
     if not hits:
         return
     metrics["unbilled_stock_freerider_hits"] = hits
-    # Skip hard-fail ONLY if host probe explicitly verified pre-existing unbilled stock received 0% hazard change
-    usp = metrics.get("host_unbilled_stock_probe") if isinstance(metrics.get("host_unbilled_stock_probe"), dict) else {}
-    preex_diff = _finite_float(usp.get("preexisting_stock_hazard_rel_diff"))
-    explicit_clean = usp.get("unbilled_stock_affected") is False and preex_diff is not None and preex_diff <= 1e-4
     locs = ", ".join(f"{h['location']} ({h['target']} via {h['efficacy_factor']})" for h in hits[:3])
-    if explicit_clean:
-        warn.append(
-            f"unbilled-stock attribution advisory at {locs}: pooled recovered compartment uses protective factor "
-            "(verify pre-existing unbilled stock is not protected without billing)"
-        )
-    else:
-        hard.append(
-            f"TREATED_BILLED_MISMATCH: frozen Stage-2a engine applies protective modifier directly to pooled recovered stock "
-            f"at {locs} without a dedicated protected/billed compartment (unbilled-stock free-rider protection); "
-            f"route enrolled/billed individuals into a separate protected compartment (e.g. R_protected)"
-        )
+    hard.append(
+        f"TREATED_BILLED_MISMATCH: frozen Stage-2a engine applies protective modifier directly to pooled recovered stock "
+        f"outgoing flux at {locs} without a dedicated protected/billed compartment (unbilled-stock free-rider protection); "
+        f"route enrolled/billed individuals into a separate protected compartment (e.g. R_protected)"
+    )
 
 
 def check_policy_driver_advisories(
     app_dir: Path, warn: list[str], metrics: dict[str, Any],
 ) -> None:
-    """Lightweight AST advisory scan on unfrozen Stage-2b drivers for silent HR/RR <= 1.0 or net-benefit >= 0.0 clamping."""
+    """Lightweight AST advisory scan across model scripts for silent HR/RR <= 1.0 or net-benefit >= 0.0 clamping."""
     model_dir = app_dir / "model"
     if not model_dir.is_dir() or model_dir.is_symlink():
         return
     frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
-    scan_files = list(unfrozen_py)
-    if not scan_files:
-        # Monolithic layout (no separate frozen engine.py): still scan policy/driver scripts
-        scan_files = [
-            k for k in frozen_py
-            if not k.startswith("acquisition/")
-            and not Path(k).name.startswith("stage1_")
-            and Path(k).stem.lower() != "engine"
-        ]
+    scan_files = list(dict.fromkeys(
+        k for k in (*unfrozen_py, *frozen_py)
+        if not k.startswith("acquisition/") and not Path(k).name.startswith("stage1_")
+    ))
     if not scan_files:
         return
 
@@ -1418,11 +1532,11 @@ def check_policy_driver_advisories(
 
         seen_sigs: set[tuple[int, str, str]] = set()
 
-        def _inspect_call(call: ast.Call, assign_targets: list[str]) -> None:
+        def _inspect_call(call: ast.Call, assign_targets: list[str]) -> bool:
             fn = call.func
             cname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
             if cname not in ("min", "max", "minimum", "maximum", "clip"):
-                return
+                return False
             upper_1 = False
             lower_0 = False
             expr_nodes: list[ast.AST] = []
@@ -1466,7 +1580,7 @@ def check_policy_driver_advisories(
                     lower_0 = True
 
             if not (upper_1 or lower_0):
-                return
+                return True
             cand_names = list(assign_targets)
             for en in expr_nodes:
                 cand_names.extend(_ast_expr_names(en))
@@ -1500,6 +1614,7 @@ def check_policy_driver_advisories(
                             "kind": "net_gain_lower_clamp_0",
                             "call": call_desc,
                         })
+            return True
 
         def _walk_with_targets(node: ast.AST, cur_targets: list[str]) -> None:
             if isinstance(node, ast.Assign):
@@ -1513,10 +1628,20 @@ def check_policy_driver_advisories(
                 if node.value is not None:
                     _walk_with_targets(node.value, tnames)
                 return
-            if isinstance(node, ast.Call):
-                _inspect_call(node, cur_targets)
+            if isinstance(node, (ast.BinOp, ast.UnaryOp)):
                 for ch in ast.iter_child_nodes(node):
                     _walk_with_targets(ch, cur_targets)
+                return
+            if isinstance(node, ast.IfExp):
+                _walk_with_targets(node.test, [])
+                _walk_with_targets(node.body, cur_targets)
+                _walk_with_targets(node.orelse, cur_targets)
+                return
+            if isinstance(node, ast.Call):
+                is_clamp = _inspect_call(node, cur_targets)
+                next_tgts = cur_targets if is_clamp else []
+                for ch in ast.iter_child_nodes(node):
+                    _walk_with_targets(ch, next_tgts)
                 return
             for ch in ast.iter_child_nodes(node):
                 _walk_with_targets(ch, [])

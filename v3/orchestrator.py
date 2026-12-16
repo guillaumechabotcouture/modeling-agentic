@@ -2226,8 +2226,11 @@ class V3Orchestrator:
         write_study_ledger(self.app_dir, ledger_p)
         all_imgs, vjson = self._find_output_pngs(cal_only=False), json.dumps(vrep, indent=2)
         locked_dc_4a = self._locked_contract_path()
+        locked_ic_4a = self._locked_intervention_contract_path()
         policy_levers = extract_contract_policy_levers(
-            self.app_dir, contract_path=locked_dc_4a if locked_dc_4a.is_file() else None,
+            self.app_dir,
+            contract_path=locked_dc_4a if locked_dc_4a.is_file() else None,
+            intervention_contract_path=locked_ic_4a if locked_ic_4a.is_file() else None,
         )
         has_policy_levers = len(policy_levers) >= 1
         multi_lever = len(policy_levers) > 3
@@ -2287,15 +2290,19 @@ class V3Orchestrator:
             )
             unaudited_levers = [lv for lv, rec in lever_audit.items() if rec.get("status") == "unaudited"]
             if unaudited_levers and ((rem_lr := self._remaining_run_s()) is None or rem_lr > 360):
+                unaud_details = "; ".join(
+                    f"{lv}: {lever_audit[lv].get('denominator_note') or 'unaudited'}"
+                    for lv in unaudited_levers
+                )
                 retry_prompt = (
                     math_prompt
                     + f"\n\n## Targeted Lever-Audit Completion Retry\n"
-                    f"Your previous response left {len(unaudited_levers)} declared lever(s) unaudited, malformed, or missing concrete `file:line` receipts: "
-                    f"{', '.join(unaudited_levers)}.\n"
+                    f"Your previous response left {len(unaudited_levers)} declared lever(s) unaudited, malformed, or missing valid Python `model/*.py:line` receipts: "
+                    f"{unaud_details}.\n"
                     "Inspect ONLY these missing levers in `model/*.py`, `output/sensitivity.json`, and the ledger, "
                     "and return valid JSON containing `verdict`, `summary`, any `critical_issues` (with `lever_id`), "
                     "and `lever_audit_status` mapping EVERY missing lever to "
-                    '`{"status": "audited_ok" | "defect_found" | "blocked", "ode_effect_loc": "<file.py:line>", "cost_billing_loc": "<file.py:line>", "denominator_note": "<1-line check>"}`.'
+                    '`{"status": "audited_ok" | "defect_found" | "blocked", "ode_effect_loc": "<model/file.py:line>", "cost_billing_loc": "<model/file.py:line>", "denominator_note": "<1-line check>"}`.'
                 )
                 lr_res, lr_mut, _ = self._run_guarded_critic(
                     "stage4a_critic_math_lever_retry", retry_prompt + claim_scope_prompt,
@@ -2307,11 +2314,18 @@ class V3Orchestrator:
                 else:
                     lr_obj = _parse_critic_verdict(lr_res, "math")
                 if str(lr_obj.get("verdict") or "").upper() != "ERROR":
+                    from v3.snapshots import _clean_lever_id as _clean_lv_id
                     cur_lmap = dict(spec_objs["math"].get("lever_audit_status") or {}) if isinstance(spec_objs["math"].get("lever_audit_status"), dict) else {}
                     unaud_norm = {_norm_lever_key(u) for u in unaudited_levers}
                     if isinstance(lr_obj.get("lever_audit_status"), dict):
                         for rk, rv in lr_obj["lever_audit_status"].items():
-                            if _norm_lever_key(rk) in unaud_norm:
+                            rk_norms = {_norm_lever_key(rk), _norm_lever_key(_clean_lv_id(rk))}
+                            matched_norms = rk_norms & unaud_norm
+                            if matched_norms:
+                                # Evict any stale Round-1 key for the same lever so retry receipts are never shadowed
+                                for old_k in list(cur_lmap.keys()):
+                                    if {_norm_lever_key(old_k), _norm_lever_key(_clean_lv_id(old_k))} & matched_norms:
+                                        cur_lmap.pop(old_k, None)
                                 cur_lmap[rk] = rv
                     spec_objs["math"]["lever_audit_status"] = cur_lmap
                     if isinstance(lr_obj.get("critical_issues"), list) and lr_obj["critical_issues"]:

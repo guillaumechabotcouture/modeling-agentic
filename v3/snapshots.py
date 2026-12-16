@@ -73,31 +73,53 @@ def _is_baseline_lever_text(raw: Any) -> bool:
     return False
 
 
-def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None = None) -> list[str]:
-    """Extract non-baseline declared policy lever / comparator IDs from `intervention_contract.yaml` (if scoped) or `decision_contract.yaml`."""
-    ic_p = app_dir / "intervention_contract.yaml"
+def extract_contract_policy_levers(
+    app_dir: Path,
+    *,
+    contract_path: Path | None = None,
+    intervention_contract_path: Path | None = None,
+) -> list[str]:
+    """Extract non-baseline declared policy lever / comparator IDs from `intervention_contract.yaml` (if present) or `decision_contract.yaml`."""
+    ic_p = (
+        Path(intervention_contract_path)
+        if intervention_contract_path is not None and Path(intervention_contract_path).is_file()
+        else (app_dir / "intervention_contract.yaml")
+    )
+    ic_fallback_levers: list[str] = []
     if ic_p.is_file() and not ic_p.is_symlink():
         try:
             import yaml
             ic_doc = yaml.safe_load(ic_p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(ic_doc, dict) and isinstance(ic_doc.get("study_active_levers"), list) and ic_doc["study_active_levers"]:
-                scoped = [str(x).strip() for x in ic_doc["study_active_levers"] if isinstance(x, str) and x.strip() and not _is_baseline_lever_text(x)]
-                if scoped:
-                    return list(dict.fromkeys(scoped))
+            if isinstance(ic_doc, dict):
+                if isinstance(ic_doc.get("study_active_levers"), list) and ic_doc["study_active_levers"]:
+                    scoped = [str(x).strip() for x in ic_doc["study_active_levers"] if isinstance(x, str) and x.strip() and not _is_baseline_lever_text(x)]
+                    if scoped:
+                        return list(dict.fromkeys(scoped))
+                raw_ints = ic_doc.get("interventions")
+                if isinstance(raw_ints, list):
+                    for it in raw_ints:
+                        if isinstance(it, dict):
+                            lid = it.get("lever_id") or it.get("id")
+                            if isinstance(lid, str) and lid.strip() and not _is_baseline_lever_text(lid):
+                                ic_fallback_levers.append(lid.strip())
+                elif isinstance(raw_ints, dict):
+                    for k_i in raw_ints.keys():
+                        if isinstance(k_i, str) and k_i.strip() and not _is_baseline_lever_text(k_i):
+                            ic_fallback_levers.append(k_i.strip())
         except Exception:
             pass
     dc_p = Path(contract_path) if contract_path is not None else (app_dir / "decision_contract.yaml")
     if not dc_p.is_file() or dc_p.is_symlink():
         dc_p = app_dir / "decision_contract.yaml"
     if not dc_p.is_file() or dc_p.is_symlink():
-        return []
+        return list(dict.fromkeys(ic_fallback_levers))
     try:
         import yaml
         doc = yaml.safe_load(dc_p.read_text(encoding="utf-8", errors="replace"))
     except Exception:
-        return []
+        return list(dict.fromkeys(ic_fallback_levers))
     if not isinstance(doc, dict):
-        return []
+        return list(dict.fromkeys(ic_fallback_levers))
     seen: list[str] = []
     seen_l: set[str] = set()
 
@@ -123,7 +145,7 @@ def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None 
                     if role in _BASELINE_ROLES:
                         continue
                     rid = (
-                        item.get("lever_id") or item.get("id") or item.get("arm_id")
+                        item.get("lever_id") or item.get("id") or item.get("key") or item.get("arm_id")
                         or item.get("strategy_id") or item.get("scenario_id") or item.get("comparator_id")
                         or item.get("code") or item.get("name") or item.get("label")
                     )
@@ -148,7 +170,7 @@ def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None 
                     if role in _BASELINE_ROLES:
                         continue
                     rid = (
-                        v.get("lever_id") or v.get("id") or v.get("arm_id")
+                        v.get("lever_id") or v.get("id") or v.get("key") or v.get("arm_id")
                         or v.get("strategy_id") or v.get("scenario_id") or v.get("comparator_id") or k
                     )
                     _add(rid, raw_desc=v.get("name") or v.get("label"))
@@ -162,6 +184,8 @@ def extract_contract_policy_levers(app_dir: Path, *, contract_path: Path | None 
                 _ingest_collection(doc.get(key))
         if seen:
             break
+    if not seen and ic_fallback_levers:
+        return list(dict.fromkeys(ic_fallback_levers))
     return seen
 
 
@@ -198,19 +222,19 @@ def _issue_targets_lever(issue: dict[str, Any], lever_id: str, norm_lv: str) -> 
 
 
 _FILE_LINE_RECEIPT_RE = re.compile(
-    r"([A-Za-z0-9_./-]+\.(?:py|ya?ml|json|csv))\s*:\s*L?(\d+)(?:\s*[-–]\s*L?(\d+))?",
+    r"([A-Za-z0-9_./-]+\.py)(?:\s*:\s*L?|\s*#L)(\d+)(?:\s*[-–]\s*L?(\d+))?",
     re.I,
 )
 
 
 def _validate_code_loc_receipt(raw: Any, app_dir: Path | None = None) -> tuple[str, bool, str]:
-    """Validate a concrete `file:line` code receipt (e.g. `model/engine.py:42` or `reproduce.py:L110-L125`)."""
+    """Validate a concrete Python `file.py:line` (or `file.py#Lline`) code receipt inside `model/`."""
     if not isinstance(raw, str) or not raw.strip():
         return "", False, "missing"
     txt = raw.strip()[:160]
     m = _FILE_LINE_RECEIPT_RE.search(txt)
     if not m:
-        return txt, False, "invalid format (expected '<file.py>:<line>')"
+        return txt, False, "invalid format (expected '<model_file.py>:<line>')"
     rel_str, l_start_s, l_end_s = m.group(1).strip(), m.group(2), m.group(3)
     if rel_str.startswith("/") or ".." in Path(rel_str).parts or "\\" in rel_str:
         return txt, False, "path escapes workspace"
@@ -219,27 +243,37 @@ def _validate_code_loc_receipt(raw: Any, app_dir: Path | None = None) -> tuple[s
     if l_start < 1 or l_end < l_start:
         return txt, False, "invalid line number"
     if app_dir is not None and (app_dir / "model").is_dir():
+        model_r = (app_dir / "model").resolve()
         has_py = any(p.is_file() for p in (app_dir / "model").rglob("*.py"))
         if has_py:
-            root_r = app_dir.resolve()
             resolved: Path | None = None
             for cand in (app_dir / rel_str, app_dir / "model" / rel_str):
                 if cand.is_file() and not cand.is_symlink():
                     try:
                         cr = cand.resolve()
-                        if cr.is_relative_to(root_r):
+                        if cr.is_relative_to(model_r):
                             resolved = cr
                             break
                     except OSError:
                         continue
+            if resolved is None and "/" not in rel_str:
+                matches = [
+                    p.resolve() for p in (app_dir / "model").rglob(rel_str)
+                    if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(model_r)
+                ]
+                if len(matches) == 1:
+                    resolved = matches[0]
             if resolved is None:
-                return txt, False, f"cited file '{rel_str}' not found in workspace"
+                return txt, False, f"cited Python file '{rel_str}' not found under model/"
             try:
-                n_lines = sum(1 for _ in resolved.open(encoding="utf-8", errors="replace"))
-                if n_lines > 0 and l_start > n_lines:
-                    return txt, False, f"line {l_start} exceeds {rel_str} length ({n_lines} lines)"
+                with resolved.open(encoding="utf-8", errors="replace") as fh:
+                    n_lines = sum(1 for _ in fh)
+                if n_lines == 0:
+                    return txt, False, f"cited file '{rel_str}' is empty"
+                if l_start > n_lines or l_end > n_lines:
+                    return txt, False, f"line range {l_start}-{l_end} exceeds {rel_str} length ({n_lines} lines)"
             except OSError:
-                pass
+                return txt, False, f"unreadable file '{rel_str}'"
     return txt, True, ""
 
 
@@ -296,7 +330,10 @@ def build_per_lever_audit_summary(
             if not note or note.startswith(("not explicitly", "missing or unrecognized")):
                 note = str(matched_issue.get("claim") or "referenced in math critical_issues").strip()[:240]
 
-        if require_loc_receipts and st == "audited_ok" and not (ode_ok and cost_ok):
+        if st == "blocked" and len(note) < 10:
+            st = "unaudited"
+            note = "status='blocked' requires a concrete denominator_note/blocking justification (>=10 chars)"
+        elif require_loc_receipts and st == "audited_ok" and not (ode_ok and cost_ok):
             missing_parts = []
             if not ode_ok:
                 missing_parts.append(f"ode_effect_loc ({ode_err})")
