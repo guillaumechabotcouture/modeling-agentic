@@ -13,6 +13,7 @@ _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
     "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
     "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
+    "INTERVENTION_CONTRACT_INVALID",
 })
 _BASELINE_LEVER_RE = re.compile(
     r"^(?:s0|arm_?0|l0|status_?quo(?:_only)?|baseline|bau|business_?as_?usual|"
@@ -296,8 +297,11 @@ def write_study_ledger(app_dir: Path, out_path: Path) -> Path:
         "files_figures": sorted(p.name for p in out.glob("*.png")) if out.is_dir() else [],
     }
     dc = app_dir / "decision_contract.yaml"
-    if dc.is_file():
+    if dc.is_file() and not dc.is_symlink():
         ledger["decision_contract_yaml"] = dc.read_text(encoding="utf-8")[:6000]
+    ic = app_dir / "intervention_contract.yaml"
+    if ic.is_file() and not ic.is_symlink():
+        ledger["intervention_contract_yaml"] = ic.read_text(encoding="utf-8")[:6000]
     for fn, key, cap in (("answer.json", "answer", 8000), ("calibration.json", "calibration", 10000), ("sensitivity.json", "sensitivity", 8000)):
         if (p := out / fn).is_file():
             raw = p.read_text(encoding="utf-8", errors="replace")
@@ -538,7 +542,7 @@ def score_workspace_state(app_dir: Path, vrep: dict[str, Any], *, n_high_critiqu
 
 
 def save_workspace_snapshot(app_dir: Path, target_dir: Path, *, checkpoint: dict[str, Any] | None = None) -> None:
-    """Atomically snapshot model/, output/, data_collected/, and decision_contract.yaml (symlink-safe)."""
+    """Atomically snapshot model/, output/, data_collected/, decision_contract.yaml, and intervention_contract.yaml (symlink-safe)."""
     dst_snap = target_dir.resolve()
     dst_snap.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="v3_snap_tmp_", dir=str(dst_snap.parent)))
@@ -546,8 +550,9 @@ def save_workspace_snapshot(app_dir: Path, target_dir: Path, *, checkpoint: dict
         for sub in ("model", "output", "data_collected"):
             if (src := app_dir / sub).is_dir() and not src.is_symlink():
                 _copy_tree_safe(src, staging / sub)
-        if (dc := app_dir / "decision_contract.yaml").is_file() and not dc.is_symlink():
-            shutil.copy2(dc, staging / "decision_contract.yaml")
+        for c_name in ("decision_contract.yaml", "intervention_contract.yaml"):
+            if (cf := app_dir / c_name).is_file() and not cf.is_symlink():
+                shutil.copy2(cf, staging / c_name)
         if checkpoint is not None:
             checkpoint["files"] = handoff.artifact_hashes(staging, include_brief=True)
             (staging / "checkpoint.json").write_text(json.dumps(checkpoint, indent=2), encoding="utf-8")
@@ -580,12 +585,14 @@ def restore_workspace_snapshot(app_dir: Path, source_dir: Path, *, exact: bool =
                 _copy_tree_safe(src, dst, dirs_exist_ok=True)
             else:
                 dst.mkdir(exist_ok=True)
-    if (dc := src_snap / "decision_contract.yaml").is_file() and not dc.is_symlink():
-        if (dst_dc := app_dir / "decision_contract.yaml").is_symlink():
-            dst_dc.unlink()
-        shutil.copy2(dc, dst_dc)
-    elif exact:
-        (app_dir / "decision_contract.yaml").unlink(missing_ok=True)
+    for c_name in ("decision_contract.yaml", "intervention_contract.yaml"):
+        if (cf := src_snap / c_name).is_file() and not cf.is_symlink():
+            dst_cf = app_dir / c_name
+            if dst_cf.is_symlink():
+                dst_cf.unlink()
+            shutil.copy2(cf, dst_cf)
+        elif exact:
+            (app_dir / c_name).unlink(missing_ok=True)
     if seal_mgr is not None:
         seal_mgr.enforce_seal_state()
     return True

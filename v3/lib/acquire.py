@@ -919,7 +919,7 @@ class EvidenceStore:
                 rel = entry.relative_to(src_root)
             except ValueError:
                 continue
-            if not rel.parts or any(part.startswith(".") for part in rel.parts) or rel.as_posix() == "holdout_seal.yaml":
+            if not rel.parts or any(part.startswith(".") for part in rel.parts) or rel.as_posix() in ("holdout_seal.yaml", "intervention_contract.yaml"):
                 continue
             cur = src_root
             if any((cur := cur / part).is_symlink() for part in rel.parts) or not entry.is_file() or resolved_root not in entry.resolve().parents:

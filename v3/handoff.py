@@ -20,9 +20,10 @@ HANDOFF = "v3_handoff.json"
 
 def artifact_hashes(root: Path, *, include_brief: bool = True) -> dict[str, str]:
     files: dict[str, str] = {}
-    contract = root / "decision_contract.yaml"
-    if contract.is_file() and not contract.is_symlink():
-        files[contract.name] = hashlib.sha256(contract.read_bytes()).hexdigest()
+    for c_name in ("decision_contract.yaml", "intervention_contract.yaml"):
+        contract = root / c_name
+        if contract.is_file() and not contract.is_symlink():
+            files[contract.name] = hashlib.sha256(contract.read_bytes()).hexdigest()
     for name in ARTIFACT_DIRS:
         for path, digest in hash_tree_recursive(root / name, exclude_names=frozenset()).items():
             if name == "output" and Path(path).name == "publication_brief.docx":

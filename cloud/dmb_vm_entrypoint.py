@@ -234,6 +234,33 @@ def build_v3_command(args: argparse.Namespace, *, app_dir: Path, log_dir: Path, 
         if not raw_seal.is_absolute() and repo_res not in cand_seal.resolve().parents:
             raise ValueError(f"Relative --pre-access-holdout-seal escapes repository root: {raw_seal}")
         cmd.extend(["--pre-access-holdout-seal", str(cand_seal.resolve())])
+    if getattr(args, "intervention_contract", None):
+        raw_ic = Path(args.intervention_contract).expanduser()
+        repo_res = REPO_ROOT.resolve()
+        if raw_ic.is_absolute():
+            mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+            chk = raw_ic
+            while True:
+                if chk.is_symlink() and str(chk) not in mac_sys_links:
+                    raise ValueError(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
+                if chk.parent == chk:
+                    break
+                chk = chk.parent
+            cand_ic = raw_ic
+        else:
+            if ".." in raw_ic.parts:
+                raise ValueError(f"Relative --intervention-contract escapes repository root: {raw_ic}")
+            cand_ic = repo_res / raw_ic
+            cur_ic = repo_res
+            for pt in raw_ic.parts:
+                cur_ic = cur_ic / pt
+                if cur_ic.is_symlink():
+                    raise ValueError(f"--intervention-contract must not traverse a symlink: {raw_ic}")
+        if not cand_ic.is_file():
+            raise FileNotFoundError(f"--intervention-contract does not exist: {cand_ic}")
+        if not raw_ic.is_absolute() and repo_res not in cand_ic.resolve().parents:
+            raise ValueError(f"Relative --intervention-contract escapes repository root: {raw_ic}")
+        cmd.extend(["--intervention-contract", str(cand_ic.resolve())])
     if args.export_docx:
         cmd.append("--export-docx")
     return cmd
@@ -275,6 +302,14 @@ def stage_prepared_intake_into_app(prepared_intake_dir: Path, app_dir: Path) -> 
     if dst_contract.is_symlink():
         dst_contract.unlink()
     shutil.copy2(src_contract, dst_contract)
+    src_ic = src / "intervention_contract.yaml"
+    if src_ic.is_symlink():
+        raise ValueError(f"Prepared intake intervention_contract.yaml must not be a symlink: {src_ic}")
+    if src_ic.is_file():
+        dst_ic = app_dir / "intervention_contract.yaml"
+        if dst_ic.is_symlink():
+            dst_ic.unlink()
+        shutil.copy2(src_ic, dst_ic)
 
 
 def configure_acquire_cache_env(args: argparse.Namespace, env: dict[str, str]) -> dict[str, str]:
@@ -567,6 +602,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--local-data-exclude-regex", type=str, default=None, help="Optional case-insensitive regex to exclude files/content during local data ingest")
     ap.add_argument("--pre-access-holdout-seal", type=str, default=None, help="Optional host pre-access holdout_seal YAML/JSON forwarded to main.py --v3")
     ap.add_argument("--include-scratch-cache", action="store_true", help="Keep model/_cache/*.pkl scratch files on completion instead of pruning before upload")
+    ap.add_argument("--intervention-contract", type=str, default=None, help="Optional shared intervention_contract.yaml forwarded to main.py --v3")
     ap.add_argument("--omp-threads", type=int, default=0, help="0 = auto based on VM vCPU count")
     ap.add_argument("--codex-version", default=DEFAULT_CODEX_VERSION)
     ap.add_argument("--launcher", default="coiled_dmb")
@@ -598,8 +634,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir or getattr(args, "pre_access_holdout_seal", None)):
-        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, --local-data-dir, or --pre-access-holdout-seal")
+    if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir or getattr(args, "pre_access_holdout_seal", None) or getattr(args, "intervention_contract", None)):
+        raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, --local-data-dir, --pre-access-holdout-seal, or --intervention-contract")
     if args.prepared_intake_dir and args.local_data_dir:
         raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-dir")
     t0 = time.monotonic()

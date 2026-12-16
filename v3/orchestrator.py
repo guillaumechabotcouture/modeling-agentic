@@ -102,6 +102,7 @@ class V3Config:
     local_data_exclude_regex: str | None = None
     local_data_exclude_ids: tuple[str, ...] = ()
     pre_access_holdout_seal: Path | str | dict[str, Any] | None = None
+    intervention_contract: Path | str | None = None
 
 
 @dataclass
@@ -160,6 +161,7 @@ class V3Orchestrator:
         self._run_t0: float = 0.0
         self._run_deadline_mono: float | None = None
         self._final_meta_written = self._seal_active = False
+        self._ic_lock_active = False
         self._critic_mutations: list[dict[str, Any]] = []
         self._repair_progress_log: list[dict[str, Any]] = []
         self._seal_mgr = HoldoutSealManager(self.app_dir, self.state_dir)
@@ -217,6 +219,153 @@ class V3Orchestrator:
 
     def _locked_contract_path(self) -> Path:
         return self.state_dir / "sealed_vault" / "decision_contract_locked.yaml"
+
+    def _locked_intervention_contract_path(self) -> Path:
+        return self.state_dir / "sealed_vault" / "intervention_contract_locked.yaml"
+
+    @staticmethod
+    def _reject_symlink_ancestors(raw: Path, label: str) -> None:
+        cur = raw if raw.is_absolute() else (Path.cwd() / raw)
+        mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+        while True:
+            if cur.is_symlink() and str(cur) not in mac_sys_links:
+                raise ValueError(f"{label} must not be or traverse a symlink: {raw}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    def _ic_lock_sha256(self) -> str:
+        lp = self._locked_intervention_contract_path()
+        if lp.is_symlink():
+            return "SYMLINK_INVALID"
+        if lp.is_file():
+            try:
+                return hashlib.sha256(lp.read_bytes()).hexdigest()
+            except OSError:
+                return "UNREADABLE_INVALID"
+        if lp.exists():
+            return "NONFILE_INVALID"
+        return ""
+
+    def _active_locked_ic_path(self) -> Path | None:
+        lp = self._locked_intervention_contract_path()
+        if self._ic_lock_active or lp.exists() or lp.is_symlink():
+            return lp
+        return None
+
+    def _stage_and_lock_intervention_contract(
+        self,
+        validated_local: Path | None = None,
+        *,
+        pre_seal_cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Stage optional shared `intervention_contract.yaml` into workspace, validate schema, and lock an immutable copy."""
+        src: Path | None = None
+        explicit = self.cfg.intervention_contract is not None
+        if explicit:
+            raw = Path(self.cfg.intervention_contract).expanduser()  # type: ignore[arg-type]
+            self._reject_symlink_ancestors(raw, "intervention_contract")
+            if not raw.is_file():
+                raise FileNotFoundError(f"intervention_contract not found: {raw}")
+            src = raw.resolve()
+        else:
+            ws_cand = self.app_dir / "intervention_contract.yaml"
+            if ws_cand.is_symlink():
+                raise ValueError(f"Workspace intervention_contract.yaml must not be a symlink: {ws_cand}")
+            if ws_cand.is_dir():
+                raise ValueError(f"Workspace intervention_contract.yaml must be a regular file, not a directory: {ws_cand}")
+            if ws_cand.is_file():
+                src = ws_cand.resolve()
+            elif validated_local is not None:
+                loc_cand = validated_local / "intervention_contract.yaml"
+                if loc_cand.is_symlink():
+                    raise ValueError(f"local_data_dir intervention_contract.yaml must not be a symlink: {loc_cand}")
+                if loc_cand.is_file():
+                    blocked = False
+                    if (self.cfg.local_data_exclude_regex and str(self.cfg.local_data_exclude_regex).strip()) or self.cfg.local_data_exclude_ids:
+                        from v3.lib.acquire import EvidenceStore
+                        probe_store = EvidenceStore(
+                            self.app_dir / "data_collected",
+                            exclude_title_regex=self.cfg.local_data_exclude_regex,
+                            exclude_ids=self.cfg.local_data_exclude_ids,
+                        )
+                        raw_txt = loc_cand.read_bytes()[:1_048_576].decode("utf-8", errors="ignore")
+                        if probe_store._is_blocked("intervention_contract.yaml", loc_cand.name) or probe_store._is_blocked(raw_txt):
+                            blocked = True
+                    if not blocked and isinstance(pre_seal_cfg, dict):
+                        seal_wrap = {"holdout_seal": pre_seal_cfg}
+                        if verifier._matches_seal_quarantine("intervention_contract.yaml", seal_wrap) or verifier._matches_seal_quarantine("local_inputs/intervention_contract.yaml", seal_wrap):
+                            blocked = True
+                    if not blocked:
+                        src = loc_cand.resolve()
+        if src is None:
+            return None
+        try:
+            raw_bytes = src.read_bytes()
+            doc = verifier._load_yaml_strict_unique(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"intervention_contract.yaml parse error ({src}): {exc}") from exc
+        ic_hard, _, summary = verifier.validate_intervention_contract_doc(doc)
+        if ic_hard:
+            raise ValueError("; ".join(ic_hard))
+        dst_ws = self.app_dir / "intervention_contract.yaml"
+        if dst_ws.is_symlink():
+            raise ValueError(f"Workspace intervention_contract.yaml must not be a symlink: {dst_ws}")
+        if dst_ws.is_dir():
+            raise ValueError(f"Workspace intervention_contract.yaml must not be a directory: {dst_ws}")
+        if not dst_ws.exists() or dst_ws.resolve() != src:
+            shutil.copy2(src, dst_ws)
+        dst_lock = self._locked_intervention_contract_path()
+        if dst_lock.is_symlink():
+            raise ValueError(f"Locked intervention contract path must not be a symlink: {dst_lock}")
+        dst_lock.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_lock = tempfile.mkstemp(prefix=".ic_lock_", suffix=".tmp", dir=str(dst_lock.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            os.replace(tmp_lock, dst_lock)
+        except Exception:
+            Path(tmp_lock).unlink(missing_ok=True)
+            raise
+        self._ic_lock_active = True
+        return summary
+
+    def _format_intervention_contract_note(self) -> str:
+        ws_p = self.app_dir / "intervention_contract.yaml"
+        if not ws_p.is_file() or ws_p.is_symlink():
+            return ""
+        try:
+            doc = verifier._load_yaml_strict_unique(ws_p.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        _, ic_warn, summary = verifier.validate_intervention_contract_doc(doc)
+        levers = summary.get("active_lever_ids") or summary.get("lever_ids") or []
+        phase = str(summary.get("study_phase") or "standard")
+        cid = str(summary.get("contract_id") or "").strip()
+        lines = [
+            "\n\n## Shared Intervention Contract Active (`intervention_contract.yaml`)",
+            f"A host-locked shared `intervention_contract.yaml` ({cid or 'unnamed'}, `study_phase={phase}`, "
+            f"{len(levers)} active lever(s): {', '.join(levers)}) is present in the workspace.",
+            "- Inherit its `interventions` eligibility denominators, unit-cost bases, coverage targets, delivery durations, "
+            "and `economic_basis` (perspectives, horizon, discounting) verbatim in `decision_contract.yaml` and policy/costing code "
+            "(do NOT edit `intervention_contract.yaml`; document any sensitivity deviations separately).",
+        ]
+        if phase == "phase2_unblinded_recalibration":
+            anchors = summary.get("unblinded_anchors") or []
+            lines.append(
+                f"- **Phase-2 Unblinded Recalibration Handoff:** Condition full Bayesian calibration jointly on historical data "
+                f"and the declared unblinded anchors ({', '.join(str(a) for a in anchors)}), propagating updated posterior uncertainty "
+                "into policy forecasts and labeling all outputs explicitly as unblinded post-falsification recalibrations "
+                "(NEVER claim single-look blinded validation for the anchors used in fitting)."
+            )
+        elif phase == "phase1_blinded_falsification":
+            lines.append(
+                "- **Phase-1 Blinded Falsification:** Evaluate the frozen posterior ONCE against the sealed holdout/trial; "
+                "if falsified, report honestly without post-unlock refitting or ad-hoc multipliers (defer recalibration to a dedicated Phase-2 run)."
+            )
+        if ic_warn:
+            lines.append(f"- **Scope Advisory:** {ic_warn[0]}")
+        return "\n".join(lines) + "\n"
 
     def _lock_intake_contract(self) -> None:
         dst, src = self._locked_contract_path(), self.app_dir / "decision_contract.yaml"
@@ -795,6 +944,7 @@ class V3Orchestrator:
             self.app_dir, stage=stage, run_repro=(stage == "full"), repro_timeout_s=eff_repro,
             extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
             forbidden_roots=forb_roots, locked_contract_path=locked_dc if locked_dc.is_file() else None,
+            locked_intervention_contract_path=self._active_locked_ic_path(),
             is_deep=(self.cfg.mode == "deep"), evidence_cutoff_year=self._evidence_cutoff_year,
         )
 
@@ -931,6 +1081,7 @@ class V3Orchestrator:
             "holdout_seal_enabled": self.cfg.enable_holdout_seal, "holdout_configured": bool(ledger.get("configured")),
             "vault_files": hash_tree_recursive(self._seal_mgr.vault_dir),
             "stripped_files": hash_tree_recursive(self._seal_mgr.stripped_cache_dir),
+            "intervention_contract_lock_sha256": self._ic_lock_sha256(),
         }
 
     def _checkpoint(self, name: str, context: _RunContext, calibration: _CalibrationState) -> None:
@@ -951,8 +1102,22 @@ class V3Orchestrator:
             snap = snap.with_name(snap.name + ".old")
         record = json.loads((snap / "checkpoint.json").read_text(encoding="utf-8"))
         ledger = self._seal_mgr.load_ledger()
-        if diffs := [k for k, v in self._checkpoint_identity(name, context.instruction).items() if record.get(k) != v]:
+        cur_ident = self._checkpoint_identity(name, context.instruction)
+        if diffs := [
+            k for k, v in cur_ident.items()
+            if record.get(k, "" if k == "intervention_contract_lock_sha256" else None) != v
+        ]:
             raise ValueError(f"Checkpoint provenance mismatch: {', '.join(diffs)}")
+        expected_ic_sha = str(record.get("intervention_contract_lock_sha256") or "")
+        if self.cfg.intervention_contract is not None:
+            raw_ic = Path(self.cfg.intervention_contract).expanduser()
+            self._reject_symlink_ancestors(raw_ic, "intervention_contract")
+            if not raw_ic.is_file():
+                raise FileNotFoundError(f"intervention_contract not found: {raw_ic}")
+            supplied_sha = hashlib.sha256(raw_ic.read_bytes()).hexdigest()
+            if supplied_sha != expected_ic_sha:
+                raise ValueError("Checkpoint provenance mismatch: supplied intervention_contract differs from checkpoint lock")
+        self._ic_lock_active = bool(expected_ic_sha)
         if name == "calibration_review" and ledger.get("ever_unlocked"):
             raise ValueError("Calibration review cannot be resumed after holdout unlock")
         if record.get("files") != self._hash_locked_files(snap, include_publication=True):
@@ -985,6 +1150,13 @@ class V3Orchestrator:
         self._last_checkpoint = name
         self._flush_partial_meta()
         if name == "calibration_review":
+            ic_hard: list[str] = []
+            verifier.check_intervention_contract(
+                self.app_dir, ic_hard, [], {},
+                locked_intervention_contract_path=self._active_locked_ic_path(),
+            )
+            if ic_hard:
+                raise ValueError("Checkpoint intervention_contract verification failed: " + "; ".join(ic_hard))
             return self._review_calibration(context, calibration, fresh_session=True)
         pre_unlock_sealed = bool(
             ledger.get("currently_sealed")
@@ -1130,6 +1302,10 @@ class V3Orchestrator:
                         hard.extend(verifier._pivotal_targets_contract_issues(cdoc))
                 except Exception as exc:
                     hard.append(f"decision_contract.yaml parse error: {exc}")
+            verifier.check_intervention_contract(
+                self.app_dir, hard, warn, met,
+                locked_intervention_contract_path=self._active_locked_ic_path(),
+            )
             seal_dry = self._seal_mgr.dry_run_seal_check() if self.cfg.enable_holdout_seal else {"configured": False, "predicted_seal_status": "disabled", "ok": True}
             return hard, warn, met, seal_dry
 
@@ -1208,7 +1384,12 @@ class V3Orchestrator:
             if any(any((self.app_dir / sub).iterdir()) for sub in ("model", "output")):
                 raise ValueError("Prepared intake requires empty model and output directories")
             hard: list[str] = []
+            self._stage_and_lock_intervention_contract()
             verifier.check_data_and_contract(self.app_dir, hard, [], {})
+            verifier.check_intervention_contract(
+                self.app_dir, hard, [], {},
+                locked_intervention_contract_path=self._active_locked_ic_path(),
+            )
             if hard:
                 raise ValueError("Prepared intake validation failed: " + "; ".join(hard))
         else:
@@ -1244,6 +1425,7 @@ class V3Orchestrator:
                     from v3.lib.acquire import EvidenceStore
                     ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
             pre_led: dict[str, Any] | None = None
+            pre_seal_cfg: dict[str, Any] | None = None
             if self.cfg.enable_holdout_seal and (pre_seal_cfg := self._load_pre_access_seal_cfg(validated_local)):
                 if deferred_blinded_note:
                     raise ValueError("pre_access_holdout_seal cannot be used when local_data_dir ingestion is deferred due to missing blinding exclusions")
@@ -1266,10 +1448,16 @@ class V3Orchestrator:
                     f"(`sealed_before_agent_access={bool(pre_led.get('sealed_before_agent_access'))}`). "
                     "Keep these rules aligned in `decision_contract.yaml['holdout_seal']`.\n"
                 )
+            self._stage_and_lock_intervention_contract(
+                validated_local=None if deferred_blinded_note else validated_local,
+                pre_seal_cfg=pre_seal_cfg,
+            )
+            ic_note = self._format_intervention_contract_note()
             s1_prompt = (
                 STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))
                 + (DEEP_STAGE1_ADDENDUM if is_deep else "")
                 + s1_local_note
+                + ic_note
             )
             self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session)
             if self.cfg.enable_stage125_gate:
@@ -1316,7 +1504,10 @@ class V3Orchestrator:
             "waves_executed": 0, "n_probes_run": 0, "winning_probe_id": None,
             "winning_work_dir": None, "lab_unresolved_mechanisms": False,
         }
-        s2a_core = STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "") + context.cloud_addendum
+        s2a_core = (
+            STAGE2A_PROMPT + (DEEP_STAGE2A_ADDENDUM if is_deep else "")
+            + context.cloud_addendum + self._format_intervention_contract_note()
+        )
         if use_consortium:
             work_a, work_b, phys_crit_obj, consortium_bakeoff, autopsy_bytes, consortium_b_fallback_used = self._run_consortium_and_autopsy(
                 instruction, is_deep=is_deep, budget_scale=budget_scale,
@@ -1954,7 +2145,10 @@ class V3Orchestrator:
                 "(`score_holdout.py`, `policy.py`, `figures.py`, `reproduce.py`, `sensitivity.py`, `cea.py`, `stage2b_*.py`, `bibliography.py`).]\n\n"
             )
 
-        s2b_prompt = unlock_header + STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "") + context.cloud_addendum
+        s2b_prompt = (
+            unlock_header + STAGE2B_PROMPT + (DEEP_STAGE2B_ADDENDUM if is_deep else "")
+            + context.cloud_addendum + self._format_intervention_contract_note()
+        )
         cal_m = calibration.verification.get("metrics") if isinstance(calibration.verification.get("metrics"), dict) else {}
         cav_lines: list[str] = []
         if cal_m.get("posterior_rhat_borderline"):

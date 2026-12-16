@@ -1502,7 +1502,7 @@ def prepare_consortium_workspace(app_dir: Path, work_dir: Path) -> None:
         shutil.copytree(src_data, work_dir / "data_collected", symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
     else:
         (work_dir / "data_collected").mkdir(parents=True, exist_ok=True)
-    for rel in (Path("decision_contract.yaml"), Path("model/physics_memo_critiqued.md")):
+    for rel in (Path("decision_contract.yaml"), Path("intervention_contract.yaml"), Path("model/physics_memo_critiqued.md")):
         src = app_dir / rel
         if src.is_file() and not src.is_symlink():
             shutil.copy2(src, work_dir / rel)
