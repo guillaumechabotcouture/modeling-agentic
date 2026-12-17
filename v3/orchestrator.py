@@ -489,7 +489,8 @@ class V3Orchestrator:
                 cand = auto_p
         if cand is None:
             return None
-        loaded = verifier._load_yaml_strict_unique(cand.read_text(encoding="utf-8"))
+        from v3.holdout_seal import _load_yaml_strict_unique as _load_seal_yaml_strict
+        loaded = _load_seal_yaml_strict(cand.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
         inner = loaded.get("holdout_seal")
@@ -1491,8 +1492,14 @@ class V3Orchestrator:
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
                 if not pre_led.get("pre_access_seal_cfg"):
                     raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
-                if ingested_local and pre_led.get("seal_status") not in ("sealed", "literature_only"):
-                    raise ValueError(f"Host pre-access holdout seal failed on ingested local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
+                last_ev = (pre_led.get("events") or [{}])[-1] if isinstance(pre_led.get("events"), list) else {}
+                deferred_empty_ok = (
+                    isinstance(last_ev, dict)
+                    and last_ev.get("action") == "pre_access_deferred_empty_data"
+                    and not (pre_led.get("unsealed_files") or [])
+                )
+                if not deferred_empty_ok and pre_led.get("seal_status") not in ("sealed", "literature_only"):
+                    raise ValueError(f"Host pre-access holdout seal failed on local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
                 if pre_led.get("currently_sealed"):
                     self._export_host_seal_ledger(pre_led)
             if ingested_local is not None:

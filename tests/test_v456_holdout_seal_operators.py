@@ -99,8 +99,14 @@ def test_v456_normalize_and_match_rule_not_in_neq_exact_decimal_and_bools() -> N
     assert _match_rule("2020.0", "==", 2020) == (True, False)
     assert _match_rule("2020.0", "not_in", [2020]) == (False, False)
     assert _match_rule("001", "not_in", ["1"]) == (True, False)
-    assert _match_rule("001", "==", "1") == (False, False)
+    assert _match_rule("001", "==", "1") == (False, True)  # Fail-closed ambiguity (Claude review)
+    assert _match_rule("01", "==", 1) == (False, True)
+    assert _match_rule("1", "==", "01") == (False, True)
+    assert _match_rule("01", "in", [1, 2, 10]) == (False, True)
+    assert _match_rule("01", "in", [5, 6]) == (False, False)
     assert _match_rule("001", "==", "001") == (True, False)
+    assert _match_rule("1_", "!=", 1) == (True, False)  # Reject PEP-515 underscore numerics
+    assert _match_rule("_1", "!=", 1) == (True, False)
     assert _match_rule("1e-400", "==", 0) == (False, False)
     assert _match_rule("1e-400", "!=", 0) == (True, False)
     huge_int = int("9" * 311)
@@ -272,24 +278,108 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
     hdr3, rows3 = _read_csv_rows(app3 / "data_collected" / "obs.csv")
     assert hdr3 == ["split", "target"] and rows3 == [["train", "1"]]
 
-    # 4. Operator aliases (`gte`) AND negative temporal ops (`not_in`, `!=`) all trigger residual leak scanning
-    for label, rule in (
-        ("gte", {"glob": "primary.csv", "column": "year", "op": "gte", "value": 2020}),
-        ("not_in", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2018, 2019]}),
-        ("neq", {"glob": "primary.csv", "column": "year", "op": "!=", "value": 2019}),
+    # 4. Operator aliases (`gte`) AND negative temporal ops (`not_in`, `!=`, `[2019, ""]`, noncontiguous `[2018, 2020]`)
+    #    all trigger residual leak scanning — including uppercase `.CSV` — without false-flagging `2019` vs `2019-01-01`
+    for label, rule, aux_name, aux_rows in (
+        ("gte", {"glob": "primary.csv", "column": "year", "op": "gte", "value": 2020}, "auxiliary_unsealed.csv", [[2019, 5], [2020, 9]]),
+        ("not_in", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2018, 2019]}, "AUXILIARY.CSV", [[2019, 5], [2020, 9]]),
+        ("not_in_empty", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2019, ""]}, "aux.csv", [[2019, 5], [2020, 9]]),
+        ("not_in_gap", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2018, 2020]}, "aux.csv", [[2018, 5], [2019, 9]]),
+        ("neq", {"glob": "primary.csv", "column": "year", "op": "!=", "value": 2019}, "aux.csv", [[2019, 5], [2020, 9]]),
     ):
         ap, st = _setup_workspace(
             tmp_path / f"leak_{label}",
             {"mode": "tabular_filter", "rules": [rule]},
             {
-                "primary.csv": (["year", "cases"], [[2018, 10], [2019, 12], [2020, 15]]),
-                "auxiliary_unsealed.csv": (["year", "cases"], [[2019, 5], [2020, 9]]),
+                "primary.csv": (["year", "cases"], [[2018, 10], [2019, 12], [2020, 15], [2021, 18]]),
+                aux_name: (["year", "cases"], aux_rows),
             },
         )
         dr = HoldoutSealManager(ap, st).dry_run_seal_check()
         assert dr["ok"] is False, f"{label} missed auxiliary leak: {dr}"
         assert dr["predicted_seal_status"] == "partially_sealed"
-        assert any("auxiliary_unsealed.csv" in w and "2020-01-01" in w for w in dr["residual_leak_warnings"]), dr
+        assert any(aux_name in w for w in dr["residual_leak_warnings"]), (label, dr)
+
+    # Allowed `2019` against `date not_in ["2019-01-01"]` must NOT trigger a false residual leak warning
+    ap_no_fp, st_no_fp = _setup_workspace(
+        tmp_path / "no_fp_2019",
+        {"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "year", "op": "not_in", "value": ["2019-01-01"]}]},
+        {"obs.csv": (["year", "cases"], [[2019, 10], [2020, 99]])},
+    )
+    dr_no_fp = HoldoutSealManager(ap_no_fp, st_no_fp).dry_run_seal_check()
+    assert dr_no_fp["ok"] is True and dr_no_fp["residual_leak_warnings"] == [], dr_no_fp
+
+    # 5. Zero-padded CSV cells against numeric `in` rule fail closed (strip ambiguous rows & mark partially_sealed)
+    ap_zp, st_zp = _setup_workspace(
+        tmp_path / "zero_pad_in",
+        {"mode": "tabular_filter", "rules": [{"glob": "codes.csv", "column": "code", "op": "in", "value": [1, 2, 10]}]},
+        {"codes.csv": (["code", "val"], [["01", 91], ["02", 92], ["10", 93], ["11", 11]])},
+    )
+    dr_zp = HoldoutSealManager(ap_zp, st_zp).dry_run_seal_check()
+    assert dr_zp["ok"] is False and dr_zp["predicted_seal_status"] == "partially_sealed", dr_zp
+    ld_zp = HoldoutSealManager(ap_zp, st_zp).seal_from_contract()
+    assert ld_zp["seal_status"] == "partially_sealed"
+    _, zp_rows = _read_csv_rows(ap_zp / "data_collected" / "codes.csv")
+    assert zp_rows == [["11", "11"]]  # 01, 02, 10 ALL stripped fail-closed!
+
+    # 6. Strict CSV quoting & missing explicit rule column quarantine target CSV fail-closed
+    ap_q = tmp_path / "bad_quote" / "app"
+    st_q = tmp_path / "bad_quote" / "state"
+    (ap_q / "data_collected").mkdir(parents=True)
+    (ap_q / "data_collected" / "obs.csv").write_text('split,val\n"train,1\nholdout,999\n', encoding="utf-8")
+    (ap_q / "data_collected" / "ok.csv").write_text("year,val\n2019,1\n2020,2\n", encoding="utf-8")
+    (ap_q / "decision_contract.yaml").write_text(
+        yaml.safe_dump({
+            "holdout_seal": {
+                "mode": "tabular_filter",
+                "rules": [
+                    {"glob": "obs.csv", "column": "split", "op": "not_in", "value": ["train"]},
+                    {"glob": "ok.csv", "column": "year", "op": ">=", "value": 2020},
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    ld_q = HoldoutSealManager(ap_q, st_q).seal_from_contract()
+    assert ld_q["seal_status"] == "partially_sealed"
+    assert not (ap_q / "data_collected" / "obs.csv").exists()
+
+    ap_mc, st_mc = _setup_workspace(
+        tmp_path / "missing_col",
+        {
+            "mode": "tabular_filter",
+            "rules": [
+                {"glob": "obs.csv", "column": "split_typo", "op": "not_in", "value": ["train"]},
+                {"glob": "ok.csv", "column": "year", "op": ">=", "value": 2020},
+            ],
+        },
+        {
+            "obs.csv": (["split", "val"], [["train", 1], ["holdout", 999]]),
+            "ok.csv": (["year", "val"], [[2019, 1], [2020, 2]]),
+        },
+    )
+    ld_mc = HoldoutSealManager(ap_mc, st_mc).seal_from_contract()
+    assert ld_mc["seal_status"] == "partially_sealed"
+    assert not (ap_mc / "data_collected" / "obs.csv").exists()
+
+    # 7. Exact YAML numeric/octal token preservation (`1.0e-400`, `9007199254740993.0`, `010`)
+    for lbl, y_val, keep_val, drop_val in (
+        ("underflow", "[1.0e-400]", "1.0e-400", "0"),
+        ("high_prec", "[9007199254740993.0]", "9007199254740993", "9007199254740992"),
+        ("octal_id", "[010]", "010", "8"),
+    ):
+        ap_y = tmp_path / f"yaml_exact_{lbl}" / "app"
+        st_y = tmp_path / f"yaml_exact_{lbl}" / "state"
+        (ap_y / "data_collected").mkdir(parents=True)
+        _write_csv(ap_y / "data_collected" / "ids.csv", ["id", "val"], [[keep_val, 1], [drop_val, 999]])
+        (ap_y / "decision_contract.yaml").write_text(
+            f"question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: ids.csv\n      column: id\n      op: not_in\n      value: {y_val}\n",
+            encoding="utf-8",
+        )
+        ld_y = HoldoutSealManager(ap_y, st_y).seal_from_contract()
+        assert ld_y["seal_status"] == "sealed", (lbl, ld_y)
+        _, y_rows = _read_csv_rows(ap_y / "data_collected" / "ids.csv")
+        assert y_rows == [[keep_val, "1"]], (lbl, y_rows)
 
 
 def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
@@ -343,13 +433,17 @@ def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
         if idx < 3:
             assert not (ap / "data_collected" / "new_obs.csv").exists()  # Quarantined fail-closed!
 
-    # 3. Unquoted YAML `op: !=`, duplicate YAML keys, cyclic YAML alias, !!set, and !!binary -> NEVER crash or pass
+    # 3. Unquoted YAML `op: !=`, duplicate YAML keys, cyclic YAML alias, !!set, !!binary, explicit nulls,
+    #    and contradictory `mode: literature_only` + `withhold_files` -> NEVER crash or expose data
     raw_yamls = [
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - {glob: obs.csv, column: split, op: !=, value: train}\n",
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: obs.csv\n      column: split\n      op: '=='\n      op: '!='\n      value: train\n",
         "question: T\nholdout_seal: &root\n  mode: tabular_filter\n  rules:\n    - glob: obs.csv\n      column: split\n      op: not_in\n      value: *root\n",
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: obs.csv\n      column: split\n      op: not_in\n      value: !!set {train: null}\n",
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - glob: obs.csv\n      column: split\n      op: not_in\n      value: !!binary dHJhaW4=\n",
+        "question: T\nholdout_seal: null\n",
+        "question: T\nholdout_seal:\n  mode: tabular_filter\n  withhold_files: null\n  rules:\n    - {glob: obs.csv, column: split, op: '!=', value: train}\n",
+        "question: T\nholdout_seal:\n  mode: literature_only\n  withhold_files:\n    - obs.csv\n",
     ]
     for idx, ytxt in enumerate(raw_yamls):
         ap = tmp_path / f"raw_yaml_{idx}" / "app"
@@ -359,10 +453,42 @@ def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
         (ap / "decision_contract.yaml").write_text(ytxt, encoding="utf-8")
         m = HoldoutSealManager(ap, st)
         dr = m.dry_run_seal_check()
-        assert dr["ok"] is False and dr["predicted_seal_status"] != "sealed", (idx, dr)
+        assert dr["ok"] is False and dr["predicted_seal_status"] not in ("sealed", "literature_only"), (idx, dr)
         ld = m.seal_from_contract()
         assert ld["seal_status"] in ("unsealed", "partially_sealed"), (idx, ld)
-        assert not (ap / "data_collected" / "obs.csv").exists()
+        assert not (ap / "data_collected" / "obs.csv").exists(), (idx, ld)
+
+    # Empty seal_cfg_override={} must NOT suppress a valid decision_contract.yaml seal
+    ap_ov, st_ov = _setup_workspace(
+        tmp_path / "empty_override",
+        {"mode": "tabular_filter", "withhold_files": ["obs.csv"]},
+        base_csv,
+    )
+    ld_ov = HoldoutSealManager(ap_ov, st_ov).seal_from_contract(seal_cfg_override={})
+    assert ld_ov["seal_status"] == "sealed" and not (ap_ov / "data_collected" / "obs.csv").exists()
+
+    # Broken rule glob preserves leading whitespace (quarantines " obs.csv", NOT "obs.csv")
+    ap_sp = tmp_path / "broken_ws_glob" / "app"
+    st_sp = tmp_path / "broken_ws_glob" / "state"
+    (ap_sp / "data_collected").mkdir(parents=True)
+    _write_csv(ap_sp / "data_collected" / " obs.csv", ["split", "v"], [["holdout", 999]])
+    _write_csv(ap_sp / "data_collected" / "obs.csv", ["year", "v"], [[2019, 1], [2020, 2]])
+    (ap_sp / "decision_contract.yaml").write_text(
+        yaml.safe_dump({
+            "holdout_seal": {
+                "mode": "tabular_filter",
+                "rules": [
+                    {"glob": " obs.csv", "column": "split", "op": "between", "value": "holdout"},
+                    {"glob": "obs.csv", "column": "year", "op": ">=", "value": 2020},
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    ld_sp = HoldoutSealManager(ap_sp, st_sp).seal_from_contract()
+    assert ld_sp["seal_status"] == "partially_sealed"
+    assert not (ap_sp / "data_collected" / " obs.csv").exists()
+    assert (ap_sp / "data_collected" / "obs.csv").exists()
 
     # 4. Malformed rule shapes & silent-default traps (`operator:`, `glob: null`, quoted `"nan"`, etc.)
     malformed_cfgs = [
@@ -444,6 +570,25 @@ def test_v456_orchestrator_blocks_partial_pre_access_and_quarantines_bad_stage1_
     orch1._call_builder = lambda *a, **kw: (builder_invoked.append(a[0]), {"rc": 0})[1]  # type: ignore[method-assign]
     with pytest.raises(ValueError, match="Host pre-access holdout seal failed"):
         orch1.run("Test pre-access partial seal refusal")
+    assert builder_invoked == []
+
+    # 1b. Pre-existing data_collected/ WITHOUT local_data_dir + partial pre-access seal MUST ALSO abort BEFORE Stage 1!
+    app1b = tmp_path / "orch1b_app"
+    _write_csv(app1b / "data_collected" / "obs.csv", ["value", "split"], [[11, "train"], [999, "holdout"]])
+    _write_csv(app1b / "data_collected" / "second.csv", ["year", "v"], [[2019, 1], [2020, 2]])
+    orch1b = V3Orchestrator(
+        V3Config(
+            app_dir=app1b,
+            log_dir=tmp_path / "orch1b_logs",
+            state_dir=tmp_path / "orch1b_state",
+            pre_access_holdout_seal=pre_cfg,
+            enable_holdout_seal=True,
+            stop_after="intake",
+        )
+    )
+    orch1b._call_builder = lambda *a, **kw: (builder_invoked.append(a[0]), {"rc": 0})[1]  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="Host pre-access holdout seal failed"):
+        orch1b.run("Test pre-existing data_collected partial seal refusal")
     assert builder_invoked == []
 
     # 2. Stage 1 emits invalid `op: between` on obs.csv -> Stage 2a NEVER sees `999,holdout`
