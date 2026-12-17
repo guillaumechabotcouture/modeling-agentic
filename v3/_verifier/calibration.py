@@ -38,9 +38,13 @@ from v3._verifier.common import (
     _sha256,
     _to_float,
 )
+from v3._contract_utils import (
+    has_symlink_component as _has_symlink_component,
+    normalize_csv_row as _normalize_csv_row,
+    row_ci_get as _row_ci_get,
+)
 from v3._verifier.policy import _scan_dict_tail_explosion
 from v3.lib.fit_contract import (
-    _row_ci_get,
     _row_is_explicit_missing,
     compute_group_aware_wape,
     is_primary_model_row,
@@ -89,15 +93,6 @@ def _extract_wall_stop_reason(raw: Any) -> str | None:
         if not _WALL_STOP_NEG_PREFIX_RE.search(prefix) and not _WALL_STOP_NEG_SUFFIX_RE.search(suffix):
             return text
     return None
-
-
-def _has_symlink_component(path: Path, root: Path) -> bool:
-    cur = path
-    while cur != root and cur != cur.parent:
-        if cur.is_symlink():
-            return True
-        cur = cur.parent
-    return root.is_symlink()
 
 
 def _obj_trend_reversed(obj: dict[str, Any]) -> bool:
@@ -2402,18 +2397,7 @@ def check_calibration_and_holdout(
     fit_p, cal_p = app_dir / "output" / "calibration_fit.csv", app_dir / "output" / "calibration.json"
     if not fit_p.is_file():
         return
-    raw_rows = _load_csv_rows(fit_p)
-    rows: list[dict[str, str]] = []
-    for raw_r in raw_rows:
-        nr: dict[str, str] = {}
-        for k, v in raw_r.items():
-            if k is None:
-                continue
-            kl = str(k).strip().lower()
-            sv = "" if v is None else str(v)
-            if kl not in nr or (not nr[kl].strip() and sv.strip()):
-                nr[kl] = sv
-        rows.append(nr)
+    rows = [_normalize_csv_row(raw_r) for raw_r in _load_csv_rows(fit_p)]
     metrics["n_cal_fit_rows"] = len(rows)
     if len(rows) < 2:
         hard.append(f"calibration_fit.csv has only {len(rows)} row(s)")

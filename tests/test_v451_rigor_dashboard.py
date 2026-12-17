@@ -517,18 +517,26 @@ def test_v451_coiled_stress_task_discovery_local_data_and_truth_blinding(tmp_pat
 
 
 def test_v451_dashboard_zero_domain_literals_and_py310_ast() -> None:
-    dash_src = (ROOT / "v3" / "calibration_dashboard.py").read_text(encoding="utf-8")
+    dash_files = sorted([
+        ROOT / "v3" / "calibration_dashboard.py",
+        ROOT / "v3" / "_contract_utils.py",
+        *(p for p in (ROOT / "v3" / "_dashboard").rglob("*") if p.is_file() and p.suffix in (".py", ".html", ".css", ".js")),
+        *(p for p in (ROOT / "v3" / "lib" / "_fit").rglob("*.py") if p.is_file()),
+    ])
     sweep_src = (ROOT / "cloud" / "dmb_coiled_sweep.py").read_text(encoding="utf-8")
-    for fn, src in (("v3/calibration_dashboard.py", dash_src), ("cloud/dmb_coiled_sweep.py", sweep_src)):
-        ast.parse(src, filename=fn, feature_version=(3, 10))
-    # Zero disease/country domain literals in v3/calibration_dashboard.py
+    ast.parse(sweep_src, filename="cloud/dmb_coiled_sweep.py", feature_version=(3, 10))
+    # Zero disease/country domain literals across dashboard modules & static assets
     forbidden_re = re.compile(
         r"\b(?:polio|measles|malaria|dengue|cholera|pertussis|tuberculosis|covid|sars-cov|omicron|influenza|rsv|"
         r"pakistan|afghanistan|ethiopia|colombia|brazil|england|wales|nigeria|kenya|india|sweden|ukhsa|ons\s+cis)\b",
         re.I,
     )
-    hits = forbidden_re.findall(dash_src)
-    assert not hits, f"Domain literals found in v3/calibration_dashboard.py: {hits[:10]}"
+    for fp in dash_files:
+        src = fp.read_text(encoding="utf-8")
+        if fp.suffix == ".py":
+            ast.parse(src, filename=str(fp.relative_to(ROOT)), feature_version=(3, 10))
+        hits = forbidden_re.findall(src)
+        assert not hits, f"Domain literals found in {fp.relative_to(ROOT)}: {hits[:10]}"
 
 
 def test_issue_535_prepare_consortium_workspace_and_rmtree_safe_readonly_sealed(tmp_path: Path) -> None:
