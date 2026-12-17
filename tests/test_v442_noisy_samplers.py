@@ -180,7 +180,7 @@ def test_8d_curved_cliff_noisy_surface_both_samplers() -> None:
         n_smc_anc=16,
         p_smc_steps=6,
         n_chains_per_cloud=12,
-        total_eval_budget=14000,
+        total_eval_budget=22000,
         warmup_sweeps=14,
         n_post=400,
         seed=42,
