@@ -123,7 +123,7 @@ def collect_v3_package_files(pkg_dir: Path = V3_PKG_DIR) -> list[tuple[Path, str
     """Return `(host_path, container_rel_path)` for every tracked `.py` file under `v3/`."""
     out: list[tuple[Path, str]] = []
     for p in sorted(pkg_dir.rglob("*.py")):
-        if "__pycache__" in p.parts:
+        if not p.is_file() or p.is_symlink() or "__pycache__" in p.parts:
             continue
         rel = p.relative_to(pkg_dir.parent).as_posix()
         out.append((p, rel))

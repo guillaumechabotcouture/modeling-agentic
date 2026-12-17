@@ -6,6 +6,16 @@ from pathlib import Path
 from typing import Any
 import yaml
 
+from v3._contract_utils import (
+    EXPLICIT_HOLDOUT_TOKENS as _EXPLICIT_HOLDOUT_TOKENS,
+    FIT_CSV_ALIASES as _FIT_CSV_ALIASES,
+    HOLDOUT_SPLITS as _HOLDOUT_SPLITS,
+    PREHOLDOUT_SPLITS as _PREHOLDOUT_SPLITS,
+    is_holdout_fit_split as _is_holdout_fit_split,
+    row_ci_str_lower as _fit_row_ci,
+    sha256_file as _sha256_file,
+)
+
 _YEAR_ONLY_RE = re.compile(r"^(19\d{2}|20\d{2})$")
 _YMD_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
 _YM_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})$")
@@ -305,20 +315,11 @@ _PRE_UNLOCK_PRED_NAMES = (
 )
 _HOLDOUT_REPLAY_PATH_TOKENS = frozenset("holdout heldout replay replays prospective rct unblinded".split())
 _DOWNSTREAM_EXCL = frozenset("policy scenario scenarios cea holdout intervention interventions counterfactual counterfactuals strategy strategies psa sensitivity tornado econ economic economics budget frontier evpi replay replays prospective rct".split())
-_HOLDOUT_SPLITS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val", "post_unlock", "sealed_eval", "forecast", "prospective", "projection", "unblinded")
-_PREHOLDOUT_SPLITS = ("train", "rolling", "cv", "cross_val", "fold", "backtest", "pre_holdout", "preholdout", "in_sample")
 
 
 def _matches_data_path(rel: str, pattern: str) -> bool:
     pat = pattern.removeprefix("./")
     return fnmatch.fnmatch(rel, pat.removeprefix("data_collected/")) if pat.startswith("data_collected/") else (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(Path(rel).name, pat))
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
 
 _FREEZE_IGNORE_DIRS = frozenset({"__pycache__", "_cache", ".numba_cache", ".pytest_cache", ".mypy_cache"})
 _FREEZE_IGNORE_SUFS = (".nbc", ".nbi", ".pyc", ".pyo")
@@ -807,18 +808,6 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         rels.append(rel)
     return rels
 
-_EXPLICIT_HOLDOUT_TOKENS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "post_unlock", "sealed_eval", "unblinded")
-
-
-def _is_holdout_fit_split(sp: str) -> bool:
-    s = sp.strip().lower()
-    if not s:
-        return False
-    if s.startswith(("pre_holdout", "preholdout", "pre-holdout")):
-        return False
-    if any(t in s for t in _EXPLICIT_HOLDOUT_TOKENS):
-        return True
-    return not any(t in s for t in _PREHOLDOUT_SPLITS) and any(t in s for t in _HOLDOUT_SPLITS)
 
 def calibration_state_digest(
     app_dir: Path,
@@ -860,48 +849,34 @@ def calibration_state_digest(
     fit_p = out_dir / "calibration_fit.csv"
     if fit_p.is_file() and not fit_p.is_symlink():
         try:
-            def _fit_row_ci(r: dict[str, Any], names: tuple[str, ...]) -> str:
-                low_m: dict[str, Any] = {}
-                for k, v in r.items():
-                    if k is None:
-                        continue
-                    kl = str(k).strip().lower()
-                    if kl not in low_m or (not str(low_m[kl] or "").strip() and v is not None and str(v).strip()):
-                        low_m[kl] = v
-                for nm in names:
-                    v = low_m.get(nm)
-                    if v is not None and str(v).strip():
-                        return str(v).strip().lower()
-                return ""
-
             with fit_p.open(encoding="utf-8", errors="replace") as fh:
                 kept = sorted(
                     json.dumps((
-                        _fit_row_ci(r, ("split",)), _canon_csv_num(_fit_row_ci(r, ("period", "year", "date"))),
-                        _fit_row_ci(r, ("stratum",)), _fit_row_ci(r, ("metric",)),
-                        _canon_csv_num(_fit_row_ci(r, ("observed",))), _canon_csv_num(_fit_row_ci(r, ("modeled", "predicted"))),
-                        _canon_csv_num(_fit_row_ci(r, ("ci_low", "modeled_low", "ci_lo", "lower", "q025"))),
-                        _canon_csv_num(_fit_row_ci(r, ("ci_high", "modeled_high", "ci_hi", "upper", "q975"))),
-                        _canon_csv_num(_fit_row_ci(r, ("ci50_low", "pi50_low", "q25"))),
-                        _canon_csv_num(_fit_row_ci(r, ("ci50_high", "pi50_high", "q75"))),
-                        _canon_csv_num(_fit_row_ci(r, ("pit", "pit_value"))),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["split"]), _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["period"])),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["stratum"]), _fit_row_ci(r, _FIT_CSV_ALIASES["metric"]),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["observed"])), _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["modeled"])),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci_low"])),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci_high"])),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci50_low"])),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci50_high"])),
+                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["pit"])),
                         # Freeze ALL scoring-eligibility, grouping, forecast-identity, and calendar columns (#543-#546)
-                        _fit_row_ci(r, ("model", "hypothesis", "model_id", "hypothesis_id", "member")),
-                        _fit_row_ci(r, ("origin_period", "forecast_origin", "origin", "fold")),
-                        _fit_row_ci(r, ("horizon", "lead_time", "horizon_steps")),
-                        _fit_row_ci(r, ("date_start", "start_date")),
-                        _fit_row_ci(r, ("date_end", "end_date")),
-                        _fit_row_ci(r, ("cadence", "resolution")),
-                        _fit_row_ci(r, ("units", "unit")),
-                        _fit_row_ci(r, ("unit_group", "scoring_group", "scale_family")),
-                        _fit_row_ci(r, ("scoring_role", "likelihood_role")),
-                        _fit_row_ci(r, ("entered_objective",)),
-                        _fit_row_ci(r, ("derived_from", "aggregates_stream")),
-                        _fit_row_ci(r, ("is_missing",)),
-                        _fit_row_ci(r, ("obs_id", "observation_id")),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["model"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["origin_period"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["horizon"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["date_start"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["date_end"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["cadence"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["units"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["unit_group"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["scoring_role"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["entered_objective"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["derived_from"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["is_missing"]),
+                        _fit_row_ci(r, _FIT_CSV_ALIASES["obs_id"]),
                     ), ensure_ascii=True)
                     for r in csv.DictReader(fh)
-                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(_fit_row_ci(r, ("split",)))
+                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(_fit_row_ci(r, _FIT_CSV_ALIASES["split"]))
                 )
             h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
         except Exception:
