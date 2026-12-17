@@ -93,7 +93,7 @@ def _is_superseded_hist_key(
     if kl in _HIST_ATTEMPT_KEYS:
         return True
     base = _hist_base_key(kl)
-    if base == kl or in_active_hyp:
+    if base == kl or base in _CORE_PROD_BLOCKS or in_active_hyp:
         return False
     if w_map and base in w_map and w_map[base] > 1e-6:
         return sibling_keys is not None and base in sibling_keys

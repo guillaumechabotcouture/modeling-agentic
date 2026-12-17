@@ -296,7 +296,7 @@ _HARD_MUTATION_PHRASE_RE = re.compile(
 _MUTATION_PAYLOAD_PHRASE_RE = re.compile(
     r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters|effective_sample_size|r_hat)(?:$|_)"
 )
-_STATE_SKIP = frozenset("calibration.json calibration_fit.csv holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
+_STATE_SKIP = frozenset("calibration.json calibration_fit.csv calibration_diagnostics_timeseries.csv stream_metadata.json observation_provenance.json holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
 _PRE_UNLOCK_PRED_NAMES = (
     "pre_unlock_holdout_predictions.csv",
     "pre_unlock_holdout_predictions.json",
@@ -860,24 +860,84 @@ def calibration_state_digest(
     fit_p = out_dir / "calibration_fit.csv"
     if fit_p.is_file() and not fit_p.is_symlink():
         try:
+            def _fit_row_ci(r: dict[str, Any], names: tuple[str, ...]) -> str:
+                low_m: dict[str, Any] = {}
+                for k, v in r.items():
+                    if k is None:
+                        continue
+                    kl = str(k).strip().lower()
+                    if kl not in low_m or (not str(low_m[kl] or "").strip() and v is not None and str(v).strip()):
+                        low_m[kl] = v
+                for nm in names:
+                    v = low_m.get(nm)
+                    if v is not None and str(v).strip():
+                        return str(v).strip().lower()
+                return ""
+
             with fit_p.open(encoding="utf-8", errors="replace") as fh:
                 kept = sorted(
                     json.dumps((
-                        (r.get("split") or "").strip().lower(), _canon_csv_num(r.get("period") or r.get("year") or r.get("date")),
-                        str(r.get("stratum") or "").strip().lower(), str(r.get("metric") or "").strip().lower(),
-                        _canon_csv_num(r.get("observed")), _canon_csv_num(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted")),
-                        _canon_csv_num(r.get("ci_low") or r.get("modeled_low") or r.get("ci_lo") or r.get("lower") or r.get("q025")),
-                        _canon_csv_num(r.get("ci_high") or r.get("modeled_high") or r.get("ci_hi") or r.get("upper") or r.get("q975")),
-                        _canon_csv_num(r.get("ci50_low") or r.get("pi50_low") or r.get("q25")),
-                        _canon_csv_num(r.get("ci50_high") or r.get("pi50_high") or r.get("q75")),
-                        _canon_csv_num(r.get("pit") if r.get("pit") not in (None, "") else r.get("pit_value")),
+                        _fit_row_ci(r, ("split",)), _canon_csv_num(_fit_row_ci(r, ("period", "year", "date"))),
+                        _fit_row_ci(r, ("stratum",)), _fit_row_ci(r, ("metric",)),
+                        _canon_csv_num(_fit_row_ci(r, ("observed",))), _canon_csv_num(_fit_row_ci(r, ("modeled", "predicted"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci_low", "modeled_low", "ci_lo", "lower", "q025"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci_high", "modeled_high", "ci_hi", "upper", "q975"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci50_low", "pi50_low", "q25"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci50_high", "pi50_high", "q75"))),
+                        _canon_csv_num(_fit_row_ci(r, ("pit", "pit_value"))),
+                        # Freeze ALL scoring-eligibility, grouping, forecast-identity, and calendar columns (#543-#546)
+                        _fit_row_ci(r, ("model", "hypothesis", "model_id", "hypothesis_id", "member")),
+                        _fit_row_ci(r, ("origin_period", "forecast_origin", "origin", "fold")),
+                        _fit_row_ci(r, ("horizon", "lead_time", "horizon_steps")),
+                        _fit_row_ci(r, ("date_start", "start_date")),
+                        _fit_row_ci(r, ("date_end", "end_date")),
+                        _fit_row_ci(r, ("cadence", "resolution")),
+                        _fit_row_ci(r, ("units", "unit")),
+                        _fit_row_ci(r, ("unit_group", "scoring_group", "scale_family")),
+                        _fit_row_ci(r, ("scoring_role", "likelihood_role")),
+                        _fit_row_ci(r, ("entered_objective",)),
+                        _fit_row_ci(r, ("derived_from", "aggregates_stream")),
+                        _fit_row_ci(r, ("is_missing",)),
+                        _fit_row_ci(r, ("obs_id", "observation_id")),
                     ), ensure_ascii=True)
                     for r in csv.DictReader(fh)
-                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(r.get("split") or "")
+                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(_fit_row_ci(r, ("split",)))
                 )
             h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
         except Exception:
             h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
+    diag_p = out_dir / "calibration_diagnostics_timeseries.csv"
+    if diag_p.is_file() and not diag_p.is_symlink():
+        try:
+            with diag_p.open(encoding="utf-8", errors="replace") as fh:
+                kept_d: list[str] = []
+                for r in csv.DictReader(fh):
+                    if not any(str(v or "").strip() for v in r.values()) or _is_holdout_fit_split(r.get("split") or ""):
+                        continue
+                    # Hash complete non-empty pre-holdout diagnostic row contract (allows appending holdout rows/empty cols)
+                    canon_row: dict[str, str] = {}
+                    for k, v in r.items():
+                        if k is None:
+                            continue
+                        kl = str(k).strip().lower()
+                        sv = str(v or "").strip()
+                        if not kl or not sv:
+                            continue
+                        canon_row[kl] = _canon_csv_num(sv) if kl in (
+                            "period", "observed", "modeled", "predicted", "ci_low", "ci_high",
+                            "ci50_low", "ci50_high", "h1", "h2", "h3",
+                            "h1_ci_low", "h1_ci_high", "h2_ci_low", "h2_ci_high", "h3_ci_low", "h3_ci_high",
+                        ) else sv.lower()
+                    if canon_row:
+                        kept_d.append(json.dumps(canon_row, sort_keys=True, ensure_ascii=True))
+                if kept_d:
+                    kept_d.sort()
+                    h.update(("calibration_diag_preholdout:" + "\n".join(kept_d) + "\n").encode("utf-8"))
+        except Exception:
+            h.update(f"calibration_diagnostics_timeseries.csv:{_sha256_file(diag_p)}\n".encode("utf-8"))
+    smeta_p = out_dir / "stream_metadata.json"
+    if smeta_p.is_file() and not smeta_p.is_symlink():
+        h.update(f"stream_metadata.json:{_sha256_file(smeta_p)}\n".encode("utf-8"))
     for rel in sorted(set(_list_calibration_state_files(app_dir)) | set(frozen_state_files or ())):
         p = out_dir / rel
         h.update(f"state:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))

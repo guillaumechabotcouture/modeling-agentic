@@ -795,8 +795,9 @@ def test_v453_review_issue_540_superseded_nested_ident_and_ast_affinity(tmp_path
 
 
 def test_v453_version_sync_and_python310_ast() -> None:
-    assert v3.__version__ == "4.5.3"
+    ver_t = tuple(int(x) for x in v3.__version__.split(".")[:3])
+    assert ver_t >= (4, 5, 3)
     plugin = json.loads((REPO_ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin["version"] == "4.5.3"
+    assert plugin["version"] == v3.__version__
     for p in sorted((REPO_ROOT / "v3").rglob("*.py")):
         ast.parse(p.read_text(encoding="utf-8"), filename=str(p), feature_version=(3, 10))
