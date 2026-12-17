@@ -1,7 +1,8 @@
 """Transactional, host-managed pre-holdout data seal, single-look freeze, and exposure ledger."""
 from __future__ import annotations
 
-import csv, datetime, errno, fnmatch, hashlib, json, os, re, shutil, tempfile, time
+import csv, datetime, errno, fnmatch, hashlib, io, json, os, re, shutil, tempfile, time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 import yaml
@@ -16,11 +17,145 @@ from v3._contract_utils import (
     sha256_file as _sha256_file,
 )
 
-_YEAR_ONLY_RE = re.compile(r"^(19\d{2}|20\d{2})$")
-_YMD_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
-_YM_RE = re.compile(r"^(19\d{2}|20\d{2})[-/](\d{1,2})$")
-_DMY_MDY_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](19\d{2}|20\d{2})$")
+_YEAR_ONLY_RE = re.compile(r"^(19\d{2}|20\d{2}|21[0-4]\d|2150)$")
+_YMD_RE = re.compile(r"^(19\d{2}|20\d{2}|21[0-4]\d|2150)[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$")
+_YM_RE = re.compile(r"^(19\d{2}|20\d{2}|21[0-4]\d|2150)[-/](\d{1,2})$")
+_DMY_MDY_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](19\d{2}|20\d{2}|21[0-4]\d|2150)$")
+_LEADING_ZERO_INT_RE = re.compile(r"^[+-]?0\d+$")
+_YAML_LEGACY_OCTAL_RE = re.compile(r"^[+-]?0[0-7_]+$")
+_STRICT_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NONFINITE_STR_RE = re.compile(r"^[+-]?(?:nan|snan|inf|infinity)$", re.I)
 _TEMPORAL_COL_RE = re.compile(r"(?:^|_)(?:year|yr|date|period|epi_?year)(?:$|_)", re.I)
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys and prevents lossy float/octal coercions."""
+
+
+def _check_mapping_node_unique_keys(
+    loader: _UniqueKeySafeLoader, node: yaml.MappingNode, *, deep: bool = False, _seen: set[int] | None = None
+) -> None:
+    checked = getattr(loader, "_checked_unique_nodes", None)
+    if checked is None:
+        checked = set()
+        setattr(loader, "_checked_unique_nodes", checked)
+    nid = id(node)
+    if nid in checked:
+        return
+    seen = set() if _seen is None else _seen
+    if nid in seen:
+        return
+    seen.add(nid)
+    try:
+        explicit_keys: set[Any] = set()
+        seen_merge = False
+        for key_node, val_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                if seen_merge:
+                    raise ValueError("Duplicate YAML merge key '<<'")
+                seen_merge = True
+                if isinstance(val_node, yaml.MappingNode):
+                    _check_mapping_node_unique_keys(loader, val_node, deep=deep, _seen=seen)
+                elif isinstance(val_node, yaml.SequenceNode):
+                    for sub in val_node.value:
+                        if isinstance(sub, yaml.MappingNode):
+                            _check_mapping_node_unique_keys(loader, sub, deep=deep, _seen=seen)
+                continue
+            ek = loader.construct_object(key_node, deep=deep)
+            try:
+                seen_ek = ek in explicit_keys
+            except TypeError as exc:
+                raise ValueError(f"Unhashable YAML mapping key {ek!r}") from exc
+            if seen_ek:
+                raise ValueError(f"Duplicate YAML mapping key {ek!r}")
+            explicit_keys.add(ek)
+        checked.add(nid)
+    finally:
+        seen.discard(nid)
+
+
+def _construct_unique_mapping(loader: _UniqueKeySafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    _check_mapping_node_unique_keys(loader, node, deep=deep)
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+def _construct_exact_yaml_int(loader: _UniqueKeySafeLoader, node: yaml.ScalarNode) -> int | str:
+    raw = str(node.value).strip()
+    if _YAML_LEGACY_OCTAL_RE.match(raw):
+        return raw
+    if "_" in raw and not re.match(r"^[+-]?\d+(?:_\d+)*$", raw):
+        return raw
+    return loader.construct_yaml_int(node)
+
+
+_VALID_FLOAT_UNDERSCORE_RE = re.compile(
+    r"^[+-]?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
+)
+
+
+def _construct_exact_yaml_float(loader: _UniqueKeySafeLoader, node: yaml.ScalarNode) -> float | str:
+    raw = str(node.value).strip()
+    if "_" in raw and not _VALID_FLOAT_UNDERSCORE_RE.match(raw):
+        return raw
+    fv = loader.construct_yaml_float(node)
+    raw_clean = raw.replace("_", "")
+    if not _STRICT_DECIMAL_RE.match(raw_clean):
+        return fv
+    try:
+        dv = Decimal(raw_clean)
+    except (InvalidOperation, ValueError):
+        return raw_clean
+    if not dv.is_finite():
+        return fv
+    if not (isinstance(fv, float) and fv == fv and abs(fv) != float("inf")) or Decimal(str(fv)) != dv:
+        return raw_clean
+    return fv
+
+
+_UniqueKeySafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:int", _construct_exact_yaml_int)
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:float", _construct_exact_yaml_float)
+
+
+def _load_yaml_strict_unique(text: str) -> Any:
+    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+
+
+def _validate_seal_cfg_tree(obj: Any, *, _seen: set[int] | None = None, _path: str = "holdout_seal") -> list[str]:
+    """Ensure `holdout_seal` config is acyclic and contains only JSON/YAML-safe types."""
+    if obj is None or isinstance(obj, (bool, str, int, datetime.date, datetime.datetime)):
+        return []
+    if isinstance(obj, float):
+        return [] if (obj == obj and abs(obj) != float("inf")) else [f"{_path}: non-finite float {obj!r}"]
+    if not isinstance(obj, (dict, list, tuple)):
+        return [f"{_path}: unsupported config type {type(obj).__name__}"]
+    seen = set() if _seen is None else _seen
+    oid = id(obj)
+    if oid in seen:
+        return [f"{_path}: cyclic YAML alias detected"]
+    errs: list[str] = []
+    seen.add(oid)
+    try:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    errs.append(f"{_path}: non-string mapping key {k!r} ({type(k).__name__})")
+                errs.extend(_validate_seal_cfg_tree(v, _seen=seen, _path=f"{_path}.{k}"))
+                if len(errs) >= 8:
+                    break
+        else:
+            for i, v in enumerate(obj):
+                errs.extend(_validate_seal_cfg_tree(v, _seen=seen, _path=f"{_path}[{i}]"))
+                if len(errs) >= 8:
+                    break
+    finally:
+        seen.discard(oid)
+    return errs
 
 _NON_CAL_EXACT = frozenset("reproduce.py figures.py plots.py policy.py report.py scenarios.py score_holdout.py probe.py coupling_probe.py sensitivity.py economics.py cea.py bibliography.py make_brief.py brief.py build_brief.py schematic.py".split())
 _NON_CAL_PREFIXES = ("acquisition/", "plot_", "report_", "policy_", "scenario_", "scenarios_", "score_holdout_", "stage1_", "stage2b_", "fig_", "figure_", "figures_", "sensitivity_", "cea_", "economics_", "brief_", "make_", "table_", "tables_", "dashboard_")
@@ -1025,35 +1160,143 @@ def _parse_date_strict(s: str) -> datetime.date | None:
         return None
     return None
 
+def _is_finite_float(val: Any) -> bool:
+    return isinstance(val, float) and val == val and abs(val) != float("inf")
+
+
+def _decimal_year_int(d: Any) -> int | None:
+    if not isinstance(d, Decimal) or not d.is_finite():
+        return None
+    if Decimal(1900) <= d <= Decimal(2150) and d == d.to_integral_value():
+        return int(d)
+    return None
+
+
 def _parse_comparable(val: Any) -> tuple[str, Any]:
+    if val is None: return ("empty", "")
+    if isinstance(val, bool): return ("bool", val)
     if isinstance(val, datetime.datetime): return ("date", val.date())
     if isinstance(val, datetime.date): return ("date", val)
-    if isinstance(val, (int, float)) and not isinstance(val, bool): return ("num", float(val))
+    if isinstance(val, Decimal):
+        return ("num", val) if val.is_finite() else ("nonfinite", str(val).strip())
+    if isinstance(val, int): return ("num", Decimal(val))
+    if isinstance(val, float):
+        return ("num", Decimal(str(val))) if _is_finite_float(val) else ("nonfinite", str(val).strip())
     s = str(val).strip()
     if not s: return ("empty", "")
-    if _YEAR_ONLY_RE.match(s): return ("num", float(s))
+    if _YEAR_ONLY_RE.match(s): return ("num", Decimal(s))
     if (dt := _parse_date_strict(s)) is not None: return ("date", dt)
-    try: return ("num", float(s))
-    except ValueError: return ("str", s)
+    if _LEADING_ZERO_INT_RE.match(s): return ("str", s)
+    if _NONFINITE_STR_RE.match(s): return ("nonfinite", s)
+    if not _STRICT_DECIMAL_RE.match(s): return ("str", s)
+    try:
+        dv = Decimal(s)
+        return ("num", dv) if dv.is_finite() else ("nonfinite", s)
+    except (InvalidOperation, ValueError):
+        return ("str", s)
+
+_SEAL_OP_ALIASES: dict[str, str] = {
+    ">=": ">=", "ge": ">=", "gte": ">=",
+    ">": ">", "gt": ">",
+    "==": "==", "=": "==", "eq": "==",
+    "!=": "!=", "<>": "!=", "ne": "!=", "neq": "!=",
+    "<=": "<=", "le": "<=", "lte": "<=",
+    "<": "<", "lt": "<",
+    "in": "in",
+    "not_in": "not_in", "not in": "not_in", "not-in": "not_in", "nin": "not_in",
+}
+_SUPPORTED_SEAL_OPS_DESC = "'>=', '>', '==', '!=', '<=', '<', 'in', 'not_in'"
+
+
+def _normalize_seal_op(op: Any) -> str | None:
+    """Normalize a `holdout_seal` rule operator (including aliases) or return `None` if unsupported."""
+    if op is None or isinstance(op, (bool, list, dict, tuple, set)):
+        return None
+    norm = re.sub(r"\s+", " ", str(op).strip().lower())
+    return _SEAL_OP_ALIASES.get(norm)
+
+
+def _pairs_equal(c_pair: tuple[str, Any], t_pair: tuple[str, Any]) -> bool:
+    """Exact typed equality shared by `==`, `!=`, `in`, and `not_in` (no float precision loss)."""
+    ck, cv = c_pair
+    tk, tv = t_pair
+    if ck == "nonfinite" or tk == "nonfinite":
+        return False
+    if ck == tk:
+        return bool(cv == tv)
+    if ck == "bool" and tk == "str":
+        sl = tv.lower()
+        return sl in ("true", "false") and (cv == (sl == "true"))
+    if tk == "bool" and ck == "str":
+        sl = cv.lower()
+        return sl in ("true", "false") and (tv == (sl == "true"))
+    if ck == "date" and tk == "num" and (yr := _decimal_year_int(tv)) is not None:
+        return cv.year == yr
+    if ck == "num" and tk == "date" and (yr := _decimal_year_int(cv)) is not None:
+        return datetime.date(yr, 1, 1) == tv
+    return False
+
+
+def _is_ambiguous_leading_zero_match(c_pair: tuple[str, Any], t_pair: tuple[str, Any]) -> bool:
+    """True when a leading-zero string ID (`'01'`) numerically equals a numeric value (`1`), preventing silent fail-open."""
+    ck, cv = c_pair
+    tk, tv = t_pair
+    if ck == "str" and tk == "num" and _LEADING_ZERO_INT_RE.match(cv):
+        try:
+            return Decimal(cv) == tv
+        except (InvalidOperation, ValueError):
+            return False
+    if tk == "str" and ck == "num" and _LEADING_ZERO_INT_RE.match(tv):
+        try:
+            return Decimal(tv) == cv
+        except (InvalidOperation, ValueError):
+            return False
+    return False
+
 
 def _match_rule(cell_val: str, op: str, rule_val: Any) -> tuple[bool, bool]:
-    """Return `(matched, parse_failed)` using chronological date and typed numeric comparisons."""
-    op_n = str(op or "").strip().lower()
-    if op_n == "in":
-        targets = rule_val if isinstance(rule_val, (list, tuple, set)) else [rule_val]
-        c_pair = _parse_comparable(cell_val)
-        return (any(c_pair == _parse_comparable(t) or str(cell_val).strip() == str(t).strip() for t in targets), False)
-    ck, cv = _parse_comparable(cell_val)
-    rk, rv = _parse_comparable(rule_val)
-    if ck == "empty": return False, False
-    if ck == "date" and rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer():
-        if op_n == "==": return (cv.year == int(rv)), False
-        rk, rv = ("date", datetime.date(int(rv), 1, 1) if op_n in (">=", "<") else datetime.date(int(rv), 12, 31))
-    elif ck == "num" and rk == "date" and 1900 <= cv <= 2150 and float(cv).is_integer():
-        ck, cv = ("date", datetime.date(int(cv), 1, 1))
-    if ck != rk: return ((str(cell_val).strip() == str(rule_val).strip()), False) if op_n == "==" else (False, True)
-    ops = {">=": cv >= rv, ">": cv > rv, "==": cv == rv, "<=": cv <= rv, "<": cv < rv}
-    if op_n not in ops: raise ValueError(f"Unsupported holdout_seal operator: {op!r}")
+    """Return `(matched, parse_failed)` using chronological date and exact Decimal comparisons."""
+    op_n = _normalize_seal_op(op)
+    if op_n is None:
+        raise ValueError(f"Unsupported holdout_seal operator: {op!r} (allowed: {_SUPPORTED_SEAL_OPS_DESC})")
+    c_pair = _parse_comparable(cell_val)
+    ck, cv = c_pair
+    if op_n in ("in", "not_in"):
+        targets = list(rule_val) if isinstance(rule_val, (list, tuple, set)) else ([] if rule_val is None else [rule_val])
+        t_pairs = [_parse_comparable(t) for t in targets]
+        if ck == "nonfinite" or any(tk == "nonfinite" for tk, _ in t_pairs):
+            return (op_n == "not_in"), True
+        in_hit = any(_pairs_equal(c_pair, tp) for tp in t_pairs)
+        if op_n == "in":
+            if in_hit:
+                return True, False
+            if any(_is_ambiguous_leading_zero_match(c_pair, tp) for tp in t_pairs):
+                return False, True
+            return False, False
+        return (not in_hit), False
+    r_pair = _parse_comparable(rule_val)
+    rk, rv = r_pair
+    if ck == "nonfinite" or rk == "nonfinite":
+        return (op_n == "!="), True
+    if op_n == "==":
+        if _pairs_equal(c_pair, r_pair):
+            return True, False
+        if _is_ambiguous_leading_zero_match(c_pair, r_pair):
+            return False, True
+        return False, False
+    if op_n == "!=":
+        return (not _pairs_equal(c_pair, r_pair)), False
+    if ck == "empty":
+        return False, True
+    if rk == "empty":
+        return False, True
+    if ck == "date" and rk == "num" and (yr := _decimal_year_int(rv)) is not None:
+        rk, rv = ("date", datetime.date(yr, 1, 1) if op_n in (">=", "<") else datetime.date(yr, 12, 31))
+    elif ck == "num" and rk == "date" and (yr := _decimal_year_int(cv)) is not None:
+        ck, cv = ("date", datetime.date(yr, 1, 1))
+    if ck != rk or ck == "bool":
+        return False, True
+    ops = {">=": cv >= rv, ">": cv > rv, "<=": cv <= rv, "<": cv < rv}
     return bool(ops[op_n]), False
 
 def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quarantined: set[str]) -> dict[str, str]:
@@ -1083,25 +1326,111 @@ def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quaranti
     man_p.write_text(json.dumps(man, indent=2), encoding="utf-8")
     return derived
 
-def _is_temporal_leak_cell(raw_val: str, min_cut: datetime.date) -> bool:
-    ck, cv = _parse_comparable(raw_val)
-    return (ck == "date" and cv >= min_cut) or (ck == "num" and 1900 <= cv <= 2150 and float(cv).is_integer() and int(cv) >= min_cut.year)
+_NON_OBS_TEMPORAL_TOKENS = ("publication", "pub_", "publish", "birth", "cohort", "release", "updated", "fetched", "accessed", "citation")
 
-def _scan_residual_temporal_leaks(data_dir: Path, cutoffs: list[datetime.date], *, exempt_rels: set[str] | None = None) -> list[str]:
-    if not cutoffs:
+
+def _is_temporal_leak_cell(
+    raw_val: str,
+    min_cut: datetime.date | None,
+    excluded_years: set[int] | None = None,
+    date_spans: list[tuple[datetime.date, datetime.date, set[datetime.date], set[int]]] | None = None,
+) -> bool:
+    ck, cv = _parse_comparable(raw_val)
+    excl = excluded_years or set()
+    if ck == "date":
+        if (min_cut is not None and cv >= min_cut) or (cv.year in excl):
+            return True
+        for lo_d, hi_d, ok_dates, ok_full_yrs in (date_spans or ()):
+            if lo_d <= cv <= hi_d and cv not in ok_dates and cv.year not in ok_full_yrs:
+                return True
+        return False
+    yr: int | None = None
+    if ck == "num":
+        yr = _decimal_year_int(cv)
+    elif ck == "str" and _LEADING_ZERO_INT_RE.match(cv):
+        try:
+            yr = _decimal_year_int(Decimal(cv))
+        except (InvalidOperation, ValueError):
+            yr = None
+    if yr is not None:
+        d_yr = datetime.date(yr, 1, 1)
+        explicitly_allowed_jan1 = any(d_yr in ok_dates for _, _, ok_dates, _ in (date_spans or ()))
+        if (min_cut is not None and yr >= min_cut.year and not (explicitly_allowed_jan1 and d_yr < min_cut)) or (yr in excl):
+            return True
+        for lo_d, hi_d, ok_dates, ok_full_yrs in (date_spans or ()):
+            if lo_d <= d_yr <= hi_d and d_yr not in ok_dates and yr not in ok_full_yrs:
+                return True
+        return False
+    return False
+
+def _scan_residual_temporal_leaks(
+    data_dir: Path,
+    cutoffs: list[datetime.date],
+    *,
+    excluded_years: set[int] | None = None,
+    date_spans: list[tuple[datetime.date, datetime.date, set[datetime.date], set[int]]] | None = None,
+    exempt_rels: set[str] | None = None,
+    leaked_rels: set[str] | None = None,
+) -> list[str]:
+    excl_yrs = set(excluded_years or ())
+    spans = list(date_spans or ())
+    if not cutoffs and not excl_yrs and not spans:
         return []
-    min_cut, skip, leaks = min(cutoffs), exempt_rels or set(), []
-    for p in sorted(data_dir.rglob("*.csv")):
+    min_cut = min(cutoffs) if cutoffs else None
+    skip, leaks = exempt_rels or set(), []
+    for p in sorted(data_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file() or p.suffix.lower() != ".csv":
+            continue
         rel = p.relative_to(data_dir).as_posix()
-        if p.is_symlink() or not p.is_file() or rel in skip:
+        if rel in skip:
             continue
         try:
-            with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                reader = csv.reader(fh)
-                yr_idxs = [i for i, c in enumerate(next(reader, None) or []) if c and _TEMPORAL_COL_RE.search(c.strip())]
-                if yr_idxs and (n_hit := sum(1 for row in reader if any(idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut) for idx in yr_idxs))):
-                    leaks.append(f"{rel}: {n_hit} row(s) >= {min_cut.isoformat()}")
-        except OSError:
+            raw_b = p.read_bytes()
+            if b"\x00" in raw_b:
+                leaks.append(f"{rel}: binary/NUL-byte CSV cannot be verified during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+                continue
+            raw_t = raw_b.decode("utf-8-sig", errors="strict")
+            reader = csv.reader(io.StringIO(raw_t, newline=""), strict=True)
+            header = next(reader, None)
+            if header is None:
+                continue
+            if not header or not any(str(h).strip() for h in header):
+                leaks.append(f"{rel}: malformed CSV with blank header row during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+                continue
+            yr_idxs = [
+                i for i, c in enumerate(header)
+                if c
+                and not any(tok in c.strip().lower() for tok in _NON_OBS_TEMPORAL_TOKENS)
+                and _TEMPORAL_COL_RE.search(c.strip())
+            ]
+            n_hit, wide_row = 0, False
+            for row in reader:
+                if not any(str(c).strip() for c in row):
+                    continue
+                if len(row) > len(header):
+                    wide_row = True
+                if yr_idxs and any(
+                    idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut, excl_yrs, spans)
+                    for idx in yr_idxs
+                ):
+                    n_hit += 1
+            if wide_row:
+                leaks.append(f"{rel}: malformed CSV row exceeds header column count {len(header)} during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+            if n_hit:
+                lbl = f">= {min_cut.isoformat()}" if min_cut is not None else "in excluded periods"
+                leaks.append(f"{rel}: {n_hit} row(s) {lbl}")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            leaks.append(f"{rel}: unreadable/non-UTF-8 CSV during residual leak scan ({exc})")
+            if leaked_rels is not None:
+                leaked_rels.add(rel)
             continue
     return leaks
 
@@ -1183,69 +1512,172 @@ class HoldoutSealManager:
     def _filter_staged_csv(
         self, p: Path, rel: str, m_rules: list[tuple[int, dict[str, Any]]], drop_cols: list[Any],
         rule_hits: dict[int, int], unsealed: list[str], rule_errors: list[str],
+        drop_hits: dict[int, int] | None = None,
     ) -> tuple[int, int, bool, bool]:
         try:
-            rows_all = list(csv.reader(p.read_bytes().decode("utf-8").splitlines()))
+            raw_bytes = p.read_bytes()
+            if b"\x00" in raw_bytes:
+                unsealed.append(f"{rel} (binary/NUL-byte CSV cannot be safely rewritten)")
+                p.unlink(missing_ok=True)
+                return 0, 0, False, True
+            raw_text = raw_bytes.decode("utf-8-sig")
+            rows_all = list(csv.reader(io.StringIO(raw_text, newline=""), strict=True))
         except UnicodeDecodeError:
             unsealed.append(f"{rel} (non-UTF-8 CSV cannot be safely rewritten)")
-            return 0, 0, False, False
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
+        except csv.Error as exc:
+            unsealed.append(f"{rel} (malformed CSV cannot be safely rewritten: {exc})")
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
         except OSError as exc:
             rule_errors.append(f"{rel}: read error {exc}")
-            return 0, 0, False, False
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
         if not rows_all: return 0, 0, False, False
         header, body = rows_all[0], rows_all[1:]
-        drop_idxs = {i for i, h in enumerate(header) if any(fnmatch.fnmatch(str(h), str(pat)) for pat in drop_cols)} if drop_cols else set()
+        if not header or not any(str(h).strip() for h in header):
+            unsealed.append(f"{rel} (malformed CSV with blank header row)")
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
+        if any(any(str(c).strip() for c in row) and len(row) > len(header) for row in body):
+            unsealed.append(f"{rel} (malformed CSV row exceeds header column count {len(header)})")
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
+        drop_idxs: set[int] = set()
+        if drop_cols:
+            for hi, h in enumerate(header):
+                hs = str(h)
+                for pi, pat in enumerate(drop_cols):
+                    if fnmatch.fnmatch(hs, str(pat)):
+                        drop_idxs.add(hi)
+                        if drop_hits is not None:
+                            drop_hits[pi] = drop_hits.get(pi, 0) + 1
         resolved: list[tuple[list[int], dict[str, Any]]] = []
+        missing_explicit_col = False
         for i, r in m_rules:
             col_n, glob_p = str(r.get("column") or ""), str(r.get("glob") or "*")
-            if not (c_idxs := [j for j, h in enumerate(header) if h == col_n]):
-                if not any(ch in glob_p for ch in ("*", "?", "[")): rule_errors.append(f"{rel}: rule column {col_n!r} not in header {header[:8]}")
+            if "op" not in r:
+                rule_errors.append(f"{rel}: rule[{i}] missing required 'op' key")
+                missing_explicit_col = True
                 continue
-            rule_hits[i] += 1; resolved.append((c_idxs, r))
-        kept_body, f_drop, f_pfail = [], 0, 0
+            raw_op = r.get("op")
+            norm_op = _normalize_seal_op(raw_op)
+            if norm_op is None:
+                rule_errors.append(
+                    f"{rel}: rule[{i}] unsupported holdout_seal operator {raw_op!r} (allowed: {_SUPPORTED_SEAL_OPS_DESC})"
+                )
+                missing_explicit_col = True
+                continue
+            if not (c_idxs := [j for j, h in enumerate(header) if h == col_n]):
+                if not any(ch in glob_p for ch in ("*", "?", "[")):
+                    rule_errors.append(f"{rel}: rule column {col_n!r} not in header {header[:8]}")
+                    missing_explicit_col = True
+                continue
+            if len(c_idxs) > 1:
+                unsealed.append(f"{rel}: ambiguous duplicate seal column header {col_n!r}")
+            rule_hits[i] += 1; resolved.append((c_idxs, {**r, "op": norm_op}))
+        if missing_explicit_col:
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
+        kept_body, f_drop, f_pfail, n_nonempty = [], 0, 0, 0
         for row in body:
+            if not any(str(c).strip() for c in row):
+                continue
+            n_nonempty += 1
             excl = False
             for c_idxs, r in resolved:
                 for ci in c_idxs:
-                    if ci < len(row):
-                        matched, pf = _match_rule(row[ci], str(r.get("op", "==")), r.get("value"))
-                        f_pfail += int(pf)
-                        if matched: excl = True; break
+                    cell_v = row[ci] if ci < len(row) else ""
+                    matched, pf = _match_rule(cell_v, r["op"], r.get("value"))
+                    f_pfail += int(pf)
+                    if matched or pf: excl = True; break
                 if excl: break
             if excl: f_drop += 1
             else: kept_body.append([v for i, v in enumerate(row) if i not in drop_idxs] if drop_idxs else row)
         if f_pfail: unsealed.append(f"{rel} ({f_pfail} unparseable cell(s) in seal column)")
         if not (f_drop or drop_idxs): return 0, 0, False, False
-        if body and not kept_body: p.unlink(); return f_drop, 0, True, True
+        if n_nonempty and not kept_body: p.unlink(); return f_drop, 0, True, True
         with p.open("w", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh); w.writerow([h for i, h in enumerate(header) if i not in drop_idxs]); w.writerows(kept_body)
         return f_drop, len(drop_idxs), True, False
 
     @staticmethod
-    def _json_safe_cfg(obj: Any) -> Any:
+    def _json_safe_cfg(obj: Any, *, _seen: set[int] | None = None) -> Any:
         if isinstance(obj, (datetime.datetime, datetime.date)):
             return obj.isoformat()
-        if isinstance(obj, dict):
-            return {str(k): HoldoutSealManager._json_safe_cfg(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [HoldoutSealManager._json_safe_cfg(x) for x in obj]
-        return obj
+        if isinstance(obj, (dict, list, tuple)):
+            seen = set() if _seen is None else _seen
+            oid = id(obj)
+            if oid in seen:
+                raise ValueError("Cyclic YAML alias in holdout_seal config")
+            seen.add(oid)
+            try:
+                if isinstance(obj, dict):
+                    return {str(k): HoldoutSealManager._json_safe_cfg(v, _seen=seen) for k, v in obj.items()}
+                return [HoldoutSealManager._json_safe_cfg(x, _seen=seen) for x in obj]
+            finally:
+                seen.discard(oid)
+        if obj is None or isinstance(obj, (bool, str, int)):
+            return obj
+        if isinstance(obj, float):
+            if _is_finite_float(obj):
+                return obj
+            raise ValueError(f"Non-finite float in holdout_seal config: {obj!r}")
+        raise TypeError(f"Unsupported type in holdout_seal config: {type(obj).__name__}")
 
-    @staticmethod
-    def _merge_seal_cfgs(base: dict[str, Any] | None, extra: dict[str, Any] | None) -> dict[str, Any]:
-        if not isinstance(base, dict) or not base:
-            return HoldoutSealManager._json_safe_cfg(dict(extra)) if isinstance(extra, dict) else {}
-        if not isinstance(extra, dict) or not extra:
-            return HoldoutSealManager._json_safe_cfg(dict(base))
-        merged = HoldoutSealManager._json_safe_cfg(dict(base))
+    @classmethod
+    def _merge_seal_cfgs_checked(
+        cls, base: dict[str, Any] | None, extra: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], list[str], bool]:
+        """Validate both configs before merging so malformed non-list fields are never silently dropped."""
+        errs: list[str] = []
+        force_quarantine = False
+        safe_base: dict[str, Any] | None = None
+        safe_extra: dict[str, Any] | None = None
+        for label, src in (("pre_access_seal_cfg", base), ("holdout_seal", extra)):
+            if src is None:
+                continue
+            if not isinstance(src, dict):
+                errs.append(f"{label} must be a mapping, got {type(src).__name__}")
+                force_quarantine = True
+                continue
+            t_errs = _validate_seal_cfg_tree(src, _path=label)
+            if t_errs:
+                errs.extend(t_errs)
+                force_quarantine = True
+                continue
+            if label == "pre_access_seal_cfg":
+                safe_base = cls._json_safe_cfg(dict(src)) if src else None
+            else:
+                safe_extra = cls._json_safe_cfg(dict(src)) if src else None
+        if not safe_base and not safe_extra:
+            return {}, errs, force_quarantine
+        if not safe_base:
+            return dict(safe_extra or {}), errs, force_quarantine
+        if not safe_extra:
+            return dict(safe_base), errs, force_quarantine
+        merged = dict(safe_base)
         base_mode = str(merged.get("mode") or "tabular_filter").strip().lower()
-        extra_mode = str(extra.get("mode") or "").strip().lower()
+        extra_mode_raw = safe_extra.get("mode")
+        if extra_mode_raw is not None and not isinstance(extra_mode_raw, str):
+            errs.append(f"holdout_seal.mode must be a string, got {type(extra_mode_raw).__name__}")
+            force_quarantine = True
+        extra_mode = str(extra_mode_raw or "").strip().lower() if isinstance(extra_mode_raw, str) else ""
         # Never allow Stage-1 contract to downgrade an active host pre-access seal to literature_only
         if extra_mode and not (extra_mode == "literature_only" and base_mode != "literature_only"):
             merged["mode"] = extra_mode
         for key in ("rules", "drop_columns_matching", "withhold_files", "exempt_files"):
-            b_list = list(merged.get(key) or []) if isinstance(merged.get(key), list) else []
-            e_list = HoldoutSealManager._json_safe_cfg(list(extra.get(key) or [])) if isinstance(extra.get(key), list) else []
+            b_has, e_has = key in merged, key in safe_extra
+            b_raw, e_raw = merged.get(key), safe_extra.get(key)
+            if b_has and not isinstance(b_raw, list):
+                errs.append(f"pre_access_seal_cfg.{key} must be a list, got {type(b_raw).__name__}")
+                force_quarantine = True
+            if e_has and not isinstance(e_raw, list):
+                errs.append(f"holdout_seal.{key} must be a list, got {type(e_raw).__name__}")
+                force_quarantine = True
+            b_list = list(b_raw) if isinstance(b_raw, list) else []
+            e_list = list(e_raw) if isinstance(e_raw, list) else []
             combined: list[Any] = list(b_list)
             seen = {json.dumps(x, sort_keys=True, default=str) for x in combined}
             for item in e_list:
@@ -1255,6 +1687,11 @@ class HoldoutSealManager:
                     seen.add(sig)
             if combined:
                 merged[key] = combined
+        return merged, errs, force_quarantine
+
+    @staticmethod
+    def _merge_seal_cfgs(base: dict[str, Any] | None, extra: dict[str, Any] | None) -> dict[str, Any]:
+        merged, _, _ = HoldoutSealManager._merge_seal_cfgs_checked(base, extra)
         return merged
 
     @staticmethod
@@ -1338,7 +1775,15 @@ class HoldoutSealManager:
                 continue
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, dst)
+                fd, tmp_p = tempfile.mkstemp(prefix=".vault_sync_", suffix=".tmp", dir=str(dst.parent))
+                try:
+                    with p.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh)
+                        dst_fh.flush()
+                    os.replace(tmp_p, dst)
+                except Exception:
+                    Path(tmp_p).unlink(missing_ok=True)
+                    raise
                 added.append(rel)
         return added
 
@@ -1361,51 +1806,263 @@ class HoldoutSealManager:
         dc_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
         if before_agent_access and isinstance(seal_cfg_override, dict) and seal_cfg_override and not data_dir.exists() and not data_dir.is_symlink():
             data_dir.mkdir(parents=True, exist_ok=True)
-        if not data_dir.is_dir() or data_dir.is_symlink():
+        if data_dir.is_symlink():
+            prior_pre_cfg_sym = led.get("pre_access_seal_cfg") if isinstance(led.get("pre_access_seal_cfg"), dict) else None
+            has_cfg_sym = bool(prior_pre_cfg_sym) or (seal_cfg_override is not None and seal_cfg_override != {})
+            if not has_cfg_sym and dc_p.is_file() and not dc_p.is_symlink():
+                try:
+                    dc_sym = yaml.safe_load(dc_p.read_text(encoding="utf-8"))
+                    has_cfg_sym = isinstance(dc_sym, dict) and ("holdout_seal" in dc_sym)
+                except Exception:
+                    has_cfg_sym = True
+            if has_cfg_sym:
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                led.update({
+                    "configured": True, "seal_status": "unsealed",
+                    "currently_sealed": False, "sealed_before_agent_access": False,
+                    "unsealed_files": ["data_collected is a symlink which cannot be safely sealed"],
+                })
+                led["events"].append({"ts": ts, "action": "seal_rejected_symlink", "errors": led["unsealed_files"]})
+                self._save_ledger(led)
+            return led
+        if not data_dir.is_dir():
             return led
 
         dc_seal_cfg: dict[str, Any] | None = None
+        pre_errors: list[str] = []
+        force_quarantine_all = False
         if dc_p.is_file() and not dc_p.is_symlink():
+            raw_dc_txt = ""
             try:
-                dc = yaml.safe_load(dc_p.read_text(encoding="utf-8")) or {}
-                if isinstance(dc, dict) and isinstance(dc.get("holdout_seal"), dict) and dc["holdout_seal"]:
-                    dc_seal_cfg = dc["holdout_seal"]
-            except Exception:
-                dc_seal_cfg = None
+                raw_dc_txt = dc_p.read_text(encoding="utf-8")
+                dc = _load_yaml_strict_unique(raw_dc_txt)
+                if dc is None:
+                    dc = {}
+                if not isinstance(dc, dict):
+                    pre_errors.append(f"decision_contract.yaml must be a YAML mapping, got {type(dc).__name__}")
+                    force_quarantine_all = True
+                elif "holdout_seal" in dc:
+                    raw_hs = dc["holdout_seal"]
+                    if isinstance(raw_hs, dict):
+                        if raw_hs:
+                            dc_seal_cfg = raw_hs
+                    else:
+                        pre_errors.append(f"decision_contract.yaml holdout_seal must be a mapping, got {type(raw_hs).__name__}")
+                        force_quarantine_all = True
+            except ValueError as exc:
+                # Only fail closed on duplicate-key errors when `holdout_seal` is actually present in the contract
+                ignore_unrelated_dup = False
+                if "Duplicate YAML mapping key" in str(exc):
+                    try:
+                        fb = yaml.safe_load(raw_dc_txt)
+                        if isinstance(fb, dict) and "holdout_seal" not in fb:
+                            ignore_unrelated_dup = True
+                    except Exception:
+                        pass
+                if not ignore_unrelated_dup:
+                    pre_errors.append(f"decision_contract.yaml parse error: {exc}")
+                    force_quarantine_all = True
+            except Exception as exc:
+                pre_errors.append(f"decision_contract.yaml parse error: {exc}")
+                force_quarantine_all = True
 
         prior_pre_cfg = led.get("pre_access_seal_cfg") if isinstance(led.get("pre_access_seal_cfg"), dict) else None
         has_pre_cfg = bool(prior_pre_cfg)
         prior_pre_ok = bool(led.get("pre_access_seal_ok")) or (bool(led.get("sealed_before_agent_access")) and bool(led.get("currently_sealed")))
         prior_pre_files = set(led.get("pre_access_sealed_files") or [])
 
-        if isinstance(seal_cfg_override, dict) and seal_cfg_override:
-            seal_cfg = self._merge_seal_cfgs(prior_pre_cfg, seal_cfg_override)
+        if seal_cfg_override is not None and seal_cfg_override != {}:
+            seal_cfg, m_errs, m_quar = self._merge_seal_cfgs_checked(prior_pre_cfg, seal_cfg_override)
         elif has_pre_cfg:
-            seal_cfg = self._merge_seal_cfgs(prior_pre_cfg, dc_seal_cfg)
+            seal_cfg, m_errs, m_quar = self._merge_seal_cfgs_checked(prior_pre_cfg, dc_seal_cfg)
+        elif dc_seal_cfg is not None:
+            seal_cfg, m_errs, m_quar = self._merge_seal_cfgs_checked(None, dc_seal_cfg)
         else:
-            seal_cfg = self._json_safe_cfg(dc_seal_cfg) if isinstance(dc_seal_cfg, dict) else None
-        if not isinstance(seal_cfg, dict) or not seal_cfg:
+            seal_cfg, m_errs, m_quar = {}, [], False
+        pre_errors.extend(m_errs)
+        force_quarantine_all = force_quarantine_all or m_quar
+        if (not isinstance(seal_cfg, dict) or not seal_cfg) and not pre_errors:
             return led
 
-        mode = str(seal_cfg.get("mode") or "tabular_filter").strip().lower()
-        rules = seal_cfg.get("rules") if isinstance(seal_cfg.get("rules"), list) else []
-        drop_cols = seal_cfg.get("drop_columns_matching") if isinstance(seal_cfg.get("drop_columns_matching"), list) else []
-        withhold_specs, exempt_specs = seal_cfg.get("withhold_files", []), seal_cfg.get("exempt_files", [])
-        if has_pre_cfg and not before_agent_access and isinstance(exempt_specs, list) and prior_pre_files:
-            exempt_specs = [ex for ex in exempt_specs if str(ex).strip().removeprefix("./").removeprefix("data_collected/") not in prior_pre_files]
+        raw_mode = seal_cfg.get("mode") if isinstance(seal_cfg, dict) else None
+        if raw_mode is not None and not isinstance(raw_mode, str):
+            pre_errors.append(f"holdout_seal.mode must be a string, got {type(raw_mode).__name__}")
+            force_quarantine_all = True
+        mode = str(raw_mode or "tabular_filter").strip().lower() if isinstance(raw_mode, str) else "tabular_filter"
+        has_rules_key = isinstance(seal_cfg, dict) and "rules" in seal_cfg
+        raw_rules_cfg = seal_cfg.get("rules") if has_rules_key else None
+        rules = raw_rules_cfg if isinstance(raw_rules_cfg, list) else []
+        has_drop_key = isinstance(seal_cfg, dict) and "drop_columns_matching" in seal_cfg
+        raw_drop_cols = seal_cfg.get("drop_columns_matching") if has_drop_key else None
+        drop_cols = raw_drop_cols if isinstance(raw_drop_cols, list) else []
+        has_withhold_key = isinstance(seal_cfg, dict) and "withhold_files" in seal_cfg
+        withhold_specs = seal_cfg.get("withhold_files") if has_withhold_key else []
+        has_exempt_key = isinstance(seal_cfg, dict) and "exempt_files" in seal_cfg
+        exempt_specs = seal_cfg.get("exempt_files") if has_exempt_key else []
+        if mode == "literature_only":
+            for k_chk, has_k, val_k in (
+                ("rules", has_rules_key, raw_rules_cfg),
+                ("withhold_files", has_withhold_key, withhold_specs),
+                ("drop_columns_matching", has_drop_key, raw_drop_cols),
+                ("exempt_files", has_exempt_key, exempt_specs),
+            ):
+                if has_k and (not isinstance(val_k, list) or len(val_k) > 0):
+                    pre_errors.append(
+                        f"holdout_seal.mode='literature_only' contradicts non-empty/invalid {k_chk!r}"
+                    )
+                    force_quarantine_all = True
+
+        # Pure in-memory validation of seal rules and list fields BEFORE empty-data deferral or staging
+        rule_errors: list[str] = list(pre_errors)
+        broken_rule_globs: list[str] = []
+        withhold_pats: dict[str, bool] = {}
+        if has_withhold_key and not isinstance(withhold_specs, list):
+            rule_errors.append("withhold_files must be a list of file patterns")
+            force_quarantine_all = True
+        else:
+            for pat in (withhold_specs or []):
+                if isinstance(pat, str) and pat.strip(): withhold_pats[pat] = False
+                else:
+                    rule_errors.append(f"invalid withhold_files pattern {pat!r}")
+                    force_quarantine_all = True
+        exempt_rels: set[str] = set()
+        if has_exempt_key and not isinstance(exempt_specs, list):
+            rule_errors.append("exempt_files must be a list of exact relative file paths")
+        else:
+            for raw_ex in (exempt_specs or []):
+                ex_n = raw_ex.removeprefix("./").removeprefix("data_collected/") if (isinstance(raw_ex, str) and raw_ex.strip()) else ""
+                if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
+                    rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
+                else: exempt_rels.add(ex_n)
+
+        valid_drop_cols: list[str] = []
+        if has_drop_key and not isinstance(raw_drop_cols, list):
+            rule_errors.append("drop_columns_matching must be a list of column patterns")
+            force_quarantine_all = True
+        else:
+            for pat in drop_cols:
+                if isinstance(pat, str) and pat.strip():
+                    valid_drop_cols.append(pat)
+                else:
+                    rule_errors.append(f"invalid drop_columns_matching pattern {pat!r}")
+                    force_quarantine_all = True
+        drop_cols = valid_drop_cols
+        drop_hits: dict[int, int] = {i: 0 for i in range(len(drop_cols))}
+        if has_rules_key and not isinstance(raw_rules_cfg, list):
+            rule_errors.append("holdout_seal.rules must be a list of rule dicts")
+            force_quarantine_all = True
+        indexed_rules: list[tuple[int, dict[str, Any]]] = []
+
+        def _mark_broken_rule(raw_g: Any) -> None:
+            nonlocal force_quarantine_all
+            if isinstance(raw_g, str) and raw_g.strip():
+                broken_rule_globs.append(raw_g)
+            else:
+                force_quarantine_all = True
+
+        for idx, r in enumerate(rules):
+            if not isinstance(r, dict):
+                rule_errors.append(f"rule[{idx}]: expected rule dict, got {type(r).__name__}")
+                force_quarantine_all = True
+                continue
+            raw_glob = r.get("glob")
+            has_explicit_glob = "glob" in r
+            if has_explicit_glob and (not isinstance(raw_glob, str) or not raw_glob.strip()):
+                rule_errors.append(f"rule[{idx}] (col={r.get('column')!r}): invalid or null glob pattern {raw_glob!r}")
+                force_quarantine_all = True
+                continue
+            raw_col = r.get("column")
+            if not isinstance(raw_col, str) or not raw_col.strip():
+                rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}): missing or invalid column name {raw_col!r}")
+                _mark_broken_rule(raw_glob)
+                continue
+            if "op" not in r:
+                if "operator" in r:
+                    rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): use 'op' instead of 'operator'")
+                else:
+                    rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): missing required 'op' key")
+                _mark_broken_rule(raw_glob)
+                continue
+            raw_op = r.get("op")
+            norm_op = _normalize_seal_op(raw_op)
+            if norm_op is None:
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): "
+                    f"unsupported holdout_seal operator {raw_op!r} (allowed: {_SUPPORTED_SEAL_OPS_DESC})"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            r_val = r.get("value")
+            if (
+                "value" not in r
+                or r_val is None
+                or isinstance(r_val, dict)
+                or (isinstance(r_val, float) and not _is_finite_float(r_val))
+                or (isinstance(r_val, str) and _parse_comparable(r_val)[0] == "nonfinite")
+            ):
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): missing or invalid rule value"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            if norm_op in ("in", "not_in"):
+                if isinstance(r_val, (list, tuple, set)):
+                    if len(r_val) == 0:
+                        rule_errors.append(
+                            f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): empty target list"
+                        )
+                        _mark_broken_rule(raw_glob)
+                        continue
+                    if any(
+                        x is None
+                        or isinstance(x, (dict, list, tuple, set))
+                        or (isinstance(x, float) and not _is_finite_float(x))
+                        or (isinstance(x, str) and _parse_comparable(x)[0] == "nonfinite")
+                        for x in r_val
+                    ):
+                        rule_errors.append(
+                            f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): invalid element in target list"
+                        )
+                        _mark_broken_rule(raw_glob)
+                        continue
+            elif isinstance(r_val, (list, tuple, set)):
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): scalar operator cannot take a list value"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            indexed_rules.append((idx, {**r, "op": norm_op}))
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        has_symlinks = any(p.is_symlink() for p in data_dir.rglob("*"))
+        if has_symlinks:
+            rule_errors.append("data_collected contains symlink(s) which cannot be safely sealed")
+            force_quarantine_all = True
         has_non_manifest_data = any(
-            p.is_file() and not p.is_symlink() and p.relative_to(data_dir).as_posix() != "manifest.json"
+            (p.is_file() or p.is_symlink()) and p.relative_to(data_dir).as_posix() != "manifest.json"
             for p in data_dir.rglob("*")
         )
-        if before_agent_access:
-            led["pre_access_seal_cfg"] = self._json_safe_cfg(dict(seal_cfg))
+        if before_agent_access and isinstance(seal_cfg, dict) and seal_cfg and not m_errs:
+            led["pre_access_seal_cfg"] = dict(seal_cfg)
+        if has_symlinks:
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            led.update({
+                "configured": True, "mode": mode, "seal_status": "unsealed",
+                "currently_sealed": False, "sealed_before_agent_access": False,
+                "unsealed_files": sorted(set(rule_errors)),
+            })
+            led["events"].append({"ts": ts, "action": "seal_rejected_symlink", "errors": rule_errors[:10]})
+            self._save_ledger(led)
+            return led
         if not self.vault_dir.is_dir():
             if before_agent_access and not has_non_manifest_data:
                 ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                led.update({"configured": True, "mode": mode, "seal_status": "unsealed", "currently_sealed": False, "sealed_before_agent_access": False})
-                led["events"].append({"ts": ts, "action": "pre_access_deferred_empty_data"})
+                led.update({
+                    "configured": True, "mode": mode, "seal_status": "unsealed",
+                    "currently_sealed": False, "sealed_before_agent_access": False,
+                    "unsealed_files": sorted(set(rule_errors)),
+                })
+                led["events"].append({"ts": ts, "action": "pre_access_deferred_empty_data", "errors": rule_errors[:10]})
                 self._save_ledger(led)
                 return led
             self.vault_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1423,7 +2080,7 @@ class HoldoutSealManager:
             or (isinstance(prior_pre_cfg, dict) and prior_pre_cfg.get("strict_single_look") is True)
         )
         led.update({"configured": True, "mode": mode, "strict_single_look": strict_sl})
-        if mode == "literature_only":
+        if mode == "literature_only" and not rule_errors:
             led.update({"seal_status": "literature_only", "currently_sealed": False})
             led["events"].append({"ts": ts, "action": "seal_literature_only", "description": str(seal_cfg.get("description") or "")})
             self._save_ledger(led)
@@ -1433,33 +2090,61 @@ class HoldoutSealManager:
         try:
             stage_data = stage_root / "data_collected"
             shutil.copytree(self.vault_dir, stage_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
-            n_rows, n_cols, stripped, unsealed, rule_errors, quarantined = 0, 0, [], [], [], set()
-            withhold_pats: dict[str, bool] = {}
-            if not isinstance(withhold_specs, list): rule_errors.append("withhold_files must be a list of file patterns")
-            else:
-                for pat in withhold_specs:
-                    if isinstance(pat, str) and pat.strip(): withhold_pats[pat.strip()] = False
-                    else: rule_errors.append(f"invalid withhold_files pattern {pat!r}")
-            exempt_rels: set[str] = set()
-            if not isinstance(exempt_specs, list): rule_errors.append("exempt_files must be a list of exact relative file paths")
-            else:
-                for raw_ex in exempt_specs:
-                    ex_n = raw_ex.strip().removeprefix("./").removeprefix("data_collected/") if isinstance(raw_ex, str) else ""
-                    if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
-                        rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
-                    else: exempt_rels.add(ex_n)
-
-            indexed_rules = [(idx, r) for idx, r in enumerate(rules) if isinstance(r, dict)]
-            rule_hits, cutoffs = {idx: 0 for idx, _ in indexed_rules}, []
+            n_rows, n_cols, stripped, unsealed, quarantined = 0, 0, [], [], set()
+            rule_hits, cutoffs, excluded_years, date_spans = {idx: 0 for idx, _ in indexed_rules}, [], set(), []
             for _, r in indexed_rules:
-                op_r, col_r = str(r.get("op") or "").strip(), str(r.get("column") or "").strip().lower()
-                if op_r in (">=", ">") and any(t in col_r for t in ("year", "yr", "date", "period")):
+                op_r, col_r = r["op"], str(r.get("column") or "").strip().lower()
+                if not any(t in col_r for t in ("year", "yr", "date", "period")):
+                    continue
+                if op_r in (">=", ">"):
                     rk, rv = _parse_comparable(r.get("value"))
-                    if rk == "date": cutoffs.append(rv + datetime.timedelta(days=1) if op_r == ">" else rv)
-                    elif rk == "num" and 1900 <= rv <= 2150 and float(rv).is_integer(): cutoffs.append(datetime.date(int(rv) + (1 if op_r == ">" else 0), 1, 1))
+                    if rk == "date":
+                        cutoffs.append(rv + datetime.timedelta(days=1) if op_r == ">" else rv)
+                    elif rk == "num" and (yr := _decimal_year_int(rv)) is not None:
+                        cutoffs.append(datetime.date(yr + (1 if op_r == ">" else 0), 1, 1))
+                elif op_r in ("not_in", "!="):
+                    rv_raw = r.get("value")
+                    t_list = list(rv_raw) if (op_r == "not_in" and isinstance(rv_raw, (list, tuple, set))) else [rv_raw]
+                    end_dates: list[datetime.date] = []
+                    allowed_yrs: set[int] = set()
+                    full_allowed_yrs: set[int] = set()
+                    allowed_dates: set[datetime.date] = set()
+                    for tv in t_list:
+                        tk, tval = _parse_comparable(tv)
+                        if tk == "date":
+                            end_dates.append(tval)
+                            allowed_dates.add(tval)
+                            allowed_yrs.add(tval.year)
+                        elif tk == "num" and (yr := _decimal_year_int(tval)) is not None:
+                            end_dates.append(datetime.date(yr, 12, 31))
+                            allowed_yrs.add(yr)
+                            full_allowed_yrs.add(yr)
+                        elif tk == "str" and _LEADING_ZERO_INT_RE.match(tval):
+                            try:
+                                yr_z = _decimal_year_int(Decimal(tval))
+                            except (InvalidOperation, ValueError):
+                                yr_z = None
+                            if yr_z is not None:
+                                end_dates.append(datetime.date(yr_z, 12, 31))
+                                allowed_yrs.add(yr_z)
+                                full_allowed_yrs.add(yr_z)
+                    if end_dates:
+                        cutoffs.append(max(end_dates) + datetime.timedelta(days=1))
+                        if len(allowed_yrs) >= 2:
+                            excluded_years.update(
+                                y for y in range(min(allowed_yrs) + 1, max(allowed_yrs)) if y not in allowed_yrs
+                            )
+                        if allowed_dates:
+                            lo_span = min(
+                                [min(allowed_dates)]
+                                + ([datetime.date(min(full_allowed_yrs), 1, 1)] if full_allowed_yrs else [])
+                            )
+                            date_spans.append((lo_span, max(end_dates), allowed_dates, full_allowed_yrs))
 
             for p in sorted(stage_data.rglob("*")):
                 if not p.is_file() or p.is_symlink() or (rel := p.relative_to(stage_data).as_posix()) == "manifest.json": continue
+                if force_quarantine_all or any(_matches_data_path(rel, pat) for pat in broken_rule_globs):
+                    p.unlink(); quarantined.add(rel); continue
                 m_rules = [(i, r) for i, r in indexed_rules if _matches_data_path(rel, str(r.get("glob") or "*"))]
                 if m_with := [pat for pat in withhold_pats if _matches_data_path(rel, pat)]:
                     for pat in m_with: withhold_pats[pat] = True
@@ -1470,24 +2155,42 @@ class HoldoutSealManager:
                     if m_rules: unsealed.append(f"{rel} (non-CSV format cannot be row-filtered)")
                     continue
                 if not m_rules and not drop_cols: continue
-                dr, dc_n, was_stripped, was_quar = self._filter_staged_csv(p, rel, m_rules, drop_cols, rule_hits, unsealed, rule_errors)
+                dr, dc_n, was_stripped, was_quar = self._filter_staged_csv(
+                    p, rel, m_rules, drop_cols, rule_hits, unsealed, rule_errors, drop_hits=drop_hits,
+                )
                 n_rows, n_cols = n_rows + dr, n_cols + dc_n
                 if was_stripped: stripped.append(rel)
                 if was_quar: quarantined.add(rel)
 
             rule_errors += [f"rule[{i}] (glob={r.get('glob')!r}, col={r.get('column')!r}): matched 0 CSV columns" for i, r in indexed_rules if rule_hits[i] == 0]
+            rule_errors += [f"drop_columns_matching pattern {pat!r} matched 0 CSV columns" for i, pat in enumerate(drop_cols) if drop_hits.get(i, 0) == 0]
             rule_errors += [f"withhold_files pattern {pat!r} matched 0 files" for pat, hit in withhold_pats.items() if not hit]
             _update_manifest_hashes(stage_data, raw_hashes, quarantined)
             valid_exempts = set()
             for ex in sorted(exempt_rels):
-                if ex in quarantined or ex in stripped: rule_errors.append(f"exempt_files entry {ex!r} overlaps a holdout rule or withhold_files target")
-                elif not (stage_data / ex).is_file(): rule_errors.append(f"exempt_files entry {ex!r} matched 0 files")
-                else: valid_exempts.add(ex)
-            leaks, all_unsealed = _scan_residual_temporal_leaks(stage_data, cutoffs, exempt_rels=valid_exempts), sorted(set(unsealed + rule_errors))
+                if ex in quarantined or ex in stripped or ex in prior_pre_files:
+                    rule_errors.append(f"exempt_files entry {ex!r} overlaps a holdout rule or withhold_files target")
+                elif not (stage_data / ex).is_file():
+                    rule_errors.append(f"exempt_files entry {ex!r} matched 0 files")
+                else:
+                    valid_exempts.add(ex)
+            leaked_aux: set[str] = set()
+            leaks = _scan_residual_temporal_leaks(
+                stage_data, cutoffs, excluded_years=excluded_years, date_spans=date_spans,
+                exempt_rels=valid_exempts, leaked_rels=leaked_aux,
+            )
+            all_unsealed = sorted(set(unsealed + rule_errors))
             if n_rows == 0 and n_cols == 0 and not quarantined:
                 led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": all_unsealed, "residual_leak_warnings": leaks})
                 led["events"].append({"ts": ts, "action": "seal_noop_unsealed", "rule_errors": rule_errors[:10]})
                 self._save_ledger(led); return led
+            if leaked_aux:
+                stripped_set = set(stripped)
+                for lrel in sorted(leaked_aux):
+                    if lrel not in stripped_set:
+                        (stage_data / lrel).unlink(missing_ok=True)
+                        quarantined.add(lrel)
+                _update_manifest_hashes(stage_data, raw_hashes, quarantined)
             _atomic_swap_dir(stage_data, self.stripped_cache_dir); _atomic_swap_dir(stage_data, data_dir)
             seal_st = "partially_sealed" if (all_unsealed or leaks) else "sealed"
             all_sealed_files = sorted(set(stripped) | set(quarantined))
@@ -1818,17 +2521,28 @@ class HoldoutSealManager:
                     shutil.copytree(data_dir, tmp_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
                 else:
                     tmp_data.mkdir(parents=True, exist_ok=True)
-                dc_cfg = None
-                if (tmp_app / "decision_contract.yaml").is_file():
-                    try:
-                        dc_doc = yaml.safe_load((tmp_app / "decision_contract.yaml").read_text(encoding="utf-8")) or {}
-                        if isinstance(dc_doc, dict) and isinstance(dc_doc.get("holdout_seal"), dict):
-                            dc_cfg = dc_doc["holdout_seal"]
-                    except Exception:
-                        dc_cfg = None
-                merged_override = self._merge_seal_cfgs(prior_pre_cfg, dc_cfg) if prior_pre_cfg else None
-                led = HoldoutSealManager(tmp_app, tmp_state).seal_from_contract(seal_cfg_override=merged_override)
-        except OSError as exc:
+                tmp_mgr = HoldoutSealManager(tmp_app, tmp_state)
+                if prior_pre_cfg:
+                    seed_led = tmp_mgr.load_ledger()
+                    seed_led["pre_access_seal_cfg"] = prior_pre_cfg
+                    seed_led["pre_access_sealed_files"] = list(live_led.get("pre_access_sealed_files") or [])
+                    seed_led["pre_access_seal_ok"] = bool(live_led.get("pre_access_seal_ok")) or (
+                        bool(live_led.get("sealed_before_agent_access")) and bool(live_led.get("currently_sealed"))
+                    )
+                    seed_led["strict_single_look"] = bool(live_led.get("strict_single_look"))
+                    tmp_mgr._save_ledger(seed_led)
+                live_root_symlink = data_dir.is_symlink()
+                live_has_symlinks = live_root_symlink or (data_dir.is_dir() and any(p.is_symlink() for p in data_dir.rglob("*")))
+                led = tmp_mgr.seal_from_contract()
+                if live_has_symlinks and led.get("configured"):
+                    msg = (
+                        "data_collected is a symlink which cannot be safely sealed"
+                        if live_root_symlink
+                        else "data_collected contains symlink(s) which cannot be safely sealed"
+                    )
+                    un_list = sorted(set(list(led.get("unsealed_files") or []) + [msg]))
+                    led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": un_list})
+        except (OSError, ValueError, TypeError, RecursionError, csv.Error) as exc:
             return {"configured": True, "predicted_seal_status": "dry_run_error", "unsealed_files": [f"dry-run seal error: {exc}"], "residual_leak_warnings": [], "ok": False}
         configured, status = bool(led.get("configured")), str(led.get("seal_status") or "not_configured")
         return {"configured": configured, "predicted_seal_status": status, "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)), **{k: list(led.get(k) or []) for k in ("stripped_files", "quarantined_files", "exempt_files", "unsealed_files", "residual_leak_warnings")}, "ok": (not configured) or status in ("sealed", "literature_only")}

@@ -468,10 +468,13 @@ class V3Orchestrator:
         if isinstance(raw_src, dict):
             if not raw_src:
                 raise ValueError("pre_access_holdout_seal mapping must not be empty")
-            inner = raw_src.get("holdout_seal")
-            cfg = inner if isinstance(inner, dict) else raw_src
-            if not cfg:
-                raise ValueError("pre_access_holdout_seal mapping must not be empty")
+            if "holdout_seal" in raw_src:
+                inner = raw_src["holdout_seal"]
+                if not isinstance(inner, dict) or not inner:
+                    raise ValueError("pre_access_holdout_seal['holdout_seal'] must be a non-empty mapping")
+                cfg = inner
+            else:
+                cfg = raw_src
             return dict(cfg)
         cand: Path | None = None
         if isinstance(raw_src, (str, Path)) and str(raw_src).strip():
@@ -489,12 +492,17 @@ class V3Orchestrator:
                 cand = auto_p
         if cand is None:
             return None
-        import yaml as _yaml
-        loaded = _yaml.safe_load(cand.read_text(encoding="utf-8"))
+        from v3.holdout_seal import _load_yaml_strict_unique as _load_seal_yaml_strict
+        loaded = _load_seal_yaml_strict(cand.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
-        inner = loaded.get("holdout_seal")
-        cfg = inner if isinstance(inner, dict) else loaded
+        if "holdout_seal" in loaded:
+            inner = loaded["holdout_seal"]
+            if not isinstance(inner, dict) or not inner:
+                raise ValueError(f"pre_access_holdout_seal['holdout_seal'] must be a non-empty mapping: {cand}")
+            cfg = inner
+        else:
+            cfg = loaded
         if not cfg:
             raise ValueError(f"pre_access_holdout_seal must not be empty: {cand}")
         return dict(cfg)
@@ -1325,19 +1333,54 @@ class V3Orchestrator:
         self._publication_status, self._last_checkpoint, self._stage125_summary, self._acquire_cache_summary = "pending", None, {}, {}
         self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
         self._evidence_cutoff_year = verifier.extract_evidence_cutoff_year(instruction)
+        unhandled_exc = False
         try:
             ctx = _RunContext(instruction, t_start, is_deep, 1.6 if is_deep else 1.0, comp_st, CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else "")
             return self._resume(ctx, self.cfg.resume_from) if self.cfg.resume_from else self._run_stages(ctx)
+        except BaseException:
+            unhandled_exc = True
+            raise
         finally:
+            procs_quiesced = False
             try:
-                reap_tagged_processes_detailed((self._run_proc_token,), grace_s=2.0)
+                reap_res = reap_tagged_processes_detailed((self._run_proc_token,), grace_s=2.0)
+                procs_quiesced = bool(isinstance(reap_res, dict) and reap_res.get("quiesced") and not reap_res.get("surviving_pids"))
             except Exception:
-                pass
+                procs_quiesced = False
             if not self._final_meta_written and (not self.cfg.resume_from or self._last_checkpoint):
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
             if self._ephemeral_state and (self.state_dir.exists() or self.state_dir.is_symlink()):
-                _rmtree_safe(self.state_dir)
+                can_delete_state = True
+                if self._seal_mgr.vault_dir.is_dir():
+                    try:
+                        led_fin = self._seal_mgr.load_ledger()
+                        still_locked = bool(led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"))
+                        if still_locked:
+                            if unhandled_exc and procs_quiesced:
+                                if not (self.app_dir / "data_collected").is_symlink():
+                                    self._seal_mgr._sync_new_stage1_files_into_vault(
+                                        self.app_dir / "data_collected",
+                                        set(led_fin.get("stripped_files") or []),
+                                        set(led_fin.get("quarantined_files") or []),
+                                    )
+                                from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
+                                _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                            else:
+                                can_delete_state = False
+                                print(
+                                    f"[v3] Preserving sealed vault at {self._seal_mgr.vault_dir} "
+                                    f"(unhandled_exc={unhandled_exc}, procs_quiesced={procs_quiesced})",
+                                    flush=True,
+                                )
+                    except Exception as exc:
+                        can_delete_state = False
+                        print(
+                            f"[v3] WARNING: vault restore failed ({exc}); preserving ephemeral vault at {self._seal_mgr.vault_dir}",
+                            flush=True,
+                        )
+                if can_delete_state:
+                    _rmtree_safe(self.state_dir)
 
     def _run_stage125_data_gate(self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str) -> dict[str, Any]:
         """Stage 1.25: Pre-seal deterministic intake + dry-run holdout-seal check + cross-family data-sufficiency audit."""
@@ -1490,10 +1533,24 @@ class V3Orchestrator:
                 if deferred_blinded_note:
                     raise ValueError("pre_access_holdout_seal cannot be used when local_data_dir ingestion is deferred due to missing blinding exclusions")
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
-                if not pre_led.get("pre_access_seal_cfg"):
-                    raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
-                if ingested_local and not pre_led.get("currently_sealed") and pre_led.get("seal_status") != "literature_only":
-                    raise ValueError(f"Host pre-access holdout seal failed on ingested local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
+                last_ev = (pre_led.get("events") or [{}])[-1] if isinstance(pre_led.get("events"), list) else {}
+                deferred_empty_ok = (
+                    isinstance(last_ev, dict)
+                    and last_ev.get("action") == "pre_access_deferred_empty_data"
+                    and not (pre_led.get("unsealed_files") or [])
+                )
+                pre_failed = (
+                    (not pre_led.get("pre_access_seal_cfg"))
+                    or (not deferred_empty_ok and pre_led.get("seal_status") not in ("sealed", "literature_only"))
+                )
+                if pre_failed:
+                    # Restore pre-existing raw data from vault before raising so ephemeral state cleanup never deletes user files
+                    if self._seal_mgr.vault_dir.is_dir():
+                        from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
+                        _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                    if not pre_led.get("pre_access_seal_cfg"):
+                        raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
+                    raise ValueError(f"Host pre-access holdout seal failed on local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
                 if pre_led.get("currently_sealed"):
                     self._export_host_seal_ledger(pre_led)
             if ingested_local is not None:
@@ -1557,6 +1614,9 @@ class V3Orchestrator:
         self._seal_active, self._g1_repair_status, self._publication_status = False, "not_needed", "pending"
         if self.cfg.enable_holdout_seal:
             seal_led = self._seal_mgr.seal_from_contract(before_agent_access=self.cfg.prepared_intake)
+            last_seal_ev = (seal_led.get("events") or [{}])[-1] if isinstance(seal_led.get("events"), list) else {}
+            if isinstance(last_seal_ev, dict) and last_seal_ev.get("action") == "seal_rejected_symlink":
+                raise ValueError(f"Holdout seal rejected symlinks in data_collected/: {seal_led.get('unsealed_files')}")
             ic_phase_now = ""
             if (ic_ws_p := self.app_dir / "intervention_contract.yaml").is_file() and not ic_ws_p.is_symlink():
                 try:
