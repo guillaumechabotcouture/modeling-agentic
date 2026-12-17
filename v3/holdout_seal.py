@@ -35,8 +35,14 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
 def _check_mapping_node_unique_keys(
     loader: _UniqueKeySafeLoader, node: yaml.MappingNode, *, deep: bool = False, _seen: set[int] | None = None
 ) -> None:
-    seen = set() if _seen is None else _seen
+    checked = getattr(loader, "_checked_unique_nodes", None)
+    if checked is None:
+        checked = set()
+        setattr(loader, "_checked_unique_nodes", checked)
     nid = id(node)
+    if nid in checked:
+        return
+    seen = set() if _seen is None else _seen
     if nid in seen:
         return
     seen.add(nid)
@@ -63,6 +69,7 @@ def _check_mapping_node_unique_keys(
             if seen_ek:
                 raise ValueError(f"Duplicate YAML mapping key {ek!r}")
             explicit_keys.add(ek)
+        checked.add(nid)
     finally:
         seen.discard(nid)
 
@@ -1343,7 +1350,13 @@ def _is_temporal_leak_cell(
         except (InvalidOperation, ValueError):
             yr = None
     if yr is not None:
-        return (min_cut is not None and datetime.date(yr, 1, 1) >= min_cut) or (yr in excl)
+        d_yr = datetime.date(yr, 1, 1)
+        if (min_cut is not None and d_yr >= min_cut) or (yr in excl):
+            return True
+        for lo_d, hi_d, ok_dates, ok_full_yrs in (date_spans or ()):
+            if lo_d <= d_yr <= hi_d and d_yr not in ok_dates and yr not in ok_full_yrs:
+                return True
+        return False
     return False
 
 def _scan_residual_temporal_leaks(
@@ -1353,6 +1366,7 @@ def _scan_residual_temporal_leaks(
     excluded_years: set[int] | None = None,
     date_spans: list[tuple[datetime.date, datetime.date, set[datetime.date], set[int]]] | None = None,
     exempt_rels: set[str] | None = None,
+    leaked_rels: set[str] | None = None,
 ) -> list[str]:
     excl_yrs = set(excluded_years or ())
     spans = list(date_spans or ())
@@ -1367,33 +1381,47 @@ def _scan_residual_temporal_leaks(
         if rel in skip:
             continue
         try:
-            with p.open("r", encoding="utf-8-sig", errors="strict", newline="") as fh:
-                reader = csv.reader(fh, strict=True)
-                header = next(reader, None)
-                if header is None:
+            raw_b = p.read_bytes()
+            if b"\x00" in raw_b:
+                leaks.append(f"{rel}: binary/NUL-byte CSV cannot be verified during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+                continue
+            raw_t = raw_b.decode("utf-8-sig", errors="strict")
+            reader = csv.reader(io.StringIO(raw_t, newline=""), strict=True)
+            header = next(reader, None)
+            if header is None:
+                continue
+            if not header or not any(str(h).strip() for h in header):
+                leaks.append(f"{rel}: malformed CSV with blank header row during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+                continue
+            yr_idxs = [i for i, c in enumerate(header) if c and _TEMPORAL_COL_RE.search(c.strip())]
+            n_hit, wide_row = 0, False
+            for row in reader:
+                if not any(str(c).strip() for c in row):
                     continue
-                if not header or not any(str(h).strip() for h in header):
-                    leaks.append(f"{rel}: malformed CSV with blank header row during residual leak scan")
-                    continue
-                yr_idxs = [i for i, c in enumerate(header) if c and _TEMPORAL_COL_RE.search(c.strip())]
-                n_hit, wide_row = 0, False
-                for row in reader:
-                    if not any(str(c).strip() for c in row):
-                        continue
-                    if len(row) > len(header):
-                        wide_row = True
-                    if yr_idxs and any(
-                        idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut, excl_yrs, spans)
-                        for idx in yr_idxs
-                    ):
-                        n_hit += 1
-                if wide_row:
-                    leaks.append(f"{rel}: malformed CSV row exceeds header column count {len(header)} during residual leak scan")
-                if n_hit:
-                    lbl = f">= {min_cut.isoformat()}" if min_cut is not None else f"in excluded periods"
-                    leaks.append(f"{rel}: {n_hit} row(s) {lbl}")
+                if len(row) > len(header):
+                    wide_row = True
+                if yr_idxs and any(
+                    idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut, excl_yrs, spans)
+                    for idx in yr_idxs
+                ):
+                    n_hit += 1
+            if wide_row:
+                leaks.append(f"{rel}: malformed CSV row exceeds header column count {len(header)} during residual leak scan")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
+            if n_hit:
+                lbl = f">= {min_cut.isoformat()}" if min_cut is not None else "in excluded periods"
+                leaks.append(f"{rel}: {n_hit} row(s) {lbl}")
+                if leaked_rels is not None:
+                    leaked_rels.add(rel)
         except (OSError, UnicodeDecodeError, csv.Error) as exc:
             leaks.append(f"{rel}: unreadable/non-UTF-8 CSV during residual leak scan ({exc})")
+            if leaked_rels is not None:
+                leaked_rels.add(rel)
             continue
     return leaks
 
@@ -1478,7 +1506,12 @@ class HoldoutSealManager:
         drop_hits: dict[int, int] | None = None,
     ) -> tuple[int, int, bool, bool]:
         try:
-            raw_text = p.read_bytes().decode("utf-8-sig")
+            raw_bytes = p.read_bytes()
+            if b"\x00" in raw_bytes:
+                unsealed.append(f"{rel} (binary/NUL-byte CSV cannot be safely rewritten)")
+                p.unlink(missing_ok=True)
+                return 0, 0, False, True
+            raw_text = raw_bytes.decode("utf-8-sig")
             rows_all = list(csv.reader(io.StringIO(raw_text, newline=""), strict=True))
         except UnicodeDecodeError:
             unsealed.append(f"{rel} (non-UTF-8 CSV cannot be safely rewritten)")
@@ -1733,7 +1766,15 @@ class HoldoutSealManager:
                 continue
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, dst)
+                fd, tmp_p = tempfile.mkstemp(prefix=".vault_sync_", suffix=".tmp", dir=str(dst.parent))
+                try:
+                    with p.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh)
+                        dst_fh.flush()
+                    os.replace(tmp_p, dst)
+                except Exception:
+                    Path(tmp_p).unlink(missing_ok=True)
+                    raise
                 added.append(rel)
         return added
 
@@ -1756,7 +1797,26 @@ class HoldoutSealManager:
         dc_p, data_dir = self.app_dir / "decision_contract.yaml", self.app_dir / "data_collected"
         if before_agent_access and isinstance(seal_cfg_override, dict) and seal_cfg_override and not data_dir.exists() and not data_dir.is_symlink():
             data_dir.mkdir(parents=True, exist_ok=True)
-        if not data_dir.is_dir() or data_dir.is_symlink():
+        if data_dir.is_symlink():
+            prior_pre_cfg_sym = led.get("pre_access_seal_cfg") if isinstance(led.get("pre_access_seal_cfg"), dict) else None
+            has_cfg_sym = bool(prior_pre_cfg_sym) or (seal_cfg_override is not None and seal_cfg_override != {})
+            if not has_cfg_sym and dc_p.is_file() and not dc_p.is_symlink():
+                try:
+                    dc_sym = yaml.safe_load(dc_p.read_text(encoding="utf-8"))
+                    has_cfg_sym = isinstance(dc_sym, dict) and ("holdout_seal" in dc_sym)
+                except Exception:
+                    has_cfg_sym = True
+            if has_cfg_sym:
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                led.update({
+                    "configured": True, "seal_status": "unsealed",
+                    "currently_sealed": False, "sealed_before_agent_access": False,
+                    "unsealed_files": ["data_collected is a symlink which cannot be safely sealed"],
+                })
+                led["events"].append({"ts": ts, "action": "seal_rejected_symlink", "errors": led["unsealed_files"]})
+                self._save_ledger(led)
+            return led
+        if not data_dir.is_dir():
             return led
 
         dc_seal_cfg: dict[str, Any] | None = None
@@ -2105,14 +2165,21 @@ class HoldoutSealManager:
                     rule_errors.append(f"exempt_files entry {ex!r} matched 0 files")
                 else:
                     valid_exempts.add(ex)
+            leaked_aux: set[str] = set()
             leaks = _scan_residual_temporal_leaks(
-                stage_data, cutoffs, excluded_years=excluded_years, date_spans=date_spans, exempt_rels=valid_exempts
+                stage_data, cutoffs, excluded_years=excluded_years, date_spans=date_spans,
+                exempt_rels=valid_exempts, leaked_rels=leaked_aux,
             )
             all_unsealed = sorted(set(unsealed + rule_errors))
             if n_rows == 0 and n_cols == 0 and not quarantined:
                 led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": all_unsealed, "residual_leak_warnings": leaks})
                 led["events"].append({"ts": ts, "action": "seal_noop_unsealed", "rule_errors": rule_errors[:10]})
                 self._save_ledger(led); return led
+            if leaked_aux:
+                for lrel in sorted(leaked_aux):
+                    (stage_data / lrel).unlink(missing_ok=True)
+                    quarantined.add(lrel)
+                _update_manifest_hashes(stage_data, raw_hashes, quarantined)
             _atomic_swap_dir(stage_data, self.stripped_cache_dir); _atomic_swap_dir(stage_data, data_dir)
             seal_st = "partially_sealed" if (all_unsealed or leaks) else "sealed"
             all_sealed_files = sorted(set(stripped) | set(quarantined))
@@ -2453,10 +2520,16 @@ class HoldoutSealManager:
                     )
                     seed_led["strict_single_look"] = bool(live_led.get("strict_single_look"))
                     tmp_mgr._save_ledger(seed_led)
-                live_has_symlinks = data_dir.is_dir() and not data_dir.is_symlink() and any(p.is_symlink() for p in data_dir.rglob("*"))
+                live_root_symlink = data_dir.is_symlink()
+                live_has_symlinks = live_root_symlink or (data_dir.is_dir() and any(p.is_symlink() for p in data_dir.rglob("*")))
                 led = tmp_mgr.seal_from_contract()
                 if live_has_symlinks and led.get("configured"):
-                    un_list = sorted(set(list(led.get("unsealed_files") or []) + ["data_collected contains symlink(s) which cannot be safely sealed"]))
+                    msg = (
+                        "data_collected is a symlink which cannot be safely sealed"
+                        if live_root_symlink
+                        else "data_collected contains symlink(s) which cannot be safely sealed"
+                    )
+                    un_list = sorted(set(list(led.get("unsealed_files") or []) + [msg]))
                     led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": un_list})
         except (OSError, ValueError, TypeError, RecursionError, csv.Error) as exc:
             return {"configured": True, "predicted_seal_status": "dry_run_error", "unsealed_files": [f"dry-run seal error: {exc}"], "residual_leak_warnings": [], "ok": False}

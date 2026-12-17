@@ -1333,14 +1333,20 @@ class V3Orchestrator:
         self._publication_status, self._last_checkpoint, self._stage125_summary, self._acquire_cache_summary = "pending", None, {}, {}
         self._prior_attempt_stages, self._prior_attempt_cost_usd = [], 0.0
         self._evidence_cutoff_year = verifier.extract_evidence_cutoff_year(instruction)
+        unhandled_exc = False
         try:
             ctx = _RunContext(instruction, t_start, is_deep, 1.6 if is_deep else 1.0, comp_st, CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else "")
             return self._resume(ctx, self.cfg.resume_from) if self.cfg.resume_from else self._run_stages(ctx)
+        except BaseException:
+            unhandled_exc = True
+            raise
         finally:
+            procs_quiesced = False
             try:
-                reap_tagged_processes_detailed((self._run_proc_token,), grace_s=2.0)
+                reap_res = reap_tagged_processes_detailed((self._run_proc_token,), grace_s=2.0)
+                procs_quiesced = bool(isinstance(reap_res, dict) and reap_res.get("quiesced") and not reap_res.get("surviving_pids"))
             except Exception:
-                pass
+                procs_quiesced = False
             if not self._final_meta_written and (not self.cfg.resume_from or self._last_checkpoint):
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
@@ -1349,14 +1355,23 @@ class V3Orchestrator:
                 if self._seal_mgr.vault_dir.is_dir():
                     try:
                         led_fin = self._seal_mgr.load_ledger()
-                        if led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"):
-                            self._seal_mgr._sync_new_stage1_files_into_vault(
-                                self.app_dir / "data_collected",
-                                set(led_fin.get("stripped_files") or []),
-                                set(led_fin.get("quarantined_files") or []),
-                            )
-                            from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
-                            _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                        still_locked = bool(led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"))
+                        if still_locked:
+                            if unhandled_exc and procs_quiesced:
+                                self._seal_mgr._sync_new_stage1_files_into_vault(
+                                    self.app_dir / "data_collected",
+                                    set(led_fin.get("stripped_files") or []),
+                                    set(led_fin.get("quarantined_files") or []),
+                                )
+                                from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
+                                _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                            else:
+                                can_delete_state = False
+                                print(
+                                    f"[v3] Preserving sealed vault at {self._seal_mgr.vault_dir} "
+                                    f"(unhandled_exc={unhandled_exc}, procs_quiesced={procs_quiesced})",
+                                    flush=True,
+                                )
                     except Exception as exc:
                         can_delete_state = False
                         print(
