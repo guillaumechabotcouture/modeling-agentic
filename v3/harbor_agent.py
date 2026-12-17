@@ -119,16 +119,11 @@ def ensure_cached_claude_binary(
         return _newest_cached()
 
 
-_V3_PACKAGE_SUFFIXES: frozenset[str] = frozenset({".py", ".html", ".css", ".js"})
-
-
 def collect_v3_package_files(pkg_dir: Path = V3_PKG_DIR) -> list[tuple[Path, str]]:
-    """Return `(host_path, container_rel_path)` for every tracked `.py` module and dashboard static asset under `v3/`."""
+    """Return `(host_path, container_rel_path)` for every tracked `.py` file under `v3/`."""
     out: list[tuple[Path, str]] = []
-    for p in sorted(pkg_dir.rglob("*")):
+    for p in sorted(pkg_dir.rglob("*.py")):
         if not p.is_file() or p.is_symlink() or "__pycache__" in p.parts:
-            continue
-        if p.suffix.lower() not in _V3_PACKAGE_SUFFIXES:
             continue
         rel = p.relative_to(pkg_dir.parent).as_posix()
         out.append((p, rel))

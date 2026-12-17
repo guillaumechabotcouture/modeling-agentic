@@ -1,4 +1,7 @@
-const DATA = __PAYLOAD_JSON__;
+"""Standalone frontend JavaScript for the calibration & live-debug dashboard."""
+from __future__ import annotations
+
+DASHBOARD_JS = r"""const DATA = __PAYLOAD_JSON__;
 const LIVE_MODE = __LIVE_MODE__;
 let POLL_MS = __POLL_MS__;
 let livePaused = false;
@@ -2374,4 +2377,4 @@ function render(){
 resolveInitialDeepLink();
 bindCopyLink();
 render();
-initLiveMode();
+initLiveMode();"""

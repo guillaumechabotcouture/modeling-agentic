@@ -102,10 +102,10 @@ FIT_CSV_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def row_ci_get(r: Mapping[str, Any], names: tuple[str, ...]) -> Any:
+def row_ci_get(row: Mapping[str, Any], names: tuple[str, ...]) -> Any:
     """Case-insensitive alias lookup with non-empty duplicate preference, preserving bool `False` and numeric `0`."""
     low_m: dict[str, Any] = {}
-    for k, v in r.items():
+    for k, v in row.items():
         if k is None:
             continue
         kl = str(k).strip().lower()
@@ -164,10 +164,10 @@ def to_float_opt(val: Any) -> float | None:
         return None
 
 
-def safe_http_url(raw: Any, *, max_len: int = 500) -> str:
-    """Allow strictly `http://` / `https://` URLs up to `max_len` chars (blocks `javascript:`/`data:` XSS)."""
-    s = str(raw or "").strip()
-    if s.startswith(("http://", "https://")) and len(s) <= max_len:
+def safe_http_url(url: Any, *, max_len: int | None = None) -> str:
+    """Allow strictly `http://` / `https://` URLs (optionally capped at `max_len`; blocks `javascript:`/`data:` XSS)."""
+    s = str(url or "").strip()
+    if s.startswith(("http://", "https://")) and (max_len is None or len(s) <= max_len):
         return s
     return ""
 
@@ -183,7 +183,7 @@ def has_symlink_component(path: Path, root: Path) -> bool:
 
 
 def confine_regular_file(root: Path, rel: str) -> Path | None:
-    """Resolve `root / rel` strictly as a symlink-free regular file inside `root`."""
+    """Resolve `root / rel` strictly as a symlink-free regular file inside `root` (preserving relative `root`)."""
     if not root.is_dir() or root.is_symlink():
         return None
     rel_s = str(rel or "").strip().replace("\\", "/")
@@ -202,7 +202,7 @@ def confine_regular_file(root: Path, rel: str) -> Path | None:
         cand_res = cand.resolve()
         if root_res not in cand_res.parents:
             return None
-        return cand_res
+        return cand
     except OSError:
         return None
 

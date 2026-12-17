@@ -104,7 +104,12 @@ def _safe_yaml(p: Path, *, root: Path | None = None, max_bytes: int = 256 * 1024
         return {}
     try:
         if root is not None:
-            rel = p.relative_to(root).as_posix()
+            if p.is_symlink() or root.is_symlink():
+                return {}
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                rel = p.resolve().relative_to(root.resolve()).as_posix()
             fp = _confine_regular_file(root, rel)
             if fp is None:
                 return {}
@@ -479,10 +484,12 @@ def _is_secret_filename(name: str) -> bool:
 def _clean_metric_scalar(val: Any) -> Any:
     if isinstance(val, bool) or val is None:
         return val
-    if isinstance(val, (int, float)):
-        return _round_sig(float(val), 5) if math.isfinite(float(val)) else None
+    if isinstance(val, float):
+        return round(val, 4) if math.isfinite(val) else None
+    if isinstance(val, int):
+        return val
     if isinstance(val, str):
-        return _mask_secrets(val[:160])
+        return _mask_secrets(val)[:120]
     return None
 
 

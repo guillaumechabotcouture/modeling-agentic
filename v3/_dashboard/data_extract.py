@@ -216,23 +216,28 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool, cal: dict[str
         fn = str(f.get("filename") or "").strip()
         if not fn:
             continue
-        p = _confine_regular_file(data_dir, fn)
-        ext = Path(fn).suffix.lower().lstrip(".") or "file"
+        fn_norm = fn.replace("\\", "/")
+        p = _confine_regular_file(data_dir, fn_norm)
+        ext = Path(fn_norm).suffix.lower().lstrip(".") or "file"
         size_kb: float | None = None
+        rel_resolved = fn_norm
         if p is not None:
             try:
                 size_kb = round(p.stat().st_size / 1024.0, 1)
-            except OSError:
+                rel_resolved = p.resolve().relative_to(data_dir.resolve()).as_posix()
+            except (OSError, ValueError):
                 p = None
         model_role, model_treatment = _match_file_to_accounting(fn, accounting)
         role_counts[model_role] += 1
 
         # Holdout safety: when sealed, NEVER read arbitrary unblinded CSV rows (e.g., surveillance_subnational.csv);
-        # only explicitly pre-split `*_train.csv` files (non-holdout) get safe previews & inline plots while sealed.
+        # classify against BOTH normalized manifest filename and confined POSIX relative path so backslash tricks
+        # like `holdout\obs_train.csv` can never bypass sealed filtering.
         is_explicit_train_csv = (
             ext == "csv"
-            and fn.lower().endswith("_train.csv")
-            and not _HOLDOUT_DATA_FILE_RE.search(fn)
+            and rel_resolved.lower().endswith("_train.csv")
+            and not _HOLDOUT_DATA_FILE_RE.search(fn_norm)
+            and not _HOLDOUT_DATA_FILE_RE.search(rel_resolved)
         )
         can_preview_csv = (ext == "csv" and p is not None) and (allow_holdout or is_explicit_train_csv)
 

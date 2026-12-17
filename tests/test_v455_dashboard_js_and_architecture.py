@@ -1,4 +1,4 @@
-"""Architectural, single-source-of-truth, packaging, and standalone JS tests for v4.5.5."""
+"""Architectural, single-source-of-truth, packaging, standalone JS, and Codex regression tests for v4.5.5."""
 from __future__ import annotations
 
 import ast
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -20,6 +21,7 @@ def test_v455_single_source_of_truth_contract_binding() -> None:
     import v3._contract_utils as cu
     import v3._dashboard.common as dc
     import v3._verifier.calibration as vc
+    import v3.calibration_dashboard as cd
     import v3.holdout_seal as hs
     import v3.lib.fit_contract as fc
 
@@ -28,27 +30,32 @@ def test_v455_single_source_of_truth_contract_binding() -> None:
     assert vc._row_ci_get is cu.row_ci_get
     assert hs._fit_row_ci is cu.row_ci_str_lower
     assert hs._is_holdout_fit_split is cu.is_holdout_fit_split
+    assert fc._is_holdout_fit_split is cu.is_holdout_fit_split
+    assert cd._is_holdout_fit_split is cu.is_holdout_fit_split
     assert fc._is_allowed_preholdout_split is cu.is_allowed_preholdout_split
     assert dc._is_allowed_preholdout_split is cu.is_allowed_preholdout_split
     assert fc._confine_file is cu.confine_regular_file
     assert dc._confine_regular_file is cu.confine_regular_file
 
-    # Verify alias precedence consistency on capitalized `Modeled` + lowercase `predicted`
+    # Backward-compatible facade re-exports & keyword argument names
+    assert cd.parse_calendar_bounds is fc.parse_calendar_bounds
+    assert cd.compute_group_aware_wape is fc.compute_group_aware_wape
     sample = {"Modeled": "200", "predicted": "100", "Scoring_Role": "diagnostic_only"}
-    assert cu.row_ci_get(sample, cu.FIT_CSV_ALIASES["modeled"]) == "200"
+    assert cd._row_ci_get(row=sample, names=cu.FIT_CSV_ALIASES["modeled"]) == "200"
     assert cu.row_ci_str_lower(sample, cu.FIT_CSV_ALIASES["modeled"]) == "200"
-    assert cu.row_ci_get(sample, cu.FIT_CSV_ALIASES["scoring_role"]) == "diagnostic_only"
+    long_url = "https://example.org/" + ("a" * 520)
+    assert cd._safe_http_url(url=long_url) == long_url
+    assert cu.safe_http_url(url=long_url, max_len=500) == ""
 
 
-def test_v455_standalone_dashboard_assets_and_node_js_unit_tests(tmp_path: Path) -> None:
-    """Standalone `dashboard.{html,css,js}` assemble cleanly and `dashboard.js` passes `node --check` + JS unit tests."""
+def test_v455_pure_python_dashboard_assets_wheel_portability_and_node_js(tmp_path: Path) -> None:
+    """Pure-Python asset modules work in `.py`-only wheels (Coiled/Harbor) and pass `node --check` + JS unit tests."""
+    from v3._dashboard.assets import DASHBOARD_CSS, DASHBOARD_HTML, DASHBOARD_JS
     from v3.calibration_dashboard import render_html_string
 
-    assets_dir = ROOT / "v3" / "_dashboard" / "assets"
-    html_p = assets_dir / "dashboard.html"
-    css_p = assets_dir / "dashboard.css"
-    js_p = assets_dir / "dashboard.js"
-    assert html_p.is_file() and css_p.is_file() and js_p.is_file()
+    assert "/*__DASHBOARD_CSS__*/" in DASHBOARD_HTML
+    assert "/*__DASHBOARD_JS__*/" in DASHBOARD_HTML
+    assert len(DASHBOARD_CSS) > 1000 and len(DASHBOARD_JS) > 10000
 
     # Offline single-file assembly leaves zero unresolved placeholders
     rendered = render_html_string({"generated_at": "2026-12-17", "runs": []}, live_mode=False, poll_interval_s=15)
@@ -56,17 +63,38 @@ def test_v455_standalone_dashboard_assets_and_node_js_unit_tests(tmp_path: Path)
         assert token not in rendered, f"Unresolved template token in rendered HTML: {token}"
     assert "<style>" in rendered and "<script>" in rendered
 
+    # Simulate a pure-.py-only Coiled package_sync wheel (copying ONLY *.py under v3/) and render in isolation
+    wheel_root = tmp_path / "py_only_wheel"
+    for pyf in (ROOT / "v3").rglob("*.py"):
+        if "__pycache__" in pyf.parts or pyf.is_symlink():
+            continue
+        dst = wheel_root / pyf.relative_to(ROOT)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pyf, dst)
+    env = {**os.environ, "PYTHONPATH": str(wheel_root)}
+    chk_whl = subprocess.run(
+        [sys.executable, "-c", "from v3.calibration_dashboard import render_html_string; h = render_html_string({'runs': []}); assert '<script>' in h and '__PAYLOAD_JSON__' not in h; print('PY_ONLY_WHEEL_OK')"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert chk_whl.returncode == 0, chk_whl.stderr + chk_whl.stdout
+    assert "PY_ONLY_WHEEL_OK" in chk_whl.stdout
+
     node_bin = shutil.which("node")
     if not node_bin:
         pytest.skip("node not installed on PATH")
 
-    # 1. Native `node --check` directly on standalone v3/_dashboard/assets/dashboard.js (no HTML regex scraping!)
-    chk = subprocess.run([node_bin, "--check", str(js_p)], capture_output=True, text=True)
-    assert chk.returncode == 0, f"dashboard.js syntax check failed:\n{chk.stderr}"
+    # 1. Native `node --check` on DASHBOARD_JS directly
+    js_out = tmp_path / "dashboard.js"
+    js_out.write_text(DASHBOARD_JS + "\n", encoding="utf-8")
+    chk = subprocess.run([node_bin, "--check", str(js_out)], capture_output=True, text=True)
+    assert chk.returncode == 0, f"DASHBOARD_JS syntax check failed:\n{chk.stderr}"
 
-    # 2. Direct Node execution of standalone dashboard.js testing calendar axis, gap preservation, WAPE banner & provenance
+    # 2. Direct Node execution testing calendar axis & WAPE audit banner
     js_src = (
-        js_p.read_text(encoding="utf-8")
+        DASHBOARD_JS
         .replace("__LIVE_MODE__", "false")
         .replace("__POLL_MS__", "15000")
         .replace("__PAYLOAD_JSON__", json.dumps({"generated_at": "2026-12-17", "runs": []}))
@@ -108,12 +136,83 @@ console.log("STANDALONE_JS_OK");
     assert "STANDALONE_JS_OK" in res.stdout
 
 
-def test_v455_harbor_and_cowork_packaging_includes_modular_files_and_assets(tmp_path: Path) -> None:
-    """Both Harbor package discovery and Cowork plugin build ship `_contract_utils`, `_fit/`, and `_dashboard/assets/`."""
+def test_v455_codex_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct regression coverage for all P0/P1/P2 findings caught by Codex on PR #550."""
+    import v3.calibration_dashboard as cd
+    import v3.lib.fit_contract as fc
+    from v3._dashboard.common import _clean_metric_scalar
+
+    # 1. P0 Backslash path normalization cannot bypass sealed CSV preview filtering
+    app_bs = tmp_path / "app_bs"
+    (app_bs / "data_collected" / "holdout").mkdir(parents=True)
+    (app_bs / "output").mkdir(parents=True)
+    (app_bs / "data_collected" / "holdout" / "obs_train.csv").write_text("year,cases\n2025,777888\n", encoding="utf-8")
+    (app_bs / "data_collected" / "manifest.json").write_text(
+        json.dumps({"datasets": [{"filename": "holdout\\obs_train.csv", "source": "Test"}]}),
+        encoding="utf-8",
+    )
+    (app_bs / "output" / "calibration.json").write_text(json.dumps({"ess": 400}), encoding="utf-8")
+    log_bs = tmp_path / "logs_bs"
+    log_bs.mkdir()
+    (log_bs / "holdout_seal_ledger.json").write_text(
+        json.dumps({"configured": True, "currently_sealed": True, "seal_status": "sealed", "holdout_looks": 0}),
+        encoding="utf-8",
+    )
+    pay_bs = cd.extract_workspace_payload(app_bs, log_dir=log_bs)
+    assert pay_bs["data_inventory"]["files"][0]["preview_rows"] == []
+    assert "777888" not in json.dumps(pay_bs)
+
+    # 2. P1 + P2 _clean_metric_scalar: mask BEFORE truncating + preserve exact int & 4-decimal float precision
+    cred = ("x" * 138) + " https://user:DemoPass@example.org"
+    cleaned_cred = _clean_metric_scalar(cred)
+    assert "DemoPass" not in str(cleaned_cred)
+    assert len(str(cleaned_cred)) <= 120
+    assert _clean_metric_scalar(0.01234567) == 0.0123
+    assert _clean_metric_scalar(123456) == 123456 and isinstance(_clean_metric_scalar(123456), int)
+
+    # 3. P1 Relative workspace path preserves scientific_rigor declarations from decision_contract.yaml
+    rel_root = tmp_path / "rel_case"
+    app_rel = rel_root / "app"
+    (app_rel / "output").mkdir(parents=True)
+    (app_rel / "decision_contract.yaml").write_text(
+        "physical_ordering_constraints:\n  - 'a < b'\nuncertain_parameters:\n  - alpha\n",
+        encoding="utf-8",
+    )
+    (app_rel / "output" / "calibration.json").write_text(json.dumps({"ess": 400}), encoding="utf-8")
+    monkeypatch.chdir(rel_root)
+    pay_rel = cd.build_dashboard_payload(app_dir="app")
+    sr = pay_rel["runs"][0]["scientific_rigor"]
+    assert sr["parameter_ordering"]["declared_constraints"] == ["a < b"]
+    assert any(d.get("name") == "alpha" for d in sr["contracted_sweeps"]["declared"])
+
+    # 4. P2 Facade monkeypatching works across both calibration_dashboard and fit_contract
+    with mock.patch.object(cd, "extract_workspace_payload", return_value={"job_id": "mocked"}) as m_ext:
+        out_p = cd.build_dashboard_payload(app_dir=app_rel)
+        assert m_ext.call_count == 1
+        assert out_p["runs"] == [{"job_id": "mocked"}]
+
+    target_diag = tmp_path / "never_written.csv"
+    with mock.patch.object(fc, "_atomic_write_text") as m_wr:
+        fc.write_diagnostic_timeseries(
+            target_diag,
+            [{"stream_id": "s1", "split": "train", "metric": "cases", "stratum": "all", "period": "2020", "observed": 10, "modeled": 10}],
+        )
+        assert m_wr.call_count == 1
+        assert not target_diag.exists()
+
+    with mock.patch.object(fc, "load_stream_metadata", return_value={"train|cases|all": {"units": "cases"}}) as m_meta:
+        _, _, sm = fc.load_diagnostic_timeseries(app_rel, allow_holdout=True)
+        assert m_meta.call_count == 1
+        assert "train|cases|all" in sm
+
+
+def test_v455_harbor_and_cowork_packaging_includes_modular_files(tmp_path: Path) -> None:
+    """Harbor discovers all modular `.py` files (including pure-Python dashboard assets, excluding stray `.html`); Cowork bundles verifier + `_contract_utils` + `_fit` + `_proc`."""
     from scripts import build_cowork_plugin
     from v3 import harbor_agent
 
     rels = {rel for _, rel in harbor_agent.collect_v3_package_files()}
+    assert all(r.endswith(".py") for r in rels), "Harbor package collector must only ship .py modules"
     for req in (
         "v3/_contract_utils.py",
         "v3/calibration_dashboard.py",
@@ -121,9 +220,10 @@ def test_v455_harbor_and_cowork_packaging_includes_modular_files_and_assets(tmp_
         "v3/_dashboard/fit_extract.py",
         "v3/_dashboard/render.py",
         "v3/_dashboard/bundle.py",
-        "v3/_dashboard/assets/dashboard.html",
-        "v3/_dashboard/assets/dashboard.css",
-        "v3/_dashboard/assets/dashboard.js",
+        "v3/_dashboard/assets/__init__.py",
+        "v3/_dashboard/assets/html_shell.py",
+        "v3/_dashboard/assets/styles.py",
+        "v3/_dashboard/assets/app_js.py",
         "v3/lib/fit_contract.py",
         "v3/lib/_fit/calendar.py",
         "v3/lib/_fit/wape.py",
@@ -132,12 +232,21 @@ def test_v455_harbor_and_cowork_packaging_includes_modular_files_and_assets(tmp_
     ):
         assert req in rels, f"Missing {req} from harbor_agent.collect_v3_package_files()"
 
+    # Verify untracked .html files under a fake pkg_dir are NOT collected by Harbor
+    fake_pkg = tmp_path / "repo" / "v3"
+    (fake_pkg / "runs" / "output").mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "runs" / "output" / "calibration_dashboard.html").write_text("SECRET", encoding="utf-8")
+    fake_rels = {rel for _, rel in harbor_agent.collect_v3_package_files(fake_pkg)}
+    assert fake_rels == {"v3/__init__.py"}
+
     # Cowork plugin build cleanly imports v3.verifier, v3.holdout_seal, and v3.lib.fit_contract standalone
     dist = tmp_path / "cowork_dist"
     build_cowork_plugin.build_plugin(out_dir=dist, include_mcp_bridge=False)
     scripts_dir = dist / "plugins" / "modeling-agentic" / "skills" / "policy-modeling" / "scripts"
     assert (scripts_dir / "v3" / "_contract_utils.py").is_file()
     assert (scripts_dir / "v3" / "lib" / "_fit" / "wape.py").is_file()
+    assert (scripts_dir / "v3" / "adapters" / "_proc.py").is_file()
     env = {**os.environ, "PYTHONPATH": str(scripts_dir)}
     chk = subprocess.run(
         [sys.executable, "-c", "import v3.verifier, v3.holdout_seal, v3.lib.fit_contract; print('COWORK_IMPORT_OK')"],
@@ -158,7 +267,7 @@ def test_v455_modularity_bounds_py310_ast_and_version_sync() -> None:
     plugin = json.loads((ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["version"] == v3.__version__
 
-    # Modularity bounds on refactored entrypoints & submodules
+    # Modularity bounds on refactored entrypoints & backend logic submodules (excludes pure JS asset module)
     assert len((ROOT / "v3" / "calibration_dashboard.py").read_text(encoding="utf-8").splitlines()) <= 200
     assert len((ROOT / "v3" / "lib" / "fit_contract.py").read_text(encoding="utf-8").splitlines()) <= 120
     for sub_dir in (ROOT / "v3" / "_dashboard", ROOT / "v3" / "lib" / "_fit"):

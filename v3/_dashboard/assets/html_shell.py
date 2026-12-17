@@ -1,4 +1,7 @@
-<!DOCTYPE html>
+"""Standalone HTML shell for the calibration & live-debug dashboard."""
+from __future__ import annotations
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -39,3 +42,4 @@
 </script>
 </body>
 </html>
+"""

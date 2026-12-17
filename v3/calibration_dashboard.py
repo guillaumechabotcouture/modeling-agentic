@@ -6,6 +6,10 @@ CLI compatibility (`python3 -m v3.calibration_dashboard`).
 """
 from __future__ import annotations
 
+from v3._contract_utils import (
+    PREHOLDOUT_SPLITS as _PREHOLDOUT_SPLITS,
+    is_holdout_fit_split as _is_holdout_fit_split,
+)
 from v3._dashboard.bundle import (
     _filter_fit_csv_for_sealed_bundle,
     _filter_generic_csv_for_sealed_bundle,
@@ -91,6 +95,18 @@ from v3._dashboard.server import (
     create_live_server,
     serve_live_dashboard,
 )
+from v3.lib.fit_contract import (
+    _lookup_stream_meta,
+    compute_group_aware_wape,
+    load_diagnostic_timeseries,
+    load_observation_provenance,
+    load_stream_metadata,
+    normalize_model_tag,
+    parse_calendar_bounds,
+    redact_stream_metadata_for_sealed,
+)
+
+_HTML_TEMPLATE = _load_html_template()
 
 __all__ = [
     "build_critic_diagnostic_digest",

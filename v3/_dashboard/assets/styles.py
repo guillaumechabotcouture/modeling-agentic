@@ -1,4 +1,7 @@
-  :root { --bg:#f6f8fb; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --accent:#2563eb; }
+"""Standalone CSS stylesheet for the calibration & live-debug dashboard."""
+from __future__ import annotations
+
+DASHBOARD_CSS = r"""  :root { --bg:#f6f8fb; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --accent:#2563eb; }
   * { box-sizing: border-box; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif; background:var(--bg); color:var(--ink); line-height:1.45; }
   header { background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%); color:#fff; padding:18px 28px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px; border-bottom:3px solid var(--accent); }
@@ -105,4 +108,4 @@
   .param-chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 10px; }
   .param-chip { display:inline-flex; align-items:center; gap:5px; background:#f8fafc; border:1px solid var(--border); padding:4px 8px; border-radius:6px; font-size:11.5px; cursor:pointer; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .param-chip.checked { background:#eff6ff; border-color:#2563eb; color:#1e40af; font-weight:600; }
-  .role-bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+  .role-bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }"""

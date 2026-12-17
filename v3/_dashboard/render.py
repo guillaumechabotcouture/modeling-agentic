@@ -4,11 +4,14 @@ from __future__ import annotations
 import functools
 import json
 import os
+import sys
 import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+from v3._dashboard.assets import DASHBOARD_CSS, DASHBOARD_HTML, DASHBOARD_JS
 
 from v3._dashboard.common import (
     _as_list,
@@ -50,19 +53,13 @@ from v3.lib.fit_contract import (
     redact_stream_metadata_for_sealed,
 )
 
-_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
-
-
 @functools.lru_cache(maxsize=1)
 def _load_html_template() -> str:
-    """Assemble the single-file offline HTML template from standalone `.html`, `.css`, and `.js` assets."""
-    shell = (_ASSETS_DIR / "dashboard.html").read_text(encoding="utf-8")
-    css = (_ASSETS_DIR / "dashboard.css").read_text(encoding="utf-8").rstrip("\n")
-    js = (_ASSETS_DIR / "dashboard.js").read_text(encoding="utf-8").rstrip("\n")
+    """Assemble the single-file offline HTML template from standalone pure-Python asset modules."""
     return (
-        shell
-        .replace("/*__DASHBOARD_CSS__*/", css, 1)
-        .replace("/*__DASHBOARD_JS__*/", js, 1)
+        DASHBOARD_HTML
+        .replace("/*__DASHBOARD_CSS__*/", DASHBOARD_CSS, 1)
+        .replace("/*__DASHBOARD_JS__*/", DASHBOARD_JS, 1)
     )
 
 
@@ -635,7 +632,12 @@ def build_dashboard_payload(
             raw_log_p = jd / "out" / "v3_logs"
             safe_log_p = raw_log_p if _is_confined_dir(jd, raw_log_p) else None
             try:
-                run = extract_workspace_payload(app_p, log_dir=safe_log_p, job_dir=jd)
+                extract_fn = getattr(
+                    sys.modules.get("v3.calibration_dashboard"),
+                    "extract_workspace_payload",
+                    extract_workspace_payload,
+                )
+                run = extract_fn(app_p, log_dir=safe_log_p, job_dir=jd)
             except Exception as exc:
                 run = {
                     "job_id": jd.name,
@@ -709,7 +711,12 @@ def build_dashboard_payload(
     log_p = Path(log_dir) if log_dir is not None else None
     runs_single: list[dict[str, Any]] = []
     if app_p.is_dir() and not app_p.is_symlink():
-        runs_single.append(extract_workspace_payload(app_p, log_dir=log_p, title=title, seal_ledger=seal_ledger))
+        extract_fn = getattr(
+            sys.modules.get("v3.calibration_dashboard"),
+            "extract_workspace_payload",
+            extract_workspace_payload,
+        )
+        runs_single.append(extract_fn(app_p, log_dir=log_p, title=title, seal_ledger=seal_ledger))
     return {
         "sweep_name": title or app_p.parent.name or app_p.name,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),

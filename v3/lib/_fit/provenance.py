@@ -59,13 +59,14 @@ def write_observation_provenance(
                 obs_list.append(rec)
 
     payload = {"schema": 1, "sources": src_map, "observations": obs_list}
-    return _atomic_write_text(Path(out_path), json.dumps(payload, indent=2, allow_nan=False))
+    write_fn = getattr(sys.modules.get("v3.lib.fit_contract"), "_atomic_write_text", _atomic_write_text)
+    return write_fn(Path(out_path), json.dumps(payload, indent=2, allow_nan=False))
 
 
 def _is_sealed_safe_source_file(filename: str, *, allow_holdout: bool) -> bool:
     if allow_holdout:
         return True
-    fn = str(filename or "").strip()
+    fn = str(filename or "").strip().replace("\\", "/")
     if not fn:
         return True
     if _HOLDOUT_PATH_RE.search(fn):
@@ -148,7 +149,7 @@ def load_observation_provenance(
     redacted_sources = 0
 
     for sid, srec in src_iter:
-        fn = str(srec.get("filename") or "").strip()
+        fn = str(srec.get("filename") or "").strip().replace("\\", "/")
         while fn.startswith("./"):
             fn = fn[2:]
         if fn.startswith("data_collected/"):
@@ -210,7 +211,7 @@ def load_observation_provenance(
             "filename": fn,
             "title": str(srec.get("title") or srec.get("label") or fn or sid),
             "media_type": media_type,
-            "source_url": _safe_http_url(srec.get("source_url") or srec.get("url")),
+            "source_url": _safe_http_url(srec.get("source_url") or srec.get("url"), max_len=500),
             "source_sha256": decl_sha,
             "actual_sha256": actual_sha,
             "source_version": str(srec.get("source_version") or ""),
@@ -292,7 +293,7 @@ def load_observation_provenance(
                 continue
             rsid = str(rref.get("source_id") or "").strip()
             rel_id = str(rref.get("element_id") or "").strip()
-            rfn = str(rref.get("filename") or (sources_by_id.get(rsid, {}).get("filename") if rsid else "") or "").strip()
+            rfn = str(rref.get("filename") or (sources_by_id.get(rsid, {}).get("filename") if rsid else "") or "").strip().replace("\\", "/")
             while rfn.startswith("./"):
                 rfn = rfn[2:]
             if rfn.startswith("data_collected/"):
@@ -344,7 +345,7 @@ def load_observation_provenance(
                 "element_id": rel_id,
                 "filename": rfn,
                 "source_sha256": ref_decl_sha,
-                "source_url": _safe_http_url(rref.get("source_url") or (src_obj.get("source_url") if src_obj else "")),
+                "source_url": _safe_http_url(rref.get("source_url") or (src_obj.get("source_url") if src_obj else ""), max_len=500),
                 "locator": loc,
                 "raw_value": rref.get("raw_value"),
                 "excerpt": str(rref.get("excerpt") or "")[:240],

@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -68,9 +69,10 @@ def write_diagnostic_timeseries(
             else:
                 out_r[c] = v
         wr.writerow(out_r)
-    _atomic_write_text(p, buf.getvalue())
+    write_fn = getattr(sys.modules.get("v3.lib.fit_contract"), "_atomic_write_text", _atomic_write_text)
+    write_fn(p, buf.getvalue())
     if stream_metadata is not None:
-        _atomic_write_text(p.parent / "stream_metadata.json", json.dumps({"schema": 1, "streams": dict(stream_metadata)}, indent=2))
+        write_fn(p.parent / "stream_metadata.json", json.dumps({"schema": 1, "streams": dict(stream_metadata)}, indent=2))
     return p
 
 
@@ -83,7 +85,8 @@ def load_diagnostic_timeseries(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Load `output/calibration_diagnostics_timeseries.csv` cleanly without altering scored fit counts (#543)."""
     out_dir = app_dir / "output"
-    raw_stream_meta = load_stream_metadata(app_dir, cal_doc)
+    load_meta_fn = getattr(sys.modules.get("v3.lib.fit_contract"), "load_stream_metadata", load_stream_metadata)
+    raw_stream_meta = load_meta_fn(app_dir, cal_doc)
     stream_meta = redact_stream_metadata_for_sealed(raw_stream_meta, allow_holdout=allow_holdout)
     if not out_dir.is_dir() or out_dir.is_symlink():
         return {}, [], stream_meta
