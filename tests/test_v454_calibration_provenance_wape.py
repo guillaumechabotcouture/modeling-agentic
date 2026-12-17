@@ -1395,6 +1395,24 @@ def test_pr549_round3_codex_final_edge_cases(tmp_path: Path):
     assert mm["train_stream_summary"]["coverage"]["train_wape"] == pytest.approx(0.45, abs=1e-4)
     assert not any("poor in-sample training fit" in x for x in hm)
 
+    # 4. Alias precedence parity: `Modeled` beats lowercase `predicted` identically across seal, verifier, & dashboard!
+    app_prec, log_prec = _make_unlocked_app(tmp_path, "alias_prec_modeled_predicted")
+    _write_csv(
+        app_prec / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "Modeled", "predicted"],
+        [
+            {"period": "2019", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "Modeled": 200, "predicted": 100},
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "Modeled": 200, "predicted": 100},
+        ],
+    )
+    (app_prec / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    hp, wp, mp = [], [], {}
+    check_calibration_and_holdout(app_prec, hp, wp, mp, stage="cal", is_deep=True)
+    pay_prec = extract_workspace_payload(app_prec, log_dir=log_prec)
+    assert mp["train_wape"] == pytest.approx(1.0, abs=1e-4)
+    assert pay_prec["wape_scoring_audit"]["train"]["overall_wape"] == pytest.approx(1.0, abs=1e-4)
+
+
 
 
 

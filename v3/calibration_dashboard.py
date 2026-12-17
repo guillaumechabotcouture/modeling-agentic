@@ -719,11 +719,6 @@ _MISSING_OBS_TOKENS = frozenset({"", "na", "n/a", "nan", "null", "none", "missin
 
 
 def _row_ci_get(row: dict[str, Any], names: tuple[str, ...]) -> Any:
-    for nm in names:
-        if nm in row:
-            v = row[nm]
-            if v is not None and (not isinstance(v, str) or v.strip() != ""):
-                return v
     low_m: dict[str, Any] = {}
     for k, v in row.items():
         if k is None:

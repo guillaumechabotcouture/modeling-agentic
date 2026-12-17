@@ -620,12 +620,7 @@ def classify_stream_unit_group(
 
 
 def _row_ci_get(r: Mapping[str, Any], names: tuple[str, ...]) -> Any:
-    """Case-insensitive alias lookup matching `holdout_seal._fit_row_ci` while preserving bool `False` and numeric `0`."""
-    for nm in names:
-        if nm in r:
-            v = r[nm]
-            if v is not None and (not isinstance(v, str) or v.strip() != ""):
-                return v
+    """Case-insensitive alias lookup matching `holdout_seal._fit_row_ci` precedence while preserving `False` and `0`."""
     low_m: dict[str, Any] = {}
     for k, v in r.items():
         if k is None:
