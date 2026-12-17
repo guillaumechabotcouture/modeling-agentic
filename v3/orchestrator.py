@@ -1345,15 +1345,26 @@ class V3Orchestrator:
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
             if self._ephemeral_state and (self.state_dir.exists() or self.state_dir.is_symlink()):
+                can_delete_state = True
                 if self._seal_mgr.vault_dir.is_dir():
                     try:
                         led_fin = self._seal_mgr.load_ledger()
                         if led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"):
+                            self._seal_mgr._sync_new_stage1_files_into_vault(
+                                self.app_dir / "data_collected",
+                                set(led_fin.get("stripped_files") or []),
+                                set(led_fin.get("quarantined_files") or []),
+                            )
                             from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
                             _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
-                    except Exception:
-                        pass
-                _rmtree_safe(self.state_dir)
+                    except Exception as exc:
+                        can_delete_state = False
+                        print(
+                            f"[v3] WARNING: vault restore failed ({exc}); preserving ephemeral vault at {self._seal_mgr.vault_dir}",
+                            flush=True,
+                        )
+                if can_delete_state:
+                    _rmtree_safe(self.state_dir)
 
     def _run_stage125_data_gate(self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str) -> dict[str, Any]:
         """Stage 1.25: Pre-seal deterministic intake + dry-run holdout-seal check + cross-family data-sufficiency audit."""
@@ -1587,6 +1598,9 @@ class V3Orchestrator:
         self._seal_active, self._g1_repair_status, self._publication_status = False, "not_needed", "pending"
         if self.cfg.enable_holdout_seal:
             seal_led = self._seal_mgr.seal_from_contract(before_agent_access=self.cfg.prepared_intake)
+            last_seal_ev = (seal_led.get("events") or [{}])[-1] if isinstance(seal_led.get("events"), list) else {}
+            if isinstance(last_seal_ev, dict) and last_seal_ev.get("action") == "seal_rejected_symlink":
+                raise ValueError(f"Holdout seal rejected symlinks in data_collected/: {seal_led.get('unsealed_files')}")
             ic_phase_now = ""
             if (ic_ws_p := self.app_dir / "intervention_contract.yaml").is_file() and not ic_ws_p.is_symlink():
                 try:

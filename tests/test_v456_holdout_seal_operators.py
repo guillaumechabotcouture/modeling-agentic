@@ -414,6 +414,7 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
     for lbl, rule, aux_raw in (
         ("date_gap", {"glob": "primary.csv", "column": "date", "op": "not_in", "value": ["2018-01-01", "2020-01-01"]}, "year,v\n2018,1\n2019,999\n"),
         ("intra_yr_date_gap", {"glob": "primary.csv", "column": "date", "op": "not_in", "value": ["2020-01-01", "2020-03-01"]}, "date,v\n2020-01-01,1\n2020-02-01,999\n"),
+        ("mixed_yr_date_gap", {"glob": "primary.csv", "column": "date", "op": "not_in", "value": [2019, "2020-03-01"]}, "date,v\n2019-06-01,1\n2020-02-01,999\n"),
         ("na_sentinel", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2019, "NA"]}, "year,v\n2019,1\n2020,999\n"),
         ("zpad_target", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": ["02019"]}, "year,v\n02019,1\n02020,999\n"),
         ("zpad_aux", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "year,v\n2019,1\n02020,999\n"),
@@ -435,6 +436,19 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
         )
         dr_t = HoldoutSealManager(ap_t, st_t).dry_run_seal_check()
         assert dr_t["ok"] is False and any("aux.csv" in w for w in dr_t["residual_leak_warnings"]), (lbl, dr_t)
+
+    # UTF-16 auxiliary CSV MUST be flagged as unreadable/non-UTF-8 during residual leak scan
+    ap_u16 = tmp_path / "utf16_aux" / "app"
+    st_u16 = tmp_path / "utf16_aux" / "state"
+    (ap_u16 / "data_collected").mkdir(parents=True)
+    _write_csv(ap_u16 / "data_collected" / "primary.csv", ["year", "v"], [[2019, 1], [2020, 2]])
+    (ap_u16 / "data_collected" / "aux.csv").write_bytes("year,v\n2020,999\n".encode("utf-16"))
+    (ap_u16 / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"holdout_seal": {"mode": "tabular_filter", "rules": [{"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}]}}),
+        encoding="utf-8",
+    )
+    dr_u16 = HoldoutSealManager(ap_u16, st_u16).dry_run_seal_check()
+    assert dr_u16["ok"] is False and any("aux.csv" in w for w in dr_u16["residual_leak_warnings"]), dr_u16
 
     # Leading-whitespace exempt_files entry `" aux.csv"` must NOT exempt `aux.csv`
     ap_exsp = tmp_path / "exempt_ws" / "app"
@@ -562,6 +576,7 @@ def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
         "question: T\nholdout_seal:\n  mode: literature_only\n  withhold_files:\n    - obs.csv\n",
         "question: T\nholdout_seal:\n  mode: literature_only\n  exempt_files: null\n",
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - <<: {op: '!=', op: '==', value: train}\n      glob: obs.csv\n      column: split\n",
+        "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - <<: {op: '!=', value: train}\n      <<: {op: '=='}\n      glob: obs.csv\n      column: split\n",
     ]
     for idx, ytxt in enumerate(raw_yamls):
         ap = tmp_path / f"raw_yaml_{idx}" / "app"
@@ -660,7 +675,9 @@ def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
     assert any("synthetic unexpected seal ValueError" in u for u in dry_err["unsealed_files"])
 
 
-def test_v456_orchestrator_blocks_partial_pre_access_and_quarantines_bad_stage1_rules(tmp_path: Path) -> None:
+def test_v456_orchestrator_blocks_partial_pre_access_and_quarantines_bad_stage1_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Orchestrator-level proof: neither Stage 1 nor Stage 2a can read unsealed holdout rows on invalid rules."""
     # 1. Host pre-access seal with 1 valid + 1 invalid rule MUST abort BEFORE Stage 1 ever starts!
     local_dir = tmp_path / "local_data"
@@ -800,6 +817,72 @@ def test_v456_orchestrator_blocks_partial_pre_access_and_quarantines_bad_stage1_
     assert ld_sym["seal_status"] == "unsealed", ld_sym
     assert (ap_sym / "data_collected" / "link.csv").is_symlink()
     assert (ap_sym / "data_collected" / "obs.csv").is_file()
+
+    # 1f. Post-Stage-1 sibling symlink aborts BEFORE Stage 2a calibration runs
+    orch_sym = V3Orchestrator(
+        V3Config(
+            app_dir=ap_sym,
+            log_dir=tmp_path / "orch_sym_logs",
+            state_dir=tmp_path / "orch_sym_state",
+            enable_holdout_seal=True,
+            enable_stage125_gate=False,
+        )
+    )
+    sym_stages: list[str] = []
+    orch_sym._call_builder = lambda *a, **kw: (sym_stages.append(a[0]), {"rc": 0, "cost_usd": 0.0})[1]  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="rejected symlinks"):
+        orch_sym.run("Test post-Stage-1 symlink refusal")
+    assert sym_stages == ["stage1_acquire_eda"]  # Never reached Stage 2a!
+
+    # 1g. Ephemeral finally preserves Stage-1 newly acquired file AND preserves vault on restore OSError
+    app1g = tmp_path / "orch1g_app"
+    _write_csv(app1g / "data_collected" / "obs.csv", ["value", "split"], [[11, "train"], [999, "holdout"]])
+    orch1g = V3Orchestrator(
+        V3Config(
+            app_dir=app1g,
+            log_dir=tmp_path / "orch1g_logs",
+            state_dir=None,
+            pre_access_holdout_seal={"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "split", "op": "!=", "value": "train"}]},
+            enable_holdout_seal=True,
+        )
+    )
+
+    def _s1_adds_file_then_fails(*a, **kw):
+        _write_csv(app1g / "data_collected" / "new.csv", ["x"], [[42]])
+        raise RuntimeError("simulated Stage 1 crash")
+
+    orch1g._call_builder = _s1_adds_file_then_fails  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated Stage 1 crash"):
+        orch1g.run("Test ephemeral restore preserves Stage-1 additions")
+    assert "999,holdout" in (app1g / "data_collected" / "obs.csv").read_text(encoding="utf-8")
+    assert (app1g / "data_collected" / "new.csv").is_file()
+
+    # Vault preserved on disk if restore raises OSError (simulated ENOSPC)
+    app1h = tmp_path / "orch1h_app"
+    _write_csv(app1h / "data_collected" / "obs.csv", ["value", "split"], [[11, "train"], [999, "holdout"]])
+    orch1h = V3Orchestrator(
+        V3Config(
+            app_dir=app1h,
+            log_dir=tmp_path / "orch1h_logs",
+            state_dir=None,
+            pre_access_holdout_seal={"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "split", "op": "!=", "value": "train"}]},
+            enable_holdout_seal=True,
+        )
+    )
+    saved_vault = orch1h._seal_mgr.vault_dir
+    orig_swap = hs._atomic_swap_dir
+
+    def _fail_restore_only(src: Path, dst: Path) -> None:
+        if src == saved_vault:
+            raise OSError("ENOSPC simulated")
+        orig_swap(src, dst)
+
+    monkeypatch.setattr(hs, "_atomic_swap_dir", _fail_restore_only)
+    orch1h._call_builder = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="boom"):
+        orch1h.run("Test vault preservation on restore ENOSPC")
+    assert (saved_vault / "obs.csv").is_file()
+    assert "999,holdout" in (saved_vault / "obs.csv").read_text(encoding="utf-8")
 
     # 2. Stage 1 emits invalid `op: between` on obs.csv -> Stage 2a NEVER sees `999,holdout`
     app2 = tmp_path / "orch2_app"

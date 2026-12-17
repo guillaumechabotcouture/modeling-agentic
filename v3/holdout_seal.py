@@ -42,8 +42,12 @@ def _check_mapping_node_unique_keys(
     seen.add(nid)
     try:
         explicit_keys: set[Any] = set()
+        seen_merge = False
         for key_node, val_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                if seen_merge:
+                    raise ValueError("Duplicate YAML merge key '<<'")
+                seen_merge = True
                 if isinstance(val_node, yaml.MappingNode):
                     _check_mapping_node_unique_keys(loader, val_node, deep=deep, _seen=seen)
                 elif isinstance(val_node, yaml.SequenceNode):
@@ -1363,7 +1367,7 @@ def _scan_residual_temporal_leaks(
         if rel in skip:
             continue
         try:
-            with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            with p.open("r", encoding="utf-8-sig", errors="strict", newline="") as fh:
                 reader = csv.reader(fh, strict=True)
                 header = next(reader, None)
                 if header is None:
@@ -1388,8 +1392,8 @@ def _scan_residual_temporal_leaks(
                 if n_hit:
                     lbl = f">= {min_cut.isoformat()}" if min_cut is not None else f"in excluded periods"
                     leaks.append(f"{rel}: {n_hit} row(s) {lbl}")
-        except (OSError, csv.Error) as exc:
-            leaks.append(f"{rel}: unreadable CSV during residual leak scan ({exc})")
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            leaks.append(f"{rel}: unreadable/non-UTF-8 CSV during residual leak scan ({exc})")
             continue
     return leaks
 
@@ -2061,8 +2065,12 @@ class HoldoutSealManager:
                             excluded_years.update(
                                 y for y in range(min(allowed_yrs) + 1, max(allowed_yrs)) if y not in allowed_yrs
                             )
-                        if len(allowed_dates) >= 2:
-                            date_spans.append((min(allowed_dates), max(allowed_dates), allowed_dates, full_allowed_yrs))
+                        if allowed_dates:
+                            lo_span = min(
+                                [min(allowed_dates)]
+                                + ([datetime.date(min(full_allowed_yrs), 1, 1)] if full_allowed_yrs else [])
+                            )
+                            date_spans.append((lo_span, max(end_dates), allowed_dates, full_allowed_yrs))
 
             for p in sorted(stage_data.rglob("*")):
                 if not p.is_file() or p.is_symlink() or (rel := p.relative_to(stage_data).as_posix()) == "manifest.json": continue
