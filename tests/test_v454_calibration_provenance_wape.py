@@ -1327,4 +1327,74 @@ def test_pr549_copilot_round2_regressions(tmp_path: Path):
     assert hashed_paths == []
 
 
+def test_pr549_round3_codex_final_edge_cases(tmp_path: Path):
+    """Regression suite for all 3 Codex Round-3 findings on PR #549."""
+    # 1. P0 Seal bypass: mutating capitalized `Predicted` when `modeled` is blank MUST change calibration_state_digest!
+    app_p, _ = _make_unlocked_app(tmp_path, "seal_predicted_cap")
+    _write_csv(
+        app_p / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "Predicted"],
+        [
+            {"period": "2019", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": "", "Predicted": 200},
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": "", "Predicted": 200},
+        ],
+    )
+    (app_p / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    d_before = calibration_state_digest(app_p)
+    _write_csv(
+        app_p / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "Predicted"],
+        [
+            {"period": "2019", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": "", "Predicted": 100},
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": "", "Predicted": 100},
+        ],
+    )
+    d_after = calibration_state_digest(app_p)
+    assert d_before != d_after
+
+    # 2. P1 Rolling persistence across mixed train=percent vs rolling=fraction encodings stays identical (0.0)!
+    pw_vals = []
+    for tr_obs, tr_u in ((0.5, "proportion"), (50.0, "percent")):
+        app_r, _ = _make_unlocked_app(tmp_path, f"pers_mix_{tr_u}")
+        _write_csv(
+            app_r / "output" / "calibration_fit.csv",
+            ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", "units"],
+            [
+                {"period": "2018", "stratum": "all", "metric": "coverage", "split": "train", "observed": tr_obs, "modeled": tr_obs, "ci_low": tr_obs * 0.8, "ci_high": tr_obs * 1.2, "units": tr_u},
+                *[
+                    {"period": str(2019 + i), "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": 0.5, "modeled": 0.5, "ci_low": 0.3, "ci_high": 0.7, "units": "proportion"}
+                    for i in range(4)
+                ],
+            ],
+        )
+        (app_r / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+        hr, wr, mr = [], [], {}
+        check_calibration_and_holdout(app_r, hr, wr, mr, stage="cal", is_deep=True)
+        pw_vals.append(mr.get("rolling_origin_host_persistence_wape"))
+    assert pw_vals == [0.0, 0.0]
+
+    # 3. P1 Per-stream training audit normalizes mixed fraction/percent rows inside one stream (no false >0.75 hard fail!)
+    app_m, _ = _make_unlocked_app(tmp_path, "mixed_train_stream")
+    rows_mix = [
+        {"period": str(2010 + i), "stratum": "all", "metric": "coverage", "split": "train", "observed": 0.5, "modeled": 0.5, "ci_low": 0.4, "ci_high": 0.6, "units": "fraction"}
+        for i in range(4)
+    ] + [
+        {"period": str(2014 + i), "stratum": "all", "metric": "coverage", "split": "train", "observed": 50.0, "modeled": 95.0, "ci_low": 40.0, "ci_high": 100.0, "units": "percent"}
+        for i in range(4)
+    ]
+    _write_csv(
+        app_m / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", "units"],
+        rows_mix,
+    )
+    (app_m / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    hm, wm, mm = [], [], {}
+    check_calibration_and_holdout(app_m, hm, wm, mm, stage="cal", is_deep=True)
+    # Normalized per-stream WAPE = (0 + 4*0.45) / (4*0.5 + 4*0.5) = 0.45 (NOT 0.891!)
+    assert mm["train_wape"] == pytest.approx(0.45, abs=1e-4)
+    assert mm["train_stream_summary"]["coverage"]["train_wape"] == pytest.approx(0.45, abs=1e-4)
+    assert not any("poor in-sample training fit" in x for x in hm)
+
+
+
 

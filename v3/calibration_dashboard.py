@@ -724,7 +724,15 @@ def _row_ci_get(row: dict[str, Any], names: tuple[str, ...]) -> Any:
             v = row[nm]
             if v is not None and (not isinstance(v, str) or v.strip() != ""):
                 return v
-    low_m = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+    low_m: dict[str, Any] = {}
+    for k, v in row.items():
+        if k is None:
+            continue
+        kl = str(k).strip().lower()
+        cur_nonempty = v is not None and (not isinstance(v, str) or v.strip() != "")
+        prev_nonempty = kl in low_m and low_m[kl] is not None and (not isinstance(low_m[kl], str) or low_m[kl].strip() != "")
+        if kl not in low_m or (not prev_nonempty and cur_nonempty):
+            low_m[kl] = v
     for nm in names:
         v = low_m.get(nm.lower())
         if v is not None and (not isinstance(v, str) or v.strip() != ""):
@@ -771,15 +779,15 @@ def _load_fit_series(
                 is_hyp_companion = (not is_primary_file) and (has_model_col or ftag_l in _HYP_COMPANION_FILE_TAGS)
 
                 for row in reader:
-                    split = str(row.get("split") or "").strip()
+                    split = str(_row_ci_get(row, ("split",)) or "").strip()
                     if not allow_holdout:
                         if not _is_allowed_preholdout_split(split):
                             continue
                     elif not split:
                         split = "unspecified"
-                    raw_metric = str(row.get("metric") or "series").strip()
-                    stratum = str(row.get("stratum") or "all").strip()
-                    period = str(row.get("period") or row.get("year") or row.get("date") or "").strip()
+                    raw_metric = str(_row_ci_get(row, ("metric",)) or "series").strip()
+                    stratum = str(_row_ci_get(row, ("stratum",)) or "all").strip()
+                    period = str(_row_ci_get(row, ("period", "year", "date")) or "").strip()
                     origin = str(_row_ci_get(row, ("origin_period", "forecast_origin", "origin", "fold")) or "").strip()
                     horizon = str(_row_ci_get(row, ("horizon", "lead_time", "horizon_steps")) or "").strip()
                     obs_id = str(_row_ci_get(row, ("obs_id", "observation_id")) or "").strip()

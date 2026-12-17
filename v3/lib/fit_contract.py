@@ -626,7 +626,15 @@ def _row_ci_get(r: Mapping[str, Any], names: tuple[str, ...]) -> Any:
             v = r[nm]
             if v is not None and (not isinstance(v, str) or v.strip() != ""):
                 return v
-    low_m = {str(k).strip().lower(): v for k, v in r.items() if k is not None}
+    low_m: dict[str, Any] = {}
+    for k, v in r.items():
+        if k is None:
+            continue
+        kl = str(k).strip().lower()
+        cur_nonempty = v is not None and (not isinstance(v, str) or v.strip() != "")
+        prev_nonempty = kl in low_m and low_m[kl] is not None and (not isinstance(low_m[kl], str) or low_m[kl].strip() != "")
+        if kl not in low_m or (not prev_nonempty and cur_nonempty):
+            low_m[kl] = v
     for nm in names:
         v = low_m.get(nm.lower())
         if v is not None and (not isinstance(v, str) or v.strip() != ""):

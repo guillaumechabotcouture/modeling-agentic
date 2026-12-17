@@ -40,6 +40,7 @@ from v3._verifier.common import (
 )
 from v3._verifier.policy import _scan_dict_tail_explosion
 from v3.lib.fit_contract import (
+    _row_ci_get,
     _row_is_explicit_missing,
     compute_group_aware_wape,
     is_primary_model_row,
@@ -122,7 +123,7 @@ def _sanity_has_reversed_trend(obj: dict[str, Any]) -> bool:
 
 
 def _obs_mod(r: dict[str, str]) -> tuple[float | None, float | None]:
-    return _to_float(r.get("observed")), _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+    return _to_float(_row_ci_get(r, ("observed",))), _to_float(_row_ci_get(r, ("modeled", "predicted")))
 
 
 def _usable_row(r: dict[str, str]) -> bool:
@@ -242,35 +243,41 @@ def _host_rolling_persistence_wape(
 ) -> tuple[float | None, float | None]:
     """Host-computed carry-forward persistence WAPE and matched-row model WAPE using the shared grouping contract."""
     tr_series: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for r in tr_primary:
+    for r, _gk, sc_tr in normalize_rows_for_unit_scale(tr_primary, stream_meta=stream_meta):
         obs, _ = _obs_mod(r)
-        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
+        per = _parse_period_num(_row_ci_get(r, ("period", "year", "date")))
         if obs is None or per is None or not (math.isfinite(obs) and math.isfinite(per)):
             continue
-        k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
-        tr_series.setdefault(k, []).append((per, obs))
+        k = (str(_row_ci_get(r, ("metric",)) or "").strip().lower(), str(_row_ci_get(r, ("stratum",)) or "").strip().lower())
+        tr_series.setdefault(k, []).append((per, obs * sc_tr))
     for v in tr_series.values():
         v.sort(key=lambda x: x[0])
 
     # Group by (split, metric, stratum) so multi-year folds anchor carry-forward at the fold origin (< min_period)
+    ro_scaled = normalize_rows_for_unit_scale(ro_usable, stream_meta=stream_meta)
     fold_min_p: dict[tuple[str, str, str], float] = {}
-    for r in ro_usable:
-        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
+    for r, _gk, _sc in ro_scaled:
+        per = _parse_period_num(_row_ci_get(r, ("period", "year", "date")))
         if per is None or not math.isfinite(per):
             continue
-        gk = (str(r.get("split") or "").strip().lower(), str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+        gk = (
+            str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+            str(_row_ci_get(r, ("metric",)) or "").strip().lower(),
+            str(_row_ci_get(r, ("stratum",)) or "").strip().lower(),
+        )
         if gk not in fold_min_p or per < fold_min_p[gk]:
             fold_min_p[gk] = per
 
     matched_pers_rows: list[dict[str, Any]] = []
     matched_model_rows: list[dict[str, Any]] = []
-    for r in ro_usable:
+    for r, _gk, sc_ro in ro_scaled:
         obs, mod = _obs_mod(r)
-        per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
+        per = _parse_period_num(_row_ci_get(r, ("period", "year", "date")))
         if obs is None or mod is None or per is None or not (math.isfinite(obs) and math.isfinite(mod) and math.isfinite(per)):
             continue
-        sp = str(r.get("split") or "").strip().lower()
-        mk, sk = str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower()
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        mk = str(_row_ci_get(r, ("metric",)) or "").strip().lower()
+        sk = str(_row_ci_get(r, ("stratum",)) or "").strip().lower()
         hist = tr_series.get((mk, sk))
         if not hist:
             continue
@@ -278,8 +285,10 @@ def _host_rolling_persistence_wape(
         prev_vals = [val for tp, val in hist if tp < cutoff]
         if not prev_vals:
             continue
+        # Convert normalized anchor back to rolling row's native scale so train=percent vs rolling=fraction stays exact
+        pers_native = prev_vals[-1] / sc_ro if sc_ro > 0.0 else prev_vals[-1]
         matched_model_rows.append(dict(r))
-        matched_pers_rows.append({**r, "modeled": prev_vals[-1], "predicted": prev_vals[-1]})
+        matched_pers_rows.append({**r, "modeled": pers_native, "predicted": pers_native})
     if len(matched_model_rows) < max(4, int(0.6 * len(ro_usable))):
         return None, None
     pers_info = compute_group_aware_wape(matched_pers_rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
@@ -323,11 +332,11 @@ def _audit_rolling_origin(
     # Compute dimensionless volatility (CV and dynamic range) strictly WITHIN each (metric, stratum) stream
     # so incompatible units or fraction-vs-percent encodings never distort rolling-origin threshold selection (#546).
     ro_obs_by_stream: dict[tuple[str, str], list[float]] = {}
-    for r in ro_usable:
-        v = _to_float(r.get("observed"))
+    for r, gkey, sc in normalize_rows_for_unit_scale(ro_usable, stream_meta=stream_meta):
+        v = _to_float(_row_ci_get(r, ("observed",)))
         if v is not None and math.isfinite(v):
-            sk = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
-            ro_obs_by_stream.setdefault(sk, []).append(v)
+            sk = (str(_row_ci_get(r, ("metric",)) or "").strip().lower(), str(_row_ci_get(r, ("stratum",)) or "").strip().lower())
+            ro_obs_by_stream.setdefault(sk, []).append(v * sc if gkey == "proportion" else v)
     stream_cvs: list[float] = []
     stream_dyn_ranges: list[float] = []
     for vals in ro_obs_by_stream.values():
@@ -373,15 +382,26 @@ def _audit_rolling_origin(
     return ro_usable
 
 
-def _audit_training_streams_and_panels(tr_primary: list[dict[str, str]], tr_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+def _audit_training_streams_and_panels(
+    tr_primary: list[dict[str, str]], tr_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *, stream_meta: dict[str, dict[str, Any]] | None = None,
+) -> None:
     tr_by_stream: dict[str, list[tuple[float | None, float, float, float | None, float | None]]] = {}
-    for r in tr_primary:
+    for r, _gk, sc in normalize_rows_for_unit_scale(tr_primary, stream_meta=stream_meta):
         obs, mod = _obs_mod(r)
         if obs is None or mod is None or not (math.isfinite(obs) and math.isfinite(mod)):
             continue
-        met, strat = str(r.get("metric") or "metric").strip(), str(r.get("stratum") or "").strip()
+        met, strat = str(_row_ci_get(r, ("metric",)) or "metric").strip(), str(_row_ci_get(r, ("stratum",)) or "").strip()
         key = f"{met}[{strat}]" if (strat and strat.lower() not in ("national", "all", "total")) else met
-        tr_by_stream.setdefault(key, []).append((_to_float(r.get("period") or r.get("year")), obs, mod, _to_float(r.get("ci_low") or r.get("modeled_low") or r.get("lower")), _to_float(r.get("ci_high") or r.get("modeled_high") or r.get("upper"))))
+        lo_v = _to_float(_row_ci_get(r, ("ci_low", "modeled_low", "lower")))
+        hi_v = _to_float(_row_ci_get(r, ("ci_high", "modeled_high", "upper")))
+        tr_by_stream.setdefault(key, []).append((
+            _to_float(_row_ci_get(r, ("period", "year"))),
+            obs * sc,
+            mod * sc,
+            lo_v * sc if lo_v is not None else None,
+            hi_v * sc if hi_v is not None else None,
+        ))
 
     ordered_by_stream, panel_eligible = {}, {}
     for sk, pts in sorted(tr_by_stream.items()):
@@ -2382,7 +2402,18 @@ def check_calibration_and_holdout(
     fit_p, cal_p = app_dir / "output" / "calibration_fit.csv", app_dir / "output" / "calibration.json"
     if not fit_p.is_file():
         return
-    rows = _load_csv_rows(fit_p)
+    raw_rows = _load_csv_rows(fit_p)
+    rows: list[dict[str, str]] = []
+    for raw_r in raw_rows:
+        nr: dict[str, str] = {}
+        for k, v in raw_r.items():
+            if k is None:
+                continue
+            kl = str(k).strip().lower()
+            sv = "" if v is None else str(v)
+            if kl not in nr or (not nr[kl].strip() and sv.strip()):
+                nr[kl] = sv
+        rows.append(nr)
     metrics["n_cal_fit_rows"] = len(rows)
     if len(rows) < 2:
         hard.append(f"calibration_fit.csv has only {len(rows)} row(s)")
@@ -2499,7 +2530,7 @@ def check_calibration_and_holdout(
         ro_scored, ro_gate_wape, hard, warn, metrics,
         tr_primary=tr_scored, stream_meta=stream_meta, scoring_contract=scoring_contract,
     )
-    _audit_training_streams_and_panels(tr_scored, tr_gate_wape, hard, warn, metrics)
+    _audit_training_streams_and_panels(tr_scored, tr_gate_wape, hard, warn, metrics, stream_meta=stream_meta)
     _audit_holdout_streams(
         ho_scored, warn, metrics, tr_primary=tr_scored, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,

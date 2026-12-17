@@ -861,7 +861,13 @@ def calibration_state_digest(
     if fit_p.is_file() and not fit_p.is_symlink():
         try:
             def _fit_row_ci(r: dict[str, Any], names: tuple[str, ...]) -> str:
-                low_m = {str(k).strip().lower(): v for k, v in r.items() if k is not None}
+                low_m: dict[str, Any] = {}
+                for k, v in r.items():
+                    if k is None:
+                        continue
+                    kl = str(k).strip().lower()
+                    if kl not in low_m or (not str(low_m[kl] or "").strip() and v is not None and str(v).strip()):
+                        low_m[kl] = v
                 for nm in names:
                     v = low_m.get(nm)
                     if v is not None and str(v).strip():
@@ -871,14 +877,14 @@ def calibration_state_digest(
             with fit_p.open(encoding="utf-8", errors="replace") as fh:
                 kept = sorted(
                     json.dumps((
-                        (r.get("split") or "").strip().lower(), _canon_csv_num(r.get("period") or r.get("year") or r.get("date")),
-                        str(r.get("stratum") or "").strip().lower(), str(r.get("metric") or "").strip().lower(),
-                        _canon_csv_num(r.get("observed")), _canon_csv_num(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted")),
-                        _canon_csv_num(r.get("ci_low") or r.get("modeled_low") or r.get("ci_lo") or r.get("lower") or r.get("q025")),
-                        _canon_csv_num(r.get("ci_high") or r.get("modeled_high") or r.get("ci_hi") or r.get("upper") or r.get("q975")),
-                        _canon_csv_num(r.get("ci50_low") or r.get("pi50_low") or r.get("q25")),
-                        _canon_csv_num(r.get("ci50_high") or r.get("pi50_high") or r.get("q75")),
-                        _canon_csv_num(r.get("pit") if r.get("pit") not in (None, "") else r.get("pit_value")),
+                        _fit_row_ci(r, ("split",)), _canon_csv_num(_fit_row_ci(r, ("period", "year", "date"))),
+                        _fit_row_ci(r, ("stratum",)), _fit_row_ci(r, ("metric",)),
+                        _canon_csv_num(_fit_row_ci(r, ("observed",))), _canon_csv_num(_fit_row_ci(r, ("modeled", "predicted"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci_low", "modeled_low", "ci_lo", "lower", "q025"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci_high", "modeled_high", "ci_hi", "upper", "q975"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci50_low", "pi50_low", "q25"))),
+                        _canon_csv_num(_fit_row_ci(r, ("ci50_high", "pi50_high", "q75"))),
+                        _canon_csv_num(_fit_row_ci(r, ("pit", "pit_value"))),
                         # Freeze ALL scoring-eligibility, grouping, forecast-identity, and calendar columns (#543-#546)
                         _fit_row_ci(r, ("model", "hypothesis", "model_id", "hypothesis_id", "member")),
                         _fit_row_ci(r, ("origin_period", "forecast_origin", "origin", "fold")),
@@ -895,7 +901,7 @@ def calibration_state_digest(
                         _fit_row_ci(r, ("obs_id", "observation_id")),
                     ), ensure_ascii=True)
                     for r in csv.DictReader(fh)
-                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(r.get("split") or "")
+                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(_fit_row_ci(r, ("split",)))
                 )
             h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
         except Exception:
