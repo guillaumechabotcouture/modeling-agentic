@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Sequence
+
+from v3.adapters._proc import _terminate_pg
 
 from v3._verifier.common import (
     _DET_SENS_TOKENS,
@@ -58,22 +61,323 @@ def _collect_prob_draw_counts(sens_doc: Any) -> list[tuple[str, int]]:
     return found
 
 
+_FROZEN_MODEL_SIBLING_EXTS = frozenset({".json", ".yaml", ".yml"})
+_MAX_FROZEN_SIBLING_BYTES = 4 * 1024 * 1024
+_MAX_FROZEN_SIBLINGS_COUNT = 16
+_MAX_FROZEN_SIBLINGS_TOTAL_BYTES = 10 * 1024 * 1024
+_SIBLING_BLOCKED_STEMS = frozenset({
+    "calibration", "calibration_fit", "scenarios", "sensitivity", "answer",
+    "holdout_eval", "holdout_seal_audit", "posterior_diagnostics", "verifier_report",
+    "v3_handoff", "claim_review", "claim_provenance", "policy_gate", "traceability",
+    "credentials", "secrets", "secret", "env",
+})
+_SIBLING_BLOCKED_SUBSTRS = (
+    "cache", "posterior_draw", "posterior_sample", "chain_draws", "mcmc_draws",
+    "credential", "secret", "api_key", "apikey", "private_key", "token",
+)
+_SIBLING_BLOCKED_DIRS = frozenset({"cache", "_cache", "tmp", "output", "outputs", "results", "artifacts"})
+
+
+def _has_symlink_between(path: Path, root: Path) -> bool:
+    cur = path
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return root.is_symlink()
+
+
+def _safe_copy_no_follow(src_res: Path, dst_root: Path, rel_p: Path) -> bool:
+    """Copy `src_res` into `dst_root / rel_p` rejecting any symlinked destination component or path escape."""
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        return False
+    dst_root_res = dst_root.resolve()
+    dst_f = dst_root / rel_p
+    cur_d = dst_root
+    for part in rel_p.parent.parts:
+        cur_d = cur_d / part
+        if cur_d.is_symlink():
+            return False
+        cur_d.mkdir(exist_ok=True)
+    if dst_f.is_symlink() or dst_f.exists():
+        return False
+    if dst_root_res not in dst_f.parent.resolve().parents and dst_f.parent.resolve() != dst_root_res:
+        return False
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(dst_f), flags, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src_res.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh)
+    except Exception:
+        try:
+            dst_f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return True
+
+
 def _copy_py_tree(src: Path, dst: Path) -> int:
+    if not src.is_dir() or src.is_symlink() or dst.is_symlink():
+        return 0
+    src_res = src.resolve()
     copied = 0
-    for pyf in src.rglob("*.py"):
-        if "__pycache__" in pyf.parts or pyf.is_symlink():
+    for pyf in sorted(src.rglob("*.py")):
+        if "__pycache__" in pyf.parts or _has_symlink_between(pyf, src):
             continue
-        out_p = dst / pyf.relative_to(src)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(pyf, out_p)
-        copied += 1
+        try:
+            py_res = pyf.resolve()
+            if src_res not in py_res.parents:
+                continue
+        except OSError:
+            continue
+        rel_p = pyf.relative_to(src)
+        if _safe_copy_no_follow(py_res, dst, rel_p):
+            copied += 1
     return copied
+
+
+def _is_safe_frozen_sibling_rel(rel_p: Path) -> bool:
+    if rel_p.is_absolute() or ".." in rel_p.parts or "__pycache__" in rel_p.parts:
+        return False
+    if any(part.startswith(".") for part in rel_p.parts):
+        return False
+    if any(part.lower() in _SIBLING_BLOCKED_DIRS or "cache" in part.lower() for part in rel_p.parts[:-1]):
+        return False
+    stem_l = rel_p.stem.lower()
+    rel_l = rel_p.as_posix().lower()
+    if stem_l in _SIBLING_BLOCKED_STEMS:
+        return False
+    if any(sub in rel_l for sub in _SIBLING_BLOCKED_SUBSTRS):
+        return False
+    return True
+
+
+def _copy_frozen_model_siblings(app_dir: Path, dst_model: Path) -> int:
+    """Copy frozen non-.py sibling JSON/YAML configs (e.g. `model/central_theta_frozen.json`) into cleanroom/probe sandbox (#539)."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink() or dst_model.is_symlink():
+        return 0
+    model_res = model_dir.resolve()
+    from v3.holdout_seal import _is_calibration_freeze_file, hash_tree_recursive
+
+    all_f = hash_tree_recursive(model_dir)
+    cal_f = {k: v for k, v in all_f.items() if _is_calibration_freeze_file(k)}
+    if not cal_f:
+        return 0
+    seal_aud = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    if isinstance(seal_aud, dict) and seal_aud.get("configured") is True:
+        auth_seal = (
+            isinstance(seal_aud.get("pre_holdout_freeze_digest"), str)
+            and len(seal_aud["pre_holdout_freeze_digest"].strip()) >= 16
+            and isinstance(seal_aud.get("pre_holdout_freeze_files"), list)
+            and bool(seal_aud["pre_holdout_freeze_files"])
+            and seal_aud.get("frozen_integrity_ok") is not False
+        )
+        if not auth_seal:
+            # Fail closed on malformed/tampered freeze metadata instead of copying unverified model/ files
+            return 0
+        cand_rels = sorted({str(x) for x in seal_aud["pre_holdout_freeze_files"] if str(x) in cal_f})
+    else:
+        cand_rels = sorted(cal_f)
+
+    copied = 0
+    total_bytes = 0
+    for rel in cand_rels:
+        if copied >= _MAX_FROZEN_SIBLINGS_COUNT:
+            break
+        rel_p = Path(rel)
+        suf = rel_p.suffix.lower()
+        if suf == ".py" or suf in _FORBIDDEN_CACHE_EXTS or suf not in _FROZEN_MODEL_SIBLING_EXTS:
+            continue
+        if not _is_safe_frozen_sibling_rel(rel_p):
+            continue
+        src_f = model_dir / rel_p
+        if not src_f.is_file() or _has_symlink_between(src_f, model_dir):
+            continue
+        try:
+            src_res = src_f.resolve()
+            fsize = src_res.stat().st_size
+            if (
+                model_res not in src_res.parents
+                or fsize > _MAX_FROZEN_SIBLING_BYTES
+                or (total_bytes + fsize) > _MAX_FROZEN_SIBLINGS_TOTAL_BYTES
+            ):
+                continue
+        except OSError:
+            continue
+        if _safe_copy_no_follow(src_res, dst_model, rel_p):
+            copied += 1
+            total_bytes += fsize
+    return copied
+
+
+def _expr_guards_sched_getaffinity(expr: ast.AST) -> bool:
+    """True if boolean test expression checks `hasattr(..., 'sched_getaffinity')` or `sys.platform`."""
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("hasattr", "getattr"):
+            if len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant) and sub.args[1].value == "sched_getaffinity":
+                return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "platform" and isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+            return True
+    return False
+
+
+def _try_catches_attr_error(node: ast.Try) -> bool:
+    for h in node.handlers:
+        if h.type is None:
+            return True
+        names: list[str] = []
+        if isinstance(h.type, ast.Name):
+            names.append(h.type.id)
+        elif isinstance(h.type, ast.Tuple):
+            names.extend(elt.id for elt in h.type.elts if isinstance(elt, ast.Name))
+        if any(nm in ("AttributeError", "Exception", "BaseException", "OSError") for nm in names):
+            return True
+    return False
+
+
+def _file_has_unguarded_sched_getaffinity(src: str) -> bool:
+    """AST-based check: return True if ANY `sched_getaffinity` call/attribute access lacks a local guard (#540)."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return "sched_getaffinity" in src
+
+    direct_imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os":
+            if any(al.name == "sched_getaffinity" for al in node.names):
+                direct_imported = True
+
+    unguarded = False
+
+    def _walk(node: ast.AST, guarded: bool) -> None:
+        nonlocal unguarded
+        if unguarded:
+            return
+        if isinstance(node, ast.Attribute) and node.attr == "sched_getaffinity":
+            if not guarded:
+                unguarded = True
+            return
+        if direct_imported and isinstance(node, ast.Name) and node.id == "sched_getaffinity":
+            if not guarded:
+                unguarded = True
+            return
+        if isinstance(node, ast.Try):
+            body_g = guarded or _try_catches_attr_error(node)
+            for stmt in node.body:
+                _walk(stmt, body_g)
+            for h in node.handlers:
+                _walk(h, guarded)
+            for stmt in node.orelse:
+                _walk(stmt, guarded)
+            for stmt in node.finalbody:
+                _walk(stmt, guarded)
+            return
+        if isinstance(node, ast.If):
+            _walk(node.test, guarded)
+            then_g = guarded or _expr_guards_sched_getaffinity(node.test)
+            for stmt in node.body:
+                _walk(stmt, then_g)
+            for stmt in node.orelse:
+                _walk(stmt, guarded)
+            return
+        if isinstance(node, ast.IfExp):
+            _walk(node.test, guarded)
+            _walk(node.body, guarded or _expr_guards_sched_getaffinity(node.test))
+            _walk(node.orelse, guarded)
+            return
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            cur_g = guarded
+            for val in node.values:
+                _walk(val, cur_g)
+                if _expr_guards_sched_getaffinity(val):
+                    cur_g = True
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child, guarded)
+
+    _walk(tree, False)
+    return unguarded
+
+
+def check_cross_os_portability(app_dir: Path, warn: list[str]) -> None:
+    """Warn if `model/*.py` calls Linux-only `os.sched_getaffinity` without a local guard/fallback (#540)."""
+    model_dir = app_dir / "model"
+    if not model_dir.is_dir() or model_dir.is_symlink():
+        return
+    unguarded_aff: list[str] = []
+    for pyf in sorted(model_dir.rglob("*.py")):
+        if "__pycache__" in pyf.parts or _has_symlink_between(pyf, model_dir):
+            continue
+        try:
+            src = pyf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "sched_getaffinity" in src and _file_has_unguarded_sched_getaffinity(src):
+            unguarded_aff.append(str(pyf.relative_to(app_dir)))
+    if unguarded_aff:
+        msg = (
+            f"cross-OS portability: {', '.join(unguarded_aff[:4])} calls Linux-only os.sched_getaffinity "
+            "without hasattr()/getattr() fallback (use os.cpu_count() or 1)"
+        )
+        if msg not in warn:
+            warn.append(msg)
+
+
+def _run_cleanroom_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_s: float,
+) -> tuple[int, str, str, bool, float]:
+    """Run a clean-room / probe subprocess in its own session with tagged descendant cleanup on every exit path (#538)."""
+    probe_tok = f"v3repro_{os.getpid()}_{time.time_ns()}_{secrets.token_hex(4)}"
+    sub_env = dict(env)
+    sub_env["_V3_STAGE_PROC_TOKEN"] = probe_tok
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=sub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    timed_out = False
+    out_b, err_b = b"", b""
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout_s)
+        rc = int(proc.returncode if proc.returncode is not None else 1)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_pg(proc, grace_s=1.0, stage_token=probe_tok)
+        try:
+            out_b, err_b = proc.communicate(timeout=2.0)
+        except Exception:
+            out_b, err_b = b"", b""
+        rc = -9
+    finally:
+        _terminate_pg(proc, grace_s=0.5, stage_token=probe_tok)
+    elapsed = round(time.monotonic() - t0, 2)
+    return (
+        rc,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+        timed_out,
+        elapsed,
+    )
 
 
 def _stage_cleanroom_workspace(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, warn: list[str], metrics: dict[str, Any],
 ) -> None:
     metrics["repro_cleanroom_py_files"] = _copy_py_tree((app_dir / "model").resolve(), tmp_model)
+    n_sib = _copy_frozen_model_siblings(app_dir, tmp_model)
+    if n_sib:
+        metrics["repro_cleanroom_frozen_siblings"] = n_sib
 
     src_data = (app_dir / "data_collected").resolve()
     man_src = src_data / "manifest.json"
@@ -407,7 +711,7 @@ def _resolve_frozen_and_unfrozen_py(app_dir: Path) -> tuple[list[str], list[str]
 
 
 def _discover_coupling_probe_file(
-    app_dir: Path, tmp_model: Path, hard: list[str],
+    app_dir: Path, tmp_model: Path, hard: list[str], *, warn: list[str] | None = None,
 ) -> Path | None:
     """Prefer frozen Stage-2a modules defining v3_coupling_probe(); reject unfrozen probe shadowing."""
     frozen_py, unfrozen_py, _ = _resolve_frozen_and_unfrozen_py(app_dir)
@@ -435,6 +739,11 @@ def _discover_coupling_probe_file(
             hard.append(
                 f"POST_FREEZE_BOLTON: unfrozen probe driver(s) ({', '.join(shadowers[:3])}) shadow "
                 f"frozen Stage-2a v3_coupling_probe() in '{chosen}'"
+            )
+        if warn is not None and "reproduce.py" in unfrozen_probes:
+            warn.append(
+                f"duplicate v3_coupling_probe() detected: frozen Stage-2a 'model/{chosen}' took precedence over "
+                "unfrozen 'model/reproduce.py' (keep one canonical probe in the frozen engine and load frozen sibling JSON/YAML configs fail-closed)"
             )
         return tmp_model / chosen
 
@@ -750,21 +1059,27 @@ def _run_cleanroom_coupling_probe(
     hard: list[str], warn: list[str], metrics: dict[str, Any],
     *, locked_contract_path: str | Path | None = None,
 ) -> None:
-    probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard)
+    probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
     if probe_file is None:
         return
+    metrics["host_coupling_probe_file"] = probe_file.relative_to(tmp_model).as_posix()
 
     probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_probe_mod")
     try:
-        p_res = subprocess.run(
-            [sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env,
-            capture_output=True, text=True, timeout=min(120, max(30, int(timeout_s // 2))),
+        p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+            [sys.executable, "-c", probe_runner],
+            cwd=tmp_root,
+            env=env,
+            timeout_s=min(120, max(30, int(timeout_s // 2))),
         )
-        if p_res.returncode != 0:
-            hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-400:].strip()}")
+        if p_to:
+            hard.append("COUPLING_FAIL: host-run v3_coupling_probe() timed out")
+            return
+        if p_rc != 0:
+            hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_rc}): {(p_err or p_out or '')[-400:].strip()}")
             return
         marker = "__V3_PROBE_JSON__"
-        jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+        jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")
         pobj = json.loads(jline) if jline else None
         probe_keys = (
             "same_engine_verified", "historical_intervention_present", "max_rel_diff_zero_vs_observed",
@@ -1103,6 +1418,7 @@ def check_pre_unlock_frozen_probe(
     forbidden_roots: Sequence[str | Path] | None = None,
 ) -> None:
     """Pre-unlock (Stage 2a) check of frozen-module v3_coupling_probe() so missing lever knobs fail BEFORE holdout unlock."""
+    check_cross_os_portability(app_dir, warn)
     model_dir, data_dir = app_dir / "model", app_dir / "data_collected"
     if not model_dir.is_dir() or not data_dir.is_dir():
         return
@@ -1125,13 +1441,14 @@ def check_pre_unlock_frozen_probe(
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
         for d in (tmp_data, tmp_model, tmp_out):
             d.mkdir(parents=True, exist_ok=True)
-        # Stage ONLY frozen calibration modules + data_collected (ensuring pre-unlock probe depends solely on frozen code)
+        # Stage ONLY frozen calibration modules + frozen sibling JSON/YAML configs + data_collected
         for rel in frozen_py:
             src_f = model_dir / rel
             if src_f.is_file() and not src_f.is_symlink():
                 dst_f = tmp_model / rel
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst_f)
+        _copy_frozen_model_siblings(app_dir, tmp_model)
         for init_f in sorted(model_dir.rglob("__init__.py")):
             if "__pycache__" not in init_f.parts and not init_f.is_symlink():
                 dst_f = tmp_model / init_f.relative_to(model_dir)
@@ -1154,12 +1471,17 @@ def check_pre_unlock_frozen_probe(
         probe_file = tmp_model / frozen_probe_rel
         probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_cal_probe_mod")
         try:
-            p_res = subprocess.run([sys.executable, "-c", probe_runner], cwd=str(tmp_root), env=env, capture_output=True, text=True, timeout=90)
-            if p_res.returncode != 0:
-                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_res.returncode}): {(p_res.stderr or p_res.stdout or '')[-300:].strip()}")
+            p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                [sys.executable, "-c", probe_runner], cwd=tmp_root, env=env, timeout_s=90,
+            )
+            if p_to:
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} timed out after 90s")
+                return
+            if p_rc != 0:
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_rc}): {(p_err or p_out or '')[-300:].strip()}")
                 return
             marker = "__V3_PROBE_JSON__"
-            jline = next((ln.split(marker, 1)[1] for ln in (p_res.stdout or "").splitlines() if marker in ln), "")
+            jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")
             pobj = json.loads(jline) if jline else None
             has_train, _ = _validate_probe_common(pobj, hard, label=f"pre-unlock frozen v3_coupling_probe({frozen_probe_rel})", metrics=metrics)
             if not isinstance(pobj, dict):
@@ -1206,21 +1528,7 @@ def check_offline_reproduction(
     repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
     if not repro.is_file() or not orig_scen.is_file():
         return
-    # Cross-OS portability guard: warn if model/*.py calls Linux-only os.sched_getaffinity without hasattr guard
-    unguarded_aff: list[str] = []
-    for pyf in sorted((app_dir / "model").rglob("*.py")):
-        if "__pycache__" in pyf.parts or pyf.is_symlink():
-            continue
-        try:
-            src = pyf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "sched_getaffinity" in src and not re.search(r"hasattr\s*\([^)]*sched_getaffinity", src):
-            unguarded_aff.append(str(pyf.relative_to(app_dir)))
-    if unguarded_aff:
-        warn.append(
-            f"cross-OS portability: {', '.join(unguarded_aff[:4])} calls Linux-only os.sched_getaffinity without hasattr() fallback (use os.cpu_count() or 1)"
-        )
+    check_cross_os_portability(app_dir, warn)
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
         tmp_root = Path(td).resolve()
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
@@ -1233,30 +1541,13 @@ def check_offline_reproduction(
             f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
             f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
         )
-        t0 = time.monotonic()
-        proc = subprocess.Popen(
-            [sys.executable, "-c", launcher], cwd=str(tmp_root), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        rc, out_s, err_s, timed_out, elapsed = _run_cleanroom_subprocess(
+            [sys.executable, "-c", launcher], cwd=tmp_root, env=env, timeout_s=timeout_s,
         )
-        try:
-            out_s, err_s = proc.communicate(timeout=timeout_s)
-            rc, elapsed = proc.returncode, round(time.monotonic() - t0, 2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.communicate()
+        if timed_out:
             hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
             metrics["repro_seconds"] = timeout_s
             return
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait()
         metrics["repro_seconds"] = elapsed
         if rc != 0:
             hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
@@ -1266,15 +1557,21 @@ def check_offline_reproduction(
             hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
             return
         repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
-        # Re-stage an independent clean copy of app_dir/model before running v3_coupling_probe() so mutable reproduce.py cannot alter frozen probe sources
-        tmp_probe_model = tmp_root / "_probe_model"
-        tmp_probe_model.mkdir(parents=True, exist_ok=True)
-        _copy_py_tree(app_dir / "model", tmp_probe_model)
-        probe_env = _build_cleanroom_env(app_dir, tmp_root, tmp_probe_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
-        _run_cleanroom_coupling_probe(
-            app_dir, tmp_root, tmp_probe_model, tmp_data, probe_env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
-            locked_contract_path=locked_contract_path,
-        )
+        # Re-stage an independent fresh temp root AFTER reproduce.py exits (prevents pre-created symlink escape inside tmp_root)
+        with tempfile.TemporaryDirectory(prefix="v3_probe_") as probe_td:
+            probe_root = Path(probe_td).resolve()
+            probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
+            for d in (probe_data, probe_model, probe_out):
+                d.mkdir(parents=True, exist_ok=True)
+            _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
+            probe_env = _build_cleanroom_env(
+                app_dir, probe_root, probe_model, probe_data, probe_out,
+                extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+            )
+            _run_cleanroom_coupling_probe(
+                app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
+                locked_contract_path=locked_contract_path,
+            )
         _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
 
 

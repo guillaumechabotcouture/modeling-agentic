@@ -25,6 +25,7 @@ from v3._verifier.common import (
     _infer_expected_replicate_specs,
     _is_ambiguous_burden_metric,
     _is_signed_metric,
+    _is_superseded_hist_key,
     _load_csv_rows,
     _metric_tokens,
     _read_holdout_audit_state,
@@ -69,7 +70,8 @@ _TAIL_EXCLUDE = frozenset({
 })
 _TAIL_HIST_ATTEMPT_KEYS = frozenset({
     "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
-    "failed_attempts", "superseded_attempts", "ess_history", "adaptation_history",
+    "failed_attempts", "superseded_attempts", "superseded_fits", "superseded_models", "superseded_runs",
+    "prior_fits", "archived_fits", "ess_history", "adaptation_history",
     "attempt_history", "run_history",
 })
 _TAIL_HIST_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
@@ -105,12 +107,20 @@ def _check_tail_explosion(
 
 
 def _scan_dict_tail_explosion(
-    obj: Any, prefix: str, out: list[str], *, in_ppc_ctx: bool = False, in_list_item: bool = False,
+    obj: Any,
+    prefix: str,
+    out: list[str],
+    *,
+    in_ppc_ctx: bool = False,
+    in_list_item: bool = False,
+    w_map: dict[str, float] | None = None,
+    in_active_hyp: bool = False,
 ) -> None:
     if isinstance(obj, dict):
         leaf_k = prefix.split(".")[-1].split("[", 1)[0].lower() if prefix else ""
         st_l = str(obj.get("status") or "").strip().lower()
-        if leaf_k not in _TAIL_CORE_BLOCKS:
+        is_weighted_leaf = bool(w_map and leaf_k in w_map and w_map[leaf_k] > 1e-6)
+        if leaf_k not in _TAIL_CORE_BLOCKS and not is_weighted_leaf:
             if obj.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
                 return
             if in_list_item and st_l in _TAIL_HIST_STATUSES:
@@ -125,10 +135,20 @@ def _scan_dict_tail_explosion(
         met_name = str(obj.get("metric") or prefix.split(".")[-1])
         if (hit := _check_tail_explosion(prefix, met_name, mean_v, med_v, p95_v, ci_low=lo_v, point_v=pt_v, in_ppc_ctx=in_ppc_ctx)):
             out.append(hit)
+        sib_keys = {str(x).strip().lower() for x in obj}
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl not in _TAIL_SKIP and isinstance(v, (dict, list)):
-                _scan_dict_tail_explosion(v, f"{prefix}.{k}", out, in_ppc_ctx=in_ppc_ctx or kl in _TAIL_PPC, in_list_item=False)
+            c_active = in_active_hyp or bool(w_map and kl in w_map and w_map[kl] > 1e-6)
+            if (kl in _TAIL_SKIP and not c_active) or _is_superseded_hist_key(kl, w_map, in_active_hyp=in_active_hyp, sibling_keys=sib_keys):
+                continue
+            if isinstance(v, (dict, list)):
+                _scan_dict_tail_explosion(
+                    v, f"{prefix}.{k}", out,
+                    in_ppc_ctx=in_ppc_ctx or kl in _TAIL_PPC,
+                    in_list_item=False,
+                    w_map=w_map,
+                    in_active_hyp=c_active,
+                )
     elif isinstance(obj, list):
         for idx, it in enumerate(obj[:30]):
             if isinstance(it, dict):
@@ -138,6 +158,8 @@ def _scan_dict_tail_explosion(
                     out,
                     in_ppc_ctx=in_ppc_ctx,
                     in_list_item=True,
+                    w_map=w_map,
+                    in_active_hyp=in_active_hyp,
                 )
 
 

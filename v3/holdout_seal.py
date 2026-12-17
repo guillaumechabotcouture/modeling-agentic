@@ -249,11 +249,27 @@ def _is_safe_posterior_summary_dict(val: Any) -> bool:
             return False
     return True
 _BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
-    r"^(?:no_refit(?:_after_unlock|_post_unlock|_on_holdout)?|uses_frozen_posterior|frozen_parameters|fitted_model_unchanged|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
+    r"^(?:(?:stage2b_|holdout_|holdout_eval_|post_unlock_|after_unlock_|policy_|replay_)?"
+    r"(?:no|zero|non)_?(?:post_unlock_|after_unlock_)?(?:refit|refitting|recalibration|reestimation)"
+    r"(?:_after_unlock|_post_unlock|_on_holdout|_performed|_verified|_enforced|_confirmed|_guaranteed)?"
+    r"|(?:stage2b_|holdout_|post_unlock_)?(?:refit_free|not_refitted|not_recalibrated)"
+    r"|uses_frozen_posterior|frozen_parameters(?:_used|_verified)?|parameters_(?:frozen|unchanged)|parameter_freeze_verified"
+    r"|fitted_model_unchanged|frozen_model_unchanged|model_frozen|calibration_frozen"
+    r"|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
 )
+_BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE = re.compile(
+    r"^(?:(?:post_unlock_|after_unlock_|holdout_|stage2b_)?(?:(?:n|num)_?refits?|refits|refit_count))$"
+)
+_BENIGN_HOLDOUT_SEAL_META_RE = re.compile(
+    r"^(?:holdout_looks|seal_status|single_look(?:_enforced|_verified|_holdout|_discipline)?)$"
+)
+_VALID_BENIGN_SEAL_STATUSES = frozenset({
+    "sealed", "unlocked", "partially_sealed", "not_configured", "unsealed",
+    "literature_only", "unverified", "unlocked_no_refit", "frozen", "post_unlock",
+})
 _NON_REFIT_NEG_TOKENS = frozenset({"no", "not", "non", "without", "never", "zero", "free", "skip", "skipped", "avoid", "avoided"})
 _BENIGN_HOLDOUT_NON_REFIT_RE = re.compile(
-    r"^(?:(?:was_|is_|parameters?_|posterior_|model_|post_unlock_|after_unlock_|holdout_|holdout_eval_|stage2b_|layer_off_|policy_|replay_)?(?:refit|refitted|recalibrated|reestimated|retuned)(?:_performed|_status|_after_unlock|_post_unlock|_on_holdout|_used)?)$"
+    r"^(?:(?:was_|is_|parameters?_|posterior_|model_|post_unlock_|after_unlock_|holdout_|holdout_eval_|stage2b_|layer_off_|policy_|replay_)?(?:refit|refitted|refitting|recalibrated|recalibration|reestimated|reestimation|retuned)(?:_performed|_status|_after_unlock|_post_unlock|_on_holdout|_used)?)$"
 )
 _DIAGNOSTIC_ECHO_TOKENS = frozenset("rhat psrf ess pareto stacking".split())
 _DIAGNOSTIC_ECHO_EXACT = frozenset({
@@ -522,6 +538,28 @@ def _classify_mutation_payload_key(key: str, val: Any) -> str | None:
         if _BENIGN_HOLDOUT_REF_RE.match(norm):
             return None if _is_benign_posterior_ref_string(val) else "hard_mutation"
         return "hard_mutation"
+    if _BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE.match(norm):
+        if isinstance(val, bool):
+            return "hard_mutation"
+        if isinstance(val, int) and val == 0:
+            return None
+        if isinstance(val, float) and val == 0.0:
+            return None
+        return "hard_mutation"
+    if _BENIGN_HOLDOUT_SEAL_META_RE.match(norm):
+        if norm == "holdout_looks":
+            if val is None or (isinstance(val, int) and not isinstance(val, bool) and val in (0, 1)):
+                return None
+            if isinstance(val, float) and val in (0.0, 1.0):
+                return None
+            return "hard_mutation"
+        if norm == "seal_status":
+            if val is None or (isinstance(val, str) and val.strip().lower() in _VALID_BENIGN_SEAL_STATUSES):
+                return None
+            return "hard_mutation"
+        if isinstance(val, bool):
+            return None if val is True else "hard_mutation"
+        return "hard_mutation"
     if _BENIGN_HOLDOUT_NON_REFIT_RE.match(norm) and not (toks & _NON_REFIT_NEG_TOKENS):
         if val is False or (isinstance(val, str) and val.strip().lower() in ("none", "no", "false")):
             return None
@@ -606,14 +644,22 @@ def _contains_mutation_payload(obj: Any) -> bool:
 def is_post_unlock_metadata_key(key: str, *, depth: int = 0, parent_key: str = "", in_protected_subtree: bool = False, in_cv_subtree: bool = False) -> bool:
     """True if a `calibration.json` key is legitimate host/Stage-2b metadata, holdout eval, or timing info."""
     kl = str(key).strip().lower()
-    if not kl or in_protected_subtree or _is_core_cal_key(kl):
+    if not kl or in_protected_subtree:
+        return False
+    _, norm = _key_tokens(kl)
+    if not in_cv_subtree and norm and (
+        _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm)
+        or _BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE.match(norm)
+        or _BENIGN_HOLDOUT_SEAL_META_RE.match(norm)
+    ):
+        return True
+    if _is_core_cal_key(kl):
         return False
     if (depth == 0 and (kl in _CAL_TOP_EPHEMERAL or kl in _CAL_TOP_META)) or kl in _CAL_EPHEMERAL_KEYS or kl in _CAL_POST_META_KEYS:
         return True
     pl = str(parent_key).strip().lower()
     if (pl and (pl == "stage2a_status" or pl.endswith(("_status", "_gate", "_audit"))) and kl in _STATUS_PARENT_META) or (pl.endswith("_benchmark") and kl in ("seconds", "omp_num_threads")) or kl.endswith(("_notes", "_reason", "_reasons")):
         return True
-    _, norm = _key_tokens(kl)
     if any(t in kl for t in _CAL_EPHEMERAL_SUBSTRS) or _CAL_EPHEMERAL_RE.search(norm):
         return True
     has_pre = bool(_CAL_PREHOLDOUT_RE.search(norm))
@@ -1503,7 +1549,19 @@ class HoldoutSealManager:
             pre_sf = set(led.get("pre_holdout_state_files") or ())
             cur_sf = set(_list_calibration_state_files(self.app_dir))
             for rel in sorted(cur_sf - pre_sf):
-                details.append(f"output/{rel} (new_state_or_refit_payload)")
+                offending = ""
+                if _STANDALONE_REPLAY_JSON_RE.match(Path(rel).name.lower()):
+                    try:
+                        rdoc = json.loads((self.app_dir / "output" / rel).read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(rdoc, dict):
+                            h_hits, _ = _scan_post_unlock_payload(rdoc)
+                            if h_hits:
+                                offending = f": {', '.join(h_hits[:4])}"
+                        else:
+                            offending = ": non_dict_json"
+                    except Exception:
+                        offending = ": unreadable_json"
+                details.append(f"output/{rel} (new_state_or_refit_payload{offending})")
             for rel in sorted(pre_sf - cur_sf):
                 if not (self.app_dir / "output" / rel).is_file():
                     details.append(f"output/{rel} (deleted)")

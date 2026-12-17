@@ -44,12 +44,60 @@ HOLDOUT_SPLIT_ALIASES = frozenset({"holdout", "test", "validation", "oos"})
 HOLDOUT_SPLIT_TOKENS = ("holdout", "test", "validation", "oos", "eval", "forecast")
 CAVEAT_PUBLISHABLE_CODES = frozenset({"FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_NOISE_SPONGE", "PIVOTAL_TARGET_MISS"})
 STRUCTURAL_REPAIR_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
+    "CONV_RHAT", "CONV_ESS", "CONV_WALL_STOP", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
     "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "SATURATION_RATIO",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
     "FIT_ROLLING_COLLAPSE", "PIVOTAL_TARGET_MISS", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
+_HIST_ATTEMPT_KEYS = frozenset({
+    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
+    "failed_attempts", "superseded_attempts", "superseded_fits", "superseded_models", "superseded_runs",
+    "prior_fits", "archived_fits", "ess_history", "adaptation_history",
+    "attempt_history", "run_history",
+})
+_CORE_PROD_BLOCKS = frozenset({
+    "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
+    "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
+    "posterior_predictive", "ppc", "predictive_summary", "predictive_checks", "predictive",
+    "scalar_outputs", "scenarios",
+})
+_IDENT_META_KEYS = frozenset({
+    "parameters", "by_hypothesis", "prior_dominated_params", "boundary_hits",
+    "n_free_params", "n_train_obs", "obs_per_param", "n_data_constrained",
+    "n_prior_dominated", "fraction_prior_dominated", "hypothesis", "notes", "summary",
+})
+_IDENT_BLOCK_SIGNAL_KEYS = ("parameters", "n_free_params", "n_train_obs", "n_data_constrained", "n_prior_dominated", "obs_per_param")
+
+
+def _hist_base_key(kl: str) -> str:
+    if kl.startswith("superseded_"):
+        return kl[len("superseded_") :]
+    if kl.endswith("_superseded"):
+        return kl[: -len("_superseded")]
+    return kl
+
+
+def _is_superseded_hist_key(
+    kl: str,
+    w_map: dict[str, float] | None = None,
+    *,
+    in_active_hyp: bool = False,
+    sibling_keys: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True only for genuine historical/superseded archive containers (never active hypotheses or inner fields)."""
+    if kl in _CORE_PROD_BLOCKS:
+        return False
+    if w_map and kl in w_map and w_map[kl] > 1e-6:
+        return False
+    if kl in _HIST_ATTEMPT_KEYS:
+        return True
+    base = _hist_base_key(kl)
+    if base == kl or in_active_hyp:
+        return False
+    if w_map and base in w_map and w_map[base] > 1e-6:
+        return sibling_keys is not None and base in sibling_keys
+    return True
 _RHAT_KEYS = frozenset({"rhat", "rhat_max", "r_hat", "r_hat_max", "psrf", "split_rhat", "gelman_rubin"})
 _ESS_KEYS = frozenset({"ess", "posterior_ess", "effective_sample_size"})
 _SYNTH_ESS_KEYS = frozenset({"min_rep_ess", "synthetic_recovery_ess", "recovery_min_ess"})
@@ -85,6 +133,8 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("FIT_ROLLING_COLLAPSE", ("rolling-origin forecast collapse",)),
     ("FIT_AMPLITUDE_COLLAPSE", ("flat-line / amplitude-collapse", "panel-wide amplitude collapse")),
     ("FIT_NOISE_SPONGE", ("over-inflated predictive noise band", "panel-wide over-inflated predictive noise")),
+    ("STALE_CALIBRATION_MISMATCH", ("stale_calibration_mismatch", "stale calibration.json", "posterior_draws_sha256", "posterior_diagnostics.json disagrees")),
+    ("CONV_WALL_STOP", ("conv_wall_stop", "stopped early (stopped_reason=")),
     ("CONV_RHAT", ("r-hat", "rhat", "psrf", "non-converged posterior")),
     ("INVALID_STACKING_METADATA", ("invalid ensemble_stacking count", "malformed ensemble_stacking")),
     ("STACKING_COLLAPSE", ("degenerate rolling-origin stacking", "no usable rolling-origin folds")),
@@ -601,6 +651,15 @@ def _audit_contracted_sweep_variance(
             for hk, hv in by_h.items():
                 if isinstance(hv, dict) and (not sealed_preholdout or not _is_holdout_key_name(hk)):
                     _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.by_hypothesis.{hk}.parameters")
+        for hk, hv in ident.items():
+            hkl = str(hk).strip().lower()
+            if hkl in _IDENT_META_KEYS or not isinstance(hv, dict):
+                continue
+            if not any(sk in hv for sk in _IDENT_BLOCK_SIGNAL_KEYS):
+                continue
+            if sealed_preholdout and _is_holdout_key_name(hk):
+                continue
+            _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.{hk}.parameters")
         _check_param_summary(doc.get("parameters"), "calibration.json:parameters")
         for map_k in ("hypotheses", "models"):
             if isinstance(hyps := doc.get(map_k), dict):
@@ -994,6 +1053,7 @@ _REPLICATE_SKIP_SUBTREES = frozenset({
     "rolling_origin", "folds", "benchmark_replay", "external_benchmarks",
     "attempts", "rejected_attempts", "pilot_runs", "prior_attempts",
     "diagnostic_attempts", "failed_attempts", "superseded_attempts",
+    "superseded_fits", "superseded_models", "superseded_runs", "prior_fits", "archived_fits",
     "attempt_history", "run_history",
 }) | _POST_UNLOCK_REPLAY_SKIP_KEYS
 _INT_STR_RE = re.compile(r"^[-+]?\d+(?:\.0+)?$")
@@ -1170,6 +1230,7 @@ def _scan_json_replicate_balance(
     *,
     fallback_expected_n: dict[str, int] | int | None = None,
     fallback_expected_ids: dict[str, set[str]] | None = None,
+    w_map: dict[str, float] | None = None,
 ) -> None:
     """Walk calibration/sensitivity JSON for typed replicate/chain/cloud counts or ID vectors and verify balance."""
     if not isinstance(doc, dict):
@@ -1181,16 +1242,18 @@ def _scan_json_replicate_balance(
     )
     base_exp_ids: dict[str, set[str]] = dict(fallback_expected_ids or {})
 
-    def _walk(obj: Any, path: str, inherited_n: dict[str, int]) -> None:
+    def _walk(obj: Any, path: str, inherited_n: dict[str, int], *, in_active_hyp: bool = False) -> None:
         if not isinstance(obj, dict) or _is_inactive_rep_block(obj):
             return
         cur_n = dict(inherited_n)
         local_declared = _extract_block_family_n(obj)
         cur_n.update(local_declared)
+        sib_keys = {str(x).strip().lower() for x in obj}
         for k, v in obj.items():
             kl = str(k).strip().lower()
             cp = f"{path}.{k}" if path else f"{root_label}:{k}"
-            if kl in _REPLICATE_SKIP_SUBTREES or "fold" in kl or "rolling" in kl:
+            c_active = in_active_hyp or bool(w_map and kl in w_map and w_map[kl] > 1e-6)
+            if (kl in _REPLICATE_SKIP_SUBTREES and not c_active) or _is_superseded_hist_key(kl, w_map, in_active_hyp=in_active_hyp, sibling_keys=sib_keys) or (("fold" in kl or "rolling" in kl) and not c_active):
                 continue
             if kl in _REPLICATE_FAMILY_COUNT_KEYS:
                 fam = _REPLICATE_FAMILY_COUNT_KEYS[kl]
@@ -1242,11 +1305,11 @@ def _scan_json_replicate_balance(
                         )
                 continue
             if isinstance(v, dict):
-                _walk(v, cp, cur_n)
+                _walk(v, cp, cur_n, in_active_hyp=c_active)
             elif isinstance(v, list):
                 for idx, it in enumerate(v[:20]):
                     if isinstance(it, dict):
-                        _walk(it, f"{cp}[{idx}]", cur_n)
+                        _walk(it, f"{cp}[{idx}]", cur_n, in_active_hyp=c_active)
 
     _walk(doc, "", base_exp_n)
 

@@ -215,10 +215,12 @@ def test_orchestrator_cache_scrubbing_outside_stage1_and_critics(tmp_path: Path)
         "MA_ACQUIRE_BLOB_PREFIX": "",
     }
 
-    # Critics ALWAYS receive locked cache env (both unsealed AND sealed)
+    # Critics ALWAYS receive locked cache env (both unsealed AND sealed) + v4.5.3 run process token (#538)
     orch._seal_active = False
     orch._call_critic("stage125_data_sufficiency_critic", "audit", budget=1.0)
-    assert critic_envs["stage125_data_sufficiency_critic"] == {
+    crit_env_s125 = critic_envs["stage125_data_sufficiency_critic"]
+    assert crit_env_s125.get("_V3_RUN_PROC_TOKEN", "").startswith("v3run_")
+    assert {k: v for k, v in crit_env_s125.items() if k != "_V3_RUN_PROC_TOKEN"} == {
         "MA_ACQUIRE_CACHE": "off",
         "MA_ACQUIRE_CACHE_LOCKED": "1",
         "MA_ACQUIRE_CACHE_DIR": "",

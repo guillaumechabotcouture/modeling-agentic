@@ -1,7 +1,7 @@
 """Domain-agnostic vectorized Bayesian calibration, diagnostics, pre-lock sanity checks, and SMC likelihood."""
 from __future__ import annotations
 
-import atexit, concurrent.futures, contextlib, csv, inspect, json, math, multiprocessing, os, pickle, sys, tempfile, threading, time, warnings
+import atexit, concurrent.futures, contextlib, csv, hashlib, inspect, json, math, multiprocessing, os, pickle, sys, tempfile, threading, time, warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -571,11 +571,92 @@ def build_posterior_diagnostics(
     })
 
 
+_DRAW_AUTO_EXCL_TOKENS = ("holdout", "trial_replay", "rct_replay", "psa", "sensitivity", "calibration_fit")
+
+
+def _has_symlink_between(path: Path, root: Path) -> bool:
+    cur = path
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return root.is_symlink()
+
+
+def compute_posterior_draws_sha256(
+    out_dir: str | Path,
+    *,
+    paths: Sequence[str | Path] | None = None,
+) -> dict[str, str]:
+    """Compute `{rel_path: sha256}` bindings for posterior draw files under `out_dir` (recursive, symlink-safe, Issue #536)."""
+    raw_dir = Path(out_dir)
+    if raw_dir.is_symlink():
+        if paths is not None:
+            raise ValueError(f"Refusing to hash posterior draws under symlinked directory: {raw_dir}")
+        return {}
+    base = raw_dir.resolve()
+    if not base.is_dir():
+        if paths is not None:
+            raise FileNotFoundError(f"Posterior draws output directory does not exist: {raw_dir}")
+        return {}
+    cands: list[Path] = []
+    if paths is not None:
+        for raw in paths:
+            p = Path(raw)
+            if p.is_absolute():
+                cand = p
+            else:
+                cand = base / p
+                if not cand.exists() and not cand.is_symlink() and p.parts and p.parts[0] == base.name and len(p.parts) > 1:
+                    alt = base / Path(*p.parts[1:])
+                    if alt.exists() or alt.is_symlink():
+                        cand = alt
+            if _has_symlink_between(cand, base):
+                raise ValueError(f"Refusing to hash symlinked posterior draws path: {raw}")
+            if not cand.is_file():
+                raise FileNotFoundError(f"Posterior draws file not found: {raw}")
+            res = cand.resolve()
+            if base not in res.parents:
+                raise ValueError(f"Posterior draws path escapes output directory: {raw}")
+            cands.append(cand)
+    else:
+        seen_p: set[Path] = set()
+        for pat in ("posterior_draws*.npz", "posterior_draws*.csv", "posterior_samples*.npz", "posterior_samples*.csv"):
+            for cand in sorted(base.rglob(pat)):
+                if cand in seen_p or not cand.is_file() or _has_symlink_between(cand, base):
+                    continue
+                rel_l = cand.relative_to(base).as_posix().lower()
+                if any(tok in rel_l for tok in _DRAW_AUTO_EXCL_TOKENS):
+                    continue
+                seen_p.add(cand)
+                cands.append(cand)
+    out: dict[str, str] = {}
+    for cand in cands:
+        if not cand.is_file() or _has_symlink_between(cand, base):
+            continue
+        try:
+            res = cand.resolve()
+            if base not in res.parents:
+                continue
+            rel = res.relative_to(base).as_posix()
+            h = hashlib.sha256()
+            with res.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+            out[rel] = h.hexdigest()
+        except OSError:
+            if paths is not None:
+                raise
+            continue
+    return dict(sorted(out.items()))
+
+
 def write_posterior_diagnostics(
     out_path: str | Path,
     diag: Mapping[str, Any],
     *,
     label: str | None = None,
+    draws_path: str | Path | Sequence[str | Path] | None = None,
 ) -> Path:
     """Atomically write or merge a hypothesis entry into `output/posterior_diagnostics.json`.
 
@@ -600,6 +681,10 @@ def write_posterior_diagnostics(
     clean_diag = _sanitize_json_obj(dict(diag))
     eff_label = str(label or clean_diag.get("label") or "H1")
     clean_diag["label"] = eff_label
+    if draws_path is not None:
+        d_list = [draws_path] if isinstance(draws_path, (str, Path)) else list(draws_path)
+        bound = compute_posterior_draws_sha256(parent, paths=d_list)
+        clean_diag["posterior_draws_sha256"] = bound
 
     lock_path = parent / f".{p.name}.lock"
     if lock_path.is_symlink():

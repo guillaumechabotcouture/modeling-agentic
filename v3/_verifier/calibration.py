@@ -10,7 +10,11 @@ from typing import Any
 
 from v3._verifier.common import (
     HOLDOUT_SPLIT_ALIASES,
+    _CORE_PROD_BLOCKS,
     _ESS_KEYS,
+    _HIST_ATTEMPT_KEYS,
+    _IDENT_BLOCK_SIGNAL_KEYS,
+    _IDENT_META_KEYS,
     _POST_UNLOCK_REPLAY_SKIP_KEYS,
     _RHAT_KEYS,
     _SYNTH_ESS_KEYS,
@@ -23,6 +27,7 @@ from v3._verifier.common import (
     _first_finite_float,
     _infer_expected_replicate_specs,
     _is_holdout_key_name,
+    _is_superseded_hist_key,
     _load_csv_rows,
     _load_draw_columns_from_output,
     _match_target_name,
@@ -30,6 +35,7 @@ from v3._verifier.common import (
     _safe_read_yaml,
     _scan_json_replicate_balance,
     _scan_posterior_files_replicate_balance,
+    _sha256,
     _to_float,
 )
 from v3._verifier.policy import _scan_dict_tail_explosion
@@ -44,16 +50,38 @@ _TREND_REV_KEYS = ("trend_reversed", "trend_sign_reversed", "wrong_sign_trend", 
 _NON_CONVERGENCE_SKIP_KEYS = frozenset({
     "compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks",
 }) | _POST_UNLOCK_REPLAY_SKIP_KEYS
-_CORE_PROD_BLOCKS = frozenset({
-    "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
-    "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
-})
-_HIST_ATTEMPT_KEYS = frozenset({
-    "attempts", "rejected_attempts", "pilot_runs", "prior_attempts", "diagnostic_attempts",
-    "failed_attempts", "superseded_attempts", "ess_history", "adaptation_history",
-    "attempt_history", "run_history",
-})
 _HIST_ATTEMPT_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
+_WALL_STOP_RE = re.compile(r"(?:max_wall|wall_?clock|timeout|timed_?out|deadline)", re.I)
+_WALL_STOP_NEG_PREFIX_RE = re.compile(r"(?:^|[^a-z0-9])(?:no|not|without|never|before)[\s_-]{0,3}$", re.I)
+
+
+def _extract_wall_stop_reason(raw: Any) -> str | None:
+    """Return normalized wall-clock/timeout stop string iff non-negated, else `None`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if x is not None and not isinstance(x, bool) and str(x).strip()]
+        text = "; ".join(parts)
+    else:
+        return None
+    if not text:
+        return None
+    for m in _WALL_STOP_RE.finditer(text):
+        prefix = text[max(0, m.start() - 16) : m.start()]
+        if not _WALL_STOP_NEG_PREFIX_RE.search(prefix):
+            return text
+    return None
+
+
+def _has_symlink_component(path: Path, root: Path) -> bool:
+    cur = path
+    while cur != root and cur != cur.parent:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return root.is_symlink()
 
 
 def _obj_trend_reversed(obj: dict[str, Any]) -> bool:
@@ -765,8 +793,9 @@ def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, flo
 
 def _audit_convergence_and_prelock(
     cal_doc: dict[str, Any], hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str, is_deep: bool = False,
+    app_dir: Path | None = None,
 ) -> dict[str, float]:
-    """Audit convergence (production vs synthetic-recovery ESS, R-hat, Pareto-k) + Bug #3 pre-lock sanity gates."""
+    """Audit convergence (production vs synthetic-recovery ESS, R-hat, Pareto-k, posterior_diagnostics.json cross-check) + pre-lock sanity gates."""
     if cal_doc.get("degenerate") is True:
         hard.append("calibration.json reports degenerate=True (zero posterior mass)")
     est = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
@@ -779,6 +808,7 @@ def _audit_convergence_and_prelock(
     ess_ent, synth_ess, synth_crash = [], [], []
     rhat_ent, synth_rhat, pk_ent = [], [], []
     surr_ent: list[tuple[str, dict[str, Any], bool]] = []
+    wall_stop_ent: list[tuple[str, str, float | None, float | None, bool]] = []
     cons_viols, neg_r2_hits, tail_flag_hits = [], [], []
     cons_seen, max_cons_err = False, None
 
@@ -880,6 +910,11 @@ def _audit_convergence_and_prelock(
         )
         if not in_fold and not cur_hist_attempt and not in_synth and is_surr_obj:
             surr_ent.append((path or "calibration.json", obj, minor_w))
+        if not in_fold and not cur_hist_attempt and not in_synth and (sr_hit := _extract_wall_stop_reason(obj.get("stopped_reason"))) is not None:
+            loc_ess = next((_num(obj[ek]) for ek in ("ess", "posterior_ess", "effective_sample_size") if ek in obj and obj[ek] is not None), None)
+            loc_rh = next((_num(obj[rk]) for rk in ("rhat_max", "rhat", "r_hat_max", "r_hat", "psrf", "split_rhat", "gelman_rubin") if rk in obj and obj[rk] is not None), None)
+            wall_stop_ent.append((path or "calibration.json", sr_hit, loc_ess, loc_rh, minor_w))
+        sib_keys = {str(x).strip().lower() for x in obj}
         for k, v in obj.items():
             kl, cp = str(k).lower(), f"{path}.{k}".lstrip(".")
             if kl in _NON_CONVERGENCE_SKIP_KEYS:
@@ -888,11 +923,12 @@ def _audit_convergence_and_prelock(
                 continue
             if isinstance(v, dict) and _is_legit_disqualified(kl, v, w_map):
                 continue
-            c_hist = cur_hist_attempt or (kl in _HIST_ATTEMPT_KEYS)
-            c_conv_diag = in_conv_diag or (kl == "convergence_diagnosis")
             c_active_hyp = cur_active_hyp or (kl in w_map and w_map[kl] > 1e-6)
+            c_hist = cur_hist_attempt or _is_superseded_hist_key(kl, w_map, in_active_hyp=cur_active_hyp, sibling_keys=sib_keys)
+            c_conv_diag = in_conv_diag or (kl == "convergence_diagnosis")
             cm = minor_w or (kl in w_map and 0.0 < w_map[kl] <= 0.05)
-            cf, cs = in_fold or ("fold" in kl or "rolling" in kl), in_synth or any(t in kl for t in _SYNTH_REC_TOKENS)
+            cf = in_fold or (("fold" in kl or "rolling" in kl) and not c_active_hyp)
+            cs = in_synth or any(t in kl for t in _SYNTH_REC_TOKENS)
             cho = in_ho or any(t in kl for t in ("holdout", "oos", "test", "validation"))
             if not cf and not c_hist:
                 if kl in _SYNTH_ESS_KEYS:
@@ -921,9 +957,317 @@ def _audit_convergence_and_prelock(
     _scan(cal_doc)
     _collect_fork_invariance(cal_doc, metrics)
 
+    # Issue #536: Cross-check output/posterior_diagnostics.json + declared posterior_draws_sha256 bindings
+    # Capture calibration.json-only convergence baseline before merging sidecar worst-case entries
+    cal_only_active_ess_present = any(not mw for _, _, mw in ess_ent)
+    cal_only_ess = [float(v) for _, v, mw in ess_ent if not mw and v is not None and math.isfinite(v)]
+    cal_only_rhat = [float(v) for _, v, mw in rhat_ent if not mw and v is not None and math.isfinite(v)]
+    cal_min_ess = min(cal_only_ess) if cal_only_ess else None
+    cal_max_rhat = max(cal_only_rhat) if cal_only_rhat else None
+
+    # Resolve discarded/disqualified hypotheses recorded in calibration.json so legacy pilot entries in merged sidecars do not block healthy fits
+    cal_discarded_hyps: set[str] = set()
+    for map_k in ("hypotheses", "models"):
+        if isinstance(hm := cal_doc.get(map_k), dict):
+            for hk, hv in hm.items():
+                hkl = str(hk).strip().lower()
+                if isinstance(hv, dict) and _is_legit_disqualified(hkl, hv, w_map):
+                    cal_discarded_hyps.add(hkl)
+
+    # Fill missing sibling ESS/R-hat on top-level/sampler wall-stop blocks from calibration.json baseline
+    wall_stop_ent = [
+        (
+            wp,
+            wr,
+            we if we is not None else (cal_min_ess if wp in ("calibration.json", "sampler") else None),
+            wrh if wrh is not None else (cal_max_rhat if wp in ("calibration.json", "sampler") else None),
+            wmw,
+        )
+        for wp, wr, we, wrh, wmw in wall_stop_ent
+    ]
+
+    decl_t_pre = _to_float(samp.get("deep_mode_ess_target"))
+    decl_m_pre, _ = _parse_strict_bool(samp.get("deep_mode_ess_target_met"))
+    deep_active_any_stage = bool(is_deep or decl_m_pre is False or (decl_t_pre is not None and decl_t_pre >= 500.0))
+    eff_ess_floor_any = 500.0 if deep_active_any_stage else 50.0
+
+    sidecar_doc: dict[str, Any] | None = None
+    out_dir_raw = (app_dir / "output") if app_dir is not None else None
+    if app_dir is not None and out_dir_raw is not None:
+        if out_dir_raw.is_symlink():
+            hard.append("STALE_CALIBRATION_MISMATCH: output/ must not be a symlink")
+        else:
+            out_dir = out_dir_raw.resolve()
+            pd_p = out_dir_raw / "posterior_diagnostics.json"
+            if pd_p.is_symlink():
+                hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json must not be a symlink")
+            elif pd_p.exists():
+                try:
+                    if not pd_p.is_file() or pd_p.resolve().parent != out_dir:
+                        hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json is not a regular file inside output/")
+                    elif pd_p.stat().st_size > 16 * 1024 * 1024:
+                        hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json exceeds 16 MiB size cap")
+                    else:
+                        loaded_pd = _safe_read_json(pd_p)
+                        if isinstance(loaded_pd, dict):
+                            sidecar_doc = loaded_pd
+                        else:
+                            hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json is unreadable or not a JSON object")
+                except OSError as exc:
+                    hard.append(f"STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json unreadable ({exc})")
+
+    if isinstance(sidecar_doc, dict):
+        _SC_SIG_KEYS = set(_ESS_KEYS) | set(_RHAT_KEYS) | {"rhat_max_inf", "parameters", "stopped_reason", "degenerate", "pareto_k", "pareto_k_max"}
+        sc_items: list[tuple[str, dict[str, Any]]] = []
+        seen_sc_keys: set[str] = set()
+        raw_hyps = sidecar_doc.get("hypotheses")
+        if raw_hyps is not None and not isinstance(raw_hyps, dict):
+            hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json 'hypotheses' must be a JSON object")
+        elif isinstance(raw_hyps, dict):
+            for hk, hv in raw_hyps.items():
+                if isinstance(hv, dict):
+                    sc_items.append((str(hk), hv))
+                    seen_sc_keys.add(str(hk).strip().lower())
+                else:
+                    hard.append(f"STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json hypothesis '{hk}' is not a JSON object")
+        # Also inspect any top-level hypothesis dict entries or direct top-level convergence fields (prevents {"hypotheses":{},"ess":1} bypass)
+        for tk, tv in sidecar_doc.items():
+            tkl = str(tk).strip().lower()
+            if tkl in ("hypotheses", "schema", "posterior_draws_sha256", "draws_sha256", "parameters", "metadata") or tkl in seen_sc_keys:
+                continue
+            if isinstance(tv, dict) and any(sk in tv for sk in _SC_SIG_KEYS):
+                sc_items.append((str(tk), tv))
+                seen_sc_keys.add(tkl)
+        if any(k in sidecar_doc for k in _SC_SIG_KEYS):
+            top_lbl = str(sidecar_doc.get("label") or "H1")
+            if top_lbl.strip().lower() not in seen_sc_keys:
+                sc_items.append((top_lbl, sidecar_doc))
+                seen_sc_keys.add(top_lbl.strip().lower())
+            else:
+                sc_items.append((f"__top__:{top_lbl}", sidecar_doc))
+        if not sc_items:
+            hard.append("STALE_CALIBRATION_MISMATCH: output/posterior_diagnostics.json contains 0 hypothesis diagnostic records")
+
+        sc_sib_keys = {lbl.strip().lower() for lbl, _ in sc_items}
+        sidecar_active_ess: list[tuple[str, float | None]] = []
+        sidecar_active_rhat: list[tuple[str, float | None]] = []
+        sidecar_fold_bad: list[str] = []
+        for hlbl, hobj in sc_items:
+            hl = hlbl.strip().lower()
+            is_active_w = bool(hl in w_map and w_map[hl] > 1e-6)
+            if (
+                _is_superseded_hist_key(hl, w_map, sibling_keys=sc_sib_keys)
+                or _is_legit_disqualified(hl, hobj, w_map)
+                or (hl in cal_discarded_hyps and not is_active_w)
+            ):
+                continue
+            is_fold_entry = ("fold" in hl or "rolling" in hl) and not is_active_w
+            mw = bool(hl in w_map and 0.0 < w_map[hl] <= 0.05)
+            ess_k = next((ek for ek in ("ess", "posterior_ess", "effective_sample_size") if ek in hobj), None)
+            h_ess = _num(hobj.get(ess_k)) if ess_k is not None else None
+            rh_k = next((rk for rk in ("rhat_max", "rhat", "r_hat_max", "r_hat", "psrf", "split_rhat", "gelman_rubin") if rk in hobj), None)
+            h_rh = float("inf") if hobj.get("rhat_max_inf") is True else (_num(hobj.get(rh_k)) if rh_k is not None else None)
+            h_sr = _extract_wall_stop_reason(hobj.get("stopped_reason"))
+            sc_path = f"posterior_diagnostics.json:{hlbl}"
+
+            if is_fold_entry:
+                if hobj.get("degenerate") is True:
+                    sidecar_fold_bad.append(f"{sc_path} (degenerate=True)")
+                if rh_k is not None or hobj.get("rhat_max_inf") is True:
+                    if h_rh is None or not math.isfinite(h_rh):
+                        if stage == "cal":
+                            sidecar_fold_bad.append(f"{sc_path}.rhat_max=non-finite")
+                        else:
+                            warn.append(f"unconverged rolling-origin fold posterior in {sc_path}: rhat_max=non-finite")
+                    elif h_rh > 1.20:
+                        if stage == "cal":
+                            sidecar_fold_bad.append(f"{sc_path}.rhat_max={h_rh:.3f} (>1.20)")
+                        else:
+                            warn.append(f"unconverged rolling-origin fold posterior in {sc_path}: rhat_max={h_rh:.3f} (>1.20)")
+                if ess_k is not None:
+                    if h_ess is None or not math.isfinite(h_ess):
+                        sidecar_fold_bad.append(f"{sc_path}.ess=non-finite")
+                    elif h_ess < 20.0:
+                        sidecar_fold_bad.append(f"{sc_path}.ess={h_ess:.1f} (<20)")
+                continue
+
+            if hobj.get("degenerate") is True and not mw:
+                hard.append(f"{sc_path} reports degenerate=True (zero posterior mass)")
+            if ess_k is not None:
+                ess_ent.append((f"{sc_path}.{ess_k}", h_ess, mw))
+                if not mw:
+                    sidecar_active_ess.append((hlbl, h_ess))
+            elif not mw:
+                sidecar_active_ess.append((hlbl, None))
+                ess_ent.append((f"{sc_path}.ess", None, mw))
+            if rh_k is not None or hobj.get("rhat_max_inf") is True:
+                rhat_ent.append((f"{sc_path}.{rh_k or 'rhat_max'}", h_rh, mw))
+                if not mw:
+                    sidecar_active_rhat.append((hlbl, h_rh))
+            for pk_k in ("pareto_k", "pareto_k_max"):
+                if pk_k in hobj and hobj.get(pk_k) is not None:
+                    pk_ent.append((f"{sc_path}.{pk_k}", _num(hobj.get(pk_k))))
+            if h_sr is not None:
+                wall_stop_ent.append((sc_path, h_sr, h_ess, h_rh, mw))
+
+        if sidecar_fold_bad:
+            hard.append(f"unconverged rolling-origin fold posterior in posterior_diagnostics.json: {'; '.join(sidecar_fold_bad[:4])}")
+
+        # Explicit stale-calibration mismatch detection when calibration.json appears converged while posterior_diagnostics.json fails
+        sc_fin_rhat = [float(v) for _, v in sidecar_active_rhat if v is not None and math.isfinite(v)]
+        sc_nonfin_rhat = [lbl for lbl, v in sidecar_active_rhat if v is None or not math.isfinite(v)]
+        sc_fin_ess = [float(v) for _, v in sidecar_active_ess if v is not None and math.isfinite(v)]
+        sc_nonfin_ess = [lbl for lbl, v in sidecar_active_ess if v is None or not math.isfinite(v)]
+        sc_worst_rhat = max(sc_fin_rhat) if sc_fin_rhat else None
+        sc_min_ess = min(sc_fin_ess) if sc_fin_ess else None
+        if sc_worst_rhat is not None:
+            metrics["posterior_diagnostics_rhat_max"] = round(sc_worst_rhat, 4)
+        if sc_min_ess is not None:
+            metrics["posterior_diagnostics_min_ess"] = round(sc_min_ess, 2)
+
+        stale_reasons: list[str] = []
+        if not rhat_exempt and cal_max_rhat is not None and cal_max_rhat <= 1.20:
+            if sc_nonfin_rhat:
+                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<=1.20 vs non-finite sidecar rhat at {', '.join(sc_nonfin_rhat[:3])}")
+            elif sc_worst_rhat is not None and sc_worst_rhat > 1.20:
+                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<=1.20 vs posterior_diagnostics.json rhat_max={sc_worst_rhat:.3f}>1.20")
+        if cal_min_ess is not None and cal_min_ess >= eff_ess_floor_any:
+            if sc_nonfin_ess:
+                stale_reasons.append(f"calibration.json ess={cal_min_ess:.1f}>={eff_ess_floor_any:.0f} vs non-finite/missing sidecar ess at {', '.join(sc_nonfin_ess[:3])}")
+            elif sc_min_ess is not None and sc_min_ess < eff_ess_floor_any:
+                stale_reasons.append(f"calibration.json ess={cal_min_ess:.1f}>={eff_ess_floor_any:.0f} vs posterior_diagnostics.json ess={sc_min_ess:.1f}<{eff_ess_floor_any:.0f}")
+        if stale_reasons:
+            hard.append(
+                f"STALE_CALIBRATION_MISMATCH: stale calibration.json disagrees with posterior_diagnostics.json ({'; '.join(stale_reasons[:3])})"
+            )
+
+    # Issue #536: Fail closed with non-downgradable CONV_WALL_STOP when an active hypothesis hits wall-clock/timeout cutoff below floors
+    for ws_path, ws_reason, ws_ess, ws_rh, ws_mw in wall_stop_ent:
+        if ws_mw:
+            mw_ess_bad = ws_ess is None or not math.isfinite(ws_ess) or ws_ess < 20.0
+            mw_rh_bad = (not rhat_exempt) and (ws_rh is not None and (not math.isfinite(ws_rh) or ws_rh > 1.20))
+            if mw_ess_bad or mw_rh_bad:
+                hard.append(
+                    f"CONV_WALL_STOP: minor-weight active hypothesis at {ws_path} stopped early (stopped_reason='{ws_reason}') "
+                    f"with critically unconverged posterior (ess={ws_ess!r}, rhat_max={ws_rh!r})"
+                )
+            else:
+                warn.append(f"minor-weight hypothesis at {ws_path} hit wall-clock cutoff (stopped_reason='{ws_reason}', ess={ws_ess!r})")
+            continue
+        ess_bad = ws_ess is None or not math.isfinite(ws_ess) or ws_ess < eff_ess_floor_any
+        rh_bad = (not rhat_exempt) and (ws_rh is None or not math.isfinite(ws_rh) or ws_rh > 1.20)
+        if ess_bad or rh_bad:
+            hard.append(
+                f"CONV_WALL_STOP: active hypothesis at {ws_path} stopped early (stopped_reason='{ws_reason}') below hard convergence floors "
+                f"(ess={ws_ess!r} vs floor {eff_ess_floor_any:.0f}, rhat_max={ws_rh!r} vs ceiling 1.20)"
+            )
+
+    # Issue #536: Verify any declared posterior_draws_sha256 / draws_sha256 hash bindings against disk files under output/
+    if app_dir is not None and out_dir_raw is not None and not out_dir_raw.is_symlink():
+        out_dir_res = out_dir_raw.resolve()
+        cal_draw_hashes: dict[str, set[str]] = {}
+        sc_draw_hashes: dict[str, set[str]] = {}
+        hash_errors: list[str] = []
+
+        def _norm_draw_rel(raw_fn: Any, src_lbl: str) -> str | None:
+            if not isinstance(raw_fn, str) or not raw_fn.strip():
+                hash_errors.append(f"{src_lbl}: empty or non-string posterior_draws_sha256 path {raw_fn!r}")
+                return None
+            rel_n = raw_fn.strip().replace("\\", "/")
+            while rel_n.startswith("./"):
+                rel_n = rel_n[2:]
+            if rel_n.startswith("output/"):
+                rel_n = rel_n[len("output/") :]
+            p_chk = Path(rel_n)
+            if not rel_n or p_chk.is_absolute() or ".." in p_chk.parts:
+                hash_errors.append(f"{src_lbl}: unsafe posterior_draws_sha256 path {raw_fn!r}")
+                return None
+            return p_chk.as_posix()
+
+        def _collect_draw_hashes(doc_obj: Any, dst: dict[str, set[str]], src_lbl: str, *, _depth: int = 0, _in_active: bool = False) -> None:
+            if not isinstance(doc_obj, dict) or _depth > 3:
+                return
+            for hk in ("posterior_draws_sha256", "draws_sha256"):
+                if hk not in doc_obj or doc_obj.get(hk) is None:
+                    continue
+                val = doc_obj.get(hk)
+                if isinstance(val, dict):
+                    for fn, digest in val.items():
+                        rel_n = _norm_draw_rel(fn, f"{src_lbl}.{hk}")
+                        if rel_n is not None:
+                            dst.setdefault(rel_n, set()).add(str(digest or "").strip().lower() if isinstance(digest, str) else f"__bad__:{type(digest).__name__}")
+                elif isinstance(val, str):
+                    d_hex = val.strip().lower()
+                    p_ref = doc_obj.get("posterior_draws_file") or doc_obj.get("draws_file") or doc_obj.get("draws_path")
+                    rel_n = _norm_draw_rel(p_ref, f"{src_lbl}.{hk}")
+                    if rel_n is not None:
+                        dst.setdefault(rel_n, set()).add(d_hex)
+                else:
+                    hash_errors.append(f"{src_lbl}.{hk}: malformed binding type {type(val).__name__}")
+            sib_k = {str(x).strip().lower() for x in doc_obj}
+            for k, v in doc_obj.items():
+                kl = str(k).lower()
+                c_act = _in_active or bool(kl in w_map and w_map[kl] > 1e-6)
+                if _is_superseded_hist_key(kl, w_map, in_active_hyp=_in_active, sibling_keys=sib_k) or kl in _NON_CONVERGENCE_SKIP_KEYS:
+                    continue
+                if isinstance(v, dict) and not _is_legit_disqualified(kl, v, w_map):
+                    _collect_draw_hashes(v, dst, f"{src_lbl}.{k}", _depth=_depth + 1, _in_active=c_act)
+
+        _collect_draw_hashes(cal_doc, cal_draw_hashes, "calibration.json")
+        if isinstance(sidecar_doc, dict):
+            _collect_draw_hashes(sidecar_doc, sc_draw_hashes, "posterior_diagnostics.json")
+
+        all_bound_rels = sorted(set(cal_draw_hashes) | set(sc_draw_hashes))
+        for rel_n in all_bound_rels:
+            c_set = cal_draw_hashes.get(rel_n, set())
+            s_set = sc_draw_hashes.get(rel_n, set())
+            union_set = c_set | s_set
+            if len(c_set) > 1:
+                hash_errors.append(f"{rel_n}: conflicting posterior_draws_sha256 entries within calibration.json")
+                continue
+            if len(s_set) > 1:
+                hash_errors.append(f"{rel_n}: conflicting posterior_draws_sha256 entries within posterior_diagnostics.json")
+                continue
+            if len(union_set) > 1:
+                hash_errors.append(f"{rel_n}: calibration.json sha256 != posterior_diagnostics.json sha256")
+                continue
+            exp_hex = next(iter(union_set))
+            if not re.fullmatch(r"[0-9a-f]{64}", exp_hex):
+                hash_errors.append(f"{rel_n}: malformed posterior_draws_sha256={exp_hex!r}")
+                continue
+            cand_p = out_dir_res / rel_n
+            if _has_symlink_component(cand_p, out_dir_res) or not cand_p.is_file():
+                hash_errors.append(f"{rel_n}: declared draw file missing or symlinked")
+                continue
+            try:
+                cand_res = cand_p.resolve()
+                if out_dir_res not in cand_res.parents:
+                    hash_errors.append(f"{rel_n}: path escapes output/")
+                    continue
+                actual_hex = _sha256(cand_res)
+            except OSError as exc:
+                hash_errors.append(f"{rel_n}: unreadable ({exc})")
+                continue
+            if actual_hex != exp_hex:
+                hash_errors.append(f"{rel_n}: sha256 mismatch (declared {exp_hex[:12]} vs disk {actual_hex[:12]})")
+
+        # If posterior_draws_sha256 bindings are declared, ensure NO on-disk posterior draw file under output/ (incl. subdirs) is left unbound
+        if all_bound_rels:
+            from v3.lib.calib import compute_posterior_draws_sha256 as _discover_disk_draws
+            disk_draws = _discover_disk_draws(out_dir_raw)
+            bound_set = set(all_bound_rels)
+            unbound = sorted(rel for rel in disk_draws if rel not in bound_set)
+            if unbound:
+                hash_errors.append(f"unbound posterior draw file(s) omitted from posterior_draws_sha256: {', '.join(unbound[:4])}")
+
+        if hash_errors:
+            hard.append(f"STALE_CALIBRATION_MISMATCH: posterior_draws_sha256 binding failed: {'; '.join(hash_errors[:4])}")
+        elif all_bound_rels:
+            metrics["posterior_draws_sha256_verified"] = True
+
     # Bug #3 TAIL_EXPLOSION, SOLVER_NON_CONSERVATION, NEGATIVE_TRAIN_R2 emission
     tail_hits: list[str] = list(dict.fromkeys(tail_flag_hits))
-    _scan_dict_tail_explosion(cal_doc, "calibration.json", tail_hits)
+    _scan_dict_tail_explosion(cal_doc, "calibration.json", tail_hits, w_map=w_map)
     cons_viols = list(dict.fromkeys(cons_viols))
     neg_r2_hits = list(dict.fromkeys(neg_r2_hits))
     if tail_hits:
@@ -939,9 +1283,9 @@ def _audit_convergence_and_prelock(
 
     # Production ESS (<50 hard CONV_ESS; 50<=ESS<200 soft warn; deep Stage 2a floor=500)
     active_ess, minor_ess = [(p, v) for p, v, mw in ess_ent if not mw], [(p, v) for p, v, mw in ess_ent if mw]
-    if not active_ess:
+    if not active_ess or not cal_only_active_ess_present:
         hard.append("calibration.json missing finite posterior ESS ('ess') for active model(s)")
-    else:
+    if active_ess:
         if (bad_ess := [p for p, v in active_ess if v is None or not math.isfinite(v)]):
             hard.append(f"calibration.json reports non-finite/malformed posterior ESS at {', '.join(bad_ess[:3])}")
         elif (fin_ess := [(p, float(v)) for p, v in active_ess if v is not None and math.isfinite(v)]):
@@ -1048,7 +1392,7 @@ def _audit_convergence_and_prelock(
     # Surrogate calibration fidelity audit (blocks unverified or failed GP surrogates from passing silently)
     active_surr = [(sp, sobj) for sp, sobj, mw in surr_ent if not mw]
     if active_surr:
-        _audit_surrogate_entries(cal_doc, hard, warn, metrics, active_surr=active_surr)
+        _audit_surrogate_entries(cal_doc, hard, warn, metrics, active_surr=active_surr, w_map=w_map)
     return w_map
 
 
@@ -1064,13 +1408,14 @@ def _audit_surrogate_entries(
     *,
     active_surr: list[tuple[str, dict[str, Any]]] | None = None,
     label_prefix: str = "",
+    w_map: dict[str, float] | None = None,
 ) -> None:
     """Validate surrogate calibration audit blocks strictly (rejects missing/sparse audits and non-finite blowup)."""
     entries = active_surr
     if entries is None:
         entries = []
 
-        def _collect(obj: Any, path: str) -> None:
+        def _collect(obj: Any, path: str, *, _in_active: bool = False) -> None:
             if not isinstance(obj, dict):
                 return
             is_s = (
@@ -1080,12 +1425,14 @@ def _audit_surrogate_entries(
             )
             if is_s:
                 entries.append((f"{label_prefix}:{path}" if label_prefix else (path or "calibration.json"), obj))
+            sib_k = {str(x).strip().lower() for x in obj}
             for k, v in obj.items():
                 kl = str(k).lower()
-                if kl in _NON_CONVERGENCE_SKIP_KEYS or kl in _HIST_ATTEMPT_KEYS or "fold" in kl or "rolling" in kl:
+                c_act = _in_active or bool(w_map and kl in w_map and w_map[kl] > 1e-6)
+                if kl in _NON_CONVERGENCE_SKIP_KEYS or _is_superseded_hist_key(kl, w_map, in_active_hyp=_in_active, sibling_keys=sib_k) or (("fold" in kl or "rolling" in kl) and not c_act):
                     continue
                 if isinstance(v, dict):
-                    _collect(v, f"{path}.{k}".lstrip("."))
+                    _collect(v, f"{path}.{k}".lstrip("."), _in_active=c_act)
 
         _collect(cal_doc, "")
     if not entries:
@@ -1446,6 +1793,7 @@ def _audit_burnin_equilibrium(
     """Verify pre-calibration burn-in stationarity at production dt and burn-in/production dt consistency (#531)."""
     top_bi, top_present = _extract_burnin_block(cal_doc)
     found_any = False
+    n_hard_before = len(hard)
     if top_present:
         found_any = True
         _audit_single_burnin_block(top_bi, "calibration.json", hard, warn, metrics, is_primary=True)
@@ -1454,8 +1802,107 @@ def _audit_burnin_equilibrium(
         if h_present:
             found_any = True
             _audit_single_burnin_block(h_bi, h_lbl, hard, warn, metrics, is_primary=(not top_present))
-    if not found_any and _detect_workspace_v45(app_dir):
+    if found_any:
+        metrics["burnin_ok"] = len(hard) == n_hard_before
+    elif _detect_workspace_v45(app_dir):
+        metrics["burnin_ok"] = False
         warn.append("calibration.json missing 'burnin_equilibrium' stationarity check; use v3.lib.calib.check_burnin_equilibrium(...)")
+
+
+def _collect_identifiability_blocks(
+    cal_doc: dict[str, Any],
+    w_map: dict[str, float] | None = None,
+    *,
+    sealed_preholdout: bool = False,
+) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+    """Collect active nested identifiability blocks across by_hypothesis, direct ident[H], and hypotheses/models[H]."""
+    ident = cal_doc.get("identifiability") if isinstance(cal_doc.get("identifiability"), dict) else {}
+    nested: list[tuple[str, dict[str, Any]]] = []
+    by_norm: dict[str, int] = {}
+    wm = w_map or {}
+
+    def _add_block(lbl: str, blk: dict[str, Any], norm_k: str) -> None:
+        if norm_k in by_norm:
+            prev_lbl, prev_blk = nested[by_norm[norm_k]]
+            prev_has_p = isinstance(prev_blk.get("parameters"), dict) and bool(prev_blk["parameters"])
+            cur_has_p = isinstance(blk.get("parameters"), dict) and bool(blk["parameters"])
+            if cur_has_p and not prev_has_p:
+                # Merge missing parameters/scalars from hypotheses[H].identifiability without letting empty by_hypothesis suppress tension/ordering
+                merged = dict(prev_blk)
+                for mk, mv in blk.items():
+                    if mk not in merged or not merged[mk]:
+                        merged[mk] = mv
+                nested[by_norm[norm_k]] = (prev_lbl, merged)
+            elif cur_has_p and prev_has_p and blk is not prev_blk:
+                # Keep second distinct parameterized block too so conflicting records are both audited
+                nested.append((lbl, blk))
+            return
+        by_norm[norm_k] = len(nested)
+        nested.append((lbl, blk))
+
+    if isinstance(by_h_raw := ident.get("by_hypothesis"), dict):
+        sib_by = {str(x).strip().lower() for x in by_h_raw}
+        for hk, hv in by_h_raw.items():
+            if not isinstance(hv, dict):
+                continue
+            if sealed_preholdout and _is_holdout_key_name(hk):
+                continue
+            hkl = str(hk).strip().lower()
+            if _is_legit_disqualified(hkl, hv, wm) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_by):
+                continue
+            _add_block(str(hk), hv, hkl)
+
+    sib_top = {str(x).strip().lower() for x in ident}
+    for hk, hv in ident.items():
+        hkl = str(hk).strip().lower()
+        if hkl in _IDENT_META_KEYS or not isinstance(hv, dict):
+            continue
+        if not any(sk in hv for sk in _IDENT_BLOCK_SIGNAL_KEYS):
+            continue
+        if sealed_preholdout and _is_holdout_key_name(hk):
+            continue
+        if _is_legit_disqualified(hkl, hv, wm) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_top):
+            continue
+        _add_block(str(hk), hv, hkl)
+
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, wm, sealed_preholdout=sealed_preholdout):
+        hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else None
+        if hi is not None:
+            h_short = h_lbl.split(".")[-1].strip().lower()
+            _add_block(h_lbl, hi, h_short)
+
+    return ident, nested
+
+
+def _safe_finite_int(val: Any) -> tuple[int | None, bool]:
+    """Return `(int_val, is_invalid_nonfinite)` rejecting bools, NaN, Inf, and overflowing floats."""
+    if val is None:
+        return None, False
+    if isinstance(val, bool):
+        return None, True
+    if isinstance(val, int):
+        return (int(val), False) if val >= 0 else (None, True)
+    if isinstance(val, float):
+        if not math.isfinite(val) or val < 0.0 or not val.is_integer() or val > 1e12:
+            return None, True
+        return int(val), False
+    return None, True
+
+
+def _safe_finite_float(val: Any) -> tuple[float | None, bool]:
+    if val is None:
+        return None, False
+    if isinstance(val, bool):
+        return None, True
+    if isinstance(val, (int, float)):
+        try:
+            fv = float(val)
+        except OverflowError:
+            return None, True
+        if not math.isfinite(fv) or fv < 0.0:
+            return None, True
+        return fv, False
+    return None, True
 
 
 def _audit_parameter_ordering(
@@ -1523,22 +1970,14 @@ def _audit_parameter_ordering(
                         bad_n += 1
                 if bad_n > 0:
                     viols.append(f"{src}: '{lhs} {op} {rhs}' violated in {bad_n}/{n_cmp} draws")
-        # 2. Independently evaluate against calibration.json identifiability posterior medians (top-level + Deep Mode)
+        # 2. Independently evaluate against calibration.json identifiability posterior medians (top-level + Deep Mode + direct ident[H])
         pdict_sources: list[tuple[str, dict[str, Any]]] = []
-        ident = cal_doc.get("identifiability") if isinstance(cal_doc.get("identifiability"), dict) else {}
+        ident, nested_id_ord = _collect_identifiability_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout)
         if isinstance(ident.get("parameters"), dict) and ident["parameters"] and (not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis"))):
             pdict_sources.append(("calibration.json medians", ident["parameters"]))
-        if isinstance(by_h := ident.get("by_hypothesis"), dict):
-            for hk, hv in by_h.items():
-                if isinstance(hv, dict) and isinstance(hv.get("parameters"), dict) and hv["parameters"]:
-                    if sealed_preholdout and _is_holdout_key_name(hk):
-                        continue
-                    if not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
-                        pdict_sources.append((f"identifiability.by_hypothesis.{hk} medians", hv["parameters"]))
-        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
-            hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
-            if isinstance(hi.get("parameters"), dict) and hi["parameters"]:
-                pdict_sources.append((f"{h_lbl} medians", hi["parameters"]))
+        for hk, hv in nested_id_ord:
+            if isinstance(hv.get("parameters"), dict) and hv["parameters"]:
+                pdict_sources.append((f"identifiability.{hk} medians", hv["parameters"]))
 
         exact_n, norm_n = _build_target_matcher(needed)
         for src_lbl, pdict in pdict_sources:
@@ -1574,14 +2013,111 @@ def _audit_identifiability_and_saturation(
     ro_usable: list[dict[str, str]], tr_wape: float | None, ro_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any],
     *, w_map: dict[str, float] | None = None, sealed_preholdout: bool = False,
 ) -> None:
-    if isinstance(ident := cal_doc.get("identifiability"), dict):
+    ident, nested_idents = _collect_identifiability_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout)
+    if ident or nested_idents:
         pdict = ident.get("parameters") if isinstance(ident.get("parameters"), dict) else {}
-        nf, no = (len(pdict) if pdict else ident.get("n_free_params")), ident.get("n_train_obs")
-        opp = round(float(no) / nf, 2) if (isinstance(no, (int, float)) and isinstance(nf, int) and nf > 0) else ident.get("obs_per_param")
-        fpd = ident.get("fraction_prior_dominated")
-        pdl = ident.get("prior_dominated_params") if isinstance(ident.get("prior_dominated_params"), list) else []
-        bh = ident.get("boundary_hits") if isinstance(ident.get("boundary_hits"), list) else []
-        metrics["identifiability"] = {"n_free_params": ident.get("n_free_params"), "n_free_params_host_counted": nf, "n_train_obs": no, "obs_per_param": opp, "n_data_constrained": ident.get("n_data_constrained"), "n_prior_dominated": ident.get("n_prior_dominated"), "fraction_prior_dominated": fpd, "prior_dominated_params": pdl[:10], "boundary_hits": bh[:6]}
+        ident_bad_fields: list[str] = []
+
+        def _extract_ident_scalars(blk: dict[str, Any], blk_lbl: str) -> dict[str, Any]:
+            bp = blk.get("parameters") if isinstance(blk.get("parameters"), dict) else {}
+            bnf_decl_i, bnf_bad = _safe_finite_int(blk.get("n_free_params"))
+            if bnf_bad:
+                ident_bad_fields.append(f"{blk_lbl}.n_free_params={blk.get('n_free_params')!r}")
+            if bp and bnf_decl_i is not None and bnf_decl_i > 0:
+                bnf_host: int | None = max(len(bp), bnf_decl_i)
+            else:
+                bnf_host = len(bp) if bp else bnf_decl_i
+            bno_f, bno_bad = _safe_finite_float(blk.get("n_train_obs"))
+            if bno_bad:
+                ident_bad_fields.append(f"{blk_lbl}.n_train_obs={blk.get('n_train_obs')!r}")
+            bno: int | float | None = int(bno_f) if (bno_f is not None and bno_f.is_integer()) else bno_f
+            bopp_decl, bopp_bad = _safe_finite_float(blk.get("obs_per_param"))
+            if bopp_bad:
+                ident_bad_fields.append(f"{blk_lbl}.obs_per_param={blk.get('obs_per_param')!r}")
+            bopp = (
+                round(float(bno) / bnf_host, 2)
+                if (bno is not None and isinstance(bnf_host, int) and bnf_host > 0)
+                else bopp_decl
+            )
+            bpdl = blk.get("prior_dominated_params") if isinstance(blk.get("prior_dominated_params"), list) else []
+            bbh = blk.get("boundary_hits") if isinstance(blk.get("boundary_hits"), list) else []
+            bndc, bndc_bad = _safe_finite_int(blk.get("n_data_constrained"))
+            if bndc_bad:
+                ident_bad_fields.append(f"{blk_lbl}.n_data_constrained={blk.get('n_data_constrained')!r}")
+            bnpd, bnpd_bad = _safe_finite_int(blk.get("n_prior_dominated"))
+            if bnpd_bad:
+                ident_bad_fields.append(f"{blk_lbl}.n_prior_dominated={blk.get('n_prior_dominated')!r}")
+            bfpd, bfpd_bad = _safe_finite_float(blk.get("fraction_prior_dominated"))
+            if bfpd_bad:
+                ident_bad_fields.append(f"{blk_lbl}.fraction_prior_dominated={blk.get('fraction_prior_dominated')!r}")
+            if bp and bndc is None:
+                bndc = sum(1 for pv in bp.values() if isinstance(pv, dict) and str(pv.get("identifiability") or pv.get("classification") or "").strip().lower() == "data_constrained")
+            if bp and bnpd is None:
+                bnpd = sum(1 for pv in bp.values() if isinstance(pv, dict) and str(pv.get("identifiability") or pv.get("classification") or "").strip().lower() == "prior_dominated")
+            if bfpd is None and bnpd is not None and isinstance(bnf_host, int) and bnf_host > 0:
+                bfpd = round(float(bnpd) / bnf_host, 4)
+            return {
+                "n_free_params": bnf_decl_i if bnf_decl_i is not None else bnf_host,
+                "n_free_params_host_counted": bnf_host,
+                "n_train_obs": bno,
+                "obs_per_param": bopp,
+                "n_data_constrained": bndc,
+                "n_prior_dominated": bnpd,
+                "fraction_prior_dominated": bfpd,
+                "prior_dominated_params": bpdl,
+                "boundary_hits": bbh,
+            }
+
+        top_s = _extract_ident_scalars(ident, "identifiability")
+        nf, no, opp = top_s["n_free_params_host_counted"], top_s["n_train_obs"], top_s["obs_per_param"]
+        nf_decl = top_s["n_free_params"]
+        ndc, npd, fpd = top_s["n_data_constrained"], top_s["n_prior_dominated"], top_s["fraction_prior_dominated"]
+        pdl, bh = list(top_s["prior_dominated_params"]), list(top_s["boundary_hits"])
+        by_hyp_summary: dict[str, dict[str, Any]] = {}
+        if nested_idents:
+            sub_rows = [(hk, _extract_ident_scalars(hv, f"identifiability.{hk}")) for hk, hv in nested_idents]
+            for hk, sr in sub_rows:
+                by_hyp_summary[hk] = {
+                    "n_free_params": sr["n_free_params"],
+                    "n_train_obs": sr["n_train_obs"],
+                    "obs_per_param": sr["obs_per_param"],
+                    "n_data_constrained": sr["n_data_constrained"],
+                    "n_prior_dominated": sr["n_prior_dominated"],
+                    "fraction_prior_dominated": sr["fraction_prior_dominated"],
+                }
+            vals_nf_d = [sr["n_free_params"] for _, sr in sub_rows if isinstance(sr["n_free_params"], int)]
+            if vals_nf_d:
+                nf_decl = max(vals_nf_d) if nf_decl is None else max(nf_decl, *vals_nf_d)
+            vals_nf = [sr["n_free_params_host_counted"] for _, sr in sub_rows if isinstance(sr["n_free_params_host_counted"], int)]
+            if vals_nf:
+                nf = max(vals_nf) if nf is None else max(nf, *vals_nf)
+            vals_no = [sr["n_train_obs"] for _, sr in sub_rows if sr["n_train_obs"] is not None]
+            if vals_no:
+                no = min(vals_no) if no is None else min(no, *vals_no)
+            vals_opp = [float(sr["obs_per_param"]) for _, sr in sub_rows if sr["obs_per_param"] is not None]
+            if vals_opp:
+                opp = round(min(vals_opp) if opp is None else min(float(opp), *vals_opp), 2)
+            elif opp is None and no is not None and isinstance(nf, int) and nf > 0:
+                opp = round(float(no) / nf, 2)
+            vals_ndc = [sr["n_data_constrained"] for _, sr in sub_rows if isinstance(sr["n_data_constrained"], int)]
+            if vals_ndc:
+                ndc = min(vals_ndc) if ndc is None else min(ndc, *vals_ndc)
+            vals_npd = [sr["n_prior_dominated"] for _, sr in sub_rows if isinstance(sr["n_prior_dominated"], int)]
+            if vals_npd:
+                npd = max(vals_npd) if npd is None else max(npd, *vals_npd)
+            vals_fpd = [float(sr["fraction_prior_dominated"]) for _, sr in sub_rows if sr["fraction_prior_dominated"] is not None]
+            if vals_fpd:
+                fpd = round(max(vals_fpd) if fpd is None else max(float(fpd), *vals_fpd), 4)
+            pdl = list(dict.fromkeys([*(str(x) for x in pdl), *(str(x) for _, sr in sub_rows for x in sr["prior_dominated_params"])]))
+            bh = list(dict.fromkeys([*(str(x) for x in bh), *(str(x) for _, sr in sub_rows for x in sr["boundary_hits"])]))
+        if ident_bad_fields:
+            hard.append(f"calibration.json identifiability reports invalid/non-finite numeric count(s): {', '.join(ident_bad_fields[:4])}")
+        metrics["identifiability"] = {
+            "n_free_params": nf_decl, "n_free_params_host_counted": nf, "n_train_obs": no, "obs_per_param": opp,
+            "n_data_constrained": ndc, "n_prior_dominated": npd, "fraction_prior_dominated": fpd,
+            "prior_dominated_params": pdl[:10], "boundary_hits": bh[:6],
+            **({"by_hypothesis": by_hyp_summary} if by_hyp_summary else {}),
+        }
         if isinstance(opp, (int, float)) and opp < 1.5:
             warn.append(f"under-determined calibration: {no} obs for {nf} params (obs_per_param={opp:.2f} < 1.5)")
         if isinstance(fpd, (int, float)) and fpd > 0.40 and pdl:
@@ -1640,18 +2176,10 @@ def _audit_identifiability_and_saturation(
 
         if not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis")):
             _scan_ident_params(pdict, {str(x) for x in pdl})
-        if isinstance(by_h := ident.get("by_hypothesis"), dict):
-            for hk, hv in by_h.items():
-                if sealed_preholdout and _is_holdout_key_name(hk):
-                    continue
-                if isinstance(hv, dict) and not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
-                    hpdl = {str(x) for x in (hv.get("prior_dominated_params") if isinstance(hv.get("prior_dominated_params"), list) else [])}
-                    _scan_ident_params(hv.get("parameters"), hpdl, hyp_tag=str(hk))
-        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
-            hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
-            if isinstance(hi.get("parameters"), dict):
-                hpdl = {str(x) for x in (hi.get("prior_dominated_params") if isinstance(hi.get("prior_dominated_params"), list) else [])}
-                _scan_ident_params(hi.get("parameters"), hpdl, hyp_tag=h_lbl)
+        for hk, hv in nested_idents:
+            if isinstance(hv.get("parameters"), dict):
+                hpdl = {str(x) for x in (hv.get("prior_dominated_params") if isinstance(hv.get("prior_dominated_params"), list) else [])}
+                _scan_ident_params(hv.get("parameters"), hpdl, hyp_tag=str(hk))
 
         tension_list = list(tension_by_name.values())
         if tension_list:
@@ -1846,7 +2374,7 @@ def check_calibration_and_holdout(
         ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
     )
-    w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
+    w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep, app_dir=app_dir)
     _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
     _audit_burnin_equilibrium(cal_doc, app_dir, hard, warn, metrics, stage=stage, w_map=w_map, sealed_preholdout=sealed_preholdout)
     _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics, w_map=w_map, sealed_preholdout=sealed_preholdout)
@@ -1862,7 +2390,7 @@ def check_calibration_and_holdout(
     exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
     _scan_json_replicate_balance(
         cal_doc, "output/calibration.json", hard, rep_summary,
-        fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map,
+        fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map, w_map=w_map,
     )
     _scan_posterior_files_replicate_balance(
         app_dir, hard, rep_summary, file_mode="cal",

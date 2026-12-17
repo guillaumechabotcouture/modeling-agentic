@@ -47,6 +47,7 @@ from v3._verifier.policy import (
 )
 from v3._verifier.repro import (
     _collect_prob_draw_counts,
+    check_cross_os_portability,
     check_offline_reproduction,
     check_policy_driver_advisories,
     check_post_freeze_boltons,
@@ -60,7 +61,7 @@ __all__ = [
     "SIGNED_METRIC_TOKENS", "STRUCTURAL_REPAIR_CODES", "audit_lever_flow_map", "classify_hard_failure_code",
     "check_brief_clean_preamble", "check_brief_preamble_text", "check_calibration_and_holdout",
     "check_calibration_stage_deliverables", "check_cea_dominance_consistency",
-    "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_data_and_contract",
+    "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_cross_os_portability", "check_data_and_contract",
     "check_deliverables", "check_intervention_contract", "check_invariants_and_policy", "check_lever_flow_audit",
     "check_offline_reproduction", "check_policy_driver_advisories", "check_post_freeze_boltons",
     "check_pre_unlock_frozen_probe", "check_unbilled_stock_freeriders",

@@ -1,14 +1,14 @@
 """Core 5-stage (+ Stage 1.5/2a Consortium Box's Loop + Stage 2a.5 pre-policy gate) orchestrator for modeling-agentic v3."""
 from __future__ import annotations
 
-import concurrent.futures, fcntl, hashlib, json, math, os, re, shutil, tempfile, threading, time
+import concurrent.futures, contextlib, fcntl, hashlib, json, math, os, re, secrets, shutil, tempfile, threading, time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from v3 import __version__, brief_format, claim_review, handoff, publish, verifier
 from v3.adapters import run_claude, run_codex
-from v3.adapters._proc import accepts_kwarg
+from v3.adapters._proc import accepts_kwarg, reap_tagged_processes_detailed
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.consortium import (
     _prototype_has_usable_artifacts, _score_single_prototype, prepare_consortium_workspace,
@@ -39,11 +39,25 @@ CHECKPOINTS = ("calibration_review", "policy")
 STOP_AFTER_POINTS = ("intake", "consortium", "calibration_review")
 _CATASTROPHIC_CAL_CODES = frozenset({
     "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
-    "CONV_RHAT", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING",
+    "CONV_RHAT", "CONV_WALL_STOP", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING",
     "BURNIN_NON_EQUILIBRIUM", "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "INTERVENTION_CONTRACT_INVALID",
 })
+
+
+@contextlib.contextmanager
+def _scoped_run_proc_token_env(token: str) -> Iterator[None]:
+    """Ensure injected runners without `extra_env` still tag child processes with `_V3_RUN_PROC_TOKEN`."""
+    prev = os.environ.get("_V3_RUN_PROC_TOKEN")
+    os.environ["_V3_RUN_PROC_TOKEN"] = token
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("_V3_RUN_PROC_TOKEN", None)
+        else:
+            os.environ["_V3_RUN_PROC_TOKEN"] = prev
 _SCOPED_TOLERABLE_CODES = frozenset({"PIVOTAL_TARGET_MISS", "STAGE2A_STATUS_NOT_READY"})
 _SYNTH_FOLD_ESS_RE = re.compile(r"synthetic|recovery|\bsbc\b|\bfold\b|rolling|\bcv\b|pilot|benchmark", re.I)
 _CRASHED_NAN_RE = re.compile(r"non-?finite|\bnan\b|malformed|crashed|degenerate\s*=\s*true|missing finite posterior ess", re.I)
@@ -159,6 +173,7 @@ class V3Orchestrator:
         self.snap_dir = (config.snapshot_dir or (self.state_dir / "verified_snapshot")).resolve()
         self._builder_runner, self._critic_runner = builder_runner, critic_runner
         self._peer_runner, self._verify_runner = peer_runner, verify_runner
+        self._run_proc_token: str = f"v3run_{os.getpid()}_{time.time_ns()}_{secrets.token_hex(4)}"
         self._stage_extra_env: dict[str, str] = {}
         self._builder_cum_cost_usd = self._builder_reported_cum_usd = self._builder_last_cap_usd = 0.0
         self._run_t0: float = 0.0
@@ -791,7 +806,7 @@ class V3Orchestrator:
         lp, run_cwd = self.log_dir / f"{tag}.log", (cwd or self.app_dir).resolve()
         eff_tmo = self._clamp_stage_timeout(timeout_s)
         prompt = self._inject_compute_telemetry(tag, prompt, eff_tmo)
-        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag}
+        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag, "_V3_RUN_PROC_TOKEN": self._run_proc_token}
         if self._builder_runner is not None:
             kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "resume": resume, "budget": budget, "timeout_s": eff_tmo}
             if cwd is not None and accepts_kwarg(self._builder_runner, "cwd"):
@@ -802,7 +817,11 @@ class V3Orchestrator:
                 kw["effort"] = effort
             if accepts_kwarg(self._builder_runner, "force_budget"):
                 kw["force_budget"] = force_budget
-            res = self._builder_runner(**kw)
+            if "extra_env" in kw:
+                res = self._builder_runner(**kw)
+            else:
+                with _scoped_run_proc_token_env(self._run_proc_token):
+                    res = self._builder_runner(**kw)
         elif self.cfg.builder == "claude":
             res = run_claude(
                 prompt, model=self.cfg.builder_model, cwd=run_cwd, cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
@@ -831,7 +850,7 @@ class V3Orchestrator:
     ) -> dict[str, Any]:
         lp, run_cwd, peer = self.log_dir / f"{tag}.log", cwd.resolve(), self.cfg.critic
         eff_tmo = self._clamp_stage_timeout(timeout_s)
-        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag}
+        stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag, "_V3_RUN_PROC_TOKEN": self._run_proc_token}
         if self._peer_runner is not None:
             kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._peer_runner, "cwd"):
@@ -840,7 +859,11 @@ class V3Orchestrator:
                 kw["extra_env"] = stage_env
             if accepts_kwarg(self._peer_runner, "force_budget"):
                 kw["force_budget"] = force_budget
-            res = self._peer_runner(**kw)
+            if "extra_env" in kw:
+                res = self._peer_runner(**kw)
+            else:
+                with _scoped_run_proc_token_env(self._run_proc_token):
+                    res = self._peer_runner(**kw)
         elif self._builder_runner is not None:
             kw = {"tag": tag, "prompt": prompt, "resume": False, "budget": budget, "timeout_s": eff_tmo}
             if accepts_kwarg(self._builder_runner, "cwd"):
@@ -849,7 +872,11 @@ class V3Orchestrator:
                 kw["extra_env"] = stage_env
             if accepts_kwarg(self._builder_runner, "force_budget"):
                 kw["force_budget"] = force_budget
-            res = self._builder_runner(**kw)
+            if "extra_env" in kw:
+                res = self._builder_runner(**kw)
+            else:
+                with _scoped_run_proc_token_env(self._run_proc_token):
+                    res = self._builder_runner(**kw)
         elif peer == "codex":
             res = run_codex(
                 prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=run_cwd,
@@ -880,6 +907,7 @@ class V3Orchestrator:
             "MA_ACQUIRE_CACHE_DIR": "",
             "MA_ACQUIRE_BLOB_ACCOUNT": "",
             "MA_ACQUIRE_BLOB_PREFIX": "",
+            "_V3_RUN_PROC_TOKEN": self._run_proc_token,
             **({"V3_SEAL_ACTIVE": "1"} if self._seal_active else {}),
         }
         if self._critic_runner is not None:
@@ -888,7 +916,11 @@ class V3Orchestrator:
                 ckw["extra_env"] = critic_env
             if cwd is not None and accepts_kwarg(self._critic_runner, "cwd"):
                 ckw["cwd"] = run_cwd
-            res = self._critic_runner(**ckw)
+            if "extra_env" in ckw:
+                res = self._critic_runner(**ckw)
+            else:
+                with _scoped_run_proc_token_env(self._run_proc_token):
+                    res = self._critic_runner(**ckw)
         elif self.cfg.critic == "codex":
             res = run_codex(
                 prompt, model=self.cfg.critic_model, fallback_model=self.cfg.critic_fallback_model, cwd=run_cwd,
@@ -1040,12 +1072,14 @@ class V3Orchestrator:
     def _recheck_findings(
         self, tag: str, phase: str, claims: dict[str, str], findings: list[dict[str, Any]],
         verification: dict[str, Any], *, stage: str, post_repair_round: bool = False,
+        post_sync_fix: bool = False,
         prior_soft_caveats: list[str] | tuple[str, ...] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         recheck: dict[str, Any] = {"verdict": "SKIPPED"}
         checked_files: dict[str, str] = {}
         remaining = self._remaining_run_s()
-        ready = stage == "cal" or self._can_publish_with_caveats(verification)
+        ready = stage == "cal" or self._can_publish_with_caveats(verification) or post_sync_fix
+        min_rem = 60 if post_sync_fix else 120
         merged = list(findings)
         seen = {f.get("review_id") for f in merged if isinstance(f, dict)}
         for pf in claim_review.pivotal_target_findings(verification):
@@ -1053,13 +1087,13 @@ class V3Orchestrator:
                 merged.append(pf)
                 seen.add(pf["review_id"])
         claim_meta = self._active_claim_metadata()
-        if merged and ready and (remaining is None or remaining > 120):
+        if merged and ready and (remaining is None or remaining > min_rem):
             resp, mutated, after = self._run_guarded_critic(
                 tag,
                 claim_review.recheck_prompt(
                     claims, merged, phase,
                     verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
-                    claim_meta=claim_meta, post_repair_round=post_repair_round,
+                    claim_meta=claim_meta, post_repair_round=(post_repair_round or post_sync_fix),
                 ),
                 stage_label=tag, images=self._find_output_pngs(cal_only=stage == "cal")[:4],
                 budget=2.0, home_suffix=f"_{tag}",
@@ -1070,14 +1104,20 @@ class V3Orchestrator:
             else:
                 recheck, checked_files = _parse_critic_verdict(resp, tag), after
         det_ok, _, cur_soft_cavs = self._deterministic_cal_ok(verification, claims)
+        det_eff_ok = det_ok if stage == "cal" else bool(verification.get("ok") or self._can_publish_with_caveats(verification))
         soft_cavs = list(dict.fromkeys([*(prior_soft_caveats or ()), *cur_soft_cavs]))
         fork_inv = self._extract_fork_invariance(verification, claims)
-        return claim_review.assess_claims(
+        assessed = claim_review.assess_claims(
             claims, merged, recheck, source=tag, artifact_hashes=checked_files, verification=verification,
             claim_meta=claim_meta, fork_invariance=fork_inv or None,
-            deterministic_calibration_ok=det_ok if stage == "cal" else None,
+            deterministic_calibration_ok=det_eff_ok,
             soft_caveats=soft_cavs or None,
-        ), verification
+        )
+        recheck_v = str(recheck.get("verdict") or "").upper()
+        if post_sync_fix and recheck_v in ("PASS", "REVISE"):
+            assessed["post_sync_reconciled"] = True
+            assessed["post_sync_all_resolved"] = bool(not assessed.get("has_unresolved_findings") and verification.get("ok"))
+        return assessed, verification
 
     def _checkpoint_identity(self, name: str, instruction: str) -> dict[str, Any]:
         ledger = self._seal_mgr.load_ledger()
@@ -1289,6 +1329,10 @@ class V3Orchestrator:
             ctx = _RunContext(instruction, t_start, is_deep, 1.6 if is_deep else 1.0, comp_st, CLOUD_BURST_ADDENDUM if comp_st["cloud_active"] else "")
             return self._resume(ctx, self.cfg.resume_from) if self.cfg.resume_from else self._run_stages(ctx)
         finally:
+            try:
+                reap_tagged_processes_detailed((self._run_proc_token,), grace_s=2.0)
+            except Exception:
+                pass
             if not self._final_meta_written and (not self.cfg.resume_from or self._last_checkpoint):
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
@@ -2483,6 +2527,28 @@ class V3Orchestrator:
 
         unlock_header, holdout_notice = "", ""
         if self.cfg.enable_holdout_seal and self._seal_mgr.load_ledger().get("configured"):
+            # Issue #538: Quiesce any escaped/orphaned pre-unlock stage child processes BEFORE freezing & unlocking holdout
+            quiesce_res = reap_tagged_processes_detailed((self._run_proc_token,), grace_s=3.0)
+            if quiesce_res.get("reaped_pids"):
+                self._record_decision(
+                    "pre_unlock_quiesce", "reaped_orphans",
+                    reason="terminated_pre_unlock_child_processes",
+                    inputs={"reaped_pids": quiesce_res["reaped_pids"]},
+                )
+            if not quiesce_res.get("quiesced"):
+                self._record_decision(
+                    "pre_unlock_quiesce", "blocked_unlock",
+                    reason="pre_unlock_processes_unquiesced",
+                    inputs={
+                        "surviving_pids": quiesce_res.get("surviving_pids") or [],
+                        "inspection_ok": bool(quiesce_res.get("inspection_ok")),
+                        "signal_errors": quiesce_res.get("signal_errors") or [],
+                    },
+                )
+                raise RuntimeError(
+                    "Refusing to unlock sealed holdout while pre-unlock stage process cleanup is unconfirmed "
+                    f"(surviving_pids={quiesce_res.get('surviving_pids')}, inspection_ok={quiesce_res.get('inspection_ok')})"
+                )
             ul = self._seal_mgr.unlock_for_holdout()
             self._seal_active = False
             self._export_host_seal_ledger(ul)
@@ -2736,6 +2802,7 @@ class V3Orchestrator:
         (self.app_dir / "cross_model_critique.json").write_text(json.dumps(crit_obj, indent=2), encoding="utf-8")
 
         signoff_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
+        ran_stage4b_sync = False
         if crit_obj["verdict"] == "REVISE" and merged_issues:
             repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
             if has_policy_levers and crit_obj.get("per_lever_denominator_audit"):
@@ -2760,6 +2827,7 @@ class V3Orchestrator:
                 sync_cap = math_cap if multi_lever else 3
                 self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s2_session, effort="medium")
                 vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s2_session, 46.0, budget_scale, 3.0)
+                ran_stage4b_sync = True
 
         current_hashes = self._hash_locked_files(include_publication=True)
         resolved_pre, unresolved_pre = [], []
@@ -2784,6 +2852,7 @@ class V3Orchestrator:
         _, _, cal_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
         review, vrep = self._recheck_findings(
             "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
+            post_sync_fix=ran_stage4b_sync,
             prior_soft_caveats=cal_soft_cavs,
         )
         if resolved_pre:
@@ -3114,6 +3183,75 @@ class V3Orchestrator:
                     pub_bytes = int(pub_p.stat().st_size)
                     pub_ok = pub_bytes > 4000 and not honesty_issues
         self._publication_status = ("published_with_caveats" if (review_notice or not vrep.get("ok")) else "published") if pub_ok else ("rejected_mutated_files" if rejected else ("deadline_skipped_verified" if dl_skip else "skipped_or_blocked"))
+        # Issue #540: Always emit authoritative quarantine-mode output/governance_appendix.md whenever Stage 5 is blocked/skipped/not-ok
+        gov_p = self.app_dir / "output" / "governance_appendix.md"
+        gov_safe = not gov_p.is_symlink() and not gov_p.parent.is_symlink()
+        if gov_safe and (not pub_ok or not gov_p.is_file()):
+            try:
+                seal_led_gov = self._seal_mgr.load_ledger() if self.cfg.enable_holdout_seal else {}
+                try:
+                    hl_gov = int(seal_led_gov.get("holdout_looks") or 0)
+                except (TypeError, ValueError):
+                    hl_gov = 0
+                holdout_meta_gov: dict[str, Any] = {
+                    "seal_status": str(seal_led_gov.get("seal_status") or "not_configured"),
+                    "holdout_looks": hl_gov,
+                }
+                if seal_led_gov.get("pre_unlock_seal_status"):
+                    holdout_meta_gov["pre_unlock_seal_status"] = seal_led_gov["pre_unlock_seal_status"]
+                if seal_led_gov.get("n_rows_stripped") is not None:
+                    holdout_meta_gov["n_rows_stripped"] = seal_led_gov["n_rows_stripped"]
+                spec_gov: dict[str, Any] = dict(review) if isinstance(review, dict) else {}
+                hard_codes_gov = sorted({verifier.classify_hard_failure_code(h) for h in (vrep.get("hard_failures") or [])})
+                open_piv_gov = len(spec_gov.get("open_pivotal_fixable") or []) + len(spec_gov.get("pivotal_blocked_claims") or [])
+                spec_gov["status"] = self._publication_status
+                spec_gov["study_admission"] = (
+                    "block" if (not vrep.get("ok") or rejected or not critic_review_complete)
+                    else str(spec_gov.get("study_admission") or "exploratory_withheld")
+                )
+                spec_gov["open_pivotal_count"] = open_piv_gov
+                repro_meta_gov: dict[str, Any] = {
+                    "ok": bool(vrep.get("ok")),
+                    "status": self._publication_status,
+                    "study_admission": spec_gov["study_admission"],
+                    "open_pivotal_count": open_piv_gov,
+                    "hard_codes": hard_codes_gov,
+                    "hard_failures": list(vrep.get("hard_failures") or [])[:10],
+                }
+                gov_md = brief_format.build_governance_appendix(
+                    "",
+                    holdout_meta=holdout_meta_gov,
+                    specialist_summary=spec_gov,
+                    repro_meta=repro_meta_gov,
+                    review_notice=review_notice,
+                )
+                gov_p.parent.mkdir(parents=True, exist_ok=True)
+                if not pub_ok and gov_p.is_file() and not gov_p.is_symlink():
+                    try:
+                        self.log_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(gov_p, self.log_dir / "pre_quarantine_governance_appendix.md")
+                    except OSError:
+                        pass
+                fd_g, tmp_gov = tempfile.mkstemp(prefix=".gov_appendix_", suffix=".tmp", dir=str(gov_p.parent))
+                try:
+                    with os.fdopen(fd_g, "w", encoding="utf-8") as gfh:
+                        gfh.write(gov_md)
+                    if gov_p.is_symlink():
+                        os.unlink(tmp_gov)
+                    else:
+                        os.replace(tmp_gov, gov_p)
+                except Exception:
+                    try:
+                        os.unlink(tmp_gov)
+                    except OSError:
+                        pass
+                    raise
+            except (OSError, ValueError, TypeError):
+                pass
+        gov_path_out = (
+            ((bundle_info or {}).get("governance_appendix_path") if pub_ok else None)
+            or (str(gov_p) if gov_safe and gov_p.is_file() and not gov_p.is_symlink() else None)
+        )
         self._write_calibration_dashboard()
         handoff.write_handoff(self.app_dir, verification=vrep, publication=self._publication_status)
         export_status = "not_requested"
@@ -3128,7 +3266,7 @@ class V3Orchestrator:
         return vrep, {
             "stage5_pub_brief_ok": pub_ok, "stage5_pub_brief_bytes": pub_bytes, "stage5_mutated_files": mutated,
             "stage5_pub_honesty_issues": honesty_issues, "stage5_rejected_mutated": rejected,
-            "stage5_governance_appendix_path": (bundle_info or {}).get("governance_appendix_path"),
+            "stage5_governance_appendix_path": gov_path_out,
             "stage5_brief_lint": (bundle_info or {}).get("lint"),
             "stage5_cold_reader": cold_reader_info,
             "stage5_docx": docx_info, "docx_export_status": export_status,

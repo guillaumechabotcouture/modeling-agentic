@@ -403,9 +403,9 @@ def test_v452_lab_wape_gain_and_honest_abstention_repair_cap(tmp_path: Path) -> 
 
 
 def test_v452_prompts_version_ast_and_zero_domain_literals() -> None:
-    assert v3.__version__ == "4.5.2"
+    assert tuple(int(x) for x in v3.__version__.split(".")[:3]) >= (4, 5, 2)
     plugin = json.loads((REPO_ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin["version"] == "4.5.2"
+    assert plugin["version"] == v3.__version__
     assert "observed exogenous non-outcome covariates" in templates.STAGE2A_PROMPT
     assert "covariate-conditioned rolling skill" in templates.STAGE15_PHYSICS_MEMO_PROMPT
 
