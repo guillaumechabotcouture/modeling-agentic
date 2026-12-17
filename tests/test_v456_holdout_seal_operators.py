@@ -362,13 +362,14 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
     assert ld_mc["seal_status"] == "partially_sealed"
     assert not (ap_mc / "data_collected" / "obs.csv").exists()
 
-    # 7. Exact YAML numeric/octal token preservation (`1.0e-400`, `1e-99999999999999999999`, `9007199254740993.0`, `010`, `1_`)
+    # 7. Exact YAML numeric/octal token preservation (`1.0e-400`, `1e-99999999999999999999`, `9007199254740993.0`, `010`, `1_`, `1.0_`)
     for lbl, y_val, keep_val, drop_val in (
         ("underflow", "[1.0e-400]", "1.0e-400", "0"),
         ("huge_exp", "[1e-99999999999999999999]", "1e-99999999999999999999", "0"),
         ("high_prec", "[9007199254740993.0]", "9007199254740993", "9007199254740992"),
         ("octal_id", "[010]", "010", "8"),
-        ("trailing_us", "[1_]", "1_", "1"),
+        ("trailing_us_int", "[1_]", "1_", "1"),
+        ("trailing_us_float", "[1.0_]", "1.0_", "1"),
     ):
         ap_y = tmp_path / f"yaml_exact_{lbl}" / "app"
         st_y = tmp_path / f"yaml_exact_{lbl}" / "state"
@@ -407,29 +408,47 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
     ld_blank = HoldoutSealManager(ap_blank, st_blank).seal_from_contract()
     assert ld_blank["seal_status"] == "partially_sealed" and not (ap_blank / "data_collected" / "bad.csv").exists()
 
-    # 9. Date `not_in` interior gap, zero-padded auxiliary year `02020`, mixed `[2018, "2019-01-01", 2020]`,
-    #    withhold_files leading whitespace, and YAML merge keys (`<<: *defaults`)
-    ap_dgap, st_dgap = _setup_workspace(
-        tmp_path / "date_gap",
-        {"mode": "tabular_filter", "rules": [{"glob": "primary.csv", "column": "date", "op": "not_in", "value": ["2018-01-01", "2020-01-01"]}]},
-        {
-            "primary.csv": (["date", "v"], [["2018-01-01", 1], ["2019-01-01", 9], ["2020-01-01", 2]]),
-            "aux.csv": (["year", "v"], [[2018, 1], [2019, 999]]),
-        },
-    )
-    dr_dgap = HoldoutSealManager(ap_dgap, st_dgap).dry_run_seal_check()
-    assert dr_dgap["ok"] is False and any("aux.csv" in w for w in dr_dgap["residual_leak_warnings"]), dr_dgap
+    # 9. Date `not_in` interior gaps, intra-year date gaps, `[2019, "NA"]`, `["02019"]`, malformed aux CSVs,
+    #    zero-padded auxiliary year `02020`, mixed `[2018, "2019-01-01", 2020]`, exempt_files/withhold_files whitespace,
+    #    and YAML merge keys (`<<: *defaults`)
+    for lbl, rule, aux_raw in (
+        ("date_gap", {"glob": "primary.csv", "column": "date", "op": "not_in", "value": ["2018-01-01", "2020-01-01"]}, "year,v\n2018,1\n2019,999\n"),
+        ("intra_yr_date_gap", {"glob": "primary.csv", "column": "date", "op": "not_in", "value": ["2020-01-01", "2020-03-01"]}, "date,v\n2020-01-01,1\n2020-02-01,999\n"),
+        ("na_sentinel", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2019, "NA"]}, "year,v\n2019,1\n2020,999\n"),
+        ("zpad_target", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": ["02019"]}, "year,v\n02019,1\n02020,999\n"),
+        ("zpad_aux", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "year,v\n2019,1\n02020,999\n"),
+        ("aux_blank_hdr", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "\nyear,v\n2019,1\n2020,999\n"),
+        ("aux_wide_row", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "year,v\n2019,1\n2020,extra,999\n"),
+    ):
+        ap_t = tmp_path / f"res_scan_{lbl}" / "app"
+        st_t = tmp_path / f"res_scan_{lbl}" / "state"
+        (ap_t / "data_collected").mkdir(parents=True)
+        _write_csv(
+            ap_t / "data_collected" / "primary.csv",
+            ["year", "date", "v"],
+            [["02019", "2018-01-01", 1], ["2019", "2020-01-01", 2], ["2020", "2020-02-01", 3], ["2021", "2020-03-01", 4]],
+        )
+        (ap_t / "data_collected" / "aux.csv").write_text(aux_raw, encoding="utf-8")
+        (ap_t / "decision_contract.yaml").write_text(
+            yaml.safe_dump({"holdout_seal": {"mode": "tabular_filter", "rules": [rule]}}),
+            encoding="utf-8",
+        )
+        dr_t = HoldoutSealManager(ap_t, st_t).dry_run_seal_check()
+        assert dr_t["ok"] is False and any("aux.csv" in w for w in dr_t["residual_leak_warnings"]), (lbl, dr_t)
 
-    ap_zpad, st_zpad = _setup_workspace(
-        tmp_path / "zpad_aux",
-        {"mode": "tabular_filter", "rules": [{"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}]},
-        {
-            "primary.csv": (["year", "v"], [[2019, 1], [2020, 2]]),
-            "aux.csv": (["year", "v"], [["2019", 1], ["02020", 999]]),
-        },
+    # Leading-whitespace exempt_files entry `" aux.csv"` must NOT exempt `aux.csv`
+    ap_exsp = tmp_path / "exempt_ws" / "app"
+    st_exsp = tmp_path / "exempt_ws" / "state"
+    (ap_exsp / "data_collected").mkdir(parents=True)
+    _write_csv(ap_exsp / "data_collected" / "obs.csv", ["year", "v"], [[2019, 1], [2020, 2]])
+    _write_csv(ap_exsp / "data_collected" / "aux.csv", ["year", "v"], [[2019, 1], [2020, 999]])
+    _write_csv(ap_exsp / "data_collected" / " aux.csv", ["year", "v"], [[2019, 1]])
+    (ap_exsp / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"holdout_seal": {"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "year", "op": ">=", "value": 2020}], "exempt_files": [" aux.csv"]}}),
+        encoding="utf-8",
     )
-    dr_zpad = HoldoutSealManager(ap_zpad, st_zpad).dry_run_seal_check()
-    assert dr_zpad["ok"] is False and any("aux.csv" in w for w in dr_zpad["residual_leak_warnings"]), dr_zpad
+    dr_exsp = HoldoutSealManager(ap_exsp, st_exsp).dry_run_seal_check()
+    assert dr_exsp["ok"] is False and any("aux.csv" in w for w in dr_exsp["residual_leak_warnings"]), dr_exsp
 
     ap_mix, st_mix = _setup_workspace(
         tmp_path / "mixed_temporal",
@@ -542,6 +561,7 @@ def test_v456_invalid_yaml_malformed_merge_and_fail_closed_quarantine(
         "question: T\nholdout_seal:\n  mode: tabular_filter\n  withhold_files: null\n  rules:\n    - {glob: obs.csv, column: split, op: '!=', value: train}\n",
         "question: T\nholdout_seal:\n  mode: literature_only\n  withhold_files:\n    - obs.csv\n",
         "question: T\nholdout_seal:\n  mode: literature_only\n  exempt_files: null\n",
+        "question: T\nholdout_seal:\n  mode: tabular_filter\n  rules:\n    - <<: {op: '!=', op: '==', value: train}\n      glob: obs.csv\n      column: split\n",
     ]
     for idx, ytxt in enumerate(raw_yamls):
         ap = tmp_path / f"raw_yaml_{idx}" / "app"
@@ -743,6 +763,43 @@ def test_v456_orchestrator_blocks_partial_pre_access_and_quarantines_bad_stage1_
     )
     with pytest.raises(ValueError, match="holdout_seal"):
         orch1e._load_pre_access_seal_cfg()
+
+    # 1d. Valid pre-access seal + ephemeral state + downstream exception before unlock MUST restore original CSV!
+    app1f = tmp_path / "orch1f_app"
+    _write_csv(app1f / "data_collected" / "obs.csv", ["value", "split"], [[11, "train"], [999, "holdout"]])
+    (app1f / "intervention_contract.yaml").write_text(":::invalid_yaml:::\n  [\n", encoding="utf-8")
+    orch1f = V3Orchestrator(
+        V3Config(
+            app_dir=app1f,
+            log_dir=tmp_path / "orch1f_logs",
+            state_dir=None,
+            pre_access_holdout_seal={"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "split", "op": "!=", "value": "train"}]},
+            enable_holdout_seal=True,
+        )
+    )
+    orch1f._call_builder = lambda *a, **kw: (builder_invoked.append(a[0]), {"rc": 0})[1]  # type: ignore[method-assign]
+    with pytest.raises(Exception):
+        orch1f.run("Test ephemeral vault restore on downstream pre-unlock failure")
+    assert builder_invoked == []
+    assert "999,holdout" in (app1f / "data_collected" / "obs.csv").read_text(encoding="utf-8")
+
+    # 1e. Dry-run and live sealing agree on regular CSV + sibling symlink, without losing symlink or deleting CSV
+    ap_sym = tmp_path / "sym_parity" / "app"
+    st_sym = tmp_path / "sym_parity" / "state"
+    (ap_sym / "data_collected").mkdir(parents=True)
+    _write_csv(ap_sym / "data_collected" / "obs.csv", ["year", "v"], [[2019, 1], [2020, 99]])
+    (ap_sym / "data_collected" / "link.csv").symlink_to(ext_secret)
+    (ap_sym / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"holdout_seal": {"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "year", "op": ">=", "value": 2020}]}}),
+        encoding="utf-8",
+    )
+    m_sym = HoldoutSealManager(ap_sym, st_sym)
+    dr_sym = m_sym.dry_run_seal_check()
+    ld_sym = m_sym.seal_from_contract()
+    assert dr_sym["ok"] is False and dr_sym["predicted_seal_status"] == "unsealed", dr_sym
+    assert ld_sym["seal_status"] == "unsealed", ld_sym
+    assert (ap_sym / "data_collected" / "link.csv").is_symlink()
+    assert (ap_sym / "data_collected" / "obs.csv").is_file()
 
     # 2. Stage 1 emits invalid `op: between` on obs.csv -> Stage 2a NEVER sees `999,holdout`
     app2 = tmp_path / "orch2_app"

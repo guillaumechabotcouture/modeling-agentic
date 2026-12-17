@@ -1345,6 +1345,14 @@ class V3Orchestrator:
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
             if self._ephemeral_state and (self.state_dir.exists() or self.state_dir.is_symlink()):
+                if self._seal_mgr.vault_dir.is_dir():
+                    try:
+                        led_fin = self._seal_mgr.load_ledger()
+                        if led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"):
+                            from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
+                            _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                    except Exception:
+                        pass
                 _rmtree_safe(self.state_dir)
 
     def _run_stage125_data_gate(self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str) -> dict[str, Any]:

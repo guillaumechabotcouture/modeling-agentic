@@ -32,19 +32,39 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """YAML SafeLoader that rejects duplicate keys and prevents lossy float/octal coercions."""
 
 
+def _check_mapping_node_unique_keys(
+    loader: _UniqueKeySafeLoader, node: yaml.MappingNode, *, deep: bool = False, _seen: set[int] | None = None
+) -> None:
+    seen = set() if _seen is None else _seen
+    nid = id(node)
+    if nid in seen:
+        return
+    seen.add(nid)
+    try:
+        explicit_keys: set[Any] = set()
+        for key_node, val_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                if isinstance(val_node, yaml.MappingNode):
+                    _check_mapping_node_unique_keys(loader, val_node, deep=deep, _seen=seen)
+                elif isinstance(val_node, yaml.SequenceNode):
+                    for sub in val_node.value:
+                        if isinstance(sub, yaml.MappingNode):
+                            _check_mapping_node_unique_keys(loader, sub, deep=deep, _seen=seen)
+                continue
+            ek = loader.construct_object(key_node, deep=deep)
+            try:
+                seen_ek = ek in explicit_keys
+            except TypeError as exc:
+                raise ValueError(f"Unhashable YAML mapping key {ek!r}") from exc
+            if seen_ek:
+                raise ValueError(f"Duplicate YAML mapping key {ek!r}")
+            explicit_keys.add(ek)
+    finally:
+        seen.discard(nid)
+
+
 def _construct_unique_mapping(loader: _UniqueKeySafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-    explicit_keys: set[Any] = set()
-    for key_node, _ in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            continue
-        ek = loader.construct_object(key_node, deep=deep)
-        try:
-            seen_ek = ek in explicit_keys
-        except TypeError as exc:
-            raise ValueError(f"Unhashable YAML mapping key {ek!r}") from exc
-        if seen_ek:
-            raise ValueError(f"Duplicate YAML mapping key {ek!r}")
-        explicit_keys.add(ek)
+    _check_mapping_node_unique_keys(loader, node, deep=deep)
     loader.flatten_mapping(node)
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
@@ -62,8 +82,15 @@ def _construct_exact_yaml_int(loader: _UniqueKeySafeLoader, node: yaml.ScalarNod
     return loader.construct_yaml_int(node)
 
 
+_VALID_FLOAT_UNDERSCORE_RE = re.compile(
+    r"^[+-]?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$"
+)
+
+
 def _construct_exact_yaml_float(loader: _UniqueKeySafeLoader, node: yaml.ScalarNode) -> float | str:
     raw = str(node.value).strip()
+    if "_" in raw and not _VALID_FLOAT_UNDERSCORE_RE.match(raw):
+        return raw
     fv = loader.construct_yaml_float(node)
     raw_clean = raw.replace("_", "")
     if not _STRICT_DECIMAL_RE.match(raw_clean):
@@ -1288,11 +1315,21 @@ def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quaranti
     man_p.write_text(json.dumps(man, indent=2), encoding="utf-8")
     return derived
 
-def _is_temporal_leak_cell(raw_val: str, min_cut: datetime.date | None, excluded_years: set[int] | None = None) -> bool:
+def _is_temporal_leak_cell(
+    raw_val: str,
+    min_cut: datetime.date | None,
+    excluded_years: set[int] | None = None,
+    date_spans: list[tuple[datetime.date, datetime.date, set[datetime.date], set[int]]] | None = None,
+) -> bool:
     ck, cv = _parse_comparable(raw_val)
     excl = excluded_years or set()
     if ck == "date":
-        return (min_cut is not None and cv >= min_cut) or (cv.year in excl)
+        if (min_cut is not None and cv >= min_cut) or (cv.year in excl):
+            return True
+        for lo_d, hi_d, ok_dates, ok_full_yrs in (date_spans or ()):
+            if lo_d <= cv <= hi_d and cv not in ok_dates and cv.year not in ok_full_yrs:
+                return True
+        return False
     yr: int | None = None
     if ck == "num":
         yr = _decimal_year_int(cv)
@@ -1310,10 +1347,12 @@ def _scan_residual_temporal_leaks(
     cutoffs: list[datetime.date],
     *,
     excluded_years: set[int] | None = None,
+    date_spans: list[tuple[datetime.date, datetime.date, set[datetime.date], set[int]]] | None = None,
     exempt_rels: set[str] | None = None,
 ) -> list[str]:
     excl_yrs = set(excluded_years or ())
-    if not cutoffs and not excl_yrs:
+    spans = list(date_spans or ())
+    if not cutoffs and not excl_yrs and not spans:
         return []
     min_cut = min(cutoffs) if cutoffs else None
     skip, leaks = exempt_rels or set(), []
@@ -1326,15 +1365,28 @@ def _scan_residual_temporal_leaks(
         try:
             with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
                 reader = csv.reader(fh, strict=True)
-                yr_idxs = [i for i, c in enumerate(next(reader, None) or []) if c and _TEMPORAL_COL_RE.search(c.strip())]
-                if yr_idxs and (
-                    n_hit := sum(
-                        1
-                        for row in reader
-                        if any(idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut, excl_yrs) for idx in yr_idxs)
-                    )
-                ):
-                    lbl = f">= {min_cut.isoformat()}" if min_cut is not None else f"in excluded years {sorted(excl_yrs)[:5]}"
+                header = next(reader, None)
+                if header is None:
+                    continue
+                if not header or not any(str(h).strip() for h in header):
+                    leaks.append(f"{rel}: malformed CSV with blank header row during residual leak scan")
+                    continue
+                yr_idxs = [i for i, c in enumerate(header) if c and _TEMPORAL_COL_RE.search(c.strip())]
+                n_hit, wide_row = 0, False
+                for row in reader:
+                    if not any(str(c).strip() for c in row):
+                        continue
+                    if len(row) > len(header):
+                        wide_row = True
+                    if yr_idxs and any(
+                        idx < len(row) and _is_temporal_leak_cell(row[idx], min_cut, excl_yrs, spans)
+                        for idx in yr_idxs
+                    ):
+                        n_hit += 1
+                if wide_row:
+                    leaks.append(f"{rel}: malformed CSV row exceeds header column count {len(header)} during residual leak scan")
+                if n_hit:
+                    lbl = f">= {min_cut.isoformat()}" if min_cut is not None else f"in excluded periods"
                     leaks.append(f"{rel}: {n_hit} row(s) {lbl}")
         except (OSError, csv.Error) as exc:
             leaks.append(f"{rel}: unreadable CSV during residual leak scan ({exc})")
@@ -1805,7 +1857,7 @@ class HoldoutSealManager:
             rule_errors.append("exempt_files must be a list of exact relative file paths")
         else:
             for raw_ex in (exempt_specs or []):
-                ex_n = raw_ex.strip().removeprefix("./").removeprefix("data_collected/") if isinstance(raw_ex, str) else ""
+                ex_n = raw_ex.removeprefix("./").removeprefix("data_collected/") if (isinstance(raw_ex, str) and raw_ex.strip()) else ""
                 if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
                     rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
                 else: exempt_rels.add(ex_n)
@@ -1919,16 +1971,25 @@ class HoldoutSealManager:
         )
         if before_agent_access and isinstance(seal_cfg, dict) and seal_cfg and not m_errs:
             led["pre_access_seal_cfg"] = dict(seal_cfg)
+        if has_symlinks:
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            led.update({
+                "configured": True, "mode": mode, "seal_status": "unsealed",
+                "currently_sealed": False, "sealed_before_agent_access": False,
+                "unsealed_files": sorted(set(rule_errors)),
+            })
+            led["events"].append({"ts": ts, "action": "seal_rejected_symlink", "errors": rule_errors[:10]})
+            self._save_ledger(led)
+            return led
         if not self.vault_dir.is_dir():
-            if before_agent_access and (not has_non_manifest_data or has_symlinks):
+            if before_agent_access and not has_non_manifest_data:
                 ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 led.update({
                     "configured": True, "mode": mode, "seal_status": "unsealed",
                     "currently_sealed": False, "sealed_before_agent_access": False,
                     "unsealed_files": sorted(set(rule_errors)),
                 })
-                action = "pre_access_rejected_symlink" if has_symlinks else "pre_access_deferred_empty_data"
-                led["events"].append({"ts": ts, "action": action, "errors": rule_errors[:10]})
+                led["events"].append({"ts": ts, "action": "pre_access_deferred_empty_data", "errors": rule_errors[:10]})
                 self._save_ledger(led)
                 return led
             self.vault_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1957,7 +2018,7 @@ class HoldoutSealManager:
             stage_data = stage_root / "data_collected"
             shutil.copytree(self.vault_dir, stage_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
             n_rows, n_cols, stripped, unsealed, quarantined = 0, 0, [], [], set()
-            rule_hits, cutoffs, excluded_years = {idx: 0 for idx, _ in indexed_rules}, [], set()
+            rule_hits, cutoffs, excluded_years, date_spans = {idx: 0 for idx, _ in indexed_rules}, [], set(), []
             for _, r in indexed_rules:
                 op_r, col_r = r["op"], str(r.get("column") or "").strip().lower()
                 if not any(t in col_r for t in ("year", "yr", "date", "period")):
@@ -1973,26 +2034,35 @@ class HoldoutSealManager:
                     t_list = list(rv_raw) if (op_r == "not_in" and isinstance(rv_raw, (list, tuple, set))) else [rv_raw]
                     end_dates: list[datetime.date] = []
                     allowed_yrs: set[int] = set()
-                    all_temporal = True
+                    full_allowed_yrs: set[int] = set()
+                    allowed_dates: set[datetime.date] = set()
                     for tv in t_list:
                         tk, tval = _parse_comparable(tv)
-                        if tk == "empty":
-                            continue
                         if tk == "date":
                             end_dates.append(tval)
+                            allowed_dates.add(tval)
                             allowed_yrs.add(tval.year)
                         elif tk == "num" and (yr := _decimal_year_int(tval)) is not None:
                             end_dates.append(datetime.date(yr, 12, 31))
                             allowed_yrs.add(yr)
-                        else:
-                            all_temporal = False
-                            break
-                    if all_temporal and end_dates:
+                            full_allowed_yrs.add(yr)
+                        elif tk == "str" and _LEADING_ZERO_INT_RE.match(tval):
+                            try:
+                                yr_z = _decimal_year_int(Decimal(tval))
+                            except (InvalidOperation, ValueError):
+                                yr_z = None
+                            if yr_z is not None:
+                                end_dates.append(datetime.date(yr_z, 12, 31))
+                                allowed_yrs.add(yr_z)
+                                full_allowed_yrs.add(yr_z)
+                    if end_dates:
                         cutoffs.append(max(end_dates) + datetime.timedelta(days=1))
                         if len(allowed_yrs) >= 2:
                             excluded_years.update(
                                 y for y in range(min(allowed_yrs) + 1, max(allowed_yrs)) if y not in allowed_yrs
                             )
+                        if len(allowed_dates) >= 2:
+                            date_spans.append((min(allowed_dates), max(allowed_dates), allowed_dates, full_allowed_yrs))
 
             for p in sorted(stage_data.rglob("*")):
                 if not p.is_file() or p.is_symlink() or (rel := p.relative_to(stage_data).as_posix()) == "manifest.json": continue
@@ -2027,7 +2097,9 @@ class HoldoutSealManager:
                     rule_errors.append(f"exempt_files entry {ex!r} matched 0 files")
                 else:
                     valid_exempts.add(ex)
-            leaks = _scan_residual_temporal_leaks(stage_data, cutoffs, excluded_years=excluded_years, exempt_rels=valid_exempts)
+            leaks = _scan_residual_temporal_leaks(
+                stage_data, cutoffs, excluded_years=excluded_years, date_spans=date_spans, exempt_rels=valid_exempts
+            )
             all_unsealed = sorted(set(unsealed + rule_errors))
             if n_rows == 0 and n_cols == 0 and not quarantined:
                 led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": all_unsealed, "residual_leak_warnings": leaks})
@@ -2373,7 +2445,11 @@ class HoldoutSealManager:
                     )
                     seed_led["strict_single_look"] = bool(live_led.get("strict_single_look"))
                     tmp_mgr._save_ledger(seed_led)
+                live_has_symlinks = data_dir.is_dir() and not data_dir.is_symlink() and any(p.is_symlink() for p in data_dir.rglob("*"))
                 led = tmp_mgr.seal_from_contract()
+                if live_has_symlinks and led.get("configured"):
+                    un_list = sorted(set(list(led.get("unsealed_files") or []) + ["data_collected contains symlink(s) which cannot be safely sealed"]))
+                    led.update({"seal_status": "unsealed", "currently_sealed": False, "unsealed_files": un_list})
         except (OSError, ValueError, TypeError, RecursionError, csv.Error) as exc:
             return {"configured": True, "predicted_seal_status": "dry_run_error", "unsealed_files": [f"dry-run seal error: {exc}"], "residual_leak_warnings": [], "ok": False}
         configured, status = bool(led.get("configured")), str(led.get("seal_status") or "not_configured")
