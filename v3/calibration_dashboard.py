@@ -45,6 +45,15 @@ except Exception:
 
 from v3.adapters._proc import redact_secrets as _proc_redact_secrets
 from v3.holdout_seal import _PREHOLDOUT_SPLITS, _is_holdout_fit_split
+from v3.lib.fit_contract import (
+    _lookup_stream_meta,
+    compute_group_aware_wape,
+    load_diagnostic_timeseries,
+    load_observation_provenance,
+    load_stream_metadata,
+    normalize_model_tag,
+    parse_calendar_bounds,
+)
 
 
 def _first_not_none(*vals: Any) -> Any:
@@ -701,26 +710,64 @@ def _binomial_expected_coverage_95(n: int, p: float = 0.95) -> tuple[float | Non
     return lo_f, hi_f
 
 
-def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Load calibration_fit.csv and any sibling calibration_fit_*.csv grouped by (split, base_metric, stratum)."""
-    grouped: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+_HYP_COMPANION_FILE_TAGS = frozenset({
+    "by_hypothesis", "by_model", "hypotheses", "models", "members", "per_hypothesis", "per_model",
+})
+_MODEL_COL_CANDIDATES = ("model", "hypothesis", "model_id", "hypothesis_id", "member")
+_MISSING_OBS_TOKENS = frozenset({"", "na", "n/a", "nan", "null", "none", "missing", "unreported", "nd", "-", "—"})
+
+
+def _row_ci_get(row: dict[str, Any], names: tuple[str, ...]) -> Any:
+    for nm in names:
+        if nm in row and row[nm] not in (None, ""):
+            return row[nm]
+    low_m = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+    for nm in names:
+        v = low_m.get(nm.lower())
+        if v not in (None, ""):
+            return v
+    return None
+
+
+def _load_fit_series(
+    app_dir: Path,
+    *,
+    allow_holdout: bool,
+    cal_doc: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Load calibration_fit.csv + companion hypothesis CSVs grouped by `(split, base_metric, stratum)` (#543, #545)."""
+    grouped: dict[tuple[str, str, str], dict[tuple[str, str, str], dict[str, Any]]] = defaultdict(dict)
+    series_warnings: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    series_units: dict[tuple[str, str, str], str] = {}
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
         return {}, []
-    csv_files: list[tuple[Path, str]] = []
-    if (main_p := out_dir / "calibration_fit.csv").is_file() and not main_p.is_symlink():
-        csv_files.append((main_p, ""))
-    for extra in sorted(out_dir.glob("calibration_fit_*.csv")):
-        if extra.is_file() and not extra.is_symlink():
-            if not allow_holdout and _HOLDOUT_DATA_FILE_RE.search(extra.name):
-                continue
-            tag = extra.stem.removeprefix("calibration_fit_") + "_"
-            csv_files.append((extra, tag))
 
-    for fp, pref in csv_files:
+    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    csv_files: list[tuple[Path, str, bool]] = []
+    if (main_p := out_dir / "calibration_fit.csv").is_file() and not main_p.is_symlink():
+        csv_files.append((main_p, "", True))
+    for extra in sorted(out_dir.glob("calibration_fit_*.csv")):
+        if not extra.is_file() or extra.is_symlink():
+            continue
+        if extra.name.lower().startswith("calibration_fit_diagnostic"):
+            continue
+        if not allow_holdout and _HOLDOUT_DATA_FILE_RE.search(extra.name):
+            continue
+        ftag = extra.stem.removeprefix("calibration_fit_")
+        csv_files.append((extra, ftag, False))
+
+    for fp, ftag, is_primary_file in csv_files:
+        ftag_l = ftag.strip().lower()
+        pref = f"{ftag}_" if ftag else ""
         try:
             with fp.open(encoding="utf-8", errors="replace") as fh:
-                for row in csv.DictReader(fh):
+                reader = csv.DictReader(fh)
+                fnames_l = {str(c).strip().lower() for c in (reader.fieldnames or ()) if c}
+                has_model_col = bool(fnames_l & set(_MODEL_COL_CANDIDATES))
+                is_hyp_companion = (not is_primary_file) and (has_model_col or ftag_l in _HYP_COMPANION_FILE_TAGS)
+
+                for row in reader:
                     split = str(row.get("split") or "").strip()
                     if not allow_holdout:
                         if not _is_allowed_preholdout_split(split):
@@ -729,45 +776,139 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                         split = "unspecified"
                     raw_metric = str(row.get("metric") or "series").strip()
                     stratum = str(row.get("stratum") or "all").strip()
-                    period = str(row.get("period") or "").strip()
-                    base_m, mtag = _strip_hyp_suffix(raw_metric)
-                    if pref and not base_m.startswith(pref):
+                    period = str(row.get("period") or row.get("year") or row.get("date") or "").strip()
+                    origin = str(_row_ci_get(row, ("origin_period", "forecast_origin", "origin", "fold")) or "").strip()
+                    horizon = str(_row_ci_get(row, ("horizon", "lead_time", "horizon_steps")) or "").strip()
+                    obs_id = str(_row_ci_get(row, ("obs_id", "observation_id")) or "").strip()
+                    d_start = str(_row_ci_get(row, ("date_start", "start_date")) or "").strip()
+                    d_end = str(_row_ci_get(row, ("date_end", "end_date")) or "").strip()
+                    cad = str(_row_ci_get(row, ("cadence", "resolution")) or "").strip()
+                    units_r = str(_row_ci_get(row, ("units", "unit")) or "").strip()
+
+                    # Strip companion prefix (e.g. `by_hypothesis_cases` -> `cases`) when loading hypothesis companion files
+                    clean_metric = raw_metric
+                    if is_hyp_companion and pref and clean_metric.lower().startswith(pref.lower()):
+                        clean_metric = clean_metric[len(pref) :] or clean_metric
+
+                    raw_model = _row_ci_get(row, _MODEL_COL_CANDIDATES)
+                    if has_model_col:
+                        base_m, sfx_tag = _strip_hyp_suffix(clean_metric)
+                        if raw_model is not None and str(raw_model).strip():
+                            mtag = normalize_model_tag(raw_model)
+                        elif sfx_tag != "stacked":
+                            mtag = sfx_tag
+                        else:
+                            mtag = "__ambiguous__" if is_hyp_companion else "stacked"
+                    else:
+                        base_m, mtag = _strip_hyp_suffix(clean_metric)
+                        if is_hyp_companion and mtag == "stacked":
+                            mtag = "__ambiguous__"
+
+                    if (not is_primary_file) and (not is_hyp_companion) and pref and not base_m.lower().startswith(pref.lower()):
                         base_m = pref + base_m
-                    obs = _to_float(row.get("observed"))
-                    mod = _to_float(row.get("modeled"))
+
+                    raw_obs = row.get("observed")
+                    obs = _to_float(raw_obs)
+                    raw_miss = str(row.get("is_missing") or "").strip().lower()
+                    is_missing = (raw_miss in ("true", "1", "yes")) or (obs is None and str(raw_obs or "").strip().lower() in _MISSING_OBS_TOKENS)
+                    if obs is not None:
+                        is_missing = False
+                    mod = _to_float(row.get("modeled") if row.get("modeled") not in (None, "") else row.get("predicted"))
                     lo = _to_float(row.get("ci_low"))
                     hi = _to_float(row.get("ci_high"))
                     lo50 = _to_float(_first_not_none(row.get("ci50_low"), row.get("pi50_low"), row.get("q25")))
                     hi50 = _to_float(_first_not_none(row.get("ci50_high"), row.get("pi50_high"), row.get("q75")))
                     pit_v = _to_float(_first_not_none(row.get("pit"), row.get("pit_value")))
-                    if obs is None and mod is None:
+                    if obs is None and mod is None and not is_missing:
                         continue
+
+                    cal_b = parse_calendar_bounds(period, date_start=d_start or None, date_end=d_end or None, cadence=cad or None)
                     key = (split, base_m, stratum)
-                    rec = grouped[key].setdefault(period, {"period": period, "obs": obs})
-                    if rec["obs"] is None and obs is not None:
-                        rec["obs"] = obs
+                    if units_r and key not in series_units:
+                        series_units[key] = units_r
+                    pt_key = (period, origin, horizon)
+                    rec = grouped[key].get(pt_key)
+                    if rec is None:
+                        rec = {
+                            "period": period,
+                            "obs": obs,
+                            "is_missing": is_missing,
+                            **({"origin": origin} if origin else {}),
+                            **({"horizon": horizon} if horizon else {}),
+                            **({"obs_id": obs_id} if obs_id else {}),
+                            "date_start": cal_b["date_start"],
+                            "date_end": cal_b["date_end"],
+                            "t_start": cal_b["t_start"],
+                            "t_end": cal_b["t_end"],
+                            "t_mid": cal_b["t_mid"],
+                            "span_years": cal_b["span_years"],
+                            "is_calendar": cal_b["is_calendar"],
+                        }
+                        grouped[key][pt_key] = rec
+                    else:
+                        if rec["obs"] is None and obs is not None:
+                            rec["obs"] = obs
+                            rec["is_missing"] = False
+                        elif rec["obs"] is not None and obs is not None and abs(obs - rec["obs"]) > max(1e-9, 1e-6 * max(abs(obs), abs(rec["obs"]))):
+                            rec.setdefault("obs_conflicts", []).append({
+                                "model": mtag,
+                                "primary_obs": rec["obs"],
+                                "companion_obs": obs,
+                                "source_file": fp.name,
+                            })
+                            w_msg = f"conflicting observed value at period={period} ({rec['obs']} vs {obs} in {fp.name})"
+                            if w_msg not in series_warnings[key]:
+                                series_warnings[key].append(w_msg)
+                        if obs_id and not rec.get("obs_id"):
+                            rec["obs_id"] = obs_id
+
+                    if mtag == "__ambiguous__":
+                        w_msg = f"ambiguous model ID at period={period} in {fp.name} (missing/unrecognized model column; not overwriting ensemble)"
+                        if w_msg not in series_warnings[key]:
+                            series_warnings[key].append(w_msg)
+                        rec["ambiguous_model_id"] = True
+                        continue
+
                     if mtag == "stacked":
+                        if is_hyp_companion and rec.get("stacked") is not None:
+                            if mod is not None and abs(mod - rec["stacked"]) > max(1e-9, 1e-6 * max(abs(mod), abs(rec["stacked"]))):
+                                w_msg = f"companion stacked conflict at period={period} in {fp.name} (kept primary ensemble)"
+                                if w_msg not in series_warnings[key]:
+                                    series_warnings[key].append(w_msg)
+                            continue
                         rec["stacked"], rec["ci_low"], rec["ci_high"] = mod, lo, hi
                         if lo50 is not None and hi50 is not None:
                             rec["ci50_low"], rec["ci50_high"] = min(lo50, hi50), max(lo50, hi50)
                         if pit_v is not None and 0.0 <= pit_v <= 1.0:
                             rec["pit"] = round(pit_v, 4)
                     else:
-                        rec[mtag] = mod
+                        prev_m = rec.get(mtag)
+                        if prev_m is not None and mod is not None and abs(mod - prev_m) > max(1e-9, 1e-6 * max(abs(mod), abs(prev_m))):
+                            w_msg = f"ambiguous duplicate model '{mtag}' at period={period} in {fp.name} ({prev_m} vs {mod})"
+                            if w_msg not in series_warnings[key]:
+                                series_warnings[key].append(w_msg)
+                            rec["ambiguous_model_id"] = True
+                        else:
+                            rec[mtag] = mod
+                            if lo is not None and hi is not None:
+                                rec[f"{mtag}_ci_low"], rec[f"{mtag}_ci_high"] = min(lo, hi), max(lo, hi)
+                            rec.setdefault("hypotheses", {})[mtag] = {
+                                "modeled": mod,
+                                **({"ci_low": min(lo, hi), "ci_high": max(lo, hi)} if (lo is not None and hi is not None) else {}),
+                                **({"ci50_low": min(lo50, hi50), "ci50_high": max(lo50, hi50)} if (lo50 is not None and hi50 is not None) else {}),
+                            }
         except (OSError, csv.Error):
             continue
 
-    def _period_sort_key(p: str) -> tuple[int, float, str]:
+    def _period_sort_key(r: dict[str, Any]) -> tuple[int, float, str, str, str]:
+        tm = r.get("t_mid")
+        if isinstance(tm, (int, float)) and math.isfinite(float(tm)):
+            return (0, float(tm), str(r.get("period") or ""), str(r.get("origin") or ""), str(r.get("horizon") or ""))
+        p = str(r.get("period") or "")
         f = _to_float(p)
         if f is not None:
-            return (0, f, p)
-        m = re.match(r"^(\d{4})[-/:](\d{1,2})(?:[-/:](\d{1,2}))?", p)
-        if m:
-            return (0, int(m.group(1)) + (int(m.group(2)) - 1) / 12.0, p)
-        mq = re.match(r"^(\d{4})[-_\s]?[Qq]([1-4])", p)
-        if mq:
-            return (0, int(mq.group(1)) + (int(mq.group(2)) - 1) / 4.0, p)
-        return (1, 0.0, p)
+            return (0, f, p, str(r.get("origin") or ""), str(r.get("horizon") or ""))
+        return (1, 0.0, p, str(r.get("origin") or ""), str(r.get("horizon") or ""))
 
     def _role_group(split: str) -> str:
         sl = split.lower()
@@ -786,16 +927,27 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
     series_map: dict[str, Any] = {}
     summary_rows: list[dict[str, Any]] = []
     for (split, metric, stratum), pmap in sorted(grouped.items()):
-        pts = sorted(pmap.values(), key=lambda r: _period_sort_key(r["period"]))
+        pts = sorted(pmap.values(), key=_period_sort_key)
         sid = f"{split}|{metric}|{stratum}"
+        sm_ext = _lookup_stream_meta(stream_meta, split=split, metric=metric, stratum=stratum)
 
         n_cov_eval = 0
         n_in_band = 0
         n_out_of_band = 0
         has_ci50 = False
         has_pit = False
+        n_observed = 0
+        n_missing_gaps = 0
+        n_reported_zeros = 0
         for r in pts:
             o = r.get("obs")
+            is_m = bool(r.get("is_missing")) or (o is None)
+            if is_m:
+                n_missing_gaps += 1
+            else:
+                n_observed += 1
+                if o == 0.0:
+                    n_reported_zeros += 1
             lo = r.get("ci_low")
             hi = r.get("ci_high")
             st = r.get("stacked")
@@ -803,7 +955,7 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                 has_ci50 = True
             if r.get("pit") is not None:
                 has_pit = True
-            if o is not None and lo is not None and hi is not None:
+            if o is not None and not is_m and lo is not None and hi is not None:
                 n_cov_eval += 1
                 lo_c, hi_c = (lo, hi) if lo <= hi else (hi, lo)
                 in_b = (lo_c - 1e-9 <= o <= hi_c + 1e-9)
@@ -813,8 +965,6 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                 else:
                     n_out_of_band += 1
                 if st is not None and (hi_c - lo_c) > 1e-12:
-                    # Use one-sided half-width on the observation's side of the median so skewed count intervals
-                    # keep |z| > 1.96 aligned 1-to-1 with out_of_band instead of falsely flagging inside-band points.
                     half_sd = ((hi_c - st) / 1.959964) if o >= st else ((st - lo_c) / 1.959964)
                     if half_sd <= 1e-12:
                         half_sd = (hi_c - lo_c) / 3.919928
@@ -823,7 +973,7 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
                         r["z_resid"] = round(max(-12.0, min(12.0, z_val)), 3)
 
         def _wape(field: str) -> float | None:
-            pairs = [(r["obs"], r.get(field)) for r in pts if r.get("obs") is not None and r.get(field) is not None]
+            pairs = [(r["obs"], r.get(field)) for r in pts if r.get("obs") is not None and not r.get("is_missing") and r.get(field) is not None]
             if not pairs:
                 return None
             denom = sum(abs(o) for o, _ in pairs)
@@ -841,20 +991,47 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
             and hi_k is not None
             and (n_in_band < lo_k or n_in_band > hi_k)
         )
-        obs_vals = [r["obs"] for r in pts if r.get("obs") is not None]
-        st_pairs = [(r["obs"], r.get("stacked")) for r in pts if r.get("obs") is not None and r.get("stacked") is not None]
+        obs_vals = [r["obs"] for r in pts if r.get("obs") is not None and not r.get("is_missing")]
+        st_pairs = [(r["obs"], r.get("stacked")) for r in pts if r.get("obs") is not None and not r.get("is_missing") and r.get("stacked") is not None]
         bias = _round_sig(sum(m - o for o, m in st_pairs) / len(st_pairs), 4) if st_pairs else None
         rgrp = _role_group(split)
+        j_warns = series_warnings.get((split, metric, stratum), [])
+        units_eff = str(sm_ext.get("units") or sm_ext.get("unit") or series_units.get((split, metric, stratum)) or "")
+        src_cad = str(sm_ext.get("source_cadence") or "")
+        exp_res = str(sm_ext.get("exported_resolution") or "")
+        lik_tgt = str(sm_ext.get("likelihood_target") or "")
+        agg_note = str(sm_ext.get("aggregation_note") or sm_ext.get("transformations") or "")
+        entered_obj = sm_ext.get("entered_objective", True)
+        is_cal_axis = any(r.get("is_calendar") for r in pts)
+        legacy_res_only = not bool(sm_ext)
 
         series_map[sid] = {
             "id": sid, "split": split, "metric": metric, "stratum": stratum,
-            "role_group": rgrp, "n_obs": len(pts), "n_cov_eval": n_cov_eval,
+            "role_group": rgrp, "is_diagnostic": False, "entered_objective": bool(entered_obj),
+            "likelihood_target": lik_tgt or "fitted_target",
+            "source_cadence": src_cad or "recorded_only",
+            "exported_resolution": exp_res or ("calendar" if is_cal_axis else "recorded_only"),
+            "aggregation_note": agg_note,
+            "units": units_eff,
+            "legacy_recorded_resolution_only": legacy_res_only,
+            "is_calendar_axis": is_cal_axis,
+            "n_obs": n_observed, "n_total_periods": len(pts),
+            "n_missing_gaps": n_missing_gaps, "n_reported_zeros": n_reported_zeros,
+            "n_cov_eval": n_cov_eval,
             "n_out_of_band": n_out_of_band, "has_ci50": has_ci50, "has_pit": has_pit,
+            **({"join_warnings": j_warns} if j_warns else {}),
             "points": pts,
         }
         summary_rows.append({
             "id": sid, "split": split, "metric": metric, "stratum": stratum,
-            "role_group": rgrp, "n_obs": len(pts),
+            "role_group": rgrp, "is_diagnostic": False, "entered_objective": bool(entered_obj),
+            "likelihood_target": lik_tgt or "fitted_target",
+            "source_cadence": src_cad or "recorded_only",
+            "exported_resolution": exp_res or ("calendar" if is_cal_axis else "recorded_only"),
+            "units": units_eff,
+            "legacy_recorded_resolution_only": legacy_res_only,
+            "n_obs": n_observed, "n_total_periods": len(pts),
+            "n_missing_gaps": n_missing_gaps, "n_reported_zeros": n_reported_zeros,
             "obs_mean": _round_sig(sum(obs_vals) / len(obs_vals), 5) if obs_vals else None,
             "wape_stacked": _wape("stacked"), "wape_h1": _wape("h1"), "wape_h2": _wape("h2"),
             "ci_cov": ci_cov, "n_cov_eval": n_cov_eval, "n_in_band": n_in_band,
@@ -862,6 +1039,7 @@ def _load_fit_series(app_dir: Path, *, allow_holdout: bool) -> tuple[dict[str, A
             "exp_cov_exact": exp_exact,
             "cov_flagged": cov_flagged, "has_ci50": has_ci50, "has_pit": has_pit,
             "bias": bias,
+            **({"join_warnings": j_warns} if j_warns else {}),
         })
     return series_map, summary_rows
 
@@ -4108,26 +4286,55 @@ def _resolve_holdout_seal(
     return (a_status or "sealed"), True, looks, False
 
 
-def _pooled_split_wape(series_map: dict[str, Any], fit_summary: list[dict[str, Any]], split_pred: Any) -> float | None:
-    """Compute pooled observation-weighted WAPE matching verifier semantics: sum(|obs-mod|) / sum(|obs|)."""
-    abs_err = 0.0
-    abs_obs = 0.0
-    n_pts = 0
+def _pooled_split_wape_info(
+    series_map: dict[str, Any],
+    fit_summary: list[dict[str, Any]],
+    split_pred: Any,
+    *,
+    cal_doc: dict[str, Any] | None = None,
+    app_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compute unit-safe, overlap-free WAPE matching verifier `compute_group_aware_wape` semantics (#546)."""
+    rows: list[dict[str, Any]] = []
     for r in fit_summary:
-        if not split_pred(str(r.get("split") or "")):
+        if r.get("is_diagnostic"):
+            continue
+        sp = str(r.get("split") or "")
+        if not split_pred(sp):
             continue
         ser = series_map.get(r["id"]) or {}
         for pt in _as_list(ser.get("points")):
-            if not isinstance(pt, dict):
+            if not isinstance(pt, dict) or pt.get("is_missing"):
                 continue
             o, m = pt.get("obs"), pt.get("stacked")
             if isinstance(o, (int, float)) and isinstance(m, (int, float)) and math.isfinite(o) and math.isfinite(m):
-                abs_err += abs(float(o) - float(m))
-                abs_obs += abs(float(o))
-                n_pts += 1
-    if n_pts == 0 or abs_obs <= 1e-12:
-        return None
-    return round(abs_err / abs_obs, 4)
+                rows.append({
+                    "split": sp,
+                    "metric": r.get("metric"),
+                    "stratum": r.get("stratum"),
+                    "period": pt.get("period"),
+                    "date_start": pt.get("date_start"),
+                    "date_end": pt.get("date_end"),
+                    "observed": float(o),
+                    "modeled": float(m),
+                    "units": ser.get("units"),
+                    "entered_objective": ser.get("entered_objective", True),
+                })
+    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    scoring_contract = cal_doc.get("scoring_contract") if isinstance(cal_doc, dict) and isinstance(cal_doc.get("scoring_contract"), dict) else None
+    return compute_group_aware_wape(rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
+
+
+def _pooled_split_wape(
+    series_map: dict[str, Any],
+    fit_summary: list[dict[str, Any]],
+    split_pred: Any,
+    *,
+    cal_doc: dict[str, Any] | None = None,
+    app_dir: Path | None = None,
+) -> float | None:
+    """Compute unit-safe, overlap-free split WAPE matching verifier semantics (#546)."""
+    return _pooled_split_wape_info(series_map, fit_summary, split_pred, cal_doc=cal_doc, app_dir=app_dir)["overall_wape"]
 
 
 def extract_workspace_payload(
@@ -4196,7 +4403,14 @@ def extract_workspace_payload(
                 "points": [{"step": i + 1, "n_steps": len(eh), "ess": v, "evals": (i + 1) * 1500, "sec_per_1k": 0.0, "elapsed_s": 0.0} for i, v in enumerate(eh)],
             })
 
-    series_map, fit_summary = _load_fit_series(app_dir, allow_holdout=allow_holdout)
+    series_map, fit_summary = _load_fit_series(app_dir, allow_holdout=allow_holdout, cal_doc=cal)
+    diag_series, diag_summary, stream_meta_map = load_diagnostic_timeseries(app_dir, allow_holdout=allow_holdout, cal_doc=cal)
+    obs_provenance = load_observation_provenance(
+        app_dir,
+        allow_holdout=allow_holdout,
+        fit_series=series_map,
+        diag_series=diag_series,
+    )
     models = _extract_models_evolution(safe_log_dir, cal, fit_summary)
     lik_weights = _extract_likelihood_weights(cal, fit_summary)
     benchmarks = _extract_benchmarks(cal, series_map=series_map, allow_holdout=allow_holdout)
@@ -4317,12 +4531,18 @@ def extract_workspace_payload(
     elapsed_h = round(((hb or time.time()) - started) / 3600.0, 2) if started else (round(tot_sec / 3600.0, 2) if tot_sec else None)
 
     vcal_km = (debug_info.get("verify_cal") or {}).get("key_metrics") or {}
+    train_wape_info = _pooled_split_wape_info(
+        series_map, fit_summary, lambda sp: sp.lower() in ("train", "fit", "calibration", "in_sample"), cal_doc=cal, app_dir=app_dir
+    )
+    roll_wape_info = _pooled_split_wape_info(
+        series_map, fit_summary, lambda sp: sp.lower().startswith(("rolling", "ro_", "cv", "backtest")), cal_doc=cal, app_dir=app_dir
+    )
     train_wape_ov = _to_float(vcal_km.get("train_wape"))
     roll_wape_ov = _to_float(vcal_km.get("rolling_origin_wape"))
     if train_wape_ov is None:
-        train_wape_ov = _pooled_split_wape(series_map, fit_summary, lambda sp: sp == "train")
+        train_wape_ov = train_wape_info["overall_wape"]
     if roll_wape_ov is None:
-        roll_wape_ov = _pooled_split_wape(series_map, fit_summary, lambda sp: sp.startswith("rolling"))
+        roll_wape_ov = roll_wape_info["overall_wape"]
 
     run_id = safe_job_dir.name if safe_job_dir is not None else app_dir.parent.name
     return {
@@ -4342,6 +4562,10 @@ def extract_workspace_payload(
         "ess_summary": {"H1": ess_h1, "H2": ess_h2, "overall": ess_ov},
         "rhat_summary": {"H1": rhat_h1, "H2": rhat_h2, "overall": rhat_ov},
         "wape_summary": {"train": train_wape_ov, "rolling": roll_wape_ov},
+        "wape_scoring_audit": {
+            "train": train_wape_info,
+            "rolling": roll_wape_info,
+        },
         "calibration_method": {
             "sampler": cal_m.get("sampler") or ((cal.get("sampler") or {}).get("method") if isinstance(cal.get("sampler"), dict) else None) or "Bayesian calibration",
             "likelihood": cal_m.get("likelihood") or "",
@@ -4371,6 +4595,14 @@ def extract_workspace_payload(
         "manifest_file_count": n_manifest,
         "fit_summary": fit_summary,
         "fit_series": series_map,
+        "diagnostic_timeseries": {
+            "present": bool(diag_series),
+            "series": diag_series,
+            "summary": diag_summary,
+            "stream_metadata": stream_meta_map,
+            "legacy_recorded_resolution_only": (not bool(diag_series)) and (not bool(stream_meta_map)),
+        },
+        "observation_provenance": obs_provenance,
         "posterior": posterior_diag,
         "scientific_rigor": scientific_rigor,
         "model_sources": model_sources,
@@ -4409,7 +4641,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; white-space:nowrap; }
   .pill-ok { background:#dcfce7; color:#166534; } .pill-warn { background:#fef3c7; color:#92400e; }
   .pill-bad { background:#fee2e2; color:#991b1b; } .pill-blue { background:#dbeafe; color:#1e40af; }
-  .pill-gray { background:#f1f5f9; color:#475569; }
+  .pill-gray { background:#f1f5f9; color:#475569; } .pill-purple { background:#ede9fe; color:#5b21b6; }
+  .prov-box { background:#f8fafc; border:1px solid var(--border); border-left:3px solid #7c3aed; border-radius:8px; padding:11px 14px; margin-top:10px; font-size:12px; }
+  .prov-box.stale { border-left-color:#dc2626; background:#fef2f2; }
+  .prov-box.gap { border-left-color:#d97706; background:#fffbeb; }
+  .obs-chip { display:inline-flex; align-items:center; gap:4px; background:#eff6ff; border:1px solid #bfdbfe; color:#1e40af; border-radius:6px; padding:2px 7px; font-size:11px; font-weight:600; cursor:pointer; margin:2px 4px 2px 0; }
+  .obs-chip:hover { background:#dbeafe; border-color:#2563eb; }
+  .obs-chip.stale { background:#fee2e2; border-color:#fca5a5; color:#991b1b; }
+  .obs-chip.excl { background:#f1f5f9; border-color:#cbd5e1; color:#475569; cursor:default; }
   .controls { display:flex; flex-wrap:wrap; gap:10px 14px; align-items:center; margin-bottom:12px; padding:10px 12px; background:#f8fafc; border:1px solid var(--border); border-radius:8px; font-size:12.5px; }
   .controls label { display:inline-flex; align-items:center; gap:5px; font-weight:600; color:#334155; }
   .controls select { padding:4px 8px; border-radius:6px; border:1px solid #cbd5e1; background:#fff; font-size:12.5px; }
@@ -4713,6 +4952,89 @@ function makeModelEvolutionSVG(models){
   return svg+`</svg>`;
 }
 
+function getSeriesById(run, sid){
+  return run?.fit_series?.[sid] || run?.diagnostic_timeseries?.series?.[sid] || null;
+}
+
+function lookupObsProvenance(run, series, pt){
+  const prov = run?.observation_provenance;
+  if (!prov || !series || !pt) return null;
+  if (pt.obs_id && prov.observations_by_id && prov.observations_by_id[pt.obs_id]) {
+    return prov.observations_by_id[pt.obs_id];
+  }
+  const fk = `${series.split}|${series.metric}|${series.stratum}|${pt.period}`;
+  return prov.observations_by_fit_key?.[fk] || null;
+}
+
+function buildCalendarAxis(pts, padL, iw){
+  const calPts = (pts || []).filter(p => p && p.is_calendar && p.t_mid != null && Number.isFinite(Number(p.t_mid)));
+  const useCal = calPts.length > 0 && calPts.length === (pts || []).length;
+  if (!useCal) {
+    const n = (pts || []).length;
+    const sxIdx = i => padL + (n <= 1 ? iw / 2 : (i / (n - 1)) * iw);
+    const step = Math.max(1, Math.ceil(n / 10));
+    const ticks = [];
+    for (let i = 0; i < n; i++) {
+      if (i % step === 0 || i === n - 1) ticks.push({ x: sxIdx(i), lbl: String(pts[i]?.period || "") });
+    }
+    return { useCal: false, sxPt: (p, i) => sxIdx(i), sxVal: () => padL, ticks };
+  }
+  const bounds = [];
+  calPts.forEach(p => {
+    bounds.push(Number(p.t_mid));
+    if (p.t_start != null && Number.isFinite(Number(p.t_start))) bounds.push(Number(p.t_start));
+    if (p.t_end != null && Number.isFinite(Number(p.t_end))) bounds.push(Number(p.t_end));
+  });
+  let tMin = arrMin(bounds), tMax = arrMax(bounds);
+  if (!(tMax > tMin)) { tMin -= 0.5; tMax += 0.5; }
+  const span = tMax - tMin;
+  const sxVal = t => padL + ((Number(t) - tMin) / span) * iw;
+  const sxPt = (p, i) => sxVal(p?.t_mid != null ? p.t_mid : tMin);
+  const nTicks = Math.min(8, Math.max(3, Math.round(iw / 110)));
+  const ticks = [];
+  for (let k = 0; k <= nTicks; k++) {
+    const tv = tMin + (k / nTicks) * span;
+    let lbl = "";
+    if (span >= 3.5) {
+      lbl = String(Math.round(tv));
+    } else {
+      const yr = Math.floor(tv);
+      const mo = Math.min(12, Math.max(1, Math.floor((tv - yr) * 12) + 1));
+      lbl = `${yr}-${String(mo).padStart(2, "0")}`;
+    }
+    if (!ticks.length || ticks[ticks.length - 1].lbl !== lbl) {
+      ticks.push({ x: sxVal(tv), lbl });
+    }
+  }
+  return { useCal: true, sxPt, sxVal, tMin, tMax, ticks };
+}
+
+function makeDigitizedHistSVG(hist){
+  if (!hist || !Array.isArray(hist.bin_edges) || !Array.isArray(hist.counts) || hist.bin_edges.length < 2 || !hist.counts.length) return "";
+  const edges = hist.bin_edges.map(Number), counts = hist.counts.map(Number);
+  const nBins = Math.min(counts.length, edges.length - 1);
+  if (nBins <= 0) return "";
+  const W = 420, H = 140, pad = { l: 42, r: 14, t: 22, b: 30 }, iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+  const xMin = edges[0], xMax = edges[nBins], yMax = arrMax(counts, 1) * 1.12;
+  const sx = v => pad.l + ((v - xMin) / Math.max(xMax - xMin, 1e-9)) * iw;
+  const sy = v => pad.t + ih - (Math.max(0, v) / Math.max(yMax, 1e-9)) * ih;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:460px;display:block">`;
+  svg += `<text x="${pad.l}" y="14" font-size="10.5" font-weight="700" fill="#5b21b6">Reconstructed from digitized source data (${nBins} bins)</text>`;
+  svg += `<line x1="${pad.l}" y1="${pad.t+ih}" x2="${W-pad.r}" y2="${pad.t+ih}" stroke="#cbd5e1"/>`;
+  for (let b = 0; b < nBins; b++) {
+    const x0 = sx(edges[b]), x1 = sx(edges[b + 1]), y = sy(counts[b]), h = Math.max(1, pad.t + ih - y);
+    const tid = addTip([`Bin [${fmtSig(edges[b])}, ${fmtSig(edges[b + 1])}]`, `Count / density: ${fmtSig(counts[b])}`, "Reconstructed from digitized source"]);
+    svg += `<rect x="${(x0 + 0.8).toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(2, x1 - x0 - 1.6).toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="rgba(124,58,237,0.62)" stroke="#5b21b6" stroke-width="0.6" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+  }
+  [0, Math.floor(nBins / 2), nBins].forEach(idx => {
+    const v = edges[Math.min(idx, edges.length - 1)];
+    svg += `<text x="${sx(v).toFixed(1)}" y="${H-10}" text-anchor="middle" font-size="9" fill="#64748b">${fmtSig(v)}</text>`;
+  });
+  svg += `<text x="${pad.l-5}" y="${pad.t+8}" text-anchor="end" font-size="9" fill="#64748b">${fmtSig(yMax)}</text>`;
+  svg += `<text x="${pad.l-5}" y="${pad.t+ih}" text-anchor="end" font-size="9" fill="#64748b">0</text></svg>`;
+  return svg;
+}
+
 function makeMiniChartSVG(series){
   const pts=series?.points||[]; if(!pts.length) return "";
   const W=275,H=108,pad={l:34,r:8,t:8,b:20},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
@@ -4720,7 +5042,7 @@ function makeMiniChartSVG(series){
   const ys=[];
   for(let k=0;k<drawPts.length;k++){
     const p=drawPts[k].p;
-    if(p.obs!=null)ys.push(p.obs);
+    if(p.obs!=null&&!p.is_missing)ys.push(p.obs);
     if(p.stacked!=null)ys.push(p.stacked);
     if(p.ci_low!=null)ys.push(p.ci_low);
     if(p.ci_high!=null)ys.push(p.ci_high);
@@ -4729,42 +5051,79 @@ function makeMiniChartSVG(series){
   const sp=(hi0-lo0)||Math.max(Math.abs(hi0),1e-6);
   const ymin=lo0<0?(lo0-0.08*sp):0;
   const ymax=hi0+0.08*sp;
-  const sx=i=>pad.l+(pts.length===1?iw/2:(i/(pts.length-1))*iw);
+  const ax=buildCalendarAxis(pts, pad.l, iw);
+  const sx=(p,i)=>ax.sxPt(p,i);
   const sy=v=>pad.t+ih-((v-ymin)/Math.max(ymax-ymin,1e-12))*ih;
   let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block"><line x1="${pad.l}" y1="${pad.t+ih}" x2="${W-pad.r}" y2="${pad.t+ih}" stroke="#e2e8f0"/>`;
   if(ymin<0&&ymax>0){ const y0=sy(0); svg+=`<line x1="${pad.l}" y1="${y0.toFixed(1)}" x2="${W-pad.r}" y2="${y0.toFixed(1)}" stroke="#cbd5e1" stroke-dasharray="3,2"/>`; }
   svg+=`<text x="${pad.l-4}" y="${pad.t+9}" text-anchor="end" font-size="8.5" fill="#64748b">${fmtSig(ymax)}</text><text x="${pad.l-4}" y="${pad.t+ih}" text-anchor="end" font-size="8.5" fill="#64748b">${fmtSig(ymin)}</text>`;
   svg+=`<text x="${pad.l}" y="${H-4}" font-size="8.5" fill="#64748b">${esc(pts[0].period)}</text><text x="${W-pad.r}" y="${H-4}" text-anchor="end" font-size="8.5" fill="#64748b">${esc(pts[pts.length-1].period)}</text>`;
-  const ci=drawPts.filter(d=>d.p.ci_low!=null&&d.p.ci_high!=null).map(d=>({i:d.i,lo:d.p.ci_low,hi:d.p.ci_high}));
-  if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.16)"/>`; }
-  else if(ci.length===1){ const r=ci[0]; svg+=`<line x1="${sx(r.i).toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${sx(r.i).toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="4" stroke-opacity="0.35"/>`; }
-  const ci50=drawPts.filter(d=>d.p.ci50_low!=null&&d.p.ci50_high!=null).map(d=>({i:d.i,lo:d.p.ci50_low,hi:d.p.ci50_high}));
-  if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.28)"/>`; }
-  else if(ci50.length===1){ const r=ci50[0]; svg+=`<line x1="${sx(r.i).toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${sx(r.i).toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="6" stroke-opacity="0.45"/>`; }
-  const st=drawPts.filter(d=>d.p.stacked!=null).map(d=>({i:d.i,v:d.p.stacked}));
-  if(st.length>=2) svg+=`<path d="${st.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="#2563eb" stroke-width="1.8"/>`;
-  else if(st.length===1) svg+=`<circle cx="${sx(st[0].i).toFixed(1)}" cy="${sy(st[0].v).toFixed(1)}" r="3.0" fill="#2563eb" stroke="#fff" stroke-width="0.8"/>`;
-  const ob=drawPts.filter(d=>d.p.obs!=null).map(d=>({i:d.i,v:d.p.obs,oob:!!d.p.out_of_band}));
-  if(ob.length>=2) svg+=`<path d="${ob.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="#0f172a" stroke-width="1.15" stroke-opacity="0.75"/>`;
-  ob.forEach(r=>{ svg+=`<circle cx="${sx(r.i).toFixed(1)}" cy="${sy(r.v).toFixed(1)}" r="${r.oob?(ob.length>35?2.2:3.1):(ob.length>35?1.5:2.3)}" fill="${r.oob?'#dc2626':'#0f172a'}" ${r.oob?'stroke="#fff" stroke-width="0.7"':''}/>`; });
+  const ci=drawPts.filter(d=>d.p.ci_low!=null&&d.p.ci_high!=null).map(d=>({x:sx(d.p,d.i),lo:d.p.ci_low,hi:d.p.ci_high}));
+  if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${r.x.toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.16)"/>`; }
+  else if(ci.length===1){ const r=ci[0]; svg+=`<line x1="${r.x.toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${r.x.toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="4" stroke-opacity="0.35"/>`; }
+  const ci50=drawPts.filter(d=>d.p.ci50_low!=null&&d.p.ci50_high!=null).map(d=>({x:sx(d.p,d.i),lo:d.p.ci50_low,hi:d.p.ci50_high}));
+  if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${r.x.toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.28)"/>`; }
+  else if(ci50.length===1){ const r=ci50[0]; svg+=`<line x1="${r.x.toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${r.x.toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="6" stroke-opacity="0.45"/>`; }
+  const st=drawPts.filter(d=>d.p.stacked!=null).map(d=>({x:sx(d.p,d.i),v:d.p.stacked}));
+  if(st.length>=2) svg+=`<path d="${st.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="${series?.is_diagnostic?'#7c3aed':'#2563eb'}" stroke-width="1.8" ${series?.is_diagnostic?'stroke-dasharray="4,2"':''}/>`;
+  else if(st.length===1) svg+=`<circle cx="${st[0].x.toFixed(1)}" cy="${sy(st[0].v).toFixed(1)}" r="3.0" fill="#2563eb" stroke="#fff" stroke-width="0.8"/>`;
+  // Break observed line across missing gaps (never bridge gaps as reported zeros)
+  let obsPath = "", prevObs = false, nObsDrawn = 0;
+  drawPts.forEach(d => {
+    const p = d.p;
+    if (p.obs != null && !p.is_missing) {
+      const xx = sx(p, d.i), yy = sy(p.obs);
+      obsPath += (prevObs ? " L" : " M") + `${xx.toFixed(1)},${yy.toFixed(1)}`;
+      prevObs = true; nObsDrawn++;
+    } else {
+      prevObs = false;
+      const mx = sx(p, d.i);
+      svg += `<line x1="${mx.toFixed(1)}" y1="${(pad.t+ih-3).toFixed(1)}" x2="${mx.toFixed(1)}" y2="${(pad.t+ih+2).toFixed(1)}" stroke="#d97706" stroke-width="1.4"/>`;
+    }
+  });
+  if (obsPath && nObsDrawn >= 2) svg += `<path d="${obsPath.trim()}" fill="none" stroke="#0f172a" stroke-width="1.15" stroke-opacity="0.75"/>`;
+  drawPts.forEach(d => {
+    const p = d.p;
+    if (p.obs != null && !p.is_missing) {
+      const xx = sx(p, d.i), yy = sy(p.obs), oob = !!p.out_of_band;
+      if (ax.useCal && p.t_start != null && p.t_end != null && (p.t_end - p.t_start) > 0.08) {
+        svg += `<line x1="${ax.sxVal(p.t_start).toFixed(1)}" y1="${yy.toFixed(1)}" x2="${ax.sxVal(p.t_end).toFixed(1)}" y2="${yy.toFixed(1)}" stroke="#475569" stroke-width="1.5" stroke-opacity="0.45"/>`;
+      }
+      svg += `<circle cx="${xx.toFixed(1)}" cy="${yy.toFixed(1)}" r="${oob?(nObsDrawn>35?2.2:3.1):(nObsDrawn>35?1.5:2.3)}" fill="${oob?'#dc2626':'#0f172a'}" ${oob?'stroke="#fff" stroke-width="0.7"':''}/>`;
+    }
+  });
   return svg+`</svg>`;
 }
 
-function makeFitExplorerSVG(series, opts){
+function makeFitExplorerSVG(series, opts, run){
   const pts=series?.points||[]; if(!pts.length) return `<div style="padding:24px;color:#64748b">Select a stream to plot.</div>`;
-  const W=940,H=310,pad={l:62,r:22,t:18,b:44},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
+  const W=940,H=320,pad={l:62,r:22,t:20,b:46},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
   const drawPts = sampleIndexedPts(pts, 800);
   const rawVals=[];
   for(let k=0;k<pts.length;k++){
     const p=pts[k];
-    if(opts.showObs&&p.obs!=null) rawVals.push(p.obs);
+    if(opts.showObs&&p.obs!=null&&!p.is_missing) rawVals.push(p.obs);
     if(opts.showStacked){
       if(p.stacked!=null) rawVals.push(p.stacked);
       if(p.ci_low!=null) rawVals.push(p.ci_low);
       if(p.ci_high!=null) rawVals.push(p.ci_high);
     }
-    if(opts.showH1&&p.h1!=null) rawVals.push(p.h1);
-    if(opts.showH2&&p.h2!=null) rawVals.push(p.h2);
+    if(opts.showH1){
+      if(p.h1!=null) rawVals.push(p.h1);
+      if(p.h1_ci_low!=null) rawVals.push(p.h1_ci_low);
+      if(p.h1_ci_high!=null) rawVals.push(p.h1_ci_high);
+    }
+    if(opts.showH2){
+      if(p.h2!=null) rawVals.push(p.h2);
+      if(p.h2_ci_low!=null) rawVals.push(p.h2_ci_low);
+      if(p.h2_ci_high!=null) rawVals.push(p.h2_ci_high);
+    }
+    if(p.hypotheses && typeof p.hypotheses === "object"){
+      Object.entries(p.hypotheses).forEach(([hk, hv]) => {
+        if(hk==="h1"||hk==="h2"||!hv) return;
+        if(hv.modeled!=null) rawVals.push(hv.modeled);
+      });
+    }
   }
   if(!rawVals.length) return `<div style="padding:24px;color:#64748b">No finite points.</div>`;
   let ymin, ymax, sy, tickVal;
@@ -4793,51 +5152,130 @@ function makeFitExplorerSVG(series, opts){
     sy = v => pad.t + ih - ((v - ymin) / Math.max(ymax - ymin, 1e-12)) * ih;
     tickVal = f => ymin + f * (ymax - ymin);
   }
-  const sx=i=>pad.l+(pts.length===1?iw/2:(i/(pts.length-1))*iw);
+  const ax = buildCalendarAxis(pts, pad.l, iw);
+  const sx = (p, i) => ax.sxPt(p, i);
   let svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:${H}px;display:block">`;
   for(let i=0;i<=4;i++){ const f=i/4, rv=tickVal(f), yy=pad.t+ih-f*ih; svg+=`<line x1="${pad.l}" y1="${yy}" x2="${W-pad.r}" y2="${yy}" stroke="#e2e8f0"/><text x="${pad.l-7}" y="${yy+4}" text-anchor="end" font-size="10.5" fill="#64748b">${fmtSig(rv)}</text>`; }
   if(!opts.logY&&!opts.sqrtY&&ymin<0&&ymax>0){ const y0=sy(0); svg+=`<line x1="${pad.l}" y1="${y0.toFixed(1)}" x2="${W-pad.r}" y2="${y0.toFixed(1)}" stroke="#94a3b8" stroke-dasharray="4,3"/>`; }
-  const step=Math.max(1,Math.ceil(pts.length/10));
-  for(let i=0;i<pts.length;i++){ if(i%step===0||i===pts.length-1) svg+=`<text x="${sx(i).toFixed(1)}" y="${H-14}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(pts[i].period)}</text>`; }
-  if(opts.showStacked){
-    const ci=drawPts.filter(d=>d.p.ci_low!=null&&d.p.ci_high!=null).map(d=>({i:d.i,lo:d.p.ci_low,hi:d.p.ci_high}));
-    if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.14)"/>`; }
-    else if(ci.length===1){ const r=ci[0]; svg+=`<line x1="${sx(r.i).toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${sx(r.i).toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="5" stroke-opacity="0.35"/>`; }
-    const ci50=drawPts.filter(d=>d.p.ci50_low!=null&&d.p.ci50_high!=null).map(d=>({i:d.i,lo:d.p.ci50_low,hi:d.p.ci50_high}));
-    if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${sx(r.i).toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="rgba(37,99,235,0.28)"/>`; }
-    else if(ci50.length===1){ const r=ci50[0]; svg+=`<line x1="${sx(r.i).toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${sx(r.i).toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="8" stroke-opacity="0.45"/>`; }
+  ax.ticks.forEach(t => {
+    svg+=`<line x1="${t.x.toFixed(1)}" y1="${pad.t}" x2="${t.x.toFixed(1)}" y2="${pad.t+ih}" stroke="#f1f5f9"/>`;
+    svg+=`<text x="${t.x.toFixed(1)}" y="${H-16}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(t.lbl)}</text>`;
+  });
+  if(ax.useCal){
+    svg+=`<text x="${pad.l}" y="${pad.t-5}" font-size="9.5" fill="#64748b">Shared calendar axis${series?.is_diagnostic?' · Diagnostic prediction (not scored)':''}</text>`;
   }
-  const addL=(k,c,dash,w)=>{
-    const v=drawPts.filter(d=>d.p[k]!=null).map(d=>({i:d.i,val:d.p[k]}));
-    if(v.length>=2) svg+=`<path d="${v.map((r,j)=>`${j===0?"M":"L"}${sx(r.i).toFixed(1)},${sy(r.val).toFixed(1)}`).join(" ")}" fill="none" stroke="${c}" stroke-width="${w}" ${dash?`stroke-dasharray="${dash}"`:""}/>`;
-    else if(v.length===1&&k!=="obs") svg+=`<circle cx="${sx(v[0].i).toFixed(1)}" cy="${sy(v[0].val).toFixed(1)}" r="4.3" fill="${c}" stroke="#fff" stroke-width="1.2"/>`;
+  if(opts.showStacked){
+    const ci=drawPts.filter(d=>d.p.ci_low!=null&&d.p.ci_high!=null).map(d=>({x:sx(d.p,d.i),lo:d.p.ci_low,hi:d.p.ci_high}));
+    if(ci.length>=2){ svg+=`<path d="${ci.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci.slice().reverse().map(r=>`L${r.x.toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="${series?.is_diagnostic?'rgba(124,58,237,0.13)':'rgba(37,99,235,0.14)'}"/>`; }
+    else if(ci.length===1){ const r=ci[0]; svg+=`<line x1="${r.x.toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${r.x.toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="5" stroke-opacity="0.35"/>`; }
+    const ci50=drawPts.filter(d=>d.p.ci50_low!=null&&d.p.ci50_high!=null).map(d=>({x:sx(d.p,d.i),lo:d.p.ci50_low,hi:d.p.ci50_high}));
+    if(ci50.length>=2){ svg+=`<path d="${ci50.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${ci50.slice().reverse().map(r=>`L${r.x.toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="${series?.is_diagnostic?'rgba(124,58,237,0.24)':'rgba(37,99,235,0.28)'}"/>`; }
+    else if(ci50.length===1){ const r=ci50[0]; svg+=`<line x1="${r.x.toFixed(1)}" y1="${sy(r.lo).toFixed(1)}" x2="${r.x.toFixed(1)}" y2="${sy(r.hi).toFixed(1)}" stroke="#2563eb" stroke-width="8" stroke-opacity="0.45"/>`; }
+  }
+  const addHypCI = (loK, hiK, fillCol) => {
+    const band = drawPts.filter(d => d.p[loK] != null && d.p[hiK] != null).map(d => ({ x: sx(d.p, d.i), lo: d.p[loK], hi: d.p[hiK] }));
+    if (band.length >= 2) {
+      svg += `<path d="${band.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.hi).toFixed(1)}`).join(" ")} ${band.slice().reverse().map(r=>`L${r.x.toFixed(1)},${sy(r.lo).toFixed(1)}`).join(" ")} Z" fill="${fillCol}"/>`;
+    } else if (band.length === 1) {
+      svg += `<line x1="${band[0].x.toFixed(1)}" y1="${sy(band[0].lo).toFixed(1)}" x2="${band[0].x.toFixed(1)}" y2="${sy(band[0].hi).toFixed(1)}" stroke="${fillCol}" stroke-width="5"/>`;
+    }
   };
-  if(opts.showH1) addL("h1","#0d9488","5,3",1.9); if(opts.showH2) addL("h2","#ea580c","3,3",1.9); if(opts.showStacked) addL("stacked","#2563eb","",2.4); if(opts.showObs) addL("obs","#0f172a","",1.4);
+  if (opts.showH1) addHypCI("h1_ci_low", "h1_ci_high", "rgba(13,148,136,0.12)");
+  if (opts.showH2) addHypCI("h2_ci_low", "h2_ci_high", "rgba(234,88,12,0.12)");
+
+  const addL=(k,c,dash,w)=>{
+    if (k === "obs") {
+      let path = "", prev = false, cnt = 0;
+      drawPts.forEach(d => {
+        if (d.p.obs != null && !d.p.is_missing) {
+          path += (prev ? " L" : " M") + `${sx(d.p,d.i).toFixed(1)},${sy(d.p.obs).toFixed(1)}`;
+          prev = true; cnt++;
+        } else { prev = false; }
+      });
+      if (path && cnt >= 2) svg += `<path d="${path.trim()}" fill="none" stroke="${c}" stroke-width="${w}"/>`;
+      return;
+    }
+    const v=drawPts.filter(d=>d.p[k]!=null).map(d=>({x:sx(d.p,d.i),val:d.p[k]}));
+    if(v.length>=2) svg+=`<path d="${v.map((r,j)=>`${j===0?"M":"L"}${r.x.toFixed(1)},${sy(r.val).toFixed(1)}`).join(" ")}" fill="none" stroke="${c}" stroke-width="${w}" ${dash?`stroke-dasharray="${dash}"`:""}/>`;
+    else if(v.length===1) svg+=`<circle cx="${v[0].x.toFixed(1)}" cy="${sy(v[0].val).toFixed(1)}" r="4.3" fill="${c}" stroke="#fff" stroke-width="1.2"/>`;
+  };
+  if(opts.showH1) addL("h1","#0d9488","5,3",1.9);
+  if(opts.showH2) addL("h2","#ea580c","3,3",1.9);
+  // Extra hypotheses beyond H1/H2 (e.g. H3)
+  const extraHyps = [...new Set(drawPts.flatMap(d => Object.keys(d.p.hypotheses || {})))].filter(k => k !== "h1" && k !== "h2" && k !== "stacked");
+  extraHyps.slice(0, 4).forEach((hk, hi) => {
+    const col = COLORS[(hi + 3) % COLORS.length];
+    const v = drawPts.filter(d => d.p.hypotheses?.[hk]?.modeled != null).map(d => ({ x: sx(d.p, d.i), val: d.p.hypotheses[hk].modeled }));
+    if (v.length >= 2) svg += `<path d="${v.map((r,j)=>`${j===0?"M":"L"}${r.x.toFixed(1)},${sy(r.val).toFixed(1)}`).join(" ")}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="2,3"/>`;
+  });
+  if(opts.showStacked) addL("stacked", series?.is_diagnostic ? "#7c3aed" : "#2563eb", series?.is_diagnostic ? "6,3" : "", 2.4);
+  if(opts.showObs) addL("obs","#0f172a","",1.4);
+
+  const selIdx = (typeof opts.selectedPtIdx === "number" && opts.selectedPtIdx >= 0) ? opts.selectedPtIdx : -1;
   drawPts.forEach(({p,i})=>{
     const oob = !!p.out_of_band;
-    const lines=[{text:`Period ${p.period}`,bold:true}];
-    if(p.obs!=null) lines.push({label:"Observed: ",color:oob?"#fca5a5":"",text:fmtSig(p.obs)+(oob?" (OUTSIDE 95% CI)":""),bold:true});
-    if(p.stacked!=null) lines.push({label:"Stacked: ",color:"#93c5fd",bold:true,text:fmtSig(p.stacked)+(p.ci_low!=null&&p.ci_high!=null?` [${fmtSig(p.ci_low)}, ${fmtSig(p.ci_high)}]`:``)});
+    const isMiss = !!p.is_missing || p.obs == null;
+    const provRec = run ? lookupObsProvenance(run, series, p) : null;
+    const xx = sx(p, i);
+    const lines=[{text:`Period ${p.period}` + (p.date_start && p.date_end && p.date_start !== p.date_end ? ` (${p.date_start} → ${p.date_end})` : ""),bold:true}];
+    if(p.origin || p.horizon) lines.push({label:"Forecast ID: ",text:`${p.origin ? 'origin=' + p.origin : ''}${p.origin && p.horizon ? ' · ' : ''}${p.horizon ? 'horizon=' + p.horizon : ''}`});
+    if(isMiss){
+      lines.push({label:"Observed: ",color:"#fbbf24",bold:true,text:"MISSING (gap — not reported zero)" + (p.missing_reason ? ` [${p.missing_reason}]` : "")});
+    } else {
+      const zeroTag = Number(p.obs) === 0 ? " (reported zero)" : "";
+      lines.push({label:"Observed: ",color:oob?"#fca5a5":"",text:fmtSig(p.obs)+zeroTag+(oob?" (OUTSIDE 95% CI)":""),bold:true});
+    }
+    if(p.stacked!=null) lines.push({label:series?.is_diagnostic?"Diagnostic pred: ":"Stacked: ",color:"#93c5fd",bold:true,text:fmtSig(p.stacked)+(p.ci_low!=null&&p.ci_high!=null?` [${fmtSig(p.ci_low)}, ${fmtSig(p.ci_high)}]`:``)});
     if(p.ci50_low!=null&&p.ci50_high!=null) lines.push({label:"50% CI: ",color:"#bfdbfe",text:`[${fmtSig(p.ci50_low)}, ${fmtSig(p.ci50_high)}]`});
-    if(p.h1!=null) lines.push({label:"H1: ",color:"#5eead4",text:fmtSig(p.h1)});
-    if(p.h2!=null) lines.push({label:"H2: ",color:"#fdba74",text:fmtSig(p.h2)});
+    if(p.h1!=null) lines.push({label:"H1: ",color:"#5eead4",text:fmtSig(p.h1)+(p.h1_ci_low!=null&&p.h1_ci_high!=null?` [${fmtSig(p.h1_ci_low)}, ${fmtSig(p.h1_ci_high)}]`:``)});
+    if(p.h2!=null) lines.push({label:"H2: ",color:"#fdba74",text:fmtSig(p.h2)+(p.h2_ci_low!=null&&p.h2_ci_high!=null?` [${fmtSig(p.h2_ci_low)}, ${fmtSig(p.h2_ci_high)}]`:``)});
+    extraHyps.slice(0, 4).forEach(hk => {
+      const hv = p.hypotheses?.[hk];
+      if (hv && hv.modeled != null) lines.push({label:`${hk.toUpperCase()}: `,text:fmtSig(hv.modeled)+(hv.ci_low!=null&&hv.ci_high!=null?` [${fmtSig(hv.ci_low)}, ${fmtSig(hv.ci_high)}]`:``)});
+    });
     if(p.z_resid!=null) lines.push({label:"Std residual Z: ",text:fmt(p.z_resid,2)});
     if(p.pit!=null) lines.push({label:"PIT: ",text:fmt(p.pit,3)});
+    if(p.obs_conflicts?.length) lines.push({label:"Conflict: ",color:"#fca5a5",bold:true,text:`${p.obs_conflicts.length} companion observed mismatch(es)`});
+    if(provRec){
+      lines.push({label:"Provenance: ",color:provRec.stale?"#fca5a5":"#86efac",text:(provRec.stale?"STALE DIGEST":provRec.provenance_status)+(provRec.is_reconstructed?" · Reconstructed":"")+" (click to inspect)"});
+    } else if(!isMiss){
+      lines.push({label:"Provenance: ",color:"#cbd5e1",text:"Click point for provenance details"});
+    }
     const tid=addTip(lines);
-    if(opts.showObs&&p.obs!=null){
-      svg+=`<circle cx="${sx(i).toFixed(1)}" cy="${sy(p.obs).toFixed(1)}" r="${oob?(drawPts.length>40?3.6:5.2):(drawPts.length>40?2.8:4.1)}" fill="${oob?'#dc2626':'#0f172a'}" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+
+    if(opts.showObs && !isMiss){
+      const yy = sy(p.obs);
+      if (ax.useCal && p.t_start != null && p.t_end != null && (p.t_end - p.t_start) > 0.04) {
+        const x0 = ax.sxVal(p.t_start), x1 = ax.sxVal(p.t_end);
+        svg += `<line x1="${x0.toFixed(1)}" y1="${yy.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${yy.toFixed(1)}" stroke="${oob?'#dc2626':'#334155'}" stroke-width="2.2" stroke-opacity="0.45"/>`;
+        svg += `<line x1="${x0.toFixed(1)}" y1="${(yy-3).toFixed(1)}" x2="${x0.toFixed(1)}" y2="${(yy+3).toFixed(1)}" stroke="${oob?'#dc2626':'#334155'}" stroke-width="1.3" stroke-opacity="0.55"/>`;
+        svg += `<line x1="${x1.toFixed(1)}" y1="${(yy-3).toFixed(1)}" x2="${x1.toFixed(1)}" y2="${(yy+3).toFixed(1)}" stroke="${oob?'#dc2626':'#334155'}" stroke-width="1.3" stroke-opacity="0.55"/>`;
+      }
+      if (i === selIdx) {
+        svg += `<circle cx="${xx.toFixed(1)}" cy="${yy.toFixed(1)}" r="8.5" fill="none" stroke="#7c3aed" stroke-width="2.2"/>`;
+      } else if (provRec?.stale) {
+        svg += `<circle cx="${xx.toFixed(1)}" cy="${yy.toFixed(1)}" r="6.8" fill="none" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="2,2"/>`;
+      }
+      svg+=`<circle cx="${xx.toFixed(1)}" cy="${yy.toFixed(1)}" r="${oob?(drawPts.length>40?3.6:5.2):(drawPts.length>40?2.8:4.1)}" fill="${oob?'#dc2626':'#0f172a'}" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" data-pt-idx="${i}" style="cursor:pointer"/>`;
+    } else if(isMiss){
+      // Explicit missing-gap marker on the baseline (distinct from reported zero!)
+      const my = pad.t + ih - 5;
+      svg += `<polygon points="${xx.toFixed(1)},${(my-4).toFixed(1)} ${(xx+4).toFixed(1)},${my.toFixed(1)} ${xx.toFixed(1)},${(my+4).toFixed(1)} ${(xx-4).toFixed(1)},${my.toFixed(1)}" fill="#fef3c7" stroke="#d97706" stroke-width="1.3" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+      if (p.stacked != null && opts.showStacked) {
+        svg+=`<circle cx="${xx.toFixed(1)}" cy="${sy(p.stacked).toFixed(1)}" r="3.1" fill="${series?.is_diagnostic?'#7c3aed':'#2563eb'}" stroke="#fff" stroke-width="1" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+      }
     } else if(p.stacked!=null){
-      svg+=`<circle cx="${sx(i).toFixed(1)}" cy="${sy(p.stacked).toFixed(1)}" r="${drawPts.length>40?2.8:4.1}" fill="#2563eb" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+      svg+=`<circle cx="${xx.toFixed(1)}" cy="${sy(p.stacked).toFixed(1)}" r="${drawPts.length>40?2.8:4.1}" fill="${series?.is_diagnostic?'#7c3aed':'#2563eb'}" stroke="#fff" stroke-width="1.2" data-tip-idx="${tid}" data-pt-idx="${i}" style="cursor:pointer"/>`;
     }
   });
   if(drawPts.length<pts.length){
-    svg+=`<text x="${W-pad.r}" y="${pad.t-4}" text-anchor="end" font-size="9.5" fill="#64748b">Rendered ${drawPts.length} of ${pts.length} pts (full-res stats)</text>`;
+    svg+=`<text x="${W-pad.r}" y="${pad.t-5}" text-anchor="end" font-size="9.5" fill="#64748b">Rendered ${drawPts.length} of ${pts.length} pts (full-res stats)</text>`;
   }
   return svg+`</svg>`;
 }
 
 function makePredVsObsSVG(series, opts){
-  const pts=(series?.points||[]).filter(p=>p.obs!=null&&p.stacked!=null);
+  const pts=(series?.points||[]).filter(p=>p.obs!=null&&!p.is_missing&&p.stacked!=null);
   if(!pts.length) return `<div style="padding:24px;color:#64748b">No paired observed/modeled points in this stream.</div>`;
   const W=680,H=340,pad={l:64,r:28,t:20,b:46},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
   const drawPts = sampleIndexedPts(pts, 800);
@@ -5058,8 +5496,123 @@ function renderWeightBar(obj, title){
     e.map(([k,v],i)=>{ const p=Math.max(0,Number(v)*100); return p<0.2?"":`<div class="bar-seg" style="width:${p.toFixed(1)}%;background:${pal[k]||COLORS[i%COLORS.length]}">${esc(k)} ${p.toFixed(1)}%</div>`; }).join("")+`</div></div>`;
 }
 
+function renderWapeAuditBanner(run){
+  const wa = run?.wape_scoring_audit?.train;
+  if (!wa || !wa.n_scored_rows) return "";
+  const grpEntries = Object.entries(wa.groups || {});
+  const excl = wa.excluded_streams || [];
+  const warns = wa.comparability_warnings || [];
+  const multi = grpEntries.length > 1;
+  const hasNote = multi || excl.length > 0 || warns.length > 0;
+  if (!hasNote) return "";
+  const pills = grpEntries.map(([gk, gv]) => {
+    const wStr = gv.zero_denominator ? "zero-denom (n/a)" : fmt(gv.wape, 3);
+    return `<span class="metric-chip"><b>${esc(gk)}</b>: WAPE=${wStr} (n=${gv.n_rows}${gv.units ? ", " + esc(gv.units) : ""})</span>`;
+  }).join("");
+  const exclHtml = excl.length
+    ? `<div style="margin-top:4px;font-size:11.5px;color:#475569"><b>Excluded from pooled WAPE (${excl.length}):</b> ${excl.slice(0, 6).map(e => `<code>${esc(`${e.split||""}|${e.metric||""}|${e.stratum||""}`)}</code> <span class="pill pill-gray">${esc(e.reason)}</span>`).join(" ")}${excl.length > 6 ? ` +${excl.length - 6} more` : ""}</div>`
+    : "";
+  const warnHtml = warns.length
+    ? `<div style="margin-top:4px;font-size:11.5px;color:#92400e"><b>Comparability audit:</b> ${warns.map(w => `<span class="pill pill-warn">${esc(w)}</span>`).join(" ")}</div>`
+    : "";
+  return `<div class="note-box" style="margin:0 0 10px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span><b>Unit-Safe WAPE Scoring Contract (Train):</b> Overall <b>${fmt(wa.overall_wape, 3)}</b> · Gate <b>${fmt(wa.gate_wape, 3)}</b> <span class="pill pill-blue">${esc(wa.aggregation_rule || "observation_weighted_within_group")}</span></span>
+      <span class="mini-sub">Population: ${wa.n_scored_rows} scored row(s)${wa.n_excluded_rows ? ` · ${wa.n_excluded_rows} derived/excluded` : ""}</span>
+    </div>
+    <div class="metric-chips" style="margin:6px 0 2px">${pills}</div>
+    ${exclHtml}${warnHtml}
+  </div>`;
+}
+
+function renderProvenanceInspectorHtml(run, series, pt){
+  if (!series || !pt) return "";
+  const prov = run?.observation_provenance || {};
+  const rec = lookupObsProvenance(run, series, pt);
+  const hdrBase = `<b>Observation Provenance Inspector:</b> <code>${esc(series.split)} · ${esc(series.metric)} [${esc(series.stratum)}]</code> · Period <b>${esc(pt.period)}</b>`
+    + (pt.date_start && pt.date_end && pt.date_start !== pt.date_end ? ` (${esc(pt.date_start)} → ${esc(pt.date_end)})` : "")
+    + (pt.is_missing || pt.obs == null ? ` · <span class="pill pill-warn">MISSING GAP</span>` : ` · obs = <b>${fmtSig(pt.obs)}</b>`);
+  if (!rec) {
+    const gapMsg = prov.present
+      ? "No machine-readable source locator is linked to this observation in <code>output/observation_provenance.json</code>."
+      : "Legacy run without <code>output/observation_provenance.json</code> — point-to-source provenance locators were not recorded.";
+    return `<div class="prov-box gap">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>${hdrBase} <span class="pill pill-warn">PROVENANCE GAP</span></span>
+        <a href="#" id="fit-prov-close" style="color:#92400e;font-weight:600">Close</a>
+      </div>
+      <div style="margin-top:5px;color:#92400e">${gapMsg}</div>
+    </div>`;
+  }
+  const stCls = rec.stale ? "stale" : (rec.provenance_status === "verified" ? "" : "gap");
+  const stPill = rec.stale
+    ? `<span class="pill pill-bad">STALE DIGEST — SOURCE CHANGED</span>`
+    : (rec.provenance_status === "verified"
+      ? `<span class="pill pill-ok">VERIFIED PROVENANCE</span>`
+      : `<span class="pill pill-warn">${esc(rec.provenance_status || "INCOMPLETE")}</span>`);
+  const reconPill = rec.is_reconstructed
+    ? ` <span class="pill pill-purple">${esc(rec.reconstructed_label || "Reconstructed from digitized source")}</span>`
+    : "";
+  const tf = rec.transformation || {};
+  const tfText = tf.expression || tf.note || "";
+  const tfHtml = (tf.op && tf.op !== "direct") || tfText
+    ? `<div style="margin-top:5px"><b>Transformation:</b> <span class="pill pill-blue">${esc(tf.op || "derived")}</span> ${esc(tfText)}</div>`
+    : "";
+  const metaParts = [];
+  if (rec.units) metaParts.push(`Units: <b>${esc(rec.units)}</b>`);
+  if (rec.denominator) metaParts.push(`Denominator: <b>${esc(rec.denominator)}</b>`);
+  if (rec.role) metaParts.push(`Role: <b>${esc(rec.role)}</b>`);
+  if (rec.digitization_uncertainty != null) metaParts.push(`Digitization uncertainty: <b>${esc(typeof rec.digitization_uncertainty === "object" ? JSON.stringify(rec.digitization_uncertainty) : String(rec.digitization_uncertainty))}</b>`);
+  const refs = rec.source_refs || [];
+  const refRows = refs.map(r => {
+    const loc = r.locator || {};
+    const locParts = [];
+    if (loc.table_id) locParts.push(`table=${loc.table_id}`);
+    if (loc.row_index != null) locParts.push(`row=${loc.row_index}`);
+    if (loc.col_name || loc.column) locParts.push(`col=${loc.col_name || loc.column}`);
+    if (loc.figure_id) locParts.push(`fig=${loc.figure_id}`);
+    if (loc.panel) locParts.push(`panel=${loc.panel}`);
+    if (loc.page != null) locParts.push(`p.${loc.page}`);
+    if (Array.isArray(loc.bin_edges)) locParts.push(`bins=[${loc.bin_edges.slice(0, 6).join(", ")}${loc.bin_edges.length > 6 ? ", …" : ""}]`);
+    Object.entries(loc).forEach(([k, v]) => {
+      if (!["table_id", "row_index", "col_name", "column", "figure_id", "panel", "page", "bin_edges"].includes(k) && v != null && v !== "") {
+        locParts.push(`${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
+      }
+    });
+    const dPill = r.digest_status === "valid"
+      ? `<span class="pill pill-ok">valid</span>`
+      : (r.digest_status === "stale_digest" || r.digest_status === "source_missing"
+        ? `<span class="pill pill-bad">${esc(r.digest_status)}</span>`
+        : `<span class="pill pill-warn">${esc(r.digest_status || "unverified")}</span>`);
+    return `<tr>
+      <td><b><code>${esc(r.filename || r.source_id || "—")}</code></b>${r.source_id ? ` <button class="obs-chip" data-jump-src="${esc(r.source_id)}">Inspect source</button>` : ""}${r.source_url ? `<div><a class="src-link" href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer">${esc(r.source_url)}</a></div>` : ""}</td>
+      <td>${esc(locParts.join(" · ") || "—")}</td>
+      <td class="num">${r.raw_value != null ? `<b>${esc(String(r.raw_value))}</b>` : "—"}</td>
+      <td>${esc(r.extraction_method || "—")}${r.excerpt ? `<div class="mini-sub">${esc(r.excerpt)}</div>` : ""}</td>
+      <td>${dPill}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="prov-box ${stCls}">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span>${hdrBase} ${stPill}${reconPill}</span>
+      <a href="#" id="fit-prov-close" style="color:#475569;font-weight:600">Close</a>
+    </div>
+    ${metaParts.length ? `<div style="margin-top:4px;color:#334155">${metaParts.join(" · ")}</div>` : ""}
+    ${tfHtml}
+    ${refs.length ? `<div style="overflow-x:auto;margin-top:7px"><table style="background:#fff">
+      <thead><tr><th>Source File / URL</th><th>Locator (Table/Row/Col or Figure/Bin)</th><th class="num">Raw Value</th><th>Extraction &amp; Excerpt</th><th>Digest</th></tr></thead>
+      <tbody>${refRows}</tbody>
+    </table></div>` : `<div class="mini-sub" style="margin-top:5px">No upstream source references listed.</div>`}
+  </div>`;
+}
+
 function renderDataView(run){
   const inv = run.data_inventory || { files: [], claim_map: [], stream_accounting: [], role_summary: {}, forensics_md: "" };
+  const prov = run.observation_provenance || { present: false, sources: {}, summary: {} };
+  const provSources = Object.values(prov.sources || {});
+  const provByFile = {};
+  provSources.forEach(s => { if (s.filename) provByFile[s.filename] = s; });
+  const pSum = prov.summary || {};
   const files = inv.files || [];
   const acct = inv.stream_accounting || [];
   const roleSum = inv.role_summary || {};
@@ -5069,20 +5622,60 @@ function renderDataView(run){
   const nPdf = files.filter(f => f.ext === "pdf").length;
   const nXml = files.filter(f => f.ext === "xml").length;
   const nLinked = files.filter(f => f.url).length;
-  if (!dvUiByRun[run.job_id]) dvUiByRun[run.job_id] = { ext: "ALL", role: "ALL", q: "", previewFile: "", xCol: "", yCol: "", grpCol: "" };
+  if (!dvUiByRun[run.job_id]) dvUiByRun[run.job_id] = { ext: "ALL", role: "ALL", q: "", previewFile: "", xCol: "", yCol: "", grpCol: "", focusSourceId: "" };
   const dvState = dvUiByRun[run.job_id];
   if (!exts.includes(dvState.ext)) dvState.ext = "ALL";
   if (!roles.includes(dvState.role)) dvState.role = "ALL";
 
   const rolePillCls = r => r==="LIKELIHOOD"?"pill-ok":(r==="FORCING"?"pill-blue":(r==="STAGE-1 ANCHOR"||r==="BENCHMARK"?"pill-warn":"pill-gray"));
+  const digestPill = st => st === "valid"
+    ? `<span class="pill pill-ok">DIGEST VALID</span>`
+    : (st === "stale_digest" || st === "source_missing"
+      ? `<span class="pill pill-bad">${esc(st.toUpperCase().replace(/_/g, " "))}</span>`
+      : `<span class="pill pill-gray">${esc(st || "unverified")}</span>`);
+
+  const provSectionHtml = prov.present
+    ? `<div class="card">
+        <h2>Source-to-Observation Provenance Lineage <span class="pill ${pSum.n_stale_sources ? 'pill-bad' : 'pill-ok'}">${pSum.n_fit_obs_verified || 0}/${pSum.n_fit_obs_total || 0} fit obs verified</span>${pSum.n_stale_sources ? ` <span class="pill pill-bad">${pSum.n_stale_sources} stale source(s)</span>` : ""}${pSum.n_fit_obs_provenance_gap ? ` <span class="pill pill-warn">${pSum.n_fit_obs_provenance_gap} provenance gap(s)</span>` : ""}${pSum.redacted_while_sealed ? ` <span class="pill pill-gray">${pSum.redacted_while_sealed} withheld while sealed</span>` : ""}</h2>
+        <p class="desc">Bidirectional audit from each source artifact (and extracted table cells / figure panels / digitized histograms) to every derived or excluded observation. Click any derived observation chip to jump straight to that point on the Calibration Fit Explorer.</p>
+        ${provSources.map(s => {
+          const isFocus = dvState.focusSourceId && dvState.focusSourceId === s.source_id;
+          const derived = s.derived_observations || [];
+          const excluded = s.excluded_observations || [];
+          const els = s.elements || [];
+          return `<div class="prov-box ${s.digest_status === 'stale_digest' || s.digest_status === 'source_missing' ? 'stale' : ''}" id="dv-src-${esc(s.source_id)}" style="${isFocus ? 'box-shadow:0 0 0 2px #7c3aed;' : ''}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span><b>${esc(s.title || s.filename || s.source_id)}</b> ${s.filename ? `<code>${esc(s.filename)}</code>` : ""} ${digestPill(s.digest_status)} <span class="pill pill-gray">${esc(s.extraction_method || "unspecified")}</span>${s.is_reconstructed ? ` <span class="pill pill-purple">${esc(s.reconstructed_label || "Reconstructed from digitized source")}</span>` : ""}</span>
+              ${s.source_url ? `<a class="src-link" href="${esc(s.source_url)}" target="_blank" rel="noopener noreferrer">${esc(s.source_url)}</a>` : ""}
+            </div>
+            ${s.histogram ? `<div style="margin-top:8px">${makeDigitizedHistSVG(s.histogram)}</div>` : ""}
+            <div style="margin-top:6px"><b>Derived observations (${derived.length}):</b> ${derived.length ? derived.map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}">${esc(d.metric)}[${esc(d.stratum)}] @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}${d.stale ? " · STALE" : ""}</button>`).join("") : `<span class="mini-sub">None linked</span>`}</div>
+            ${excluded.length ? `<div style="margin-top:4px"><b>Excluded observations (${excluded.length}):</b> ${excluded.map(d => `<span class="obs-chip excl">${esc(d.metric)} @ ${esc(d.period)}${d.expression ? ` — ${esc(d.expression)}` : ""}</span>`).join("")}</div>` : ""}
+            ${s.exclusion_reason ? `<div style="margin-top:4px;font-size:11.5px;color:#92400e"><b>Exclusion reason:</b> ${esc(s.exclusion_reason)}</div>` : ""}
+            ${els.length ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-weight:600;font-size:11.5px;color:#334155">Source elements / cells (${els.length})</summary>
+              <div style="overflow-x:auto;margin-top:5px"><table style="background:#fff"><thead><tr><th>Element</th><th>Locator</th><th class="num">Raw Value</th><th>Derived Observations</th></tr></thead><tbody>
+                ${els.map(el => `<tr>
+                  <td><b>${esc(el.label || el.element_id || "—")}</b></td>
+                  <td><code>${esc(el.locator ? JSON.stringify(el.locator) : "—")}</code></td>
+                  <td class="num">${el.raw_value != null ? esc(String(el.raw_value)) : "—"}</td>
+                  <td>${(el.derived_observations || []).map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}">${esc(d.metric)} @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}</button>`).join("") || `<span class="mini-sub">Unused</span>`}</td>
+                </tr>`).join("")}
+              </tbody></table></div>
+            </details>` : ""}
+          </div>`;
+        }).join("")}
+      </div>`
+    : `<div class="warn-banner"><b>Legacy Provenance Gap:</b> <code>output/observation_provenance.json</code> is absent for this run (${pSum.n_fit_obs_total || 0} plotted observations have no machine-readable source locator).</div>`;
+
   const pane = document.getElementById("subview-pane");
   pane.innerHTML = `
     <div class="kpi-grid">
       <div class="kpi"><div class="lbl">Total Gathered Files</div><div class="val">${files.length}</div><div class="meta">${nLinked} with direct clickable source URLs</div></div>
       <div class="kpi"><div class="lbl">Extracted CSV Tables</div><div class="val">${nCsv}</div><div class="meta">${files.filter(f=>(f.preview_rows||[]).length).length} inspectable/plottable here</div></div>
       <div class="kpi"><div class="lbl">PDF &amp; Institutional Reports</div><div class="val">${nPdf}</div><div class="meta">Primary reports, bulletins &amp; economic docs</div></div>
-      <div class="kpi"><div class="lbl">Scholarly XML Full-Text</div><div class="val">${nXml}</div><div class="meta">Open-access journal full-text &amp; tables</div></div>
+      <div class="kpi"><div class="lbl">Observation Provenance</div><div class="val">${prov.present ? `${pSum.n_fit_obs_verified||0}/${pSum.n_fit_obs_total||0}` : "Legacy"}</div><div class="meta">${prov.present ? (pSum.n_stale_sources ? `${pSum.n_stale_sources} stale digest(s)` : `${pSum.n_sources||0} linked source(s)`) : "No provenance graph recorded"}</div></div>
     </div>
+    ${provSectionHtml}
     ${acct.length ? `<div class="card">
       <h2>Data → Model Pipeline Accounting <span class="pill pill-blue">${acct.length} mapped evidence streams</span></h2>
       <p class="desc">Explains exactly how the ${files.length} scraped files map into likelihood cells, simulation forcing inputs, Stage-1 trial anchors, held-out external benchmarks, or unused/Stage-2b tables.</p>
@@ -5128,6 +5721,29 @@ function renderDataView(run){
   `;
   pane.querySelectorAll("details[data-det-key]").forEach(el => {
     el.addEventListener("toggle", () => { openDetailsState[el.getAttribute("data-det-key")] = el.open; });
+  });
+  pane.querySelectorAll("[data-jump-obs]").forEach(btn => {
+    btn.onclick = () => {
+      const sp = btn.getAttribute("data-jump-split") || "";
+      const met = btn.getAttribute("data-jump-metric") || "";
+      const st = btn.getAttribute("data-jump-stratum") || "all";
+      const per = btn.getAttribute("data-jump-period") || "";
+      const fitId = `${sp}|${met}|${st}`;
+      const diagId = `diag|${sp}|${met}|${st}`;
+      const targetId = run.fit_series?.[fitId] ? fitId : (run.diagnostic_timeseries?.series?.[diagId] ? diagId : "");
+      if (targetId) {
+        const ser = getSeriesById(run, targetId);
+        const pIdx = (ser?.points || []).findIndex(p => String(p.period) === String(per));
+        fitUiByRun[run.job_id] = Object.assign(
+          { role: "ALL", split: "ALL", metric: "ALL", mode: "ts", showObs: true, showStacked: true, showH1: true, showH2: true, sqrtY: false, logY: false },
+          fitUiByRun[run.job_id] || {},
+          { role: "ALL", split: "ALL", metric: "ALL", mode: "ts", selectedId: targetId, selectedPtIdx: pIdx }
+        );
+        currentSubView = "calib";
+        syncUrlState();
+        renderRun(run);
+      }
+    };
   });
 
   function drawTable(){
@@ -5194,8 +5810,12 @@ function renderDataView(run){
       <thead><tr><th>File</th><th>Role / Type</th><th class="num">Size / Rows</th><th>Source &amp; Link</th><th>Description &amp; Extracted Columns</th></tr></thead>
       <tbody>` + flt.map(f => {
         const canOpen = (f.preview_rows||[]).length > 0 || !!f.plot_data;
+        const ps = provByFile[f.filename];
+        const provTag = ps
+          ? ` · <span class="pill ${ps.digest_status==='stale_digest'||ps.digest_status==='source_missing'?'pill-bad':'pill-purple'}">${(ps.derived_observations||[]).length} obs${ps.digest_status==='stale_digest'?' · STALE':''}</span>`
+          : "";
         return `<tr class="${canOpen ? 'clickable' : ''} ${f.filename===dvState.previewFile?'selected':''}" data-fn="${esc(f.filename)}">
-          <td><b><code>${esc(f.filename)}</code></b><div style="font-size:10.5px;color:#64748b">sha256: ${esc(f.sha256 || "—")}${canOpen ? ' · <span style="color:#2563eb;font-weight:600">click to inspect/plot</span>' : ''}${f.from_wayback ? ' · <span class="pill pill-warn">Wayback</span>' : ''}</div></td>
+          <td><b><code>${esc(f.filename)}</code></b><div style="font-size:10.5px;color:#64748b">sha256: ${esc(f.sha256 || "—")}${canOpen ? ' · <span style="color:#2563eb;font-weight:600">click to inspect/plot</span>' : ''}${f.from_wayback ? ' · <span class="pill pill-warn">Wayback</span>' : ''}${provTag}</div></td>
           <td><div><span class="pill ${rolePillCls(f.model_role)}">${esc(f.model_role||"UNMAPPED")}</span></div><div style="margin-top:3px"><span class="pill ${f.ext==='csv'?'pill-ok':(f.ext==='pdf'?'pill-blue':'pill-gray')}">${esc(f.ext.toUpperCase())}</span></div></td>
           <td class="num">${f.size_kb != null ? f.size_kb + " KB" : "—"}${f.n_rows != null ? `<div style="font-size:11px;color:#0f172a"><b>${f.n_rows}</b> rows</div>` : ""}</td>
           <td style="max-width:250px"><div style="font-weight:600;font-size:12px">${esc(f.source || "—")}</div>${f.url ? `<a class="src-link" href="${esc(f.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${esc(f.url)}</a>` : `<span style="font-size:11px;color:#94a3b8">No URL recorded</span>`}</td>
@@ -6085,12 +6705,16 @@ function renderRun(run){
       <div class="scroll-tbl" data-scroll-key="tens-tbl" id="tension-table"></div>
     </div>
     <div class="card">
-      <h2>5. All Fitted Data Streams — Multi-Panel Overview &amp; Calibration Microscope <span style="display:inline-flex;gap:8px;align-items:center"><div class="mode-pills" id="fit-mode-pills"></div><button class="dl-btn" id="fit-dl-svg">Download SVG</button></span></h2>
+      <h2>5. All Fitted &amp; Diagnostic Data Streams — Multi-Panel Overview &amp; Calibration Microscope <span style="display:inline-flex;gap:8px;align-items:center"><div class="mode-pills" id="fit-mode-pills"></div><button class="dl-btn" id="fit-dl-svg">Download SVG</button></span></h2>
+      <div id="fit-wape-audit"></div>
       <div class="controls" id="fit-role-bar" style="margin-bottom:10px"></div>
       <div class="small-grid" id="small-multiples"></div>
       <div class="controls" id="fit-controls"></div>
+      <div id="fit-stream-meta"></div>
       <div class="legend" id="fit-legend"></div>
-      <div class="svg-wrap" id="fit-chart"></div><div class="scroll-tbl" data-scroll-key="fit-tbl" style="margin-top:12px" id="fit-table"></div>
+      <div class="svg-wrap" id="fit-chart"></div>
+      <div id="fit-prov-inspector"></div>
+      <div class="scroll-tbl" data-scroll-key="fit-tbl" style="margin-top:12px" id="fit-table"></div>
     </div>`;
 
   const maxSec=arrMax(run.stages.map(s=>s.seconds||0),60);
@@ -6123,13 +6747,16 @@ function renderRun(run){
   document.getElementById("benchmark-table").innerHTML=(run.benchmarks||[]).length?`<table><thead><tr><th>Benchmark / Target</th><th>Role</th><th class="num">Obs</th><th class="num">Stacked</th><th class="num">H1</th><th class="num">H2</th></tr></thead><tbody>`+run.benchmarks.map(b=>`<tr><td><b>${esc(b.label)}</b></td><td><span class="pill ${b.role==='pivotal_target'?'pill-blue':(b.role==='stage1_anchor'?'pill-warn':'pill-gray')}">${esc(b.role||"bench")}</span></td><td class="num"><b>${fmtSig(b.observed)}</b></td><td class="num">${fmtSig(b.stacked_modeled)}</td><td class="num">${fmtSig(b.h1_modeled)} ${b.h1_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h1_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td><td class="num">${fmtSig(b.h2_modeled)} ${b.h2_pass===true?'<span class="pill pill-ok">PASS</span>':(b.h2_pass===false?'<span class="pill pill-bad">FAIL</span>':'')}</td></tr>`).join("")+`</tbody></table>`:`<div style="padding:14px;color:#64748b">No benchmark replays logged.</div>`;
   document.getElementById("tension-table").innerHTML=(run.tensions||[]).length?`<table><thead><tr><th>Tension</th><th>Item</th><th>Provenance</th><th>Discrepancy</th><th>Diagnostic</th></tr></thead><tbody>`+run.tensions.map(t=>`<tr><td><span class="pill ${t.severity==='HIGH'?'pill-bad':(t.severity==='MED'?'pill-warn':'pill-ok')}">${esc(t.severity)}</span></td><td><b>${esc(t.item)}</b><div style="font-size:10.5px;color:#64748b">${esc(t.kind)}</div></td><td><span class="pill pill-blue">${esc(t.provenance)}</span></td><td><b>${esc(t.metric_str)}</b></td><td style="font-size:11.5px;color:#334155">${esc(t.note)}</td></tr>`).join("")+`</tbody></table>`:`<div style="padding:14px;color:#64748b">No tension diagnostics computed yet.</div>`;
 
-  const summary=run.fit_summary||[], splits=["ALL",...new Set(summary.map(r=>r.split))], metrics=["ALL",...new Set(summary.map(r=>r.metric))];
-  const roleOrder = { likelihood_cell: 0, aggregate_train: 1, holdout: 2, rolling: 3, pivotal: 4, other: 5 };
-  const roleLabels = { ALL: "All Streams", likelihood_cell: "Likelihood / Subnational Cells", aggregate_train: "Aggregate / Train", rolling: "Rolling-Origin", holdout: "Holdout", pivotal: "Pivotal Targets", other: "Other" };
+  const fitSummary = run.fit_summary || [];
+  const diagSummary = run.diagnostic_timeseries?.summary || [];
+  const summary = [...fitSummary, ...diagSummary];
+  const splits=["ALL",...new Set(summary.map(r=>r.split))], metrics=["ALL",...new Set(summary.map(r=>r.metric))];
+  const roleOrder = { likelihood_cell: 0, aggregate_train: 1, holdout: 2, rolling: 3, pivotal: 4, diagnostic_timeseries: 5, other: 6 };
+  const roleLabels = { ALL: "All Streams", likelihood_cell: "Likelihood / Subnational Cells", aggregate_train: "Aggregate / Train", rolling: "Rolling-Origin", holdout: "Holdout", pivotal: "Pivotal Targets", diagnostic_timeseries: "Diagnostic Time Series (not scored)", other: "Other" };
   const presentRoles = ["ALL", ...[...new Set(summary.map(r => r.role_group || "other"))].sort((a,b)=>(roleOrder[a]??9)-(roleOrder[b]??9))];
   const gridOrder = summary.slice().sort((a,b) => ((roleOrder[a.role_group]??9)-(roleOrder[b.role_group]??9)) || a.id.localeCompare(b.id));
   if (!fitUiByRun[run.job_id]) {
-    fitUiByRun[run.job_id] = {role:"ALL",split:"ALL",metric:"ALL",mode:"ts",selectedId:gridOrder[0]?.id||summary[0]?.id||"",showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false,logY:false};
+    fitUiByRun[run.job_id] = {role:"ALL",split:"ALL",metric:"ALL",mode:"ts",selectedId:gridOrder[0]?.id||summary[0]?.id||"",selectedPtIdx:-1,showObs:true,showStacked:true,showH1:true,showH2:true,sqrtY:false,logY:false};
   }
   const ui = fitUiByRun[run.job_id];
   if (!presentRoles.includes(ui.role)) ui.role = "ALL";
@@ -6137,6 +6764,9 @@ function renderRun(run){
   if (!metrics.includes(ui.metric)) ui.metric = "ALL";
   if (!["ts","pvo","cal"].includes(ui.mode)) ui.mode = "ts";
   if (!ui.selectedId || !summary.some(r=>r.id===ui.selectedId)) ui.selectedId = gridOrder[0]?.id||summary[0]?.id||"";
+
+  const wapeAuditHost = document.getElementById("fit-wape-audit");
+  if (wapeAuditHost) wapeAuditHost.innerHTML = renderWapeAuditBanner(run);
 
   function drawFit(){
     const modeDefs = [["ts","Time series"],["pvo","Pred vs Obs"],["cal","Calibration"]];
@@ -6147,17 +6777,17 @@ function renderRun(run){
       const cnt = rg === "ALL" ? summary.length : summary.filter(r => (r.role_group||"other") === rg).length;
       return `<button class="mode-pill ${ui.role===rg?'active':''}" data-frole="${esc(rg)}">${esc(roleLabels[rg]||rg)} (${cnt})</button>`;
     }).join("")}</div>`;
-    document.querySelectorAll("#fit-role-bar [data-frole]").forEach(b => { b.onclick = () => { ui.role = b.getAttribute("data-frole"); drawFit(); }; });
+    document.querySelectorAll("#fit-role-bar [data-frole]").forEach(b => { b.onclick = () => { ui.role = b.getAttribute("data-frole"); ui.selectedPtIdx = -1; drawFit(); }; });
 
     const flt=gridOrder.filter(r=>(ui.role==="ALL"||(r.role_group||"other")===ui.role)&&(ui.split==="ALL"||r.split===ui.split)&&(ui.metric==="ALL"||r.metric===ui.metric));
-    if(flt.length&&!flt.some(r=>r.id===ui.selectedId)) ui.selectedId=flt[0].id;
-    document.getElementById("small-multiples").innerHTML=flt.slice(0,24).map(r=>`<div class="mini-card ${r.id===ui.selectedId?'selected':''}" data-mini="${esc(r.id)}"><div class="mini-hdr"><span>${esc(r.metric)} [${esc(r.stratum)}]</span><span class="mini-sub">${esc(r.split)} · n=${r.n_obs}</span></div>${makeMiniChartSVG(run.fit_series[r.id])}<div class="mini-sub" style="display:flex;justify-content:space-between"><span>WAPE: <b>${fmt(r.wape_stacked,2)}</b></span><span>95% CI: <b class="${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</b>${r.n_out_of_band?` <span style="color:#dc2626">(${r.n_out_of_band} out)</span>`:""}</span></div></div>`).join("");
-    document.querySelectorAll("#small-multiples [data-mini]").forEach(el=>{el.onclick=()=>{ui.selectedId=el.getAttribute("data-mini");drawFit();};});
+    if(flt.length&&!flt.some(r=>r.id===ui.selectedId)) { ui.selectedId=flt[0].id; ui.selectedPtIdx=-1; }
+    document.getElementById("small-multiples").innerHTML=flt.slice(0,24).map(r=>`<div class="mini-card ${r.id===ui.selectedId?'selected':''}" data-mini="${esc(r.id)}"><div class="mini-hdr"><span>${esc(r.metric)} [${esc(r.stratum)}]${r.is_diagnostic?' <span class="pill pill-purple" style="font-size:9.5px;padding:1px 5px">Diag</span>':''}</span><span class="mini-sub">${esc(r.split)} · n=${r.n_obs}</span></div>${makeMiniChartSVG(getSeriesById(run, r.id))}<div class="mini-sub" style="display:flex;justify-content:space-between"><span>WAPE: <b>${fmt(r.wape_stacked,2)}</b></span><span>95% CI: <b class="${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}</b>${r.n_out_of_band?` <span style="color:#dc2626">(${r.n_out_of_band} out)</span>`:""}</span></div></div>`).join("");
+    document.querySelectorAll("#small-multiples [data-mini]").forEach(el=>{el.onclick=()=>{ui.selectedId=el.getAttribute("data-mini");ui.selectedPtIdx=-1;drawFit();};});
 
     document.getElementById("fit-controls").innerHTML=`
       <label>Split: <select id="s-sp">${splits.map(s=>`<option value="${esc(s)}" ${s===ui.split?'selected':''}>${esc(s)}</option>`).join("")}</select></label>
       <label>Metric: <select id="s-me">${metrics.map(m=>`<option value="${esc(m)}" ${m===ui.metric?'selected':''}>${esc(m)}</option>`).join("")}</select></label>
-      <label>Stream: <select id="s-st">${flt.map(r=>`<option value="${esc(r.id)}" ${r.id===ui.selectedId?'selected':''}>${esc(r.split)} · ${esc(r.metric)} [${esc(r.stratum)}] (n=${r.n_obs})</option>`).join("")}</select></label>
+      <label>Stream: <select id="s-st">${flt.map(r=>`<option value="${esc(r.id)}" ${r.id===ui.selectedId?'selected':''}>${r.is_diagnostic?'[Diag] ':''}${esc(r.split)} · ${esc(r.metric)} [${esc(r.stratum)}] (n=${r.n_obs})</option>`).join("")}</select></label>
       ${ui.mode==="ts" ? `
         <label><input type="checkbox" id="c-ob" ${ui.showObs?'checked':''}/> Obs</label>
         <label><input type="checkbox" id="c-st" ${ui.showStacked?'checked':''}/> Stacked+CI</label>
@@ -6165,10 +6795,10 @@ function renderRun(run){
         <label><input type="checkbox" id="c-h2" ${ui.showH2?'checked':''}/> H2</label>
         <label><input type="checkbox" id="c-sq" ${ui.sqrtY?'checked':''}/> √Y</label>
         <label><input type="checkbox" id="c-lg" ${ui.logY?'checked':''}/> Log Y</label>
-      ` : (ui.mode==="pvo" ? `<label><input type="checkbox" id="c-lg" ${ui.logY?'checked':''}/> Log axes</label>` : `<span class="mini-sub">Pooled across ${flt.length} filtered stream(s)</span>`)}`;
-    document.getElementById("s-sp").onchange=e=>{ui.split=e.target.value;drawFit();};
-    document.getElementById("s-me").onchange=e=>{ui.metric=e.target.value;drawFit();};
-    document.getElementById("s-st").onchange=e=>{ui.selectedId=e.target.value;drawFit();};
+      ` : (ui.mode==="pvo" ? `<label><input type="checkbox" id="c-lg" ${ui.logY?'checked':''}/> Log axes</label>` : `<span class="mini-sub">Pooled across ${flt.filter(r=>!r.is_diagnostic).length} fitted stream(s)</span>`)}`;
+    document.getElementById("s-sp").onchange=e=>{ui.split=e.target.value;ui.selectedPtIdx=-1;drawFit();};
+    document.getElementById("s-me").onchange=e=>{ui.metric=e.target.value;ui.selectedPtIdx=-1;drawFit();};
+    document.getElementById("s-st").onchange=e=>{ui.selectedId=e.target.value;ui.selectedPtIdx=-1;drawFit();};
     const bindChk = (id, key, fn) => { const el = document.getElementById(id); if (el) el.onchange = e => { ui[key] = e.target.checked; if (fn) fn(e.target.checked); drawFit(); }; };
     bindChk("c-ob", "showObs");
     bindChk("c-st", "showStacked");
@@ -6185,33 +6815,85 @@ function renderRun(run){
 
     const fitLeg = document.getElementById("fit-legend");
     const fitChart = document.getElementById("fit-chart");
+    const fitMeta = document.getElementById("fit-stream-meta");
+    const fitProv = document.getElementById("fit-prov-inspector");
     if (!flt.length) {
       ui.selectedId = "";
       fitLeg.innerHTML = "";
-      fitChart.innerHTML = `<div style="padding:24px;color:#64748b;font-size:13px">No fitted streams match the active filter combination (group=${esc(ui.role)}, split=${esc(ui.split)}, metric=${esc(ui.metric)}).</div>`;
+      if (fitMeta) fitMeta.innerHTML = "";
+      if (fitProv) fitProv.innerHTML = "";
+      fitChart.innerHTML = `<div style="padding:24px;color:#64748b;font-size:13px">No streams match the active filter combination (group=${esc(ui.role)}, split=${esc(ui.split)}, metric=${esc(ui.metric)}).</div>`;
       document.getElementById("fit-table").innerHTML = "";
       return;
     }
+
+    const activeSer = getSeriesById(run, ui.selectedId);
+    if (fitMeta && activeSer) {
+      const roleBadge = (activeSer.is_diagnostic || activeSer.entered_objective === false)
+        ? `<span class="pill pill-purple">Diagnostic Prediction (not scored)</span>`
+        : `<span class="pill pill-ok">Fitted Target</span>`;
+      const resBadge = `<span class="pill pill-gray">Cadence: ${esc(activeSer.source_cadence || "recorded_only")} → ${esc(activeSer.exported_resolution || "recorded_only")}</span>`;
+      const unitBadge = activeSer.units ? `<span class="pill pill-blue">Units: ${esc(activeSer.units)}</span>` : "";
+      const missBadge = (activeSer.n_missing_gaps || activeSer.n_reported_zeros)
+        ? `<span class="pill pill-gray">Gaps: ${activeSer.n_missing_gaps || 0} · Reported zeros: ${activeSer.n_reported_zeros || 0}</span>`
+        : "";
+      const legBadge = activeSer.legacy_recorded_resolution_only
+        ? `<span class="pill pill-warn">Recorded resolution only (legacy)</span>`
+        : "";
+      const aggTxt = activeSer.aggregation_note ? `<div class="mini-sub" style="margin-top:4px"><b>Aggregation / transform:</b> ${esc(activeSer.aggregation_note)}</div>` : "";
+      const warnTxt = (activeSer.join_warnings || []).length
+        ? `<div class="warn-banner" style="margin:6px 0 4px;padding:7px 10px"><b>Join / Model Warnings:</b> ${(activeSer.join_warnings || []).map(w => esc(w)).join(" · ")}</div>`
+        : "";
+      fitMeta.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px">${roleBadge}${resBadge}${unitBadge}${missBadge}${legBadge}<span class="mini-sub">Click any observed point to inspect its source provenance</span></div>${aggTxt}${warnTxt}`;
+    }
+
     if (ui.mode === "ts") {
-      fitLeg.innerHTML = `<span class="legend-item"><span class="swatch" style="background:#0f172a"></span>Observed (in 95% CI)</span><span class="legend-item"><span class="swatch" style="background:#dc2626"></span>Outside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#2563eb"></span>Stacked + 95% CI${run.fit_series[ui.selectedId]?.has_ci50?' (inner 50% CI)':''}</span><span class="legend-item"><span class="swatch" style="background:#0d9488"></span>H1</span><span class="legend-item"><span class="swatch" style="background:#ea580c"></span>H2</span>`;
-      fitChart.innerHTML = makeFitExplorerSVG(run.fit_series[ui.selectedId], ui);
+      fitLeg.innerHTML = `<span class="legend-item"><span class="swatch" style="background:#0f172a"></span>Observed (in 95% CI)</span><span class="legend-item"><span class="swatch" style="background:#dc2626"></span>Outside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#fef3c7;border:1px solid #d97706"></span>Missing Gap</span><span class="legend-item"><span class="swatch" style="background:${activeSer?.is_diagnostic?'#7c3aed':'#2563eb'}"></span>${activeSer?.is_diagnostic?'Diagnostic Pred':'Stacked'} + 95% CI${activeSer?.has_ci50?' (inner 50% CI)':''}</span><span class="legend-item"><span class="swatch" style="background:#0d9488"></span>H1</span><span class="legend-item"><span class="swatch" style="background:#ea580c"></span>H2</span>`;
+      fitChart.innerHTML = makeFitExplorerSVG(activeSer, ui, run);
+      fitChart.querySelectorAll("[data-pt-idx]").forEach(el => {
+        el.onclick = () => {
+          const idx = Number(el.getAttribute("data-pt-idx"));
+          if (Number.isFinite(idx)) {
+            ui.selectedPtIdx = (ui.selectedPtIdx === idx ? -1 : idx);
+            drawFit();
+          }
+        };
+      });
+      if (fitProv) {
+        const selPt = (activeSer && ui.selectedPtIdx >= 0 && ui.selectedPtIdx < (activeSer.points || []).length) ? activeSer.points[ui.selectedPtIdx] : null;
+        fitProv.innerHTML = selPt ? renderProvenanceInspectorHtml(run, activeSer, selPt) : "";
+        const closeP = document.getElementById("fit-prov-close");
+        if (closeP) closeP.onclick = e => { e.preventDefault(); ui.selectedPtIdx = -1; drawFit(); };
+        fitProv.querySelectorAll("[data-jump-src]").forEach(btn => {
+          btn.onclick = () => {
+            const sid = btn.getAttribute("data-jump-src") || "";
+            dvUiByRun[run.job_id] = Object.assign({ ext: "ALL", role: "ALL", q: "", previewFile: "", xCol: "", yCol: "", grpCol: "" }, dvUiByRun[run.job_id] || {}, { focusSourceId: sid });
+            currentSubView = "data";
+            syncUrlState();
+            renderRun(run);
+          };
+        });
+      }
     } else if (ui.mode === "pvo") {
+      if (fitProv) fitProv.innerHTML = "";
       fitLeg.innerHTML = `<span class="legend-item"><span class="swatch" style="background:#2563eb"></span>Inside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#dc2626"></span>Outside 95% CI</span><span class="legend-item"><span class="swatch" style="background:#94a3b8"></span>1:1 Identity</span>`;
-      fitChart.innerHTML = makePredVsObsSVG(run.fit_series[ui.selectedId], ui);
+      fitChart.innerHTML = makePredVsObsSVG(activeSer, ui);
     } else {
-      fitLeg.innerHTML = `<span class="mini-sub"><b>Calibration Microscope:</b> Wide blue bars reflect short streams (small n) under independent Binomial(n, 0.95) draws (assumes posterior-predictive 95% intervals including obs noise). Flagged streams sort first.</span>`;
+      if (fitProv) fitProv.innerHTML = "";
+      const scoredFlt = flt.filter(r => !r.is_diagnostic);
+      fitLeg.innerHTML = `<span class="mini-sub"><b>Calibration Microscope:</b> Wide blue bars reflect short streams (small n) under independent Binomial(n, 0.95) draws (fitted targets only; diagnostic predictions excluded). Flagged streams sort first.</span>`;
       fitChart.innerHTML = `<div class="grid-2" style="margin-bottom:0">
-        <div><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button class="dl-btn" id="fit-dl-cov">Download Coverage SVG</button></div><div id="fit-cal-cov">${makeCoverageCalibrationSVG(flt)}</div></div>
-        <div><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button class="dl-btn" id="fit-dl-pit">Download PIT/Z SVG</button></div><div id="fit-cal-pit">${makePitOrZHistSVG(run, flt)}</div></div>
+        <div><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button class="dl-btn" id="fit-dl-cov">Download Coverage SVG</button></div><div id="fit-cal-cov">${makeCoverageCalibrationSVG(scoredFlt)}</div></div>
+        <div><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button class="dl-btn" id="fit-dl-pit">Download PIT/Z SVG</button></div><div id="fit-cal-pit">${makePitOrZHistSVG(run, scoredFlt)}</div></div>
       </div>`;
       const bCov = document.getElementById("fit-dl-cov"), bPit = document.getElementById("fit-dl-pit");
       if (bCov) bCov.onclick = () => downloadSvgFrom("fit-cal-cov", `${run.job_id}_coverage_calibration.svg`);
       if (bPit) bPit.onclick = () => downloadSvgFrom("fit-cal-pit", `${run.job_id}_pit_z_calibration.svg`);
     }
 
-    document.getElementById("fit-table").innerHTML=`<table><thead><tr><th>Split</th><th>Metric</th><th>Stratum</th><th class="num">n</th><th class="num">Obs Mean</th><th class="num">Stacked WAPE</th><th class="num">H1 WAPE</th><th class="num">H2 WAPE</th><th class="num">95% CI (Out)</th><th class="num">Bias</th></tr></thead><tbody>`+
-      flt.map(r=>`<tr class="clickable ${r.id===ui.selectedId?'selected':''}" data-sid="${esc(r.id)}"><td><span class="pill pill-blue">${esc(r.split)}</span></td><td><b>${esc(r.metric)}</b></td><td>${esc(r.stratum)}</td><td class="num">${r.n_obs}</td><td class="num">${fmtSig(r.obs_mean)}</td><td class="num"><b>${fmt(r.wape_stacked,3)}</b></td><td class="num">${fmt(r.wape_h1,3)}</td><td class="num">${fmt(r.wape_h2,3)}</td><td class="num ${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}${r.n_out_of_band?` <span class="diag-bad">(${r.n_out_of_band})</span>`:""}</td><td class="num">${fmtSig(r.bias)}</td></tr>`).join("")+`</tbody></table>`;
-    document.querySelectorAll("#fit-table [data-sid]").forEach(tr=>{tr.onclick=()=>{ui.selectedId=tr.getAttribute("data-sid");drawFit();};});
+    document.getElementById("fit-table").innerHTML=`<table><thead><tr><th>Role / Split</th><th>Metric</th><th>Stratum</th><th>Cadence</th><th class="num">n (Gaps)</th><th class="num">Obs Mean</th><th class="num">Stacked WAPE</th><th class="num">H1 WAPE</th><th class="num">H2 WAPE</th><th class="num">95% CI (Out)</th><th class="num">Bias</th></tr></thead><tbody>`+
+      flt.map(r=>`<tr class="clickable ${r.id===ui.selectedId?'selected':''}" data-sid="${esc(r.id)}"><td><span class="pill ${r.is_diagnostic?'pill-purple':'pill-blue'}">${r.is_diagnostic?'diag: ':''}${esc(r.split)}</span></td><td><b>${esc(r.metric)}</b>${(r.join_warnings||[]).length?` <span class="pill pill-warn" title="${esc(r.join_warnings.join('; '))}">!</span>`:""}</td><td>${esc(r.stratum)}</td><td style="font-size:11px;color:#475569">${esc(r.exported_resolution||"—")}</td><td class="num">${r.n_obs}${r.n_missing_gaps?` <span class="diag-warn">(${r.n_missing_gaps})</span>`:""}</td><td class="num">${fmtSig(r.obs_mean)}</td><td class="num"><b>${fmt(r.wape_stacked,3)}</b></td><td class="num">${fmt(r.wape_h1,3)}</td><td class="num">${fmt(r.wape_h2,3)}</td><td class="num ${r.cov_flagged?'diag-bad':''}">${r.ci_cov!=null?fmtPct(r.ci_cov):"—"}${r.n_out_of_band?` <span class="diag-bad">(${r.n_out_of_band})</span>`:""}</td><td class="num">${fmtSig(r.bias)}</td></tr>`).join("")+`</tbody></table>`;
+    document.querySelectorAll("#fit-table [data-sid]").forEach(tr=>{tr.onclick=()=>{ui.selectedId=tr.getAttribute("data-sid");ui.selectedPtIdx=-1;drawFit();};});
   }
   drawFit();
 }
@@ -7480,8 +8162,20 @@ def pack_run_bundle(
                                 # While sealed, never pack agent-writable output/claim_review.json (host pre_policy_claim_review.json lives in v3_logs/)
                                 skipped_counts["sealed_redacted"] += 1
                                 continue
-                            if nl.startswith("calibration_fit") and nl.endswith(".csv"):
+                            if (nl.startswith("calibration_fit") or nl.startswith("calibration_diagnostics") or nl == "diagnostic_timeseries.csv") and nl.endswith(".csv"):
                                 _write_bytes(f"out/app/output/{rel_pos}", _filter_fit_csv_for_sealed_bundle(p))
+                                continue
+                            if nl == "observation_provenance.json":
+                                red_prov = load_observation_provenance(app_p, allow_holdout=False)
+                                _write_bytes(
+                                    f"out/app/output/{rel_pos}",
+                                    _mask_secrets(json.dumps({"schema": 1, "sources": red_prov["sources"], "observations": list(red_prov["observations_by_id"].values())}, indent=2)).encode("utf-8"),
+                                )
+                                continue
+                            if nl == "stream_metadata.json":
+                                cleaned_sm = _scrub_json_bytes_for_bundle(p, allow_holdout=False)
+                                if cleaned_sm is not None:
+                                    _write_bytes(f"out/app/output/{rel_pos}", cleaned_sm)
                                 continue
                             if nl.startswith("posterior_draws") and nl.endswith(".csv"):
                                 _write_bytes(f"out/app/output/{rel_pos}", _filter_generic_csv_for_sealed_bundle(p, max_bytes=max_file_bytes))

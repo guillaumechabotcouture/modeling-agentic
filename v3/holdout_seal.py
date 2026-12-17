@@ -296,7 +296,7 @@ _HARD_MUTATION_PHRASE_RE = re.compile(
 _MUTATION_PAYLOAD_PHRASE_RE = re.compile(
     r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters|effective_sample_size|r_hat)(?:$|_)"
 )
-_STATE_SKIP = frozenset("calibration.json calibration_fit.csv holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
+_STATE_SKIP = frozenset("calibration.json calibration_fit.csv calibration_diagnostics_timeseries.csv stream_metadata.json observation_provenance.json holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
 _PRE_UNLOCK_PRED_NAMES = (
     "pre_unlock_holdout_predictions.csv",
     "pre_unlock_holdout_predictions.json",
@@ -878,6 +878,29 @@ def calibration_state_digest(
             h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
         except Exception:
             h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
+    diag_p = out_dir / "calibration_diagnostics_timeseries.csv"
+    if diag_p.is_file() and not diag_p.is_symlink():
+        try:
+            with diag_p.open(encoding="utf-8", errors="replace") as fh:
+                kept_d = sorted(
+                    json.dumps((
+                        (r.get("split") or "").strip().lower(),
+                        str(r.get("metric") or r.get("stream_id") or "").strip().lower(),
+                        str(r.get("stratum") or r.get("geography") or "").strip().lower(),
+                        _canon_csv_num(r.get("period") or r.get("date_start")),
+                        str(r.get("model") or r.get("hypothesis") or "stacked").strip().lower(),
+                        _canon_csv_num(r.get("observed")),
+                        _canon_csv_num(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted")),
+                    ), ensure_ascii=True)
+                    for r in csv.DictReader(fh)
+                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(r.get("split") or "")
+                )
+            h.update(("calibration_diag_preholdout:" + "\n".join(kept_d) + "\n").encode("utf-8"))
+        except Exception:
+            h.update(f"calibration_diagnostics_timeseries.csv:{_sha256_file(diag_p)}\n".encode("utf-8"))
+    smeta_p = out_dir / "stream_metadata.json"
+    if smeta_p.is_file() and not smeta_p.is_symlink():
+        h.update(f"stream_metadata.json:{_sha256_file(smeta_p)}\n".encode("utf-8"))
     for rel in sorted(set(_list_calibration_state_files(app_dir)) | set(frozen_state_files or ())):
         p = out_dir / rel
         h.update(f"state:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))

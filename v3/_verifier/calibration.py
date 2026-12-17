@@ -39,6 +39,7 @@ from v3._verifier.common import (
     _to_float,
 )
 from v3._verifier.policy import _scan_dict_tail_explosion
+from v3.lib.fit_contract import compute_group_aware_wape, load_stream_metadata
 
 _HYP_METRIC_RE = re.compile(r"(?:__?h\d+(?:_only)?|__?hyp_?\d+(?:_only)?|__?unconditioned(?:__?free_run)?|__?free_run|__?filtered|__?only)$", re.I)
 _SYNTH_REC_TOKENS = ("synthetic", "recovery", "sbc", "param_recovery", "sim_recovery")
@@ -51,7 +52,7 @@ _NON_CONVERGENCE_SKIP_KEYS = frozenset({
     "compute_telemetry", "stages", "priors", "fixed_parameters", "benchmark_replay", "external_benchmarks",
 }) | _POST_UNLOCK_REPLAY_SKIP_KEYS
 _HIST_ATTEMPT_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
-_WALL_STOP_RE = re.compile(r"(?:max_wall|wall_?clock|timeout|timed_?out|deadline)", re.I)
+_WALL_STOP_RE = re.compile(r"(?:max[\s_-]*wall|wall[\s_-]*clock|time[\s_-]*out|timed[\s_-]*out|deadline|time[\s_-]*limit)", re.I)
 _WALL_STOP_NEG_PREFIX_RE = re.compile(r"(?:^|[^a-z0-9])(?:no|not|without|never|before)[\s_-]{0,3}$", re.I)
 
 
@@ -1033,6 +1034,9 @@ def _audit_convergence_and_prelock(
         # Also inspect any top-level hypothesis dict entries or direct top-level convergence fields (prevents {"hypotheses":{},"ess":1} bypass)
         for tk, tv in sidecar_doc.items():
             tkl = str(tk).strip().lower()
+            if tk != "hypotheses" and tkl == "hypotheses":
+                hard.append(f"STALE_CALIBRATION_MISMATCH: non-canonical '{tk}' key in output/posterior_diagnostics.json")
+                continue
             if tkl in ("hypotheses", "schema", "posterior_draws_sha256", "draws_sha256", "parameters", "metadata") or tkl in seen_sc_keys:
                 continue
             if isinstance(tv, dict) and any(sk in tv for sk in _SC_SIG_KEYS):
@@ -2360,16 +2364,44 @@ def check_calibration_and_holdout(
     ro_primary, _ = _primary_rows(ro_rows)
     if n_tr_c or n_ho_c:
         metrics["n_companion_hypothesis_streams_deduped"] = max(n_tr_c, n_ho_c)
-    tr_wape, ho_wape, ro_wape = _wape(tr_primary), _wape(ho_primary), _wape(ro_primary)
+
+    # Issue #546: Unit-safe, overlap-free WAPE scoring (shared with dashboard)
+    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    scoring_contract = cal_doc.get("scoring_contract") if isinstance(cal_doc.get("scoring_contract"), dict) else None
+    tr_wape_info = compute_group_aware_wape(tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    ho_wape_info = compute_group_aware_wape(ho_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    ro_wape_info = compute_group_aware_wape(ro_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    tr_wape = tr_wape_info["overall_wape_exact"]
+    tr_gate_wape = tr_wape_info["gate_wape_exact"]
+    ho_wape = ho_wape_info["overall_wape_exact"]
+    ro_wape = ro_wape_info["overall_wape_exact"]
+    ro_gate_wape = ro_wape_info["gate_wape_exact"]
+
     if tr_wape is not None:
         metrics["train_wape"] = round(tr_wape, 4)
+    metrics["train_wape_by_group"] = tr_wape_info["groups"]
+    metrics["train_wape_aggregation_rule"] = tr_wape_info["aggregation_rule"]
+    metrics["train_scoring_population"] = tr_wape_info["scoring_population"]
+    if tr_wape_info["excluded_streams"]:
+        metrics["train_excluded_streams"] = tr_wape_info["excluded_streams"]
+    if tr_wape_info["comparability_warnings"]:
+        metrics["train_wape_comparability_warnings"] = tr_wape_info["comparability_warnings"]
+        for cw in tr_wape_info["comparability_warnings"]:
+            if "unknown unit comparability" in cw or "zero observed denominator" in cw:
+                warn.append(f"train WAPE comparability: {cw}")
     if ho_wape is not None:
         metrics["holdout_wape"] = round(ho_wape, 4)
         if ho_wape > 0.50:
             warn.append(f"high holdout WAPE={ho_wape:.3f} (>0.50)")
+    if ho_wape_info["n_groups"] > 1 or ho_wape_info["excluded_streams"]:
+        metrics["holdout_wape_by_group"] = ho_wape_info["groups"]
+        metrics["holdout_scoring_population"] = ho_wape_info["scoring_population"]
+    if ro_wape_info["n_groups"] > 1 or ro_wape_info["excluded_streams"]:
+        metrics["rolling_origin_wape_by_group"] = ro_wape_info["groups"]
+        metrics["rolling_origin_scoring_population"] = ro_wape_info["scoring_population"]
 
-    ro_usable = _audit_rolling_origin(ro_primary, ro_wape, hard, warn, metrics, tr_primary=tr_primary)
-    _audit_training_streams_and_panels(tr_primary, tr_wape, hard, warn, metrics)
+    ro_usable = _audit_rolling_origin(ro_primary, ro_gate_wape, hard, warn, metrics, tr_primary=tr_primary)
+    _audit_training_streams_and_panels(tr_primary, tr_gate_wape, hard, warn, metrics)
     _audit_holdout_streams(
         ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,

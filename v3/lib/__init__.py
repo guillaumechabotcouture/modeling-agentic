@@ -22,6 +22,7 @@ _SUBMODULES = frozenset({
     "cea",
     "compute",
     "ensemble",
+    "fit_contract",
     "plots",
 })
 _ATTR_MAP: dict[str, tuple[str, str]] = {
@@ -46,6 +47,11 @@ _ATTR_MAP: dict[str, tuple[str, str]] = {
     "risk_gradient_policy_curve": ("v3.lib.cea", "risk_gradient_policy_curve"),
     "strategy_phase_map_2d": ("v3.lib.cea", "strategy_phase_map_2d"),
     "draw_compartment_schematic": ("v3.lib.plots", "draw_compartment_schematic"),
+    "compute_group_aware_wape": ("v3.lib.fit_contract", "compute_group_aware_wape"),
+    "load_diagnostic_timeseries": ("v3.lib.fit_contract", "load_diagnostic_timeseries"),
+    "load_observation_provenance": ("v3.lib.fit_contract", "load_observation_provenance"),
+    "write_diagnostic_timeseries": ("v3.lib.fit_contract", "write_diagnostic_timeseries"),
+    "write_observation_provenance": ("v3.lib.fit_contract", "write_observation_provenance"),
 }
 
 __all__ = [
@@ -54,11 +60,15 @@ __all__ = [
     "cea",
     "compute",
     "ensemble",
+    "fit_contract",
     "plots",
     "build_posterior_diagnostics",
     "check_burnin_equilibrium",
     "check_parameter_ordering",
+    "compute_group_aware_wape",
     "compute_posterior_draws_sha256",
+    "load_diagnostic_timeseries",
+    "load_observation_provenance",
     "parallel_pool",
     "propagate_stage1_priors",
     "pre_lock_sanity_check",
@@ -70,6 +80,8 @@ __all__ = [
     "tempered_smc_amis",
     "thin_replicates_balanced",
     "waste_free_smc_mcmc",
+    "write_diagnostic_timeseries",
+    "write_observation_provenance",
     "write_posterior_diagnostics",
     "draw_compartment_schematic",
     "do_no_harm_frontier",

@@ -145,6 +145,46 @@ def parse_jats_tables(xml_text: str) -> list[dict[str, Any]]:
     return tables
 
 
+def table_cell_locator(
+    table_rec: dict[str, Any],
+    row_index: int,
+    col: int | str,
+) -> dict[str, Any]:
+    """Build a stable cell-level provenance locator from an extracted JATS/HTML/PDF table record (#544)."""
+    headers = list(table_rec.get("headers") or [])
+    rows = list(table_rec.get("rows") or [])
+    if isinstance(col, int):
+        col_idx = col
+        col_name = str(headers[col_idx]) if 0 <= col_idx < len(headers) else f"col_{col_idx}"
+    else:
+        col_name = str(col)
+        col_idx = next((i for i, h in enumerate(headers) if str(h).strip().lower() == col_name.strip().lower()), -1)
+    raw_val = None
+    row_label = ""
+    if 0 <= row_index < len(rows):
+        row = rows[row_index]
+        if row:
+            row_label = str(row[0]).strip()
+        if 0 <= col_idx < len(row):
+            raw_val = row[col_idx]
+    out: dict[str, Any] = {
+        "locator_type": "table_cell",
+        "table_id": str(table_rec.get("table_id") or ""),
+        "table_label": str(table_rec.get("label") or ""),
+        "caption": str(table_rec.get("caption") or "")[:200],
+        "row_index": int(row_index),
+        "row_label": row_label,
+        "col_index": int(col_idx),
+        "col_name": col_name,
+        "raw_value": raw_val,
+    }
+    if table_rec.get("page") is not None:
+        out["page"] = table_rec.get("page")
+    if table_rec.get("source_file"):
+        out["source_file"] = str(table_rec.get("source_file"))
+    return out
+
+
 def parse_jats_sections(xml_text: str, wanted: tuple[str, ...] = ("method", "result", "abstract")) -> dict[str, str]:
     """Extract clean text of key JATS sections (Methods, Results, Abstract) without '<' truncation."""
     acq = _acq()
