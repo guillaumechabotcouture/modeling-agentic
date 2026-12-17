@@ -33,15 +33,22 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
 
 
 def _construct_unique_mapping(loader: _UniqueKeySafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    explicit_keys: set[Any] = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        ek = loader.construct_object(key_node, deep=deep)
+        try:
+            seen_ek = ek in explicit_keys
+        except TypeError as exc:
+            raise ValueError(f"Unhashable YAML mapping key {ek!r}") from exc
+        if seen_ek:
+            raise ValueError(f"Duplicate YAML mapping key {ek!r}")
+        explicit_keys.add(ek)
+    loader.flatten_mapping(node)
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        try:
-            present = key in mapping
-        except TypeError as exc:
-            raise ValueError(f"Unhashable YAML mapping key {key!r}") from exc
-        if present:
-            raise ValueError(f"Duplicate YAML mapping key {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
 
@@ -49,6 +56,8 @@ def _construct_unique_mapping(loader: _UniqueKeySafeLoader, node: yaml.MappingNo
 def _construct_exact_yaml_int(loader: _UniqueKeySafeLoader, node: yaml.ScalarNode) -> int | str:
     raw = str(node.value).strip()
     if _YAML_LEGACY_OCTAL_RE.match(raw):
+        return raw
+    if "_" in raw and not re.match(r"^[+-]?\d+(?:_\d+)*$", raw):
         return raw
     return loader.construct_yaml_int(node)
 
@@ -62,7 +71,7 @@ def _construct_exact_yaml_float(loader: _UniqueKeySafeLoader, node: yaml.ScalarN
     try:
         dv = Decimal(raw_clean)
     except (InvalidOperation, ValueError):
-        return fv
+        return raw_clean
     if not dv.is_finite():
         return fv
     if not (isinstance(fv, float) and fv == fv and abs(fv) != float("inf")) or Decimal(str(fv)) != dv:
@@ -1284,7 +1293,15 @@ def _is_temporal_leak_cell(raw_val: str, min_cut: datetime.date | None, excluded
     excl = excluded_years or set()
     if ck == "date":
         return (min_cut is not None and cv >= min_cut) or (cv.year in excl)
-    if ck == "num" and (yr := _decimal_year_int(cv)) is not None:
+    yr: int | None = None
+    if ck == "num":
+        yr = _decimal_year_int(cv)
+    elif ck == "str" and _LEADING_ZERO_INT_RE.match(cv):
+        try:
+            yr = _decimal_year_int(Decimal(cv))
+        except (InvalidOperation, ValueError):
+            yr = None
+    if yr is not None:
         return (min_cut is not None and datetime.date(yr, 1, 1) >= min_cut) or (yr in excl)
     return False
 
@@ -1421,6 +1438,14 @@ class HoldoutSealManager:
             return 0, 0, False, True
         if not rows_all: return 0, 0, False, False
         header, body = rows_all[0], rows_all[1:]
+        if not header or not any(str(h).strip() for h in header):
+            unsealed.append(f"{rel} (malformed CSV with blank header row)")
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
+        if any(any(str(c).strip() for c in row) and len(row) > len(header) for row in body):
+            unsealed.append(f"{rel} (malformed CSV row exceeds header column count {len(header)})")
+            p.unlink(missing_ok=True)
+            return 0, 0, False, True
         drop_idxs: set[int] = set()
         if drop_cols:
             for hi, h in enumerate(header):
@@ -1682,8 +1707,10 @@ class HoldoutSealManager:
         pre_errors: list[str] = []
         force_quarantine_all = False
         if dc_p.is_file() and not dc_p.is_symlink():
+            raw_dc_txt = ""
             try:
-                dc = _load_yaml_strict_unique(dc_p.read_text(encoding="utf-8"))
+                raw_dc_txt = dc_p.read_text(encoding="utf-8")
+                dc = _load_yaml_strict_unique(raw_dc_txt)
                 if dc is None:
                     dc = {}
                 if not isinstance(dc, dict):
@@ -1697,6 +1724,19 @@ class HoldoutSealManager:
                     else:
                         pre_errors.append(f"decision_contract.yaml holdout_seal must be a mapping, got {type(raw_hs).__name__}")
                         force_quarantine_all = True
+            except ValueError as exc:
+                # Only fail closed on duplicate-key errors when `holdout_seal` is actually present in the contract
+                ignore_unrelated_dup = False
+                if "Duplicate YAML mapping key" in str(exc):
+                    try:
+                        fb = yaml.safe_load(raw_dc_txt)
+                        if isinstance(fb, dict) and "holdout_seal" not in fb:
+                            ignore_unrelated_dup = True
+                    except Exception:
+                        pass
+                if not ignore_unrelated_dup:
+                    pre_errors.append(f"decision_contract.yaml parse error: {exc}")
+                    force_quarantine_all = True
             except Exception as exc:
                 pre_errors.append(f"decision_contract.yaml parse error: {exc}")
                 force_quarantine_all = True
@@ -1739,6 +1779,7 @@ class HoldoutSealManager:
                 ("rules", has_rules_key, raw_rules_cfg),
                 ("withhold_files", has_withhold_key, withhold_specs),
                 ("drop_columns_matching", has_drop_key, raw_drop_cols),
+                ("exempt_files", has_exempt_key, exempt_specs),
             ):
                 if has_k and (not isinstance(val_k, list) or len(val_k) > 0):
                     pre_errors.append(
@@ -1746,22 +1787,148 @@ class HoldoutSealManager:
                     )
                     force_quarantine_all = True
 
+        # Pure in-memory validation of seal rules and list fields BEFORE empty-data deferral or staging
+        rule_errors: list[str] = list(pre_errors)
+        broken_rule_globs: list[str] = []
+        withhold_pats: dict[str, bool] = {}
+        if has_withhold_key and not isinstance(withhold_specs, list):
+            rule_errors.append("withhold_files must be a list of file patterns")
+            force_quarantine_all = True
+        else:
+            for pat in (withhold_specs or []):
+                if isinstance(pat, str) and pat.strip(): withhold_pats[pat] = False
+                else:
+                    rule_errors.append(f"invalid withhold_files pattern {pat!r}")
+                    force_quarantine_all = True
+        exempt_rels: set[str] = set()
+        if has_exempt_key and not isinstance(exempt_specs, list):
+            rule_errors.append("exempt_files must be a list of exact relative file paths")
+        else:
+            for raw_ex in (exempt_specs or []):
+                ex_n = raw_ex.strip().removeprefix("./").removeprefix("data_collected/") if isinstance(raw_ex, str) else ""
+                if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
+                    rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
+                else: exempt_rels.add(ex_n)
+
+        valid_drop_cols: list[str] = []
+        if has_drop_key and not isinstance(raw_drop_cols, list):
+            rule_errors.append("drop_columns_matching must be a list of column patterns")
+            force_quarantine_all = True
+        else:
+            for pat in drop_cols:
+                if isinstance(pat, str) and pat.strip():
+                    valid_drop_cols.append(pat)
+                else:
+                    rule_errors.append(f"invalid drop_columns_matching pattern {pat!r}")
+                    force_quarantine_all = True
+        drop_cols = valid_drop_cols
+        drop_hits: dict[int, int] = {i: 0 for i in range(len(drop_cols))}
+        if has_rules_key and not isinstance(raw_rules_cfg, list):
+            rule_errors.append("holdout_seal.rules must be a list of rule dicts")
+            force_quarantine_all = True
+        indexed_rules: list[tuple[int, dict[str, Any]]] = []
+
+        def _mark_broken_rule(raw_g: Any) -> None:
+            nonlocal force_quarantine_all
+            if isinstance(raw_g, str) and raw_g.strip():
+                broken_rule_globs.append(raw_g)
+            else:
+                force_quarantine_all = True
+
+        for idx, r in enumerate(rules):
+            if not isinstance(r, dict):
+                rule_errors.append(f"rule[{idx}]: expected rule dict, got {type(r).__name__}")
+                force_quarantine_all = True
+                continue
+            raw_glob = r.get("glob")
+            has_explicit_glob = "glob" in r
+            if has_explicit_glob and (not isinstance(raw_glob, str) or not raw_glob.strip()):
+                rule_errors.append(f"rule[{idx}] (col={r.get('column')!r}): invalid or null glob pattern {raw_glob!r}")
+                force_quarantine_all = True
+                continue
+            raw_col = r.get("column")
+            if not isinstance(raw_col, str) or not raw_col.strip():
+                rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}): missing or invalid column name {raw_col!r}")
+                _mark_broken_rule(raw_glob)
+                continue
+            if "op" not in r:
+                if "operator" in r:
+                    rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): use 'op' instead of 'operator'")
+                else:
+                    rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): missing required 'op' key")
+                _mark_broken_rule(raw_glob)
+                continue
+            raw_op = r.get("op")
+            norm_op = _normalize_seal_op(raw_op)
+            if norm_op is None:
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): "
+                    f"unsupported holdout_seal operator {raw_op!r} (allowed: {_SUPPORTED_SEAL_OPS_DESC})"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            r_val = r.get("value")
+            if (
+                "value" not in r
+                or r_val is None
+                or isinstance(r_val, dict)
+                or (isinstance(r_val, float) and not _is_finite_float(r_val))
+                or (isinstance(r_val, str) and _parse_comparable(r_val)[0] == "nonfinite")
+            ):
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): missing or invalid rule value"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            if norm_op in ("in", "not_in"):
+                if isinstance(r_val, (list, tuple, set)):
+                    if len(r_val) == 0:
+                        rule_errors.append(
+                            f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): empty target list"
+                        )
+                        _mark_broken_rule(raw_glob)
+                        continue
+                    if any(
+                        x is None
+                        or isinstance(x, (dict, list, tuple, set))
+                        or (isinstance(x, float) and not _is_finite_float(x))
+                        or (isinstance(x, str) and _parse_comparable(x)[0] == "nonfinite")
+                        for x in r_val
+                    ):
+                        rule_errors.append(
+                            f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): invalid element in target list"
+                        )
+                        _mark_broken_rule(raw_glob)
+                        continue
+            elif isinstance(r_val, (list, tuple, set)):
+                rule_errors.append(
+                    f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): scalar operator cannot take a list value"
+                )
+                _mark_broken_rule(raw_glob)
+                continue
+            indexed_rules.append((idx, {**r, "op": norm_op}))
+
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        has_symlinks = any(p.is_symlink() for p in data_dir.rglob("*"))
+        if has_symlinks:
+            rule_errors.append("data_collected contains symlink(s) which cannot be safely sealed")
+            force_quarantine_all = True
         has_non_manifest_data = any(
-            p.is_file() and not p.is_symlink() and p.relative_to(data_dir).as_posix() != "manifest.json"
+            (p.is_file() or p.is_symlink()) and p.relative_to(data_dir).as_posix() != "manifest.json"
             for p in data_dir.rglob("*")
         )
         if before_agent_access and isinstance(seal_cfg, dict) and seal_cfg and not m_errs:
             led["pre_access_seal_cfg"] = dict(seal_cfg)
         if not self.vault_dir.is_dir():
-            if before_agent_access and not has_non_manifest_data:
+            if before_agent_access and (not has_non_manifest_data or has_symlinks):
                 ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 led.update({
                     "configured": True, "mode": mode, "seal_status": "unsealed",
                     "currently_sealed": False, "sealed_before_agent_access": False,
-                    "unsealed_files": sorted(set(pre_errors)),
+                    "unsealed_files": sorted(set(rule_errors)),
                 })
-                led["events"].append({"ts": ts, "action": "pre_access_deferred_empty_data", "errors": pre_errors[:10]})
+                action = "pre_access_rejected_symlink" if has_symlinks else "pre_access_deferred_empty_data"
+                led["events"].append({"ts": ts, "action": action, "errors": rule_errors[:10]})
                 self._save_ledger(led)
                 return led
             self.vault_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1779,7 +1946,7 @@ class HoldoutSealManager:
             or (isinstance(prior_pre_cfg, dict) and prior_pre_cfg.get("strict_single_look") is True)
         )
         led.update({"configured": True, "mode": mode, "strict_single_look": strict_sl})
-        if mode == "literature_only" and not pre_errors:
+        if mode == "literature_only" and not rule_errors:
             led.update({"seal_status": "literature_only", "currently_sealed": False})
             led["events"].append({"ts": ts, "action": "seal_literature_only", "description": str(seal_cfg.get("description") or "")})
             self._save_ledger(led)
@@ -1789,125 +1956,7 @@ class HoldoutSealManager:
         try:
             stage_data = stage_root / "data_collected"
             shutil.copytree(self.vault_dir, stage_data, symlinks=False, ignore_dangling_symlinks=True, ignore=_ignore_symlinks)
-            n_rows, n_cols, stripped, unsealed, rule_errors, quarantined = 0, 0, [], [], list(pre_errors), set()
-            broken_rule_globs: list[str] = []
-            withhold_pats: dict[str, bool] = {}
-            if has_withhold_key and not isinstance(withhold_specs, list):
-                rule_errors.append("withhold_files must be a list of file patterns")
-                force_quarantine_all = True
-            else:
-                for pat in (withhold_specs or []):
-                    if isinstance(pat, str) and pat.strip(): withhold_pats[pat.strip()] = False
-                    else:
-                        rule_errors.append(f"invalid withhold_files pattern {pat!r}")
-                        force_quarantine_all = True
-            exempt_rels: set[str] = set()
-            if has_exempt_key and not isinstance(exempt_specs, list):
-                rule_errors.append("exempt_files must be a list of exact relative file paths")
-            else:
-                for raw_ex in (exempt_specs or []):
-                    ex_n = raw_ex.strip().removeprefix("./").removeprefix("data_collected/") if isinstance(raw_ex, str) else ""
-                    if not ex_n or any(c in ex_n for c in ("*", "?", "[")) or Path(ex_n).is_absolute() or ".." in Path(ex_n).parts:
-                        rule_errors.append(f"invalid or wildcard exempt_files entry: {raw_ex!r}")
-                    else: exempt_rels.add(ex_n)
-
-            valid_drop_cols: list[str] = []
-            if has_drop_key and not isinstance(raw_drop_cols, list):
-                rule_errors.append("drop_columns_matching must be a list of column patterns")
-                force_quarantine_all = True
-            else:
-                for pat in drop_cols:
-                    if isinstance(pat, str) and pat.strip():
-                        valid_drop_cols.append(pat)
-                    else:
-                        rule_errors.append(f"invalid drop_columns_matching pattern {pat!r}")
-                        force_quarantine_all = True
-            drop_cols = valid_drop_cols
-            drop_hits: dict[int, int] = {i: 0 for i in range(len(drop_cols))}
-            if has_rules_key and not isinstance(raw_rules_cfg, list):
-                rule_errors.append("holdout_seal.rules must be a list of rule dicts")
-                force_quarantine_all = True
-            indexed_rules: list[tuple[int, dict[str, Any]]] = []
-
-            def _mark_broken_rule(raw_g: Any) -> None:
-                nonlocal force_quarantine_all
-                if isinstance(raw_g, str) and raw_g.strip():
-                    broken_rule_globs.append(raw_g)
-                else:
-                    force_quarantine_all = True
-
-            for idx, r in enumerate(rules):
-                if not isinstance(r, dict):
-                    rule_errors.append(f"rule[{idx}]: expected rule dict, got {type(r).__name__}")
-                    force_quarantine_all = True
-                    continue
-                raw_glob = r.get("glob")
-                has_explicit_glob = "glob" in r
-                if has_explicit_glob and (not isinstance(raw_glob, str) or not raw_glob.strip()):
-                    rule_errors.append(f"rule[{idx}] (col={r.get('column')!r}): invalid or null glob pattern {raw_glob!r}")
-                    force_quarantine_all = True
-                    continue
-                raw_col = r.get("column")
-                if not isinstance(raw_col, str) or not raw_col.strip():
-                    rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}): missing or invalid column name {raw_col!r}")
-                    _mark_broken_rule(raw_glob)
-                    continue
-                if "op" not in r:
-                    if "operator" in r:
-                        rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): use 'op' instead of 'operator'")
-                    else:
-                        rule_errors.append(f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): missing required 'op' key")
-                    _mark_broken_rule(raw_glob)
-                    continue
-                raw_op = r.get("op")
-                norm_op = _normalize_seal_op(raw_op)
-                if norm_op is None:
-                    rule_errors.append(
-                        f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}): "
-                        f"unsupported holdout_seal operator {raw_op!r} (allowed: {_SUPPORTED_SEAL_OPS_DESC})"
-                    )
-                    _mark_broken_rule(raw_glob)
-                    continue
-                r_val = r.get("value")
-                if (
-                    "value" not in r
-                    or r_val is None
-                    or isinstance(r_val, dict)
-                    or (isinstance(r_val, float) and not _is_finite_float(r_val))
-                    or (isinstance(r_val, str) and _parse_comparable(r_val)[0] == "nonfinite")
-                ):
-                    rule_errors.append(
-                        f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): missing or invalid rule value"
-                    )
-                    _mark_broken_rule(raw_glob)
-                    continue
-                if norm_op in ("in", "not_in"):
-                    if isinstance(r_val, (list, tuple, set)):
-                        if len(r_val) == 0:
-                            rule_errors.append(
-                                f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): empty target list"
-                            )
-                            _mark_broken_rule(raw_glob)
-                            continue
-                        if any(
-                            x is None
-                            or isinstance(x, (dict, list, tuple, set))
-                            or (isinstance(x, float) and not _is_finite_float(x))
-                            or (isinstance(x, str) and _parse_comparable(x)[0] == "nonfinite")
-                            for x in r_val
-                        ):
-                            rule_errors.append(
-                                f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): invalid element in target list"
-                            )
-                            _mark_broken_rule(raw_glob)
-                            continue
-                elif isinstance(r_val, (list, tuple, set)):
-                    rule_errors.append(
-                        f"rule[{idx}] (glob={raw_glob!r}, col={raw_col!r}, op={norm_op!r}): scalar operator cannot take a list value"
-                    )
-                    _mark_broken_rule(raw_glob)
-                    continue
-                indexed_rules.append((idx, {**r, "op": norm_op}))
+            n_rows, n_cols, stripped, unsealed, quarantined = 0, 0, [], [], set()
             rule_hits, cutoffs, excluded_years = {idx: 0 for idx, _ in indexed_rules}, [], set()
             for _, r in indexed_rules:
                 op_r, col_r = r["op"], str(r.get("column") or "").strip().lower()
@@ -1931,6 +1980,7 @@ class HoldoutSealManager:
                             continue
                         if tk == "date":
                             end_dates.append(tval)
+                            allowed_yrs.add(tval.year)
                         elif tk == "num" and (yr := _decimal_year_int(tval)) is not None:
                             end_dates.append(datetime.date(yr, 12, 31))
                             allowed_yrs.add(yr)

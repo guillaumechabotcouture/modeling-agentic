@@ -468,10 +468,13 @@ class V3Orchestrator:
         if isinstance(raw_src, dict):
             if not raw_src:
                 raise ValueError("pre_access_holdout_seal mapping must not be empty")
-            inner = raw_src.get("holdout_seal")
-            cfg = inner if isinstance(inner, dict) else raw_src
-            if not cfg:
-                raise ValueError("pre_access_holdout_seal mapping must not be empty")
+            if "holdout_seal" in raw_src:
+                inner = raw_src["holdout_seal"]
+                if not isinstance(inner, dict) or not inner:
+                    raise ValueError("pre_access_holdout_seal['holdout_seal'] must be a non-empty mapping")
+                cfg = inner
+            else:
+                cfg = raw_src
             return dict(cfg)
         cand: Path | None = None
         if isinstance(raw_src, (str, Path)) and str(raw_src).strip():
@@ -493,8 +496,13 @@ class V3Orchestrator:
         loaded = _load_seal_yaml_strict(cand.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
-        inner = loaded.get("holdout_seal")
-        cfg = inner if isinstance(inner, dict) else loaded
+        if "holdout_seal" in loaded:
+            inner = loaded["holdout_seal"]
+            if not isinstance(inner, dict) or not inner:
+                raise ValueError(f"pre_access_holdout_seal['holdout_seal'] must be a non-empty mapping: {cand}")
+            cfg = inner
+        else:
+            cfg = loaded
         if not cfg:
             raise ValueError(f"pre_access_holdout_seal must not be empty: {cand}")
         return dict(cfg)
@@ -1490,15 +1498,23 @@ class V3Orchestrator:
                 if deferred_blinded_note:
                     raise ValueError("pre_access_holdout_seal cannot be used when local_data_dir ingestion is deferred due to missing blinding exclusions")
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
-                if not pre_led.get("pre_access_seal_cfg"):
-                    raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
                 last_ev = (pre_led.get("events") or [{}])[-1] if isinstance(pre_led.get("events"), list) else {}
                 deferred_empty_ok = (
                     isinstance(last_ev, dict)
                     and last_ev.get("action") == "pre_access_deferred_empty_data"
                     and not (pre_led.get("unsealed_files") or [])
                 )
-                if not deferred_empty_ok and pre_led.get("seal_status") not in ("sealed", "literature_only"):
+                pre_failed = (
+                    (not pre_led.get("pre_access_seal_cfg"))
+                    or (not deferred_empty_ok and pre_led.get("seal_status") not in ("sealed", "literature_only"))
+                )
+                if pre_failed:
+                    # Restore pre-existing raw data from vault before raising so ephemeral state cleanup never deletes user files
+                    if self._seal_mgr.vault_dir.is_dir():
+                        from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
+                        _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
+                    if not pre_led.get("pre_access_seal_cfg"):
+                        raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
                     raise ValueError(f"Host pre-access holdout seal failed on local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
                 if pre_led.get("currently_sealed"):
                     self._export_host_seal_ledger(pre_led)
