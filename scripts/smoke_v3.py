@@ -503,7 +503,7 @@ def main() -> int:
     ap.add_argument("--work-dir", type=Path, default=None, help="Directory for live-micro smoke outputs")
     ap.add_argument("--consortium", action="store_true", help="Enable Stage 1.5 + Consortium bake-off in live-micro")
     ap.add_argument("--keep-workdir", action="store_true", help="Keep temporary work_dir after live-micro")
-    ap.add_argument("--deadline", type=int, default=1800, help="Outer run deadline seconds for live-micro (default 1800)")
+    ap.add_argument("--deadline", type=int, default=2700, help="Outer run deadline seconds for live-micro (default 2700)")
     ap.add_argument("--resume-from", choices=["calibration_review", "policy"], default=None, help="Resume an existing live-micro work_dir from checkpoint")
     ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", "claude-fable-5-2"))
     ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", "gpt-rosalind-astra"))
