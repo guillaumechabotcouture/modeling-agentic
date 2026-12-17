@@ -263,7 +263,7 @@ def test_v455_modularity_bounds_py310_ast_and_version_sync() -> None:
     """Guardrail against regressing back to monoliths, Python 3.11+ syntax, or version drift."""
     import v3
 
-    assert v3.__version__ == "4.5.5"
+    assert tuple(int(x) for x in v3.__version__.split(".")[:3]) >= (4, 5, 5)
     plugin = json.loads((ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["version"] == v3.__version__
 
