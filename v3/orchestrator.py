@@ -489,8 +489,7 @@ class V3Orchestrator:
                 cand = auto_p
         if cand is None:
             return None
-        import yaml as _yaml
-        loaded = _yaml.safe_load(cand.read_text(encoding="utf-8"))
+        loaded = verifier._load_yaml_strict_unique(cand.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"pre_access_holdout_seal must be a YAML/JSON mapping: {cand}")
         inner = loaded.get("holdout_seal")
@@ -1492,7 +1491,7 @@ class V3Orchestrator:
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
                 if not pre_led.get("pre_access_seal_cfg"):
                     raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
-                if ingested_local and not pre_led.get("currently_sealed") and pre_led.get("seal_status") != "literature_only":
+                if ingested_local and pre_led.get("seal_status") not in ("sealed", "literature_only"):
                     raise ValueError(f"Host pre-access holdout seal failed on ingested local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
                 if pre_led.get("currently_sealed"):
                     self._export_host_seal_ledger(pre_led)
