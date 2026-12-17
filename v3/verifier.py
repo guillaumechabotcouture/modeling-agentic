@@ -157,6 +157,8 @@ def verify_workspace(
         "metrics": metrics,
     }
     if write_report:
+        if root.is_symlink() or out_p.is_symlink():
+            raise ValueError(f"Refusing to write verifier report through symlink: {out_p}")
         out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 

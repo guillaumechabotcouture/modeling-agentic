@@ -29,7 +29,7 @@ from v3.prompts import (
     STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_COLD_READER_PROMPT, STAGE5_PUBLISH_PROMPT,
 )
 from v3.snapshots import (
-    _ignore_symlinks, _issue_targets_lever, _norm_lever_key, _parse_critic_verdict, _to_float_safe,
+    _ignore_symlinks, _issue_targets_lever, _norm_lever_key, _parse_critic_verdict, _rmtree_safe, _to_float_safe,
     build_per_lever_audit_summary, compute_exact_total_cost, evaluate_repair_progress,
     extract_contract_policy_levers, extract_json_object, merge_specialist_issues,
     restore_workspace_snapshot, save_workspace_snapshot, score_workspace_state, write_study_ledger,
@@ -1292,8 +1292,8 @@ class V3Orchestrator:
             if not self._final_meta_written and (not self.cfg.resume_from or self._last_checkpoint):
                 self._flush_partial_meta(status="interrupted")
             self._stage_extra_env = {}
-            if self._ephemeral_state and self.state_dir.exists():
-                shutil.rmtree(self.state_dir, ignore_errors=True)
+            if self._ephemeral_state and (self.state_dir.exists() or self.state_dir.is_symlink()):
+                _rmtree_safe(self.state_dir)
 
     def _run_stage125_data_gate(self, instruction: str, *, is_deep: bool, budget_scale: float, s1_session: str) -> dict[str, Any]:
         """Stage 1.25: Pre-seal deterministic intake + dry-run holdout-seal check + cross-family data-sufficiency audit."""
@@ -1405,9 +1405,15 @@ class V3Orchestrator:
             validated_local: Path | None = None
             ingested_local: list[dict[str, Any]] | None = None
             deferred_blinded_note = ""
+            pre_led: dict[str, Any] | None = None
+            pre_seal_cfg: dict[str, Any] | None = None
             if self.cfg.local_data_dir is not None:
                 raw_local = Path(self.cfg.local_data_dir).expanduser()
                 validated_local = self._validate_local_data_dir(raw_local, app_dir=self.app_dir)
+            if self.cfg.enable_holdout_seal:
+                pre_seal_cfg = self._load_pre_access_seal_cfg(validated_local)
+            if validated_local is not None:
+                raw_local = Path(self.cfg.local_data_dir).expanduser()  # type: ignore[arg-type]
                 has_explicit_exclusions = bool(
                     (self.cfg.local_data_exclude_regex and str(self.cfg.local_data_exclude_regex).strip())
                     or self.cfg.local_data_exclude_ids
@@ -1419,6 +1425,10 @@ class V3Orchestrator:
                         exclude_title_regex=self.cfg.local_data_exclude_regex,
                         exclude_ids=self.cfg.local_data_exclude_ids,
                     ).ingest_local_data(raw_local)
+                elif pre_seal_cfg is not None:
+                    # Explicit host pre-access holdout seal governs blinding of staged local_data BEFORE Stage 1.
+                    from v3.lib.acquire import EvidenceStore
+                    ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
                 elif _BLINDING_CLAUSE_RE.search(instruction):
                     deferred_blinded_note = (
                         f"\n\n## Local Data Directory Pending Blinded Ingestion\n"
@@ -1432,9 +1442,7 @@ class V3Orchestrator:
                 else:
                     from v3.lib.acquire import EvidenceStore
                     ingested_local = EvidenceStore(self.app_dir / "data_collected").ingest_local_data(raw_local)
-            pre_led: dict[str, Any] | None = None
-            pre_seal_cfg: dict[str, Any] | None = None
-            if self.cfg.enable_holdout_seal and (pre_seal_cfg := self._load_pre_access_seal_cfg(validated_local)):
+            if self.cfg.enable_holdout_seal and pre_seal_cfg is not None:
                 if deferred_blinded_note:
                     raise ValueError("pre_access_holdout_seal cannot be used when local_data_dir ingestion is deferred due to missing blinding exclusions")
                 pre_led = self._seal_mgr.seal_from_contract(before_agent_access=True, seal_cfg_override=pre_seal_cfg)
@@ -1442,9 +1450,15 @@ class V3Orchestrator:
                     raise ValueError(f"Host pre-access holdout seal failed to persist pre_access_seal_cfg (status={pre_led.get('seal_status')!r})")
                 if ingested_local and not pre_led.get("currently_sealed") and pre_led.get("seal_status") != "literature_only":
                     raise ValueError(f"Host pre-access holdout seal failed on ingested local data (status={pre_led.get('seal_status')!r}, unsealed={pre_led.get('unsealed_files')})")
+                if pre_led.get("currently_sealed"):
+                    self._export_host_seal_ledger(pre_led)
             if ingested_local is not None:
-                quar = set((pre_led or {}).get("quarantined_files") or [])
-                visible_ingested = [it for it in ingested_local if str(it.get("filename") or "") not in quar]
+                quar = {str(q).removeprefix("./").removeprefix("data_collected/") for q in ((pre_led or {}).get("quarantined_files") or [])}
+                visible_ingested = [
+                    it for it in ingested_local
+                    if (fn_n := str(it.get("filename") or "").removeprefix("./").removeprefix("data_collected/")) not in quar
+                    and (not quar or (self.app_dir / "data_collected" / fn_n).is_file())
+                ]
                 s1_local_note = self._format_local_inputs_inventory(visible_ingested)
             elif deferred_blinded_note:
                 s1_local_note = deferred_blinded_note
@@ -1460,6 +1474,16 @@ class V3Orchestrator:
                 validated_local=None if deferred_blinded_note else validated_local,
                 pre_seal_cfg=pre_seal_cfg,
             )
+            # Destroy ephemeral Coiled `.dmb_payload/local_data` staging copy once raw holdout data is vaulted,
+            # preventing Stage-1 agents from reading unsealed source CSVs outside `app/data_collected/`.
+            if (
+                pre_led
+                and pre_led.get("currently_sealed")
+                and validated_local is not None
+                and validated_local.name == "local_data"
+                and validated_local.parent.name == ".dmb_payload"
+            ):
+                _rmtree_safe(validated_local)
             ic_note = self._format_intervention_contract_note()
             s1_prompt = (
                 STAGE1_PROMPT.format(instruction=instruction, app_dir=str(self.app_dir))

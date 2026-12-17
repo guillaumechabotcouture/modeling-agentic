@@ -31,7 +31,7 @@ from v3.prompts import (
     STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT,
     STAGE2A_UPFRONT_LAB_PROMPT,
 )
-from v3.snapshots import _ignore_symlinks, _parse_critic_verdict, _to_float_safe, compute_exact_total_cost
+from v3.snapshots import _ignore_symlinks, _parse_critic_verdict, _rmtree_safe, _to_float_safe, compute_exact_total_cost
 
 _ISO_DATE_RANGE_RE = re.compile(
     r"^\s*(\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?)\s*(?:\.\.|__|/|to|--|[–—]|_(?=\d{4}))\s*(\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?)\s*$",
@@ -98,7 +98,7 @@ def _runner_failed(res: Any) -> bool:
 def _create_isolated_consortium_root(prefix: str = "v3_consortium_") -> Path:
     root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     os.chmod(root, 0o700)
-    atexit.register(shutil.rmtree, str(root), True)
+    atexit.register(_rmtree_safe, root)
     return root
 
 
@@ -1493,8 +1493,8 @@ def _prototype_has_usable_artifacts(work_dir: Path) -> bool:
 
 def prepare_consortium_workspace(app_dir: Path, work_dir: Path) -> None:
     """Create an isolated prototype sandbox copying frozen Stage 1 inputs (strictly post-seal)."""
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    if work_dir.exists() or work_dir.is_symlink():
+        _rmtree_safe(work_dir)
     (work_dir / "model").mkdir(parents=True, exist_ok=True)
     (work_dir / "output").mkdir(parents=True, exist_ok=True)
     src_data = app_dir / "data_collected"
@@ -2164,8 +2164,8 @@ def run_upfront_lab(
         win_archive_dir = str(winning_probe.get("archive_dir") or (arch_lab_dir / str(winning_probe["probe_key"])))
         win_model_dst = orch.app_dir / "model" / "lab_winning_probe"
         try:
-            if win_model_dst.exists():
-                shutil.rmtree(win_model_dst, ignore_errors=True)
+            if win_model_dst.exists() or win_model_dst.is_symlink():
+                _rmtree_safe(win_model_dst)
             _copy_py_tree(Path(str(winning_probe["work_dir"])) / "model", win_model_dst)
             if win_model_dst.is_dir():
                 win_model_dir = str(win_model_dst)
@@ -2360,6 +2360,7 @@ def run_consortium_and_autopsy(
     if not _prototype_has_usable_artifacts(work_b) and orch.cfg.enable_consortium_b_fallback:
         print(f"[v3] consortium Team B emitted no usable prototype artifacts; running isolated fresh-context {orch.cfg.builder} Charter B fallback...", flush=True)
         consortium_b_fallback_used = True
+        work_b = work_b.parent / "work_B_fallback"
         prepare_consortium_workspace(orch.app_dir, work_b)
         try:
             res_fb = orch._call_builder(

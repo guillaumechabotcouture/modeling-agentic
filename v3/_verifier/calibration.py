@@ -22,6 +22,7 @@ from v3._verifier.common import (
     _extract_declared_ordering_constraints,
     _first_finite_float,
     _infer_expected_replicate_specs,
+    _is_holdout_key_name,
     _load_csv_rows,
     _load_draw_columns_from_output,
     _match_target_name,
@@ -1135,7 +1136,12 @@ def _audit_surrogate_entries(
             break
 
 
-def _iter_active_hypothesis_blocks(cal_doc: dict[str, Any], w_map: dict[str, float]) -> list[tuple[str, dict[str, Any]]]:
+def _iter_active_hypothesis_blocks(
+    cal_doc: dict[str, Any],
+    w_map: dict[str, float],
+    *,
+    sealed_preholdout: bool = False,
+) -> list[tuple[str, dict[str, Any]]]:
     """Yield active (label, sub_dict) pairs for Deep Mode `hypotheses` / `models` containers."""
     out: list[tuple[str, dict[str, Any]]] = []
     seen: set[str] = set()
@@ -1146,6 +1152,8 @@ def _iter_active_hypothesis_blocks(cal_doc: dict[str, Any], w_map: dict[str, flo
             if not isinstance(hv, dict):
                 continue
             hkl = str(hk).strip().lower()
+            if sealed_preholdout and _is_holdout_key_name(hk):
+                continue
             if hkl in seen or _is_legit_disqualified(hkl, hv, w_map):
                 continue
             seen.add(hkl)
@@ -1211,7 +1219,16 @@ def _audit_single_step_halving(
         warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
 
 
-def _audit_step_halving(cal_doc: dict[str, Any], app_dir: Path, w_map: dict[str, float], hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
+def _audit_step_halving(
+    cal_doc: dict[str, Any],
+    app_dir: Path,
+    w_map: dict[str, float],
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    sealed_preholdout: bool = False,
+) -> None:
     for sk_n, sv_n in (cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}).items():
         if "numerical_gate_pass" not in str(sk_n).lower():
             continue
@@ -1224,7 +1241,7 @@ def _audit_step_halving(cal_doc: dict[str, Any], app_dir: Path, w_map: dict[str,
     if isinstance(nb, dict):
         found_any = True
         _audit_single_step_halving(nb, "numerical_integrity", hard, warn, metrics, is_primary=True)
-    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map):
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map, sealed_preholdout=sealed_preholdout):
         h_nb = h_sub.get("numerical_integrity") or h_sub.get("step_halving") or h_sub.get("numerics")
         if isinstance(h_nb, dict):
             found_any = True
@@ -1424,6 +1441,7 @@ def _audit_burnin_equilibrium(
     *,
     stage: str = "full",
     w_map: dict[str, float] | None = None,
+    sealed_preholdout: bool = False,
 ) -> None:
     """Verify pre-calibration burn-in stationarity at production dt and burn-in/production dt consistency (#531)."""
     top_bi, top_present = _extract_burnin_block(cal_doc)
@@ -1431,7 +1449,7 @@ def _audit_burnin_equilibrium(
     if top_present:
         found_any = True
         _audit_single_burnin_block(top_bi, "calibration.json", hard, warn, metrics, is_primary=True)
-    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
         h_bi, h_present = _extract_burnin_block(h_sub)
         if h_present:
             found_any = True
@@ -1448,6 +1466,7 @@ def _audit_parameter_ordering(
     *,
     locked_contract_path: str | Path | None = None,
     w_map: dict[str, float] | None = None,
+    sealed_preholdout: bool = False,
 ) -> None:
     """Enforce declarative physical/biological parameter ordering constraints across posterior draws (#532)."""
     viols: list[str] = []
@@ -1477,11 +1496,11 @@ def _audit_parameter_ordering(
                     viols.append(f"{src_lbl}: {it.get('constraint') or 'constraint'} (violations={it.get('violation_count')}, frac={it.get('violation_frac')})")
 
     _check_ord_block(cal_doc.get("parameter_ordering") if "parameter_ordering" in cal_doc else cal_doc.get("physical_ordering"), "calibration.json parameter_ordering")
-    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
         if "parameter_ordering" in h_sub or "physical_ordering" in h_sub:
             _check_ord_block(h_sub.get("parameter_ordering") if "parameter_ordering" in h_sub else h_sub.get("physical_ordering"), f"{h_lbl} parameter_ordering")
 
-    declared = _extract_declared_ordering_constraints(app_dir, locked_contract_path=locked_contract_path)
+    declared = _extract_declared_ordering_constraints(app_dir, locked_contract_path=locked_contract_path, sealed_preholdout=sealed_preholdout)
     if declared:
         metrics["physical_ordering_constraints_declared"] = len(declared)
         needed = {nm for lhs, _, rhs in declared for nm in (lhs, rhs)}
@@ -1507,14 +1526,16 @@ def _audit_parameter_ordering(
         # 2. Independently evaluate against calibration.json identifiability posterior medians (top-level + Deep Mode)
         pdict_sources: list[tuple[str, dict[str, Any]]] = []
         ident = cal_doc.get("identifiability") if isinstance(cal_doc.get("identifiability"), dict) else {}
-        if isinstance(ident.get("parameters"), dict) and ident["parameters"]:
+        if isinstance(ident.get("parameters"), dict) and ident["parameters"] and (not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis"))):
             pdict_sources.append(("calibration.json medians", ident["parameters"]))
         if isinstance(by_h := ident.get("by_hypothesis"), dict):
             for hk, hv in by_h.items():
                 if isinstance(hv, dict) and isinstance(hv.get("parameters"), dict) and hv["parameters"]:
+                    if sealed_preholdout and _is_holdout_key_name(hk):
+                        continue
                     if not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
                         pdict_sources.append((f"identifiability.by_hypothesis.{hk} medians", hv["parameters"]))
-        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
             hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
             if isinstance(hi.get("parameters"), dict) and hi["parameters"]:
                 pdict_sources.append((f"{h_lbl} medians", hi["parameters"]))
@@ -1551,7 +1572,7 @@ def _audit_parameter_ordering(
 def _audit_identifiability_and_saturation(
     cal_doc: dict[str, Any], app_dir: Path, tr_primary: list[dict[str, str]], tr_usable: list[dict[str, str]],
     ro_usable: list[dict[str, str]], tr_wape: float | None, ro_wape: float | None, hard: list[str], warn: list[str], metrics: dict[str, Any],
-    *, w_map: dict[str, float] | None = None,
+    *, w_map: dict[str, float] | None = None, sealed_preholdout: bool = False,
 ) -> None:
     if isinstance(ident := cal_doc.get("identifiability"), dict):
         pdict = ident.get("parameters") if isinstance(ident.get("parameters"), dict) else {}
@@ -1617,13 +1638,16 @@ def _audit_identifiability_and_saturation(
                     else:
                         mislabeled_pd.append(f"{pname} (outside_prior_95={out95_fin:.0%})")
 
-        _scan_ident_params(pdict, {str(x) for x in pdl})
+        if not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis")):
+            _scan_ident_params(pdict, {str(x) for x in pdl})
         if isinstance(by_h := ident.get("by_hypothesis"), dict):
             for hk, hv in by_h.items():
+                if sealed_preholdout and _is_holdout_key_name(hk):
+                    continue
                 if isinstance(hv, dict) and not _is_legit_disqualified(str(hk).strip().lower(), hv, w_map or {}):
                     hpdl = {str(x) for x in (hv.get("prior_dominated_params") if isinstance(hv.get("prior_dominated_params"), list) else [])}
                     _scan_ident_params(hv.get("parameters"), hpdl, hyp_tag=str(hk))
-        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+        for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}, sealed_preholdout=sealed_preholdout):
             hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
             if isinstance(hi.get("parameters"), dict):
                 hpdl = {str(x) for x in (hi.get("prior_dominated_params") if isinstance(hi.get("prior_dominated_params"), list) else [])}
@@ -1823,12 +1847,12 @@ def check_calibration_and_holdout(
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
     )
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep)
-    _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics)
-    _audit_burnin_equilibrium(cal_doc, app_dir, hard, warn, metrics, stage=stage, w_map=w_map)
-    _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics, w_map=w_map)
-    _audit_parameter_ordering(cal_doc, app_dir, hard, metrics, locked_contract_path=locked_contract_path, w_map=w_map)
+    _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
+    _audit_burnin_equilibrium(cal_doc, app_dir, hard, warn, metrics, stage=stage, w_map=w_map, sealed_preholdout=sealed_preholdout)
+    _audit_identifiability_and_saturation(cal_doc, app_dir, tr_primary, tr_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics, w_map=w_map, sealed_preholdout=sealed_preholdout)
+    _audit_parameter_ordering(cal_doc, app_dir, hard, metrics, locked_contract_path=locked_contract_path, w_map=w_map, sealed_preholdout=sealed_preholdout)
     _audit_contracted_sweep_variance(
-        app_dir, hard, metrics, warn=warn, cal_doc=cal_doc, file_mode="cal", locked_contract_path=locked_contract_path,
+        app_dir, hard, metrics, warn=warn, cal_doc=cal_doc, file_mode="cal", locked_contract_path=locked_contract_path, sealed_preholdout=sealed_preholdout,
     )
     if isinstance(seal_aud := _safe_read_json(app_dir / "output" / "holdout_seal_audit.json"), dict):
         if seal_aud.get("predictions_unchanged") is False:

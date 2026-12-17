@@ -260,16 +260,35 @@ def _parse_ordering_constraints(raw: Any) -> list[tuple[str, str, str]]:
     return out
 
 
-def _extract_declared_ordering_constraints(app_dir: Path, *, locked_contract_path: str | Path | None = None) -> list[tuple[str, str, str]]:
-    """Collect declared physical ordering inequalities from decision_contract.yaml, intervention_contract.yaml, and model_spec.yaml."""
+_SEALED_HOLDOUT_KEY_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?<!pre[_-])(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded)(?:$|[^a-z0-9]|\d)",
+    re.I,
+)
+
+
+def _is_holdout_key_name(key: Any) -> bool:
+    s = str(key or "").strip().lower()
+    if not s or s.startswith(("pre_holdout", "preholdout", "pre-holdout")):
+        return False
+    return bool(_SEALED_HOLDOUT_KEY_RE.search(s))
+
+
+def _extract_declared_ordering_constraints(
+    app_dir: Path,
+    *,
+    locked_contract_path: str | Path | None = None,
+    sealed_preholdout: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Collect declared physical ordering inequalities from decision_contract.yaml, intervention_contract.yaml, and (unlocked) model_spec.yaml."""
     found: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
-    cands = [
+    cands: list[Path | None] = [
         Path(locked_contract_path) if locked_contract_path is not None else None,
         app_dir / "decision_contract.yaml",
         app_dir / "intervention_contract.yaml",
-        app_dir / "output" / "model_spec.yaml",
     ]
+    if not sealed_preholdout:
+        cands.append(app_dir / "output" / "model_spec.yaml")
     for p in cands:
         if p is None or not p.is_file() or p.is_symlink():
             continue
@@ -289,6 +308,7 @@ def _extract_contracted_sweep_params(
     *,
     locked_contract_path: str | Path | None = None,
     file_mode: str = "psa",
+    sealed_preholdout: bool = False,
 ) -> list[str]:
     """Extract parameter names explicitly declared as uncertain/swept (non-degenerate range) in contract/spec YAML(s)."""
     found: list[str] = []
@@ -350,12 +370,13 @@ def _extract_contracted_sweep_params(
                     if str(k).strip() and _has_nondeg_spec(v):
                         _add(str(k))
 
-    cands = [
+    cands: list[Path | None] = [
         Path(locked_contract_path) if locked_contract_path is not None else None,
         app_dir / "decision_contract.yaml",
         app_dir / "intervention_contract.yaml",
-        app_dir / "output" / "model_spec.yaml",
     ]
+    if not sealed_preholdout:
+        cands.append(app_dir / "output" / "model_spec.yaml")
     for p in cands:
         if p is None or not p.is_file() or p.is_symlink():
             continue
@@ -500,10 +521,11 @@ def _audit_contracted_sweep_variance(
     sens_doc: dict[str, Any] | None = None,
     file_mode: str = "cal",
     locked_contract_path: str | Path | None = None,
+    sealed_preholdout: bool = False,
 ) -> None:
     """Hard-fail if any contract-declared uncertain/swept parameter has zero variance across posterior/PSA draws."""
     swept = _extract_contracted_sweep_params(
-        app_dir, locked_contract_path=locked_contract_path, file_mode=file_mode
+        app_dir, locked_contract_path=locked_contract_path, file_mode=file_mode, sealed_preholdout=sealed_preholdout
     )
     if not swept:
         return
@@ -573,16 +595,17 @@ def _audit_contracted_sweep_variance(
 
     def _walk_cal_ident(doc: dict[str, Any]) -> None:
         ident = doc.get("identifiability") if isinstance(doc.get("identifiability"), dict) else {}
-        _check_param_summary(ident.get("parameters"), "calibration.json:identifiability.parameters")
+        if not sealed_preholdout or not _is_holdout_key_name(ident.get("hypothesis")):
+            _check_param_summary(ident.get("parameters"), "calibration.json:identifiability.parameters")
         if isinstance(by_h := ident.get("by_hypothesis"), dict):
             for hk, hv in by_h.items():
-                if isinstance(hv, dict):
+                if isinstance(hv, dict) and (not sealed_preholdout or not _is_holdout_key_name(hk)):
                     _check_param_summary(hv.get("parameters"), f"calibration.json:identifiability.by_hypothesis.{hk}.parameters")
         _check_param_summary(doc.get("parameters"), "calibration.json:parameters")
         for map_k in ("hypotheses", "models"):
             if isinstance(hyps := doc.get(map_k), dict):
                 for hk, hv in hyps.items():
-                    if isinstance(hv, dict):
+                    if isinstance(hv, dict) and (not sealed_preholdout or not _is_holdout_key_name(hk)):
                         hi = hv.get("identifiability") if isinstance(hv.get("identifiability"), dict) else {}
                         _check_param_summary(hi.get("parameters"), f"calibration.json:{map_k}.{hk}.identifiability.parameters")
                         _check_param_summary(hv.get("parameters"), f"calibration.json:{map_k}.{hk}.parameters")

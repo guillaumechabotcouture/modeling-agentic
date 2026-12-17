@@ -1,7 +1,7 @@
 """Workspace snapshots, SHA-256 locks, study ledger, cost/progress scoring, and JSON critique helpers."""
 from __future__ import annotations
 
-import csv, json, math, os, re, shutil, statistics, tempfile
+import csv, json, math, os, re, shutil, statistics, sys, tempfile
 from pathlib import Path
 from typing import Any
 
@@ -622,15 +622,65 @@ def _ignore_symlinks(src: str, names: list[str]) -> list[str]:
 
 
 def _rmtree_safe(path: Path) -> None:
-    """Remove `path`, restoring owner write bits on PermissionError for read-only directories."""
+    """Remove `path`, safely restoring owner write/exec bits on read-only non-symlink dirs/files (Py3.10-3.15)."""
+    p_root = Path(path)
+    if not p_root.exists() and not p_root.is_symlink():
+        return
+    if p_root.is_symlink() or p_root.is_file():
+        try:
+            if not p_root.is_symlink():
+                os.chmod(p_root, 0o600)
+            p_root.unlink()
+        except OSError:
+            pass
+        return
+
+    # Pre-pass: ensure owner rwx on all non-symlink directories (top-down so restricted dirs become traversable)
+    # and owner rw on regular files without ever following symlinks.
+    def _unlock_tree(cur_dir: str) -> None:
+        if os.path.islink(cur_dir):
+            return
+        try:
+            st = os.lstat(cur_dir)
+            if (st.st_mode & 0o700) != 0o700:
+                os.chmod(cur_dir, (st.st_mode & 0o7777) | 0o700)
+        except OSError:
+            return
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    ep = entry.path
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        _unlock_tree(ep)
+                    else:
+                        try:
+                            fst = entry.stat(follow_symlinks=False)
+                            if (fst.st_mode & 0o600) != 0o600:
+                                os.chmod(ep, (fst.st_mode & 0o7777) | 0o600)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    _unlock_tree(str(p_root))
+
     def _on_err(func: Any, p: str, _exc: Any) -> None:
         try:
-            os.chmod(os.path.dirname(p), 0o700)
-            os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
+            par = os.path.dirname(p)
+            if par and not os.path.islink(par):
+                os.chmod(par, 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
             func(p)
         except OSError:
             pass
-    shutil.rmtree(path, onerror=_on_err)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(p_root, onexc=_on_err)
+    else:
+        shutil.rmtree(p_root, onerror=_on_err)
 
 
 def score_workspace_state(app_dir: Path, vrep: dict[str, Any], *, n_high_critiques: int = 0) -> dict[str, Any]:

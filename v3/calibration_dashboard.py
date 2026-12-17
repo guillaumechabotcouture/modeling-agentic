@@ -38,6 +38,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+try:
+    import yaml  # type: ignore[import-not-found]
+except Exception:
+    yaml = None  # type: ignore[assignment]
+
 from v3.adapters._proc import redact_secrets as _proc_redact_secrets
 from v3.holdout_seal import _PREHOLDOUT_SPLITS, _is_holdout_fit_split
 
@@ -135,6 +140,27 @@ def _safe_json_any(p: Path) -> Any:
     return obj if st == "ok" else None
 
 
+def _safe_yaml(p: Path, *, root: Path | None = None, max_bytes: int = 256 * 1024) -> dict[str, Any]:
+    """Read a confined regular non-symlink YAML file safely into a dict (or {})."""
+    if yaml is None:
+        return {}
+    try:
+        if root is not None:
+            rel = p.relative_to(root).as_posix()
+            fp = _confine_regular_file(root, rel)
+            if fp is None:
+                return {}
+            p = fp
+        elif p.is_symlink() or p.parent.is_symlink() or not p.is_file():
+            return {}
+        if p.stat().st_size > max_bytes:
+            return {}
+        obj = yaml.safe_load(p.read_text(encoding="utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
 _SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:sk-(?:ant|proj|live|test)?-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,})"), "[REDACTED]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "[REDACTED]"),
@@ -155,12 +181,42 @@ _SECRET_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _HOLDOUT_KEY_RE = re.compile(
-    r"(?:^|_)(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded)(?:$|_)",
-    re.I,
+    r"(?i)(?:^|[^a-z0-9])(?<!pre[_-])(?:holdout|held_?out|oos|out_of_sample|post_?unlock|unblinded|post_hoc_achievability)(?:$|[^a-z0-9]|\d)"
 )
 _HOLDOUT_DISCLOSURE_RE = re.compile(
-    r"(?i)(?<!pre[-_ ])\b(?:holdout|held[-_ ]?out|out[-_ ]?of[-_ ]?sample|post[-_ ]?unlock|unblinded)\b"
+    r"(?i)(?<![a-z])(?<!pre[-_ ])(?:holdout|held[-_ ]?out|out[-_ ]?of[-_ ]?sample|post[-_ ]?unlock|unblinded)(?![a-z])"
 )
+_SEALED_META_ALLOWED_KEYS = frozenset({"holdout_looks", "holdout_sealed", "seal_status", "pre_unlock_seal_status"})
+
+
+def _is_sealed_forbidden_key(key: Any) -> bool:
+    s = str(key or "").strip().lower()
+    if not s or s in _SEALED_META_ALLOWED_KEYS or s.startswith(("pre_holdout", "preholdout", "pre-holdout")):
+        return False
+    return bool(_HOLDOUT_KEY_RE.search(s) or _HOLDOUT_DATA_FILE_RE.search(s) or _is_holdout_hyp_key(s))
+
+
+def _scrub_sealed_json_tree(obj: Any, *, allow_meta_keys: bool = True) -> Any:
+    """Recursively strip holdout keys/hypotheses and scrub holdout disclosures & secrets for sealed views/bundles."""
+    if isinstance(obj, str):
+        masked = _mask_secrets(obj)
+        return "[withheld while holdout seal active]" if _contains_holdout_disclosure(masked) else masked
+    if isinstance(obj, dict):
+        if _is_holdout_hyp_key(str(obj.get("hypothesis") or "")):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if allow_meta_keys and ks.lower() in _SEALED_META_ALLOWED_KEYS:
+                out[ks] = _scrub_json_tree_secrets(v)
+                continue
+            if _is_sealed_forbidden_key(ks):
+                continue
+            out[ks] = _scrub_sealed_json_tree(v, allow_meta_keys=allow_meta_keys)
+        return out
+    if isinstance(obj, list):
+        return [_scrub_sealed_json_tree(x, allow_meta_keys=allow_meta_keys) for x in obj]
+    return obj
 _POST_UNLOCK_STAGE_PREFIXES = (
     "stage2b", "stage3", "stage4", "stage5_pub", "stage5_final", "stage5_brief", "stage5_report", "stage5_cold",
 )
@@ -260,6 +316,8 @@ def _read_log_tail(path: Path, max_bytes: int = 131072, max_gz_bytes: int = 256 
 
 
 def _to_float(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
     try:
         f = float(v)
         return f if math.isfinite(f) else None
@@ -544,7 +602,17 @@ def _is_allowed_preholdout_split(split: str) -> bool:
 
 def _is_holdout_hyp_key(key: str) -> bool:
     s = str(key or "").strip()
-    return bool(_HOLDOUT_DATA_FILE_RE.search(s) or _HOLDOUT_KEY_RE.search(s) or _is_post_unlock_stage_name(s))
+    if not s:
+        return False
+    low = s.lower()
+    if low.startswith(("pre_holdout", "preholdout", "pre-holdout")):
+        return False
+    return bool(
+        _HOLDOUT_DATA_FILE_RE.search(s)
+        or _HOLDOUT_KEY_RE.search(s)
+        or _is_post_unlock_stage_name(s)
+        or re.search(r"(?<!pre)(?:holdout|held_?out|out_of_sample|post_?unlock|unblinded)", low)
+    )
 
 
 def _canon_hyp_key(raw: str) -> str:
@@ -1195,7 +1263,12 @@ def _extract_data_inventory(app_dir: Path, *, allow_holdout: bool, cal: dict[str
     }
 
 
-def _extract_benchmarks(cal: dict[str, Any], *, series_map: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def _extract_benchmarks(
+    cal: dict[str, Any],
+    *,
+    series_map: dict[str, Any] | None = None,
+    allow_holdout: bool = True,
+) -> list[dict[str, Any]]:
     """Parse benchmark_replay, Stage-1 micro anchors, and cross-hypothesis pivotal checks."""
     raw_br = cal.get("benchmark_replay")
     h1_list: list[dict[str, Any]] = []
@@ -1203,13 +1276,18 @@ def _extract_benchmarks(cal: dict[str, Any], *, series_map: dict[str, Any] | Non
     if isinstance(raw_br, list):
         h1_list = [b for b in raw_br if isinstance(b, dict)]
     elif isinstance(raw_br, dict):
-        low_map = {str(k).lower(): v for k, v in raw_br.items()}
+        safe_br = {
+            k: v
+            for k, v in raw_br.items()
+            if allow_holdout or not _is_sealed_forbidden_key(k)
+        }
+        low_map = {str(k).lower(): v for k, v in safe_br.items()}
         raw_h1 = low_map.get("h1")
         raw_h2 = low_map.get("h2")
         if isinstance(raw_h1, list):
             h1_list = [b for b in raw_h1 if isinstance(b, dict)]
         elif not h1_list:
-            for v in raw_br.values():
+            for v in safe_br.values():
                 if isinstance(v, list) and v and isinstance(v[0], dict):
                     h1_list = [b for b in v if isinstance(b, dict)]
                     break
@@ -1951,10 +2029,14 @@ def _extract_posterior_diagnostics(
         if isinstance(sub_id, dict) and isinstance(sub_id.get("parameters"), dict):
             ident_params = sub_id["parameters"]
         elif (
-            not ident_primary_h
-            or _canon_hyp_key(ident_primary_h) == _canon_hyp_key(hk)
-            or total_hyps_est == 1
-        ) and isinstance(cal_ident.get("parameters"), dict):
+            (allow_holdout or not _is_holdout_hyp_key(ident_primary_h))
+            and (
+                not ident_primary_h
+                or _canon_hyp_key(ident_primary_h) == _canon_hyp_key(hk)
+                or total_hyps_est == 1
+            )
+            and isinstance(cal_ident.get("parameters"), dict)
+        ):
             ident_params = cal_ident["parameters"]
 
         rhat_map = (h_meta.get("rhat_by_param") if isinstance(h_meta.get("rhat_by_param"), dict) else None) or (
@@ -2098,7 +2180,14 @@ def _extract_model_sources(app_dir: Path, *, allow_holdout: bool) -> dict[str, A
             "content": text,
         })
 
-    for rel in ("decision_contract.yaml", "intervention_contract.yaml", "output/model_spec.yaml", "model_spec.yaml"):
+    yaml_rels = ["decision_contract.yaml", "intervention_contract.yaml"]
+    if allow_holdout:
+        yaml_rels.extend(["output/model_spec.yaml", "model_spec.yaml"])
+    else:
+        for ms_rel in ("output/model_spec.yaml", "model_spec.yaml"):
+            if _confine_regular_file(app_dir, ms_rel) is not None:
+                excluded_sealed += 1
+    for rel in yaml_rels:
         if any(f["path"] == rel for f in files_out):
             continue
         _add_file(rel, "yaml")
@@ -2351,6 +2440,10 @@ def _summarize_verify_report(raw: dict[str, Any], *, allow_holdout: bool) -> dic
         "deep_ess_status",
         "solver_conservation_ok",
         "step_halving_recomputed_max_rel_diff",
+        "dt_halving_max_rel_diff",
+        "burnin_stationarity_max_rel_drift",
+        "burnin_dt_matches_prod_dt",
+        "physical_ordering_constraints_declared",
         "synthetic_recovery_min_ess",
         "train_max_abs_lag1_autocorr",
     )
@@ -2359,6 +2452,7 @@ def _summarize_verify_report(raw: dict[str, Any], *, allow_holdout: bool) -> dic
         "holdout_ci_coverage",
         "holdout_r2",
         "holdout_host_persistence_wape",
+        "holdout_program_conditioned_present",
     )
     key_metrics: dict[str, Any] = {}
     for k in safe_keys:
@@ -2781,13 +2875,9 @@ def _extract_live_debug(
         if not claim_rev and log_ok and log_dir is not None:
             claim_rev = _safe_json(log_dir / "claim_review.json") or _safe_json(log_dir / "pre_policy_claim_review.json")
     else:
+        # While sealed, trust ONLY host-owned pre_policy_claim_review.json in log_dir (never agent-writable output/claim_review.json)
         if log_ok and log_dir is not None:
             claim_rev = _safe_json(log_dir / "pre_policy_claim_review.json")
-        if not claim_rev and out_ok:
-            cand_cr = _safe_json(app_dir / "output" / "claim_review.json")
-            src_tag = str(cand_cr.get("source") or "").lower()
-            if cand_cr and (not src_tag or src_tag.startswith(("pre_policy", "stage2a"))):
-                claim_rev = cand_cr
 
     tier_counts: dict[str, int] = {}
     if isinstance(claim_rev.get("claims"), dict):
@@ -2939,6 +3029,1001 @@ def _extract_live_debug(
             "n_critic_high": len(critic_findings),
             "n_rollbacks": n_rollbacks,
         },
+    }
+
+
+_RIGOR_ORDER_KEYS = ("physical_ordering_constraints", "parameter_ordering_constraints", "ordering_constraints")
+_RIGOR_SWEEP_KEYS = ("uncertain_parameters", "swept_parameters", "contracted_sweeps", "sensitivity_sweeps", "parameter_sweeps")
+_RIGOR_ORDER_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|<|>)\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def _rigor_scrub_text(raw: Any, *, allow_holdout: bool, limit: int = 240) -> str:
+    txt = _mask_secrets(str(raw or "").strip())
+    if not txt:
+        return ""
+    if not allow_holdout and _contains_holdout_disclosure(txt):
+        return "[withheld while holdout seal active]"
+    return txt[:limit]
+
+
+def _rigor_extract_error_scalar(val: Any) -> tuple[float | None, str]:
+    if (fv := _to_float(val)) is not None and math.isfinite(fv):
+        return round(abs(fv), 4), f"{abs(fv):.4f}"
+    if isinstance(val, dict):
+        for k in ("wape", "mae", "rmse", "mape", "error", "value", "rel_error"):
+            if (fv := _to_float(val.get(k))) is not None and math.isfinite(fv):
+                return round(abs(fv), 4), f"{k}={abs(fv):.4f}"
+        parts = []
+        for k, v in list(val.items())[:4]:
+            sv = _clean_metric_scalar(v)
+            if sv is not None:
+                parts.append(f"{k}={sv}")
+        return None, ", ".join(parts)
+    if isinstance(val, str) and val.strip():
+        return None, _mask_secrets(val.strip())[:160]
+    return None, ""
+
+
+def _extract_scientific_rigor(
+    app_dir: Path,
+    cal: dict[str, Any],
+    *,
+    allow_holdout: bool,
+    log_dir: Path | None = None,
+    verify_cal: dict[str, Any] | None = None,
+    verify_full: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract v4.5.0 Scientific Rigor & Epistemic Hygiene diagnostics (strictly holdout-seal-safe).
+
+    Reuses the verifier's own burn-in and step-halving audit logic on a seal-filtered projection of
+    `calibration.json` for exact mathematical parity, introduces explicit `unverified`/`falsified`/`error`
+    states (never vacuous green PASS), and strictly withholds post-unlock sections (`provenance`,
+    `holdout_decomposition`, `validation_guard`) whenever `not allow_holdout`.
+    """
+    from v3._verifier.calibration import (
+        _audit_burnin_equilibrium,
+        _audit_step_halving,
+        _extract_burnin_block,
+        _iter_active_hypothesis_blocks,
+    )
+    from v3._verifier.common import (
+        _audit_contracted_sweep_variance,
+        classify_hard_failure_code as _cls_code,
+    )
+
+    cal_safe = cal if allow_holdout else _scrub_sealed_json_tree(cal, allow_meta_keys=True)
+    if not isinstance(cal_safe, dict):
+        cal_safe = {}
+
+    active_v = verify_full if (allow_holdout and isinstance(verify_full, dict) and verify_full.get("present")) else (verify_cal or {})
+    v_present = bool(isinstance(active_v, dict) and active_v.get("present"))
+    v_hcodes = {str(c) for c in _as_list(active_v.get("hard_codes"))}
+    v_hfs = [str(h) for h in _as_list(active_v.get("hard_failures"))]
+    v_km = active_v.get("key_metrics") if isinstance(active_v.get("key_metrics"), dict) else {}
+
+    # Compute stacking weight map so disqualified hypotheses are excluded identically to the verifier
+    ens_blk = cal_safe.get("ensemble_stacking") if isinstance(cal_safe.get("ensemble_stacking"), dict) else {}
+    raw_w = ens_blk.get("weights") if isinstance(ens_blk.get("weights"), dict) else {}
+    w_map = {str(k).strip().lower(): float(fv) for k, v in raw_w.items() if (fv := _to_float(v)) is not None}
+
+    hyp_blocks = _iter_active_hypothesis_blocks(cal_safe, w_map, sealed_preholdout=(not allow_holdout))
+
+    # Run real verifier step-halving & burn-in audits on seal-filtered cal_safe (zero disk writes!)
+    sh_hard: list[str] = []
+    sh_warn: list[str] = []
+    sh_met: dict[str, Any] = {}
+    _audit_step_halving(cal_safe, app_dir, w_map, sh_hard, sh_warn, sh_met, sealed_preholdout=(not allow_holdout))
+
+    bi_hard: list[str] = []
+    bi_warn: list[str] = []
+    bi_met: dict[str, Any] = {}
+    # Seed step-halving exact diff so burn-in dt_mismatch <= 2% exemption mirrors verifier identically
+    for k in ("_dt_halving_max_rel_diff_exact", "dt_halving_max_rel_diff", "_dt_halving_dt_base"):
+        if k in sh_met:
+            bi_met[k] = sh_met[k]
+    _audit_burnin_equilibrium(
+        cal_safe, app_dir, bi_hard, bi_warn, bi_met,
+        stage=("full" if allow_holdout else "cal"), w_map=w_map, sealed_preholdout=(not allow_holdout),
+    )
+
+    # ------------------------------------------------------------------
+    # 1. Burn-in equilibrium & stationarity (#531)
+    # ------------------------------------------------------------------
+    bi_sources: list[tuple[str, Any]] = []
+    top_bi, top_bi_present = _extract_burnin_block(cal_safe)
+    if top_bi_present:
+        bi_sources.append(("", top_bi))
+    for h_lbl, h_sub in hyp_blocks:
+        h_bi, h_bi_present = _extract_burnin_block(h_sub)
+        if h_bi_present:
+            bi_sources.append((h_lbl, h_bi))
+
+    bi_present = bool(bi_sources)
+    bi_max_drift = _to_float(bi_met.get("burnin_stationarity_max_rel_drift"))
+    bi_dt_match = bi_met.get("burnin_dt_matches_prod_dt") if isinstance(bi_met.get("burnin_dt_matches_prod_dt"), bool) else None
+    bi_tol: float | None = None
+    bi_dt_prod: float | None = None
+    bi_dt_burnin: float | None = None
+    bi_cycle_avg = False
+    bi_nonstat_just = bool(bi_met.get("burnin_non_stationary_justified"))
+    bi_nonstat_txt = ""
+    bi_note = ""
+    bi_per_metric: list[dict[str, Any]] = []
+
+    for h_lbl, bi in bi_sources:
+        if not isinstance(bi, dict):
+            continue
+        tol_raw = _to_float(bi.get("max_rel_drift_tol"))
+        blk_tol = min(max(tol_raw, 0.0), 0.05) if (tol_raw is not None and tol_raw >= 0.0) else 0.05
+        if bi_tol is None:
+            bi_tol = blk_tol
+        atol_raw = _to_float(bi.get("atol"))
+        atol_v = atol_raw if (atol_raw is not None and 0.0 <= atol_raw <= 1.0) else 1e-6
+        dp = _to_float(bi.get("dt_prod"))
+        db = _to_float(bi.get("dt_burnin"))
+        if dp is not None and dp > 0 and bi_dt_prod is None:
+            bi_dt_prod = dp
+        if db is not None and db > 0 and bi_dt_burnin is None:
+            bi_dt_burnin = db
+        if bi.get("cycle_averaged") is True:
+            bi_cycle_avg = True
+        raw_jt = str(bi.get("non_stationary_justification") or "").strip()
+        if bi.get("non_stationary_justified") is True and len(raw_jt) >= 15 and len(re.findall(r"[A-Za-z]{2,}", raw_jt)) >= 3:
+            if not bi_nonstat_txt:
+                bi_nonstat_txt = _rigor_scrub_text(raw_jt, allow_holdout=allow_holdout, limit=260)
+        if not bi_note and bi.get("note"):
+            bi_note = _rigor_scrub_text(bi.get("note"), allow_holdout=allow_holdout, limit=240)
+        if isinstance(pm := bi.get("per_metric"), dict):
+            for m_name, mv in pm.items():
+                if not allow_holdout and _is_sealed_forbidden_key(m_name):
+                    continue
+                if not isinstance(mv, dict):
+                    continue
+                is_ca = mv.get("cycle_averaged") is True
+                if is_ca:
+                    bi_cycle_avg = True
+                recomp: float | None = None
+                cm_lo, cm_hi = _to_float(mv.get("cycle_mean_min")), _to_float(mv.get("cycle_mean_max"))
+                cp_lo, cp_hi = _to_float(mv.get("cycle_peak_min")), _to_float(mv.get("cycle_peak_max"))
+                lo_v, hi_v = _to_float(mv.get("min")), _to_float(mv.get("max"))
+                st_v, en_v = _to_float(mv.get("start")), _to_float(mv.get("end"))
+                rd_v = _to_float(mv.get("rel_drift"))
+                if is_ca and cm_lo is not None and cm_hi is not None:
+                    cm_sc = max(abs(cm_lo), abs(cm_hi))
+                    recomp = abs(cm_hi - cm_lo) / cm_sc if cm_sc > atol_v else 0.0
+                    if cp_lo is not None and cp_hi is not None:
+                        cp_sc = max(abs(cp_lo), abs(cp_hi))
+                        recomp = max(recomp, abs(cp_hi - cp_lo) / cp_sc if cp_sc > atol_v else 0.0)
+                elif lo_v is not None and hi_v is not None:
+                    sc = max(abs(lo_v), abs(hi_v), abs(st_v or 0.0), abs(en_v or 0.0))
+                    recomp = abs(hi_v - lo_v) / sc if sc > atol_v else 0.0
+                elif st_v is not None and en_v is not None:
+                    sc = max(abs(st_v), abs(en_v))
+                    recomp = abs(en_v - st_v) / sc if sc > atol_v else 0.0
+                elif rd_v is not None:
+                    recomp = abs(rd_v)
+                eff_m_drift = max(x for x in (abs(rd_v) if rd_v is not None else None, recomp) if x is not None) if any(x is not None for x in (rd_v, recomp)) else None
+                # Host-computed drift overrides self-reported passed=True when drift > blk_tol or non-finite!
+                if mv.get("finite") is False:
+                    mp_ok: bool | None = False
+                elif eff_m_drift is not None and eff_m_drift > blk_tol:
+                    mp_ok = False
+                elif mv.get("passed") is False:
+                    mp_ok = False
+                elif eff_m_drift is not None:
+                    mp_ok = True
+                else:
+                    mp_ok = None
+                if len(bi_per_metric) < 16:
+                    nc_f = _to_float(mv.get("n_cycles"))
+                    raw_rd = _to_float(mv.get("raw_rel_drift"))
+                    bi_per_metric.append({
+                        "hypothesis": _rigor_scrub_text(h_lbl, allow_holdout=allow_holdout, limit=24),
+                        "metric": _rigor_scrub_text(m_name, allow_holdout=allow_holdout, limit=64),
+                        "rel_drift": round(eff_m_drift, 6) if eff_m_drift is not None else None,
+                        "raw_rel_drift": round(abs(raw_rd), 6) if raw_rd is not None else None,
+                        "cycle_averaged": is_ca,
+                        "n_cycles": int(round(nc_f)) if nc_f is not None else None,
+                        "cycle_period_years": _round_sig(_to_float(mv.get("cycle_period_years")), 4),
+                        "start": _round_sig(st_v, 5),
+                        "end": _round_sig(en_v, 5),
+                        "passed": mp_ok,
+                    })
+
+    # Respect verifier hard failures (both live audit on cal_safe and persisted report)
+    burnin_hard_fail = bool(bi_hard) or ("BURNIN_NON_EQUILIBRIUM" in v_hcodes) or any("BURNIN_NON_EQUILIBRIUM" in h for h in v_hfs)
+    if not bi_present:
+        bi_status = "fail" if burnin_hard_fail else "missing"
+        bi_passed: bool | None = False if burnin_hard_fail else None
+    elif burnin_hard_fail:
+        bi_status = "fail"
+        bi_passed = False
+    elif bi_nonstat_just:
+        bi_status = "exempt"
+        bi_passed = True
+    else:
+        bi_status = "pass"
+        bi_passed = True
+
+    burnin_block = {
+        "present": bi_present or burnin_hard_fail,
+        "passed": bi_passed,
+        "status": bi_status,
+        "max_rel_drift": round(bi_max_drift, 6) if bi_max_drift is not None else None,
+        "tol": bi_tol if bi_tol is not None else 0.05,
+        "dt_matches_prod": bi_dt_match,
+        "dt_prod": _round_sig(bi_dt_prod, 5),
+        "dt_burnin": _round_sig(bi_dt_burnin, 5),
+        "cycle_averaged": bi_cycle_avg,
+        "non_stationary_justified": bi_nonstat_just,
+        "non_stationary_justification": bi_nonstat_txt,
+        "note": bi_note,
+        "audit_issues": [_rigor_scrub_text(x, allow_holdout=allow_holdout, limit=240) for x in bi_hard[:6]],
+        "per_metric": bi_per_metric,
+    }
+
+    # ------------------------------------------------------------------
+    # 2. dt-Halving numerical invariance (#531) — exact verifier parity
+    # ------------------------------------------------------------------
+    ni_sources: list[tuple[str, dict[str, Any]]] = []
+    top_ni = cal_safe.get("numerical_integrity") or cal_safe.get("step_halving") or cal_safe.get("numerics")
+    if isinstance(top_ni, dict):
+        ni_sources.append(("", top_ni))
+    for h_lbl, h_sub in hyp_blocks:
+        h_ni = h_sub.get("numerical_integrity") or h_sub.get("step_halving") or h_sub.get("numerics")
+        if isinstance(h_ni, dict):
+            ni_sources.append((h_lbl, h_ni))
+
+    dt_rel = _first_not_none(
+        _to_float(sh_met.get("_dt_halving_max_rel_diff_exact")),
+        _to_float(sh_met.get("step_halving_recomputed_max_rel_diff")),
+        _to_float(sh_met.get("dt_halving_max_rel_diff")),
+        _to_float(v_km.get("step_halving_recomputed_max_rel_diff")),
+        _to_float(v_km.get("dt_halving_max_rel_diff")),
+    )
+    dt_base: float | None = None
+    dt_half: float | None = None
+    dt_rtol: float | None = None
+    dt_rows: list[dict[str, Any]] = []
+
+    for h_lbl, ni in ni_sources:
+        if dt_base is None:
+            dt_base = _to_float(ni.get("dt_base"))
+        if dt_half is None:
+            dt_half = _to_float(ni.get("dt_half"))
+        raw_rt = _to_float(ni.get("rtol"))
+        blk_rtol = min(max(raw_rt, 0.0), 0.10) if raw_rt is not None else 0.10
+        if dt_rtol is None:
+            dt_rtol = blk_rtol
+        if isinstance(ni.get("per_metric"), dict):
+            for mk, mv in ni["per_metric"].items():
+                if not allow_holdout and _is_sealed_forbidden_key(mk):
+                    continue
+                if not isinstance(mv, dict):
+                    continue
+                bv, hv = _to_float(mv.get("base")), _to_float(mv.get("half"))
+                rd_rep = _to_float(mv.get("rel_diff"))
+                rd_calc: float | None = None
+                if bv is not None and hv is not None:
+                    denom = max(abs(bv), abs(hv))
+                    rd_calc = abs(bv - hv) / denom if denom > 1e-12 else 0.0
+                rd = max(x for x in (abs(rd_rep) if rd_rep is not None else None, rd_calc) if x is not None) if any(x is not None for x in (rd_rep, rd_calc)) else None
+                if rd is not None and (dt_rel is None or rd > dt_rel):
+                    dt_rel = rd
+                if len(dt_rows) < 12:
+                    dt_rows.append({
+                        "metric": _rigor_scrub_text(f"{h_lbl}:{mk}" if h_lbl else str(mk), allow_holdout=allow_holdout, limit=64),
+                        "base": _round_sig(bv, 5),
+                        "half": _round_sig(hv, 5),
+                        "rel_diff": round(rd, 6) if rd is not None else None,
+                        "passed": (mv.get("passed") if isinstance(mv.get("passed"), bool) else (rd <= blk_rtol if rd is not None else None)) if not sh_hard else (rd <= blk_rtol if rd is not None else False),
+                    })
+        elif isinstance(ni.get("values_base"), dict) and isinstance(ni.get("values_half"), dict):
+            vb, vh = ni["values_base"], ni["values_half"]
+            for mk in vb:
+                if mk not in vh or (not allow_holdout and _is_sealed_forbidden_key(mk)):
+                    continue
+                bv, hv = _to_float(vb.get(mk)), _to_float(vh.get(mk))
+                if bv is None or hv is None:
+                    continue
+                denom = max(abs(bv), abs(hv))
+                rd = abs(bv - hv) / denom if denom > 1e-12 else 0.0
+                if dt_rel is None or rd > dt_rel:
+                    dt_rel = rd
+                if len(dt_rows) < 12:
+                    dt_rows.append({
+                        "metric": _rigor_scrub_text(f"{h_lbl}:{mk}" if h_lbl else str(mk), allow_holdout=allow_holdout, limit=64),
+                        "base": _round_sig(bv, 5),
+                        "half": _round_sig(hv, 5),
+                        "rel_diff": round(rd, 6),
+                        "passed": rd <= blk_rtol,
+                    })
+
+    dt_hard_fail = bool(sh_hard) or ("NUM_STEP_HALVING" in v_hcodes) or any("NUM_STEP_HALVING" in h or "step-halving" in h.lower() for h in v_hfs)
+    dt_present = bool(ni_sources or dt_rel is not None or dt_rows or dt_hard_fail)
+    if not dt_present:
+        dt_status = "missing"
+        dt_passed: bool | None = None
+    elif dt_hard_fail:
+        dt_status = "fail"
+        dt_passed = False
+    elif dt_rel is not None or any(ni.get("passed") is True or ni.get("applicable") is False for _, ni in ni_sources):
+        dt_status = "pass"
+        dt_passed = True
+    else:
+        dt_status = "unverified"
+        dt_passed = None
+
+    dt_halving_block = {
+        "present": dt_present,
+        "passed": dt_passed,
+        "status": dt_status,
+        "max_rel_diff": round(dt_rel, 6) if dt_rel is not None else None,
+        "dt_base": _round_sig(dt_base, 5),
+        "dt_half": _round_sig(dt_half, 5),
+        "rtol": _round_sig(dt_rtol if dt_rtol is not None else 0.10, 4),
+        "audit_issues": [_rigor_scrub_text(x, allow_holdout=allow_holdout, limit=240) for x in sh_hard[:6]],
+        "per_metric": dt_rows,
+    }
+
+    # ------------------------------------------------------------------
+    # 3. Prior-vs-Posterior tension & mislabeled prior-dominated (#532)
+    # ------------------------------------------------------------------
+    tension_rows: list[dict[str, Any]] = []
+    seen_tp: set[tuple[str, str]] = set()
+    # Deduplicate counted parameter names across top-level / by_hypothesis / hypotheses
+    high_tension_names: set[str] = set()
+    mod_tension_names: set[str] = set()
+    mislabeled_pd_names: set[str] = set()
+
+    def _scan_ident(pmap: Any, pd_names: set[str], hyp_tag: str = "") -> None:
+        if not isinstance(pmap, dict):
+            return
+        canon_h = _canon_hyp_key(hyp_tag) if hyp_tag else ""
+        for pname, prec in pmap.items():
+            if not isinstance(prec, dict):
+                continue
+            p_raw = str(pname).strip()
+            if not p_raw or (not allow_holdout and _is_sealed_forbidden_key(p_raw)):
+                continue
+            p_str = _rigor_scrub_text(p_raw, allow_holdout=allow_holdout, limit=64)
+            sig = (canon_h, p_str.lower())
+            if sig in seen_tp:
+                continue
+            seen_tp.add(sig)
+            pr_m = _to_float(prec.get("prior_mean"))
+            pr_sd = _to_float(prec.get("prior_sd"))
+            if pr_sd is not None and pr_sd < 0.0:
+                pr_sd = None  # Never treat negative SD as degenerate zero-SD tension
+            po_m = _first_not_none(_to_float(prec.get("post_mean")), _to_float(prec.get("post_median")))
+            po_med = _first_not_none(_to_float(prec.get("post_median")), po_m)
+            po_sd = _to_float(prec.get("post_sd"))
+            if po_sd is not None and po_sd < 0.0:
+                po_sd = None
+            z_rep_raw = _to_float(prec.get("z_shift"))
+            z_rep = abs(z_rep_raw) if z_rep_raw is not None else None
+            z_calc: float | None = None
+            if pr_m is not None and po_m is not None and pr_sd is not None:
+                if pr_sd > 1e-12:
+                    z_calc = abs(po_m - pr_m) / pr_sd
+                elif abs(po_m - pr_m) > 1e-12:
+                    z_calc = 999.0
+            z_eff = max(x for x in (z_rep, z_calc) if x is not None) if any(x is not None for x in (z_rep, z_calc)) else None
+            out95_raw = _to_float(prec.get("outside_prior_95_frac"))
+            out95_fin = out95_raw if (out95_raw is not None and 0.0 <= out95_raw <= 1.0) else None
+            is_tens = bool(
+                prec.get("prior_posterior_tension") is True
+                or (z_eff is not None and z_eff > 2.5)
+                or (out95_fin is not None and out95_fin > 0.50)
+            )
+            lbl_id = _rigor_scrub_text(prec.get("identifiability") or prec.get("classification") or "unknown", allow_holdout=allow_holdout, limit=48).lower()
+            is_pd_lbl = (lbl_id == "prior_dominated") or (p_raw in pd_names)
+            mislabeled = bool(is_pd_lbl and ((z_eff is not None and z_eff > 1.5) or (out95_fin is not None and out95_fin > 0.25)))
+            pr_ci_raw = prec.get("prior_95ci")
+            po_ci_raw = prec.get("post_95ci")
+            pr_ci = [_round_sig(_to_float(pr_ci_raw[0]), 5), _round_sig(_to_float(pr_ci_raw[1]), 5)] if (isinstance(pr_ci_raw, list) and len(pr_ci_raw) == 2 and _to_float(pr_ci_raw[0]) is not None and _to_float(pr_ci_raw[1]) is not None) else None
+            po_ci = [_round_sig(_to_float(po_ci_raw[0]), 5), _round_sig(_to_float(po_ci_raw[1]), 5)] if (isinstance(po_ci_raw, list) and len(po_ci_raw) == 2 and _to_float(po_ci_raw[0]) is not None and _to_float(po_ci_raw[1]) is not None) else None
+            sd_c = _to_float(prec.get("sd_contraction"))
+            if sd_c is None and pr_sd is not None and po_sd is not None and pr_sd > 1e-12:
+                sd_c = 1.0 - (po_sd / pr_sd)
+            if is_tens:
+                high_tension_names.add(p_str.lower())
+            elif z_eff is not None and z_eff > 1.5:
+                mod_tension_names.add(p_str.lower())
+            if mislabeled:
+                mislabeled_pd_names.add(p_str.lower())
+            tension_rows.append({
+                "name": p_str,
+                "hypothesis": _rigor_scrub_text(hyp_tag, allow_holdout=allow_holdout, limit=24),
+                "prior_mean": _round_sig(pr_m, 5),
+                "prior_sd": _round_sig(pr_sd, 5),
+                "prior_95ci": pr_ci,
+                "post_median": _round_sig(po_med, 5),
+                "post_mean": _round_sig(po_m, 5),
+                "post_sd": _round_sig(po_sd, 5),
+                "post_95ci": po_ci,
+                "sd_contraction": round(sd_c, 3) if sd_c is not None and math.isfinite(sd_c) else None,
+                "z_shift": round(z_eff, 3) if z_eff is not None else None,
+                "outside_prior_95_frac": round(out95_fin, 3) if out95_fin is not None else None,
+                "prior_posterior_tension": is_tens,
+                "identifiability": lbl_id or "unknown",
+                "mislabeled_prior_dominated": mislabeled,
+                "source": _rigor_scrub_text(prec.get("source"), allow_holdout=allow_holdout, limit=140),
+            })
+
+    ident = cal_safe.get("identifiability") if isinstance(cal_safe.get("identifiability"), dict) else {}
+    pdl_top = {str(x) for x in _as_list(ident.get("prior_dominated_params"))}
+    if allow_holdout or not _is_holdout_hyp_key(str(ident.get("hypothesis") or "")):
+        _scan_ident(ident.get("parameters"), pdl_top, str(ident.get("hypothesis") or ""))
+    if isinstance(by_h := ident.get("by_hypothesis"), dict):
+        for hk, hv in by_h.items():
+            hks = str(hk)
+            if not isinstance(hv, dict):
+                continue
+            if not allow_holdout and _is_sealed_forbidden_key(hks):
+                continue
+            hpdl = {str(x) for x in _as_list(hv.get("prior_dominated_params"))}
+            _scan_ident(hv.get("parameters"), hpdl, hks)
+    for h_lbl, h_sub in hyp_blocks:
+        hi = h_sub.get("identifiability") if isinstance(h_sub.get("identifiability"), dict) else {}
+        if isinstance(hi.get("parameters"), dict):
+            hpdl = {str(x) for x in _as_list(hi.get("prior_dominated_params"))}
+            _scan_ident(hi.get("parameters"), hpdl, h_lbl)
+
+    tension_rows.sort(
+        key=lambda r: (
+            -(r["z_shift"] if r["z_shift"] is not None else -1.0),
+            -(r["outside_prior_95_frac"] if r["outside_prior_95_frac"] is not None else -1.0),
+            r["name"],
+        )
+    )
+    mod_only_names = mod_tension_names - high_tension_names
+    n_tens_high = len(high_tension_names)
+    n_tens_mod = len(mod_only_names)
+    n_mislabeled = len(mislabeled_pd_names)
+    max_z = max((r["z_shift"] for r in tension_rows if r["z_shift"] is not None), default=None)
+    prior_tension_block = {
+        "present": bool(tension_rows),
+        "n_total": len(tension_rows),
+        "n_tension": n_tens_high,
+        "n_moderate": n_tens_mod,
+        "n_mislabeled_pd": n_mislabeled,
+        "max_z_shift": round(max_z, 3) if max_z is not None else None,
+        "parameters": tension_rows[:40],
+    }
+
+    # ------------------------------------------------------------------
+    # 4. Physical / biological parameter ordering (#532)
+    # ------------------------------------------------------------------
+    contract_paths: list[tuple[str, Path]] = []
+    for rel in ("decision_contract.yaml", "intervention_contract.yaml"):
+        fp = _confine_regular_file(app_dir, rel)
+        if fp is not None:
+            contract_paths.append((rel, fp))
+    # Strictly avoid reading output/model_spec.yaml while sealed!
+    ms_doc: dict[str, Any] = {}
+    ms_rel_label = ""
+    if allow_holdout:
+        for cand_ms in ("output/model_spec.yaml", "model_spec.yaml"):
+            ms_fp = _confine_regular_file(app_dir, cand_ms)
+            if ms_fp is not None:
+                ms_doc = _safe_yaml(ms_fp, root=app_dir)
+                ms_rel_label = cand_ms
+                contract_paths.append((cand_ms, ms_fp))
+                break
+
+    declared_ordering: list[str] = []
+    seen_decl_ord: set[str] = set()
+    declared_sweeps: list[dict[str, Any]] = []
+    seen_decl_sw: set[str] = set()
+
+    def _scan_yaml_sweeps(container: Any, src_lbl: str) -> None:
+        if not isinstance(container, dict):
+            return
+        for sk in _RIGOR_SWEEP_KEYS:
+            raw = container.get(sk)
+            if isinstance(raw, list):
+                for it in raw:
+                    if isinstance(it, str) and it.strip():
+                        nm = it.strip()
+                        if nm not in seen_decl_sw and len(declared_sweeps) < 20:
+                            seen_decl_sw.add(nm)
+                            declared_sweeps.append({"name": nm, "low": None, "high": None, "source": src_lbl})
+                    elif isinstance(it, dict):
+                        nm = str(it.get("name") or it.get("parameter") or it.get("param") or it.get("id") or "").strip()
+                        if nm and nm not in seen_decl_sw and len(declared_sweeps) < 20:
+                            lo = _first_not_none(_to_float(it.get("low")), _to_float(it.get("min")), _to_float(it.get("lo")))
+                            hi = _first_not_none(_to_float(it.get("high")), _to_float(it.get("max")), _to_float(it.get("hi")))
+                            if lo is None and hi is None:
+                                for rk in ("range", "bounds", "sweep", "interval"):
+                                    rv = it.get(rk)
+                                    if isinstance(rv, list) and len(rv) >= 2:
+                                        lo, hi = _to_float(rv[0]), _to_float(rv[-1])
+                                        break
+                            seen_decl_sw.add(nm)
+                            declared_sweeps.append({"name": nm, "low": _round_sig(lo, 5), "high": _round_sig(hi, 5), "source": src_lbl})
+            elif isinstance(raw, dict):
+                for k, v in raw.items():
+                    nm = str(k).strip()
+                    if not nm or nm in seen_decl_sw or len(declared_sweeps) >= 20:
+                        continue
+                    lo = hi = None
+                    if isinstance(v, list) and len(v) >= 2:
+                        lo, hi = _to_float(v[0]), _to_float(v[-1])
+                    elif isinstance(v, dict):
+                        if v.get("fixed") is True or v.get("constant") is True:
+                            continue
+                        lo = _first_not_none(_to_float(v.get("low")), _to_float(v.get("min")), _to_float(v.get("lo")))
+                        hi = _first_not_none(_to_float(v.get("high")), _to_float(v.get("max")), _to_float(v.get("hi")))
+                        if lo is None and hi is None:
+                            for rk in ("range", "bounds", "sweep", "interval"):
+                                rv = v.get(rk)
+                                if isinstance(rv, list) and len(rv) >= 2:
+                                    lo, hi = _to_float(rv[0]), _to_float(rv[-1])
+                                    break
+                    seen_decl_sw.add(nm)
+                    declared_sweeps.append({"name": nm, "low": _round_sig(lo, 5), "high": _round_sig(hi, 5), "source": src_lbl})
+
+    for src_lbl, c_path in contract_paths:
+        cdoc = ms_doc if (ms_rel_label and src_lbl == ms_rel_label and ms_doc) else _safe_yaml(c_path, root=app_dir)
+        if not cdoc:
+            continue
+        for ok_k in _RIGOR_ORDER_KEYS:
+            raw_oc = cdoc.get(ok_k)
+            if not isinstance(raw_oc, list):
+                continue
+            for it in raw_oc:
+                c_txt = ""
+                if isinstance(it, str) and it.strip():
+                    m = _RIGOR_ORDER_RE.match(it)
+                    c_txt = f"{m.group(1)} {m.group(2)} {m.group(3)}" if m is not None else _rigor_scrub_text(it, allow_holdout=allow_holdout, limit=100)
+                elif isinstance(it, dict):
+                    if isinstance(it.get("constraint"), str) and it["constraint"].strip():
+                        m = _RIGOR_ORDER_RE.match(it["constraint"])
+                        c_txt = f"{m.group(1)} {m.group(2)} {m.group(3)}" if m is not None else _rigor_scrub_text(it["constraint"], allow_holdout=allow_holdout, limit=100)
+                    elif it.get("lhs") and it.get("rhs") and str(it.get("op") or "").strip() in ("<", "<=", ">", ">="):
+                        c_txt = f"{str(it['lhs']).strip()} {str(it['op']).strip()} {str(it['rhs']).strip()}"
+                if c_txt and c_txt not in seen_decl_ord and len(declared_ordering) < 20:
+                    seen_decl_ord.add(c_txt)
+                    declared_ordering.append(c_txt)
+        _scan_yaml_sweeps(cdoc, src_lbl)
+        if isinstance(intervs := cdoc.get("interventions"), dict):
+            for iv in intervs.values():
+                _scan_yaml_sweeps(iv, src_lbl)
+        elif isinstance(intervs, list):
+            for iv in intervs:
+                _scan_yaml_sweeps(iv, src_lbl)
+
+    ord_constraints: list[dict[str, Any]] = []
+    ord_missing: list[str] = []
+    ord_passed_flags: list[bool] = []
+    ord_n_viol_total = 0
+
+    def _consume_ord(blk: Any, h_lbl: str) -> None:
+        nonlocal ord_n_viol_total
+        if not isinstance(blk, dict):
+            return
+        if isinstance(blk.get("passed"), bool):
+            ord_passed_flags.append(blk["passed"])
+        nv = _to_float(blk.get("n_violated"))
+        if nv is not None and nv > 0:
+            ord_n_viol_total += int(round(nv))
+        for mp in _as_list(blk.get("missing_parameters")):
+            s = _rigor_scrub_text(mp, allow_holdout=allow_holdout, limit=64)
+            if s and s not in ord_missing and len(ord_missing) < 12:
+                ord_missing.append(s)
+        for it in _as_list(blk.get("constraints")):
+            if not isinstance(it, dict) or len(ord_constraints) >= 24:
+                continue
+            vc = _to_float(it.get("violation_count"))
+            vf = _to_float(it.get("violation_frac"))
+            mm = _to_float(it.get("min_margin"))
+            # Nonzero violation_count or violation_frac ALWAYS overrides self-reported passed=True!
+            if (vc is not None and vc > 0.0) or (vf is not None and vf > 0.0):
+                p_ok: bool | None = False
+            elif it.get("passed") is False:
+                p_ok = False
+            elif it.get("passed") is True or (vc == 0.0 and (vf is None or vf == 0.0)):
+                p_ok = True
+            else:
+                p_ok = None
+            if p_ok is False:
+                ord_passed_flags.append(False)
+            ord_constraints.append({
+                "hypothesis": _rigor_scrub_text(h_lbl, allow_holdout=allow_holdout, limit=24),
+                "constraint": _rigor_scrub_text(it.get("constraint") or f"{it.get('lhs', '')} {it.get('op', '')} {it.get('rhs', '')}", allow_holdout=allow_holdout, limit=100),
+                "violation_count": int(round(vc)) if vc is not None else None,
+                "violation_frac": round(vf, 4) if vf is not None else None,
+                "min_margin": _round_sig(mm, 4),
+                "passed": p_ok,
+            })
+
+    top_ord = cal_safe.get("parameter_ordering") if isinstance(cal_safe.get("parameter_ordering"), dict) else cal_safe.get("physical_ordering")
+    if isinstance(top_ord, dict):
+        _consume_ord(top_ord, "")
+    for h_lbl, h_sub in hyp_blocks:
+        h_ord = h_sub.get("parameter_ordering") if isinstance(h_sub.get("parameter_ordering"), dict) else h_sub.get("physical_ordering")
+        if isinstance(h_ord, dict):
+            _consume_ord(h_ord, h_lbl)
+
+    ord_code_fail = "PHYSICAL_ORDERING_VIOLATION" in v_hcodes
+    ord_v_viols = [
+        _rigor_scrub_text(h, allow_holdout=allow_holdout, limit=260)
+        for h in v_hfs
+        if "PHYSICAL_ORDERING_VIOLATION" in h or _cls_code(h) == "PHYSICAL_ORDERING_VIOLATION"
+    ][:8]
+    if ord_code_fail and not ord_v_viols:
+        ord_v_viols.append("PHYSICAL_ORDERING_VIOLATION reported by verifier (details withheld while sealed)")
+
+    ord_present = bool(ord_constraints or declared_ordering or ord_missing or ord_v_viols or ord_passed_flags or ord_code_fail)
+    ord_has_evidence = bool(ord_constraints or (v_present and v_km.get("physical_ordering_constraints_declared") is not None))
+    if not ord_present:
+        ord_passed: bool | None = None
+        ord_status = "missing"
+    elif ord_code_fail or ord_v_viols or ord_missing or ord_n_viol_total > 0 or (ord_passed_flags and not all(ord_passed_flags)):
+        ord_passed = False
+        ord_status = "fail"
+    elif ord_has_evidence:
+        ord_passed = True
+        ord_status = "pass"
+    else:
+        ord_passed = None
+        ord_status = "unverified"
+
+    ordering_block = {
+        "present": ord_present,
+        "passed": ord_passed,
+        "status": ord_status,
+        "n_constraints": max(len(ord_constraints), len(declared_ordering)),
+        "n_violated": max(ord_n_viol_total, sum(1 for c in ord_constraints if c.get("passed") is False), len(ord_v_viols)),
+        "declared_constraints": declared_ordering,
+        "missing_parameters": ord_missing,
+        "verifier_violations": ord_v_viols,
+        "constraints": ord_constraints,
+    }
+
+    # ------------------------------------------------------------------
+    # 5. Contracted uncertainty sweeps (#533)
+    # ------------------------------------------------------------------
+    out_dir_rig = app_dir / "output"
+    sens_doc: dict[str, Any] = {}
+    if allow_holdout and _is_confined_dir(app_dir, out_dir_rig):
+        sens_p = _confine_regular_file(out_dir_rig, "sensitivity.json")
+        if sens_p is not None:
+            sens_doc = _safe_json(sens_p)
+
+    sw_audit_hard: list[str] = []
+    sw_audit_met: dict[str, Any] = {}
+    _audit_contracted_sweep_variance(
+        app_dir,
+        sw_audit_hard,
+        sw_audit_met,
+        cal_doc=cal_safe,
+        file_mode="cal",
+        sealed_preholdout=(not allow_holdout),
+    )
+    if allow_holdout:
+        _audit_contracted_sweep_variance(
+            app_dir,
+            sw_audit_hard,
+            sw_audit_met,
+            sens_doc=sens_doc,
+            file_mode="psa",
+            sealed_preholdout=False,
+        )
+
+    sw_code_fail = "CONTRACTED_SWEEP_ZERO_VARIANCE" in v_hcodes
+    sweep_zero_hits = [
+        _rigor_scrub_text(h, allow_holdout=allow_holdout, limit=260)
+        for h in v_hfs
+        if "CONTRACTED_SWEEP_ZERO_VARIANCE" in h or _cls_code(h) == "CONTRACTED_SWEEP_ZERO_VARIANCE"
+    ][:8]
+    for sh in sw_audit_hard:
+        sh_clean = _rigor_scrub_text(sh, allow_holdout=allow_holdout, limit=260)
+        if sh_clean and sh_clean not in sweep_zero_hits and len(sweep_zero_hits) < 8:
+            sweep_zero_hits.append(sh_clean)
+    if sw_code_fail and not sweep_zero_hits:
+        sweep_zero_hits.append("CONTRACTED_SWEEP_ZERO_VARIANCE reported by verifier (details withheld while sealed)")
+
+    pos_var_norm: set[str] = {
+        re.sub(r"[\s\-]+", "_", str(x).lower())
+        for x in _as_list(sw_audit_met.get("_contracted_sweep_pos_var"))
+        if str(x).strip()
+    }
+    # Host-check post_sd on tension_rows for declared sweeps as well
+    post_sd_by_norm: dict[str, float] = {}
+    for tr in tension_rows:
+        nk = re.sub(r"[\s\-]+", "_", tr["name"].lower())
+        if tr.get("post_sd") is not None:
+            prev_sd = post_sd_by_norm.get(nk)
+            post_sd_by_norm[nk] = max(prev_sd, float(tr["post_sd"])) if prev_sd is not None else float(tr["post_sd"])
+    sw_verified_pos = 0
+    for sw_it in declared_sweeps:
+        nk = re.sub(r"[\s\-]+", "_", sw_it["name"].lower())
+        if nk in pos_var_norm:
+            sw_verified_pos += 1
+        elif nk in post_sd_by_norm:
+            if post_sd_by_norm[nk] <= 1e-12:
+                hit_msg = f"CONTRACTED_SWEEP_ZERO_VARIANCE: {sw_it['name']} has post_sd={post_sd_by_norm[nk]} in calibration.json"
+                if hit_msg not in sweep_zero_hits:
+                    sweep_zero_hits.append(hit_msg)
+            else:
+                sw_verified_pos += 1
+
+    s1m = cal_safe.get("stage1_micro") if isinstance(cal_safe.get("stage1_micro"), dict) else {}
+    s1_contracted = [_rigor_scrub_text(x, allow_holdout=allow_holdout, limit=64) for x in _as_list(s1m.get("contracted_params"))[:16] if x]
+    s1_uncontracted = [_rigor_scrub_text(x, allow_holdout=allow_holdout, limit=64) for x in _as_list(s1m.get("uncontracted_params"))[:16] if x]
+    sw_present = bool(declared_sweeps or sweep_zero_hits or s1_contracted or s1_uncontracted or sw_code_fail)
+    sw_has_evidence = bool(
+        (declared_sweeps and sw_verified_pos == len(declared_sweeps))
+        or (allow_holdout and v_present and active_v.get("stage") == "full" and active_v.get("ok") is True)
+        or (not declared_sweeps and (s1_contracted or s1_uncontracted))
+    )
+    if not sw_present:
+        sw_passed: bool | None = None
+        sw_status = "missing"
+    elif sw_code_fail or sweep_zero_hits:
+        sw_passed = False
+        sw_status = "fail"
+    elif sw_has_evidence:
+        sw_passed = True
+        sw_status = "pass"
+    else:
+        sw_passed = None
+        sw_status = "unverified"
+    sweeps_block = {
+        "present": sw_present,
+        "passed": sw_passed,
+        "status": sw_status,
+        "declared": declared_sweeps,
+        "zero_variance_hits": sweep_zero_hits,
+        "stage1_contracted": s1_contracted,
+        "stage1_uncontracted": s1_uncontracted,
+    }
+
+    # ------------------------------------------------------------------
+    # 6-8. STRICTLY UNLOCKED-ONLY SECTIONS (`allow_holdout=True` ONLY!)
+    # ------------------------------------------------------------------
+    provenance_block: dict[str, Any] | None = None
+    holdout_decomp_block: dict[str, Any] | None = None
+    validation_guard_block: dict[str, Any] | None = None
+    ho_decomp_status = "sealed"
+    val_guard_status = "sealed"
+
+    if allow_holdout:
+        # 6. Fixed-vs-calibrated provenance & base_topology_rationale (#532/#533) with verifier schema aliases
+        fixed_list: list[dict[str, Any]] = []
+        raw_fp = _first_not_none(
+            ms_doc.get("fixed_parameters"),
+            ms_doc.get("parameter_provenance"),
+            ms_doc.get("fixed_parameter_provenance"),
+        )
+        if isinstance(raw_fp, dict):
+            for fk, fv in list(raw_fp.items())[:30]:
+                if isinstance(fv, dict):
+                    fixed_list.append({
+                        "name": str(fk)[:64],
+                        "value": _clean_metric_scalar(fv.get("value")),
+                        "source": _mask_secrets(str(fv.get("source") or "").strip())[:160],
+                        "rationale": _mask_secrets(str(fv.get("rationale") or fv.get("note") or "").strip())[:220],
+                    })
+                else:
+                    fixed_list.append({
+                        "name": str(fk)[:64],
+                        "value": _clean_metric_scalar(fv),
+                        "source": "",
+                        "rationale": "",
+                    })
+        elif isinstance(raw_fp, list):
+            for it in raw_fp[:30]:
+                if isinstance(it, dict):
+                    nm = str(it.get("name") or it.get("parameter") or it.get("id") or "").strip()
+                    if not nm:
+                        continue
+                    fixed_list.append({
+                        "name": nm[:64],
+                        "value": _clean_metric_scalar(it.get("value")),
+                        "source": _mask_secrets(str(it.get("source") or "").strip())[:160],
+                        "rationale": _mask_secrets(str(it.get("rationale") or it.get("note") or "").strip())[:220],
+                    })
+                elif isinstance(it, str) and it.strip():
+                    fixed_list.append({"name": it.strip()[:64], "value": None, "source": "", "rationale": ""})
+        btr_raw = _first_not_none(
+            ms_doc.get("base_topology_rationale"),
+            ms_doc.get("topology_rationale"),
+            ms_doc.get("compartment_topology_rationale"),
+        )
+        btr = _mask_secrets(str(btr_raw or "").strip())[:900]
+        provenance_block = {
+            "present": bool(fixed_list or btr),
+            "n_fixed": len(fixed_list),
+            "fixed_parameters": fixed_list,
+            "base_topology_rationale": btr,
+        }
+
+        # 7. Program-conditioned holdout decomposition & post_hoc_achievability (#533/#534)
+        out_dir = app_dir / "output"
+        ho_p = _confine_regular_file(out_dir, "holdout_eval.json") if _is_confined_dir(app_dir, out_dir) else None
+        ho_doc = _safe_json(ho_p) if ho_p is not None else {}
+
+        decomp_src: dict[str, Any] = {}
+        for cand_d in (
+            ho_doc.get("holdout_decomposition"),
+            ho_doc.get("program_conditioned_holdout"),
+            ho_doc,
+            cal.get("program_conditioned_holdout"),
+            cal.get("holdout_decomposition"),
+            cal.get("holdout"),
+        ):
+            if isinstance(cand_d, dict) and (
+                "programmatic_shift_error" in cand_d or "structural_dynamics_error" in cand_d
+            ):
+                decomp_src = cand_d
+                break
+        p_raw = decomp_src.get("programmatic_shift_error") if decomp_src else ho_doc.get("programmatic_shift_error")
+        s_raw = decomp_src.get("structural_dynamics_error") if decomp_src else ho_doc.get("structural_dynamics_error")
+        p_val, p_det = _rigor_extract_error_scalar(p_raw)
+        s_val, s_det = _rigor_extract_error_scalar(s_raw)
+        if not p_det and isinstance(ho_doc.get("programmatic_shift_error_note"), str):
+            p_det = _mask_secrets(ho_doc["programmatic_shift_error_note"].strip())[:200]
+        prog_cond = bool(
+            v_km.get("holdout_program_conditioned_present") is True
+            or (p_val is not None and s_val is not None)
+        )
+        pha_raw = sens_doc.get("post_hoc_achievability")
+        if pha_raw is None:
+            pha_raw = ho_doc.get("post_hoc_achievability")
+        pha_rows: list[dict[str, str]] = []
+        if isinstance(pha_raw, dict):
+            for pk, pv in list(pha_raw.items())[:16]:
+                if isinstance(pv, (dict, list)):
+                    txt_v = _mask_secrets(json.dumps(_sanitize_json(pv), ensure_ascii=False))[:200]
+                else:
+                    txt_v = _mask_secrets(str(pv))[:200]
+                pha_rows.append({"key": str(pk)[:64], "value": txt_v})
+        elif isinstance(pha_raw, list):
+            for idx_p, pv in enumerate(pha_raw[:12]):
+                pha_rows.append({"key": f"item_{idx_p + 1}", "value": _mask_secrets(json.dumps(_sanitize_json(pv), ensure_ascii=False) if isinstance(pv, (dict, list)) else str(pv))[:200]})
+        elif isinstance(pha_raw, str) and pha_raw.strip():
+            pha_rows.append({"key": "summary", "value": _mask_secrets(pha_raw.strip())[:260]})
+
+        struct_falsified = ho_doc.get("structure_falsified") if isinstance(ho_doc.get("structure_falsified"), bool) else None
+        ho_present = bool(ho_doc or decomp_src or pha_rows)
+        if not ho_present:
+            ho_decomp_status = "missing"
+        elif struct_falsified is True:
+            ho_decomp_status = "falsified"
+        elif prog_cond or s_val is not None:
+            ho_decomp_status = "pass"
+        else:
+            ho_decomp_status = "unverified"
+        holdout_decomp_block = {
+            "present": ho_present,
+            "mode": _mask_secrets(str(ho_doc.get("holdout_design_mode") or ho_doc.get("mode") or "").strip())[:160],
+            "program_conditioned_present": prog_cond,
+            "programmatic_shift_error": p_val,
+            "programmatic_shift_error_detail": p_det,
+            "structural_dynamics_error": s_val,
+            "structural_dynamics_error_detail": s_det,
+            "structure_falsified": struct_falsified,
+            "interpretation": _mask_secrets(str(ho_doc.get("interpretation") or "").strip())[:480],
+            "post_hoc_achievability_present": bool(pha_rows),
+            "post_hoc_achievability_summary": pha_rows,
+        }
+
+        # 8. Failed-validation headline ICER & withheld-claim honesty guard (#534)
+        cr_p = _confine_regular_file(out_dir, "claim_review.json") if _is_confined_dir(app_dir, out_dir) else None
+        cr_doc = _safe_json(cr_p) if cr_p is not None else {}
+        if not cr_doc and log_dir is not None and log_dir.is_dir() and not log_dir.is_symlink():
+            cr_lp = _confine_regular_file(log_dir, "claim_review.json")
+            if cr_lp is not None:
+                cr_doc = _safe_json(cr_lp)
+        ans_p = _confine_regular_file(out_dir, "answer.json") if _is_confined_dir(app_dir, out_dir) else None
+        ans_doc = _safe_json(ans_p) if ans_p is not None else {}
+        ans_ready = str(ans_doc.get("decision_readiness") or "").strip().lower()
+        cr_adm = str(cr_doc.get("study_admission") or "").strip().lower()
+        effective_withheld: bool | None = None
+        if cr_doc or ans_doc:
+            effective_withheld = bool(
+                cr_doc.get("all_policy_claims_withheld") is True
+                or cr_adm == "block"
+                or cr_doc.get("should_hard_block") is True
+                or cr_doc.get("calibration_blocked") is True
+                or ans_ready in ("blocked_calibration", "withheld", "block")
+            )
+
+        honesty_list: list[str] = []
+        honesty_codes: list[str] = []
+        honesty_err = False
+        br_p = _confine_regular_file(out_dir, "publication_brief.md") if _is_confined_dir(app_dir, out_dir) else None
+        if br_p is not None:
+            try:
+                from v3._verifier.policy import check_publication_brief_honesty as _chk_honesty
+
+                raw_hon = _chk_honesty(app_dir)
+                honesty_list = [_mask_secrets(str(x))[:280] for x in raw_hon[:12]]
+                honesty_codes = sorted({_cls_code(str(x)) for x in raw_hon})
+            except Exception as exc:
+                honesty_err = True
+                honesty_list = [f"Honesty verifier check failed to execute: {_mask_secrets(str(exc))[:180]}"]
+        if br_p is None:
+            icer_clean: bool | None = None
+            breach_clean: bool | None = None
+            val_guard_status = "unverified" if cr_doc else "missing"
+        elif honesty_err:
+            icer_clean = False
+            breach_clean = False
+            val_guard_status = "error"
+        else:
+            icer_clean = "FAILED_VALIDATION_HEADLINE_ICER" not in honesty_codes
+            breach_clean = "POLICY_RECOMMENDATION_WITHHELD_BREACH" not in honesty_codes
+            if not (icer_clean and breach_clean) or honesty_list:
+                val_guard_status = "violation"
+            else:
+                val_guard_status = "clean"
+        vg_present = bool(cr_doc or br_p is not None)
+        validation_guard_block = {
+            "present": vg_present,
+            "all_policy_claims_withheld": effective_withheld,
+            "study_admission": _mask_secrets(str(cr_doc.get("study_admission") or "").strip())[:64],
+            "headline_icer_clean": icer_clean,
+            "withheld_breach_clean": breach_clean,
+            "honesty_issues": honesty_list,
+        }
+
+    # Separate hard failures from warnings (deduplicated per parameter!)
+    n_hard_issues = (
+        (1 if bi_status == "fail" else 0)
+        + (1 if dt_status == "fail" else 0)
+        + (1 if ord_status == "fail" else 0)
+        + (1 if sw_status == "fail" else 0)
+        + (1 if val_guard_status in ("violation", "error") else 0)
+    )
+    warn_param_union = high_tension_names | mislabeled_pd_names | mod_only_names
+    n_warnings = (
+        len(warn_param_union)
+        + (1 if bi_status == "exempt" else 0)
+        + (1 if ho_decomp_status == "falsified" else 0)
+        + sum(1 for st in (dt_status, ord_status, sw_status) if st == "unverified")
+    )
+    n_issues = n_hard_issues + len(high_tension_names | mislabeled_pd_names)
+    any_present = bool(
+        bi_present
+        or burnin_hard_fail
+        or dt_present
+        or prior_tension_block["present"]
+        or ord_present
+        or sw_present
+        or (provenance_block and provenance_block["present"])
+        or (holdout_decomp_block and holdout_decomp_block["present"])
+        or (validation_guard_block and validation_guard_block["present"])
+    )
+    return {
+        "present": any_present,
+        "allow_holdout": bool(allow_holdout),
+        "unlocked_sections_redacted": not allow_holdout,
+        "summary": {
+            "n_issues": n_issues,
+            "n_hard_issues": n_hard_issues,
+            "n_warnings": n_warnings,
+            "burnin_status": bi_status,
+            "dt_halving_status": dt_status,
+            "n_tension_high": n_tens_high,
+            "n_tension_moderate": n_tens_mod,
+            "n_mislabeled_pd": n_mislabeled,
+            "ordering_status": ord_status,
+            "sweeps_status": sw_status,
+            "holdout_decomp_status": ho_decomp_status,
+            "validation_guard_status": val_guard_status,
+        },
+        "burnin": burnin_block,
+        "dt_halving": dt_halving_block,
+        "prior_tension": prior_tension_block,
+        "parameter_ordering": ordering_block,
+        "contracted_sweeps": sweeps_block,
+        "provenance": provenance_block,
+        "holdout_decomposition": holdout_decomp_block,
+        "validation_guard": validation_guard_block,
     }
 
 
@@ -3114,7 +4199,7 @@ def extract_workspace_payload(
     series_map, fit_summary = _load_fit_series(app_dir, allow_holdout=allow_holdout)
     models = _extract_models_evolution(safe_log_dir, cal, fit_summary)
     lik_weights = _extract_likelihood_weights(cal, fit_summary)
-    benchmarks = _extract_benchmarks(cal, series_map=series_map)
+    benchmarks = _extract_benchmarks(cal, series_map=series_map, allow_holdout=allow_holdout)
     data_audit, n_manifest = _build_generic_data_audit(app_dir, cal, fit_summary, benchmarks)
     data_inventory = _extract_data_inventory(app_dir, allow_holdout=allow_holdout, cal=cal)
     try:
@@ -3130,6 +4215,41 @@ def extract_workspace_payload(
     except Exception:
         policy_quantities = {"present": False, "redacted_while_sealed": not allow_holdout}
     debug_info = _extract_live_debug(app_dir, safe_log_dir, allow_holdout=allow_holdout)
+    try:
+        scientific_rigor = _extract_scientific_rigor(
+            app_dir,
+            cal,
+            allow_holdout=allow_holdout,
+            log_dir=safe_log_dir,
+            verify_cal=debug_info.get("verify_cal"),
+            verify_full=debug_info.get("verify_full"),
+        )
+    except Exception:
+        scientific_rigor = {
+            "present": False,
+            "allow_holdout": bool(allow_holdout),
+            "unlocked_sections_redacted": not allow_holdout,
+            "summary": {
+                "n_issues": 0,
+                "burnin_status": "missing",
+                "dt_halving_status": "missing",
+                "n_tension_high": 0,
+                "n_tension_moderate": 0,
+                "n_mislabeled_pd": 0,
+                "ordering_status": "missing",
+                "sweeps_status": "missing",
+                "holdout_decomp_status": "sealed" if not allow_holdout else "missing",
+                "validation_guard_status": "sealed" if not allow_holdout else "missing",
+            },
+            "burnin": {"present": False, "per_metric": []},
+            "dt_halving": {"present": False, "per_metric": []},
+            "prior_tension": {"present": False, "n_total": 0, "n_tension": 0, "n_moderate": 0, "n_mislabeled_pd": 0, "parameters": []},
+            "parameter_ordering": {"present": False, "declared_constraints": [], "missing_parameters": [], "verifier_violations": [], "constraints": []},
+            "contracted_sweeps": {"present": False, "declared": [], "zero_variance_hits": [], "stage1_contracted": [], "stage1_uncontracted": []},
+            "provenance": None,
+            "holdout_decomposition": None,
+            "validation_guard": None,
+        }
 
     # Post-fitting Cross-Stream Tension Ranking (provenance reported only when explicitly tagged)
     tensions: list[dict[str, Any]] = []
@@ -3252,6 +4372,7 @@ def extract_workspace_payload(
         "fit_summary": fit_summary,
         "fit_series": series_map,
         "posterior": posterior_diag,
+        "scientific_rigor": scientific_rigor,
         "model_sources": model_sources,
         "policy": policy_quantities,
         "debug": debug_info,
@@ -3406,7 +4527,7 @@ let liveAbort = null;
 let liveLastErr = "";
 let liveLastOkAt = "";
 const COLORS = ["#2563eb","#0d9488","#ea580c","#7c3aed","#d97706","#db2777","#0891b2","#4f46e5"];
-const VALID_SUBVIEWS = ["calib","posterior","data","model","policy","debug"];
+const VALID_SUBVIEWS = ["calib","posterior","rigor","data","model","policy","debug"];
 const tip = document.getElementById("tooltip");
 let currentTab = DATA.runs.length ? DATA.runs[0].job_id : "";
 let currentSubView = "calib";
@@ -4639,6 +5760,249 @@ function renderDebugView(run){
   });
 }
 
+function makePriorTensionSVG(params){
+  const arr = Array.isArray(params) ? params : [];
+  const valid = arr.filter(p => p && typeof p === "object" && typeof p.z_shift === "number" && Number.isFinite(p.z_shift));
+  if (!valid.length) return `<div style="padding:18px;color:#64748b;font-size:12.5px">No prior-vs-posterior z-shift values available yet.</div>`;
+  const rows = valid.slice(0, 20);
+  const W = 820, rowH = 26, pad = { l: 210, r: 74, t: 24, b: 30 };
+  const H = Math.max(120, pad.t + pad.b + rows.length * rowH);
+  const iw = W - pad.l - pad.r;
+  const maxVal = Math.max(3.2, arrMax(rows.map(r => Math.min(r.z_shift, 12)), 3.2) * 1.12);
+  const sx = v => pad.l + (Math.min(Math.max(0, Number(v)), maxVal) / maxVal) * iw;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:${Math.min(560, H)}px;display:block">`;
+  for (let i = 0; i <= 4; i++) {
+    const tv = (i / 4) * maxVal, xx = sx(tv);
+    svg += `<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H-pad.b}" stroke="#e2e8f0"/>`;
+    svg += `<text x="${xx.toFixed(1)}" y="${H-10}" text-anchor="middle" font-size="10" fill="#64748b">${tv.toFixed(1)}</text>`;
+  }
+  const refs = [{ z: 1.5, col: "#d97706", lbl: "z=1.5 shift" }, { z: 2.5, col: "#dc2626", lbl: "z=2.5 tension" }];
+  refs.forEach(rf => {
+    if (rf.z <= maxVal) {
+      const rx = sx(rf.z);
+      svg += `<line x1="${rx.toFixed(1)}" y1="${pad.t}" x2="${rx.toFixed(1)}" y2="${H-pad.b}" stroke="${rf.col}" stroke-dasharray="5,4" stroke-width="1.5"/>`;
+      svg += `<text x="${rx.toFixed(1)}" y="${pad.t-6}" text-anchor="middle" font-size="10" font-weight="700" fill="${rf.col}">${esc(rf.lbl)}</text>`;
+    }
+  });
+  rows.forEach((p, idx) => {
+    const cy = pad.t + idx * rowH + rowH / 2;
+    const z = p.z_shift;
+    const clipped = z > maxVal;
+    const col = p.prior_posterior_tension || z > 2.5 ? "#dc2626" : (z > 1.5 ? "#d97706" : "#2563eb");
+    const bw = Math.max(2, sx(z) - pad.l);
+    const nm = String(p.name ?? "param");
+    const lbl = p.hypothesis ? `${nm} [${p.hypothesis}]` : nm;
+    const tipLines = [
+      { text: lbl, bold: true },
+      `|z_shift|: ${fmt(z, 3)}${clipped ? " (bar clipped)" : ""}`,
+      typeof p.outside_prior_95_frac === "number" ? `Outside prior 95% CI: ${fmtPct(p.outside_prior_95_frac)}` : "",
+      Array.isArray(p.prior_95ci) && p.prior_95ci.length === 2 ? `Prior 95% CI: [${fmtSig(p.prior_95ci[0])}, ${fmtSig(p.prior_95ci[1])}]` : "",
+      Array.isArray(p.post_95ci) && p.post_95ci.length === 2 ? `Post 95% CI: [${fmtSig(p.post_95ci[0])}, ${fmtSig(p.post_95ci[1])}]` : "",
+      typeof p.sd_contraction === "number" ? `SD contraction: ${fmtPct(p.sd_contraction)}` : "",
+      `Classification: ${String(p.identifiability || "unknown")}`,
+    ].filter(Boolean);
+    const tid = addTip(tipLines);
+    const valTxt = z >= 99 ? "&gt;99" : esc(fmt(z, 2)) + (clipped ? "&#x2192;" : "");
+    svg += `<text x="${pad.l-8}" y="${cy+4}" text-anchor="end" font-size="11" font-weight="600" fill="#334155">${esc(lbl.slice(0, 30))}</text>`;
+    svg += `<rect x="${pad.l}" y="${(cy-8).toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="3" fill="${col}" fill-opacity="0.82" data-tip-idx="${tid}" style="cursor:pointer"/>`;
+    svg += `<text x="${(pad.l + bw + 6).toFixed(1)}" y="${cy+4}" font-size="10.5" font-weight="700" fill="${col}">${valTxt}</text>`;
+  });
+  svg += `<text x="${pad.l + iw/2}" y="${H-1}" text-anchor="middle" font-size="10.5" fill="#475569">Prior-to-Posterior Location Shift |z_shift| = |post_mean - prior_mean| / prior_sd</text>`;
+  return svg + `</svg>`;
+}
+
+function renderRigorView(run){
+  const rig = (run && typeof run.scientific_rigor === "object" && run.scientific_rigor) ? run.scientific_rigor : {};
+  const isSealed = rig.allow_holdout !== true || rig.unlocked_sections_redacted !== false;
+  const sum = rig.summary || {};
+  const bi = rig.burnin || {};
+  const dt = rig.dt_halving || {};
+  const pt = rig.prior_tension || {};
+  const ptParams = Array.isArray(pt.parameters) ? pt.parameters.filter(p => p && typeof p === "object") : [];
+  const po = rig.parameter_ordering || {};
+  const sw = rig.contracted_sweeps || {};
+  const prov = isSealed ? null : rig.provenance;
+  const hd = isSealed ? null : rig.holdout_decomposition;
+  const vg = isSealed ? null : rig.validation_guard;
+  const pane = document.getElementById("subview-pane");
+
+  const stPill = st => {
+    if (st === "pass" || st === "clean") return '<span class="pill pill-ok">PASS</span>';
+    if (st === "exempt") return '<span class="pill pill-warn">EXEMPT</span>';
+    if (st === "unverified") return '<span class="pill pill-warn">UNVERIFIED</span>';
+    if (st === "falsified") return '<span class="pill pill-bad">FALSIFIED</span>';
+    if (st === "fail" || st === "violation" || st === "error") return '<span class="pill pill-bad">FAIL</span>';
+    if (st === "sealed") return '<span class="pill pill-blue">SEALED</span>';
+    return '<span class="pill pill-gray">N/A</span>';
+  };
+  const tensPill = (sum.n_tension_high || 0) > 0
+    ? `<span class="pill pill-bad">${sum.n_tension_high} HIGH</span>`
+    : ((sum.n_tension_moderate || 0) > 0 ? `<span class="pill pill-warn">${sum.n_tension_moderate} MOD</span>` : (pt.present ? '<span class="pill pill-ok">ALIGNED</span>' : '<span class="pill pill-gray">N/A</span>'));
+
+  const kpi6Status = isSealed
+    ? "sealed"
+    : (sum.validation_guard_status === "violation" || sum.validation_guard_status === "error"
+      ? sum.validation_guard_status
+      : (sum.holdout_decomp_status && sum.holdout_decomp_status !== "missing" ? sum.holdout_decomp_status : sum.validation_guard_status));
+
+  const unlockedHtml = isSealed
+    ? `<div class="card">
+         <h2>4. Post-Unlock Provenance, Holdout Decomposition &amp; Validation Guard <span class="pill pill-blue">SEALED</span></h2>
+         <div class="note-box"><b>Holdout seal active:</b> Fixed-parameter provenance (<code>output/model_spec.yaml</code>), program-conditioned holdout error decomposition (<code>output/holdout_eval.json</code>), zero-refit <code>post_hoc_achievability</code>, and failed-validation headline ICER checks (<code>publication_brief.md</code>) are strictly withheld until Stage 2b unlock.</div>
+       </div>`
+    : `<div class="card">
+         <h2>4. Fixed-vs-Calibrated Provenance &amp; Base Topology Rationale <span class="pill ${prov && prov.present ? 'pill-ok' : 'pill-gray'}">${prov ? (prov.n_fixed || 0) + ' fixed' : 'N/A'}</span></h2>
+         <p class="desc">Explicit fixed structural constants and model-topology justification extracted from <code>output/model_spec.yaml</code>.</p>
+         ${prov && prov.base_topology_rationale ? `<div class="note-box" style="margin-top:0;margin-bottom:12px"><b>Base Topology Rationale:</b> ${esc(prov.base_topology_rationale)}</div>` : `<div style="color:#64748b;font-size:12.5px;margin-bottom:10px">No <code>base_topology_rationale</code> recorded in <code>model_spec.yaml</code>.</div>`}
+         ${prov && Array.isArray(prov.fixed_parameters) && prov.fixed_parameters.length ? `<div class="scroll-tbl" data-scroll-key="rig-fixed"><table>
+           <thead><tr><th>Fixed Parameter</th><th class="num">Value</th><th>Source</th><th>Rationale</th></tr></thead>
+           <tbody>${prov.fixed_parameters.map(f => `<tr><td><b><code>${esc(f.name)}</code></b></td><td class="num">${f.value != null ? esc(String(f.value)) : "—"}</td><td style="font-size:11.5px">${esc(f.source || "—")}</td><td style="font-size:11.5px;color:#334155">${esc(f.rationale || "—")}</td></tr>`).join("")}</tbody>
+         </table></div>` : `<div style="color:#64748b;font-size:12.5px">No <code>fixed_parameters</code> table recorded yet.</div>`}
+       </div>
+       <div class="grid-2">
+         <div class="card" style="margin-bottom:0">
+           <h2>5A. Program-Conditioned Holdout Error Decomposition ${stPill(sum.holdout_decomp_status)}</h2>
+           <p class="desc">Separates exogenous programmatic shift error from underlying structural dynamics error (<code>output/holdout_eval.json</code>) plus zero-refit <code>post_hoc_achievability</code>.</p>
+           ${hd && hd.present ? `
+             <div class="metric-chips">
+               ${hd.mode ? `<span class="metric-chip"><span style="color:#64748b">Mode:</span> <b>${esc(hd.mode)}</b></span>` : ""}
+               <span class="metric-chip"><span style="color:#64748b">Programmatic Shift Err:</span> <b>${hd.programmatic_shift_error != null ? fmt(hd.programmatic_shift_error, 4) : "—"}</b></span>
+               <span class="metric-chip"><span style="color:#64748b">Structural Dynamics Err:</span> <b>${hd.structural_dynamics_error != null ? fmt(hd.structural_dynamics_error, 4) : "—"}</b></span>
+               ${hd.structure_falsified != null ? `<span class="metric-chip"><span style="color:#64748b">Structure Falsified:</span> <b class="${hd.structure_falsified ? 'diag-bad' : ''}">${hd.structure_falsified ? 'YES' : 'NO'}</b></span>` : ""}
+             </div>
+             ${hd.programmatic_shift_error_detail ? `<div style="font-size:12px;color:#475569;margin-bottom:6px"><b>Programmatic note:</b> ${esc(hd.programmatic_shift_error_detail)}</div>` : ""}
+             ${hd.interpretation ? `<div class="note-box" style="margin-top:6px">${esc(hd.interpretation)}</div>` : ""}
+             ${Array.isArray(hd.post_hoc_achievability_summary) && hd.post_hoc_achievability_summary.length ? `<div style="margin-top:10px"><div style="font-size:12px;font-weight:700;margin-bottom:4px">Zero-Refit <code>post_hoc_achievability</code> Diagnostic</div><div class="scroll-tbl" data-scroll-key="rig-pha" style="max-height:220px"><table><thead><tr><th>Field</th><th>Value</th></tr></thead><tbody>${hd.post_hoc_achievability_summary.map(r => `<tr><td><code>${esc(r.key)}</code></td><td style="font-size:11.5px;word-break:break-word">${esc(r.value)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+           ` : `<div style="color:#64748b;font-size:12.5px">No post-unlock holdout decomposition recorded yet.</div>`}
+         </div>
+         <div class="card" style="margin-bottom:0">
+           <h2>5B. Claim-Tiering &amp; Failed-Validation ICER Guard ${stPill(sum.validation_guard_status)}</h2>
+           <p class="desc">Enforces honest withholding and suppression of headline modeled ICER tables when external validity fails (<code>claim_review.json</code> &amp; <code>publication_brief.md</code>).</p>
+           ${vg && vg.present ? `
+             <div class="metric-chips">
+               <span class="metric-chip"><span style="color:#64748b">Study Admission:</span> <b>${esc(vg.study_admission || "—")}</b></span>
+               <span class="metric-chip"><span style="color:#64748b">Claims Withheld:</span> <b>${vg.all_policy_claims_withheld === true ? "YES" : (vg.all_policy_claims_withheld === false ? "NO" : "—")}</b></span>
+               <span class="metric-chip"><span style="color:#64748b">Headline ICER Guard:</span> ${vg.headline_icer_clean === true ? '<span class="pill pill-ok">CLEAN</span>' : (vg.headline_icer_clean === false ? '<span class="pill pill-bad">VIOLATION</span>' : '<span class="pill pill-gray">N/A</span>')}</span>
+               <span class="metric-chip"><span style="color:#64748b">Withheld-Claim Guard:</span> ${vg.withheld_breach_clean === true ? '<span class="pill pill-ok">CLEAN</span>' : (vg.withheld_breach_clean === false ? '<span class="pill pill-bad">BREACH</span>' : '<span class="pill pill-gray">N/A</span>')}</span>
+             </div>
+             ${Array.isArray(vg.honesty_issues) && vg.honesty_issues.length ? `<ul class="fail-list">${vg.honesty_issues.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : (vg.headline_icer_clean === true ? `<div style="font-size:12px;color:#166534;margin-top:8px">Zero publication-brief honesty or headline-ICER violations detected.</div>` : `<div style="font-size:12px;color:#64748b;margin-top:8px">Publication brief not present yet — honesty check pending.</div>`)}
+           ` : `<div style="color:#64748b;font-size:12.5px">No post-unlock claim review or publication brief generated yet.</div>`}
+         </div>
+       </div>`;
+
+  pane.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi"><div class="lbl">Burn-In Equilibrium</div><div class="val" style="font-size:16px">${stPill(sum.burnin_status)}</div><div class="meta">Max drift: ${bi.max_rel_drift != null ? fmtPct(bi.max_rel_drift) : "—"}${bi.cycle_averaged ? " · cycle-avg" : ""}</div></div>
+      <div class="kpi"><div class="lbl">dt-Halving Invariance</div><div class="val" style="font-size:16px">${stPill(sum.dt_halving_status)}</div><div class="meta">Max rel diff: ${dt.max_rel_diff != null ? fmtPct(dt.max_rel_diff) : "—"}</div></div>
+      <div class="kpi"><div class="lbl">Prior-Posterior Tension</div><div class="val" style="font-size:16px">${tensPill}</div><div class="meta">Max |z|: ${pt.max_z_shift != null ? fmt(pt.max_z_shift, 2) : "—"} · ${pt.n_total || 0} params</div></div>
+      <div class="kpi"><div class="lbl">Physical Ordering</div><div class="val" style="font-size:16px">${stPill(sum.ordering_status)}</div><div class="meta">${po.n_constraints || 0} constraint(s)${po.n_violated ? " · " + po.n_violated + " violated" : ""}</div></div>
+      <div class="kpi"><div class="lbl">Contracted Sweeps</div><div class="val" style="font-size:16px">${stPill(sum.sweeps_status)}</div><div class="meta">${(sw.declared || []).length} declared${(sw.zero_variance_hits || []).length ? " · " + sw.zero_variance_hits.length + " zero-var" : ""}</div></div>
+      <div class="kpi"><div class="lbl">Holdout &amp; ICER Guard</div><div class="val" style="font-size:16px">${stPill(kpi6Status)}</div><div class="meta">${isSealed ? "Hidden while sealed" : "Unlocked audit active"}</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card" style="margin-bottom:0">
+        <h2>1A. Burn-In Equilibrium &amp; Stationarity ${stPill(sum.burnin_status)}</h2>
+        <p class="desc">End-of-burn-in equilibrium audit at production timestep <code>dt</code> (supports cycle-averaged periodic limit cycles).</p>
+        ${bi.present ? `
+          <div class="metric-chips">
+            <span class="metric-chip"><span style="color:#64748b">Max Drift:</span> <b>${bi.max_rel_drift != null ? fmtPct(bi.max_rel_drift) : "—"}</b> (tol ${fmtPct(bi.tol != null ? bi.tol : 0.05)})</span>
+            <span class="metric-chip"><span style="color:#64748b">dt Match:</span> <b>${bi.dt_matches_prod === true ? "YES" : (bi.dt_matches_prod === false ? "NO" : "—")}</b></span>
+            ${bi.dt_prod != null ? `<span class="metric-chip"><span style="color:#64748b">dt_prod:</span> <b>${fmtSig(bi.dt_prod)}</b></span>` : ""}
+            ${bi.cycle_averaged ? `<span class="metric-chip"><span class="pill pill-blue">Cycle-Averaged</span></span>` : ""}
+          </div>
+          ${bi.non_stationary_justified ? `<div class="warn-banner" style="margin-bottom:10px"><b>Non-Stationary Baseline Exempted:</b> ${esc(bi.non_stationary_justification)}</div>` : ""}
+          ${Array.isArray(bi.audit_issues) && bi.audit_issues.length ? `<ul class="fail-list" style="margin-bottom:8px">${bi.audit_issues.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+          ${bi.note ? `<div style="font-size:12px;color:#475569;margin-bottom:8px">${esc(bi.note)}</div>` : ""}
+          ${Array.isArray(bi.per_metric) && bi.per_metric.length ? `<div class="scroll-tbl" data-scroll-key="rig-bi"><table>
+            <thead><tr><th>Metric</th><th class="num">Rel Drift</th><th class="num">Start → End</th><th>Mode</th><th>Status</th></tr></thead>
+            <tbody>${bi.per_metric.map(m => `<tr>
+              <td><b>${esc(m.metric)}</b>${m.hypothesis ? ` <span class="pill pill-gray">${esc(m.hypothesis)}</span>` : ""}</td>
+              <td class="num"><b>${m.rel_drift != null ? fmtPct(m.rel_drift) : "—"}</b>${m.raw_rel_drift != null && m.cycle_averaged ? `<div style="font-size:10.5px;color:#64748b">raw ${fmtPct(m.raw_rel_drift)}</div>` : ""}</td>
+              <td class="num" style="font-size:11.5px">${fmtSig(m.start)} → ${fmtSig(m.end)}</td>
+              <td>${m.cycle_averaged ? `<span class="pill pill-blue">${esc(m.n_cycles || "?")}x ${m.cycle_period_years != null ? esc(m.cycle_period_years) + "y" : "cycle"}</span>` : '<span class="pill pill-gray">pointwise</span>'}</td>
+              <td>${m.passed === true ? '<span class="pill pill-ok">PASS</span>' : (m.passed === false ? '<span class="pill pill-bad">FAIL</span>' : '—')}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>` : ""}
+        ` : `<div style="color:#64748b;font-size:12.5px">No <code>burnin_equilibrium</code> block found in <code>calibration.json</code>.</div>`}
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h2>1B. Timestep-Halving Invariance (<code>dt</code> vs <code>dt/2</code>) ${stPill(sum.dt_halving_status)}</h2>
+        <p class="desc">Numerical convergence check comparing production timestep against half-step integration.</p>
+        ${dt.present ? `
+          <div class="metric-chips">
+            <span class="metric-chip"><span style="color:#64748b">Max Rel Diff:</span> <b>${dt.max_rel_diff != null ? fmtPct(dt.max_rel_diff) : "—"}</b></span>
+            ${dt.dt_base != null ? `<span class="metric-chip"><span style="color:#64748b">dt_base:</span> <b>${fmtSig(dt.dt_base)}</b></span>` : ""}
+            ${dt.dt_half != null ? `<span class="metric-chip"><span style="color:#64748b">dt_half:</span> <b>${fmtSig(dt.dt_half)}</b></span>` : ""}
+            ${dt.rtol != null ? `<span class="metric-chip"><span style="color:#64748b">rtol:</span> <b>${fmtPct(dt.rtol)}</b></span>` : ""}
+          </div>
+          ${Array.isArray(dt.audit_issues) && dt.audit_issues.length ? `<ul class="fail-list" style="margin-bottom:8px">${dt.audit_issues.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+          ${Array.isArray(dt.per_metric) && dt.per_metric.length ? `<div class="scroll-tbl" data-scroll-key="rig-dt"><table>
+            <thead><tr><th>Metric</th><th class="num">Base (dt)</th><th class="num">Half (dt/2)</th><th class="num">Rel Diff</th><th>Status</th></tr></thead>
+            <tbody>${dt.per_metric.map(m => `<tr>
+              <td><b>${esc(m.metric)}</b></td>
+              <td class="num">${fmtSig(m.base)}</td>
+              <td class="num">${fmtSig(m.half)}</td>
+              <td class="num"><b>${m.rel_diff != null ? fmtPct(m.rel_diff) : "—"}</b></td>
+              <td>${m.passed === true ? '<span class="pill pill-ok">PASS</span>' : (m.passed === false ? '<span class="pill pill-bad">FAIL</span>' : '—')}</td>
+            </tr>`).join("")}</tbody>
+          </table></div>` : ""}
+        ` : `<div style="color:#64748b;font-size:12.5px">No <code>numerical_integrity</code> dt-halving audit recorded yet.</div>`}
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Prior-vs-Posterior Location Tension (<code>|z_shift|</code> &amp; Outside-Prior-95% Mass) <span style="display:inline-flex;gap:8px;align-items:center">${tensPill}${ptParams.length ? '<button class="dl-btn" id="rig-dl-tension">Download SVG</button>' : ''}</span></h2>
+      <p class="desc">Distinguishes genuinely data-informed location shifts from prior-dominated parameters; flags <code>|z_shift| &gt; 2.5</code> or <code>&gt;50%</code> posterior mass outside the prior 95% interval.</p>
+      <div class="svg-wrap" id="rig-tension-svg">${makePriorTensionSVG(ptParams)}</div>
+      ${ptParams.length ? `<div class="scroll-tbl" data-scroll-key="rig-tens" style="margin-top:12px"><table>
+        <thead><tr><th>Parameter</th><th>Prior 95% CI</th><th>Post Median [95% CI]</th><th class="num">|z_shift|</th><th class="num">Out Prior 95%</th><th class="num">SD Contr.</th><th>Status</th></tr></thead>
+        <tbody>${ptParams.map(p => `<tr>
+          <td><b><code>${esc(String(p.name ?? "param"))}</code></b>${p.hypothesis ? ` <span class="pill pill-gray">${esc(p.hypothesis)}</span>` : ""}${p.source ? `<div style="font-size:10.5px;color:#64748b">${esc(p.source)}</div>` : ""}</td>
+          <td style="font-size:11.5px">${Array.isArray(p.prior_95ci) && p.prior_95ci.length === 2 ? `[${fmtSig(p.prior_95ci[0])}, ${fmtSig(p.prior_95ci[1])}]` : "—"}</td>
+          <td style="font-size:11.5px"><b>${fmtSig(p.post_median)}</b>${Array.isArray(p.post_95ci) && p.post_95ci.length === 2 ? ` [${fmtSig(p.post_95ci[0])}, ${fmtSig(p.post_95ci[1])}]` : ""}</td>
+          <td class="num ${p.prior_posterior_tension ? 'diag-bad' : (typeof p.z_shift === 'number' && p.z_shift > 1.5 ? 'diag-warn' : '')}">${typeof p.z_shift === 'number' && Number.isFinite(p.z_shift) ? fmt(p.z_shift, 2) : "—"}</td>
+          <td class="num ${typeof p.outside_prior_95_frac === 'number' && p.outside_prior_95_frac > 0.5 ? 'diag-bad' : ''}">${typeof p.outside_prior_95_frac === 'number' ? fmtPct(p.outside_prior_95_frac) : "—"}</td>
+          <td class="num">${typeof p.sd_contraction === 'number' ? fmtPct(p.sd_contraction) : "—"}</td>
+          <td>${p.prior_posterior_tension ? '<span class="pill pill-bad">TENSION</span>' : '<span class="pill pill-gray">' + esc(p.identifiability || "unknown") + '</span>'}${p.mislabeled_prior_dominated ? ' <span class="pill pill-warn">MISLABELED PD</span>' : ''}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>` : ""}
+    </div>
+
+    <div class="grid-2">
+      <div class="card" style="margin-bottom:0">
+        <h2>3A. Physical &amp; Biological Parameter Ordering ${stPill(sum.ordering_status)}</h2>
+        <p class="desc">Declarative inequality constraints verified across frozen posterior draws and medians.</p>
+        ${Array.isArray(po.declared_constraints) && po.declared_constraints.length ? `<div style="margin-bottom:8px;font-size:12px"><b>Contract-declared:</b> ${po.declared_constraints.map(c => `<span class="col-chip">${esc(c)}</span>`).join(" ")}</div>` : ""}
+        ${Array.isArray(po.verifier_violations) && po.verifier_violations.length ? `<ul class="fail-list" style="margin-bottom:8px">${po.verifier_violations.map(v => `<li>${esc(v)}</li>`).join("")}</ul>` : ""}
+        ${Array.isArray(po.missing_parameters) && po.missing_parameters.length ? `<div class="warn-banner" style="margin-bottom:8px">Missing parameter(s): ${po.missing_parameters.map(x => `<code>${esc(x)}</code>`).join(", ")}</div>` : ""}
+        ${Array.isArray(po.constraints) && po.constraints.length ? `<div class="scroll-tbl" data-scroll-key="rig-ord"><table>
+          <thead><tr><th>Constraint</th><th class="num">Violations</th><th class="num">Min Margin</th><th>Status</th></tr></thead>
+          <tbody>${po.constraints.map(c => `<tr>
+            <td><b><code>${esc(c.constraint)}</code></b>${c.hypothesis ? ` <span class="pill pill-gray">${esc(c.hypothesis)}</span>` : ""}</td>
+            <td class="num ${c.passed === false ? 'diag-bad' : ''}">${c.violation_count != null ? c.violation_count : "—"}${c.violation_frac != null ? ` (${fmtPct(c.violation_frac)})` : ""}</td>
+            <td class="num">${fmtSig(c.min_margin)}</td>
+            <td>${c.passed === true ? '<span class="pill pill-ok">PASS</span>' : (c.passed === false ? '<span class="pill pill-bad">FAIL</span>' : '—')}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>` : (!(Array.isArray(po.declared_constraints) && po.declared_constraints.length) ? `<div style="color:#64748b;font-size:12.5px">No physical ordering constraints declared or logged.</div>` : "")}
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h2>3B. Contracted Uncertainty Sweeps &amp; Variance Audit ${stPill(sum.sweeps_status)}</h2>
+        <p class="desc">Ensures contract-declared sensitivity/PSA sweeps retain nonzero draw variance (zero silent pinning).</p>
+        ${Array.isArray(sw.zero_variance_hits) && sw.zero_variance_hits.length ? `<ul class="fail-list" style="margin-bottom:8px">${sw.zero_variance_hits.map(v => `<li>${esc(v)}</li>`).join("")}</ul>` : ""}
+        ${Array.isArray(sw.declared) && sw.declared.length ? `<div class="scroll-tbl" data-scroll-key="rig-sw"><table>
+          <thead><tr><th>Parameter</th><th class="num">Declared Range</th><th>Source</th></tr></thead>
+          <tbody>${sw.declared.map(s => `<tr><td><b><code>${esc(s.name)}</code></b></td><td class="num">${s.low != null && s.high != null ? `[${fmtSig(s.low)}, ${fmtSig(s.high)}]` : "non-degenerate"}</td><td style="font-size:11.5px;color:#64748b">${esc(s.source)}</td></tr>`).join("")}</tbody>
+        </table></div>` : `<div style="color:#64748b;font-size:12.5px">No contracted uncertainty sweeps declared in contract YAML.</div>`}
+        ${(Array.isArray(sw.stage1_contracted) && sw.stage1_contracted.length) || (Array.isArray(sw.stage1_uncontracted) && sw.stage1_uncontracted.length) ? `<div style="margin-top:10px;font-size:12px"><b>Stage-1 Trial Anchoring:</b> ${(sw.stage1_contracted || []).map(x => `<span class="pill pill-ok" style="margin:2px">${esc(x)} (contracted)</span>`).join("")} ${(sw.stage1_uncontracted || []).map(x => `<span class="pill pill-warn" style="margin:2px">${esc(x)} (uncontracted)</span>`).join("")}</div>` : ""}
+      </div>
+    </div>
+    ${unlockedHtml}
+  `;
+  const dlBtn = document.getElementById("rig-dl-tension");
+  if (dlBtn) dlBtn.onclick = () => downloadSvgFrom("rig-tension-svg", `${run.job_id || "run"}_prior_tension.svg`);
+}
+
 function renderRun(run){
   _TIPS = [];
   const ens=run.ensemble_stacking||{}, essOv=run.ess_summary?.overall, rhatOv=run.rhat_summary?.overall;
@@ -4650,6 +6014,12 @@ function renderRun(run){
     : (dsum.verifier_ok === true ? ' <span class="pill pill-ok">PASS</span>' : (run.vm_state === "running" ? ' <span class="pill pill-warn">LIVE</span>' : ''));
   const postMeta = run.posterior || {};
   const postBadge = postMeta.total_flags > 0 ? ` <span class="pill pill-warn">${postMeta.total_flags} flag</span>` : (postMeta.present ? ` <span class="pill pill-gray">${(postMeta.hypothesis_order||[]).length}H</span>` : "");
+  const rigMeta = run.scientific_rigor || {};
+  const rigHard = rigMeta.summary?.n_hard_issues || 0;
+  const rigWarn = rigMeta.summary?.n_warnings || 0;
+  const rigBadge = rigHard > 0
+    ? ` <span class="pill pill-bad">${rigHard} fail${rigWarn ? ' · ' + rigWarn + 'w' : ''}</span>`
+    : (rigWarn > 0 ? ` <span class="pill pill-warn">${rigWarn} warn</span>` : (rigMeta.present ? ' <span class="pill pill-ok">PASS</span>' : ''));
   const modelCnt = (run.model_sources?.files || []).length;
   const polMeta = run.policy || {};
   const polBadge = polMeta.redacted_while_sealed ? ' <span class="pill pill-blue">SEALED</span>' : (polMeta.present ? ' <span class="pill pill-ok">READY</span>' : '');
@@ -4666,6 +6036,7 @@ function renderRun(run){
     <div class="subtabs">
       <button class="subtab ${currentSubView==='calib'?'active':''}" id="btn-sv-calib">Calibration &amp; Fit</button>
       <button class="subtab ${currentSubView==='posterior'?'active':''}" id="btn-sv-posterior">Posterior &amp; Corner${postBadge}</button>
+      <button class="subtab ${currentSubView==='rigor'?'active':''}" id="btn-sv-rigor">Scientific Rigor${rigBadge}</button>
       <button class="subtab ${currentSubView==='data'?'active':''}" id="btn-sv-data">Data View (${run.manifest_file_count||0})</button>
       <button class="subtab ${currentSubView==='model'?'active':''}" id="btn-sv-model">Model Source (${modelCnt})</button>
       <button class="subtab ${currentSubView==='policy'?'active':''}" id="btn-sv-policy">Policy &amp; Brief${polBadge}</button>
@@ -4675,11 +6046,13 @@ function renderRun(run){
   const bindSv = (id, key) => { const el = document.getElementById(id); if (el) el.onclick = () => { currentSubView = key; syncUrlState(); renderRun(run); }; };
   bindSv("btn-sv-calib", "calib");
   bindSv("btn-sv-posterior", "posterior");
+  bindSv("btn-sv-rigor", "rigor");
   bindSv("btn-sv-data", "data");
   bindSv("btn-sv-model", "model");
   bindSv("btn-sv-policy", "policy");
   bindSv("btn-sv-debug", "debug");
   if (currentSubView === "posterior") { renderPosteriorView(run); return; }
+  if (currentSubView === "rigor") { renderRigorView(run); return; }
   if (currentSubView === "data") { renderDataView(run); return; }
   if (currentSubView === "model") { renderModelView(run); return; }
   if (currentSubView === "policy") { renderPolicyView(run); return; }
@@ -4856,12 +6229,15 @@ function renderCompare(){
           : '<span class="pill pill-gray">Pending</span>');
       const pivPass = ds.n_pivotal_pass != null ? ds.n_pivotal_pass : (ds.n_pivotal_total ? Math.max(0, ds.n_pivotal_total - (ds.n_pivotal_miss||0) - (ds.n_pivotal_unknown||0)) : 0);
       const pivTag = ds.n_pivotal_total ? `<div style="font-size:10.5px;color:${ds.n_pivotal_miss?'#991b1b':(pivPass===ds.n_pivotal_total?'#166534':'#92400e')};margin-top:2px">Pivotal: ${pivPass}/${ds.n_pivotal_total}</div>` : "";
+      const rs = r.scientific_rigor?.summary || {};
+      const rHard = rs.n_hard_issues || 0, rWarn = rs.n_warnings || 0;
+      const rigTag = r.scientific_rigor?.present ? `<div style="font-size:10.5px;color:${rHard?'#991b1b':(rWarn?'#92400e':'#166534')};margin-top:2px">Rigor: ${rHard?rHard+' fail':(rWarn?rWarn+' warn':'PASS')}</div>` : "";
       const tw = r.wape_summary?.train, rw = r.wape_summary?.rolling;
       return `<tr class="clickable" data-cmp-job="${esc(r.job_id)}">
         <td><b>${esc(r.title)}</b><div style="font-size:10.5px;color:#64748b">${esc(r.last_sync_local)}</div></td>
         <td><span class="pill ${stCls}">${esc(r.vm_state)}</span></td>
         <td><span class="pill pill-blue">${esc(r.active_stage)}</span></td>
-        <td>${vBadge}${pivTag}</td>
+        <td>${vBadge}${pivTag}${rigTag}</td>
         <td class="num"><b>${fmt(r.ess_summary?.H1,1)}</b> / ${fmt(r.ess_summary?.H2,1)}</td>
         <td class="num">${fmt(r.rhat_summary?.overall,4)}</td>
         <td class="num"><b>${fmt(tw,3)}</b> / ${fmt(rw,3)}</td>
@@ -5366,6 +6742,7 @@ def build_dashboard_payload(
                     "benchmarks": [], "tensions": [], "tensions_total": 0, "manifest_file_count": 0,
                     "fit_summary": [], "fit_series": {},
                     "posterior": {"present": False, "hypothesis_order": [], "hypotheses": {}, "total_flags": 0},
+                    "scientific_rigor": {"present": False, "allow_holdout": False, "unlocked_sections_redacted": True, "summary": {"n_issues": 0, "burnin_status": "missing", "dt_halving_status": "missing", "n_tension_high": 0, "n_tension_moderate": 0, "n_mislabeled_pd": 0, "ordering_status": "missing", "sweeps_status": "missing", "holdout_decomp_status": "sealed", "validation_guard_status": "sealed"}, "burnin": {"present": False, "per_metric": []}, "dt_halving": {"present": False, "per_metric": []}, "prior_tension": {"present": False, "n_total": 0, "n_tension": 0, "n_moderate": 0, "n_mislabeled_pd": 0, "parameters": []}, "parameter_ordering": {"present": False, "declared_constraints": [], "missing_parameters": [], "verifier_violations": [], "constraints": []}, "contracted_sweeps": {"present": False, "declared": [], "zero_variance_hits": [], "stage1_contracted": [], "stage1_uncontracted": []}, "provenance": None, "holdout_decomposition": None, "validation_guard": None},
                     "model_sources": {"present": False, "files": [], "excluded_while_sealed": 0},
                     "policy": {"present": False, "redacted_while_sealed": True},
                     "debug": {
@@ -5742,11 +7119,10 @@ def _scrub_json_bytes_for_bundle(
                 s for s in doc["stages"]
                 if isinstance(s, dict) and not _is_post_unlock_stage_name(str(s.get("stage") or ""))
             ]
-        for k in list(doc.keys()):
-            if _HOLDOUT_KEY_RE.search(str(k)) and str(k) != "holdout_looks":
-                doc.pop(k, None)
-        if isinstance(doc.get("verify_metrics"), dict):
-            doc["verify_metrics"] = {k: v for k, v in doc["verify_metrics"].items() if not _HOLDOUT_KEY_RE.search(str(k))}
+        doc.pop("claim_review", None)
+        doc.pop("publication", None)
+        doc.pop("policy_summary", None)
+        doc = _scrub_sealed_json_tree(doc, allow_meta_keys=True)
     if is_verify_cal and not allow_holdout:
         if isinstance(doc.get("hard_failures"), list):
             doc["hard_failures"] = [
@@ -5760,7 +7136,7 @@ def _scrub_json_bytes_for_bundle(
         if isinstance(doc.get("hard_codes"), list):
             doc["hard_codes"] = [c for c in doc["hard_codes"] if not _contains_holdout_disclosure(str(c))]
         if isinstance(doc.get("metrics"), dict):
-            doc["metrics"] = {k: v for k, v in doc["metrics"].items() if not _HOLDOUT_KEY_RE.search(str(k))}
+            doc["metrics"] = _scrub_sealed_json_tree(doc["metrics"], allow_meta_keys=True)
     return (json.dumps(_sanitize_json(doc), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
@@ -5826,13 +7202,8 @@ def _scrub_sealed_sidecar_for_bundle(path: Path) -> bytes | None:
     st, obj = _read_json_status(path)
     if st != "ok" or not isinstance(obj, dict):
         return None
-    doc = json.loads(json.dumps(obj))
-    if isinstance(doc.get("hypotheses"), dict):
-        doc["hypotheses"] = {
-            k: v for k, v in doc["hypotheses"].items()
-            if not _is_holdout_hyp_key(str(k))
-        }
-    return (json.dumps(_sanitize_json(_scrub_json_tree_secrets(doc)), indent=2, allow_nan=False) + "\n").encode("utf-8")
+    doc = _scrub_sealed_json_tree(json.loads(json.dumps(obj)), allow_meta_keys=True)
+    return (json.dumps(_sanitize_json(doc), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _scrub_sealed_calibration_json_for_bundle(path: Path) -> bytes | None:
@@ -5840,15 +7211,10 @@ def _scrub_sealed_calibration_json_for_bundle(path: Path) -> bytes | None:
     if st != "ok" or not isinstance(obj, dict):
         return None
     doc = json.loads(json.dumps(obj))
-    for k in list(doc.keys()):
-        if _HOLDOUT_KEY_RE.search(str(k)):
-            doc.pop(k, None)
     if "stream_accounting" in doc:
         doc["stream_accounting"] = _extract_stream_accounting(doc, allow_holdout=False)
-    for sec in ("hypotheses", "convergence", "fitted_parameters"):
-        if isinstance(doc.get(sec), dict):
-            doc[sec] = {k: v for k, v in doc[sec].items() if not _is_holdout_hyp_key(str(k))}
-    return (json.dumps(_sanitize_json(_scrub_json_tree_secrets(doc)), indent=2, allow_nan=False) + "\n").encode("utf-8")
+    doc = _scrub_sealed_json_tree(doc, allow_meta_keys=True)
+    return (json.dumps(_sanitize_json(doc), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _scrub_log_for_bundle(
@@ -5927,23 +7293,24 @@ def pack_run_bundle(
     if (parent.is_symlink() and str(parent) not in _mac_sys) or out_p.is_symlink():
         raise ValueError(f"Refusing to write run bundle to symlink path: {out_p}")
 
-    # Resolve run tuples: (sweep_label, job_id_label, app_path, log_path_or_None, job_path_or_None)
-    run_specs: list[tuple[str, str, Path, Path | None, Path | None]] = []
+    # Resolve run tuples: (sweep_label, job_id_label, app_path, raw_log_path_or_None, safe_log_path_or_None, job_path_or_None)
+    # Preserve raw_log_path distinctly from safe_log_path so symlinked/invalid host log_dir ALWAYS fails closed!
+    run_specs: list[tuple[str, str, Path, Path | None, Path | None, Path | None]] = []
     if sweep_dirs or sweeps_root is not None:
         pairs = discover_sweep_job_dirs(sweep_dirs=sweep_dirs, sweeps_root=sweeps_root, max_runs=max_runs)
         for sname, jd in pairs:
             app_p = jd / "out" / "app"
             raw_log_p = jd / "out" / "v3_logs"
+            has_raw_log = raw_log_p.exists() or raw_log_p.is_symlink()
             safe_log_p = raw_log_p if _is_confined_dir(jd, raw_log_p) else None
-            run_specs.append((sname, jd.name, app_p, safe_log_p, jd))
+            run_specs.append((sname, jd.name, app_p, raw_log_p if has_raw_log else None, safe_log_p, jd))
     elif app_dir is not None:
         app_p = Path(app_dir)
         if not app_p.is_dir() or app_p.is_symlink():
             raise ValueError(f"app_dir does not exist or is a symlink: {app_p}")
-        log_p = Path(log_dir) if log_dir is not None else None
-        if log_p is not None and (not log_p.is_dir() or log_p.is_symlink()):
-            log_p = None
-        run_specs.append((_bundle_slug(title or app_p.parent.name or "local"), _bundle_slug(app_p.name), app_p, log_p, None))
+        raw_log_p = Path(log_dir) if log_dir is not None else None
+        safe_log_p = raw_log_p if (raw_log_p is not None and raw_log_p.is_dir() and not raw_log_p.is_symlink()) else None
+        run_specs.append((_bundle_slug(title or app_p.parent.name or "local"), _bundle_slug(app_p.name), app_p, raw_log_p, safe_log_p, None))
     else:
         raise ValueError("Provide app_dir, sweep_dirs, or sweeps_root to pack_run_bundle")
 
@@ -5975,8 +7342,12 @@ def pack_run_bundle(
             packed_files += 1
 
             used_slots: set[tuple[str, str]] = set()
-            for idx, (sname, jid, app_p, log_p, jd) in enumerate(run_specs):
-                seal_status, currently_sealed, holdout_looks, allow_holdout = _resolve_holdout_seal(app_p, log_p, None)
+            for idx, (sname, jid, app_p, raw_log_p, log_p, jd) in enumerate(run_specs):
+                if raw_log_p is not None and log_p is None:
+                    # Explicitly supplied or present host log_dir is invalid/symlinked -> fail closed!
+                    seal_status, currently_sealed, holdout_looks, allow_holdout = "sealed", True, 0, False
+                else:
+                    seal_status, currently_sealed, holdout_looks, allow_holdout = _resolve_holdout_seal(app_p, raw_log_p, None)
                 sw_slug = _bundle_slug(sname, default="sweep")
                 job_slug = _bundle_slug(jid, default=f"run_{idx + 1}")
                 if (sw_slug, job_slug) in used_slots:
@@ -6072,6 +7443,7 @@ def pack_run_bundle(
                     "governance_appendix.html",
                     "calibration_dashboard.html",
                     "holdout_eval.json",
+                    "model_spec.yaml",
                 })
                 out_dir = app_p / "output"
                 if _is_confined_dir(app_p, out_dir):
@@ -6098,25 +7470,23 @@ def pack_run_bundle(
                             if nl != "holdout_seal_audit.json":
                                 if (
                                     nl in _SEALED_OUTPUT_EXACT_SKIP
-                                    or nl.startswith(("publication_brief", "policy_", "trial_replay", "rct_replay", "prospective_eval", "cea_", "scenario"))
+                                    or nl.startswith(("publication_brief", "policy_", "trial_replay", "rct_replay", "prospective_eval", "cea_", "scenario", "model_spec"))
                                     or _HOLDOUT_DATA_FILE_RE.search(rel_pos)
                                     or _SEALED_EXCLUDED_MODEL_SCRIPT_RE.search(rel_pos)
                                 ):
                                     skipped_counts["sealed_redacted"] += 1
                                     continue
                             if nl == "claim_review.json":
-                                cr_doc = _safe_json(p)
-                                src_tag = str(cr_doc.get("source") or "").lower()
-                                if src_tag and not src_tag.startswith(("pre_policy", "stage2a")):
-                                    skipped_counts["sealed_redacted"] += 1
-                                    continue
+                                # While sealed, never pack agent-writable output/claim_review.json (host pre_policy_claim_review.json lives in v3_logs/)
+                                skipped_counts["sealed_redacted"] += 1
+                                continue
                             if nl.startswith("calibration_fit") and nl.endswith(".csv"):
                                 _write_bytes(f"out/app/output/{rel_pos}", _filter_fit_csv_for_sealed_bundle(p))
                                 continue
                             if nl.startswith("posterior_draws") and nl.endswith(".csv"):
                                 _write_bytes(f"out/app/output/{rel_pos}", _filter_generic_csv_for_sealed_bundle(p, max_bytes=max_file_bytes))
                                 continue
-                            if nl == "posterior_diagnostics.json":
+                            if nl in ("posterior_diagnostics.json", "posterior_draws_summary.json"):
                                 cleaned_pd = _scrub_sealed_sidecar_for_bundle(p)
                                 if cleaned_pd is not None:
                                     _write_bytes(f"out/app/output/{rel_pos}", cleaned_pd)
@@ -6146,7 +7516,7 @@ def pack_run_bundle(
                         if _is_secret_filename(nl) or any(_is_secret_filename(pt.lower()) for pt in rel.parts[:-1]):
                             skipped_counts["secret_name"] += 1
                             continue
-                        if not allow_holdout and _SEALED_EXCLUDED_MODEL_SCRIPT_RE.search(rel_pos):
+                        if not allow_holdout and (nl.startswith("model_spec") or _SEALED_EXCLUDED_MODEL_SCRIPT_RE.search(rel_pos)):
                             skipped_counts["sealed_redacted"] += 1
                             continue
                         if nl.endswith(_BUNDLE_SKIP_SUFS) or ("_cache" in rel.parts[:-1] and not nl.endswith(".py")):

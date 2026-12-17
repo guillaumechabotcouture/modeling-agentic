@@ -49,6 +49,7 @@ DEFAULT_ACQUIRE_CACHE_BLOB_PREFIX = "outputs/acquire-cache"
 
 DEFAULT_TASK_SETS = (
     "tasks_e2e_v2_postcutoff_2026",
+    "tasks_e2e_v2_stress",
     "tasks_e2e_v2_oos",
     "tasks_e2e_v2",
 )
@@ -59,8 +60,26 @@ FORBIDDEN_PAYLOAD_NAMES = frozenset({
     "living_rubric.yaml",
     "adjudication_log.yaml",
     "rubric.yaml",
+    "truth.json",
+    "canonical_truth.json",
+    "reference_study.json",
+    "blinding.yaml",
+    "test.sh",
+    "ground_truth.json",
+    "ground_truth.yaml",
 })
-FORBIDDEN_PAYLOAD_DIRS = frozenset({"tests", "_truth"})
+FORBIDDEN_PAYLOAD_PREFIXES = (
+    "truth.json",
+    "canonical_truth.json",
+    "reference_study.json",
+    "living_rubric.yaml",
+    "problem_anatomy.yaml",
+    "dossier.yaml",
+    "adjudication_log.yaml",
+    "rubric.yaml",
+    "ground_truth.",
+)
+FORBIDDEN_PAYLOAD_DIRS = frozenset({"tests", "_truth", "ground_truth"})
 
 STAGE_SKIP_DIRS = frozenset({
     ".git",
@@ -88,30 +107,147 @@ def _slug(s: str, max_len: int = 24) -> str:
     return (cleaned or "task")[:max_len].strip("-")
 
 
+def _reject_symlink_ancestors(raw: Path, label: str) -> None:
+    cur_p = raw if raw.is_absolute() else (Path.cwd() / raw)
+    mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
+    while True:
+        if cur_p.is_symlink() and str(cur_p) not in mac_sys_links:
+            raise ValueError(f"{label} must not be or traverse a symlink: {raw}")
+        if cur_p.parent == cur_p:
+            break
+        cur_p = cur_p.parent
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def locate_task_dir(task_id: str, dmb_root: Path = DEFAULT_DMB_ROOT, tasks_dir: Path | None = None) -> tuple[Path, Path]:
-    """Return `(task_dir, dataset_dir)` for `task_id`, validating `instruction.md` exists."""
+    """Return `(task_dir, dataset_dir)` for `task_id`, validating confinement and non-symlink `instruction.md`."""
+    tid = str(task_id or "").strip()
+    if not tid or tid in (".", "..") or "/" in tid or "\\" in tid or "\x00" in tid or Path(tid).name != tid:
+        raise ValueError(f"Invalid task_id (must be a single safe directory name): {task_id!r}")
     search_dirs = [tasks_dir] if tasks_dir is not None else [dmb_root / name for name in DEFAULT_TASK_SETS]
     for ds in search_dirs:
-        cand = ds / task_id
-        if cand.is_dir() and (cand / "instruction.md").is_file():
+        if not ds.is_dir():
+            continue
+        ds_res = ds.resolve()
+        cand = ds / tid
+        if cand.is_symlink():
+            raise ValueError(f"Task directory must not be a symlink: {cand}")
+        if not cand.is_dir():
+            continue
+        cand_res = cand.resolve()
+        if not cand_res.is_relative_to(ds_res):
+            raise ValueError(f"Task directory escapes dataset root: {cand}")
+        instr = cand / "instruction.md"
+        if instr.is_symlink():
+            raise ValueError(f"Task instruction.md must not be a symlink: {instr}")
+        if instr.is_file():
+            if not instr.resolve().is_relative_to(cand_res):
+                raise ValueError(f"Task instruction.md escapes task directory: {instr}")
             return cand, ds
     raise FileNotFoundError(
         f"Task {task_id!r} with instruction.md not found under {[str(d) for d in search_dirs]}"
     )
 
 
-def assert_payload_blinded(stage_dir: Path) -> None:
-    """Fail closed if any forbidden DMB grading/truth file or directory exists inside the VM payload."""
+def _detect_task_local_data(task_dir: Path) -> Path | None:
+    """Return resolved `task_dir/environment/local_data` if present (confined, symlink-free, non-empty), else None."""
+    task_res = task_dir.resolve()
+    env_dir = task_dir / "environment"
+    if env_dir.is_symlink():
+        raise ValueError(f"Task environment directory must not be a symlink: {env_dir}")
+    if not env_dir.is_dir():
+        return None
+    ld_dir = env_dir / "local_data"
+    if ld_dir.is_symlink():
+        raise ValueError(f"Task local_data directory must not be a symlink: {ld_dir}")
+    if not ld_dir.is_dir():
+        return None
+    ld_res = ld_dir.resolve()
+    if not ld_res.is_relative_to(task_res):
+        raise ValueError(f"Task local_data escapes task directory: {ld_dir}")
+    has_file = False
+    for p in ld_dir.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"Task local_data must not contain symlinks: {p}")
+        rel_parts = p.relative_to(ld_dir).parts
+        if any(pt.startswith(".") for pt in rel_parts):
+            continue
+        if p.is_file():
+            has_file = True
+    return ld_res if has_file else None
+
+
+def _detect_task_pre_access_seal(task_dir: Path) -> Path | None:
+    """Return resolved `task_dir/environment/pre_access_holdout_seal.yaml` if present (confined, non-symlink), else None."""
+    task_res = task_dir.resolve()
+    env_dir = task_dir / "environment"
+    if env_dir.is_symlink():
+        raise ValueError(f"Task environment directory must not be a symlink: {env_dir}")
+    if not env_dir.is_dir():
+        return None
+    seal_p = env_dir / "pre_access_holdout_seal.yaml"
+    if seal_p.is_symlink():
+        raise ValueError(f"Task pre_access_holdout_seal.yaml must not be a symlink: {seal_p}")
+    if not seal_p.exists():
+        return None
+    if not seal_p.is_file():
+        raise ValueError(f"Task pre_access_holdout_seal.yaml must be a regular file: {seal_p}")
+    seal_res = seal_p.resolve()
+    if not seal_res.is_relative_to(task_res):
+        raise ValueError(f"Task pre_access_holdout_seal.yaml escapes task directory: {seal_p}")
+    return seal_res
+
+
+def _is_forbidden_payload_filename(name: str) -> bool:
+    nl = str(name or "").strip().lower()
+    return nl in FORBIDDEN_PAYLOAD_NAMES or any(nl.startswith(pfx) for pfx in FORBIDDEN_PAYLOAD_PREFIXES)
+
+
+def assert_payload_blinded(stage_dir: Path, *, task_dir: Path | None = None) -> None:
+    """Fail closed if any forbidden DMB grading/truth file, symlink, directory, or truth-matching hash exists in `.dmb_payload`."""
     dmb_payload = stage_dir / ".dmb_payload"
+    if dmb_payload.is_symlink() or not dmb_payload.is_dir():
+        raise RuntimeError(f"BLINDING VIOLATION: invalid or symlinked .dmb_payload directory: {dmb_payload}")
+    forbidden_hashes: dict[str, str] = {}
+    if task_dir is not None:
+        tests_dir = task_dir / "tests"
+        if tests_dir.is_dir() and not tests_dir.is_symlink():
+            for tp in sorted(tests_dir.rglob("*")):
+                if not tp.is_file() or tp.is_symlink():
+                    continue
+                try:
+                    if tp.stat().st_size >= 32:
+                        forbidden_hashes[_sha256_file_bytes(tp)] = tp.relative_to(task_dir).as_posix()
+                except OSError:
+                    continue
     for p in dmb_payload.rglob("*"):
-        if p.name in FORBIDDEN_PAYLOAD_NAMES:
+        if p.is_symlink():
+            raise RuntimeError(f"BLINDING VIOLATION: symlink {p} inside staged VM payload")
+        if _is_forbidden_payload_filename(p.name):
             raise RuntimeError(f"BLINDING VIOLATION: forbidden file {p} inside staged VM payload")
-        if p.is_dir() and p.name in FORBIDDEN_PAYLOAD_DIRS:
+        if p.is_dir() and p.name.lower() in FORBIDDEN_PAYLOAD_DIRS:
             raise RuntimeError(f"BLINDING VIOLATION: forbidden dir {p} inside staged VM payload")
+        if forbidden_hashes and p.is_file():
+            try:
+                if p.stat().st_size >= 32:
+                    h = _sha256_file_bytes(p)
+                    if h in forbidden_hashes:
+                        raise RuntimeError(
+                            f"BLINDING VIOLATION: staged payload file {p} matches grading artifact {forbidden_hashes[h]}"
+                        )
+            except OSError:
+                continue
     # Also ensure no DMB tests/truth accidentally copied anywhere under stage_dir/.dmb_payload
     instr = dmb_payload / "instruction.md"
-    if not instr.is_file() or instr.stat().st_size < 20:
-        raise RuntimeError(f"Missing or empty blinded instruction file: {instr}")
+    if instr.is_symlink() or not instr.is_file() or instr.stat().st_size < 20:
+        raise RuntimeError(f"Missing, symlinked, or empty blinded instruction file: {instr}")
 
 
 def parse_prepared_intake_map(raw_entries: list[str] | str | None) -> dict[str, Path]:
@@ -157,7 +293,9 @@ def stage_blinded_payload(
     agent_mode: str = "v3",
     prepared_intake_src: Path | None = None,
     local_data_src: Path | None = None,
+    pre_access_seal_src: Path | None = None,
     intervention_contract_src: Path | None = None,
+    task_dir: Path | None = None,
 ) -> Path:
     """Create a clean, blinded payload directory containing the code tree + ONLY `instruction.md`.
 
@@ -209,6 +347,8 @@ def stage_blinded_payload(
 
     payload_dir = dest_dir / ".dmb_payload"
     payload_dir.mkdir(parents=True, exist_ok=True)
+    if Path(instruction_path).is_symlink():
+        raise ValueError(f"instruction_path must not be a symlink: {instruction_path}")
     shutil.copy2(instruction_path, payload_dir / "instruction.md")
     if prepared_intake_src is not None:
         if agent_mode == "bare":
@@ -246,8 +386,7 @@ def stage_blinded_payload(
         if agent_mode == "bare":
             raise ValueError("local_data_src cannot be used with agent_mode='bare'")
         raw_local = Path(local_data_src).expanduser()
-        if raw_local.is_symlink():
-            raise ValueError(f"local_data_src must not be a symlink: {raw_local}")
+        _reject_symlink_ancestors(raw_local, "local_data_src")
         local_root = raw_local.resolve()
         if not local_root.is_dir():
             raise FileNotFoundError(f"local_data_src does not exist or is not a directory: {local_root}")
@@ -264,24 +403,36 @@ def stage_blinded_payload(
                 if n.startswith(".") or n == "__pycache__" or os.path.islink(os.path.join(d, n))
             ],
         )
+    if pre_access_seal_src is not None:
+        if prepared_intake_src is not None:
+            raise ValueError("pre_access_seal_src cannot be combined with prepared_intake_src")
+        if agent_mode == "bare":
+            raise ValueError("pre_access_seal_src cannot be used with agent_mode='bare'")
+        raw_seal = Path(pre_access_seal_src).expanduser()
+        _reject_symlink_ancestors(raw_seal, "pre_access_seal_src")
+        if _is_forbidden_payload_filename(raw_seal.name):
+            raise ValueError(f"BLINDING VIOLATION: pre_access_seal_src uses forbidden name: {raw_seal.name}")
+        if not raw_seal.is_file():
+            raise FileNotFoundError(f"pre_access_seal_src does not exist: {raw_seal}")
+        try:
+            import yaml as _yaml
+            seal_doc = _yaml.safe_load(raw_seal.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"pre_access_seal_src invalid YAML ({raw_seal}): {exc}") from exc
+        if not isinstance(seal_doc, dict) or not seal_doc:
+            raise ValueError(f"pre_access_seal_src must be a non-empty YAML mapping: {raw_seal}")
+        shutil.copy2(raw_seal.resolve(), payload_dir / "pre_access_holdout_seal.yaml")
     if intervention_contract_src is not None:
         if agent_mode == "bare":
             raise ValueError("intervention_contract_src cannot be used with agent_mode='bare'")
         raw_ic = Path(intervention_contract_src).expanduser()
-        cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
-        mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
-        while True:
-            if cur_p.is_symlink() and str(cur_p) not in mac_sys_links:
-                raise ValueError(f"intervention_contract_src must not be or traverse a symlink: {raw_ic}")
-            if cur_p.parent == cur_p:
-                break
-            cur_p = cur_p.parent
-        if raw_ic.name.lower() in FORBIDDEN_PAYLOAD_NAMES:
+        _reject_symlink_ancestors(raw_ic, "intervention_contract_src")
+        if _is_forbidden_payload_filename(raw_ic.name):
             raise ValueError(f"BLINDING VIOLATION: intervention_contract_src uses forbidden name: {raw_ic.name}")
         if not raw_ic.is_file():
             raise FileNotFoundError(f"intervention_contract_src does not exist: {raw_ic}")
         shutil.copy2(raw_ic.resolve(), payload_dir / "intervention_contract.yaml")
-    assert_payload_blinded(dest_dir)
+    assert_payload_blinded(dest_dir, task_dir=task_dir)
     return dest_dir
 
 
@@ -365,6 +516,7 @@ def build_vm_job_command(
     prepared_intake_rel_dir: str | None = None,
     local_data_rel_dir: str | None = None,
     local_data_exclude_regex: str | None = None,
+    pre_access_holdout_seal_rel_path: str | None = None,
     include_scratch_cache: bool = False,
     intervention_contract_rel_path: str | None = None,
 ) -> list[str]:
@@ -458,24 +610,77 @@ def build_vm_job_command(
             cmd.extend(["--local-data-dir", str(local_data_rel_dir)])
         if local_data_exclude_regex:
             cmd.extend(["--local-data-exclude-regex", str(local_data_exclude_regex)])
+        if pre_access_holdout_seal_rel_path:
+            cmd.extend(["--pre-access-holdout-seal", str(pre_access_holdout_seal_rel_path)])
         if intervention_contract_rel_path:
             cmd.extend(["--intervention-contract", str(intervention_contract_rel_path)])
     return cmd
 
 
 def _rmtree_safe(path: Path) -> None:
-    if not path.exists() or path.is_symlink():
+    if not path.exists() and not path.is_symlink():
         return
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.is_dir():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        path.unlink()
+        return
+
+    def _unlock_tree(root_dir: Path) -> None:
+        stack = [root_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    os.chmod(cur, stat.S_IMODE(st.st_mode) | 0o700)
+                except OSError:
+                    pass
+                try:
+                    with os.scandir(cur) as it:
+                        for ent in it:
+                            try:
+                                if ent.is_symlink():
+                                    continue
+                                if ent.is_dir(follow_symlinks=False):
+                                    stack.append(Path(ent.path))
+                                else:
+                                    try:
+                                        os.chmod(ent.path, 0o600)
+                                    except OSError:
+                                        pass
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+
+    _unlock_tree(path)
+
     def _on_err(func: Any, p: str, _exc: Any) -> None:
         try:
-            if not os.path.islink(os.path.dirname(p)):
-                os.chmod(os.path.dirname(p), 0o700)
+            parent = os.path.dirname(p)
+            if parent and not os.path.islink(parent):
+                os.chmod(parent, 0o700)
             if not os.path.islink(p):
                 os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
             func(p)
         except OSError:
             pass
-    shutil.rmtree(path, onerror=_on_err)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_err)
+    else:
+        shutil.rmtree(path, onerror=_on_err)
 
 
 def assemble_harbor_trial_dir(
@@ -537,6 +742,19 @@ def assemble_harbor_trial_dir(
     return trial_dir
 
 
+def _find_v45_stress_truth(dataset_dir: Path, task_id: str) -> Path | None:
+    """Return canonical truth JSON path for a v4.5 stress-suite task (no `reference_study.json`), else None."""
+    tests_dir = dataset_dir / task_id / "tests"
+    if not tests_dir.is_dir() or tests_dir.is_symlink():
+        return None
+    if (tests_dir / "reference_study.json").is_file():
+        return None
+    for cand in (tests_dir / "_truth" / "truth.json", tests_dir / "canonical_truth.json"):
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
+
+
 def grade_assembled_trial(
     *,
     trial_dir: Path,
@@ -546,10 +764,77 @@ def grade_assembled_trial(
     skip_reproduce: bool = False,
     repo_tree: Path | None = None,
 ) -> dict[str, Any]:
-    """Run `dmb grade-e2e` on an assembled trial dir and emit `verifier/dmb_report.json` + `verifier/reward.json`."""
+    """Grade an assembled trial dir (`dmb grade-e2e` or `v45_stress` grader) and emit `dmb_report.json` + `reward.json`."""
     snap_app = trial_dir / "verifier" / "submission_snapshot" / "app"
     ver_dir = trial_dir / "verifier"
     report_path = ver_dir / "dmb_report.json"
+
+    grade_env = dict(os.environ)
+    grade_env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    grade_env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+    grade_env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    grade_env.setdefault("DMB_REPRODUCE_TIMEOUT_SEC", "900")
+
+    stress_truth = _find_v45_stress_truth(dataset_dir, task_id)
+    if stress_truth is not None:
+        dmb_repo = dataset_dir.parent
+        py_bin = next(
+            (str(c) for c in (dmb_bin.parent / "python", dmb_bin.parent / "python3") if c.is_file()),
+            sys.executable,
+        )
+        pp_parts = [str(dmb_repo)]
+        if repo_tree and repo_tree.is_dir():
+            pp_parts.append(str(repo_tree))
+        if prev_pp := grade_env.get("PYTHONPATH", ""):
+            pp_parts.append(prev_pp)
+        grade_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+        cmd = [
+            py_bin,
+            "-m",
+            "generators.v45_stress.grade_stress_suite",
+            "--task",
+            task_id,
+            "--workspace",
+            str(snap_app),
+            "--truth",
+            str(stress_truth),
+            "--out-report",
+            str(report_path),
+            "--out-logs-dir",
+            str(ver_dir),
+        ]
+        if skip_reproduce:
+            cmd.append("--skip-repro")
+        cp = subprocess.run(cmd, capture_output=True, text=True, env=grade_env, cwd=str(dmb_repo), timeout=1200)
+        (ver_dir / "grade_e2e.log").write_text(cp.stdout + "\n--- STDERR ---\n" + cp.stderr, encoding="utf-8")
+        # Stress grader exits 0 on pass, 1 on legitimate benchmark fail (after writing report_path), >1 or missing report on crash
+        if cp.returncode not in (0, 1) or not report_path.is_file():
+            raise RuntimeError(f"v45 stress grader failed (rc={cp.returncode}): {(cp.stderr or cp.stdout)[-600:]}")
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        if not isinstance(rep, dict) or "overall_score" not in rep or "passed" not in rep:
+            raise RuntimeError(f"v45 stress grader produced malformed report at {report_path}")
+        score = float(rep.get("overall_score") or 0.0)
+        rep.setdefault("quality", score)
+        rep.setdefault("quality_gated", score if rep.get("passed") else 0.0)
+        rep.setdefault("quality_living", score)
+        rep.setdefault("contaminated", False)
+        rep.setdefault("needs_adjudication", False)
+        rep.setdefault("tier_rank", 1 if rep.get("passed") else 0)
+        report_path.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        reward = {
+            "contaminated": int(bool(rep.get("contaminated"))),
+            "needs_adjudication": int(bool(rep.get("needs_adjudication"))),
+            "passed": bool(rep.get("passed")),
+            "quality": rep["quality"],
+            "quality_gated": rep["quality_gated"],
+            "quality_living": rep["quality_living"],
+            "reward": score,
+            "tier_rank": rep["tier_rank"],
+        }
+        (ver_dir / "reward.json").write_text(json.dumps(reward, indent=2) + "\n", encoding="utf-8")
+        (ver_dir / "reward.txt").write_text(f"{score:.6f}\n", encoding="utf-8")
+        return rep
+
     cmd = [
         str(dmb_bin),
         "grade-e2e",
@@ -564,11 +849,6 @@ def grade_assembled_trial(
     ]
     if skip_reproduce:
         cmd.append("--skip-reproduce")
-    grade_env = dict(os.environ)
-    grade_env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
-    grade_env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
-    grade_env.setdefault("OPENBLAS_NUM_THREADS", "1")
-    grade_env.setdefault("DMB_REPRODUCE_TIMEOUT_SEC", "900")
     if repo_tree and repo_tree.is_dir():
         prev_pp = grade_env.get("PYTHONPATH", "")
         grade_env["PYTHONPATH"] = str(repo_tree) + (os.pathsep + prev_pp if prev_pp else "")
@@ -812,8 +1092,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
     local_data_src: Path | None = None
     if getattr(args, "local_data_dir", None):
         raw_ld = Path(args.local_data_dir).expanduser()
-        if raw_ld.is_symlink():
-            raise SystemExit(f"--local-data-dir must not be a symlink: {raw_ld}")
+        try:
+            _reject_symlink_ancestors(raw_ld, "--local-data-dir")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         if not raw_ld.is_dir():
             raise SystemExit(f"--local-data-dir does not exist or is not a directory: {raw_ld}")
         local_data_src = raw_ld.resolve()
@@ -876,6 +1158,46 @@ def cmd_launch(args: argparse.Namespace) -> int:
     scope_prefix_map = {"ev": "ev", "wmt": "wmt", "f6": "f6", "sv": "sv"}
     scope_pfx = scope_prefix_map.get(args.budget_scope, args.budget_scope)
 
+    # Pre-resolve and pre-validate ALL study specs before creating sweep_dir or staging any payload!
+    if raw_instr:
+        instr_p = Path(raw_instr).expanduser()
+        try:
+            _reject_symlink_ancestors(instr_p, "--instruction-file")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        instr_p = instr_p.resolve()
+        if not instr_p.is_file():
+            raise SystemExit(f"--instruction-file does not exist: {instr_p}")
+        custom_tid = _slug(instr_p.stem, max_len=32) or "custom-study"
+        study_specs: list[tuple[str, Path, Path | None, Path | None]] = [(custom_tid, instr_p, None, None)]
+    else:
+        study_specs = []
+        for tid in task_ids:
+            tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
+            study_specs.append((tid, tdir / "instruction.md", ds_dir, tdir))
+
+    resolved_studies: list[tuple[str, Path, Path | None, Path | None, Path | None, Path | None, Path | None]] = []
+    for tid, instr_path, ds_dir, task_dir in study_specs:
+        prep_src = prep_map.get(tid)
+        task_ld = _detect_task_local_data(task_dir) if task_dir is not None else None
+        task_seal = _detect_task_pre_access_seal(task_dir) if task_dir is not None else None
+        if task_ld is not None:
+            if agent_mode == "bare":
+                raise SystemExit(
+                    f"Task {tid!r} ships bundled local_data ({task_ld}), which is not supported in --agent bare mode"
+                )
+            if local_data_src is not None:
+                raise SystemExit(
+                    f"Task {tid!r} ships bundled local_data ({task_ld}); cannot silently override with --local-data-dir"
+                )
+        if task_seal is not None and agent_mode == "bare":
+            raise SystemExit(
+                f"Task {tid!r} ships pre_access_holdout_seal.yaml ({task_seal}), which is not supported in --agent bare mode"
+            )
+        eff_local_data_src = local_data_src if local_data_src is not None else (None if prep_src is not None else task_ld)
+        eff_pre_seal_src = None if prep_src is not None else task_seal
+        resolved_studies.append((tid, instr_path, ds_dir, task_dir, prep_src, eff_local_data_src, eff_pre_seal_src))
+
     sweep_dir = out_root / sweep
     sweep_dir.mkdir(parents=True, exist_ok=True)
     mpath = _manifest_path(out_root, sweep)
@@ -883,32 +1205,21 @@ def cmd_launch(args: argparse.Namespace) -> int:
     jobs_meta: dict[str, Any] = {}
     launch_plan: list[tuple[str, list[str], Path, Path]] = []
 
-    if raw_instr:
-        instr_p = Path(raw_instr).expanduser().resolve()
-        if not instr_p.is_file():
-            raise SystemExit(f"--instruction-file does not exist: {instr_p}")
-        custom_tid = _slug(instr_p.stem, max_len=32) or "custom-study"
-        study_specs: list[tuple[str, Path, Path | None]] = [(custom_tid, instr_p, None)]
-    else:
-        study_specs = []
-        for tid in task_ids:
-            tdir, ds_dir = locate_task_dir(tid, dmb_root=dmb_root, tasks_dir=tasks_dir_override)
-            study_specs.append((tid, tdir / "instruction.md", ds_dir))
-
-    for tid, instr_path, ds_dir in study_specs:
+    for tid, instr_path, ds_dir, task_dir, prep_src, eff_local_data_src, eff_pre_seal_src in resolved_studies:
         short = _slug(tid.removeprefix("tier3-"), max_len=16)
         jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
         job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
         cluster_prefix = f"{scope_pfx}-{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
-        prep_src = prep_map.get(tid)
         staged = stage_blinded_payload(
             repo_tree=repo_tree,
             instruction_path=instr_path,
             dest_dir=sweep_dir / "staged" / job_id,
             agent_mode=agent_mode,
             prepared_intake_src=prep_src,
-            local_data_src=local_data_src,
+            local_data_src=eff_local_data_src,
+            pre_access_seal_src=eff_pre_seal_src,
             intervention_contract_src=intervention_contract_src,
+            task_dir=task_dir,
         )
         payload_sha = _tree_payload_digest(staged / ".dmb_payload")
         include_cache = bool(getattr(args, "include_scratch_cache", False))
@@ -948,8 +1259,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
             max_upfront_lab_rounds=getattr(args, "max_upfront_lab_rounds", None),
             consortium_timeout_s=getattr(args, "consortium_timeout", None),
             prepared_intake_rel_dir=".dmb_payload/prepared_intake" if prep_src is not None else None,
-            local_data_rel_dir=".dmb_payload/local_data" if local_data_src is not None else None,
+            local_data_rel_dir=".dmb_payload/local_data" if eff_local_data_src is not None else None,
             local_data_exclude_regex=getattr(args, "local_data_exclude_regex", None),
+            pre_access_holdout_seal_rel_path=".dmb_payload/pre_access_holdout_seal.yaml" if eff_pre_seal_src is not None else None,
             include_scratch_cache=include_cache,
             intervention_contract_rel_path=".dmb_payload/intervention_contract.yaml" if intervention_contract_src is not None else None,
         )
@@ -966,7 +1278,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "log_path": str(log_p),
             "payload_sha256": payload_sha,
             "prepared_intake_src": str(prep_src) if prep_src is not None else None,
-            "local_data_src": str(local_data_src) if local_data_src is not None else None,
+            "local_data_src": str(eff_local_data_src) if eff_local_data_src is not None else None,
+            "pre_access_holdout_seal_src": str(eff_pre_seal_src) if eff_pre_seal_src is not None else None,
             "intervention_contract_src": str(intervention_contract_src) if intervention_contract_src is not None else None,
             "status": "dry_run" if args.dry_run else "launching",
             "returncode": None,
@@ -1106,6 +1419,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         info["trial_dir"] = str(trial_dir)
         print(f"[COLLECT] {jid} -> {trial_dir}")
         if not args.skip_grade:
+            if not info.get("dataset_dir"):
+                print(f"  [SKIP-GRADE] {jid}: no dataset_dir recorded (custom instruction-file run)")
+                continue
             # Grade against the exact staged code snapshot if kept, else fall back to recorded repo_tree (verifying git SHA!)
             staged_tree = out_root / sweep / "staged" / jid
             fallback_tree = Path(doc["repo_tree"]) if doc.get("repo_tree") else REPO_ROOT
