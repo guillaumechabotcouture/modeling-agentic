@@ -1358,11 +1358,12 @@ class V3Orchestrator:
                         still_locked = bool(led_fin.get("currently_sealed") or not led_fin.get("ever_unlocked"))
                         if still_locked:
                             if unhandled_exc and procs_quiesced:
-                                self._seal_mgr._sync_new_stage1_files_into_vault(
-                                    self.app_dir / "data_collected",
-                                    set(led_fin.get("stripped_files") or []),
-                                    set(led_fin.get("quarantined_files") or []),
-                                )
+                                if not (self.app_dir / "data_collected").is_symlink():
+                                    self._seal_mgr._sync_new_stage1_files_into_vault(
+                                        self.app_dir / "data_collected",
+                                        set(led_fin.get("stripped_files") or []),
+                                        set(led_fin.get("quarantined_files") or []),
+                                    )
                                 from v3.holdout_seal import _atomic_swap_dir as _restore_swap_dir
                                 _restore_swap_dir(self._seal_mgr.vault_dir, self.app_dir / "data_collected")
                             else:

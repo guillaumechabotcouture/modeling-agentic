@@ -309,6 +309,15 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
     dr_no_fp = HoldoutSealManager(ap_no_fp, st_no_fp).dry_run_seal_check()
     assert dr_no_fp["ok"] is True and dr_no_fp["residual_leak_warnings"] == [], dr_no_fp
 
+    # Metadata column `publication_year` must NOT cause a filtered primary CSV to be quarantined
+    ap_pub, st_pub = _setup_workspace(
+        tmp_path / "pub_year_meta",
+        {"mode": "tabular_filter", "rules": [{"glob": "obs.csv", "column": "obs_year", "op": ">=", "value": 2020}]},
+        {"obs.csv": (["obs_year", "publication_year", "v"], [[2019, 2021, 10], [2020, 2021, 99]])},
+    )
+    ld_pub = HoldoutSealManager(ap_pub, st_pub).seal_from_contract()
+    assert ld_pub["seal_status"] == "sealed" and (ap_pub / "data_collected" / "obs.csv").is_file()
+
     # 5. Zero-padded CSV cells against numeric `in` rule fail closed (strip ambiguous rows & mark partially_sealed)
     ap_zp, st_zp = _setup_workspace(
         tmp_path / "zero_pad_in",
@@ -419,6 +428,7 @@ def test_v456_csv_edge_cases_short_rows_bom_multiline_drop_whitespace_and_cutoff
         ("na_sentinel", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": [2019, "NA"]}, "year,v\n2019,1\n2020,999\n"),
         ("zpad_target", {"glob": "primary.csv", "column": "year", "op": "not_in", "value": ["02019"]}, "year,v\n02019,1\n02020,999\n"),
         ("zpad_aux", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "year,v\n2019,1\n02020,999\n"),
+        ("midyear_annual_aux", {"glob": "primary.csv", "column": "date", "op": ">=", "value": "2020-03-01"}, "year,v\n2019,1\n2020,999\n"),
         ("aux_blank_hdr", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "\nyear,v\n2019,1\n2020,999\n"),
         ("aux_wide_row", {"glob": "primary.csv", "column": "year", "op": ">=", "value": 2020}, "year,v\n2019,1\n2020,extra,999\n"),
     ):

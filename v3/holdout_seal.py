@@ -1326,6 +1326,9 @@ def _update_manifest_hashes(data_dir: Path, raw_hashes: dict[str, str], quaranti
     man_p.write_text(json.dumps(man, indent=2), encoding="utf-8")
     return derived
 
+_NON_OBS_TEMPORAL_TOKENS = ("publication", "pub_", "publish", "birth", "cohort", "release", "updated", "fetched", "accessed", "citation")
+
+
 def _is_temporal_leak_cell(
     raw_val: str,
     min_cut: datetime.date | None,
@@ -1351,7 +1354,8 @@ def _is_temporal_leak_cell(
             yr = None
     if yr is not None:
         d_yr = datetime.date(yr, 1, 1)
-        if (min_cut is not None and d_yr >= min_cut) or (yr in excl):
+        explicitly_allowed_jan1 = any(d_yr in ok_dates for _, _, ok_dates, _ in (date_spans or ()))
+        if (min_cut is not None and yr >= min_cut.year and not (explicitly_allowed_jan1 and d_yr < min_cut)) or (yr in excl):
             return True
         for lo_d, hi_d, ok_dates, ok_full_yrs in (date_spans or ()):
             if lo_d <= d_yr <= hi_d and d_yr not in ok_dates and yr not in ok_full_yrs:
@@ -1397,7 +1401,12 @@ def _scan_residual_temporal_leaks(
                 if leaked_rels is not None:
                     leaked_rels.add(rel)
                 continue
-            yr_idxs = [i for i, c in enumerate(header) if c and _TEMPORAL_COL_RE.search(c.strip())]
+            yr_idxs = [
+                i for i, c in enumerate(header)
+                if c
+                and not any(tok in c.strip().lower() for tok in _NON_OBS_TEMPORAL_TOKENS)
+                and _TEMPORAL_COL_RE.search(c.strip())
+            ]
             n_hit, wide_row = 0, False
             for row in reader:
                 if not any(str(c).strip() for c in row):
@@ -2176,9 +2185,11 @@ class HoldoutSealManager:
                 led["events"].append({"ts": ts, "action": "seal_noop_unsealed", "rule_errors": rule_errors[:10]})
                 self._save_ledger(led); return led
             if leaked_aux:
+                stripped_set = set(stripped)
                 for lrel in sorted(leaked_aux):
-                    (stage_data / lrel).unlink(missing_ok=True)
-                    quarantined.add(lrel)
+                    if lrel not in stripped_set:
+                        (stage_data / lrel).unlink(missing_ok=True)
+                        quarantined.add(lrel)
                 _update_manifest_hashes(stage_data, raw_hashes, quarantined)
             _atomic_swap_dir(stage_data, self.stripped_cache_dir); _atomic_swap_dir(stage_data, data_dir)
             seal_st = "partially_sealed" if (all_unsealed or leaks) else "sealed"
