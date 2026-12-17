@@ -598,8 +598,12 @@ def test_pack_run_bundle_scrubs_secrets_caches_holdout_and_roundtrips(tmp_path: 
     (app_dir / "model" / "_cache" / "blob.pkl").write_bytes(b"pickle-bytes")
     (app_dir / "output" / ".env").write_text("OPENAI_API_KEY=sk-proj-neverpackthis123456\n", encoding="utf-8")
     (app_dir / "data_collected").mkdir(exist_ok=True)
-    (app_dir / "data_collected" / "manifest.json").write_text(json.dumps({"files": [{"filename": "series.csv", "source": "reg"}]}), encoding="utf-8")
-    (app_dir / "data_collected" / "series.csv").write_text("year,val\n2020,10\n", encoding="utf-8")
+    (app_dir / "data_collected" / "manifest.json").write_text(
+        json.dumps({"files": [{"filename": "series_train.csv", "source": "reg"}, {"filename": "series_unsplit.csv", "source": "reg"}]}),
+        encoding="utf-8",
+    )
+    (app_dir / "data_collected" / "series_train.csv").write_text("year,val\n2020,10\n", encoding="utf-8")
+    (app_dir / "data_collected" / "series_unsplit.csv").write_text("year,val\n2020,10\n2025,888999\n", encoding="utf-8")
     (app_dir / "data_collected" / "report.pdf").write_bytes(b"%PDF-1.4 fake pdf")
     (app_dir / "data_collected" / "data_forensics.md").write_text("SENTINEL_FORENSICS_SEALED_123\n", encoding="utf-8")
 
@@ -613,7 +617,8 @@ def test_pack_run_bundle_scrubs_secrets_caches_holdout_and_roundtrips(tmp_path: 
         assert "shared_study/calibration_dashboard.html" in names
         assert "shared_study/bundle_manifest.json" in names
         assert any(n.endswith("out/app/model/engine.py") for n in names)
-        assert any(n.endswith("out/app/data_collected/series.csv") for n in names)
+        assert any(n.endswith("out/app/data_collected/series_train.csv") for n in names)
+        assert not any(n.endswith("out/app/data_collected/series_unsplit.csv") for n in names)
         # Excluded: binary caches, secrets, raw PDF (include_media=False), and sealed post-unlock files
         assert not any(n.endswith("blob.pkl") for n in names)
         assert not any(n.endswith(".env") for n in names)

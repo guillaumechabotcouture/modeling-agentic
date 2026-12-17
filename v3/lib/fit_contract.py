@@ -26,14 +26,25 @@ from v3.holdout_seal import _PREHOLDOUT_SPLITS, _is_holdout_fit_split
 # ---------------------------------------------------------------------------
 
 _SAFE_PREHOLDOUT_SPLITS: tuple[str, ...] = tuple(_PREHOLDOUT_SPLITS) + ("pivotal_target", "stage1", "benchmark")
+_TRAIN_ONLY_SPLITS: frozenset[str] = frozenset({"train", "fit", "calibration", "in_sample", "training"})
+_MODEL_COL_CANDIDATES: tuple[str, ...] = ("model", "hypothesis", "model_id", "hypothesis_id", "member")
+_HYP_SUFFIX_RE = re.compile(r"^(?P<base>.+?)[_-](?P<tag>h\d+[a-z]?|hyp\d+[a-z]?|stacked|ensemble)$", re.I)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _HOLDOUT_PATH_RE = re.compile(
-    r"(?:^|[/_.-])(?<!pre_)(?<!pre-)(?:holdout\d*|held_?out\d*|unblind(?:ed)?|post_?cutoff|post_?unlock|out_of_sample|sealed_?eval|test_split|oos|stage2b)(?:[/_.-]|$)",
+    r"(?:^|[/_.\-|:,;\s])(?<!pre_)(?<!pre-)(?:holdout\d*|held_?out\d*|unblind(?:ed)?|post_?cutoff|post_?unlock|out_of_sample|sealed_?eval|test_split|oos|stage2b)(?:[/_.\-|:,;\s]|$)",
     re.I,
 )
 _HOLDOUT_TEXT_RE = re.compile(
     r"(?i)(?<![a-z])(?<!pre[-_ ])(?:holdout|held[-_ ]?out|out[-_ ]?of[-_ ]?sample|post[-_ ]?unlock|unblinded)(?![a-z])"
 )
 _MISSING_STRS = frozenset({"", "na", "n/a", "nan", "null", "none", "missing", "unreported", "nd", "-", "—"})
+_RATE_PHRASE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:per[\s_/-]*(?:100k|100000|10k|10000|1000|million|1m|capita|person[\s_/-]*year|py)|/\s*(?:100k|1000|million|py|yr|year)|rate|hazard|density)(?:$|[^a-z0-9])",
+    re.I,
+)
+_SEALED_OUTCOME_META_KEYS = frozenset({
+    "observed", "obs", "actual", "truth", "modeled", "predicted", "ci_low", "ci_high", "wape", "holdout_wape", "values", "counts",
+})
 
 _ISO_YMD_RE = re.compile(r"^\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s*$")
 _ISO_YM_RE = re.compile(r"^\s*(\d{4})[-/](\d{1,2})\s*$")
@@ -236,54 +247,65 @@ def parse_calendar_bounds(
             pass
     if (m := _ISO_YM_RE.match(p_str)):
         yr, mo = int(m.group(1)), int(m.group(2))
-        if 1 <= mo <= 12:
-            ds = datetime.date(yr, mo, 1)
-            de = _month_end(yr, mo)
-            t0 = _date_to_dec_year(ds)
-            t1 = _date_to_dec_year(de + datetime.timedelta(days=1))
-            return {
-                "is_calendar": True,
-                "date_start": ds.isoformat(),
-                "date_end": de.isoformat(),
-                "t_start": round(t0, 6),
-                "t_end": round(t1, 6),
-                "t_mid": round(0.5 * (t0 + t1), 6),
-                "span_years": round(t1 - t0, 6),
-                "cadence": inferred_cad or "monthly",
-            }
+        if 1800 <= yr <= 2200 and 1 <= mo <= 12:
+            try:
+                ds = datetime.date(yr, mo, 1)
+                de = _month_end(yr, mo)
+                t0 = _date_to_dec_year(ds)
+                t1 = _date_to_dec_year(de + datetime.timedelta(days=1))
+                return {
+                    "is_calendar": True,
+                    "date_start": ds.isoformat(),
+                    "date_end": de.isoformat(),
+                    "t_start": round(t0, 6),
+                    "t_end": round(t1, 6),
+                    "t_mid": round(0.5 * (t0 + t1), 6),
+                    "span_years": round(t1 - t0, 6),
+                    "cadence": inferred_cad or "monthly",
+                }
+            except ValueError:
+                pass
     if (m := _ISO_Q_RE.match(p_str)):
         yr, q = int(m.group(1)), int(m.group(2))
-        m0 = (q - 1) * 3 + 1
-        ds, de = datetime.date(yr, m0, 1), _month_end(yr, m0 + 2)
-        t0, t1 = _date_to_dec_year(ds), _date_to_dec_year(de + datetime.timedelta(days=1))
-        return {
-            "is_calendar": True,
-            "date_start": ds.isoformat(),
-            "date_end": de.isoformat(),
-            "t_start": round(t0, 6),
-            "t_end": round(t1, 6),
-            "t_mid": round(0.5 * (t0 + t1), 6),
-            "span_years": round(t1 - t0, 6),
-            "cadence": inferred_cad or "quarterly",
-        }
+        if 1800 <= yr <= 2200:
+            try:
+                m0 = (q - 1) * 3 + 1
+                ds, de = datetime.date(yr, m0, 1), _month_end(yr, m0 + 2)
+                t0, t1 = _date_to_dec_year(ds), _date_to_dec_year(de + datetime.timedelta(days=1))
+                return {
+                    "is_calendar": True,
+                    "date_start": ds.isoformat(),
+                    "date_end": de.isoformat(),
+                    "t_start": round(t0, 6),
+                    "t_end": round(t1, 6),
+                    "t_mid": round(0.5 * (t0 + t1), 6),
+                    "span_years": round(t1 - t0, 6),
+                    "cadence": inferred_cad or "quarterly",
+                }
+            except ValueError:
+                pass
     if (m := _ISO_H_RE.match(p_str)):
         yr, h = int(m.group(1)), int(m.group(2))
-        m0 = 1 if h == 1 else 7
-        ds, de = datetime.date(yr, m0, 1), _month_end(yr, m0 + 5)
-        t0, t1 = _date_to_dec_year(ds), _date_to_dec_year(de + datetime.timedelta(days=1))
-        return {
-            "is_calendar": True,
-            "date_start": ds.isoformat(),
-            "date_end": de.isoformat(),
-            "t_start": round(t0, 6),
-            "t_end": round(t1, 6),
-            "t_mid": round(0.5 * (t0 + t1), 6),
-            "span_years": round(t1 - t0, 6),
-            "cadence": inferred_cad or "semiannual",
-        }
+        if 1800 <= yr <= 2200:
+            try:
+                m0 = 1 if h == 1 else 7
+                ds, de = datetime.date(yr, m0, 1), _month_end(yr, m0 + 5)
+                t0, t1 = _date_to_dec_year(ds), _date_to_dec_year(de + datetime.timedelta(days=1))
+                return {
+                    "is_calendar": True,
+                    "date_start": ds.isoformat(),
+                    "date_end": de.isoformat(),
+                    "t_start": round(t0, 6),
+                    "t_end": round(t1, 6),
+                    "t_mid": round(0.5 * (t0 + t1), 6),
+                    "span_years": round(t1 - t0, 6),
+                    "cadence": inferred_cad or "semiannual",
+                }
+            except ValueError:
+                pass
     if (m := _ISO_W_RE.match(p_str)):
         yr, wk = int(m.group(1)), int(m.group(2))
-        if 1 <= wk <= 53:
+        if 1800 <= yr <= 2200 and 1 <= wk <= 53:
             try:
                 ds = datetime.date.fromisocalendar(yr, wk, 1)
                 de = ds + datetime.timedelta(days=6)
@@ -397,11 +419,16 @@ def _norm_unit_label(raw: Any) -> str:
     return re.sub(r"[^a-z0-9_/%]+", "_", s).strip("_")
 
 
-def load_stream_metadata(app_dir: Path | None, cal_doc: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+def load_stream_metadata(
+    app_dir: Path | None,
+    cal_doc: Mapping[str, Any] | None = None,
+    *,
+    errors: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Load per-stream metadata from `calibration.json['stream_metadata']` and/or `output/stream_metadata.json`."""
     merged: dict[str, dict[str, Any]] = {}
 
-    def _ingest(raw: Any) -> None:
+    def _ingest(raw: Any, source_label: str) -> None:
         if isinstance(raw, dict):
             for k, v in raw.items():
                 if isinstance(v, dict):
@@ -413,21 +440,91 @@ def load_stream_metadata(app_dir: Path | None, cal_doc: Mapping[str, Any] | None
                 k = str(it.get("stream_id") or it.get("stream") or it.get("metric") or "").strip()
                 if k:
                     merged[k] = dict(it)
+        elif raw is not None and errors is not None:
+            errors.append(f"malformed {source_label}: expected dict or list")
 
     if isinstance(cal_doc, Mapping):
-        _ingest(cal_doc.get("stream_metadata") or cal_doc.get("streams"))
+        if "stream_metadata" in cal_doc or "streams" in cal_doc:
+            _ingest(cal_doc.get("stream_metadata") if "stream_metadata" in cal_doc else cal_doc.get("streams"), "calibration.json['stream_metadata']")
     if app_dir is not None:
         sm_p = _confine_file(app_dir / "output", "stream_metadata.json")
-        if sm_p is not None and sm_p.stat().st_size <= 4 * 1024 * 1024:
-            try:
-                loaded = json.loads(sm_p.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(loaded, dict):
-                    _ingest(loaded.get("streams") if "streams" in loaded else loaded)
-                elif isinstance(loaded, list):
-                    _ingest(loaded)
-            except Exception:
-                pass
+        if sm_p is not None:
+            if sm_p.stat().st_size > 4 * 1024 * 1024:
+                if errors is not None:
+                    errors.append("output/stream_metadata.json exceeds 4 MiB safety limit")
+            else:
+                try:
+                    loaded = json.loads(sm_p.read_text(encoding="utf-8", errors="replace"))
+                except Exception as exc:
+                    if errors is not None:
+                        errors.append(f"malformed output/stream_metadata.json: {exc}")
+                else:
+                    if isinstance(loaded, dict):
+                        _ingest(loaded.get("streams") if "streams" in loaded else loaded, "output/stream_metadata.json")
+                    elif isinstance(loaded, list):
+                        _ingest(loaded, "output/stream_metadata.json")
+                    elif errors is not None:
+                        errors.append("malformed output/stream_metadata.json: root must be JSON object or list")
     return merged
+
+
+def redact_stream_metadata_for_sealed(
+    stream_meta: Mapping[str, Any] | None,
+    *,
+    allow_holdout: bool,
+) -> dict[str, dict[str, Any]]:
+    """Redact holdout entries, outcome fields, and holdout disclosures from stream metadata while sealed."""
+    if not isinstance(stream_meta, Mapping):
+        return {}
+    if allow_holdout:
+        return {str(k): dict(v) for k, v in stream_meta.items() if isinstance(v, Mapping)}
+
+    safe: dict[str, dict[str, Any]] = {}
+    for k, v in stream_meta.items():
+        ks = str(k).strip()
+        if not ks or not isinstance(v, Mapping):
+            continue
+        if _HOLDOUT_PATH_RE.search(ks) or _HOLDOUT_TEXT_RE.search(ks):
+            continue
+        # Check leading split token if key is `split|metric|stratum`
+        parts = ks.split("|")
+        if len(parts) >= 3 and parts[0].strip() and not _is_allowed_preholdout_split(parts[0].strip()):
+            continue
+        sp = str(v.get("split") or "").strip()
+        if sp and not _is_allowed_preholdout_split(sp):
+            continue
+        cleaned: dict[str, Any] = {}
+        for fk, fv in v.items():
+            fkl = str(fk).strip().lower()
+            if fkl in _SEALED_OUTCOME_META_KEYS or _HOLDOUT_PATH_RE.search(fkl) or _HOLDOUT_TEXT_RE.search(fkl):
+                continue
+            if isinstance(fv, str):
+                if _HOLDOUT_TEXT_RE.search(fv) or _HOLDOUT_PATH_RE.search(fv):
+                    cleaned[str(fk)] = "[redacted while sealed]"
+                else:
+                    cleaned[str(fk)] = fv
+            elif isinstance(fv, (int, float, bool)) or fv is None:
+                cleaned[str(fk)] = fv
+        safe[ks] = cleaned
+    return safe
+
+
+def is_primary_model_row(row: Mapping[str, Any]) -> bool:
+    """Canonical primary/ensemble row check shared by verifier and dashboard (#545, #546)."""
+    for col in _MODEL_COL_CANDIDATES:
+        raw_m = row.get(col)
+        if raw_m is None:
+            for rk, rv in row.items():
+                if rk is not None and str(rk).strip().lower() == col:
+                    raw_m = rv
+                    break
+        if raw_m is not None and str(raw_m).strip():
+            return normalize_model_tag(raw_m) == "stacked"
+    met = str(row.get("metric") or "").strip()
+    m = _HYP_SUFFIX_RE.match(met)
+    if m:
+        return normalize_model_tag(m.group("tag")) == "stacked"
+    return True
 
 
 def _lookup_stream_meta(
@@ -466,45 +563,59 @@ def classify_stream_unit_group(
     """Return `(group_key, unit_label, is_legacy_unknown)` preventing mixed-unit WAPE distortion (#546).
 
     - Explicit `unit_group` / `scoring_group` wins immediately (not legacy unknown).
-    - Explicit `units` normalizes into `proportion_fraction` vs `proportion_percent` vs `count:<unit>` vs `unit:<unit>`.
-    - When metadata is omitted, recognized metric families (`cases`, `deaths`, `coverage`, `rate`, etc.) are
-      grouped into compatible dimensional families so `cases` and `coverage` are NEVER pooled together,
-      while compatible count streams (e.g., `cases` across strata) remain in a single pooled group!
+    - Both fraction `[0, 1]` and percentage `[0, 100]` encodings map to the single canonical group `"proportion"`
+      (with percent rows scale-normalized by `/ 100` before pooling) so scores and calibration gates are
+      strictly invariant to fraction vs percentage-point reporting across any number of proportion streams.
+    - Compound rate identifiers (`per_million`, `per_100k`, `per_capita`, `per_person_year`, etc.) match before
+      count token inspection so `cases_per_million` is never pooled with raw case counts.
     - Unrecognized legacy metrics with no unit metadata get per-metric `legacy_untyped:<metric>` with
       `is_legacy_unknown=True` so callers report the comparability limitation and fail closed.
     """
     ug = str(unit_group or "").strip().lower()
     un = _norm_unit_label(units)
     if ug:
+        if ug in ("proportion:fraction", "proportion:percent", "proportion_fraction", "proportion_percent", "percent", "percentage"):
+            return "proportion", (un or ("percent" if "percent" in ug else "proportion")), False
         return ug, un or ug, False
     if un:
         if un == "percent":
-            return "proportion:percent", "percent", False
+            return "proportion", "percent", False
         if un == "proportion":
-            return "proportion:fraction", "proportion", False
+            return "proportion", "proportion", False
+        if _RATE_PHRASE_RE.search(un) or "per_" in un or "/" in un:
+            return f"rate:{un}", un, False
         if un in _EXPLICIT_COUNT_UNITS:
             return f"count:{un}", un, False
-        if "per_" in un or "/" in un or "rate" in un:
-            return f"rate:{un}", un, False
         return f"unit:{un}", un, False
 
-    toks = _tok_set(metric)
     m_low = str(metric or "").strip().lower() or "metric"
-    if toks & _RATE_TOKENS or "per_100k" in m_low or "per_1000" in m_low or "per_capita" in m_low:
+    toks = _tok_set(m_low)
+    if _RATE_PHRASE_RE.search(m_low) or (toks & _RATE_TOKENS):
         return f"rate:{m_low}", "rate", False
     if toks & _PROPORTION_TOKENS:
-        # Both fraction [0,1] and percentage [0,100] encodings map to a single dimensionless proportion group
-        # per encoding scale so two differently-encoded proportion streams do not distort each other either.
         if obs_values:
             max_abs = max((abs(float(v)) for v in obs_values if math.isfinite(float(v))), default=0.0)
             if max_abs > 1.05:
-                return "proportion:percent_inferred", "percent_inferred", False
-            return "proportion:fraction_inferred", "fraction_inferred", False
-        return "proportion:inferred", "proportion", False
+                return "proportion", "percent_inferred", False
+            return "proportion", "proportion_inferred", False
+        return "proportion", "proportion", False
     for fam_name, fam_toks in _COUNT_TYPE_TOKENS:
         if toks & fam_toks:
             return f"count:{fam_name}", fam_name, False
     return f"legacy_untyped:{m_low}", "unknown", True
+
+
+def _row_is_explicit_missing(r: Mapping[str, Any]) -> bool:
+    raw_miss = str(r.get("is_missing") or "").strip().lower()
+    return raw_miss in ("true", "1", "yes")
+
+
+def _row_has_usable_pair(r: Mapping[str, Any]) -> bool:
+    if _row_is_explicit_missing(r):
+        return False
+    o = _to_float_opt(r.get("observed"))
+    m = _to_float_opt(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted"))
+    return o is not None and m is not None
 
 
 def _metric_base_without_cadence(metric: str) -> str:
@@ -533,46 +644,55 @@ def detect_derived_summary_rows(
     kept: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
 
-    # First pass: track fine-cadence (monthly/weekly/daily/quarterly) years present per (split, base_metric, stratum)
-    fine_years_by_key: dict[tuple[str, str, str], set[int]] = defaultdict(set)
-    fine_row_counts: dict[tuple[str, str, str, int], int] = defaultdict(int)
-    for raw in rows:
-        r = dict(raw)
-        sp = str(r.get("split") or "").strip().lower()
-        met = str(r.get("metric") or "").strip()
-        strat = str(r.get("stratum") or "").strip().lower()
-        meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
-        role = str(r.get("scoring_role") or r.get("likelihood_role") or meta.get("scoring_role") or meta.get("likelihood_role") or "").strip().lower()
-        if role in _EXCLUDED_SCORING_ROLES or meta.get("derived_from") or meta.get("aggregates_stream") or r.get("derived_from"):
-            continue
-        cad, yr = _row_calendar_cadence_and_year(r)
-        if cad in ("daily", "weekly", "monthly", "quarterly", "semiannual") and yr is not None:
-            bk = (sp, _metric_base_without_cadence(met), strat)
-            fine_years_by_key[bk].add(yr)
-            fine_row_counts[(sp, _metric_base_without_cadence(met), strat, yr)] += 1
-
-    # Second pass: filter explicit derived/diagnostic roles AND automatic annual-overlapping-monthly summaries
-    for raw in rows:
-        r = dict(raw)
+    def _row_exclusion_reason(r: Mapping[str, Any]) -> str | None:
         sp = str(r.get("split") or "").strip().lower()
         met = str(r.get("metric") or "").strip()
         strat = str(r.get("stratum") or "").strip().lower()
         meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
         role = str(r.get("scoring_role") or r.get("likelihood_role") or meta.get("scoring_role") or meta.get("likelihood_role") or "").strip().lower()
         derived_from = str(r.get("derived_from") or meta.get("derived_from") or meta.get("aggregates_stream") or "").strip()
-        entered_obj = r.get("entered_objective") if "entered_objective" in r else meta.get("entered_objective")
+        entered_obj = r.get("entered_objective") if (r.get("entered_objective") not in (None, "")) else meta.get("entered_objective")
         if isinstance(entered_obj, str):
             entered_obj = entered_obj.strip().lower() not in ("false", "0", "no")
-
         if role in _EXCLUDED_SCORING_ROLES:
-            excluded.append({**r, "_exclude_reason": f"scoring_role={role}"})
-            continue
-        if entered_obj is False:
-            excluded.append({**r, "_exclude_reason": "entered_objective=false"})
-            continue
+            return f"scoring_role={role}"
+        # Only training splits use `entered_objective=False` for exclusion; out-of-sample rolling/holdout
+        # forecasts legitimately never entered the fitting objective and must stay scored unless explicitly
+        # tagged `scoring_role` excluded or `derived_from`.
+        if entered_obj is False and (not sp or sp in _TRAIN_ONLY_SPLITS):
+            return "entered_objective=false"
         if derived_from:
-            excluded.append({**r, "_exclude_reason": f"derived_from={derived_from}"})
+            return f"derived_from={derived_from}"
+        return None
+
+    # First pass: record fine-cadence years ONLY for eligible rows with usable numeric (obs, mod) pairs
+    fine_years_by_key: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+    fine_row_counts: dict[tuple[str, str, str, int], int] = defaultdict(int)
+    for raw in rows:
+        r = dict(raw)
+        if not _row_has_usable_pair(r):
             continue
+        if _row_exclusion_reason(r) is not None:
+            continue
+        sp = str(r.get("split") or "").strip().lower()
+        met = str(r.get("metric") or "").strip()
+        strat = str(r.get("stratum") or "").strip().lower()
+        cad, yr = _row_calendar_cadence_and_year(r)
+        if cad in ("daily", "weekly", "monthly", "quarterly", "semiannual") and yr is not None:
+            bk = (sp, _metric_base_without_cadence(met), strat)
+            fine_years_by_key[bk].add(yr)
+            fine_row_counts[(*bk, yr)] += 1
+
+    # Second pass: filter explicit derived/diagnostic roles AND overlapping annual summaries over valid fine-cadence rows
+    for raw in rows:
+        r = dict(raw)
+        rsn = _row_exclusion_reason(r)
+        if rsn is not None:
+            excluded.append({**r, "_exclude_reason": rsn})
+            continue
+        sp = str(r.get("split") or "").strip().lower()
+        met = str(r.get("metric") or "").strip()
+        strat = str(r.get("stratum") or "").strip().lower()
         cad, yr = _row_calendar_cadence_and_year(r)
         bk = (sp, _metric_base_without_cadence(met), strat)
         if cad == "annual" and yr is not None and yr in fine_years_by_key.get(bk, set()) and fine_row_counts.get((*bk, yr), 0) >= 2:
@@ -589,30 +709,34 @@ def compute_group_aware_wape(
     stream_meta: Mapping[str, dict[str, Any]] | None = None,
     scoring_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute unit-safe, overlap-free WAPE shared by BOTH verifier and dashboard (#546).
-
-    - Excludes derived summaries / overlapping coarser summaries so counts are never double-weighted.
-    - Computes exact observation-weighted pooled WAPE `sum(|m-o|)/sum(|o|)` WITHIN each compatible unit group.
-    - Reports incompatible groups separately in `groups`.
-    - Aggregates across incompatible groups using a dimensionless rule (`equal_group_mean` or contract-declared
-      `weighted_group_mean`) so changing one stream's reporting units (e.g. fraction vs percentage points) leaves
-      stream scores, group scores, overall score, and gate decisions 100% invariant.
-    - Handles zero denominators explicitly (`wape=None`, `zero_denominator=True`).
-    - For legacy untyped streams lacking unit metadata, reports `comparability_warnings` and sets
-      `gate_wape = max(overall_wape, raw_pooled_wape)` so missing metadata never turns a failed check into a pass.
-    """
+    """Compute unit-safe, overlap-free WAPE shared by BOTH verifier and dashboard (#546)."""
+    n_usable_input = sum(1 for r in rows if _row_has_usable_pair(r))
     scored_rows, excluded_rows = detect_derived_summary_rows(rows, stream_meta=stream_meta)
     sc = scoring_contract if isinstance(scoring_contract, Mapping) else {}
     agg_rule = str(sc.get("aggregation_rule") or "equal_group_mean").strip().lower()
-    raw_weights = sc.get("group_weights") if isinstance(sc.get("group_weights"), Mapping) else {}
+    raw_weights_in = sc.get("group_weights") if isinstance(sc.get("group_weights"), Mapping) else {}
+    # Canonicalize legacy proportion:* weight aliases to "proportion" unless conflicting
+    raw_weights: dict[str, float] = {}
+    for wk, wv in raw_weights_in.items():
+        wf = _to_float_opt(wv)
+        if wf is None:
+            continue
+        wkl = str(wk).strip().lower()
+        if wkl in ("proportion:fraction", "proportion:percent", "proportion_fraction", "proportion_percent"):
+            wkl = "proportion"
+        raw_weights.setdefault(wkl, wf)
 
     # Collect per-stream numeric pairs first so inferred proportion scale sees all values of the stream
     stream_rows: dict[tuple[str, str, str], list[tuple[float, float, dict[str, Any]]]] = defaultdict(list)
+    retained_numeric_rows: list[dict[str, Any]] = []
     for r in scored_rows:
+        if _row_is_explicit_missing(r):
+            continue
         o = _to_float_opt(r.get("observed"))
         m = _to_float_opt(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted"))
         if o is None or m is None:
             continue
+        retained_numeric_rows.append(r)
         sp = str(r.get("split") or "").strip().lower()
         met = str(r.get("metric") or "series").strip()
         strat = str(r.get("stratum") or "all").strip()
@@ -641,11 +765,13 @@ def compute_group_aware_wape(
         if is_unk:
             has_unknown_comp = True
             unknown_streams.append(f"{met}[{strat}]")
+        # Scale-normalize percentage points to [0, 1] inside the canonical "proportion" group
+        scale = 0.01 if (gkey == "proportion" and u_lbl in ("percent", "percent_inferred")) else 1.0
         gb = group_buckets.setdefault(
             gkey,
             {
                 "group": gkey,
-                "units": u_lbl,
+                "units": "proportion (0-1 normalized)" if gkey == "proportion" else u_lbl,
                 "abs_err": 0.0,
                 "abs_obs": 0.0,
                 "n_rows": 0,
@@ -653,8 +779,8 @@ def compute_group_aware_wape(
                 "is_legacy_unknown": is_unk,
             },
         )
-        s_err = sum(abs(m - o) for o, m, _ in pts)
-        s_obs = sum(abs(o) for o, _, _ in pts)
+        s_err = sum(abs(m * scale - o * scale) for o, m, _ in pts)
+        s_obs = sum(abs(o * scale) for o, _, _ in pts)
         gb["abs_err"] += s_err
         gb["abs_obs"] += s_obs
         gb["n_rows"] += len(pts)
@@ -690,6 +816,7 @@ def compute_group_aware_wape(
 
     overall_wape: float | None = None
     eff_weights: dict[str, float] = {}
+    missing_weight_groups: list[str] = []
     if len(valid_group_wapes) == 1:
         gk0, gv0 = valid_group_wapes[0]
         overall_wape = gv0
@@ -698,10 +825,12 @@ def compute_group_aware_wape(
         if agg_rule == "weighted_group_mean" and raw_weights:
             w_pairs: list[tuple[str, float, float]] = []
             for gk, gv in valid_group_wapes:
-                w = _to_float_opt(raw_weights.get(gk))
+                w = raw_weights.get(gk.lower())
                 if w is not None and w > 0.0:
                     w_pairs.append((gk, gv, w))
-            if w_pairs:
+                else:
+                    missing_weight_groups.append(gk)
+            if w_pairs and not missing_weight_groups:
                 w_sum = sum(w for _, _, w in w_pairs)
                 overall_wape = sum(gv * w for _, gv, w in w_pairs) / w_sum
                 eff_weights = {gk: round(w / w_sum, 4) for gk, _, w in w_pairs}
@@ -711,9 +840,34 @@ def compute_group_aware_wape(
             eq_w = round(1.0 / float(len(valid_group_wapes)), 4)
             eff_weights = {gk: eq_w for gk, _ in valid_group_wapes}
 
-    # Fail-closed guard for legacy files lacking comparability metadata (#546 acceptance test 4)
+    # Fail-closed guard for legacy files lacking explicit unit comparability metadata (#546 + Claude review #3):
+    # - Truly untyped legacy metrics (`has_unknown_comp`) fail closed on max(overall_wape, raw_pooled_wape).
+    # - Purely name-inferred same-dimension count families (`cases` + `deaths` with NO declared units) also
+    #   fail closed on max(overall_wape, count_inferred_pooled) so a well-fit small-volume count stream cannot
+    #   dilute a badly-fit high-volume count stream relative to legacy pooled gates (without affecting proportion
+    #   fraction-vs-percent invariance!).
+    has_only_inferred_counts = bool(
+        len(groups_out) > 1
+        and all(gk.startswith("count:") for gk in groups_out)
+        and all(
+            not (r.get("units") or r.get("unit") or r.get("unit_group") or r.get("scoring_group")
+                 or _lookup_stream_meta(
+                     stream_meta,
+                     split=str(r.get("split") or "").strip().lower(),
+                     metric=str(r.get("metric") or "").strip(),
+                     stratum=str(r.get("stratum") or "all").strip(),
+                 ).get("units")
+                 or _lookup_stream_meta(
+                     stream_meta,
+                     split=str(r.get("split") or "").strip().lower(),
+                     metric=str(r.get("metric") or "").strip(),
+                     stratum=str(r.get("stratum") or "all").strip(),
+                 ).get("unit_group"))
+            for r in retained_numeric_rows
+        )
+    )
     gate_wape = overall_wape
-    if has_unknown_comp and len(groups_out) > 1 and overall_wape is not None and raw_pooled_wape is not None:
+    if (has_unknown_comp or has_only_inferred_counts) and len(groups_out) > 1 and overall_wape is not None and raw_pooled_wape is not None:
         gate_wape = max(overall_wape, raw_pooled_wape)
     elif gate_wape is None and raw_pooled_wape is not None:
         gate_wape = raw_pooled_wape
@@ -731,7 +885,16 @@ def compute_group_aware_wape(
         for (sp, met, strat, rsn), cnt in sorted(excl_summary.items())
     ]
 
+    all_rows_excluded = bool(n_usable_input > 0 and len(retained_numeric_rows) == 0)
     comp_warnings: list[str] = []
+    if all_rows_excluded:
+        comp_warnings.append(
+            f"all {n_usable_input} usable row(s) were excluded from scoring (0 scored rows remain)"
+        )
+    if missing_weight_groups:
+        comp_warnings.append(
+            f"incomplete group_weights in scoring_contract (missing valid positive weights for {', '.join(missing_weight_groups[:4])}); fell back to equal_group_mean"
+        )
     if has_unknown_comp and len(groups_out) > 1:
         comp_warnings.append(
             f"legacy streams with unknown unit comparability ({', '.join(unknown_streams[:4])}); "
@@ -754,14 +917,16 @@ def compute_group_aware_wape(
         "group_weights": eff_weights,
         "n_groups": len(groups_out),
         "groups": groups_out,
-        "n_scored_rows": sum(len(pts) for pts in stream_rows.values()),
+        "n_scored_rows": len(retained_numeric_rows),
         "n_excluded_rows": len(excluded_rows),
+        "all_rows_excluded": all_rows_excluded,
         "excluded_streams": excluded_streams,
         "zero_denominator_groups": zero_denom_groups,
         "has_unknown_comparability": has_unknown_comp,
         "comparability_warnings": comp_warnings,
+        "scored_rows": retained_numeric_rows,
         "scoring_population": {
-            "n_scored_rows": sum(len(pts) for pts in stream_rows.values()),
+            "n_scored_rows": len(retained_numeric_rows),
             "n_excluded_rows": len(excluded_rows),
             "n_groups": len(groups_out),
             "group_names": sorted(groups_out),
@@ -802,7 +967,7 @@ def write_diagnostic_timeseries(
     lines: list[str] = []
     import io
     buf = io.StringIO()
-    wr = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    wr = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\n")
     wr.writeheader()
     for r in rows:
         out_r: dict[str, Any] = {}
@@ -840,7 +1005,8 @@ def load_diagnostic_timeseries(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Load `output/calibration_diagnostics_timeseries.csv` cleanly without altering scored fit counts (#543)."""
     out_dir = app_dir / "output"
-    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    raw_stream_meta = load_stream_metadata(app_dir, cal_doc)
+    stream_meta = redact_stream_metadata_for_sealed(raw_stream_meta, allow_holdout=allow_holdout)
     if not out_dir.is_dir() or out_dir.is_symlink():
         return {}, [], stream_meta
 
@@ -856,8 +1022,8 @@ def load_diagnostic_timeseries(
         if fp is not None and fp not in diag_files:
             diag_files.append(fp)
 
-    grouped: dict[tuple[str, str, str], dict[tuple[str, str, str], dict[str, Any]]] = defaultdict(dict)
-    meta_by_sid: dict[tuple[str, str, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str, str, str], dict[tuple[str, str, str, str], dict[str, Any]]] = defaultdict(dict)
+    meta_by_sid: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
     for fp in diag_files:
         try:
@@ -872,7 +1038,8 @@ def load_diagnostic_timeseries(
                             continue
                     elif not split:
                         split = "unspecified"
-                    metric = str(row.get("metric") or row.get("stream_id") or "diagnostic").strip()
+                    explicit_sid = str(row.get("stream_id") or "").strip()
+                    metric = str(row.get("metric") or explicit_sid or "diagnostic").strip()
                     stratum = str(row.get("stratum") or row.get("geography") or "all").strip()
                     period = str(row.get("period") or row.get("date_start") or "").strip()
                     if not period:
@@ -881,14 +1048,24 @@ def load_diagnostic_timeseries(
                     d_end = str(row.get("date_end") or "").strip()
                     cad = str(row.get("cadence") or "").strip()
                     geo = str(row.get("geography") or stratum).strip()
+                    # Keep distinct geographies / explicit stream_ids separate so North & South never merge!
+                    eff_stratum = (
+                        f"{stratum} ({geo})"
+                        if (geo and stratum and geo.lower() != stratum.lower() and geo.lower() not in stratum.lower())
+                        else (stratum or geo or "all")
+                    )
+                    stream_disc = explicit_sid if (explicit_sid and explicit_sid.lower() not in (metric.lower(), f"{split}|{metric}|{stratum}".lower())) else ""
                     cal_b = parse_calendar_bounds(period, date_start=d_start or None, date_end=d_end or None, cadence=cad or None)
 
                     raw_obs = row.get("observed")
-                    obs = _to_float_opt(raw_obs)
                     raw_miss = str(row.get("is_missing") or "").strip().lower()
-                    is_missing = (raw_miss in ("true", "1", "yes")) or (obs is None and str(raw_obs or "").strip().lower() in _MISSING_STRS)
-                    if obs is not None:
-                        is_missing = False
+                    explicit_miss = raw_miss in ("true", "1", "yes")
+                    if explicit_miss:
+                        obs = None
+                        is_missing = True
+                    else:
+                        obs = _to_float_opt(raw_obs)
+                        is_missing = (obs is None)
 
                     mod = _to_float_opt(row.get("modeled") if row.get("modeled") not in (None, "") else row.get("predicted"))
                     lo = _to_float_opt(row.get("ci_low"))
@@ -899,8 +1076,8 @@ def load_diagnostic_timeseries(
                     obs_id = str(row.get("obs_id") or "").strip()
                     miss_reason = str(row.get("missing_reason") or "").strip()
 
-                    gkey = (split, metric, stratum)
-                    pkey = (period, d_start, d_end)
+                    gkey = (split, metric, eff_stratum, stream_disc)
+                    pkey = (period, d_start, d_end, obs_id)
                     rec = grouped[gkey].setdefault(
                         pkey,
                         {
@@ -918,7 +1095,12 @@ def load_diagnostic_timeseries(
                             "is_calendar": cal_b["is_calendar"],
                         },
                     )
-                    if rec["obs"] is None and obs is not None:
+                    if explicit_miss:
+                        rec["obs"] = None
+                        rec["is_missing"] = True
+                        if miss_reason:
+                            rec["missing_reason"] = miss_reason
+                    elif rec["obs"] is None and not rec.get("is_missing") and obs is not None:
                         rec["obs"] = obs
                         rec["is_missing"] = False
                     if mtag == "stacked":
@@ -929,10 +1111,11 @@ def load_diagnostic_timeseries(
                         if lo50 is not None and hi50 is not None:
                             rec["ci50_low"], rec["ci50_high"] = min(lo50, hi50), max(lo50, hi50)
                     else:
-                        if mod is not None:
-                            rec[mtag] = mod
-                        if lo is not None and hi is not None:
-                            rec[f"{mtag}_ci_low"], rec[f"{mtag}_ci_high"] = min(lo, hi), max(lo, hi)
+                        if mtag in ("h1", "h2", "h3"):
+                            if mod is not None:
+                                rec[mtag] = mod
+                            if lo is not None and hi is not None:
+                                rec[f"{mtag}_ci_low"], rec[f"{mtag}_ci_high"] = min(lo, hi), max(lo, hi)
                         rec.setdefault("hypotheses", {})[mtag] = {
                             "modeled": mod,
                             **({"ci_low": min(lo, hi), "ci_high": max(lo, hi)} if (lo is not None and hi is not None) else {}),
@@ -953,6 +1136,10 @@ def load_diagnostic_timeseries(
                         sm_row["cadence"] = cal_b["cadence"]
                     if not sm_row.get("geography") and geo:
                         sm_row["geography"] = geo
+                    if not sm_row.get("raw_stratum") and stratum:
+                        sm_row["raw_stratum"] = stratum
+                    if not sm_row.get("stream_id") and explicit_sid:
+                        sm_row["stream_id"] = explicit_sid
                     if not sm_row.get("objective_target") and row.get("objective_target"):
                         sm_row["objective_target"] = str(row.get("objective_target")).strip()
                     if "entered_objective" not in sm_row and str(row.get("entered_objective") or "").strip():
@@ -964,17 +1151,21 @@ def load_diagnostic_timeseries(
 
     diag_series: dict[str, Any] = {}
     diag_summary: list[dict[str, Any]] = []
-    for (split, metric, stratum), pmap in sorted(grouped.items()):
+    for gkey, pmap in sorted(grouped.items()):
+        split, metric, stratum, stream_disc = gkey
         pts = sorted(
             pmap.values(),
             key=lambda r: (0 if r.get("t_mid") is not None else 1, float(r["t_mid"]) if r.get("t_mid") is not None else 0.0, str(r.get("period") or "")),
         )
-        sid = f"diag|{split}|{metric}|{stratum}"
+        sid = f"diag|{split}|{metric}|{stratum}" + (f"|{stream_disc}" if stream_disc else "")
         n_observed = sum(1 for r in pts if r.get("obs") is not None and not r.get("is_missing"))
         n_missing = sum(1 for r in pts if r.get("is_missing") or r.get("obs") is None)
         n_zeros = sum(1 for r in pts if r.get("obs") == 0.0 and not r.get("is_missing"))
-        sm_ext = _lookup_stream_meta(stream_meta, split=split, metric=metric, stratum=stratum)
-        sm_loc = meta_by_sid.get((split, metric, stratum), {})
+        sm_loc = meta_by_sid.get(gkey, {})
+        sm_ext = (
+            _lookup_stream_meta(stream_meta, split=split, metric=stream_disc or metric, stratum=sm_loc.get("raw_stratum") or stratum)
+            or _lookup_stream_meta(stream_meta, split=split, metric=metric, stratum=stratum)
+        )
         entered_obj = sm_ext.get("entered_objective") if "entered_objective" in sm_ext else sm_loc.get("entered_objective", False)
         obj_target = str(sm_ext.get("likelihood_target") or sm_loc.get("objective_target") or ("diagnostic_only" if not entered_obj else "fitted_target"))
         src_cad = str(sm_ext.get("source_cadence") or sm_loc.get("cadence") or "unspecified")
@@ -1175,6 +1366,10 @@ def load_observation_provenance(
         src_iter = [(str(v.get("source_id") or f"src_{i}"), v) for i, v in enumerate(raw_sources) if isinstance(v, dict)]
 
     sources_by_id: dict[str, dict[str, Any]] = {}
+    source_split_by_id: dict[str, str] = {}
+    source_had_redacted_el: set[str] = set()
+    redacted_source_ids: set[str] = set()
+    redacted_element_keys: set[tuple[str, str]] = set()
     stale_source_ids: set[str] = set()
     redacted_sources = 0
 
@@ -1185,24 +1380,32 @@ def load_observation_provenance(
         if fn.startswith("data_collected/"):
             fn = fn[len("data_collected/") :]
         role = str(srec.get("role") or "calibration").strip().lower()
+        src_split = str(srec.get("split") or "").strip()
+        src_txt = " ".join(str(srec.get(k) or "") for k in ("title", "label", "exclusion_reason", "notes"))
         file_safe = _is_sealed_safe_source_file(fn, allow_holdout=allow_holdout)
         if not allow_holdout and (
             _HOLDOUT_PATH_RE.search(sid)
             or _HOLDOUT_PATH_RE.search(fn)
             or _HOLDOUT_TEXT_RE.search(role)
+            or _HOLDOUT_TEXT_RE.search(src_txt)
+            or (src_split and not _is_allowed_preholdout_split(src_split))
             or not file_safe
         ):
+            redacted_source_ids.add(sid)
             redacted_sources += 1
             continue
 
         decl_sha = str(srec.get("source_sha256") or srec.get("sha256") or "").strip().lower()
         actual_sha = live_digests.get(fn) if fn else None
-        digest_status = "unverified"
-        if decl_sha and actual_sha:
-            digest_status = "valid" if (actual_sha == decl_sha or actual_sha.startswith(decl_sha)) else "stale_digest"
-        elif decl_sha and fn and fn not in live_digests:
+        if decl_sha and not _SHA256_HEX_RE.fullmatch(decl_sha):
+            digest_status = "invalid_digest"
+        elif fn and fn not in live_digests:
             digest_status = "source_missing"
-        if digest_status in ("stale_digest", "source_missing"):
+        elif decl_sha and actual_sha:
+            digest_status = "valid" if actual_sha == decl_sha else "stale_digest"
+        else:
+            digest_status = "unverified_no_digest"
+        if digest_status in ("stale_digest", "source_missing", "invalid_digest"):
             stale_source_ids.add(sid)
 
         media_type = str(srec.get("media_type") or srec.get("type") or "dataset").strip().lower()
@@ -1216,11 +1419,18 @@ def load_observation_provenance(
         for el in raw_els:
             if not isinstance(el, dict):
                 continue
+            eid = str(el.get("element_id") or "").strip()
             cleaned_el = _redact_element_for_sealed(el, file_safe=file_safe, allow_holdout=allow_holdout)
-            if cleaned_el is not None:
-                cleaned_el.setdefault("derived_observations", [])
-                safe_els.append(cleaned_el)
+            if cleaned_el is None:
+                source_had_redacted_el.add(sid)
+                if eid:
+                    redacted_element_keys.add((sid, eid))
+                continue
+            # Always reset derived_observations so caller-supplied holdout links or null cannot leak/crash
+            cleaned_el["derived_observations"] = []
+            safe_els.append(cleaned_el)
 
+        source_split_by_id[sid] = src_split
         sources_by_id[sid] = {
             "source_id": sid,
             "filename": fn,
@@ -1241,6 +1451,7 @@ def load_observation_provenance(
             "units": str(srec.get("units") or ""),
             "denominator": str(srec.get("denominator") or ""),
             "role": role,
+            "split": src_split,
             "exclusion_reason": str(srec.get("exclusion_reason") or ""),
             "locator": dict(srec["locator"]) if isinstance(srec.get("locator"), dict) else {},
             "histogram": dict(srec["histogram"]) if isinstance(srec.get("histogram"), dict) else None,
@@ -1262,6 +1473,8 @@ def load_observation_provenance(
     obs_by_fit_key: dict[str, dict[str, Any]] = {}
     redacted_obs = 0
     n_stale_obs = 0
+    obs_redacted_el_keys: set[tuple[str, str]] = set()
+    sources_with_redacted_obs: set[str] = set()
 
     for idx, orec in enumerate(obs_iter):
         oid = str(orec.get("obs_id") or f"obs_{idx}").strip()
@@ -1271,18 +1484,32 @@ def load_observation_provenance(
         period = str(orec.get("period") or "").strip()
         role = str(orec.get("role") or "calibration").strip().lower()
         fit_key = str(orec.get("fit_key") or (f"{split}|{metric}|{stratum}|{period}" if metric and period else "")).strip()
+        raw_refs = orec.get("source_refs") if isinstance(orec.get("source_refs"), list) else []
+
+        def _mark_obs_redacted() -> None:
+            nonlocal redacted_obs
+            redacted_obs += 1
+            for rr in raw_refs:
+                if isinstance(rr, dict):
+                    rs = str(rr.get("source_id") or "").strip()
+                    re_id = str(rr.get("element_id") or "").strip()
+                    if rs:
+                        sources_with_redacted_obs.add(rs)
+                    if rs and re_id:
+                        obs_redacted_el_keys.add((rs, re_id))
 
         if not allow_holdout:
-            if (split and not _is_allowed_preholdout_split(split)) or _is_holdout_fit_split(split):
-                redacted_obs += 1
+            eff_split = split or (fit_key.split("|", 1)[0].strip() if "|" in fit_key else "")
+            if not _is_allowed_preholdout_split(eff_split):
+                _mark_obs_redacted()
                 continue
             if _HOLDOUT_PATH_RE.search(oid) or _HOLDOUT_PATH_RE.search(fit_key) or _HOLDOUT_TEXT_RE.search(role):
-                redacted_obs += 1
+                _mark_obs_redacted()
                 continue
 
-        raw_refs = orec.get("source_refs") if isinstance(orec.get("source_refs"), list) else []
         refs_out: list[dict[str, Any]] = []
         any_stale = False
+        any_unverified = False
         any_reconstructed = bool(orec.get("is_reconstructed"))
         skip_obs_due_to_sealed_source = False
 
@@ -1290,13 +1517,19 @@ def load_observation_provenance(
             if not isinstance(rref, dict):
                 continue
             rsid = str(rref.get("source_id") or "").strip()
+            rel_id = str(rref.get("element_id") or "").strip()
             rfn = str(rref.get("filename") or (sources_by_id.get(rsid, {}).get("filename") if rsid else "") or "").strip()
             while rfn.startswith("./"):
                 rfn = rfn[2:]
             if rfn.startswith("data_collected/"):
                 rfn = rfn[len("data_collected/") :]
+            ref_split = str(rref.get("split") or "").strip()
+            ref_txt = " ".join(str(rref.get(k) or "") for k in ("excerpt", "notes")) + " " + json.dumps(rref.get("locator") or "", default=str)
             if not allow_holdout and (
-                (rsid and rsid not in sources_by_id and rsid in {k for k, _ in src_iter})
+                (rsid and rsid in redacted_source_ids)
+                or (rsid and rel_id and (rsid, rel_id) in redacted_element_keys)
+                or (ref_split and not _is_allowed_preholdout_split(ref_split))
+                or _HOLDOUT_TEXT_RE.search(ref_txt)
                 or not _is_sealed_safe_source_file(rfn, allow_holdout=False)
                 or _HOLDOUT_PATH_RE.search(rfn)
             ):
@@ -1305,19 +1538,23 @@ def load_observation_provenance(
 
             ref_decl_sha = str(rref.get("source_sha256") or rref.get("sha256") or sources_by_id.get(rsid, {}).get("source_sha256") or "").strip().lower()
             ref_actual_sha = live_digests.get(rfn) if rfn else None
-            ref_status = "valid"
-            if rsid in stale_source_ids:
-                ref_status = "stale_digest"
-            elif ref_decl_sha and ref_actual_sha:
-                if not (ref_actual_sha == ref_decl_sha or ref_actual_sha.startswith(ref_decl_sha)):
-                    ref_status = "stale_digest"
-            elif ref_decl_sha and rfn and rfn not in live_digests:
+            if ref_decl_sha and not _SHA256_HEX_RE.fullmatch(ref_decl_sha):
+                ref_status = "invalid_digest"
+            elif rfn and rfn not in live_digests:
                 ref_status = "source_missing"
-            elif not ref_decl_sha and not rref.get("locator"):
-                ref_status = "missing_locator"
+            elif ref_decl_sha and ref_actual_sha:
+                ref_status = "valid" if ref_actual_sha == ref_decl_sha else "stale_digest"
+            elif rsid in stale_source_ids:
+                ref_status = "stale_digest"
+            elif not ref_decl_sha:
+                ref_status = "unverified_no_digest" if rref.get("locator") else "missing_locator"
+            else:
+                ref_status = "unverified_no_digest"
 
-            if ref_status in ("stale_digest", "source_missing"):
+            if ref_status in ("stale_digest", "source_missing", "invalid_digest"):
                 any_stale = True
+            elif ref_status != "valid":
+                any_unverified = True
             src_obj = sources_by_id.get(rsid)
             if src_obj and src_obj.get("is_reconstructed"):
                 any_reconstructed = True
@@ -1330,8 +1567,9 @@ def load_observation_provenance(
 
             refs_out.append({
                 "source_id": rsid,
-                "element_id": str(rref.get("element_id") or ""),
+                "element_id": rel_id,
                 "filename": rfn,
+                "source_sha256": ref_decl_sha,
                 "source_url": _safe_http_url(rref.get("source_url") or (src_obj.get("source_url") if src_obj else "")),
                 "locator": loc,
                 "raw_value": rref.get("raw_value"),
@@ -1342,13 +1580,20 @@ def load_observation_provenance(
             })
 
         if skip_obs_due_to_sealed_source:
-            redacted_obs += 1
+            _mark_obs_redacted()
             continue
 
         if any_stale:
             n_stale_obs += 1
         has_locator = any(bool(r.get("locator")) for r in refs_out)
-        prov_status = "stale_digest" if any_stale else ("verified" if (refs_out and has_locator) else "missing_locator")
+        if any_stale:
+            prov_status = "stale_digest"
+        elif not refs_out or not has_locator:
+            prov_status = "missing_locator"
+        elif any_unverified:
+            prov_status = "unverified_no_digest"
+        else:
+            prov_status = "verified"
         transf = orec.get("transformation")
         if isinstance(transf, str):
             transf_obj: dict[str, Any] = {"op": transf, "note": transf}
@@ -1409,6 +1654,29 @@ def load_observation_provenance(
                     for el in sources_by_id[rsid]["elements"]:
                         if str(el.get("element_id") or "") == rel_id and rev_link not in el["derived_observations"]:
                             el["derived_observations"].append(rev_link)
+
+    # Graph-level post-redaction while sealed:
+    # 1. Remove source elements that were referenced by redacted holdout observations and have zero permitted links.
+    # 2. Strip histogram payloads unless the source is demonstrably pre-holdout-safe with zero redacted children.
+    if not allow_holdout:
+        for sid, sobj in sources_by_id.items():
+            if sobj["elements"]:
+                sobj["elements"] = [
+                    el for el in sobj["elements"]
+                    if not (
+                        (sid, str(el.get("element_id") or "").strip()) in obs_redacted_el_keys
+                        and not el.get("derived_observations")
+                    )
+                ]
+            if sobj.get("histogram") is not None:
+                had_redacted = (sid in source_had_redacted_el) or (sid in sources_with_redacted_obs)
+                src_sp = source_split_by_id.get(sid, "")
+                preholdout_proven = (not had_redacted) and (
+                    _is_allowed_preholdout_split(src_sp)
+                    or bool(sobj.get("derived_observations"))
+                )
+                if not preholdout_proven:
+                    sobj["histogram"] = None
 
     # Count legacy observations in fit_series/diag_series that have NO provenance locator
     n_fit_total = 0

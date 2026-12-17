@@ -53,6 +53,7 @@ from v3.lib.fit_contract import (
     load_stream_metadata,
     normalize_model_tag,
     parse_calendar_bounds,
+    redact_stream_metadata_for_sealed,
 )
 
 
@@ -808,17 +809,27 @@ def _load_fit_series(
                         base_m = pref + base_m
 
                     raw_obs = row.get("observed")
-                    obs = _to_float(raw_obs)
                     raw_miss = str(row.get("is_missing") or "").strip().lower()
-                    is_missing = (raw_miss in ("true", "1", "yes")) or (obs is None and str(raw_obs or "").strip().lower() in _MISSING_OBS_TOKENS)
-                    if obs is not None:
-                        is_missing = False
+                    explicit_miss = raw_miss in ("true", "1", "yes")
+                    if explicit_miss:
+                        obs = None
+                        is_missing = True
+                    else:
+                        obs = _to_float(raw_obs)
+                        is_missing = (obs is None and str(raw_obs or "").strip().lower() in _MISSING_OBS_TOKENS)
                     mod = _to_float(row.get("modeled") if row.get("modeled") not in (None, "") else row.get("predicted"))
                     lo = _to_float(row.get("ci_low"))
                     hi = _to_float(row.get("ci_high"))
                     lo50 = _to_float(_first_not_none(row.get("ci50_low"), row.get("pi50_low"), row.get("q25")))
                     hi50 = _to_float(_first_not_none(row.get("ci50_high"), row.get("pi50_high"), row.get("q75")))
                     pit_v = _to_float(_first_not_none(row.get("pit"), row.get("pit_value")))
+                    scoring_role_r = str(_row_ci_get(row, ("scoring_role", "likelihood_role")) or "").strip()
+                    derived_from_r = str(_row_ci_get(row, ("derived_from", "aggregates_stream")) or "").strip()
+                    unit_group_r = str(_row_ci_get(row, ("unit_group", "scoring_group", "scale_family")) or "").strip()
+                    raw_ent_obj = _row_ci_get(row, ("entered_objective",))
+                    entered_obj_r: bool | None = None
+                    if raw_ent_obj is not None and str(raw_ent_obj).strip():
+                        entered_obj_r = str(raw_ent_obj).strip().lower() not in ("false", "0", "no")
                     if obs is None and mod is None and not is_missing:
                         continue
 
@@ -826,16 +837,39 @@ def _load_fit_series(
                     key = (split, base_m, stratum)
                     if units_r and key not in series_units:
                         series_units[key] = units_r
-                    pt_key = (period, origin, horizon)
-                    rec = grouped[key].get(pt_key)
+
+                    # Full observation identity key prevents merging distinct sub-period/obs_id rows (#545, #546)
+                    full_pt_key = (period, cal_b["date_start"] or d_start, cal_b["date_end"] or d_end, obs_id, origin, horizon)
+                    is_primary_row = (mtag == "stacked") and (not is_hyp_companion)
+                    rec = grouped[key].get(full_pt_key)
+                    if rec is None and (not is_primary_row):
+                        # Companion member rows may omit obs_id or date bounds; attach ONLY if unique match on (period, origin, horizon)
+                        cands = [
+                            (pk, rv) for pk, rv in grouped[key].items()
+                            if pk[0] == period and pk[4] == origin and pk[5] == horizon
+                        ]
+                        if len(cands) == 1:
+                            rec = cands[0][1]
+                        elif len(cands) > 1:
+                            w_msg = f"ambiguous companion join at period={period} in {fp.name} ({len(cands)} distinct primary intervals share period)"
+                            if w_msg not in series_warnings[key]:
+                                series_warnings[key].append(w_msg)
+                            continue
                     if rec is None:
                         rec = {
                             "period": period,
-                            "obs": obs,
+                            "obs": obs if is_primary_row else (obs if not grouped[key] else obs),
                             "is_missing": is_missing,
+                            "_has_primary": is_primary_row,
                             **({"origin": origin} if origin else {}),
                             **({"horizon": horizon} if horizon else {}),
                             **({"obs_id": obs_id} if obs_id else {}),
+                            **({"units": units_r} if units_r else {}),
+                            **({"unit_group": unit_group_r} if unit_group_r else {}),
+                            **({"scoring_role": scoring_role_r} if scoring_role_r else {}),
+                            **({"derived_from": derived_from_r} if derived_from_r else {}),
+                            **({"entered_objective": entered_obj_r} if entered_obj_r is not None else {}),
+                            **({"cadence": cad} if cad else {}),
                             "date_start": cal_b["date_start"],
                             "date_end": cal_b["date_end"],
                             "t_start": cal_b["t_start"],
@@ -844,11 +878,28 @@ def _load_fit_series(
                             "span_years": cal_b["span_years"],
                             "is_calendar": cal_b["is_calendar"],
                         }
-                        grouped[key][pt_key] = rec
+                        grouped[key][full_pt_key] = rec
                     else:
-                        if rec["obs"] is None and obs is not None:
-                            rec["obs"] = obs
-                            rec["is_missing"] = False
+                        if is_primary_row:
+                            rec["_has_primary"] = True
+                            if explicit_miss:
+                                rec["obs"] = None
+                                rec["is_missing"] = True
+                            elif rec["obs"] is None and obs is not None and not rec.get("is_missing"):
+                                rec["obs"] = obs
+                                rec["is_missing"] = False
+                            if units_r and not rec.get("units"):
+                                rec["units"] = units_r
+                            if unit_group_r and not rec.get("unit_group"):
+                                rec["unit_group"] = unit_group_r
+                            if scoring_role_r and not rec.get("scoring_role"):
+                                rec["scoring_role"] = scoring_role_r
+                            if derived_from_r and not rec.get("derived_from"):
+                                rec["derived_from"] = derived_from_r
+                            if entered_obj_r is not None and "entered_objective" not in rec:
+                                rec["entered_objective"] = entered_obj_r
+                            if cad and not rec.get("cadence"):
+                                rec["cadence"] = cad
                         elif rec["obs"] is not None and obs is not None and abs(obs - rec["obs"]) > max(1e-9, 1e-6 * max(abs(obs), abs(rec["obs"]))):
                             rec.setdefault("obs_conflicts", []).append({
                                 "model": mtag,
@@ -882,17 +933,34 @@ def _load_fit_series(
                         if pit_v is not None and 0.0 <= pit_v <= 1.0:
                             rec["pit"] = round(pit_v, 4)
                     else:
-                        prev_m = rec.get(mtag)
+                        hyps_d = rec.setdefault("hypotheses", {})
+                        prev_entry = hyps_d.get(mtag)
+                        prev_m = prev_entry.get("modeled") if isinstance(prev_entry, dict) else None
                         if prev_m is not None and mod is not None and abs(mod - prev_m) > max(1e-9, 1e-6 * max(abs(mod), abs(prev_m))):
-                            w_msg = f"ambiguous duplicate model '{mtag}' at period={period} in {fp.name} ({prev_m} vs {mod})"
+                            w_msg = f"ambiguous duplicate model '{mtag}' at period={period} in {fp.name}"
                             if w_msg not in series_warnings[key]:
                                 series_warnings[key].append(w_msg)
                             rec["ambiguous_model_id"] = True
+                            # Deterministic, order-invariant resolution across conflicting duplicate predictions
+                            canon_vals = sorted({float(prev_m), float(mod)})
+                            chosen_m = canon_vals[0]
+                            hyps_d[mtag] = {
+                                **(prev_entry if isinstance(prev_entry, dict) else {}),
+                                "modeled": chosen_m,
+                                "ambiguous_values": canon_vals,
+                            }
+                            if mtag in ("h1", "h2", "h3"):
+                                rec[mtag] = chosen_m
+                        elif prev_m is not None and mod is None:
+                            # Never overwrite a finite prediction with a blank duplicate regardless of row order
+                            pass
                         else:
-                            rec[mtag] = mod
-                            if lo is not None and hi is not None:
-                                rec[f"{mtag}_ci_low"], rec[f"{mtag}_ci_high"] = min(lo, hi), max(lo, hi)
-                            rec.setdefault("hypotheses", {})[mtag] = {
+                            if mtag in ("h1", "h2", "h3"):
+                                if mod is not None:
+                                    rec[mtag] = mod
+                                if lo is not None and hi is not None:
+                                    rec[f"{mtag}_ci_low"], rec[f"{mtag}_ci_high"] = min(lo, hi), max(lo, hi)
+                            hyps_d[mtag] = {
                                 "modeled": mod,
                                 **({"ci_low": min(lo, hi), "ci_high": max(lo, hi)} if (lo is not None and hi is not None) else {}),
                                 **({"ci50_low": min(lo50, hi50), "ci50_high": max(lo50, hi50)} if (lo50 is not None and hi50 is not None) else {}),
@@ -940,6 +1008,7 @@ def _load_fit_series(
         n_missing_gaps = 0
         n_reported_zeros = 0
         for r in pts:
+            r.pop("_has_primary", None)
             o = r.get("obs")
             is_m = bool(r.get("is_missing")) or (o is None)
             if is_m:
@@ -4308,7 +4377,7 @@ def _pooled_split_wape_info(
                 continue
             o, m = pt.get("obs"), pt.get("stacked")
             if isinstance(o, (int, float)) and isinstance(m, (int, float)) and math.isfinite(o) and math.isfinite(m):
-                rows.append({
+                row_out: dict[str, Any] = {
                     "split": sp,
                     "metric": r.get("metric"),
                     "stratum": r.get("stratum"),
@@ -4317,12 +4386,26 @@ def _pooled_split_wape_info(
                     "date_end": pt.get("date_end"),
                     "observed": float(o),
                     "modeled": float(m),
-                    "units": ser.get("units"),
-                    "entered_objective": ser.get("entered_objective", True),
-                })
+                    "units": pt.get("units") or ser.get("units"),
+                }
+                if pt.get("unit_group"):
+                    row_out["unit_group"] = pt["unit_group"]
+                if pt.get("scoring_role"):
+                    row_out["scoring_role"] = pt["scoring_role"]
+                if pt.get("derived_from"):
+                    row_out["derived_from"] = pt["derived_from"]
+                if pt.get("cadence"):
+                    row_out["cadence"] = pt["cadence"]
+                if "entered_objective" in pt:
+                    row_out["entered_objective"] = pt["entered_objective"]
+                elif ser.get("entered_objective") is False:
+                    row_out["entered_objective"] = False
+                rows.append(row_out)
     stream_meta = load_stream_metadata(app_dir, cal_doc)
     scoring_contract = cal_doc.get("scoring_contract") if isinstance(cal_doc, dict) and isinstance(cal_doc.get("scoring_contract"), dict) else None
-    return compute_group_aware_wape(rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    wape_out = compute_group_aware_wape(rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    # Strip raw row list from JSON payload (keep compact scoring_population + groups + warnings)
+    return {k: v for k, v in wape_out.items() if k != "scored_rows"}
 
 
 def _pooled_split_wape(
@@ -4599,7 +4682,7 @@ def extract_workspace_payload(
             "present": bool(diag_series),
             "series": diag_series,
             "summary": diag_summary,
-            "stream_metadata": stream_meta_map,
+            "stream_metadata": redact_stream_metadata_for_sealed(stream_meta_map, allow_holdout=allow_holdout),
             "legacy_recorded_resolution_only": (not bool(diag_series)) and (not bool(stream_meta_map)),
         },
         "observation_provenance": obs_provenance,
@@ -4790,9 +4873,12 @@ function sampleIndexedPts(pts, maxN){
   const keep = new Set();
   const step = (n - 1) / (maxN - 1);
   for (let k = 0; k < maxN; k++) keep.add(Math.round(k * step));
-  let oobAdded = 0;
-  for (let i = 0; i < n && oobAdded < 200; i++) {
-    if (pts[i] && pts[i].out_of_band && !keep.has(i)) { keep.add(i); oobAdded++; }
+  let oobAdded = 0, gapAdded = 0;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    if (!p || keep.has(i)) continue;
+    if (p.out_of_band && oobAdded < 200) { keep.add(i); oobAdded++; }
+    else if ((p.is_missing || p.obs == null) && gapAdded < 200) { keep.add(i); gapAdded++; }
   }
   return Array.from(keep).sort((a, b) => a - b).map(i => ({ p: pts[i], i }));
 }
@@ -4999,8 +5085,9 @@ function buildCalendarAxis(pts, padL, iw){
       lbl = String(Math.round(tv));
     } else {
       const yr = Math.floor(tv);
-      const mo = Math.min(12, Math.max(1, Math.floor((tv - yr) * 12) + 1));
-      lbl = `${yr}-${String(mo).padStart(2, "0")}`;
+      const t0Ms = Date.UTC(yr, 0, 1), t1Ms = Date.UTC(yr + 1, 0, 1);
+      const dt = new Date(t0Ms + Math.round((tv - yr) * (t1Ms - t0Ms)));
+      lbl = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`;
     }
     if (!ticks.length || ticks[ticks.length - 1].lbl !== lbl) {
       ticks.push({ x: sxVal(tv), lbl });
@@ -5067,16 +5154,22 @@ function makeMiniChartSVG(series){
   const st=drawPts.filter(d=>d.p.stacked!=null).map(d=>({x:sx(d.p,d.i),v:d.p.stacked}));
   if(st.length>=2) svg+=`<path d="${st.map((r,k)=>`${k===0?"M":"L"}${r.x.toFixed(1)},${sy(r.v).toFixed(1)}`).join(" ")}" fill="none" stroke="${series?.is_diagnostic?'#7c3aed':'#2563eb'}" stroke-width="1.8" ${series?.is_diagnostic?'stroke-dasharray="4,2"':''}/>`;
   else if(st.length===1) svg+=`<circle cx="${st[0].x.toFixed(1)}" cy="${sy(st[0].v).toFixed(1)}" r="3.0" fill="#2563eb" stroke="#fff" stroke-width="0.8"/>`;
-  // Break observed line across missing gaps (never bridge gaps as reported zeros)
-  let obsPath = "", prevObs = false, nObsDrawn = 0;
+  // Break observed line across missing gaps (checking intermediate unsampled points too!)
+  let obsPath = "", prevIdx = -1, nObsDrawn = 0;
   drawPts.forEach(d => {
     const p = d.p;
     if (p.obs != null && !p.is_missing) {
       const xx = sx(p, d.i), yy = sy(p.obs);
-      obsPath += (prevObs ? " L" : " M") + `${xx.toFixed(1)},${yy.toFixed(1)}`;
-      prevObs = true; nObsDrawn++;
+      let bridgedGap = false;
+      if (prevIdx >= 0 && d.i > prevIdx + 1) {
+        for (let m = prevIdx + 1; m < d.i; m++) {
+          if (!pts[m] || pts[m].is_missing || pts[m].obs == null) { bridgedGap = true; break; }
+        }
+      }
+      obsPath += (prevIdx >= 0 && !bridgedGap ? " L" : " M") + `${xx.toFixed(1)},${yy.toFixed(1)}`;
+      prevIdx = d.i; nObsDrawn++;
     } else {
-      prevObs = false;
+      prevIdx = -1;
       const mx = sx(p, d.i);
       svg += `<line x1="${mx.toFixed(1)}" y1="${(pad.t+ih-3).toFixed(1)}" x2="${mx.toFixed(1)}" y2="${(pad.t+ih+2).toFixed(1)}" stroke="#d97706" stroke-width="1.4"/>`;
     }
@@ -5185,12 +5278,18 @@ function makeFitExplorerSVG(series, opts, run){
 
   const addL=(k,c,dash,w)=>{
     if (k === "obs") {
-      let path = "", prev = false, cnt = 0;
+      let path = "", prevIdx = -1, cnt = 0;
       drawPts.forEach(d => {
         if (d.p.obs != null && !d.p.is_missing) {
-          path += (prev ? " L" : " M") + `${sx(d.p,d.i).toFixed(1)},${sy(d.p.obs).toFixed(1)}`;
-          prev = true; cnt++;
-        } else { prev = false; }
+          let bridgedGap = false;
+          if (prevIdx >= 0 && d.i > prevIdx + 1) {
+            for (let m = prevIdx + 1; m < d.i; m++) {
+              if (!pts[m] || pts[m].is_missing || pts[m].obs == null) { bridgedGap = true; break; }
+            }
+          }
+          path += (prevIdx >= 0 && !bridgedGap ? " L" : " M") + `${sx(d.p,d.i).toFixed(1)},${sy(d.p.obs).toFixed(1)}`;
+          prevIdx = d.i; cnt++;
+        } else { prevIdx = -1; }
       });
       if (path && cnt >= 2) svg += `<path d="${path.trim()}" fill="none" stroke="${c}" stroke-width="${w}"/>`;
       return;
@@ -5630,7 +5729,7 @@ function renderDataView(run){
   const rolePillCls = r => r==="LIKELIHOOD"?"pill-ok":(r==="FORCING"?"pill-blue":(r==="STAGE-1 ANCHOR"||r==="BENCHMARK"?"pill-warn":"pill-gray"));
   const digestPill = st => st === "valid"
     ? `<span class="pill pill-ok">DIGEST VALID</span>`
-    : (st === "stale_digest" || st === "source_missing"
+    : (st === "stale_digest" || st === "source_missing" || st === "invalid_digest"
       ? `<span class="pill pill-bad">${esc(st.toUpperCase().replace(/_/g, " "))}</span>`
       : `<span class="pill pill-gray">${esc(st || "unverified")}</span>`);
 
@@ -5640,16 +5739,16 @@ function renderDataView(run){
         <p class="desc">Bidirectional audit from each source artifact (and extracted table cells / figure panels / digitized histograms) to every derived or excluded observation. Click any derived observation chip to jump straight to that point on the Calibration Fit Explorer.</p>
         ${provSources.map(s => {
           const isFocus = dvState.focusSourceId && dvState.focusSourceId === s.source_id;
-          const derived = s.derived_observations || [];
-          const excluded = s.excluded_observations || [];
-          const els = s.elements || [];
-          return `<div class="prov-box ${s.digest_status === 'stale_digest' || s.digest_status === 'source_missing' ? 'stale' : ''}" id="dv-src-${esc(s.source_id)}" style="${isFocus ? 'box-shadow:0 0 0 2px #7c3aed;' : ''}">
+          const derived = (Array.isArray(s.derived_observations) ? s.derived_observations : []).filter(d => d && typeof d === "object");
+          const excluded = (Array.isArray(s.excluded_observations) ? s.excluded_observations : []).filter(d => d && typeof d === "object");
+          const els = (Array.isArray(s.elements) ? s.elements : []).filter(e => e && typeof e === "object");
+          return `<div class="prov-box ${s.digest_status === 'stale_digest' || s.digest_status === 'source_missing' || s.digest_status === 'invalid_digest' ? 'stale' : ''}" id="dv-src-${esc(s.source_id)}" style="${isFocus ? 'box-shadow:0 0 0 2px #7c3aed;' : ''}">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <span><b>${esc(s.title || s.filename || s.source_id)}</b> ${s.filename ? `<code>${esc(s.filename)}</code>` : ""} ${digestPill(s.digest_status)} <span class="pill pill-gray">${esc(s.extraction_method || "unspecified")}</span>${s.is_reconstructed ? ` <span class="pill pill-purple">${esc(s.reconstructed_label || "Reconstructed from digitized source")}</span>` : ""}</span>
               ${s.source_url ? `<a class="src-link" href="${esc(s.source_url)}" target="_blank" rel="noopener noreferrer">${esc(s.source_url)}</a>` : ""}
             </div>
             ${s.histogram ? `<div style="margin-top:8px">${makeDigitizedHistSVG(s.histogram)}</div>` : ""}
-            <div style="margin-top:6px"><b>Derived observations (${derived.length}):</b> ${derived.length ? derived.map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}">${esc(d.metric)}[${esc(d.stratum)}] @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}${d.stale ? " · STALE" : ""}</button>`).join("") : `<span class="mini-sub">None linked</span>`}</div>
+            <div style="margin-top:6px"><b>Derived observations (${derived.length}):</b> ${derived.length ? derived.map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}" data-jump-obsid="${esc(d.obs_id || "")}">${esc(d.metric)}[${esc(d.stratum)}] @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}${d.stale ? " · STALE" : ""}</button>`).join("") : `<span class="mini-sub">None linked</span>`}</div>
             ${excluded.length ? `<div style="margin-top:4px"><b>Excluded observations (${excluded.length}):</b> ${excluded.map(d => `<span class="obs-chip excl">${esc(d.metric)} @ ${esc(d.period)}${d.expression ? ` — ${esc(d.expression)}` : ""}</span>`).join("")}</div>` : ""}
             ${s.exclusion_reason ? `<div style="margin-top:4px;font-size:11.5px;color:#92400e"><b>Exclusion reason:</b> ${esc(s.exclusion_reason)}</div>` : ""}
             ${els.length ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-weight:600;font-size:11.5px;color:#334155">Source elements / cells (${els.length})</summary>
@@ -5658,7 +5757,7 @@ function renderDataView(run){
                   <td><b>${esc(el.label || el.element_id || "—")}</b></td>
                   <td><code>${esc(el.locator ? JSON.stringify(el.locator) : "—")}</code></td>
                   <td class="num">${el.raw_value != null ? esc(String(el.raw_value)) : "—"}</td>
-                  <td>${(el.derived_observations || []).map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}">${esc(d.metric)} @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}</button>`).join("") || `<span class="mini-sub">Unused</span>`}</td>
+                  <td>${(Array.isArray(el.derived_observations) ? el.derived_observations : []).filter(d => d && typeof d === "object").map(d => `<button class="obs-chip ${d.stale ? 'stale' : ''}" data-jump-obs="${esc(d.fit_key || d.obs_id)}" data-jump-split="${esc(d.split)}" data-jump-metric="${esc(d.metric)}" data-jump-stratum="${esc(d.stratum)}" data-jump-period="${esc(d.period)}" data-jump-obsid="${esc(d.obs_id || "")}">${esc(d.metric)} @ ${esc(d.period)}${d.value != null ? ` = ${fmtSig(d.value)}` : ""}${d.op && d.op !== "direct" ? ` (${esc(d.op)})` : ""}</button>`).join("") || `<span class="mini-sub">Unused</span>`}</td>
                 </tr>`).join("")}
               </tbody></table></div>
             </details>` : ""}
@@ -5728,12 +5827,30 @@ function renderDataView(run){
       const met = btn.getAttribute("data-jump-metric") || "";
       const st = btn.getAttribute("data-jump-stratum") || "all";
       const per = btn.getAttribute("data-jump-period") || "";
+      const oid = btn.getAttribute("data-jump-obsid") || "";
       const fitId = `${sp}|${met}|${st}`;
       const diagId = `diag|${sp}|${met}|${st}`;
-      const targetId = run.fit_series?.[fitId] ? fitId : (run.diagnostic_timeseries?.series?.[diagId] ? diagId : "");
+      const candIds = [];
+      if (run.fit_series?.[fitId]) candIds.push(fitId);
+      if (run.diagnostic_timeseries?.series?.[diagId]) candIds.push(diagId);
+      Object.keys(run.diagnostic_timeseries?.series || {}).forEach(k => {
+        if (k.startsWith(diagId + "|") && !candIds.includes(k)) candIds.push(k);
+      });
+      const findIdx = sid => {
+        const pts = getSeriesById(run, sid)?.points || [];
+        if (oid) {
+          const oi = pts.findIndex(p => p && String(p.obs_id || "") === String(oid));
+          if (oi >= 0) return oi;
+        }
+        return pts.findIndex(p => p && String(p.period) === String(per));
+      };
+      let targetId = "", pIdx = -1;
+      for (const cid of candIds) {
+        const idx = findIdx(cid);
+        if (idx >= 0) { targetId = cid; pIdx = idx; break; }
+      }
+      if (!targetId && candIds.length) { targetId = candIds[0]; pIdx = findIdx(targetId); }
       if (targetId) {
-        const ser = getSeriesById(run, targetId);
-        const pIdx = (ser?.points || []).findIndex(p => String(p.period) === String(per));
         fitUiByRun[run.job_id] = Object.assign(
           { role: "ALL", split: "ALL", metric: "ALL", mode: "ts", showObs: true, showStacked: true, showH1: true, showH2: true, sqrtY: false, logY: false },
           fitUiByRun[run.job_id] || {},
@@ -7831,7 +7948,7 @@ def _filter_fit_csv_for_sealed_bundle(path: Path) -> bytes:
         rd = csv.DictReader(fh)
         if not rd.fieldnames:
             return b""
-        wr = csv.DictWriter(buf, fieldnames=rd.fieldnames)
+        wr = csv.DictWriter(buf, fieldnames=rd.fieldnames, lineterminator="\n")
         wr.writeheader()
         for row in rd:
             sp = str(row.get("split") or "").strip()
@@ -7842,7 +7959,12 @@ def _filter_fit_csv_for_sealed_bundle(path: Path) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _filter_generic_csv_for_sealed_bundle(path: Path, *, max_bytes: int = 25 * 1024 * 1024) -> bytes:
+def _filter_generic_csv_for_sealed_bundle(
+    path: Path,
+    *,
+    max_bytes: int = 25 * 1024 * 1024,
+    require_split_col: bool = False,
+) -> bytes:
     """Stream-filter a CSV/TSV for a sealed bundle: drop holdout/unknown split rows, holdout disclosures & scrub secrets."""
     import io
 
@@ -7857,7 +7979,9 @@ def _filter_generic_csv_for_sealed_bundle(path: Path, *, max_bytes: int = 25 * 1
             return b""
         full_hdr = [str(c).strip() for c in hdr]
         split_idx = next((i for i, h in enumerate(full_hdr) if h.lower() in _SPLIT_COL_NAMES), None)
-        wr = csv.writer(buf, delimiter=delim)
+        if require_split_col and split_idx is None:
+            return b""
+        wr = csv.writer(buf, delimiter=delim, lineterminator="\n")
         wr.writerow([_mask_secrets(c) for c in hdr])
         for row in rd:
             if split_idx is not None:
@@ -7895,6 +8019,10 @@ def _scrub_sealed_calibration_json_for_bundle(path: Path) -> bytes | None:
     doc = json.loads(json.dumps(obj))
     if "stream_accounting" in doc:
         doc["stream_accounting"] = _extract_stream_accounting(doc, allow_holdout=False)
+    if "stream_metadata" in doc:
+        doc["stream_metadata"] = redact_stream_metadata_for_sealed(doc.get("stream_metadata"), allow_holdout=False)
+    if "streams" in doc and isinstance(doc.get("streams"), dict):
+        doc["streams"] = redact_stream_metadata_for_sealed(doc.get("streams"), allow_holdout=False)
     doc = _scrub_sealed_json_tree(doc, allow_meta_keys=True)
     return (json.dumps(_sanitize_json(doc), indent=2, allow_nan=False) + "\n").encode("utf-8")
 
@@ -8173,9 +8301,16 @@ def pack_run_bundle(
                                 )
                                 continue
                             if nl == "stream_metadata.json":
-                                cleaned_sm = _scrub_json_bytes_for_bundle(p, allow_holdout=False)
-                                if cleaned_sm is not None:
-                                    _write_bytes(f"out/app/output/{rel_pos}", cleaned_sm)
+                                st_sm, obj_sm = _read_json_status(p)
+                                if st_sm == "ok" and isinstance(obj_sm, dict):
+                                    raw_map = obj_sm.get("streams") if isinstance(obj_sm.get("streams"), dict) else obj_sm
+                                    safe_sm = redact_stream_metadata_for_sealed(raw_map, allow_holdout=False)
+                                    safe_sm = _scrub_sealed_json_tree(safe_sm, allow_meta_keys=True)
+                                    out_sm = {"schema": obj_sm.get("schema", 1), "streams": safe_sm} if "streams" in obj_sm else safe_sm
+                                    _write_bytes(
+                                        f"out/app/output/{rel_pos}",
+                                        (json.dumps(_sanitize_json(out_sm), indent=2, allow_nan=False) + "\n").encode("utf-8"),
+                                    )
                                 continue
                             if nl.startswith("posterior_draws") and nl.endswith(".csv"):
                                 _write_bytes(f"out/app/output/{rel_pos}", _filter_generic_csv_for_sealed_bundle(p, max_bytes=max_file_bytes))
@@ -8247,9 +8382,18 @@ def pack_run_bundle(
                             skipped_counts["raw_media_omitted"] += 1
                             continue
                         if not allow_holdout and p.suffix.lower() in (".csv", ".tsv"):
-                            filt = _filter_generic_csv_for_sealed_bundle(p, max_bytes=max_file_bytes)
+                            # Explicitly pre-split *_train.csv still get row-level split/holdout/secret filtering
+                            # (preserving LF line endings & SHA-256 for clean train CSVs); unsplit CSVs lacking a
+                            # split column are omitted while sealed because they may contain holdout rows!
+                            filt = _filter_generic_csv_for_sealed_bundle(
+                                p,
+                                max_bytes=max_file_bytes,
+                                require_split_col=not nl.endswith(("_train.csv", "_train.tsv")),
+                            )
                             if filt:
                                 _write_bytes(f"out/app/data_collected/{rel_pos}", filt)
+                            else:
+                                skipped_counts["sealed_redacted"] += 1
                             continue
                         _copy_file_checked(p, f"out/app/data_collected/{rel_pos}", scrub_text=True)
 

@@ -39,7 +39,7 @@ from v3._verifier.common import (
     _to_float,
 )
 from v3._verifier.policy import _scan_dict_tail_explosion
-from v3.lib.fit_contract import compute_group_aware_wape, load_stream_metadata
+from v3.lib.fit_contract import compute_group_aware_wape, is_primary_model_row, load_stream_metadata
 
 _HYP_METRIC_RE = re.compile(r"(?:__?h\d+(?:_only)?|__?hyp_?\d+(?:_only)?|__?unconditioned(?:__?free_run)?|__?free_run|__?filtered|__?only)$", re.I)
 _SYNTH_REC_TOKENS = ("synthetic", "recovery", "sbc", "param_recovery", "sim_recovery")
@@ -53,7 +53,14 @@ _NON_CONVERGENCE_SKIP_KEYS = frozenset({
 }) | _POST_UNLOCK_REPLAY_SKIP_KEYS
 _HIST_ATTEMPT_STATUSES = frozenset({"superseded", "rejected", "failed_attempt"})
 _WALL_STOP_RE = re.compile(r"(?:max[\s_-]*wall|wall[\s_-]*clock|time[\s_-]*out|timed[\s_-]*out|deadline|time[\s_-]*limit)", re.I)
-_WALL_STOP_NEG_PREFIX_RE = re.compile(r"(?:^|[^a-z0-9])(?:no|not|without|never|before)[\s_-]{0,3}$", re.I)
+_WALL_STOP_NEG_PREFIX_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:no|not|without|never|before)(?:[\s_-]+(?:the|a|an|any|hitting|reaching))?[\s_-]{0,3}$",
+    re.I,
+)
+_WALL_STOP_NEG_SUFFIX_RE = re.compile(
+    r"^[\s_-]{0,3}(?:not[\s_-]+(?:reached|hit|exceeded|triggered)|false|none|0)(?:$|[^a-z0-9])",
+    re.I,
+)
 
 
 def _extract_wall_stop_reason(raw: Any) -> str | None:
@@ -70,8 +77,9 @@ def _extract_wall_stop_reason(raw: Any) -> str | None:
     if not text:
         return None
     for m in _WALL_STOP_RE.finditer(text):
-        prefix = text[max(0, m.start() - 16) : m.start()]
-        if not _WALL_STOP_NEG_PREFIX_RE.search(prefix):
+        prefix = text[max(0, m.start() - 28) : m.start()]
+        suffix = text[m.end() : min(len(text), m.end() + 28)]
+        if not _WALL_STOP_NEG_PREFIX_RE.search(prefix) and not _WALL_STOP_NEG_SUFFIX_RE.search(suffix):
             return text
     return None
 
@@ -143,6 +151,9 @@ def _primary_rows(rlist: list[dict[str, str]]) -> tuple[list[dict[str, str]], in
     all_mets = {str(r.get("metric") or "").strip() for r in rlist}
     kept, skipped = [], set()
     for r in rlist:
+        if not is_primary_model_row(r):
+            skipped.add(str(r.get("metric") or "").strip() + ":" + str(r.get("model") or r.get("hypothesis") or "member"))
+            continue
         m = cur = str(r.get("metric") or "").strip()
         while (nxt := _HYP_METRIC_RE.sub("", cur)) and nxt != cur:
             cur = nxt
@@ -282,10 +293,24 @@ def _audit_rolling_origin(
         elif col_frac >= 0.25:
             warn.append(f"rolling-origin under-prediction collapse on {n_col}/{len(nz_pos)} non-zero fold points")
     ro_strata = {s for r in ro_usable if (s := str(r.get("stratum") or "").strip()) and s.lower() not in ("national", "all", "total")}
-    ro_obs = [v for r in ro_usable if (v := _to_float(r.get("observed"))) is not None and math.isfinite(v)]
-    ro_cv = (statistics.pstdev(ro_obs) / abs(statistics.fmean(ro_obs))) if (len(ro_obs) >= 3 and abs(statistics.fmean(ro_obs)) > 1e-12) else 0.0
-    pos_obs = [abs(v) for v in ro_obs if abs(v) > 0.0]
-    dyn_range = (max(pos_obs) / max(min(pos_obs), 1e-12)) if len(pos_obs) >= 2 else 1.0
+    # Compute dimensionless volatility (CV and dynamic range) strictly WITHIN each (metric, stratum) stream
+    # so incompatible units or fraction-vs-percent encodings never distort rolling-origin threshold selection (#546).
+    ro_obs_by_stream: dict[tuple[str, str], list[float]] = {}
+    for r in ro_usable:
+        v = _to_float(r.get("observed"))
+        if v is not None and math.isfinite(v):
+            sk = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
+            ro_obs_by_stream.setdefault(sk, []).append(v)
+    stream_cvs: list[float] = []
+    stream_dyn_ranges: list[float] = []
+    for vals in ro_obs_by_stream.values():
+        if len(vals) >= 3 and abs(mean_s := statistics.fmean(vals)) > 1e-12:
+            stream_cvs.append(statistics.pstdev(vals) / abs(mean_s))
+        pos_s = [abs(x) for x in vals if abs(x) > 0.0]
+        if len(pos_s) >= 2:
+            stream_dyn_ranges.append(max(pos_s) / max(min(pos_s), 1e-12))
+    ro_cv = max(stream_cvs) if stream_cvs else 0.0
+    dyn_range = max(stream_dyn_ranges) if stream_dyn_ranges else 1.0
     host_naive_wape, matched_ro_wape = _host_rolling_persistence_wape(ro_usable, tr_primary) if tr_primary else (None, None)
     if host_naive_wape is not None:
         metrics["rolling_origin_host_persistence_wape"] = round(host_naive_wape, 4)
@@ -2366,7 +2391,10 @@ def check_calibration_and_holdout(
         metrics["n_companion_hypothesis_streams_deduped"] = max(n_tr_c, n_ho_c)
 
     # Issue #546: Unit-safe, overlap-free WAPE scoring (shared with dashboard)
-    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    meta_errors: list[str] = []
+    stream_meta = load_stream_metadata(app_dir, cal_doc, errors=meta_errors)
+    for me in meta_errors:
+        hard.append(f"stream metadata error: {me}")
     scoring_contract = cal_doc.get("scoring_contract") if isinstance(cal_doc.get("scoring_contract"), dict) else None
     tr_wape_info = compute_group_aware_wape(tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
     ho_wape_info = compute_group_aware_wape(ho_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
@@ -2376,6 +2404,13 @@ def check_calibration_and_holdout(
     ho_wape = ho_wape_info["overall_wape_exact"]
     ro_wape = ro_wape_info["overall_wape_exact"]
     ro_gate_wape = ro_wape_info["gate_wape_exact"]
+
+    if tr_wape_info["all_rows_excluded"]:
+        hard.append("all usable training rows were excluded from WAPE scoring (0 scored training rows remain)")
+    if ro_wape_info["all_rows_excluded"]:
+        hard.append("all usable rolling-origin rows were excluded from WAPE scoring (0 scored rolling rows remain)")
+    if ho_wape_info["all_rows_excluded"]:
+        hard.append("all usable holdout rows were excluded from WAPE scoring (0 scored holdout rows remain)")
 
     if tr_wape is not None:
         metrics["train_wape"] = round(tr_wape, 4)
@@ -2387,23 +2422,38 @@ def check_calibration_and_holdout(
     if tr_wape_info["comparability_warnings"]:
         metrics["train_wape_comparability_warnings"] = tr_wape_info["comparability_warnings"]
         for cw in tr_wape_info["comparability_warnings"]:
-            if "unknown unit comparability" in cw or "zero observed denominator" in cw:
+            if "unknown unit comparability" in cw or "zero observed denominator" in cw or "incomplete group_weights" in cw:
                 warn.append(f"train WAPE comparability: {cw}")
     if ho_wape is not None:
         metrics["holdout_wape"] = round(ho_wape, 4)
         if ho_wape > 0.50:
             warn.append(f"high holdout WAPE={ho_wape:.3f} (>0.50)")
-    if ho_wape_info["n_groups"] > 1 or ho_wape_info["excluded_streams"]:
+    if ho_wape_info["n_groups"] > 1 or ho_wape_info["excluded_streams"] or ho_wape_info["zero_denominator_groups"]:
         metrics["holdout_wape_by_group"] = ho_wape_info["groups"]
         metrics["holdout_scoring_population"] = ho_wape_info["scoring_population"]
-    if ro_wape_info["n_groups"] > 1 or ro_wape_info["excluded_streams"]:
+    if ho_wape_info["comparability_warnings"]:
+        metrics["holdout_wape_comparability_warnings"] = ho_wape_info["comparability_warnings"]
+        for cw in ho_wape_info["comparability_warnings"]:
+            if "unknown unit comparability" in cw or "zero observed denominator" in cw or "incomplete group_weights" in cw:
+                warn.append(f"holdout WAPE comparability: {cw}")
+    if ro_wape_info["n_groups"] > 1 or ro_wape_info["excluded_streams"] or ro_wape_info["zero_denominator_groups"]:
         metrics["rolling_origin_wape_by_group"] = ro_wape_info["groups"]
         metrics["rolling_origin_scoring_population"] = ro_wape_info["scoring_population"]
+    if ro_wape_info["comparability_warnings"]:
+        metrics["rolling_origin_wape_comparability_warnings"] = ro_wape_info["comparability_warnings"]
+        for cw in ro_wape_info["comparability_warnings"]:
+            if "unknown unit comparability" in cw or "zero observed denominator" in cw or "incomplete group_weights" in cw:
+                warn.append(f"rolling_origin WAPE comparability: {cw}")
 
-    ro_usable = _audit_rolling_origin(ro_primary, ro_gate_wape, hard, warn, metrics, tr_primary=tr_primary)
-    _audit_training_streams_and_panels(tr_primary, tr_gate_wape, hard, warn, metrics)
+    # Pass the exact retained scoring population to downstream WAPE audits so excluded derived summaries
+    # never trigger hard per-stream calibration failures (#546).
+    tr_scored = tr_wape_info["scored_rows"] if tr_wape_info["scored_rows"] else tr_primary
+    ro_scored = ro_wape_info["scored_rows"] if ro_wape_info["scored_rows"] else ro_primary
+    ho_scored = ho_wape_info["scored_rows"] if ho_wape_info["scored_rows"] else ho_primary
+    ro_usable = _audit_rolling_origin(ro_scored, ro_gate_wape, hard, warn, metrics, tr_primary=tr_scored)
+    _audit_training_streams_and_panels(tr_scored, tr_gate_wape, hard, warn, metrics)
     _audit_holdout_streams(
-        ho_primary, warn, metrics, tr_primary=tr_primary, cal_doc=cal_doc, app_dir=app_dir,
+        ho_scored, warn, metrics, tr_primary=tr_scored, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
     )
     w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep, app_dir=app_dir)
