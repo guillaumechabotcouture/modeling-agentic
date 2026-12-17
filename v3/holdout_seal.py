@@ -77,31 +77,82 @@ _BENIGN_HOLDOUT_COUNT_RE = re.compile(
 )
 _BENIGN_HOLDOUT_PPC_RE = re.compile(
     r"^(?:(?:holdout|held_?out|trial|rct|prospective|unblinded)_)?(?:posterior_predictive|ppc)"
-    r"(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes|median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|lower|upper|lo|hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975|pred|preds|prediction|predictions|forecast|forecasts|point|value|rr|ve|irr|hr|or)(?:_(?:median|mean|sd|std|ci|95_?ci|90_?ci|low|high|lower|upper|lo|hi|q025|q05|q50|q95|q975|p025|p05|p50|p95|p975|\d+))?)?$"
+    r"(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes|median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|lower|upper|lo|hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975|pred|preds|prediction|predictions|forecast|forecasts|point|value|rr|ve|irr|hr|or|cases|deaths|cfr|ifr|incidence|prevalence|positivity)(?:_(?:median|mean|sd|std|ci|95_?ci|90_?ci|low|high|lower|upper|lo|hi|q025|q05|q50|q95|q975|p025|p05|p50|p95|p975|\d+))?)?$"
 )
-_BENIGN_HOLDOUT_FORECAST_RE = re.compile(
-    r"^(?:(?:holdout|held_?out|trial|rct|prospective|unblinded|oos|out_of_sample)_)?posterior_"
-    r"(?:(?:median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|ci_lo|ci_hi|lower|upper|lo|hi|q\d+|p\d+)_[a-z0-9_]+"
-    r"|(?:95_?ci|90_?ci|50_?ci|ci_low|ci_high|ci_lo|ci_hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975))$"
+_POSTERIOR_PARAM_STEM_BLOCK = frozenset({
+    "beta", "gamma", "sigma", "rho", "alpha", "kappa", "theta", "delta", "mu", "nu", "tau", "phi", "psi", "omega",
+    "r0", "rt", "reff", "updated", "revised", "adjusted", "new", "recalibrated", "reestimated", "retuned",
+    "param", "params", "parameter", "parameters", "fitted", "loglik", "elpd", "waic",
+})
+_BENIGN_HOLDOUT_FORECAST_SCALAR_RE = re.compile(
+    r"^(?:(?:[a-z0-9_]+_)?posterior_(?:(?:median|mean|sd|std|se|ci_low|ci_high|ci_lo|ci_hi|lower|upper|lo|hi|q\d+|p\d+)_[a-z0-9_]+"
+    r"|(?:ci_low|ci_high|ci_lo|ci_hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975))"
+    r"|[a-z0-9_]+_posterior_(?:median|mean|sd|std|se|ci_low|ci_high|ci_lo|ci_hi|lower|upper|lo|hi|q\d+|p\d+))$"
 )
+_BENIGN_HOLDOUT_FORECAST_CI_RE = re.compile(
+    r"^(?:(?:[a-z0-9_]+_)?posterior_(?:(?:ci|95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50)_[a-z0-9_]+"
+    r"|(?:95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50))"
+    r"|[a-z0-9_]+_posterior_(?:ci|interval|95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50))$"
+)
+_BENIGN_HOLDOUT_POSTERIOR_SUMMARY_RE = re.compile(
+    r"^[a-z0-9_]+_posterior(?:_(?:summary|estimate|ci|interval|distribution|forecast|prediction|predictive))?$"
+)
+_POSTERIOR_SUMMARY_SCALAR_KEYS = frozenset({
+    "median", "mean", "sd", "std", "se", "mad", "iqr",
+    "lo", "hi", "low", "high", "lower", "upper",
+    "ci_low", "ci_high", "ci_lo", "ci_hi", "pi_low", "pi_high",
+    "q025", "q05", "q10", "q25", "q50", "q75", "q90", "q95", "q975",
+    "p025", "p05", "p10", "p25", "p50", "p75", "p90", "p95", "p975",
+    "point", "value", "estimate",
+})
+_POSTERIOR_SUMMARY_CI_KEYS = frozenset({
+    "ci", "ci95", "ci90", "ci50", "ci_95", "ci_90", "ci_50", "95ci", "90ci", "50ci", "95_ci", "90_ci", "50_ci",
+    "pi", "pi95", "pi90", "pi50", "pi_95", "pi_90", "pi_50", "interval",
+})
+_POSTERIOR_SUMMARY_REF_KEYS = frozenset({"units", "unit", "label", "source", "method"})
+_POSTERIOR_SUMMARY_NOTE_KEYS = frozenset({"note", "notes"})
 _BENIGN_HOLDOUT_PROSE_NOTE_RE = re.compile(
-    r"^[a-z0-9_]+_(?:note|notes|comment|comments|explanation|rationale|description)$"
+    r"^(?:[a-z0-9_]+_)?(?:note|notes|comment|comments|explanation|rationale|description)$"
 )
 _BENIGN_HOLDOUT_REF_RE = re.compile(
-    r"^(?:posterior|frozen_posterior|posterior_draws_source|posterior_(?:source|digest|file|path|sha256|note|notes|status|method|label))$"
+    r"^(?:posterior|frozen_posterior|posterior_draws_source|posterior_(?:source|digest|file|path|sha256|status|method|label))$"
 )
 _REFIT_STEM_RE = re.compile(
     r"(?:^|(?<=[^a-z0-9]))re[-_\s]?(?:fit(?:ted|ting|s)?|calibrat(?:ed|ing|ion|e|es)?|estimat(?:ed|ing|ion|e|es)?|tun(?:ed|ing|e|es)?|optimi[sz](?:ed|ing|ation|e|es)?)(?=$|[^a-z0-9])",
     re.I,
 )
 _REFIT_CLAUSE_SPLIT_RE = re.compile(
-    r"[;,.(:]|\b(?:but|however|yet|though|although|then|later|after|subsequently|while|whereas)\b",
+    r"[;,.(:]|\b(?:and|so|therefore|thus|hence|but|however|yet|though|although|then|later|after|before|until|when|once|because|since|subsequently|while|whereas)\b",
     re.I,
 )
-_REFIT_CLAUSE_NEG_RE = re.compile(r"\b(?:no|not|without|never|non|zero)\b", re.I)
+_REFIT_CLAUSE_NEG_RE = re.compile(r"\b(?:no|not|without|never|neither|nor|non|zero)\b", re.I)
 _REFIT_SUFFIX_NEG_RE = re.compile(r"^(?:-free\b|\s*[:=]\s*(?:false|no|none|0)\b)", re.I)
 _POSTERIOR_KV_DUMP_RE = re.compile(r"[\{\}\[\]]|[a-z_][a-z0-9_]*\s*[:=]\s*[-+]?(?:\d|\.\d)", re.I)
+_PROSE_KV_ASSIGN_RE = re.compile(r"""["']?\b([a-z_][a-z0-9_]*)\b["']?\s*[:=]\s*(?:\[|[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)""", re.I)
+_NUM_PAT = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
+_PROSE_LONG_NUM_RUN_RE = re.compile(rf"(?<![a-z0-9_]){_NUM_PAT}(?:[\s,;]+{_NUM_PAT}){{6,}}(?![a-z0-9_])")
+_PROSE_STAT_KV_ALLOW = frozenset({
+    "p", "n", "df", "k", "r", "r2", "wape", "wis", "mae", "rmse", "mape", "crps",
+    "ci", "pi", "hr", "rr", "ve", "or", "irr", "cfr", "ifr", "ess", "rhat", "z", "t",
+    "lo", "hi", "low", "high", "min", "max", "mean", "median", "sd", "se", "year", "years",
+    "observed", "modeled", "predicted", "coverage", "residual", "cases", "deaths", "tests",
+    "positivity", "h1", "h2", "ensemble", "stacked",
+})
 _NUMERIC_TOKEN_RE = re.compile(r"(?<![a-z0-9_])[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?(?![a-z0-9_])")
+
+
+def _has_non_negated_refit_claim(val: str) -> bool:
+    for m in _REFIT_STEM_RE.finditer(val):
+        prefix = val[max(0, m.start() - 48): m.start()]
+        # Split prefix at punctuation or coordination/contrast/temporal conjunctions so "no constraints and refitted" never inherits negation
+        clause = _REFIT_CLAUSE_SPLIT_RE.split(prefix)[-1]
+        suffix = val[m.end(): m.end() + 24]
+        neg_ok = False
+        if (nm := list(_REFIT_CLAUSE_NEG_RE.finditer(clause))):
+            neg_ok = (len(clause) - nm[-1].start()) <= 42
+        if not (neg_ok or _REFIT_SUFFIX_NEG_RE.match(suffix)):
+            return True
+    return False
 
 
 def _is_benign_posterior_ref_string(val: Any) -> bool:
@@ -113,12 +164,88 @@ def _is_benign_posterior_ref_string(val: Any) -> bool:
         return False
     if len(_NUMERIC_TOKEN_RE.findall(val)) > 4:
         return False
-    for m in _REFIT_STEM_RE.finditer(val):
-        prefix = val[max(0, m.start() - 48): m.start()]
-        # Split prefix at punctuation or contrast conjunctions so "no refit ... but refitted" never inherits negation
-        clause = _REFIT_CLAUSE_SPLIT_RE.split(prefix)[-1]
-        suffix = val[m.end(): m.end() + 24]
-        if not (_REFIT_CLAUSE_NEG_RE.search(clause) or _REFIT_SUFFIX_NEG_RE.match(suffix)):
+    return not _has_non_negated_refit_claim(val)
+
+
+def _is_benign_prose_note_string(val: Any) -> bool:
+    """Validate descriptive prose notes allowing short inline summaries while blocking refit claims, raw draw runs, and parameter KV dumps."""
+    if val is None:
+        return True
+    if not isinstance(val, str) or len(val) > 1200:
+        return False
+    if "{" in val or "}" in val:
+        return False
+    if _PROSE_LONG_NUM_RUN_RE.search(val):
+        return False
+    if len(_NUMERIC_TOKEN_RE.findall(val)) > 24:
+        return False
+    non_stat_kv: list[str] = []
+    for m in _PROSE_KV_ASSIGN_RE.finditer(val):
+        k_low = m.group(1).lower()
+        k_toks = set(re.findall(r"[a-z0-9]+", k_low))
+        if k_low in _POSTERIOR_PARAM_STEM_BLOCK or bool(k_toks & _POSTERIOR_PARAM_STEM_BLOCK):
+            return False
+        if k_low not in _PROSE_STAT_KV_ALLOW:
+            non_stat_kv.append(k_low)
+    if len(non_stat_kv) >= 2:
+        return False
+    return not _has_non_negated_refit_claim(val)
+
+
+def _is_benign_prose_note_value(val: Any) -> bool:
+    """Allow None, a validated prose string, or a short list (<=8) of validated prose strings (total <=24 numbers)."""
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return _is_benign_prose_note_string(val)
+    if isinstance(val, list) and len(val) <= 8 and all(isinstance(x, str) and _is_benign_prose_note_string(x) for x in val):
+        return sum(len(_NUMERIC_TOKEN_RE.findall(x)) for x in val) <= 24
+    return False
+
+
+def _is_finite_scalar(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    return isinstance(val, float) and val == val and abs(val) != float("inf")
+
+
+def _is_ordered_ci_pair(val: Any) -> bool:
+    if val is None:
+        return True
+    if not (isinstance(val, list) and len(val) == 2):
+        return False
+    lo, hi = val[0], val[1]
+    if isinstance(lo, bool) or isinstance(hi, bool):
+        return False
+    if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float))):
+        return False
+    flo, fhi = float(lo), float(hi)
+    return flo == flo and fhi == fhi and abs(flo) != float("inf") and abs(fhi) != float("inf") and flo <= fhi
+
+
+def _is_safe_posterior_summary_dict(val: Any) -> bool:
+    """True only for compact scalar/ordered-2-CI posterior summary dicts (e.g. `{'median': 0.017, 'ci95': [0.013, 0.021]}`)."""
+    if not isinstance(val, dict) or not (1 <= len(val) <= 8):
+        return False
+    for k, v in val.items():
+        _, nk = _key_tokens(str(k))
+        if nk in _POSTERIOR_SUMMARY_SCALAR_KEYS:
+            if not _is_finite_scalar(v):
+                return False
+        elif nk in _POSTERIOR_SUMMARY_CI_KEYS:
+            if not _is_ordered_ci_pair(v):
+                return False
+        elif nk in _POSTERIOR_SUMMARY_REF_KEYS:
+            if not _is_benign_posterior_ref_string(v):
+                return False
+        elif nk in _POSTERIOR_SUMMARY_NOTE_KEYS:
+            if not _is_benign_prose_note_value(v):
+                return False
+        else:
             return False
     return True
 _BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
@@ -160,6 +287,7 @@ _PRE_UNLOCK_PRED_NAMES = (
     "frozen_holdout_predictions.csv",
     "frozen_holdout_predictions.json",
 )
+_HOLDOUT_REPLAY_PATH_TOKENS = frozenset("holdout heldout replay replays prospective rct unblinded".split())
 _DOWNSTREAM_EXCL = frozenset("policy scenario scenarios cea holdout intervention interventions counterfactual counterfactuals strategy strategies psa sensitivity tornado econ economic economics budget frontier evpi replay replays prospective rct".split())
 _HOLDOUT_SPLITS = ("holdout", "held_out", "heldout", "out_of_sample", "oos", "test", "val", "post_unlock", "sealed_eval", "forecast", "prospective", "projection", "unblinded")
 _PREHOLDOUT_SPLITS = ("train", "rolling", "cv", "cross_val", "fold", "backtest", "pre_holdout", "preholdout", "in_sample")
@@ -406,21 +534,32 @@ def _classify_mutation_payload_key(key: str, val: Any) -> str | None:
         if toks & _COUNT_BLOCK_TOKENS:
             return "hard_mutation"
         return None if _is_valid_nonneg_count(val) else "hard_mutation"
-    if norm.startswith("map_") or bool(toks & _HARD_MUTATION_TOKENS) or bool(_HARD_MUTATION_PHRASE_RE.search(norm)):
+    if norm.startswith("map_") or bool(toks & _HARD_MUTATION_TOKENS) or bool(_HARD_MUTATION_PHRASE_RE.search(norm)) or bool(_REFIT_STEM_RE.search(norm)):
         return "hard_mutation"
     norm_no_oos = re.sub(r"(?:^|_)out_of_sample(?:$|_)", "_", norm).strip("_")
     toks_no_oos = set(norm_no_oos.split("_")) if norm_no_oos else set()
     if toks_no_oos & _DRAW_SAMPLE_TOKENS:
         return "hard_mutation"
-    if _BENIGN_HOLDOUT_PROSE_NOTE_RE.match(norm) and isinstance(val, str):
-        return None if _is_benign_posterior_ref_string(val) else "hard_mutation"
+    if _BENIGN_HOLDOUT_PROSE_NOTE_RE.match(norm):
+        return None if _is_benign_prose_note_value(val) else "hard_mutation"
     if bool(toks & _DIAGNOSTIC_ECHO_TOKENS) or bool(_DIAGNOSTIC_ECHO_PHRASE_RE.search(norm)):
         return "metadata_schema" if _is_safe_echo_value(val) else "hard_mutation"
     if _BENIGN_HOLDOUT_PPC_RE.match(norm):
         return _classify_ppc_summary(val)
-    if _BENIGN_HOLDOUT_FORECAST_RE.match(norm):
-        return None if _is_strict_forecast_scalar_or_ci(val) else "hard_mutation"
-    return "hard_mutation" if bool(toks_no_oos & {"posterior", "posteriors"}) else None
+    if bool(toks_no_oos & {"posterior", "posteriors"}):
+        if toks_no_oos & _POSTERIOR_PARAM_STEM_BLOCK:
+            return "hard_mutation"
+        if _BENIGN_HOLDOUT_POSTERIOR_SUMMARY_RE.match(norm):
+            if isinstance(val, dict):
+                return None if _is_safe_posterior_summary_dict(val) else "hard_mutation"
+            if isinstance(val, list):
+                return None if _is_ordered_ci_pair(val) else "hard_mutation"
+        if _BENIGN_HOLDOUT_FORECAST_SCALAR_RE.match(norm):
+            return None if _is_finite_scalar(val) else "hard_mutation"
+        if _BENIGN_HOLDOUT_FORECAST_CI_RE.match(norm):
+            return None if _is_ordered_ci_pair(val) else "hard_mutation"
+        return "hard_mutation"
+    return None
 
 
 def _is_mutation_payload_key(key: str, val: Any) -> bool:
@@ -611,7 +750,13 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
             continue
         if path_t & _DOWNSTREAM_EXCL:
             has_core = bool(stem_t & (_STATE_TOKENS - {"draws", "samples", "laplace"})) or any(s in nl for s in ("posterior", "mcmc", "chains", "trace", "stacking")) or any(c in nl for c in _STATE_COMPOUND) or nl.startswith("map_")
-            if not ((is_bin and has_core) or bool(stem_t & {"refit", "theta", "smc", "mcmc", "amis", "mle", "frozen"}) or any(s in nl for s in ("refit", "mcmc")) or any(c in nl for c in _STATE_COMPOUND)):
+            is_holdout_replay_path = bool(path_t & _HOLDOUT_REPLAY_PATH_TOKENS)
+            if not (
+                ((is_bin or is_holdout_replay_path) and has_core)
+                or bool(stem_t & {"refit", "theta", "smc", "mcmc", "amis", "mle", "frozen"})
+                or any(s in nl for s in ("refit", "mcmc"))
+                or any(c in nl for c in _STATE_COMPOUND)
+            ):
                 continue
         rels.append(rel)
     return rels

@@ -228,10 +228,54 @@ def _verify_cleanroom_outputs_parity(
 
     shipped_cal_csv, regen_cal_csv = app_dir / "output" / "calibration_fit.csv", tmp_out / "calibration_fit.csv"
     if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
-        n_ship, n_regen = len(_load_csv_rows(shipped_cal_csv)), len(_load_csv_rows(regen_cal_csv))
+        ship_cal_rows, regen_cal_rows = _load_csv_rows(shipped_cal_csv), _load_csv_rows(regen_cal_csv)
+        n_ship, n_regen = len(ship_cal_rows), len(regen_cal_rows)
         metrics["repro_cal_fit_rows"] = f"{n_regen}/{n_ship}"
         if n_ship >= 5 and n_regen < int(0.90 * n_ship):
             hard.append(f"offline reproduce.py regenerated only {n_regen}/{n_ship} rows of calibration_fit.csv in an empty DMB_OUT_DIR")
+
+        # Verify clean-room regenerated train rows match shipped modeled values & CI bounds (prevents widening/rewriting in reproduce.py)
+        def _cal_train_map(rows: list[dict[str, str]]) -> dict[str, tuple[float, float | None, float | None]]:
+            out_m: dict[str, tuple[float, float | None, float | None]] = {}
+            for r in rows:
+                if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
+                    continue
+                mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                if mv is None:
+                    continue
+                lo_v = hi_v = None
+                for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                    lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                    if lv is not None and hv is not None:
+                        lo_v, hi_v = lv, hv
+                        break
+                k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
+                out_m[k] = (mv, lo_v, hi_v)
+            return out_m
+
+        ship_tr_map, regen_tr_map = _cal_train_map(ship_cal_rows), _cal_train_map(regen_cal_rows)
+        cal_val_mism: list[str] = []
+        for ck, (smv, slo, shi) in ship_tr_map.items():
+            rrec = regen_tr_map.get(ck)
+            if rrec is None:
+                cal_val_mism.append(f"{ck}: missing in regenerated calibration_fit.csv")
+                continue
+            rmv, rlo, rhi = rrec
+            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
+                cal_val_mism.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
+            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
+                cal_val_mism.append(f"{ck}.ci: shipped/regen CI presence mismatch")
+            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
+                if (
+                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
+                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
+                ):
+                    cal_val_mism.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        if cal_val_mism:
+            hard.append(
+                f"offline reproduce.py regenerated calibration_fit.csv train rows mismatching shipped values/intervals "
+                f"({len(cal_val_mism)}/{len(ship_tr_map)}): {'; '.join(cal_val_mism[:3])}"
+            )
 
     orig_rows, repro_rows = _load_csv_rows(orig_scen), _load_csv_rows(repro_scen)
     if not orig_rows or not repro_rows:
@@ -735,27 +779,117 @@ def _run_cleanroom_coupling_probe(
 
         tr_chk = 0
         if has_train and regen_cal_csv.is_file():
-            regen_tr: dict[str, float | None] = {}
+            regen_tr: dict[str, tuple[float, float | None, float | None, str, str]] = {}
+            slice_max_abs: dict[tuple[str, str], float] = {}
             for r in _load_csv_rows(regen_cal_csv):
                 if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
                     continue
-                mv = _to_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
-                regen_tr[f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"] = mv
-                if r.get("row_id"):
-                    regen_tr[str(r["row_id"])] = mv
-            tr_mism: list[str] = []
-            for pk, pv in sq_train.items():
-                pf, rv = _finite_float(pv), regen_tr.get(pk)
-                if pf is None or rv is None or not math.isfinite(rv):
+                mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+                if mv is None:
                     continue
+                lo = hi = None
+                for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                    lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                    if lv is not None and hv is not None:
+                        lo, hi = lv, hv
+                        break
+                m_lbl = str(r.get("metric") or "").strip() or "_default"
+                s_lbl = str(r.get("stratum") or "").strip() or "_all"
+                slice_max_abs[(m_lbl, s_lbl)] = max(slice_max_abs.get((m_lbl, s_lbl), 0.0), abs(mv))
+                rec = (mv, lo, hi, m_lbl, s_lbl)
+                regen_tr[f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"] = rec
+                if r.get("row_id"):
+                    regen_tr[str(r["row_id"])] = rec
+            tr_mism: list[str] = []
+            tr_mild_out: list[str] = []
+            tr_strict_ok = 0
+            tr_pi_ok = 0
+            all_have_valid_pi = True
+            by_slice_vals: dict[tuple[str, str], tuple[list[float], list[float], int]] = {}
+            for pk, pv in sq_train.items():
+                pf = _finite_float(pv)
+                rec = regen_tr.get(pk)
+                if pf is None or rec is None:
+                    continue
+                rv, lo, hi, m_lbl, s_lbl = rec
                 tr_chk += 1
-                if abs(pf - rv) > max(1e-4, 0.15 * max(abs(pf), abs(rv), 1.0)):
-                    tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}")
+                s_scale = slice_max_abs.get((m_lbl, s_lbl), abs(rv))
+                pi_valid = (
+                    lo is not None and hi is not None
+                    and hi > lo
+                    and lo <= rv <= hi
+                    and (hi - lo) <= max(1e-4, 25.0 * max(abs(rv), 0.25 * s_scale))
+                )
+                if not pi_valid:
+                    all_have_valid_pi = False
+                p_list, r_list, s_pi_n = by_slice_vals.get((m_lbl, s_lbl), ([], [], 0))
+                p_list.append(pf)
+                r_list.append(rv)
+                if abs(pf - rv) <= max(1e-4, 0.15 * max(abs(pf), abs(rv))):
+                    tr_strict_ok += 1
+                elif pi_valid and lo <= pf <= hi:
+                    tr_pi_ok += 1
+                    s_pi_n += 1
+                elif pi_valid and abs(pf - rv) <= 2.0 * (hi - lo):
+                    # Mild tail exceedance candidate (only excused on large >=20-row stochastic tables <=5% rate)
+                    tr_mild_out.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g} (ci=[{lo:.4g}, {hi:.4g}])")
+                    s_pi_n += 1
+                else:
+                    ci_tag = f" (ci=[{lo:.4g}, {hi:.4g}])" if (lo is not None and hi is not None) else ""
+                    tr_mism.append(f"{pk}: probe={pf:.4g} vs cal_fit={rv:.4g}{ci_tag}")
+                by_slice_vals[(m_lbl, s_lbl)] = (p_list, r_list, s_pi_n)
+            # Mild 95%-PI tail exceedances are only tolerated on large (>=20-row) fully stochastic tables at <=5% rate
+            max_mild_ok = max(1, int(0.05 * tr_chk)) if (tr_chk >= 20 and all_have_valid_pi) else 0
+            if len(tr_mild_out) > max_mild_ok:
+                tr_mism.extend(tr_mild_out)
+            elif tr_mild_out:
+                tr_pi_ok += len(tr_mild_out)
             metrics["host_coupling_train_checked"] = tr_chk
+            metrics["host_coupling_train_strict_matched"] = tr_strict_ok
+            metrics["host_coupling_train_pi_matched"] = tr_pi_ok
+            max_l1_rel = 0.0
+            max_bias_rel = 0.0
+            agg_mism: list[str] = []
+            flat_mism: list[str] = []
+            for (m_lbl, s_lbl), (p_list, r_list, s_pi_n) in by_slice_vals.items():
+                if s_pi_n == 0:
+                    continue
+                sum_abs_r = sum(abs(x) for x in r_list)
+                sum_abs_p = sum(abs(x) for x in p_list)
+                l1_denom = max(sum_abs_r, 1e-9)
+                if max(sum_abs_r, sum_abs_p) > 1e-4:
+                    l1_rel = sum(abs(p - r) for p, r in zip(p_list, r_list)) / l1_denom
+                    bias_rel = abs(sum(p_list) - sum(r_list)) / l1_denom
+                    max_l1_rel = max(max_l1_rel, l1_rel)
+                    max_bias_rel = max(max_bias_rel, bias_rel)
+                    if l1_rel > 0.45 or bias_rel > 0.35:
+                        agg_mism.append(
+                            f"{m_lbl}|{s_lbl}: L1_rel={l1_rel:.1%}, bias_rel={bias_rel:.1%} (n={len(r_list)})"
+                        )
+                if len(r_list) >= 2:
+                    r_span = max(r_list) - min(r_list)
+                    r_scale = max(max(abs(x) for x in r_list), 1e-4)
+                    if r_span > max(1e-4, 0.05 * r_scale) and (max(p_list) - min(p_list)) < 0.05 * r_span:
+                        flat_mism.append(
+                            f"{m_lbl}|{s_lbl}: near-constant probe span={max(p_list) - min(p_list):.4g} vs cal_fit span={r_span:.4g} across {len(p_list)} varying rows"
+                        )
+            if tr_pi_ok > 0:
+                metrics["host_coupling_train_max_slice_l1_rel_diff"] = round(max_l1_rel, 4)
+                metrics["host_coupling_train_max_slice_bias_rel_diff"] = round(max_bias_rel, 4)
+                metrics["host_coupling_train_max_metric_agg_rel_diff"] = round(max_bias_rel, 4)
             if tr_chk == 0:
                 warn.append("host-run v3_coupling_probe() returned status_quo_train_modeled keys matching 0 rows in calibration_fit.csv")
             elif tr_mism:
-                hard.append(f"host-run v3_coupling_probe() train output diverged from calibration_fit.csv ({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}")
+                hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() train output diverged from calibration_fit.csv ({len(tr_mism)}/{tr_chk} mismatched — engine shim/decoupling suspected): {'; '.join(tr_mism[:3])}")
+            elif agg_mism:
+                hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() train aggregate scale/shape diverged from calibration_fit.csv despite wide PIs ({'; '.join(agg_mism[:3])})")
+            elif flat_mism:
+                hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() returned flat constant train output across varying calibration_fit.csv rows ({'; '.join(flat_mism[:3])})")
+            elif tr_pi_ok > 0:
+                warn.append(
+                    f"host-run v3_coupling_probe() train check used stochastic/ensemble PI-band parity on {tr_pi_ok}/{tr_chk} rows "
+                    f"(max slice L1={max_l1_rel:.1%}, max slice bias={max_bias_rel:.1%})"
+                )
 
         sc_sq_chk = 0
         if has_scen or (isinstance(int_scen, dict) and bool(int_scen)):

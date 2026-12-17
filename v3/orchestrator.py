@@ -1585,7 +1585,12 @@ class V3Orchestrator:
                     "\n\n## Upfront Experimentation Lab Negative-Result Ledger (`lab_unresolved_mechanisms = true`)\n"
                     f"The Upfront Lab completed {upfront_lab_summary.get('waves_executed', 0)} wave(s) without clearing all readiness gates "
                     f"(`{upfront_lab_summary.get('stop_reason', '')}`). Inspect `model/lab_scoreboard.json` and the negative-result ledger in "
-                    "`model/mechanism_autopsy.md` — do NOT repeat already-falsified dead ends; stay within bounded Stage 2a repairs or abstain honestly."
+                    "`model/mechanism_autopsy.md` — do NOT repeat already-falsified dead ends.\n"
+                    "**MANDATORY FAST STRUCTURAL FEASIBILITY PRE-GATE (`<= 10 min`):** Before launching multi-hour full MCMC/SMC posterior sampling, "
+                    "run a fast MAP / low-draw structural feasibility check against core pre-holdout free-run trajectories and `pivotal_targets`. "
+                    "If the candidate structure still fails core free-run or pivotal-target readiness after cheap iteration, either pivot equations "
+                    "immediately on fast runs OR emit a clean, reproducible honest abstention (`stage2a_status.ready_for_policy_runs = false`) early "
+                    "rather than spending hours sampling a structurally failing skeleton."
                 )
             s2a_prompt = STAGE2A_BOXLOOP_V2_PROMPT.format(
                 app_dir=str(self.app_dir), instruction=instruction, work_a_dir=str(work_a), work_b_dir=str(work_b),
@@ -1626,11 +1631,48 @@ class V3Orchestrator:
         if not cal_rep.get("ok"):
             self._save_snapshot(target_dir=cal_best_snap)
         lab_waves_ran = int((upfront_lab_summary or {}).get("waves_executed") or 0)
+        lab_unresolved = bool((upfront_lab_summary or {}).get("lab_unresolved_mechanisms"))
         eff_max_cal_repairs = min(int(self.cfg.max_cal_repairs), 2) if lab_waves_ran >= 1 else int(self.cfg.max_cal_repairs)
         for cal_i in range(1, max(0, eff_max_cal_repairs) + 1):
             if cal_rep.get("ok"):
                 cal_stop_reason = "verified_ok"
                 break
+            cur_cal_codes = set(
+                cal_rep["hard_codes"]
+                if (isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep["hard_codes"]) == len(cal_rep.get("hard_failures") or []))
+                else [verifier.classify_hard_failure_code(h) for h in (cal_rep.get("hard_failures") or [])]
+            )
+            # When Upfront Lab already reported unresolved mechanisms and a completed (non-timed-out)
+            # repair pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
+            # non-incomplete status, zero other hard failures), stop after 1 bounded repair pass.
+            if lab_unresolved and cal_i >= 2 and not prev_cal_timed_out and cur_cal_codes == {"STAGE2A_STATUS_NOT_READY"}:
+                explicit_abst = False
+                cal_p_chk = self.app_dir / "output" / "calibration.json"
+                if cal_p_chk.is_file() and not cal_p_chk.is_symlink():
+                    try:
+                        _cdoc = json.loads(cal_p_chk.read_text(encoding="utf-8", errors="replace"))
+                        _s2s = _cdoc.get("stage2a_status") if isinstance(_cdoc, dict) else None
+                        _st_lbl = str((_s2s or {}).get("status") or "").strip().lower() if isinstance(_s2s, dict) else ""
+                        explicit_abst = bool(
+                            isinstance(_s2s, dict)
+                            and _s2s.get("ready_for_policy_runs") is False
+                            and _st_lbl not in ("incomplete", "timed_out", "timeout", "error", "unconverged", "running", "in_progress")
+                        )
+                    except Exception:
+                        explicit_abst = False
+                if explicit_abst:
+                    cal_stop_reason = "honest_structural_abstention"
+                    self._repair_progress_log.append({
+                        "loop": "stage2a_cal", "iter": cal_i,
+                        "action": "stop_honest_abstention", "reason": cal_stop_reason,
+                        "score": cal_best_score,
+                    })
+                    self._record_decision(
+                        "stage2a_cal", "stop_honest_abstention", reason=cal_stop_reason,
+                        inputs={"iter": cal_i, "hard_codes": sorted(cur_cal_codes), "lab_unresolved": True},
+                        candidate={"score": cal_best_score},
+                    )
+                    break
             rem_run = self._remaining_run_s()
             cal_reserve = max(600.0, float(self.cfg.run_deadline_s) * 0.28) if (self.cfg.run_deadline_s and self.cfg.run_deadline_s >= 3600) else 600.0
             if rem_run is not None and rem_run < cal_reserve:

@@ -102,8 +102,12 @@ def test_p0_2_cleanroom_blocks_env_cloud_cache_escape_and_sockets() -> None:
             "with (out / 'calibration_fit.csv').open('w', newline='') as f:\n"
             "  w = csv.writer(f)\n"
             "  w.writerow(['period','stratum','metric','split','observed','modeled','ci_low','ci_high'])\n"
-            "  for yr, sp in [(2015,'train'),(2016,'train'),(2017,'train'),(2018,'train'),(2019,'train'),(2020,'holdout'),(2021,'holdout'),(2022,'holdout')]:\n"
-            "    w.writerow([yr,'national','cases',sp,100,101,80,125])\n"
+            "  for yr, sp, ob, md, lo, hi in [\n"
+            "    (2015,'train',100,102,80,125),(2016,'train',120,118,95,145),(2017,'train',150,148,120,175),\n"
+            "    (2018,'train',140,142,115,170),(2019,'train',160,158,130,185),\n"
+            "    (2020,'holdout',170,168,140,200),(2021,'holdout',185,180,150,215),(2022,'holdout',195,192,160,230),\n"
+            "  ]:\n"
+            "    w.writerow([yr,'national','cases',sp,ob,md,lo,hi])\n"
             "(out / 'sensitivity.json').write_text(json.dumps({'tornado': [{'param': 'beta', 'spread': 250}]}))\n"
             "(out / 'answer.json').write_text(json.dumps({'recommended_strategy': 'StrategyA'}))\n",
             encoding="utf-8",
@@ -554,8 +558,12 @@ def test_v350_review_hardening_and_progress_stopping() -> None:
             "with (out / 'calibration_fit.csv').open('w', newline='') as f:\n"
             "  w = csv.writer(f)\n"
             "  w.writerow(['period','stratum','metric','split','observed','modeled','ci_low','ci_high'])\n"
-            "  for yr, sp in [(2015,'train'),(2016,'train'),(2017,'train'),(2018,'train'),(2019,'train'),(2020,'holdout'),(2021,'holdout'),(2022,'holdout')]:\n"
-            "    w.writerow([yr,'national','cases',sp,100,101,80,125])\n"
+            "  for yr, sp, ob, md, lo, hi in [\n"
+            "    (2015,'train',100,102,80,125),(2016,'train',120,118,95,145),(2017,'train',150,148,120,175),\n"
+            "    (2018,'train',140,142,115,170),(2019,'train',160,158,130,185),\n"
+            "    (2020,'holdout',170,168,140,200),(2021,'holdout',185,180,150,215),(2022,'holdout',195,192,160,230),\n"
+            "  ]:\n"
+            "    w.writerow([yr,'national','cases',sp,ob,md,lo,hi])\n"
             "(out / 'sensitivity.json').write_text(json.dumps({'tornado': [{'param': 'beta', 'spread': 250}]}))\n"
             "(out / 'answer.json').write_text(json.dumps({'recommended_strategy': 'StrategyA'}))\n",
             encoding="utf-8",

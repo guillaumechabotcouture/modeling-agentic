@@ -568,9 +568,9 @@ def test_v450_residual_brief_surfaces_tension_and_burnin(tmp_path: Path):
 
 
 def test_v450_version_sync_hard_codes_ast_and_domain_agnostic():
-    assert v3.__version__ == "4.5.0"
+    assert tuple(int(x) for x in v3.__version__.split(".")[:3]) >= (4, 5, 0)
     plugin = json.loads((ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin["version"] == "4.5.0"
+    assert plugin["version"] == v3.__version__
     for code in ("BURNIN_NON_EQUILIBRIUM", "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE"):
         assert code in STRUCTURAL_REPAIR_CODES
         assert code in _CRITICAL_TECHNICAL_HARD_CODES

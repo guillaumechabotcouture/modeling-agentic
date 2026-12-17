@@ -1547,6 +1547,23 @@ def _entry_primary_rolling(entry: dict[str, Any]) -> float | None:
     return None
 
 
+def _comparable_free_run_wape(ref_entry: dict[str, Any], probe_entry: dict[str, Any]) -> tuple[float, float] | None:
+    """Return strictly comparable non-negative `(ref_wape, probe_wape)` on the same unconditioned metric."""
+    r_pm = ref_entry.get("pre_holdout_metrics") if isinstance(ref_entry.get("pre_holdout_metrics"), dict) else {}
+    p_pm = probe_entry.get("pre_holdout_metrics") if isinstance(probe_entry.get("pre_holdout_metrics"), dict) else {}
+    r_rep = ref_entry.get("reported_diagnostics") if isinstance(ref_entry.get("reported_diagnostics"), dict) else {}
+    p_rep = probe_entry.get("reported_diagnostics") if isinstance(probe_entry.get("reported_diagnostics"), dict) else {}
+    if r_rep.get("filtering_used") is True or p_rep.get("filtering_used") is True:
+        rw = _to_float_safe(r_pm.get("reported_free_run_wape"))
+        pw = _to_float_safe(p_pm.get("reported_free_run_wape"))
+    else:
+        rw = _to_float_safe(r_pm.get("train_wape"))
+        pw = _to_float_safe(p_pm.get("train_wape"))
+    if rw is None or pw is None or rw <= 1e-6 or pw < 0.0:
+        return None
+    return rw, pw
+
+
 def _entry_primary_r2(entry: dict[str, Any]) -> float | None:
     pm = entry.get("pre_holdout_metrics") if isinstance(entry.get("pre_holdout_metrics"), dict) else {}
     rep = entry.get("reported_diagnostics") if isinstance(entry.get("reported_diagnostics"), dict) else {}
@@ -1663,6 +1680,26 @@ def _probe_improved_enough(
         rel_sse_reduction = abs_gain / max(1.0 - b_r2, 1e-6)
         if abs_gain >= min_abs_r2_gain and rel_sse_reduction >= min_rel_gain:
             return True, f"free_run_r2_improved:{b_r2:.3f}->{w_r2:.3f}"
+
+    # Also recognize substantial (>=20%) apples-to-apples non-negative free-run WAPE reduction
+    # strictly when rolling WAPE exists on both sides and did not regress by >10% (clamped to baseline).
+    for p, parent_e, is_base_parent in non_regressing_wave:
+        p_roll = _entry_strict_rolling_wape(p)
+        ref_roll = _entry_strict_rolling_wape(parent_e) if parent_e is not None else None
+        if ref_roll is None and base_rolls:
+            ref_roll = min(base_rolls)
+        elif not is_base_parent and ref_roll is not None and base_rolls:
+            ref_roll = min(ref_roll, min(base_rolls))
+        if ref_roll is None or p_roll is None or p_roll > max(1.10 * ref_roll, ref_roll + 1e-6):
+            continue
+        ref_candidates = [parent_e] if (parent_e is not None and is_base_parent) else ([parent_e] + valid_base if parent_e is not None else valid_base)
+        pairs = [pair for ref_e in ref_candidates if (pair := _comparable_free_run_wape(ref_e, p)) is not None]
+        if not pairs:
+            continue
+        ref_wape = min(rw for rw, _ in pairs)
+        p_wape = pairs[0][1]
+        if ((ref_wape - p_wape) / ref_wape) >= max(0.20, min_rel_gain):
+            return True, f"free_run_wape_improved:{ref_wape:.3f}->{p_wape:.3f}"
 
     return False, "plateau_below_15pct_gain"
 
