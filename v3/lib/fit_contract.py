@@ -400,7 +400,20 @@ _COUNT_TYPE_TOKENS = (
 )
 _EXPLICIT_PROPORTION_UNITS = frozenset({"proportion", "fraction", "prob", "probability", "share", "ratio", "unitless", "0-1", "[0,1]"})
 _EXPLICIT_PERCENT_UNITS = frozenset({"%", "pct", "percent", "percentage", "percentage_points", "pp", "0-100"})
-_EXPLICIT_COUNT_UNITS = frozenset({"count", "counts", "cases", "deaths", "persons", "people", "individuals", "events", "notifications", "admissions", "hospitalizations", "doses", "tests", "samples", "episodes"})
+_COUNT_UNIT_CANON: dict[str, str] = {
+    "count": "count", "counts": "count",
+    "case": "cases", "cases": "cases", "notification": "cases", "notifications": "cases",
+    "death": "deaths", "deaths": "deaths",
+    "person": "persons", "persons": "persons", "people": "persons", "individual": "persons", "individuals": "persons",
+    "event": "events", "events": "events",
+    "admission": "hospitalizations", "admissions": "hospitalizations",
+    "hospitalization": "hospitalizations", "hospitalizations": "hospitalizations",
+    "dose": "doses", "doses": "doses",
+    "test": "tests", "tests": "tests",
+    "sample": "samples", "samples": "samples",
+    "episode": "episodes", "episodes": "episodes",
+}
+_EXPLICIT_COUNT_UNITS = frozenset(_COUNT_UNIT_CANON)
 _EXCLUDED_SCORING_ROLES = frozenset({"derived_summary", "diagnostic_only", "diagnostic", "excluded", "non_scored", "unscored", "contextual"})
 
 
@@ -584,8 +597,9 @@ def classify_stream_unit_group(
             return "proportion", "proportion", False
         if _RATE_PHRASE_RE.search(un) or "per_" in un or "/" in un:
             return f"rate:{un}", un, False
-        if un in _EXPLICIT_COUNT_UNITS:
-            return f"count:{un}", un, False
+        if un in _COUNT_UNIT_CANON:
+            canon_c = _COUNT_UNIT_CANON[un]
+            return f"count:{canon_c}", canon_c, False
         return f"unit:{un}", un, False
 
     m_low = str(metric or "").strip().lower() or "metric"
@@ -605,16 +619,34 @@ def classify_stream_unit_group(
     return f"legacy_untyped:{m_low}", "unknown", True
 
 
+def _row_ci_get(r: Mapping[str, Any], names: tuple[str, ...]) -> Any:
+    """Case-insensitive alias lookup matching `holdout_seal._fit_row_ci` while preserving bool `False` and numeric `0`."""
+    for nm in names:
+        if nm in r:
+            v = r[nm]
+            if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                return v
+    low_m = {str(k).strip().lower(): v for k, v in r.items() if k is not None}
+    for nm in names:
+        v = low_m.get(nm.lower())
+        if v is not None and (not isinstance(v, str) or v.strip() != ""):
+            return v
+    return None
+
+
 def _row_is_explicit_missing(r: Mapping[str, Any]) -> bool:
-    raw_miss = str(r.get("is_missing") or "").strip().lower()
+    raw = _row_ci_get(r, ("is_missing",))
+    if isinstance(raw, bool):
+        return raw
+    raw_miss = str(raw or "").strip().lower()
     return raw_miss in ("true", "1", "yes")
 
 
 def _row_has_usable_pair(r: Mapping[str, Any]) -> bool:
     if _row_is_explicit_missing(r):
         return False
-    o = _to_float_opt(r.get("observed"))
-    m = _to_float_opt(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted"))
+    o = _to_float_opt(_row_ci_get(r, ("observed",)))
+    m = _to_float_opt(_row_ci_get(r, ("modeled", "predicted")))
     return o is not None and m is not None
 
 
@@ -626,10 +658,10 @@ def _metric_base_without_cadence(metric: str) -> str:
 
 def _row_calendar_cadence_and_year(r: Mapping[str, Any]) -> tuple[str, int | None]:
     cb = parse_calendar_bounds(
-        r.get("period") if r.get("period") not in (None, "") else r.get("year"),
-        date_start=r.get("date_start"),
-        date_end=r.get("date_end"),
-        cadence=r.get("cadence"),
+        _row_ci_get(r, ("period", "year", "date")),
+        date_start=_row_ci_get(r, ("date_start", "start_date")),
+        date_end=_row_ci_get(r, ("date_end", "end_date")),
+        cadence=_row_ci_get(r, ("cadence", "resolution")),
     )
     ds = cb.get("date_start")
     yr = int(ds[:4]) if isinstance(ds, str) and len(ds) >= 4 and ds[:4].isdigit() else None
@@ -645,13 +677,24 @@ def detect_derived_summary_rows(
     excluded: list[dict[str, Any]] = []
 
     def _row_exclusion_reason(r: Mapping[str, Any]) -> str | None:
-        sp = str(r.get("split") or "").strip().lower()
-        met = str(r.get("metric") or "").strip()
-        strat = str(r.get("stratum") or "").strip().lower()
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        met = str(_row_ci_get(r, ("metric",)) or "").strip()
+        strat = str(_row_ci_get(r, ("stratum",)) or "").strip().lower()
         meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
-        role = str(r.get("scoring_role") or r.get("likelihood_role") or meta.get("scoring_role") or meta.get("likelihood_role") or "").strip().lower()
-        derived_from = str(r.get("derived_from") or meta.get("derived_from") or meta.get("aggregates_stream") or "").strip()
-        entered_obj = r.get("entered_objective") if (r.get("entered_objective") not in (None, "")) else meta.get("entered_objective")
+        role = str(
+            _row_ci_get(r, ("scoring_role", "likelihood_role"))
+            or meta.get("scoring_role")
+            or meta.get("likelihood_role")
+            or ""
+        ).strip().lower()
+        derived_from = str(
+            _row_ci_get(r, ("derived_from", "aggregates_stream"))
+            or meta.get("derived_from")
+            or meta.get("aggregates_stream")
+            or ""
+        ).strip()
+        raw_eo = _row_ci_get(r, ("entered_objective",))
+        entered_obj = raw_eo if raw_eo is not None else meta.get("entered_objective")
         if isinstance(entered_obj, str):
             entered_obj = entered_obj.strip().lower() not in ("false", "0", "no")
         if role in _EXCLUDED_SCORING_ROLES:
@@ -674,9 +717,9 @@ def detect_derived_summary_rows(
             continue
         if _row_exclusion_reason(r) is not None:
             continue
-        sp = str(r.get("split") or "").strip().lower()
-        met = str(r.get("metric") or "").strip()
-        strat = str(r.get("stratum") or "").strip().lower()
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        met = str(_row_ci_get(r, ("metric",)) or "").strip()
+        strat = str(_row_ci_get(r, ("stratum",)) or "").strip().lower()
         cad, yr = _row_calendar_cadence_and_year(r)
         if cad in ("daily", "weekly", "monthly", "quarterly", "semiannual") and yr is not None:
             bk = (sp, _metric_base_without_cadence(met), strat)
@@ -690,9 +733,9 @@ def detect_derived_summary_rows(
         if rsn is not None:
             excluded.append({**r, "_exclude_reason": rsn})
             continue
-        sp = str(r.get("split") or "").strip().lower()
-        met = str(r.get("metric") or "").strip()
-        strat = str(r.get("stratum") or "").strip().lower()
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        met = str(_row_ci_get(r, ("metric",)) or "").strip()
+        strat = str(_row_ci_get(r, ("stratum",)) or "").strip().lower()
         cad, yr = _row_calendar_cadence_and_year(r)
         bk = (sp, _metric_base_without_cadence(met), strat)
         if cad == "annual" and yr is not None and yr in fine_years_by_key.get(bk, set()) and fine_row_counts.get((*bk, yr), 0) >= 2:
@@ -732,30 +775,59 @@ def compute_group_aware_wape(
     for r in scored_rows:
         if _row_is_explicit_missing(r):
             continue
-        o = _to_float_opt(r.get("observed"))
-        m = _to_float_opt(r.get("modeled") if r.get("modeled") not in (None, "") else r.get("predicted"))
+        o = _to_float_opt(_row_ci_get(r, ("observed",)))
+        m = _to_float_opt(_row_ci_get(r, ("modeled", "predicted")))
         if o is None or m is None:
             continue
         retained_numeric_rows.append(r)
-        sp = str(r.get("split") or "").strip().lower()
-        met = str(r.get("metric") or "series").strip()
-        strat = str(r.get("stratum") or "all").strip()
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        met = str(_row_ci_get(r, ("metric",)) or "series").strip()
+        strat = str(_row_ci_get(r, ("stratum",)) or "all").strip()
         stream_rows[(sp, met, strat)].append((o, m, r))
 
-    # Raw legacy pooled WAPE on retained scored rows
+    # Raw legacy pooled WAPE on retained scored rows (unscaled diagnostic)
     raw_num = sum(abs(m - o) for pts in stream_rows.values() for o, m, _ in pts)
     raw_den = sum(abs(o) for pts in stream_rows.values() for o, _, _ in pts)
     raw_pooled_wape = (raw_num / raw_den) if raw_den > 1e-12 else None
 
+    _PROP_UG_ALIASES = frozenset({
+        "proportion", "proportion:fraction", "proportion:percent",
+        "proportion_fraction", "proportion_percent", "percent", "percentage",
+    })
     group_buckets: dict[str, dict[str, Any]] = {}
     has_unknown_comp = False
     unknown_streams: list[str] = []
 
     for (sp, met, strat), pts in sorted(stream_rows.items()):
         meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
-        row0 = pts[0][2]
-        units = row0.get("units") or row0.get("unit") or meta.get("units") or meta.get("unit")
-        u_grp = row0.get("unit_group") or row0.get("scoring_group") or meta.get("unit_group") or meta.get("scoring_group") or meta.get("scale_family")
+        meta_u = meta.get("units") or meta.get("unit")
+        meta_ug = meta.get("unit_group") or meta.get("scoring_group") or meta.get("scale_family")
+        row_units_norm = {_norm_unit_label(_row_ci_get(r, ("units", "unit"))) for _, _, r in pts} - {""}
+        row_ugs = {
+            str(_row_ci_get(r, ("unit_group", "scoring_group", "scale_family")) or "").strip().lower()
+            for _, _, r in pts
+        } - {""}
+
+        # Order-invariant stream unit & unit_group resolution (independent of CSV row order)
+        if meta_ug:
+            u_grp: Any = meta_ug
+        elif row_ugs:
+            u_grp = "proportion" if any(ug in _PROP_UG_ALIASES for ug in row_ugs) else sorted(row_ugs)[0]
+        else:
+            u_grp = None
+
+        if meta_u:
+            units: Any = meta_u
+        elif row_units_norm:
+            if row_units_norm == {"percent"}:
+                units = "percent"
+            elif row_units_norm <= {"proportion", "percent"}:
+                units = "proportion"
+            else:
+                units = sorted(row_units_norm)[0]
+        else:
+            units = None
+
         gkey, u_lbl, is_unk = classify_stream_unit_group(
             met,
             units=units,
@@ -765,8 +837,6 @@ def compute_group_aware_wape(
         if is_unk:
             has_unknown_comp = True
             unknown_streams.append(f"{met}[{strat}]")
-        # Scale-normalize percentage points to [0, 1] inside the canonical "proportion" group
-        scale = 0.01 if (gkey == "proportion" and u_lbl in ("percent", "percent_inferred")) else 1.0
         gb = group_buckets.setdefault(
             gkey,
             {
@@ -779,8 +849,30 @@ def compute_group_aware_wape(
                 "is_legacy_unknown": is_unk,
             },
         )
-        s_err = sum(abs(m * scale - o * scale) for o, m, _ in pts)
-        s_obs = sum(abs(o * scale) for o, _, _ in pts)
+        # Per-row scale normalization inside the canonical "proportion" group (strictly order-invariant
+        # even when a single stream mixes fraction and percentage rows)
+        s_err = 0.0
+        s_obs = 0.0
+        for o, m, r_item in pts:
+            if gkey == "proportion":
+                ru = _norm_unit_label(_row_ci_get(r_item, ("units", "unit")) or meta_u)
+                r_ug = str(_row_ci_get(r_item, ("unit_group", "scoring_group", "scale_family")) or meta_ug or "").strip().lower()
+                if ru == "percent":
+                    scale = 0.01
+                elif ru == "proportion":
+                    scale = 1.0
+                elif "percent" in r_ug:
+                    scale = 0.01
+                elif "fraction" in r_ug:
+                    scale = 1.0
+                elif u_lbl in ("percent", "percent_inferred") or row_units_norm == {"percent"}:
+                    scale = 0.01
+                else:
+                    scale = 1.0
+            else:
+                scale = 1.0
+            s_err += abs(m * scale - o * scale)
+            s_obs += abs(o * scale)
         gb["abs_err"] += s_err
         gb["abs_obs"] += s_obs
         gb["n_rows"] += len(pts)
@@ -793,14 +885,30 @@ def compute_group_aware_wape(
             "zero_denominator": s_obs <= 1e-12,
         })
 
+    # Proportion-normalized pooled WAPE for fail-closed gating so fraction-vs-percent encoding
+    # remains strictly gate-invariant even alongside untyped companion streams.
+    norm_num = sum(gb["abs_err"] for gb in group_buckets.values())
+    norm_den = sum(gb["abs_obs"] for gb in group_buckets.values())
+    norm_pooled_wape = (norm_num / norm_den) if norm_den > 1e-12 else None
+
     groups_out: dict[str, dict[str, Any]] = {}
     valid_group_wapes: list[tuple[str, float]] = []
     zero_denom_groups: list[str] = []
+    zero_denom_nonzero_error_groups: list[dict[str, Any]] = []
     for gkey, gb in sorted(group_buckets.items()):
         zden = gb["abs_obs"] <= 1e-12
         gw = (gb["abs_err"] / gb["abs_obs"]) if not zden else None
+        zden_nonzero_err = bool(zden and gb["abs_err"] > 1e-12)
         if zden:
             zero_denom_groups.append(gkey)
+            if zden_nonzero_err:
+                zero_denom_nonzero_error_groups.append({
+                    "group": gkey,
+                    "units": gb["units"],
+                    "n_rows": gb["n_rows"],
+                    "abs_err_sum": round(gb["abs_err"], 6),
+                    "mean_abs_err": round(gb["abs_err"] / max(gb["n_rows"], 1), 6),
+                })
         elif gw is not None:
             valid_group_wapes.append((gkey, gw))
         groups_out[gkey] = {
@@ -809,7 +917,9 @@ def compute_group_aware_wape(
             "n_rows": gb["n_rows"],
             "n_streams": len(gb["streams"]),
             "abs_obs_sum": round(gb["abs_obs"], 6),
+            "abs_err_sum": round(gb["abs_err"], 6),
             "zero_denominator": zden,
+            "zero_denom_nonzero_error": zden_nonzero_err,
             "is_legacy_unknown": gb["is_legacy_unknown"],
             "streams": gb["streams"],
         }
@@ -850,34 +960,54 @@ def compute_group_aware_wape(
         len(groups_out) > 1
         and all(gk.startswith("count:") for gk in groups_out)
         and all(
-            not (r.get("units") or r.get("unit") or r.get("unit_group") or r.get("scoring_group")
-                 or _lookup_stream_meta(
-                     stream_meta,
-                     split=str(r.get("split") or "").strip().lower(),
-                     metric=str(r.get("metric") or "").strip(),
-                     stratum=str(r.get("stratum") or "all").strip(),
-                 ).get("units")
-                 or _lookup_stream_meta(
-                     stream_meta,
-                     split=str(r.get("split") or "").strip().lower(),
-                     metric=str(r.get("metric") or "").strip(),
-                     stratum=str(r.get("stratum") or "all").strip(),
-                 ).get("unit_group"))
+            not (
+                _row_ci_get(r, ("units", "unit", "unit_group", "scoring_group", "scale_family"))
+                or _lookup_stream_meta(
+                    stream_meta,
+                    split=str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+                    metric=str(_row_ci_get(r, ("metric",)) or "").strip(),
+                    stratum=str(_row_ci_get(r, ("stratum",)) or "all").strip(),
+                ).get("units")
+                or _lookup_stream_meta(
+                    stream_meta,
+                    split=str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+                    metric=str(_row_ci_get(r, ("metric",)) or "").strip(),
+                    stratum=str(_row_ci_get(r, ("stratum",)) or "all").strip(),
+                ).get("unit")
+                or _lookup_stream_meta(
+                    stream_meta,
+                    split=str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+                    metric=str(_row_ci_get(r, ("metric",)) or "").strip(),
+                    stratum=str(_row_ci_get(r, ("stratum",)) or "all").strip(),
+                ).get("unit_group")
+                or _lookup_stream_meta(
+                    stream_meta,
+                    split=str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+                    metric=str(_row_ci_get(r, ("metric",)) or "").strip(),
+                    stratum=str(_row_ci_get(r, ("stratum",)) or "all").strip(),
+                ).get("scoring_group")
+                or _lookup_stream_meta(
+                    stream_meta,
+                    split=str(_row_ci_get(r, ("split",)) or "").strip().lower(),
+                    metric=str(_row_ci_get(r, ("metric",)) or "").strip(),
+                    stratum=str(_row_ci_get(r, ("stratum",)) or "all").strip(),
+                ).get("scale_family")
+            )
             for r in retained_numeric_rows
         )
     )
     gate_wape = overall_wape
-    if (has_unknown_comp or has_only_inferred_counts) and len(groups_out) > 1 and overall_wape is not None and raw_pooled_wape is not None:
-        gate_wape = max(overall_wape, raw_pooled_wape)
-    elif gate_wape is None and raw_pooled_wape is not None:
-        gate_wape = raw_pooled_wape
+    if (has_unknown_comp or has_only_inferred_counts) and len(groups_out) > 1 and overall_wape is not None and norm_pooled_wape is not None:
+        gate_wape = max(overall_wape, norm_pooled_wape)
+    elif gate_wape is None and norm_pooled_wape is not None:
+        gate_wape = norm_pooled_wape
 
     excl_summary: dict[tuple[str, str, str, str], int] = defaultdict(int)
     for er in excluded_rows:
         excl_summary[(
-            str(er.get("split") or "").strip().lower(),
-            str(er.get("metric") or "").strip(),
-            str(er.get("stratum") or "").strip(),
+            str(_row_ci_get(er, ("split",)) or "").strip().lower(),
+            str(_row_ci_get(er, ("metric",)) or "").strip(),
+            str(_row_ci_get(er, ("stratum",)) or "").strip(),
             str(er.get("_exclude_reason") or "excluded"),
         )] += 1
     excluded_streams = [
@@ -922,6 +1052,7 @@ def compute_group_aware_wape(
         "all_rows_excluded": all_rows_excluded,
         "excluded_streams": excluded_streams,
         "zero_denominator_groups": zero_denom_groups,
+        "zero_denom_nonzero_error_groups": zero_denom_nonzero_error_groups,
         "has_unknown_comparability": has_unknown_comp,
         "comparability_warnings": comp_warnings,
         "scored_rows": retained_numeric_rows,
@@ -933,6 +1064,61 @@ def compute_group_aware_wape(
             "excluded_streams": excluded_streams,
         },
     }
+
+
+def normalize_rows_for_unit_scale(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    stream_meta: Mapping[str, dict[str, Any]] | None = None,
+) -> list[tuple[Mapping[str, Any], str, float]]:
+    """Return `(row, group_key, scale)` normalizing percentage-encoded proportion rows by `0.01` (#546)."""
+    _PROP_UG_ALIASES = frozenset({
+        "proportion", "proportion:fraction", "proportion:percent",
+        "proportion_fraction", "proportion_percent", "percent", "percentage",
+    })
+    by_stream: dict[tuple[str, str, str], list[tuple[int, Mapping[str, Any], float | None]]] = defaultdict(list)
+    for idx, r in enumerate(rows):
+        sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
+        met = str(_row_ci_get(r, ("metric",)) or "series").strip()
+        strat = str(_row_ci_get(r, ("stratum",)) or "all").strip()
+        by_stream[(sp, met, strat)].append((idx, r, _to_float_opt(_row_ci_get(r, ("observed",)))))
+    out: list[tuple[Mapping[str, Any], str, float] | None] = [None] * len(rows)
+    for (sp, met, strat), items in by_stream.items():
+        meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
+        meta_u = meta.get("units") or meta.get("unit")
+        meta_ug = meta.get("unit_group") or meta.get("scoring_group") or meta.get("scale_family")
+        row_units_norm = {_norm_unit_label(_row_ci_get(r, ("units", "unit"))) for _, r, _ in items} - {""}
+        row_ugs = {str(_row_ci_get(r, ("unit_group", "scoring_group", "scale_family")) or "").strip().lower() for _, r, _ in items} - {""}
+        u_grp: Any = meta_ug or (("proportion" if any(ug in _PROP_UG_ALIASES for ug in row_ugs) else sorted(row_ugs)[0]) if row_ugs else None)
+        if meta_u:
+            units: Any = meta_u
+        elif row_units_norm:
+            units = "percent" if row_units_norm == {"percent"} else ("proportion" if row_units_norm <= {"proportion", "percent"} else sorted(row_units_norm)[0])
+        else:
+            units = None
+        gkey, u_lbl, _ = classify_stream_unit_group(
+            met, units=units, unit_group=u_grp, obs_values=[o for _, _, o in items if o is not None],
+        )
+        for idx, r, _ in items:
+            if gkey == "proportion":
+                ru = _norm_unit_label(_row_ci_get(r, ("units", "unit")) or meta_u)
+                r_ug = str(_row_ci_get(r, ("unit_group", "scoring_group", "scale_family")) or meta_ug or "").strip().lower()
+                if ru == "percent":
+                    sc = 0.01
+                elif ru == "proportion":
+                    sc = 1.0
+                elif "percent" in r_ug:
+                    sc = 0.01
+                elif "fraction" in r_ug:
+                    sc = 1.0
+                elif u_lbl in ("percent", "percent_inferred") or row_units_norm == {"percent"}:
+                    sc = 0.01
+                else:
+                    sc = 1.0
+            else:
+                sc = 1.0
+            out[idx] = (r, gkey, sc)
+    return [x for x in out if x is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -1078,12 +1264,15 @@ def load_diagnostic_timeseries(
 
                     gkey = (split, metric, eff_stratum, stream_disc)
                     pkey = (period, d_start, d_end, obs_id)
-                    rec = grouped[gkey].setdefault(
-                        pkey,
-                        {
+                    is_primary_m = (mtag == "stacked")
+                    rec = grouped[gkey].get(pkey)
+                    if rec is None:
+                        rec = {
                             "period": period,
                             "obs": obs,
                             "is_missing": is_missing,
+                            "_explicit_missing": bool(explicit_miss),
+                            "_has_primary": is_primary_m,
                             **({"missing_reason": miss_reason} if miss_reason else {}),
                             **({"obs_id": obs_id} if obs_id else {}),
                             "date_start": cal_b["date_start"],
@@ -1093,16 +1282,21 @@ def load_diagnostic_timeseries(
                             "t_mid": cal_b["t_mid"],
                             "span_years": cal_b["span_years"],
                             "is_calendar": cal_b["is_calendar"],
-                        },
-                    )
-                    if explicit_miss:
-                        rec["obs"] = None
-                        rec["is_missing"] = True
-                        if miss_reason:
-                            rec["missing_reason"] = miss_reason
-                    elif rec["obs"] is None and not rec.get("is_missing") and obs is not None:
-                        rec["obs"] = obs
-                        rec["is_missing"] = False
+                        }
+                        grouped[gkey][pkey] = rec
+                    else:
+                        if explicit_miss:
+                            rec["obs"] = None
+                            rec["is_missing"] = True
+                            rec["_explicit_missing"] = True
+                            if miss_reason:
+                                rec["missing_reason"] = miss_reason
+                        elif obs is not None and not rec.get("_explicit_missing"):
+                            if rec["obs"] is None or (is_primary_m and not rec.get("_has_primary")):
+                                rec["obs"] = obs
+                                rec["is_missing"] = False
+                        if is_primary_m:
+                            rec["_has_primary"] = True
                     if mtag == "stacked":
                         if mod is not None:
                             rec["stacked"] = mod
@@ -1184,6 +1378,8 @@ def load_diagnostic_timeseries(
 
         n_cov_eval = n_in_band = n_out_of_band = 0
         for r in pts:
+            r.pop("_explicit_missing", None)
+            r.pop("_has_primary", None)
             o, lo, hi = r.get("obs"), r.get("ci_low"), r.get("ci_high")
             if o is not None and not r.get("is_missing") and lo is not None and hi is not None:
                 n_cov_eval += 1
@@ -1334,18 +1530,6 @@ def load_observation_provenance(
     out_dir = app_dir / "output"
     data_dir = app_dir / "data_collected"
 
-    # Compute live SHA-256 digests of confined files under data_collected/ + read manifest digests
-    live_digests: dict[str, str] = {}
-    if data_dir.is_dir() and not data_dir.is_symlink():
-        for p in sorted(data_dir.rglob("*")):
-            if not p.is_file() or _has_symlink_component(p, data_dir):
-                continue
-            rel = p.relative_to(data_dir).as_posix()
-            try:
-                live_digests[rel] = _sha256_file(p.resolve())
-            except OSError:
-                continue
-
     prov_p = _confine_file(out_dir, "observation_provenance.json")
     raw_doc: dict[str, Any] = {}
     present = False
@@ -1357,6 +1541,25 @@ def load_observation_provenance(
                 present = True
         except Exception:
             raw_doc = {}
+
+    # Lazily hash ONLY confined files under data_collected/ actually referenced by provenance records
+    _digest_cache: dict[str, str | None] = {}
+
+    def _live_digest_for(rel_fn: str) -> str | None:
+        if not rel_fn:
+            return None
+        if rel_fn in _digest_cache:
+            return _digest_cache[rel_fn]
+        fp = _confine_file(data_dir, rel_fn)
+        if fp is None:
+            _digest_cache[rel_fn] = None
+            return None
+        try:
+            dg = _sha256_file(fp)
+        except OSError:
+            dg = None
+        _digest_cache[rel_fn] = dg
+        return dg
 
     raw_sources = raw_doc.get("sources") if isinstance(raw_doc.get("sources"), (dict, list)) else {}
     src_iter: list[tuple[str, dict[str, Any]]] = []
@@ -1396,10 +1599,10 @@ def load_observation_provenance(
             continue
 
         decl_sha = str(srec.get("source_sha256") or srec.get("sha256") or "").strip().lower()
-        actual_sha = live_digests.get(fn) if fn else None
+        actual_sha = _live_digest_for(fn) if fn else None
         if decl_sha and not _SHA256_HEX_RE.fullmatch(decl_sha):
             digest_status = "invalid_digest"
-        elif fn and fn not in live_digests:
+        elif fn and actual_sha is None:
             digest_status = "source_missing"
         elif decl_sha and actual_sha:
             digest_status = "valid" if actual_sha == decl_sha else "stale_digest"
@@ -1537,10 +1740,10 @@ def load_observation_provenance(
                 break
 
             ref_decl_sha = str(rref.get("source_sha256") or rref.get("sha256") or sources_by_id.get(rsid, {}).get("source_sha256") or "").strip().lower()
-            ref_actual_sha = live_digests.get(rfn) if rfn else None
+            ref_actual_sha = _live_digest_for(rfn) if rfn else None
             if ref_decl_sha and not _SHA256_HEX_RE.fullmatch(ref_decl_sha):
                 ref_status = "invalid_digest"
-            elif rfn and rfn not in live_digests:
+            elif rfn and ref_actual_sha is None:
                 ref_status = "source_missing"
             elif ref_decl_sha and ref_actual_sha:
                 ref_status = "valid" if ref_actual_sha == ref_decl_sha else "stale_digest"
@@ -1656,21 +1859,28 @@ def load_observation_provenance(
                             el["derived_observations"].append(rev_link)
 
     # Graph-level post-redaction while sealed:
-    # 1. Remove source elements that were referenced by redacted holdout observations and have zero permitted links.
+    # 1. Require affirmative pre-holdout evidence for every exported source element: an explicitly allowed
+    #    element split, a surviving permitted observation link, OR an explicitly allowed parent source split
+    #    with zero redacted children (so unlabeled, unreferenced cells in mixed-period PDFs never leak).
     # 2. Strip histogram payloads unless the source is demonstrably pre-holdout-safe with zero redacted children.
     if not allow_holdout:
         for sid, sobj in sources_by_id.items():
+            had_redacted = (sid in source_had_redacted_el) or (sid in sources_with_redacted_obs)
+            src_sp = source_split_by_id.get(sid, "")
+            src_split_safe = (not had_redacted) and _is_allowed_preholdout_split(src_sp)
             if sobj["elements"]:
-                sobj["elements"] = [
-                    el for el in sobj["elements"]
-                    if not (
-                        (sid, str(el.get("element_id") or "").strip()) in obs_redacted_el_keys
-                        and not el.get("derived_observations")
-                    )
-                ]
+                kept_els: list[dict[str, Any]] = []
+                for el in sobj["elements"]:
+                    eid = str(el.get("element_id") or "").strip()
+                    has_perm_links = bool(el.get("derived_observations"))
+                    if (sid, eid) in obs_redacted_el_keys and not has_perm_links:
+                        continue
+                    el_sp = str(el.get("split") or "").strip()
+                    el_split_safe = _is_allowed_preholdout_split(el_sp)
+                    if has_perm_links or el_split_safe or src_split_safe:
+                        kept_els.append(el)
+                sobj["elements"] = kept_els
             if sobj.get("histogram") is not None:
-                had_redacted = (sid in source_had_redacted_el) or (sid in sources_with_redacted_obs)
-                src_sp = source_split_by_id.get(sid, "")
                 preholdout_proven = (not had_redacted) and (
                     _is_allowed_preholdout_split(src_sp)
                     or bool(sobj.get("derived_observations"))

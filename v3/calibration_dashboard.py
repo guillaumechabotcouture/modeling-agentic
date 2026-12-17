@@ -720,12 +720,14 @@ _MISSING_OBS_TOKENS = frozenset({"", "na", "n/a", "nan", "null", "none", "missin
 
 def _row_ci_get(row: dict[str, Any], names: tuple[str, ...]) -> Any:
     for nm in names:
-        if nm in row and row[nm] not in (None, ""):
-            return row[nm]
+        if nm in row:
+            v = row[nm]
+            if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                return v
     low_m = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
     for nm in names:
         v = low_m.get(nm.lower())
-        if v not in (None, ""):
+        if v is not None and (not isinstance(v, str) or v.strip() != ""):
             return v
     return None
 
@@ -744,7 +746,7 @@ def _load_fit_series(
     if not out_dir.is_dir() or out_dir.is_symlink():
         return {}, []
 
-    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    stream_meta = redact_stream_metadata_for_sealed(load_stream_metadata(app_dir, cal_doc), allow_holdout=allow_holdout)
     csv_files: list[tuple[Path, str, bool]] = []
     if (main_p := out_dir / "calibration_fit.csv").is_file() and not main_p.is_symlink():
         csv_files.append((main_p, "", True))
@@ -808,8 +810,8 @@ def _load_fit_series(
                     if (not is_primary_file) and (not is_hyp_companion) and pref and not base_m.lower().startswith(pref.lower()):
                         base_m = pref + base_m
 
-                    raw_obs = row.get("observed")
-                    raw_miss = str(row.get("is_missing") or "").strip().lower()
+                    raw_obs = _row_ci_get(row, ("observed",))
+                    raw_miss = str(_row_ci_get(row, ("is_missing",)) or "").strip().lower()
                     explicit_miss = raw_miss in ("true", "1", "yes")
                     if explicit_miss:
                         obs = None
@@ -817,7 +819,7 @@ def _load_fit_series(
                     else:
                         obs = _to_float(raw_obs)
                         is_missing = (obs is None and str(raw_obs or "").strip().lower() in _MISSING_OBS_TOKENS)
-                    mod = _to_float(row.get("modeled") if row.get("modeled") not in (None, "") else row.get("predicted"))
+                    mod = _to_float(_row_ci_get(row, ("modeled", "predicted")))
                     lo = _to_float(row.get("ci_low"))
                     hi = _to_float(row.get("ci_high"))
                     lo50 = _to_float(_first_not_none(row.get("ci50_low"), row.get("pi50_low"), row.get("q25")))
@@ -843,10 +845,18 @@ def _load_fit_series(
                     is_primary_row = (mtag == "stacked") and (not is_hyp_companion)
                     rec = grouped[key].get(full_pt_key)
                     if rec is None and (not is_primary_row):
-                        # Companion member rows may omit obs_id or date bounds; attach ONLY if unique match on (period, origin, horizon)
+                        # Companion member rows may omit obs_id or date bounds; honor EVERY supplied identity field
+                        # and only treat omitted companion fields as wildcards when matching a unique primary row.
+                        eff_ds = cal_b["date_start"] or d_start
+                        eff_de = cal_b["date_end"] or d_end
                         cands = [
                             (pk, rv) for pk, rv in grouped[key].items()
-                            if pk[0] == period and pk[4] == origin and pk[5] == horizon
+                            if pk[0] == period
+                            and pk[4] == origin
+                            and pk[5] == horizon
+                            and (not d_start or pk[1] == eff_ds)
+                            and (not d_end or pk[2] == eff_de)
+                            and (not obs_id or pk[3] == obs_id)
                         ]
                         if len(cands) == 1:
                             rec = cands[0][1]
@@ -858,18 +868,19 @@ def _load_fit_series(
                     if rec is None:
                         rec = {
                             "period": period,
-                            "obs": obs if is_primary_row else (obs if not grouped[key] else obs),
+                            "obs": obs,
                             "is_missing": is_missing,
                             "_has_primary": is_primary_row,
+                            "_primary_explicit_missing": bool(is_primary_row and explicit_miss),
                             **({"origin": origin} if origin else {}),
                             **({"horizon": horizon} if horizon else {}),
                             **({"obs_id": obs_id} if obs_id else {}),
-                            **({"units": units_r} if units_r else {}),
-                            **({"unit_group": unit_group_r} if unit_group_r else {}),
-                            **({"scoring_role": scoring_role_r} if scoring_role_r else {}),
-                            **({"derived_from": derived_from_r} if derived_from_r else {}),
-                            **({"entered_objective": entered_obj_r} if entered_obj_r is not None else {}),
-                            **({"cadence": cad} if cad else {}),
+                            **({"units": units_r} if (units_r and is_primary_row) else {}),
+                            **({"unit_group": unit_group_r} if (unit_group_r and is_primary_row) else {}),
+                            **({"scoring_role": scoring_role_r} if (scoring_role_r and is_primary_row) else {}),
+                            **({"derived_from": derived_from_r} if (derived_from_r and is_primary_row) else {}),
+                            **({"entered_objective": entered_obj_r} if (entered_obj_r is not None and is_primary_row) else {}),
+                            **({"cadence": cad} if (cad and is_primary_row) else {}),
                             "date_start": cal_b["date_start"],
                             "date_end": cal_b["date_end"],
                             "t_start": cal_b["t_start"],
@@ -881,25 +892,57 @@ def _load_fit_series(
                         grouped[key][full_pt_key] = rec
                     else:
                         if is_primary_row:
+                            had_primary = bool(rec.get("_has_primary"))
                             rec["_has_primary"] = True
-                            if explicit_miss:
-                                rec["obs"] = None
-                                rec["is_missing"] = True
-                            elif rec["obs"] is None and obs is not None and not rec.get("is_missing"):
+                            if not had_primary:
+                                # First primary row is authoritative for obs, missingness, and scoring metadata
+                                if rec["obs"] is not None and obs is not None and abs(obs - rec["obs"]) > max(1e-9, 1e-6 * max(abs(obs), abs(rec["obs"]))):
+                                    rec.setdefault("obs_conflicts", []).append({
+                                        "model": "companion",
+                                        "primary_obs": obs,
+                                        "companion_obs": rec["obs"],
+                                        "source_file": fp.name,
+                                    })
+                                    w_msg = f"conflicting observed value at period={period} ({obs} vs {rec['obs']} in {fp.name})"
+                                    if w_msg not in series_warnings[key]:
+                                        series_warnings[key].append(w_msg)
                                 rec["obs"] = obs
-                                rec["is_missing"] = False
-                            if units_r and not rec.get("units"):
-                                rec["units"] = units_r
-                            if unit_group_r and not rec.get("unit_group"):
-                                rec["unit_group"] = unit_group_r
-                            if scoring_role_r and not rec.get("scoring_role"):
-                                rec["scoring_role"] = scoring_role_r
-                            if derived_from_r and not rec.get("derived_from"):
-                                rec["derived_from"] = derived_from_r
-                            if entered_obj_r is not None and "entered_objective" not in rec:
-                                rec["entered_objective"] = entered_obj_r
-                            if cad and not rec.get("cadence"):
-                                rec["cadence"] = cad
+                                rec["is_missing"] = is_missing
+                                rec["_primary_explicit_missing"] = bool(explicit_miss)
+                                for meta_k in ("units", "unit_group", "scoring_role", "derived_from", "entered_objective", "cadence"):
+                                    rec.pop(meta_k, None)
+                                if units_r:
+                                    rec["units"] = units_r
+                                if unit_group_r:
+                                    rec["unit_group"] = unit_group_r
+                                if scoring_role_r:
+                                    rec["scoring_role"] = scoring_role_r
+                                if derived_from_r:
+                                    rec["derived_from"] = derived_from_r
+                                if entered_obj_r is not None:
+                                    rec["entered_objective"] = entered_obj_r
+                                if cad:
+                                    rec["cadence"] = cad
+                            else:
+                                if explicit_miss:
+                                    rec["obs"] = None
+                                    rec["is_missing"] = True
+                                    rec["_primary_explicit_missing"] = True
+                                elif obs is not None and rec["obs"] is None and not rec.get("_primary_explicit_missing"):
+                                    rec["obs"] = obs
+                                    rec["is_missing"] = False
+                                if units_r and not rec.get("units"):
+                                    rec["units"] = units_r
+                                if unit_group_r and not rec.get("unit_group"):
+                                    rec["unit_group"] = unit_group_r
+                                if scoring_role_r and not rec.get("scoring_role"):
+                                    rec["scoring_role"] = scoring_role_r
+                                if derived_from_r and not rec.get("derived_from"):
+                                    rec["derived_from"] = derived_from_r
+                                if entered_obj_r is not None and "entered_objective" not in rec:
+                                    rec["entered_objective"] = entered_obj_r
+                                if cad and not rec.get("cadence"):
+                                    rec["cadence"] = cad
                         elif rec["obs"] is not None and obs is not None and abs(obs - rec["obs"]) > max(1e-9, 1e-6 * max(abs(obs), abs(rec["obs"]))):
                             rec.setdefault("obs_conflicts", []).append({
                                 "model": mtag,
@@ -1009,6 +1052,7 @@ def _load_fit_series(
         n_reported_zeros = 0
         for r in pts:
             r.pop("_has_primary", None)
+            r.pop("_primary_explicit_missing", None)
             o = r.get("obs")
             is_m = bool(r.get("is_missing")) or (o is None)
             if is_m:
@@ -4362,6 +4406,7 @@ def _pooled_split_wape_info(
     *,
     cal_doc: dict[str, Any] | None = None,
     app_dir: Path | None = None,
+    allow_holdout: bool = True,
 ) -> dict[str, Any]:
     """Compute unit-safe, overlap-free WAPE matching verifier `compute_group_aware_wape` semantics (#546)."""
     rows: list[dict[str, Any]] = []
@@ -4386,8 +4431,9 @@ def _pooled_split_wape_info(
                     "date_end": pt.get("date_end"),
                     "observed": float(o),
                     "modeled": float(m),
-                    "units": pt.get("units") or ser.get("units"),
                 }
+                if pt.get("units"):
+                    row_out["units"] = pt["units"]
                 if pt.get("unit_group"):
                     row_out["unit_group"] = pt["unit_group"]
                 if pt.get("scoring_role"):
@@ -4401,7 +4447,7 @@ def _pooled_split_wape_info(
                 elif ser.get("entered_objective") is False:
                     row_out["entered_objective"] = False
                 rows.append(row_out)
-    stream_meta = load_stream_metadata(app_dir, cal_doc)
+    stream_meta = redact_stream_metadata_for_sealed(load_stream_metadata(app_dir, cal_doc), allow_holdout=allow_holdout)
     scoring_contract = cal_doc.get("scoring_contract") if isinstance(cal_doc, dict) and isinstance(cal_doc.get("scoring_contract"), dict) else None
     wape_out = compute_group_aware_wape(rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
     # Strip raw row list from JSON payload (keep compact scoring_population + groups + warnings)
@@ -4615,10 +4661,12 @@ def extract_workspace_payload(
 
     vcal_km = (debug_info.get("verify_cal") or {}).get("key_metrics") or {}
     train_wape_info = _pooled_split_wape_info(
-        series_map, fit_summary, lambda sp: sp.lower() in ("train", "fit", "calibration", "in_sample"), cal_doc=cal, app_dir=app_dir
+        series_map, fit_summary, lambda sp: sp.lower() in ("train", "fit", "calibration", "in_sample"),
+        cal_doc=cal, app_dir=app_dir, allow_holdout=allow_holdout,
     )
     roll_wape_info = _pooled_split_wape_info(
-        series_map, fit_summary, lambda sp: sp.lower().startswith(("rolling", "ro_", "cv", "backtest")), cal_doc=cal, app_dir=app_dir
+        series_map, fit_summary, lambda sp: sp.lower().startswith(("rolling", "ro_", "cv", "backtest")),
+        cal_doc=cal, app_dir=app_dir, allow_holdout=allow_holdout,
     )
     train_wape_ov = _to_float(vcal_km.get("train_wape"))
     roll_wape_ov = _to_float(vcal_km.get("rolling_origin_wape"))
@@ -7972,6 +8020,7 @@ def _filter_generic_csv_for_sealed_bundle(
         return b""
     delim = "\t" if path.suffix.lower() == ".tsv" else ","
     buf = io.StringIO()
+    modified = False
     with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
         rd = csv.reader(fh, delimiter=delim)
         hdr = next(rd, [])
@@ -7982,15 +8031,26 @@ def _filter_generic_csv_for_sealed_bundle(
         if require_split_col and split_idx is None:
             return b""
         wr = csv.writer(buf, delimiter=delim, lineterminator="\n")
-        wr.writerow([_mask_secrets(c) for c in hdr])
+        masked_hdr = [_mask_secrets(c) for c in hdr]
+        if masked_hdr != hdr:
+            modified = True
+        wr.writerow(masked_hdr)
         for row in rd:
             if split_idx is not None:
                 sp_val = str(row[split_idx]) if split_idx < len(row) else ""
                 if not _is_allowed_preholdout_split(sp_val):
+                    modified = True
                     continue
             if any(_contains_holdout_disclosure(str(c)) or _HOLDOUT_DATA_FILE_RE.search(str(c)) for c in row):
+                modified = True
                 continue
-            wr.writerow([_mask_secrets(c) for c in row])
+            masked_row = [_mask_secrets(c) for c in row]
+            if masked_row != row:
+                modified = True
+            wr.writerow(masked_row)
+    if not modified:
+        # Preserve original exact bytes (e.g. CRLF from csv.DictWriter) so bundled source_sha256 stays valid!
+        return path.read_bytes()
     return buf.getvalue().encode("utf-8")
 
 

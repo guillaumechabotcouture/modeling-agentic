@@ -1016,3 +1016,315 @@ console.log("NODE_JS_VERIFIED_OK");
         assert res.returncode == 0, res.stderr + res.stdout
         assert "NODE_JS_VERIFIED_OK" in res.stdout
 
+
+def test_pr549_round2_seal_redaction_invariance_and_row_order(tmp_path: Path):
+    """Regression suite for all 5 Codex Round-2 findings on PR #549."""
+    from v3.holdout_seal import calibration_state_digest
+
+    # 1. P0 Seal bypass: renaming `aggregates_stream` <-> `derived_from` or `Scoring_Role` <-> `scoring_role`
+    #    must produce IDENTICAL verifier WAPE, dashboard WAPE, and gate verdict matching calibration_state_digest!
+    for col_a, col_b, val in (
+        ("aggregates_stream", "derived_from", "cases_monthly"),
+        ("Scoring_Role", "scoring_role", "diagnostic_only"),
+    ):
+        digs, v_wapes, d_wapes, v_hards = [], [], [], []
+        for col_name in (col_a, col_b):
+            app_dir, log_dir = _make_unlocked_app(tmp_path, f"alias_{col_name}")
+            _write_csv(
+                app_dir / "output" / "calibration_fit.csv",
+                ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", col_name],
+                [
+                    {"period": "2019", "stratum": "all", "metric": "cases_monthly", "split": "train", "observed": 100, "modeled": 100, "ci_low": 90, "ci_high": 110, col_name: ""},
+                    {"period": "2020", "stratum": "all", "metric": "cases_annual", "split": "train", "observed": 100, "modeled": 200, "ci_low": 90, "ci_high": 220, col_name: val},
+                ],
+            )
+            (app_dir / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+            digs.append(calibration_state_digest(app_dir))
+            h, w, m = [], [], {}
+            check_calibration_and_holdout(app_dir, h, w, m, stage="cal", is_deep=True)
+            pay = extract_workspace_payload(app_dir, log_dir=log_dir)
+            v_wapes.append(m["train_wape"])
+            d_wapes.append(pay["wape_scoring_audit"]["train"]["overall_wape"])
+            v_hards.append([x for x in h if "train wape" in x.lower() or "pooled" in x.lower()])
+        assert digs[0] == digs[1]
+        assert v_wapes == [0.0, 0.0]
+        assert d_wapes == [0.0, 0.0]
+        assert v_hards == [[], []]
+
+    # 2. P0 Holdout disclosure: training-stream `aggregation_note` mentioning holdout totals MUST be redacted in
+    #    `fit_series[sid]["aggregation_note"]` AND rendered HTML while sealed!
+    app_s, log_s = _make_sealed_app(tmp_path, "sealed_agg_note")
+    _write_csv(
+        app_s / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high"],
+        [
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": 102, "ci_low": 90, "ci_high": 115},
+            {"period": "2021", "stratum": "all", "metric": "cases", "split": "train", "observed": 110, "modeled": 108, "ci_low": 95, "ci_high": 120},
+        ],
+    )
+    (app_s / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    (app_s / "output" / "stream_metadata.json").write_text(
+        json.dumps({
+            "streams": {
+                "train|cases|all": {
+                    "units": "cases",
+                    "aggregation_note": "Holdout total = 8374291 across 2022-2025",
+                    "transformations": "compared against held-out total 9911223",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    pay_s = extract_workspace_payload(app_s, log_dir=log_s)
+    html_s = render_html_string({"generated_at": "2026-12-17", "runs": [pay_s]})
+    assert "8374291" not in json.dumps(pay_s)
+    assert "9911223" not in json.dumps(pay_s)
+    assert "8374291" not in html_s
+    assert "9911223" not in html_s
+    assert pay_s["fit_series"]["train|cases|all"]["aggregation_note"] == "[redacted while sealed]"
+
+    # 3. P1 Unit invariance alongside untyped companion stream:
+    #    `mystery` (untyped 10->10) + `coverage` (0.5->1.0 fraction vs 50->100 percent) must give identical gate_wape=0.50 & pass verdict!
+    w_untyped_frac = compute_group_aware_wape([
+        {"split": "train", "metric": "mystery", "stratum": "all", "period": "2020", "observed": 10.0, "modeled": 10.0},
+        {"split": "train", "metric": "coverage", "stratum": "all", "period": "2020", "observed": 0.5, "modeled": 1.0, "units": "fraction"},
+    ])
+    w_untyped_pct = compute_group_aware_wape([
+        {"split": "train", "metric": "mystery", "stratum": "all", "period": "2020", "observed": 10.0, "modeled": 10.0},
+        {"split": "train", "metric": "coverage", "stratum": "all", "period": "2020", "observed": 50.0, "modeled": 100.0, "units": "percent"},
+    ])
+    assert w_untyped_frac["overall_wape"] == pytest.approx(0.5, abs=1e-4)
+    assert w_untyped_pct["overall_wape"] == pytest.approx(0.5, abs=1e-4)
+    assert w_untyped_frac["gate_wape"] == pytest.approx(0.5, abs=1e-4)
+    assert w_untyped_pct["gate_wape"] == pytest.approx(0.5, abs=1e-4)
+
+    # 4. P1 Per-row proportion scaling inside one mixed-unit stream: 100% row-order invariant in verifier & dashboard!
+    mixed_rows = [
+        {"split": "train", "metric": "coverage", "stratum": "all", "period": "2020", "observed": 0.3, "modeled": 0.3, "units": "fraction"},
+        {"split": "train", "metric": "coverage", "stratum": "all", "period": "2021", "observed": 20.0, "modeled": 50.0, "units": "percent"},
+    ]
+    w_fwd = compute_group_aware_wape(mixed_rows)
+    w_rev = compute_group_aware_wape(list(reversed(mixed_rows)))
+    # Normalized: (0.3 -> 0.3, err=0.0) + (0.2 -> 0.5, err=0.3) => 0.3 / 0.5 = 0.6000 in BOTH orders
+    assert w_fwd["overall_wape"] == pytest.approx(0.6, abs=1e-4)
+    assert w_rev["overall_wape"] == pytest.approx(0.6, abs=1e-4)
+    assert w_fwd["gate_wape"] == pytest.approx(w_rev["gate_wape"], abs=1e-4)
+
+    # 5. P1 Row-order parity between verifier & dashboard when H1 blank-obs row precedes stacked row!
+    h1_row = {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "model": "H1", "observed": "", "modeled": 90, "ci_low": 70, "ci_high": 110, "scoring_role": "diagnostic_only"}
+    st_row = {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "model": "stacked", "observed": 100, "modeled": 200, "ci_low": 80, "ci_high": 220, "scoring_role": ""}
+    orders = [("stacked_first", [st_row, h1_row]), ("h1_first", [h1_row, st_row])]
+    res_pairs = []
+    for tag, rseq in orders:
+        app_o, log_o = _make_unlocked_app(tmp_path, f"order_{tag}")
+        _write_csv(
+            app_o / "output" / "calibration_fit.csv",
+            ["period", "stratum", "metric", "split", "model", "observed", "modeled", "ci_low", "ci_high", "scoring_role"],
+            rseq,
+        )
+        (app_o / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+        h, w, m = [], [], {}
+        check_calibration_and_holdout(app_o, h, w, m, stage="cal", is_deep=True)
+        pay = extract_workspace_payload(app_o, log_dir=log_o)
+        res_pairs.append((m["train_wape"], pay["wape_scoring_audit"]["train"]["overall_wape"]))
+    assert res_pairs == [(1.0, 1.0), (1.0, 1.0)]
+
+
+def test_pr549_copilot_round2_regressions(tmp_path: Path):
+    """Regression suite for all 10 Copilot Round-2 findings on PR #549."""
+    # 1. Rolling persistence comparison uses identical grouping contract -> fraction vs percent invariant!
+    ro_verdicts = []
+    pers_wapes = []
+    for cov_obs, cov_mod, cov_u in ((0.5, 1.4, "proportion"), (50.0, 140.0, "percent")):
+        app_dir, _ = _make_unlocked_app(tmp_path, f"pers_{cov_u}")
+        _write_csv(
+            app_dir / "output" / "calibration_fit.csv",
+            ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", "units"],
+            [
+                {"period": "2018", "stratum": "all", "metric": "cases", "split": "train", "observed": 20, "modeled": 20, "ci_low": 15, "ci_high": 25, "units": "cases"},
+                {"period": "2018", "stratum": "all", "metric": "coverage", "split": "train", "observed": cov_obs, "modeled": cov_obs, "ci_low": cov_obs * 0.8, "ci_high": cov_obs * 1.2, "units": cov_u},
+                {"period": "2019", "stratum": "all", "metric": "cases", "split": "rolling_origin", "observed": 1, "modeled": 1, "ci_low": 0, "ci_high": 3, "units": "cases"},
+                {"period": "2020", "stratum": "all", "metric": "cases", "split": "rolling_origin", "observed": 10, "modeled": 10, "ci_low": 7, "ci_high": 13, "units": "cases"},
+                {"period": "2021", "stratum": "all", "metric": "cases", "split": "rolling_origin", "observed": 1, "modeled": 1, "ci_low": 0, "ci_high": 3, "units": "cases"},
+                {"period": "2022", "stratum": "all", "metric": "cases", "split": "rolling_origin", "observed": 10, "modeled": 10, "ci_low": 7, "ci_high": 13, "units": "cases"},
+                {"period": "2019", "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": cov_obs, "modeled": cov_mod, "ci_low": cov_obs * 0.5, "ci_high": cov_mod * 1.2, "units": cov_u},
+                {"period": "2020", "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": cov_obs, "modeled": cov_mod, "ci_low": cov_obs * 0.5, "ci_high": cov_mod * 1.2, "units": cov_u},
+                {"period": "2021", "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": cov_obs, "modeled": cov_mod, "ci_low": cov_obs * 0.5, "ci_high": cov_mod * 1.2, "units": cov_u},
+                {"period": "2022", "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": cov_obs, "modeled": cov_mod, "ci_low": cov_obs * 0.5, "ci_high": cov_mod * 1.2, "units": cov_u},
+            ],
+        )
+        (app_dir / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+        h, w, m = [], [], {}
+        check_calibration_and_holdout(app_dir, h, w, m, stage="cal", is_deep=True)
+        ro_verdicts.append([x for x in h if "rolling-origin" in x.lower()])
+        pers_wapes.append(m.get("rolling_origin_host_persistence_wape"))
+    assert ro_verdicts[0] == ro_verdicts[1] == []
+    assert pers_wapes[0] == pytest.approx(pers_wapes[1], abs=1e-4)
+
+    # 2. Rolling collapse eligibility is unit-aware: fraction (0.5->0.01) vs percent (50->1) produce identical verdict!
+    col_verdicts = []
+    for cov_obs, cov_mod, cov_u in ((0.5, 0.01, "proportion"), (50.0, 1.0, "percent")):
+        app_dir, _ = _make_unlocked_app(tmp_path, f"col_{cov_u}")
+        _write_csv(
+            app_dir / "output" / "calibration_fit.csv",
+            ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", "units"],
+            [
+                {"period": "2018", "stratum": "all", "metric": "cases", "split": "train", "observed": 1, "modeled": 1, "ci_low": 0, "ci_high": 2, "units": "cases"},
+                *[
+                    {"period": str(2019 + i), "stratum": "all", "metric": "cases", "split": "rolling_origin", "observed": 1, "modeled": 1, "ci_low": 0, "ci_high": 2, "units": "cases"}
+                    for i in range(4)
+                ],
+                *[
+                    {"period": str(2019 + i), "stratum": "all", "metric": "coverage", "split": "rolling_origin", "observed": cov_obs, "modeled": cov_mod, "ci_low": 0, "ci_high": cov_obs, "units": cov_u}
+                    for i in range(4)
+                ],
+            ],
+        )
+        (app_dir / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+        h, w, m = [], [], {}
+        check_calibration_and_holdout(app_dir, h, w, m, stage="cal", is_deep=True)
+        col_verdicts.append(any("collapse" in x.lower() for x in h))
+    assert col_verdicts == [False, False]
+
+    # 3. Companion fallback matching honors explicitly supplied date bounds & obs_id (never attaches Jul-Dec H1 to Jan-Jun primary!)
+    app_fb, log_fb = _make_unlocked_app(tmp_path, "fb_dates")
+    _write_csv(
+        app_fb / "output" / "calibration_fit.csv",
+        ["period", "date_start", "date_end", "stratum", "metric", "split", "model", "observed", "modeled", "ci_low", "ci_high"],
+        [
+            {"period": "2020", "date_start": "2020-01-01", "date_end": "2020-06-30", "stratum": "all", "metric": "cases", "split": "train", "model": "stacked", "observed": 100, "modeled": 105, "ci_low": 90, "ci_high": 120},
+            {"period": "2020", "date_start": "2020-07-01", "date_end": "2020-12-31", "stratum": "all", "metric": "cases", "split": "train", "model": "H1", "observed": 200, "modeled": 210, "ci_low": 180, "ci_high": 240},
+        ],
+    )
+    (app_fb / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    pay_fb = extract_workspace_payload(app_fb, log_dir=log_fb)
+    pts_fb = pay_fb["fit_series"]["train|cases|all"]["points"]
+    assert len(pts_fb) == 2
+    jan_pt = next(p for p in pts_fb if p["date_start"] == "2020-01-01")
+    assert "h1" not in jan_pt
+
+    # 4. H1 observed=999 before stacked observed=10: primary row is authoritative (obs=10) AND logs conflict!
+    app_auth, log_auth = _make_unlocked_app(tmp_path, "h1_conflict_first")
+    _write_csv(
+        app_auth / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "model", "observed", "modeled", "ci_low", "ci_high"],
+        [
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "model": "H1", "observed": 999, "modeled": 999, "ci_low": 900, "ci_high": 1100},
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "model": "stacked", "observed": 10, "modeled": 10, "ci_low": 8, "ci_high": 12},
+        ],
+    )
+    (app_auth / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    pay_auth = extract_workspace_payload(app_auth, log_dir=log_auth)
+    pt_auth = pay_auth["fit_series"]["train|cases|all"]["points"][0]
+    assert pt_auth["obs"] == 10.0
+    assert pay_auth["wape_scoring_audit"]["train"]["overall_wape"] == 0.0
+    assert pt_auth.get("obs_conflicts")
+
+    # 5. Canonicalize count unit aliases (`count` vs `counts`, `case` vs `cases`) before grouping
+    w_same = compute_group_aware_wape([
+        {"split": "train", "metric": "s1", "stratum": "all", "period": "2020", "observed": 1000.0, "modeled": 200.0, "units": "count"},
+        {"split": "train", "metric": "s2", "stratum": "all", "period": "2020", "observed": 10.0, "modeled": 10.0, "units": "count"},
+    ])
+    w_alias = compute_group_aware_wape([
+        {"split": "train", "metric": "s1", "stratum": "all", "period": "2020", "observed": 1000.0, "modeled": 200.0, "units": "count"},
+        {"split": "train", "metric": "s2", "stratum": "all", "period": "2020", "observed": 10.0, "modeled": 10.0, "units": "counts"},
+    ])
+    assert w_same["n_groups"] == w_alias["n_groups"] == 1
+    assert w_same["overall_wape"] == pytest.approx(w_alias["overall_wape"], abs=1e-4)
+
+    # 6. Zero-denominator group with severe nonzero error triggers hard calibration failure!
+    app_z, _ = _make_unlocked_app(tmp_path, "zero_denom_err")
+    _write_csv(
+        app_z / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled", "ci_low", "ci_high", "units"],
+        [
+            {"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 100, "modeled": 100, "ci_low": 90, "ci_high": 110, "units": "cases"},
+            {"period": "2020", "stratum": "all", "metric": "deaths", "split": "train", "observed": 0, "modeled": 100000, "ci_low": 0, "ci_high": 150000, "units": "deaths"},
+        ],
+    )
+    (app_z / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    hz, wz, mz = [], [], {}
+    check_calibration_and_holdout(app_z, hz, wz, mz, stage="cal", is_deep=True)
+    assert any("zero-denominator WAPE group" in x and "count:deaths" in x for x in hz)
+
+    # 7. Unlabeled, unreferenced PDF element excluded while sealed (mixed-period PDF leak closed!)
+    app_pdf, log_pdf = _make_sealed_app(tmp_path, "sealed_unlabeled_el")
+    (app_pdf / "data_collected" / "annual_report.pdf").write_bytes(b"%PDF-1.4\nreport\n")
+    write_observation_provenance(
+        app_pdf / "output" / "observation_provenance.json",
+        sources={
+            "src_pdf": {
+                "filename": "annual_report.pdf",
+                "source_sha256": _sha256(app_pdf / "data_collected" / "annual_report.pdf"),
+                "elements": [
+                    {"element_id": "cell_train_linked", "raw_value": 111},
+                    {"element_id": "cell_unlabeled_unreferenced", "raw_value": 987654321},
+                ],
+            }
+        },
+        observations=[
+            {"obs_id": "o_tr", "split": "train", "metric": "cases", "period": "2020", "value": 111, "source_refs": [{"source_id": "src_pdf", "element_id": "cell_train_linked", "locator": {"page": 1}}]},
+        ],
+    )
+    prov_sealed = load_observation_provenance(app_pdf, allow_holdout=False)
+    el_ids = [e["element_id"] for e in prov_sealed["sources"]["src_pdf"]["elements"]]
+    assert el_ids == ["cell_train_linked"]
+    assert "987654321" not in json.dumps(prov_sealed)
+
+    # 8. CRLF clean `*_train.csv` preserves exact original bytes & SHA-256 inside sealed bundle!
+    app_crlf, log_crlf = _make_sealed_app(tmp_path, "sealed_crlf")
+    crlf_csv = app_crlf / "data_collected" / "series_train.csv"
+    crlf_bytes = b"split,period,value\r\ntrain,2020,42\r\ntrain,2021,45\r\n"
+    crlf_csv.write_bytes(crlf_bytes)
+    orig_sha = hashlib.sha256(crlf_bytes).hexdigest()
+    write_observation_provenance(
+        app_crlf / "output" / "observation_provenance.json",
+        sources={"s_crlf": {"filename": "series_train.csv", "source_sha256": orig_sha}},
+        observations=[{"obs_id": "o1", "split": "train", "metric": "cases", "period": "2020", "value": 42, "source_refs": [{"source_id": "s_crlf", "locator": {"row": 0}}]}],
+    )
+    (app_crlf / "output" / "calibration.json").write_text(json.dumps({"ess": 400, "rhat_max": 1.01}), encoding="utf-8")
+    _write_csv(
+        app_crlf / "output" / "calibration_fit.csv",
+        ["period", "stratum", "metric", "split", "observed", "modeled"],
+        [{"period": "2020", "stratum": "all", "metric": "cases", "split": "train", "observed": 42, "modeled": 42}],
+    )
+    z_out = tmp_path / "crlf_bundle.zip"
+    pack_run_bundle(z_out, app_dir=app_crlf, log_dir=log_crlf)
+    with zipfile.ZipFile(z_out, "r") as zf:
+        bundled_name = next(n for n in zf.namelist() if n.endswith("data_collected/series_train.csv"))
+        bundled_bytes = zf.read(bundled_name)
+    assert bundled_bytes == crlf_bytes
+    assert hashlib.sha256(bundled_bytes).hexdigest() == orig_sha
+
+    # 9. Diagnostic timeseries: H1 blank obs before stacked obs=10 renders obs=10 (not missing gap!)
+    app_diag, _ = _make_unlocked_app(tmp_path, "diag_order")
+    write_diagnostic_timeseries(
+        app_diag / "output" / "calibration_diagnostics_timeseries.csv",
+        [
+            {"stream_id": "s_m", "split": "train", "metric": "cases", "stratum": "all", "period": "2020-01", "observed": "", "modeled": 9, "model": "H1", "entered_objective": False},
+            {"stream_id": "s_m", "split": "train", "metric": "cases", "stratum": "all", "period": "2020-01", "observed": 10, "modeled": 11, "model": "stacked", "entered_objective": False},
+        ],
+    )
+    dser, _, _ = load_diagnostic_timeseries(app_diag, allow_holdout=True)
+    dpt = next(iter(dser.values()))["points"][0]
+    assert dpt["obs"] == 10.0 and dpt["is_missing"] is False
+
+    # 10. Legacy run without observation_provenance.json does NOT hash unrelated files under data_collected/
+    app_lazy, _ = _make_unlocked_app(tmp_path, "lazy_hash")
+    (app_lazy / "data_collected" / "huge_unused.bin").write_bytes(b"unused-archive-payload")
+    import v3.lib.fit_contract as fc_mod
+    hashed_paths: list[Path] = []
+    orig_sha_fn = fc_mod._sha256_file
+    try:
+        def _spy_sha(p: Path) -> str:
+            hashed_paths.append(p)
+            return orig_sha_fn(p)
+        fc_mod._sha256_file = _spy_sha
+        prov_empty = load_observation_provenance(app_lazy, allow_holdout=True)
+    finally:
+        fc_mod._sha256_file = orig_sha_fn
+    assert prov_empty["present"] is False
+    assert hashed_paths == []
+
+
+
