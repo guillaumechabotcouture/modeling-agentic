@@ -1088,12 +1088,62 @@ def _tempered_ess(ll: np.ndarray, delta: float) -> tuple[float, np.ndarray]:
     return float(1.0 / np.sum(w * w)), w
 
 
+def _independent_replicate_rhat(rep_chains: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute Vehtari/Gelman-Rubin split-R-hat across >=2 genuinely independent replicate draw matrices `(n_r, d)`."""
+    if len(rep_chains) < 2:
+        return np.array([], dtype=float)
+    d = int(rep_chains[0].shape[1])
+    half_chains: list[np.ndarray] = []
+    for mat in rep_chains:
+        m = np.asarray(mat, dtype=float)
+        if m.ndim != 2 or m.shape[1] != d or m.shape[0] < 4:
+            continue
+        h = m.shape[0] // 2
+        half_chains.append(m[:h])
+        half_chains.append(m[h : 2 * h])
+    if len(half_chains) < 4:
+        return np.full(d, float("nan"), dtype=float)
+    n_min = min(c.shape[0] for c in half_chains)
+    if n_min < 2:
+        return np.full(d, float("nan"), dtype=float)
+    trimmed = [c[:n_min] for c in half_chains]
+    rhats = np.full(d, float("nan"), dtype=float)
+    for j in range(d):
+        col_halves = [c[:, j] for c in trimmed]
+        if not all(bool(np.all(np.isfinite(ch))) for ch in col_halves):
+            continue
+        pooled = np.concatenate(col_halves)
+        v_min = float(np.min(pooled))
+        v_max = float(np.max(pooled))
+        mu_all = float(np.mean(pooled))
+        span = v_max - v_min
+        if span <= 0.0 or span <= 1e-15 * abs(mu_all):
+            rhats[j] = 1.0
+            continue
+        scale = float(np.std(pooled))
+        if not math.isfinite(scale) or scale <= 0.0:
+            scale = span
+        z_halves = [(ch - mu_all) / scale for ch in col_halves]
+        means = [float(np.mean(zh)) for zh in z_halves]
+        vars_ = [float(np.var(zh, ddof=1)) for zh in z_halves]
+        if not (all(math.isfinite(x) for x in means) and all(math.isfinite(x) for x in vars_)):
+            continue
+        W = float(np.mean(vars_))
+        B_over_n = float(np.var(means, ddof=1))
+        if W <= 1e-12:
+            rhats[j] = float("inf") if B_over_n > 1e-12 else 1.0
+        else:
+            var_hat = ((n_min - 1.0) / float(n_min)) * W + B_over_n
+            rhats[j] = math.sqrt(max(var_hat / W, 1.0))
+    return rhats
+
+
 def tempered_smc_amis(
     loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None, priors: list[PriorSpec], *,
     n_particles: int = 128, n_mh_steps: int = 3, ess_resample_frac: float = 0.55, smc_max_evals: int = 10000,
     q_scale: float = 1.15, n_init: int = 2000, n_steps: int = 5, n_batch: int = 1000, n_post: int = 500,
     ess_target: float = 600.0, max_wall_s: float | None = None, early_stop_flat_ess: bool = False,
-    verbose: bool = False, seed: int = 42,
+    verbose: bool = False, seed: int = 42, n_replicates: int = 1,
     loglik_fn_spec: str | None = None, run_dir: str | Path | None = None, compute_mode: str = "env",
     chunk_size: int = 256, cpu_seconds_threshold: float = 120.0, max_core_hours: float | None = None,
     diagnostics_out_path: str | Path | None = None, diagnostics_label: str = "H1",
@@ -1101,12 +1151,132 @@ def tempered_smc_amis(
 ) -> dict[str, Any]:
     """Adaptive Tempered Resample-Move SMC warm-start followed by exact importance-corrected AMIS in probit-prior space.
 
-    Phase 1 tempers beta: 0 -> 1 in exact unconstrained probit-prior coordinates z ~ N(0, I_d),
-    using batch-parallel covariance-adapted RW-MH moves (saturating multi-core CPU pools).
-    Phase 2 runs exact defensive AMIS in z-space centered on the SMC cloud targeting the exact
-    beta = 1.0 original posterior (zero approximation error even if Phase 1 stops at beta < 1).
-    Returns the exact same schema as `amis_imis(...)` plus `smc_telemetry`.
+    When `n_replicates >= 2`, runs `n_replicates` genuinely independent random seeds, pools balanced draws
+    with explicit `chain_id`, and computes true between-seed Gelman-Rubin split-R-hat (`rhat_method="independent_replicates"`).
     """
+    n_rep = int(n_replicates)
+    if n_rep < 1:
+        raise ValueError(f"tempered_smc_amis requires n_replicates >= 1, got {n_replicates!r}")
+    if n_rep >= 2:
+        t_multi_start = time.monotonic()
+        names = [p.name for p in priors]
+        d = len(names)
+        rep_seeds = [int(seed) + 10007 * r for r in range(n_rep)]
+        rep_ess_target = max(float(ess_target) / float(n_rep), min(float(ess_target), 150.0))
+        rep_n_init = max(32, int(math.ceil(int(n_init) / float(n_rep))))
+        rep_n_batch = max(16, int(math.ceil(int(n_batch) / float(n_rep))))
+        rep_smc_max = max(2 * max(16, int(n_particles)), int(math.ceil(int(smc_max_evals) / float(n_rep))))
+        rep_max_wall = (float(max_wall_s) / float(n_rep)) if max_wall_s is not None else None
+        per_rep_post = max(10, int(math.ceil(int(n_post) / float(n_rep))))
+        reps: list[dict[str, Any]] = []
+        with parallel_pool():
+            for r_idx, r_seed in enumerate(rep_seeds):
+                reps.append(
+                    tempered_smc_amis(
+                        loglik_fn, priors,
+                        n_particles=n_particles, n_mh_steps=n_mh_steps, ess_resample_frac=ess_resample_frac,
+                        smc_max_evals=rep_smc_max, q_scale=q_scale, n_init=rep_n_init, n_steps=n_steps,
+                        n_batch=rep_n_batch, n_post=per_rep_post, ess_target=rep_ess_target,
+                        max_wall_s=rep_max_wall, early_stop_flat_ess=early_stop_flat_ess,
+                        verbose=verbose, seed=r_seed, n_replicates=1,
+                        loglik_fn_spec=loglik_fn_spec, run_dir=run_dir, compute_mode=compute_mode,
+                        chunk_size=chunk_size, cpu_seconds_threshold=cpu_seconds_threshold,
+                        max_core_hours=max_core_hours, diagnostics_out_path=None,
+                        diagnostics_label=f"{diagnostics_label}_r{r_idx}",
+                        _compute_module=_compute_module,
+                    )
+                )
+        non_deg = [(r_idx, rep) for r_idx, rep in enumerate(reps) if not rep.get("degenerate")]
+        any_deg = len(non_deg) < n_rep
+        all_deg = len(non_deg) == 0
+        prior_draws = reps[0]["prior_draws"]
+        n_total_evals = sum(int(r.get("n_total_evals", 0)) for r in reps)
+        n_lik_evals = sum(int(r.get("n_lik_evals", 0)) for r in reps)
+        if any_deg:
+            # Fail closed on ANY replicate collapse under n_replicates >= 2 so downstream callers
+            # never receive a partial surviving subset with degenerate=False / ess_target.
+            post_draws = {nm: np.array([], dtype=float) for nm in names}
+            all_draws = {nm: np.concatenate([r["all_draws"][nm] for r in reps]) for nm in names}
+            w_pool = np.zeros(len(all_draws[names[0]]) if names else 0, dtype=float)
+            chain_ids = np.array([], dtype=int)
+            rhats = np.full(d, float("nan") if all_deg else float("inf"), dtype=float)
+            ess_pool, n_unique_post = 0.0, 0
+            ess_by_param = {nm: 0.0 for nm in names}
+            mcse_by_param = {nm: float("nan") for nm in names}
+            pareto_k = float("nan")
+        else:
+            # Equal-mass pooling across all non-degenerate independent replicates
+            w_parts = [np.asarray(rep["weights"], dtype=float) / float(len(non_deg)) for _, rep in non_deg]
+            w_pool = np.concatenate(w_parts)
+            w_sum = float(w_pool.sum())
+            if w_sum > 0.0:
+                w_pool /= w_sum
+            ess_pool = float(1.0 / np.sum(w_pool ** 2)) if w_sum > 0.0 else 0.0
+            X_pool = np.column_stack([np.concatenate([rep["all_draws"][nm] for _, rep in non_deg]) for nm in names])
+            all_draws = {names[j]: X_pool[:, j] for j in range(d)}
+            ess_by_param, mcse_by_param = _is_ess_and_mcse_by_param(X_pool, w_pool, names, ess_pool)
+
+            rep_post_mats: list[np.ndarray] = []
+            chain_id_parts: list[np.ndarray] = []
+            for r_idx, rep in non_deg:
+                mat_r = np.column_stack([np.asarray(rep["posterior_draws"][nm], dtype=float)[:per_rep_post] for nm in names])
+                rep_post_mats.append(mat_r)
+                chain_id_parts.append(np.full(mat_r.shape[0], r_idx, dtype=int))
+            post_mat = np.vstack(rep_post_mats)
+            chain_ids = np.concatenate(chain_id_parts)
+            post_draws = {names[j]: post_mat[:, j].copy() for j in range(d)}
+            n_unique_post = sum(int(rep.get("n_unique_post", 0)) for _, rep in non_deg)
+            rhats = _independent_replicate_rhat(rep_post_mats)
+            pk_vals = [float(rep.get("pareto_k", float("nan"))) for _, rep in non_deg if math.isfinite(float(rep.get("pareto_k", float("nan"))))]
+            pareto_k = round(max(pk_vals), 3) if pk_vals else float("nan")
+
+        rhat_max_val = float(np.nanmax(rhats)) if np.any(np.isfinite(rhats)) else (float("inf") if np.any(np.isposinf(rhats)) else float("nan"))
+        elapsed_tot = time.monotonic() - t_multi_start
+        out_multi: dict[str, Any] = {
+            "sampler": "tempered_smc_amis",
+            "rhat_method": "independent_replicates",
+            "n_replicates": n_rep,
+            "replicate_seeds": rep_seeds,
+            "chain_id": chain_ids,
+            "degenerate": any_deg,
+            "posterior_draws": post_draws,
+            "prior_draws": prior_draws,
+            "all_draws": all_draws,
+            "weights": w_pool,
+            "ess": round(ess_pool, 2),
+            "ess_by_param": ess_by_param,
+            "mcse_by_param": mcse_by_param,
+            "n_total_evals": int(n_total_evals),
+            "n_lik_evals": int(n_lik_evals),
+            "n_post": int(chain_ids.size),
+            "n_unique_post": int(n_unique_post),
+            "pareto_k": pareto_k,
+            "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
+            "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
+            "stopped_reason": "zero_mass" if all_deg else ("partial_replicate_collapse" if any_deg else ("ess_target" if ess_pool >= float(ess_target) else reps[-1].get("stopped_reason", "max_steps"))),
+            "ess_history": [round(ess_pool, 2)],
+            "wall_seconds": round(elapsed_tot, 3),
+            "sec_per_1k_evals": round(1000.0 * elapsed_tot / max(n_lik_evals, 1), 3),
+            "replicate_summaries": [
+                {
+                    "replicate": r_idx, "seed": rep_seeds[r_idx], "degenerate": bool(rep.get("degenerate")),
+                    "ess": rep.get("ess"), "pareto_k": rep.get("pareto_k"), "stopped_reason": rep.get("stopped_reason"),
+                }
+                for r_idx, rep in enumerate(reps)
+            ],
+            "smc_telemetry": {
+                "beta_final": round(min(float((r.get("smc_telemetry") or {}).get("beta_final", 0.0)) for r in reps), 6),
+                "reached_beta1": all(bool((r.get("smc_telemetry") or {}).get("reached_beta1")) for r in reps),
+                "n_temps": sum(int((r.get("smc_telemetry") or {}).get("n_temps", 0)) for r in reps),
+                "smc_evals": sum(int((r.get("smc_telemetry") or {}).get("smc_evals", 0)) for r in reps),
+                "n_is_draws": sum(int((r.get("smc_telemetry") or {}).get("n_is_draws", 0)) for r in reps),
+                "smc_wall_s": round(sum(float((r.get("smc_telemetry") or {}).get("smc_wall_s", 0.0)) for r in reps), 3),
+                "mean_acc_rate": round(float(np.mean([float((r.get("smc_telemetry") or {}).get("mean_acc_rate", 0.0)) for r in reps])), 4),
+            },
+        }
+        return _emit_posterior_sidecar(
+            out_multi, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
     n_p = max(16, int(n_particles))
     n_mh = max(1, int(n_mh_steps))
     ess_frac = float(ess_resample_frac)
@@ -1351,6 +1521,10 @@ def tempered_smc_amis(
     elapsed_tot = time.monotonic() - t_start
     out = {
         "sampler": "tempered_smc_amis",
+        "rhat_method": "single_seed_random_split",
+        "n_replicates": 1,
+        "replicate_seeds": [int(seed)],
+        "chain_id": np.zeros(0 if degenerate else int(n_post), dtype=int),
         "degenerate": degenerate, "posterior_draws": post_draws, "prior_draws": prior_draws,
         "all_draws": {names[j]: X_all[:, j] for j in range(d)}, "weights": w,
         "ess": round(ess, 2), "ess_by_param": ess_by_param, "mcse_by_param": mcse_by_param,

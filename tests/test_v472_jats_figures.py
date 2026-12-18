@@ -628,7 +628,8 @@ def test_pr564_review_p0_p1_regressions(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_v472_version_sync_ast310_and_zero_domain_literals() -> None:
-    assert V3_VERSION == "4.7.2"
+    ver_tuple = tuple(int(x) for x in V3_VERSION.split(".")[:3])
+    assert ver_tuple >= (4, 7, 2)
     plugin = json.loads((REPO_ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["version"] == V3_VERSION
     assert f"v{V3_VERSION}" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")

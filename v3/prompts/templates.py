@@ -52,7 +52,7 @@ STAGE125_DATA_CRITIC_PROMPT = """You are an independent, cross-family **Pre-Seal
 ```
 
 ## Anti-Leakage Guardrail & Audit Mandate
-Inspect ONLY `decision_contract.yaml`, `data_collected/manifest.json`, `data_collected/data_forensics.md`, and CSV headers/row counts (NEVER holdout outcomes). Classify each gap as **`BLOCKING`** (triggers a pre-seal top-up pass — reserve strictly for missing mandatory deliverable/pivotal data, broken holdout seal, wrong estimand/denominator, or placeholder data; max 3 `BLOCKING`) vs. **`ADVISORY`** (nice-to-have secondary enrichment — does NOT trigger top-up; return `"verdict": "PASS"` when ONLY `ADVISORY` items exist):
+Inspect ONLY `decision_contract.yaml`, `data_collected/manifest.json`, `data_collected/data_forensics.md`, and CSV headers/row counts (NEVER holdout outcomes). Classify each gap as **`BLOCKING`** (triggers a pre-seal top-up pass — reserve strictly for missing mandatory deliverable/pivotal data, broken holdout seal, wrong estimand/denominator, or placeholder data; report ALL genuine `BLOCKING` items, prioritized highest-impact first, without stopping at a fixed quota) vs. **`ADVISORY`** (nice-to-have secondary enrichment — does NOT trigger top-up; return `"verdict": "PASS"` when ONLY `ADVISORY` items exist):
 1. Fetchable primary data (local unit costs, severity/hospitalization/CFR registries, sub-annual/subnational streams, environmental/serological/age-or-dose distributions, or programmatic grey-literature bulletins / advisory & monitoring board PDFs / figure-embedded monthly or weekly epi curves) left as placeholders or omitted in favor of coarse summary tables — in particular, whenever the primary incidence stream is coarser than monthly (e.g., half-yearly or annual) while downloaded reports/XMLs contain pre-holdout monthly/weekly `<fig>` epi-curves (extractable via `v3.lib.acquire_figures` and cross-checked against published coarse tables), flag it as `BLOCKING`.
 2. Missing `claim_evidence` (`claim_type`, manifest-verified `data_files`, `bib_refs`), missing `pivotal_targets`, or unreconciled denominator/estimand mismatches.
 3. Dry-run `holdout_seal` defects (`unsealed`, `partially_sealed`, `residual_leak_warnings`, non-CSV targets not extracted, or outcome files mislisted in `exempt_files`), weak holdout splits that trivial interpolation or carry-forward could pass without testing the policy mechanism (e.g., interleaved/alternating bins — require a contiguous temporal tail, leave-one-study/site-out, or post-intervention holdout instead), or unacknowledged holdout-period programmatic shifts that should declare `holdout_design.mode: "program_conditioned"` (keeping all holdout files physically sealed until Stage 2b unlock).
@@ -135,7 +135,7 @@ Inspect attached calibration PNG(s), `output/calibration_fit.csv`, `output/calib
 - Visual flat-line, amplitude collapse, filtered-vs-free-run masking, rolling-origin zero-collapse (`<=10%`) or tail explosion (`mean/median > 5x` or `>100x`), or retroactive era-switch boundary jumps.
 - Noise-sponge PIs hiding bad mean trajectories, wall-pinned/implausible parameters, worst-slice stratum collapse, or illegible eye-charts / raw `snake_case` labels.
 
-Respond ONLY with valid JSON (max 3 `HIGH`):
+Respond ONLY with valid JSON (report ALL genuine `HIGH` defects — do NOT stop at a fixed cap; omit minor style trivia):
 ```json
 {{
   "verdict": "PASS" | "REVISE",
@@ -155,7 +155,7 @@ STAGE2A_MECH_CRITIC_PROMPT = """Independent cross-family **Pre-Policy Mechanisti
 {verify_json}
 ```
 
-Audit `model/*.py`, `model/physics_memo.md` (if present), `decision_contract.yaml`, `intervention_contract.yaml` (if present), `output/calibration.json`, and `output/calibration_fit.csv` BEFORE Stage 2b (max 3 `HIGH`):
+Audit `model/*.py`, `model/physics_memo.md` (if present), `decision_contract.yaml`, `intervention_contract.yaml` (if present), `output/calibration.json`, and `output/calibration_fit.csv` BEFORE Stage 2b (report ALL genuine `HIGH` defects — do NOT truncate at a fixed cap):
 1. **Core Mechanisms, Burn-In Equilibrium & Structural Integrity:** Missing decision-critical dynamics (transmission/herd feedback, waning/rebound, risk heterogeneity), post-simulation curve rescaling, pinned status-quo baselines, non-conservative solver mass, unverified or drifting burn-in spin-up (`burnin_equilibrium` drift `> 5%` or `dt_burnin != dt_prod` without step-halving proof), physical parameter-ordering violations, severe unexplained `PRIOR_POSTERIOR_TENSION` (`z_shift > 2.5`), or missing finite-population susceptible depletion causing supercritical stochastic explosions (`mean/median > 5x`).
 2. **Same-Engine Benchmark Replay & Holdout Integrity:** Declared clinical/real-world benchmarks replayed through the actual engine within CIs; zero holdout leakage; biological parameters within empirical ranges.
 3. **Likelihood Granularity & Regime Separation:** Raw incidence at finest available granularity (not cumulative totals); stochastic/SMC likelihood (`run_smc_likelihood`) when periodic epidemics suffer deterministic amplitude collapse (`FIT_AMPLITUDE_COLLAPSE`); pre-calibration checks run; declared contrasting regimes stay separated.
@@ -192,6 +192,7 @@ STAGE2B_PROMPT = """Execute **Stage 2b (Policy Cartography, Dual Do-No-Harm Econ
    - `output/bibliography.json` (`v3.lib.acquire.write_bibliography`, `>= 3` primary papers + numeric `parameters`), `output/claim_provenance.json` (covering every `primary_claims` ID with manifest/bibliography/output refs + table in `report.md`).
    - **`output/answer.json` Strict Separation:** Keep `scalar_outputs` crisp (~15–35 headline decision numbers actually cited verbatim or unit-scaled in `report.md`, `>= 90%` match!); route secondary/stratum/diagnostic numbers strictly into `auxiliary_outputs` or `output/sensitivity.json`.
    - Generate `>= 3` clean PNG figures (`v3.lib.plots.apply_pub_style()`) **including mandatory Fig. 1 model & policy schematic via `v3.lib.plots.draw_compartment_schematic(...)`** (clean rounded boxes, legible arrows, grouped policy levers, zero overlapping text), and build `output/report.md` tables programmatically (~25–55 KB).
+   - **Participant-Safety & Research Ethics Gate (Proposed Empirical / Field / EVSI Studies):** Whenever `output/report.md` or any wishlist proposes a human empirical, screening, or value-of-information study, explicitly answer **"What happens to participants found positive or at elevated risk?"** (immediate standard-of-care treatment/referral; NEVER propose withholding care to observe untreated natural history).
 """
 
 STAGE3_REPAIR_PROMPT = """Deterministic exit verifier (`v3.verifier`) reported issues:
@@ -211,7 +212,7 @@ SPEC_MATH_PROMPT = """**Specialist Auditor 1: Equations, Dynamics, Sampler & Com
 {verify_json}
 ```
 
-Hunt line-by-line for silent `HIGH` bugs (max {max_high}):
+Hunt line-by-line for ALL silent `HIGH` bugs (do NOT stop at a fixed quota — report every genuine `HIGH` defect; omit minor style trivia):
 1. Time indexing, masks, compartment/lineage scope, units, strict solver conservation, **burn-in equilibrium & production `dt` consistency** (`burnin_equilibrium`), finite-population susceptible depletion (preventing supercritical stochastic explosions `mean/median > 5x`), efficacy `<= 100%`, **`physics_memo.md`-to-code conformance** (compartments, FoI splits, strata cutoffs, stochastic vs deterministic engine/likelihood), physical parameter-ordering constraints, and non-zero variance across every contracted uncertain/swept parameter.
 2. Calibration/sampler correctness (proposal density, boundary bias, holdout leakage, same-engine trial replay, decoupled sub-models or `S0 = observed` inversion, `<100`-draw PSA fakes).
 3. Comparator, portfolio-nesting, treated-vs-billed denominator parity, post-freeze bolt-ons (no new ODE/operator splits or sampler imports in Stage-2b drivers outside the frozen Stage-2a engine), unbilled-stock free-riders (prophylactic/stock-modifying levers modifying pooled pre-existing compartments instead of routing newly enrolled/billed individuals into a dedicated protected compartment), `cost_lines()` parity against ODE treated transitions (no double-multiplied sensitivity/coverage factors), & **Secondary-Arm, Portfolio-Nesting, Horizon-Truncation & Sensitivity-Code Parity** (parent→child inheritance & phase onset timing, consistent numerator/denominator truncation & rescaling across every arm and sensitivity branch, and exact sign/value parity with `scenarios.csv`).
@@ -237,7 +238,7 @@ SPEC_VISUAL_CAL_PROMPT = """**Specialist Auditor 2: Multimodal Visual Figure & C
 {verify_json}
 ```
 
-Audit (max 2 `HIGH` + max 3 `MEDIUM`):
+Audit (report ALL genuine `HIGH` calibration/holdout defects — do NOT stop at a fixed cap — plus up to 3 `MEDIUM` chart-craft fixes):
 1. **Calibration & Holdout Fidelity (`HIGH`):** Flat-line/amplitude collapse, noise-sponge PIs (`>12x`), wall-pinning, opposite-sign trends, or tail explosions (`mean/median > 5x`).
 2. **Chart Legibility & Fig. 1 Craft (`MEDIUM`):** Verify Fig. 1 schematic and all quantitative PNGs have zero overlapping text/legends, clipped labels, raw `snake_case` slugs, or broken math rendering.
 
@@ -261,9 +262,10 @@ SPEC_POLICY_PROSE_PROMPT = """**Specialist Auditor 3: Economic Decision, Budget-
 {verify_json}
 ```
 
-Audit (max 2 `HIGH`):
+Audit (report ALL genuine `HIGH` policy/budget/code-vs-prose/ethics defects — do NOT stop at a fixed cap):
 1. **Budget Caps, Dual Frontiers & Attribution (`HIGH`):** Annual caps enforced per year; symmetric clinical backbones; equal-budget comparisons; headline winner matches cap-feasible arm; both `efficiency_frontier` and `do_no_harm_frontier` accurate; horizons/perspectives/discounts complete.
 2. **Code-vs-Prose, Reach-Label & Deliverable Parity (`HIGH`):** Catch contradictions across `report.md`, `model_spec.yaml`, `scenarios.csv`, `sensitivity.json`, `answer.json`, and `model/*.py` (arm eligibility/schedules, exact code-to-label reach parity — any sector-share or eligibility coverage cap such as full reach in one delivery sector combined with 50% in another must be stated explicitly in BOTH `scenarios.csv` labels/notes and headline prose rather than summarized as unqualified `"100%"` — `reproduce.py` docstring vs `report.md` holdout claims, `K=1` mislabeled as ensemble, un-winsorized FX/PPP, false `holdout_looks = 1` / sealed claims, omitted `required_deliverables`, unexplained `PRIOR_POSTERIOR_TENSION` parameters, missing fixed-parameter provenance / base-topology rationale, conflated prior misspecification vs structural falsification without a zero-refit `post_hoc_achievability` check, or confounded one-way sweeps).
+3. **Participant-Safety & Research Ethics (`HIGH`):** Flag any proposed human empirical/field/EVSI study that omits what happens to participants found positive or proposes withholding standard-of-care treatment to observe untreated natural history.
 
 Respond ONLY with valid JSON:
 ```json
@@ -302,7 +304,7 @@ Verify changed functions in `model/`, `output/model_spec.yaml`, `output/scenario
 2. Zero new code-vs-prose or cross-file contradictions.
 3. **Secondary-Arm, Portfolio-Nesting & Sensitivity-Code Parity:** Inspect every secondary arm, phased/nested portfolio, and sensitivity branch in `model/*.py` vs `output/report.md` for: parent→child inheritance & phase onset timing; **Horizon truncation & scale/reference parity** (both numerators and denominators consistently truncated/rescaled); arm-eligibility/schedule table parity; and exact headline sign parity with `scenarios.csv`.
 
-Respond ONLY with valid JSON (max 3 `HIGH`; when `verdict == "PASS"`, also include `"assessments"` marking each prior finding `"resolved"` with its verified artifact path so a redundant recheck call can be skipped):
+Respond ONLY with valid JSON (report ALL remaining genuine `HIGH` defects — do NOT stop at a fixed cap; when `verdict == "PASS"`, also include `"assessments"` marking each prior finding `"resolved"` with its verified artifact path so a redundant recheck call can be skipped):
 ```json
 {{
   "verdict": "PASS" | "REVISE",
@@ -340,7 +342,7 @@ STAGE5_PUBLISH_PROMPT = """Your analysis, code, figures, and `output/report.md` 
    - Health impact before dollars, then a crisp **Executive Decision Table** (<= 7 columns) presenting **BOTH** the ICER/NMB efficiency frontier AND the **Do-No-Harm non-inferiority frontier**, 95% budget-cap affordability ceilings, risk-gradient switch curves, 2D strategy phase maps, and **"What Flips the Decision?"**.
    - **Failed-Validation ICER Suppression:** Whenever primary models fail calibration or pre-registered external validity (`all_policy_claims_withheld` / `study_admission=block`), **OMIT modeled ICER/NMB tables and policy rankings from all headline sections and tables** — report model-free empirical facts, unit-price/budget accounting, validation failure diagnosis, and concrete next actions instead, and confine any exploratory modeled numbers strictly below a dedicated `## Quarantined Diagnostics — Do Not Use for Policy` heading.
 5. **4. Implementation Roadmap, Monitoring Triggers & References:**
-   - Phased delivery/equity milestones, a 3–5 row **12–24 Month Monitoring & Decision-Pivot Table**, numbered verified bibliography, and concise Technical Appendix pointing to `output/governance_appendix.md`.
+   - Phased delivery/equity milestones, a 3–5 row **12–24 Month Monitoring & Decision-Pivot Table** (with explicit participant-safety / standard-of-care referral terms for any proposed human empirical or field study — answering *"What happens to participants found positive?"*), numbered verified bibliography, and concise Technical Appendix pointing to `output/governance_appendix.md`.
 
 Every number MUST trace to locked artifacts; report exact `holdout_looks` and `seal_status` from `output/holdout_seal_audit.json` honestly.
 """
@@ -352,7 +354,7 @@ Declare 2 orthogonal mechanistic architectures (`H1`, `H2`, optionally `H3`) und
 
 DEEP_STAGE2A_ADDENDUM = """
 ## Deep Mode — Multi-Hypothesis Bake-Off & Pre-Holdout Stacking
-Implement `model/hyp_1.py` and `model/hyp_2.py`, run a fast (`<=4m`) MAP/pilot pre-flight check before full sampling, and calibrate each independently (`ESS >= 500` target / `>= 300` hard floor full train, `>= 100` per rolling fold, `>= 80` synthetic recovery, `rhat_max <= 1.05`). Prefer `v3.lib.calib.run_calibration_suite(...)` (content-hashed fit caching + deferred rolling folds) and `v3.lib.artifacts.write_calibration_bundle(...)` (canonical `convergence` block, `pivotal_target_checks.json`, and `posterior_draws_sha256` manifest) plus `CouplingProbeResult`. Compute pre-holdout fold-ESS-gated Yao-Vehtari stacking weights (`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` + `bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)`) saved under `"ensemble_stacking"` in `output/calibration.json`. Plot H1, H2, and stacked pre-holdout trajectories on `fig1_data_and_fit.png` (do NOT touch the sealed final holdout during Stage 2a — score on the unlocked holdout once at Stage 2b).
+Implement `model/hyp_1.py` and `model/hyp_2.py`, run a fast (`<=4m`) MAP/pilot pre-flight check before full sampling, and calibrate each independently using **`n_replicates=2`** (genuinely independent random seeds so split-R-hat compares independent fits, saving `chain_id` in frozen posterior draws; `ESS >= 500` target / `>= 300` hard floor full train, `>= 100` per rolling fold, `>= 80` synthetic recovery, `rhat_max <= 1.05`). Prefer `v3.lib.calib.run_calibration_suite(...)` (content-hashed fit caching + deferred rolling folds) and `v3.lib.artifacts.write_calibration_bundle(...)` (canonical `convergence` block, `pivotal_target_checks.json`, and `posterior_draws_sha256` manifest) plus `CouplingProbeResult`. Compute pre-holdout fold-ESS-gated Yao-Vehtari stacking weights (`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` + `bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)`) saved under `"ensemble_stacking"` in `output/calibration.json`. Plot H1, H2, and stacked pre-holdout trajectories on `fig1_data_and_fit.png` (do NOT touch the sealed final holdout during Stage 2a — score on the unlocked holdout once at Stage 2b).
 """
 
 DEEP_STAGE2A5_ADDENDUM = """

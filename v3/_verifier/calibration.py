@@ -46,6 +46,7 @@ from v3.lib.fit_contract import (
     _row_is_explicit_missing,
     compute_group_aware_wape,
     is_primary_model_row,
+    load_observation_provenance,
     load_stream_metadata,
     normalize_rows_for_unit_scale,
 )
@@ -207,6 +208,23 @@ def _parse_nonneg_int(val: Any, field: str, hard: list[str]) -> int | None:
 
 
 _ISO_YM_RE = re.compile(r"^\s*(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?\s*$")
+
+
+def _norm_period_key(val: Any) -> str:
+    """Canonicalize period identifiers so '2021' and '2021.0' match while ISO dates stay zero-padded."""
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if (fv := _to_float(s)) is not None and math.isfinite(fv):
+        if abs(fv - round(fv)) <= 1e-9:
+            return str(int(round(fv)))
+        return f"{fv:.8f}".rstrip("0").rstrip(".")
+    if (m := _ISO_YM_RE.match(s)):
+        yr, mo = int(m.group(1)), int(m.group(2))
+        if m.group(3):
+            return f"{yr:04d}-{mo:02d}-{int(m.group(3)):02d}"
+        return f"{yr:04d}-{mo:02d}"
+    return s.lower()
 
 
 def _parse_period_num(val: Any) -> float | None:
@@ -535,6 +553,8 @@ def _compute_holdout_baselines(
     cal_doc: dict[str, Any] | None = None,
     *,
     equal_group_wape: float | None = None,
+    stream_meta: dict[str, dict[str, Any]] | None = None,
+    scoring_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Compute host-authoritative naive holdout WAPEs (`flat_last_train`, `linear_trend`, and declared pre-disruption baselines)."""
     tr_by: dict[tuple[str, str], list[tuple[float, float]]] = {}
@@ -548,14 +568,14 @@ def _compute_holdout_baselines(
     for vals in tr_by.values():
         vals.sort(key=lambda t: t[0])
 
-    ho_by: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
+    ho_by: dict[tuple[str, str], list[tuple[float, float, float, dict[str, str]]]] = {}
     for r in ho_primary:
         obs, mod = _obs_mod(r)
         per = _parse_period_num(r.get("period") if r.get("period") not in (None, "") else r.get("year"))
         if obs is None or mod is None or per is None or not (math.isfinite(obs) and math.isfinite(mod) and math.isfinite(per)):
             continue
         k = (str(r.get("metric") or "").strip().lower(), str(r.get("stratum") or "").strip().lower())
-        ho_by.setdefault(k, []).append((float(per), float(obs), float(mod)))
+        ho_by.setdefault(k, []).append((float(per), float(obs), float(mod), r))
 
     declared_disrupt = _extract_disruption_periods(cal_doc)
     raw_pre_a = (cal_doc.get("pre_disruption_period") if cal_doc.get("pre_disruption_period") is not None else cal_doc.get("pre_disruption_year")) if isinstance(cal_doc, dict) else None
@@ -570,6 +590,12 @@ def _compute_holdout_baselines(
     matched_rows = 0
     anchor_periods: set[float] = set()
     per_stream: dict[str, dict[str, Any]] = {}
+    rows_mod: list[dict[str, str]] = []
+    rows_fl: list[dict[str, str]] = []
+    rows_tr: list[dict[str, str]] = []
+    rows_pre_mod: list[dict[str, str]] = []
+    rows_fp: list[dict[str, str]] = []
+    rows_ptr: list[dict[str, str]] = []
 
     for k, ho_pts in sorted(ho_by.items()):
         ho_pts.sort(key=lambda t: t[0])
@@ -597,7 +623,7 @@ def _compute_holdout_baselines(
         ols_pre = _fit_ols_line(pre_hist[-5:]) if (pre_hist and len(pre_hist) >= 2) else None
 
         s_obs = s_mod = s_fl = s_tr = s_fp = s_ptr = 0.0
-        for p, o, m in ho_pts:
+        for p, o, m, orig_r in ho_pts:
             t_pred = (ols_full[0] + ols_full[1] * p) if ols_full is not None else last_val
             if nonneg_series:
                 t_pred = max(0.0, t_pred)
@@ -605,12 +631,18 @@ def _compute_holdout_baselines(
             s_mod += abs(m - o)
             s_fl += abs(last_val - o)
             s_tr += abs(t_pred - o)
+            rows_mod.append({**orig_r, "observed": repr(o), "modeled": repr(m)})
+            rows_fl.append({**orig_r, "observed": repr(o), "modeled": repr(last_val)})
+            rows_tr.append({**orig_r, "observed": repr(o), "modeled": repr(t_pred)})
             if pre_anchor_v is not None:
                 pt_pred = (ols_pre[0] + ols_pre[1] * p) if ols_pre is not None else pre_anchor_v
                 if nonneg_series:
                     pt_pred = max(0.0, pt_pred)
                 s_fp += abs(pre_anchor_v - o)
                 s_ptr += abs(pt_pred - o)
+                rows_pre_mod.append({**orig_r, "observed": repr(o), "modeled": repr(m)})
+                rows_fp.append({**orig_r, "observed": repr(o), "modeled": repr(pre_anchor_v)})
+                rows_ptr.append({**orig_r, "observed": repr(o), "modeled": repr(pt_pred)})
             matched_rows += 1
         # Accumulate pooled errors even for zero-valued observed streams so errors on zero-count streams are never dropped
         tot_obs += s_obs
@@ -640,14 +672,22 @@ def _compute_holdout_baselines(
 
     if matched_rows == 0 or tot_obs <= 1e-12:
         return None
-    m_w = tot_mod / tot_obs
-    fl_w = tot_flat_last / tot_obs
-    tr_w = tot_trend / tot_obs
+    raw_m_w = tot_mod / tot_obs
+    raw_fl_w = tot_flat_last / tot_obs
+    raw_tr_w = tot_trend / tot_obs
+    # Score model & naive baselines using the unit-safe group-aware contract so percent-vs-fraction
+    # encodings never flip holdout skill or claim confidence tiers (PR #565 review P1 #6).
+    g_m_w = compute_group_aware_wape(rows_mod, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"]
+    g_fl_w = compute_group_aware_wape(rows_fl, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"]
+    g_tr_w = compute_group_aware_wape(rows_tr, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"]
+    m_w = float(g_m_w) if g_m_w is not None and math.isfinite(g_m_w) else raw_m_w
+    fl_w = float(g_fl_w) if g_fl_w is not None and math.isfinite(g_fl_w) else raw_fl_w
+    tr_w = float(g_tr_w) if g_tr_w is not None and math.isfinite(g_tr_w) else raw_tr_w
     out: dict[str, Any] = {
         "n_rows_matched": matched_rows,
         "disruption_declared": has_declared_disruption,
         "model_wape": round(m_w, 4),
-        "holdout_pooled_wape": round(m_w, 4),
+        "holdout_pooled_wape": round(raw_m_w, 4),
         "flat_last_train_wape": round(fl_w, 4),
         "linear_trend_wape": round(tr_w, 4),
         "beats_flat_last_train": bool(m_w < fl_w - 1e-9),
@@ -656,15 +696,23 @@ def _compute_holdout_baselines(
     }
     if equal_group_wape is not None and math.isfinite(equal_group_wape):
         out["holdout_equal_group_wape"] = round(float(equal_group_wape), 4)
+    elif g_m_w is not None and math.isfinite(g_m_w):
+        out["holdout_equal_group_wape"] = round(float(g_m_w), 4)
     if per_stream:
         out["equal_stream_model_wape"] = round(statistics.fmean(s["model_wape"] for s in per_stream.values()), 4)
         out["equal_stream_flat_last_train_wape"] = round(statistics.fmean(s["flat_last_train_wape"] for s in per_stream.values()), 4)
         out["equal_stream_linear_trend_wape"] = round(statistics.fmean(s["linear_trend_wape"] for s in per_stream.values()), 4)
         out["equal_stream_beats_flat_last_train"] = bool(out["equal_stream_model_wape"] < out["equal_stream_flat_last_train_wape"] - 1e-9)
     if has_declared_disruption and anchor_periods and pre_obs > 1e-12:
-        pm_w = pre_mod / pre_obs
-        fp_w = tot_flat_pre / pre_obs
-        ptr_w = tot_pre_trend / pre_obs
+        raw_pm_w = pre_mod / pre_obs
+        raw_fp_w = tot_flat_pre / pre_obs
+        raw_ptr_w = tot_pre_trend / pre_obs
+        g_pm_w = compute_group_aware_wape(rows_pre_mod, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"] if rows_pre_mod else None
+        g_fp_w = compute_group_aware_wape(rows_fp, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"] if rows_fp else None
+        g_ptr_w = compute_group_aware_wape(rows_ptr, stream_meta=stream_meta, scoring_contract=scoring_contract)["overall_wape_exact"] if rows_ptr else None
+        pm_w = float(g_pm_w) if g_pm_w is not None and math.isfinite(g_pm_w) else raw_pm_w
+        fp_w = float(g_fp_w) if g_fp_w is not None and math.isfinite(g_fp_w) else raw_fp_w
+        ptr_w = float(g_ptr_w) if g_ptr_w is not None and math.isfinite(g_ptr_w) else raw_ptr_w
         out["pre_disruption_anchor_periods"] = sorted(anchor_periods)[:6]
         out["pre_disruption_model_wape"] = round(pm_w, 4)
         out["flat_pre_disruption_wape"] = round(fp_w, 4)
@@ -703,6 +751,176 @@ def _has_valid_decomp_value(val: Any) -> bool:
     return False
 
 
+_GLOBAL_STRATA = frozenset({"", "all", "national", "total", "overall", "country"})
+
+
+def _norm_stratum_key(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    return "__global__" if s in _GLOBAL_STRATA else s
+
+
+def _verify_holdout_truth_against_vault(
+    app_dir: Path,
+    ho_primary: list[dict[str, str]],
+    seal_aud: dict[str, Any] | None,
+    hard: list[str] | None,
+    warn: list[str],
+    metrics: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Cross-check holdout observed values against vault-restored CSVs and observation provenance without schema guessing."""
+    data_dir = app_dir / "data_collected"
+    ho_metrics_set = {str(r.get("metric") or "").strip().lower() for r in ho_primary if str(r.get("metric") or "").strip()}
+    vault_truth_vals: dict[tuple[str, str, str], set[float]] = {}
+
+    if isinstance(seal_aud, dict) and data_dir.is_dir() and not data_dir.is_symlink():
+        vault_hashes = seal_aud.get("vault_holdout_file_sha256") if isinstance(seal_aud.get("vault_holdout_file_sha256"), dict) else {}
+        data_tampered: list[str] = []
+        for rel, exp_sha in sorted(vault_hashes.items()):
+            rel_s = str(rel or "").strip().lstrip("/")
+            if not rel_s or not isinstance(exp_sha, str) or not exp_sha.strip():
+                continue
+            fp = data_dir / rel_s
+            if _has_symlink_component(fp, data_dir.resolve()) or not fp.is_file():
+                data_tampered.append(f"data_collected/{rel_s} (missing)")
+                continue
+            try:
+                if _sha256(fp) != exp_sha.strip().lower():
+                    data_tampered.append(f"data_collected/{rel_s} (sha256 mismatch)")
+            except OSError:
+                data_tampered.append(f"data_collected/{rel_s} (unreadable)")
+        if data_tampered:
+            dmsg = f"HOLDOUT_DATA_FILE_TAMPERED: vault-restored holdout data file(s) altered after unlock ({'; '.join(data_tampered[:3])})"
+            if hard is not None:
+                hard.append(dmsg)
+            else:
+                warn.append(dmsg)
+
+        cand_files: list[str] = []
+        for lk in ("stripped_files", "quarantined_files"):
+            for item in (seal_aud.get(lk) or ()):
+                if isinstance(item, str) and item.strip() and item.strip() not in cand_files:
+                    cand_files.append(item.strip())
+        for rel in sorted(vault_hashes.keys()):
+            if isinstance(rel, str) and rel.strip() and rel.strip() not in cand_files:
+                cand_files.append(rel.strip())
+
+        for rel in cand_files:
+            if not rel.lower().endswith(".csv"):
+                continue
+            fp = data_dir / rel
+            if _has_symlink_component(fp, data_dir.resolve()) or not fp.is_file():
+                continue
+            try:
+                crows = _load_csv_rows(fp)
+            except Exception:
+                continue
+            if not crows:
+                continue
+            hdr_low = {str(k).strip().lower(): str(k) for k in crows[0].keys() if k}
+            p_col = next((hdr_low[c] for c in ("period", "year", "date", "time", "month", "week") if c in hdr_low), None)
+            if p_col is None:
+                continue
+            s_col = next((hdr_low[c] for c in ("stratum", "region", "province", "state", "subnational", "location", "group", "age_group") if c in hdr_low), None)
+            m_col = hdr_low.get("metric")
+            v_col = next((hdr_low[c] for c in ("observed", "value", "obs") if c in hdr_low), None)
+            wide_cols = [(hl, orig) for hl, orig in hdr_low.items() if hl in ho_metrics_set and orig not in (p_col, s_col, m_col)]
+            for cr in crows:
+                pkey = _norm_period_key(cr.get(p_col))
+                if not pkey:
+                    continue
+                skey = _norm_stratum_key(cr.get(s_col)) if s_col is not None else "__global__"
+                if m_col is not None and v_col is not None:
+                    ml = str(cr.get(m_col) or "").strip().lower()
+                    fv = _to_float(cr.get(v_col))
+                    if ml in ho_metrics_set and fv is not None and math.isfinite(fv):
+                        vault_truth_vals.setdefault((ml, skey, pkey), set()).add(float(fv))
+                for ml, orig_c in wide_cols:
+                    fv = _to_float(cr.get(orig_c))
+                    if fv is not None and math.isfinite(fv):
+                        vault_truth_vals.setdefault((ml, skey, pkey), set()).add(float(fv))
+
+    # Also cross-check holdout observations registered in output/observation_provenance.json (#544)
+    prov_p = app_dir / "output" / "observation_provenance.json"
+    prov_truth_vals: dict[tuple[str, str, str], set[float]] = {}
+    if prov_p.is_file() and not prov_p.is_symlink():
+        try:
+            prov_doc = load_observation_provenance(app_dir, allow_holdout=True)
+        except Exception:
+            prov_doc = {}
+        stale_ho: list[str] = []
+        for oid, orec in (prov_doc.get("observations_by_id") or {}).items():
+            if not isinstance(orec, dict):
+                continue
+            sp = str(orec.get("split") or "").strip().lower()
+            if sp not in HOLDOUT_SPLIT_ALIASES:
+                continue
+            if orec.get("stale"):
+                stale_ho.append(str(oid))
+                continue
+            ml = str(orec.get("metric") or "").strip().lower()
+            skey = _norm_stratum_key(orec.get("stratum"))
+            pkey = _norm_period_key(orec.get("period"))
+            if not (ml and pkey) or orec.get("transform") or orec.get("formula"):
+                continue
+            for ref in (orec.get("source_refs") or ()):
+                if isinstance(ref, dict) and ref.get("digest_status") == "valid":
+                    rv = _to_float(ref.get("raw_value"))
+                    if rv is not None and math.isfinite(rv):
+                        prov_truth_vals.setdefault((ml, skey, pkey), set()).add(float(rv))
+        if stale_ho:
+            smsg = f"HOLDOUT_OBS_PROVENANCE_STALE: {len(stale_ho)} holdout observation provenance record(s) have stale/missing source digests ({', '.join(stale_ho[:3])})"
+            if hard is not None:
+                hard.append(smsg)
+            else:
+                warn.append(smsg)
+
+    unique_truth: dict[tuple[str, str, str], float] = {}
+    for k, vals in vault_truth_vals.items():
+        if len(vals) == 1:
+            unique_truth[k] = next(iter(vals))
+    for k, vals in prov_truth_vals.items():
+        if k not in unique_truth and len(vals) == 1:
+            unique_truth[k] = next(iter(vals))
+    if not unique_truth:
+        return ho_primary
+
+    bound_rows: list[dict[str, str]] = []
+    obs_tampered_hits: list[str] = []
+    n_verified = 0
+    for hr in ho_primary:
+        obs_v, _ = _obs_mod(hr)
+        ml = str(hr.get("metric") or "").strip().lower()
+        skey = _norm_stratum_key(hr.get("stratum"))
+        pkey = _norm_period_key(hr.get("period") if hr.get("period") not in (None, "") else hr.get("year"))
+        raw_obs = unique_truth.get((ml, skey, pkey))
+        if raw_obs is None or obs_v is None or not math.isfinite(obs_v):
+            bound_rows.append(hr)
+            continue
+        tol = max(1e-6, 1e-4 * max(abs(raw_obs), 1.0))
+        same_scale = abs(obs_v - raw_obs) <= tol
+        pct_to_frac = abs(obs_v * 100.0 - raw_obs) <= max(1e-4, 1e-4 * max(abs(raw_obs), 1.0)) and 0.0 <= abs(obs_v) <= 1.0 + 1e-6 and abs(raw_obs) > 1.0
+        frac_to_pct = abs(obs_v / 100.0 - raw_obs) <= max(1e-6, 1e-4 * max(abs(raw_obs), 1.0)) and 0.0 <= abs(raw_obs) <= 1.0 + 1e-6 and abs(obs_v) > 1.0
+        if same_scale or pct_to_frac or frac_to_pct:
+            n_verified += 1
+            bound_rows.append(hr)
+        else:
+            obs_tampered_hits.append(f"{ml}[{skey}@{pkey}]: holdout_fit={obs_v:.4g} vs vault_truth={raw_obs:.4g}")
+            bound_rows.append({**hr, "observed": repr(raw_obs)})
+
+    if n_verified > 0:
+        metrics["host_holdout_truth_verified_rows"] = n_verified
+    if obs_tampered_hits:
+        omsg = (
+            "LOCKED_HOLDOUT_OBS_TAMPERED: holdout_fit.csv observed value(s) disagree with vault-restored "
+            f"holdout data / verified provenance ({'; '.join(obs_tampered_hits[:3])})"
+        )
+        if hard is not None:
+            hard.append(omsg)
+        else:
+            warn.append(omsg)
+    return bound_rows
+
+
 def _audit_holdout_streams(
     ho_primary: list[dict[str, str]],
     warn: list[str],
@@ -716,7 +934,19 @@ def _audit_holdout_streams(
     sealed_preholdout: bool = False,
     locked_contract_path: str | Path | None = None,
     equal_group_wape: float | None = None,
+    stream_meta: dict[str, dict[str, Any]] | None = None,
+    scoring_contract: dict[str, Any] | None = None,
 ) -> None:
+    seal_aud = (
+        _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+        if (app_dir is not None and not sealed_preholdout and stage != "cal")
+        else None
+    )
+    if app_dir is not None and stage == "full" and not sealed_preholdout and ho_primary:
+        ho_primary = _verify_holdout_truth_against_vault(
+            app_dir, ho_primary, seal_aud if isinstance(seal_aud, dict) else None, hard, warn, metrics,
+        )
+
     by_s: dict[str, list[tuple[float | None, float, float]]] = {}
     cov_tot = cov_in = 0
     for r in ho_primary:
@@ -756,7 +986,10 @@ def _audit_holdout_streams(
         metrics["holdout_ci_coverage"], metrics["holdout_ci_coverage_pct"] = f"{cov_in}/{cov_tot}", round(100.0 * cov_in / cov_tot, 2)
     tb: dict[str, Any] | None = None
     if tr_primary and ho_primary:
-        tb = _compute_holdout_baselines(ho_primary, tr_primary, cal_doc=cal_doc, equal_group_wape=equal_group_wape)
+        tb = _compute_holdout_baselines(
+            ho_primary, tr_primary, cal_doc=cal_doc, equal_group_wape=equal_group_wape,
+            stream_meta=stream_meta, scoring_contract=scoring_contract,
+        )
         if tb is not None:
             metrics["holdout_baseline_benchmarks"] = tb
             beats_any = tb["beats_flat_last_train"] or tb["beats_linear_trend"] or bool(tb.get("beats_flat_pre_disruption")) or bool(tb.get("beats_pre_disruption_trend"))
@@ -852,6 +1085,8 @@ def _audit_holdout_streams(
             metrics["holdout_program_conditioned_present"] = True
 
     # Enforce contract-declared holdout_design.mode == "program_conditioned" on unlocked full verification (#534)
+    is_program_conditioned = False
+    tb_locked: dict[str, Any] | None = None
     if app_dir is not None and stage == "full" and not sealed_preholdout:
         dc_doc = None
         for dp in (Path(locked_contract_path) if locked_contract_path is not None else None, app_dir / "decision_contract.yaml"):
@@ -861,6 +1096,7 @@ def _audit_holdout_streams(
                     break
         hd_cfg = dc_doc.get("holdout_design") if isinstance(dc_doc, dict) and isinstance(dc_doc.get("holdout_design"), dict) else None
         if hd_cfg and str(hd_cfg.get("mode") or "").strip().lower() == "program_conditioned":
+            is_program_conditioned = True
             missing_parts: list[str] = []
             if len(ho_primary) == 0:
                 missing_parts.append("0 scored holdout rows in output/holdout_fit.csv or output/calibration_fit.csv")
@@ -880,6 +1116,137 @@ def _audit_holdout_streams(
                     hard.append(msg)
                 else:
                     warn.append(msg)
+
+        # v4.8.0 (A5): Host-independent scoring of cryptographically frozen pre_unlock_holdout_predictions.csv
+        pre_pred_p = app_dir / "output" / "pre_unlock_holdout_predictions.csv"
+        if pre_pred_p.is_file() and not pre_pred_p.is_symlink() and ho_primary:
+            expected_pre_sha: str | None = None
+            if isinstance(seal_aud, dict):
+                for hmap_key in ("pre_unlock_predictions_sha256", "pre_holdout_core_hashes"):
+                    hmap = seal_aud.get(hmap_key)
+                    if isinstance(hmap, dict):
+                        for cand_k in (pre_pred_p.name, f"output/{pre_pred_p.name}"):
+                            val = hmap.get(cand_k)
+                            if isinstance(val, str) and val.strip():
+                                expected_pre_sha = val.strip().lower()
+                                break
+                    if expected_pre_sha:
+                        break
+            try:
+                cur_pre_sha = _sha256(pre_pred_p)
+            except OSError:
+                cur_pre_sha = ""
+            preds_flag_bad = isinstance(seal_aud, dict) and seal_aud.get("predictions_unchanged") is False
+            if expected_pre_sha is None:
+                metrics["host_locked_holdout_verified"] = False
+                warn.append(
+                    "UNVERIFIED_PRE_UNLOCK_PREDICTIONS: output/pre_unlock_holdout_predictions.csv lacks an authoritative "
+                    "pre-unlock SHA-256 digest in output/holdout_seal_audit.json; refusing locked holdout forecast status"
+                )
+            elif (not cur_pre_sha) or (cur_pre_sha != expected_pre_sha) or preds_flag_bad:
+                metrics["host_locked_holdout_verified"] = False
+                tmsg = (
+                    "LOCKED_HOLDOUT_FORECAST_TAMPERED: output/pre_unlock_holdout_predictions.csv SHA-256 does not match "
+                    "authoritative pre-unlock digest in output/holdout_seal_audit.json"
+                )
+                if hard is not None:
+                    hard.append(tmsg)
+                else:
+                    warn.append(tmsg)
+            else:
+                metrics["host_locked_holdout_verified"] = True
+                try:
+                    pre_rows_raw = _load_csv_rows(pre_pred_p)
+                except Exception:
+                    pre_rows_raw = []
+                pre_rows, _ = _primary_rows(pre_rows_raw) if pre_rows_raw else ([], 0)
+                if pre_rows:
+                    pre_map: dict[tuple[str, str, str], float] = {}
+                    ambiguous_pre: set[tuple[str, str, str]] = set()
+                    for pr in pre_rows:
+                        pm_v = _to_float(pr.get("modeled") or pr.get("predicted") or pr.get("median") or pr.get("point") or pr.get("forecast"))
+                        if pm_v is None or not math.isfinite(pm_v):
+                            continue
+                        pk = (
+                            str(pr.get("metric") or "").strip().lower(),
+                            _norm_stratum_key(pr.get("stratum")),
+                            _norm_period_key(pr.get("period") if pr.get("period") not in (None, "") else pr.get("year")),
+                        )
+                        if not (pk[0] and pk[2]):
+                            continue
+                        if pk in pre_map:
+                            if abs(pre_map[pk] - float(pm_v)) > max(1e-6, 1e-6 * max(abs(pre_map[pk]), abs(float(pm_v)))):
+                                ambiguous_pre.add(pk)
+                        else:
+                            pre_map[pk] = float(pm_v)
+                    for apk in ambiguous_pre:
+                        pre_map.pop(apk, None)
+                    if ambiguous_pre:
+                        warn.append(
+                            f"AMBIGUOUS_PRE_UNLOCK_PREDICTIONS: {len(ambiguous_pre)} conflicting duplicate primary "
+                            f"forecast key(s) in output/pre_unlock_holdout_predictions.csv ({sorted(ambiguous_pre)[:3]})"
+                        )
+                    locked_ho_rows: list[dict[str, str]] = []
+                    max_pred_rel_diff = 0.0
+                    tampered_hits: list[str] = []
+                    for hr in ho_primary:
+                        obs_v, mod_v = _obs_mod(hr)
+                        if obs_v is None or not math.isfinite(obs_v):
+                            continue
+                        hk = (
+                            str(hr.get("metric") or "").strip().lower(),
+                            _norm_stratum_key(hr.get("stratum")),
+                            _norm_period_key(hr.get("period") if hr.get("period") not in (None, "") else hr.get("year")),
+                        )
+                        locked_pred = pre_map.get(hk)
+                        if locked_pred is None:
+                            continue
+                        locked_ho_rows.append({**hr, "observed": repr(obs_v), "modeled": repr(locked_pred)})
+                        if mod_v is not None and math.isfinite(mod_v):
+                            ad = abs(mod_v - locked_pred)
+                            rd = ad / max(abs(locked_pred), 1e-9)
+                            max_pred_rel_diff = max(max_pred_rel_diff, rd)
+                            if not is_program_conditioned and rd > 0.05 and ad > 1e-6:
+                                tampered_hits.append(f"{hk[0]}[{hk[1]}@{hk[2]}]: pre={locked_pred:.4g} vs post={mod_v:.4g}")
+                    if locked_ho_rows:
+                        metrics["host_locked_holdout_n_matched"] = len(locked_ho_rows)
+                        locked_wape_info = compute_group_aware_wape(
+                            locked_ho_rows, stream_meta=stream_meta, scoring_contract=scoring_contract,
+                        )
+                        if locked_wape_info["overall_wape_exact"] is not None:
+                            metrics["host_locked_holdout_wape"] = round(float(locked_wape_info["overall_wape_exact"]), 4)
+                        metrics["host_locked_holdout_max_pred_rel_diff"] = round(max_pred_rel_diff, 4)
+                        if tr_primary:
+                            tb_locked = _compute_holdout_baselines(
+                                locked_ho_rows, tr_primary, cal_doc=cal_doc,
+                                stream_meta=stream_meta, scoring_contract=scoring_contract,
+                            )
+                    if tampered_hits:
+                        tmsg = (
+                            "LOCKED_HOLDOUT_FORECAST_TAMPERED: post-unlock holdout_fit modeled values diverged >5% from "
+                            f"byte-frozen output/pre_unlock_holdout_predictions.csv ({'; '.join(tampered_hits[:3])})"
+                        )
+                        if hard is not None:
+                            hard.append(tmsg)
+                        else:
+                            warn.append(tmsg)
+
+    # v4.8.0 (A5): Surface severe locked holdout failure using verified frozen predictions (when present) and
+    # unit-safe group-aware baselines so small post-unlock nudges or non-contracted decomposition fields cannot dodge downgrade.
+    def _tb_failed(b: dict[str, Any] | None) -> bool:
+        if b is None:
+            return False
+        beats_any_b = (
+            b["beats_flat_last_train"]
+            or b["beats_linear_trend"]
+            or bool(b.get("beats_flat_pre_disruption"))
+            or bool(b.get("beats_pre_disruption_trend"))
+        )
+        return (not beats_any_b) and float(b["model_wape"]) > 0.65
+
+    prog_cond_exempt = bool(is_program_conditioned and metrics.get("holdout_program_conditioned_present"))
+    if (_tb_failed(tb_locked) or _tb_failed(tb)) and not prog_cond_exempt:
+        metrics["host_holdout_failed"] = True
 
 
 def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
@@ -978,14 +1345,24 @@ def _compute_split_rhat_1d(chains: list[list[float]]) -> float | None:
     if n < 5:
         return None
     trimmed = [h[:n] for h in halves]
-    m = len(trimmed)
-    means = [statistics.fmean(h) for h in trimmed]
-    vars_ = [sum((x - mu) ** 2 for x in h) / max(n - 1, 1) for h, mu in zip(trimmed, means)]
+    pooled = [x for h in trimmed for x in h]
+    v_min, v_max = min(pooled), max(pooled)
+    mu_all = statistics.fmean(pooled)
+    span = v_max - v_min
+    if span <= 0.0 or span <= 1e-15 * abs(mu_all):
+        return 1.0
+    scale = statistics.pstdev(pooled)
+    if not math.isfinite(scale) or scale <= 0.0:
+        scale = span
+    z_trimmed = [[(x - mu_all) / scale for x in h] for h in trimmed]
+    m = len(z_trimmed)
+    means = [statistics.fmean(h) for h in z_trimmed]
+    vars_ = [sum((x - mu) ** 2 for x in h) / max(n - 1, 1) for h, mu in zip(z_trimmed, means)]
     w_var = statistics.fmean(vars_)
     grand = statistics.fmean(means)
     b_var = n * sum((mu - grand) ** 2 for mu in means) / max(m - 1, 1)
-    if w_var <= 1e-24:
-        return 1.0 if b_var <= 1e-24 else float("inf")
+    if w_var <= 1e-12:
+        return 1.0 if b_var <= 1e-12 else float("inf")
     var_hat = ((n - 1.0) / n) * w_var + (b_var / n)
     return math.sqrt(max(var_hat / w_var, 1.0))
 
@@ -1007,6 +1384,7 @@ def _audit_frozen_draws_split_rhat(
     worst_sr: float | None = None
     worst_lbl = ""
     max_chains_seen = 0
+    n_draw_files_seen = 0
     bad_hits: list[str] = []
 
     def _eval_chain_table(src_name: str, chain_ids: list[Any], cols: dict[str, list[float]]) -> None:
@@ -1044,6 +1422,7 @@ def _audit_frozen_draws_split_rhat(
                     continue
             except OSError:
                 continue
+            n_draw_files_seen += 1
             if fp.suffix.lower() == ".npz":
                 try:
                     import numpy as _np
@@ -1124,6 +1503,12 @@ def _audit_frozen_draws_split_rhat(
         metrics["frozen_draws_split_rhat_max"] = round(worst_sr, 4) if math.isfinite(worst_sr) else 999.0
         metrics["frozen_draws_split_rhat_max_path"] = worst_lbl
         metrics["frozen_draws_n_chains"] = max_chains_seen
+    elif n_draw_files_seen > 0:
+        metrics["frozen_draws_n_chains"] = max_chains_seen
+        warn.append(
+            "SINGLE_SEED_RHAT_ONLY: frozen output/posterior_draws* file(s) contain <2 independent chain/replicate IDs; "
+            "independent multi-seed split-R-hat could not be verified (prefer tempered_smc_amis(..., n_replicates=2) with chain_id saved)"
+        )
     if bad_hits:
         hard.append(
             f"CONV_RHAT: direct split-R-hat on frozen posterior draws exceeds ceiling ({rhat_hard_cap:.2f}): "
@@ -3005,7 +3390,7 @@ def check_calibration_and_holdout(
     _audit_holdout_streams(
         ho_scored, warn, metrics, tr_primary=tr_scored, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
-        equal_group_wape=ho_wape,
+        equal_group_wape=ho_wape, stream_meta=stream_meta, scoring_contract=scoring_contract,
     )
     # Issue #561 #4: Audit prediction intervals on non-negative count/proportion fit rows (unclipped Gaussian CI < 0 or > 1)
     neg_ci_hits: list[str] = []

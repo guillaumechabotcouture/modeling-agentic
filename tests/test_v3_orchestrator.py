@@ -147,9 +147,9 @@ def test_full_pipeline_stage2a5_cap_and_cost_accounting() -> None:
         assert seen_stages.index("stage2a5_pre_policy_repair") < seen_stages.index("stage2a5_finding_recheck")
         assert seen_stages.index("stage2a5_finding_recheck") < seen_stages.index("stage2b_policy_report")
 
-        # Verify Stage 4a priority cap: <= 4 HIGH and <= 2 MEDIUM
-        assert meta["critic_n_high"] == 4
-        assert meta["critic_n_med_chart"] == 2
+        # Verify v4.8.0 (A4): Stage 4a preserves ALL 6 unique HIGH specialist findings (no artificial 4-HIGH truncation)
+        assert meta["critic_n_high"] == 6
+        assert meta["critic_n_med_chart"] == 3
 
         # Verify Stage 4b sync fix triggered post-sync verify re-gate
         assert "stage4b_sync_fix" in seen_stages

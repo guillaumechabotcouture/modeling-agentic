@@ -1469,7 +1469,7 @@ class V3Orchestrator:
         blocking_issues = [
             it for it in (crit_obj.get("critical_issues") or [])
             if isinstance(it, dict) and str(it.get("severity") or "HIGH").strip().upper() in ("BLOCKING", "HIGH")
-        ][:3]
+        ]
         needs_topup = bool(intake_hard or not seal_dry.get("ok", True) or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and blocking_issues))
         topup_ran = False
         if needs_topup and ((rem_t := self._remaining_run_s()) is None or rem_t > 360):
@@ -2839,14 +2839,13 @@ class V3Orchestrator:
         )
         has_policy_levers = len(policy_levers) >= 1
         multi_lever = len(policy_levers) > 3
-        math_cap = min(len(policy_levers) + 2, 10) if multi_lever else 3
         math_prompt = SPEC_MATH_PROMPT.format(
-            instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p), max_high=math_cap,
+            instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p),
         )
         if has_policy_levers:
             cap_note = (
                 f"Because `decision_contract.yaml` defines >3 active policy levers ({', '.join(policy_levers)}), "
-                f"do NOT stop after 3 defects (up to {math_cap} HIGH bugs): "
+                "audit EVERY lever thoroughly without stopping at a fixed finding cap: "
                 if multi_lever
                 else f"Active policy lever(s) declared ({', '.join(policy_levers)}): "
             )
@@ -2970,15 +2969,13 @@ class V3Orchestrator:
             elif any(rec.get("status") == "defect_found" for rec in lever_audit.values()):
                 spec_objs["math"]["verdict"] = "REVISE"
 
-        if has_policy_levers:
-            eff_math_cap = max(math_cap, sum(1 for rec in lever_audit.values() if rec.get("status") == "defect_found"))
-            high_issues, med_chart_issues = merge_specialist_issues(
-                spec_objs,
-                caps_high=(("math", eff_math_cap), ("visual_cal", 1), ("policy_prose", 2)),
-                max_total_high=eff_math_cap + 3,
-            )
-        else:
-            high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
+        # v4.8.0 (A4): Preserve ALL genuine specialist HIGH defects instead of truncating at 1-2 per specialist
+        high_issues, med_chart_issues = merge_specialist_issues(
+            spec_objs,
+            caps_high=(("math", 20), ("visual_cal", 10), ("policy_prose", 15)),
+            max_total_high=45,
+            max_total_med=6,
+        )
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
         any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)
@@ -3035,8 +3032,7 @@ class V3Orchestrator:
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
-                sync_cap = math_cap if multi_lever else 3
-                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
                 vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s4a_session, 46.0, budget_scale, 3.0)
                 ran_stage4b_sync = True
 
