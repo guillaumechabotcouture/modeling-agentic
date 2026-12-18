@@ -2839,14 +2839,13 @@ class V3Orchestrator:
         )
         has_policy_levers = len(policy_levers) >= 1
         multi_lever = len(policy_levers) > 3
-        math_cap = min(len(policy_levers) + 2, 10) if multi_lever else 3
         math_prompt = SPEC_MATH_PROMPT.format(
-            instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p), max_high=math_cap,
+            instruction=instruction, verify_json=vjson, ledger_path=str(ledger_p),
         )
         if has_policy_levers:
             cap_note = (
                 f"Because `decision_contract.yaml` defines >3 active policy levers ({', '.join(policy_levers)}), "
-                f"do NOT stop after 3 defects (up to {math_cap} HIGH bugs): "
+                "audit EVERY lever thoroughly without stopping at a fixed finding cap: "
                 if multi_lever
                 else f"Active policy lever(s) declared ({', '.join(policy_levers)}): "
             )
@@ -2970,15 +2969,13 @@ class V3Orchestrator:
             elif any(rec.get("status") == "defect_found" for rec in lever_audit.values()):
                 spec_objs["math"]["verdict"] = "REVISE"
 
-        if has_policy_levers:
-            eff_math_cap = max(math_cap, sum(1 for rec in lever_audit.values() if rec.get("status") == "defect_found"))
-            high_issues, med_chart_issues = merge_specialist_issues(
-                spec_objs,
-                caps_high=(("math", eff_math_cap), ("visual_cal", 1), ("policy_prose", 2)),
-                max_total_high=eff_math_cap + 3,
-            )
-        else:
-            high_issues, med_chart_issues = merge_specialist_issues(spec_objs)
+        # v4.8.0 (A4): Preserve ALL genuine specialist HIGH defects instead of truncating at 1-2 per specialist
+        high_issues, med_chart_issues = merge_specialist_issues(
+            spec_objs,
+            caps_high=(("math", 20), ("visual_cal", 10), ("policy_prose", 15)),
+            max_total_high=45,
+            max_total_med=6,
+        )
         merged_issues = high_issues + med_chart_issues
         any_revise = any(str(spec_objs[k].get("verdict") or "").upper() == "REVISE" for k in spec_objs)
         any_error = any(str(spec_objs[k].get("verdict") or "").upper() == "ERROR" for k in spec_objs)

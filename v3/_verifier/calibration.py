@@ -852,6 +852,7 @@ def _audit_holdout_streams(
             metrics["holdout_program_conditioned_present"] = True
 
     # Enforce contract-declared holdout_design.mode == "program_conditioned" on unlocked full verification (#534)
+    is_program_conditioned = False
     if app_dir is not None and stage == "full" and not sealed_preholdout:
         dc_doc = None
         for dp in (Path(locked_contract_path) if locked_contract_path is not None else None, app_dir / "decision_contract.yaml"):
@@ -861,6 +862,7 @@ def _audit_holdout_streams(
                     break
         hd_cfg = dc_doc.get("holdout_design") if isinstance(dc_doc, dict) and isinstance(dc_doc.get("holdout_design"), dict) else None
         if hd_cfg and str(hd_cfg.get("mode") or "").strip().lower() == "program_conditioned":
+            is_program_conditioned = True
             missing_parts: list[str] = []
             if len(ho_primary) == 0:
                 missing_parts.append("0 scored holdout rows in output/holdout_fit.csv or output/calibration_fit.csv")
@@ -880,6 +882,73 @@ def _audit_holdout_streams(
                     hard.append(msg)
                 else:
                     warn.append(msg)
+
+        # v4.8.0 (A5): Host-independent scoring of frozen pre_unlock_holdout_predictions.csv against holdout truth
+        pre_pred_p = app_dir / "output" / "pre_unlock_holdout_predictions.csv"
+        if pre_pred_p.is_file() and not pre_pred_p.is_symlink() and ho_primary:
+            try:
+                pre_rows = _load_csv_rows(pre_pred_p)
+            except Exception:
+                pre_rows = []
+            if pre_rows:
+                pre_map: dict[tuple[str, str, str], float] = {}
+                for pr in pre_rows:
+                    pm_v = _to_float(pr.get("modeled") or pr.get("predicted") or pr.get("median") or pr.get("point") or pr.get("forecast"))
+                    if pm_v is None or not math.isfinite(pm_v):
+                        continue
+                    pk = (
+                        str(pr.get("metric") or "").strip().lower(),
+                        str(pr.get("stratum") or "").strip().lower(),
+                        str(pr.get("period") or pr.get("year") or "").strip().lower(),
+                    )
+                    if pk[0] and pk[2] and pk not in pre_map:
+                        pre_map[pk] = float(pm_v)
+                n_locked_m = 0
+                sum_abs_err = 0.0
+                sum_abs_obs = 0.0
+                max_pred_rel_diff = 0.0
+                tampered_hits: list[str] = []
+                for hr in ho_primary:
+                    obs_v, mod_v = _obs_mod(hr)
+                    if obs_v is None or not math.isfinite(obs_v):
+                        continue
+                    hk = (
+                        str(hr.get("metric") or "").strip().lower(),
+                        str(hr.get("stratum") or "").strip().lower(),
+                        str(hr.get("period") or hr.get("year") or "").strip().lower(),
+                    )
+                    locked_pred = pre_map.get(hk)
+                    if locked_pred is None:
+                        continue
+                    n_locked_m += 1
+                    sum_abs_err += abs(locked_pred - obs_v)
+                    sum_abs_obs += abs(obs_v)
+                    if mod_v is not None and math.isfinite(mod_v):
+                        ad = abs(mod_v - locked_pred)
+                        rd = ad / max(abs(locked_pred), 1e-9)
+                        max_pred_rel_diff = max(max_pred_rel_diff, rd)
+                        if not is_program_conditioned and rd > 0.05 and ad > 1e-6:
+                            tampered_hits.append(f"{hk[0]}[{hk[1]}@{hk[2]}]: pre={locked_pred:.4g} vs post={mod_v:.4g}")
+                if n_locked_m > 0:
+                    metrics["host_locked_holdout_n_matched"] = n_locked_m
+                    if sum_abs_obs > 1e-12:
+                        metrics["host_locked_holdout_wape"] = round(sum_abs_err / sum_abs_obs, 4)
+                    metrics["host_locked_holdout_max_pred_rel_diff"] = round(max_pred_rel_diff, 4)
+                if tampered_hits:
+                    tmsg = (
+                        "LOCKED_HOLDOUT_FORECAST_TAMPERED: post-unlock holdout_fit modeled values diverged >5% from "
+                        f"byte-frozen output/pre_unlock_holdout_predictions.csv ({'; '.join(tampered_hits[:3])})"
+                    )
+                    if hard is not None:
+                        hard.append(tmsg)
+                    else:
+                        warn.append(tmsg)
+
+    # v4.8.0 (A5): Surface severe locked holdout failure so claim_review.py cannot grant uncaveated high_confidence
+    if tb is not None:
+        beats_any_final = tb["beats_flat_last_train"] or tb["beats_linear_trend"] or bool(tb.get("beats_flat_pre_disruption")) or bool(tb.get("beats_pre_disruption_trend"))
+        if (not beats_any_final) and float(tb["model_wape"]) > 0.65 and not metrics.get("holdout_program_conditioned_present"):
+            metrics["host_holdout_failed"] = True
 
 
 def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
@@ -1007,6 +1076,7 @@ def _audit_frozen_draws_split_rhat(
     worst_sr: float | None = None
     worst_lbl = ""
     max_chains_seen = 0
+    n_draw_files_seen = 0
     bad_hits: list[str] = []
 
     def _eval_chain_table(src_name: str, chain_ids: list[Any], cols: dict[str, list[float]]) -> None:
@@ -1044,6 +1114,7 @@ def _audit_frozen_draws_split_rhat(
                     continue
             except OSError:
                 continue
+            n_draw_files_seen += 1
             if fp.suffix.lower() == ".npz":
                 try:
                     import numpy as _np
@@ -1124,6 +1195,12 @@ def _audit_frozen_draws_split_rhat(
         metrics["frozen_draws_split_rhat_max"] = round(worst_sr, 4) if math.isfinite(worst_sr) else 999.0
         metrics["frozen_draws_split_rhat_max_path"] = worst_lbl
         metrics["frozen_draws_n_chains"] = max_chains_seen
+    elif n_draw_files_seen > 0:
+        metrics["frozen_draws_n_chains"] = max_chains_seen
+        warn.append(
+            "SINGLE_SEED_RHAT_ONLY: frozen output/posterior_draws* file(s) contain <2 independent chain/replicate IDs; "
+            "independent multi-seed split-R-hat could not be verified (prefer tempered_smc_amis(..., n_replicates=2) with chain_id saved)"
+        )
     if bad_hits:
         hard.append(
             f"CONV_RHAT: direct split-R-hat on frozen posterior draws exceeds ceiling ({rhat_hard_cap:.2f}): "

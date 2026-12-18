@@ -1070,6 +1070,39 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
                 f"(study_admission={study_adm or ans_ready or 'block'}); remove modeled ICERs/rankings from headline sections and confine "
                 "exploratory diagnostics strictly inside a trailing '## Quarantined Diagnostics — Do Not Use for Policy' section"
             )
+
+    # v4.8.0 (A7): Bind printed confidence badges in publication_brief.md to locked output/claim_review.json tiers
+    if isinstance(cr_doc, dict) and isinstance(cr_claims := cr_doc.get("claims"), dict) and cr_claims:
+        high_claim_ids = [k for k, v in cr_claims.items() if isinstance(v, dict) and str(v.get("tier") or "").strip().lower() == "high_confidence"]
+        withheld_claim_ids = [k for k, v in cr_claims.items() if isinstance(v, dict) and str(v.get("tier") or "").strip().lower() == "exploratory_withheld"]
+        # Strip trailing quarantined / technical appendix sections before auditing headline confidence claims
+        headline_body = re.split(r"(?im)^##\s+(?:quarantined\b|technical\s+appendix\b|governance\s+appendix\b)", pub_txt, maxsplit=1)[0]
+        table_lines = [ln for ln in headline_body.splitlines() if ln.strip().startswith("|") and not re.match(r"^\|\s*[-:| ]+\|$", ln.strip())]
+        _neg_high_re = re.compile(r"\b(?:0|zero|no|none)\s+(?:claims?|items?|findings?|policy\s+claims?)?\s*(?:reached\s+|rated\s+|at\s+)?high\s+confidence\b|^\|\s*(?:confidence\s+)?tier\s*\|", re.I)
+        _high_badge_cell_re = re.compile(r"\|\s*(?:\*\*)?(?:high\s+confidence|high)(?:\*\*)?(?:\s*\[[^\]]+\])?\s*\|", re.I)
+        _dir_badge_cell_re = re.compile(r"\|\s*(?:\*\*)?(?:directional\s*/\s*conditional|directional)(?:\*\*)?\s*\|", re.I)
+        _withheld_word_re = re.compile(r"\b(?:exploratory|withheld|quarantined|blocked)\b", re.I)
+        if not high_claim_ids:
+            for ln in table_lines:
+                if _neg_high_re.search(ln) or re.search(r"\b(?:none|n/a|0\s+claims?)\b", ln, re.I):
+                    continue
+                if _high_badge_cell_re.search(ln):
+                    issues.append(
+                        f"BRIEF_UNSUPPORTED_HIGH_CONFIDENCE: output/publication_brief.md prints a 'High Confidence' "
+                        f"table row ({ln.strip()[:120]}) although output/claim_review.json has 0 high_confidence claims"
+                    )
+                    break
+        for wcid in withheld_claim_ids:
+            w_pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(str(wcid))}(?![A-Za-z0-9_])")
+            for ln in table_lines:
+                if not w_pat.search(ln):
+                    continue
+                if (_high_badge_cell_re.search(ln) or _dir_badge_cell_re.search(ln)) and not _withheld_word_re.search(ln):
+                    issues.append(
+                        f"BRIEF_CLAIM_TIER_INFLATION: output/publication_brief.md elevates locked exploratory_withheld "
+                        f"claim '{wcid}' to High/Directional ({ln.strip()[:120]})"
+                    )
+                    break
     return issues
 
 

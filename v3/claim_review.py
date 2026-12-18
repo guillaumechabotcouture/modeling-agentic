@@ -306,6 +306,8 @@ def assess_claims(
     val_fork = validate_fork_invariance({**(met.get("fork_invariance") if isinstance(met.get("fork_invariance"), dict) else {}), **(fork_invariance if isinstance(fork_invariance, dict) else {})})
     det_cal_ok = True if deterministic_calibration_ok is None else bool(deterministic_calibration_ok)
     caveat_tags = [str(c).strip() for c in (soft_caveats or ()) if str(c).strip()]
+    if met.get("host_holdout_failed") is True and "holdout_underperforms_naive_baseline" not in caveat_tags:
+        caveat_tags.append("holdout_underperforms_naive_baseline")
 
     claim_status: dict[str, dict[str, Any]] = {}
     pivotal_blocked_claims, unblocked_claims, magnitude_caveated_claims, empirical_unblocked_claims, policy_or_model_claims = [], [], [], [], []
@@ -331,8 +333,9 @@ def assess_claims(
                 linked.append(it)
 
         fork, fork_is_claim_specific = _fork_for_claim(val_fork, key, ctype)
-        has_named_forks = any(k != "__study__" for k in val_fork)
-        fork_can_promote = fork_is_claim_specific or (not has_named_forks and ctype not in ("empirical_forensic", "calibration_fit"))
+        # v4.8.0 (A2): ONLY a claim-specific verified fork entry may promote a claim over a pivotal finding;
+        # a study-wide __study__ flag must NEVER lift unmapped policy claims over open pivotal_direction objections.
+        fork_can_promote = bool(fork_is_claim_specific)
         # Only a claim-specific fork flip hard-blocks that claim; a study-wide flip flag (e.g. from a broad
         # sensitivity sweep) grades unmapped policy claims as directional_conditional (`study_fork_sensitive`).
         fork_blocks_claim = bool(fork["flipped"]) and fork_is_claim_specific
