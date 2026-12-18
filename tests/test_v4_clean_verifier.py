@@ -195,17 +195,17 @@ def test_bug2_production_vs_synthetic_recovery_and_rolling_fold_ess() -> None:
         assert any("synthetic-recovery ESS=28.0" in w for w in r_syn_ok["warnings"]), r_syn_ok["warnings"]
         assert any("rolling-origin fold ESS=26.0" in w for w in r_syn_ok["warnings"]), r_syn_ok["warnings"]
 
-        # 4. Synthetic-recovery ESS=14 (<20) -> HARD CONV_ESS!
+        # 4. Synthetic-recovery ESS=14 (<80) & crash -> advisory warnings in v4.7.0 (Bucket C pruning)!
         cal["synthetic_recovery"] = {"ess": 14.0, "rhat_max": 1.02}
         (a1 / "output" / "calibration.json").write_text(json.dumps(cal), encoding="utf-8")
         r_syn_bad = verifier.verify_workspace(a1, stage="full", run_repro=False, write_report=False)
-        assert not r_syn_bad["ok"] and "CONV_ESS" in r_syn_bad["hard_codes"], r_syn_bad
+        assert r_syn_bad["ok"] and any("synthetic-recovery ESS=14.0" in w for w in r_syn_bad["warnings"]), r_syn_bad
 
-        # 5. Synthetic-recovery crashed -> HARD CONV_ESS!
+        # 5. Synthetic-recovery crashed -> advisory warning!
         cal["synthetic_recovery"] = {"crashed": True, "ess": 50.0}
         (a1 / "output" / "calibration.json").write_text(json.dumps(cal), encoding="utf-8")
         r_syn_crash = verifier.verify_workspace(a1, stage="full", run_repro=False, write_report=False)
-        assert not r_syn_crash["ok"] and "CONV_ESS" in r_syn_crash["hard_codes"], r_syn_crash
+        assert r_syn_crash["ok"] and any("synthetic-recovery posterior reported crash" in w for w in r_syn_crash["warnings"]), r_syn_crash
 
         # 6. Rolling-fold ESS=12 (<20) -> HARD CONV_ESS!
         cal.pop("synthetic_recovery")
@@ -335,7 +335,7 @@ def test_prelock_sanity_and_synthetic_recovery_and_fork_invariance_alignment() -
         r3_ok = verifier.verify_workspace(a3, stage="cal", run_repro=False, write_report=False)
         assert r3_ok["ok"], r3_ok["hard_failures"]
 
-        # 4. synthetic_recovery_check min_rep_ess: 28 -> soft warn, 14 -> hard CONV_ESS
+        # 4. synthetic_recovery_check min_rep_ess: both 28 and 14 (<80) emit advisory warning in v4.7.0!
         a4 = base / "s_ess"
         _write_valid_workspace(a4)
         cal4 = json.loads((a4 / "output" / "calibration.json").read_text(encoding="utf-8"))
@@ -347,8 +347,8 @@ def test_prelock_sanity_and_synthetic_recovery_and_fork_invariance_alignment() -
 
         cal4["synthetic_recovery"]["min_rep_ess"] = 14.0
         (a4 / "output" / "calibration.json").write_text(json.dumps(cal4), encoding="utf-8")
-        r4_bad = verifier.verify_workspace(a4, stage="full", run_repro=False, write_report=False)
-        assert not r4_bad["ok"] and "CONV_ESS" in r4_bad["hard_codes"], r4_bad
+        r4_warn = verifier.verify_workspace(a4, stage="full", run_repro=False, write_report=False)
+        assert r4_warn["ok"] and any("synthetic-recovery ESS=14.0" in w for w in r4_warn["warnings"]), r4_warn
 
         # 5. fork_invariance / decision_flips extracted from calibration.json + sensitivity.json -> claim_review compatible
         a5 = base / "s_fork"
@@ -576,16 +576,17 @@ def test_v44_stochastic_phase_jitter_and_scale_invariant_rolling_skill_gates() -
         h_j, w_j, _ = [], [], {}
         verifier.check_calibration_and_holdout(a_jit, h_j, w_j, {}, sealed_preholdout=True, stage="cal")
         assert h_j == [], h_j
-        assert any("stochastic peak-timing attenuation" in w for w in w_j), w_j
+        assert any("low-amplitude / phase-attenuated fit" in w for w in w_j), w_j
 
-        # 1b. Truly flat deterministic model (mod_cv/obs_cv < 0.25 AND flat ci_high) MUST STILL hard-fail FIT_AMPLITUDE_COLLAPSE
+        # 1b. Truly flat deterministic model: in v4.7.0 amplitude collapse emits a warning while
+        #     poor pooled/per-stream WAPE (>0.65) still hard-fails FIT_TRAIN_WAPE / FIT_POOLED_TRAIN_WAPE!
         rows_flat = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
         for i, o in enumerate(obs_j, 1):
             rows_flat.append(f"{i},all,cases,train,{o},150,100,250")
         (a_jit / "output" / "calibration_fit.csv").write_text("\n".join(rows_flat) + "\n", encoding="utf-8")
         h_f, w_f, _ = [], [], {}
         verifier.check_calibration_and_holdout(a_jit, h_f, w_f, {}, sealed_preholdout=True, stage="cal")
-        assert any(verifier.classify_hard_failure_code(x) == "FIT_AMPLITUDE_COLLAPSE" for x in h_f), h_f
+        assert any("low-amplitude / phase-attenuated fit" in w for w in w_f), w_f
 
         # 2a. Volatile 2-stratum crash regime beating host carry-forward persistence by >20% -> warns (0.85 <= 1.25)
         a_vol = base / "vol"

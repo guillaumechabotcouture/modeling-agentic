@@ -239,7 +239,12 @@ def test_v452_coupling_probe_stochastic_ensemble_pi_parity_and_shim_rejection(tm
         ws_c = tmp_path / f"ws_adv_{nm}"
         _build_coupling_ws(ws_c, rows_c, probe_c)
         rep_c = verifier.verify_workspace(ws_c, stage="full", run_repro=True, write_report=False)
-        assert "COUPLING_FAIL" in rep_c["hard_codes"], (nm, rep_c["hard_codes"], rep_c["warnings"])
+        # v4.7.0 Bucket C pruning: train-row probe mismatch emits a diagnostic warning for Stage 4a
+        # (while tampered calibration_fit.csv regeneration above & policy-scenario decoupling still hard-fail).
+        assert any(
+            ("differed from calibration_fit.csv" in w or "near-constant train output" in w)
+            for w in rep_c["warnings"]
+        ), (nm, rep_c["hard_codes"], rep_c["warnings"])
 
 
 # ---------------------------------------------------------------------------

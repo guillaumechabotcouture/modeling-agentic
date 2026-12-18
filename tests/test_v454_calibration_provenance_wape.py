@@ -635,7 +635,7 @@ def test_v453_verifier_edge_cases_hardened(tmp_path: Path):
         app_dir, hard, warn, metrics,
         stage="calibration", is_deep=True,
     )
-    assert any("wall" in h.lower() or "deadline" in h.lower() or "stopped" in h.lower() for h in hard)
+    assert any("wall" in w.lower() or "deadline" in w.lower() or "stopped" in w.lower() for w in warn), warn
     assert any("posterior_diagnostics" in h.lower() or "non-canonical" in h.lower() for h in hard)
 
 

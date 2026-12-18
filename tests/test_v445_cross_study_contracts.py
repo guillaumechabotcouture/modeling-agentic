@@ -238,13 +238,10 @@ def test_phase2_honesty_audit_and_rolling_origin_oos(tmp_path: Path) -> None:
 
     h_rep, w_rep, m_rep = [], [], {}
     verifier.check_report_audit(ws, h_rep, w_rep, m_rep)
-    assert any("must explicitly disclose" in x for x in h_rep), h_rep
-    assert any("untouched/single-look" in x for x in h_rep), h_rep
+    # v4.7.0 Bucket C pruning: prose regexes over report.md / publication_brief.md were retired
+    # (delegated to Stage 4b semantic critic & offline brief_assessment), while structured
+    # answer.json physically_sealed_holdout=True contradiction remains hard-gated.
     assert any("physically_sealed_holdout=True" in x for x in h_rep), h_rep
-
-    brief_issues = verifier.check_publication_brief_honesty(ws)
-    assert any("must explicitly disclose" in x for x in brief_issues), brief_issues
-    assert any("scored once / untouched / single-look" in x for x in brief_issues), brief_issues
 
     # 2. Honest Phase-2 report/brief with rolling-origin OOS (no fabricated split='holdout') passes
     rep_p.write_text(orig_rep + "\n\nThis study is an unblinded post-falsification recalibration conditioned on trial_control_incidence.\n", encoding="utf-8")

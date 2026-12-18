@@ -7,6 +7,7 @@
 4. **Working Format vs Human Publication Separation:** Never mutate verified working files (`report.md`, `answer.json`, `scenarios.csv`, `model_spec.yaml`, `calibration*`, `model/reproduce.py`) during Stage 5 IMRaD publication (`output/publication_brief.md` / `.docx` + `output/governance_appendix.md`) or the Stage 5 zero-context Cold Reader clarity pass. Separate existing knowledge, primary-data findings, accounting/price arithmetic, and calibrated model inference cleanly.
 5. **Cloud Burst Discipline (`cloud/`):** Keep local CPU (`--compute local` / `auto`) as the default. Never launch Coiled/Dask clusters without checking `cloud/budget.py` caps and verifying teardown (`0` live VMs).
 6. **Python `3.10+` Compatibility:** Keep all code under `v3/`, `cloud/`, and `scripts/` compatible with Python `3.10–3.14` (avoid `3.11+`-only syntax).
+7. **Prevent-by-Construction & Anti-Amnesia Rule Discipline:** Before adding or re-hardening any verifier regex/AST gate, consult `docs/VERIFIER_RULE_PRUNING_LOG.md` (which records every rule cut or demoted in `v4.6.0`–`v4.7.0`, why it existed, why it failed, and its replacement) and inspect empirical failure rates with `scripts/harness_autopsy.py`. Prefer typed helpers/writers in `v3/lib/` or Stage 4a/4b critic checks over brittle post-hoc cages.
 
 ## Test Verification Before Any PR
 Run the full `pytest` suite (covers all `v3`, `v4`, Stage-1 cache/connectors, brief assessment, Cowork plugin, and cloud tests) plus the retained standalone `--self-test` scripts before pushing:

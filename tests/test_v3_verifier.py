@@ -293,7 +293,9 @@ def test_gated_pi_ratio_and_amplitude_collapse() -> None:
             w.writerows(flat_rows)
         rep = verifier.verify_workspace(root, stage="cal", run_repro=False)
         assert not rep["ok"]
-        assert any("flat-line / amplitude-collapse" in f for f in rep["hard_failures"]), rep["hard_failures"]
+        # v4.7.0 Bucket C pruning: amplitude collapse warns for Stage 4a visual critic while pooled train WAPE (>0.65) hard-fails.
+        assert any("low-amplitude / phase-attenuated fit" in w for w in rep["warnings"]), rep["warnings"]
+        assert any("pooled train WAPE" in f or "poor in-sample training fit" in f for f in rep["hard_failures"]), rep["hard_failures"]
 
 
 def test_v330_empty_dir_repro_catches_skipped_calibration() -> None:

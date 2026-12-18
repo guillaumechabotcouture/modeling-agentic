@@ -175,9 +175,10 @@ def test_issue_526_two_lever_stage4a_audit_retry_and_loc_receipts(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 def test_issue_526_unbilled_stock_freerider_caught_and_clean_routed_engine_passes(tmp_path: Path) -> None:
-    """Frozen engine multiplying pooled pre-existing R by (1 - ve) while billing only new inflow is flagged;
-    dedicated R_protected compartment routing and population-wide NPI pass cleanly."""
-    # 1. Pooled R with (1 - ve) applied even when uptake=0 -> caught by BOTH dynamic zero-uptake probe & AST!
+    """Frozen engine applying (1 - ve) protection to pre-existing stock when uptake=0 is caught by
+    the host dynamic zero-uptake invariance probe; clean compartment-routed engines pass cleanly.
+    (Note: the heuristic AST check_unbilled_stock_freeriders was pruned in v4.7.0 Bucket C cleanup.)"""
+    # 1. Pooled R with (1 - ve) applied even when uptake=0 -> caught by host dynamic zero-uptake probe!
     ws_bad = tmp_path / "freerider_direct"
     _write_valid_workspace(ws_bad)
     (ws_bad / "model" / "engine.py").write_text(
@@ -200,24 +201,8 @@ def test_issue_526_unbilled_stock_freerider_caught_and_clean_routed_engine_passe
     assert not rep_cal["ok"]
     assert "TREATED_BILLED_MISMATCH" in rep_cal["hard_codes"], rep_cal
     assert any("zero-uptake free-rider" in m for m in rep_cal["hard_failures"]), rep_cal["hard_failures"]
-    assert any("pooled recovered stock" in m for m in rep_cal["hard_failures"]), rep_cal["hard_failures"]
 
-    # 2. Pooled R with (1 - ve * uptake) * R -> caught by AST detector even though uptake=0 matches!
-    ws_pool = tmp_path / "freerider_pooled_uptake"
-    _write_valid_workspace(ws_pool)
-    (ws_pool / "model" / "engine.py").write_text(
-        "def rhs(S, I, R, foi, gamma, ve, uptake):\n"
-        "    dS = -foi * S\n"
-        "    dI = foi * S + foi * (1.0 - ve * uptake) * R - gamma * I\n"
-        "    dR = gamma * I - foi * (1.0 - ve * uptake) * R\n"
-        "    return dS, dI, dR\n",
-        encoding="utf-8",
-    )
-    h_p, w_p, m_p = [], [], {}
-    verifier.check_unbilled_stock_freeriders(ws_pool, h_p, w_p, m_p)
-    assert any("TREATED_BILLED_MISMATCH" in x for x in h_p), (h_p, m_p)
-
-    # 3. Clean compartment-routed engine (R + R_protected) -> 0 hard failures in both dynamic & AST checks!
+    # 2. Clean compartment-routed engine (R + R_protected) -> 0 hard failures in host dynamic zero-uptake probe!
     ws_clean = tmp_path / "clean_routed"
     _write_valid_workspace(ws_clean)
     (ws_clean / "model" / "engine.py").write_text(
@@ -243,57 +228,10 @@ def test_issue_526_unbilled_stock_freerider_caught_and_clean_routed_engine_passe
     )
     h_c, w_c, m_c = [], [], {}
     verifier.check_pre_unlock_frozen_probe(ws_clean, h_c, w_c, m_c)
-    verifier.check_unbilled_stock_freeriders(ws_clean, h_c, w_c, m_c)
     assert h_c == [], h_c
     assert m_c["host_unbilled_stock_probe"]["host_zero_uptake_probe"]["max_rel_diff"] == 0.0
 
-    # 4. Population-wide NPI (including intermediate rate var) affecting BOTH dS and dR -> 0 false positives!
-    ws_npi = tmp_path / "clean_npi"
-    _write_valid_workspace(ws_npi)
-    (ws_npi / "model" / "engine.py").write_text(
-        "def rhs(S, I, R, foi, gamma, eff):\n"
-        "    dS = -foi * (1.0 - eff) * S\n"
-        "    reinf_rate = 0.5 * foi * (1.0 - eff)\n"
-        "    dI = foi * (1.0 - eff) * S + reinf_rate * R - gamma * I\n"
-        "    dR = gamma * I - reinf_rate * R\n"
-        "    return dS, dI, dR\n",
-        encoding="utf-8",
-    )
-    h_n, w_n, m_n = [], [], {}
-    verifier.check_unbilled_stock_freeriders(ws_npi, h_n, w_n, m_n)
-    assert h_n == [], h_n
-
-    # 5. Codex P0 #2 & Gemini P1-2: Intermediate flux var `reinf = foi * (1 - ve * uptake) * R` + unrelated `rp` param STILL caught!
-    ws_inter = tmp_path / "freerider_intermediate"
-    _write_valid_workspace(ws_inter)
-    (ws_inter / "model" / "engine.py").write_text(
-        "def helper(rp):\n    return rp * 2.0\n\n"
-        "def rhs(S, I, R, foi, gamma, ve, uptake):\n"
-        "    reinf = foi * (1.0 - ve * uptake) * R\n"
-        "    dS = -foi * S\n"
-        "    dI = foi * S + reinf - gamma * I\n"
-        "    dR = gamma * I - reinf\n"
-        "    return dS, dI, dR\n",
-        encoding="utf-8",
-    )
-    h_i, w_i, m_i = [], [], {}
-    verifier.check_unbilled_stock_freeriders(ws_inter, h_i, w_i, m_i)
-    assert any("TREATED_BILLED_MISMATCH" in x for x in h_i), (h_i, m_i)
-
-    # 6. Gemini P0-1 & Codex P1 #2: Natural partial immunity, incoming-recovery `(1-ve*uptake)*I - waning*R`, & `dP`-routed engine -> 0 false positives!
-    for tag_ok, src_ok in (
-        ("nat_imm", "def rhs(S, I, R, foi, gamma, omega, nat_prot):\n    dR = gamma * I - omega * R - foi * (1.0 - nat_prot) * R\n    return dR\n"),
-        ("inflow_only", "def rhs(S, I, R, gamma, waning, ve, uptake):\n    dR = (1.0 - ve * uptake) * gamma * I - waning * R\n    return dR\n"),
-        ("dp_routed", "def rhs(S, I, R, P, foi, gamma, eff_cov, ve):\n    dR = (1.0 - eff_cov) * gamma * I - foi * R\n    dP = eff_cov * gamma * I - foi * (1.0 - ve) * P\n    return dR, dP\n"),
-    ):
-        ws_fp = tmp_path / f"fp_{tag_ok}"
-        _write_valid_workspace(ws_fp)
-        (ws_fp / "model" / "engine.py").write_text(src_ok, encoding="utf-8")
-        hf, wf, mf = [], [], {}
-        verifier.check_unbilled_stock_freeriders(ws_fp, hf, wf, mf)
-        assert hf == [], (tag_ok, hf)
-
-    # 7. Codex P1 #1 & Gemini P0-2: Valid simulate() echoing params/timing OR stochastic RNG -> 0 false hard-fails!
+    # 3. Codex P1 #1 & Gemini P0-2: Valid simulate() echoing params/timing OR stochastic RNG -> 0 false hard-fails!
     ws_echo = tmp_path / "echo_stoch"
     _write_valid_workspace(ws_echo)
     (ws_echo / "model" / "engine.py").write_text(
@@ -469,69 +407,12 @@ def test_issue_526_cost_lines_double_sensitivity_and_symmetric_billing(tmp_path:
 # ---------------------------------------------------------------------------
 
 def test_issue_527_silent_clamping_advisory_and_imperfect_test_fp_costs(tmp_path: Path) -> None:
-    """Unfrozen driver clamping HR/IRR at 1.0 or DALYs averted at 0.0 emits structured file:line advisory;
-    imperfect screening test (specificity < 1.0) omitting false_positive_cost_included triggers warning."""
-    # 1. Silent HR/IRR/net-benefit clamping in unfrozen driver
-    ws = tmp_path / "clamp_ws"
-    _write_valid_workspace(ws)
-    (ws / "model" / "policy.py").write_text(
-        "import numpy as np\n\n"
-        "def evaluate(hr_raw, irr, dalys_raw, cov_raw):\n"
-        "    hr_repeat = min(hr_raw, 1.0)\n"
-        "    irr_adj = np.clip(irr, 0.0, 1.0)\n"
-        "    dalys_averted = max(dalys_raw, 0.0)\n"
-        "    coverage = np.clip(cov_raw, 0.0, 1.0)\n"
-        "    return hr_repeat, irr_adj, dalys_averted, coverage\n",
-        encoding="utf-8",
-    )
-    w_cl: list[str] = []
-    m_cl: dict[str, Any] = {}
-    verifier.check_policy_driver_advisories(ws, w_cl, m_cl)
-    advs = m_cl.get("policy_driver_clamp_advisories") or []
-    vars_flagged = {a["variable"] for a in advs}
-    locs = {a["location"] for a in advs}
-    assert "hr_repeat" in vars_flagged and "irr_adj" in vars_flagged and "dalys_averted" in vars_flagged, advs
-    assert "coverage" not in vars_flagged, advs
-    assert "model/policy.py:4" in locs and "model/policy.py:5" in locs and "model/policy.py:6" in locs, locs
-    assert len(w_cl) == 3 and any("model/policy.py:4" in w and "hr_repeat" in w for w in w_cl), w_cl
+    """Imperfect screening test (specificity < 1.0) omitting false_positive_cost_included triggers warning.
+    (Note: the heuristic AST check_policy_driver_advisories was pruned in v4.7.0 Bucket C cleanup.)"""
+    assert not hasattr(verifier, "check_policy_driver_advisories")
 
-    # Clean driver (probability/coverage/cases/hazard*dt/English `_or_` bounds + non-clamp outer call) -> 0 advisories!
-    ws_ok = tmp_path / "clamp_clean"
-    _write_valid_workspace(ws_ok)
-    (ws_ok / "model" / "policy.py").write_text(
-        "import numpy as np\n"
-        "def compute_hr(x):\n    return x\n"
-        "def run(p, cov, cases, hazard, dt, raw_or):\n"
-        "    p_eff = min(p, 1.0)\n"
-        "    c_eff = np.clip(cov, 0.0, 1.0)\n"
-        "    cases_pos = max(cases, 0.0)\n"
-        "    step_prob = min(hazard * dt, 1.0)\n"
-        "    prob_death_or_hosp = min(raw_or, 1.0)\n"
-        "    hr_final = compute_hr(min(cov, 1.0))\n"
-        "    return p_eff, c_eff, cases_pos, step_prob, prob_death_or_hosp, hr_final\n",
-        encoding="utf-8",
-    )
-    w_ok, m_ok = [], {}
-    verifier.check_policy_driver_advisories(ws_ok, w_ok, m_ok)
-    assert w_ok == [] and "policy_driver_clamp_advisories" not in m_ok, (w_ok, m_ok)
-
-    # Codex P2 #2 & Gemini P1-5: BinOp-wrapped clamps (`rr = min(a/b, 1.0) * x`, `net_gain = pop * max(delta, 0.0)`) caught!
-    ws_bin = tmp_path / "clamp_binop"
-    _write_valid_workspace(ws_bin)
-    (ws_bin / "model" / "engine.py").write_text(
-        "def adj(a, b, x, pop, delta):\n"
-        "    rr = min(a / b, 1.0) * x\n"
-        "    net_gain = pop * max(delta, 0.0)\n"
-        "    return rr, net_gain\n",
-        encoding="utf-8",
-    )
-    w_b, m_b = [], {}
-    verifier.check_policy_driver_advisories(ws_bin, w_b, m_b)
-    b_vars = {a["variable"] for a in (m_b.get("policy_driver_clamp_advisories") or [])}
-    assert "rr" in b_vars and "net_gain" in b_vars, (w_b, m_b)
-
-    # 2. Imperfect-test false-positive cost accounting
-    # 2a. specificity=0.90 omitting false_positive_cost_included -> warn!
+    # Imperfect-test false-positive cost accounting
+    # 1. specificity=0.90 omitting false_positive_cost_included -> warn!
     h1, w1, m1 = [], [], {}
     verifier.audit_lever_flow_map(
         {"ScreenA": {"in_frozen_engine": True, "target_population": "adults", "treated_flow": 500, "billed_flow": 500, "specificity": 0.90}},

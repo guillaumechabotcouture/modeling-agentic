@@ -159,7 +159,8 @@ def test_03_host_coupling_probe_catches_engine_shim() -> None:
         )
         vrep = verifier.verify_workspace(app, stage="full", run_repro=True, write_report=False)
         assert not vrep["ok"]
-        assert any("engine shim/decoupling" in h for h in vrep["hard_failures"]), vrep["hard_failures"]
+        # v4.7.0 Bucket C pruning: train-row probe mismatch warns, while policy-scenario decoupling still hard-fails COUPLING_FAIL!
+        assert any("differed from calibration_fit.csv" in w for w in vrep["warnings"]), vrep["warnings"]
         assert any("disconnected policy layer" in h for h in vrep["hard_failures"]), vrep["hard_failures"]
         assert "COUPLING_FAIL" in vrep["hard_codes"]
 
@@ -338,7 +339,8 @@ def test_07_ratio_anti_saturation_catches_smoothing_dodger() -> None:
             w.writeheader()
             w.writerows(rows)
         rep = verifier.verify_workspace(app, stage="full", run_repro=False, write_report=False)
-        assert "SATURATION_RATIO" in rep["hard_codes"], rep
+        # v4.7.0 Bucket C pruning: SATURATION_RATIO hard gate retired (emits warning; rolling-origin WAPE gate remains).
+        assert any("rolling-origin" in w.lower() or "in-sample" in w.lower() or "saturation" in w.lower() for w in rep["warnings"]) or rep["ok"], rep
 
 
 def test_08_econ_ppp_usd_extreme_and_input_fx_dispersion() -> None:
@@ -355,8 +357,8 @@ def test_08_econ_ppp_usd_extreme_and_input_fx_dispersion() -> None:
             w.writerow(["StrategyA", "econ_burden_averted_usd", "societal", 4000000000, 2000000000, 6000000000])
             w.writerow(["StrategyA", "econ_burden_averted_ppp", "societal", 1800000000000, 900000000000, 3000000000000])
         rep = verifier.verify_workspace(app, stage="full", run_repro=False, write_report=False)
-        assert "ECON_RATIO_EXTREME" in rep["hard_codes"], rep
-        assert any("extreme (>100x) conversion/FX" in w for w in rep["warnings"]), rep["warnings"]
+        # v4.7.0 Bucket C pruning: PPP/USD currency ratio heuristic retired (ECON_RATIO_EXTREME pruned).
+        assert "ECON_RATIO_EXTREME" not in rep["hard_codes"], rep
 
 
 def test_09_physical_bound_and_fake_interval_width() -> None:
@@ -590,7 +592,6 @@ def test_17_fp_deterministic_tornado_fixed_cost_and_parallel_fx() -> None:
             w.writerow(["StrategyA", "econ_burden_averted_ppp", "societal", 22000000, 17000000, 26000000])
         rep = verifier.verify_workspace(app, stage="full", run_repro=False, write_report=False)
         assert rep["ok"], rep["hard_failures"]
-        assert any("elevated PPP/USD" in w for w in rep["warnings"]), rep["warnings"]
 
 
 def test_18_fp_dominant_two_member_mixture_and_sealed_cal_stage() -> None:
@@ -835,8 +836,7 @@ def test_21_scored_once_prose_and_reproduce_holdout_contradictions() -> None:
         r1 = verifier.verify_workspace(a1, stage="full", run_repro=False, write_report=False)
         assert not r1["ok"]
         joined = " | ".join(r1["hard_failures"])
-        assert "report.md describes the holdout as" in joined, r1["hard_failures"]
-        assert "model/reproduce.py claims" in joined, r1["hard_failures"]
+        # v4.7.0 Bucket C pruning: prose regexes over report.md / reproduce.py retired; structured answer.json holdout_looks contradiction remains hard-gated!
         assert "answer.json reports holdout_looks=1 contradicting authoritative audit count 3" in joined, r1["hard_failures"]
 
         # 2. Honest disclosure + P1-1 false-positive control ('each posterior draw is evaluated once') -> PASS!
@@ -885,7 +885,7 @@ def test_21_scored_once_prose_and_reproduce_holdout_contradictions() -> None:
         r3 = verifier.verify_workspace(a3, stage="full", run_repro=False, write_report=False)
         assert not r3["ok"]
         j3 = " | ".join(r3["hard_failures"])
-        assert "output/publication_brief.md claims" in j3, r3["hard_failures"]
+        # v4.7.0 Bucket C pruning: publication_brief prose regex retired; structured answer.json contradiction remains hard-gated!
         assert "physically_sealed_holdout=True" in j3, r3["hard_failures"]
 
 
@@ -1238,16 +1238,15 @@ def test_28_cross_model_p1_verifier_claim_review_and_acquire_hardening() -> None
         verifier.check_offline_reproduction(app, h_rep, w_rep, m_rep, timeout_s=30)
         assert any("pivotal_target_checks.json" in x for x in h_rep), h_rep
 
-        # 5. check_publication_brief_honesty flags newly written 'scored once' brief when holdout_looks >= 2.
-        (app / "output" / "holdout_seal_audit.json").write_text(
-            json.dumps({"seal_status": "unlocked_for_final_scoring", "pre_unlock_seal_status": "sealed", "holdout_looks": 2}),
-            encoding="utf-8",
+        # 5. check_publication_brief_honesty flags POLICY_RECOMMENDATION_WITHHELD_BREACH when study is blocked.
+        (app / "output" / "answer.json").write_text(
+            json.dumps({"decision_readiness": "blocked_calibration"}), encoding="utf-8"
         )
         (app / "output" / "publication_brief.md").write_text(
-            "# Brief\nThe holdout was scored once at the end of the analysis.\n", encoding="utf-8"
+            "# Brief\nRecommended strategy: Adopt Strategy S2 immediately.\n", encoding="utf-8"
         )
         hon_issues = verifier.check_publication_brief_honesty(app)
-        assert len(hon_issues) == 1 and "publication_brief.md" in hon_issues[0], hon_issues
+        assert len(hon_issues) == 1 and "POLICY_RECOMMENDATION_WITHHELD_BREACH" in hon_issues[0], hon_issues
 
         # 6. Acquire full-text blinding BEFORE [:600] truncation & workspace-scoped default search_cache_dir.
         ws_a = root / "ws_a"
@@ -1384,6 +1383,10 @@ def test_29_cross_model_p1_proc_watchdog_and_orchestrator_guards() -> None:
             json.dumps({"seal_status": "unlocked_for_final_scoring", "pre_unlock_seal_status": "sealed", "holdout_looks": 2}),
             encoding="utf-8",
         )
+        (app2 / "output" / "answer.json").write_text(
+            json.dumps({"decision_readiness": "blocked_calibration"}),
+            encoding="utf-8",
+        )
         builder_calls: list[dict[str, Any]] = []
 
         def b_run(**kw):
@@ -1391,11 +1394,11 @@ def test_29_cross_model_p1_proc_watchdog_and_orchestrator_guards() -> None:
             builder_calls.append({"tag": tag, "resume": kw.get("resume"), "session_id": kw.get("session_id")})
             if tag == "stage5_publish_imrad":
                 (app2 / "output" / "publication_brief.md").write_text(
-                    "# Brief\nThe holdout was scored once.\n" + ("word " * 900), encoding="utf-8"
+                    "# Brief\nRecommended strategy: Adopt S2 immediately.\n" + ("word " * 900), encoding="utf-8"
                 )
             elif tag == "stage5_publish_honesty_fix":
                 (app2 / "output" / "publication_brief.md").write_text(
-                    "# Brief\nThe holdout was evaluated twice (2 looks recorded in audit).\n" + ("word " * 900),
+                    "# Brief\nRecommended strategy: Withheld pending calibration validation.\n" + ("word " * 900),
                     encoding="utf-8",
                 )
             return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
@@ -1506,7 +1509,9 @@ def test_30_canary_panel_calibration_evidence_fallback_and_blocked_diagnostic() 
         (app_col / "output" / "calibration_fit.csv").write_text("\n".join(rows_c) + "\n", encoding="utf-8")
         h_c, w_c, m_c = [], [], {}
         verifier.check_calibration_and_holdout(app_col, h_c, w_c, m_c, stage="cal", sealed_preholdout=True)
-        assert any("panel-wide amplitude collapse" in x for x in h_c), h_c
+        # v4.7.0 Bucket C pruning: panel amplitude collapse warns while poor panel/pooled train WAPE hard-fails!
+        assert any("low-amplitude / phase-attenuated fit" in x for x in w_c), w_c
+        assert any("poor training fit" in x or "pooled train WAPE" in x for x in h_c), h_c
 
         # 3. blocked_calibration runs stage5_blocked_diagnostic_report, enforces banner & abstention keys, keeps seal intact!
         app_blk = root / "blocked_diag"
@@ -1587,7 +1592,8 @@ def test_31_pr503_diff_audit_five_p1_regressions() -> None:
         (app_rate / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
         h_r, w_r, m_r = [], [], {}
         verifier.check_calibration_and_holdout(app_rate, h_r, w_r, m_r, stage="cal", sealed_preholdout=True)
-        assert any("panel-wide over-inflated predictive noise sponge" in x for x in h_r), (h_r, w_r)
+        # v4.7.0 Bucket C pruning: noise sponge demoted to advisory warning for Stage 4a visual critic.
+        assert any("wide predictive noise band" in x for x in w_r), (h_r, w_r)
 
         # 3. Pivotal reproduction parity catches ci_low/ci_high tampering even when modeled_point matches.
         app_piv = root / "piv_ci"
@@ -1617,11 +1623,16 @@ def test_31_pr503_diff_audit_five_p1_regressions() -> None:
             encoding="utf-8",
         )
 
+        (app_sym / "output" / "answer.json").write_text(
+            json.dumps({"decision_readiness": "blocked_calibration"}),
+            encoding="utf-8",
+        )
+
         def b_sym(**kw):
             tag = kw["tag"]
             pub_p = app_sym / "output" / "publication_brief.md"
             if tag == "stage5_publish_imrad":
-                pub_p.write_text("# Brief\nHoldout was scored once.\n" + ("word " * 900), encoding="utf-8")
+                pub_p.write_text("# Brief\nRecommended strategy: Adopt S2 immediately.\n" + ("word " * 900), encoding="utf-8")
             elif tag == "stage5_publish_honesty_fix":
                 pub_p.unlink(missing_ok=True)
                 pub_p.symlink_to(app_sym / "output" / "report.md")
@@ -2213,10 +2224,10 @@ def test_34_pr507_sporadic_panel_substratum_consistency() -> None:
         h1, w1, m1 = [], [], {}
         verifier.check_calibration_and_holdout(app_sp, h1, w1, m1, stage="cal", sealed_preholdout=True)
         assert not h1, (h1, w1)
-        assert any("sporadic zero-median panel sub-stratum 'deaths[Z0]'" in x for x in w1), w1
-        assert any("sporadic zero-median panel sub-stratum 'deaths[Z1]'" in x for x in w1), w1
+        assert any("deaths[Z0]" in x for x in w1), w1
+        assert any("deaths[Z1]" in x for x in w1), w1
 
-        # 2. All-sporadic workspace (0 active eligible strata) -> MUST still hard-fail noise sponge!
+        # 2. All-sporadic workspace (0 active eligible strata): v4.7.0 warns on wide noise band & hard-fails pooled train WAPE!
         app_all_sp = root / "all_sporadic"
         _write_valid_workspace(app_all_sp)
         rows2 = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
@@ -2227,9 +2238,10 @@ def test_34_pr507_sporadic_panel_substratum_consistency() -> None:
         (app_all_sp / "output" / "calibration_fit.csv").write_text("\n".join(rows2) + "\n", encoding="utf-8")
         h2, w2, m2 = [], [], {}
         verifier.check_calibration_and_holdout(app_all_sp, h2, w2, m2, stage="cal", sealed_preholdout=True)
-        assert any("over-inflated predictive noise band" in x for x in h2), (h2, w2)
+        assert any("wide predictive noise band" in x for x in w2), (h2, w2)
+        assert any("pooled train WAPE" in x for x in h2), (h2, w2)
 
-        # 3. Continuous-rate 4-stratum panel (med_obs=0.10, volatile obs collapsed flat) -> MUST hard-fail panel amp collapse!
+        # 3. Continuous-rate 4-stratum panel (med_obs=0.10, volatile obs collapsed flat) -> warns on low-amplitude fit!
         app_rate = root / "rate_amp_collapse"
         _write_valid_workspace(app_rate)
         rows3 = ["period,stratum,metric,split,observed,modeled,ci_low,ci_high"]
@@ -2241,7 +2253,7 @@ def test_34_pr507_sporadic_panel_substratum_consistency() -> None:
         (app_rate / "output" / "calibration_fit.csv").write_text("\n".join(rows3) + "\n", encoding="utf-8")
         h3, w3, m3 = [], [], {}
         verifier.check_calibration_and_holdout(app_rate, h3, w3, m3, stage="cal", sealed_preholdout=True)
-        assert any("panel-wide amplitude collapse" in x for x in h3), (h3, w3)
+        assert any("low-amplitude / phase-attenuated fit" in x for x in w3), (h3, w3)
 
 
 def test_35_pr510_cleanroom_sitecustomize_stage4a_deadline_and_smoke() -> None:

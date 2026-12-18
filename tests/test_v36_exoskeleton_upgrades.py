@@ -122,6 +122,8 @@ def test_p02_deterministic_stage2a_ess_fold_rhat_and_status_gates() -> None:
             },
             "identifiability": {"n_free_params": 4, "n_train_obs": 12, "obs_per_param": 3.0},
         }
+        # v4.7.0 right-sized deep-mode ESS floor=300, target=500 (so ESS=240.5 hard-fails <300; ESS=330.9 warns <target)
+        cal_doc["sampler"]["ess"] = 240.5
         (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
 
         hard: list[str] = []
@@ -129,7 +131,7 @@ def test_p02_deterministic_stage2a_ess_fold_rhat_and_status_gates() -> None:
         metrics: dict[str, Any] = {}
         verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal")
         joined = " | ".join(hard)
-        assert "low deep-mode posterior ESS=330.9" in joined, hard
+        assert "low deep-mode posterior ESS=240.5" in joined, hard
         assert "ready_for_policy_runs=False" in joined, hard
         assert "max fold R-hat=1.650" in joined, hard
         assert "degenerate rolling-origin stacking collapse" in joined, hard
@@ -395,11 +397,11 @@ def test_adversarial_stage2a_deep_ess_stacking_and_scoped_status() -> None:
         ]
         (app / "output" / "calibration_fit.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-        # 1. Host is_deep=True MUST fail ESS=330 even when builder omits deep_mode_ess_target metadata!
+        # 1. Host is_deep=True MUST fail ESS=240 (<300 v4.7.0 deep floor) even when builder omits deep_mode_ess_target metadata!
         #    AND all-degenerate 0/6 usable rows with uniform 0.5/0.5 weights MUST hard-fail!
         #    AND quoted "false" on stage2a_status MUST be caught!
         cal_doc = {
-            "sampler": {"method": "adaptive_is", "ess": 330.0, "rhat_max": 1.02},
+            "sampler": {"method": "adaptive_is", "ess": 240.0, "rhat_max": 1.02},
             "stage2a_status": {"acceptance_gates_cleared": "false"},
             "ensemble_stacking": {
                 "weights": {"h1": 0.5, "h2": 0.5},
@@ -413,7 +415,7 @@ def test_adversarial_stage2a_deep_ess_stacking_and_scoped_status() -> None:
         hard, warn, metrics = [], [], {}
         verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal", is_deep=True)
         joined = " | ".join(hard)
-        assert "low deep-mode posterior ESS=330.0" in joined, hard
+        assert "low deep-mode posterior ESS=240.0" in joined, hard
         assert "0/6 rows survived" in joined, hard
         assert "ready_for_policy_runs=False" in joined, hard
 
@@ -1180,20 +1182,14 @@ def test_v371_simplify_first_gates_readonly_lock_coupling_and_cea() -> None:
         assert len(h_cea) == 1 and "strictly dominated by 'C'" in h_cea[0], h_cea
         assert verifier.classify_hard_failure_code(h_cea[0]) == "CEA_DOMINANCE_CONTRADICTION"
 
-        # Fix 10y B label -> 0 CEA errors across both horizons; auxiliary_outputs excluded from report audit but NOT PPP/USD audit!
+        # Fix 10y B label -> 0 CEA errors across both horizons; auxiliary_outputs excluded from report audit
+        # (PPP/USD currency ratio heuristic was pruned in v4.7.0 Bucket C cleanup).
         ans4["frontier_table"][1]["status"] = "strictly_dominated"
         (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
         h_cea2, w_cea2, m_cea2 = [], [], {}
         verifier.check_cea_dominance_consistency(app4, h_cea2, w_cea2, m_cea2)
         assert h_cea2 == [] and m_cea2.get("cea_dominance_tables_checked", 0) == 2, (h_cea2, m_cea2)
         ans4.pop("frontier_table", None)
-        ans4["auxiliary_outputs"]["program_cost_usd"] = 100.0
-        ans4["auxiliary_outputs"]["program_cost_ppp"] = 10000.0
-        (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
-        h_econ, w_econ, m_econ = [], [], {}
-        verifier.check_invariants_and_policy(app4, h_econ, w_econ, m_econ)
-        assert any("PPP/USD" in h for h in h_econ), h_econ
-        ans4["auxiliary_outputs"].pop("program_cost_ppp")
         (app4 / "output" / "answer.json").write_text(json.dumps(ans4), encoding="utf-8")
         h_rep, w_rep, m_rep = [], [], {}
         verifier.check_report_audit(app4, h_rep, w_rep, m_rep)

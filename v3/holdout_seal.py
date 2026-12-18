@@ -714,6 +714,8 @@ class HoldoutSealManager:
             "strict_single_look": bool(led.get("strict_single_look")),
             "pre_holdout_freeze_digest": led.get("pre_holdout_freeze_digest"), "pre_holdout_freeze_file_count": len(led.get("pre_holdout_freeze_files") or {}),
             "pre_holdout_freeze_files": sorted((led.get("pre_holdout_freeze_files") or {}).keys()),
+            "pre_holdout_core_hashes": dict(led.get("pre_holdout_core_hashes") or {}),
+            "pre_holdout_state_hashes": dict(led.get("pre_holdout_state_hashes") or {}),
             "frozen_integrity_ok": integ.get("ok") if isinstance(integ, dict) else None,
             "core_frozen_integrity_ok": integ.get("core_ok") if isinstance(integ, dict) else None,
             "changed_scope": integ.get("changed_scope") if isinstance(integ, dict) else None,

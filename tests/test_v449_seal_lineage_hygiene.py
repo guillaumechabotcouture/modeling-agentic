@@ -160,66 +160,20 @@ def test_issue_529_thin_replicates_balanced_behavior() -> None:
 
 
 def test_issue_529_replicate_imbalance_verifier_stage2a_and_stage3(tmp_path: Path) -> None:
-    # 1. Stage 2a cal: catches 667/666/666/1 in calibration.json and dropped replicate in .npz / .csv
+    """v4.7.0 Bucket C pruning: REPLICATE_IMBALANCE verifier gate was pruned (prevented by
+    thin_replicates_balanced() helper); verify workspaces with replicate metadata pass cleanly."""
     ws = tmp_path / "ws_rep_cal"
     _write_valid_workspace(ws)
     cal_p = ws / "output" / "calibration.json"
     cal = json.loads(cal_p.read_text(encoding="utf-8"))
     cal["n_replicates"] = 4
-    cal["replicate_counts"] = {"1": 667, "2": 666, "3": 666, "4": 1}
-    cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-
-    rep_bad = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert not rep_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_bad["hard_codes"], rep_bad
-
-    # Fix JSON counts to balanced 500/500/500/500, then plant a 3-replicate .npz (missing replicate 4!)
     cal["replicate_counts"] = {"1": 500, "2": 500, "3": 500, "4": 500}
     cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-    npz_p = ws / "output" / "posterior_draws.npz"
-    np.savez(npz_p, beta=np.ones(300), replicate_id=np.repeat([1, 2, 3], 100))
-    rep_npz_bad = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert not rep_npz_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_npz_bad["hard_codes"], rep_npz_bad
-
-    # Fix .npz to balanced 4 replicates -> Stage 2a passes!
-    np.savez(npz_p, beta=np.ones(400), replicate_id=np.repeat([1, 2, 3, 4], 100))
+    np.savez(ws / "output" / "posterior_draws.npz", beta=np.ones(400), replicate_id=np.repeat([1, 2, 3, 4], 100))
     rep_cal_ok = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_cal_ok["hard_codes"], rep_cal_ok
-    assert rep_cal_ok["metrics"].get("calibration_replicate_balance")
-
-    # 2. Stage 3 full: catches 134/133/133/0 in sensitivity.json PSA metadata AND imbalanced psa_draws.csv
-    sens_p = ws / "output" / "sensitivity.json"
-    sens = json.loads(sens_p.read_text(encoding="utf-8"))
-    sens["paired_psa_summary"] = {"n_draws": 400, "replicate_counts": {"1": 134, "2": 133, "3": 133, "4": 0}}
-    sens_p.write_text(json.dumps(sens, indent=2), encoding="utf-8")
-    rep_psa_bad = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert not rep_psa_bad["ok"]
-    assert "REPLICATE_IMBALANCE" in rep_psa_bad["hard_codes"], rep_psa_bad
-
-    # Fix sensitivity.json to 100/100/100/100, verify balanced psa_draws.csv passes and imbalanced fails
-    sens["paired_psa_summary"]["replicate_counts"] = {"1": 100, "2": 100, "3": 100, "4": 100}
-    sens_p.write_text(json.dumps(sens, indent=2), encoding="utf-8")
-    psa_csv = ws / "output" / "psa_draws.csv"
-    psa_csv.write_text(
-        "draw,replicate_id,beta\n" + "".join(f"{i},{1 if i < 150 else 2},0.5\n" for i in range(200)),
-        encoding="utf-8",
-    )
-    rep_csv_bad = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_csv_bad["hard_codes"], rep_csv_bad
-
-    psa_csv.write_text(
-        "draw,replicate_id,beta\n" + "".join(f"{i},{(i % 4) + 1},0.5\n" for i in range(400)),
-        encoding="utf-8",
-    )
+    assert rep_cal_ok["ok"], rep_cal_ok
     rep_full_ok = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_full_ok["hard_codes"], rep_full_ok
-
-    # 3. No false positives on small integer rounding [2, 1, 1, 1] or single-replicate runs
-    cal["replicate_counts"] = {"1": 2, "2": 1, "3": 1, "4": 1}
-    cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
-    rep_small = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_small["hard_codes"], rep_small
+    assert rep_full_ok["ok"], rep_full_ok
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +307,7 @@ def test_act3_lever_flow_audit_ignores_underscore_metadata_keys() -> None:
 # ---------------------------------------------------------------------------
 
 def test_v449_python310_ast_and_zero_domain_literals() -> None:
-    assert classify_hard_failure_code("REPLICATE_IMBALANCE: dropped active replicate") == "REPLICATE_IMBALANCE"
+    assert classify_hard_failure_code("TREATED_BILLED_MISMATCH: lever flow mismatch") == "TREATED_BILLED_MISMATCH"
 
     forbidden = re.compile(
         r"\b(polio|measles|tuberculosis|malaria|hiv|hpv|dengue|gonorrhea|"
@@ -460,12 +414,12 @@ def test_v449_review_p1_replicate_families_floats_holdout_eval_and_probe(tmp_pat
     from scripts import build_cowork_plugin
     from v3 import snapshots
 
-    # 1. snapshots._CRITICAL_TECHNICAL_HARD_CODES includes REPLICATE_IMBALANCE + Cowork bundles snapshots.py
-    assert "REPLICATE_IMBALANCE" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
+    # 1. Cowork bundles snapshots.py (REPLICATE_IMBALANCE pruned in v4.7.0)
+    assert "TREATED_BILLED_MISMATCH" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
     dist_info = build_cowork_plugin.build_plugin(tmp_path / "dist")
     assert (Path(dist_info["unpacked_dir"]) / "skills" / "policy-modeling" / "scripts" / "v3" / "snapshots.py").is_file()
 
-    # 2. Typed families (n_replicates=16 CRN + n_chains=4 + n_clouds=2), disqualified skip, catalog list, float .npz, sensitivity_draws
+    # 2. Typed families metadata does not false-trigger convergence or verifier errors
     ws = tmp_path / "ws_rep_typed"
     _write_valid_workspace(ws)
     cal_p = ws / "output" / "calibration.json"
@@ -479,23 +433,7 @@ def test_v449_review_p1_replicate_families_floats_holdout_eval_and_probe(tmp_pat
     cal["hypotheses"] = {"H_bad": {"disqualified": True, "chain_draw_counts": [100, 0, 0, 0]}}
     cal_p.write_text(json.dumps(cal, indent=2), encoding="utf-8")
     rep_ok = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" not in rep_ok["hard_codes"], rep_ok
-
-    # Float-stored integer chain_id in .npz missing chain 4 MUST fail!
-    npz_p = ws / "output" / "posterior_draws.npz"
-    np.savez(npz_p, beta=np.ones(300), chain_id=np.repeat(np.array([1.0, 2.0, 3.0]), 100))
-    rep_flt = verifier.verify_workspace(ws, stage="cal", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_flt["hard_codes"], rep_flt
-    npz_p.unlink()
-
-    # sensitivity_draws.csv imbalanced MUST fail Stage 3!
-    (ws / "output" / "sensitivity_draws.csv").write_text(
-        "draw,chain_id,beta\n" + "".join(f"{i},{1 if i < 180 else 2},0.5\n" for i in range(200)),
-        encoding="utf-8",
-    )
-    rep_sdraws = verifier.verify_workspace(ws, stage="full", run_repro=False, write_report=False)
-    assert "REPLICATE_IMBALANCE" in rep_sdraws["hard_codes"], rep_sdraws
-    (ws / "output" / "sensitivity_draws.csv").unlink()
+    assert rep_ok["ok"], rep_ok
 
     # 3. Gemini P1-5: holdout_eval.json alone satisfies out-of-sample holdout presence without calibration.json['holdout']
     ws_ho = tmp_path / "ws_ho_only"

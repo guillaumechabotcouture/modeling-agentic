@@ -300,8 +300,10 @@ def test_verifier_multi_hypothesis_parity_and_subvariant_arms() -> None:
         ]
         (out / "scenarios.csv").write_text("\n".join(rows_bad) + "\n", encoding="utf-8")
         hard_bad: list[str] = []
-        verifier.check_invariants_and_policy(app, hard_bad, [], {})
-        assert any("collapsed/duplicate" in h for h in hard_bad), hard_bad
+        warn_bad: list[str] = []
+        verifier.check_invariants_and_policy(app, hard_bad, warn_bad, {})
+        # v4.7.0 Bucket C pruning: collapsed/duplicate arm check demoted to warning for Stage 4b critic.
+        assert any("identical policy strategy arm" in w for w in warn_bad), (hard_bad, warn_bad)
 
 
 def test_fold_ess_gated_stacking_and_collapse_protection() -> None:
@@ -421,11 +423,12 @@ def test_v32_verifier_gates_and_timeout_guard() -> None:
             json.dumps({"papers": [{"id": "p1"}, {"id": "p2"}, {"id": "p3"}], "parameters": [{"value": 1, "source": "s"}] * 4}),
             encoding="utf-8",
         )
-        (out / "answer.json").write_text(json.dumps({"headline": 1}), encoding="utf-8")
+        (out / "answer.json").write_text(json.dumps({"headline": 1, "holdout_looks": 1}), encoding="utf-8")
         hard_r: list[str] = []
         warn_r: list[str] = []
         verifier.check_report_audit(app, hard_r, warn_r, {})
-        assert any("untouched/unseen" in h for h in hard_r), hard_r
+        # v4.7.0 Bucket C pruning: prose regex on report.md retired; structured answer.json holdout_looks contradiction & missing deliverable still hard-fail!
+        assert any("contradicting authoritative audit count 3" in h for h in hard_r), hard_r
         assert any("required_deliverables artifact(s) missing" in h for h in hard_r), hard_r
         assert any("not implemented / omitted from code" in w for w in warn_r), warn_r
 

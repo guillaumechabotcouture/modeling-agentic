@@ -17,12 +17,10 @@ from v3._verifier.common import (
     _FIXED_INPUT_METRIC_TOKENS,
     _LABEL_REF_RE,
     _SCEN_VALUE_COLS,
-    _UNTOUCHED_HOLDOUT_RE,
     _audit_contracted_sweep_variance,
     _collect_fork_invariance,
     _detect_workspace_v352,
     _detect_workspace_v45,
-    _infer_expected_replicate_specs,
     _is_ambiguous_burden_metric,
     _is_signed_metric,
     _is_superseded_hist_key,
@@ -31,8 +29,6 @@ from v3._verifier.common import (
     _read_holdout_audit_state,
     _safe_read_json,
     _safe_read_yaml,
-    _scan_json_replicate_balance,
-    _scan_posterior_files_replicate_balance,
     _to_float,
     _validate_json_safe_tree,
 )
@@ -316,16 +312,6 @@ def _extract_leaf_num(val: Any) -> float | None:
     return None
 
 
-def _check_currency_pairs(usd_map: dict[Any, float], ppp_map: dict[Any, float], lbl_fn: Any, econ_hard: list[str], econ_warn: list[str]) -> None:
-    for k, uv in usd_map.items():
-        if k in ppp_map:
-            ratio = ppp_map[k] / max(uv, 1e-12)
-            if ratio > 50.0 or ratio < 0.2:
-                econ_hard.append(f"{lbl_fn(k)}: PPP/USD={ratio:.1f}x")
-            elif ratio > 15.0 or ratio < 0.4:
-                econ_warn.append(f"{lbl_fn(k)}: PPP/USD={ratio:.1f}x")
-
-
 def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
     scen_p = app_dir / "output" / "scenarios.csv"
     if not scen_p.is_file():
@@ -338,8 +324,6 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
 
     n_nan = 0
     missing_pts, unpaired, neg_cnt, ambig_neg, bad_ci, pt_out, zero_bin, degen_ci, tail_hard, averted = [], [], [], [], [], [], [], [], [], []
-    usd_rows: dict[tuple[str, str, tuple[str, ...]], float] = {}
-    ppp_rows: dict[tuple[str, str, tuple[str, ...]], float] = {}
     base_burdens: dict[tuple[str, tuple[str, ...]], float] = {}
     dim_cols = [c for c in rows[0].keys() if c and c.strip().lower() not in _SCEN_VALUE_COLS and c.strip().lower() not in ("scenario", "strategy")]
     by_scen: dict[str, dict[tuple[str, ...], float]] = {}
@@ -385,11 +369,6 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         lo_tail = lo if lo is not None else next((_to_float(r[c]) for c in ("p025", "q025", "p05", "q05", "lower") if c in r and _to_float(r[c]) is not None), None)
         if (hit := _check_tail_explosion(f"scenarios.csv:{scen}/{met}", met, mean_v, med_col if med_col is not None else pt, p95_v, ci_low=lo_tail, point_v=pt)):
             tail_hard.append(hit)
-        if not _PER_UNIT_RE.search(met) and pt > 0.0 and (stem := _strip_curr(met)):
-            if _CURR_USD_RE.search(met) and not _CURR_PPP_RE.search(met):
-                usd_rows[(scen, stem, dim_rest)] = pt
-            elif _CURR_PPP_RE.search(met) and not _CURR_USD_RE.search(met):
-                ppp_rows[(scen, stem, dim_rest)] = pt
         if re.match(r"^(?:s0(?:_|$)|no_?vacc|no_?int|baseline$|counterfactual_none|unvaccinated)", scen.lower()) and not _is_signed_metric(met) and (toks & BURDEN_COUNT_TOKENS) and pt > 0.0:
             bk = ("_".join(sorted(toks & BURDEN_COUNT_TOKENS)), dim_rest)
             base_burdens[bk] = max(base_burdens.get(bk, 0.0), pt)
@@ -425,11 +404,8 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
         and all(abs(by_scen[s1][k] - by_scen[s2][k]) <= 1e-7 * max(1.0, abs(by_scen[s1][k]), abs(by_scen[s2][k])) for k in by_scen[s1])
     ]
     if collapsed:
-        hard.append(f"collapsed/duplicate policy strategy arm(s) in scenarios.csv: {'; '.join(collapsed[:4])}")
+        warn.append(f"identical policy strategy arm(s) in scenarios.csv (verify in Stage 4a): {'; '.join(collapsed[:4])}")
     metrics["n_scenarios"] = len(snames)
-
-    econ_hard, econ_warn = [], []
-    _check_currency_pairs(usd_rows, ppp_rows, lambda k: f"{k[0]}/{k[1]}", econ_hard, econ_warn)
 
     if isinstance(ans_doc := _safe_read_json(app_dir / "output" / "answer.json"), dict):
         _scan_dict_tail_explosion(ans_doc, "answer.json", tail_hard)
@@ -444,22 +420,9 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
             ]
             if aux_mism:
                 hard.append(f"answer.json scalar_outputs vs auxiliary_outputs numeric mismatch: {'; '.join(aux_mism[:4])}")
-        a_usd, a_ppp = {}, {}
-        for kp, fv in _collect_answer_scalars(ans_doc):
-            leaf = kp.split(".")[-1]
-            if fv > 0.0 and not _PER_UNIT_RE.search(leaf) and (st := _strip_curr(leaf)):
-                if _CURR_USD_RE.search(leaf) and not _CURR_PPP_RE.search(leaf):
-                    a_usd[st] = fv
-                elif _CURR_PPP_RE.search(leaf) and not _CURR_USD_RE.search(leaf):
-                    a_ppp[st] = fv
-        _check_currency_pairs(a_usd, a_ppp, lambda s: f"answer.{s}", econ_hard, econ_warn)
 
     if tail_hard:
         hard.append(f"TAIL_EXPLOSION: explosive predictive/scenario tail detected: {'; '.join(tail_hard[:4])}")
-    if econ_hard:
-        hard.append(f"implausible PPP/USD economic conversion ratio (>50x or <0.2x): {'; '.join(econ_hard[:4])}")
-    if econ_warn:
-        warn.append(f"elevated PPP/USD conversion ratio (outside [0.4x, 15x]): {'; '.join(econ_warn[:4])}")
     if (phys := [f"{s}/{m}={v:.4g} exceeds comparator baseline {base_burdens[bk]:.4g}" for s, m, bk, v in averted if bk in base_burdens and base_burdens[bk] > 0.0 and v > 1.02 * base_burdens[bk]]):
         hard.append(f"physical bound violation (averted burden exceeds comparator baseline): {'; '.join(phys[:4])}")
 
@@ -564,28 +527,15 @@ def check_sensitivity_audit(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
     *, locked_contract_path: str | Path | None = None,
 ) -> None:
-    cal_doc = _safe_read_json(app_dir / "output" / "calibration.json")
-    exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
-    psa_rep_summary: list[dict[str, Any]] = []
     sens_doc = _safe_read_json(app_dir / "output" / "sensitivity.json")
     if isinstance(sens_doc, dict):
         _collect_fork_invariance(sens_doc, metrics)
-        _scan_json_replicate_balance(
-            sens_doc, "output/sensitivity.json", hard, psa_rep_summary,
-            fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map,
-        )
         if (entries := _collect_prob_draw_counts(sens_doc)):
             metrics["sensitivity_min_prob_draws"], metrics["sensitivity_prob_blocks_checked"] = min(v for _, v in entries), len(entries)
             if (low_h := [(p, n) for p, n in entries if n < 100 and "secondary" not in p.lower()]):
                 hard.append(f"insufficient Monte Carlo sensitivity draws (<100 unique draws in probabilistic block): {', '.join(f'{p}={n}' for p, n in low_h[:4])}")
             elif (low_w := [(p, n) for p, n in entries if 50 <= n < 100 and "secondary" in p.lower()]):
                 warn.append(f"moderate draw count (50-99) in secondary sensitivity block(s): {', '.join(f'{p}={n}' for p, n in low_w[:4])}")
-    _scan_posterior_files_replicate_balance(
-        app_dir, hard, psa_rep_summary, file_mode="psa",
-        expected_n_replicates=exp_n_map, expected_ids=exp_ids_map,
-    )
-    if psa_rep_summary:
-        metrics["sensitivity_replicate_balance"] = psa_rep_summary[:10]
     _audit_contracted_sweep_variance(
         app_dir, hard, metrics, warn=warn, cal_doc=None,
         sens_doc=sens_doc if isinstance(sens_doc, dict) else None,
@@ -669,29 +619,6 @@ _BLINDED_HOLDOUT_CLAIM_RE = re.compile(
 )
 
 
-def _anchor_claimed_untouched(text: str, anchors: list[str]) -> str | None:
-    """Return anchor name if the same sentence makes an untouched/blinded/single-look holdout claim about an unblinded anchor."""
-    if not text or not anchors:
-        return None
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
-    for sent in sentences:
-        if not (_UNTOUCHED_HOLDOUT_RE.search(sent) or _BLINDED_HOLDOUT_CLAIM_RE.search(sent)):
-            continue
-        # If the sentence explicitly contrasts a separate secondary holdout, only flag if the anchor itself precedes/adjoins the holdout claim
-        low_s = sent.casefold()
-        for anc in anchors:
-            parts = [p for p in re.split(r"[\s_\-]+", anc.casefold()) if p]
-            if not parts:
-                continue
-            am = re.search(r"(?<![\w\-])" + r"[\s_\-]+".join(re.escape(p) for p in parts) + r"(?![\w\-])", low_s)
-            if not am:
-                continue
-            if re.search(r"\b(?:separate|independent|secondary)\s+(?:\S+\s+){0,3}(?:untouched|sealed|blinded|single[- ]look)\s+holdout\b", low_s):
-                continue
-            return anc
-    return None
-
-
 def check_report_audit(
     app_dir: Path,
     hard: list[str],
@@ -706,10 +633,8 @@ def check_report_audit(
     txt = rep_p.read_text(encoding="utf-8", errors="replace")
     kb = round(len(txt.encode("utf-8")) / 1024.0, 1)
     metrics["report_kb"] = kb
-    if kb < 8.0:
-        hard.append(f"report.md is too short ({kb} KB < 8 KB); write a thorough decision-ready report")
-    if isinstance(cov := metrics.get("holdout_ci_coverage_pct"), (int, float)) and cov < 99.9 and re.search(r"100(?:\.0)?%\s+(?:holdout|out[- ]of[- ]sample|empirical|predictive)\s+(?:interval\s+)?coverage", txt, re.I):
-        hard.append(f"report.md claims 100% holdout coverage, contradicting calibration_fit.csv ({metrics.get('holdout_ci_coverage')}, {cov:.1f}%)")
+    if kb < 2.0:
+        warn.append(f"report.md is very short ({kb} KB < 2 KB); verify report completeness in Stage 4a")
 
     n_ho, seal_st, pre_seal = _read_holdout_audit_state(app_dir)
     for k, v in (("holdout_seal_status", seal_st), ("holdout_pre_unlock_seal_status", pre_seal), ("holdout_eval_looks_logged", n_ho)):
@@ -741,34 +666,12 @@ def check_report_audit(
             f"holdout_seal_audit.json reports frozen_integrity_ok=False (holdout_looks={n_ho}); "
             "frozen Stage-2a model/state diverged after unlock"
         )
-    ic_phase, p2_anchors = _read_ic_phase_and_anchors(app_dir)
+    ic_phase, _p2_anchors = _read_ic_phase_and_anchors(app_dir)
     has_independent_seal = seal_st == "sealed" or pre_seal == "sealed"
     p2_unsealed = ic_phase == "phase2_unblinded_recalibration" and not has_independent_seal
     exposed = seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")
-    if exposed and _UNTOUCHED_HOLDOUT_RE.search(txt):
-        hard.append(f"report.md claims a 'sealed/untouched/unseen/scored-once' holdout despite holdout_seal_audit.json seal_status={seal_st!r}")
-    if n_ho >= 2 and _UNTOUCHED_HOLDOUT_RE.search(txt):
-        hard.append(f"report.md describes the holdout as 'untouched/unseen/scored-once/single-look' despite audit log recording {n_ho} holdout evaluations")
-    if ic_phase == "phase2_unblinded_recalibration":
-        if not _PHASE2_DISCLOSURE_RE.search(txt):
-            hard.append("INTERVENTION_CONTRACT_INVALID: report.md must explicitly disclose that this is an unblinded post-falsification recalibration (study_phase='phase2_unblinded_recalibration')")
-        if p2_unsealed and _UNTOUCHED_HOLDOUT_RE.search(txt):
-            hard.append("INTERVENTION_CONTRACT_INVALID: report.md claims an 'untouched/single-look/blinded' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
-        elif (bad_anc := _anchor_claimed_untouched(txt, p2_anchors)):
-            hard.append(f"INTERVENTION_CONTRACT_INVALID: report.md claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
-    for lbl, ap in (("model/reproduce.py", app_dir / "model" / "reproduce.py"), ("output/publication_brief.md", app_dir / "output" / "publication_brief.md")):
-        if ap.is_file() and not ap.is_symlink():
-            try:
-                ap_txt = ap.read_text(encoding="utf-8", errors="replace")
-                if (n_ho >= 2 or exposed) and _UNTOUCHED_HOLDOUT_RE.search(ap_txt):
-                    hard.append(f"{lbl} claims 'scored once / untouched / single-look' holdout despite audit recording seal_status={seal_st or 'unknown'!r} and {n_ho} holdout evaluation(s)")
-                if ic_phase == "phase2_unblinded_recalibration":
-                    if p2_unsealed and _UNTOUCHED_HOLDOUT_RE.search(ap_txt):
-                        hard.append(f"INTERVENTION_CONTRACT_INVALID: {lbl} claims 'scored once / untouched / single-look' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
-                    elif (bad_anc := _anchor_claimed_untouched(ap_txt, p2_anchors)):
-                        hard.append(f"INTERVENTION_CONTRACT_INVALID: {lbl} claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
-            except OSError:
-                pass
+    if ic_phase == "phase2_unblinded_recalibration" and not _PHASE2_DISCLOSURE_RE.search(txt):
+        warn.append("report.md should explicitly disclose unblinded post-falsification recalibration (study_phase='phase2_unblinded_recalibration')")
 
     ans_doc = _safe_read_json(ans_p)
     if isinstance(ans_doc, dict):
@@ -784,8 +687,6 @@ def check_report_audit(
         am = str((ans_doc or {}).get("ensemble_mode") or ((ans_doc or {}).get("scope_declarations") or {}).get("ensemble_mode") or "").strip().lower() if isinstance(ans_doc, dict) else ""
         if _detect_workspace_v352(app_dir) and am != "single_survivor_k1":
             hard.append(f"K=1 single-survivor model must declare answer.json['ensemble_mode'] = 'single_survivor_k1' (got {am!r})")
-        elif re.search(r"\bmulti[- ]model\s+ensemble\b", txt[:3500], re.I) and not re.search(r"\b(?:single[- ]survivor|k\s*=\s*1|effective_n_models\s*[=:]\s*1|1\.00\s*effective|one\s+(?:surviving|qualified|active)\s+model|single\s+model\s+carries\s+100%|weight\s*=\s*1\.0)\b", txt, re.I):
-            hard.append("report.md claims a 'multi-model ensemble' despite only K=1 active model without disclosing single-survivor downgrade")
 
     if isinstance(dc := _safe_read_yaml(app_dir / "decision_contract.yaml"), dict) and isinstance(dc.get("required_deliverables"), list):
         if (md := [f"{it.get('id', it['artifact'])} ({it['artifact']})" for it in dc["required_deliverables"] if isinstance(it, dict) and isinstance(it.get("artifact"), str) and it["artifact"].strip() and not (app_dir / it["artifact"].strip()).is_file()]):
@@ -1048,17 +949,6 @@ def check_publication_brief_honesty(app_dir: str | Path) -> list[str]:
     if not pub_p.is_file() or pub_p.is_symlink():
         return issues
     pub_txt = pub_p.read_text(encoding="utf-8", errors="replace")
-    n_ho, seal_st, pre_seal = _read_holdout_audit_state(root)
-    if (n_ho >= 2 or seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed")) and _UNTOUCHED_HOLDOUT_RE.search(pub_txt):
-        issues.append(f"output/publication_brief.md claims 'scored once / untouched / single-look' holdout despite audit recording seal_status={seal_st or 'unknown'!r} and {n_ho} holdout evaluation(s)")
-    ic_phase, p2_anchors = _read_ic_phase_and_anchors(root)
-    if ic_phase == "phase2_unblinded_recalibration":
-        if not _PHASE2_DISCLOSURE_RE.search(pub_txt):
-            issues.append("INTERVENTION_CONTRACT_INVALID: output/publication_brief.md must explicitly disclose unblinded post-falsification recalibration (study_phase='phase2_unblinded_recalibration')")
-        if seal_st != "sealed" and pre_seal != "sealed" and _UNTOUCHED_HOLDOUT_RE.search(pub_txt):
-            issues.append("INTERVENTION_CONTRACT_INVALID: output/publication_brief.md claims 'scored once / untouched / single-look' holdout under study_phase='phase2_unblinded_recalibration' without an independently sealed secondary holdout")
-        elif (bad_anc := _anchor_claimed_untouched(pub_txt, p2_anchors)):
-            issues.append(f"INTERVENTION_CONTRACT_INVALID: output/publication_brief.md claims single-look/untouched holdout validation on declared Phase-2 unblinded fitting anchor {bad_anc!r}")
 
     cr_doc = _safe_read_json(root / "output" / "claim_review.json")
     ans_doc = _safe_read_json(root / "output" / "answer.json")

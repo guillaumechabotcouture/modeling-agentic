@@ -936,6 +936,9 @@ class EvidenceStore:
             ingested.append({"filename": saved_rel, "source": source_label, "source_url": source_url, "sha256": _sha256_bytes(raw), "bytes": len(raw)})
         return ingested
 
+    def acquire_batch(self, tasks: Sequence[Mapping[str, Any]], *, max_workers: int = 8) -> list[dict[str, Any]]:
+        from v3.lib import acquire_sources; return acquire_sources.acquire_batch(self, tasks, max_workers=max_workers)
+
     # --- Thin delegators to v3.lib.acquire_scholarly and v3.lib.acquire_sources ---
     def _ncbi_pubmed_search(self, *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
         from v3.lib import acquire_scholarly; return acquire_scholarly._ncbi_pubmed_search(self, *args, **kwargs)

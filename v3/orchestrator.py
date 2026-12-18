@@ -996,6 +996,19 @@ class V3Orchestrator:
                 continue
             if er_res != self.app_dir and er_res not in forb_roots:
                 forb_roots.append(er_res)
+        host_sa: dict[str, Any] = {"configured": False, "seal_status": "not_configured"}
+        if self.cfg.enable_holdout_seal:
+            led = self._seal_mgr.load_ledger()
+            if led.get("configured"):
+                integ = self._seal_mgr.verify_frozen_integrity(led) if led.get("pre_holdout_freeze_digest") is not None else None
+                host_sa = {
+                    "configured": True,
+                    "seal_status": led.get("seal_status"),
+                    "frozen_integrity_ok": integ.get("ok") if isinstance(integ, dict) else None,
+                    "pre_holdout_core_hashes": dict(led.get("pre_holdout_core_hashes") or {}),
+                    "pre_holdout_state_hashes": dict(led.get("pre_holdout_state_hashes") or {}),
+                    "pre_unlock_predictions_sha256": dict(led.get("pre_unlock_predictions_sha256") or {}),
+                }
         return verifier.verify_workspace(
             self.app_dir, stage=stage, run_repro=(stage == "full"), repro_timeout_s=eff_repro,
             extra_pythonpath=self.cfg.extra_pythonpath, sealed_preholdout=self._seal_active,
@@ -1004,6 +1017,7 @@ class V3Orchestrator:
             locked_intervention_contract_absent=bool(self._ic_intake_resolved and not self._ic_lock_active),
             is_deep=(self.cfg.mode == "deep"), evidence_cutoff_year=self._evidence_cutoff_year,
             repro_cache_dir=(self.state_dir / "repro_cache") if stage == "full" else None,
+            host_seal_audit=host_sa,
         )
 
     def _extract_fork_invariance(self, verification: dict[str, Any] | None, claims: dict[str, str]) -> dict[str, Any]:
@@ -1763,9 +1777,10 @@ class V3Orchestrator:
                 else [verifier.classify_hard_failure_code(h) for h in (cal_rep.get("hard_failures") or [])]
             )
             # When Upfront Lab already reported unresolved mechanisms and a completed (non-timed-out)
-            # repair pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
-            # non-incomplete status, zero other hard failures), stop after 1 bounded repair pass.
-            if lab_unresolved and cal_i >= 2 and not prev_cal_timed_out and cur_cal_codes == {"STAGE2A_STATUS_NOT_READY"}:
+            # pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
+            # non-incomplete status, with only structural-fit/pivotal codes), stop after 1 bounded repair pass.
+            _abst_ok_codes = {"STAGE2A_STATUS_NOT_READY", "PIVOTAL_TARGET_MISS", "FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE"}
+            if lab_unresolved and cal_i >= 2 and not prev_cal_timed_out and "STAGE2A_STATUS_NOT_READY" in cur_cal_codes and cur_cal_codes <= _abst_ok_codes:
                 explicit_abst = False
                 cal_p_chk = self.app_dir / "output" / "calibration.json"
                 if cal_p_chk.is_file() and not cal_p_chk.is_symlink():
@@ -1830,7 +1845,7 @@ class V3Orchestrator:
         )
         g1_trigger_codes = verifier.STRUCTURAL_REPAIR_CODES | {"FIT_AMPLITUDE_COLLAPSE"}
         rem_g1 = self._remaining_run_s()
-        if self.cfg.enable_g1_structural_autopsy and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
+        if self.cfg.enable_g1_structural_autopsy and cal_stop_reason != "honest_structural_abstention" and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
             if not cal_best_snap.is_dir():
                 self._save_snapshot(target_dir=cal_best_snap)
             amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
@@ -2912,9 +2927,18 @@ class V3Orchestrator:
         (self.app_dir / "cross_model_critique.json").write_text(json.dumps(crit_obj, indent=2), encoding="utf-8")
 
         signoff_obj: dict[str, Any] = {"verdict": "SKIPPED", "critical_issues": []}
+        signoff_hashes: dict[str, str] = {}
+        so_mut = False
         ran_stage4b_sync = False
         if crit_obj["verdict"] == "REVISE" and merged_issues:
+            s4a_review_findings = [
+                {"review_id": f["review_id"], "claim": f.get("claim")}
+                for src, rev in spec_objs.items()
+                for f in claim_review.high_findings(src, rev)
+            ]
             repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
+            if s4a_review_findings:
+                repair_payload["review_findings"] = s4a_review_findings
             if has_policy_levers and crit_obj.get("per_lever_denominator_audit"):
                 repair_payload["per_lever_denominator_audit"] = crit_obj["per_lever_denominator_audit"]
             s4a_session = f"{s2_session}_s4a_repair"
@@ -2925,13 +2949,14 @@ class V3Orchestrator:
                 resume=False, budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0), session_id=s4a_session, effort="medium",
             )
             vrep = self._run_verify_fix_and_commit("stage4a_post_repair_verify_fix", self._run_verify(stage="full"), s4a_session, 41.0, budget_scale, 4.0, timed_out_handoff=bool(s4a_res.get("timed_out")))
-            so_res, so_mut, _ = self._run_guarded_critic(
+            so_res, so_mut, signoff_hashes = self._run_guarded_critic(
                 "stage4b_critic_signoff",
                 CRITIC_SIGNOFF_PROMPT.format(prior_critique_json=json.dumps(repair_payload, indent=2), verify_json=json.dumps(vrep, indent=2)) + claim_scope_prompt,
                 stage_label="stage4b", images=self._find_output_pngs(cal_only=False)[:4], budget=2.0, home_suffix="_signoff",
             )
             if so_mut:
                 vrep = self._run_verify(stage="full")
+                signoff_hashes = {}
             signoff_obj = {"verdict": "ERROR", "summary": "Stage 4b sign-off critic mutated protected workspace artifacts.", "critical_issues": []} if so_mut else _parse_critic_verdict(so_res, "signoff")
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
@@ -2962,11 +2987,60 @@ class V3Orchestrator:
                 "root_cause": "review_unavailable",
             })
         _, _, cal_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
-        review, vrep = self._recheck_findings(
-            "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
-            post_sync_fix=ran_stage4b_sync,
-            prior_soft_caveats=cal_soft_cavs,
+        merged_final_findings = list(findings)
+        seen_fids = {f.get("review_id") for f in merged_final_findings if isinstance(f, dict)}
+        for pf in claim_review.pivotal_target_findings(vrep):
+            if pf["review_id"] not in seen_fids:
+                merged_final_findings.append(pf)
+                seen_fids.add(pf["review_id"])
+        so_assess = signoff_obj.get("assessments") if isinstance(signoff_obj.get("assessments"), list) else []
+        so_by_id = {
+            str(a.get("review_id") or "").strip(): a
+            for a in so_assess
+            if isinstance(a, dict) and str(a.get("review_id") or "").strip()
+        }
+        all_findings_covered = bool(
+            merged_final_findings
+            and all(str(f.get("review_id") or "").strip() in so_by_id for f in merged_final_findings)
+            and all(
+                (a.get("status") != "resolved")
+                or (isinstance(a.get("artifact"), str) and bool(signoff_hashes.get(a["artifact"])))
+                for a in so_by_id.values()
+            )
         )
+        can_reuse_signoff_recheck = bool(
+            str(signoff_obj.get("verdict") or "").upper() == "PASS"
+            and not so_mut
+            and not ran_stage4b_sync
+            and not unresolved_pre
+            and not any_error
+            and not unaudited_levers
+            and bool(signoff_hashes)
+            and all_findings_covered
+        )
+        if can_reuse_signoff_recheck:
+            _, _, cur_soft_cavs = self._deterministic_cal_ok(vrep, primary_claims)
+            det_eff_ok = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
+            merged_cavs = list(dict.fromkeys(list(cal_soft_cavs) + list(cur_soft_cavs)))
+            review = claim_review.assess_claims(
+                primary_claims, merged_final_findings, {"verdict": "PASS", "assessments": so_assess},
+                source="stage4b_critic_signoff_merged",
+                artifact_hashes=signoff_hashes,
+                verification=vrep, claim_meta=claim_meta,
+                fork_invariance=self._extract_fork_invariance(vrep, primary_claims) or None,
+                deterministic_calibration_ok=det_eff_ok, soft_caveats=merged_cavs or None,
+            )
+            self._record_decision(
+                "stage4b_finding_recheck", "skip_merged_with_signoff",
+                reason="signoff_pass_with_verified_assessments",
+                inputs={"n_findings": len(merged_final_findings), "n_assessments": len(so_assess)},
+            )
+        else:
+            review, vrep = self._recheck_findings(
+                "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
+                post_sync_fix=ran_stage4b_sync,
+                prior_soft_caveats=cal_soft_cavs,
+            )
         if resolved_pre:
             review["findings"] = resolved_pre + list(review.get("findings") or [])
         self._write_claim_review_files(review)

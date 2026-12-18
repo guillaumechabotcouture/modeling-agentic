@@ -1014,6 +1014,59 @@ def list_vetted_sources() -> dict[str, dict[str, str]]:
     return {name: dict(meta) for name, meta in _VETTED_SOURCES.items()}
 
 
+def acquire_batch(
+    store: Any,
+    tasks: Any,
+    *,
+    max_workers: int = 8,
+) -> list[dict[str, Any]]:
+    """Execute independent EvidenceStore fetch/search tasks concurrently in deterministic order."""
+    import concurrent.futures
+
+    allowed_methods = {
+        "fetch_url", "fetch_json", "fetch_csv", "fetch_pdf_text",
+        "epmc_search", "epmc_fetch_fulltext_tables", "openalex_search", "unpaywall_lookup",
+        "preprint_search", "scholarly_search", "fetch_oa_fulltext", "crossref_verify_doi",
+        "eurostat_fetch", "who_gho_search", "who_gho_fetch", "world_bank_fetch",
+        "dhs_search_indicators", "dhs_fetch", "hdx_search", "zenodo_search",
+        "ecdc_atlas_fetch", "cdc_atlasplus_fetch", "un_wpp_fetch", "who_wuenic_fetch",
+        "iarc_globocan_fetch", "who_iris_search", "discover_document_links",
+    }
+    task_list = list(tasks)
+    if not task_list:
+        return []
+
+    def _exec_one(idx: int, spec: Any) -> tuple[int, dict[str, Any]]:
+        name = str(spec.get("name") or f"task_{idx}")
+        try:
+            fn = spec.get("fn")
+            if fn is None:
+                mname = str(spec.get("method") or "").strip()
+                if mname not in allowed_methods:
+                    raise ValueError(f"Unsupported EvidenceStore batch method: {mname!r}")
+                fn = getattr(store, mname)
+            if not callable(fn):
+                raise TypeError(f"Batch task {name!r} callable is not callable")
+            res = fn(*list(spec.get("args") or ()), **dict(spec.get("kwargs") or {}))
+            return idx, {"name": name, "ok": True, "result": res, "error": None}
+        except Exception as exc:
+            return idx, {"name": name, "ok": False, "result": None, "error": f"{type(exc).__name__}: {exc}"}
+
+    n_workers = max(1, min(int(max_workers), len(task_list), 16))
+    results: list[dict[str, Any] | None] = [None] * len(task_list)
+    if n_workers == 1:
+        for i, sp in enumerate(task_list):
+            _, rec = _exec_one(i, sp)
+            results[i] = rec
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
+            futs = [ex.submit(_exec_one, i, sp) for i, sp in enumerate(task_list)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, rec = fut.result()
+                results[idx] = rec
+    return [r for r in results if r is not None]
+
+
 __all__ = [
     "EUROSTAT_SDMX_BASE",
     "ECDC_ATLAS_BASE",
@@ -1023,6 +1076,7 @@ __all__ = [
     "WHO_GHO_API_BASE",
     "IARC_GLOBOCAN_BASE",
     "WHO_IRIS_API_BASE",
+    "acquire_batch",
     "eurostat_fetch",
     "ecdc_atlas_fetch",
     "cdc_atlasplus_fetch",
