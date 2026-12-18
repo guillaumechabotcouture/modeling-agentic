@@ -404,6 +404,7 @@ def assess_claims(
         "admit_scoped" if (tier_counts["directional_conditional"] > 0 or tier_counts["exploratory_withheld"] > 0 or has_unresolved or caveat_tags) else "admit"
     )
     return {
+        "source": source,
         "recheck_verdict": verdict, "claims": claim_status, "findings": items,
         "has_unresolved_findings": has_unresolved,
         "evidence_limited_ids": [it["review_id"] for it in items if it["status"] == "evidence_limited"],

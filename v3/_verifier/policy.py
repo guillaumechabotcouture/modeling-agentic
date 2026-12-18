@@ -327,9 +327,9 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
     base_burdens: dict[tuple[str, tuple[str, ...]], float] = {}
     dim_cols = [c for c in rows[0].keys() if c and c.strip().lower() not in _SCEN_VALUE_COLS and c.strip().lower() not in ("scenario", "strategy")]
     by_scen: dict[str, dict[tuple[str, ...], float]] = {}
-    # Issue #561 #1: Track deaths_averted vs dalys_averted sign inversions per (scenario, scope)
-    dm_sign_rows: dict[tuple[str, tuple[str, ...]], dict[str, tuple[str, float, float | None, float | None]]] = {}
-    scen_has_daly_decomp_rows: set[tuple[str, tuple[str, ...]]] = set()
+    # Issue #561 #1: Track deaths_averted vs dalys_averted sign inversions per (scenario, scope, estimand_kind, comparator)
+    dm_sign_rows: dict[tuple[str, tuple[str, ...], str, str], dict[str, tuple[str, float, float | None, float | None]]] = {}
+    scen_has_daly_decomp_rows: set[tuple[str, tuple[str, ...], str, str]] = set()
 
     for r in rows:
         scen, met = str(r.get("scenario") or r.get("strategy") or "").strip(), str(r.get("metric") or "").strip()
@@ -377,10 +377,13 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
             base_burdens[bk] = max(base_burdens.get(bk, 0.0), pt)
         elif ("averted" in toks or "prevented" in toks) and (toks & BURDEN_COUNT_TOKENS) and pt > 0.0 and not (toks & {"incremental", "inc", "delta", "pct", "percent", "share", "rate", "per"}):
             averted.append((scen, met, ("_".join(sorted(toks & BURDEN_COUNT_TOKENS)), dim_rest), pt))
-        # Track deaths_averted vs total dalys_averted per (scenario, scope) for #561 sign-inversion audit
+        # Track deaths_averted vs total dalys_averted per (scenario, scope, estimand_kind, comparator) for #561
         _DM_SKIP = {"per", "rate", "pct", "percent", "share", "ratio", "cost", "icer", "usd", "ppp", "price", "wtp"}
         if (toks & {"averted", "prevented", "avoided"}) and not (toks & _DM_SKIP):
-            dm_key = (scen, dim_rest)
+            est_kind = "incremental" if (toks & {"incremental", "inc", "delta", "marginal"}) else "total"
+            m_vs = re.search(r"(?:^|_)(?:vs|versus)_([a-z0-9_]+)$", met.lower())
+            comp_key = str(r.get("comparator") or (m_vs.group(1) if m_vs else "")).strip().lower()
+            dm_key = (scen, dim_rest, est_kind, comp_key)
             if (toks & {"yll", "yld", "sequelae"}) and ("dalys" in toks or "daly" in toks or "yll" in toks or "yld" in toks):
                 scen_has_daly_decomp_rows.add(dm_key)
             elif ("deaths" in toks or "death" in toks) and not (toks & {"dalys", "daly", "qalys", "qaly"}):
@@ -446,17 +449,35 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
     # Issue #561 #1: DALY-vs-mortality sign consistency check (net lethal arm claiming net positive DALYs averted)
     sens_doc_dm = _safe_read_json(app_dir / "output" / "sensitivity.json")
     _DECOMP_DOC_KEYS = ("daly_decomposition", "yld_yll_decomposition", "post_sequelae_daly_decomposition", "daly_component_decomposition")
-    has_doc_daly_decomp = any(
-        isinstance(d, dict) and any(d.get(k) for k in _DECOMP_DOC_KEYS)
-        for d in (ans_doc, sens_doc_dm)
-    )
+    _FLAT_DECOMP_FIELDS = frozenset({"yll", "yld", "acute_yld", "post_sequelae_yld", "yll_averted", "yld_averted", "post_tb_yld", "sequelae_yld"})
+
+    def _has_scoped_doc_decomp(scen_name: str, comp_k: str) -> bool:
+        sn_l = scen_name.strip().lower()
+        for doc_d in (ans_doc, sens_doc_dm):
+            if not isinstance(doc_d, dict):
+                continue
+            for dk in _DECOMP_DOC_KEYS:
+                val = doc_d.get(dk)
+                if not isinstance(val, dict) or not val:
+                    continue
+                low_keys = {str(k).strip().lower() for k in val}
+                # Flat global decomposition object (e.g. {"yll": -365, "yld": 1900}) applies when not keyed by arm names
+                if low_keys & _FLAT_DECOMP_FIELDS and not any(isinstance(v, dict) for v in val.values()):
+                    return True
+                # Arm-scoped decomposition mapping (e.g. {"L1_L2": {"yll": ..., "yld": ...}}) applies ONLY to matching arm
+                for ak, av in val.items():
+                    ak_l = str(ak).strip().lower()
+                    if (ak_l == sn_l or (comp_k and ak_l == f"{sn_l}_vs_{comp_k}") or (comp_k and ak_l == f"{sn_l}|{comp_k}")) and bool(av):
+                        return True
+        return False
+
     dm_hard_hits: list[str] = []
     dm_warn_hits: list[str] = []
     dm_records: list[dict[str, Any]] = []
     for dm_key, pair in sorted(dm_sign_rows.items()):
         if "deaths" not in pair or "dalys" not in pair:
             continue
-        scen_nm, scope_tup = dm_key
+        scen_nm, scope_tup, est_k, comp_k = dm_key
         d_met, d_pt, d_lo, d_hi = pair["deaths"]
         y_met, y_pt, y_lo, y_hi = pair["dalys"]
         deaths_neg = (d_pt < -1.0) or (d_hi is not None and math.isfinite(d_hi) and d_hi < -1e-6)
@@ -467,11 +488,11 @@ def check_invariants_and_policy(app_dir: Path, hard: list[str], warn: list[str],
             (d_hi is not None and math.isfinite(d_hi) and d_hi < 0.0)
             and (y_lo is not None and math.isfinite(y_lo) and y_lo > 0.0)
         )
-        decomp_present = has_doc_daly_decomp or (dm_key in scen_has_daly_decomp_rows)
+        decomp_present = _has_scoped_doc_decomp(scen_nm, comp_k) or (dm_key in scen_has_daly_decomp_rows)
         scope_s = f"[{','.join(x for x in scope_tup if x)}]" if any(scope_tup) else ""
         desc = f"{scen_nm}{scope_s}: {d_met}={d_pt:.4g} vs {y_met}=+{y_pt:.4g}"
         dm_records.append({
-            "scenario": scen_nm, "scope": list(scope_tup),
+            "scenario": scen_nm, "scope": list(scope_tup), "estimand": est_k, "comparator": comp_k,
             "deaths_metric": d_met, "deaths_averted": d_pt, "deaths_ci_high": d_hi,
             "dalys_metric": y_met, "dalys_averted": y_pt, "dalys_ci_low": y_lo,
             "ci_strict_inversion": ci_strict_inv, "decomposition_present": decomp_present,

@@ -53,6 +53,8 @@ def write_handoff(
         )
     ):
         modeling_status = "blocked_by_critic"
+    elif str(publication or "").strip().lower() == "blocked_calibration":
+        modeling_status = "blocked_by_critic" if isinstance(claim_review, dict) else "blocked_calibration"
     else:
         modeling_status = "verified"
     record: dict[str, Any] = {

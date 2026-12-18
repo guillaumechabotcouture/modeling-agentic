@@ -2327,7 +2327,7 @@ class V3Orchestrator:
                     not it.get("scope_known", True) or not (it.get("affected_claims") or [])
                     for it in engine_open
                 )
-                if engine_open and (has_global_engine_blocker or len(engine_open) >= 2 or not unblocked_hi_policy):
+                if engine_open and (has_global_engine_blocker or not unblocked_hi_policy):
                     return False, "stage2a5_engine_blockers_unresolved"
             piv_results = (cal_rep.get("metrics") or {}).get("pivotal_target_results") or []
             failed_claims = {
@@ -2685,7 +2685,10 @@ class V3Orchestrator:
             self._write_calibration_dashboard()
             self._write_claim_review_files(calibration.review)
             diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(context, calibration, gate_reason)
-            handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
+            handoff.write_handoff(
+                self.app_dir, verification=calibration.verification,
+                publication="blocked_calibration", claim_review=calibration.review,
+            )
             meta = self._flush_partial_meta(
                 status="blocked_calibration", **calibration.consortium, policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
                 cal_stop_reason=calibration.stop_reason, cal_visual_verdict=calibration.visual_verdict,
@@ -2786,6 +2789,11 @@ class V3Orchestrator:
         vrep = self._run_verify(stage="full")
         prev_v3_timed_out = bool(s2b_res.get("timed_out"))
         v3_best_snap, v3_best_score = self.state_dir / "v3_best_snapshot", self._score_workspace_state(vrep)
+        v3_best_seal_digests = (
+            list(self._seal_mgr.load_ledger().get("seen_post_unlock_frozen_digests") or [])
+            if self.cfg.enable_holdout_seal
+            else None
+        )
         verify_stop_reason = "verified_ok" if vrep.get("ok") else "not_run"
         if not vrep.get("ok"):
             self._save_snapshot(target_dir=v3_best_snap)
@@ -2799,18 +2807,20 @@ class V3Orchestrator:
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
                 v3_prompt = "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass stopped mid-flight after editing files. Inspect existing edits first and run `model/reproduce.py` cleanly.\n\n" + v3_prompt
-            pre_s3_digests = (
-                list(self._seal_mgr.load_ledger().get("seen_post_unlock_frozen_digests") or [])
-                if self.cfg.enable_holdout_seal
-                else None
-            )
             v3_res = self._call_builder(f"stage3_verify_repair_{rep_i}", v3_prompt, resume=True, budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0), session_id=s2_session, effort="medium")
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
             should_stop, v3_best_score, vrep, verify_stop_reason = self._evaluate_ratchet_step(
                 "stage3_verify", rep_i, v3_best_score, v3_best_snap, vrep, v3_res, "full",
-                record_trace=True, pre_seal_digests=pre_s3_digests,
+                record_trace=True, pre_seal_digests=v3_best_seal_digests,
             )
+            if (
+                not should_stop
+                and verify_stop_reason == "max_repairs_reached"
+                and self.cfg.enable_holdout_seal
+            ):
+                # Advance digest baseline ONLY when an improved snapshot replaced v3_best_snap (never after timeout handoffs!)
+                v3_best_seal_digests = list(self._seal_mgr.load_ledger().get("seen_post_unlock_frozen_digests") or [])
             if should_stop:
                 break
         if vrep.get("ok") or self._can_publish_with_caveats(vrep):
@@ -3316,12 +3326,18 @@ class V3Orchestrator:
         if t_counts:
             ans_obj["tier_counts"] = t_counts
         ans_obj["claim_review_synced"] = True
+        ans_obj["claim_review_overlay_source"] = "output/claim_review.json"
         adm_l = str(study_adm or "").strip().lower()
         if adm_l in ("block", "blocked", "blocked_calibration", "calibration_blocked") or review.get("should_hard_block") is True:
             ans_obj["decision_readiness"] = "blocked_by_critic"
         elif review.get("all_policy_claims_withheld") is True:
             ans_obj["decision_readiness"] = "exploratory_withheld"
-        # Also sync any matching per-claim tier/status dicts inside answer.json so stale Stage-2a5 tiers never linger
+        # Sync matching per-claim tier fields WITHOUT overwriting claim statements or verdict polarities (e.g. 'refuted')
+        _RECOGNIZED_TIERS = frozenset({
+            "high_confidence", "directional_conditional", "exploratory_withheld",
+            "calibration_blocked", "blocked_by_critic",
+        })
+        _RECOGNIZED_STATUS_TIERS = _RECOGNIZED_TIERS | frozenset({"unblocked", "blocked", "magnitude_caveated", "pivotal_blocked"})
         for ck in ("claims", "claim_verdicts", "claim_statuses", "claim_confidence_tiers"):
             sub = ans_obj.get(ck)
             if isinstance(sub, dict) and tiers:
@@ -3330,9 +3346,10 @@ class V3Orchestrator:
                         if isinstance(sub[cid], dict):
                             sub[cid]["tier"] = tier_val
                             sub[cid]["confidence_tier"] = tier_val
-                            if "status" in sub[cid]:
+                            cur_st = str(sub[cid].get("status") or "").strip().lower()
+                            if cur_st in _RECOGNIZED_STATUS_TIERS:
                                 sub[cid]["status"] = tier_val
-                        elif isinstance(sub[cid], str):
+                        elif isinstance(sub[cid], str) and sub[cid].strip().lower() in _RECOGNIZED_TIERS:
                             sub[cid] = tier_val
         try:
             fd_a, tmp_a = tempfile.mkstemp(prefix=".answer_sync_", suffix=".tmp", dir=str(ans_p.parent))

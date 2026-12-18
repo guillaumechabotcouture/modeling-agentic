@@ -10,12 +10,14 @@ from typing import Any
 
 import numpy as np
 
-from v3 import consortium, handoff, verifier
+from v3 import claim_review, consortium, handoff, verifier
 from v3._verifier.calibration import _audit_ensemble_stacking, check_calibration_and_holdout
 from v3._verifier.policy import check_invariants_and_policy
 from v3._verifier.repro import (
+    _build_cleanroom_env,
     _run_cleanroom_coupling_probe,
     _validate_probe_common,
+    check_offline_reproduction,
     check_pre_unlock_frozen_probe,
 )
 from v3.holdout_seal import HoldoutSealManager
@@ -536,8 +538,9 @@ def test_561_min_state_positivity_and_companion_policy_probe() -> None:
             {"scenario": "L1", "metric": "deaths", "point": "40.0"},
         ]
         hard_c, warn_c, met_c = [], [], {}
+        cr_env = _build_cleanroom_env(app, tmp_root, tmp_model, tmp_data, tmp_root / "output")
         _run_cleanroom_coupling_probe(
-            app, tmp_root, tmp_model, tmp_data, dict(os.environ), repro_rows, cal_csv, 60, hard_c, warn_c, met_c
+            app, tmp_root, tmp_model, tmp_data, cr_env, repro_rows, cal_csv, 60, hard_c, warn_c, met_c
         )
         assert not hard_c, hard_c
         assert met_c["host_coupling_probe_file"] == "engine.py"
@@ -654,3 +657,187 @@ def test_562_upfront_lab_noop_exclusion_and_halfnormal_prior_wall_exemption() ->
     id_up = calib.identifiability_report([p_half], {"rho_CLf": prior_draws["rho_CLf"]}, post_upper, np.ones(200) / 200.0, n_train_obs=20)
     assert id_up["parameters"]["rho_CLf"]["boundary_mass"] >= 0.99
     assert any("rho_CLf" in bh for bh in id_up["boundary_hits"])
+
+
+# ---------------------------------------------------------------------------
+# PR #563 Codex P0/P1 review regression suite
+# ---------------------------------------------------------------------------
+
+def test_pr563_review_p0_p1_regressions() -> None:
+    # P0 #1: assess_claims() returns 'source', making rollback policy-gate check reachable in real calls!
+    claims = {"c1": "Claim 1", "c2": "Claim 2"}
+    findings = [
+        {"review_id": "pre_policy_mechanistic:1", "review_source": "pre_policy_mechanistic", "severity": "HIGH", "claim": "Engine bug 1", "affected_claims": ["c1"], "scope_known": True, "decision_impact": "pivotal_direction", "defect_scope": "model_or_policy", "root_cause": "fixable_formulation_or_data"},
+        {"review_id": "pre_policy_mechanistic:2", "review_source": "pre_policy_mechanistic", "severity": "HIGH", "claim": "Engine bug 2", "affected_claims": ["c2"], "scope_known": True, "decision_impact": "pivotal_magnitude", "defect_scope": "model_or_policy", "root_cause": "fixable_formulation_or_data"},
+    ]
+    real_rev = claim_review.assess_claims(
+        claims, findings, {"verdict": "SKIPPED"}, source="stage2a5_pivotal_backtrack_rolled_back",
+        deterministic_calibration_ok=True, preserve_existing_statuses=True,
+    )
+    assert real_rev["source"] == "stage2a5_pivotal_backtrack_rolled_back"
+    assert real_rev["all_claims_pivotal_blocked"] is False
+    adm_rb, rsn_rb = V3Orchestrator._policy_gate_decision({"ok": True, "hard_failures": []}, real_rev, claims)
+    assert adm_rb is False and rsn_rb == "stage2a5_engine_blockers_unresolved", (adm_rb, rsn_rb)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app = root / "app"
+        (app / "output").mkdir(parents=True)
+        (app / "model").mkdir(parents=True)
+        (app / "data_collected").mkdir(parents=True)
+
+        # P1 #3 + #5 + #6 + #10 + #13: sealed holdout_eval gating, packed draws + replicate_id,
+        # minor-weight 5% contract R-hat, per-arm min_state dict, and lever-only dt/2 check
+        (app / "decision_contract.yaml").write_text(
+            "guardrails_fail_closed:\n  convergence:\n    rhat_max: 1.05\n", encoding="utf-8"
+        )
+        (app / "output" / "holdout_eval.json").write_text(
+            json.dumps({"unconditioned_holdout_wape": 0.1286}), encoding="utf-8"
+        )
+        (app / "output" / "calibration_fit.csv").write_text(
+            "split,metric,stratum,period,observed,modeled,ci_low,ci_high\n"
+            "train,cases,all,2018,100,101,90,110\n"
+            "train,cases,all,2019,110,109,98,120\n"
+            "rolling_origin,cases,all,2020,120,118,105,130\n",
+            encoding="utf-8",
+        )
+        rng = np.random.default_rng(11)
+        packed = np.column_stack([
+            np.concatenate([rng.normal(1.0, 0.05, 30), rng.normal(3.0, 0.05, 30)]),
+            np.concatenate([rng.normal(0.5, 0.02, 30), rng.normal(0.5, 0.02, 30)]),
+        ])
+        np.savez(
+            app / "output" / "posterior_draws.npz",
+            draws=packed,
+            param_names=np.array(["beta", "gamma"]),
+            replicate_id=np.array([0] * 30 + [1] * 30),
+        )
+        cal_doc = {
+            "sampler": {"method": "mcmc", "ess": 500.0, "rhat_max": 1.01},
+            "ensemble_stacking": {"weights": {"H1": 0.95, "H2": 0.05}},
+            "hypotheses": {
+                "H1": {"ess": 500.0, "rhat_max": 1.01},
+                "H2": {"ess": 500.0, "rhat_max": 1.65},  # 5% minor weight still obeys contract rhat_max=1.05!
+            },
+            "coupling_audit": {"same_engine_verified": True, "min_state": {"SQ": 0.0, "L1": 0.1}},  # valid dict!
+            "numerical_integrity": {
+                "dt_base": 0.1, "dt_half": 0.05,
+                "lever_values_base": {"L1_cases_averted": 100.0},
+                "lever_values_half": {"L1_cases_averted": 50.0},
+            },
+            "identifiability": {"n_free_params": 2, "n_train_obs": 10},
+        }
+        (app / "output" / "calibration.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+        h_cal, w_cal, m_cal = [], [], {}
+        check_calibration_and_holdout(app, h_cal, w_cal, m_cal, sealed_preholdout=True, stage="cal")
+        # P1 #3: holdout_eval.json NOT leaked during sealed Stage 2a!
+        assert "holdout_unconditioned_wape" not in m_cal
+        # P1 #5: packed draws + replicate_id caught R-hat!
+        assert m_cal.get("frozen_draws_split_rhat_max", 0.0) > 2.0
+        # P1 #6: H2 5% floor R-hat=1.65 caught under contract rhat_max=1.05!
+        assert any("1.6500" in h and "contract rhat_max=1.05" in h for h in h_cal), h_cal
+        # P1 #10: valid per-arm min_state dict did NOT trigger SOLVER_NON_CONSERVATION!
+        assert not any("SOLVER_NON_CONSERVATION" in h for h in h_cal), h_cal
+        # P1 #13: lever-only step-halving 50% error caught even without baseline values_base!
+        assert any("L1_cases_averted" in h for h in h_cal), h_cal
+
+        # P1 #7 + #9: _sync_claim_review_to_answer_json preserves verdict polarities & statements,
+        # and blocked_calibration handoff never reports modeling='verified'
+        (app / "output" / "answer.json").write_text(
+            json.dumps({
+                "claims": {"c1": "Original claim text statement"},
+                "claim_verdicts": {"c1": "refuted"},
+                "claim_statuses": {"c1": "directional_conditional"},
+            }),
+            encoding="utf-8",
+        )
+        orch = V3Orchestrator(V3Config(app_dir=app, log_dir=root / "logs", state_dir=root / "state"))
+        orch._sync_claim_review_to_answer_json({
+            "study_admission": "admit",
+            "claim_tiers": {"c1": "high_confidence"},
+            "tier_counts": {"high_confidence": 1, "directional_conditional": 0, "exploratory_withheld": 0},
+        })
+        ans_out = json.loads((app / "output" / "answer.json").read_text(encoding="utf-8"))
+        assert ans_out["claims"]["c1"] == "Original claim text statement"
+        assert ans_out["claim_verdicts"]["c1"] == "refuted"
+        assert ans_out["claim_statuses"]["c1"] == "high_confidence"
+        handoff.write_handoff(app, verification={"ok": True}, publication="blocked_calibration", claim_review=real_rev)
+        hd_blk = json.loads((app / handoff.HANDOFF).read_text(encoding="utf-8"))
+        assert hd_blk["modeling"] == "blocked_by_critic", hd_blk
+
+        # P1 #12: DALY/mortality gate keeps total vs incremental comparisons separate and scopes decomposition per arm
+        (app / "output" / "scenarios.csv").write_text(
+            "scenario,metric,point,ci_low,ci_high\n"
+            "L1_L2,deaths_averted,30.0,20.0,40.0\n"
+            "L1_L2,dalys_averted,700.0,500.0,900.0\n"
+            "L1_L2,incremental_deaths_averted,-10.0,-15.0,-5.0\n"
+            "L1_L2,incremental_dalys_averted,-200.0,-300.0,-100.0\n"
+            "L3,deaths_averted,-12.0,-20.0,-4.0\n"
+            "L3,dalys_averted,900.0,600.0,1200.0\n",
+            encoding="utf-8",
+        )
+        (app / "output" / "sensitivity.json").write_text(
+            json.dumps({"daly_decomposition": {"L1_L2": {"yll": 100.0, "yld": 600.0}}}),
+            encoding="utf-8",
+        )
+        h_dm, w_dm, m_dm = [], [], {}
+        check_invariants_and_policy(app, h_dm, w_dm, m_dm)
+        # L1_L2 has NO inversion (total +30/+700 and incremental -10/-200 are consistent); L3 IS hard-failed because decomp was scoped only to L1_L2!
+        assert any("L3" in h and "DALY_MORTALITY_SIGN_INVERSION" in h for h in h_dm), h_dm
+        assert not any("L1_L2" in h for h in h_dm), h_dm
+
+        # P0 #2 + P1 #11: Cached clean-room repro & 0-match frozen scenario keys still execute companion policy.py and catch min_state=-2!
+        app2 = root / "app2"
+        cache_dir = root / "repro_cache"
+        for d in (app2 / "model", app2 / "output", app2 / "data_collected"):
+            d.mkdir(parents=True, exist_ok=True)
+        (app2 / "data_collected" / "manifest.json").write_text(json.dumps({"datasets": []}), encoding="utf-8")
+        (app2 / "model" / "engine.py").write_text(
+            "def v3_coupling_probe(data_dir):\n"
+            "    return {\n"
+            "        'same_engine_verified': True,\n"
+            "        'status_quo_train_modeled': {'cases|all|2019': 100.0},\n"
+            "        'status_quo_scenarios': {'PRE_HOLDOUT_ARM|cases': 100.0},\n"
+            "    }\n",
+            encoding="utf-8",
+        )
+        (app2 / "model" / "policy.py").write_text(
+            "import os\n"
+            "def v3_coupling_probe(data_dir):\n"
+            "    assert os.environ['DMB_DATA_DIR']\n"
+            "    return {\n"
+            "        'same_engine_verified': True,\n"
+            "        'status_quo_scenarios': {'SQ|deaths': 50.0},\n"
+            "        'intervention_scenarios': {'L1|deaths': 40.0},\n"
+            "        'min_state': -2.0,\n"
+            "    }\n",
+            encoding="utf-8",
+        )
+        (app2 / "model" / "reproduce.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "out = Path(os.environ['DMB_OUT_DIR'])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'scenarios.csv').write_text('scenario,metric,point\\nSQ,deaths,50.0\\nL1,deaths,40.0\\n')\n"
+            "(out / 'calibration_fit.csv').write_text('split,metric,stratum,period,observed,modeled\\ntrain,cases,all,2019,98,100\\n')\n"
+            "(out / 'calibration.json').write_text('{\"ok\": true}')\n"
+            "(out / 'sensitivity.json').write_text('{\"ok\": true}')\n"
+            "(out / 'answer.json').write_text('{\"ok\": true}')\n",
+            encoding="utf-8",
+        )
+        (app2 / "output" / "scenarios.csv").write_text("scenario,metric,point\nSQ,deaths,50.0\nL1,deaths,40.0\n", encoding="utf-8")
+        (app2 / "output" / "calibration_fit.csv").write_text("split,metric,stratum,period,observed,modeled\ntrain,cases,all,2019,98,100\n", encoding="utf-8")
+        (app2 / "output" / "calibration.json").write_text('{"ok": true}', encoding="utf-8")
+        (app2 / "output" / "sensitivity.json").write_text('{"ok": true}', encoding="utf-8")
+        (app2 / "output" / "answer.json").write_text('{"ok": true}', encoding="utf-8")
+
+        h_r1, w_r1, m_r1 = [], [], {}
+        check_offline_reproduction(app2, h_r1, w_r1, m_r1, repro_cache_dir=cache_dir)
+        assert any("SOLVER_NON_CONSERVATION" in h for h in h_r1), h_r1
+        assert m_r1.get("host_coupling_policy_probe_file") == "policy.py"
+
+        # Second call hits repro cache -> MUST STILL run companion policy.py with valid DMB_DATA_DIR and fail on min_state=-2!
+        h_r2, w_r2, m_r2 = [], [], {}
+        check_offline_reproduction(app2, h_r2, w_r2, m_r2, repro_cache_dir=cache_dir)
+        assert m_r2.get("repro_cache_hit") is True
+        assert any("SOLVER_NON_CONSERVATION" in h for h in h_r2), h_r2
+

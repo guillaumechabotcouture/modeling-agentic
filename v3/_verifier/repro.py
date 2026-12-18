@@ -1376,43 +1376,6 @@ def _run_cleanroom_coupling_probe(
         if not isinstance(pobj, dict):
             return raw_probe
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
-        # Issue #561 #3: When frozen engine.py probe emits pre-holdout keys only (no scenario maps),
-        # ALSO execute model/policy.py:v3_coupling_probe() as a companion Stage-2b scenario-coupling probe
-        # without ever letting unfrozen policy.py override frozen engine.py checks.
-        if not has_scen and not (isinstance(int_scen, dict) and bool(int_scen)):
-            policy_probe_p = tmp_model / "policy.py"
-            if (
-                policy_probe_p != probe_file
-                and _file_defines_coupling_probe(policy_probe_p)
-            ):
-                pol_runner = _build_probe_runner_code(policy_probe_p, tmp_data, "_v3_policy_probe_mod")
-                pp_rc, pp_out, pp_err, pp_to, _ = _run_cleanroom_subprocess(
-                    [sys.executable, "-c", pol_runner],
-                    cwd=tmp_root,
-                    env=env,
-                    timeout_s=min(90, max(30, int(timeout_s // 2))),
-                )
-                metrics["host_coupling_policy_probe_file"] = "policy.py"
-                if pp_to:
-                    warn.append("companion policy.py:v3_coupling_probe() timed out")
-                elif pp_rc != 0:
-                    warn.append(f"companion policy.py:v3_coupling_probe() failed (rc={pp_rc}): {(pp_err or pp_out or '')[-200:].strip()}")
-                else:
-                    pol_jline = next((ln.split(marker, 1)[1] for ln in (pp_out or "").splitlines() if marker in ln), "")
-                    pol_obj = json.loads(pol_jline) if pol_jline else None
-                    if isinstance(pol_obj, dict):
-                        _, pol_has_scen = _validate_probe_common(
-                            pol_obj, hard, label="host-run policy.py:v3_coupling_probe()", metrics=metrics, warn=warn,
-                        )
-                        if pol_has_scen:
-                            has_scen = True
-                            sq_scen = pol_obj.get("status_quo_scenarios")
-                        if isinstance(pol_obj.get("intervention_scenarios"), dict) and pol_obj.get("intervention_scenarios"):
-                            int_scen = pol_obj.get("intervention_scenarios")
-                        if "lever_flow_audit" in pol_obj and pol_obj.get("lever_flow_audit") is not None:
-                            metrics.setdefault("_repro_lever_flow_audits", []).append(
-                                ("policy_v3_coupling_probe:lever_flow_audit", pol_obj.get("lever_flow_audit"))
-                            )
 
         tr_chk = 0
         cal_csv_for_probe = regen_cal_csv
@@ -1534,7 +1497,12 @@ def _run_cleanroom_coupling_probe(
                 )
 
         sc_sq_chk = 0
-        if has_scen or (isinstance(int_scen, dict) and bool(int_scen)):
+        sc_int_chk = 0
+        policy_probe_p = tmp_model / "policy.py"
+        has_companion_policy_probe = bool(
+            policy_probe_p != probe_file and _file_defines_coupling_probe(policy_probe_p)
+        )
+        if has_scen or (isinstance(int_scen, dict) and bool(int_scen)) or has_companion_policy_probe:
             _SCEN_ID_COLS = ("scenario", "scenario_id", "strategy", "strategy_id", "arm", "arm_id")
             _METRIC_ID_COLS = ("metric", "metric_name", "outcome")
             _NON_ID_META_COLS = frozenset({"unit", "units", "note", "notes", "source", "description"})
@@ -1671,6 +1639,7 @@ def _run_cleanroom_coupling_probe(
                     hard.append(f"host-run v3_coupling_probe() {key_name} output diverged from scenarios.csv ({len(sc_mism)}/{sc_chk} mismatched — disconnected policy layer suspected): {'; '.join(sc_mism[:3])}")
                 return sc_chk
 
+            warn_idx_before_scen = len(warn)
             if has_scen:
                 sc_sq_chk = _verify_scen_map(sq_scen, "status_quo_scenarios", "host_coupling_policy_checked")
             if isinstance(int_scen, dict) and int_scen:
@@ -1678,9 +1647,60 @@ def _run_cleanroom_coupling_probe(
                 int_arms = {_norm_tok(str(k).split("|", 1)[0]) for k in int_scen if str(k).strip()}
                 if sq_arms and int_arms <= sq_arms:
                     hard.append("host-run v3_coupling_probe() 'intervention_scenarios' contains only status-quo arm(s); include an active non-baseline intervention scenario")
-                _verify_scen_map(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
-            elif len({_norm_tok(_row_col(r, _SCEN_ID_COLS, scen_col)) for r in repro_rows if _row_col(r, _SCEN_ID_COLS, scen_col)}) >= 2:
+                sc_int_chk = _verify_scen_map(int_scen, "intervention_scenarios", "host_coupling_intervention_checked")
+            elif (not has_companion_policy_probe) and len({_norm_tok(_row_col(r, _SCEN_ID_COLS, scen_col)) for r in repro_rows if _row_col(r, _SCEN_ID_COLS, scen_col)}) >= 2:
                 warn.append("host-run v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map")
+
+            # Issue #561 #3 + Codex P0 #2 / P1 #11: When frozen engine.py emitted no matching Stage-2b scenario keys,
+            # also run model/policy.py:v3_coupling_probe() as a companion Stage-2b scenario-coupling & min_state probe
+            # without ever letting unfrozen policy.py override frozen engine.py checks.
+            if has_companion_policy_probe and sc_sq_chk == 0 and sc_int_chk == 0:
+                pol_env = env if (isinstance(env, dict) and env.get("DMB_DATA_DIR")) else _build_cleanroom_env(
+                    app_dir, tmp_root, tmp_model, tmp_data, tmp_root / "output",
+                )
+                pol_runner = _build_probe_runner_code(policy_probe_p, tmp_data, "_v3_policy_probe_mod")
+                pp_rc, pp_out, pp_err, pp_to, _ = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", pol_runner],
+                    cwd=tmp_root,
+                    env=pol_env,
+                    timeout_s=min(90, max(30, int(timeout_s // 2))),
+                )
+                metrics["host_coupling_policy_probe_file"] = "policy.py"
+                if pp_to:
+                    hard.append("COUPLING_FAIL: companion policy.py:v3_coupling_probe() timed out")
+                elif pp_rc != 0:
+                    hard.append(f"COUPLING_FAIL: companion policy.py:v3_coupling_probe() failed (rc={pp_rc}): {(pp_err or pp_out or '')[-300:].strip()}")
+                else:
+                    pol_jline = next((ln.split(marker, 1)[1] for ln in (pp_out or "").splitlines() if marker in ln), "")
+                    pol_obj = json.loads(pol_jline) if pol_jline else None
+                    _, pol_has_scen = _validate_probe_common(
+                        pol_obj, hard, label="host-run policy.py:v3_coupling_probe()", metrics=metrics, warn=warn,
+                    )
+                    if isinstance(pol_obj, dict):
+                        pol_sq = pol_obj.get("status_quo_scenarios")
+                        pol_int = pol_obj.get("intervention_scenarios")
+                        pol_sq_chk = 0
+                        pol_int_chk = 0
+                        if pol_has_scen and isinstance(pol_sq, dict):
+                            pol_sq_chk = _verify_scen_map(pol_sq, "status_quo_scenarios", "host_coupling_policy_checked")
+                        if isinstance(pol_int, dict) and pol_int:
+                            p_sq_arms = {_norm_tok(str(k).split("|", 1)[0]) for k in (pol_sq or {}) if str(k).strip()}
+                            p_int_arms = {_norm_tok(str(k).split("|", 1)[0]) for k in pol_int if str(k).strip()}
+                            if p_sq_arms and p_int_arms <= p_sq_arms:
+                                hard.append("host-run policy.py:v3_coupling_probe() 'intervention_scenarios' contains only status-quo arm(s); include an active non-baseline intervention scenario")
+                            pol_int_chk = _verify_scen_map(pol_int, "intervention_scenarios", "host_coupling_intervention_checked")
+                        elif len({_norm_tok(_row_col(r, _SCEN_ID_COLS, scen_col)) for r in repro_rows if _row_col(r, _SCEN_ID_COLS, scen_col)}) >= 2:
+                            warn.append("host-run policy.py:v3_coupling_probe() omitted 'intervention_scenarios' active-arm parity map")
+                        if pol_sq_chk > 0 or pol_int_chk > 0:
+                            # Clear earlier 0-match pre-holdout scenario warnings from frozen engine.py when companion verified Stage-2b scenarios
+                            warn[warn_idx_before_scen:] = [w for w in warn[warn_idx_before_scen:] if "matching 0 rows in scenarios.csv" not in w]
+                            sc_sq_chk = max(sc_sq_chk, pol_sq_chk)
+                            sc_int_chk = max(sc_int_chk, pol_int_chk)
+                            has_scen = has_scen or pol_has_scen
+                        if "lever_flow_audit" in pol_obj and pol_obj.get("lever_flow_audit") is not None:
+                            metrics.setdefault("_repro_lever_flow_audits", []).append(
+                                ("policy_v3_coupling_probe:lever_flow_audit", pol_obj.get("lever_flow_audit"))
+                            )
         if pobj.get("same_engine_verified") is True and (has_train or has_scen) and (tr_chk + sc_sq_chk) == 0:
             hard.append("host-run v3_coupling_probe() matched 0 rows in calibration_fit.csv and scenarios.csv (unverifiable probe keys rejected)")
         if "lever_flow_audit" in pobj and pobj.get("lever_flow_audit") is not None:
@@ -2031,8 +2051,12 @@ def check_offline_reproduction(
             probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
             if probe_file is not None:
                 if cached_probe is not None:
+                    cached_probe_env = _build_cleanroom_env(
+                        app_dir, tmp_root, tmp_model, tmp_data, tmp_out,
+                        extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+                    )
                     _run_cleanroom_coupling_probe(
-                        app_dir, tmp_root, tmp_model, tmp_data, {}, repro_rows, regen_cal_csv, timeout_s,
+                        app_dir, tmp_root, tmp_model, tmp_data, cached_probe_env, repro_rows, regen_cal_csv, timeout_s,
                         hard, warn, metrics, locked_contract_path=locked_contract_path,
                         probe_file=probe_file, precomputed_probe=cached_probe,
                     )

@@ -775,7 +775,11 @@ def _audit_holdout_streams(
         t2 = cal_doc.get("holdout_test2_conditional") or cal_doc.get("conditional_holdout_replay")
         if isinstance(t2, dict) and t2:
             metrics["holdout_test2_conditional_present"] = True
-    ho_eval_doc = _safe_read_json(app_dir / "output" / "holdout_eval.json") if app_dir is not None else None
+    ho_eval_doc = (
+        _safe_read_json(app_dir / "output" / "holdout_eval.json")
+        if (app_dir is not None and not sealed_preholdout and stage != "cal")
+        else None
+    )
     # Issue #561 #4: Surface unconditioned holdout WAPE alongside program-conditioned WAPE when reported
     if isinstance(ho_eval_doc, dict):
         uncond_wape: float | None = None
@@ -892,10 +896,15 @@ def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, flo
 
 _STACKING_SUBBLOCK_KEYS = ("all_arms", "primary", "stacked", "all_models", "ensemble", "full")
 _WEIGHT_MAP_KEYS = ("weights", "regularized_weights", "scenario_weights", "policy_weights", "effective_weights", "stage2b_weights", "ensemble_weights")
-_CHAIN_ID_COL_KEYS = ("chain_id", "chain", "cloud_id", "group_id", "posterior_chain_ids", "posterior_group_ids")
+_CHAIN_ID_COL_KEYS = (
+    "chain_id", "chain", "cloud_id", "group_id", "replicate_id", "replicate",
+    "posterior_chain_ids", "posterior_group_ids", "posterior_replicate_ids",
+)
 _DRAW_META_SKIP_KEYS = frozenset({
     "chain", "chain_id", "cloud", "cloud_id", "group", "group_id", "walker", "walker_id",
+    "replicate", "replicate_id", "posterior_replicate_ids",
     "posterior_chain_ids", "posterior_group_ids", "posterior_walker_ids",
+    "param_names", "parameter_names", "names", "columns",
     "weight", "weights", "log_weight", "log_weights", "loglik", "log_lik", "logpost", "log_post", "logprior", "log_prior",
     "draw", "draw_id", "idx", "index", "id", "iter", "iteration", "step", "round", "seed", "hypothesis", "model", "split",
 })
@@ -1040,7 +1049,26 @@ def _audit_frozen_draws_split_rhat(
                     import numpy as _np
                     with _np.load(fp, allow_pickle=False) as z:
                         key_low = {str(k).strip().lower(): str(k) for k in z.files}
+                        names_key = next((key_low[nk] for nk in ("param_names", "parameter_names", "names", "columns") if nk in key_low), None)
+                        mat_key = next((key_low[mk] for mk in ("draws", "samples", "posterior", "posterior_draws", "theta") if mk in key_low), None)
                         ck = next((key_low[c] for c in _CHAIN_ID_COL_KEYS if c in key_low), None)
+                        # Support 3D packed draws (n_chains, n_draws, n_params) even without explicit chain_id array
+                        if names_key and mat_key:
+                            try:
+                                nm_arr = [str(x) for x in _np.asarray(z[names_key]).reshape(-1).tolist()]
+                                mat = _np.asarray(z[mat_key], dtype=float)
+                                if mat.ndim == 3 and mat.shape[2] == len(nm_arr) and mat.shape[0] >= 2 and mat.shape[1] >= 10:
+                                    c_list_3d = [c_idx for c_idx in range(mat.shape[0]) for _ in range(mat.shape[1])]
+                                    flat_m = mat.reshape(-1, mat.shape[2])
+                                    cols_3d = {
+                                        nm: [float(x) for x in flat_m[:, j].tolist()]
+                                        for j, nm in enumerate(nm_arr)
+                                        if nm.strip().lower() not in _DRAW_META_SKIP_KEYS
+                                    }
+                                    if cols_3d:
+                                        _eval_chain_table(fp.name, c_list_3d, cols_3d)
+                            except Exception:
+                                pass
                         if ck is None:
                             continue
                         c_arr = _np.asarray(z[ck]).ravel()
@@ -1049,12 +1077,23 @@ def _audit_frozen_draws_split_rhat(
                             continue
                         c_list = [int(x) if isinstance(x, (_np.integer, int)) else str(x) for x in c_arr.tolist()]
                         num_cols: dict[str, list[float]] = {}
+                        # Unpack packed 2D matrix (n_draws, n_params) + param_names when present (#557 / Codex P1 #5)
+                        if names_key and mat_key:
+                            try:
+                                nm_arr = [str(x) for x in _np.asarray(z[names_key]).reshape(-1).tolist()]
+                                mat = _np.asarray(z[mat_key], dtype=float)
+                                if mat.ndim == 2 and mat.shape[0] == n_rows and mat.shape[1] == len(nm_arr):
+                                    for j, nm in enumerate(nm_arr):
+                                        if nm.strip().lower() not in _DRAW_META_SKIP_KEYS:
+                                            num_cols[nm] = [float(x) for x in mat[:, j].tolist()]
+                            except Exception:
+                                pass
                         for k in z.files:
-                            if k == ck or str(k).strip().lower() in _DRAW_META_SKIP_KEYS:
+                            if k in (ck, names_key, mat_key) or str(k).strip().lower() in _DRAW_META_SKIP_KEYS:
                                 continue
                             arr = _np.asarray(z[k])
                             if arr.ndim == 1 and arr.size == n_rows and _np.issubdtype(arr.dtype, _np.number):
-                                num_cols[str(k)] = [float(x) for x in arr.tolist()]
+                                num_cols.setdefault(str(k), [float(x) for x in arr.tolist()])
                         if num_cols:
                             _eval_chain_table(fp.name, c_list, num_cols)
                 except Exception:
@@ -1185,14 +1224,25 @@ def _audit_convergence_and_prelock(
                     max_cons_err = abs(fv) if max_cons_err is None else max(max_cons_err, abs(fv))
                     if abs(fv) > 0.01:
                         cons_viols.append(f"{path}.{ek}={fv:.4g} (>0.01)".lstrip("."))
-        # Issue #561 #2: Check numerical compartment positivity (`min_state >= -1e-9`) inside calibration.json blocks
+        # Issue #561 #2 + Codex P1 #10: Check numerical compartment positivity (`min_state >= -1e-9`) for both scalar & per-arm dicts
         if not cur_hist_attempt:
-            for ms_k in ("min_state", "policy_min_state", "min_compartment_state"):
-                if ms_k in obj and obj[ms_k] is not None:
-                    cons_seen = True
-                    ms_v = _to_float(obj[ms_k])
+            for ms_k in ("min_state", "policy_min_state", "min_compartment_state", "min_state_by_scenario", "policy_min_state_by_arm"):
+                if ms_k not in obj or obj[ms_k] is None:
+                    continue
+                cons_seen = True
+                raw_ms = obj[ms_k]
+                if isinstance(raw_ms, dict):
+                    for sk, sv in raw_ms.items():
+                        inner = sv.get("min_state") if isinstance(sv, dict) and "min_state" in sv else sv
+                        ms_v = _to_float(inner)
+                        if ms_v is None or not math.isfinite(ms_v):
+                            cons_viols.append(f"{path}.{ms_k}[{sk}]={inner!r} (non-finite)".lstrip("."))
+                        elif ms_v < -1e-9:
+                            cons_viols.append(f"{path}.{ms_k}[{sk}]={ms_v:.6g} (< -1e-9)".lstrip("."))
+                else:
+                    ms_v = _to_float(raw_ms)
                     if ms_v is None or not math.isfinite(ms_v):
-                        cons_viols.append(f"{path}.{ms_k}={obj[ms_k]!r} (non-finite)".lstrip("."))
+                        cons_viols.append(f"{path}.{ms_k}={raw_ms!r} (non-finite)".lstrip("."))
                     elif ms_v < -1e-9:
                         cons_viols.append(f"{path}.{ms_k}={ms_v:.6g} (< -1e-9)".lstrip("."))
             if "prior_wall_passed" in obj and obj["prior_wall_passed"] is False and not in_fold and not in_synth:
@@ -1752,7 +1802,8 @@ def _audit_convergence_and_prelock(
                 warn.append(f"borderline {lbl} chain R-hat={mr:.4f} (>1.05, <={rhat_hard_cap:.2f}) at {mp}; disclose moderate mixing caveat")
 
     if not rhat_exempt:
-        active_rh = [(p, v) for p, v, mw in rhat_ent if not mw]
+        # Codex P1 #6: When an explicit contract rhat_max is declared, enforce it across ALL positive-weight hypotheses (incl. regularized 5% floor)
+        active_rh = [(p, v) for p, v, mw in rhat_ent if (not mw or contract_rhat_max is not None)]
         if active_rh:
             _eval_rhat(active_rh, "posterior", True)
         elif is_mcmc:
@@ -1903,6 +1954,14 @@ def _audit_single_step_halving(
         return
     if nb.get("passed") is False:
         hard.append(f"calibration.json {lbl} step-halving gate reported passed=False")
+    # Also audit any nested lever/policy step-halving maps BEFORE early-return on missing baseline maps (Codex P1 #13)
+    for lb_k, lh_k in (("lever_values_base", "lever_values_half"), ("policy_values_base", "policy_values_half")):
+        lvb, lvh = nb.get(lb_k), nb.get(lh_k)
+        if isinstance(lvb, dict) and isinstance(lvh, dict) and (lvb or lvh):
+            sub_nb = {**nb, "values_base": lvb, "values_half": lvh}
+            sub_nb.pop(lb_k, None)
+            sub_nb.pop(lh_k, None)
+            _audit_single_step_halving(sub_nb, f"{lbl}.{lb_k}", hard, warn, metrics, is_primary=False)
     vb, vh = nb.get("values_base"), nb.get("values_half")
     if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
         return
@@ -1945,14 +2004,6 @@ def _audit_single_step_halving(
         hard.append(f"step-halving numerical discretization non-convergence ({lbl}, host-recomputed): {'; '.join(bad[:4])}")
     elif rmax > 0.01:
         warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
-    # Also audit any nested lever/policy step-halving maps so lever dt/2 errors cannot hide behind baseline keys (#557 #4)
-    for lb_k, lh_k in (("lever_values_base", "lever_values_half"), ("policy_values_base", "policy_values_half")):
-        lvb, lvh = nb.get(lb_k), nb.get(lh_k)
-        if isinstance(lvb, dict) and isinstance(lvh, dict) and (lvb or lvh):
-            sub_nb = {**nb, "values_base": lvb, "values_half": lvh}
-            sub_nb.pop(lb_k, None)
-            sub_nb.pop(lh_k, None)
-            _audit_single_step_halving(sub_nb, f"{lbl}.{lb_k}", hard, warn, metrics, is_primary=False)
 
 
 _STEP_HALVING_POLICY_TOKENS = (
