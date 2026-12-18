@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -18,6 +20,7 @@ from typing import Any, Sequence
 
 from v3.adapters._proc import _terminate_pg
 
+from v3._contract_utils import is_holdout_fit_split as _is_holdout_fit_split
 from v3._verifier.common import (
     _DET_SENS_TOKENS,
     _FORBIDDEN_CACHE_EXTS,
@@ -493,10 +496,25 @@ def _build_cleanroom_env(
     }
 
 
+def _tree_has_symlink(root: Path) -> bool:
+    """Return True if `root` itself or any descendant path is a symlink."""
+    if root.is_symlink():
+        return True
+    if not root.is_dir():
+        return False
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            return True
+    return False
+
+
 def _verify_cleanroom_outputs_parity(
     app_dir: Path, orig_scen: Path, tmp_out: Path, repro_scen: Path, elapsed: float,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> tuple[list[dict[str, str]], Path]:
+    if _tree_has_symlink(tmp_out):
+        hard.append("offline reproduce.py created symlink(s) inside DMB_OUT_DIR (clean-room outputs must be regular files)")
+        return [], tmp_out / "calibration_fit.csv"
     regen_missing = [
         nm for nm in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json")
         if (app_dir / "output" / nm).is_file() and (app_dir / "output" / nm).stat().st_size > 0
@@ -531,55 +549,97 @@ def _verify_cleanroom_outputs_parity(
             hard.append(f"offline reproduce.py regenerated invalid pivotal_target_checks.json: {exc}")
 
     shipped_cal_csv, regen_cal_csv = app_dir / "output" / "calibration_fit.csv", tmp_out / "calibration_fit.csv"
+    ship_cal_rows = _load_csv_rows(shipped_cal_csv) if shipped_cal_csv.is_file() and not shipped_cal_csv.is_symlink() else []
+    regen_cal_rows = _load_csv_rows(regen_cal_csv) if regen_cal_csv.is_file() and not regen_cal_csv.is_symlink() else []
+
+    def _fit_rows_map(
+        rows: list[dict[str, str]], *, predicate: Any, default_split: str = "",
+    ) -> dict[str, tuple[float, float | None, float | None]]:
+        out_m: dict[str, tuple[float, float | None, float | None]] = {}
+        for r in rows:
+            sp = str(r.get("split") or default_split).strip().lower()
+            if not predicate(sp):
+                continue
+            mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+            if mv is None:
+                continue
+            lo_v = hi_v = None
+            for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                if lv is not None and hv is not None:
+                    lo_v, hi_v = lv, hv
+                    break
+            k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
+            out_m[k] = (mv, lo_v, hi_v)
+        return out_m
+
+    def _compare_fit_maps(
+        ship_m: dict[str, tuple[float, float | None, float | None]],
+        regen_m: dict[str, tuple[float, float | None, float | None]],
+        label: str,
+    ) -> list[str]:
+        mism_list: list[str] = []
+        for ck, (smv, slo, shi) in ship_m.items():
+            rrec = regen_m.get(ck)
+            if rrec is None:
+                mism_list.append(f"{ck}: missing in regenerated {label}")
+                continue
+            rmv, rlo, rhi = rrec
+            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
+                mism_list.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
+            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
+                mism_list.append(f"{ck}.ci: shipped/regen CI presence mismatch")
+            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
+                if (
+                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
+                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
+                ):
+                    mism_list.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        return mism_list
+
     if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
-        ship_cal_rows, regen_cal_rows = _load_csv_rows(shipped_cal_csv), _load_csv_rows(regen_cal_csv)
         n_ship, n_regen = len(ship_cal_rows), len(regen_cal_rows)
         metrics["repro_cal_fit_rows"] = f"{n_regen}/{n_ship}"
         if n_ship >= 5 and n_regen < int(0.90 * n_ship):
             hard.append(f"offline reproduce.py regenerated only {n_regen}/{n_ship} rows of calibration_fit.csv in an empty DMB_OUT_DIR")
 
         # Verify clean-room regenerated train rows match shipped modeled values & CI bounds (prevents widening/rewriting in reproduce.py)
-        def _cal_train_map(rows: list[dict[str, str]]) -> dict[str, tuple[float, float | None, float | None]]:
-            out_m: dict[str, tuple[float, float | None, float | None]] = {}
-            for r in rows:
-                if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
-                    continue
-                mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
-                if mv is None:
-                    continue
-                lo_v = hi_v = None
-                for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
-                    lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
-                    if lv is not None and hv is not None:
-                        lo_v, hi_v = lv, hv
-                        break
-                k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
-                out_m[k] = (mv, lo_v, hi_v)
-            return out_m
-
-        ship_tr_map, regen_tr_map = _cal_train_map(ship_cal_rows), _cal_train_map(regen_cal_rows)
-        cal_val_mism: list[str] = []
-        for ck, (smv, slo, shi) in ship_tr_map.items():
-            rrec = regen_tr_map.get(ck)
-            if rrec is None:
-                cal_val_mism.append(f"{ck}: missing in regenerated calibration_fit.csv")
-                continue
-            rmv, rlo, rhi = rrec
-            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
-                cal_val_mism.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
-            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
-                cal_val_mism.append(f"{ck}.ci: shipped/regen CI presence mismatch")
-            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
-                if (
-                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
-                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
-                ):
-                    cal_val_mism.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        _is_train_sp = lambda sp: sp in ("train", "fit", "calibration", "in_sample")
+        ship_tr_map = _fit_rows_map(ship_cal_rows, predicate=_is_train_sp)
+        regen_tr_map = _fit_rows_map(regen_cal_rows, predicate=_is_train_sp)
+        cal_val_mism = _compare_fit_maps(ship_tr_map, regen_tr_map, "calibration_fit.csv")
         if cal_val_mism:
             hard.append(
                 f"offline reproduce.py regenerated calibration_fit.csv train rows mismatching shipped values/intervals "
                 f"({len(cal_val_mism)}/{len(ship_tr_map)}): {'; '.join(cal_val_mism[:3])}"
             )
+
+    # Verify clean-room holdout fit parity (supports both separate output/holdout_fit.csv and combined calibration_fit.csv)
+    shipped_ho_csv, regen_ho_csv = app_dir / "output" / "holdout_fit.csv", tmp_out / "holdout_fit.csv"
+    ship_ho_file_rows = _load_csv_rows(shipped_ho_csv) if shipped_ho_csv.is_file() and not shipped_ho_csv.is_symlink() else []
+    regen_ho_file_rows = _load_csv_rows(regen_ho_csv) if regen_ho_csv.is_file() and not regen_ho_csv.is_symlink() else []
+    ship_ho_map = {
+        **_fit_rows_map(ship_cal_rows, predicate=_is_holdout_fit_split),
+        **_fit_rows_map(ship_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+    }
+    if ship_ho_map:
+        regen_ho_map = {
+            **_fit_rows_map(regen_cal_rows, predicate=_is_holdout_fit_split),
+            **_fit_rows_map(regen_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+        }
+        metrics["repro_holdout_fit_rows"] = f"{len(regen_ho_map)}/{len(ship_ho_map)}"
+        if len(ship_ho_map) >= 2 and len(regen_ho_map) < int(0.90 * len(ship_ho_map)):
+            hard.append(
+                f"offline reproduce.py regenerated only {len(regen_ho_map)}/{len(ship_ho_map)} holdout fit rows "
+                "in an empty DMB_OUT_DIR (expected matching rows in holdout_fit.csv or calibration_fit.csv)"
+            )
+        else:
+            ho_val_mism = _compare_fit_maps(ship_ho_map, regen_ho_map, "holdout_fit.csv")
+            if ho_val_mism:
+                hard.append(
+                    f"offline reproduce.py regenerated holdout fit rows mismatching shipped values/intervals "
+                    f"({len(ho_val_mism)}/{len(ship_ho_map)}): {'; '.join(ho_val_mism[:3])}"
+                )
 
     orig_rows, repro_rows = _load_csv_rows(orig_scen), _load_csv_rows(repro_scen)
     if not orig_rows or not repro_rows:
@@ -1057,27 +1117,36 @@ def _run_cleanroom_coupling_probe(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, env: dict[str, str],
     repro_rows: list[dict[str, str]], regen_cal_csv: Path, timeout_s: int,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
-    *, locked_contract_path: str | Path | None = None,
-) -> None:
-    probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
+    *,
+    locked_contract_path: str | Path | None = None,
+    probe_file: Path | None = None,
+    precomputed_probe: tuple[int, str, str, bool] | None = None,
+) -> tuple[int, str, str, bool] | None:
     if probe_file is None:
-        return
+        probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
+    if probe_file is None:
+        return None
     metrics["host_coupling_probe_file"] = probe_file.relative_to(tmp_model).as_posix()
 
     probe_runner = _build_probe_runner_code(probe_file, tmp_data, "_v3_probe_mod")
+    raw_probe: tuple[int, str, str, bool] | None = None
     try:
-        p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
-            [sys.executable, "-c", probe_runner],
-            cwd=tmp_root,
-            env=env,
-            timeout_s=min(120, max(30, int(timeout_s // 2))),
-        )
+        if precomputed_probe is not None:
+            p_rc, p_out, p_err, p_to = precomputed_probe
+        else:
+            p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                [sys.executable, "-c", probe_runner],
+                cwd=tmp_root,
+                env=env,
+                timeout_s=min(120, max(30, int(timeout_s // 2))),
+            )
+        raw_probe = (int(p_rc), str(p_out or ""), str(p_err or ""), bool(p_to))
         if p_to:
             hard.append("COUPLING_FAIL: host-run v3_coupling_probe() timed out")
-            return
+            return raw_probe
         if p_rc != 0:
             hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() failed (rc={p_rc}): {(p_err or p_out or '')[-400:].strip()}")
-            return
+            return raw_probe
         marker = "__V3_PROBE_JSON__"
         jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")
         pobj = json.loads(jline) if jline else None
@@ -1089,7 +1158,7 @@ def _run_cleanroom_coupling_probe(
             metrics["host_coupling_probe"] = {k: pobj.get(k) for k in probe_keys if k in pobj}
         has_train, has_scen = _validate_probe_common(pobj, hard, label="host-run v3_coupling_probe()", metrics=metrics)
         if not isinstance(pobj, dict):
-            return
+            return raw_probe
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
 
         tr_chk = 0
@@ -1361,8 +1430,10 @@ def _run_cleanroom_coupling_probe(
                 ("v3_coupling_probe:lever_flow_audit", pobj.get("lever_flow_audit"))
             )
         _audit_probe_lever_knobs(pobj, app_dir, locked_contract_path, hard, metrics)
+        return raw_probe
     except Exception as exc:
         hard.append(f"COUPLING_FAIL: host-run v3_coupling_probe() error: {exc}")
+        return raw_probe
 
 
 def _check_cleanroom_sensitivity_parity(app_dir: Path, tmp_out: Path, hard: list[str], metrics: dict[str, Any]) -> None:
@@ -1519,60 +1590,298 @@ def check_pre_unlock_frozen_probe(
             hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() error: {exc}")
 
 
+def _cleanroom_input_cache_key(
+    staged_root: Path,
+    *,
+    app_dir: Path,
+    extra_pythonpath: str | None = None,
+    forbidden_roots: Sequence[str | Path] | None = None,
+) -> str | None:
+    """Compute exact SHA-256 over all staged clean-room inputs, seal audit, isolation policy, and extra_pythonpath."""
+    h = hashlib.sha256()
+    h.update(f"py:{sys.executable}\n".encode("utf-8"))
+    norm_forb = sorted({str(Path(fr).resolve()) for fr in (forbidden_roots or ())})
+    h.update(f"forb:{json.dumps(norm_forb)}\n".encode("utf-8"))
+    if extra_pythonpath:
+        h.update(f"extra_pp:{extra_pythonpath}\n".encode("utf-8"))
+        n_ep_files = 0
+        for raw_entry in str(extra_pythonpath).split(os.pathsep):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            ep = Path(entry)
+            if ep.is_file():
+                h.update(f"epf:{ep.resolve()}:{_sha256(ep)}\n".encode("utf-8"))
+                n_ep_files += 1
+            elif ep.is_dir():
+                for pyf in sorted(ep.rglob("*.py")):
+                    if "__pycache__" in pyf.parts or ".venv" in pyf.parts or ".git" in pyf.parts or pyf.is_symlink():
+                        continue
+                    n_ep_files += 1
+                    if n_ep_files > 2000:
+                        return None
+                    try:
+                        h.update(f"ep:{ep.resolve()}:{pyf.relative_to(ep).as_posix()}:{_sha256(pyf)}\n".encode("utf-8"))
+                    except OSError:
+                        return None
+            else:
+                return None
+    for p in sorted(staged_root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(staged_root).as_posix()
+        if rel.startswith(("output/", "_v3_cleanroom_hook/")):
+            continue
+        h.update(f"f:{rel}:{_sha256(p)}\n".encode("utf-8"))
+    seal_aud = app_dir / "output" / "holdout_seal_audit.json"
+    if seal_aud.is_file() and not seal_aud.is_symlink():
+        try:
+            sa = json.loads(seal_aud.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sa, dict):
+                sa_sig = json.dumps(
+                    {
+                        "configured": sa.get("configured"),
+                        "pre_holdout_freeze_digest": sa.get("pre_holdout_freeze_digest"),
+                        "pre_holdout_freeze_files": sa.get("pre_holdout_freeze_files"),
+                    },
+                    sort_keys=True,
+                )
+                h.update(f"seal:{sa_sig}\n".encode("utf-8"))
+        except Exception:
+            pass
+    return h.hexdigest()
+
+
+def _load_cleanroom_cache_entry(
+    cache_dir: Path, key: str,
+) -> tuple[Path, float, tuple[int, str, str, bool] | None] | None:
+    entry_dir = cache_dir / key
+    meta_p = entry_dir / "cache_meta.json"
+    out_dir = entry_dir / "output"
+    if (
+        entry_dir.is_symlink()
+        or meta_p.is_symlink()
+        or not meta_p.is_file()
+        or not out_dir.is_dir()
+        or _tree_has_symlink(out_dir)
+        or not (out_dir / "scenarios.csv").is_file()
+    ):
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("schema") != 1 or meta.get("key") != key:
+            return None
+        elapsed = float(meta.get("repro_seconds") or 0.0)
+        probe_raw = meta.get("probe_raw")
+        pre_probe: tuple[int, str, str, bool] | None = None
+        if isinstance(probe_raw, list) and len(probe_raw) == 4:
+            pre_probe = (int(probe_raw[0]), str(probe_raw[1]), str(probe_raw[2]), bool(probe_raw[3]))
+        return out_dir, elapsed, pre_probe
+    except Exception:
+        return None
+
+
+def _save_cleanroom_cache_entry(
+    cache_dir: Path,
+    key: str,
+    tmp_out: Path,
+    elapsed: float,
+    probe_raw: tuple[int, str, str, bool] | None,
+) -> None:
+    if _tree_has_symlink(tmp_out):
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        entry_dir = cache_dir / key
+        if entry_dir.exists():
+            return
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".repro_cache_{key[:8]}_", dir=str(cache_dir)))
+        try:
+            shutil.copytree(tmp_out, stage_dir / "output", symlinks=True)
+            if _tree_has_symlink(stage_dir / "output"):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return
+            meta = {
+                "schema": 1,
+                "key": key,
+                "repro_seconds": round(float(elapsed), 2),
+                "probe_raw": list(probe_raw) if probe_raw is not None else None,
+            }
+            (stage_dir / "cache_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            os.replace(str(stage_dir), str(entry_dir))
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def check_offline_reproduction(
     app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
     timeout_s: int = 300, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
+    repro_cache_dir: str | Path | None = None,
 ) -> None:
-    """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block."""
+    """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block.
+
+    Runs `reproduce.py` and `v3_coupling_probe()` concurrently in two independent temp roots, and optionally
+    memoizes clean-room subprocess outputs by exact SHA-256 of staged inputs (`repro_cache_dir`) while always
+    re-running all live parity checks against current `app_dir/output/`.
+    """
     repro, orig_scen = app_dir / "model" / "reproduce.py", app_dir / "output" / "scenarios.csv"
     if not repro.is_file() or not orig_scen.is_file():
         return
     check_cross_os_portability(app_dir, warn)
+    cache_root = Path(repro_cache_dir).resolve() if repro_cache_dir is not None else None
     with tempfile.TemporaryDirectory(prefix="v3_repro_") as td:
         tmp_root = Path(td).resolve()
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
         for d in (tmp_data, tmp_model, tmp_out):
             d.mkdir(parents=True, exist_ok=True)
         _stage_cleanroom_workspace(app_dir, tmp_root, tmp_model, tmp_data, warn, metrics)
+
+        cache_key: str | None = None
+        cached_entry: tuple[Path, float, tuple[int, str, str, bool] | None] | None = None
+        if cache_root is not None:
+            cache_key = _cleanroom_input_cache_key(
+                tmp_root,
+                app_dir=app_dir,
+                extra_pythonpath=extra_pythonpath,
+                forbidden_roots=forbidden_roots,
+            )
+            if cache_key is not None:
+                cached_entry = _load_cleanroom_cache_entry(cache_root, cache_key)
+
+        if cached_entry is not None:
+            cached_out, cached_elapsed, cached_probe = cached_entry
+            metrics["repro_cache_hit"] = True
+            metrics["repro_seconds"] = 0.0
+            metrics["repro_cached_seconds"] = cached_elapsed
+            repro_scen = cached_out / "scenarios.csv"
+            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
+                app_dir, orig_scen, cached_out, repro_scen, cached_elapsed, hard, warn, metrics,
+            )
+            probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
+            if probe_file is not None:
+                if cached_probe is not None:
+                    _run_cleanroom_coupling_probe(
+                        app_dir, tmp_root, tmp_model, tmp_data, {}, repro_rows, regen_cal_csv, timeout_s,
+                        hard, warn, metrics, locked_contract_path=locked_contract_path,
+                        probe_file=probe_file, precomputed_probe=cached_probe,
+                    )
+                else:
+                    with tempfile.TemporaryDirectory(prefix="v3_probe_") as probe_td:
+                        probe_root = Path(probe_td).resolve()
+                        probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
+                        for d in (probe_data, probe_model, probe_out):
+                            d.mkdir(parents=True, exist_ok=True)
+                        _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
+                        probe_env = _build_cleanroom_env(
+                            app_dir, probe_root, probe_model, probe_data, probe_out,
+                            extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+                        )
+                        _run_cleanroom_coupling_probe(
+                            app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv,
+                            timeout_s, hard, warn, metrics, locked_contract_path=locked_contract_path,
+                        )
+            _check_cleanroom_sensitivity_parity(app_dir, cached_out, hard, metrics)
+            return
+
+        metrics["repro_cache_hit"] = False
         env = _build_cleanroom_env(app_dir, tmp_root, tmp_model, tmp_data, tmp_out, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots)
         launcher = (
             "import runpy, sys\nimport sitecustomize  # noqa: F401\n"
             f"sys.argv = [{str(tmp_model / 'reproduce.py')!r}]\n"
             f"runpy.run_path({str(tmp_model / 'reproduce.py')!r}, run_name='__main__')\n"
         )
-        rc, out_s, err_s, timed_out, elapsed = _run_cleanroom_subprocess(
-            [sys.executable, "-c", launcher], cwd=tmp_root, env=env, timeout_s=timeout_s,
-        )
-        if timed_out:
-            hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
-            metrics["repro_seconds"] = timeout_s
-            return
-        metrics["repro_seconds"] = elapsed
-        if rc != 0:
-            hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
-            return
-        repro_scen = tmp_out / "scenarios.csv"
-        if not repro_scen.is_file():
-            hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
-            return
-        repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
-        # Re-stage an independent fresh temp root AFTER reproduce.py exits (prevents pre-created symlink escape inside tmp_root)
+        # Discover coupling probe up front and launch reproduce.py || v3_coupling_probe() concurrently in two isolated temp roots
+        probe_hard_pre: list[str] = []
+        probe_warn_pre: list[str] = []
+        probe_file_main = _discover_coupling_probe_file(app_dir, tmp_model, probe_hard_pre, warn=probe_warn_pre)
+        probe_rel_str = probe_file_main.relative_to(tmp_model).as_posix() if probe_file_main is not None else None
+
         with tempfile.TemporaryDirectory(prefix="v3_probe_") as probe_td:
             probe_root = Path(probe_td).resolve()
             probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
-            for d in (probe_data, probe_model, probe_out):
-                d.mkdir(parents=True, exist_ok=True)
-            _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
-            probe_env = _build_cleanroom_env(
-                app_dir, probe_root, probe_model, probe_data, probe_out,
-                extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+            probe_env: dict[str, str] = {}
+            probe_file_iso: Path | None = None
+            if probe_rel_str is not None:
+                for d in (probe_data, probe_model, probe_out):
+                    d.mkdir(parents=True, exist_ok=True)
+                _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
+                probe_env = _build_cleanroom_env(
+                    app_dir, probe_root, probe_model, probe_data, probe_out,
+                    extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
+                )
+                probe_file_iso = probe_model / probe_rel_str
+
+            def _exec_probe_bg() -> tuple[int, str, str, bool]:
+                assert probe_file_iso is not None
+                probe_runner = _build_probe_runner_code(probe_file_iso, probe_data, "_v3_probe_mod")
+                p_rc, p_out, p_err, p_to, _ = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", probe_runner],
+                    cwd=probe_root,
+                    env=probe_env,
+                    timeout_s=min(120, max(30, int(timeout_s // 2))),
+                )
+                return int(p_rc), str(p_out or ""), str(p_err or ""), bool(p_to)
+
+            pre_probe_res: tuple[int, str, str, bool] | None = None
+            if probe_file_iso is not None and probe_file_iso.is_file():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    f_repro = ex.submit(
+                        _run_cleanroom_subprocess,
+                        [sys.executable, "-c", launcher],
+                        cwd=tmp_root,
+                        env=env,
+                        timeout_s=timeout_s,
+                    )
+                    f_probe = ex.submit(_exec_probe_bg)
+                    try:
+                        rc, out_s, err_s, timed_out, elapsed = f_repro.result()
+                    finally:
+                        try:
+                            pre_probe_res = f_probe.result()
+                        except Exception:
+                            pre_probe_res = None
+            else:
+                rc, out_s, err_s, timed_out, elapsed = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", launcher], cwd=tmp_root, env=env, timeout_s=timeout_s,
+                )
+
+            if timed_out:
+                hard.append(f"offline reproduce.py timed out after {timeout_s}s (must run fast offline <= {timeout_s}s)")
+                metrics["repro_seconds"] = timeout_s
+                return
+            metrics["repro_seconds"] = elapsed
+            if rc != 0:
+                hard.append(f"clean-room offline reproduce.py failed (rc={rc} in {elapsed}s): {(err_s or out_s or '')[-600:].strip()}")
+                return
+            repro_scen = tmp_out / "scenarios.csv"
+            if not repro_scen.is_file():
+                hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
+                return
+            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
+            hard.extend(probe_hard_pre)
+            warn.extend(probe_warn_pre)
+            raw_probe_out: tuple[int, str, str, bool] | None = None
+            if probe_file_iso is not None:
+                raw_probe_out = _run_cleanroom_coupling_probe(
+                    app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv, timeout_s,
+                    hard, warn, metrics, locked_contract_path=locked_contract_path,
+                    probe_file=probe_file_iso, precomputed_probe=pre_probe_res,
+                )
+            _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+            probe_ok_to_cache = (
+                probe_file_iso is None
+                or (raw_probe_out is not None and raw_probe_out[0] == 0 and not raw_probe_out[3])
             )
-            _run_cleanroom_coupling_probe(
-                app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv, timeout_s, hard, warn, metrics,
-                locked_contract_path=locked_contract_path,
-            )
-        _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+            if (
+                cache_root is not None
+                and cache_key is not None
+                and probe_ok_to_cache
+                and not _tree_has_symlink(tmp_out)
+            ):
+                _save_cleanroom_cache_entry(cache_root, cache_key, tmp_out, elapsed, raw_probe_out)
 
 
 _BOLTON_FUNC_RE = re.compile(

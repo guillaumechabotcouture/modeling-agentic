@@ -328,7 +328,8 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
                 s2_cum["usd"] = 24.0
             elif tag == "stage5_publish_imrad":
                 (work / "output" / "publication_brief.md").write_text("# IMRaD\n" + ("Verified prose. " * 450), encoding="utf-8")
-                s2_cum["usd"] = 27.5
+                # Fresh Stage 5 session (v4.6.0): incremental cost $3.50 summed cleanly with $24.00 Stage 2b session!
+                return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 2, "cost_usd": 3.5, "final_text": "ok"}
             else:
                 s2_cum["usd"] += 1.0
             return {"rc": 0, "timed_out": False, "seconds": 0.2, "turns": 2, "cost_usd": s2_cum["usd"], "final_text": "ok"}
@@ -402,6 +403,7 @@ def test_v340_consortium_boxloop_isolation_autopsy_and_multisession_cost() -> No
         assert seen_resume["stage2a_consortium_A"] is False
         assert seen_resume["stage2a_model_calibrate"] is False  # Fresh context anti-anchoring!
         assert seen_resume["stage2b_policy_report"] is True
+        assert seen_resume["stage5_publish_imrad"] is False  # Fresh compact Stage 5 publish session (v4.6.0)!
         assert seen_stages.index("stage15_physics_critic") < seen_stages.index("stage2a_mechanism_autopsy")
         assert seen_stages.index("stage2a_mechanism_autopsy") < seen_stages.index("stage2a_model_calibrate")
 
@@ -995,7 +997,7 @@ def test_pivotal_triage_scoped_claims_and_p1_regressions() -> None:
             return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS"}'}
 
         m2 = V3Orchestrator(
-            V3Config(app_dir=app2, log_dir=app2 / "logs", builder="codex", compute_mode="local", max_cal_repairs=0),
+            V3Config(app_dir=app2, log_dir=app2 / "logs", builder="codex", compute_mode="local", max_cal_repairs=0, consolidate_stage2a5_repairs=False),
             builder_runner=b2, critic_runner=c2, verify_runner=lambda **_: {"ok": True},
         ).run("Evidence-limited and P1-3/P1-4 test")
         assert "stage2a5_pivotal_backtrack" not in seen2  # no wasted backtrack when only evidence_limited/review_unavailable remain
@@ -1040,7 +1042,7 @@ def test_stage125_data_sufficiency_dry_run_seal_and_topup() -> None:
                     encoding="utf-8",
                 )
             elif tag == "stage125_data_topup":
-                assert resume  # resumes Stage 1 session while web fetch is still open
+                assert not resume  # Fresh compact Stage 1.25 top-up session (v4.6.0) while web fetch is still open
                 topup_prompts.append(prompt)
                 # Top-up extracts clean UTF-8 CSV, lists raw JSON under withhold_files, and fetches local unit costs
                 csv_bytes = b"year,cases\n2020,100\n2022,250\n"

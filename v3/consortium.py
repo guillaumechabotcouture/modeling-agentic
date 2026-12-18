@@ -65,8 +65,9 @@ _SEVERE_FAILURE_PREFIXES = (
 )
 _LAB_WALL_CAP_S = 1500.0
 _LAB_SPEND_CAP_USD = 22.0
-_LAB_PROBE_TIMEOUT_S = 600
+_LAB_PROBE_TIMEOUT_S = 360
 _LAB_PROBE_BUDGET_USD = 5.50
+_CONSORTIUM_TEAM_A_TIMEOUT_S = 420
 
 
 def _safe_round(val: float | None, ndigits: int = 4) -> float | None:
@@ -1908,7 +1909,7 @@ def run_upfront_lab(
     _runner_failures_out: list[bool] | None = None,
 ) -> dict[str, Any]:
     """Run conditional fast-probe Upfront Experimentation Lab (<= 2 waves, <= 1500s wall, holdout_looks = 0)."""
-    max_rounds = min(2, max(0, int(getattr(orch.cfg, "max_upfront_lab_rounds", 2))))
+    max_rounds = min(2, max(0, int(getattr(orch.cfg, "max_upfront_lab_rounds", 1))))
     probe_budget = round(_LAB_PROBE_BUDGET_USD, 2)
     budget_note = _provider_budget_enforcement_note(orch, probe_budget)
     if not getattr(orch.cfg, "enable_upfront_lab", True) or max_rounds < 1 or not bakeoff.get("needs_upfront_lab"):
@@ -2075,7 +2076,7 @@ def run_upfront_lab(
                             fb_res = _call_builder_lab(
                                 orch, fb_tag, prompt, resume=False, budget=probe_budget, timeout_s=fb_tmo,
                                 cwd=probe_dir, cfg_dir_override=cfg_base / f"{orch.cfg.builder}_{fb_sid}",
-                                session_id=fb_sid, track_main_cap=False, effort="medium",
+                                session_id=fb_sid, track_main_cap=False, effort="low",
                             )
                             with runner_lock:
                                 lab_runner_failures.append(_runner_failed(fb_res))
@@ -2092,7 +2093,7 @@ def run_upfront_lab(
                     res = _call_builder_lab(
                         orch, tag, prompt, resume=False, budget=probe_budget, timeout_s=cur_tmo,
                         cwd=probe_dir, cfg_dir_override=cfg_base / f"{orch.cfg.builder}_{sid}",
-                        session_id=sid, track_main_cap=False, effort="medium",
+                        session_id=sid, track_main_cap=False, effort="low",
                     )
                     with runner_lock:
                         lab_runner_failures.append(_runner_failed(res))
@@ -2338,7 +2339,7 @@ def run_consortium_and_autopsy(
     orch._call_builder(
         "stage15_physics_memo", instruction + "\n\n" + STAGE15_PHYSICS_MEMO_PROMPT,
         resume=False, budget=orch._builder_cap(9.0, budget_scale, min_headroom=3.5),
-        session_id="builder_s15_sealed", track_main_cap=True,
+        session_id="builder_s15_sealed", track_main_cap=True, effort="medium",
     )
     phys_res, phys_mut, _ = orch._run_guarded_critic(
         "stage15_physics_critic", STAGE15_PHYSICS_CRITIQUE_PROMPT.format(instruction=instruction),
@@ -2368,14 +2369,15 @@ def run_consortium_and_autopsy(
     prompt_a = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(charter_label="A", charter_name="Charter A", work_dir=str(work_a), instruction=instruction)
     prompt_b = STAGE2A_CONSORTIUM_CHARTER_PROMPT.format(charter_label="B", charter_name="Charter B", work_dir=str(work_b), instruction=instruction)
     cons_tmo = max(300, int(orch.cfg.consortium_timeout_s)) if orch.cfg.consortium_timeout_s else None
+    team_a_tmo = min(cons_tmo, _CONSORTIUM_TEAM_A_TIMEOUT_S) if cons_tmo else _CONSORTIUM_TEAM_A_TIMEOUT_S
     proto_budget = round(6.5 * budget_scale, 2)
 
     charter_runs_failed: list[bool] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         f_a = ex.submit(
             orch._call_builder, "stage2a_consortium_A", prompt_a, resume=False, budget=proto_budget,
-            timeout_s=cons_tmo, cwd=work_a, cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_A",
-            session_id="consortium_A", track_main_cap=False, effort="medium",
+            timeout_s=team_a_tmo, cwd=work_a, cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_A",
+            session_id="consortium_A", track_main_cap=False, effort="low",
         )
         f_b = ex.submit(
             orch._call_peer_builder, "stage2a_consortium_B", prompt_b, cwd=work_b,
@@ -2403,9 +2405,9 @@ def run_consortium_and_autopsy(
             res_fb = orch._call_builder(
                 "stage2a_consortium_B_fallback",
                 prompt_b + "\n\nIMPORTANT: Build Charter B cleanly from scratch as a genuinely distinct mechanistic alternative to Charter A (isolated workspace; zero shared state with Charter A).",
-                resume=False, budget=proto_budget, timeout_s=cons_tmo, cwd=work_b,
+                resume=False, budget=proto_budget, timeout_s=team_a_tmo, cwd=work_b,
                 cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_B_fallback",
-                session_id="consortium_B_fallback", track_main_cap=False, effort="medium",
+                session_id="consortium_B_fallback", track_main_cap=False, effort="low",
             )
             charter_runs_failed.append(_runner_failed(res_fb))
         except Exception as exc:
@@ -2442,7 +2444,7 @@ def run_consortium_and_autopsy(
     will_run_lab = bool(
         bakeoff.get("needs_upfront_lab")
         and getattr(orch.cfg, "enable_upfront_lab", True)
-        and int(getattr(orch.cfg, "max_upfront_lab_rounds", 2)) >= 1
+        and int(getattr(orch.cfg, "max_upfront_lab_rounds", 1)) >= 1
     )
     lab_plan_inst = STAGE2A_AUTOPSY_LAB_PLAN_INSTRUCTION if will_run_lab else ""
     autopsy_imgs = [p for p in (bakeoff.get("diagnostic_images") or []) if Path(p).is_file()][:4]

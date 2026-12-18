@@ -1721,10 +1721,11 @@ def test_32_pr505_effort_routing_lean_charter_and_binary_cache() -> None:
             verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
         ).run("Effort routing test")
 
-        assert seen_efforts["stage2a_consortium_A"] == "medium", seen_efforts
-        assert seen_efforts["stage2a_consortium_B_fallback"] == "medium", seen_efforts
-        for core_stage in ("stage1_acquire_eda", "stage15_physics_memo", "stage2a_model_calibrate", "stage2b_policy_report", "stage5_publish_imrad"):
-            assert seen_efforts.get(core_stage) is None, (core_stage, seen_efforts)
+        assert seen_efforts["stage2a_consortium_A"] == "low", seen_efforts
+        assert seen_efforts["stage2a_consortium_B_fallback"] == "low", seen_efforts
+        for med_stage in ("stage1_acquire_eda", "stage15_physics_memo", "stage2b_policy_report", "stage5_publish_imrad"):
+            assert seen_efforts.get(med_stage) == "medium", (med_stage, seen_efforts)
+        assert seen_efforts.get("stage2a_model_calibrate") is None, seen_efforts
 
         # 3. Host-side SHA-256 Claude binary cache: downloads once, hits cache on repeat, falls back offline, rejects bad SHA.
         cache_dir = root / "claude_cache"

@@ -419,6 +419,7 @@ def pack_run_bundle(
                     "governance_appendix.html",
                     "calibration_dashboard.html",
                     "holdout_eval.json",
+                    "holdout_fit.csv",
                     "model_spec.yaml",
                 })
                 out_dir = app_p / "output"

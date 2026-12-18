@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v3 import claim_review
-from v3.holdout_seal import HoldoutSealManager, calibration_state_digest, strip_post_unlock_metadata
+from v3.holdout_seal import HoldoutSealManager, calibration_state_digest
 from v3.orchestrator import V3Config, V3Orchestrator
 
 
@@ -92,7 +92,7 @@ def test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck
             return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
 
         meta = V3Orchestrator(
-            V3Config(app_dir=app, log_dir=root / "logs_clean", state_dir=root / "state_clean", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            V3Config(app_dir=app, log_dir=root / "logs_clean", state_dir=root / "state_clean", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_clean, critic_runner=c_clean, verify_runner=v_clean,
         ).run("Bug 1 clean calibration keep test")
         assert "stage2a5_finding_repair" not in seen_tags
@@ -323,47 +323,45 @@ def test_single_look_post_unlock_calibration_json_immutability_and_g1_amplitude_
         assert mgr.seal_from_contract()["seal_status"] == "sealed"
         assert mgr.unlock_for_holdout()["holdout_looks"] == 1
         assert mgr.verify_frozen_integrity()["ok"] is True
-        # Frozen model/posterior files have write bits cleared; calibration.json stays writable for holdout append
+        # Frozen model, posterior, AND Stage-2a calibration.json/calibration_fit.csv have write bits cleared (0444)!
         assert not bool(stat.S_IMODE((app / "model" / "calibrate.py").stat().st_mode) & 0o222)
         assert not bool(stat.S_IMODE((app / "output" / "posterior_samples.npz").stat().st_mode) & 0o222)
-        assert bool(stat.S_IMODE((app / "output" / "calibration.json").stat().st_mode) & 0o200)
+        assert not bool(stat.S_IMODE((app / "output" / "calibration.json").stat().st_mode) & 0o222)
+        assert not bool(stat.S_IMODE((app / "output" / "calibration_fit.csv").stat().st_mode) & 0o222)
 
-        # Legitimate post-unlock metadata updates (ready_for_policy_runs, holdout, stage2b_status, notes, timing) -> holdout_looks == 1!
-        legit_cal = {
-            **base_cal,
-            "stage": "stage2b",
-            "wall_seconds": 55.2,
-            "stage2a_status": {"ready_for_policy_runs": True, "acceptance_gates_cleared": True},
-            "ready_for_policy_runs": True,
-            "policy_admitted": True,
-            "holdout": {"wape": 0.16, "n_rows": 1},
-            "stage2b_status": "completed",
-            "notes": ["Scored frozen posterior once on unlocked holdout."],
-            "empirical_benchmarks": {"anchor_mean": 11.0},
-        }
-        (app / "output" / "calibration.json").write_text(json.dumps(legit_cal), encoding="utf-8")
-        (app / "output" / "calibration_fit.csv").write_text(
-            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2017,all,cases,train,10.0,10.20,8.0,12.0\n2018,all,cases,train,12.0,11.80,9.0,15.0\n2019,all,cases,holdout,20,18.5,14,24\n",
+        # Stage-2b writes post-unlock holdout scoring exclusively to holdout_eval.json & holdout_fit.csv -> holdout_looks == 1!
+        (app / "output" / "holdout_eval.json").write_text(
+            json.dumps({
+                "stage": "stage2b",
+                "wape": 0.16,
+                "n_rows": 1,
+                "notes": ["Scored frozen posterior once on unlocked holdout."],
+                "empirical_benchmarks": {"anchor_mean": 11.0},
+            }),
+            encoding="utf-8",
+        )
+        (app / "output" / "holdout_fit.csv").write_text(
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2019,all,cases,holdout,20,18.5,14,24\n",
             encoding="utf-8",
         )
         assert mgr.verify_frozen_integrity()["ok"] is True
         assert mgr.record_post_unlock_evaluation(label="s2b_legit")["holdout_looks"] == 1
 
-        # Smuggling core parameters inside `holdout` or `notes` MUST NOT be stripped!
-        smuggled = strip_post_unlock_metadata({"notes": {"fitted_beta": 2.9}, "holdout": {"posterior_mean": 2.9}})
-        assert "notes" in smuggled and "holdout" in smuggled, smuggled
-
-        # Tampering with calibration.json fitted_params post-unlock MUST fail integrity & bump holdout_looks -> 2!
-        tampered = {**legit_cal, "fitted_params": {"beta": 2.9, "gamma": 0.25}}
+        # Tampering with byte-frozen calibration.json post-unlock (even after chmod +w) MUST fail integrity & bump holdout_looks -> 2!
+        cal_orig_bytes = (app / "output" / "calibration.json").read_bytes()
+        os.chmod(app / "output" / "calibration.json", 0o644)
+        tampered = {**base_cal, "fitted_params": {"beta": 2.9, "gamma": 0.25}}
         (app / "output" / "calibration.json").write_text(json.dumps(tampered), encoding="utf-8")
         integ = mgr.verify_frozen_integrity()
         assert integ["ok"] is False and integ["state_unchanged"] is False and integ["changed_scope"] == "state", integ
+        assert any("calibration.json" in d for d in integ["changed_details"]), integ["changed_details"]
         assert mgr.record_post_unlock_evaluation(label="tamper_cal")["holdout_looks"] == 2
 
         # Restore calibration.json, then tamper pre-holdout CI in calibration_fit.csv -> bumps holdout_looks -> 3!
-        (app / "output" / "calibration.json").write_text(json.dumps(legit_cal), encoding="utf-8")
+        (app / "output" / "calibration.json").write_bytes(cal_orig_bytes)
+        os.chmod(app / "output" / "calibration_fit.csv", 0o644)
         (app / "output" / "calibration_fit.csv").write_text(
-            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2017,all,cases,train,10.0,10.20,1.0,99.0\n2018,all,cases,train,12.0,11.80,9.0,15.0\n2019,all,cases,holdout,20,18.5,14,24\n",
+            "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2017,all,cases,train,10.0,10.20,1.0,99.0\n2018,all,cases,train,12.0,11.80,9.0,15.0\n",
             encoding="utf-8",
         )
         assert mgr.record_post_unlock_evaluation(label="tamper_ci")["holdout_looks"] == 3
@@ -428,10 +426,10 @@ def test_holdout_seal_bypass_fixes_and_false_second_look_elimination() -> None:
         assert not bool(stat.S_IMODE((app / "output" / "posteriorH1.csv").stat().st_mode) & 0o222)
         assert not bool(stat.S_IMODE((app / "output" / "stacking_weights.json").stat().st_mode) & 0o222)
 
-        # Benign post-unlock holdout scoring fields + empirical_benchmarks + brand-new downstream helper/plot scripts -> holdout_looks == 1!
-        benign_cal = {
-            **base_cal,
-            "holdout": {
+        # Post-unlock holdout scoring written to separate output/holdout_eval.json & output/holdout_fit.csv
+        # + brand-new downstream helper/plot scripts -> holdout_looks == 1 (zero key-regex false positives)!
+        (app / "output" / "holdout_eval.json").write_text(
+            json.dumps({
                 "n_draws": 1000,
                 "sample_size": 6,
                 "out_of_sample_wape": 0.15,
@@ -442,17 +440,13 @@ def test_holdout_seal_bypass_fixes_and_false_second_look_elimination() -> None:
                 "pooled_wape": 0.15,
                 "posterior_predictive_coverage": 0.92,
                 "weights_used": {"H1": 0.6, "H2": 0.4},
-            },
-            "empirical_benchmarks": {
-                "n_draws": 500,
-                "by_hypothesis": {"H1": {"passed": True}},
-                "weights_used": {"H1": 0.6, "H2": 0.4},
-            },
-        }
-        (app / "output" / "calibration.json").write_text(json.dumps(benign_cal), encoding="utf-8")
-        (app / "output" / "calibration_fit.csv").write_text(
+                "empirical_benchmarks": {"n_draws": 500, "by_hypothesis": {"H1": {"passed": True}}},
+            }),
+            encoding="utf-8",
+        )
+        (app / "output" / "holdout_fit.csv").write_text(
             "period,stratum,metric,split,observed,predicted,ci_low,ci_high\n"
-            "2017,all,cases,train,10,10.2,8,12\n2018,all,cases,train,12,11.8,9,15\n2019,all,cases,holdout,20,19.1,15,24\n",
+            "2019,all,cases,holdout,20,19.1,15,24\n",
             encoding="utf-8",
         )
         for helper in ("fig1_schematic.py", "plot_frontier.py", "policy_grid.py", "make_brief.py", "summary_tables.py"):
@@ -460,26 +454,16 @@ def test_holdout_seal_bypass_fixes_and_false_second_look_elimination() -> None:
         assert mgr.verify_frozen_integrity()["ok"] is True
         assert mgr.record_post_unlock_evaluation(label="benign_s2b")["holdout_looks"] == 1
 
-        # Smuggling fitted/posterior mutation payloads inside holdout MUST NOT be stripped!
-        for key, payload in (
-            ("fitted_parameters", {"beta": 2.9}),
-            ("posterior_draws", [1.1, 2.9]),
-            ("mcmc_chains", {"c1": [1, 2]}),
-            ("log_likelihood", -50.2),
-            ("train_fit", {"wape": 0.05}),
-        ):
-            res = strip_post_unlock_metadata({"holdout": {key: payload}})
-            assert "holdout" in res, (key, res)
-
         # Bypass fix 1: tampering posteriorH1.csv bumps holdout_looks -> 2!
         os.chmod(app / "output" / "posteriorH1.csv", 0o644)
         (app / "output" / "posteriorH1.csv").write_text("draw,beta\n0,9.9\n", encoding="utf-8")
         assert mgr.record_post_unlock_evaluation(label="tamper_post_h1")["holdout_looks"] == 2
 
-        # Bypass fix 2: tampering pre-holdout 'predicted' column in calibration_fit.csv bumps holdout_looks -> 3!
+        # Bypass fix 2: tampering byte-frozen calibration_fit.csv bumps holdout_looks -> 3!
+        os.chmod(app / "output" / "calibration_fit.csv", 0o644)
         (app / "output" / "calibration_fit.csv").write_text(
             "period,stratum,metric,split,observed,predicted,ci_low,ci_high\n"
-            "2017,all,cases,train,10,99.9,8,12\n2018,all,cases,train,12,11.8,9,15\n2019,all,cases,holdout,20,19.1,15,24\n",
+            "2017,all,cases,train,10,99.9,8,12\n2018,all,cases,train,12,11.8,9,15\n",
             encoding="utf-8",
         )
         assert mgr.record_post_unlock_evaluation(label="tamper_predicted_col")["holdout_looks"] == 3
@@ -585,7 +569,7 @@ def test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock() -> 
             return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'}
 
         meta_cc = V3Orchestrator(
-            V3Config(app_dir=app_cc, log_dir=root / "logs_cc", state_dir=root / "state_cc", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            V3Config(app_dir=app_cc, log_dir=root / "logs_cc", state_dir=root / "state_cc", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_cc, critic_runner=c_cc,
             verify_runner=lambda **_: {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.10}},
         ).run("Clean-to-clean regression guard test")
@@ -796,7 +780,7 @@ def test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards() -> None:
             return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
 
         meta = V3Orchestrator(
-            V3Config(app_dir=app, log_dir=root / "logs_mono", state_dir=root / "state_mono", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            V3Config(app_dir=app, log_dir=root / "logs_mono", state_dir=root / "state_mono", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_mono, critic_runner=c_mono, verify_runner=v_mono,
         ).run("Stage 2a.5 monotonicity guard test")
         pre_logs = [e for e in meta["repair_progress_log"] if e["loop"] == "stage2a5_pre_policy_repair"]
@@ -881,25 +865,25 @@ def test_v43_polish_holdout_benign_keys_stage2a_verdict_and_blocked_repro() -> N
         assert mgr.seal_from_contract()["seal_status"] == "sealed"
         assert mgr.unlock_for_holdout()["holdout_looks"] == 1
 
-        # Benign post-unlock holdout evaluation payload -> must stay holdout_looks == 1
-        benign_cal = dict(base_cal)
-        benign_cal["generated_unix"] = 1797319999.5
-        benign_cal["holdout"] = {
-            "wape": 0.14,
-            "refit": False,
-            "recalibrated": False,
-            "parameters_refitted": False,
-            "n_draws_per_hypothesis": 400,
-            "n_mw_draws": 1000,
-            "posterior_draws_used": 200,
-        }
-        (app_h / "output" / "calibration.json").write_text(json.dumps(benign_cal), encoding="utf-8")
+        # Post-unlock holdout evaluation written to separate output/holdout_eval.json -> must stay holdout_looks == 1
+        (app_h / "output" / "holdout_eval.json").write_text(
+            json.dumps({
+                "wape": 0.14,
+                "refit": False,
+                "recalibrated": False,
+                "parameters_refitted": False,
+                "n_draws_per_hypothesis": 400,
+                "n_mw_draws": 1000,
+                "posterior_draws_used": 200,
+            }),
+            encoding="utf-8",
+        )
         led_ok = mgr.record_post_unlock_evaluation(label="verify_full")
         assert led_ok["holdout_looks"] == 1, led_ok
 
-        # Adversarial refit=True inside holdout block -> MUST bump holdout_looks == 2
-        adv_cal = json.loads(json.dumps(benign_cal))
-        adv_cal["holdout"]["refit"] = True
+        # Tampering with byte-frozen calibration.json after chmod -> MUST bump holdout_looks == 2
+        os.chmod(app_h / "output" / "calibration.json", 0o644)
+        adv_cal = dict(base_cal, fitted_parameters={"beta": 9.99})
         (app_h / "output" / "calibration.json").write_text(json.dumps(adv_cal), encoding="utf-8")
         led_adv = mgr.record_post_unlock_evaluation(label="verify_full")
         assert led_adv["holdout_looks"] == 2, led_adv

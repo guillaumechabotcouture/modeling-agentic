@@ -288,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     lab_grp = ap.add_mutually_exclusive_group()
     lab_grp.add_argument("--enable-upfront-lab", dest="enable_upfront_lab", action="store_true", default=True)
     lab_grp.add_argument("--no-upfront-lab", dest="enable_upfront_lab", action="store_false")
-    ap.add_argument("--max-upfront-lab-rounds", type=int, default=2, help="Maximum conditional Upfront Lab waves (0-2)")
+    ap.add_argument("--max-upfront-lab-rounds", type=int, default=1, help="Maximum conditional Upfront Lab waves (0-2)")
     ap.add_argument("--stop-after", choices=STOP_AFTER_POINTS, default=None, help="Stop cleanly after a pipeline phase (holdout remains sealed)")
     ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto")
     ap.add_argument("--compute-cap-core-hours", type=float, default=None)

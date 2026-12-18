@@ -47,7 +47,7 @@ STRUCTURAL_REPAIR_CODES = frozenset({
     "CONV_RHAT", "CONV_ESS", "CONV_WALL_STOP", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
     "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "SATURATION_RATIO",
-    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE",
     "FIT_ROLLING_COLLAPSE", "PIVOTAL_TARGET_MISS", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
 })
 _HIST_ATTEMPT_KEYS = frozenset({
@@ -154,7 +154,6 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("POST_FREEZE_BOLTON", ("post_freeze_bolton", "post-freeze epidemiological bolt-on", "post-freeze operator split", "monkey-patch", "in_frozen_engine=false")),
     ("TREATED_BILLED_MISMATCH", ("treated_billed_mismatch",)),
     ("REPLICATE_IMBALANCE", ("replicate_imbalance", "dropped active replicate", "replicate balance")),
-    ("POST_UNLOCK_METADATA_SCHEMA", ("post_unlock_metadata_schema", "disallowed diagnostic-echo key")),
     ("COUPLING_FAIL", ("coupling",)),
     ("SATURATION_RATIO", ("saturation",)),
     ("SPEC_NOT_JSON_SAFE", ("not json-serializable", "non-json-serializable")),

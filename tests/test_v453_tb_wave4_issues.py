@@ -149,9 +149,6 @@ def test_issue_537_holdout_eval_zero_refit_and_seal_metadata_idempotent(tmp_path
     }
     ho_p.write_text(json.dumps(ho_payload, indent=2), encoding="utf-8")
 
-    hard_hits, schema_hits = holdout_seal._scan_post_unlock_payload(ho_payload)
-    assert hard_hits == [] and schema_hits == []
-
     # Repeated verify_full / record_post_unlock_evaluation calls MUST remain idempotent at holdout_looks==1
     for i in range(3):
         integ = mgr.verify_frozen_integrity()
@@ -161,24 +158,23 @@ def test_issue_537_holdout_eval_zero_refit_and_seal_metadata_idempotent(tmp_path
 
 
 def test_issue_537_adversarial_zero_refit_false_and_key_attribution(tmp_path: Path) -> None:
-    bad_cases = [
-        ({"zero_refit": False}, "zero_refit"),
-        ({"single_look": False}, "single_look"),
-        ({"parameters_frozen": False}, "parameters_frozen"),
-        ({"refit_count": 1}, "refit_count"),
-        ({"refit_count": True}, "refit_count"),
-        ({"seal_status": {"refit": True}}, "seal_status"),
-    ]
-    for idx, (payload, expected_key) in enumerate(bad_cases):
-        mgr = _make_sealed_workspace(tmp_path / f"ws_537_adv_{idx}")
-        (tmp_path / f"ws_537_adv_{idx}" / "output" / "holdout_eval.json").write_text(
-            json.dumps(payload), encoding="utf-8",
-        )
-        integ = mgr.verify_frozen_integrity()
-        assert integ["ok"] is False and integ["core_ok"] is False, (idx, payload, integ)
-        assert any(expected_key in d for d in integ["changed_details"]), (expected_key, integ["changed_details"])
-        led = mgr.record_post_unlock_evaluation(label=f"adv_{idx}")
-        assert led["holdout_looks"] == 2, (idx, led)
+    """Byte-freeze attribution: mutating frozen Stage-2a outputs or creating new posterior files latches holdout_looks=2."""
+    mgr = _make_sealed_workspace(tmp_path / "ws_537_tamper")
+    cal_p = tmp_path / "ws_537_tamper" / "output" / "calibration.json"
+    cal_p.chmod(0o644)
+    cal_p.write_text(json.dumps({"ess": 9999.0}), encoding="utf-8")
+    integ = mgr.verify_frozen_integrity()
+    assert integ["ok"] is False and integ["core_ok"] is False
+    assert any("calibration.json" in d for d in integ["changed_details"]), integ["changed_details"]
+    led = mgr.record_post_unlock_evaluation(label="tamper_cal")
+    assert led["holdout_looks"] == 2
+
+    mgr2 = _make_sealed_workspace(tmp_path / "ws_537_new_state")
+    (tmp_path / "ws_537_new_state" / "output" / "refit_posterior_draws.npz").write_bytes(b"NPZ")
+    integ2 = mgr2.verify_frozen_integrity()
+    assert integ2["ok"] is False and integ2["core_ok"] is False
+    assert any("refit_posterior_draws.npz" in d for d in integ2["changed_details"]), integ2["changed_details"]
+    assert mgr2.record_post_unlock_evaluation(label="new_state")["holdout_looks"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -614,33 +610,19 @@ def test_v453_review_issue_536_adversarial_bypasses_and_false_positives(tmp_path
 
 
 def test_v453_review_issue_537_adversarial_seal_enum_and_aliases(tmp_path: Path) -> None:
-    bad_hard, _ = holdout_seal._scan_post_unlock_payload({
-        "holdout_looks": 2,
-        "single_look": True,
-        "seal_status": "no change refit=True",
-    })
-    assert "holdout_looks" in bad_hard and "seal_status" in bad_hard, bad_hard
-
-    good_hard, good_schema = holdout_seal._scan_post_unlock_payload({
-        "refits": 0,
-        "seal_status": "unlocked_no_refit",
-        "holdout_looks": 1,
-        "zero_refit": True,
-    })
-    assert good_hard == [] and good_schema == []
-
-    # Top-level zero_refit=True stripped consistently with nested equivalent (whereas zero_refit=False is preserved)
-    stripped_ok = holdout_seal.strip_post_unlock_metadata({"ess": 800, "zero_refit": True, "refits": 0})
-    assert "zero_refit" not in stripped_ok and "refits" not in stripped_ok
-    stripped_bad = holdout_seal.strip_post_unlock_metadata({"ess": 800, "zero_refit": False})
-    assert stripped_bad.get("zero_refit") is False
-
-    # Non-dict JSON in holdout_eval.json gets explicit non_dict_json attribution
-    mgr = _make_sealed_workspace(tmp_path / "ws_537_nondict")
-    (tmp_path / "ws_537_nondict" / "output" / "holdout_eval.json").write_text("[1, 2, 3]", encoding="utf-8")
+    """v4.6.0 byte-freeze: separate output/holdout_eval.json & output/holdout_fit.csv never trip key regexes."""
+    mgr = _make_sealed_workspace(tmp_path / "ws_537_free_keys")
+    (tmp_path / "ws_537_free_keys" / "output" / "holdout_eval.json").write_text(
+        json.dumps({"refits": 0, "seal_status": "unlocked_no_refit", "holdout_looks": 1, "zero_refit": True}),
+        encoding="utf-8",
+    )
+    (tmp_path / "ws_537_free_keys" / "output" / "holdout_fit.csv").write_text(
+        "period,stratum,metric,split,observed,modeled\n2022,all,cases,holdout,130,128\n",
+        encoding="utf-8",
+    )
     integ = mgr.verify_frozen_integrity()
-    assert integ["core_ok"] is False
-    assert any("non_dict_json" in d for d in integ["changed_details"]), integ["changed_details"]
+    assert integ["ok"] is True and integ["core_ok"] is True
+    assert mgr.record_post_unlock_evaluation(label="free_keys")["holdout_looks"] == 1
 
 
 def test_v453_review_issue_538_child_count_argv_spoof_and_perm_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from v3 import handoff, verifier
+from v3._contract_utils import is_holdout_fit_split
 
 _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
     "CONV_RHAT", "CONV_ESS", "CONV_WALL_STOP", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
     "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "REPRO_FAIL", "DELIVERABLE_MISSING", "HOLDOUT_LOOKS_MISMATCH",
-    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE", "POST_UNLOCK_METADATA_SCHEMA",
+    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "REPLICATE_IMBALANCE",
     "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
     "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
     "INTERVENTION_CONTRACT_INVALID",
@@ -449,13 +450,18 @@ def write_study_ledger(app_dir: Path, out_path: Path) -> Path:
             except Exception:
                 ledger[key] = raw[:cap]
 
-    if (cfp := out / "calibration_fit.csv").is_file():
+    fit_sources = [p for p in (out / "calibration_fit.csv", out / "holdout_fit.csv") if p.is_file() and not p.is_symlink()]
+    if fit_sources:
         by_ss: dict[str, list[dict[str, Any]]] = {}
-        with cfp.open(encoding="utf-8", errors="replace") as f:
-            for row in csv.DictReader(f):
-                sp, mt, st = (row.get("split") or "unknown").strip().lower(), (row.get("metric") or "").strip(), (row.get("stratum") or "").strip()
-                k = f"{sp}:{mt}[{st}]" if st and st.lower() not in ("national", "all", "") else f"{sp}:{mt}"
-                by_ss.setdefault(k, []).append(row)
+        for cfp in fit_sources:
+            with cfp.open(encoding="utf-8", errors="replace") as f:
+                for row in csv.DictReader(f):
+                    default_sp = "holdout" if cfp.name == "holdout_fit.csv" else "unknown"
+                    sp, mt, st = (row.get("split") or default_sp).strip().lower(), (row.get("metric") or "").strip(), (row.get("stratum") or "").strip()
+                    if cfp.name == "holdout_fit.csv" and not is_holdout_fit_split(sp):
+                        continue
+                    k = f"{sp}:{mt}[{st}]" if st and st.lower() not in ("national", "all", "") else f"{sp}:{mt}"
+                    by_ss.setdefault(k, []).append(row)
         cal_sum: dict[str, Any] = {}
         for k, rows in by_ss.items():
             obs = [_to_float_safe(r.get("observed")) for r in rows]
@@ -546,8 +552,9 @@ def compute_exact_total_cost(stages: list[dict[str, Any]], builder_provider: str
     inc_sum = {"builder": 0.0, "critic": 0.0}
     for s in stages:
         role, cost = _infer_stage_role(s), float(s.get("cost_usd") or 0.0)
-        if s.get("cumulative_session") and s.get("session_id"):
-            key = (role, str(s["session_id"]))
+        eff_sid = s.get("claude_session_id") or s.get("session_id")
+        if s.get("cumulative_session") and eff_sid:
+            key = (role, str(eff_sid))
             if s.get("cost_estimated"):
                 est_tail[key] = est_tail.get(key, 0.0) + cost
             else:

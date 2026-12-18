@@ -28,7 +28,6 @@ def test_v455_single_source_of_truth_contract_binding() -> None:
     assert fc._row_ci_get is cu.row_ci_get
     assert dc._row_ci_get is cu.row_ci_get
     assert vc._row_ci_get is cu.row_ci_get
-    assert hs._fit_row_ci is cu.row_ci_str_lower
     assert hs._is_holdout_fit_split is cu.is_holdout_fit_split
     assert fc._is_holdout_fit_split is cu.is_holdout_fit_split
     assert cd._is_holdout_fit_split is cu.is_holdout_fit_split
