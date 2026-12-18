@@ -939,13 +939,11 @@ class EvidenceStore:
     def acquire_batch(self, tasks: Sequence[Mapping[str, Any]], *, max_workers: int = 8) -> list[dict[str, Any]]:
         from v3.lib import acquire_sources; return acquire_sources.acquire_batch(self, tasks, max_workers=max_workers)
 
-    # --- Thin delegators to v3.lib.acquire_scholarly and v3.lib.acquire_sources ---
-    def _ncbi_pubmed_search(self, *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
-        from v3.lib import acquire_scholarly; return acquire_scholarly._ncbi_pubmed_search(self, *args, **kwargs)
-    def epmc_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_search(self, *args, **kwargs)
-    def epmc_fetch_fulltext_tables(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_fetch_fulltext_tables(self, *args, **kwargs)
+    # --- Thin delegators to v3.lib.acquire_scholarly, acquire_figures, and acquire_sources ---
+    def _ncbi_pubmed_search(self, *args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]: from v3.lib import acquire_scholarly; return acquire_scholarly._ncbi_pubmed_search(self, *args, **kwargs)
+    def epmc_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]: from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_search(self, *args, **kwargs)
+    def epmc_fetch_fulltext_tables(self, *args: Any, **kwargs: Any) -> dict[str, Any]: from v3.lib import acquire_scholarly; return acquire_scholarly.epmc_fetch_fulltext_tables(self, *args, **kwargs)
+    def fetch_jats_figure_image(self, *args: Any, **kwargs: Any) -> dict[str, Any]: from v3.lib import acquire_figures; return acquire_figures.fetch_jats_figure_image(self, *args, **kwargs)
     def openalex_search(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         from v3.lib import acquire_scholarly; return acquire_scholarly.openalex_search(self, *args, **kwargs)
     def unpaywall_lookup(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1095,4 +1093,5 @@ def parse_html_tables(html_text: str) -> tuple[str, list[dict[str, Any]], str]:
     return re.sub(r"\s+", " ", "".join(p.title_parts)).strip(), p.tables, re.sub(r"\s+", " ", " ".join(p.text_parts)).strip()
 
 
+from v3.lib.acquire_figures import parse_jats_figures  # noqa: E402, F401
 from v3.lib.acquire_scholarly import _extract_openalex_work, _parse_pubmed_efetch_xml, _reconstruct_openalex_abstract, parse_jats_sections, parse_jats_tables, write_bibliography  # noqa: E402, F401
