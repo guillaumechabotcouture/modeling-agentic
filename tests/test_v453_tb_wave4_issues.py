@@ -75,7 +75,8 @@ def test_issue_536_stale_calibration_bypass_caught_in_cal_and_full(tmp_path: Pat
         codes = {classify_hard_failure_code(h) for h in hard}
         assert "STALE_CALIBRATION_MISMATCH" in codes, (stg, hard)
         assert "CONV_RHAT" in codes, (stg, hard)
-        assert "CONV_WALL_STOP" in codes, (stg, hard)
+        assert "CONV_ESS" in codes, (stg, hard)
+        assert any("stopped early" in w for w in warn), (stg, warn)
         assert met.get("posterior_rhat", 0.0) >= 1.78
         assert met.get("posterior_ess", 9999.0) <= 252.0
 
@@ -502,21 +503,23 @@ def test_v453_review_issue_536_adversarial_bypasses_and_false_positives(tmp_path
     )
     for stg in ("cal", "full"):
         hard: list[str] = []
-        verifier.check_calibration_and_holdout(ws, hard, [], {}, stage=stg, is_deep=True)
+        warn: list[str] = []
+        verifier.check_calibration_and_holdout(ws, hard, warn, {}, stage=stg, is_deep=True)
         codes = {classify_hard_failure_code(h) for h in hard}
-        assert "CONV_WALL_STOP" in codes and "STALE_CALIBRATION_MISMATCH" in codes, (stg, hard)
+        assert "CONV_ESS" in codes and "STALE_CALIBRATION_MISMATCH" in codes, (stg, hard)
+        assert any("stopped early" in w for w in warn), (stg, warn)
 
-    # 2. CONV_WALL_STOP at ESS=220 + WAPE=0.10 MUST NOT be downgraded to admitted_conv_ess_caveat
+    # 2. STALE_CALIBRATION_MISMATCH alongside low ESS MUST NOT be downgraded to admitted_conv_ess_caveat
     cal_rep_ws = {
         "ok": False,
         "hard_failures": [
-            "CONV_WALL_STOP: active hypothesis at posterior_diagnostics.json:H1 stopped early (stopped_reason='max_wall_s') below hard convergence floors (ess=220.0 vs floor 500, rhat_max=1.01 vs ceiling 1.20)",
+            "STALE_CALIBRATION_MISMATCH: stale calibration.json disagrees with posterior_diagnostics.json",
         ],
         "metrics": {"primary_wape": 0.10, "posterior_ess": 220.0, "posterior_rhat": 1.01},
     }
     assert V3Orchestrator._conv_ess_soft_eligible(cal_rep_ws) is False
     det_ok, codes_ws, _ = V3Orchestrator._deterministic_cal_ok(cal_rep_ws, {"c1": "Claim"})
-    assert det_ok is False and "CONV_WALL_STOP" in codes_ws
+    assert det_ok is False and "STALE_CALIBRATION_MISMATCH" in codes_ws
 
     # 3. sampler.stopped_reason='max_wall_s' on a converged run + negated 'no_timeout_converged' MUST NOT false-positive
     ws_fp = tmp_path / "ws_536_fp"

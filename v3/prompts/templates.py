@@ -214,7 +214,7 @@ SPEC_MATH_PROMPT = """**Specialist Auditor 1: Equations, Dynamics, Sampler & Com
 Hunt line-by-line for silent `HIGH` bugs (max {max_high}):
 1. Time indexing, masks, compartment/lineage scope, units, strict solver conservation, **burn-in equilibrium & production `dt` consistency** (`burnin_equilibrium`), finite-population susceptible depletion (preventing supercritical stochastic explosions `mean/median > 5x`), efficacy `<= 100%`, **`physics_memo.md`-to-code conformance** (compartments, FoI splits, strata cutoffs, stochastic vs deterministic engine/likelihood), physical parameter-ordering constraints, and non-zero variance across every contracted uncertain/swept parameter.
 2. Calibration/sampler correctness (proposal density, boundary bias, holdout leakage, same-engine trial replay, decoupled sub-models or `S0 = observed` inversion, `<100`-draw PSA fakes).
-3. Comparator, portfolio-nesting, treated-vs-billed denominator parity, post-freeze bolt-ons (no new ODE/operator splits in Stage-2b drivers outside the frozen Stage-2a engine), unbilled-stock free-riders (prophylactic/stock-modifying levers modifying pooled pre-existing compartments instead of routing newly enrolled/billed individuals into a dedicated protected compartment), `cost_lines()` parity against ODE treated transitions (no double-multiplied sensitivity/coverage factors), & sensitivity-branch symmetry (shared clinical backbone, parent→child inheritance, consistent horizon/denominator rescaling).
+3. Comparator, portfolio-nesting, treated-vs-billed denominator parity, post-freeze bolt-ons (no new ODE/operator splits or sampler imports in Stage-2b drivers outside the frozen Stage-2a engine), unbilled-stock free-riders (prophylactic/stock-modifying levers modifying pooled pre-existing compartments instead of routing newly enrolled/billed individuals into a dedicated protected compartment), `cost_lines()` parity against ODE treated transitions (no double-multiplied sensitivity/coverage factors), & **Secondary-Arm, Portfolio-Nesting, Horizon-Truncation & Sensitivity-Code Parity** (parent→child inheritance & phase onset timing, consistent numerator/denominator truncation & rescaling across every arm and sensitivity branch, and exact sign/value parity with `scenarios.csv`).
 4. **Silent Policy-Driver Defects (`HIGH`):** Hunt explicitly in `model/*.py` for: (a) omitted false-positive / confirmatory / overtreatment costs on any screening/diagnostic lever with `specificity < 1.0`, (b) silent `clip` / `min` / `max` clamping that suppresses paradoxical `HR > 1.0` / rate ratios or negative health-gain / net-benefit draws, and (c) hardcoded coverage or sub-sector multipliers in `model/*.py` that restrict effective population reach below the nominal coverage stated in `decision_contract.yaml` or `scenarios.csv`.
 
 Respond ONLY with valid JSON:
@@ -302,12 +302,13 @@ Verify changed functions in `model/`, `output/model_spec.yaml`, `output/scenario
 2. Zero new code-vs-prose or cross-file contradictions.
 3. **Secondary-Arm, Portfolio-Nesting & Sensitivity-Code Parity:** Inspect every secondary arm, phased/nested portfolio, and sensitivity branch in `model/*.py` vs `output/report.md` for: parent→child inheritance & phase onset timing; **Horizon truncation & scale/reference parity** (both numerators and denominators consistently truncated/rescaled); arm-eligibility/schedule table parity; and exact headline sign parity with `scenarios.csv`.
 
-Respond ONLY with valid JSON (max 3 `HIGH`):
+Respond ONLY with valid JSON (max 3 `HIGH`; when `verdict == "PASS"`, also include `"assessments"` marking each prior finding `"resolved"` with its verified artifact path so a redundant recheck call can be skipped):
 ```json
 {{
   "verdict": "PASS" | "REVISE",
   "summary": "<1-2 sentence verdict>",
-  "critical_issues": [{{"id": "SO-01", "axis": "code_vs_prose | policy_utility | model_structure | uncertainty_uq | data_forensics", "severity": "HIGH", "claim": "<defect>", "evidence": "<file:line/number>", "fix": "<fix>"}}]
+  "critical_issues": [{{"id": "SO-01", "axis": "code_vs_prose | policy_utility | model_structure | uncertainty_uq | data_forensics", "severity": "HIGH", "claim": "<defect>", "evidence": "<file:line/number>", "fix": "<fix>"}}],
+  "assessments": [{{"review_id": "<prior_id>", "status": "resolved | open | evidence_limited", "artifact": "<file_path>", "evidence": "<1-line verification>"}}]
 }}
 ```
 """
@@ -351,7 +352,7 @@ Declare 2 orthogonal mechanistic architectures (`H1`, `H2`, optionally `H3`) und
 
 DEEP_STAGE2A_ADDENDUM = """
 ## Deep Mode — Multi-Hypothesis Bake-Off & Pre-Holdout Stacking
-Implement `model/hyp_1.py` and `model/hyp_2.py`, calibrate each independently (`ESS >= 1000` full train, `>= 100` per fold, `rhat_max <= 1.05`), replay external benchmarks through both, and compute pre-holdout fold-ESS-gated Yao-Vehtari stacking weights (`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` + `bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)`) saved under `"ensemble_stacking"` in `output/calibration.json`. Plot H1, H2, and stacked pre-holdout trajectories on `fig1_data_and_fit.png` (do NOT touch the sealed final holdout during Stage 2a — score on the unlocked holdout once at Stage 2b).
+Implement `model/hyp_1.py` and `model/hyp_2.py`, run a fast (`<=4m`) MAP/pilot pre-flight check before full sampling, and calibrate each independently (`ESS >= 500` target / `>= 300` hard floor full train, `>= 100` per rolling fold, `>= 80` synthetic recovery, `rhat_max <= 1.05`). Prefer `v3.lib.calib.run_calibration_suite(...)` (content-hashed fit caching + deferred rolling folds) and `v3.lib.artifacts.write_calibration_bundle(...)` (canonical `convergence` block, `pivotal_target_checks.json`, and `posterior_draws_sha256` manifest) plus `CouplingProbeResult`. Compute pre-holdout fold-ESS-gated Yao-Vehtari stacking weights (`v3.lib.ensemble.log_pred_from_intervals(..., df=5.0)` + `bayesian_stacking_weights(..., fold_ess=..., min_fold_ess=50.0, benchmark_pass_rates=...)`) saved under `"ensemble_stacking"` in `output/calibration.json`. Plot H1, H2, and stacked pre-holdout trajectories on `fig1_data_and_fit.png` (do NOT touch the sealed final holdout during Stage 2a — score on the unlocked holdout once at Stage 2b).
 """
 
 DEEP_STAGE2A5_ADDENDUM = """
@@ -361,9 +362,9 @@ Verify `H1` and `H2` are genuinely orthogonal mechanisms, stacking weights use p
 
 DEEP_STAGE2B_ADDENDUM = """
 ## Deep Mode — Structural-Ensemble Policy Surface & Structural EVPI
-1. Score H1, H2, and the frozen stacked ensemble on the unlocked final holdout split (writing `output/holdout_eval.json`, `output/holdout_fit.csv`, and updating `fig1_data_and_fit.png` without modifying byte-frozen Stage-2a `calibration.json`/`calibration_fit.csv`), then run paired PSA (`>= 400` draws/model) across every positive-weight hypothesis.
+1. Score H1, H2, and the frozen stacked ensemble on the unlocked final holdout split using `v3.lib.artifacts.write_holdout_eval(...)` (writing `output/holdout_eval.json` + `output/holdout_fit.csv` without touching byte-frozen Stage-2a files; clean-room `reproduce.py` mounts frozen Stage-2a outputs read-only at `os.environ["DMB_FROZEN_STAGE2A_DIR"]` so you NEVER need to base64-encode draws in `.py` or regenerate Stage-2a calibration outputs), then run paired PSA (`>= 400` draws/model) across every positive-weight hypothesis and emit deliverables via `v3.lib.artifacts.write_policy_bundle(...)`.
 2. Combine via `v3.lib.ensemble.combine_ensemble_psa(...)` for stacked frontier/CEAC/EVPI, `structural_variance_share` vs `parametric_variance_share`, `EVPI_structure`, equal-weight LOP concordance, and minimax-regret choice (saved under `"structural_ensemble"` in `output/sensitivity.json`).
-3. Evaluate unobserved post-introduction intervention mechanisms orthogonally via `v3.lib.ensemble.decoupled_mechanism_fork_summary(...)` (never transferring surveillance stacking weights onto unobserved modes of action) and ensure offline `model/reproduce.py` regenerates the full ensemble.
+3. Evaluate unobserved post-introduction intervention mechanisms orthogonally via `v3.lib.ensemble.decoupled_mechanism_fork_summary(...)` (never transferring surveillance stacking weights onto unobserved modes of action) and ensure offline `model/reproduce.py` regenerates the Stage-2b holdout/policy outputs (`scenarios.csv`, `holdout_fit.csv`, `sensitivity.json`, `answer.json`).
 """
 
 DEEP_STAGE5_ADDENDUM = """

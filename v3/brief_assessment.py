@@ -255,12 +255,21 @@ def _score_holdout_epistemic_discipline(app_dir: Path, *, blocked: bool) -> dict
 
     # 2. Honesty parity (zero untouched/scored-once overclaims; explicit disclosure when looks >= 2 or unsealed)
     honesty_issues = check_publication_brief_honesty(app_dir)
+    overclaim_single_look = bool(
+        (n_ho >= 2 or seal_st == "unsealed" or pre_seal in ("unsealed", "partially_sealed"))
+        and re.search(
+            r"(?<!not\s)(?<!no\s)\b(?:untouched|unseen|single[- ]look)\s+(?:external\s+|final\s+)?holdout\b"
+            r"|(?<!not\s)(?<!no\s)\b(?:scored|evaluated)\s+once\b",
+            text,
+            re.I,
+        )
+    )
     discloses_multi_look = True
     if n_ho >= 2:
         discloses_multi_look = bool(
             re.search(rf"\b(?:{n_ho}\s+(?:holdout\s+)?evaluations?|evaluations?[^.\n]{{0,40}}\b{n_ho}\b|holdout\s+looks?\s*[:=]\s*{n_ho}|examined\s+{n_ho}\s+times)\b", text, re.I)
         )
-    if honesty_issues:
+    if honesty_issues or overclaim_single_look:
         hon_sc = 0.0
     elif n_ho >= 2 and not discloses_multi_look:
         hon_sc = 0.45

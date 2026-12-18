@@ -2927,5 +2927,136 @@ def read_holdout_seal_audit(app_dir: str | Path = ".") -> dict[str, Any]:
     }
 
 
+def _sha256_inputs_for_suite(
+    code_files: Sequence[str | Path] | None = None,
+    data_files: Sequence[str | Path] | None = None,
+    extra_sig: Any = None,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint over code files, data files, and prior/config specs."""
+    h = hashlib.sha256()
+    for grp, flist in (("code", code_files or ()), ("data", data_files or ())):
+        for fp in sorted(str(Path(x)) for x in flist):
+            p = Path(fp)
+            if p.is_file() and not p.is_symlink():
+                h.update(f"{grp}:{p.name}:{hashlib.sha256(p.read_bytes()).hexdigest()}\n".encode("utf-8"))
+            else:
+                h.update(f"{grp}:{fp}:MISSING\n".encode("utf-8"))
+    if extra_sig is not None:
+        h.update(json.dumps(extra_sig, sort_keys=True, default=str).encode("utf-8"))
+    return h.hexdigest()
+
+
+def run_calibration_suite(
+    hypotheses: Mapping[str, Any],
+    *,
+    folds: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    code_files: Sequence[str | Path] | None = None,
+    data_files: Sequence[str | Path] | None = None,
+    prior_specs: Mapping[str, Any] | None = None,
+    pre_fold_gate: Any | None = None,
+    max_workers: int = 1,
+) -> dict[str, Any]:
+    """Run full-train hypotheses first, gate before rolling folds, and cache `(hyp, fold)` fits by content SHA-256.
+
+    Parameters
+    ----------
+    hypotheses : mapping of `hyp_id -> callable(fold_id: str | None) -> dict`
+        Each callable executes a full-train fit when `fold_id is None` or a rolling fold fit when `fold_id` is a string.
+        Return dicts must be JSON-serializable (or numpy scalars/arrays converted to lists) for caching.
+    folds : sequence of fold identifiers (e.g. `("fold_1", "fold_2")`)
+        Deferred until after all full-train fits finish AND `pre_fold_gate(full_results)` returns truthy.
+    cache_dir : optional directory for exact content-hashed `(code, data, prior, hyp_id, fold_id)` JSON fit cache.
+    pre_fold_gate : optional `callable(full_results: dict[str, Any]) -> bool | tuple[bool, str]`
+        When it returns False (or `(False, reason)`), rolling folds are skipped immediately (fast-fail!).
+    """
+    croot = Path(cache_dir) if cache_dir is not None else None
+    if croot is not None:
+        croot.mkdir(parents=True, exist_ok=True)
+    base_sig = _sha256_inputs_for_suite(code_files=code_files, data_files=data_files)
+    cache_hits: list[str] = []
+    cache_misses: list[str] = []
+
+    def _fit_key(hyp_id: str, fold_id: str | None) -> str:
+        ps = (prior_specs or {}).get(hyp_id) if isinstance(prior_specs, Mapping) else None
+        raw = f"base:{base_sig}|hyp:{hyp_id}|fold:{fold_id or 'full_train'}|prior:{json.dumps(ps, sort_keys=True, default=str)}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _run_one(hyp_id: str, fn: Any, fold_id: str | None) -> tuple[str, str | None, Any, bool]:
+        tag = f"{hyp_id}:{fold_id or 'full_train'}"
+        if croot is not None:
+            cp = croot / f"fit_{_fit_key(hyp_id, fold_id)}.json"
+            if cp.is_file() and not cp.is_symlink():
+                try:
+                    cached = json.loads(cp.read_text(encoding="utf-8"))
+                    if isinstance(cached, dict) and cached.get("_suite_tag") == tag:
+                        return hyp_id, fold_id, cached.get("result"), True
+                except Exception:
+                    pass
+        res = fn(fold_id)
+        if croot is not None:
+            cp = croot / f"fit_{_fit_key(hyp_id, fold_id)}.json"
+            try:
+                tmp = croot / f".tmp_{cp.name}.{os.getpid()}"
+                tmp.write_text(json.dumps({"_suite_tag": tag, "result": res}, default=str), encoding="utf-8")
+                os.replace(str(tmp), str(cp))
+            except Exception:
+                pass
+        return hyp_id, fold_id, res, False
+
+    full_results: dict[str, Any] = {}
+    eff_workers = max(1, int(max_workers))
+    if eff_workers > 1 and len(hypotheses) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(hypotheses))) as ex:
+            futs = [ex.submit(_run_one, hid, hfn, None) for hid, hfn in hypotheses.items()]
+            for fut in futs:
+                hid, _fid, res, hit = fut.result()
+                full_results[hid] = res
+                (cache_hits if hit else cache_misses).append(f"{hid}:full_train")
+    else:
+        for hid, hfn in hypotheses.items():
+            _, _, res, hit = _run_one(hid, hfn, None)
+            full_results[hid] = res
+            (cache_hits if hit else cache_misses).append(f"{hid}:full_train")
+
+    gate_passed = True
+    gate_reason = "ok"
+    if pre_fold_gate is not None:
+        g_out = pre_fold_gate(full_results)
+        if isinstance(g_out, tuple) and len(g_out) >= 1:
+            gate_passed = bool(g_out[0])
+            gate_reason = str(g_out[1]) if len(g_out) > 1 else ("ok" if gate_passed else "pre_fold_gate_failed")
+        else:
+            gate_passed = bool(g_out)
+            gate_reason = "ok" if gate_passed else "pre_fold_gate_failed"
+
+    fold_results: dict[str, dict[str, Any]] = {}
+    if gate_passed and folds:
+        jobs = [(hid, hfn, str(fid)) for hid, hfn in hypotheses.items() for fid in folds]
+        if eff_workers > 1 and len(jobs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(jobs))) as ex:
+                futs = [ex.submit(_run_one, hid, hfn, fid) for hid, hfn, fid in jobs]
+                for fut in futs:
+                    hid, fid, res, hit = fut.result()
+                    assert fid is not None
+                    fold_results.setdefault(hid, {})[fid] = res
+                    (cache_hits if hit else cache_misses).append(f"{hid}:{fid}")
+        else:
+            for hid, hfn, fid in jobs:
+                _, _, res, hit = _run_one(hid, hfn, fid)
+                fold_results.setdefault(hid, {})[fid] = res
+                (cache_hits if hit else cache_misses).append(f"{hid}:{fid}")
+
+    return {
+        "full_train": full_results,
+        "folds": fold_results,
+        "folds_executed": bool(gate_passed and folds),
+        "pre_fold_gate_passed": gate_passed,
+        "pre_fold_gate_reason": gate_reason,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+    }
+
+
 from v3.lib.calib_samplers import surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
 

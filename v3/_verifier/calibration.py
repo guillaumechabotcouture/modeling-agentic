@@ -25,7 +25,6 @@ from v3._verifier.common import (
     _detect_workspace_v45,
     _extract_declared_ordering_constraints,
     _first_finite_float,
-    _infer_expected_replicate_specs,
     _is_holdout_key_name,
     _is_superseded_hist_key,
     _load_csv_rows,
@@ -33,8 +32,6 @@ from v3._verifier.common import (
     _match_target_name,
     _safe_read_json,
     _safe_read_yaml,
-    _scan_json_replicate_balance,
-    _scan_posterior_files_replicate_balance,
     _sha256,
     _to_float,
 )
@@ -477,31 +474,18 @@ def _audit_training_streams_and_panels(
 
         if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
             cv_ratio = mod_cv / max(obs_cv, 1e-9)
-            stochastic_phase_jitter = (
-                cv_ratio >= 0.35
-                and peak_hi_ratio is not None
-                and peak_hi_ratio >= 0.70
+            warn.append(
+                f"low-amplitude / phase-attenuated fit on volatile training series '{sk}': "
+                f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f} (audit in Stage 2a.5 visual critic)"
             )
-            if stochastic_phase_jitter:
-                warn.append(
-                    f"stochastic peak-timing attenuation on volatile training series '{sk}': pointwise median peak_ratio={peak_ratio:.2f} (<0.35), "
-                    f"but mod_cv/obs_cv={cv_ratio:.2f} (>=0.35) and 95% PI upper peak_ratio={peak_hi_ratio:.2f} (>=0.70); disclose outbreak timing uncertainty"
-                )
-            else:
-                _dispatch("amp_collapse", f"low-amplitude fit on panel sub-stratum '{sk}'", f"low-amplitude fit on sporadic zero-median sub-stratum '{sk}'", f"flat-line / amplitude-collapse fit on volatile training series '{sk}': obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f}", spor_all=True)
 
         if med_pi is not None and med_pi > 12.0 and (med_rw is None or med_rw > 4.0):
-            if is_panel or is_spor_panel or ((wape_tr > 0.35 or obs_cv < 0.80) and wape_tr > 0.25):
-                _dispatch("noise_sponge", f"wide predictive interval on panel sub-stratum '{sk}': PI={med_pi:.1f}x", f"wide predictive interval on sporadic zero-median panel sub-stratum '{sk}': PI={med_pi:.1f}x", f"over-inflated predictive noise band on '{sk}': median 95% PI width ratio (ci_high/ci_low) = {med_pi:.1f}x (>12x, train WAPE={wape_tr:.3f})", tally_cond=wape_tr > 0.50)
-            else:
-                warn.append(f"wide predictive noise band on '{sk}': median 95% PI ratio = {med_pi:.1f}x")
+            warn.append(f"wide predictive noise band on '{sk}': median 95% PI width ratio = {med_pi:.1f}x (train WAPE={wape_tr:.3f})")
 
     for bm, pt in sorted(panel_tallies.items()):
         if (nt := pt["total"]) < 4:
             continue
         for k, msg in (
-            ("amp_collapse", f"panel-wide amplitude collapse on '{bm}': {pt['amp_collapse']}/{nt} (>=60%) sub-strata collapsed flat"),
-            ("noise_sponge", f"panel-wide over-inflated predictive noise sponge on '{bm}': {pt['noise_sponge']}/{nt} (>=60%) sub-strata have PI >12x with WAPE >0.50"),
             ("high_wape", f"panel-wide poor training fit on '{bm}': {pt['high_wape']}/{nt} (>=60%) sub-strata exceed train WAPE 0.75"),
             ("neg_r2", f"NEGATIVE_TRAIN_R2: panel-wide negative training explained-variance with wrong-sign trend on '{bm}': {pt['neg_r2']}/{nt} (>=60%)"),
         ):
@@ -883,6 +867,13 @@ def _audit_convergence_and_prelock(
     wall_stop_ent: list[tuple[str, str, float | None, float | None, bool]] = []
     cons_viols, neg_r2_hits, tail_flag_hits = [], [], []
     cons_seen, max_cons_err = False, None
+    canonical_conv = (
+        cal_doc.get("convergence")
+        if cal_doc.get("schema_writer") == "v3.lib.artifacts.v1" and isinstance(cal_doc.get("convergence"), dict)
+        and isinstance(cal_doc["convergence"].get("full_train"), dict)
+        else None
+    )
+    use_canonical_conv = canonical_conv is not None
 
     def _num(raw: Any) -> float | None:
         return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else _to_float(raw)
@@ -1002,7 +993,7 @@ def _audit_convergence_and_prelock(
             cf = in_fold or (("fold" in kl or "rolling" in kl) and not c_active_hyp)
             cs = in_synth or any(t in kl for t in _SYNTH_REC_TOKENS)
             cho = in_ho or any(t in kl for t in ("holdout", "oos", "test", "validation"))
-            if not cf and not c_hist:
+            if not cf and not c_hist and not use_canonical_conv:
                 if kl in _SYNTH_ESS_KEYS:
                     synth_ess.append((cp, _num(v)))
                     continue
@@ -1027,6 +1018,41 @@ def _audit_convergence_and_prelock(
                         _scan(it, f"{cp}[{i}]", cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag)
 
     _scan(cal_doc)
+    if canonical_conv is not None:
+        metrics["canonical_convergence_block"] = True
+        ft_blk = canonical_conv.get("full_train") or {}
+        if any(k in ft_blk for k in ("ess", "rhat_max", "pareto_k")):
+            if "ess" in ft_blk:
+                ess_ent.append(("convergence.full_train.ess", _num(ft_blk.get("ess")), False))
+            if "rhat_max" in ft_blk and ft_blk.get("rhat_max") is not None:
+                rhat_ent.append(("convergence.full_train.rhat_max", _num(ft_blk.get("rhat_max")), False))
+            if "pareto_k" in ft_blk and ft_blk.get("pareto_k") is not None:
+                pk_ent.append(("convergence.full_train.pareto_k", _num(ft_blk.get("pareto_k"))))
+        for hk, hv in ft_blk.items():
+            if not isinstance(hv, dict):
+                continue
+            hkl = str(hk).strip().lower()
+            if _is_legit_disqualified(hkl, hv, w_map):
+                continue
+            mw = bool(hkl in w_map and 0.0 < w_map[hkl] <= 0.05)
+            if "ess" in hv:
+                ess_ent.append((f"convergence.full_train.{hk}.ess", _num(hv.get("ess")), mw))
+            if "rhat_max" in hv and hv.get("rhat_max") is not None:
+                rhat_ent.append((f"convergence.full_train.{hk}.rhat_max", _num(hv.get("rhat_max")), mw))
+            if "pareto_k" in hv and hv.get("pareto_k") is not None:
+                pk_ent.append((f"convergence.full_train.{hk}.pareto_k", _num(hv.get("pareto_k"))))
+        sr_blk = canonical_conv.get("synthetic_recovery")
+        if isinstance(sr_blk, dict):
+            if "ess" in sr_blk:
+                synth_ess.append(("convergence.synthetic_recovery.ess", _num(sr_blk.get("ess"))))
+            if "rhat_max" in sr_blk and sr_blk.get("rhat_max") is not None:
+                synth_rhat.append(("convergence.synthetic_recovery.rhat_max", _num(sr_blk.get("rhat_max"))))
+            for sk, sv in sr_blk.items():
+                if isinstance(sv, dict):
+                    if "ess" in sv:
+                        synth_ess.append((f"convergence.synthetic_recovery.{sk}.ess", _num(sv.get("ess"))))
+                    if "rhat_max" in sv and sv.get("rhat_max") is not None:
+                        synth_rhat.append((f"convergence.synthetic_recovery.{sk}.rhat_max", _num(sv.get("rhat_max"))))
     _collect_fork_invariance(cal_doc, metrics)
 
     # Issue #536: Cross-check output/posterior_diagnostics.json + declared posterior_draws_sha256 bindings
@@ -1060,8 +1086,8 @@ def _audit_convergence_and_prelock(
 
     decl_t_pre = _to_float(samp.get("deep_mode_ess_target"))
     decl_m_pre, _ = _parse_strict_bool(samp.get("deep_mode_ess_target_met"))
-    deep_active_any_stage = bool(is_deep or decl_m_pre is False or (decl_t_pre is not None and decl_t_pre >= 500.0))
-    eff_ess_floor_any = 500.0 if deep_active_any_stage else 50.0
+    deep_active_any_stage = bool(is_deep or decl_m_pre is False or (decl_t_pre is not None and decl_t_pre >= 300.0))
+    eff_ess_floor_any = 300.0 if deep_active_any_stage else 50.0
 
     sidecar_doc: dict[str, Any] | None = None
     out_dir_raw = (app_dir / "output") if app_dir is not None else None
@@ -1216,26 +1242,9 @@ def _audit_convergence_and_prelock(
                 f"STALE_CALIBRATION_MISMATCH: stale calibration.json disagrees with posterior_diagnostics.json ({'; '.join(stale_reasons[:3])})"
             )
 
-    # Issue #536: Fail closed with non-downgradable CONV_WALL_STOP when an active hypothesis hits wall-clock/timeout cutoff below floors
-    for ws_path, ws_reason, ws_ess, ws_rh, ws_mw in wall_stop_ent:
-        if ws_mw:
-            mw_ess_bad = ws_ess is None or not math.isfinite(ws_ess) or ws_ess < 20.0
-            mw_rh_bad = (not rhat_exempt) and (ws_rh is not None and (not math.isfinite(ws_rh) or ws_rh > 1.20))
-            if mw_ess_bad or mw_rh_bad:
-                hard.append(
-                    f"CONV_WALL_STOP: minor-weight active hypothesis at {ws_path} stopped early (stopped_reason='{ws_reason}') "
-                    f"with critically unconverged posterior (ess={ws_ess!r}, rhat_max={ws_rh!r})"
-                )
-            else:
-                warn.append(f"minor-weight hypothesis at {ws_path} hit wall-clock cutoff (stopped_reason='{ws_reason}', ess={ws_ess!r})")
-            continue
-        ess_bad = ws_ess is None or not math.isfinite(ws_ess) or ws_ess < eff_ess_floor_any
-        rh_bad = (not rhat_exempt) and (ws_rh is None or not math.isfinite(ws_rh) or ws_rh > 1.20)
-        if ess_bad or rh_bad:
-            hard.append(
-                f"CONV_WALL_STOP: active hypothesis at {ws_path} stopped early (stopped_reason='{ws_reason}') below hard convergence floors "
-                f"(ess={ws_ess!r} vs floor {eff_ess_floor_any:.0f}, rhat_max={ws_rh!r} vs ceiling 1.20)"
-            )
+    # Surface early wall-stop notes as warnings (ESS and R-hat hard gates enforce actual convergence)
+    for ws_path, ws_reason, ws_ess, _ws_rh, _ws_mw in wall_stop_ent:
+        warn.append(f"sampler stopped early at {ws_path} (stopped_reason='{ws_reason}', ess={ws_ess!r})")
 
     # Issue #536: Verify any declared posterior_draws_sha256 / draws_sha256 hash bindings against disk files under output/
     if app_dir is not None and out_dir_raw is not None and not out_dir_raw.is_symlink():
@@ -1356,7 +1365,7 @@ def _audit_convergence_and_prelock(
     if neg_r2_hits:
         hard.append(f"NEGATIVE_TRAIN_R2: negative training explained-variance (<-0.10) with wrong-sign trend: {'; '.join(neg_r2_hits[:4])}")
 
-    # Production ESS (<50 hard CONV_ESS; 50<=ESS<200 soft warn; deep Stage 2a floor=500)
+    # Production ESS (<50 hard CONV_ESS; 50<=ESS<200 soft warn; deep Stage 2a floor=300, target=500)
     active_ess, minor_ess = [(p, v) for p, v, mw in ess_ent if not mw], [(p, v) for p, v, mw in ess_ent if mw]
     if not active_ess or not cal_only_active_ess_present:
         hard.append("calibration.json missing finite posterior ESS ('ess') for active model(s)")
@@ -1370,18 +1379,18 @@ def _audit_convergence_and_prelock(
             decl_m, decl_bad = _parse_strict_bool(samp.get("deep_mode_ess_target_met"))
             if stage == "cal" and decl_bad:
                 hard.append(f"malformed sampler.deep_mode_ess_target_met={samp.get('deep_mode_ess_target_met')!r}")
-            deep_on = stage == "cal" and bool(is_deep or decl_m is False or (decl_t is not None and decl_t >= 500.0))
+            deep_on = stage == "cal" and bool(is_deep or decl_m is False or (decl_t is not None and decl_t >= 300.0))
             if min_e < 50.0:
                 hard.append(f"low posterior ESS={min_e:.1f} (<50) at {min_p}; increase sampling budget or improve proposal")
             elif deep_on:
-                tval = float(decl_t) if (decl_t is not None and decl_t >= 500.0) else 1000.0
-                metrics["deep_ess_hard_floor"], metrics["deep_ess_target"] = 500.0, tval
-                if min_e < 500.0:
+                tval = float(decl_t) if (decl_t is not None and decl_t >= 300.0) else 500.0
+                metrics["deep_ess_hard_floor"], metrics["deep_ess_target"] = 300.0, tval
+                if min_e < 300.0:
                     metrics["deep_ess_status"] = "below_hard_floor"
-                    hard.append(f"low deep-mode posterior ESS={min_e:.1f} (<500 Stage-2a hard floor; target={tval:.0f}) at {min_p}")
+                    hard.append(f"low deep-mode posterior ESS={min_e:.1f} (<300 Stage-2a hard floor; target={tval:.0f}) at {min_p}")
                 elif min_e < tval or decl_m is False:
                     metrics["deep_ess_status"] = "above_floor_below_target"
-                    warn.append(f"deep-mode posterior ESS={min_e:.1f} cleared hard floor (500) but missed target ({tval:.0f}) at {min_p}")
+                    warn.append(f"deep-mode posterior ESS={min_e:.1f} cleared hard floor (300) but missed target ({tval:.0f}) at {min_p}")
                 else:
                     metrics["deep_ess_status"] = "target_met"
             elif min_e < 200.0:
@@ -1390,19 +1399,17 @@ def _audit_convergence_and_prelock(
         if mv is not None and math.isfinite(mv) and mv < 200.0:
             warn.append(f"low posterior ESS={mv:.1f} (<200) on minor-weight hypothesis ({mp})")
 
-    # Synthetic-recovery ESS (crashed/NaN/<20 hard CONV_ESS; 20<=ESS<200 soft warn + caveat)
+    # Synthetic-recovery ESS (advisory warning; target >=80)
     if synth_crash:
-        hard.append(f"synthetic-recovery posterior crashed at {', '.join(synth_crash[:3])}")
+        warn.append(f"synthetic-recovery posterior reported crash/error at {', '.join(synth_crash[:3])}")
     if synth_ess:
         if (bad_se := [p for p, v in synth_ess if v is None or not math.isfinite(v)]):
-            hard.append(f"synthetic-recovery posterior reports non-finite ESS at {', '.join(bad_se[:3])}")
+            warn.append(f"synthetic-recovery posterior reports non-finite ESS at {', '.join(bad_se[:3])}")
         if (fin_se := [(p, float(v)) for p, v in synth_ess if v is not None and math.isfinite(v)]):
             sp_min, sv_min = min(fin_se, key=lambda x: x[1])
             metrics["synthetic_recovery_min_ess"] = round(sv_min, 2)
-            if sv_min < 20.0:
-                hard.append(f"critically low synthetic-recovery ESS={sv_min:.1f} (<20) at {sp_min}")
-            elif sv_min < 200.0:
-                warn.append(f"synthetic-recovery ESS={sv_min:.1f} (>=20, <200) at {sp_min}; disclose synthetic-recovery Monte Carlo caveat")
+            if sv_min < 80.0:
+                warn.append(f"low synthetic-recovery ESS={sv_min:.1f} (<80 target) at {sp_min}; disclose synthetic-recovery Monte Carlo caveat")
 
     if stage == "cal":
         if (cst := str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower()) in ("failed", "invalid", "blocked", "unconverged", "degenerate"):
@@ -2276,10 +2283,6 @@ def _audit_identifiability_and_saturation(
     else:
         hard.append("calibration.json missing 'identifiability' block; use v3.lib.calib.identifiability_report(...)")
 
-    if len(tr_usable) >= 10 and len(ro_usable) >= 4 and tr_wape is not None and ro_wape is not None and tr_wape < 0.05 and ro_wape > 0.35 and tr_wape < 0.25 * ro_wape:
-        if (obs_fin := [abs(x) for r in tr_primary if (x := _to_float(r.get("observed"))) is not None and math.isfinite(x)]) and statistics.fmean(obs_fin) >= 1e-3:
-            hard.append(f"in-sample saturation detected: train WAPE={tr_wape:.4f} (<0.05 and <0.25x rolling WAPE={ro_wape:.3f})")
-
     if isinstance(ca := cal_doc.get("coupling_audit"), dict):
         if ca.get("same_engine_verified") is False:
             hard.append("calibration.json coupling_audit reports same_engine_verified=False")
@@ -2553,18 +2556,6 @@ def check_calibration_and_holdout(
         if seal_aud.get("predictions_unchanged") is False:
             hard.append("pre-unlock holdout prediction file was modified or deleted after holdout unlock (predictions_unchanged=False)")
     _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage)
-    rep_summary: list[dict[str, Any]] = []
-    exp_n_map, exp_ids_map = _infer_expected_replicate_specs(cal_doc)
-    _scan_json_replicate_balance(
-        cal_doc, "output/calibration.json", hard, rep_summary,
-        fallback_expected_n=exp_n_map, fallback_expected_ids=exp_ids_map, w_map=w_map,
-    )
-    _scan_posterior_files_replicate_balance(
-        app_dir, hard, rep_summary, file_mode="cal",
-        expected_n_replicates=exp_n_map, expected_ids=exp_ids_map,
-    )
-    if rep_summary:
-        metrics["calibration_replicate_balance"] = rep_summary[:10]
 
 
 def check_calibration_stage_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:

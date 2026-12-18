@@ -586,7 +586,8 @@ def test_v460_codex_api_key_only_fast_fallback(tmp_path: Path, monkeypatch: pyte
 
 
 def test_v460_consortium_and_config_defaults_and_version_sync() -> None:
-    assert V3_VERSION == "4.6.0"
+    parts = tuple(int(x) for x in V3_VERSION.split(".")[:3])
+    assert parts >= (4, 6, 0), V3_VERSION
     cfg = V3Config(app_dir=Path("/tmp/a"), log_dir=Path("/tmp/l"), state_dir=Path("/tmp/s"))
     assert cfg.max_upfront_lab_rounds == 1
     assert cfg.consolidate_stage2a5_repairs is True
@@ -594,11 +595,11 @@ def test_v460_consortium_and_config_defaults_and_version_sync() -> None:
     assert _LAB_PROBE_TIMEOUT_S == 360
 
     # Version sync across README & cowork-plugin
-    assert "v4.6.0" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"v{V3_VERSION}" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     plugin_doc = json.loads((REPO_ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_doc["version"] == "4.6.0"
-    assert "4.6.0" in (REPO_ROOT / "cowork-plugin" / "README.md").read_text(encoding="utf-8")
-    assert "4.6.0" in (REPO_ROOT / "cowork-plugin" / "skills" / "policy-modeling" / "SKILL.md").read_text(encoding="utf-8")
+    assert plugin_doc["version"] == V3_VERSION
+    assert V3_VERSION in (REPO_ROOT / "cowork-plugin" / "README.md").read_text(encoding="utf-8")
+    assert V3_VERSION in (REPO_ROOT / "cowork-plugin" / "skills" / "policy-modeling" / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_v460_python310_ast_and_zero_domain_literals() -> None:

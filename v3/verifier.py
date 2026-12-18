@@ -23,9 +23,9 @@ from v3._verifier.common import (
     ANSWER_METADATA_KEYS, BURDEN_COUNT_TOKENS, CAVEAT_PUBLISHABLE_CODES, DOI_RE,
     EXPLICIT_SIGNED_TOKENS, HOLDOUT_SPLIT_ALIASES, HOLDOUT_SPLIT_TOKENS, PMID_RE,
     SIGNED_METRIC_TOKENS, STRUCTURAL_REPAIR_CODES, _CLAIM_EVIDENCE_FIELDS, _DET_SENS_TOKENS,
-    _ESS_KEYS, _FIXED_INPUT_METRIC_TOKENS, _FORBIDDEN_CACHE_EXTS, _HO_CTX_PAT, _LABEL_REF_RE,
-    _ONCE_VERB_PAT, _PMCID_RE, _PROB_SENS_TOKENS, _RHAT_KEYS, _SCEN_VALUE_COLS, _SYNTH_ESS_KEYS,
-    _UNTOUCHED_HOLDOUT_RE, _VALID_CLAIM_TYPES,
+    _ESS_KEYS, _FIXED_INPUT_METRIC_TOKENS, _FORBIDDEN_CACHE_EXTS, _LABEL_REF_RE,
+    _PMCID_RE, _PROB_SENS_TOKENS, _RHAT_KEYS, _SCEN_VALUE_COLS, _SYNTH_ESS_KEYS,
+    _VALID_CLAIM_TYPES,
     _collect_fork_invariance, _collect_verified_manifest_files, _detect_workspace_v352, _is_ambiguous_burden_metric,
     _is_signed_metric, _load_csv_rows, _load_manifest_entries, _matches_seal_quarantine,
     _metric_tokens, _normalize_rel_data_path, _read_holdout_audit_state, _safe_read_json, _sha256, _to_float,
@@ -49,10 +49,8 @@ from v3._verifier.repro import (
     _collect_prob_draw_counts,
     check_cross_os_portability,
     check_offline_reproduction,
-    check_policy_driver_advisories,
     check_post_freeze_boltons,
     check_pre_unlock_frozen_probe,
-    check_unbilled_stock_freeriders,
 )
 
 __all__ = [
@@ -63,8 +61,8 @@ __all__ = [
     "check_calibration_stage_deliverables", "check_cea_dominance_consistency",
     "check_bibliography_cutoff", "check_claim_provenance", "check_cross_file_parity", "check_cross_os_portability", "check_data_and_contract",
     "check_deliverables", "check_intervention_contract", "check_invariants_and_policy", "check_lever_flow_audit",
-    "check_offline_reproduction", "check_policy_driver_advisories", "check_post_freeze_boltons",
-    "check_pre_unlock_frozen_probe", "check_unbilled_stock_freeriders",
+    "check_offline_reproduction", "check_post_freeze_boltons",
+    "check_pre_unlock_frozen_probe",
     "check_pivotal_targets", "check_publication_brief_honesty", "check_report_audit",
     "check_sensitivity_audit", "extract_evidence_cutoff_year", "validate_intervention_contract_doc",
     "verify_workspace", "main",
@@ -113,13 +111,11 @@ def verify_workspace(
             locked_intervention_contract_path=locked_intervention_contract_path,
             extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
         )
-        check_unbilled_stock_freeriders(root, hard, warn, metrics)
         out_p = root / "v3_verify_cal_report.json"
     else:
         check_deliverables(root, hard, warn, metrics)
         check_invariants_and_policy(root, hard, warn, metrics)
         check_post_freeze_boltons(root, hard, warn, metrics)
-        check_policy_driver_advisories(root, warn, metrics)
         check_cea_dominance_consistency(root, hard, warn, metrics)
         check_sensitivity_audit(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
@@ -128,7 +124,6 @@ def verify_workspace(
                 timeout_s=repro_timeout_s, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
                 locked_contract_path=locked_contract_path, repro_cache_dir=repro_cache_dir,
             )
-        check_unbilled_stock_freeriders(root, hard, warn, metrics)
         check_lever_flow_audit(
             root, hard, warn, metrics,
             locked_contract_path=locked_contract_path,

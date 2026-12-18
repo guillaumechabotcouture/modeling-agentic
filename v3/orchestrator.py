@@ -1763,9 +1763,10 @@ class V3Orchestrator:
                 else [verifier.classify_hard_failure_code(h) for h in (cal_rep.get("hard_failures") or [])]
             )
             # When Upfront Lab already reported unresolved mechanisms and a completed (non-timed-out)
-            # repair pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
-            # non-incomplete status, zero other hard failures), stop after 1 bounded repair pass.
-            if lab_unresolved and cal_i >= 2 and not prev_cal_timed_out and cur_cal_codes == {"STAGE2A_STATUS_NOT_READY"}:
+            # pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
+            # non-incomplete status, with only structural-fit/pivotal codes), stop after 1 bounded repair pass.
+            _abst_ok_codes = {"STAGE2A_STATUS_NOT_READY", "PIVOTAL_TARGET_MISS", "FIT_TRAIN_WAPE", "FIT_POOLED_TRAIN_WAPE", "FIT_ROLLING_WAPE"}
+            if lab_unresolved and cal_i >= 2 and not prev_cal_timed_out and "STAGE2A_STATUS_NOT_READY" in cur_cal_codes and cur_cal_codes <= _abst_ok_codes:
                 explicit_abst = False
                 cal_p_chk = self.app_dir / "output" / "calibration.json"
                 if cal_p_chk.is_file() and not cal_p_chk.is_symlink():
@@ -1830,7 +1831,7 @@ class V3Orchestrator:
         )
         g1_trigger_codes = verifier.STRUCTURAL_REPAIR_CODES | {"FIT_AMPLITUDE_COLLAPSE"}
         rem_g1 = self._remaining_run_s()
-        if self.cfg.enable_g1_structural_autopsy and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
+        if self.cfg.enable_g1_structural_autopsy and cal_stop_reason != "honest_structural_abstention" and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
             if not cal_best_snap.is_dir():
                 self._save_snapshot(target_dir=cal_best_snap)
             amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
@@ -2962,11 +2963,36 @@ class V3Orchestrator:
                 "root_cause": "review_unavailable",
             })
         _, _, cal_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
-        review, vrep = self._recheck_findings(
-            "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
-            post_sync_fix=ran_stage4b_sync,
-            prior_soft_caveats=cal_soft_cavs,
+        can_reuse_signoff_recheck = bool(
+            str(signoff_obj.get("verdict") or "").upper() == "PASS"
+            and not ran_stage4b_sync
+            and not unresolved_pre
+            and not any_error
+            and not unaudited_levers
+            and isinstance(signoff_obj.get("assessments"), list)
+            and bool(signoff_obj.get("assessments"))
         )
+        if can_reuse_signoff_recheck:
+            det_ok, _, cur_soft_cavs = self._deterministic_cal_ok(vrep, primary_claims)
+            merged_cavs = list(dict.fromkeys(list(cal_soft_cavs) + list(cur_soft_cavs)))
+            review = claim_review.assess_claims(
+                primary_claims, findings, {"verdict": "PASS", "assessments": signoff_obj["assessments"]},
+                source="stage4b_critic_signoff_merged",
+                verification=vrep, claim_meta=claim_meta,
+                fork_invariance=self._extract_fork_invariance(vrep, primary_claims) or None,
+                deterministic_calibration_ok=det_ok, soft_caveats=merged_cavs,
+            )
+            self._record_decision(
+                "stage4b_finding_recheck", "skip_merged_with_signoff",
+                reason="signoff_pass_with_assessments",
+                inputs={"n_findings": len(findings), "n_assessments": len(signoff_obj["assessments"])},
+            )
+        else:
+            review, vrep = self._recheck_findings(
+                "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
+                post_sync_fix=ran_stage4b_sync,
+                prior_soft_caveats=cal_soft_cavs,
+            )
         if resolved_pre:
             review["findings"] = resolved_pre + list(review.get("findings") or [])
         self._write_claim_review_files(review)
