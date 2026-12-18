@@ -490,9 +490,9 @@ def build_vm_job_command(
     cpu: int,
     memory: str,
     pin_vm_type: str | None,
-    cap_usd: float,
-    budget_scope: str,
-    max_hours: float,
+    cap_usd: float | None = None,
+    budget_scope: str | None = None,
+    max_hours: float = 16.0,
     mode: str,
     builder_model: str,
     critic_model: str,
@@ -535,10 +535,6 @@ def build_vm_job_command(
         str(cpu),
         "--memory",
         memory,
-        "--cap-usd",
-        str(cap_usd),
-        "--budget-scope",
-        budget_scope,
         "--max-hours",
         str(max_hours),
         "--store",
@@ -547,6 +543,10 @@ def build_vm_job_command(
         "--every",
         str(every_s),
     ]
+    if cap_usd is not None:
+        cmd.extend(["--cap-usd", str(cap_usd)])
+    if budget_scope:
+        cmd.extend(["--budget-scope", budget_scope])
     if include_anthropic_key:
         cmd.append("--anthropic-key")
     if pin_vm_type:
@@ -1154,9 +1154,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
             secret_names.append(opt_k)
     use_anthropic_key = bool(child_env.get("ANTHROPIC_API_KEY") or not child_env.get("ANTHROPIC_AUTH_TOKEN"))
 
-    # Prefix cluster names so cloud/budget.py maps them directly to the chosen scope
+    # Optional cluster name prefix when --budget-scope is explicitly supplied (never required; Issue #567)
     scope_prefix_map = {"ev": "ev", "wmt": "wmt", "f6": "f6", "sv": "sv"}
-    scope_pfx = scope_prefix_map.get(args.budget_scope, args.budget_scope)
+    raw_scope = str(getattr(args, "budget_scope", "") or "").strip()
+    scope_pfx = scope_prefix_map.get(raw_scope, raw_scope)
 
     # Pre-resolve and pre-validate ALL study specs before creating sweep_dir or staging any payload!
     if raw_instr:
@@ -1209,7 +1210,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         short = _slug(tid.removeprefix("tier3-"), max_len=16)
         jid_pfx = f"bare-{short[:11]}" if agent_mode == "bare" else short
         job_id = f"{jid_pfx}-{secrets.token_hex(2)}"
-        cluster_prefix = f"{scope_pfx}-{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
+        prefix_head = f"{scope_pfx}-" if scope_pfx else ""
+        cluster_prefix = f"{prefix_head}{'bare' if agent_mode == 'bare' else 'dmb'}-{short}"[:28].rstrip("-")
         staged = stage_blinded_payload(
             repo_tree=repo_tree,
             instruction_path=instr_path,
@@ -1587,8 +1589,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--cpu", type=int, default=32)
     p_l.add_argument("--memory", default="128 GiB")
     p_l.add_argument("--pin-vm-type", default="Standard_D32s_v5")
-    p_l.add_argument("--budget-scope", default="ev")
-    p_l.add_argument("--cap-usd-per-vm", type=float, default=100.0)
+    p_l.add_argument("--budget-scope", default="", help="Optional convenience cluster prefix / scope label (not required)")
+    p_l.add_argument("--cap-usd-per-vm", type=float, default=None, help="Optional advisory spend-alert threshold per VM (no limit enforced)")
     p_l.add_argument("--max-hours", type=float, default=16.0)
     p_l.add_argument("--run-deadline", type=int, default=54000)
     p_l.add_argument("--mode", choices=["standard", "deep"], default="deep")

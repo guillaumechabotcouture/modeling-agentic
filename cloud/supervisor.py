@@ -19,10 +19,10 @@ work for about 8 hours). One loop on a small Coiled VM, all its state in blob st
     python3 cloud/supervisor.py loop --name <name>      # on the VM; `start` runs it as a vm_job job
     python3 cloud/supervisor.py --self-test
 
-`start` is vm_job `up` (2-vCPU worker, 2-vCPU scheduler; the name needs a budget scope, the default is in `sv`) then
-`start` with the loop as the job, a dask task that holds the cluster for --max-hours. `stop` stops this name's live
-cluster by id. GitHub token: `start` passes $GH_TOKEN (vm_job --secret-env: the job's environment only) when the login
-keychain holds it under the service "modeling-agentic-supervisor-github"; without it merges stay held.
+`start` is vm_job `up` (2-vCPU worker, 2-vCPU scheduler) then `start` with the loop as the job, a dask task that
+holds the cluster for --max-hours. `stop` stops this name's live cluster by id. GitHub token: `start` forwards
+`$GH_TOKEN` (vm_job --secret-env: the job's environment only) when set in the launcher's environment; without it
+merges stay held (cross-platform; no macOS Keychain required).
 """
 from __future__ import annotations
 
@@ -49,7 +49,6 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
 ROOT = "outputs/supervisor"
 DEFAULT_NAME = "sv-supervisor-gcc"
 GH_REPO = "guillaumechabotcouture/modeling-agentic"
-KEYCHAIN_SERVICE = "modeling-agentic-supervisor-github"
 STALE_S = 600            # status older than this: the loop is not running
 GIVE_UP_S = 3 * 3600     # a PR still waiting after this long is skipped
 UPDATE_WAIT_S = 300      # after update-branch, wait this long for the new head before asking again
@@ -466,7 +465,9 @@ def pull(blob, name, dest, now=None) -> list:
 def start_commands(a, job_id, token_present) -> list:
     """The two vm_job commands `start` runs: up (2-vCPU worker) and start (the loop as a job)."""
     vm = [sys.executable, "cloud/vm_job.py"]
-    budget = ["--cap-usd", str(a.cap_usd)] + (["--budget-scope", a.budget_scope] if a.budget_scope else [])
+    budget = (["--cap-usd", str(a.cap_usd)] if getattr(a, "cap_usd", None) is not None else []) + (
+        ["--budget-scope", a.budget_scope] if getattr(a, "budget_scope", None) else []
+    )
     acct = ["--store-account", a.account] if a.account else []
     up = vm + ["up", a.name, "--cpu", "2", "--memory", "8 GiB", "--idle-timeout", "20 minutes"] + budget
     start = (vm + ["start", a.name, job_id, "--tree", ".", "--max-hours", str(a.max_hours + 0.25)] + acct + budget
@@ -478,12 +479,10 @@ def start_commands(a, job_id, token_present) -> list:
 
 def cmd_start(a):
     storage_account(a.account)            # before anything runs or is printed
-    r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"], capture_output=True,
-                       text=True)                      # the owner's one-time step stores it there
-    tok = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    tok = (os.environ.get("GH_TOKEN") or "").strip() or None
     job_id = "sv-" + time.strftime("%Y%m%d-%H%M%S")
     env = {**os.environ, **({"GH_TOKEN": tok} if tok else {})}
-    print(f"merge train: {'enabled (token from the keychain)' if tok else 'disabled (no token in the keychain)'}")
+    print(f"merge train: {'enabled (GH_TOKEN from environment)' if tok else 'disabled (GH_TOKEN not set)'}")
     for cmd in start_commands(a, job_id, bool(tok)):
         print("$ " + " ".join(cmd), flush=True)
         r = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
@@ -859,7 +858,7 @@ def main(argv=None) -> int:
         if c in ("start", "loop"):
             p.add_argument("--every", type=float, default=60)
             p.add_argument("--max-hours", type=float, default=24.0)
-    ps["start"].add_argument("--cap-usd", type=float, default=15.0)
+    ps["start"].add_argument("--cap-usd", type=float, default=None)
     ps["start"].add_argument("--budget-scope", default=None)
     ps["loop"].add_argument("--work", default="supervisor_work")
     ps["enqueue-merge"].add_argument("prs", nargs="+", type=int)

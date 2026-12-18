@@ -193,9 +193,7 @@ class RunConfig:
     # Coiled's cluster_timeout (coiled.Cluster(cluster_timeout=...), "40 minutes"): a cluster is shut down that long
     # after it starts, busy or not. "" for none (a real run's length is not known in advance)
     cluster_timeout: str = ""
-    # F6 Stage 2 (2026-11-11: $106 spent of a $100 budget): the most this launch may spend, required to launch;
-    # `launch` refuses unless the owner-signed budget of `budget_scope` covers the scope's spend plus it
-    # (cloud/budget.py). budget_scope defaults to the scope whose prefix `name` has (cloud/budget_scopes.yaml).
+    # Optional advisory spend metadata (Issue #567: no launch limits or owner-keychain signing enforced).
     cap_usd: float | None = None
     budget_scope: str = ""
     # F6 run checkpoints: while main.py runs, the agent VM uploads its run dir every checkpoint_minutes (0: off)
@@ -282,20 +280,17 @@ def adapt_options(cfg, base: dict) -> dict:
 
 
 def _default_scope(name) -> str:
-    """The budget scope whose prefix `name` has, or "" (then `launch` refuses)."""
+    """Optional convenience scope whose prefix `name` matches, or "" (never required to launch)."""
     try:
         import budget
         return budget.scope_for_name(name) or ""
-    except Exception:  # noqa: BLE001 -- an unreadable scopes file: no scope, and the launch refuses
+    except Exception:  # noqa: BLE001
         return ""
 
 
 def budget_guard(cfg, reserve=True, inv=None) -> None:
-    """Refuse (SystemExit) unless cfg.cap_usd is set and the owner-signed budget of cfg.budget_scope covers the
-    scope's spend plus it (cloud/budget.py)."""
-    if cfg.cap_usd is None:
-        raise SystemExit(f"{cfg.name}: the config sets no cap_usd: refusing (a launch states the most it may spend)")
-    CO.budget_guard(cfg.budget_scope, cfg.cap_usd, cfg.name, reserve=reserve, warn_over=True,
+    """Informational spend notice (Issue #567: cap_usd and budget_scope are optional; never refuses)."""
+    CO.budget_guard(cfg.budget_scope or None, cfg.cap_usd, cfg.name, reserve=reserve, warn_over=True,
                     inv=inv, clusters_file=cfg.clusters_file)
 
 

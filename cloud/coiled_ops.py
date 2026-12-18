@@ -226,17 +226,14 @@ def construct_cluster(out_dir_or_cfg, name: str, inv: str, ctor, lister=None):
     return cl
 
 
-def budget_guard(scope: str, cap_usd, name: str, *, reserve: bool = True, warn_over: bool = True,
+def budget_guard(scope: str | None, cap_usd, name: str, *, reserve: bool = True, warn_over: bool = True,
                  inv=None, clusters_file: str | None = None) -> None:
-    """Refuse (SystemExit) unless owner-signed `scope` covers spend plus `cap_usd`."""
+    """Informational spend notice (Issue #567: no launch limits, no owner-keychain signing, never refuses)."""
     import budget
-    if not scope:
-        raise SystemExit(f"{name} matches no budget scope in cloud/budget_scopes.yaml: refusing")
     bind = {"invocation": inv, "clusters_file": clusters_file} if reserve and inv and clusters_file else {}
-    ok, why = budget.launch_budget_ok(scope, cap_usd, name=name, reserve=reserve, warn_over=warn_over, **bind)
-    if not ok:
-        raise SystemExit(f"{name}: the budget refuses this launch: {why}")
-    print(f"budget: {why}", flush=True)
+    _ok, why = budget.launch_budget_ok(scope, cap_usd, name=name, reserve=reserve, warn_over=warn_over, **bind)
+    if why:
+        print(f"budget: {why}", flush=True)
 
 
 def read_keys(path=ENV_FILE) -> dict:

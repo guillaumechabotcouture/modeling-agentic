@@ -1555,19 +1555,14 @@ def _self_test_run(ok, real_gate=None) -> None:
             case("RN27", rn27)
 
             def rn28():
+                # Issue #567: no budget limit, no keychain, and no scope refusal — `run` admits any cluster name
+                # even with no scope in budget_scopes.yaml and no signed budget file.
                 import budget
-                for label, scope, verdict in (("over budget", "f6", (False, "spent 96.00 + cap 5.00 > 100.00")),
-                                              ("no scope", None, (True, "ok"))):
-                    seen = []
-                    lbo = lambda s_, c, name=None, **k: (seen.append((s_, c, name)), verdict)[1]  # noqa: E731
-                    with mock.patch.object(budget, "launch_budget_ok", lbo), \
-                            mock.patch.object(budget, "scope_for_name", lambda n, *a: scope):
-                        W, msg, out, exc = world(d, f"r28{label[0]}", gate=real_gate)
-                    uniq = f"vm1-r28{label[0]}-"
-                    named = [(s_, c, len(n) == len(uniq) + 6 and n.startswith(uniq)) for s_, c, n in seen]
-                    ok(msg and ("budget" in msg or "scope" in msg) and not W["ctor"] and W["list_calls"] == 0
-                       and "submit" not in W["events"] and named == ([("f6", 5.0, True)] if scope else []),
-                       f"RN28 {label}: `run` refuses before listing or creating any cluster: {msg} {seen}")
+                with mock.patch.object(budget, "scope_for_name", lambda n, *a: None), \
+                        mock.patch.object(budget, "job_meter", lambda s_: (lambda cid: 1.0)):
+                    W, msg, out, exc = world(d, "r28open", gate=real_gate)
+                ok(msg is None and exc is None and len(W["ctor"]) == 1 and "submit" in W["events"] and clean(W),
+                   f"RN28 #567 open launch: `run` succeeds with no scope and no signed budget: {msg} {exc!r}")
             case("RN28", rn28)
 
             def rn29():
@@ -1734,18 +1729,12 @@ def _self_test_run(ok, real_gate=None) -> None:
                 with mock.patch.object(budget, "launch_budget_ok", lambda s_, c, name=None, **k: (True, "ok")), \
                         mock.patch.object(budget, "job_meter", lambda s_: ("meter", s_)):
                     got = real_gate(a, "lw-smoke-x", meter=True)
-                ok(got == ("meter", "f6"), f"RN30 a covered launch gets the scope's meter: {got}")
-                asked = []
-                with mock.patch.object(budget, "launch_budget_ok",
-                                       lambda s_, c, name=None, **k: (asked.append((c, k.get("warn_over"))),
-                                                                       (True, "ok"))[1]), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    real_gate(a, "lw-smoke-x")
-                ok(asked == [(5.0, True)],
-                   f"RN30e the launch check asks for the cap with warn_over (owner decision, 2026-11-17: no launch is "
-                   f"refused for dollars): {asked}")
-                # RN30f (Codex round 4 on #265): the launch check accepted, then building the meter fails because
-                # DNS fails: the launch goes on, alerted, with a meter rebuilt at each reading.
+                ok(got == ("meter", "f6"), f"RN30 an optional --cap-usd launch gets the advisory meter: {got}")
+                # Without --cap-usd, _budget_gate is a fast no-op returning None
+                a_none = types.SimpleNamespace(cap_usd=None, budget_scope=None)
+                ok(real_gate(a_none, "any-name-at-all", meter=True) is None,
+                   "RN30e without --cap-usd, _budget_gate returns None with zero budget ceremony")
+                # RN30f: a flaky meter still never refuses the launch: alerted and rebuilt at each reading.
                 class ClientConnectorDNSError(OSError):
                     pass
                 builds = []
@@ -1764,77 +1753,37 @@ def _self_test_run(ok, real_gate=None) -> None:
                     except BaseException as e:  # noqa: BLE001
                         got, got_usd = e, None
                 ok(got_usd == 2.0 and [x["kind"] for x in ALERTS] == ["cost_unreadable"],
-                   f"RN30f a meter that cannot be built after the launch check accepted (DNS) never refuses the "
-                   f"launch: it is alerted and rebuilt at each reading: {got!r} {got_usd} {ALERTS}")
-                made = []
-                b = types.SimpleNamespace(name="vm3", cpu=4, memory="16 GiB", idle_timeout="20 minutes", workers=1,
-                                          cap_usd=5.0, budget_scope="f6")
-                calls = []
-                lbo = lambda s_, c, name=None, reserve=True, **k_: (calls.append(reserve), (False, "over"))[1]  # noqa: E731
-                for states in ([], ["running"]):
-                    calls.clear(), made.clear()
-                    with mock.patch.object(budget, "launch_budget_ok", lbo), \
-                            mock.patch.dict(sys.modules, {"coiled": types.SimpleNamespace(
-                                Cluster=lambda **k: made.append(k))}), \
-                            _patch_vj({"_budget_gate": real_gate}), \
-                            mock.patch.object(CO, "cluster_states", lambda n, s_=states: s_), \
-                            contextlib.redirect_stdout(io.StringIO()):
-                        try:
-                            cmd_up(b)
-                            msg = None
-                        except SystemExit as e:
-                            msg = str(e)
-                    if not states:
-                        ok(msg and "over" in msg and not made and calls == [True],
-                           f"RN30b `up` is refused before the constructor: {msg}")
-                    else:
-                        ok(msg is None and not made and calls == [],
-                           f"RN30d an `up` that finds the cluster already up reserves nothing: {msg} {calls}")
+                   f"RN30f a meter that cannot be built (DNS) never refuses the launch: {got!r} {got_usd} {ALERTS}")
+                # RN30c (#567): `run` and `up` do NOT require --cap-usd (argparse succeeds cleanly without it)
                 errs = []
                 with mock.patch("argparse.ArgumentParser.error", lambda self, m: (errs.append(m), (_ for _ in ()).throw(
-                        SystemExit(2)))), contextlib.redirect_stderr(io.StringIO()):
-                    for argv in (["run", "v", "j", "--store", "p", "--", "true"], ["up", "v"]):
-                        try:
-                            vj_main(argv)
-                        except SystemExit:
-                            pass
-                ok(len(errs) == 2 and all("--cap-usd" in e for e in errs), f"RN30c run and up require --cap-usd: {errs}")
+                        SystemExit(2)))), \
+                        _patch_vj({"cmd_run": lambda a_: None, "cmd_up": lambda a_: None}), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    for argv in (["run", "any-cluster", "j1", "--store", "p", "--", "true"], ["up", "any-cluster"]):
+                        vj_main(argv)
+                ok(errs == [], f"RN30c run and up do not require --cap-usd (#567): {errs}")
             case("RN30", rn30)
 
             def rn31():
-                import budget
-                reached = []
-                a = types.SimpleNamespace(name="lw-smoke-v", job_id="j31", command=["true"], cap_usd=5.0,
+                # RN31 (#567): `start` never refuses for budget and does NOT require --cap-usd
+                a = types.SimpleNamespace(name="any-cluster", job_id="j31", command=["true"], cap_usd=None,
                                           budget_scope=None, tree=None, dir=None, anthropic_key=False)
-                with mock.patch.object(budget, "launch_budget_ok",
-                                       lambda s_, c, name=None, reserve=True, **k_: (reached.append(reserve), (False, "over"))[1]), \
-                        mock.patch.object(budget, "scope_for_name", lambda n, *x: "f6"), \
-                        _patch_vj({"_budget_gate": real_gate, "_live_vm_types_ok": lambda n: None,
-                                                    "_client": lambda *x, **k: (_ for _ in ()).throw(RuntimeError("client"))}):
+                with _patch_vj({"_budget_gate": real_gate, "_live_vm_types_ok": lambda n: 100,
+                                "_client": lambda *x, **k: (_ for _ in ()).throw(RuntimeError("client"))}):
                     try:
                         cmd_start(a)
                         msg = None
-                    except SystemExit as e:
-                        msg = str(e)
                     except RuntimeError as e:
-                        msg = f"reached {e}"
-                    try:
-                        cmd_start(a, cluster=object())
-                        msg2 = None
-                    except BaseException as e:  # noqa: BLE001
-                        msg2 = str(e)
-                ok(msg and "over" in msg and reached == [False],
-                   f"RN31 interactive `start` is refused when the budget no longer covers its cap: {msg} {reached}")
-                ok(msg2 == "client" and reached == [False],
-                   f"RN31b under `run` (its own cluster object) start does not check twice: {msg2}")
+                        msg = str(e)
+                ok(msg == "client", f"RN31 interactive `start` proceeds without --cap-usd or scope: {msg}")
                 errs = []
                 with mock.patch("argparse.ArgumentParser.error", lambda self, m: (errs.append(m), (_ for _ in ()).throw(
-                        SystemExit(2)))), contextlib.redirect_stderr(io.StringIO()):
-                    try:
-                        vj_main(["start", "v", "j", "--", "true"])
-                    except SystemExit:
-                        pass
-                ok(errs and "--cap-usd" in errs[0], f"RN31c start requires --cap-usd: {errs}")
+                        SystemExit(2)))), \
+                        _patch_vj({"cmd_start": lambda a_: None}), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    vj_main(["start", "any-cluster", "j", "--", "true"])
+                ok(errs == [], f"RN31c start does not require --cap-usd (#567): {errs}")
             case("RN31", rn31)
 
             def rn32():
@@ -1900,15 +1849,12 @@ def _self_test_run(ok, real_gate=None) -> None:
                 ok(res is None and ("attach_id", 100) in ev and ("delete", 100) in ev and W["stops"] == 1,
                    f"RN32d a cluster already past the cap is accepted (warned) and metered, never refused for "
                    f"dollars: {res!r}")
-                W, ev, res, seen, lbo_calls, killed = rewait("e", [1.0], lbo_ok=False)
-                ok(isinstance(res, SystemExit) and "budget" in str(res.code) and ("attach_id", 100) not in ev
-                   and W["stops"] == 0, f"RN32e a refusal that is not about dollars still refuses: {res!r}")
+                # RN32e/f (#567): wait --cap-usd never refuses for budget or unreadable cost meter (alerts & keeps waiting)
                 ALERTS.clear()
-                W, ev, res, seen, lbo_calls, killed = rewait("f", [RuntimeError("api")])
-                ok(isinstance(res, SystemExit) and "left as it was" in str(res.code) and ("attach_id", 100) not in ev
-                   and W["stops"] == 0 and [x["kind"] for x in ALERTS] == ["cost_unreadable"],
-                   f"RN32f a budget that cannot be read before it accepts the cap is alerted, and the cluster is "
-                   f"left as it was (no ownership taken, Codex on #265): {res!r} {ALERTS}")
+                W, ev, res, seen, lbo_calls, killed = rewait("f", [RuntimeError("api")], meter_fails=True)
+                ok(res is None and ("attach_id", 100) in ev and ("delete", 100) in ev and W["stops"] == 1
+                   and "cost_unreadable" in [x["kind"] for x in ALERTS],
+                   f"RN32f an unreadable cost meter is alerted and wait still finishes cleanly: {res!r} {ALERTS}")
                 for label, readings, mf in (("h", [1.0], True),
                                             ("g", [1.0, RuntimeError("api")], False), ("j", [1.0], 3)):
                     ALERTS.clear()
