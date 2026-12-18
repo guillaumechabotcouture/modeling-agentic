@@ -500,18 +500,24 @@ def _parse_and_validate_jats(
 def epmc_fetch_fulltext_tables(
     store: Any, pmcid: str, *, prefix: str | None = None, save_tables_csv: bool = True, expected_doi: str | None = None,
 ) -> dict[str, Any]:
-    """Download open-access PMC fullTextXML (EPMC -> NCBI failover) and extract ALL <table-wrap> tables + Methods/Results text."""
+    """Download open-access PMC fullTextXML (EPMC -> NCBI failover) and extract ALL <table-wrap> tables, <fig> metadata, and Methods/Results text."""
+    from v3.lib.acquire_figures import parse_jats_figures
+
     acq = _acq()
     pmcid = pmcid.strip().upper()
     if not pmcid.startswith("PMC"):
         pmcid = "PMC" + pmcid
     if store._is_blocked(pmcid, expected_doi):
-        return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
+        return {"pmcid": pmcid, "blocked": True, "n_tables": 0, "tables": [], "n_figures": 0, "figures": [], "sections": {}}
+
+    def _figs_to_text(figs: list[dict[str, Any]]) -> str:
+        return " ".join(f"{f.get('label', '')} {f.get('caption', '')} {f.get('alt_text', '')}" for f in figs)
 
     def _validate_jats_resp(resp: Any) -> bool:
         art_title, art_ids, surnames, abstracts, tables, sections = _parse_and_validate_jats(resp.text, pmcid)
+        figures = parse_jats_figures(resp.text)
         sec_text = " ".join(f"{k} {v}" for k, v in sections.items())
-        if store._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames), " ".join(abstracts), sec_text, acq._tables_to_text(tables)):
+        if store._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames), " ".join(abstracts), sec_text, acq._tables_to_text(tables), _figs_to_text(figures)):
             raise acq.BlindingBlockedError(f"Refused blinded/excluded PMC fulltext XML: {pmcid!r}")
         return True
 
@@ -519,18 +525,19 @@ def epmc_fetch_fulltext_tables(
     try:
         r = store.http_request("GET", url, timeout=15, retries=1, validate_resp=_validate_jats_resp)
     except acq.BlindingBlockedError:
-        return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
+        return {"pmcid": pmcid, "blocked": True, "n_tables": 0, "tables": [], "n_figures": 0, "figures": [], "sections": {}}
     except Exception:
         try:
             r = store.http_request("GET", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", params={"db": "pmc", "id": pmcid, "retmode": "xml"}, timeout=35, retries=2, validate_resp=_validate_jats_resp)
             url = str(getattr(r, "url", None) or url)
         except acq.BlindingBlockedError:
-            return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
+            return {"pmcid": pmcid, "blocked": True, "n_tables": 0, "tables": [], "n_figures": 0, "figures": [], "sections": {}}
 
     art_title, art_ids, surnames, abstracts, tables, sections = _parse_and_validate_jats(r.text, pmcid, expected_doi=expected_doi)
+    figures = parse_jats_figures(r.text)
     sec_text = " ".join(f"{k} {v}" for k, v in sections.items())
-    if store._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames), " ".join(abstracts), sec_text, acq._tables_to_text(tables)):
-        return {"pmcid": pmcid, "blocked": True, "tables": [], "sections": {}}
+    if store._is_blocked(art_title, pmcid, " ".join(art_ids), " ".join(surnames), " ".join(abstracts), sec_text, acq._tables_to_text(tables), _figs_to_text(figures)):
+        return {"pmcid": pmcid, "blocked": True, "n_tables": 0, "tables": [], "n_figures": 0, "figures": [], "sections": {}}
 
     pfx = acq._safe_filename(prefix or f"epmc_ft_{pmcid}")
     xml_fn = f"{pfx}.xml"
@@ -539,7 +546,11 @@ def epmc_fetch_fulltext_tables(
         store._save_tables_csv(tables, pfx, "PMC Open-Access Full-Text Table Extraction", url, lambda tbl: f"{pmcid} {tbl['label']}: {tbl['caption'][:120]}", derived_from=xml_fn)
         if (save_tables_csv and tables) else []
     )
-    return {"pmcid": pmcid, "title": art_title, "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths, "sections": sections}
+    return {
+        "pmcid": pmcid, "title": art_title, "xml_file": xml_fn,
+        "n_tables": len(tables), "tables": tables, "table_csvs": csv_paths,
+        "n_figures": len(figures), "figures": figures, "sections": sections,
+    }
 
 
 def _fetch_openalex_raw(
@@ -807,7 +818,7 @@ def fetch_oa_fulltext(
     ident = str(identifier or "").strip()
 
     def _blocked(doi_val: str = "") -> dict[str, Any]:
-        d: dict[str, Any] = {"identifier": ident, "blocked": True, "source_method": "blocked", "n_tables": 0, "tables": [], "table_csvs": [], "sections": {}}
+        d: dict[str, Any] = {"identifier": ident, "blocked": True, "source_method": "blocked", "n_tables": 0, "tables": [], "table_csvs": [], "n_figures": 0, "figures": [], "sections": {}}
         if doi_val:
             d["doi"] = doi_val
         return d
@@ -894,7 +905,7 @@ def fetch_oa_fulltext(
             seen_urls.add(curl)
             candidates.append((src_m, curl))
     if not candidates:
-        return {"identifier": ident, "doi": doi, "title": title, "landing_url": landing_url, "blocked": False, "source_method": "unavailable", "n_tables": 0, "tables": [], "table_csvs": [], "sections": {}}
+        return {"identifier": ident, "doi": doi, "title": title, "landing_url": landing_url, "blocked": False, "source_method": "unavailable", "n_tables": 0, "tables": [], "table_csvs": [], "n_figures": 0, "figures": [], "sections": {}}
 
     pfx = acq._safe_filename(prefix or f"oa_{doi}")
     pdf_fn, last_err = f"{pfx}.pdf", None
@@ -952,10 +963,10 @@ def fetch_oa_fulltext(
             "pdf_url": final_pdf_url, "pdf_file": pdf_fn, "text_file": text_fn, "n_pages": pdf_res["n_pages"],
             "scanned_pages": pdf_res["scanned_pages"], "ocr_used": pdf_res["ocr_used"], "ocr_pages": pdf_res["ocr_pages"],
             "ocr_errors": pdf_res.get("ocr_errors", []), "n_tables": len(ext_tables), "tables": ext_tables,
-            "table_csvs": csv_paths, "table_candidate_rows": pdf_res["table_candidate_rows"], "sections": {},
+            "table_csvs": csv_paths, "table_candidate_rows": pdf_res["table_candidate_rows"], "n_figures": 0, "figures": [], "sections": {},
         }
 
-    out_fail: dict[str, Any] = {"identifier": ident, "doi": doi, "title": title, "landing_url": landing_url, "blocked": False, "source_method": "unavailable", "n_tables": 0, "tables": [], "table_csvs": [], "sections": {}}
+    out_fail: dict[str, Any] = {"identifier": ident, "doi": doi, "title": title, "landing_url": landing_url, "blocked": False, "source_method": "unavailable", "n_tables": 0, "tables": [], "table_csvs": [], "n_figures": 0, "figures": [], "sections": {}}
     if last_err:
         out_fail["pdf_extract_error"] = last_err
     return out_fail

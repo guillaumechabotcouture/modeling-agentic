@@ -15,6 +15,7 @@ from typing import Any
 _SUBMODULES = frozenset({
     "acquire",
     "acquire_cache",
+    "acquire_figures",
     "acquire_scholarly",
     "acquire_sources",
     "artifacts",
@@ -62,10 +63,19 @@ _ATTR_MAP: dict[str, tuple[str, str]] = {
     "load_observation_provenance": ("v3.lib.fit_contract", "load_observation_provenance"),
     "write_diagnostic_timeseries": ("v3.lib.fit_contract", "write_diagnostic_timeseries"),
     "write_observation_provenance": ("v3.lib.fit_contract", "write_observation_provenance"),
+    "build_digitized_figure_provenance_source": ("v3.lib.acquire_figures", "build_digitized_figure_provenance_source"),
+    "detect_bar_chart_plot_bbox": ("v3.lib.acquire_figures", "detect_bar_chart_plot_bbox"),
+    "digitize_bar_chart_image": ("v3.lib.acquire_figures", "digitize_bar_chart_image"),
+    "fetch_jats_figure_image": ("v3.lib.acquire_figures", "fetch_jats_figure_image"),
+    "figure_locator": ("v3.lib.acquire_figures", "figure_locator"),
+    "parse_jats_figures": ("v3.lib.acquire_figures", "parse_jats_figures"),
+    "reconcile_digitized_series_to_totals": ("v3.lib.acquire_figures", "reconcile_digitized_series_to_totals"),
+    "sample_dominant_bar_colors": ("v3.lib.acquire_figures", "sample_dominant_bar_colors"),
 }
 
 __all__ = [
     "acquire",
+    "acquire_figures",
     "artifacts",
     "calib",
     "cea",
@@ -106,7 +116,15 @@ __all__ = [
     "draw_compartment_schematic",
     "do_no_harm_frontier",
     "budget_cap_affordability_grid",
+    "build_digitized_figure_provenance_source",
+    "detect_bar_chart_plot_bbox",
+    "digitize_bar_chart_image",
+    "fetch_jats_figure_image",
+    "figure_locator",
+    "parse_jats_figures",
+    "reconcile_digitized_series_to_totals",
     "risk_gradient_policy_curve",
+    "sample_dominant_bar_colors",
     "strategy_phase_map_2d",
 ]
 
