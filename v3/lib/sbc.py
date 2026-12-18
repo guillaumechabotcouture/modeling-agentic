@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from scipy import stats
 
+from v3._contract_utils import atomic_write_text
 from v3.lib.calib import PriorSpec, _sanitize_json_obj, tempered_smc_amis
 
 LOGLIK_QUANTITY = "log_lik"
@@ -25,6 +26,7 @@ MIN_DRAWS_PER_FIT = 20  # a single draw at the posterior median has uniform rank
 LOW_ESS = 100.0  # below this, Monte Carlo coarseness alone can read as an over-confident posterior
 _TAIL_PROB = 0.2  # null probability that a uniform PIT falls in the outer deciles
 _MAX_ERRORS_KEPT = 5
+_ESS_DEFICIT_RTOL = 1e-4  # a reported ESS this close to the Kish ESS or draw count is rounding (float32 included), not a shortfall
 # Where the ranks of discarded replicates might have fallen: both ends, the middle, and split between ends.
 _IMPUTATIONS: tuple[tuple[float, ...], ...] = ((0.0,), (1.0,), (0.5,), (0.0, 1.0))  # enough to bound a pass
 
@@ -40,6 +42,26 @@ def _normalized_weights(weights: Any, n: int) -> np.ndarray:
         raise ValueError("weights must be finite and non-negative with a positive maximum")
     w = w / float(np.max(w))
     return w / float(np.sum(w))
+
+
+def _json_ready(obj: Any) -> Any:
+    """`_sanitize_json_obj`, with NumPy arrays of any rank or dtype unpacked first so that they cannot break it."""
+    if isinstance(obj, np.ndarray):
+        return _json_ready(obj.tolist())  # a 0-D array yields its scalar, or whatever object it wraps, for another pass
+    if isinstance(obj, Mapping):
+        return {str(k): _json_ready(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_ready(x) for x in obj]
+    return _sanitize_json_obj(obj)
+
+
+def _reported_ess(res: Mapping[str, Any]) -> float | None:
+    """The sampler's own ESS when it is a finite, non-negative number, else None."""
+    val = res.get("ess")
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        return None
+    val = float(val)
+    return val if math.isfinite(val) and val >= 0.0 else None
 
 
 def sbc_pit(
@@ -99,6 +121,8 @@ def sbc_uniformity_report(
     bins = max(2, int(n_bins))
     clean = {str(k): np.asarray(v, dtype=float).ravel() for k, v in pit_by_quantity.items()}
     clean = {k: v[np.isfinite(v)] for k, v in clean.items()}
+    if (bad := sorted(k for k, v in clean.items() if v.size and (float(v.min()) < 0.0 or float(v.max()) > 1.0))):
+        raise ValueError(f"PIT values must lie in [0, 1]; out of range for {bad}")
     testable = [k for k, v in clean.items() if v.size >= MIN_SIMS_FOR_VERDICT]
     alpha_per_test = alpha / (3.0 * len(testable)) if testable else alpha
     quantities: dict[str, dict[str, Any]] = {}
@@ -142,13 +166,26 @@ def sbc_uniformity_report(
 
 
 def _rejection_is_unavoidable(u: np.ndarray, n_missing: int, alpha_per_test: float) -> bool:
-    """True when the tail-mass or mean-shift test rejects however `n_missing` further ranks are filled in.
+    """True when some test rejects however `n_missing` further ranks in [0, 1] are filled in.
 
-    Both statistics are monotone in the completion: the tail count is smallest when every missing rank
-    is interior and largest when every one is in a tail; the mean is smallest when all are 0 and largest
-    when all are 1. Rejecting on the same side at both extremes therefore covers every completion.
+    Tail mass and mean shift are monotone in the completion: the tail count is smallest when every
+    missing rank is interior and largest when every one is in a tail; the mean is smallest when all
+    are 0 and largest when all are 1. Rejecting on the same side at both extremes therefore covers
+    every completion.
+
+    For Kolmogorov-Smirnov, the j-th smallest observed rank sits between positions j and
+    j + n_missing of the completed sample, so the completed empirical CDF there is at least j / n and,
+    just below it, at most (j - 1 + n_missing) / n. The largest gap those bounds leave from the
+    diagonal is a lower bound on the statistic of every completion, and the exact p-value at that
+    bound is an upper bound on every completion's p-value.
     """
     n = int(u.size) + int(n_missing)
+    if u.size:
+        u_sorted = np.sort(u)
+        j = np.arange(1, u_sorted.size + 1, dtype=float)
+        d_lb = max(0.0, float(np.max(j / n - u_sorted)), float(np.max(u_sorted - (j - 1.0 + int(n_missing)) / n)))
+        if float(stats.kstwo.sf(d_lb, n)) < alpha_per_test:
+            return True
     n_tail = int(np.sum((u < 0.1) | (u > 0.9)))
     tails = [(k, float(stats.binomtest(k, n, _TAIL_PROB).pvalue)) for k in (n_tail, n_tail + int(n_missing))]
     if all(p < alpha_per_test for _, p in tails) and (tails[0][0] > _TAIL_PROB * n or tails[1][0] < _TAIL_PROB * n):
@@ -177,6 +214,8 @@ def sbc_evaluate_record(record: Mapping[str, Any]) -> dict[str, Any]:
     report = sbc_uniformity_report(pit, alpha=alpha, n_bins=n_bins)
     statuses = [str(r.get("status")) for r in record.get("replicates", [])]
     n_attempted, n_ok = len(statuses), sum(1 for s in statuses if s == "ok")
+    if (over := sorted(q for q, v in pit.items() if len(v) > n_ok)):
+        raise ValueError(f"record has more ranks than successful replicates ({n_ok}) for {over}")
     missing = {q: max(0, n_attempted - len(v)) for q, v in pit.items()}
     reasons: list[str] = []
     unavoidable: list[str] = []
@@ -202,6 +241,10 @@ def sbc_evaluate_record(record: Mapping[str, Any]) -> dict[str, Any]:
         caveats.append("weighted_ranks_have_an_approximate_null")
     if record.get("n_low_ess"):
         caveats.append("low_ess_replicates")
+    if record.get("n_autocorrelated_fits"):
+        caveats.append("autocorrelated_mcmc_ranks")
+    if record.get("n_surrogate_fits"):
+        caveats.append("surrogate_approximation")
     if any(missing.values()):
         caveats.append("quantity_verdicts_describe_surviving_ranks_only")
     if not reasons and report["status"] == "inconclusive":
@@ -217,15 +260,24 @@ def sbc_evaluate_record(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _validated_fit(res: Mapping[str, Any], names: Sequence[str]) -> tuple[dict[str, np.ndarray], np.ndarray | None]:
-    """Return (draws, normalized weights or None) from a sampler result, or raise ValueError."""
-    draws = {nm: np.asarray(res["all_draws"][nm], dtype=float) for nm in names}
+    """Return (draws, normalized weights or None) from a sampler result, or raise ValueError.
+
+    `all_draws` pairs with `weights`. A result without `all_draws` may supply unweighted
+    `posterior_draws` instead; weights without `all_draws` have nothing to attach to.
+    """
+    raw_w = res.get("weights")
+    source = res.get("all_draws")
+    if source is None:
+        if raw_w is not None:
+            raise ValueError("sampler returned weights without the all_draws they belong to")
+        source = res["posterior_draws"]
+    draws = {nm: np.asarray(source[nm], dtype=float) for nm in names}
     sizes = {int(a.size) for a in draws.values()}
     if any(a.ndim != 1 for a in draws.values()) or len(sizes) != 1:
         raise ValueError(f"sampler returned parameter draws of unequal length or shape: {sorted(sizes)}")
     n = sizes.pop()
     if n < MIN_DRAWS_PER_FIT:
         raise ValueError(f"sampler returned {n} draws; at least {MIN_DRAWS_PER_FIT} are needed to rank a truth")
-    raw_w = res.get("weights")
     w = None if raw_w is None else _normalized_weights(raw_w, n)
     carried = np.ones(n, dtype=bool) if w is None else w > 0.0
     if any(not np.all(np.isfinite(a[carried])) for a in draws.values()):
@@ -248,8 +300,9 @@ def simulation_based_calibration(
     `sim_single_fn(theta, rng)` must simulate one dataset including observation noise, and
     `make_loglik_fn(data)` must return the vectorized log-likelihood for that dataset (the same pair
     `synthetic_recovery_check` takes). `fit_fn(loglik_fn, priors, seed)` must be the production sampler
-    call with its production settings and return `all_draws` plus optional `weights`; an under-budget
-    sampler fails SBC for its own reasons. It defaults to `tempered_smc_amis` with library defaults.
+    call with its production settings and return `all_draws` plus optional `weights`, or unweighted
+    `posterior_draws` alone; an under-budget sampler fails SBC for its own reasons. It defaults to
+    `tempered_smc_amis` with library defaults.
     Equivalence to production is the caller's obligation: record the settings in `fit_settings` so a
     reviewer can compare them.
 
@@ -259,11 +312,36 @@ def simulation_based_calibration(
     draws are ranked by their weighted CDF and resampled by weight for the log-likelihood; both are
     approximate for importance samples (see `sbc_pit`), and the record says which mode was used.
 
+    Each replicate's ESS is the smaller of the Kish ESS of its weights and the sampler's own `ess`,
+    because equal-weight MCMC output has a Kish ESS equal to its draw count however autocorrelated it
+    is. For equal-weight draws that is an upper bound: when the returned pool of m draws is a random
+    subsample of the chain the sampler measured, with ESS e, the pool's own ESS lies between
+    1 / (1/m + 1/e) and min(m, e). The record reports the upper end as `ess` and counts a fit as
+    low-ESS on the lower end, so that the subsampling cannot hide the warning.
+
+    What is tested is the sample as delivered. Draws carrying less information than their count,
+    whether autocorrelated or importance-weighted, under-represent the tails, so their ranks are
+    over-dispersed by an amount of order 1 / ESS and a low-ESS fit reads as `posterior_too_narrow`
+    even when it targets the right distribution. Neither the ESS nor a caveat corrects for that; they
+    tell the reader that the Monte Carlo budget is a possible cause. To test the target distribution
+    alone, have `fit_fn` return draws thinned to independence. A fit is counted as autocorrelated when
+    it reports `mcmc_telemetry`, or returns equal-weight draws with a reported ESS below their count;
+    the lower bound above applies to both. It is counted as a surrogate fit when it reports
+    `surrogate_approximation`. Either adds a caveat to the record. Unweighted draws with no such
+    report are taken to be independent, which is the caller's obligation when they were resampled
+    from a weighted pool.
+
+    Replicate i draws its truth, data, fit seed and diagnostics from its own child of
+    `SeedSequence(seed)`, so it is the same replicate whatever `n_sims` is and in whatever order or
+    process the replicates run.
+
     Uses no observed data. Truths come from the full prior and are never redrawn. A simulation or fit
     that fails is recorded as a missing rank, and with ranks missing the run passes only if it would
     have passed wherever they fell, and is called miscalibrated only if no placement could rescue it
     (see `sbc_evaluate_record`). A truth whose own log-likelihood is non-finite, and a derived quantity
-    that is non-finite, also count as missing ranks.
+    that is non-finite, also count as missing ranks, as does a NaN or +inf log-likelihood at a posterior
+    draw (-inf is a valid zero likelihood). In the record, every `pit` list has one entry per attempted
+    replicate, in order, with null where there is no rank.
     `max_wall_s` is checked between replicates, not during a fit. Pass `scope` to label a
     parameter-subset run; the verdict covers only that scope.
     """
@@ -279,26 +357,34 @@ def simulation_based_calibration(
     if (clash := sorted((set(names) | ({LOGLIK_QUANTITY} if use_loglik else set())) & set(extra))):
         raise ValueError(f"quantity_fns names collide with parameters or {LOGLIK_QUANTITY!r}: {clash}")
     fit = fit_fn if fit_fn is not None else (lambda ll, pri, s: tempered_smc_amis(ll, list(pri), seed=s))
-    # Separate streams: truths, data and fit seeds do not change when diagnostics are added or removed.
-    sim_rng, diag_rng = (np.random.default_rng(s) for s in np.random.SeedSequence(int(seed)).spawn(2))
+    settings = _json_ready(dict(fit_settings)) if fit_settings is not None else None  # before any fit runs
     t0 = time.monotonic()
     pits: dict[str, list[float]] = {q: [] for q in [*names, *extra, *([LOGLIK_QUANTITY] if use_loglik else [])]}
     replicates: list[dict[str, Any]] = []
     errors: list[str] = []
     ess_ok: list[float] = []
+    ess_floor_ok: list[float] = []
     draws_ok: list[int] = []
     modes: set[str] = set()
-    n_truth_ll_nonfinite = 0
+    n_truth_ll_nonfinite = n_draw_ll_invalid = n_autocorrelated = n_surrogate = 0
     sampler_label, stopped_reason = "", "n_sims"
 
     def _note(stage: str, exc: BaseException | str) -> None:
         if len(errors) < _MAX_ERRORS_KEPT:
             errors.append(f"{stage}: {exc!r}"[:300])
 
+    def _no_ranks(rec: dict[str, Any], status: str) -> None:
+        rec["status"] = status
+        for v in pits.values():  # keeps every pit list aligned with `replicates`
+            v.append(float("nan"))
+
     for i in range(int(n_sims)):
         if max_wall_s is not None and (time.monotonic() - t0) >= float(max_wall_s):
             stopped_reason = "max_wall_s"
             break
+        # Child i of SeedSequence(seed), i.e. SeedSequence(seed).spawn(n)[i] for any n > i, split so that
+        # truths, data and fit seeds do not change when diagnostics are added or removed.
+        sim_rng, diag_rng = (np.random.default_rng(c) for c in np.random.SeedSequence(int(seed), spawn_key=(i,)).spawn(2))
         theta = {p.name: float(p.sample(1, sim_rng)[0]) for p in priors}
         fit_seed = int(sim_rng.integers(1, 2**31 - 1))
         rec: dict[str, Any] = {"index": i, "status": "ok", "theta_true": theta, "fit_seed": fit_seed}
@@ -306,29 +392,52 @@ def simulation_based_calibration(
         try:
             data = sim_single_fn(theta, sim_rng)
         except Exception as exc:  # a simulator that cannot run at this truth is an outcome to count
-            rec["status"] = "sim_failed"
+            _no_ranks(rec, "sim_failed")
             _note("simulate", exc)
             continue
         try:
             ll_fn = make_loglik_fn(data)
             res = fit(ll_fn, priors, fit_seed)
         except Exception as exc:
-            rec["status"] = "fit_error"
+            _no_ranks(rec, "fit_error")
             _note("fit", exc)
             continue
         try:
             degenerate = bool(res.get("degenerate"))
             draws, w = ({}, None) if degenerate else _validated_fit(res, names)
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            rec["status"] = "fit_invalid"
+            _no_ranks(rec, "fit_invalid")
             _note("fit result", exc)
             continue
         if degenerate:
-            rec["status"] = "fit_degenerate"
+            _no_ranks(rec, "fit_degenerate")
             continue
         n_draws = int(draws[names[0]].size)
-        ess = float(n_draws) if w is None else 1.0 / float(np.sum(w * w))
+        kish = float(n_draws) if w is None else 1.0 / float(np.sum(w * w))
+        reported = _reported_ess(res)
+        # A report within rounding of the Kish ESS is the Kish ESS; only a real shortfall replaces it.
+        ess = kish if reported is None or reported >= kish * (1.0 - _ESS_DEFICIT_RTOL) else reported
         rec["ess"] = round(ess, 2)
+        if ess < kish:
+            rec["ess_kish"] = round(kish, 2)
+        # Equal-weight draws are dependent when the sampler says they are MCMC output, or reports fewer
+        # effective draws than draws (beyond rounding: a Kish ESS computed from equal weights, in single
+        # precision especially, can fall a hair short of the count). They may then be a subsample of the
+        # chain the sampler measured, and 1 / (1/m + 1/e) is the least their own ESS can be.
+        equal_w = w is None or float(np.ptp(w)) <= 1e-12 * float(np.max(w))
+        is_mcmc = res.get("mcmc_telemetry") is not None
+        dependent = is_mcmc or (equal_w and reported is not None and reported < n_draws * (1.0 - _ESS_DEFICIT_RTOL))
+        ess_floor = ess
+        if dependent and equal_w and reported is not None:
+            ess_floor = 0.0 if reported <= 0.0 else 1.0 / (1.0 / n_draws + 1.0 / reported)
+            rec["ess_floor"] = round(ess_floor, 2)
+        ess_floor_ok.append(ess_floor)
+        if dependent:
+            rec["autocorrelated"] = True
+            n_autocorrelated += 1
+        if res.get("surrogate_approximation"):
+            rec["surrogate"] = True
+            n_surrogate += 1
         ess_ok.append(ess)
         draws_ok.append(n_draws)
         modes.add("iid" if w is None else "weighted")
@@ -356,12 +465,16 @@ def simulation_based_calibration(
                 ll = np.asarray(ll_fn({k: np.append(draws[k][idx], theta[k]) for k in names}), dtype=float)
                 if ll.shape != (m + 1,):
                     raise ValueError(f"loglik_fn returned shape {ll.shape} for {m + 1} points")
-                if math.isfinite(float(ll[-1])):
-                    pits[LOGLIK_QUANTITY].append(sbc_pit(ll[:-1], None, float(ll[-1]), diag_rng))
-                else:  # a likelihood that cannot score its own truth has nothing to rank
+                if not math.isfinite(float(ll[-1])):  # a likelihood that cannot score its own truth has nothing to rank
                     n_truth_ll_nonfinite += 1
                     pits[LOGLIK_QUANTITY].append(float("nan"))
                     _note(LOGLIK_QUANTITY, f"non-finite log-likelihood at the truth ({float(ll[-1])})")
+                elif np.any(np.isnan(ll[:-1])) or np.any(np.isposinf(ll[:-1])):  # -inf is a valid zero likelihood
+                    n_draw_ll_invalid += 1
+                    pits[LOGLIK_QUANTITY].append(float("nan"))
+                    _note(LOGLIK_QUANTITY, "NaN or +inf log-likelihood at a posterior draw")
+                else:
+                    pits[LOGLIK_QUANTITY].append(sbc_pit(ll[:-1], None, float(ll[-1]), diag_rng))
             except Exception as exc:
                 pits[LOGLIK_QUANTITY].append(float("nan"))
                 _note(LOGLIK_QUANTITY, exc)
@@ -369,16 +482,17 @@ def simulation_based_calibration(
     record: dict[str, Any] = {
         "scope": str(scope), "parameters": names, "sampler": sampler_label or "custom",
         "fit_fn_is_library_default": fit_fn is None,
-        "fit_settings": dict(fit_settings) if fit_settings is not None else None,
+        "fit_settings": settings,
         "rank_mode": "mixed" if len(modes) > 1 else (modes.pop() if modes else None),
         "n_sims_requested": int(n_sims), "stopped_reason": stopped_reason,
         "alpha": float(alpha), "n_bins": int(n_bins), "min_sims_for_verdict": MIN_SIMS_FOR_VERDICT,
         "n_sim_failures": sum(1 for r in replicates if r["status"] == "sim_failed"),
         "n_fit_failures": sum(1 for r in replicates if r["status"].startswith("fit_")),
-        "n_truth_loglik_nonfinite": n_truth_ll_nonfinite,
+        "n_truth_loglik_nonfinite": n_truth_ll_nonfinite, "n_draw_loglik_invalid": n_draw_ll_invalid,
         "ess_min": round(min(ess_ok), 2) if ess_ok else None,
         "ess_median": round(float(np.median(ess_ok)), 2) if ess_ok else None,
-        "n_low_ess": sum(1 for e in ess_ok if e < LOW_ESS),
+        "n_low_ess": sum(1 for e in ess_floor_ok if e < LOW_ESS),
+        "n_autocorrelated_fits": n_autocorrelated, "n_surrogate_fits": n_surrogate,
         "n_draws_min": min(draws_ok) if draws_ok else None,
         "seed": int(seed), "wall_seconds": round(time.monotonic() - t0, 3),
         "pit": {q: [float(x) if math.isfinite(x) else None for x in v] for q, v in pits.items()},
@@ -386,7 +500,5 @@ def simulation_based_calibration(
     }
     out = {**sbc_evaluate_record(record), **record}
     if out_path is not None:
-        p = Path(out_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(_sanitize_json_obj(out), indent=2), encoding="utf-8")
+        atomic_write_text(Path(out_path), json.dumps(_json_ready(out), indent=2, allow_nan=False))
     return out

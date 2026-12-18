@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v3.lib import calib, sbc
+from v3.lib import calib, calib_samplers, sbc
 
 N_OBS, OBS_SD = 6, 0.8
 PRIORS = [calib.PriorSpec("mu", "normal", 0.0, 2.0), calib.PriorSpec("nu", "normal", 1.0, 1.0)]
@@ -39,15 +39,27 @@ def _make_loglik(data: dict[str, np.ndarray], obs_sd: float = OBS_SD) -> Callabl
     return _ll
 
 
-def _exact_fit(scale: float = 1.0, shift: float = 0.0, ignore_data: bool = False, n_draws: int = 400):
-    """Exact conjugate posterior draws, optionally distorted: sd x `scale`, mean + `shift` posterior sds."""
+def _posterior_moments(ll_fn: Any, ignore_data: bool = False) -> dict[str, tuple[float, float]]:
+    """Exact conjugate posterior (mean, sd) of each parameter for the dataset behind `ll_fn`."""
+    out = {}
+    for nm, key, m0, s0 in _CONJUGATE:
+        prec = 1.0 / s0 ** 2 + (0.0 if ignore_data else N_OBS / OBS_SD ** 2)
+        out[nm] = ((m0 / s0 ** 2 + (0.0 if ignore_data else float(np.sum(ll_fn.data[key])) / OBS_SD ** 2)) / prec, prec ** -0.5)
+    return out
+
+
+def _exact_fit(scale: float = 1.0, shift: float = 0.0, ignore_data: bool = False, n_draws: int = 400, rho: float = 0.0):
+    """Exact conjugate posterior draws, optionally distorted: sd x `scale`, mean + `shift` posterior sds.
+
+    `rho` makes them a stationary AR(1) chain with the exact posterior as its marginal.
+    """
     def _fit(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
         rng, draws = np.random.default_rng(seed), {}
-        for nm, key, m0, s0 in _CONJUGATE:
-            prec = 1.0 / s0 ** 2 + (0.0 if ignore_data else N_OBS / OBS_SD ** 2)
-            mean = (m0 / s0 ** 2 + (0.0 if ignore_data else float(np.sum(ll_fn.data[key])) / OBS_SD ** 2)) / prec
-            sd = prec ** -0.5
-            draws[nm] = mean + shift * sd + scale * sd * rng.standard_normal(n_draws)
+        for nm, (mean, sd) in _posterior_moments(ll_fn, ignore_data).items():
+            z = rng.standard_normal(n_draws)
+            for k in range(1, n_draws if rho else 0):
+                z[k] = rho * z[k - 1] + math.sqrt(1.0 - rho * rho) * z[k]
+            draws[nm] = mean + shift * sd + scale * sd * z
         return {"all_draws": draws, "weights": None, "sampler": "exact_conjugate"}
     return _fit
 
@@ -278,6 +290,9 @@ def test_sbc_verdict_must_survive_wherever_discarded_replicates_would_have_falle
     assert flaky["inconclusive_reasons"] == ["pass_depends_on_missing_ranks"]
     assert flaky["caveats"] == ["weighted_ranks_have_an_approximate_null", "quantity_verdicts_describe_surviving_ranks_only"]
     assert flaky["n_missing_by_quantity"] == {"mu": 70, "nu": 70, sbc.LOGLIK_QUANTITY: 70}
+    # Every pit list has one entry per attempted replicate, null exactly where the replicate has no rank.
+    for q, v in flaky["pit"].items():
+        assert [x is None for x in v] == [r["status"] != "ok" for r in flaky["replicates"]], q
 
     # A rare crash cannot hide anything, so a clean run still passes and a defective one is still convicted.
     rare_ok = _run(_crashing(_exact_fit(), 100), n_sims=200)
@@ -333,6 +348,14 @@ def test_sbc_truths_do_not_depend_on_which_diagnostics_run() -> None:
     assert [r["theta_true"] for r in base["replicates"]] == [r["theta_true"] for r in more["replicates"]]
     assert [r["fit_seed"] for r in base["replicates"]] == [r["fit_seed"] for r in more["replicates"]]
     assert _run(n_sims=30, seed=8)["pit"] == base["pit"]  # and a rerun reproduces every rank
+    # Replicate i depends on (seed, i) alone: a shorter run is a prefix of a longer one, rank for rank.
+    short = _run(n_sims=10, seed=8)
+    assert short["replicates"] == base["replicates"][:10]
+    assert all(short["pit"][q] == base["pit"][q][:10] for q in base["pit"])
+    sim_rng = np.random.default_rng(np.random.SeedSequence(8).spawn(30)[7].spawn(2)[0])
+    assert base["replicates"][7]["theta_true"] == {pr.name: float(pr.sample(1, sim_rng)[0]) for pr in PRIORS}
+    assert base["replicates"][7]["fit_seed"] == int(sim_rng.integers(1, 2**31 - 1))
+    assert _run(n_sims=10, seed=9)["replicates"][0]["theta_true"] != base["replicates"][0]["theta_true"]
 
 
 def test_sbc_stored_record_reproduces_its_own_verdict() -> None:
@@ -378,6 +401,199 @@ def test_sbc_stored_record_reproduces_its_own_verdict() -> None:
     assert sparse["quantities"]["r"]["verdict"] == "uniform" and sparse["status"] == "inconclusive" and sparse["sbc_ok"] is False
 
 
+def test_sbc_ess_is_the_smaller_of_kish_and_sampler_reported() -> None:
+    def with_fields(**fields: Any) -> Any:
+        def _fit(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
+            return {**_exact_fit()(ll_fn, priors, seed), **fields}
+        return _fit
+
+    # Equal-weight MCMC output: Kish ESS is the draw count, the chain ESS is what the sampler says it is.
+    mcmc = _run(with_fields(weights=np.full(400, 0.25), ess=60.0, mcmc_telemetry={}), n_sims=30)
+    assert mcmc["ess_min"] == mcmc["ess_median"] == 60.0 and mcmc["n_low_ess"] == 30 and mcmc["n_autocorrelated_fits"] == 30
+    assert all(r["ess"] == 60.0 and r["ess_kish"] == 400.0 and r["autocorrelated"] is True for r in mcmc["replicates"])
+    assert all(r["ess_floor"] == round(1.0 / (1.0 / 400 + 1.0 / 60), 2) for r in mcmc["replicates"])
+    assert mcmc["caveats"] == ["weighted_ranks_have_an_approximate_null", "low_ess_replicates", "autocorrelated_mcmc_ranks"]
+    # A report above the Kish ESS, or one that is not a usable number, leaves the Kish ESS in place.
+    for junk in (5000.0, float("nan"), float("inf"), -1.0, True, "600", None, [60.0]):
+        res = _run(with_fields(weights=np.full(400, 0.25), ess=junk), n_sims=25)
+        assert res["ess_min"] == 400.0 and res["n_low_ess"] == 0 and res["n_autocorrelated_fits"] == 0, junk
+        assert all("ess_kish" not in r and "autocorrelated" not in r and "ess_floor" not in r for r in res["replicates"]), junk
+    # Unweighted draws that the sampler itself reports as dependent are not an exact-null sample.
+    dep = _run(with_fields(ess=np.float64(150.0)), n_sims=25)
+    assert dep["rank_mode"] == "iid" and dep["ess_min"] == 150.0 and dep["caveats"] == ["autocorrelated_mcmc_ranks"]
+    assert _run(with_fields(ess=400), n_sims=25)["caveats"] == []  # as many effective draws as draws
+    # A pool that may be a subsample of the measured chain has an ESS between 1/(1/m + 1/e) and min(m, e).
+    # The record reports the upper end and warns on the lower: 2,000 draws at a chain ESS of 101 can hold
+    # as few as 96 effective draws, and at 120 at least 113.
+    for chain_ess, low in ((101.0, 25), (120.0, 0)):
+        pool = _run(lambda ll, pri, sd, e=chain_ess: {**_exact_fit(n_draws=2000)(ll, pri, sd), "weights": np.ones(2000), "ess": e}, n_sims=25)
+        assert pool["ess_min"] == chain_ess and pool["n_low_ess"] == low and pool["n_autocorrelated_fits"] == 25, chain_ess
+        assert ("low_ess_replicates" in pool["caveats"]) is bool(low)
+    # Known MCMC output gets the floor even when the chain ESS exceeds the pool size: 150 draws kept from
+    # a chain with ESS 200 can hold as few as 86 effective draws.
+    kept = _run(lambda ll, pri, sd: {**_exact_fit(n_draws=150)(ll, pri, sd), "weights": np.ones(150), "ess": 200.0, "mcmc_telemetry": {}}, n_sims=25)
+    assert kept["ess_min"] == 150.0 and kept["n_low_ess"] == 25 and all(r["ess_floor"] == round(1.0 / (1.0 / 150 + 1.0 / 200), 2) for r in kept["replicates"])
+    # Independent equal-weight draws whose reported ESS is their own Kish ESS, rounding error included, are
+    # not dependent, in double or single precision. A real shortfall of one part in a thousand still is.
+    # At exactly LOW_ESS draws the rounding must not tip the fit under the threshold either.
+    for n_w, dtype in ((150, np.float64), (120, np.float32), (int(sbc.LOW_ESS), np.float32)):
+        w_eq = np.full(n_w, 1.0 / n_w, dtype=dtype)
+        kish_eq = np.sum(w_eq) ** 2 / np.sum(w_eq * w_eq)
+        assert float(kish_eq) != n_w  # the rounding error this guards against, in either direction
+        indep = _run(lambda ll, pri, sd, n=n_w, w=w_eq, e=kish_eq: {**_exact_fit(n_draws=n)(ll, pri, sd), "weights": w, "ess": e}, n_sims=25)
+        assert indep["ess_min"] == float(n_w) and indep["n_low_ess"] == 0 and indep["n_autocorrelated_fits"] == 0, (n_w, dtype)
+        assert indep["caveats"] == ["weighted_ranks_have_an_approximate_null"], (n_w, dtype)
+        assert all("ess_floor" not in r and "autocorrelated" not in r for r in indep["replicates"]), dtype
+    assert _run(with_fields(ess=399.6), n_sims=25)["n_autocorrelated_fits"] == 25
+    # Unequal weights are an importance sample, not a subsampled chain: no floor, and no autocorrelation flag.
+    lopsided = _run(with_fields(weights=np.r_[np.full(200, 3.0), np.full(200, 1.0)], ess=150.0), n_sims=25)
+    assert lopsided["ess_min"] == 150.0 and lopsided["n_autocorrelated_fits"] == 0 and all("ess_floor" not in r for r in lopsided["replicates"])
+    surrogate = _run(with_fields(surrogate_approximation=True), n_sims=25)
+    assert surrogate["n_surrogate_fits"] == 25 and surrogate["caveats"] == ["surrogate_approximation"]
+    assert all(r["surrogate"] is True for r in surrogate["replicates"])
+    # The counts are part of the record, so the caveats survive a recomputation from stored JSON.
+    assert sbc.sbc_evaluate_record(json.loads(json.dumps(sbc._json_ready(mcmc))))["caveats"] == mcmc["caveats"]
+
+    # What is tested is the sample as delivered. A chain on the exact posterior that holds about two
+    # independent draws' worth of information under-represents the tails, and that is what the verdict
+    # says; the caveats point at the budget as the cause, and the same chain without the dependence passes.
+    def sticky(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
+        return {**_exact_fit(rho=0.99)(ll_fn, priors, seed), "ess": 400.0 * 0.01 / 1.99, "mcmc_telemetry": {"sweeps": 400}}
+
+    chain = _run(sticky, n_loglik_draws=0)
+    assert chain["status"] == "miscalibrated" and _verdicts(chain) == {"mu": "posterior_too_narrow", "nu": "posterior_too_narrow"}
+    assert chain["caveats"] == ["low_ess_replicates", "autocorrelated_mcmc_ranks"] and chain["ess_median"] < 3.0
+    assert _run(_exact_fit(rho=0.0), n_loglik_draws=0)["status"] == "pass"
+
+    # A sampler may return unweighted posterior_draws alone; weights need the all_draws they belong to.
+    def posterior_only(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
+        return {"posterior_draws": _exact_fit()(ll_fn, priors, seed)["all_draws"]}
+
+    only = _run(posterior_only)
+    assert only["status"] == "pass" and only["rank_mode"] == "iid" and only["caveats"] == [] and only["n_draws_min"] == 400
+    assert only["pit"] == _run()["pit"]  # the same draws rank the same from either field
+
+    def orphan_weights(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
+        return {**posterior_only(ll_fn, priors, seed), "weights": np.full(400, 1.0)}
+
+    orphan = _run(orphan_weights, n_sims=25)
+    assert {r["status"] for r in orphan["replicates"]} == {"fit_invalid"} and any("without the all_draws" in e for e in orphan["errors"])
+
+    # The library's MCMC sampler: its chain ESS, far below its draw count, is what the record carries.
+    def waste_free(ll_fn: Any, priors: Any, seed: int) -> dict[str, Any]:
+        return calib_samplers.waste_free_smc_mcmc(ll_fn, list(priors), seed=seed)
+
+    lib = _run(waste_free, n_sims=25, seed=1)
+    assert lib["sampler"] == "waste_free_smc_mcmc" and lib["n_sims_ok"] == 25 and lib["n_autocorrelated_fits"] == 25
+    assert lib["ess_median"] < 0.5 * lib["n_draws_min"] and "autocorrelated_mcmc_ranks" in lib["caveats"]
+    assert all(r["ess"] < r["ess_kish"] and r["ess_kish"] >= lib["n_draws_min"] for r in lib["replicates"])
+
+
+def test_sbc_ks_rejection_survives_missing_ranks_when_no_completion_can_rescue_it() -> None:
+    # Mean 0.5 and outer-decile mass 0.2 exactly, so only Kolmogorov-Smirnov sees the two interior clumps.
+    clumped = [*np.linspace(0.001, 0.099, 20), *np.linspace(0.26, 0.30, 80), *np.linspace(0.70, 0.74, 80), *np.linspace(0.901, 0.999, 20)]
+    grid = [float(x) for x in (np.arange(200) + 0.5) / 200]
+    shape = sbc.sbc_uniformity_report({"q": clumped})["quantities"]["q"]
+    assert shape["verdict"] == "non_uniform" and not shape["mean_shift_significant"] and not shape["tail_mass_significant"]
+    assert shape["tail_frac"] == 0.2 and shape["p_ks"] < 1e-6
+
+    ok200 = [{"status": "ok"}] * 200
+    # One rank lost elsewhere (here, one log-likelihood) must not downgrade a complete quantity's rejection.
+    one_lost = sbc.sbc_evaluate_record({"alpha": 0.05, "pit": {"q": clumped, sbc.LOGLIK_QUANTITY: [*grid[:199], None]}, "replicates": ok200})
+    assert one_lost["status"] == "miscalibrated" and one_lost["rejection_unavoidable"] == ["q"] and one_lost["inconclusive_reasons"] == []
+    assert one_lost["n_missing_by_quantity"] == {sbc.LOGLIK_QUANTITY: 1}
+    # Nor do a few lost ranks of its own: ten more ranks cannot fill two clumps of eighty.
+    few = sbc.sbc_evaluate_record({"alpha": 0.05, "pit": {"q": clumped}, "replicates": ok200 + [{"status": "fit_error"}] * 10})
+    assert few["status"] == "miscalibrated" and few["rejection_unavoidable"] == ["q"]
+    # Enough lost ranks could level the clumps, so the rejection no longer stands.
+    many = sbc.sbc_evaluate_record({"alpha": 0.05, "pit": {"q": clumped}, "replicates": ok200 + [{"status": "fit_error"}] * 400})
+    assert many["status"] == "inconclusive" and many["inconclusive_reasons"] == ["rejection_depends_on_missing_ranks"]
+
+    # The bound itself: no completion, random or adversarial, has a smaller statistic or a larger p-value.
+    rng = np.random.default_rng(11)
+    for _ in range(300):
+        n_obs, n_miss = int(rng.integers(1, 40)), int(rng.integers(0, 15))
+        u = rng.beta(*rng.uniform(0.3, 3.0, 2), n_obs)
+        n = n_obs + n_miss
+        srt, j = np.sort(u), np.arange(1, n_obs + 1)
+        d_lb = max(0.0, float(np.max(j / n - srt)), float(np.max(srt - (j - 1 + n_miss) / n)))
+        fills = [rng.random(n_miss), np.zeros(n_miss), np.ones(n_miss), np.full(n_miss, 0.5), np.linspace(0.0, 1.0, n_miss), rng.choice(u, n_miss)]
+        for fill in fills:
+            ks = stats.kstest(np.r_[u, fill], "uniform", method="exact")
+            assert ks.statistic >= d_lb - 1e-12 and ks.pvalue <= float(stats.kstwo.sf(d_lb, n)) + 1e-12
+        # A bound that rejects means every completion rejects, which is what "unavoidable" claims.
+        if float(stats.kstwo.sf(d_lb, n)) < 0.01:
+            assert sbc._rejection_is_unavoidable(u, n_miss, 0.01)
+
+
+def test_sbc_invalid_draw_loglik_is_a_missing_rank_and_stored_ranks_are_validated() -> None:
+    def make_ll(bad: float) -> Any:
+        def factory(data: Any) -> Any:
+            good = _make_loglik(data)
+
+            def _ll(p: dict[str, np.ndarray]) -> np.ndarray:
+                out = np.array(good(p), dtype=float)
+                out[0] = bad  # a posterior draw; the truth is scored last
+                return out
+            _ll.data = data
+            return _ll
+        return factory
+
+    for bad in (float("nan"), float("inf")):
+        res = sbc.simulation_based_calibration(_simulate, make_ll(bad), PRIORS, fit_fn=_exact_fit(), n_sims=40, seed=3)
+        assert res["n_draw_loglik_invalid"] == 40 and res["n_truth_loglik_nonfinite"] == 0, bad
+        assert res["n_missing_by_quantity"] == {sbc.LOGLIK_QUANTITY: 40} and res["status"] == "inconclusive", bad
+        assert res["pit"][sbc.LOGLIK_QUANTITY] == [None] * 40 and any("posterior draw" in e for e in res["errors"]), bad
+        assert _verdicts(res)["mu"] == _verdicts(res)["nu"] == "uniform"  # the parameter ranks are untouched
+    zero = sbc.simulation_based_calibration(_simulate, make_ll(float("-inf")), PRIORS, fit_fn=_exact_fit(), n_sims=40, seed=3)
+    assert zero["n_draw_loglik_invalid"] == 0 and zero["quantities"][sbc.LOGLIK_QUANTITY]["n"] == 40  # zero likelihood is a value
+
+    # ... and it ranks as one: when every draw is impossible and the truth is not, the truth ranks above all 50 of them.
+    def only_truth_possible(data: Any) -> Any:
+        good = _make_loglik(data)
+
+        def _ll(p: dict[str, np.ndarray]) -> np.ndarray:
+            out = np.array(good(p), dtype=float)
+            out[:-1] = -np.inf
+            return out
+        _ll.data = data
+        return _ll
+
+    top = sbc.simulation_based_calibration(_simulate, only_truth_possible, PRIORS, fit_fn=_exact_fit(), n_sims=40, seed=3, n_loglik_draws=50)
+    assert top["n_draw_loglik_invalid"] == 0 and all(50.0 / 51.0 <= x <= 1.0 for x in top["pit"][sbc.LOGLIK_QUANTITY])
+    assert _verdicts(top)[sbc.LOGLIK_QUANTITY] == "posterior_biased_low"  # the draws fit the data worse than the truth does
+
+    # Stored ranks outside [0, 1], or more of them than successful replicates, are a malformed record.
+    for bad_pit in ([1.2] * 30, [-0.01, *([0.5] * 29)]):
+        with pytest.raises(ValueError, match="must lie in"):
+            sbc.sbc_uniformity_report({"q": bad_pit})
+    assert sbc.sbc_uniformity_report({"q": [0.0, 1.0] * 15})["quantities"]["q"]["n"] == 30  # the ends are valid ranks
+    with pytest.raises(ValueError, match="more ranks than successful replicates"):
+        sbc.sbc_evaluate_record({"alpha": 0.05, "pit": {"q": [0.5] * 30}, "replicates": [{"status": "ok"}] * 29 + [{"status": "fit_error"}]})
+    with pytest.raises(ValueError, match="more ranks than successful replicates"):
+        sbc.sbc_evaluate_record({"alpha": 0.05, "pit": {"q": [0.5] * 30}})
+
+    # The written record is strict JSON whatever NumPy types the caller's settings carry, and is never
+    # written through a symlink.
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "deep" / "sbc.json"
+        boxed = np.empty((), dtype=object)
+        boxed[()] = np.array(3)  # a 0-D object array wrapping another array
+        settings = {
+            "n": np.array(3), "x": np.float64(0.5), "grid": np.arange(2), "bad": np.array(np.nan), "nest": {"k": (np.int64(1), np.array(2.5))},
+            "stages": np.array([{"n": np.array(3)}, None], dtype=object), "empty": np.array([]), "tag": {1, 2}, "boxed": boxed,
+        }
+        res = _run(n_sims=25, out_path=out_p, fit_settings=settings)
+        plain = {"n": 3, "x": 0.5, "grid": [0, 1], "bad": None, "nest": {"k": [1, 2.5]}, "stages": [{"n": 3}, None], "empty": [], "tag": "{1, 2}", "boxed": 3}
+        assert res["fit_settings"] == plain and type(res["fit_settings"]["n"]) is int
+        doc = json.loads(out_p.read_text(encoding="utf-8"), parse_constant=lambda tok: pytest.fail(f"non-strict JSON token {tok}"))
+        assert doc["fit_settings"] == plain and doc["pit"] == res["pit"] and sorted(pp.name for pp in out_p.parent.iterdir()) == ["sbc.json"]
+        link = Path(td) / "link.json"
+        link.symlink_to(out_p)
+        with pytest.raises(ValueError, match="symlink"):
+            _run(n_sims=1, out_path=link)
+
+
 def test_sbc_is_exported_from_v3_lib() -> None:
     import v3.lib as vlib
 
@@ -398,6 +614,9 @@ def run_self_tests() -> None:
         test_sbc_rejects_ambiguous_names_and_bad_arguments,
         test_sbc_truths_do_not_depend_on_which_diagnostics_run,
         test_sbc_stored_record_reproduces_its_own_verdict,
+        test_sbc_ess_is_the_smaller_of_kish_and_sampler_reported,
+        test_sbc_ks_rejection_survives_missing_ranks_when_no_completion_can_rescue_it,
+        test_sbc_invalid_draw_loglik_is_a_missing_rank_and_stored_ranks_are_validated,
         test_sbc_is_exported_from_v3_lib,
     ]
     for fn in tests:
