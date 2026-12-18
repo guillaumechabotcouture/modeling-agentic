@@ -986,7 +986,7 @@ def _discover_coupling_probe_file(
             )
         return tmp_model / chosen
 
-    for cand_name in ("engine_probe.py", "engine.py", "reproduce.py"):
+    for cand_name in ("engine_probe.py", "engine.py", "policy.py", "reproduce.py"):
         cp = tmp_model / cand_name
         if _file_defines_coupling_probe(cp):
             return cp
@@ -1168,6 +1168,42 @@ def _validate_probe_common(
     if metrics is not None and usp_summary:
         metrics["host_unbilled_stock_probe"] = usp_summary
 
+    # Issue #561 #2: Enforce numerical compartment positivity (`min_state >= -1e-9`) across policy-arm probes
+    min_state_vals: list[tuple[str, float]] = []
+    min_state_bad: list[str] = []
+    for ms_k in ("min_state", "policy_min_state", "min_compartment_state", "min_state_by_scenario", "policy_min_state_by_arm"):
+        if ms_k not in pobj or pobj.get(ms_k) is None:
+            continue
+        raw_ms = pobj.get(ms_k)
+        if isinstance(raw_ms, dict):
+            for sk, sv in raw_ms.items():
+                inner = sv.get("min_state") if isinstance(sv, dict) and "min_state" in sv else sv
+                fv = _finite_float(inner)
+                if fv is None:
+                    min_state_bad.append(f"{ms_k}[{sk}]={inner!r} (non-finite)")
+                else:
+                    min_state_vals.append((f"{ms_k}[{sk}]", fv))
+                    if fv < -1e-9:
+                        min_state_bad.append(f"{ms_k}[{sk}]={fv:.6g}")
+        else:
+            fv = _finite_float(raw_ms)
+            if fv is None:
+                min_state_bad.append(f"{ms_k}={raw_ms!r} (non-finite)")
+            else:
+                min_state_vals.append((ms_k, fv))
+                if fv < -1e-9:
+                    min_state_bad.append(f"{ms_k}={fv:.6g}")
+    if min_state_vals:
+        worst_ms = min(v for _, v in min_state_vals)
+        if metrics is not None:
+            prev_ms = _finite_float(metrics.get("host_coupling_min_state"))
+            metrics["host_coupling_min_state"] = min(worst_ms, prev_ms) if prev_ms is not None else worst_ms
+    if min_state_bad:
+        hard.append(
+            f"SOLVER_NON_CONSERVATION: {label} reported negative/non-finite compartment state (< -1e-9): "
+            f"{'; '.join(min_state_bad[:4])}"
+        )
+
     sq_train = pobj.get("status_quo_train_modeled")
     sq_scen = pobj.get("status_quo_scenarios")
     has_train = False
@@ -1340,6 +1376,43 @@ def _run_cleanroom_coupling_probe(
         if not isinstance(pobj, dict):
             return raw_probe
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
+        # Issue #561 #3: When frozen engine.py probe emits pre-holdout keys only (no scenario maps),
+        # ALSO execute model/policy.py:v3_coupling_probe() as a companion Stage-2b scenario-coupling probe
+        # without ever letting unfrozen policy.py override frozen engine.py checks.
+        if not has_scen and not (isinstance(int_scen, dict) and bool(int_scen)):
+            policy_probe_p = tmp_model / "policy.py"
+            if (
+                policy_probe_p != probe_file
+                and _file_defines_coupling_probe(policy_probe_p)
+            ):
+                pol_runner = _build_probe_runner_code(policy_probe_p, tmp_data, "_v3_policy_probe_mod")
+                pp_rc, pp_out, pp_err, pp_to, _ = _run_cleanroom_subprocess(
+                    [sys.executable, "-c", pol_runner],
+                    cwd=tmp_root,
+                    env=env,
+                    timeout_s=min(90, max(30, int(timeout_s // 2))),
+                )
+                metrics["host_coupling_policy_probe_file"] = "policy.py"
+                if pp_to:
+                    warn.append("companion policy.py:v3_coupling_probe() timed out")
+                elif pp_rc != 0:
+                    warn.append(f"companion policy.py:v3_coupling_probe() failed (rc={pp_rc}): {(pp_err or pp_out or '')[-200:].strip()}")
+                else:
+                    pol_jline = next((ln.split(marker, 1)[1] for ln in (pp_out or "").splitlines() if marker in ln), "")
+                    pol_obj = json.loads(pol_jline) if pol_jline else None
+                    if isinstance(pol_obj, dict):
+                        _, pol_has_scen = _validate_probe_common(
+                            pol_obj, hard, label="host-run policy.py:v3_coupling_probe()", metrics=metrics, warn=warn,
+                        )
+                        if pol_has_scen:
+                            has_scen = True
+                            sq_scen = pol_obj.get("status_quo_scenarios")
+                        if isinstance(pol_obj.get("intervention_scenarios"), dict) and pol_obj.get("intervention_scenarios"):
+                            int_scen = pol_obj.get("intervention_scenarios")
+                        if "lever_flow_audit" in pol_obj and pol_obj.get("lever_flow_audit") is not None:
+                            metrics.setdefault("_repro_lever_flow_audits", []).append(
+                                ("policy_v3_coupling_probe:lever_flow_audit", pol_obj.get("lever_flow_audit"))
+                            )
 
         tr_chk = 0
         cal_csv_for_probe = regen_cal_csv
@@ -1715,7 +1788,31 @@ def check_pre_unlock_frozen_probe(
                 hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} timed out after 90s")
                 return
             if p_rc != 0:
-                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_rc}): {(p_err or p_out or '')[-300:].strip()}")
+                err_tail = (p_err or p_out or "")[-300:].strip()
+                # Issue #558 #3: Recognize intentional fail-closed quarantine (`promoted: false`) instead of misleading COUPLING_FAIL
+                quar_rel: str | None = None
+                if "FileNotFoundError" in err_tail:
+                    for base_q in (app_dir, app_dir / "output", app_dir / "model"):
+                        if not base_q.is_dir() or base_q.is_symlink():
+                            continue
+                        for qdir in sorted(base_q.glob("quarantine_stage2a_*")):
+                            qp = qdir / "QUARANTINE_STATUS.json"
+                            if qp.is_file() and not qp.is_symlink():
+                                qdoc = _safe_read_json(qp)
+                                if isinstance(qdoc, dict) and qdoc.get("promoted") is False:
+                                    quar_rel = qp.relative_to(app_dir).as_posix()
+                                    break
+                        if quar_rel is not None:
+                            break
+                if quar_rel is not None:
+                    metrics["pre_unlock_probe_status"] = "QUARANTINED_UNPROMOTED"
+                    metrics["quarantined_unpromoted_status_file"] = quar_rel
+                    hard.append(
+                        f"QUARANTINED_UNPROMOTED: Stage-2a replacement fits were intentionally quarantined ({quar_rel}, promoted=False); "
+                        f"frozen pre-unlock artifact withheld for {frozen_probe_rel}"
+                    )
+                    return
+                hard.append(f"COUPLING_FAIL: pre-unlock frozen v3_coupling_probe() in {frozen_probe_rel} failed (rc={p_rc}): {err_tail}")
                 return
             marker = "__V3_PROBE_JSON__"
             jline = next((ln.split(marker, 1)[1] for ln in (p_out or "").splitlines() if marker in ln), "")

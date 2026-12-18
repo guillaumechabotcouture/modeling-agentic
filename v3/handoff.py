@@ -34,14 +34,40 @@ def artifact_hashes(root: Path, *, include_brief: bool = True) -> dict[str, str]
     return files
 
 
-def write_handoff(root: Path, *, verification: dict[str, Any], publication: str) -> None:
-    record = {
+def write_handoff(
+    root: Path,
+    *,
+    verification: dict[str, Any],
+    publication: str,
+    claim_review: dict[str, Any] | None = None,
+) -> None:
+    if not verification.get("ok"):
+        modeling_status = "verification_failed"
+    elif isinstance(claim_review, dict) and (
+        str(claim_review.get("study_admission") or "").strip().lower()
+        in ("block", "blocked", "blocked_calibration", "calibration_blocked")
+        or claim_review.get("should_hard_block") is True
+        or (
+            str(claim_review.get("recheck_verdict") or claim_review.get("verdict") or "").strip().upper() == "REVISE"
+            and bool(claim_review.get("open_pivotal_fixable"))
+        )
+    ):
+        modeling_status = "blocked_by_critic"
+    else:
+        modeling_status = "verified"
+    record: dict[str, Any] = {
         "schema": 1,
-        "modeling": "verified" if verification.get("ok") else "verification_failed",
+        "modeling": modeling_status,
         "publication": publication,
         "benchmark_grade": "external",
         "files": artifact_hashes(root, include_brief=publication != "pending"),
     }
+    if isinstance(claim_review, dict):
+        if claim_review.get("study_admission") is not None:
+            record["study_admission"] = str(claim_review.get("study_admission"))
+        open_piv = claim_review.get("open_pivotal_fixable")
+        if isinstance(open_piv, list):
+            record["open_high_pivotal_findings"] = len(open_piv)
     with tempfile.NamedTemporaryFile("w", dir=root, prefix=".v3_handoff_", delete=False, encoding="utf-8") as tmp:
         staging = Path(tmp.name)
         json.dump(record, tmp, indent=2)

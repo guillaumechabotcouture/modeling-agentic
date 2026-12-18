@@ -213,8 +213,28 @@ def sync_outputs(run, job_id: str, dest: str, *, include_scratch_cache: bool = F
         index[rel] = st["files"][rel]
         fetched_sha[rel] = h.hexdigest()
         got.append(rel)
-    # Retire stale local uncompressed transcripts (.log / .jsonl) once their .gz replacement is verified locally
+    # Prune local synced files under out/ that were deleted or rolled back on the VM (#558)
+    # so rolled-back Stage-2a/Stage-3 artifacts never survive as a stale Franken-mix locally.
     remote_files = st.get("files") or {}
+    pruned = []
+    if remote_files:
+        for old_rel in list(index):
+            if old_rel in remote_files or not old_rel.startswith("out/"):
+                continue
+            local_p = os.path.join(dest, old_rel)
+            if os.path.islink(local_p):
+                continue
+            if not os.path.realpath(local_p).startswith(dest_real + os.sep):
+                continue
+            try:
+                if os.path.isfile(local_p):
+                    os.remove(local_p)
+                index.pop(old_rel, None)
+                fetched_sha.pop(old_rel, None)
+                pruned.append(old_rel)
+            except OSError:
+                pass
+    # Also retire any legacy local uncompressed transcripts (.log / .jsonl) once their .gz replacement is verified locally
     for rel in list(remote_files):
         if not (rel.endswith(".log.gz") or rel.endswith(".jsonl.gz")):
             continue
@@ -229,6 +249,8 @@ def sync_outputs(run, job_id: str, dest: str, *, include_scratch_cache: bool = F
                     os.remove(raw_local)
                     index.pop(raw_rel, None)
                     fetched_sha.pop(raw_rel, None)
+                    if raw_rel not in pruned:
+                        pruned.append(raw_rel)
                 except OSError:
                     pass
     # the digests first, then the markers, then the manifest last: a poll interrupted before the manifest is saved
@@ -246,6 +268,7 @@ def sync_outputs(run, job_id: str, dest: str, *, include_scratch_cache: bool = F
     json.dump(index, open(ip, "w"), indent=1)
     json.dump(st["state"], open(os.path.join(dest, "state.json"), "w"), indent=1)
     st["fetched"] = got
+    st["pruned"] = pruned
     return st
 
 

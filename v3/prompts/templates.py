@@ -484,8 +484,9 @@ STAGE2A_UPFRONT_LAB_PROMPT = """**Conditional Upfront Experimentation Lab — Pr
 ## Strict Fast-Probe Rules
 1. **ZERO Holdout Access (`holdout_looks = 0`):** Fit and score ONLY on pre-holdout training rows, pre-holdout rolling-origin folds, and external benchmarks in `data_collected/`.
 2. **Strict Compute Budget (`<= 120s` Python total, `<= 12` Bash calls):** Run ONE fast MAP / deterministic or low-particle (`n_draws <= 100`) probe (`OMP_NUM_THREADS=2`). **Do NOT launch full AMIS/MCMC** or multi-round refit loops.
-3. **Mechanistic Hygiene (NO Calendar Hacks):** Every time-varying shock or forcing term MUST come directly from empirical series in `data_collected/` — NEVER insert hardcoded single-year conditional multipliers (e.g., `if year == 2021: rate *= 0.15`).
-4. **Mandatory Deliverables (All 3):**
+3. **Compensating Scale Re-Anchoring & Non-No-Op Requirement:** Whenever your single-mechanism change perturbs a natural-history exit, recovery, progression, or clearance rate, ALWAYS re-optimize the compensating baseline transmission/incidence scale parameter (e.g., `beta0`) in your fast MAP fit so the model does not trivially collapse to `R_0 < 1` extinction. Your edit MUST actively alter the core dynamics driving `{target_failure_code}` — never leave the main population simulator untouched as a zero-effect no-op.
+4. **Mechanistic Hygiene (NO Calendar Hacks):** Every time-varying shock or forcing term MUST come directly from empirical series in `data_collected/` — NEVER insert hardcoded single-year conditional multipliers (e.g., `if year == 2021: rate *= 0.15`).
+5. **Mandatory Deliverables (All 3):**
    - `output/prototype_fit.csv` with canonical numeric-`period` schema `split,period,metric,stratum,observed,modeled,ci_low,ci_high` (`train` + `rolling_fold*`),
    - `output/prototype_diagnostics.json` (`charter`=`"{probe_id}"`, `model_family`, `filtering_used`, `free_run_train_wape`, `free_run_train_r2`, `free_run_peak_ratio`, `free_run_amplitude_ratio`, `obs_amplitude_ratio`, `filtered_train_r2`, `rolling_origin_wape`, `benchmark_pass_rate`, `n_benchmarks_scored`, `benchmarks`, `step_halving`, `regime_contrast_collapsed`, `key_equations`, `known_limitations`),
    - `output/fit_diagnostic.png` (2–3 clean panels via `v3.lib.plots.apply_pub_style()`).

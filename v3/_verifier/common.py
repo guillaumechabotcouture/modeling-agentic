@@ -36,6 +36,7 @@ ANSWER_METADATA_KEYS = {
     "ci_low", "ci_high", "lower", "upper", "q025", "q975", "p025", "p975", "p50", "q50", "p95", "q95",
     "sd", "std", "se", "n_obs", "n_rows", "n_params", "n_free_params", "n_train_obs",
     "ess", "rhat", "rhat_max", "pareto_k", "elapsed_sec", "runtime_s",
+    "tier_counts", "open_pivotal_count", "claim_review_synced",
 }
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 PMID_RE = re.compile(r"\bPMID[:\s#]*(\d{6,9})\b", re.IGNORECASE)
@@ -155,6 +156,8 @@ _FAILURE_CODE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("COUPLING_FAIL", ("coupling",)),
     ("SPEC_NOT_JSON_SAFE", ("not json-serializable", "non-json-serializable")),
     ("PHYS_BOUND_VIOLATION", ("physical bound", "exceeds comparator baseline")),
+    ("DALY_MORTALITY_SIGN_INVERSION", ("daly_mortality_sign_inversion", "daly/mortality sign inversion")),
+    ("QUARANTINED_UNPROMOTED", ("quarantined_unpromoted",)),
     ("K1_ENSEMBLE_MISLABEL", ("single-survivor", "k=1", "ensemble_mode")),
     ("PIVOTAL_TARGET_MISS", ("pivotal target",)),
     ("HOLDOUT_LOOKS_MISMATCH", ("holdout_looks", "physically_sealed_holdout", "sealed holdout", "untouched/unseen", "scored-once", "scored once", "predictions_unchanged=false")),

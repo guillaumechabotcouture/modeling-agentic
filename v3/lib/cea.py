@@ -300,6 +300,11 @@ def paired_psa_summary(
     }
 
 
+def _budget_cap_tol(cap_f: float) -> float:
+    """Consistent relative IEEE-754 tolerance for budget-cap comparisons (e.g. (cap / p) * p)."""
+    return 1e-9 * max(1.0, abs(float(cap_f)))
+
+
 def budget_feasible_strategies(
     names: Sequence[str],
     annual_spend_draws: np.ndarray,
@@ -341,8 +346,9 @@ def budget_feasible_strategies(
     out: list[dict[str, Any]] = []
     for cap in annual_caps:
         cap_f = float(cap)
-        p_all_years_ok = np.mean(peak_per_draw <= cap_f + 1e-9, axis=0)  # (S,)
-        median_ok = median_peak <= cap_f + 1e-9
+        cap_tol = _budget_cap_tol(cap_f)
+        p_all_years_ok = np.mean(peak_per_draw <= cap_f + cap_tol, axis=0)  # (S,)
+        median_ok = median_peak <= cap_f + cap_tol
         chance_ok = p_all_years_ok >= prob_threshold - 1e-12
 
         med_feas = [j for j in range(S) if median_ok[j]]
@@ -403,13 +409,18 @@ def price_threshold_1d(
     budget_checked = annual_budget_cap is not None
     if budget_checked:
         base_spend = float(peak_non_product_spend or 0.0)
+        cap_tol = _budget_cap_tol(float(annual_budget_cap))
         b_margin = float(annual_budget_cap) - base_spend
+        if -cap_tol <= b_margin < 0.0:
+            b_margin = 0.0
         pd = float(peak_doses or 0.0)
         if abs(pd) <= 1e-12:
-            if b_margin < -1e-12:
+            if b_margin < -cap_tol:
                 budget_feasible = False
         elif pd > 0:
             b_hi = b_margin / pd
+            if math.isfinite(b_hi) and abs(b_hi - round(b_hi, 9)) <= 1e-12 * max(1.0, abs(b_hi)):
+                b_hi = float(round(b_hi, 9))
         else:
             b_lo = b_margin / pd
 
@@ -453,13 +464,19 @@ def annual_budget_price_ceiling(
         raise ValueError("annual spend must be finite and eligible units must be finite and nonnegative")
     if not (math.isfinite(annual_budget_cap) and 0 < probability <= 1):
         raise ValueError("cap must be finite and probability must be in (0, 1]")
+    cap_tol = _budget_cap_tol(annual_budget_cap)
     margins = annual_budget_cap - spend
-    year_ceilings = np.where(margins >= 0, np.inf, -np.inf)
+    margins = np.where((margins < 0.0) & (margins >= -cap_tol), 0.0, margins)
+    year_ceilings = np.where(margins >= -cap_tol, np.inf, -np.inf)
     np.divide(margins, units, out=year_ceilings, where=units > 0)
     draw_ceilings = year_ceilings.min(axis=1)
     required = math.ceil(Decimal(str(probability)) * len(draw_ceilings))
     index = len(draw_ceilings) - required
     ceiling = float(np.partition(draw_ceilings, index)[index])
+    if math.isfinite(ceiling) and abs(ceiling - round(ceiling, 9)) <= 1e-12 * max(1.0, abs(ceiling)):
+        ceiling = float(round(ceiling, 9))
+    if -1e-12 <= ceiling < 0.0:
+        ceiling = 0.0
     return {
         "feasible": ceiling >= 0,
         "unbounded": ceiling == math.inf,
@@ -629,7 +646,7 @@ def budget_cap_affordability_grid(
         pair_price.append((None, None, True, 0.0) if cn is None else (cn["ce_price_ceiling"], ce["ce_price_ceiling"], bool(ce["ce_feasible"]), max(0.0, ce["ce_price_floor"] or 0.0)))
 
     def _screen(peaks: np.ndarray, nmbs: np.ndarray, cap_f: float) -> tuple[np.ndarray, np.ndarray, list[int], str]:
-        cnt = np.sum(peaks <= cap_f + 1e-12 * max(1.0, abs(cap_f)), axis=0)
+        cnt = np.sum(peaks <= cap_f + _budget_cap_tol(cap_f), axis=0)
         ok = cnt >= req
         f_idx = sorted([j for j in range(S) if ok[j]], key=lambda j: (-float(nmbs[j]), j))
         return cnt, ok, f_idx, (arms[f_idx[0]] if f_idx else "none_feasible")

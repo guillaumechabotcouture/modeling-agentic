@@ -1030,18 +1030,20 @@ def _shared_grid_comparison(
     }
 
 
-def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float, float]:
+def _prototype_rank_key(entry: dict[str, Any]) -> tuple[int, int, int, int, int, float, float]:
     pm = entry.get("pre_holdout_metrics") or {}
     rw = _to_float_safe(pm.get("rolling_wape"))
     fw = _to_float_safe(pm.get("reported_free_run_wape"))
     tw = _to_float_safe(pm.get("train_wape"))
     is_ready = bool(entry.get("eligible_winner") and entry.get("ready_for_calibration", True))
     has_ev = bool(entry.get("evidence_available"))
+    is_noop = bool(entry.get("is_noop_probe"))
     n_hacks = len(entry.get("overfit_hack_flags") or [])
     n_rfails = len(entry.get("readiness_failures") or [])
     return (
         0 if is_ready else 1,
         0 if has_ev else 1,
+        1 if is_noop else 0,
         n_rfails,
         n_hacks,
         rw if rw is not None else (fw if fw is not None else 999.0),
@@ -1584,6 +1586,26 @@ def _severe_failure_codes(entry: dict[str, Any]) -> set[str]:
     return out
 
 
+def _is_noop_probe_vs_parent(probe: dict[str, Any], parent: dict[str, Any] | None) -> bool:
+    """Return True when a Lab probe leaves all present core metrics byte-identical (<=1e-6) to its base charter (#562 #1)."""
+    if not isinstance(parent, dict) or not probe.get("evidence_available") or not parent.get("evidence_available"):
+        return False
+    p_pm = probe.get("pre_holdout_metrics") if isinstance(probe.get("pre_holdout_metrics"), dict) else {}
+    b_pm = parent.get("pre_holdout_metrics") if isinstance(parent.get("pre_holdout_metrics"), dict) else {}
+    p_rep = probe.get("reported_diagnostics") if isinstance(probe.get("reported_diagnostics"), dict) else {}
+    b_rep = parent.get("reported_diagnostics") if isinstance(parent.get("reported_diagnostics"), dict) else {}
+    pairs = [
+        (_to_float_safe(p_pm.get("train_wape")), _to_float_safe(b_pm.get("train_wape"))),
+        (_entry_strict_rolling_wape(probe), _entry_strict_rolling_wape(parent)),
+        (_entry_primary_r2(probe), _entry_primary_r2(parent)),
+        (_to_float_safe(p_rep.get("benchmark_pass_rate")), _to_float_safe(b_rep.get("benchmark_pass_rate"))),
+    ]
+    compared = [(pv, bv) for pv, bv in pairs if pv is not None and bv is not None]
+    if len(compared) < 2:
+        return False
+    return all(abs(pv - bv) <= 1e-6 for pv, bv in compared)
+
+
 def _probe_improved_enough(
     baseline_entries: list[dict[str, Any]],
     wave_entries: list[dict[str, Any]],
@@ -1592,7 +1614,7 @@ def _probe_improved_enough(
     min_rel_gain: float = 0.15,
     min_abs_r2_gain: float = 0.05,
 ) -> tuple[bool, str]:
-    """Return `(improved, reason)` when a non-regressing Wave probe improves strict rolling WAPE or SSE by >=15% or resolves >=1 readiness failure."""
+    """Return `(improved, reason)` when a non-regressing active Wave probe improves rolling WAPE, SSE, benchmarks, or readiness failures."""
     valid_wave = [e for e in wave_entries if e.get("evidence_available")]
     if not valid_wave:
         return False, "no_usable_wave_probes"
@@ -1615,12 +1637,17 @@ def _probe_improved_enough(
                 if bk and str(bk).strip().lower() not in base_by_id:
                     base_by_id[str(bk).strip().lower()] = (e, False)
     non_regressing_wave: list[tuple[dict[str, Any], dict[str, Any] | None, bool]] = []
+    n_noop = 0
     for p in valid_wave:
         hyp = p.get("hypothesis") if isinstance(p.get("hypothesis"), dict) else {}
         rep = p.get("reported_diagnostics") if isinstance(p.get("reported_diagnostics"), dict) else {}
         parent_key = str(hyp.get("base_charter") or rep.get("parent_charter") or "").strip().lower()
         hit = base_by_id.get(parent_key)
         parent_e, is_base_parent = hit if hit is not None else (None, False)
+        if p.get("is_noop_probe") or _is_noop_probe_vs_parent(p, parent_e):
+            p["is_noop_probe"] = True
+            n_noop += 1
+            continue
         if parent_e is not None:
             p_f = len(parent_e.get("readiness_failures") or [])
             max_allowed_fails = p_f if is_base_parent else min(p_f, base_min_fail)
@@ -1634,6 +1661,8 @@ def _probe_improved_enough(
             continue
         non_regressing_wave.append((p, parent_e, is_base_parent))
     if not non_regressing_wave:
+        if n_noop == len(valid_wave):
+            return False, "all_wave_probes_noop"
         return False, "regressed_or_severe_new_failure"
 
     for p, parent_e, is_base_parent in non_regressing_wave:
@@ -1701,6 +1730,26 @@ def _probe_improved_enough(
         p_wape = pairs[0][1]
         if ((ref_wape - p_wape) / ref_wape) >= max(0.20, min_rel_gain):
             return True, f"free_run_wape_improved:{ref_wape:.3f}->{p_wape:.3f}"
+
+    # Also recognize substantial target-mode benchmark improvement when the probe did not collapse (#562 #1)
+    for p, parent_e, _ in non_regressing_wave:
+        hyp = p.get("hypothesis") if isinstance(p.get("hypothesis"), dict) else {}
+        tfc = str(hyp.get("target_failure_code") or "").strip().lower()
+        if "benchmark" not in tfc or parent_e is None:
+            continue
+        p_rep = p.get("reported_diagnostics") if isinstance(p.get("reported_diagnostics"), dict) else {}
+        b_rep = parent_e.get("reported_diagnostics") if isinstance(parent_e.get("reported_diagnostics"), dict) else {}
+        pb = _to_float_safe(p_rep.get("benchmark_pass_rate"))
+        bb = _to_float_safe(b_rep.get("benchmark_pass_rate"))
+        p_tw = _to_float_safe((p.get("pre_holdout_metrics") or {}).get("train_wape"))
+        p_r2 = _entry_primary_r2(p)
+        if (
+            pb is not None and bb is not None and pb - bb >= 0.15
+            and (bb <= 1e-6 or ((pb - bb) / bb) >= 0.30)
+            and (p_tw is None or p_tw <= 0.50)
+            and (p_r2 is None or p_r2 >= -1.0)
+        ):
+            return True, f"benchmark_pass_rate_improved:{bb:.3f}->{pb:.3f}"
 
     return False, "plateau_below_15pct_gain"
 
@@ -2159,6 +2208,22 @@ def run_upfront_lab(
 
         ready_list = [p for p in wave_entries if p.get("eligible_winner") and p.get("ready_for_calibration")]
         prior_probes = [v for k, v in all_probes.items() if k not in {hkey for _, hkey, _, _, _, _, _ in probe_specs}]
+        # Annotate zero-effect no-op probes before scoring & best_probe_id ranking (#562 #1)
+        _ref_lookup: dict[str, dict[str, Any]] = {}
+        for _re in [*baseline_entries, *prior_probes]:
+            for _rk in (_re.get("charter"), _re.get("probe_key"), _re.get("hypothesis_id")):
+                if _rk:
+                    _ref_lookup[str(_rk).strip().lower()] = _re
+        for _wp in wave_entries:
+            _whyp = _wp.get("hypothesis") if isinstance(_wp.get("hypothesis"), dict) else {}
+            _wpar = _ref_lookup.get(str(_whyp.get("base_charter") or "").strip().lower())
+            if _is_noop_probe_vs_parent(_wp, _wpar):
+                _wp["is_noop_probe"] = True
+                _whyg = list(_wp.get("hygiene_warnings") or [])
+                if "no_op_identical_to_base" not in _whyg:
+                    _whyg.append("no_op_identical_to_base")
+                    _wp["hygiene_warnings"] = _whyg
+                    hygiene_map[str(_wp.get("probe_key") or "")] = _whyg
         improved, imp_reason = _probe_improved_enough(baseline_entries, wave_entries, parent_entries=prior_probes)
         waves_log.append({
             "wave": wave,
