@@ -186,6 +186,16 @@ def redact_stream_metadata_for_sealed(
                     cleaned[str(fk)] = fv
             elif isinstance(fv, (int, float, bool)) or fv is None:
                 cleaned[str(fk)] = fv
+            elif fkl in ("scoring_role_by_split", "likelihood_role_by_split") and isinstance(fv, Mapping):
+                sub_clean = {
+                    str(sk): str(sv)
+                    for sk, sv in fv.items()
+                    if isinstance(sv, str)
+                    and _is_allowed_preholdout_split(str(sk))
+                    and not _HOLDOUT_TEXT_RE.search(str(sv))
+                }
+                if sub_clean:
+                    cleaned[str(fk)] = sub_clean
         safe[ks] = cleaned
     return safe
 
@@ -330,6 +340,32 @@ def detect_derived_summary_rows(
     kept: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
 
+    def _split_specific_role(meta: Mapping[str, Any], sp: str) -> str:
+        for map_k in ("scoring_role_by_split", "likelihood_role_by_split"):
+            rmap = meta.get(map_k)
+            if not isinstance(rmap, Mapping) or not rmap:
+                continue
+            low_rm = {str(k).strip().lower(): str(v).strip().lower() for k, v in rmap.items() if v is not None and str(v).strip()}
+            if not low_rm:
+                continue
+            if sp and sp in low_rm:
+                return low_rm[sp]
+            if sp in _TRAIN_ONLY_SPLITS:
+                for alias in ("train", "fit", "calibration", "in_sample"):
+                    if alias in low_rm:
+                        return low_rm[alias]
+            elif sp in ("holdout", "test", "validation", "oos"):
+                for alias in ("holdout", "test", "validation", "oos"):
+                    if alias in low_rm:
+                        return low_rm[alias]
+            elif sp.startswith(("rolling", "ro_", "backtest", "cv")):
+                for alias in ("rolling_origin", "rolling", "cv", "backtest"):
+                    if alias in low_rm:
+                        return low_rm[alias]
+            if "default" in low_rm or "*" in low_rm:
+                return low_rm.get("default") or low_rm.get("*") or ""
+        return ""
+
     def _row_exclusion_reason(r: Mapping[str, Any]) -> str | None:
         sp = str(_row_ci_get(r, ("split",)) or "").strip().lower()
         met = str(_row_ci_get(r, ("metric",)) or "").strip()
@@ -337,6 +373,7 @@ def detect_derived_summary_rows(
         meta = _lookup_stream_meta(stream_meta, split=sp, metric=met, stratum=strat)
         role = str(
             _row_ci_get(r, ("scoring_role", "likelihood_role"))
+            or _split_specific_role(meta, sp)
             or meta.get("scoring_role")
             or meta.get("likelihood_role")
             or ""

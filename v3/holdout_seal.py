@@ -1676,6 +1676,68 @@ class HoldoutSealManager:
         self.export_audit_json(led)
         return led
 
+    def reconcile_rolled_back_metadata_attempt(self, pre_digests: list[str] | None) -> bool:
+        """Revert phantom holdout_looks increments from a rolled-back repair that touched ONLY stream_metadata.json (#556 #2).
+
+        Strictly preserves monotonic holdout_looks for any modification to model/, calibration.json,
+        posterior_draws*, or pre_unlock_holdout_predictions.csv (zero peek-and-reset bypass).
+        """
+        if not pre_digests:
+            return False
+        led = self.load_ledger()
+        if not led.get("configured") or led.get("currently_sealed") or led.get("seal_status") != "unlocked":
+            return False
+        seen = list(led.get("seen_post_unlock_frozen_digests") or [])
+        added = [d for d in seen if d not in pre_digests]
+        if not added:
+            return False
+        integ = self.verify_frozen_integrity(led)
+        if not (
+            integ.get("core_ok") is True
+            and integ.get("code_unchanged") is True
+            and integ.get("state_unchanged") is True
+            and integ.get("predictions_unchanged") is not False
+            and integ.get("current_digest") == led.get("pre_holdout_freeze_digest")
+        ):
+            return False
+        events = list(led.get("events") or [])
+        meta_only_prefixes = ("output/stream_metadata.json ",)
+        for dig in added:
+            short_d = str(dig)[:16]
+            matching_evs = [
+                ev for ev in events
+                if isinstance(ev, dict)
+                and ev.get("action") == "post_unlock_eval_modified_frozen_model"
+                and str(ev.get("frozen_digest") or "") == short_d
+            ]
+            if not matching_evs:
+                return False
+            for ev in matching_evs:
+                if ev.get("changed_scope") != "state":
+                    return False
+                dets = [str(x) for x in (ev.get("changed_details") or []) if x]
+                if not dets or not all(d.startswith(meta_only_prefixes) for d in dets):
+                    return False
+        reverted_attempts = list(led.get("rolled_back_metadata_attempts") or [])
+        reverted_attempts.append({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reverted_digests": [str(d)[:16] for d in added],
+            "reason": "rolled_back_stage3_stream_metadata_only",
+        })
+        kept = [d for d in seen if d in pre_digests]
+        led["seen_post_unlock_frozen_digests"] = kept
+        led["holdout_looks"] = max(len(kept), 1)
+        led["rolled_back_metadata_attempts"] = reverted_attempts
+        led["events"].append({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "action": "reconciled_rolled_back_metadata_attempt",
+            "reverted_digests": [str(d)[:16] for d in added],
+            "holdout_looks": led["holdout_looks"],
+        })
+        self._save_ledger(led)
+        self.export_audit_json(led)
+        return True
+
     def enforce_seal_state(self) -> dict[str, Any]:
         """Re-apply authoritative sealed or unlocked `data_collected/` state after any snapshot restore."""
         led = self.load_ledger()

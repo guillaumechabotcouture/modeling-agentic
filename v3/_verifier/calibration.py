@@ -26,6 +26,7 @@ from v3._verifier.common import (
     _extract_declared_ordering_constraints,
     _first_finite_float,
     _is_holdout_key_name,
+    _is_signed_metric,
     _is_superseded_hist_key,
     _load_csv_rows,
     _load_draw_columns_from_output,
@@ -532,6 +533,8 @@ def _compute_holdout_baselines(
     ho_primary: list[dict[str, str]],
     tr_primary: list[dict[str, str]],
     cal_doc: dict[str, Any] | None = None,
+    *,
+    equal_group_wape: float | None = None,
 ) -> dict[str, Any] | None:
     """Compute host-authoritative naive holdout WAPEs (`flat_last_train`, `linear_trend`, and declared pre-disruption baselines)."""
     tr_by: dict[tuple[str, str], list[tuple[float, float]]] = {}
@@ -644,12 +647,20 @@ def _compute_holdout_baselines(
         "n_rows_matched": matched_rows,
         "disruption_declared": has_declared_disruption,
         "model_wape": round(m_w, 4),
+        "holdout_pooled_wape": round(m_w, 4),
         "flat_last_train_wape": round(fl_w, 4),
         "linear_trend_wape": round(tr_w, 4),
         "beats_flat_last_train": bool(m_w < fl_w - 1e-9),
         "beats_linear_trend": bool(m_w < tr_w - 1e-9),
         "streams": per_stream,
     }
+    if equal_group_wape is not None and math.isfinite(equal_group_wape):
+        out["holdout_equal_group_wape"] = round(float(equal_group_wape), 4)
+    if per_stream:
+        out["equal_stream_model_wape"] = round(statistics.fmean(s["model_wape"] for s in per_stream.values()), 4)
+        out["equal_stream_flat_last_train_wape"] = round(statistics.fmean(s["flat_last_train_wape"] for s in per_stream.values()), 4)
+        out["equal_stream_linear_trend_wape"] = round(statistics.fmean(s["linear_trend_wape"] for s in per_stream.values()), 4)
+        out["equal_stream_beats_flat_last_train"] = bool(out["equal_stream_model_wape"] < out["equal_stream_flat_last_train_wape"] - 1e-9)
     if has_declared_disruption and anchor_periods and pre_obs > 1e-12:
         pm_w = pre_mod / pre_obs
         fp_w = tot_flat_pre / pre_obs
@@ -704,6 +715,7 @@ def _audit_holdout_streams(
     stage: str = "full",
     sealed_preholdout: bool = False,
     locked_contract_path: str | Path | None = None,
+    equal_group_wape: float | None = None,
 ) -> None:
     by_s: dict[str, list[tuple[float | None, float, float]]] = {}
     cov_tot = cov_in = 0
@@ -742,8 +754,9 @@ def _audit_holdout_streams(
         warn.append(f"severe holdout stream bias (>35%) on {len(severe)} stream(s): {'; '.join(severe[:4])}")
     if cov_tot:
         metrics["holdout_ci_coverage"], metrics["holdout_ci_coverage_pct"] = f"{cov_in}/{cov_tot}", round(100.0 * cov_in / cov_tot, 2)
+    tb: dict[str, Any] | None = None
     if tr_primary and ho_primary:
-        tb = _compute_holdout_baselines(ho_primary, tr_primary, cal_doc=cal_doc)
+        tb = _compute_holdout_baselines(ho_primary, tr_primary, cal_doc=cal_doc, equal_group_wape=equal_group_wape)
         if tb is not None:
             metrics["holdout_baseline_benchmarks"] = tb
             beats_any = tb["beats_flat_last_train"] or tb["beats_linear_trend"] or bool(tb.get("beats_flat_pre_disruption")) or bool(tb.get("beats_pre_disruption_trend"))
@@ -762,7 +775,41 @@ def _audit_holdout_streams(
         t2 = cal_doc.get("holdout_test2_conditional") or cal_doc.get("conditional_holdout_replay")
         if isinstance(t2, dict) and t2:
             metrics["holdout_test2_conditional_present"] = True
-    ho_eval_doc = _safe_read_json(app_dir / "output" / "holdout_eval.json") if app_dir is not None else None
+    ho_eval_doc = (
+        _safe_read_json(app_dir / "output" / "holdout_eval.json")
+        if (app_dir is not None and not sealed_preholdout and stage != "cal")
+        else None
+    )
+    # Issue #561 #4: Surface unconditioned holdout WAPE alongside program-conditioned WAPE when reported
+    if isinstance(ho_eval_doc, dict):
+        uncond_wape: float | None = None
+        for uc_container in (
+            ho_eval_doc,
+            ho_eval_doc.get("holdout"),
+            ho_eval_doc.get("unconditioned_holdout"),
+            ho_eval_doc.get("program_conditioned_holdout"),
+            ho_eval_doc.get("holdout_decomposition"),
+        ):
+            if not isinstance(uc_container, dict):
+                continue
+            for uk in ("unconditioned_holdout_wape", "unconditioned_wape", "free_run_holdout_wape"):
+                if (uv := _to_float(uc_container.get(uk))) is not None and math.isfinite(uv) and uv >= 0.0:
+                    uncond_wape = float(uv)
+                    break
+            if uncond_wape is not None:
+                break
+        if uncond_wape is not None:
+            metrics["holdout_unconditioned_wape"] = round(uncond_wape, 4)
+            if tb is not None:
+                tb["unconditioned_model_wape"] = round(uncond_wape, 4)
+                fl_ref = float(tb["flat_last_train_wape"])
+                tb["unconditioned_beats_flat_last_train"] = bool(uncond_wape < fl_ref - 1e-9)
+                if uncond_wape > fl_ref + 1e-6 and tb.get("beats_flat_last_train"):
+                    warn.append(
+                        f"HOLDOUT_UNCONDITIONED_UNDERPERFORMS_BASELINE: unconditioned holdout WAPE={uncond_wape:.3f} "
+                        f"exceeds naive flat_last_train={fl_ref:.3f} (even though conditioned WAPE={tb['model_wape']:.3f} beat baseline); "
+                        "report both conditioned and unconditioned holdout skill explicitly"
+                    )
     p_err_valid: Any = None
     s_err_valid: Any = None
     p_cond_found = False
@@ -847,15 +894,255 @@ def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, flo
     return bool(w_map and key_l in w_map and w_map[key_l] <= 1e-6 and any(wk != key_l and wv > 0.05 for wk, wv in w_map.items()))
 
 
+_STACKING_SUBBLOCK_KEYS = ("all_arms", "primary", "stacked", "all_models", "ensemble", "full")
+_WEIGHT_MAP_KEYS = ("weights", "regularized_weights", "scenario_weights", "policy_weights", "effective_weights", "stage2b_weights", "ensemble_weights")
+_CHAIN_ID_COL_KEYS = (
+    "chain_id", "chain", "cloud_id", "group_id", "replicate_id", "replicate",
+    "posterior_chain_ids", "posterior_group_ids", "posterior_replicate_ids",
+)
+_DRAW_META_SKIP_KEYS = frozenset({
+    "chain", "chain_id", "cloud", "cloud_id", "group", "group_id", "walker", "walker_id",
+    "replicate", "replicate_id", "posterior_replicate_ids",
+    "posterior_chain_ids", "posterior_group_ids", "posterior_walker_ids",
+    "param_names", "parameter_names", "names", "columns",
+    "weight", "weights", "log_weight", "log_weights", "loglik", "log_lik", "logpost", "log_post", "logprior", "log_prior",
+    "draw", "draw_id", "idx", "index", "id", "iter", "iteration", "step", "round", "seed", "hypothesis", "model", "split",
+})
+
+
+def _extract_active_weight_map(cal_doc: dict[str, Any]) -> dict[str, float]:
+    """Return max active weight per hypothesis across raw, regularized, and scenario/policy weight maps (#557 #5)."""
+    w_map: dict[str, float] = {}
+
+    def _ingest_wdict(d: Any) -> None:
+        if not isinstance(d, dict):
+            return
+        for k, v in d.items():
+            fv = _to_float(v)
+            if fv is not None and math.isfinite(fv):
+                kl = str(k).strip().lower()
+                if kl:
+                    w_map[kl] = max(w_map.get(kl, 0.0), float(fv))
+
+    est = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
+    containers: list[dict[str, Any]] = [cal_doc, est]
+    for subk in _STACKING_SUBBLOCK_KEYS:
+        if isinstance(est.get(subk), dict):
+            containers.append(est[subk])
+    for blk in containers:
+        for wk in _WEIGHT_MAP_KEYS:
+            _ingest_wdict(blk.get(wk))
+    return w_map
+
+
+def _extract_contract_rhat_max(app_dir: Path | None, locked_contract_path: str | Path | None = None) -> float | None:
+    """Return finite tightened contract R-hat ceiling in (1.0, 1.20) from decision_contract.yaml if declared (#557 #3)."""
+    cands = [Path(locked_contract_path)] if locked_contract_path is not None else []
+    if app_dir is not None:
+        cands.append(app_dir / "decision_contract.yaml")
+    for cp in cands:
+        if not cp.is_file() or cp.is_symlink():
+            continue
+        doc = _safe_read_yaml(cp)
+        if not isinstance(doc, dict):
+            continue
+        for root_k in ("guardrails_fail_closed", "guardrails", "calibration_guardrails", "acceptance_gates"):
+            blk = doc.get(root_k)
+            if isinstance(blk, dict):
+                conv = blk.get("convergence") if isinstance(blk.get("convergence"), dict) else blk
+                for rk in ("rhat_max", "max_rhat", "r_hat_max"):
+                    if (fv := _to_float(conv.get(rk))) is not None and math.isfinite(fv) and 1.0 < fv < 1.20:
+                        return float(fv)
+        if isinstance(conv_top := doc.get("convergence"), dict):
+            for rk in ("rhat_max", "max_rhat", "r_hat_max"):
+                if (fv := _to_float(conv_top.get(rk))) is not None and math.isfinite(fv) and 1.0 < fv < 1.20:
+                    return float(fv)
+        break
+    return None
+
+
+def _compute_split_rhat_1d(chains: list[list[float]]) -> float | None:
+    """Standard Gelman-Rubin split-R-hat over >=2 chains each with >=10 finite draws."""
+    halves: list[list[float]] = []
+    for ch in chains:
+        vals = [v for v in ch if math.isfinite(v)]
+        if len(vals) < 10:
+            continue
+        mid = len(vals) // 2
+        if mid >= 5:
+            halves.append(vals[:mid])
+            halves.append(vals[mid : 2 * mid])
+    if len(halves) < 4:
+        return None
+    n = min(len(h) for h in halves)
+    if n < 5:
+        return None
+    trimmed = [h[:n] for h in halves]
+    m = len(trimmed)
+    means = [statistics.fmean(h) for h in trimmed]
+    vars_ = [sum((x - mu) ** 2 for x in h) / max(n - 1, 1) for h, mu in zip(trimmed, means)]
+    w_var = statistics.fmean(vars_)
+    grand = statistics.fmean(means)
+    b_var = n * sum((mu - grand) ** 2 for mu in means) / max(m - 1, 1)
+    if w_var <= 1e-24:
+        return 1.0 if b_var <= 1e-24 else float("inf")
+    var_hat = ((n - 1.0) / n) * w_var + (b_var / n)
+    return math.sqrt(max(var_hat / w_var, 1.0))
+
+
+def _audit_frozen_draws_split_rhat(
+    app_dir: Path,
+    hard: list[str],
+    warn: list[str],
+    metrics: dict[str, Any],
+    *,
+    rhat_hard_cap: float,
+    stage: str,
+) -> None:
+    """Independently compute split-R-hat from frozen output/posterior_draws*.npz/.csv when chain IDs are present (#557 #3)."""
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return
+    out_res = out_dir.resolve()
+    worst_sr: float | None = None
+    worst_lbl = ""
+    max_chains_seen = 0
+    bad_hits: list[str] = []
+
+    def _eval_chain_table(src_name: str, chain_ids: list[Any], cols: dict[str, list[float]]) -> None:
+        nonlocal worst_sr, worst_lbl, max_chains_seen
+        by_cid: dict[str, list[int]] = {}
+        for idx, cid in enumerate(chain_ids):
+            if cid is None or (isinstance(cid, float) and not math.isfinite(cid)):
+                continue
+            by_cid.setdefault(str(cid).strip(), []).append(idx)
+        valid_cids = [k for k, idxs in by_cid.items() if len(idxs) >= 10]
+        if len(valid_cids) < 2:
+            return
+        max_chains_seen = max(max_chains_seen, len(valid_cids))
+        for col_name, vals in sorted(cols.items()):
+            if col_name.strip().lower() in _DRAW_META_SKIP_KEYS:
+                continue
+            if len(vals) < len(chain_ids):
+                continue
+            chains = [[vals[i] for i in by_cid[cid] if i < len(vals)] for cid in sorted(valid_cids)]
+            sr = _compute_split_rhat_1d(chains)
+            if sr is None:
+                continue
+            lbl = f"{src_name}:{col_name}"
+            if worst_sr is None or sr > worst_sr:
+                worst_sr, worst_lbl = sr, lbl
+            if not math.isfinite(sr) or sr > rhat_hard_cap:
+                bad_hits.append(f"{lbl}={sr:.4f}" if math.isfinite(sr) else f"{lbl}=inf")
+
+    for pat in ("posterior_draws*.npz", "posterior_draws*.csv"):
+        for fp in sorted(out_res.glob(pat)):
+            if _has_symlink_component(fp, out_res) or not fp.is_file():
+                continue
+            try:
+                if fp.stat().st_size == 0 or fp.stat().st_size > 64 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            if fp.suffix.lower() == ".npz":
+                try:
+                    import numpy as _np
+                    with _np.load(fp, allow_pickle=False) as z:
+                        key_low = {str(k).strip().lower(): str(k) for k in z.files}
+                        names_key = next((key_low[nk] for nk in ("param_names", "parameter_names", "names", "columns") if nk in key_low), None)
+                        mat_key = next((key_low[mk] for mk in ("draws", "samples", "posterior", "posterior_draws", "theta") if mk in key_low), None)
+                        ck = next((key_low[c] for c in _CHAIN_ID_COL_KEYS if c in key_low), None)
+                        # Support 3D packed draws (n_chains, n_draws, n_params) even without explicit chain_id array
+                        if names_key and mat_key:
+                            try:
+                                nm_arr = [str(x) for x in _np.asarray(z[names_key]).reshape(-1).tolist()]
+                                mat = _np.asarray(z[mat_key], dtype=float)
+                                if mat.ndim == 3 and mat.shape[2] == len(nm_arr) and mat.shape[0] >= 2 and mat.shape[1] >= 10:
+                                    c_list_3d = [c_idx for c_idx in range(mat.shape[0]) for _ in range(mat.shape[1])]
+                                    flat_m = mat.reshape(-1, mat.shape[2])
+                                    cols_3d = {
+                                        nm: [float(x) for x in flat_m[:, j].tolist()]
+                                        for j, nm in enumerate(nm_arr)
+                                        if nm.strip().lower() not in _DRAW_META_SKIP_KEYS
+                                    }
+                                    if cols_3d:
+                                        _eval_chain_table(fp.name, c_list_3d, cols_3d)
+                            except Exception:
+                                pass
+                        if ck is None:
+                            continue
+                        c_arr = _np.asarray(z[ck]).ravel()
+                        n_rows = int(c_arr.size)
+                        if n_rows < 20:
+                            continue
+                        c_list = [int(x) if isinstance(x, (_np.integer, int)) else str(x) for x in c_arr.tolist()]
+                        num_cols: dict[str, list[float]] = {}
+                        # Unpack packed 2D matrix (n_draws, n_params) + param_names when present (#557 / Codex P1 #5)
+                        if names_key and mat_key:
+                            try:
+                                nm_arr = [str(x) for x in _np.asarray(z[names_key]).reshape(-1).tolist()]
+                                mat = _np.asarray(z[mat_key], dtype=float)
+                                if mat.ndim == 2 and mat.shape[0] == n_rows and mat.shape[1] == len(nm_arr):
+                                    for j, nm in enumerate(nm_arr):
+                                        if nm.strip().lower() not in _DRAW_META_SKIP_KEYS:
+                                            num_cols[nm] = [float(x) for x in mat[:, j].tolist()]
+                            except Exception:
+                                pass
+                        for k in z.files:
+                            if k in (ck, names_key, mat_key) or str(k).strip().lower() in _DRAW_META_SKIP_KEYS:
+                                continue
+                            arr = _np.asarray(z[k])
+                            if arr.ndim == 1 and arr.size == n_rows and _np.issubdtype(arr.dtype, _np.number):
+                                num_cols.setdefault(str(k), [float(x) for x in arr.tolist()])
+                        if num_cols:
+                            _eval_chain_table(fp.name, c_list, num_cols)
+                except Exception:
+                    continue
+            else:
+                try:
+                    rows = _load_csv_rows(fp)
+                    if len(rows) < 20:
+                        continue
+                    hdr_low = {str(k).strip().lower(): str(k) for k in rows[0].keys() if k}
+                    ck = next((hdr_low[c] for c in _CHAIN_ID_COL_KEYS if c in hdr_low), None)
+                    if ck is None:
+                        continue
+                    c_list = [r.get(ck) for r in rows]
+                    num_cols = {}
+                    for hk in rows[0].keys():
+                        if not hk or hk == ck or str(hk).strip().lower() in _DRAW_META_SKIP_KEYS:
+                            continue
+                        parsed = [_to_float(r.get(hk)) for r in rows]
+                        if all(v is not None and math.isfinite(v) for v in parsed):
+                            num_cols[str(hk)] = [float(v) for v in parsed if v is not None]
+                    if num_cols:
+                        _eval_chain_table(fp.name, c_list, num_cols)
+                except Exception:
+                    continue
+
+    if worst_sr is not None:
+        metrics["frozen_draws_split_rhat_max"] = round(worst_sr, 4) if math.isfinite(worst_sr) else 999.0
+        metrics["frozen_draws_split_rhat_max_path"] = worst_lbl
+        metrics["frozen_draws_n_chains"] = max_chains_seen
+    if bad_hits:
+        hard.append(
+            f"CONV_RHAT: direct split-R-hat on frozen posterior draws exceeds ceiling ({rhat_hard_cap:.2f}): "
+            f"{', '.join(bad_hits[:4])}"
+        )
+
+
 def _audit_convergence_and_prelock(
     cal_doc: dict[str, Any], hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str, is_deep: bool = False,
-    app_dir: Path | None = None,
+    app_dir: Path | None = None, locked_contract_path: str | Path | None = None,
 ) -> dict[str, float]:
     """Audit convergence (production vs synthetic-recovery ESS, R-hat, Pareto-k, posterior_diagnostics.json cross-check) + pre-lock sanity gates."""
     if cal_doc.get("degenerate") is True:
         hard.append("calibration.json reports degenerate=True (zero posterior mass)")
-    est = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
-    w_map = {str(k).lower(): float(v) for k, v in (est.get("weights") if isinstance(est.get("weights"), dict) else {}).items() if _to_float(v) is not None}
+    w_map = _extract_active_weight_map(cal_doc)
+    contract_rhat_max = _extract_contract_rhat_max(app_dir, locked_contract_path)
+    rhat_hard_cap = float(contract_rhat_max) if contract_rhat_max is not None else 1.20
+    if contract_rhat_max is not None:
+        metrics["contract_rhat_max"] = round(rhat_hard_cap, 4)
     samp = cal_doc.get("sampler") if isinstance(cal_doc.get("sampler"), dict) else {}
     meth = str(samp.get("method") or cal_doc.get("inference_method") or cal_doc.get("method") or "").strip().lower()
     rhat_exempt = any(t in meth for t in ("analytic", "quadrature", "deterministic", "exact_grid"))
@@ -937,6 +1224,33 @@ def _audit_convergence_and_prelock(
                     max_cons_err = abs(fv) if max_cons_err is None else max(max_cons_err, abs(fv))
                     if abs(fv) > 0.01:
                         cons_viols.append(f"{path}.{ek}={fv:.4g} (>0.01)".lstrip("."))
+        # Issue #561 #2 + Codex P1 #10: Check numerical compartment positivity (`min_state >= -1e-9`) for both scalar & per-arm dicts
+        if not cur_hist_attempt:
+            for ms_k in ("min_state", "policy_min_state", "min_compartment_state", "min_state_by_scenario", "policy_min_state_by_arm"):
+                if ms_k not in obj or obj[ms_k] is None:
+                    continue
+                cons_seen = True
+                raw_ms = obj[ms_k]
+                if isinstance(raw_ms, dict):
+                    for sk, sv in raw_ms.items():
+                        inner = sv.get("min_state") if isinstance(sv, dict) and "min_state" in sv else sv
+                        ms_v = _to_float(inner)
+                        if ms_v is None or not math.isfinite(ms_v):
+                            cons_viols.append(f"{path}.{ms_k}[{sk}]={inner!r} (non-finite)".lstrip("."))
+                        elif ms_v < -1e-9:
+                            cons_viols.append(f"{path}.{ms_k}[{sk}]={ms_v:.6g} (< -1e-9)".lstrip("."))
+                else:
+                    ms_v = _to_float(raw_ms)
+                    if ms_v is None or not math.isfinite(ms_v):
+                        cons_viols.append(f"{path}.{ms_k}={raw_ms!r} (non-finite)".lstrip("."))
+                    elif ms_v < -1e-9:
+                        cons_viols.append(f"{path}.{ms_k}={ms_v:.6g} (< -1e-9)".lstrip("."))
+            if "prior_wall_passed" in obj and obj["prior_wall_passed"] is False and not in_fold and not in_synth:
+                metrics["pre_lock_sanity_prior_wall_passed"] = False
+                warn.append(
+                    f"PRIOR_WALL_PILEUP: {path or 'calibration.json'} reported prior_wall_passed=False "
+                    "(verify whether boundary pile-up reflects an active prior wall vs a zero-mode half-normal/exponential prior)"
+                )
         if not cur_hist_attempt and (leaf == "tail_explosion" or "max_mean_over_median" in obj or "max_p95_over_median" in obj):
             if "passed" in obj and obj["passed"] is not None:
                 pv, bad = _parse_strict_bool(obj["passed"])
@@ -1208,11 +1522,15 @@ def _audit_convergence_and_prelock(
                             sidecar_fold_bad.append(f"{sc_path}.rhat_max=non-finite")
                         else:
                             warn.append(f"unconverged rolling-origin fold posterior in {sc_path}: rhat_max=non-finite")
-                    elif h_rh > 1.20:
-                        if stage == "cal":
-                            sidecar_fold_bad.append(f"{sc_path}.rhat_max={h_rh:.3f} (>1.20)")
-                        else:
-                            warn.append(f"unconverged rolling-origin fold posterior in {sc_path}: rhat_max={h_rh:.3f} (>1.20)")
+                    else:
+                        prev_mfr = _to_float(metrics.get("max_rolling_fold_rhat"))
+                        if prev_mfr is None or h_rh > prev_mfr:
+                            metrics["max_rolling_fold_rhat"] = round(h_rh, 4)
+                        if h_rh > rhat_hard_cap:
+                            if stage == "cal":
+                                sidecar_fold_bad.append(f"{sc_path}.rhat_max={h_rh:.3f} (>{rhat_hard_cap:.2f})")
+                            else:
+                                warn.append(f"unconverged rolling-origin fold posterior in {sc_path}: rhat_max={h_rh:.3f} (>{rhat_hard_cap:.2f})")
                 if ess_k is not None:
                     if h_ess is None or not math.isfinite(h_ess):
                         sidecar_fold_bad.append(f"{sc_path}.ess=non-finite")
@@ -1255,11 +1573,11 @@ def _audit_convergence_and_prelock(
             metrics["posterior_diagnostics_min_ess"] = round(sc_min_ess, 2)
 
         stale_reasons: list[str] = []
-        if not rhat_exempt and cal_max_rhat is not None and cal_max_rhat <= 1.20:
+        if not rhat_exempt and cal_max_rhat is not None and cal_max_rhat <= rhat_hard_cap:
             if sc_nonfin_rhat:
-                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<=1.20 vs non-finite sidecar rhat at {', '.join(sc_nonfin_rhat[:3])}")
-            elif sc_worst_rhat is not None and sc_worst_rhat > 1.20:
-                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<=1.20 vs posterior_diagnostics.json rhat_max={sc_worst_rhat:.3f}>1.20")
+                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<={rhat_hard_cap:.2f} vs non-finite sidecar rhat at {', '.join(sc_nonfin_rhat[:3])}")
+            elif sc_worst_rhat is not None and sc_worst_rhat > rhat_hard_cap:
+                stale_reasons.append(f"calibration.json rhat_max={cal_max_rhat:.3f}<={rhat_hard_cap:.2f} vs posterior_diagnostics.json rhat_max={sc_worst_rhat:.3f}>{rhat_hard_cap:.2f}")
         if cal_min_ess is not None and cal_min_ess >= eff_ess_floor_any:
             if sc_nonfin_ess:
                 stale_reasons.append(f"calibration.json ess={cal_min_ess:.1f}>={eff_ess_floor_any:.0f} vs non-finite/missing sidecar ess at {', '.join(sc_nonfin_ess[:3])}")
@@ -1475,21 +1793,25 @@ def _audit_convergence_and_prelock(
             mp, mr = max(fin, key=lambda x: x[1])
             if record_prod:
                 metrics["posterior_rhat"], metrics["posterior_rhat_max_path"] = mr, mp
-            if mr > 1.20:
-                hard.append(f"non-converged {lbl} chains: max R-hat={mr:.4f} (>1.20) at {mp}")
+            if mr > rhat_hard_cap:
+                cap_note = f"contract rhat_max={rhat_hard_cap:.2f}" if contract_rhat_max is not None else "1.20"
+                hard.append(f"non-converged {lbl} chains: max R-hat={mr:.4f} (>{cap_note}) at {mp}")
             elif mr > 1.05:
                 if record_prod:
                     metrics["posterior_rhat_borderline"] = True
-                warn.append(f"borderline {lbl} chain R-hat={mr:.4f} (>1.05, <=1.20) at {mp}; disclose moderate mixing caveat")
+                warn.append(f"borderline {lbl} chain R-hat={mr:.4f} (>1.05, <={rhat_hard_cap:.2f}) at {mp}; disclose moderate mixing caveat")
 
     if not rhat_exempt:
-        active_rh = [(p, v) for p, v, mw in rhat_ent if not mw]
+        # Codex P1 #6: When an explicit contract rhat_max is declared, enforce it across ALL positive-weight hypotheses (incl. regularized 5% floor)
+        active_rh = [(p, v) for p, v, mw in rhat_ent if (not mw or contract_rhat_max is not None)]
         if active_rh:
             _eval_rhat(active_rh, "posterior", True)
         elif is_mcmc:
             warn.append(f"MCMC sampler ('{meth}') reported no R-hat/PSRF diagnostic in calibration.json")
         if synth_rhat:
             _eval_rhat(synth_rhat, "synthetic-recovery", False)
+        if app_dir is not None:
+            _audit_frozen_draws_split_rhat(app_dir, hard, warn, metrics, rhat_hard_cap=rhat_hard_cap, stage=stage)
 
     if (fin_pk := [(p, float(v)) for p, v in pk_ent if v is not None and math.isfinite(v)]):
         pk_p, pk_v = max(fin_pk, key=lambda x: x[1])
@@ -1632,6 +1954,14 @@ def _audit_single_step_halving(
         return
     if nb.get("passed") is False:
         hard.append(f"calibration.json {lbl} step-halving gate reported passed=False")
+    # Also audit any nested lever/policy step-halving maps BEFORE early-return on missing baseline maps (Codex P1 #13)
+    for lb_k, lh_k in (("lever_values_base", "lever_values_half"), ("policy_values_base", "policy_values_half")):
+        lvb, lvh = nb.get(lb_k), nb.get(lh_k)
+        if isinstance(lvb, dict) and isinstance(lvh, dict) and (lvb or lvh):
+            sub_nb = {**nb, "values_base": lvb, "values_half": lvh}
+            sub_nb.pop(lb_k, None)
+            sub_nb.pop(lh_k, None)
+            _audit_single_step_halving(sub_nb, f"{lbl}.{lb_k}", hard, warn, metrics, is_primary=False)
     vb, vh = nb.get("values_base"), nb.get("values_half")
     if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
         return
@@ -1676,6 +2006,12 @@ def _audit_single_step_halving(
         warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
 
 
+_STEP_HALVING_POLICY_TOKENS = (
+    "lever", "policy", "intervention", "averted", "prevented", "avoided",
+    "scenario", "arm", "icer", "daly", "qaly", "cost", "delta", "inc", "vacc", "screen", "treat",
+)
+
+
 def _audit_step_halving(
     cal_doc: dict[str, Any],
     app_dir: Path,
@@ -1685,6 +2021,8 @@ def _audit_step_halving(
     metrics: dict[str, Any],
     *,
     sealed_preholdout: bool = False,
+    stage: str = "full",
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     for sk_n, sv_n in (cal_doc.get("stage2a_status") if isinstance(cal_doc.get("stage2a_status"), dict) else {}).items():
         if "numerical_gate_pass" not in str(sk_n).lower():
@@ -1695,16 +2033,32 @@ def _audit_step_halving(
             hard.append(f"calibration.json reports failed numerical step-halving gate ({sk_n}) on {', '.join(failed)}")
     nb = cal_doc.get("numerical_integrity") or cal_doc.get("step_halving") or cal_doc.get("numerics")
     found_any = False
+    all_sh_keys: list[str] = []
     if isinstance(nb, dict):
         found_any = True
         _audit_single_step_halving(nb, "numerical_integrity", hard, warn, metrics, is_primary=True)
+        for vk in ("values_base", "lever_values_base", "policy_values_base"):
+            if isinstance(nb.get(vk), dict):
+                all_sh_keys.extend(str(k).lower() for k in nb[vk])
     for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map, sealed_preholdout=sealed_preholdout):
         h_nb = h_sub.get("numerical_integrity") or h_sub.get("step_halving") or h_sub.get("numerics")
         if isinstance(h_nb, dict):
             found_any = True
             _audit_single_step_halving(h_nb, f"{h_lbl}.numerical_integrity", hard, warn, metrics, is_primary=(not isinstance(nb, dict)))
+            for vk in ("values_base", "lever_values_base", "policy_values_base"):
+                if isinstance(h_nb.get(vk), dict):
+                    all_sh_keys.extend(str(k).lower() for k in h_nb[vk])
     if not found_any and _detect_workspace_v352(app_dir):
         warn.append("calibration.json missing 'numerical_integrity' step-halving/discretization record")
+    elif found_any and all_sh_keys and stage == "full" and not sealed_preholdout:
+        from v3.snapshots import extract_contract_policy_levers
+        dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+        contract_levers = extract_contract_policy_levers(app_dir, contract_path=dc_p)
+        if contract_levers and not any(any(tok in k for tok in _STEP_HALVING_POLICY_TOKENS) for k in all_sh_keys):
+            warn.append(
+                "STEP_HALVING_BASELINE_ONLY: numerical_integrity step-halving check covers baseline outputs only; "
+                "include at least one active policy/intervention lever output (e.g. cases_averted / dalys_averted) in dt/2 checks"
+            )
 
 
 _BURNIN_RESULT_KEYS = frozenset({
@@ -1943,8 +2297,8 @@ def _collect_identifiability_blocks(
                     if mk not in merged or not merged[mk]:
                         merged[mk] = mv
                 nested[by_norm[norm_k]] = (prev_lbl, merged)
-            elif cur_has_p and prev_has_p and blk is not prev_blk:
-                # Keep second distinct parameterized block too so conflicting records are both audited
+            elif cur_has_p and prev_has_p and blk != prev_blk:
+                # Keep second genuinely distinct parameterized block so conflicting records are both audited
                 nested.append((lbl, blk))
             return
         by_norm[norm_k] = len(nested)
@@ -2320,11 +2674,13 @@ def _audit_identifiability_and_saturation(
         warn.append("no host-callable v3_coupling_probe() or coupling_audit block found")
 
 
-def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str = "full") -> None:
+def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: list[str], metrics: dict[str, Any], *, stage: str = "full", w_map: dict[str, float] | None = None) -> None:
     ro = cal_doc.get("rolling_origin") if isinstance(cal_doc.get("rolling_origin"), dict) else {}
     ex_raw = ro.get("excluded_folds") if isinstance(ro.get("excluded_folds"), list) else []
     ex_i, ex_n = {e for e in ex_raw if isinstance(e, int) and not isinstance(e, bool)}, {str(e).strip().lower() for e in ex_raw if e is not None and not isinstance(e, int)}
-    max_rh, max_hyp, nf_rh = None, None, []
+    max_rh: float | None = _to_float(metrics.get("max_rolling_fold_rhat"))
+    max_hyp: str | None = "posterior_diagnostics.json" if max_rh is not None else None
+    nf_rh: list[str] = []
 
     def _rec_rh(lbl: str, raw: Any) -> None:
         nonlocal max_rh, max_hyp
@@ -2342,29 +2698,57 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
         elif max_rh is None or fv > max_rh:
             max_rh, max_hyp = fv, lbl
 
-    for fk, fvals in (ro.get("fold_rhat_max") if isinstance(ro.get("fold_rhat_max"), dict) else {}).items():
-        if str(fk).strip().lower() in ex_n:
-            continue
-        pairs = ([(f"{fk}[{i}]", v) for i, v in enumerate(fvals) if i not in ex_i and str(i) not in ex_n] if isinstance(fvals, list)
-                 else [(f"{fk}.{sk}", v) for sk, v in fvals.items() if str(sk).strip().lower() not in ex_n] if isinstance(fvals, dict) else [(str(fk), fvals)])
-        for lbl, fv in pairs:
-            _rec_rh(lbl, fv)
+    def _scan_ro_block(ro_blk: dict[str, Any], pfx: str, fold_ess_out: list[tuple[str, float | None]]) -> None:
+        for fk, fvals in (ro_blk.get("fold_rhat_max") if isinstance(ro_blk.get("fold_rhat_max"), dict) else {}).items():
+            if str(fk).strip().lower() in ex_n:
+                continue
+            pairs = ([(f"{pfx}{fk}[{i}]", v) for i, v in enumerate(fvals) if i not in ex_i and str(i) not in ex_n] if isinstance(fvals, list)
+                     else [(f"{pfx}{fk}.{sk}", v) for sk, v in fvals.items() if str(sk).strip().lower() not in ex_n] if isinstance(fvals, dict) else [(f"{pfx}{fk}", fvals)])
+            for lbl, fv in pairs:
+                _rec_rh(lbl, fv)
+        for rk in ("max_fold_rhat", "max_rolling_fold_rhat", "rhat_max"):
+            if ro_blk.get(rk) is not None and not isinstance(ro_blk.get(rk), dict):
+                _rec_rh(f"{pfx}{rk}", ro_blk[rk])
+        folds_raw = ro_blk.get("folds")
+        if isinstance(folds_raw, list):
+            for idx, fi in enumerate(folds_raw):
+                if not isinstance(fi, dict) or idx in ex_i or fi.get("excluded") is True or fi.get("degenerate") is True or str(fi.get("status") or "").strip().lower() in ("excluded", "degenerate"):
+                    continue
+                fn = f"{pfx}{fi.get('fold') or fi.get('origin') or f'fold_{idx}'}"
+                if str(fi.get("fold") or fi.get("origin") or f"fold_{idx}").strip().lower() in ex_n:
+                    continue
+                if fi.get("crashed") is True or str(fi.get("status") or "").strip().lower() in ("crashed", "error", "failed"):
+                    hard.append(f"rolling-origin fold ESS crashed on '{fn}'")
+                for rk in ("rhat_max", "max_rhat", "rhat", "psrf_max"):
+                    if fi.get(rk) is not None:
+                        _rec_rh(fn, fi[rk])
+                for ek in ("ess", "min_ess", "fold_ess", "posterior_ess"):
+                    if fi.get(ek) is not None:
+                        fold_ess_out.append((fn, _to_float(fi[ek])))
+        elif isinstance(folds_raw, dict):
+            for fk, fi in folds_raw.items():
+                if str(fk).strip().lower() in ex_n or not isinstance(fi, dict):
+                    continue
+                if fi.get("excluded") is True or fi.get("degenerate") is True or str(fi.get("status") or "").strip().lower() in ("excluded", "degenerate"):
+                    continue
+                fn = f"{pfx}{fk}"
+                if fi.get("crashed") is True or str(fi.get("status") or "").strip().lower() in ("crashed", "error", "failed"):
+                    hard.append(f"rolling-origin fold ESS crashed on '{fn}'")
+                for rk in ("rhat_max", "max_rhat", "rhat", "psrf_max"):
+                    if fi.get(rk) is not None:
+                        _rec_rh(fn, fi[rk])
+                for ek in ("ess", "min_ess", "fold_ess", "posterior_ess"):
+                    if fi.get(ek) is not None:
+                        fold_ess_out.append((fn, _to_float(fi[ek])))
 
     fold_ess_direct: list[tuple[str, float | None]] = []
-    for idx, fi in enumerate(ro.get("folds") if isinstance(ro.get("folds"), list) else []):
-        if not isinstance(fi, dict) or idx in ex_i or fi.get("excluded") is True or fi.get("degenerate") is True or str(fi.get("status") or "").strip().lower() in ("excluded", "degenerate"):
-            continue
-        fn = str(fi.get("fold") or fi.get("origin") or f"fold_{idx}")
-        if fn.strip().lower() in ex_n:
-            continue
-        if fi.get("crashed") is True or str(fi.get("status") or "").strip().lower() in ("crashed", "error", "failed"):
-            hard.append(f"rolling-origin fold ESS crashed on '{fn}'")
-        for rk in ("rhat_max", "max_rhat", "rhat", "psrf_max"):
-            if fi.get(rk) is not None:
-                _rec_rh(fn, fi[rk])
-        for ek in ("ess", "min_ess", "fold_ess", "posterior_ess"):
-            if fi.get(ek) is not None:
-                fold_ess_direct.append((fn, _to_float(fi[ek])))
+    _scan_ro_block(ro, "", fold_ess_direct)
+    # Also inspect active hypotheses' rolling_origin / folds blocks (#557 #3)
+    for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
+        if isinstance(h_ro := h_sub.get("rolling_origin"), dict):
+            _scan_ro_block(h_ro, f"{h_lbl}.rolling_origin.", fold_ess_direct)
+        elif isinstance(h_sub.get("folds"), (list, dict)):
+            _scan_ro_block({"folds": h_sub.get("folds")}, f"{h_lbl}.", fold_ess_direct)
 
     # v4.7.0: Also ingest canonical `convergence.folds` mapping from typed `write_calibration_bundle(...)`
     conv_blk = cal_doc.get("convergence") if isinstance(cal_doc.get("convergence"), dict) else {}
@@ -2384,19 +2768,44 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
                 if fv.get(ek) is not None:
                     fold_ess_direct.append((f"convergence.folds.{fk}", _to_float(fv[ek])))
 
+    # Unwrap nested ensemble_stacking sub-block (e.g. `ensemble_stacking.all_arms`) when top-level weights are absent (#557 #4)
+    est_raw = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else None
+    est: dict[str, Any] | None = est_raw
+    est_sub_label = ""
+    if isinstance(est_raw, dict):
+        has_top_w = isinstance(est_raw.get("weights"), dict) and bool(est_raw.get("weights"))
+        if not has_top_w:
+            for subk in _STACKING_SUBBLOCK_KEYS:
+                subv = est_raw.get(subk)
+                if isinstance(subv, dict) and (
+                    (isinstance(subv.get("weights"), dict) and subv["weights"])
+                    or subv.get("n_rows_total") is not None
+                    or subv.get("min_fold_ess_observed") is not None
+                ):
+                    est = subv
+                    est_sub_label = f".{subk}"
+                    break
+        # Also collect any fold R-hats declared directly inside ensemble_stacking (top or unwrapped sub-block)
+        for e_cand, epfx in ((est_raw, "ensemble_stacking."), *(([(est, f"ensemble_stacking{est_sub_label}.")] if est is not est_raw and isinstance(est, dict) else []))):
+            _scan_ro_block(e_cand, epfx, fold_ess_direct)
+            for fd_k in ("fold_diagnostics", "per_fold"):
+                if isinstance(e_cand.get(fd_k), (list, dict)):
+                    _scan_ro_block({"folds": e_cand[fd_k]}, f"{epfx}{fd_k}.", fold_ess_direct)
+
+    rhat_fold_cap = _to_float(metrics.get("contract_rhat_max")) or 1.20
     if nf_rh and stage == "cal":
         hard.append(f"non-converged rolling-origin fold posterior: non-finite fold R-hat at {', '.join(nf_rh[:3])}")
     if max_rh is not None:
         metrics["max_rolling_fold_rhat"] = round(max_rh, 4)
-        if max_rh > 1.20:
-            (hard if stage == "cal" else warn).append(f"unconverged rolling-origin fold posterior: max fold R-hat={max_rh:.3f} (>1.20) on '{max_hyp}'")
+        if max_rh > rhat_fold_cap:
+            (hard if stage == "cal" else warn).append(f"unconverged rolling-origin fold posterior: max fold R-hat={max_rh:.3f} (>{rhat_fold_cap:.2f}) on '{max_hyp}'")
         elif max_rh > 1.05:
-            warn.append(f"borderline rolling-origin fold R-hat={max_rh:.3f} (>1.05, <=1.20) on '{max_hyp}'")
+            warn.append(f"borderline rolling-origin fold R-hat={max_rh:.3f} (>1.05, <={rhat_fold_cap:.2f}) on '{max_hyp}'")
     if (bad_fe := [nm for nm, v in fold_ess_direct if v is None or not math.isfinite(v)]):
         hard.append(f"rolling-origin fold ESS non-finite at {', '.join(bad_fe[:3])}")
     fin_fe = [(nm, float(v)) for nm, v in fold_ess_direct if v is not None and math.isfinite(v)]
 
-    if not isinstance(est := cal_doc.get("ensemble_stacking"), dict):
+    if not isinstance(est, dict):
         if fin_fe:
             fnm, fmin = min(fin_fe, key=lambda x: x[1])
             metrics["min_rolling_fold_ess"] = round(fmin, 2)
@@ -2406,8 +2815,8 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
                 warn.append(f"low rolling-origin fold ESS={fmin:.1f} (>=20, <200) on '{fnm}'; disclose rolling-fold Monte Carlo caveat")
         return
 
-    w_map = est.get("weights") if isinstance(est.get("weights"), dict) else {}
-    w_vals = [float(v) for v in w_map.values() if _to_float(v) is not None and float(v) > 0.0]
+    w_map_est = est.get("weights") if isinstance(est.get("weights"), dict) else {}
+    w_vals = [float(v) for v in w_map_est.values() if _to_float(v) is not None and float(v) > 0.0]
     eff_n = round(1.0 / max(sum(v * v for v in w_vals), 1e-12), 3) if w_vals else _to_float(est.get("effective_n_models"))
     min_fe = _to_float(est.get("min_fold_ess_observed"))
     n_ex, n_tot, n_use = _parse_nonneg_int(est.get("n_degenerate_rows_excluded"), "n_degenerate_rows_excluded", hard), _parse_nonneg_int(est.get("n_rows_total"), "n_rows_total", hard), _parse_nonneg_int(est.get("n_rows_used"), "n_rows_used", hard)
@@ -2418,13 +2827,20 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
     n_use_eff = n_use if n_use is not None else (max(0, n_tot - n_ex_i) if n_tot is not None else None)
     if min_fe is None and n_ex_i == 0 and fin_fe:
         min_fe = min(v for _, v in fin_fe)
-    metrics["ensemble_stacking_audit"] = {"n_models": len(w_map), "n_nonzero_weights": sum(1 for v in w_vals if v > 1e-6), "effective_n_models": eff_n, "min_fold_ess": round(min_fe, 2) if min_fe is not None else None, "max_fold_rhat": round(max_rh, 4) if max_rh is not None else None, "n_rows_total": n_tot, "n_rows_used": n_use_eff, "n_degenerate_rows_excluded": n_ex_i, "stacking_reliability": est.get("stacking_reliability")}
-    if len(w_map) >= 2 and n_tot is not None and n_tot > 0:
+    metrics["ensemble_stacking_audit"] = {
+        "n_models": len(w_map_est), "n_nonzero_weights": sum(1 for v in w_vals if v > 1e-6),
+        "effective_n_models": eff_n, "min_fold_ess": round(min_fe, 2) if min_fe is not None else None,
+        "max_fold_rhat": round(max_rh, 4) if max_rh is not None else None,
+        "n_rows_total": n_tot, "n_rows_used": n_use_eff, "n_degenerate_rows_excluded": n_ex_i,
+        "stacking_reliability": est.get("stacking_reliability"),
+        **({"source_path": f"ensemble_stacking{est_sub_label}"} if est_sub_label else {}),
+    }
+    if len(w_map_est) >= 2 and n_tot is not None and n_tot > 0:
         if n_use_eff == 0:
             hard.append(f"no usable rolling-origin folds for ensemble_stacking: 0/{n_tot} rows survived (excluded={n_ex_i}/{n_tot})")
         elif stage == "cal" and n_tot >= 2 and n_use_eff is not None and (n_use_eff / n_tot) < 0.50:
             hard.append(f"degenerate rolling-origin stacking: only {n_use_eff}/{n_tot} usable rows (<50%; excluded={n_ex_i}/{n_tot})")
-    if len(w_map) >= 2:
+    if len(w_map_est) >= 2:
         heavy = bool(n_ex_i > 0 and n_tot_i > 0 and (n_ex_i / n_tot_i) >= (1.0 / 3.0))
         if min_fe is not None and min_fe < 20.0 and eff_n is not None and eff_n <= 1.05 and (n_ex_i == 0 or (stage == "cal" and heavy)):
             hard.append(f"degenerate rolling-origin stacking collapse: min fold ESS={min_fe:.1f} (<20; excluded={n_ex_i}/{n_tot_i}) produced 1.0/0.0 weights (effective_n_models={eff_n:.2f})")
@@ -2435,7 +2851,7 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
         if est.get("stacking_collapse_warning"):
             warn.append(str(est["stacking_collapse_warning"]))
         elif eff_n is not None and eff_n <= 1.05:
-            warn.append(f"ensemble_stacking collapsed to single model (effective_n_models={eff_n:.2f}, weights={w_map})")
+            warn.append(f"ensemble_stacking collapsed to single model (effective_n_models={eff_n:.2f}, weights={w_map_est})")
 
 
 def check_calibration_and_holdout(
@@ -2589,9 +3005,50 @@ def check_calibration_and_holdout(
     _audit_holdout_streams(
         ho_scored, warn, metrics, tr_primary=tr_scored, cal_doc=cal_doc, app_dir=app_dir,
         hard=hard, stage=stage, sealed_preholdout=sealed_preholdout, locked_contract_path=locked_contract_path,
+        equal_group_wape=ho_wape,
     )
-    w_map = _audit_convergence_and_prelock(cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep, app_dir=app_dir)
-    _audit_step_halving(cal_doc, app_dir, w_map, hard, warn, metrics, sealed_preholdout=sealed_preholdout)
+    # Issue #561 #4: Audit prediction intervals on non-negative count/proportion fit rows (unclipped Gaussian CI < 0 or > 1)
+    neg_ci_hits: list[str] = []
+    oob_prop_hits: list[str] = []
+    for r, gk, _sc in normalize_rows_for_unit_scale([*tr_scored, *ro_scored, *ho_scored], stream_meta=stream_meta):
+        met = str(_row_ci_get(r, ("metric",)) or "").strip()
+        if not met or _is_signed_metric(met):
+            continue
+        obs, mod = _obs_mod(r)
+        lo_v = _to_float(_row_ci_get(r, ("ci_low", "modeled_low", "lower")))
+        hi_v = _to_float(_row_ci_get(r, ("ci_high", "modeled_high", "upper")))
+        sp = str(_row_ci_get(r, ("split",)) or "").strip()
+        per = str(_row_ci_get(r, ("period", "year")) or "").strip()
+        if lo_v is not None and math.isfinite(lo_v) and lo_v < -1e-9 and (obs is None or obs >= 0.0) and (mod is None or mod >= 0.0):
+            neg_ci_hits.append(f"{sp}:{met}@{per}(ci_low={lo_v:.4g})")
+        if (
+            gk == "proportion"
+            and hi_v is not None and math.isfinite(hi_v)
+            and (obs is None or 0.0 <= obs <= 1.0 + 1e-6)
+            and (mod is None or 0.0 <= mod <= 1.0 + 1e-6)
+            and hi_v > 1.0 + 1e-6
+        ):
+            oob_prop_hits.append(f"{sp}:{met}@{per}(ci_high={hi_v:.4g})")
+    if neg_ci_hits:
+        metrics["negative_nonneg_ci_rows"] = len(neg_ci_hits)
+        warn.append(
+            f"UNCLIPPED_NEGATIVE_CI: {len(neg_ci_hits)} non-negative fit row(s) have ci_low < 0 "
+            f"(e.g. {', '.join(neg_ci_hits[:4])}); use proper bounded/non-negative predictive intervals"
+        )
+    if oob_prop_hits:
+        metrics["oob_proportion_ci_rows"] = len(oob_prop_hits)
+        warn.append(
+            f"OOB_PROPORTION_CI: {len(oob_prop_hits)} unit-interval proportion fit row(s) have ci_high > 1.0 "
+            f"(e.g. {', '.join(oob_prop_hits[:4])}); bound proportion predictive intervals to [0, 1]"
+        )
+    w_map = _audit_convergence_and_prelock(
+        cal_doc, hard, warn, metrics, stage=stage, is_deep=is_deep, app_dir=app_dir,
+        locked_contract_path=locked_contract_path,
+    )
+    _audit_step_halving(
+        cal_doc, app_dir, w_map, hard, warn, metrics,
+        sealed_preholdout=sealed_preholdout, stage=stage, locked_contract_path=locked_contract_path,
+    )
     _audit_burnin_equilibrium(cal_doc, app_dir, hard, warn, metrics, stage=stage, w_map=w_map, sealed_preholdout=sealed_preholdout)
     _audit_identifiability_and_saturation(cal_doc, app_dir, tr_scored, tr_scored_usable, ro_usable, tr_wape, ro_wape, hard, warn, metrics, w_map=w_map, sealed_preholdout=sealed_preholdout)
     _audit_parameter_ordering(cal_doc, app_dir, hard, metrics, locked_contract_path=locked_contract_path, w_map=w_map, sealed_preholdout=sealed_preholdout)
@@ -2601,7 +3058,7 @@ def check_calibration_and_holdout(
     if isinstance(seal_aud := _safe_read_json(app_dir / "output" / "holdout_seal_audit.json"), dict):
         if seal_aud.get("predictions_unchanged") is False:
             hard.append("pre-unlock holdout prediction file was modified or deleted after holdout unlock (predictions_unchanged=False)")
-    _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage)
+    _audit_ensemble_stacking(cal_doc, hard, warn, metrics, stage=stage, w_map=w_map)
 
 
 def check_calibration_stage_deliverables(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:

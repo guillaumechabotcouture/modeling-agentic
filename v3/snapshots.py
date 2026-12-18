@@ -580,6 +580,17 @@ def evaluate_repair_progress(
     if curr.get("ok") and int(curr.get("n_high") or 0) == 0:
         return "stop_done", "verified_ok"
 
+    # Issue #558 #1: Lexicographic deliverable-completeness gate ahead of raw hard-failure counts
+    # so creating missing core Stage-2a deliverables (`calibration.json`) is never rolled back as a regression.
+    p_miss = prev_best.get("missing_core_deliverables")
+    c_miss = curr.get("missing_core_deliverables")
+    if p_miss is not None and c_miss is not None:
+        p_mi, c_mi = int(p_miss), int(c_miss)
+        if c_mi < p_mi:
+            return "continue_improved", f"created_core_deliverables:{p_mi}->{c_mi}"
+        if c_mi > p_mi:
+            return "rollback_stop", f"lost_core_deliverables:{p_mi}->{c_mi}"
+
     p_hard, c_hard = int(prev_best.get("n_hard") or 0), int(curr.get("n_hard") or 0)
     p_w, c_w = _to_float_safe(prev_best.get("primary_wape")), _to_float_safe(curr.get("primary_wape"))
     if c_hard > p_hard:
@@ -724,8 +735,27 @@ def score_workspace_state(app_dir: Path, vrep: dict[str, Any], *, n_high_critiqu
         dec = adoc.get("decisions") if isinstance(adoc.get("decisions"), dict) else {}
         headline_strategy = str(adoc.get("recommended_strategy") or dec.get("primary_recommendation") or adoc.get("optimal_strategy") or "").strip()[:120]
 
+    # Issue #558 #1: Count missing/empty core deliverables so first-time creation ranks ahead of internal diagnostics
+    core_reqs: list[str] = ["output/calibration.json", "output/calibration_fit.csv"]
+    dc_p = app_dir / "decision_contract.yaml"
+    if dc_p.is_file() and not dc_p.is_symlink():
+        try:
+            import yaml as _yaml
+            dc_doc = _yaml.safe_load(dc_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(dc_doc, dict) and dc_doc.get("pivotal_targets"):
+                core_reqs.append("output/pivotal_target_checks.json")
+        except Exception:
+            pass
+    if str(vrep.get("stage") or "").strip().lower() == "full":
+        core_reqs.extend(["model/reproduce.py", "output/scenarios.csv", "output/sensitivity.json", "output/answer.json", "output/report.md"])
+    missing_core = sum(
+        1 for rel in core_reqs
+        if not ((p := app_dir / rel).is_file() and not p.is_symlink() and p.stat().st_size > 0)
+    )
+
     return {
         "ok": bool(vrep.get("ok")), "n_hard": len(vrep.get("hard_failures") or []),
+        "missing_core_deliverables": int(missing_core),
         "n_high": int(n_high_critiques), "bench_pass_frac": bench_frac,
         "primary_wape": primary_wape, "headline_strategy": headline_strategy,
     }

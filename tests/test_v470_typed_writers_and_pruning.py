@@ -385,10 +385,11 @@ def test_v470_harness_autopsy_end_to_end(tmp_path: Path) -> None:
 
 
 def test_v470_version_sync_ast_and_zero_domain_literals() -> None:
-    assert V3_VERSION == "4.7.0"
-    assert "v4.7.0" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    ver_tuple = tuple(int(x) for x in V3_VERSION.split(".")[:3])
+    assert ver_tuple >= (4, 7, 0)
+    assert f"v{V3_VERSION}" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     plugin_doc = json.loads((REPO_ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_doc["version"] == "4.7.0"
+    assert plugin_doc["version"] == V3_VERSION
 
     for sub in ("v3", "cloud", "scripts"):
         root = REPO_ROOT / sub

@@ -600,8 +600,33 @@ class V3Orchestrator:
         return restore_workspace_snapshot(self.app_dir, source_dir or self.snap_dir, exact=exact, seal_mgr=self._seal_mgr if self.cfg.enable_holdout_seal else None)
 
     def _record_stage(self, tag: str, res: dict[str, Any], *, role: str, session_id: str | None = None, cumulative_session: bool = False) -> None:
-        rec = {"stage": tag, "role": role, "session_id": session_id, "cumulative_session": cumulative_session, **{k: v for k, v in res.items() if k != "final_text"}}
+        raw_cost = float(res.get("cost_usd") or 0.0)
+        eff_sid = res.get("claude_session_id") or session_id
         with self._stages_lock:
+            extra_cost: dict[str, Any] = {}
+            if cumulative_session and eff_sid:
+                skey = (role, str(eff_sid))
+                prior_max = 0.0
+                prior_est = 0.0
+                for prev in self.stages:
+                    if prev.get("cumulative_session") and prev.get("role") == role and str(prev.get("claude_session_id") or prev.get("session_id") or "") == skey[1]:
+                        pc = float(prev.get("cost_usd") or 0.0)
+                        if prev.get("cost_estimated"):
+                            prior_est += pc
+                        else:
+                            prior_max, prior_est = max(prior_max, pc), 0.0
+                if res.get("cost_estimated"):
+                    marginal_cost = max(0.0, round(raw_cost, 4))
+                    sess_cum = round(prior_max + prior_est + raw_cost, 4)
+                else:
+                    # Marginal delta relative to prior exact cumulative total for this session
+                    marginal_cost = max(0.0, round(raw_cost - (prior_max + prior_est), 4))
+                    sess_cum = round(max(prior_max, raw_cost), 4)
+                extra_cost["stage_cost_usd"] = marginal_cost
+                extra_cost["session_cumulative_cost_usd"] = sess_cum
+            else:
+                extra_cost["stage_cost_usd"] = max(0.0, round(raw_cost, 4))
+            rec = {"stage": tag, "role": role, "session_id": session_id, "cumulative_session": cumulative_session, **{k: v for k, v in res.items() if k != "final_text"}, **extra_cost}
             self.stages.append(rec)
         if self._run_t0 > 0:
             self._flush_partial_meta(status="in_progress")
@@ -1470,6 +1495,7 @@ class V3Orchestrator:
     def _evaluate_ratchet_step(
         self, loop_name: str, step_i: int, best_score: dict[str, Any], best_snap: Path,
         rep: dict[str, Any], res: dict[str, Any], verify_stage: str, *, record_trace: bool = False,
+        pre_seal_digests: list[str] | None = None,
     ) -> tuple[bool, dict[str, Any], dict[str, Any], str]:
         """Evaluate one Stage-2a/Stage-3 repair pass against diminishing-returns & rollback ratchet."""
         curr = self._score_workspace_state(rep)
@@ -1489,6 +1515,8 @@ class V3Orchestrator:
             return False, curr, rep, "max_repairs_reached"
         if action == "rollback_stop":
             self._restore_snapshot(source_dir=best_snap)
+            if verify_stage == "full" and self.cfg.enable_holdout_seal and pre_seal_digests:
+                self._seal_mgr.reconcile_rolled_back_metadata_attempt(pre_seal_digests)
             return True, best_score, self._run_verify(stage=verify_stage), f"regressed_rolled_back:{reason}"
         return True, best_score, rep, f"diminishing_returns:{reason}"
 
@@ -1971,16 +1999,18 @@ class V3Orchestrator:
             if it.get("review_id") in (new_open_real - prev_open_real) and str(it.get("decision_impact") or "").strip().lower() in ("pivotal", "pivotal_direction")
         }
 
-        # Bug #1 CRITICAL ACCEPTANCE FIX: NEVER roll back broken->clean (cal_became_ok); guard clean->clean against claim/pivotal regressions!
-        cal_became_ok = bool(after_ok and not prev_ok)
+        # Bug #1 CRITICAL ACCEPTANCE FIX + #557 #1 strict monotonic non-regression on open pivotal count:
+        # NEVER keep a pass whose total or real open pivotal count grew (e.g. 3 -> 4).
+        no_open_reg = bool(len(new_open_real) <= len(prev_open_real) and len(new_open) <= len(prev_open))
+        cal_became_ok = bool(after_ok and not prev_ok and (not is_pivotal_pass or no_open_reg))
         clean_cal = bool(
             after_ok and after_hards == 0 and prev_ok
-            and len(new_blk) <= len(prev_blk) and len(new_open_real) <= len(prev_open_real)
+            and len(new_blk) <= len(prev_blk) and no_open_reg
         )
-        hards_reduced = bool(after_hards < prev_hards and no_sev_reg)
-        blocked_reduced = bool(len(new_blk) < len(prev_blk) and no_sev_reg)
-        real_open_reduced = bool(len(new_open_real) < len(prev_open_real) and len(new_blk) <= len(prev_blk) and no_sev_reg)
-        dir_downgraded = bool(prior_dir_closed and not new_dir_added and len(new_blk) <= len(prev_blk) and no_sev_reg)
+        hards_reduced = bool(after_hards < prev_hards and no_sev_reg and no_open_reg)
+        blocked_reduced = bool(len(new_blk) < len(prev_blk) and no_sev_reg and no_open_reg)
+        real_open_reduced = bool(len(new_open_real) < len(prev_open_real) and no_open_reg and len(new_blk) <= len(prev_blk) and no_sev_reg)
+        dir_downgraded = bool(prior_dir_closed and not new_dir_added and no_open_reg and len(new_blk) <= len(prev_blk) and no_sev_reg)
         accepted = bool(clean_cal or cal_became_ok or hards_reduced or blocked_reduced or real_open_reduced or dir_downgraded)
 
         if cal_became_ok:
@@ -2271,6 +2301,34 @@ class V3Orchestrator:
                 return False, "all_claims_pivotal_blocked"
             if pre_review.get("all_policy_claims_pivotal_blocked"):
                 return False, "all_policy_claims_pivotal_blocked"
+            # Issue #557 #2: Fail closed BEFORE holdout unlock when pre-policy claim review explicitly blocks study_admission
+            # or when stage2a5 ended in rollback_stop leaving unresolved engine-scope HIGH pivotal blockers.
+            if str(pre_review.get("study_admission") or "").strip().lower() in ("block", "blocked", "blocked_calibration", "calibration_blocked"):
+                return False, "stage2a5_study_admission_blocked"
+            if str(pre_review.get("source") or "").strip().endswith("_rolled_back") and pre_review.get("open_pivotal_fixable"):
+                open_ids = set(pre_review.get("open_pivotal_fixable") or [])
+                engine_open = [
+                    it for it in (pre_review.get("findings") or [])
+                    if isinstance(it, dict)
+                    and it.get("review_id") in open_ids
+                    and str(it.get("severity") or "HIGH").upper() == "HIGH"
+                    and (
+                        str(it.get("defect_scope") or "").strip().lower() in ("model_or_policy", "engine", "calibration", "")
+                        or str(it.get("review_source") or "").strip().lower() in ("pre_policy_mechanistic", "pre_policy_visual", "calibration_verifier")
+                    )
+                ]
+                policy_claims_set = {
+                    c for c in primary_claims
+                    if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"
+                } or set(primary_claims)
+                tier_map = pre_review.get("claim_tiers") if isinstance(pre_review.get("claim_tiers"), dict) else {}
+                unblocked_hi_policy = [c for c in policy_claims_set if tier_map.get(c) == "high_confidence"]
+                has_global_engine_blocker = any(
+                    not it.get("scope_known", True) or not (it.get("affected_claims") or [])
+                    for it in engine_open
+                )
+                if engine_open and (has_global_engine_blocker or not unblocked_hi_policy):
+                    return False, "stage2a5_engine_blockers_unresolved"
             piv_results = (cal_rep.get("metrics") or {}).get("pivotal_target_results") or []
             failed_claims = {
                 c for r in piv_results if isinstance(r, dict) and r.get("identifiable_from_data", True) and not r.get("passed", True)
@@ -2627,7 +2685,10 @@ class V3Orchestrator:
             self._write_calibration_dashboard()
             self._write_claim_review_files(calibration.review)
             diag_ok, diag_bytes, diag_mut, diag_audit = self._write_blocked_diagnostic_report(context, calibration, gate_reason)
-            handoff.write_handoff(self.app_dir, verification=calibration.verification, publication="blocked_calibration")
+            handoff.write_handoff(
+                self.app_dir, verification=calibration.verification,
+                publication="blocked_calibration", claim_review=calibration.review,
+            )
             meta = self._flush_partial_meta(
                 status="blocked_calibration", **calibration.consortium, policy_gate_reason=gate_reason, cal_verify_ok=bool(calibration.verification.get("ok")),
                 cal_stop_reason=calibration.stop_reason, cal_visual_verdict=calibration.visual_verdict,
@@ -2728,6 +2789,11 @@ class V3Orchestrator:
         vrep = self._run_verify(stage="full")
         prev_v3_timed_out = bool(s2b_res.get("timed_out"))
         v3_best_snap, v3_best_score = self.state_dir / "v3_best_snapshot", self._score_workspace_state(vrep)
+        v3_best_seal_digests = (
+            list(self._seal_mgr.load_ledger().get("seen_post_unlock_frozen_digests") or [])
+            if self.cfg.enable_holdout_seal
+            else None
+        )
         verify_stop_reason = "verified_ok" if vrep.get("ok") else "not_run"
         if not vrep.get("ok"):
             self._save_snapshot(target_dir=v3_best_snap)
@@ -2745,8 +2811,16 @@ class V3Orchestrator:
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
             should_stop, v3_best_score, vrep, verify_stop_reason = self._evaluate_ratchet_step(
-                "stage3_verify", rep_i, v3_best_score, v3_best_snap, vrep, v3_res, "full", record_trace=True,
+                "stage3_verify", rep_i, v3_best_score, v3_best_snap, vrep, v3_res, "full",
+                record_trace=True, pre_seal_digests=v3_best_seal_digests,
             )
+            if (
+                not should_stop
+                and verify_stop_reason == "max_repairs_reached"
+                and self.cfg.enable_holdout_seal
+            ):
+                # Advance digest baseline ONLY when an improved snapshot replaced v3_best_snap (never after timeout handoffs!)
+                v3_best_seal_digests = list(self._seal_mgr.load_ledger().get("seen_post_unlock_frozen_digests") or [])
             if should_stop:
                 break
         if vrep.get("ok") or self._can_publish_with_caveats(vrep):
@@ -3044,6 +3118,7 @@ class V3Orchestrator:
         if resolved_pre:
             review["findings"] = resolved_pre + list(review.get("findings") or [])
         self._write_claim_review_files(review)
+        self._sync_claim_review_to_answer_json(review)
         review_notice = claim_review.publication_notice(review) + self._seal_mgr.validation_notice(self._seal_mgr.load_ledger())
 
         critic_review_complete = bool(
@@ -3228,6 +3303,117 @@ class V3Orchestrator:
         diag_ok = bool(has_report and not diag_honesty and ((not ms_p.exists() and not ms_p.is_symlink()) or model_spec_valid) and (cp_verified is not False))
         return diag_ok, pub_bytes, [], diag_audit
 
+    def _sync_claim_review_to_answer_json(self, review: dict[str, Any]) -> None:
+        """Deterministically propagate final post-Stage-4b claim tiers & study_admission into output/answer.json (#559)."""
+        if not isinstance(review, dict):
+            return
+        ans_p = self.app_dir / "output" / "answer.json"
+        if not ans_p.is_file() or ans_p.is_symlink() or ans_p.parent.is_symlink():
+            return
+        try:
+            ans_obj = json.loads(ans_p.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(ans_obj, dict):
+            return
+        tiers = dict(review.get("claim_tiers") or {}) if isinstance(review.get("claim_tiers"), dict) else {}
+        t_counts = dict(review.get("tier_counts") or {}) if isinstance(review.get("tier_counts"), dict) else {}
+        study_adm = review.get("study_admission")
+        if study_adm is not None:
+            ans_obj["study_admission"] = str(study_adm)
+        if tiers:
+            ans_obj["claim_tiers"] = tiers
+        if t_counts:
+            ans_obj["tier_counts"] = t_counts
+        ans_obj["claim_review_synced"] = True
+        ans_obj["claim_review_overlay_source"] = "output/claim_review.json"
+        adm_l = str(study_adm or "").strip().lower()
+        if adm_l in ("block", "blocked", "blocked_calibration", "calibration_blocked") or review.get("should_hard_block") is True:
+            ans_obj["decision_readiness"] = "blocked_by_critic"
+        elif review.get("all_policy_claims_withheld") is True:
+            ans_obj["decision_readiness"] = "exploratory_withheld"
+        # Sync matching per-claim tier fields WITHOUT overwriting claim statements or verdict polarities (e.g. 'refuted')
+        _RECOGNIZED_TIERS = frozenset({
+            "high_confidence", "directional_conditional", "exploratory_withheld",
+            "calibration_blocked", "blocked_by_critic",
+        })
+        _RECOGNIZED_STATUS_TIERS = _RECOGNIZED_TIERS | frozenset({"unblocked", "blocked", "magnitude_caveated", "pivotal_blocked"})
+        for ck in ("claims", "claim_verdicts", "claim_statuses", "claim_confidence_tiers"):
+            sub = ans_obj.get(ck)
+            if isinstance(sub, dict) and tiers:
+                for cid, tier_val in tiers.items():
+                    if cid in sub:
+                        if isinstance(sub[cid], dict):
+                            sub[cid]["tier"] = tier_val
+                            sub[cid]["confidence_tier"] = tier_val
+                            cur_st = str(sub[cid].get("status") or "").strip().lower()
+                            if cur_st in _RECOGNIZED_STATUS_TIERS:
+                                sub[cid]["status"] = tier_val
+                        elif isinstance(sub[cid], str) and sub[cid].strip().lower() in _RECOGNIZED_TIERS:
+                            sub[cid] = tier_val
+        try:
+            fd_a, tmp_a = tempfile.mkstemp(prefix=".answer_sync_", suffix=".tmp", dir=str(ans_p.parent))
+            try:
+                with os.fdopen(fd_a, "w", encoding="utf-8") as afh:
+                    afh.write(json.dumps(ans_obj, indent=2) + "\n")
+                if ans_p.is_symlink():
+                    os.unlink(tmp_a)
+                else:
+                    os.replace(tmp_a, ans_p)
+            except Exception:
+                try:
+                    os.unlink(tmp_a)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    def _refresh_post_stage5_verify_receipt(self, vrep: dict[str, Any], review: dict[str, Any] | None) -> dict[str, Any]:
+        """Lightweight zero-subprocess receipt refresh after Stage 5 writes brief & governance_appendix.md (#559)."""
+        updated = dict(vrep) if isinstance(vrep, dict) else {}
+        metrics = dict(updated.get("metrics") or {}) if isinstance(updated.get("metrics"), dict) else {}
+        warnings = list(updated.get("warnings") or [])
+        pre_warn: list[str] = []
+        try:
+            verifier.check_brief_clean_preamble(self.app_dir, pre_warn, metrics)
+        except Exception:
+            pass
+        for w in pre_warn:
+            if w not in warnings:
+                warnings.append(w)
+        if isinstance(review, dict):
+            if review.get("study_admission") is not None:
+                metrics["claim_review_study_admission"] = str(review["study_admission"])
+            open_piv = review.get("open_pivotal_fixable")
+            if isinstance(open_piv, list):
+                metrics["claim_review_open_high_pivotal"] = len(open_piv)
+            r_verd = review.get("recheck_verdict") or review.get("verdict")
+            if r_verd is not None:
+                metrics["claim_review_recheck_verdict"] = str(r_verd)
+        updated["metrics"] = metrics
+        updated["warnings"] = warnings
+        rep_p = self.app_dir / "v3_verify_report.json"
+        if not self.app_dir.is_symlink() and not rep_p.is_symlink() and (rep_p.is_file() or self._verify_runner is None):
+            try:
+                fd_r, tmp_r = tempfile.mkstemp(prefix=".v3_vrep_", suffix=".tmp", dir=str(self.app_dir))
+                try:
+                    with os.fdopen(fd_r, "w", encoding="utf-8") as rfh:
+                        rfh.write(json.dumps(updated, indent=2) + "\n")
+                    if rep_p.is_symlink():
+                        os.unlink(tmp_r)
+                    else:
+                        os.replace(tmp_r, rep_p)
+                except Exception:
+                    try:
+                        os.unlink(tmp_r)
+                    except OSError:
+                        pass
+                    raise
+            except OSError:
+                pass
+        return updated
+
     def _publish(
         self, context: _RunContext, s2_session: str, vrep: dict[str, Any], review_notice: str, critic_review_complete: bool,
         *, review: dict[str, Any] | None = None,
@@ -3236,7 +3422,7 @@ class V3Orchestrator:
         pub_ok, pub_bytes, mutated, honesty_issues, rejected, docx_info, bundle_info = False, 0, [], [], False, None, None
         cold_reader_info: dict[str, Any] = {"ran": False, "verdict": "SKIPPED", "n_opaque": 0, "polished": False}
         can_pub = bool(vrep.get("ok") or self._can_publish_with_caveats(vrep))
-        handoff.write_handoff(self.app_dir, verification=vrep, publication="pending")
+        handoff.write_handoff(self.app_dir, verification=vrep, publication="pending", claim_review=review)
         rem_s5 = self._remaining_run_s()
         eligible = bool(can_pub and (critic_review_complete or self.cfg.allow_unreviewed_publish))
         dl_skip = bool(eligible and rem_s5 is not None and rem_s5 < 60)
@@ -3445,7 +3631,8 @@ class V3Orchestrator:
             or (str(gov_p) if gov_safe and gov_p.is_file() and not gov_p.is_symlink() else None)
         )
         self._write_calibration_dashboard()
-        handoff.write_handoff(self.app_dir, verification=vrep, publication=self._publication_status)
+        vrep = self._refresh_post_stage5_verify_receipt(vrep, review)
+        handoff.write_handoff(self.app_dir, verification=vrep, publication=self._publication_status, claim_review=review)
         export_status = "not_requested"
         if self.cfg.export_docx:
             export_status = "no_accepted_brief"

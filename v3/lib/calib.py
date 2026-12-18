@@ -10,6 +10,35 @@ import numpy as np
 from scipy import linalg, optimize, special, stats
 
 
+def _prior_mode_at_lower_bound(p: PriorSpec, lo: float) -> bool:
+    """Return True when the prior's mode lies at its finite lower bound `lo` (e.g. HalfNormal, Exponential, Gamma k<=1)."""
+    if not math.isfinite(lo):
+        return False
+    dl = str(p.dist or "").strip().lower()
+    if dl in ("halfnormal", "half_normal", "exponential", "exp"):
+        return True
+    if dl == "normal":
+        return float(p.a) <= lo + 1e-12
+    if dl == "gamma":
+        # PriorSpec('gamma', mean, cv): shape k = 1 / cv^2; mode is at 0 when k <= 1 (cv >= 1)
+        return lo <= 1e-12 and (1.0 / max(float(p.b) ** 2, 1e-12)) <= 1.0 + 1e-9
+    if dl == "beta":
+        return lo <= 1e-12 and float(p.a) <= 1.0 + 1e-9 and float(p.b) > 1.0
+    return False
+
+
+def _prior_mode_at_upper_bound(p: PriorSpec, hi: float) -> bool:
+    """Return True when the prior's mode lies at its finite upper bound `hi`."""
+    if not math.isfinite(hi):
+        return False
+    dl = str(p.dist or "").strip().lower()
+    if dl == "normal":
+        return float(p.a) >= hi - 1e-12
+    if dl == "beta":
+        return abs(hi - 1.0) <= 1e-12 and float(p.b) <= 1.0 + 1e-9 and float(p.a) > 1.0
+    return False
+
+
 def _wmean_var(x: np.ndarray, w: np.ndarray | None = None) -> tuple[float, float]:
     if w is None:
         m = float(np.mean(x))
@@ -428,10 +457,9 @@ def build_posterior_diagnostics(
             b_mass = 0.0
             if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
                 span = hi - lo
-                b_mass = max(
-                    float(np.sum(w_norm[xa <= lo + 0.02 * span])),
-                    float(np.sum(w_norm[xa >= hi - 0.02 * span])),
-                )
+                lo_mass = 0.0 if _prior_mode_at_lower_bound(p, lo) else float(np.sum(w_norm[xa <= lo + 0.02 * span]))
+                hi_mass = 0.0 if _prior_mode_at_upper_bound(p, hi) else float(np.sum(w_norm[xa >= hi - 0.02 * span]))
+                b_mass = max(lo_mass, hi_mass)
         elif xo.size > 0 and np.any(np.isfinite(xo)):
             xof = xo[np.isfinite(xo)]
             po_mean, po_var = _wmean_var(xof)
@@ -439,7 +467,9 @@ def build_posterior_diagnostics(
             b_mass = 0.0
             if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
                 span = hi - lo
-                b_mass = max(float(np.mean(xof <= lo + 0.02 * span)), float(np.mean(xof >= hi - 0.02 * span)))
+                lo_mass = 0.0 if _prior_mode_at_lower_bound(p, lo) else float(np.mean(xof <= lo + 0.02 * span))
+                hi_mass = 0.0 if _prior_mode_at_upper_bound(p, hi) else float(np.mean(xof >= hi - 0.02 * span))
+                b_mass = max(lo_mass, hi_mass)
         else:
             po_mean = po_var = float("nan")
             q025 = q25 = q50 = q75 = q975 = float("nan")
@@ -1405,7 +1435,9 @@ def identifiability_report(
         b_mass = 0.0
         if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
             span = hi - lo
-            b_mass = max(float(np.sum(w_pos[xa_pos <= lo + 0.02 * span])), float(np.sum(w_pos[xa_pos >= hi - 0.02 * span])))
+            lo_mass = 0.0 if _prior_mode_at_lower_bound(p, lo) else float(np.sum(w_pos[xa_pos <= lo + 0.02 * span]))
+            hi_mass = 0.0 if _prior_mode_at_upper_bound(p, hi) else float(np.sum(w_pos[xa_pos >= hi - 0.02 * span]))
+            b_mass = max(lo_mass, hi_mass)
             if b_mass >= 0.25:
                 bound_hits.append(f"{p.name} ({b_mass:.0%} near bound)")
         prior_tension = bool(z_shift > 2.5 or outside_pr95 > 0.50)

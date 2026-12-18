@@ -108,6 +108,7 @@ class CouplingProbeResult:
     counterfactual_direction_ok: bool | None = None
     lever_knobs: dict[str, Any] = field(default_factory=dict)
     lever_flow_audit: dict[str, Any] | None = None
+    min_state: float | dict[str, float] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -163,6 +164,14 @@ class CouplingProbeResult:
                 doc["lever_knobs_in_frozen_engine"] = dict(clean_knobs)
         if self.lever_flow_audit is not None:
             doc["lever_flow_audit"] = _sanitize_json_strict(self.lever_flow_audit, "lever_flow_audit")
+        if self.min_state is not None:
+            if isinstance(self.min_state, Mapping):
+                doc["min_state"] = {
+                    str(k): _check_finite_float(v, f"min_state[{k!r}]")
+                    for k, v in self.min_state.items()
+                }
+            else:
+                doc["min_state"] = _check_finite_float(self.min_state, "min_state")
         for ek, ev in self.extra.items():
             if ek not in doc:
                 doc[str(ek)] = _sanitize_json_strict(ev, f"extra.{ek}")
@@ -190,10 +199,17 @@ class CouplingProbeResult:
             "lever_knobs",
             "lever_knobs_in_frozen_engine",
             "lever_flow_audit",
+            "min_state",
         }
         sq_src = raw.get("status_quo_outcomes") or raw.get("status_quo_scenarios") or {}
         pt_src = raw.get("perturbed_outcomes") or raw.get("intervention_scenarios") or {}
         knobs_src = raw.get("lever_knobs") or raw.get("lever_knobs_in_frozen_engine") or {}
+        raw_ms = raw.get("min_state")
+        parsed_ms: float | dict[str, float] | None = None
+        if isinstance(raw_ms, Mapping):
+            parsed_ms = {str(k): _check_finite_float(v, f"min_state[{k!r}]") for k, v in raw_ms.items()}
+        elif raw_ms is not None:
+            parsed_ms = _check_finite_float(raw_ms, "min_state")
         return cls(
             status_quo_train_modeled={
                 str(k): _check_finite_float(v, f"status_quo_train_modeled[{k!r}]")
@@ -229,6 +245,7 @@ class CouplingProbeResult:
             ),
             lever_knobs=dict(knobs_src) if isinstance(knobs_src, Mapping) else {},
             lever_flow_audit=(dict(raw["lever_flow_audit"]) if isinstance(raw.get("lever_flow_audit"), Mapping) else None),
+            min_state=parsed_ms,
             extra={str(k): v for k, v in raw.items() if str(k) not in known},
         )
 
