@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import statistics
 import sys
@@ -47,8 +48,8 @@ def _safe_json(path: Path) -> Any:
 
 
 def discover_run_dirs(roots: Sequence[str | Path]) -> list[Path]:
-    """Discover unique run directories containing `v3_run_meta.json` under `roots`."""
-    found: list[Path] = []
+    """Discover unique run directories containing `v3_run_meta.json` under `roots` (deduplicating mirror copies)."""
+    raw_dirs: list[Path] = []
     seen: set[Path] = set()
     for raw in roots:
         root = Path(raw).resolve()
@@ -57,7 +58,7 @@ def discover_run_dirs(roots: Sequence[str | Path]) -> list[Path]:
         if (root / "v3_run_meta.json").is_file():
             if root not in seen:
                 seen.add(root)
-                found.append(root)
+                raw_dirs.append(root)
             continue
         for mp in sorted(root.rglob("v3_run_meta.json")):
             if mp.is_symlink():
@@ -65,12 +66,60 @@ def discover_run_dirs(roots: Sequence[str | Path]) -> list[Path]:
             rdir = mp.parent.resolve()
             if rdir not in seen:
                 seen.add(rdir)
-                found.append(rdir)
-    return found
+                raw_dirs.append(rdir)
+
+    # Prefer log directories (`decision_trace.jsonl` present, non-`app`/non-`output` parents) over mirrored
+    # `app_dir/v3_run_meta.json` written verbatim by `V3Orchestrator._write_meta_atomic()`.
+    ordered = sorted(
+        raw_dirs,
+        key=lambda d: (
+            0 if (d / "decision_trace.jsonl").is_file() else 1,
+            1 if (d / "model").is_dir() or d.name in ("app", "output") else 0,
+            str(d),
+        ),
+    )
+    deduped: list[Path] = []
+    seen_hashes: set[str] = set()
+    seen_identities: set[tuple[str, str]] = set()
+    for rdir in ordered:
+        mp = rdir / "v3_run_meta.json"
+        try:
+            raw_bytes = mp.read_bytes()
+        except OSError:
+            continue
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        if sha in seen_hashes:
+            continue
+        try:
+            meta = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        seen_hashes.add(sha)
+        app_c = _locate_app_dir(rdir)
+        app_key = str(app_c.resolve()) if app_c is not None else str(meta.get("app_dir") or "")
+        ts_key = str(meta.get("finished_at") or meta.get("updated_at") or meta.get("started_at") or "")
+        st_sig = f"{len(meta.get('stages') or [])}:{meta.get('status') or ''}:{ts_key}"
+        if app_key and ts_key:
+            ident = (app_key, st_sig)
+            if ident in seen_identities:
+                continue
+            seen_identities.add(ident)
+        deduped.append(rdir)
+    return deduped
 
 
 def _locate_app_dir(run_dir: Path) -> Path | None:
-    for cand in (run_dir / "app", run_dir.parent / "app", run_dir):
+    cands = [
+        run_dir / "app",
+        run_dir.parent / "app",
+        run_dir.parent.parent / "verifier" / "submission_snapshot" / "app",
+    ]
+    if run_dir.name == "output":
+        cands.append(run_dir.parent)
+    cands.append(run_dir)
+    for cand in cands:
         if (cand / "model").is_dir() or (cand / "output").is_dir():
             return cand
     return None
@@ -146,8 +195,8 @@ def analyze_run_dir(run_dir: Path) -> dict[str, Any]:
                 continue
             if not isinstance(ev, dict):
                 continue
-            act = str(ev.get("action") or "")
-            if "rollback" in act:
+            act = str(ev.get("decision") or ev.get("action") or "")
+            if "rollback" in act.lower():
                 rollbacks.append({
                     "gate": str(ev.get("gate") or ""),
                     "action": act,

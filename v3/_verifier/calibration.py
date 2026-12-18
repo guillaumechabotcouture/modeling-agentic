@@ -1028,10 +1028,12 @@ def _audit_convergence_and_prelock(
                 rhat_ent.append(("convergence.full_train.rhat_max", _num(ft_blk.get("rhat_max")), False))
             if "pareto_k" in ft_blk and ft_blk.get("pareto_k") is not None:
                 pk_ent.append(("convergence.full_train.pareto_k", _num(ft_blk.get("pareto_k"))))
+        canonical_covered_hyps: set[str] = set()
         for hk, hv in ft_blk.items():
             if not isinstance(hv, dict):
                 continue
             hkl = str(hk).strip().lower()
+            canonical_covered_hyps.add(hkl)
             if _is_legit_disqualified(hkl, hv, w_map):
                 continue
             mw = bool(hkl in w_map and 0.0 < w_map[hkl] <= 0.05)
@@ -1041,6 +1043,32 @@ def _audit_convergence_and_prelock(
                 rhat_ent.append((f"convergence.full_train.{hk}.rhat_max", _num(hv.get("rhat_max")), mw))
             if "pareto_k" in hv and hv.get("pareto_k") is not None:
                 pk_ent.append((f"convergence.full_train.{hk}.pareto_k", _num(hv.get("pareto_k"))))
+        # Anti-bypass: always audit active hypotheses in cal_doc['hypotheses'/'models'] not covered by convergence.full_train
+        for map_k in ("hypotheses", "models"):
+            if not isinstance(hmap := cal_doc.get(map_k), dict):
+                continue
+            for hk, hv in hmap.items():
+                if not isinstance(hv, dict):
+                    continue
+                hkl = str(hk).strip().lower()
+                if hkl in canonical_covered_hyps or _is_legit_disqualified(hkl, hv, w_map):
+                    continue
+                if w_map and hkl not in w_map:
+                    continue
+                mw = bool(hkl in w_map and 0.0 < w_map[hkl] <= 0.05)
+                src_blocks = [(f"{map_k}.{hk}", hv)]
+                if isinstance(hs := hv.get("sampler"), dict):
+                    src_blocks.append((f"{map_k}.{hk}.sampler", hs))
+                for pfx, blk in src_blocks:
+                    for ek in _ESS_KEYS:
+                        if ek in blk and blk[ek] is not None:
+                            ess_ent.append((f"{pfx}.{ek}", _num(blk[ek]), mw))
+                    for rk in _RHAT_KEYS:
+                        if rk in blk and blk[rk] is not None:
+                            rhat_ent.append((f"{pfx}.{rk}", _num(blk[rk]), mw))
+                    for pk_k in ("pareto_k", "pareto_k_max"):
+                        if pk_k in blk and blk[pk_k] is not None:
+                            pk_ent.append((f"{pfx}.{pk_k}", _num(blk[pk_k])))
         sr_blk = canonical_conv.get("synthetic_recovery")
         if isinstance(sr_blk, dict):
             if "ess" in sr_blk:
@@ -2337,6 +2365,24 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
         for ek in ("ess", "min_ess", "fold_ess", "posterior_ess"):
             if fi.get(ek) is not None:
                 fold_ess_direct.append((fn, _to_float(fi[ek])))
+
+    # v4.7.0: Also ingest canonical `convergence.folds` mapping from typed `write_calibration_bundle(...)`
+    conv_blk = cal_doc.get("convergence") if isinstance(cal_doc.get("convergence"), dict) else {}
+    if isinstance(cfolds := conv_blk.get("folds"), dict):
+        for fk, fv in cfolds.items():
+            fkl = str(fk).strip().lower()
+            if fkl in ex_n or not isinstance(fv, dict):
+                continue
+            if fv.get("excluded") is True or fv.get("degenerate") is True or str(fv.get("status") or "").strip().lower() in ("excluded", "degenerate"):
+                continue
+            if fv.get("crashed") is True or str(fv.get("status") or "").strip().lower() in ("crashed", "error", "failed"):
+                hard.append(f"rolling-origin fold ESS crashed on 'convergence.folds.{fk}'")
+            for rk in ("rhat_max", "max_rhat", "rhat", "psrf_max"):
+                if fv.get(rk) is not None:
+                    _rec_rh(f"convergence.folds.{fk}", fv[rk])
+            for ek in ("ess", "min_ess", "fold_ess", "posterior_ess"):
+                if fv.get(ek) is not None:
+                    fold_ess_direct.append((f"convergence.folds.{fk}", _to_float(fv[ek])))
 
     if nf_rh and stage == "cal":
         hard.append(f"non-converged rolling-origin fold posterior: non-finite fold R-hat at {', '.join(nf_rh[:3])}")

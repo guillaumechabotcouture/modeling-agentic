@@ -99,6 +99,7 @@ class CouplingProbeResult:
     status_quo_outcomes: dict[str, float]
     perturbed_outcomes: dict[str, float]
     perturbed_scenario_name: str
+    status_quo_scenario_name: str = "status_quo"
     same_engine_verified: bool = True
     zero_ve_invariance_ok: bool | None = None
     zero_ve_max_rel_diff: float | None = None
@@ -114,8 +115,10 @@ class CouplingProbeResult:
             raise ValueError("CouplingProbeResult.status_quo_outcomes must be non-empty")
         if not self.perturbed_outcomes:
             raise ValueError("CouplingProbeResult.perturbed_outcomes must be non-empty")
-        if not str(self.perturbed_scenario_name or "").strip():
+        pert_name = str(self.perturbed_scenario_name or "").strip()
+        if not pert_name:
             raise ValueError("CouplingProbeResult.perturbed_scenario_name must be non-empty")
+        sq_name = str(self.status_quo_scenario_name or "status_quo").strip() or "status_quo"
         sq_train = {
             str(k): _check_finite_float(v, f"status_quo_train_modeled[{k!r}]")
             for k, v in self.status_quo_train_modeled.items()
@@ -128,12 +131,17 @@ class CouplingProbeResult:
             str(k): _check_finite_float(v, f"perturbed_outcomes[{k!r}]")
             for k, v in self.perturbed_outcomes.items()
         }
+        sq_scen = {(k if "|" in k else f"{sq_name}|{k}"): v for k, v in sq_out.items()}
+        int_scen = {(k if "|" in k else f"{pert_name}|{k}"): v for k, v in pert_out.items()}
         doc: dict[str, Any] = {
             "schema_writer": SCHEMA_WRITER_TAG,
             "status_quo_train_modeled": sq_train,
+            "status_quo_scenarios": sq_scen,
+            "intervention_scenarios": int_scen,
             "status_quo_outcomes": sq_out,
             "perturbed_outcomes": pert_out,
-            "perturbed_scenario_name": str(self.perturbed_scenario_name).strip(),
+            "status_quo_scenario_name": sq_name,
+            "perturbed_scenario_name": pert_name,
             "same_engine_verified": bool(self.same_engine_verified),
         }
         if self.zero_ve_invariance_ok is not None:
@@ -149,7 +157,10 @@ class CouplingProbeResult:
         if self.counterfactual_direction_ok is not None:
             doc["counterfactual_direction_ok"] = bool(self.counterfactual_direction_ok)
         if self.lever_knobs:
-            doc["lever_knobs"] = _sanitize_json_strict(self.lever_knobs, "lever_knobs")
+            clean_knobs = _sanitize_json_strict(self.lever_knobs, "lever_knobs")
+            doc["lever_knobs"] = clean_knobs
+            if isinstance(clean_knobs, dict) and all(isinstance(v, bool) for v in clean_knobs.values()):
+                doc["lever_knobs_in_frozen_engine"] = dict(clean_knobs)
         if self.lever_flow_audit is not None:
             doc["lever_flow_audit"] = _sanitize_json_strict(self.lever_flow_audit, "lever_flow_audit")
         for ek, ev in self.extra.items():
@@ -164,8 +175,11 @@ class CouplingProbeResult:
         known = {
             "schema_writer",
             "status_quo_train_modeled",
+            "status_quo_scenarios",
+            "intervention_scenarios",
             "status_quo_outcomes",
             "perturbed_outcomes",
+            "status_quo_scenario_name",
             "perturbed_scenario_name",
             "same_engine_verified",
             "zero_ve_invariance_ok",
@@ -174,8 +188,12 @@ class CouplingProbeResult:
             "historical_intervention_present",
             "counterfactual_direction_ok",
             "lever_knobs",
+            "lever_knobs_in_frozen_engine",
             "lever_flow_audit",
         }
+        sq_src = raw.get("status_quo_outcomes") or raw.get("status_quo_scenarios") or {}
+        pt_src = raw.get("perturbed_outcomes") or raw.get("intervention_scenarios") or {}
+        knobs_src = raw.get("lever_knobs") or raw.get("lever_knobs_in_frozen_engine") or {}
         return cls(
             status_quo_train_modeled={
                 str(k): _check_finite_float(v, f"status_quo_train_modeled[{k!r}]")
@@ -183,13 +201,14 @@ class CouplingProbeResult:
             },
             status_quo_outcomes={
                 str(k): _check_finite_float(v, f"status_quo_outcomes[{k!r}]")
-                for k, v in (raw.get("status_quo_outcomes") or {}).items()
+                for k, v in sq_src.items()
             },
             perturbed_outcomes={
                 str(k): _check_finite_float(v, f"perturbed_outcomes[{k!r}]")
-                for k, v in (raw.get("perturbed_outcomes") or {}).items()
+                for k, v in pt_src.items()
             },
             perturbed_scenario_name=str(raw.get("perturbed_scenario_name") or "").strip(),
+            status_quo_scenario_name=str(raw.get("status_quo_scenario_name") or "status_quo").strip() or "status_quo",
             same_engine_verified=bool(raw.get("same_engine_verified", True)),
             zero_ve_invariance_ok=(
                 bool(raw["zero_ve_invariance_ok"]) if raw.get("zero_ve_invariance_ok") is not None else None
@@ -208,7 +227,7 @@ class CouplingProbeResult:
                 if raw.get("counterfactual_direction_ok") is not None
                 else None
             ),
-            lever_knobs=dict(raw.get("lever_knobs") or {}),
+            lever_knobs=dict(knobs_src) if isinstance(knobs_src, Mapping) else {},
             lever_flow_audit=(dict(raw["lever_flow_audit"]) if isinstance(raw.get("lever_flow_audit"), Mapping) else None),
             extra={str(k): v for k, v in raw.items() if str(k) not in known},
         )

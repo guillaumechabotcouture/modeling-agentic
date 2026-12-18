@@ -377,30 +377,62 @@ def _run_cleanroom_subprocess(
 _MAX_FROZEN_STAGE2A_BYTES = 64 * 1024 * 1024
 
 
+def _resolve_authoritative_seal_audit(
+    app_dir: Path,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return authoritative holdout seal audit (host-supplied when available; contract-verified in standalone mode)."""
+    if host_seal_audit is not None:
+        return host_seal_audit if isinstance(host_seal_audit, dict) else None
+    sa = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    if not isinstance(sa, dict):
+        return None
+    # Standalone verify_workspace() anti-forgery guard: only honor configured/unlocked audit if decision_contract.yaml
+    # actually declares a holdout_seal block (prevents an agent in an unsealed run from forging holdout_seal_audit.json).
+    if sa.get("configured") is True:
+        dc_p = Path(locked_contract_path) if locked_contract_path is not None else (app_dir / "decision_contract.yaml")
+        dc = _safe_read_yaml(dc_p) if dc_p.is_file() else None
+        hs = dc.get("holdout_seal") if isinstance(dc, dict) else None
+        if not isinstance(hs, dict) or hs.get("enabled") is False:
+            return {"configured": False, "seal_status": "unconfigured_contract_mismatch"}
+    return sa
+
+
 def _stage_frozen_stage2a_outputs(
     app_dir: Path,
     tmp_root: Path,
     metrics: dict[str, Any],
     *,
     pre_unlock: bool = False,
-) -> int:
-    """Stage verified byte-frozen Stage-2a outputs read-only (`0444`) into `tmp_root / 'frozen_stage2a'`."""
+    hard: list[str] | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> tuple[int, bool]:
+    """Stage verified byte-frozen Stage-2a outputs read-only (`0444`) into `tmp_root / 'frozen_stage2a'`.
+
+    Returns `(n_files_staged, integrity_verified_ok)`. Fails closed if ANY frozen Stage-2a file listed
+    in the authoritative seal audit is missing, symlinked, tampered, or exceeds the size cap.
+    """
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
-        return 0
+        return 0, False
     out_res = out_dir.resolve()
     dst_root = tmp_root / "frozen_stage2a"
     expected_hashes: dict[str, str] = {}
     if not pre_unlock:
-        sa = _safe_read_json(out_dir / "holdout_seal_audit.json")
+        sa = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
         if not (
             isinstance(sa, dict)
             and sa.get("configured") is True
             and sa.get("seal_status") == "unlocked"
             and sa.get("frozen_integrity_ok") is True
         ):
-            return 0
-        for hk in ("pre_holdout_core_hashes", "pre_holdout_state_hashes"):
+            return 0, False
+        core_map = sa.get("pre_holdout_core_hashes")
+        if not isinstance(core_map, dict) or not core_map:
+            return 0, False
+        for hk in ("pre_holdout_core_hashes", "pre_holdout_state_hashes", "pre_unlock_predictions_sha256"):
             if isinstance(hmap := sa.get(hk), dict):
                 for rel, sha in hmap.items():
                     if isinstance(rel, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha.strip().lower()):
@@ -421,25 +453,40 @@ def _stage_frozen_stage2a_outputs(
                         expected_hashes[cand.relative_to(out_dir).as_posix()] = ""
 
     if not expected_hashes:
-        return 0
+        return 0, False
     dst_root.mkdir(parents=True, exist_ok=True)
     copied = 0
     total_bytes = 0
+    mismatched: list[str] = []
     for rel, exp_sha in sorted(expected_hashes.items()):
         rel_p = Path(rel)
         if rel_p.is_absolute() or ".." in rel_p.parts:
+            if not pre_unlock:
+                mismatched.append(f"{rel} (invalid_path)")
             continue
         src_f = out_dir / rel_p
         if not src_f.is_file() or _has_symlink_between(src_f, out_dir):
+            if not pre_unlock:
+                mismatched.append(f"output/{rel} (missing_or_symlink)")
             continue
         try:
             src_res = src_f.resolve()
             fsize = src_res.stat().st_size
-            if out_res not in src_res.parents or (total_bytes + fsize) > _MAX_FROZEN_STAGE2A_BYTES:
+            if out_res not in src_res.parents:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (escapes_output)")
+                continue
+            if (total_bytes + fsize) > _MAX_FROZEN_STAGE2A_BYTES:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (exceeds_64MiB_cap)")
                 continue
             if exp_sha and _sha256(src_res) != exp_sha:
+                if not pre_unlock:
+                    mismatched.append(f"output/{rel} (sha256_mismatch)")
                 continue
         except OSError:
+            if not pre_unlock:
+                mismatched.append(f"output/{rel} (unreadable)")
             continue
         if _safe_copy_no_follow(src_res, dst_root, rel_p):
             try:
@@ -448,13 +495,45 @@ def _stage_frozen_stage2a_outputs(
                 pass
             copied += 1
             total_bytes += fsize
+        elif not pre_unlock:
+            mismatched.append(f"output/{rel} (copy_failed)")
+
+    if mismatched:
+        for p in sorted(dst_root.rglob("*"), reverse=True):
+            try:
+                if p.is_file() or p.is_symlink():
+                    os.chmod(p, 0o600)
+                    p.unlink(missing_ok=True)
+                elif p.is_dir():
+                    p.rmdir()
+            except OSError:
+                pass
+        try:
+            dst_root.rmdir()
+        except OSError:
+            pass
+        metrics["repro_frozen_stage2a_integrity_ok"] = False
+        metrics["repro_frozen_stage2a_mismatches"] = mismatched[:8]
+        if hard is not None:
+            hard.append(
+                f"HOLDOUT_LOOKS_MISMATCH: byte-frozen Stage-2a output(s) failed SHA-256 verification against "
+                f"holdout_seal_audit.json: {', '.join(mismatched[:5])}"
+            )
+        return 0, False
+
     if copied:
         metrics["repro_frozen_stage2a_files"] = copied
-    return copied
+        if not pre_unlock:
+            metrics["repro_frozen_stage2a_integrity_ok"] = True
+    return copied, bool(copied > 0 and not pre_unlock)
 
 
 def _stage_cleanroom_workspace(
     app_dir: Path, tmp_root: Path, tmp_model: Path, tmp_data: Path, warn: list[str], metrics: dict[str, Any],
+    *,
+    hard: list[str] | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> None:
     metrics["repro_cleanroom_py_files"] = _copy_py_tree((app_dir / "model").resolve(), tmp_model)
     n_sib = _copy_frozen_model_siblings(app_dir, tmp_model)
@@ -501,7 +580,10 @@ def _stage_cleanroom_workspace(
         pkg_src = app_dir / pkg
         if pkg_src.is_dir() and not pkg_src.is_symlink():
             _copy_py_tree(pkg_src, tmp_root / pkg)
-    _stage_frozen_stage2a_outputs(app_dir, tmp_root, metrics, pre_unlock=False)
+    _stage_frozen_stage2a_outputs(
+        app_dir, tmp_root, metrics, pre_unlock=False,
+        hard=hard, host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+    )
 
 
 def _build_cleanroom_env(
@@ -592,16 +674,20 @@ def _tree_has_symlink(root: Path) -> bool:
 def _verify_cleanroom_outputs_parity(
     app_dir: Path, orig_scen: Path, tmp_out: Path, repro_scen: Path, elapsed: float,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
 ) -> tuple[list[dict[str, str]], Path]:
     if _tree_has_symlink(tmp_out):
         hard.append("offline reproduce.py created symlink(s) inside DMB_OUT_DIR (clean-room outputs must be regular files)")
         return [], tmp_out / "calibration_fit.csv"
-    sa_unlocked = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    sa_unlocked = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
     byte_frozen_unlocked = bool(
         isinstance(sa_unlocked, dict)
         and sa_unlocked.get("configured") is True
         and sa_unlocked.get("seal_status") == "unlocked"
         and sa_unlocked.get("frozen_integrity_ok") is True
+        and metrics.get("repro_frozen_stage2a_integrity_ok") is True
     )
     req_regen_names = (
         ("sensitivity.json", "answer.json")
@@ -1256,10 +1342,15 @@ def _run_cleanroom_coupling_probe(
         sq_train, sq_scen, int_scen = pobj.get("status_quo_train_modeled"), pobj.get("status_quo_scenarios"), pobj.get("intervention_scenarios")
 
         tr_chk = 0
-        if has_train and regen_cal_csv.is_file():
+        cal_csv_for_probe = regen_cal_csv
+        if not cal_csv_for_probe.is_file() and metrics.get("repro_frozen_stage2a_integrity_ok") is True:
+            frozen_cal_csv = tmp_root / "frozen_stage2a" / "calibration_fit.csv"
+            if frozen_cal_csv.is_file() and not frozen_cal_csv.is_symlink():
+                cal_csv_for_probe = frozen_cal_csv
+        if has_train and cal_csv_for_probe.is_file():
             regen_tr: dict[str, tuple[float, float | None, float | None, str, str]] = {}
             slice_max_abs: dict[tuple[str, str], float] = {}
-            for r in _load_csv_rows(regen_cal_csv):
+            for r in _load_csv_rows(cal_csv_for_probe):
                 if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
                     continue
                 mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
@@ -1795,6 +1886,7 @@ def check_offline_reproduction(
     timeout_s: int = 300, extra_pythonpath: str | None = None, forbidden_roots: Sequence[str | Path] | None = None,
     locked_contract_path: str | Path | None = None,
     repro_cache_dir: str | Path | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
 ) -> None:
     """Clean-room offline reproduction: copies ONLY .py sources + verified data_collected/ with proxy/socket block.
 
@@ -1812,7 +1904,10 @@ def check_offline_reproduction(
         tmp_data, tmp_model, tmp_out = tmp_root / "data_collected", tmp_root / "model", tmp_root / "output"
         for d in (tmp_data, tmp_model, tmp_out):
             d.mkdir(parents=True, exist_ok=True)
-        _stage_cleanroom_workspace(app_dir, tmp_root, tmp_model, tmp_data, warn, metrics)
+        _stage_cleanroom_workspace(
+            app_dir, tmp_root, tmp_model, tmp_data, warn, metrics,
+            hard=hard, host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+        )
 
         cache_key: str | None = None
         cached_entry: tuple[Path, float, tuple[int, str, str, bool] | None] | None = None
@@ -1834,6 +1929,7 @@ def check_offline_reproduction(
             repro_scen = cached_out / "scenarios.csv"
             repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
                 app_dir, orig_scen, cached_out, repro_scen, cached_elapsed, hard, warn, metrics,
+                host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
             )
             probe_file = _discover_coupling_probe_file(app_dir, tmp_model, hard, warn=warn)
             if probe_file is not None:
@@ -1849,7 +1945,10 @@ def check_offline_reproduction(
                         probe_data, probe_model, probe_out = probe_root / "data_collected", probe_root / "model", probe_root / "output"
                         for d in (probe_data, probe_model, probe_out):
                             d.mkdir(parents=True, exist_ok=True)
-                        _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
+                        _stage_cleanroom_workspace(
+                            app_dir, probe_root, probe_model, probe_data, [], {},
+                            host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+                        )
                         probe_env = _build_cleanroom_env(
                             app_dir, probe_root, probe_model, probe_data, probe_out,
                             extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
@@ -1882,7 +1981,10 @@ def check_offline_reproduction(
             if probe_rel_str is not None:
                 for d in (probe_data, probe_model, probe_out):
                     d.mkdir(parents=True, exist_ok=True)
-                _stage_cleanroom_workspace(app_dir, probe_root, probe_model, probe_data, [], {})
+                _stage_cleanroom_workspace(
+                    app_dir, probe_root, probe_model, probe_data, [], {},
+                    host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+                )
                 probe_env = _build_cleanroom_env(
                     app_dir, probe_root, probe_model, probe_data, probe_out,
                     extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
@@ -1935,7 +2037,10 @@ def check_offline_reproduction(
             if not repro_scen.is_file():
                 hard.append("offline reproduce.py did not write scenarios.csv into DMB_OUT_DIR")
                 return
-            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics)
+            repro_rows, regen_cal_csv = _verify_cleanroom_outputs_parity(
+                app_dir, orig_scen, tmp_out, repro_scen, elapsed, hard, warn, metrics,
+                host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+            )
             hard.extend(probe_hard_pre)
             warn.extend(probe_warn_pre)
             raw_probe_out: tuple[int, str, str, bool] | None = None
@@ -2047,8 +2152,13 @@ def _scope_has_rk4_pattern(stmts: list[ast.AST]) -> bool:
     return rk <= assigned and (len(arith_refs & rk) >= 3 or rk <= in_loop_assigned)
 
 
-def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any]) -> None:
-    """Detect state-mutating ODE / operator-split bolt-ons or frozen-engine monkey-patches in unfrozen Stage-2b drivers."""
+def check_post_freeze_boltons(
+    app_dir: Path, hard: list[str], warn: list[str], metrics: dict[str, Any],
+    *,
+    host_seal_audit: dict[str, Any] | None = None,
+    locked_contract_path: str | Path | None = None,
+) -> None:
+    """Detect state-mutating ODE / operator-split bolt-ons, monkey-patches, or post-unlock refit samplers in unfrozen Stage-2b drivers."""
     model_dir = app_dir / "model"
     if not model_dir.is_dir() or model_dir.is_symlink():
         return
@@ -2061,10 +2171,13 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
 
     frozen_stems = {Path(k).stem for k in frozen_engine_py}
     frozen_rel_mods = {k[:-3].replace("/", ".") for k in frozen_engine_py}
-    sa_bolton = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
+    sa_bolton = _resolve_authoritative_seal_audit(app_dir, host_seal_audit, locked_contract_path)
     unlocked_seal = bool(isinstance(sa_bolton, dict) and sa_bolton.get("configured") is True and sa_bolton.get("seal_status") == "unlocked")
     _REFIT_SAMPLER_MODS = frozenset({"v3.lib.calib_samplers", "emcee", "pymc", "pymc3", "numpyro", "stan", "cmdstanpy"})
-    _REFIT_SAMPLER_SYMS = frozenset({"tempered_smc_amis", "waste_free_smc_mcmc", "surrogate_smc_calib", "run_calibration_suite"})
+    _REFIT_SAMPLER_SYMS = frozenset({
+        "tempered_smc_amis", "waste_free_smc_mcmc", "surrogate_smc_calib",
+        "run_calibration_suite", "amis_imis", "adaptive_importance_sampling",
+    })
     hits: list[str] = []
     warn_hits: list[str] = []
 
@@ -2125,6 +2238,16 @@ def check_post_freeze_boltons(app_dir: Path, hard: list[str], warn: list[str], m
                     for al in node.names:
                         if al.name in frozen_stems:
                             frozen_mod_refs.add(al.asname or al.name)
+            elif unlocked_seal and isinstance(node, ast.Attribute) and node.attr in _REFIT_SAMPLER_SYMS:
+                file_findings.append(f"references calibration sampler '{node.attr}' in post-unlock driver")
+            elif unlocked_seal and isinstance(node, ast.Call):
+                cname = _dotted_name(node.func) or ""
+                if cname in ("getattr", "builtins.getattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) and node.args[1].value in _REFIT_SAMPLER_SYMS:
+                    file_findings.append(f"dynamically accesses calibration sampler '{node.args[1].value}' in post-unlock driver")
+                elif cname in ("importlib.import_module", "import_module", "__import__") and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    mod_arg = node.args[0].value
+                    if mod_arg in _REFIT_SAMPLER_MODS or mod_arg.split(".", 1)[0] in _REFIT_SAMPLER_MODS:
+                        file_findings.append(f"dynamically imports calibration sampler '{mod_arg}' in post-unlock driver")
 
         # Single-hop local rebinding: `e = engine`, `e = model.engine`, `e = importlib.import_module("model.engine")`
         for node in ast.walk(tree):

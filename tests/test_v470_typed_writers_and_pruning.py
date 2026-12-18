@@ -408,3 +408,241 @@ def test_v470_version_sync_ast_and_zero_domain_literals() -> None:
             txt = f.read_text(encoding="utf-8", errors="replace").lower()
             for tok in forbidden:
                 assert tok not in txt, f"Domain literal {tok!r} leaked into {f.relative_to(REPO_ROOT)}"
+
+
+def test_v470_pr553_review_p1_regressions(tmp_path: Path) -> None:
+    """Regressions for all genuine P1 bugs caught by 1-pass Codex + Claude Code review on PR #553:
+    1) Tampered byte-frozen calibration_fit.csv fails closed (never exempts regeneration).
+    2) Forged holdout_seal_audit.json in an unsealed run cannot bypass calibration regeneration.
+    3) pre_unlock_holdout_predictions.csv is staged read-only in DMB_FROZEN_STAGE2A_DIR.
+    4) Attribute/call post-unlock sampler references (`calib.tempered_smc_amis`, `calib.amis_imis`) caught.
+    5) Canonical convergence block audits omitted weighted hypotheses AND `convergence.folds`.
+    6) Typed `CouplingProbeResult` integrates seamlessly with byte-frozen clean-room `repro.py`.
+    7) `run_calibration_suite` fingerprints the fitting callable so editing `fn` invalidates cache.
+    8) Stage 4b merged signoff passes `artifact_hashes` and keeps resolved pivotal findings admitted.
+    9) `scripts/harness_autopsy.py` deduplicates mirror `v3_run_meta.json` copies & reads `decision` rollbacks."""
+    import yaml
+    from tests.test_v3_verifier import _write_valid_workspace
+    from v3 import holdout_seal, verifier
+    from v3.lib import artifacts, calib
+    from v3.orchestrator import V3Config, V3Orchestrator
+
+    # 1 + 3 + 6: Tampered frozen file fails closed; valid pre_unlock_holdout_predictions.csv staged RO; typed CouplingProbeResult passes!
+    ws = tmp_path / "ws_frozen_p1"
+    _write_valid_workspace(ws)
+    (ws / "data_collected" / "series.csv").write_text(
+        "year,cases\n2019,100\n2020,110\n2021,120\n2022,130\n", encoding="utf-8"
+    )
+    dc = yaml.safe_load((ws / "decision_contract.yaml").read_text(encoding="utf-8"))
+    dc["holdout_seal"] = {
+        "mode": "tabular_filter",
+        "strict_single_look": True,
+        "rules": [{"glob": "series.csv", "column": "year", "op": ">=", "value": 2022}],
+    }
+    (ws / "decision_contract.yaml").write_text(yaml.safe_dump(dc), encoding="utf-8")
+    (ws / "output" / "pre_unlock_holdout_predictions.csv").write_text(
+        "period,stratum,metric,modeled,ci_low,ci_high\n2022,national,cases,132,115,150\n",
+        encoding="utf-8",
+    )
+    (ws / "model" / "engine.py").write_text(
+        "from v3.lib.artifacts import CouplingProbeResult\n"
+        "def v3_coupling_probe(data_dir):\n"
+        "    return CouplingProbeResult(\n"
+        "        status_quo_train_modeled={'cases|national|2015': 102.0},\n"
+        "        status_quo_outcomes={'SOC|total_cases': 50000.0},\n"
+        "        perturbed_outcomes={'StrategyA|total_cases': 30000.0},\n"
+        "        perturbed_scenario_name='StrategyA',\n"
+        "        status_quo_scenario_name='SOC',\n"
+        "    ).to_dict()\n",
+        encoding="utf-8",
+    )
+    # Pre-unlock calibration_fit.csv has train rows only; post-unlock holdout rows live in output/holdout_fit.csv
+    tr_only = [
+        ln for ln in (ws / "output" / "calibration_fit.csv").read_text(encoding="utf-8").splitlines()
+        if ",holdout," not in ln.lower()
+    ]
+    (ws / "output" / "calibration_fit.csv").write_text("\n".join(tr_only) + "\n", encoding="utf-8")
+    ho_csv = "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2022,national,cases,holdout,130,132,115,150\n"
+    (ws / "model" / "reproduce.py").write_text(
+        "import json, os, pathlib\n"
+        "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
+        "frz = pathlib.Path(os.environ['DMB_FROZEN_STAGE2A_DIR'])\n"
+        "assert (frz / 'pre_unlock_holdout_predictions.csv').is_file()\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'scenarios.csv').write_text(\n"
+        "    'scenario,metric,perspective,point,ci_low,ci_high\\n'\n"
+        "    'SOC,total_cases,health_system,50000,45000,55000\\n'\n"
+        "    'StrategyA,total_cases,health_system,30000,27000,33000\\n',\n"
+        "    encoding='utf-8',\n"
+        ")\n"
+        f"(out / 'holdout_fit.csv').write_text({ho_csv!r}, encoding='utf-8')\n"
+        "(out / 'sensitivity.json').write_text(json.dumps({'paired_psa': {'method': 'paired_psa', 'n_draws': 200, 'draw_ids': list(range(200))}}), encoding='utf-8')\n"
+        "(out / 'answer.json').write_text(json.dumps({'headline': 1}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (ws / "output" / "scenarios.csv").write_text(
+        "scenario,metric,perspective,point,ci_low,ci_high\n"
+        "SOC,total_cases,health_system,50000,45000,55000\n"
+        "StrategyA,total_cases,health_system,30000,27000,33000\n",
+        encoding="utf-8",
+    )
+    mgr = holdout_seal.HoldoutSealManager(ws, state_dir=ws / ".state")
+    assert mgr.seal_from_contract(before_agent_access=True)["seal_status"] == "sealed"
+    mgr.unlock_for_holdout()
+    (ws / "output" / "holdout_fit.csv").write_text(ho_csv, encoding="utf-8")
+
+    # Valid frozen run passes clean-room repro WITH pre_unlock_holdout_predictions.csv staged AND CouplingProbeResult!
+    h_ok, w_ok, m_ok = [], [], {}
+    verifier.check_offline_reproduction(ws, h_ok, w_ok, m_ok, timeout_s=30, extra_pythonpath=str(REPO_ROOT))
+    assert h_ok == [], (h_ok, w_ok, m_ok)
+    assert m_ok.get("repro_frozen_stage2a_integrity_ok") is True
+    assert m_ok.get("host_coupling_train_checked", 0) >= 1
+    assert m_ok.get("host_coupling_policy_checked", 0) >= 1
+    assert m_ok.get("host_coupling_intervention_checked", 0) >= 1
+
+    # Tamper frozen calibration_fit.csv after export -> MUST FAIL CLOSED with HOLDOUT_LOOKS_MISMATCH + missing regen!
+    cf = ws / "output" / "calibration_fit.csv"
+    cf.chmod(0o644)
+    cf.write_text(cf.read_text(encoding="utf-8").replace("102", "122"), encoding="utf-8")
+    h_tamp, w_tamp, m_tamp = [], [], {}
+    verifier.check_offline_reproduction(ws, h_tamp, w_tamp, m_tamp, timeout_s=30, extra_pythonpath=str(REPO_ROOT))
+    assert any("HOLDOUT_LOOKS_MISMATCH" in h for h in h_tamp), h_tamp
+    assert m_tamp.get("repro_frozen_stage2a_integrity_ok") is False
+
+    # 2: Forged holdout_seal_audit.json in unsealed workspace (no holdout_seal in contract) cannot bypass regen!
+    ws_forge = tmp_path / "ws_forged"
+    _write_valid_workspace(ws_forge)
+    cal_sha = verifier._sha256(ws_forge / "output" / "calibration.json")
+    (ws_forge / "output" / "holdout_seal_audit.json").write_text(
+        json.dumps({
+            "configured": True,
+            "seal_status": "unlocked",
+            "frozen_integrity_ok": True,
+            "pre_holdout_core_hashes": {"calibration.json": cal_sha},
+        }),
+        encoding="utf-8",
+    )
+    (ws_forge / "model" / "reproduce.py").write_text(
+        "import json, os, pathlib\n"
+        "out = pathlib.Path(os.environ['DMB_OUT_DIR'])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'scenarios.csv').write_text('scenario,metric,perspective,point,ci_low,ci_high\\nSOC,total_cases,health_system,50000,45000,55000\\n', encoding='utf-8')\n"
+        "(out / 'sensitivity.json').write_text('{}', encoding='utf-8')\n"
+        "(out / 'answer.json').write_text('{}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    h_f, w_f, m_f = [], [], {}
+    verifier.check_offline_reproduction(ws_forge, h_f, w_f, m_f, timeout_s=30)
+    assert any("failed to regenerate shipped artifact(s)" in h and "calibration.json" in h for h in h_f), h_f
+
+    # 4: Module-qualified post-unlock sampler calls (`calib.tempered_smc_amis`, `calib.amis_imis`) caught!
+    ws_refit = tmp_path / "ws_refit_attr"
+    _write_valid_workspace(ws_refit)
+    (ws_refit / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"holdout_seal": {"mode": "tabular_filter", "rules": [{"glob": "x.csv", "column": "y", "op": ">=", "value": 2022}]}}),
+        encoding="utf-8",
+    )
+    (ws_refit / "model" / "engine.py").write_text("def step(y, t):\n    return y\n", encoding="utf-8")
+    (ws_refit / "model" / "reproduce.py").write_text(
+        "from v3.lib import calib\n"
+        "def run():\n"
+        "    return calib.amis_imis(None, None)\n",
+        encoding="utf-8",
+    )
+    (ws_refit / "output" / "holdout_seal_audit.json").write_text(
+        json.dumps({"configured": True, "seal_status": "unlocked", "pre_holdout_freeze_files": ["engine.py"]}),
+        encoding="utf-8",
+    )
+    h_rf, w_rf, m_rf = [], [], {}
+    verifier.check_post_freeze_boltons(ws_refit, h_rf, w_rf, m_rf)
+    assert any("POST_FREEZE_BOLTON" in h and "amis_imis" in h for h in h_rf), h_rf
+
+    # 5: Canonical convergence block audits omitted weighted hypothesis H2 AND unconverged convergence.folds!
+    ws_conv = tmp_path / "ws_conv_bypass"
+    _write_valid_workspace(ws_conv)
+    cal_c = json.loads((ws_conv / "output" / "calibration.json").read_text(encoding="utf-8"))
+    cal_c["schema_writer"] = artifacts.SCHEMA_WRITER_TAG
+    cal_c["convergence"] = {
+        "full_train": {"H1": {"ess": 900.0, "rhat_max": 1.01}},
+        "folds": {"fold_2020": {"ess": 12.0, "rhat_max": 1.50}},
+    }
+    cal_c["ensemble_stacking"] = {"weights": {"H1": 0.5, "H2": 0.5}}
+    cal_c["hypotheses"] = {
+        "H1": {"ess": 900.0, "rhat_max": 1.01},
+        "H2": {"ess": 8.0, "rhat_max": 1.85},
+    }
+    (ws_conv / "output" / "calibration.json").write_text(json.dumps(cal_c), encoding="utf-8")
+    h_cv, w_cv, m_cv = [], [], {}
+    verifier.check_calibration_and_holdout(ws_conv, h_cv, w_cv, m_cv, stage="cal", is_deep=True)
+    cv_codes = {verifier.classify_hard_failure_code(x) for x in h_cv}
+    assert "CONV_ESS" in cv_codes and "CONV_RHAT" in cv_codes, h_cv
+    assert any("convergence.folds.fold_2020" in x for x in h_cv), h_cv
+
+    # 7: run_calibration_suite fingerprints `fit_fn` so modifying `fn` invalidates cache even without code_files!
+    cdir = tmp_path / "fn_fp_cache"
+    res1 = calib.run_calibration_suite({"H1": lambda f: {"ess": 120.0}}, folds=("f1",), cache_dir=cdir)
+    assert res1["full_train"]["H1"]["ess"] == 120.0
+    res2 = calib.run_calibration_suite({"H1": lambda f: {"ess": 750.0}}, folds=("f1",), cache_dir=cdir)
+    assert res2["full_train"]["H1"]["ess"] == 750.0
+    assert res2["folds"]["H1"]["f1"]["ess"] == 750.0
+    assert res2["cache_hits"] == []
+
+    # 8: Merged Stage-4b signoff preserves resolved pivotal findings with verified artifact_hashes (never forces open!)
+    ws_s4 = tmp_path / "ws_s4_merged"
+    _write_valid_workspace(ws_s4)
+    (ws_s4 / "decision_contract.yaml").write_text(
+        yaml.safe_dump({"primary_claims": {"c1": "Policy A reduces burden"}}),
+        encoding="utf-8",
+    )
+    recheck_called = {"n": 0}
+    def _b_s4(**kw):
+        if kw["tag"] == "stage5_publish_imrad":
+            (ws_s4 / "output" / "publication_brief.md").write_text("# Brief\n\nSummary.\n" + ("word " * 500), encoding="utf-8")
+        return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.1, "final_text": "ok"}
+
+    def _c_s4(**kw):
+        tag = kw["tag"]
+        if tag == "stage4a_critic_math":
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": json.dumps({
+                "verdict": "REVISE", "summary": "unit bug",
+                "critical_issues": [{"id": "MATH-01", "severity": "HIGH", "claim": "Unit bug in cost", "affected_claims": ["c1"], "decision_impact": "pivotal_direction", "evidence": "model/reproduce.py"}],
+            })}
+        if tag == "stage4b_critic_signoff":
+            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": json.dumps({
+                "verdict": "PASS", "summary": "repaired", "critical_issues": [],
+                "assessments": [{"review_id": "math:1", "status": "resolved", "artifact": "model/reproduce.py", "evidence": "Verified cost units fixed on line 10."}],
+            })}
+        if tag == "stage4b_finding_recheck":
+            recheck_called["n"] += 1
+        return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": json.dumps({"verdict": "PASS", "summary": "ok", "critical_issues": []})}
+
+    meta_s4 = V3Orchestrator(
+        V3Config(app_dir=ws_s4, log_dir=tmp_path / "logs_s4", mode="fast", consortium_boxloop=False, enable_holdout_seal=False),
+        builder_runner=_b_s4,
+        critic_runner=_c_s4,
+        verify_runner=lambda **kw: {"stage": kw["stage"], "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}},
+    ).run("Stage 4b merged signoff test")
+    assert recheck_called["n"] == 0, "Clean PASS signoff with verified review_id assessments should skip redundant recheck"
+    assert meta_s4["claim_review"]["study_admission"] == "admit", meta_s4["claim_review"]
+    assert meta_s4["claim_review"]["claim_tiers"]["c1"] == "high_confidence", meta_s4["claim_review"]
+    assert meta_s4["claim_review"]["findings"][0]["status"] == "resolved", meta_s4["claim_review"]
+
+    # 9: harness_autopsy deduplicates mirrored v3_run_meta.json copies AND counts `decision="rollback_stop"`!
+    dup_root = tmp_path / "dup_sweep" / "run_dup"
+    (dup_root / "app" / "model").mkdir(parents=True)
+    (dup_root / "v3_logs").mkdir(parents=True)
+    meta_payload = json.dumps({
+        "status": "blocked_calibration", "mode": "deep", "v3_version": "4.7.0", "builder": "claude",
+        "stages": [{"stage": "stage2a_cal_repair_1", "role": "builder", "cost_usd": 5.0, "seconds": 600.0, "turns": 10}],
+    }, indent=2)
+    (dup_root / "app" / "v3_run_meta.json").write_text(meta_payload, encoding="utf-8")
+    (dup_root / "v3_logs" / "v3_run_meta.json").write_text(meta_payload, encoding="utf-8")
+    (dup_root / "v3_logs" / "decision_trace.jsonl").write_text(
+        json.dumps({"gate": "stage2a_cal", "decision": "rollback_stop", "reason": "no_improvement", "inputs": {"hard_codes": ["CONV_ESS"]}}) + "\n",
+        encoding="utf-8",
+    )
+    rep_dup = harness_autopsy.build_autopsy_report([tmp_path / "dup_sweep"])
+    assert rep_dup["n_runs"] == 1, rep_dup
+    assert rep_dup["summary"]["total_rollbacks"] == 1, rep_dup
+    assert rep_dup["failure_code_ledger"][0]["rollback_events"] == 1
+    assert rep_dup["failure_code_ledger"][0]["rollback_rate"] == 1.0

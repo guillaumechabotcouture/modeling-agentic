@@ -9,6 +9,10 @@ Disease-agnostic hard verification gate executed before Stage 2b lock, handoff, 
   5. Calibration, pre-lock sanity gates (TAIL_EXPLOSION, SOLVER_NON_CONSERVATION, NEGATIVE_TRAIN_R2),
      production vs synthetic-recovery/rolling-fold ESS, R-hat, step-halving & holdout audit
   6. Traceability (answer.json <-> report.md >=90%), claim provenance, and clean publication_brief.md preamble
+
+NOTE (Anti-Amnesia Policy): Before adding or re-hardening any regex/AST heuristic gate here,
+read `docs/VERIFIER_RULE_PRUNING_LOG.md` (records every rule retired/demoted in v4.6.0-v4.7.0,
+its original bug, why it was pruned, what replaces it, and empirical re-introduction criteria).
 """
 from __future__ import annotations
 
@@ -85,6 +89,7 @@ def verify_workspace(
     is_deep: bool = False,
     evidence_cutoff_year: int | None = None,
     repro_cache_dir: str | Path | None = None,
+    host_seal_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -115,7 +120,10 @@ def verify_workspace(
     else:
         check_deliverables(root, hard, warn, metrics)
         check_invariants_and_policy(root, hard, warn, metrics)
-        check_post_freeze_boltons(root, hard, warn, metrics)
+        check_post_freeze_boltons(
+            root, hard, warn, metrics,
+            host_seal_audit=host_seal_audit, locked_contract_path=locked_contract_path,
+        )
         check_cea_dominance_consistency(root, hard, warn, metrics)
         check_sensitivity_audit(root, hard, warn, metrics, locked_contract_path=locked_contract_path)
         if run_repro and (root / "model" / "reproduce.py").is_file() and (root / "output" / "scenarios.csv").is_file():
@@ -123,6 +131,7 @@ def verify_workspace(
                 root, hard, warn, metrics,
                 timeout_s=repro_timeout_s, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
                 locked_contract_path=locked_contract_path, repro_cache_dir=repro_cache_dir,
+                host_seal_audit=host_seal_audit,
             )
         check_lever_flow_audit(
             root, hard, warn, metrics,

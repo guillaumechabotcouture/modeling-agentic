@@ -2946,6 +2946,41 @@ def _sha256_inputs_for_suite(
     return h.hexdigest()
 
 
+def _callable_fingerprint(fn: Any) -> str:
+    """Best-effort content fingerprint of a fitting callable so editing `fn` always invalidates suite cache."""
+    import functools as _ft
+    import inspect as _ins
+
+    h = hashlib.sha256()
+    target = fn
+    if isinstance(fn, _ft.partial):
+        h.update(f"partial_args:{repr(fn.args)}|kw:{repr(sorted(fn.keywords.items()))}\n".encode("utf-8"))
+        target = fn.func
+    h.update(f"qual:{getattr(target, '__module__', '')}.{getattr(target, '__qualname__', type(target).__name__)}\n".encode("utf-8"))
+    code = getattr(target, "__code__", None)
+    if code is not None:
+        h.update(code.co_code)
+        h.update(repr(code.co_consts).encode("utf-8"))
+        h.update(repr(code.co_varnames).encode("utf-8"))
+        h.update(repr(code.co_names).encode("utf-8"))
+    closure = getattr(target, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, (int, float, str, bytes, bool, type(None))):
+                h.update(f"cell:{val!r}\n".encode("utf-8"))
+            elif isinstance(val, tuple) and all(isinstance(x, (int, float, str, bytes, bool, type(None))) for x in val):
+                h.update(f"cell_tuple:{val!r}\n".encode("utf-8"))
+    try:
+        h.update(_ins.getsource(target).encode("utf-8"))
+    except (OSError, TypeError):
+        pass
+    return h.hexdigest()[:24]
+
+
 def run_calibration_suite(
     hypotheses: Mapping[str, Any],
     *,
@@ -2966,7 +3001,7 @@ def run_calibration_suite(
         Return dicts must be JSON-serializable (or numpy scalars/arrays converted to lists) for caching.
     folds : sequence of fold identifiers (e.g. `("fold_1", "fold_2")`)
         Deferred until after all full-train fits finish AND `pre_fold_gate(full_results)` returns truthy.
-    cache_dir : optional directory for exact content-hashed `(code, data, prior, hyp_id, fold_id)` JSON fit cache.
+    cache_dir : optional directory for exact content-hashed `(code, data, callable, prior, hyp_id, fold_id)` JSON fit cache.
     pre_fold_gate : optional `callable(full_results: dict[str, Any]) -> bool | tuple[bool, str]`
         When it returns False (or `(False, reason)`), rolling folds are skipped immediately (fast-fail!).
     """
@@ -2974,12 +3009,14 @@ def run_calibration_suite(
     if croot is not None:
         croot.mkdir(parents=True, exist_ok=True)
     base_sig = _sha256_inputs_for_suite(code_files=code_files, data_files=data_files)
+    fn_sigs = {str(hid): _callable_fingerprint(hfn) for hid, hfn in hypotheses.items()}
     cache_hits: list[str] = []
     cache_misses: list[str] = []
 
     def _fit_key(hyp_id: str, fold_id: str | None) -> str:
         ps = (prior_specs or {}).get(hyp_id) if isinstance(prior_specs, Mapping) else None
-        raw = f"base:{base_sig}|hyp:{hyp_id}|fold:{fold_id or 'full_train'}|prior:{json.dumps(ps, sort_keys=True, default=str)}"
+        fn_sig = fn_sigs.get(str(hyp_id), "")
+        raw = f"base:{base_sig}|fn:{fn_sig}|hyp:{hyp_id}|fold:{fold_id or 'full_train'}|prior:{json.dumps(ps, sort_keys=True, default=str)}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _run_one(hyp_id: str, fn: Any, fold_id: str | None) -> tuple[str, str | None, Any, bool]:
