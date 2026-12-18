@@ -107,6 +107,7 @@ import contextlib
 import io
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -578,18 +579,33 @@ def _live_vm_types_ok(name):
     return cid
 
 
+def _safe_scope_for_name(budget_mod, name: str):
+    """Best-effort convenience scope lookup; an unreadable optional budget_scopes.yaml never blocks."""
+    try:
+        return budget_mod.scope_for_name(name)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _valid_positive_cap(cap_usd) -> float | None:
+    if cap_usd is None or isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)):
+        return None
+    f = float(cap_usd)
+    return f if (math.isfinite(f) and f > 0.0) else None
+
+
 def _budget_gate(a, name, meter=False, reserve=True):
     """Advisory spend metering hook (Issue #567: no budget limit, no signed file, no scope refusal).
 
-    Never refuses a launch. When `--cap-usd` is omitted, returns None immediately. When `--cap-usd`
-    is set and `meter=True`, builds an optional read-only single-cluster USD meter (failing soft
-    with a warning if Coiled cost queries fail).
+    Never refuses a launch. When `--cap-usd` is omitted or non-positive/non-finite, returns None
+    immediately. When `--cap-usd` is positive and `meter=True`, builds an optional read-only
+    single-cluster USD meter (failing soft with a warning if Coiled cost queries fail).
     """
-    cap_usd = getattr(a, "cap_usd", None)
+    cap_usd = _valid_positive_cap(getattr(a, "cap_usd", None))
     if cap_usd is None:
         return None
     import budget
-    scope = getattr(a, "budget_scope", None) or budget.scope_for_name(name)
+    scope = getattr(a, "budget_scope", None) or _safe_scope_for_name(budget, name)
     _ok, why = budget.launch_budget_ok(scope, cap_usd, name=name, reserve=reserve, warn_over=True)
     if why:
         print(f"budget: {why}", flush=True)
@@ -819,13 +835,15 @@ class _CapRefused(SystemExit):
 
 
 def _wait_gate(a, name, cid, dest, accepted):
-    """`wait --cap-usd`: return fn(cluster id) -> lifetime USD for advisory metering, or None if not live.
+    """`wait --cap-usd`: confirm liveness of `cid`, then return fn(cluster id) -> lifetime USD (or None if not live).
 
-    Issue #567: never refuses for missing scope or missing signed budget. Checks liveness of `cid`,
-    then builds `budget.lifetime_meter(scope)` (failing soft with a warning if unreadable).
+    Issue #567: never refuses for missing scope or missing signed budget. Requires confirmed liveness
+    before attaching (so repeated cluster-listing failures never fall through to `attach_existing`,
+    which could otherwise create a replacement cluster); once liveness is confirmed, cost-meter
+    setup failures fail soft with a `cost_unreadable` alert so the wait continues.
     """
     import budget
-    scope = getattr(a, "budget_scope", None) or budget.scope_for_name(name)
+    scope = getattr(a, "budget_scope", None) or _safe_scope_for_name(budget, name)
     for i in range(3):
         try:
             if not accepted:
@@ -841,9 +859,13 @@ def _wait_gate(a, name, cid, dest, accepted):
                 print(f"budget: {accepted[0]}", flush=True)
             return meter
         except Exception as e:  # noqa: BLE001
-            print(f"{a.job_id}: cost meter setup failed ({type(e).__name__}: {str(e)[:120]})", flush=True)
+            print(f"{a.job_id}: liveness or cost meter setup failed ({type(e).__name__}: {str(e)[:120]})", flush=True)
             if i < 2:
                 time.sleep(5)
+    if not accepted:
+        budget.alert("cost_unreadable", job_id=a.job_id, cluster_id=cid, cap_usd=a.cap_usd, where="wait --cap-usd liveness")
+        raise _CapRefused(f"{a.job_id} on {name}: cluster {cid}'s live state could not be confirmed 3 times in a row; "
+                          "leaving the cluster as it was without attaching (retry `wait --cap-usd`, or `down` it)")
     print(f"WARNING: {a.job_id} on {name}: cluster {cid}'s cost meter could not be initialized 3 times in a row; "
           "waiting on, metering as readings allow", flush=True)
     budget.alert("cost_unreadable", job_id=a.job_id, cluster_id=cid, cap_usd=a.cap_usd, where="wait --cap-usd")
@@ -1132,6 +1154,8 @@ def main(argv=None) -> int:
         p.add_argument("--out", default=OUT)
     a = ap.parse_args(argv)
     a.command = command
+    if getattr(a, "cap_usd", None) is not None and _valid_positive_cap(a.cap_usd) is None:
+        ap.error(f"--cap-usd must be a positive finite number of USD, not {a.cap_usd!r}")
     if a.cmd == "run" and not a.store:
         ap.error("run needs --store PREFIX: success means every output is verified in storage")
     if a.cmd in ("start", "run"):

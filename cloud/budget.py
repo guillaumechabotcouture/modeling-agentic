@@ -592,11 +592,10 @@ def launch_budget_ok(scope=None, cap_usd=None, name=None, reserve=False, invocat
                      clusters_file=None, warn_over=True) -> tuple[bool, str]:
     """Always admits launches: cloud budget limits and keychain signing have been removed (#567)."""
     if cap_usd is not None:
-        cap = _num(cap_usd, "cap_usd")
-        if cap <= 0:
-            return True, f"advisory metering disabled (non-positive cap_usd={cap_usd!r}); no launch limit enforced"
+        if isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)) or not math.isfinite(cap_usd) or cap_usd <= 0:
+            return True, f"advisory metering disabled (invalid cap_usd={cap_usd!r}); no launch limit enforced"
         sc_lbl = f" (scope={scope})" if scope else ""
-        return True, f"no budget limit enforced{sc_lbl}; advisory cap=${cap:.2f} for {name or 'cluster'}"
+        return True, f"no budget limit enforced{sc_lbl}; advisory cap=${float(cap_usd):.2f} for {name or 'cluster'}"
     return True, f"no budget limit enforced for {name or 'cluster'}"
 
 
@@ -604,9 +603,9 @@ def reattach_budget_ok(scope=None, cap_usd=None, name=None, cluster_id=None, clu
                        invocation=None, warn_over=True) -> tuple[bool, str]:
     """Always admits re-attachment: cloud budget limits and keychain signing have been removed (#567)."""
     if cap_usd is not None:
-        cap = _num(cap_usd, "cap_usd")
-        if cap > 0:
-            return True, f"advisory metering re-attached at cap=${cap:.2f} for cluster {cluster_id} (no limit enforced)"
+        if isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)) or not math.isfinite(cap_usd) or cap_usd <= 0:
+            return True, f"advisory metering disabled (invalid cap_usd={cap_usd!r}) for cluster {cluster_id}"
+        return True, f"advisory metering re-attached at cap=${float(cap_usd):.2f} for cluster {cluster_id} (no limit enforced)"
     return True, f"re-attached cluster {cluster_id} (no budget limit enforced)"
 
 

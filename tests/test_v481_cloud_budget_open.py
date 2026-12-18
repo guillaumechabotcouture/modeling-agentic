@@ -122,3 +122,36 @@ def test_567_supervisor_reads_gh_token_from_env_without_keychain() -> None:
     assert not any("security" in c[0] for c in seen_cmds)
     assert "--secret-env" in seen_cmds[1] and "GH_TOKEN" in seen_cmds[1]
     assert "--cap-usd" not in seen_cmds[0] and "--cap-usd" not in seen_cmds[1]
+
+
+def test_567_pr568_codex_p1_wait_liveness_unreadable_scopes_and_invalid_caps(tmp_path: Path) -> None:
+    """PR #568 Codex review regressions: wait liveness guard, unreadable budget_scopes.yaml fallback, invalid caps."""
+    import budget
+    import vm_job
+
+    # 1. P1: wait --cap-usd MUST NOT fall through to attach_existing if cluster liveness could not be confirmed 3x
+    alerts: list[dict] = []
+    ns_w = mock.MagicMock(job_id="j_live", cap_usd=10.0, budget_scope=None)
+    with mock.patch.object(vm_job, "_clusters", side_effect=RuntimeError("listing timeout")), \
+            mock.patch.object(vm_job.time, "sleep", lambda _s: None), \
+            mock.patch.object(budget, "alert", lambda k, **f: alerts.append({"kind": k, **f}) or {}):
+        with pytest.raises(vm_job._CapRefused, match="without attaching"):
+            vm_job._wait_gate(ns_w, "any-cluster", 777, str(tmp_path), [])
+    assert [a["kind"] for a in alerts] == ["cost_unreadable"]
+
+    # 2. P2: unreadable optional budget_scopes.yaml never blocks _budget_gate when --cap-usd is set
+    ns_b = mock.MagicMock(cap_usd=25.0, budget_scope=None)
+    with mock.patch.object(budget, "scope_for_name", side_effect=budget.BudgetError("corrupt scopes yaml")), \
+            mock.patch.object(budget, "job_meter", lambda s: (lambda cid: 1.5)):
+        meter = vm_job._budget_gate(ns_b, "any-cluster", meter=True)
+    assert callable(meter) and meter(1) == 1.5
+
+    # 3. P2: invalid caps (0, -5, nan, inf) never raise uncaught BudgetError or build bogus far_over_cap meters
+    for bad in (0.0, -5.0, float("nan"), float("inf")):
+        ok_b, msg_b = budget.launch_budget_ok(cap_usd=bad, name="c")
+        assert ok_b is True and "disabled" in msg_b.lower()
+        assert vm_job._budget_gate(mock.MagicMock(cap_usd=bad, budget_scope=None), "c", meter=True) is None
+    for raw in ("0", "-5", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            vm_job.main(["run", "c", "j", "--store", "outputs/x", "--cap-usd", raw, "--", "true"])
+
