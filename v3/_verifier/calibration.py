@@ -832,7 +832,7 @@ def _audit_holdout_streams(
         if hd_cfg and str(hd_cfg.get("mode") or "").strip().lower() == "program_conditioned":
             missing_parts: list[str] = []
             if len(ho_primary) == 0:
-                missing_parts.append("0 scored holdout rows in output/calibration_fit.csv")
+                missing_parts.append("0 scored holdout rows in output/holdout_fit.csv or output/calibration_fit.csv")
             else:
                 ind_targets = [str(x).strip().lower() for x in (hd_cfg.get("independent_burden_targets") or []) if str(x).strip()]
                 if ind_targets:
@@ -2395,9 +2395,20 @@ def check_calibration_and_holdout(
     locked_contract_path: str | Path | None = None,
 ) -> None:
     fit_p, cal_p = app_dir / "output" / "calibration_fit.csv", app_dir / "output" / "calibration.json"
+    ho_fit_p = app_dir / "output" / "holdout_fit.csv"
     if not fit_p.is_file():
         return
     rows = [_normalize_csv_row(raw_r) for raw_r in _load_csv_rows(fit_p)]
+    if stage != "cal" and not sealed_preholdout and ho_fit_p.is_file() and not ho_fit_p.is_symlink():
+        ho_file_rows = []
+        for raw_r in _load_csv_rows(ho_fit_p):
+            nr = _normalize_csv_row(raw_r)
+            if not str(nr.get("split") or "").strip():
+                nr["split"] = "holdout"
+            ho_file_rows.append(nr)
+        if ho_file_rows:
+            rows.extend(ho_file_rows)
+            metrics["n_holdout_fit_csv_rows"] = len(ho_file_rows)
     metrics["n_cal_fit_rows"] = len(rows)
     if len(rows) < 2:
         hard.append(f"calibration_fit.csv has only {len(rows)} row(s)")
@@ -2426,7 +2437,7 @@ def check_calibration_and_holdout(
         if is_phase2_recal and ([r for r in ro_rows if _usable_row(r)] or has_non_temp):
             metrics["phase2_unblinded_recalibration_oos_via_rolling_or_benchmark"] = True
         else:
-            hard.append("no usable numeric out-of-sample holdout rows found in calibration_fit.csv (split='holdout'), calibration.json['holdout'], or output/holdout_eval.json")
+            hard.append("no usable numeric out-of-sample holdout rows found in output/holdout_fit.csv, output/holdout_eval.json, calibration_fit.csv (split='holdout'), or calibration.json['holdout']")
     if not tr_usable:
         hard.append("calibration_fit.csv has 0 usable numeric training rows (split='train')")
 

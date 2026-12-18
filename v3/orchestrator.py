@@ -87,7 +87,7 @@ class V3Config:
     consortium_timeout_s: int | None = None
     enable_consortium_b_fallback: bool = True
     enable_upfront_lab: bool = True
-    max_upfront_lab_rounds: int = 2
+    max_upfront_lab_rounds: int = 1
     stop_after: str | None = None
     compute_mode: str = "auto"
     compute_cap_core_hours: float | None = None
@@ -104,7 +104,7 @@ class V3Config:
     enable_stage125_gate: bool = True
     enable_stage2a5_mech_gate: bool = True
     enable_stage5_cold_reader: bool = True
-    consolidate_stage2a5_repairs: bool | None = None
+    consolidate_stage2a5_repairs: bool | None = True
     export_docx: bool = False
     repro_timeout_s: int = 420
     extra_pythonpath: str | None = None
@@ -843,7 +843,17 @@ class V3Orchestrator:
                 cwd=run_cwd, codex_home=cfg_dir_override or (self.state_dir / "codex_builder"), log_path=lp,
                 resume=resume, read_only=False, timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, extra_env=stage_env,
             )
-        self._record_stage(tag, res, role="builder", session_id=session_id, cumulative_session=(self.cfg.builder == "claude"))
+        eff_session_id = session_id
+        if not resume and self.cfg.builder == "claude":
+            with self._stages_lock:
+                sid_seen = any(
+                    s.get("role") == "builder" and s.get("cumulative_session") and s.get("session_id") == session_id
+                    for s in self.stages
+                )
+                n_prev = len(self.stages)
+            if sid_seen:
+                eff_session_id = f"{session_id}_fresh_{n_prev}"
+        self._record_stage(tag, res, role="builder", session_id=eff_session_id, cumulative_session=(self.cfg.builder == "claude"))
         if track_main_cap and (c_val := _to_float_safe(res.get("cost_usd"))) is not None and c_val > 0.0:
             if self.cfg.builder == "claude" and not res.get("cost_estimated"):
                 self._builder_reported_cum_usd = max(self._builder_reported_cum_usd, c_val)
@@ -993,6 +1003,7 @@ class V3Orchestrator:
             locked_intervention_contract_path=self._active_locked_ic_path(),
             locked_intervention_contract_absent=bool(self._ic_intake_resolved and not self._ic_lock_active),
             is_deep=(self.cfg.mode == "deep"), evidence_cutoff_year=self._evidence_cutoff_year,
+            repro_cache_dir=(self.state_dir / "repro_cache") if stage == "full" else None,
         )
 
     def _extract_fork_invariance(self, verification: dict[str, Any] | None, claims: dict[str, str]) -> dict[str, Any]:
@@ -1416,21 +1427,26 @@ class V3Orchestrator:
                 stage_label="stage125", budget=1.5, home_suffix="_s125_data",
             )
             crit_obj = {"verdict": "ERROR", "summary": "Stage 1.25 critic mutated protected Stage-1 artifacts.", "critical_issues": []} if mut else _parse_critic_verdict(crit_res, "Stage 1.25 data sufficiency")
-        high_issues = [it for it in (crit_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"][:3]
-        needs_topup = bool(intake_hard or not seal_dry.get("ok", True) or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and high_issues))
+        blocking_issues = [
+            it for it in (crit_obj.get("critical_issues") or [])
+            if isinstance(it, dict) and str(it.get("severity") or "HIGH").strip().upper() in ("BLOCKING", "HIGH")
+        ][:3]
+        needs_topup = bool(intake_hard or not seal_dry.get("ok", True) or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and blocking_issues))
         topup_ran = False
         if needs_topup and ((rem_t := self._remaining_run_s()) is None or rem_t > 360):
             topup_ran = True
             self._call_builder(
                 "stage125_data_topup",
-                STAGE125_TOPUP_PROMPT.format(gate_json=json.dumps({
+                "Read existing workspace files (`decision_contract.yaml`, `data_collected/manifest.json`, `data_collected/data_forensics.md`) on disk and execute this targeted top-up cleanly.\n\n"
+                + STAGE125_TOPUP_PROMPT.format(gate_json=json.dumps({
                     "contract_and_data_hard_failures": intake_hard, "seal_dry_run": seal_dry,
-                    "critic_summary": crit_obj.get("summary") or "", "critical_issues": high_issues,
+                    "critic_summary": crit_obj.get("summary") or "", "critical_issues": blocking_issues,
                 }, indent=2)),
-                resume=True, budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5), session_id=s1_session, effort="medium",
+                resume=False, budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
+                session_id=f"{s1_session}_topup", effort="medium",
             )
             intake_hard, intake_warn, intake_met, seal_dry = _det_intake()
-        summary = {"critic_verdict": crit_obj.get("verdict"), "n_high_issues": len(high_issues), "topup_ran": topup_ran, "post_gate_hard_failures": intake_hard, "post_gate_seal_dry_run": seal_dry}
+        summary = {"critic_verdict": crit_obj.get("verdict"), "n_high_issues": len(blocking_issues), "topup_ran": topup_ran, "post_gate_hard_failures": intake_hard, "post_gate_seal_dry_run": seal_dry}
         try:
             (self.log_dir / "stage125_data_gate.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         except OSError:
@@ -1592,7 +1608,7 @@ class V3Orchestrator:
                 + s1_local_note
                 + ic_note
             )
-            self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session)
+            self._call_builder("stage1_acquire_eda", s1_prompt, resume=False, budget=self._builder_cap(6.0, budget_scale, min_headroom=4.0), session_id=s1_session, effort="medium")
             if self.cfg.enable_stage125_gate:
                 self._stage125_summary = self._run_stage125_data_gate(instruction, is_deep=is_deep, budget_scale=budget_scale, s1_session=s1_session)
             self._acquire_cache_summary = self._summarize_acquire_cache_telemetry()
@@ -2040,43 +2056,74 @@ class V3Orchestrator:
             deterministic_calibration_ok=base_det_ok, soft_caveats=base_cavs,
         )
         need_pre_repair = bool(pre_policy_high and (str(cal_vis_obj.get("verdict") or "").upper() == "REVISE" or str(cal_mech_obj.get("verdict") or "").upper() == "REVISE"))
-
-        # Unified Stage 2a.5 pre-policy repair (duplicate stage2a5_finding_repair removed; >=35% reserve enforced!)
-        if need_pre_repair and self._has_stage2a5_budget():
-            pre_packet: dict[str, Any] = {
-                "visual_summary": cal_vis_obj.get("summary"),
-                "mechanistic_summary": cal_mech_obj.get("summary"),
-                "critical_issues": pre_policy_high[:4],
-            }
-            if resid_brief := self._calibration_residual_brief():
-                pre_packet["calibration_residual_brief"] = resid_brief
-            pre_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(pre_packet, indent=2))
-            pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
-                context, calibration, "stage2a5_pre_policy_repair", "stage2a5_finding_recheck", pre_prompt,
-                use_fresh_frame=fresh_session, is_pivotal_pass=False, base_rev=baseline_review,
-                base_findings=pre_findings, cal_before=cal_rep, claim_meta=claim_meta, budget_base=22.0,
-            )
-        else:
-            pre_review, cal_rep = self._recheck_findings("stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal")
-
-        open_pivotal = [
-            it for it in (pre_review.get("findings") or [])
+        consolidate_s2a5 = self.cfg.consolidate_stage2a5_repairs is not False
+        baseline_open_pivotal = [
+            it for it in (baseline_review.get("findings") or [])
             if it.get("status") == "open" and claim_review.is_pivotal_impact(it.get("decision_impact")) and it.get("root_cause") == "fixable_formulation_or_data"
         ]
-        if open_pivotal and self._has_stage2a5_budget(min_reserve_share=0.25):
-            bt_packet = {
-                "open_pivotal_findings": open_pivotal[:3],
-                "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
-                "calibration_hard_failures": cal_rep.get("hard_failures") or [],
-            }
-            if resid_brief := self._calibration_residual_brief():
-                bt_packet["calibration_residual_brief"] = resid_brief
-            pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
-                context, calibration, "stage2a5_pivotal_backtrack", "stage2a5_pivotal_backtrack_recheck",
-                STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2)),
-                use_fresh_frame=True, is_pivotal_pass=True, base_rev=pre_review,
-                base_findings=pre_review["findings"], cal_before=cal_rep, claim_meta=claim_meta, budget_base=26.0,
-            )
+
+        # Consolidated single-pass Stage 2a.5 (v4.6.0): when baseline already has open pivotal fixable
+        # findings (from visual/mech critics or deterministic pivotal_targets), skip the redundant
+        # anchored pre_policy_repair pass and go straight to ONE unified fresh-frame pivotal_backtrack
+        # carrying ALL visual, mechanistic, pivotal-target, and residual-brief diagnostics.
+        if consolidate_s2a5 and need_pre_repair and baseline_open_pivotal:
+            if self._has_stage2a5_budget(min_reserve_share=0.25):
+                bt_packet: dict[str, Any] = {
+                    "open_pivotal_findings": baseline_open_pivotal[:4],
+                    "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
+                    "calibration_hard_failures": cal_rep.get("hard_failures") or [],
+                }
+                if pre_policy_high:
+                    bt_packet["visual_summary"] = cal_vis_obj.get("summary")
+                    bt_packet["mechanistic_summary"] = cal_mech_obj.get("summary")
+                    bt_packet["critical_issues"] = pre_policy_high[:4]
+                if resid_brief := self._calibration_residual_brief():
+                    bt_packet["calibration_residual_brief"] = resid_brief
+                pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
+                    context, calibration, "stage2a5_pivotal_backtrack", "stage2a5_pivotal_backtrack_recheck",
+                    STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2)),
+                    use_fresh_frame=True, is_pivotal_pass=True, base_rev=baseline_review,
+                    base_findings=baseline_review["findings"], cal_before=cal_rep, claim_meta=claim_meta, budget_base=26.0,
+                )
+            else:
+                pre_review, cal_rep = self._recheck_findings("stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal")
+        else:
+            # Non-pivotal visual/mech findings (or legacy 2-pass mode when consolidate_stage2a5_repairs=False)
+            if need_pre_repair and self._has_stage2a5_budget():
+                pre_packet: dict[str, Any] = {
+                    "visual_summary": cal_vis_obj.get("summary"),
+                    "mechanistic_summary": cal_mech_obj.get("summary"),
+                    "critical_issues": pre_policy_high[:4],
+                }
+                if resid_brief := self._calibration_residual_brief():
+                    pre_packet["calibration_residual_brief"] = resid_brief
+                pre_prompt = STAGE2A_REPAIR_PROMPT.format(verify_json=json.dumps(pre_packet, indent=2))
+                pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
+                    context, calibration, "stage2a5_pre_policy_repair", "stage2a5_finding_recheck", pre_prompt,
+                    use_fresh_frame=fresh_session, is_pivotal_pass=False, base_rev=baseline_review,
+                    base_findings=pre_findings, cal_before=cal_rep, claim_meta=claim_meta, budget_base=22.0,
+                )
+            else:
+                pre_review, cal_rep = self._recheck_findings("stage2a5_finding_recheck", "pre-policy calibration", calibration.claims, pre_findings, cal_rep, stage="cal")
+
+            open_pivotal = [
+                it for it in (pre_review.get("findings") or [])
+                if it.get("status") == "open" and claim_review.is_pivotal_impact(it.get("decision_impact")) and it.get("root_cause") == "fixable_formulation_or_data"
+            ]
+            if open_pivotal and self._has_stage2a5_budget(min_reserve_share=0.25):
+                bt_packet = {
+                    "open_pivotal_findings": open_pivotal[:3],
+                    "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
+                    "calibration_hard_failures": cal_rep.get("hard_failures") or [],
+                }
+                if resid_brief := self._calibration_residual_brief():
+                    bt_packet["calibration_residual_brief"] = resid_brief
+                pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
+                    context, calibration, "stage2a5_pivotal_backtrack", "stage2a5_pivotal_backtrack_recheck",
+                    STAGE2A5_PIVOTAL_BACKTRACK_PROMPT.format(pivotal_json=json.dumps(bt_packet, indent=2)),
+                    use_fresh_frame=True, is_pivotal_pass=True, base_rev=pre_review,
+                    base_findings=pre_review["findings"], cal_before=cal_rep, claim_meta=claim_meta, budget_base=26.0,
+                )
 
         (self.log_dir / "pre_policy_claim_review.json").write_text(json.dumps(pre_review, indent=2), encoding="utf-8")
         calibration.verification, calibration.review = cal_rep, pre_review
@@ -2272,7 +2319,7 @@ class V3Orchestrator:
             fix_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if timed_out_handoff:
                 fix_prompt = "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Your prior repair TIMED OUT mid-flight after editing files on disk. Inspect existing edits first and run `model/reproduce.py` cleanly.\n\n" + fix_prompt
-            self._call_builder(tag, fix_prompt, resume=True, budget=self._builder_cap(budget_base, budget_scale, min_headroom=min_headroom), session_id=s2_session)
+            self._call_builder(tag, fix_prompt, resume=True, budget=self._builder_cap(budget_base, budget_scale, min_headroom=min_headroom), session_id=s2_session, effort="low")
             vrep = self._run_verify(stage="full")
         if vrep.get("ok") or self._can_publish_with_caveats(vrep):
             self._save_snapshot()
@@ -2614,15 +2661,16 @@ class V3Orchestrator:
             self._export_host_seal_ledger(ul)
             holdout_notice = self._seal_mgr.validation_notice(ul)
             unlock_header = (
-                f"[HOST HOLDOUT UNLOCKED: Pre-holdout core calibration modules in `model/` and posterior state files in `output/` "
-                f"are SHA-256 frozen with write bits cleared (`{str(ul.get('pre_holdout_freeze_digest') or '')[:16]}`, "
-                f"{len(ul.get('pre_holdout_freeze_files') or {})} frozen file(s)), raw `data_collected/` restored, "
+                f"[HOST HOLDOUT UNLOCKED: Stage-2a calibration modules in `model/` and Stage-2a outputs in `output/` "
+                f"(`calibration.json`, `calibration_fit.csv`, `calibration_diagnostics_timeseries.csv`, `pivotal_target_checks.json`, "
+                f"`stream_metadata.json`, `posterior_diagnostics.json`, posterior files, pre-unlock predictions) "
+                f"are BYTE-FROZEN & READ-ONLY (`0444`, `{str(ul.get('pre_holdout_freeze_digest') or '')[:16]}`, "
+                f"{len(ul.get('pre_holdout_freeze_files') or {})} frozen model file(s)), raw `data_collected/` restored, "
                 f"`output/holdout_seal_audit.json` initialized (`holdout_looks={ul.get('holdout_looks', 1)}`, `seal_status={ul.get('seal_status')}`). "
                 "Score the frozen Stage-2a posterior ONCE without editing frozen calibration modules or modifying `output/calibration.json` "
-                "or pre-holdout rows of `output/calibration_fit.csv`; test `model/reproduce.py` only with `DMB_OUT_DIR=/tmp/repro_check`, "
-                "write post-unlock holdout scoring exclusively to `output/holdout_eval.json` (and holdout rows to `output/calibration_fit.csv`) "
-                "without echoing sampler/refit keys (`rhat`, `ess`, `stacking_weights`, `fitted_params`, `posterior_draws` — place diagnostic summaries in "
-                "`output/sensitivity.json` or `output/report.md`), and place Stage-2b code under downstream driver names "
+                "or `output/calibration_fit.csv`; test `model/reproduce.py` only with `DMB_OUT_DIR=/tmp/repro_check`, "
+                "write post-unlock holdout scoring exclusively to `output/holdout_eval.json` and `output/holdout_fit.csv` "
+                "(any descriptive keys allowed — zero key restrictions), and place Stage-2b code under downstream driver names "
                 "(`score_holdout.py`, `policy.py`, `figures.py`, `reproduce.py`, `sensitivity.py`, `cea.py`, `stage2b_*.py`, `bibliography.py`).]\n\n"
             )
 
@@ -2654,9 +2702,11 @@ class V3Orchestrator:
             )
         if calibration.timed_out:
             s2b_prompt = "IMPORTANT RUNTIME GUARD & CONTINUATION HANDOFF: Stage-2a.5 repair TIMED OUT mid-flight. Inspect existing `model/` edits and verify `output/calibration.json` before policy runs.\n\n" + s2b_prompt
+        if fresh_session:
+            s2_session = f"{s2_session}_policy"
         s2b_res = self._call_builder(
             "stage2b_policy_report", self._checkpoint_prompt(context, calibration.verification, s2b_prompt) if fresh_session else s2b_prompt,
-            resume=not fresh_session, budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0), session_id=s2_session,
+            resume=not fresh_session, budget=self._builder_cap(28.0, budget_scale, min_headroom=8.0), session_id=s2_session, effort="medium",
         )
 
         # Stage 3: Full Deterministic Exit Verifier + Diminishing-Returns Ratchet Repairs
@@ -2676,7 +2726,7 @@ class V3Orchestrator:
             v3_prompt = STAGE3_REPAIR_PROMPT.format(verify_json=json.dumps(vrep, indent=2))
             if prev_v3_timed_out:
                 v3_prompt = "IMPORTANT CONTINUATION HANDOFF: Your previous Stage-2b/Stage-3 pass stopped mid-flight after editing files. Inspect existing edits first and run `model/reproduce.py` cleanly.\n\n" + v3_prompt
-            v3_res = self._call_builder(f"stage3_verify_repair_{rep_i}", v3_prompt, resume=True, budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0), session_id=s2_session)
+            v3_res = self._call_builder(f"stage3_verify_repair_{rep_i}", v3_prompt, resume=True, budget=self._builder_cap(30.0 + 3.0 * rep_i, budget_scale, min_headroom=5.0), session_id=s2_session, effort="medium")
             prev_v3_timed_out = bool(v3_res.get("timed_out"))
             vrep = self._run_verify(stage="full")
             should_stop, v3_best_score, vrep, verify_stop_reason = self._evaluate_ratchet_step(
@@ -2867,12 +2917,14 @@ class V3Orchestrator:
             repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
             if has_policy_levers and crit_obj.get("per_lever_denominator_audit"):
                 repair_payload["per_lever_denominator_audit"] = crit_obj["per_lever_denominator_audit"]
+            s4a_session = f"{s2_session}_s4a_repair"
             s4a_res = self._call_builder(
                 "stage4a_critic_repair",
-                STAGE4_REPAIR_PROMPT.format(critique_json=json.dumps(repair_payload, indent=2)),
-                resume=True, budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0), session_id=s2_session,
+                "Inspect the workspace files (`model/`, `output/`, `decision_contract.yaml`) on disk and execute these targeted specialist repairs cleanly.\n\n"
+                + STAGE4_REPAIR_PROMPT.format(critique_json=json.dumps(repair_payload, indent=2)),
+                resume=False, budget=self._builder_cap(38.0, budget_scale, min_headroom=6.0), session_id=s4a_session, effort="medium",
             )
-            vrep = self._run_verify_fix_and_commit("stage4a_post_repair_verify_fix", self._run_verify(stage="full"), s2_session, 41.0, budget_scale, 4.0, timed_out_handoff=bool(s4a_res.get("timed_out")))
+            vrep = self._run_verify_fix_and_commit("stage4a_post_repair_verify_fix", self._run_verify(stage="full"), s4a_session, 41.0, budget_scale, 4.0, timed_out_handoff=bool(s4a_res.get("timed_out")))
             so_res, so_mut, _ = self._run_guarded_critic(
                 "stage4b_critic_signoff",
                 CRITIC_SIGNOFF_PROMPT.format(prior_critique_json=json.dumps(repair_payload, indent=2), verify_json=json.dumps(vrep, indent=2)) + claim_scope_prompt,
@@ -2885,8 +2937,8 @@ class V3Orchestrator:
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
                 sync_cap = math_cap if multi_lever else 3
-                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s2_session, effort="medium")
-                vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s2_session, 46.0, budget_scale, 3.0)
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
+                vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s4a_session, 46.0, budget_scale, 3.0)
                 ran_stage4b_sync = True
 
         current_hashes = self._hash_locked_files(include_publication=True)
@@ -3171,7 +3223,13 @@ class V3Orchestrator:
                 s5_prompt += "\n\n## Mandatory Unresolved Verification Caveats (Disclose Prominently in Credibility Scope)\n" + "\n".join(f"- {hf}" for hf in (vrep.get("hard_failures") or [])[:10]) + "\n"
             elif isinstance(vrep.get("metrics"), dict) and vrep["metrics"].get("posterior_rhat_borderline"):
                 s5_prompt += f"\n\n## Mandatory Mixing Caveat (Disclose in Credibility Scope)\n- Posterior chain mixing was borderline (`R-hat={vrep['metrics'].get('posterior_rhat')}`, > 1.05 and <= 1.20).\n"
-            self._call_builder("stage5_publish_imrad", s5_prompt, resume=True, budget=self._builder_cap(49.0, context.budget_scale, min_headroom=4.0), session_id=s2_session)
+            s5_session = f"{s2_session}_s5_publish"
+            self._call_builder(
+                "stage5_publish_imrad",
+                "Read the finalized verified workspace files (`decision_contract.yaml`, `output/report.md`, `output/answer.json`, `output/scenarios.csv`, `output/sensitivity.json`, `output/holdout_eval.json`, `output/calibration.json`, `output/claim_review.json`, `output/bibliography.json`) on disk — do NOT edit any locked file.\n\n"
+                + s5_prompt,
+                resume=False, budget=self._builder_cap(49.0, context.budget_scale, min_headroom=4.0), session_id=s5_session, effort="medium",
+            )
             post_hashes = self._hash_locked_files()
             mutated = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
             pub_p = self.app_dir / "output" / "publication_brief.md"
@@ -3207,7 +3265,7 @@ class V3Orchestrator:
                             "Edit ONLY `output/publication_brief.md` to make each flagged item self-explanatory in plain English. "
                             "Keep EVERY number, confidence interval, table value, and caveat identical — do NOT touch any locked file in `model/`, `data_collected/`, or `output/`.",
                             resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0),
-                            session_id=s2_session, effort="low",
+                            session_id=s5_session, effort="low",
                         )
                         post_cr_hashes = self._hash_locked_files()
                         cr_mut = sorted(k for k in set(pre_hashes) | set(post_cr_hashes) if pre_hashes.get(k) != post_cr_hashes.get(k))
@@ -3224,7 +3282,7 @@ class V3Orchestrator:
                         self._call_builder(
                             "stage5_publish_honesty_fix",
                             "Edit ONLY `output/publication_brief.md` (do NOT touch any model/ or other output/ files!) to fix the following publication-brief honesty/governance issue(s):\n" + "\n".join(f"- {i}" for i in honesty_issues),
-                            resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s2_session, effort="medium",
+                            resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0), session_id=s5_session, effort="medium",
                         )
                         post_fix_hashes = self._hash_locked_files()
                         fix_mut = sorted(k for k in set(pre_hashes) | set(post_fix_hashes) if pre_hashes.get(k) != post_fix_hashes.get(k))

@@ -195,21 +195,21 @@ def test_543_holdout_seal_digest_allows_holdout_diag_append_but_blocks_preholdou
     write_diagnostic_timeseries(diag_p, [train_row])
     pre_dig = calibration_state_digest(app_dir)
 
-    # Appending a Stage 2b holdout row preserves the pre-holdout digest
-    holdout_row = {
-        "period": "2020-01", "stratum": "all", "metric": "cases", "split": "holdout",
-        "observed": 14, "modeled": 13, "ci_low": 9, "ci_high": 18, "entered_objective": False,
-    }
-    write_diagnostic_timeseries(diag_p, [train_row, holdout_row])
+    # Writing separate Stage-2b holdout_fit.csv / holdout_eval.json preserves the exact pre-holdout digest
+    (app_dir / "output" / "holdout_fit.csv").write_text(
+        "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2020-01,all,cases,holdout,14,13,9,18\n",
+        encoding="utf-8",
+    )
+    (app_dir / "output" / "holdout_eval.json").write_text(json.dumps({"wape": 0.07}), encoding="utf-8")
     assert calibration_state_digest(app_dir) == pre_dig
 
     # Mutating a pre-holdout diagnostic row trips digest verification
     tampered_train = dict(train_row, modeled=99)
-    write_diagnostic_timeseries(diag_p, [tampered_train, holdout_row])
+    write_diagnostic_timeseries(diag_p, [tampered_train])
     assert calibration_state_digest(app_dir) != pre_dig
 
     # Restore diagnostic CSV and mutate stream_metadata.json -> trips digest verification
-    write_diagnostic_timeseries(diag_p, [train_row, holdout_row])
+    write_diagnostic_timeseries(diag_p, [train_row])
     assert calibration_state_digest(app_dir) == pre_dig
     (app_dir / "output" / "stream_metadata.json").write_text(
         json.dumps({"train|cases|all": {"units": "cases", "scoring_role": "derived_summary"}}),
@@ -690,11 +690,10 @@ def test_pr549_p0_freeze_covers_all_scoring_and_diagnostic_fields(tmp_path: Path
     _write_csv(fit_p, list(base_rows[0].keys()), base_rows)
     dig0 = calibration_state_digest(app_dir)
 
-    # Creating a brand-new holdout-only diagnostic CSV after unlock preserves the exact pre-holdout digest!
-    diag_p = app_dir / "output" / "calibration_diagnostics_timeseries.csv"
-    write_diagnostic_timeseries(
-        diag_p,
-        [{"period": "2022-01", "stratum": "all", "metric": "cases", "split": "holdout", "observed": 50, "modeled": 48, "entered_objective": False}],
+    # Writing separate Stage-2b holdout_fit.csv after unlock preserves the exact pre-holdout digest!
+    (app_dir / "output" / "holdout_fit.csv").write_text(
+        "period,stratum,metric,split,observed,modeled,entered_objective\n2022-01,all,cases,holdout,50,48,false\n",
+        encoding="utf-8",
     )
     assert calibration_state_digest(app_dir) == dig0
 
@@ -705,6 +704,7 @@ def test_pr549_p0_freeze_covers_all_scoring_and_diagnostic_fields(tmp_path: Path
 
     # Restore fit CSV and check pre-holdout diagnostic field sensitivity (ci_high, date_end, h1)
     _write_csv(fit_p, list(base_rows[0].keys()), base_rows)
+    diag_p = app_dir / "output" / "calibration_diagnostics_timeseries.csv"
     diag_row = {
         "period": "2018-01", "date_start": "2018-01-01", "date_end": "2018-01-31",
         "stratum": "all", "metric": "cases", "split": "train",
@@ -1046,7 +1046,7 @@ def test_pr549_round2_seal_redaction_invariance_and_row_order(tmp_path: Path):
             v_wapes.append(m["train_wape"])
             d_wapes.append(pay["wape_scoring_audit"]["train"]["overall_wape"])
             v_hards.append([x for x in h if "train wape" in x.lower() or "pooled" in x.lower()])
-        assert digs[0] == digs[1]
+        assert len(set(digs)) == 2  # raw byte-SHA-256 detects any header rename post-unlock!
         assert v_wapes == [0.0, 0.0]
         assert d_wapes == [0.0, 0.0]
         assert v_hards == [[], []]

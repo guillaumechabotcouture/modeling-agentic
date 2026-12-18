@@ -37,13 +37,14 @@ def estimate_anthropic_cost(
     )
 
 
-def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, int, int, int, int, str, bool]:
+def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, int, int, int, int, str, bool, str | None]:
     """Parse Claude stream-json output, falling back to per-message assistant usage if killed on timeout."""
     cost_usd = 0.0
     in_tok = cache_tok = out_tok = 0
     num_turns = 0
     final_text = ""
     saw_result = False
+    claude_session_id: str | None = None
 
     # Deduplicated fallback accumulator over streamed `assistant` message objects
     msg_usage: dict[str, tuple[int, int, int, int]] = {}
@@ -57,6 +58,8 @@ def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, i
             ev = json.loads(s)
         except ValueError:
             continue
+        if isinstance(ev.get("session_id"), str) and ev["session_id"].strip():
+            claude_session_id = ev["session_id"].strip()
         if ev.get("type") == "result":
             saw_result = True
             if isinstance(ev.get("total_cost_usd"), (int, float)):
@@ -113,7 +116,7 @@ def _parse_claude_stream(lines: list[str], *, model: str = "") -> tuple[float, i
         cost_usd = estimate_anthropic_cost(model, uncached_sum, create_sum, read_sum, out_sum)
         cost_estimated = True
 
-    return cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated
+    return cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated, claude_session_id
 
 
 _VALID_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -230,7 +233,7 @@ def run_claude(
             pkw["idle_timeout_s"] = idle_timeout_s
         rc, lines, timed_out = popen_fn(cmd, **pkw)
         elapsed = round(time.monotonic() - t0, 1)
-        cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated = _parse_claude_stream(
+        cost_usd, in_tok, cache_tok, out_tok, num_turns, final_text, cost_estimated, claude_session_id = _parse_claude_stream(
             lines, model=model
         )
         tmo_reason = detect_timeout_reason(lines, timed_out)
@@ -268,6 +271,7 @@ def run_claude(
         return {
             "provider": "anthropic",
             "model": model,
+            "claude_session_id": claude_session_id,
             "rc": rc,
             "timed_out": timed_out,
             "timeout_reason": tmo_reason,

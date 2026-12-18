@@ -262,6 +262,8 @@ def _load_fit_series(
     csv_files: list[tuple[Path, str, bool]] = []
     if (main_p := out_dir / "calibration_fit.csv").is_file() and not main_p.is_symlink():
         csv_files.append((main_p, "", True))
+    if allow_holdout and (ho_fit_p := out_dir / "holdout_fit.csv").is_file() and not ho_fit_p.is_symlink():
+        csv_files.append((ho_fit_p, "", True))
     for extra in sorted(out_dir.glob("calibration_fit_*.csv")):
         if not extra.is_file() or extra.is_symlink():
             continue
@@ -284,6 +286,8 @@ def _load_fit_series(
 
                 for row in reader:
                     split = str(_row_ci_get(row, ("split",)) or "").strip()
+                    if not split and fp.name.lower() == "holdout_fit.csv":
+                        split = "holdout"
                     if not allow_holdout:
                         if not _is_allowed_preholdout_split(split):
                             continue

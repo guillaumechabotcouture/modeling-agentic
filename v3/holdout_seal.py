@@ -8,12 +8,7 @@ from typing import Any
 import yaml
 
 from v3._contract_utils import (
-    EXPLICIT_HOLDOUT_TOKENS as _EXPLICIT_HOLDOUT_TOKENS,
-    FIT_CSV_ALIASES as _FIT_CSV_ALIASES,
-    HOLDOUT_SPLITS as _HOLDOUT_SPLITS,
-    PREHOLDOUT_SPLITS as _PREHOLDOUT_SPLITS,
     is_holdout_fit_split as _is_holdout_fit_split,
-    row_ci_str_lower as _fit_row_ci,
     sha256_file as _sha256_file,
 )
 
@@ -164,284 +159,29 @@ _NON_CAL_SUFS = (".md", ".png", ".pdf", ".txt", ".log")
 _NON_CAL_FIG_RE = re.compile(r"^fig\d+[_-]")
 _NEW_CAL_MOD_RE = re.compile(r"(?:calibrat|engine|refit|(?:^|_)fit|posterior|sampler|likelihood|mcmc|(?<![a-z])smc(?![a-z])|(?<![a-z])amis(?![a-z]))", re.I)
 
-_CAL_HOLDOUT_RE = re.compile(r"(?:^|_)(?:holdout|held_?out|post_?unlock|post_?freeze|sealed_?eval|oos_?final|stage2b)(?:$|_)")
-_CAL_PREHOLDOUT_RE = re.compile(r"(?:^|_)(?:pre_?holdout|pre_?unlock)(?:$|_)")
-_CAL_POST_META_RE = re.compile(r"(?:^|_)(?:oos|policy_gate|policy_admitted|verified_at|verified_utc|verifier|seal_status|holdout_looks)(?:$|_)")
-_CAL_EPHEMERAL_RE = re.compile(r"(?:^|_)(?:wall_s|runtime|elapsed)(?:$|_)")
-_CAL_PREHOLDOUT_CV_RE = re.compile(r"(?:^|_)(?:rolling|cross_?val|backtest\d*|pre_?holdout|pre_?unlock|train|training|in_?sample|cv\d*|fold\d*|folds)(?:$|_)")
-_CAL_FAILURE_STATUS_RE = re.compile(r"(?:fail|error|diverg|reject|block|invalid|unconverg|broken|abort|not_ready|incomplete)", re.I)
-_CAL_CORE_PHRASE_RE = re.compile(r"(?:^|_)(?:log_lik|log_likelihood|r_hat|pareto_k|calibration_status|effective_sample_size|loo_cv|psis_loo)(?:$|_)")
-_CAL_PROTECTED_PHRASE_RE = re.compile(r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo)(?:$|_)")
-
-_CAL_TOP_EPHEMERAL = frozenset(("stage", "phase"))
-_CAL_TOP_META = frozenset(("status", "notes", "caveats", "warnings"))
-_CAL_TEXT_META = frozenset("notes caveats warnings reason reasons blocking_reasons message".split())
-_CAL_EPHEMERAL_KEYS = frozenset("timestamp generated_at generated_utc generated_unix updated_at updated_utc created_at created_utc wall_seconds runtime_seconds elapsed_seconds timing_seconds evaluation_timestamp".split())
-_CAL_POST_META_KEYS = frozenset(
-    "ready_for_policy_runs acceptance_gates_cleared gates_cleared policy_admitted admitted_for_policy policy_gate "
-    "policy_gate_reason policy_ready policy_status stage2b_status stage2b_summary stage2b_metrics stage2b_exit stage2a_exit "
-    "holdout_verified_at holdout_metrics holdout_summary holdout_looks seal_status pre_unlock_seal_status verification_status "
-    "verification_summary verifier_status verifier_ok verified_at verified_utc audit_status audit_summary gate_status gate_reason stage_status exit_status run_status".split()
+_STAGE2A_FROZEN_CORE_FILES = (
+    "calibration.json",
+    "calibration_fit.csv",
+    "calibration_diagnostics_timeseries.csv",
+    "pivotal_target_checks.json",
+    "stream_metadata.json",
+    "posterior_diagnostics.json",
 )
-_CAL_EPHEMERAL_SUBSTRS = ("wall_sec", "wall_time", "runtime_s", "runtime_sec", "elapsed_s", "elapsed_sec", "elapsed_time", "timing_s", "timing_sec", "timing_ms", "run_timing", "stage_timing", "sec_per_", "timestamp", "generated_at", "generated_utc", "updated_at", "updated_utc", "created_at", "created_utc", "verified_at", "verified_utc", "_utc")
-_CAL_PROTECTED_TOKENS = frozenset("fitted posterior posteriors param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo draws draw samples sample trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients hyperparam hyperparams hyperparameter hyperparameters".split())
-_CAL_CORE_TOKENS = _CAL_PROTECTED_TOKENS | frozenset("sampler samplers ess rhat pareto train training rolling stacking hypothesis hypotheses weight weights refit".split())
-_STATUS_PARENT_META = frozenset("status reason reasons blocking_reasons message notes caveats warnings admitted completed".split())
-_POST_UNLOCK_ADDONS = frozenset((
-    "empirical_benchmarks", "trial_replay", "trial_replays", "rct_replay", "rct_replays",
-    "rct_validation", "rct_evaluation", "rct_confrontation", "holdout_eval", "holdout_evaluation",
-    "prospective_eval", "prospective_evaluation", "prospective_replay",
-    "unblinded_eval", "unblinded_replay",
-))
-# Canonical replay-only subtrees excluded by verifier convergence & fork-invariance scanners
-_REPLAY_ECHO_SUBTREES = frozenset((
-    "holdout", "holdout_eval", "holdout_evaluation", "holdout_summary", "holdout_metrics", "holdout_results",
-    "trial_replay", "trial_replays", "rct_replay", "rct_replays",
-    "rct_validation", "rct_evaluation", "rct_confrontation",
-    "prospective_eval", "prospective_evaluation", "prospective_replay",
-    "unblinded_eval", "unblinded_replay", "empirical_benchmarks", "external_validation",
-))
-_POST_UNLOCK_ADDON_RE = re.compile(
-    r"^(?:empirical_benchmarks|"
-    r"(?:holdout|held_?out|trial|rct|prospective|unblinded|external|out_of_sample|oos|post_?unlock)_"
-    r"(?:eval|evaluation|replay|replays|validation|confrontation|benchmark|benchmarks|results|scoring|metrics|summary|check|checks)s?)$"
-)
-_STANDALONE_REPLAY_JSON_RE = re.compile(
-    r"^(?:holdout_eval|trial_replay|rct_replay|prospective_eval|unblinded_eval)[a-z0-9_-]*\.json$"
+_STANDALONE_REPLAY_FILE_RE = re.compile(
+    r"^(?:holdout_eval|holdout_fit|trial_replay|rct_replay|prospective_eval|unblinded_eval)[a-z0-9_-]*\.(?:json|csv)$"
 )
 _STATE_IMG_DOC_SUFS = (".png", ".pdf", ".svg", ".jpg", ".jpeg", ".md", ".txt", ".log", ".html", ".geojson", ".topojson", ".docx")
 _STATE_BIN_SUFS = (".npz", ".npy", ".pkl", ".pickle", ".joblib", ".pt", ".pth", ".h5", ".hdf5", ".nc", ".rds", ".rdata")
 _STATE_TOKENS = frozenset("posterior posteriors param params parameter parameters draws trace traces samples fit_state frozen theta smc mcmc amis laplace mle chains loglik log_lik refit stacking".split())
 _STATE_SUBSTRS = ("posterior", "mcmc", "draws", "chains", "trace", "stacking")
 _STATE_COMPOUND = ("fit_state", "calibration_state", "cal_state", "model_state", "frozen_")
-_BENIGN_HOLDOUT_COUNT_RE = re.compile(
-    r"^(?:(?:holdout|trial|rct|replay|prospective|unblinded|eval|ppc|mc)_)*"
-    r"(?:n|num)_[a-z0-9_]*?(?:draws|samples|sample_points)(?:_per_[a-z0-9_]+|_used|_evaluated|_scored)?$"
-    r"|^(?:posterior_|ppc_|mc_|eval_|holdout_|trial_|rct_|replay_|prospective_|control_|intervention_|arm_)?(?:draw|draws|sample|samples)_(?:count|size|used|evaluated|scored|per_[a-z0-9_]+)$"
-    r"|^(?:(?:holdout|trial|rct|replay|prospective|control|intervention|arm|eval|cohort|study|total|per_arm)_)?sample_size$"
+_STATE_SKIP = frozenset(
+    "calibration.json calibration_fit.csv calibration_diagnostics_timeseries.csv pivotal_target_checks.json "
+    "stream_metadata.json posterior_diagnostics.json holdout_eval.json holdout_fit.csv "
+    "observation_provenance.json holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json "
+    "policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json "
+    "answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split()
 )
-_BENIGN_HOLDOUT_PPC_RE = re.compile(
-    r"^(?:(?:holdout|held_?out|trial|rct|prospective|unblinded)_)?(?:posterior_predictive|ppc)"
-    r"(?:_(?:coverage|ci_coverage|interval_coverage|wape|wis|log_wis|crps|rmse|mae|mape|bias|calibration|check|checks|summary|metrics|score|scores|sharpness|pit|n_rows|n_in_ci|n_total|width|interval_width|note|notes|median|mean|sd|std|ci|95_?ci|90_?ci|50_?ci|ci_low|ci_high|lower|upper|lo|hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975|pred|preds|prediction|predictions|forecast|forecasts|point|value|rr|ve|irr|hr|or|cases|deaths|cfr|ifr|incidence|prevalence|positivity)(?:_(?:median|mean|sd|std|ci|95_?ci|90_?ci|low|high|lower|upper|lo|hi|q025|q05|q50|q95|q975|p025|p05|p50|p95|p975|\d+))?)?$"
-)
-_POSTERIOR_PARAM_STEM_BLOCK = frozenset({
-    "beta", "gamma", "sigma", "rho", "alpha", "kappa", "theta", "delta", "mu", "nu", "tau", "phi", "psi", "omega",
-    "r0", "rt", "reff", "updated", "revised", "adjusted", "new", "recalibrated", "reestimated", "retuned",
-    "param", "params", "parameter", "parameters", "fitted", "loglik", "elpd", "waic",
-})
-_BENIGN_HOLDOUT_FORECAST_SCALAR_RE = re.compile(
-    r"^(?:(?:[a-z0-9_]+_)?posterior_(?:(?:median|mean|sd|std|se|ci_low|ci_high|ci_lo|ci_hi|lower|upper|lo|hi|q\d+|p\d+)_[a-z0-9_]+"
-    r"|(?:ci_low|ci_high|ci_lo|ci_hi|q025|q05|q25|q50|q75|q95|q975|p025|p05|p25|p50|p75|p95|p975))"
-    r"|[a-z0-9_]+_posterior_(?:median|mean|sd|std|se|ci_low|ci_high|ci_lo|ci_hi|lower|upper|lo|hi|q\d+|p\d+))$"
-)
-_BENIGN_HOLDOUT_FORECAST_CI_RE = re.compile(
-    r"^(?:(?:[a-z0-9_]+_)?posterior_(?:(?:ci|95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50)_[a-z0-9_]+"
-    r"|(?:95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50))"
-    r"|[a-z0-9_]+_posterior_(?:ci|interval|95_?ci|90_?ci|50_?ci|ci_?95|ci_?90|ci_?50|pi_?95|pi_?90|pi_?50))$"
-)
-_BENIGN_HOLDOUT_POSTERIOR_SUMMARY_RE = re.compile(
-    r"^[a-z0-9_]+_posterior(?:_(?:summary|estimate|ci|interval|distribution|forecast|prediction|predictive))?$"
-)
-_POSTERIOR_SUMMARY_SCALAR_KEYS = frozenset({
-    "median", "mean", "sd", "std", "se", "mad", "iqr",
-    "lo", "hi", "low", "high", "lower", "upper",
-    "ci_low", "ci_high", "ci_lo", "ci_hi", "pi_low", "pi_high",
-    "q025", "q05", "q10", "q25", "q50", "q75", "q90", "q95", "q975",
-    "p025", "p05", "p10", "p25", "p50", "p75", "p90", "p95", "p975",
-    "point", "value", "estimate",
-})
-_POSTERIOR_SUMMARY_CI_KEYS = frozenset({
-    "ci", "ci95", "ci90", "ci50", "ci_95", "ci_90", "ci_50", "95ci", "90ci", "50ci", "95_ci", "90_ci", "50_ci",
-    "pi", "pi95", "pi90", "pi50", "pi_95", "pi_90", "pi_50", "interval",
-})
-_POSTERIOR_SUMMARY_REF_KEYS = frozenset({"units", "unit", "label", "source", "method"})
-_POSTERIOR_SUMMARY_NOTE_KEYS = frozenset({"note", "notes"})
-_BENIGN_HOLDOUT_PROSE_NOTE_RE = re.compile(
-    r"^(?:[a-z0-9_]+_)?(?:note|notes|comment|comments|explanation|rationale|description)$"
-)
-_BENIGN_HOLDOUT_REF_RE = re.compile(
-    r"^(?:posterior|frozen_posterior|posterior_draws_source|posterior_(?:source|digest|file|path|sha256|status|method|label))$"
-)
-_REFIT_STEM_RE = re.compile(
-    r"(?:^|(?<=[^a-z0-9]))re[-_\s]?(?:fit(?:ted|ting|s)?|calibrat(?:ed|ing|ion|e|es)?|estimat(?:ed|ing|ion|e|es)?|tun(?:ed|ing|e|es)?|optimi[sz](?:ed|ing|ation|e|es)?)(?=$|[^a-z0-9])",
-    re.I,
-)
-_REFIT_CLAUSE_SPLIT_RE = re.compile(
-    r"[;,.(:]|\b(?:and|so|therefore|thus|hence|but|however|yet|though|although|then|later|after|before|until|when|once|because|since|subsequently|while|whereas)\b",
-    re.I,
-)
-_REFIT_CLAUSE_NEG_RE = re.compile(r"\b(?:no|not|without|never|neither|nor|non|zero)\b", re.I)
-_REFIT_SUFFIX_NEG_RE = re.compile(r"^(?:-free\b|\s*[:=]\s*(?:false|no|none|0)\b)", re.I)
-_POSTERIOR_KV_DUMP_RE = re.compile(r"[\{\}\[\]]|[a-z_][a-z0-9_]*\s*[:=]\s*[-+]?(?:\d|\.\d)", re.I)
-_PROSE_KV_ASSIGN_RE = re.compile(r"""["']?\b([a-z_][a-z0-9_]*)\b["']?\s*[:=]\s*(?:\[|[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)""", re.I)
-_NUM_PAT = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?"
-_PROSE_LONG_NUM_RUN_RE = re.compile(rf"(?<![a-z0-9_]){_NUM_PAT}(?:[\s,;]+{_NUM_PAT}){{6,}}(?![a-z0-9_])")
-_PROSE_STAT_KV_ALLOW = frozenset({
-    "p", "n", "df", "k", "r", "r2", "wape", "wis", "mae", "rmse", "mape", "crps",
-    "ci", "pi", "hr", "rr", "ve", "or", "irr", "cfr", "ifr", "ess", "rhat", "z", "t",
-    "lo", "hi", "low", "high", "min", "max", "mean", "median", "sd", "se", "year", "years",
-    "observed", "modeled", "predicted", "coverage", "residual", "cases", "deaths", "tests",
-    "positivity", "h1", "h2", "ensemble", "stacked",
-})
-_NUMERIC_TOKEN_RE = re.compile(r"(?<![a-z0-9_])[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?(?![a-z0-9_])")
-
-
-def _has_non_negated_refit_claim(val: str) -> bool:
-    for m in _REFIT_STEM_RE.finditer(val):
-        prefix = val[max(0, m.start() - 48): m.start()]
-        # Split prefix at punctuation or coordination/contrast/temporal conjunctions so "no constraints and refitted" never inherits negation
-        clause = _REFIT_CLAUSE_SPLIT_RE.split(prefix)[-1]
-        suffix = val[m.end(): m.end() + 24]
-        neg_ok = False
-        if (nm := list(_REFIT_CLAUSE_NEG_RE.finditer(clause))):
-            neg_ok = (len(clause) - nm[-1].start()) <= 42
-        if not (neg_ok or _REFIT_SUFFIX_NEG_RE.match(suffix)):
-            return True
-    return False
-
-
-def _is_benign_posterior_ref_string(val: Any) -> bool:
-    if val is None:
-        return True
-    if not isinstance(val, str) or len(val) > 300:
-        return False
-    if _POSTERIOR_KV_DUMP_RE.search(val):
-        return False
-    if len(_NUMERIC_TOKEN_RE.findall(val)) > 4:
-        return False
-    return not _has_non_negated_refit_claim(val)
-
-
-def _is_benign_prose_note_string(val: Any) -> bool:
-    """Validate descriptive prose notes allowing short inline summaries while blocking refit claims, raw draw runs, and parameter KV dumps."""
-    if val is None:
-        return True
-    if not isinstance(val, str) or len(val) > 1200:
-        return False
-    if "{" in val or "}" in val:
-        return False
-    if _PROSE_LONG_NUM_RUN_RE.search(val):
-        return False
-    if len(_NUMERIC_TOKEN_RE.findall(val)) > 24:
-        return False
-    non_stat_kv: list[str] = []
-    for m in _PROSE_KV_ASSIGN_RE.finditer(val):
-        k_low = m.group(1).lower()
-        k_toks = set(re.findall(r"[a-z0-9]+", k_low))
-        if k_low in _POSTERIOR_PARAM_STEM_BLOCK or bool(k_toks & _POSTERIOR_PARAM_STEM_BLOCK):
-            return False
-        if k_low not in _PROSE_STAT_KV_ALLOW:
-            non_stat_kv.append(k_low)
-    if len(non_stat_kv) >= 2:
-        return False
-    return not _has_non_negated_refit_claim(val)
-
-
-def _is_benign_prose_note_value(val: Any) -> bool:
-    """Allow None, a validated prose string, or a short list (<=8) of validated prose strings (total <=24 numbers)."""
-    if val is None:
-        return True
-    if isinstance(val, str):
-        return _is_benign_prose_note_string(val)
-    if isinstance(val, list) and len(val) <= 8 and all(isinstance(x, str) and _is_benign_prose_note_string(x) for x in val):
-        return sum(len(_NUMERIC_TOKEN_RE.findall(x)) for x in val) <= 24
-    return False
-
-
-def _is_finite_scalar(val: Any) -> bool:
-    if val is None:
-        return True
-    if isinstance(val, bool):
-        return False
-    if isinstance(val, int):
-        return True
-    return isinstance(val, float) and val == val and abs(val) != float("inf")
-
-
-def _is_ordered_ci_pair(val: Any) -> bool:
-    if val is None:
-        return True
-    if not (isinstance(val, list) and len(val) == 2):
-        return False
-    lo, hi = val[0], val[1]
-    if isinstance(lo, bool) or isinstance(hi, bool):
-        return False
-    if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float))):
-        return False
-    flo, fhi = float(lo), float(hi)
-    return flo == flo and fhi == fhi and abs(flo) != float("inf") and abs(fhi) != float("inf") and flo <= fhi
-
-
-def _is_safe_posterior_summary_dict(val: Any) -> bool:
-    """True only for compact scalar/ordered-2-CI posterior summary dicts (e.g. `{'median': 0.017, 'ci95': [0.013, 0.021]}`)."""
-    if not isinstance(val, dict) or not (1 <= len(val) <= 8):
-        return False
-    for k, v in val.items():
-        _, nk = _key_tokens(str(k))
-        if nk in _POSTERIOR_SUMMARY_SCALAR_KEYS:
-            if not _is_finite_scalar(v):
-                return False
-        elif nk in _POSTERIOR_SUMMARY_CI_KEYS:
-            if not _is_ordered_ci_pair(v):
-                return False
-        elif nk in _POSTERIOR_SUMMARY_REF_KEYS:
-            if not _is_benign_posterior_ref_string(v):
-                return False
-        elif nk in _POSTERIOR_SUMMARY_NOTE_KEYS:
-            if not _is_benign_prose_note_value(v):
-                return False
-        else:
-            return False
-    return True
-_BENIGN_HOLDOUT_FROZEN_TRUE_RE = re.compile(
-    r"^(?:(?:stage2b_|holdout_|holdout_eval_|post_unlock_|after_unlock_|policy_|replay_)?"
-    r"(?:no|zero|non)_?(?:post_unlock_|after_unlock_)?(?:refit|refitting|recalibration|reestimation)"
-    r"(?:_after_unlock|_post_unlock|_on_holdout|_performed|_verified|_enforced|_confirmed|_guaranteed)?"
-    r"|(?:stage2b_|holdout_|post_unlock_)?(?:refit_free|not_refitted|not_recalibrated)"
-    r"|uses_frozen_posterior|frozen_parameters(?:_used|_verified)?|parameters_(?:frozen|unchanged)|parameter_freeze_verified"
-    r"|fitted_model_unchanged|frozen_model_unchanged|model_frozen|calibration_frozen"
-    r"|posterior_frozen|posterior_unchanged|frozen_posterior(?:_used|_unchanged|_verified)?)$"
-)
-_BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE = re.compile(
-    r"^(?:(?:post_unlock_|after_unlock_|holdout_|stage2b_)?(?:(?:n|num)_?refits?|refits|refit_count))$"
-)
-_BENIGN_HOLDOUT_SEAL_META_RE = re.compile(
-    r"^(?:holdout_looks|seal_status|single_look(?:_enforced|_verified|_holdout|_discipline)?)$"
-)
-_VALID_BENIGN_SEAL_STATUSES = frozenset({
-    "sealed", "unlocked", "partially_sealed", "not_configured", "unsealed",
-    "literature_only", "unverified", "unlocked_no_refit", "frozen", "post_unlock",
-})
-_NON_REFIT_NEG_TOKENS = frozenset({"no", "not", "non", "without", "never", "zero", "free", "skip", "skipped", "avoid", "avoided"})
-_BENIGN_HOLDOUT_NON_REFIT_RE = re.compile(
-    r"^(?:(?:was_|is_|parameters?_|posterior_|model_|post_unlock_|after_unlock_|holdout_|holdout_eval_|stage2b_|layer_off_|policy_|replay_)?(?:refit|refitted|refitting|recalibrated|recalibration|reestimated|reestimation|retuned)(?:_performed|_status|_after_unlock|_post_unlock|_on_holdout|_used)?)$"
-)
-_DIAGNOSTIC_ECHO_TOKENS = frozenset("rhat psrf ess pareto stacking".split())
-_DIAGNOSTIC_ECHO_EXACT = frozenset({
-    "effective_sample_size", "r_hat", "r_hat_max", "split_rhat", "gelman_rubin",
-    "fork_invariance", "decision_flips", "decision_flip", "unanimous_fork_concordance",
-    "stacking_weights", "stacking_weights_used",
-})
-_DIAGNOSTIC_ECHO_PHRASE_RE = re.compile(r"(?:^|_)(?:effective_sample_size|r_hat|split_rhat|gelman_rubin)(?:$|_)")
-_MUTATION_PAYLOAD_TOKENS = frozenset(
-    "fitted param params parameter parameters prior priors likelihood likelihoods loglik elpd waic loo "
-    "trace traces chain chains theta smc mcmc amis mle coef coefs coefficient coefficients "
-    "hyperparam hyperparams hyperparameter hyperparameters refit refitted recalibrated reestimated retuned "
-    "rhat psrf ess pareto stacking".split()
-)
-_HARD_MUTATION_TOKENS = _MUTATION_PAYLOAD_TOKENS - _DIAGNOSTIC_ECHO_TOKENS
-_MUTATION_PAYLOAD_EXACT = frozenset({
-    "effective_sample_size", "r_hat", "r_hat_max", "split_rhat", "gelman_rubin",
-    "fork_invariance", "decision_flips", "decision_flip", "unanimous_fork_concordance",
-    "stacking_weights", "stacking_weights_used",
-})
-_HARD_MUTATION_PHRASE_RE = re.compile(
-    r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters)(?:$|_)"
-)
-_MUTATION_PAYLOAD_PHRASE_RE = re.compile(
-    r"(?:^|_)(?:log_lik|log_likelihood|loo_cv|psis_loo|train_fit|training_fit|train_wape|training_wape|in_sample_fit|in_sample_wape|rolling_origin|rolling_fit|posterior_draws|posterior_samples|mcmc_chains|fitted_params|fitted_parameters|effective_sample_size|r_hat)(?:$|_)"
-)
-_STATE_SKIP = frozenset("calibration.json calibration_fit.csv calibration_diagnostics_timeseries.csv stream_metadata.json observation_provenance.json holdout_seal_audit.json holdout_evaluations_log.json verifier_report.json policy_gate.json claim_review.json claim_provenance.json v3_handoff.json traceability.json contract_audit.json answer.json scenarios.csv scenarios.json sensitivity.json publication_brief.md governance_appendix.md".split())
 _PRE_UNLOCK_PRED_NAMES = (
     "pre_unlock_holdout_predictions.csv",
     "pre_unlock_holdout_predictions.json",
@@ -502,408 +242,38 @@ def select_calibration_freeze_files(model_dir: Path) -> tuple[dict[str, str], di
 def _hash_path_map(path_map: dict[str, str]) -> str:
     return hashlib.sha256("".join(f"{r}:{path_map[r]}\n" for r in sorted(path_map)).encode("utf-8")).hexdigest()
 
-def _key_tokens(key: str) -> tuple[set[str], str]:
-    toks = re.findall(r"[a-z0-9]+", str(key).strip().lower())
-    return set(toks), "_".join(toks)
+def _list_stage2a_core_output_files(app_dir: Path) -> list[str]:
+    """Return sorted Stage-2a core output files under `output/` that are byte-frozen and read-only after unlock."""
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return []
+    rels: list[str] = []
+    for name in _STAGE2A_FROZEN_CORE_FILES:
+        p = out_dir / name
+        if p.is_file() and not p.is_symlink():
+            rels.append(name)
+    for extra in sorted(out_dir.glob("calibration_fit_*.csv")):
+        if extra.is_file() and not extra.is_symlink():
+            rel = extra.relative_to(out_dir).as_posix()
+            if rel not in rels:
+                rels.append(rel)
+    return sorted(rels)
 
-def _is_core_cal_key(key: str) -> bool:
-    toks, norm = _key_tokens(key)
-    return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_CORE_TOKENS) or bool(_CAL_CORE_PHRASE_RE.search(norm)))
-
-def _is_protected_param_key(key: str) -> bool:
-    toks, norm = _key_tokens(key)
-    if norm == "likelihood_benchmark" or norm.endswith("_benchmark"):
-        return False
-    return bool(norm) and (norm.startswith("map_") or bool(toks & _CAL_PROTECTED_TOKENS) or bool(_CAL_PROTECTED_PHRASE_RE.search(norm)))
-
-def _is_valid_nonneg_count(val: Any) -> bool:
-    if isinstance(val, bool):
-        return False
-    if isinstance(val, int):
-        return val >= 0
-    if isinstance(val, float):
-        return val == val and abs(val) != float("inf") and val >= 0.0 and val.is_integer()
-    if isinstance(val, dict) and 0 < len(val) <= 20:
-        return all(
-            isinstance(k, str) and not isinstance(v, bool)
-            and (
-                (isinstance(v, int) and v >= 0)
-                or (isinstance(v, float) and v == v and abs(v) != float("inf") and v >= 0.0 and v.is_integer())
-            )
-            for k, v in val.items()
-        )
-    return False
-
-
-def _is_strict_forecast_scalar_or_ci(val: Any) -> bool:
-    """True only for `None`, a finite numeric scalar, or a 2-number credible interval `[lo, hi]`."""
-    if val is None:
-        return True
-    if isinstance(val, bool):
-        return False
-    if isinstance(val, int):
-        return True
-    if isinstance(val, float):
-        return val == val and abs(val) != float("inf")
-    if isinstance(val, list) and len(val) == 2:
-        return all(
-            (isinstance(x, int) and not isinstance(x, bool))
-            or (isinstance(x, float) and x == x and abs(x) != float("inf"))
-            for x in val
-        )
-    return False
-
-
-def _classify_ppc_summary(val: Any, *, _depth: int = 0, _budget: list[int] | None = None) -> str | None:
-    """Classify a PPC summary value as benign (`None`), `'metadata_schema'`, or `'hard_mutation'`."""
-    budget = _budget if _budget is not None else [48]
-    if val is None or isinstance(val, (bool, int)):
-        budget[0] -= 1
-        return None if budget[0] >= 0 else "hard_mutation"
-    if isinstance(val, float):
-        budget[0] -= 1
-        return None if (budget[0] >= 0 and val == val and abs(val) != float("inf")) else "hard_mutation"
-    if isinstance(val, str):
-        budget[0] -= 1
-        return None if (budget[0] >= 0 and _is_benign_posterior_ref_string(val)) else "hard_mutation"
-    if _depth >= 2:
-        return "hard_mutation"
-    if isinstance(val, list):
-        # Allow only 2-element numeric/benign-string credible interval bounds [lo, hi], never raw draw arrays or matrices
-        if len(val) > 2:
-            return "hard_mutation"
-        for x in val:
-            budget[0] -= 1
-            if budget[0] < 0 or isinstance(x, bool):
-                return "hard_mutation"
-            if isinstance(x, int):
-                continue
-            if isinstance(x, float) and x == x and abs(x) != float("inf"):
-                continue
-            if isinstance(x, str) and _is_benign_posterior_ref_string(x):
-                continue
-            return "hard_mutation"
-        return None
-    if isinstance(val, dict):
-        if len(val) > 24:
-            return "hard_mutation"
-        saw_schema = False
-        for k, v in val.items():
-            cls = _classify_mutation_payload_key(str(k), v)
-            if cls == "hard_mutation":
-                return "hard_mutation"
-            if cls == "metadata_schema":
-                saw_schema = True
-                continue
-            sub = _classify_ppc_summary(v, _depth=_depth + 1, _budget=budget)
-            if sub == "hard_mutation":
-                return "hard_mutation"
-            if sub == "metadata_schema":
-                saw_schema = True
-        return "metadata_schema" if saw_schema else None
-    return "hard_mutation"
-
-
-def _is_safe_ppc_summary(val: Any, *, _depth: int = 0) -> bool:
-    return _classify_ppc_summary(val, _depth=_depth) is None
-
-
-def _is_post_unlock_addon_key(key: str) -> bool:
-    _, norm = _key_tokens(key)
-    return bool(norm) and (norm in _POST_UNLOCK_ADDONS or bool(_POST_UNLOCK_ADDON_RE.match(norm)))
-
-
-_COUNT_BLOCK_TOKENS = frozenset(
-    "effective refit refitted recalibrated reestimated retuned mcmc smc amis "
-    "rhat psrf ess pareto train training fitted rolling stacking".split()
-)
-
-
-def _is_safe_echo_value(val: Any, *, _depth: int = 0, _budget: list[int] | None = None) -> bool:
-    """True if `val` is a compact read-only diagnostic summary (never a raw draw array or nested refit payload)."""
-    budget = _budget if _budget is not None else [24]
-    if val is None or isinstance(val, (bool, int)):
-        budget[0] -= 1
-        return budget[0] >= 0
-    if isinstance(val, float):
-        budget[0] -= 1
-        return budget[0] >= 0 and val == val and abs(val) != float("inf")
-    if isinstance(val, str):
-        budget[0] -= 1
-        return budget[0] >= 0 and _is_benign_posterior_ref_string(val)
-    if _depth >= 2:
-        return False
-    if isinstance(val, list):
-        if _depth >= 1 or len(val) > 12:
-            return False
-        for x in val:
-            budget[0] -= 1
-            if budget[0] < 0:
-                return False
-            if not (
-                x is None
-                or isinstance(x, (bool, int))
-                or (isinstance(x, float) and x == x and abs(x) != float("inf"))
-                or (isinstance(x, str) and _is_benign_posterior_ref_string(x))
-            ):
-                return False
-        return True
-    if isinstance(val, dict):
-        if len(val) > 16:
-            return False
-        for k, v in val.items():
-            if _classify_mutation_payload_key(str(k), v) == "hard_mutation":
-                return False
-            if not _is_safe_echo_value(v, _depth=_depth + 1, _budget=budget):
-                return False
-        return True
-    return False
-
-
-_DRAW_SAMPLE_TOKENS = frozenset({"draws", "draw", "samples", "sample"})
-
-
-def _classify_mutation_payload_key(key: str, val: Any) -> str | None:
-    """Classify a post-unlock replay key as benign (`None`), transient `'metadata_schema'`, or `'hard_mutation'`."""
-    toks, norm = _key_tokens(key)
-    if not norm:
-        return None
-    if _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm):
-        if isinstance(val, bool):
-            return None if val is True else "hard_mutation"
-        if _BENIGN_HOLDOUT_REF_RE.match(norm):
-            return None if _is_benign_posterior_ref_string(val) else "hard_mutation"
-        return "hard_mutation"
-    if _BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE.match(norm):
-        if isinstance(val, bool):
-            return "hard_mutation"
-        if isinstance(val, int) and val == 0:
-            return None
-        if isinstance(val, float) and val == 0.0:
-            return None
-        return "hard_mutation"
-    if _BENIGN_HOLDOUT_SEAL_META_RE.match(norm):
-        if norm == "holdout_looks":
-            if val is None or (isinstance(val, int) and not isinstance(val, bool) and val in (0, 1)):
-                return None
-            if isinstance(val, float) and val in (0.0, 1.0):
-                return None
-            return "hard_mutation"
-        if norm == "seal_status":
-            if val is None or (isinstance(val, str) and val.strip().lower() in _VALID_BENIGN_SEAL_STATUSES):
-                return None
-            return "hard_mutation"
-        if isinstance(val, bool):
-            return None if val is True else "hard_mutation"
-        return "hard_mutation"
-    if _BENIGN_HOLDOUT_NON_REFIT_RE.match(norm) and not (toks & _NON_REFIT_NEG_TOKENS):
-        if val is False or (isinstance(val, str) and val.strip().lower() in ("none", "no", "false")):
-            return None
-        return "hard_mutation"
-    if _BENIGN_HOLDOUT_REF_RE.match(norm):
-        return None if _is_benign_posterior_ref_string(val) else "hard_mutation"
-    if norm in _DIAGNOSTIC_ECHO_EXACT:
-        return "metadata_schema" if _is_safe_echo_value(val) else "hard_mutation"
-    if _BENIGN_HOLDOUT_COUNT_RE.match(norm):
-        if toks & _COUNT_BLOCK_TOKENS:
-            return "hard_mutation"
-        return None if _is_valid_nonneg_count(val) else "hard_mutation"
-    if norm.startswith("map_") or bool(toks & _HARD_MUTATION_TOKENS) or bool(_HARD_MUTATION_PHRASE_RE.search(norm)) or bool(_REFIT_STEM_RE.search(norm)):
-        return "hard_mutation"
-    norm_no_oos = re.sub(r"(?:^|_)out_of_sample(?:$|_)", "_", norm).strip("_")
-    toks_no_oos = set(norm_no_oos.split("_")) if norm_no_oos else set()
-    if toks_no_oos & _DRAW_SAMPLE_TOKENS:
-        return "hard_mutation"
-    if _BENIGN_HOLDOUT_PROSE_NOTE_RE.match(norm):
-        return None if _is_benign_prose_note_value(val) else "hard_mutation"
-    if bool(toks & _DIAGNOSTIC_ECHO_TOKENS) or bool(_DIAGNOSTIC_ECHO_PHRASE_RE.search(norm)):
-        return "metadata_schema" if _is_safe_echo_value(val) else "hard_mutation"
-    if _BENIGN_HOLDOUT_PPC_RE.match(norm):
-        return _classify_ppc_summary(val)
-    if bool(toks_no_oos & {"posterior", "posteriors"}):
-        if toks_no_oos & _POSTERIOR_PARAM_STEM_BLOCK:
-            return "hard_mutation"
-        if _BENIGN_HOLDOUT_POSTERIOR_SUMMARY_RE.match(norm):
-            if isinstance(val, dict):
-                return None if _is_safe_posterior_summary_dict(val) else "hard_mutation"
-            if isinstance(val, list):
-                return None if _is_ordered_ci_pair(val) else "hard_mutation"
-        if _BENIGN_HOLDOUT_FORECAST_SCALAR_RE.match(norm):
-            return None if _is_finite_scalar(val) else "hard_mutation"
-        if _BENIGN_HOLDOUT_FORECAST_CI_RE.match(norm):
-            return None if _is_ordered_ci_pair(val) else "hard_mutation"
-        return "hard_mutation"
-    return None
-
-
-def _is_mutation_payload_key(key: str, val: Any) -> bool:
-    return _classify_mutation_payload_key(key, val) is not None
-
-
-def _scan_post_unlock_payload(obj: Any, prefix: str = "") -> tuple[list[str], list[str]]:
-    """Return `(hard_mutation_paths, metadata_schema_paths)` inside a post-unlock replay dict/list."""
-    hard_hits: list[str] = []
-    schema_hits: list[str] = []
-
-    def _walk(cur: Any, path: str) -> None:
-        if isinstance(cur, dict):
-            for k, v in cur.items():
-                ks = str(k)
-                cp = f"{path}.{ks}" if path else ks
-                cls = _classify_mutation_payload_key(ks, v)
-                if cls == "hard_mutation":
-                    hard_hits.append(cp)
-                    continue
-                if cls == "metadata_schema":
-                    schema_hits.append(cp)
-                    continue
-                if isinstance(v, (dict, list)):
-                    _walk(v, cp)
-        elif isinstance(cur, list):
-            for i, x in enumerate(cur):
-                if isinstance(x, (dict, list)):
-                    _walk(x, f"{path}[{i}]")
-
-    _walk(obj, prefix)
-    return hard_hits, schema_hits
-
-
-def _contains_hard_mutation_payload(obj: Any) -> bool:
-    hard_hits, _ = _scan_post_unlock_payload(obj)
-    return bool(hard_hits)
-
-
-def _contains_mutation_payload(obj: Any) -> bool:
-    hard_hits, schema_hits = _scan_post_unlock_payload(obj)
-    return bool(hard_hits or schema_hits)
-
-def is_post_unlock_metadata_key(key: str, *, depth: int = 0, parent_key: str = "", in_protected_subtree: bool = False, in_cv_subtree: bool = False) -> bool:
-    """True if a `calibration.json` key is legitimate host/Stage-2b metadata, holdout eval, or timing info."""
-    kl = str(key).strip().lower()
-    if not kl or in_protected_subtree:
-        return False
-    _, norm = _key_tokens(kl)
-    if not in_cv_subtree and norm and (
-        _BENIGN_HOLDOUT_FROZEN_TRUE_RE.match(norm)
-        or _BENIGN_HOLDOUT_ZERO_REFIT_COUNT_RE.match(norm)
-        or _BENIGN_HOLDOUT_SEAL_META_RE.match(norm)
-    ):
-        return True
-    if _is_core_cal_key(kl):
-        return False
-    if (depth == 0 and (kl in _CAL_TOP_EPHEMERAL or kl in _CAL_TOP_META)) or kl in _CAL_EPHEMERAL_KEYS or kl in _CAL_POST_META_KEYS:
-        return True
-    pl = str(parent_key).strip().lower()
-    if (pl and (pl == "stage2a_status" or pl.endswith(("_status", "_gate", "_audit"))) and kl in _STATUS_PARENT_META) or (pl.endswith("_benchmark") and kl in ("seconds", "omp_num_threads")) or kl.endswith(("_notes", "_reason", "_reasons")):
-        return True
-    if any(t in kl for t in _CAL_EPHEMERAL_SUBSTRS) or _CAL_EPHEMERAL_RE.search(norm):
-        return True
-    has_pre = bool(_CAL_PREHOLDOUT_RE.search(norm))
-    if in_cv_subtree:
-        return False
-    rem = re.sub(r"_+", "_", re.sub(r"(?:^|_)(?:pre_?holdout|pre_?unlock)(?=$|_)", "_", norm)).strip("_")
-    if rem and _CAL_HOLDOUT_RE.search(rem):
-        return True
-    return False if (has_pre or bool(_CAL_PREHOLDOUT_CV_RE.search(norm))) else bool(_CAL_POST_META_RE.search(norm))
-
-def strip_post_unlock_metadata(
-    obj: Any,
-    *,
-    _depth: int = 0,
-    _parent_key: str = "",
-    _in_protected: bool = False,
-    _in_cv: bool = False,
-    locked_top_keys: frozenset[str] | set[str] | None = None,
-) -> Any:
-    """Recursively strip post-unlock holdout/gate/timing metadata while preserving core calibration payloads."""
-    if isinstance(obj, list):
-        return [strip_post_unlock_metadata(x, _depth=_depth + 1, _parent_key=_parent_key, _in_protected=_in_protected, _in_cv=_in_cv) for x in obj]
-    if not isinstance(obj, dict):
-        return obj
-    out: dict[str, Any] = {}
-    for k, v in obj.items():
-        ks, kl = str(k), str(k).strip().lower()
-        if _depth == 0 and locked_top_keys and ks in locked_top_keys:
-            out[k] = v
-            continue
-        is_meta = is_post_unlock_metadata_key(ks, depth=_depth, parent_key=_parent_key, in_protected_subtree=_in_protected, in_cv_subtree=_in_cv)
-        if is_meta:
-            _, norm_k = _key_tokens(ks)
-            key_cls = _classify_mutation_payload_key(ks, v)
-            allow_echo_only = (_depth == 0 and norm_k in _REPLAY_ECHO_SUBTREES)
-            container_bad = isinstance(v, (dict, list)) and (
-                _contains_hard_mutation_payload(v) if allow_echo_only else _contains_mutation_payload(v)
-            )
-            if (
-                key_cls == "hard_mutation"
-                or (key_cls == "metadata_schema" and not allow_echo_only)
-                or (kl == "status" and (not isinstance(v, str) or _CAL_FAILURE_STATUS_RE.search(v)))
-                or ((kl in _CAL_TEXT_META or kl.endswith(("_notes", "_reason", "_reasons"))) and not (v is None or isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v))))
-                or container_bad
-            ):
-                # Preserve the offending metadata block verbatim so nested refit flags cannot be recursively stripped
-                out[k] = v
-                continue
-        if not is_meta:
-            cleaned = strip_post_unlock_metadata(v, _depth=_depth + 1, _parent_key=ks, _in_protected=_in_protected or _is_protected_param_key(ks), _in_cv=_in_cv or bool(_CAL_PREHOLDOUT_CV_RE.search(_key_tokens(ks)[1])))
-            if not (isinstance(v, dict) and isinstance(cleaned, dict) and not cleaned):
-                out[k] = cleaned
-    return out
-
-_strip_holdout_and_ephemeral = strip_post_unlock_metadata
 
 def _list_existing_replay_files(app_dir: Path) -> list[str]:
-    """Return any standalone replay JSON files already present in `output/` at unlock time so they stay SHA-256 frozen."""
+    """Return any standalone holdout/replay files already present in `output/` at unlock so they stay byte-frozen."""
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
         return []
     return [
         p.relative_to(out_dir).as_posix()
         for p in sorted(out_dir.rglob("*"))
-        if p.is_file() and not p.is_symlink() and _STANDALONE_REPLAY_JSON_RE.match(p.name.lower())
+        if p.is_file() and not p.is_symlink() and _STANDALONE_REPLAY_FILE_RE.match(p.name.lower())
     ]
 
 
-def _list_locked_preunlock_meta_keys(app_dir: Path) -> list[str]:
-    """Return top-level replay/metadata keys already present in `calibration.json` at unlock with non-benign payloads."""
-    cal_p = app_dir / "output" / "calibration.json"
-    try:
-        if not (cal_p.is_file() and not cal_p.is_symlink()):
-            return []
-        doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
-        if not isinstance(doc, dict):
-            return []
-        locked: list[str] = []
-        for k, v in doc.items():
-            ks = str(k)
-            if is_post_unlock_metadata_key(ks, depth=0) or _is_post_unlock_addon_key(ks):
-                if _classify_mutation_payload_key(ks, v) is not None or (isinstance(v, (dict, list)) and _contains_mutation_payload(v)):
-                    locked.append(ks)
-        return sorted(locked)
-    except Exception:
-        return []
-
-
-def _list_calibration_json_keys(app_dir: Path, *, locked_top_keys: frozenset[str] | set[str] | None = None) -> list[str]:
-    cal_p = app_dir / "output" / "calibration.json"
-    try:
-        if cal_p.is_file() and not cal_p.is_symlink() and isinstance(doc := json.loads(cal_p.read_text(encoding="utf-8", errors="replace")), dict):
-            return sorted(strip_post_unlock_metadata(doc, locked_top_keys=locked_top_keys).keys())
-    except Exception:
-        pass
-    return []
-
-def _canon_csv_num(val: Any) -> str:
-    s = str(val or "").strip()
-    if not s:
-        return ""
-    try:
-        f = float(s)
-        return s if (f != f or abs(f) == float("inf")) else f"{(0.0 if f == 0.0 else f):.6g}"
-    except ValueError:
-        return s.lower()
-
 def _list_calibration_state_files(app_dir: Path) -> list[str]:
+    """Return posterior/sampler/stacking state files in `output/` (excludes Stage-2b holdout_eval/holdout_fit & downstream policy tables)."""
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
         return []
@@ -913,16 +283,9 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         if not p.is_file() or p.is_symlink() or any(nl.endswith(s) for s in _STATE_IMG_DOC_SUFS):
             continue
         rel = p.relative_to(out_dir).as_posix()
-        if rel.lower() in _STATE_SKIP:
+        if rel.lower() in _STATE_SKIP or _STANDALONE_REPLAY_FILE_RE.match(nl):
             continue
-        if _STANDALONE_REPLAY_JSON_RE.match(nl):
-            try:
-                rdoc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                rels.append(rel)
-                continue
-            if not isinstance(rdoc, dict) or _contains_hard_mutation_payload(rdoc):
-                rels.append(rel)
+        if rel.startswith("calibration_fit_") and nl.endswith(".csv"):
             continue
         stem_t = {t for t in re.split(r"[^a-z0-9]+", p.stem.lower()) if t}
         path_t = {t for t in re.split(r"[^a-z0-9]+", rel.lower()) if t}
@@ -944,174 +307,40 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
     return rels
 
 
+def _hash_output_files(app_dir: Path, rels: list[str] | set[str]) -> dict[str, str]:
+    out_dir = app_dir / "output"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return {}
+    out: dict[str, str] = {}
+    for rel in sorted(rels):
+        p = out_dir / rel
+        if p.is_file() and not p.is_symlink():
+            out[rel] = _sha256_file(p)
+    return out
+
+
 def calibration_state_digest(
     app_dir: Path,
     *,
     frozen_state_files: list[str] | None = None,
-    frozen_cal_keys: list[str] | None = None,
-    locked_cal_meta_keys: list[str] | None = None,
+    frozen_core_files: list[str] | None = None,
 ) -> str:
-    """Hash frozen pre-holdout calibration state (`calibration.json` core payload, pre-holdout CSV rows, posterior files)."""
+    """Raw byte SHA-256 digest over frozen Stage-2a outputs (`calibration.json`, `calibration_fit.csv`, posterior files).
+
+    Stage-2a artifacts are frozen read-only (`0444`) at unlock; Stage-2b writes post-unlock holdout scoring
+    exclusively to separate `output/holdout_eval.json` and `output/holdout_fit.csv` files (zero key regexes).
+    """
     out_dir, h = app_dir / "output", hashlib.sha256()
     if not out_dir.is_dir() or out_dir.is_symlink():
         return h.hexdigest()
-    locked_meta = set(locked_cal_meta_keys or ())
-    cal_p = out_dir / "calibration.json"
-    if cal_p.is_file() and not cal_p.is_symlink():
-        try:
-            doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict):
-                pre_doc = strip_post_unlock_metadata(doc, locked_top_keys=locked_meta)
-                if frozen_cal_keys is not None:
-                    uncond = _CAL_TOP_EPHEMERAL | _CAL_EPHEMERAL_KEYS | _CAL_POST_META_KEYS
-                    valid_f = {k for k in frozen_cal_keys if k.strip().lower() not in uncond} | locked_meta
-                    cur_k = set()
-                    for k, v in pre_doc.items():
-                        _, norm_k = _key_tokens(str(k))
-                        if k not in valid_f and _is_post_unlock_addon_key(k):
-                            if norm_k in _REPLAY_ECHO_SUBTREES:
-                                if not _contains_hard_mutation_payload(v):
-                                    continue
-                            elif not _contains_mutation_payload(v):
-                                continue
-                        cur_k.add(k)
-                    pre_doc = {k: pre_doc.get(k, "<MISSING>") for k in sorted(valid_f | cur_k)}
-                h.update(("calibration.json:" + json.dumps(pre_doc, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8"))
-            else:
-                h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
-        except Exception:
-            h.update(f"calibration.json:{_sha256_file(cal_p)}\n".encode("utf-8"))
-    fit_p = out_dir / "calibration_fit.csv"
-    if fit_p.is_file() and not fit_p.is_symlink():
-        try:
-            with fit_p.open(encoding="utf-8", errors="replace") as fh:
-                kept = sorted(
-                    json.dumps((
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["split"]), _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["period"])),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["stratum"]), _fit_row_ci(r, _FIT_CSV_ALIASES["metric"]),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["observed"])), _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["modeled"])),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci_low"])),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci_high"])),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci50_low"])),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["ci50_high"])),
-                        _canon_csv_num(_fit_row_ci(r, _FIT_CSV_ALIASES["pit"])),
-                        # Freeze ALL scoring-eligibility, grouping, forecast-identity, and calendar columns (#543-#546)
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["model"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["origin_period"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["horizon"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["date_start"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["date_end"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["cadence"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["units"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["unit_group"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["scoring_role"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["entered_objective"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["derived_from"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["is_missing"]),
-                        _fit_row_ci(r, _FIT_CSV_ALIASES["obs_id"]),
-                    ), ensure_ascii=True)
-                    for r in csv.DictReader(fh)
-                    if any(str(v or "").strip() for v in r.values()) and not _is_holdout_fit_split(_fit_row_ci(r, _FIT_CSV_ALIASES["split"]))
-                )
-            h.update(("calibration_fit_preholdout:" + "\n".join(kept) + "\n").encode("utf-8"))
-        except Exception:
-            h.update(f"calibration_fit.csv:{_sha256_file(fit_p)}\n".encode("utf-8"))
-    diag_p = out_dir / "calibration_diagnostics_timeseries.csv"
-    if diag_p.is_file() and not diag_p.is_symlink():
-        try:
-            with diag_p.open(encoding="utf-8", errors="replace") as fh:
-                kept_d: list[str] = []
-                for r in csv.DictReader(fh):
-                    if not any(str(v or "").strip() for v in r.values()) or _is_holdout_fit_split(r.get("split") or ""):
-                        continue
-                    # Hash complete non-empty pre-holdout diagnostic row contract (allows appending holdout rows/empty cols)
-                    canon_row: dict[str, str] = {}
-                    for k, v in r.items():
-                        if k is None:
-                            continue
-                        kl = str(k).strip().lower()
-                        sv = str(v or "").strip()
-                        if not kl or not sv:
-                            continue
-                        canon_row[kl] = _canon_csv_num(sv) if kl in (
-                            "period", "observed", "modeled", "predicted", "ci_low", "ci_high",
-                            "ci50_low", "ci50_high", "h1", "h2", "h3",
-                            "h1_ci_low", "h1_ci_high", "h2_ci_low", "h2_ci_high", "h3_ci_low", "h3_ci_high",
-                        ) else sv.lower()
-                    if canon_row:
-                        kept_d.append(json.dumps(canon_row, sort_keys=True, ensure_ascii=True))
-                if kept_d:
-                    kept_d.sort()
-                    h.update(("calibration_diag_preholdout:" + "\n".join(kept_d) + "\n").encode("utf-8"))
-        except Exception:
-            h.update(f"calibration_diagnostics_timeseries.csv:{_sha256_file(diag_p)}\n".encode("utf-8"))
-    smeta_p = out_dir / "stream_metadata.json"
-    if smeta_p.is_file() and not smeta_p.is_symlink():
-        h.update(f"stream_metadata.json:{_sha256_file(smeta_p)}\n".encode("utf-8"))
+    core_rels = sorted(set(frozen_core_files)) if frozen_core_files is not None else _list_stage2a_core_output_files(app_dir)
+    for rel in core_rels:
+        p = out_dir / rel
+        h.update(f"core:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))
     for rel in sorted(set(_list_calibration_state_files(app_dir)) | set(frozen_state_files or ())):
         p = out_dir / rel
         h.update(f"state:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))
     return h.hexdigest()
-
-
-def _collect_post_unlock_schema_violations(
-    app_dir: Path,
-    *,
-    frozen_state_files: list[str] | None = None,
-    frozen_cal_keys: list[str] | None = None,
-    locked_cal_meta_keys: list[str] | None = None,
-    baseline_violations: list[str] | None = None,
-) -> list[str]:
-    """Find read-only diagnostic-echo keys in NEW post-unlock replay files or stripped replay blocks of calibration.json."""
-    out_dir = app_dir / "output"
-    if not out_dir.is_dir() or out_dir.is_symlink():
-        return []
-    frozen_set = set(frozen_state_files or ())
-    locked_meta = set(locked_cal_meta_keys or ())
-    base_viols = set(baseline_violations or ())
-    violations: list[str] = []
-    for p in sorted(out_dir.rglob("*")):
-        if not p.is_file() or p.is_symlink():
-            continue
-        nl = p.name.lower()
-        if not _STANDALONE_REPLAY_JSON_RE.match(nl):
-            continue
-        rel = p.relative_to(out_dir).as_posix()
-        if rel in frozen_set:
-            continue
-        try:
-            rdoc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            continue
-        if isinstance(rdoc, dict):
-            _, schema_h = _scan_post_unlock_payload(rdoc)
-            for sp in schema_h:
-                violations.append(f"output/{rel}:{sp}")
-
-    cal_p = out_dir / "calibration.json"
-    if cal_p.is_file() and not cal_p.is_symlink():
-        try:
-            doc = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            doc = None
-        if isinstance(doc, dict):
-            uncond = _CAL_TOP_EPHEMERAL | _CAL_EPHEMERAL_KEYS | _CAL_POST_META_KEYS
-            valid_f = ({k for k in frozen_cal_keys if k.strip().lower() not in uncond} | locked_meta) if frozen_cal_keys is not None else locked_meta
-            for k, v in doc.items():
-                ks = str(k)
-                if ks in locked_meta or (frozen_cal_keys is not None and ks in valid_f):
-                    continue
-                _, norm_k = _key_tokens(ks)
-                is_replay_top = norm_k in _REPLAY_ECHO_SUBTREES and (is_post_unlock_metadata_key(ks, depth=0) or _is_post_unlock_addon_key(ks))
-                if not is_replay_top:
-                    if is_post_unlock_metadata_key(ks, depth=0) and _classify_mutation_payload_key(ks, v) == "metadata_schema":
-                        violations.append(f"output/calibration.json:{ks}")
-                    continue
-                if isinstance(v, (dict, list)) and not _contains_hard_mutation_payload(v):
-                    _, schema_h = _scan_post_unlock_payload(v, ks)
-                    for sp in schema_h:
-                        violations.append(f"output/calibration.json:{sp}")
-    return [v for v in dict.fromkeys(violations) if v not in base_viols]
 
 def hash_selected_files(root: Path, rel_paths: list[str]) -> str:
     return hashlib.sha256("".join(f"{r}:{_sha256_file(root / r) if ((root / r).is_file() and not (root / r).is_symlink()) else 'MISSING'}\n" for r in sorted(rel_paths)).encode("utf-8")).hexdigest()
@@ -2243,8 +1472,7 @@ class HoldoutSealManager:
         state_dig = calibration_state_digest(
             self.app_dir,
             frozen_state_files=led.get("pre_holdout_state_files"),
-            frozen_cal_keys=led.get("pre_holdout_cal_json_keys"),
-            locked_cal_meta_keys=led.get("pre_holdout_locked_meta_keys"),
+            frozen_core_files=led.get("pre_holdout_core_files"),
         ) if led.get("pre_holdout_cal_state_digest") is not None else None
         base_preds = led.get("pre_unlock_predictions_sha256") if isinstance(led.get("pre_unlock_predictions_sha256"), dict) else {}
         pred_dig = _hash_path_map(self._collect_pre_unlock_predictions()) if (base_preds and led.get("freeze_digest_includes_preds")) else None
@@ -2257,7 +1485,7 @@ class HoldoutSealManager:
         return code_dig, state_dig, frozen_dig, _hash_path_map(cur_drv)
 
     def _diagnose_core_changes(self, led: dict[str, Any], *, code_ok: bool, state_ok: bool, preds_ok: bool | None) -> list[str]:
-        """Return concrete file/artifact hints explaining which frozen core components changed."""
+        """Return concrete file hints explaining which byte-frozen core components changed."""
         details: list[str] = []
         if not code_ok:
             model_dir = self.app_dir / "model"
@@ -2284,31 +1512,32 @@ class HoldoutSealManager:
                 if name not in base_preds:
                     details.append(f"output/{name} (added)")
         if not state_ok:
-            pre_sf = set(led.get("pre_holdout_state_files") or ())
-            cur_sf = set(_list_calibration_state_files(self.app_dir))
-            for rel in sorted(cur_sf - pre_sf):
-                offending = ""
-                if _STANDALONE_REPLAY_JSON_RE.match(Path(rel).name.lower()):
-                    try:
-                        rdoc = json.loads((self.app_dir / "output" / rel).read_text(encoding="utf-8", errors="replace"))
-                        if isinstance(rdoc, dict):
-                            h_hits, _ = _scan_post_unlock_payload(rdoc)
-                            if h_hits:
-                                offending = f": {', '.join(h_hits[:4])}"
-                        else:
-                            offending = ": non_dict_json"
-                    except Exception:
-                        offending = ": unreadable_json"
-                details.append(f"output/{rel} (new_state_or_refit_payload{offending})")
-            for rel in sorted(pre_sf - cur_sf):
-                if not (self.app_dir / "output" / rel).is_file():
+            pre_core_hashes = dict(led.get("pre_holdout_core_hashes") or {})
+            cur_core_hashes = _hash_output_files(self.app_dir, list(pre_core_hashes.keys()))
+            for rel, sha in sorted(pre_core_hashes.items()):
+                cur = cur_core_hashes.get(rel)
+                if cur is None:
                     details.append(f"output/{rel} (deleted)")
+                elif cur != sha:
+                    details.append(f"output/{rel} (modified)")
+            pre_sf = set(led.get("pre_holdout_state_files") or ())
+            pre_state_hashes = dict(led.get("pre_holdout_state_hashes") or {})
+            cur_sf = set(_list_calibration_state_files(self.app_dir))
+            cur_state_hashes = _hash_output_files(self.app_dir, pre_sf | cur_sf)
+            for rel in sorted(cur_sf - pre_sf):
+                details.append(f"output/{rel} (new_state_file)")
+            for rel in sorted(pre_sf):
+                cur = cur_state_hashes.get(rel)
+                if cur is None:
+                    details.append(f"output/{rel} (deleted)")
+                elif rel in pre_state_hashes and cur != pre_state_hashes[rel]:
+                    details.append(f"output/{rel} (modified)")
             if not any(d.startswith("output/") for d in details):
-                details.append("output/calibration.json_or_preholdout_state (modified)")
+                details.append("output/frozen_stage2a_state (modified)")
         return details[:12]
 
     def verify_frozen_integrity(self, ledger: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Verify frozen calibration code + `calibration.json`/posterior state + optional pre-unlock predictions against unlock baseline."""
+        """Verify byte-frozen Stage-2a code, outputs, posterior state, and optional pre-unlock predictions against unlock baseline."""
         led = ledger if ledger is not None else self.load_ledger()
         base = led.get("pre_holdout_freeze_digest")
         if base is None:
@@ -2327,43 +1556,37 @@ class HoldoutSealManager:
             cur_preds = self._collect_pre_unlock_predictions()
             preds_ok = (cur_preds == base_preds)
         core_ok = (cur_dig == base) and (preds_ok is not False)
-        schema_viols = _collect_post_unlock_schema_violations(
-            self.app_dir,
-            frozen_state_files=led.get("pre_holdout_state_files"),
-            frozen_cal_keys=led.get("pre_holdout_cal_json_keys"),
-            locked_cal_meta_keys=led.get("pre_holdout_locked_meta_keys"),
-            baseline_violations=led.get("pre_holdout_schema_violations"),
-        )
-        ok = core_ok and (not schema_viols)
+        ok = core_ok
         frozen_path_ok = (bool(core_ok) and bool(c_ok) and bool(s_ok) and bool(preds_ok)) if base_preds else None
         changed_details: list[str] = []
         if ok:
             scope = None
-        elif not core_ok:
+        else:
             changed_details = self._diagnose_core_changes(led, code_ok=c_ok, state_ok=s_ok, preds_ok=preds_ok)
             if preds_ok is False:
                 scope = "pre_unlock_predictions"
             else:
                 scope = "code_and_state" if (not c_ok and not s_ok) else ("code" if not c_ok else ("state" if not s_ok else "frozen_model"))
-        else:
-            scope = "metadata_schema"
-            changed_details = list(schema_viols[:12])
         return {
             "ok": ok, "core_ok": core_ok, "code_unchanged": c_ok, "state_unchanged": s_ok,
             "predictions_unchanged": preds_ok, "frozen_prediction_path_verified": frozen_path_ok,
             "changed_scope": scope, "changed_details": changed_details,
-            "metadata_schema_violations": schema_viols[:12],
+            "metadata_schema_violations": [],
             "holdout_looks": int(led.get("holdout_looks", 0)),
             "baseline_digest": base, "current_digest": cur_dig,
         }
 
     def freeze_pre_holdout_readonly(self, ledger: dict[str, Any] | None = None) -> int:
-        """Clear write permission bits (`mode & ~0o222`) on frozen calibration modules, posterior state, and pre-unlock predictions."""
+        """Clear write permission bits (`mode & ~0o222`) on frozen Stage-2a modules, core outputs, posterior state, and pre-unlock predictions."""
         led = ledger if ledger is not None else self.load_ledger()
         if led.get("currently_sealed") or led.get("seal_status") != "unlocked": return 0
         n_locked, app_root = 0, self.app_dir.resolve()
         pred_names = tuple((led.get("pre_unlock_predictions_sha256") or {}).keys())
-        out_rels = list(dict.fromkeys(list(led.get("pre_holdout_state_files") or ()) + list(pred_names)))
+        out_rels = list(dict.fromkeys(
+            list(led.get("pre_holdout_core_files") or ())
+            + list(led.get("pre_holdout_state_files") or ())
+            + list(pred_names)
+        ))
         for base, rels, check_cal in (
             (self.app_dir / "model", (led.get("pre_holdout_freeze_files") or {}).keys(), True),
             (self.app_dir / "output", out_rels, False),
@@ -2379,31 +1602,26 @@ class HoldoutSealManager:
         return n_locked
 
     def unlock_for_holdout(self) -> dict[str, Any]:
-        """Freeze Stage-2a calibration files + fitted state + optional pre-unlock predictions and atomically restore raw `sealed_vault/`."""
+        """Byte-freeze Stage-2a calibration modules, core outputs, posterior state, and optional pre-unlock predictions, then restore raw `sealed_vault/`."""
         led = self.load_ledger()
         was_sealed = bool(led.get("currently_sealed"))
         if led.get("pre_holdout_freeze_digest") is None:
             frozen_map, _ = select_calibration_freeze_files(self.app_dir / "model")
+            core_files = _list_stage2a_core_output_files(self.app_dir)
             state_files = sorted(set(_list_calibration_state_files(self.app_dir)) | set(_list_existing_replay_files(self.app_dir)))
-            locked_meta_keys = _list_locked_preunlock_meta_keys(self.app_dir)
-            cal_keys = _list_calibration_json_keys(self.app_dir, locked_top_keys=set(locked_meta_keys))
+            core_hashes = _hash_output_files(self.app_dir, core_files)
+            state_hashes = _hash_output_files(self.app_dir, state_files)
             pred_hashes = self._collect_pre_unlock_predictions()
-            pre_schema_viols = _collect_post_unlock_schema_violations(
-                self.app_dir,
-                frozen_state_files=state_files,
-                frozen_cal_keys=cal_keys,
-                locked_cal_meta_keys=locked_meta_keys,
-            )
             led.update({
-                "pre_holdout_freeze_files": frozen_map, "pre_holdout_state_files": state_files,
-                "pre_holdout_cal_json_keys": cal_keys,
-                "pre_holdout_locked_meta_keys": locked_meta_keys,
-                "pre_holdout_schema_violations": pre_schema_viols,
+                "pre_holdout_freeze_files": frozen_map,
+                "pre_holdout_core_files": core_files,
+                "pre_holdout_core_hashes": core_hashes,
+                "pre_holdout_state_files": state_files,
+                "pre_holdout_state_hashes": state_hashes,
                 "pre_holdout_cal_state_digest": calibration_state_digest(
                     self.app_dir,
                     frozen_state_files=state_files,
-                    frozen_cal_keys=cal_keys,
-                    locked_cal_meta_keys=locked_meta_keys,
+                    frozen_core_files=core_files,
                 ),
                 "pre_unlock_predictions_sha256": pred_hashes,
                 "freeze_digest_includes_preds": True,
@@ -2425,7 +1643,7 @@ class HoldoutSealManager:
         return led
 
     def record_post_unlock_evaluation(self, *, label: str = "verify") -> dict[str, Any]:
-        """Track post-unlock mutations to frozen calibration code/state & unconditionally re-export audit JSON."""
+        """Track post-unlock mutations to byte-frozen Stage-2a code/outputs & unconditionally re-export audit JSON."""
         led = self.load_ledger()
         if not led.get("configured") or led.get("currently_sealed"): return led
         if led.get("seal_status") == "unlocked":
@@ -2447,29 +1665,6 @@ class HoldoutSealManager:
                     "holdout_looks": led["holdout_looks"], "frozen_digest": cur_dig[:16],
                 })
                 dirty = True
-            else:
-                schema_viols = _collect_post_unlock_schema_violations(
-                    self.app_dir,
-                    frozen_state_files=led.get("pre_holdout_state_files"),
-                    frozen_cal_keys=led.get("pre_holdout_cal_json_keys"),
-                    locked_cal_meta_keys=led.get("pre_holdout_locked_meta_keys"),
-                    baseline_violations=led.get("pre_holdout_schema_violations"),
-                )
-                if schema_viols:
-                    sig = tuple(schema_viols[:8])
-                    last_sig = tuple(led.get("last_metadata_schema_violations") or ())
-                    if sig != last_sig:
-                        led["last_metadata_schema_violations"] = list(sig)
-                        led["events"].append({
-                            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "action": "post_unlock_metadata_schema_violation",
-                            "label": label, "changed_scope": "metadata_schema",
-                            "violations": list(sig), "holdout_looks": led["holdout_looks"],
-                        })
-                        dirty = True
-                elif led.get("last_metadata_schema_violations"):
-                    led["last_metadata_schema_violations"] = []
-                    dirty = True
             if drv_dig != str(led.get("last_post_unlock_driver_digest") or ""):
                 led["last_post_unlock_driver_digest"] = drv_dig; led["post_unlock_driver_edits"] = int(led.get("post_unlock_driver_edits", 0)) + 1; dirty = True
             if dirty: self._save_ledger(led)

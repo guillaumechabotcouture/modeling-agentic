@@ -86,6 +86,7 @@ def verify_workspace(
     locked_intervention_contract_absent: bool = False,
     is_deep: bool = False,
     evidence_cutoff_year: int | None = None,
+    repro_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic verification gate on `app_dir` and return structured report dict."""
     root = Path(app_dir).resolve()
@@ -125,7 +126,7 @@ def verify_workspace(
             check_offline_reproduction(
                 root, hard, warn, metrics,
                 timeout_s=repro_timeout_s, extra_pythonpath=extra_pythonpath, forbidden_roots=forbidden_roots,
-                locked_contract_path=locked_contract_path,
+                locked_contract_path=locked_contract_path, repro_cache_dir=repro_cache_dir,
             )
         check_unbilled_stock_freeriders(root, hard, warn, metrics)
         check_lever_flow_audit(

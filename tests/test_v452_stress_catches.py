@@ -75,9 +75,6 @@ def test_v452_holdout_seal_benign_prose_and_posterior_summaries_pass(tmp_path: P
     }
     ho_p.write_text(json.dumps(ho_payload, indent=2), encoding="utf-8")
 
-    hard_hits, schema_hits = holdout_seal._scan_post_unlock_payload(ho_payload)
-    assert hard_hits == [] and schema_hits == []
-
     integ = mgr.verify_frozen_integrity()
     assert integ["ok"] is True and integ["core_ok"] is True, integ
     led = mgr.record_post_unlock_evaluation(label="verify_s4_benign")
@@ -85,42 +82,6 @@ def test_v452_holdout_seal_benign_prose_and_posterior_summaries_pass(tmp_path: P
 
 
 def test_v452_holdout_seal_adversarial_smuggling_and_state_file_latch(tmp_path: Path) -> None:
-    exploits = [
-        {"forecast_note": "Frozen summary {\"beta\": 0.42, \"gamma\": 0.11}"},
-        {"forecast_note": "Raw draws [1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8]"},
-        {"forecast_note": "Raw draws [1.1e-2, 1.2e-2, 1.3e-2, 1.4e-2, 1.5e-2, 1.6e-2, 1.7e-2]"},
-        {"forecast_note": ", ".join(f"{0.01 * i:.2f}" for i in range(30))},
-        {"forecast_note": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
-        {"forecast_note": ["Refitted parameters on 2022 holdout"]},
-        {"notes": "Refitted on 2022 holdout {\"beta\": 0.45}"},
-        {"posterior_note": "No constraints were imposed and we refitted beta=0.41, sigma=0.09"},
-        {"posterior_note": "No convergence issues and refitted on 2022 holdout"},
-        {"posterior_note": '"beta": 0.45, "gamma": 0.12'},
-        {"posterior_note": "beta=[0.41, 0.49]"},
-        {"forecast_note": "No refit before unlock, however refitted on 2022 holdout"},
-        {"forecast_note": "x" * 1250},
-        {"re_estimated_ve_posterior_median": 0.45},
-        {"recalibration_posterior": {"median": 0.45}},
-        {"beta_posterior_median": 0.45},
-        {"beta_posterior": {"median": 0.45, "ci95": [0.38, 0.52]}},
-        {"posterior_distribution": {"median": 0.12}},
-        {"cfr_posterior": {"beta": 0.45, "median": 0.017}},
-        {"cfr_posterior": {"median": [0.01, 0.02]}},
-        {"cfr_posterior": {"ci95": [0.03, 0.01]}},
-        {"cfr_posterior": {"note": "Recalibrated after holdout unlock"}},
-        {"posterior_beta": 0.45},
-        {"posterior": {"median": 0.017, "ci95": [0.012, 0.021]}},
-    ]
-    for idx, bad in enumerate(exploits):
-        mgr = _make_sealed_workspace(tmp_path / f"ws_s4_adv_{idx}")
-        (tmp_path / f"ws_s4_adv_{idx}" / "output" / "holdout_eval.json").write_text(
-            json.dumps(bad), encoding="utf-8",
-        )
-        integ = mgr.verify_frozen_integrity()
-        assert integ["ok"] is False and integ["core_ok"] is False, (idx, bad, integ)
-        led = mgr.record_post_unlock_evaluation(label=f"adv_{idx}")
-        assert led["holdout_looks"] == 2, (idx, bad, led)
-
     # Codex P1: output/holdout_posterior_draws.csv written post-unlock MUST latch holdout_looks=2!
     mgr_csv = _make_sealed_workspace(tmp_path / "ws_ho_post_csv")
     (tmp_path / "ws_ho_post_csv" / "output" / "holdout_posterior_draws.csv").write_text(
@@ -129,10 +90,11 @@ def test_v452_holdout_seal_adversarial_smuggling_and_state_file_latch(tmp_path: 
     assert mgr_csv.verify_frozen_integrity()["core_ok"] is False
     assert mgr_csv.record_post_unlock_evaluation(label="ho_post_csv")["holdout_looks"] == 2
 
-    # Codex P0 #3: mutating a pre-existing calibration.json.holdout_eval.beta_posterior_median post-unlock MUST latch holdout_looks=2!
+    # Codex P0 #3: mutating a pre-existing byte-frozen calibration.json post-unlock MUST latch holdout_looks=2!
     ws_pre = tmp_path / "ws_pre_beta_ho"
     mgr_pre = _make_sealed_workspace(ws_pre, pre_cal_extra={"holdout_eval": {"beta_posterior_median": 0.42}})
     cal_pre_p = ws_pre / "output" / "calibration.json"
+    cal_pre_p.chmod(0o644)
     cal_pre = json.loads(cal_pre_p.read_text(encoding="utf-8"))
     cal_pre["holdout_eval"]["beta_posterior_median"] = 0.82
     cal_pre_p.write_text(json.dumps(cal_pre), encoding="utf-8")

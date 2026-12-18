@@ -1000,7 +1000,7 @@ def test_v456_prompt_operator_docs_and_version_sync() -> None:
     import v3
     from v3.prompts.templates import STAGE125_TOPUP_PROMPT, STAGE1_PROMPT
 
-    assert v3.__version__ == "4.5.6"
+    assert tuple(int(x) for x in v3.__version__.split(".")[:3]) >= (4, 5, 6)
     plugin = json.loads((ROOT / "cowork-plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["version"] == v3.__version__
 

@@ -437,6 +437,8 @@ def run_codex(
     if extra_env:
         eff_env.update(extra_env)
     eff_api_key = eff_env.get("OPENAI_API_KEY", "").strip()
+    force_key = bool(eff_env.get("V3_FORCE_API_KEY_AUTH"))
+    host_auth_present = (not force_key) and (_host_codex_auth_path() is not None)
     auth_fp = _auth_cache_fingerprint(eff_env)
     cache_key = (req_model, auth_fp)
     # P1-2 Fix: Retain host login on fallback when no OPENAI_API_KEY is configured (ChatGPT-login-only users)
@@ -445,7 +447,18 @@ def run_codex(
     with _UNAVAILABLE_MODELS_LOCK:
         cached_unavail = cache_key in _UNAVAILABLE_MODELS
 
-    if cached_unavail and fb and fb != req_model:
+    # Fast-path API-key fallback: gpt-rosalind-* is ChatGPT-login-only and guaranteed 404 on pure OPENAI_API_KEY
+    # without host ChatGPT login; skip the wasted ~16.5s doomed primary probe on live Codex invocations.
+    api_key_only_skip = bool(
+        popen_fn is stream_popen
+        and fb
+        and fb != req_model
+        and eff_api_key
+        and not host_auth_present
+        and req_model.strip().lower().startswith("gpt-rosalind")
+    )
+
+    if (cached_unavail or api_key_only_skip) and fb and fb != req_model:
         res, _ = _run_codex_once(
             prompt,
             model=fb,
@@ -463,7 +476,7 @@ def run_codex(
         )
         res["requested_model"] = req_model
         res["fallback_triggered"] = True
-        res["fallback_reason"] = "cached_model_unavailable"
+        res["fallback_reason"] = "api_key_only_fast_fallback" if api_key_only_skip and not cached_unavail else "cached_model_unavailable"
         return res
 
     res, lines = _run_codex_once(

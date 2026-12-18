@@ -717,13 +717,8 @@ def check_report_audit(
             metrics[k] = v
     sa_doc = _safe_read_json(app_dir / "output" / "holdout_seal_audit.json")
     frozen_int_ok = sa_doc.get("frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("frozen_integrity_ok"), bool) else None
-    core_int_ok = sa_doc.get("core_frozen_integrity_ok") if isinstance(sa_doc, dict) and isinstance(sa_doc.get("core_frozen_integrity_ok"), bool) else None
-    changed_scope = str(sa_doc.get("changed_scope") or "").strip().lower() if isinstance(sa_doc, dict) else ""
-    meta_viols = [str(x) for x in (sa_doc.get("metadata_schema_violations") or []) if x] if isinstance(sa_doc, dict) else []
     if frozen_int_ok is not None:
         metrics["holdout_frozen_integrity_ok"] = frozen_int_ok
-    if meta_viols:
-        metrics["holdout_metadata_schema_violations"] = meta_viols[:8]
     strict_single = bool(isinstance(sa_doc, dict) and sa_doc.get("strict_single_look") is True)
     for dc_cand in (
         Path(locked_contract_path) if locked_contract_path is not None else None,
@@ -734,14 +729,7 @@ def check_report_audit(
             hs_c = dc_doc_s.get("holdout_seal") if isinstance(dc_doc_s, dict) and isinstance(dc_doc_s.get("holdout_seal"), dict) else {}
             if hs_c.get("strict_single_look") is True:
                 strict_single = True
-    is_meta_schema_only = bool(changed_scope == "metadata_schema" and core_int_ok is True and n_ho <= 1)
-    if is_meta_schema_only:
-        v_txt = ", ".join(meta_viols[:4]) or "post-unlock replay file"
-        hard.append(
-            f"POST_UNLOCK_METADATA_SCHEMA: post-unlock holdout/replay metadata contains disallowed diagnostic-echo key(s) "
-            f"({v_txt}); remove them or move them to output/sensitivity.json (frozen model/posterior/predictions remain intact, holdout_looks={n_ho})"
-        )
-    elif strict_single and (n_ho >= 2 or frozen_int_ok is not True):
+    if strict_single and (n_ho >= 2 or frozen_int_ok is not True):
         details = [str(x) for x in (sa_doc.get("changed_details") or []) if x] if isinstance(sa_doc, dict) else []
         det_s = f", changed={details[:4]}" if details else ""
         hard.append(

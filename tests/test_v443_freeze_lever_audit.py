@@ -79,12 +79,17 @@ def _make_sealed_workspace(root: Path, *, pre_cal_extra: dict[str, Any] | None =
 # ---------------------------------------------------------------------------
 
 def test_issue_523_post_unlock_rct_replay_and_holdout_eval_preserve_single_look(tmp_path: Path) -> None:
-    """Issue #523: clean post-unlock RCT/holdout replays preserve holdout_looks=1; genuine refits & smuggling trip seal."""
+    """Issue #523 + v4.6.0 byte-freeze: separate Stage-2b holdout/trial replay files preserve holdout_looks=1;
+    mutating byte-frozen Stage-2a outputs or creating new posterior state files trips the seal."""
     mgr = _make_sealed_workspace(tmp_path)
 
-    # 1. Clean dedicated files output/holdout_eval.json, output/trial_replay.json, and output/trial_replay_draws.csv
+    # 1. Clean dedicated Stage-2b files preserve holdout_looks=1 regardless of descriptive keys
     (tmp_path / "output" / "holdout_eval.json").write_text(
-        json.dumps({"wape": 0.12, "ci_coverage": "2/2", "n_draws": 500, "was_refitted": False}),
+        json.dumps({"wape": 0.12, "ci_coverage": "2/2", "n_draws": 500, "was_refitted": False, "rhat_max": 1.01}),
+        encoding="utf-8",
+    )
+    (tmp_path / "output" / "holdout_fit.csv").write_text(
+        "period,stratum,metric,split,observed,modeled,ci_low,ci_high\n2022,national,cases,holdout,130,132,115,150\n",
         encoding="utf-8",
     )
     (tmp_path / "output" / "trial_replay.json").write_text(
@@ -96,81 +101,29 @@ def test_issue_523_post_unlock_rct_replay_and_holdout_eval_preserve_single_look(
     assert led1["holdout_looks"] == 1
     assert mgr.verify_frozen_integrity(led1)["ok"] is True
 
-    # 2. Appending clean post-unlock replay blocks (incl. all Codex/Gemini/Claude benign key patterns) stays holdout_looks=1
+    # 2. Mutating byte-frozen output/calibration.json or output/calibration_fit.csv post-unlock trips seal!
     cal_p = tmp_path / "output" / "calibration.json"
-    doc = json.loads(cal_p.read_text(encoding="utf-8"))
-    doc["holdout_eval"] = {
-        "wape": 0.11,
-        "posterior_predictive_median": 135.2,
-        "posterior_predictive_95_ci": [118.0, 152.0],
-        "posterior_predictive_p95": 150.1,
-        "posterior_predictive_coverage": 1.0,
-        "holdout_posterior_predictive_mean": 136.0,
-        "n_draws_scored": 500,
-        "no_refit": True,
-        "uses_frozen_posterior": True,
-        "fitted_model_unchanged": True,
-    }
-    doc["trial_replay"] = {
-        "trial_name": "Prospective Cluster Trial A",
-        "trial_sample_size": 4200,
-        "sample_size": {"control": 2100, "intervention": 2100},
-        "trial_replay_n_draws": 500,
-        "observed_rr": 0.61,
-        "modeled_median": 0.59,
-        "ppc_ci": [0.51, 0.68],
-        "posterior_predictive_rr_median": 0.59,
-        "was_refitted": False,
-        "refit_performed": False,
-    }
-    doc["external_validation"] = {"covered": True, "posterior_predictive_mean": 0.60, "control_sample_size": 2100}
+    cal_orig = cal_p.read_bytes()
+    cal_p.chmod(0o644)
+    doc = json.loads(cal_orig.decode("utf-8"))
+    doc["holdout_eval"] = {"wape": 0.11}
     cal_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-
-    # Adding an unblinded split row in calibration_fit.csv also preserves single look
-    fit_p = tmp_path / "output" / "calibration_fit.csv"
-    fit_p.write_text(
-        fit_p.read_text(encoding="utf-8") + "2022,national,cases,unblinded,130,132,115,150\n",
-        encoding="utf-8",
-    )
-
-    led2 = mgr.record_post_unlock_evaluation(label="after_clean_append")
-    assert led2["holdout_looks"] == 1, led2["events"]
-    assert mgr.verify_frozen_integrity(led2)["ok"] is True
-
-    # 3. Every adversarial smuggling / refit payload inside trial_replay or standalone holdout_eval.json MUST fail integrity!
-    adversarial_payloads = [
-        ("posterior_mean", 0.99),
-        ("was_refitted", True),
-        ("refit_performed", True),
-        ("no_refit", False),
-        ("effective_sample_size", 850.0),
-        ("n_refit_draws", 500),
-        ("posterior_draws_sample_size", -0.25),
-        ("posterior_predictive_mean", [[1.0, 2.0], [3.0, 4.0]]),
-        ("fork_invariance", True),
-        ("rhat_max", 1.00),
-        ("stacking_weights", [0.6, 0.4]),
-    ]
-    for bad_k, bad_v in adversarial_payloads:
-        bad_doc = json.loads(json.dumps(doc))
-        bad_doc["trial_replay"][bad_k] = bad_v
-        cal_p.write_text(json.dumps(bad_doc, indent=2), encoding="utf-8")
-        assert mgr.verify_frozen_integrity()["ok"] is False, f"Failed to catch adversarial replay key {bad_k}={bad_v!r}"
-    # Restore clean calibration.json, then verify smuggled refit inside standalone output/holdout_eval.json trips seal!
-    cal_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    assert mgr.verify_frozen_integrity()["ok"] is True
-    (tmp_path / "output" / "holdout_eval.json").write_text(
-        json.dumps({"wape": 0.10, "was_refitted": True, "fitted_params": {"beta": 0.9}}),
-        encoding="utf-8",
-    )
     assert mgr.verify_frozen_integrity()["ok"] is False
-    led_ho_tamper = mgr.record_post_unlock_evaluation(label="tampered_standalone_holdout_eval")
-    assert led_ho_tamper["holdout_looks"] == 2
+    led2 = mgr.record_post_unlock_evaluation(label="mutated_frozen_cal_json")
+    assert led2["holdout_looks"] == 2
+
+    # 3. Restore calibration.json, then creating a new posterior state file post-unlock trips seal!
+    cal_p.write_bytes(cal_orig)
+    assert mgr.verify_frozen_integrity()["ok"] is True
+    (tmp_path / "output" / "holdout_posterior_draws.csv").write_text("draw,beta\n0,0.9\n", encoding="utf-8")
+    assert mgr.verify_frozen_integrity()["ok"] is False
+    led3 = mgr.record_post_unlock_evaluation(label="new_posterior_state_file")
+    assert led3["holdout_looks"] == 3
 
 
 def test_issue_523_pre_unlock_trial_replay_stays_frozen_and_strict_single_look_enforced(tmp_path: Path) -> None:
-    """Codex P0 #4, P1 #7/#8/#12 & Gemini P0 #1: pre-unlock Stage-2a trial_replay / rolling_origin.rct_validation
-    MUST remain frozen, replay blocks cannot spoof verifier metrics, and strict_single_look enforces integrity."""
+    """Pre-unlock Stage-2a calibration.json blocks remain byte-frozen, replay blocks cannot spoof verifier metrics,
+    and strict_single_look enforces integrity."""
     pre_extra = {
         "rolling_origin": {"rct_validation": {"wape": 0.70}},
         "trial_replay": {"ess": 20.0, "rhat_max": 1.30},
@@ -178,9 +131,11 @@ def test_issue_523_pre_unlock_trial_replay_stays_frozen_and_strict_single_look_e
     }
     mgr = _make_sealed_workspace(tmp_path / "ws_pre", pre_cal_extra=pre_extra)
     cal_p = tmp_path / "ws_pre" / "output" / "calibration.json"
-    orig = json.loads(cal_p.read_text(encoding="utf-8"))
+    orig_bytes = cal_p.read_bytes()
+    orig = json.loads(orig_bytes.decode("utf-8"))
+    cal_p.chmod(0o644)
 
-    # Mutating ANY of the pre-unlock blocks post-unlock MUST fail integrity and bump holdout_looks!
+    # Mutating ANY of the pre-unlock blocks post-unlock MUST fail integrity!
     mutations = [
         lambda d: d["rolling_origin"]["rct_validation"].__setitem__("wape", 0.05),
         lambda d: d["trial_replay"].__setitem__("ess", 1000.0),
@@ -192,24 +147,8 @@ def test_issue_523_pre_unlock_trial_replay_stays_frozen_and_strict_single_look_e
         mut(d)
         cal_p.write_text(json.dumps(d, indent=2), encoding="utf-8")
         assert mgr.verify_frozen_integrity()["ok"] is False, f"Pre-unlock mutation #{idx} bypassed freeze!"
-
-    # Benign provenance string "posterior": "frozen Stage-2a draws, scored once, no refit" keeps holdout_looks=1,
-    # while dict/list/refit-claiming "posterior" still fails frozen integrity!
-    d_ok = json.loads(json.dumps(orig))
-    d_ok["holdout_eval"] = {"split": "holdout", "n_rows": 6, "posterior": "frozen Stage-2a draws, scored once, no refit"}
-    cal_p.write_text(json.dumps(d_ok, indent=2), encoding="utf-8")
-    led_ok = mgr.record_post_unlock_evaluation(label="verify_posterior_str_note")
-    assert led_ok["holdout_looks"] == 1 and mgr.verify_frozen_integrity()["ok"] is True, led_ok
-
-    d_refit = json.loads(json.dumps(d_ok))
-    d_refit["holdout_eval"]["posterior"] = "refitted on 2021-2023 holdout"
-    cal_p.write_text(json.dumps(d_refit, indent=2), encoding="utf-8")
-    assert mgr.verify_frozen_integrity()["ok"] is False
-
-    d_dict = json.loads(json.dumps(d_ok))
-    d_dict["holdout_eval"]["posterior"] = {"beta": 0.42}
-    cal_p.write_text(json.dumps(d_dict, indent=2), encoding="utf-8")
-    assert mgr.verify_frozen_integrity()["ok"] is False
+    cal_p.write_bytes(orig_bytes)
+    assert mgr.verify_frozen_integrity()["ok"] is True
 
     # Replay-local fork_invariance / convergence keys must NOT pollute verifier metrics
     ws_met = tmp_path / "ws_metrics"

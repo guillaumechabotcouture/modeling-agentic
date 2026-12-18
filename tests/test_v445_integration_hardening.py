@@ -167,35 +167,7 @@ def test_p0_strict_single_look_locked_and_retroactive_phase2_and_non_numeric_ben
 
 
 def test_p1_posterior_ref_regex_surrogate_fidelity_ppu_lever_extractor_and_dedup(tmp_path: Path) -> None:
-    """P1-2..P2: posterior ref strings, surrogate fidelity strictness, PPU cap, arm_id extractor, classifier, dashboard, dedup."""
-    # 1. Posterior ref strings: all benign forms pass; all refit/JSON/kv dumps fail!
-    for benign in (
-        "frozen Stage-2a draws, scored once, no refit",
-        "no  refit",
-        "no additional refit",
-        "without a refit",
-        "no post-hoc refit or recalibration",
-        "not been refitted",
-        "frozen draws; refit-free",
-        "refit=False",
-        "(no-refit)",
-    ):
-        assert hs._is_mutation_payload_key("posterior", benign) is False, benign
-        assert hs._is_mutation_payload_key("frozen_posterior", benign) is False, benign
-
-    for bypass in (
-        "re-fit on holdout",
-        "refitting the model on holdout",
-        "refit_on_holdout",
-        "re-calibrated to holdout counts",
-        "whenever refitted on holdout",
-        "no refit; later refitted on 2021-2023",
-        '{"beta": 0.91}',
-        "beta=0.87, gamma=0.14",
-    ):
-        assert hs._is_mutation_payload_key("posterior", bypass) is True, bypass
-        assert hs._is_mutation_payload_key("frozen_posterior", bypass) is True, bypass
-
+    """P1-2..P2: surrogate fidelity strictness, PPU cap, arm_id extractor, classifier, dashboard, dedup."""
     # 2. SURROGATE_FIDELITY in _CRITICAL_TECHNICAL_HARD_CODES & sparse/infinite surrogate_audit rejected!
     assert "SURROGATE_FIDELITY" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
     ws_s = tmp_path / "ws_surr"
