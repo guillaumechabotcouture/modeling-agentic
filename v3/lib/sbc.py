@@ -26,7 +26,7 @@ LOW_ESS = 100.0  # below this, Monte Carlo coarseness alone can read as an over-
 _TAIL_PROB = 0.2  # null probability that a uniform PIT falls in the outer deciles
 _MAX_ERRORS_KEPT = 5
 # Where the ranks of discarded replicates might have fallen: both ends, the middle, and split between ends.
-_IMPUTATIONS: tuple[tuple[float, ...], ...] = ((0.0,), (1.0,), (0.5,), (0.0, 1.0))
+_IMPUTATIONS: tuple[tuple[float, ...], ...] = ((0.0,), (1.0,), (0.5,), (0.0, 1.0))  # enough to bound a pass
 
 FitFn = Callable[[Callable[[dict[str, np.ndarray]], np.ndarray], Sequence[PriorSpec], int], Mapping[str, Any]]
 
@@ -141,6 +141,22 @@ def sbc_uniformity_report(
     }
 
 
+def _rejection_is_unavoidable(u: np.ndarray, n_missing: int, alpha_per_test: float) -> bool:
+    """True when the tail-mass or mean-shift test rejects however `n_missing` further ranks are filled in.
+
+    Both statistics are monotone in the completion: the tail count is smallest when every missing rank
+    is interior and largest when every one is in a tail; the mean is smallest when all are 0 and largest
+    when all are 1. Rejecting on the same side at both extremes therefore covers every completion.
+    """
+    n = int(u.size) + int(n_missing)
+    n_tail = int(np.sum((u < 0.1) | (u > 0.9)))
+    tails = [(k, float(stats.binomtest(k, n, _TAIL_PROB).pvalue)) for k in (n_tail, n_tail + int(n_missing))]
+    if all(p < alpha_per_test for _, p in tails) and (tails[0][0] > _TAIL_PROB * n or tails[1][0] < _TAIL_PROB * n):
+        return True
+    zs = [(m / n - 0.5) * math.sqrt(12.0 * n) for m in (float(np.sum(u)), float(np.sum(u)) + int(n_missing))]
+    return all(2.0 * float(stats.norm.sf(abs(z))) < alpha_per_test for z in zs) and (zs[0] > 0.0 or zs[1] < 0.0)
+
+
 def sbc_evaluate_record(record: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute the verdict of an SBC record from its raw PIT values and replicate statuses.
 
@@ -148,42 +164,52 @@ def sbc_evaluate_record(record: Mapping[str, Any]) -> dict[str, Any]:
     can call it on the stored JSON.
 
     Which replicates fail can depend on the truth and the data, so the surviving ranks are a selected
-    set. No tolerated share of failures makes that selection ignorable. Instead, every rank that is
-    missing (a failed simulation or fit, or a quantity that could not be computed) is imputed at each
-    end of the unit interval, at its middle, and split between the ends, and the verdict stands only
-    if it is the same under all of those and for the observed ranks alone. Otherwise the run is
-    `inconclusive`: it can neither clear the sampler nor convict it.
+    set and no tolerated share of failures makes that selection ignorable. When ranks are missing (a
+    failed simulation or fit, or a quantity that could not be computed), the per-quantity verdicts
+    describe the surviving ranks only, and the overall status is settled conservatively in both
+    directions. A `pass` stands only if it is still a pass with every missing rank imputed at 0, at 1,
+    at 0.5, and split between the ends, which bounds all three tests. A `miscalibrated` stands only if
+    some quantity's rejection is unavoidable under every completion (see `rejection_unavoidable`).
+    Anything else is `inconclusive`: the run can neither clear the sampler nor convict it.
     """
     alpha, n_bins = float(record["alpha"]), int(record.get("n_bins", 10))
-    pit = {str(q): [x for x in v if x is not None and math.isfinite(float(x))] for q, v in record["pit"].items()}
+    pit = {str(q): [float(x) for x in v if x is not None and math.isfinite(float(x))] for q, v in record["pit"].items()}
     report = sbc_uniformity_report(pit, alpha=alpha, n_bins=n_bins)
     statuses = [str(r.get("status")) for r in record.get("replicates", [])]
     n_attempted, n_ok = len(statuses), sum(1 for s in statuses if s == "ok")
     missing = {q: max(0, n_attempted - len(v)) for q, v in pit.items()}
     reasons: list[str] = []
+    unavoidable: list[str] = []
     if n_ok < MIN_SIMS_FOR_VERDICT:
         reasons.append("too_few_successful_replicates")
     elif any(missing.values()):
-        imputed = {
-            sbc_uniformity_report(
-                {q: [*v, *(fill[i % len(fill)] for i in range(missing[q]))] for q, v in pit.items()}, alpha=alpha, n_bins=n_bins,
-            )["status"]
-            for fill in _IMPUTATIONS
-        }
-        if imputed != {report["status"]}:
-            reasons.append("verdict_depends_on_missing_ranks")
+        if report["status"] == "pass":
+            completed = {
+                sbc_uniformity_report(
+                    {q: [*v, *(fill[i % len(fill)] for i in range(missing[q]))] for q, v in pit.items()}, alpha=alpha, n_bins=n_bins,
+                )["status"]
+                for fill in _IMPUTATIONS
+            }
+            if completed != {"pass"}:
+                reasons.append("pass_depends_on_missing_ranks")
+        elif report["status"] == "miscalibrated":
+            alpha_per_test = alpha / (3.0 * len(pit))  # every quantity is testable once its ranks are completed
+            unavoidable = [q for q in report["flagged"] if _rejection_is_unavoidable(np.asarray(pit[q]), missing[q], alpha_per_test)]
+            if not unavoidable:
+                reasons.append("rejection_depends_on_missing_ranks")
     caveats: list[str] = []
-    ess_median = record.get("ess_median")
-    if record.get("rank_mode") == "weighted":
+    if record.get("rank_mode") in ("weighted", "mixed"):
         caveats.append("weighted_ranks_have_an_approximate_null")
-        # Over-dispersion of order 1/ESS reaches about half a standard error of the tail test here.
-        if ess_median and n_ok > float(ess_median) ** 2 / 64.0:
-            caveats.append("replicates_many_enough_to_detect_importance_sampling_error")
     if record.get("n_low_ess"):
         caveats.append("low_ess_replicates")
+    if any(missing.values()):
+        caveats.append("quantity_verdicts_describe_surviving_ranks_only")
+    if not reasons and report["status"] == "inconclusive":
+        reasons.append("quantity_not_tested")
     status = "inconclusive" if reasons else report["status"]
     return {
         **report, "status": status, "sbc_ok": status == "pass", "inconclusive_reasons": reasons, "caveats": caveats,
+        "rejection_unavoidable": unavoidable,
         "n_sims_attempted": n_attempted, "n_sims_ok": n_ok,
         "failure_frac": round((n_attempted - n_ok) / n_attempted, 4) if n_attempted else 1.0,
         "n_missing_by_quantity": {q: m for q, m in missing.items() if m},
@@ -234,9 +260,10 @@ def simulation_based_calibration(
     approximate for importance samples (see `sbc_pit`), and the record says which mode was used.
 
     Uses no observed data. Truths come from the full prior and are never redrawn. A simulation or fit
-    that fails is recorded, and its missing ranks are imputed at their worst when the verdict is drawn
-    (see `sbc_evaluate_record`), so a run that discards replicates passes only if it would have passed
-    wherever they fell. A truth whose own log-likelihood is non-finite counts as a missing rank.
+    that fails is recorded as a missing rank, and with ranks missing the run passes only if it would
+    have passed wherever they fell, and is called miscalibrated only if no placement could rescue it
+    (see `sbc_evaluate_record`). A truth whose own log-likelihood is non-finite, and a derived quantity
+    that is non-finite, also count as missing ranks.
     `max_wall_s` is checked between replicates, not during a fit. Pass `scope` to label a
     parameter-subset run; the verdict covers only that scope.
     """
@@ -314,6 +341,8 @@ def simulation_based_calibration(
                 q_true = np.asarray(qf({k: np.array([v]) for k, v in theta.items()}), dtype=float)
                 if q_draws.shape != (n_draws,) or q_true.shape != (1,):
                     raise ValueError(f"expected shapes ({n_draws},) and (1,), got {q_draws.shape} and {q_true.shape}")
+                if not (np.isfinite(q_true[0]) and np.all(np.isfinite(q_draws if w is None else q_draws[w > 0.0]))):
+                    raise ValueError("non-finite value; overflowed quantities would tie and rank as uniform noise")
                 pits[qn].append(sbc_pit(q_draws, w, float(q_true[0]), diag_rng))
             except Exception as exc:
                 pits[qn].append(float("nan"))

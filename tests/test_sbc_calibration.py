@@ -228,10 +228,24 @@ def test_sbc_verdict_must_survive_wherever_discarded_replicates_would_have_falle
         sel = selected(cut, 500)
         assert set(_verdicts(sel).values()) == {"uniform"}, sel["quantities"]  # the survivors alone look fine
         assert sel["status"] == "inconclusive" and sel["sbc_ok"] is False, (cut, sel["failure_frac"])
-        assert sel["inconclusive_reasons"] == ["verdict_depends_on_missing_ranks"]
+        assert sel["inconclusive_reasons"] == ["pass_depends_on_missing_ranks"]
+        assert sel["caveats"] == ["quantity_verdicts_describe_surviving_ranks_only"]
         assert sel["n_sim_failures"] == sum(1 for r in sel["replicates"] if r["theta_true"]["theta"] > cut) > 20
         assert sel["n_sims_attempted"] == 500 and sel["failure_frac"] == pytest.approx(sel["n_sim_failures"] / 500, abs=1e-4)
         assert any("FloatingPointError" in e for e in sel["errors"]) and len(sel["errors"]) <= 5
+
+    # The converse: a correct sampler whose simulator fails for mid-prior truths loses its middle ranks. The
+    # survivors look over-dispersed, but restoring the lost ranks would restore uniformity, so no conviction.
+    def sim_hollow(theta: dict[str, float], rng: np.random.Generator) -> int:
+        if 0.4 < theta["theta"] < 0.6:
+            raise FloatingPointError("simulator cannot run at this truth")
+        return 0
+
+    exact_uniform = lambda ll_fn, pri, seed: {"all_draws": {"theta": np.random.default_rng(seed).uniform(0.0, 1.0, 400)}, "weights": None}  # noqa: E731
+    hollow = sbc.simulation_based_calibration(sim_hollow, lambda y: (lambda p: np.zeros_like(p["theta"])), priors, fit_fn=exact_uniform, n_sims=1000, seed=2)
+    assert _verdicts(hollow)["theta"] == "posterior_too_narrow" and hollow["flagged"] == ["theta"]  # what the survivors alone say
+    assert hollow["status"] == "inconclusive" and hollow["inconclusive_reasons"] == ["rejection_depends_on_missing_ranks"]
+    assert hollow["rejection_unavoidable"] == [] and 150 < hollow["n_sim_failures"] < 250
 
     # Every way a sampler result can be unusable is a recorded failure, never a crash and never a rank.
     def flaky_fit(ll_fn: Any, priors_: Any, seed: int) -> Any:
@@ -261,23 +275,31 @@ def test_sbc_verdict_must_survive_wherever_discarded_replicates_would_have_falle
     assert {r["status"] for r in flaky["replicates"]} == {"ok", "fit_error", "fit_degenerate", "fit_invalid"}
     assert flaky["n_sims_ok"] == 30 and flaky["n_fit_failures"] == 70 and flaky["failure_frac"] == 0.7
     assert flaky["rank_mode"] == "mixed" and flaky["status"] == "inconclusive"
-    assert flaky["inconclusive_reasons"] == ["verdict_depends_on_missing_ranks"]
+    assert flaky["inconclusive_reasons"] == ["pass_depends_on_missing_ranks"]
+    assert flaky["caveats"] == ["weighted_ranks_have_an_approximate_null", "quantity_verdicts_describe_surviving_ranks_only"]
     assert flaky["n_missing_by_quantity"] == {"mu": 70, "nu": 70, sbc.LOGLIK_QUANTITY: 70}
 
     # A rare crash cannot hide anything, so a clean run still passes and a defective one is still convicted.
     rare_ok = _run(_crashing(_exact_fit(), 100), n_sims=200)
     assert rare_ok["n_fit_failures"] == 2 and rare_ok["status"] == "pass" and rare_ok["inconclusive_reasons"] == []
     rare_bad = _run(_crashing(_exact_fit(scale=0.6), 100), n_sims=200)
-    assert rare_bad["n_fit_failures"] == 2 and rare_bad["status"] == "miscalibrated"
+    assert rare_bad["n_fit_failures"] == 2 and rare_bad["status"] == "miscalibrated" and rare_bad["inconclusive_reasons"] == []
+    assert {"mu", "nu"} <= set(rare_bad["rejection_unavoidable"])  # no placement of two lost ranks could rescue it
 
     # A derived quantity that raises, or returns the wrong shape, is missing rather than silently ranked.
     def broken_quantity(p: dict[str, np.ndarray]) -> np.ndarray:
         raise ZeroDivisionError("no such quantity")
 
-    for name, fn in (("derived", broken_quantity), ("collapsed", lambda p: np.array([float(np.mean(p["mu"] + p["nu"]))]))):
+    unusable = (
+        ("derived", broken_quantity),
+        ("collapsed", lambda p: np.array([float(np.mean(p["mu"] + p["nu"]))])),
+        ("overflowed", lambda p: np.full(p["mu"].shape, np.inf)),  # ties everywhere would rank as uniform noise
+    )
+    for name, fn in unusable:
         partial = _run(quantity_fns={name: fn})
         assert partial["n_sims_ok"] == 200 and partial["quantities"][name] == {"n": 0, "hist": [0] * 10, "verdict": "insufficient_sims"}
         assert partial["status"] == "inconclusive" and partial["n_missing_by_quantity"] == {name: 200}, name
+        assert partial["inconclusive_reasons"] == ["quantity_not_tested"], name
 
     # A likelihood that scores every point, the truth included, as impossible has nothing to rank.
     stuck_prior = lambda ll_fn, pri, seed: {"all_draws": {"theta": np.random.default_rng(seed).uniform(0.0, 1.0, 400)}, "weights": None}  # noqa: E731
@@ -285,7 +307,7 @@ def test_sbc_verdict_must_survive_wherever_discarded_replicates_would_have_falle
         lambda th, rng: 0, lambda y: (lambda p: np.full(p["theta"].shape, -np.inf)), priors, fit_fn=stuck_prior, n_sims=200, seed=3,
     )
     assert dead["n_truth_loglik_nonfinite"] == 200 and dead["n_missing_by_quantity"] == {sbc.LOGLIK_QUANTITY: 200}
-    assert dead["status"] == "inconclusive" and _verdicts(dead)["theta"] == "uniform"
+    assert dead["status"] == "inconclusive" and _verdicts(dead)["theta"] == "uniform" and dead["inconclusive_reasons"] == ["quantity_not_tested"]
 
     timed_out = _run(n_sims=50, max_wall_s=0.0)
     assert timed_out["stopped_reason"] == "max_wall_s" and timed_out["n_sims_attempted"] == 0 and timed_out["status"] == "inconclusive"
@@ -334,12 +356,16 @@ def test_sbc_stored_record_reproduces_its_own_verdict() -> None:
     assert res2["status"] == doc2["status"] == sbc.sbc_evaluate_record(doc2)["status"] == "inconclusive"
     assert sbc.sbc_uniformity_report(doc2["pit"])["status"] == "pass"  # the surviving ranks alone would have said otherwise
 
-    # The record warns when there are enough replicates to detect importance-sampling error itself.
-    grid = list((np.arange(2000) + 0.5) / 2000)
-    synthetic = {"alpha": 0.05, "pit": {"q": grid}, "replicates": [{"status": "ok"}] * 2000, "rank_mode": "weighted", "ess_median": 101.0}
-    assert sbc.sbc_evaluate_record(synthetic)["caveats"] == ["weighted_ranks_have_an_approximate_null", "replicates_many_enough_to_detect_importance_sampling_error"]
-    assert sbc.sbc_evaluate_record({**synthetic, "ess_median": 1000.0})["caveats"] == ["weighted_ranks_have_an_approximate_null"]
-    assert sbc.sbc_evaluate_record({**synthetic, "rank_mode": "iid"})["caveats"] == []
+    # Evaluating stored ranks: the reviewer's deterministic case, and the caveat attached to weighted ranks.
+    grid = [float(x) for x in (np.arange(1000) + 0.5) / 1000]
+    hollow = [x for x in grid if not 0.4 < x < 0.6]
+    lost = {"alpha": 0.05, "pit": {"q": hollow}, "replicates": [{"status": "ok"}] * 800 + [{"status": "sim_failed"}] * 200}
+    assert sbc.sbc_uniformity_report({"q": hollow})["status"] == "miscalibrated" and sbc.sbc_uniformity_report({"q": grid})["status"] == "pass"
+    assert sbc.sbc_evaluate_record(lost)["status"] == "inconclusive"
+    full = {"alpha": 0.05, "pit": {"q": grid}, "replicates": [{"status": "ok"}] * 1000}
+    assert sbc.sbc_evaluate_record(full)["caveats"] == [] and sbc.sbc_evaluate_record({**full, "rank_mode": "iid"})["caveats"] == []
+    for mode in ("weighted", "mixed"):
+        assert sbc.sbc_evaluate_record({**full, "rank_mode": mode})["caveats"] == ["weighted_ranks_have_an_approximate_null"]
 
     # Values a hair inside the outer deciles count as tail mass; rounding them to 5 places would erase it.
     edge = [0.099999] * 10 + [0.900001] * 10 + list(np.linspace(0.105, 0.895, 80))
