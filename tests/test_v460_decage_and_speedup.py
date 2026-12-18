@@ -622,3 +622,90 @@ def test_v460_python310_ast_and_zero_domain_literals() -> None:
             txt = f.read_text(encoding="utf-8", errors="replace").lower()
             for tok in forbidden:
                 assert tok not in txt, f"Domain literal {tok!r} leaked into {f.relative_to(REPO_ROOT)}"
+
+
+def test_v460_pr552_review_hardening(tmp_path: Path) -> None:
+    # 1) Newly created Stage-2a core file post-unlock (e.g. stream_metadata.json) trips byte-freeze!
+    app1, _s1, mgr1 = _make_sealed_workspace(tmp_path / "case1")
+    (app1 / "output" / "stream_metadata.json").unlink()
+    mgr1.unlock_for_holdout()
+    assert mgr1.verify_frozen_integrity()["ok"] is True
+    (app1 / "output" / "stream_metadata.json").write_text(json.dumps({"streams": []}), encoding="utf-8")
+    led1 = mgr1.record_post_unlock_evaluation(label="new_core")
+    assert led1["holdout_looks"] == 2
+    integ1 = mgr1.verify_frozen_integrity()
+    assert integ1["ok"] is False
+    assert any("output/stream_metadata.json (new_core_file)" in d for d in integ1["changed_details"])
+
+    # 2) Prefixed replay posterior/params files trip seal while plain holdout_eval.json / trial_replay.json pass!
+    app2, _s2, mgr2 = _make_sealed_workspace(tmp_path / "case2")
+    mgr2.unlock_for_holdout()
+    (app2 / "output" / "trial_replay.json").write_text(json.dumps({"arm_a": 0.4}), encoding="utf-8")
+    assert mgr2.record_post_unlock_evaluation(label="plain_replay")["holdout_looks"] == 1
+    (app2 / "output" / "holdout_fit_posterior_draws.csv").write_text("draw,beta\n0,0.9\n", encoding="utf-8")
+    assert mgr2.record_post_unlock_evaluation(label="prefixed_refit")["holdout_looks"] == 2
+
+    # 3) Non-holdout rows injected into output/holdout_fit.csv fail verification and are ignored by dashboard & ledger!
+    app3, _s3, mgr3 = _make_sealed_workspace(tmp_path / "case3")
+    mgr3.unlock_for_holdout()
+    (app3 / "output" / "holdout_fit.csv").write_text(
+        "split,metric,stratum,period,observed,modeled\n"
+        "train,cases,all,2019,100,100\n"
+        "holdout,cases,all,2021,150,148\n",
+        encoding="utf-8",
+    )
+    h3, w3, m3 = [], [], {}
+    check_calibration_and_holdout(app3, h3, w3, m3, stage="full", sealed_preholdout=False)
+    assert any("non-holdout split" in h for h in h3)
+    assert m3.get("n_train_rows") == 2  # injected train row was NOT merged!
+    ser_map3, _ = _load_fit_series(app3, allow_holdout=True)
+    assert len(ser_map3["train|cases|all"]["points"]) == 2
+    led_p3 = app3 / "output" / "ledger3.json"
+    write_study_ledger(app3, led_p3)
+    assert json.loads(led_p3.read_text(encoding="utf-8"))["calibration_fit_summary"]["train:cases"]["n"] == 2
+
+    # 4) Clean-room parity enforces holdout_fit.csv reproduction & busts cache on extra_pythonpath change!
+    app4 = tmp_path / "case4" / "app"
+    cache4 = tmp_path / "case4" / "repro_cache"
+    ext_lib = tmp_path / "case4" / "ext_lib"
+    for d in (app4 / "data_collected", app4 / "model", app4 / "output", ext_lib):
+        d.mkdir(parents=True)
+    (ext_lib / "helper_mod.py").write_text("FACTOR = 1.0\n", encoding="utf-8")
+    (app4 / "data_collected" / "obs.csv").write_text("year,val\n2020,100\n2021,110\n", encoding="utf-8")
+    (app4 / "model" / "reproduce.py").write_text(
+        "import os\nfrom pathlib import Path\nimport helper_mod\n"
+        "out = Path(os.environ['DMB_OUT_DIR'])\n"
+        "(out / 'scenarios.csv').write_text(f'scenario,metric,value\\nstatus_quo,cases,{210.0 * helper_mod.FACTOR:.1f}\\n', encoding='utf-8')\n"
+        "(out / 'calibration_fit.csv').write_text('split,metric,stratum,period,observed,modeled\\ntrain,cases,all,2020,100,100.0\\n', encoding='utf-8')\n"
+        "(out / 'holdout_fit.csv').write_text('split,metric,stratum,period,observed,modeled\\nholdout,cases,all,2021,110,110.0\\nholdout,cases,all,2022,120,120.0\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (app4 / "output" / "scenarios.csv").write_text("scenario,metric,value\nstatus_quo,cases,210.0\n", encoding="utf-8")
+    (app4 / "output" / "calibration_fit.csv").write_text("split,metric,stratum,period,observed,modeled\ntrain,cases,all,2020,100,100.0\n", encoding="utf-8")
+    (app4 / "output" / "holdout_fit.csv").write_text(
+        "split,metric,stratum,period,observed,modeled\nholdout,cases,all,2021,110,110.0\nholdout,cases,all,2022,120,120.0\n",
+        encoding="utf-8",
+    )
+    h4a, w4a, m4a = [], [], {}
+    check_offline_reproduction(app4, h4a, w4a, m4a, timeout_s=60, extra_pythonpath=str(ext_lib), repro_cache_dir=cache4)
+    assert h4a == []
+    assert m4a["repro_cache_hit"] is False
+    assert m4a.get("repro_holdout_fit_rows") == "2/2"
+
+    # Mutating extra_pythonpath helper_mod.py MUST miss cache and fail parity!
+    (ext_lib / "helper_mod.py").write_text("FACTOR = 2.50\n", encoding="utf-8")
+    h4b, w4b, m4b = [], [], {}
+    check_offline_reproduction(app4, h4b, w4b, m4b, timeout_s=60, extra_pythonpath=str(ext_lib), repro_cache_dir=cache4)
+    assert m4b["repro_cache_hit"] is False
+    assert h4b != []
+
+    # Shipped holdout_fit.csv mismatch is caught cleanly!
+    (ext_lib / "helper_mod.py").write_text("FACTOR = 1.0\n", encoding="utf-8")
+    (app4 / "output" / "holdout_fit.csv").write_text(
+        "split,metric,stratum,period,observed,modeled\nholdout,cases,all,2021,110,999.0\nholdout,cases,all,2022,120,120.0\n",
+        encoding="utf-8",
+    )
+    h4c, w4c, m4c = [], [], {}
+    check_offline_reproduction(app4, h4c, w4c, m4c, timeout_s=60, extra_pythonpath=str(ext_lib), repro_cache_dir=cache4)
+    assert any("holdout fit rows mismatching" in h for h in h4c)
+

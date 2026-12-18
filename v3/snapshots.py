@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from v3 import handoff, verifier
+from v3._contract_utils import is_holdout_fit_split
 
 _CRITICAL_TECHNICAL_HARD_CODES = frozenset({
     "CONV_RHAT", "CONV_ESS", "CONV_WALL_STOP", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
@@ -457,6 +458,8 @@ def write_study_ledger(app_dir: Path, out_path: Path) -> Path:
                 for row in csv.DictReader(f):
                     default_sp = "holdout" if cfp.name == "holdout_fit.csv" else "unknown"
                     sp, mt, st = (row.get("split") or default_sp).strip().lower(), (row.get("metric") or "").strip(), (row.get("stratum") or "").strip()
+                    if cfp.name == "holdout_fit.csv" and not is_holdout_fit_split(sp):
+                        continue
                     k = f"{sp}:{mt}[{st}]" if st and st.lower() not in ("national", "all", "") else f"{sp}:{mt}"
                     by_ss.setdefault(k, []).append(row)
         cal_sum: dict[str, Any] = {}

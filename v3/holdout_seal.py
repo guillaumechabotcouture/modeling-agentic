@@ -283,7 +283,7 @@ def _list_calibration_state_files(app_dir: Path) -> list[str]:
         if not p.is_file() or p.is_symlink() or any(nl.endswith(s) for s in _STATE_IMG_DOC_SUFS):
             continue
         rel = p.relative_to(out_dir).as_posix()
-        if rel.lower() in _STATE_SKIP or _STANDALONE_REPLAY_FILE_RE.match(nl):
+        if rel.lower() in _STATE_SKIP:
             continue
         if rel.startswith("calibration_fit_") and nl.endswith(".csv"):
             continue
@@ -333,7 +333,7 @@ def calibration_state_digest(
     out_dir, h = app_dir / "output", hashlib.sha256()
     if not out_dir.is_dir() or out_dir.is_symlink():
         return h.hexdigest()
-    core_rels = sorted(set(frozen_core_files)) if frozen_core_files is not None else _list_stage2a_core_output_files(app_dir)
+    core_rels = sorted(set(frozen_core_files or ()) | set(_list_stage2a_core_output_files(app_dir)))
     for rel in core_rels:
         p = out_dir / rel
         h.update(f"core:{rel}:{_sha256_file(p) if (p.is_file() and not p.is_symlink()) else 'MISSING'}\n".encode("utf-8"))
@@ -1513,7 +1513,10 @@ class HoldoutSealManager:
                     details.append(f"output/{name} (added)")
         if not state_ok:
             pre_core_hashes = dict(led.get("pre_holdout_core_hashes") or {})
-            cur_core_hashes = _hash_output_files(self.app_dir, list(pre_core_hashes.keys()))
+            cur_core_files = set(_list_stage2a_core_output_files(self.app_dir))
+            cur_core_hashes = _hash_output_files(self.app_dir, set(pre_core_hashes.keys()) | cur_core_files)
+            for rel in sorted(cur_core_files - set(pre_core_hashes.keys())):
+                details.append(f"output/{rel} (new_core_file)")
             for rel, sha in sorted(pre_core_hashes.items()):
                 cur = cur_core_hashes.get(rel)
                 if cur is None:

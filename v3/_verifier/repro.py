@@ -20,6 +20,7 @@ from typing import Any, Sequence
 
 from v3.adapters._proc import _terminate_pg
 
+from v3._contract_utils import is_holdout_fit_split as _is_holdout_fit_split
 from v3._verifier.common import (
     _DET_SENS_TOKENS,
     _FORBIDDEN_CACHE_EXTS,
@@ -495,10 +496,25 @@ def _build_cleanroom_env(
     }
 
 
+def _tree_has_symlink(root: Path) -> bool:
+    """Return True if `root` itself or any descendant path is a symlink."""
+    if root.is_symlink():
+        return True
+    if not root.is_dir():
+        return False
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            return True
+    return False
+
+
 def _verify_cleanroom_outputs_parity(
     app_dir: Path, orig_scen: Path, tmp_out: Path, repro_scen: Path, elapsed: float,
     hard: list[str], warn: list[str], metrics: dict[str, Any],
 ) -> tuple[list[dict[str, str]], Path]:
+    if _tree_has_symlink(tmp_out):
+        hard.append("offline reproduce.py created symlink(s) inside DMB_OUT_DIR (clean-room outputs must be regular files)")
+        return [], tmp_out / "calibration_fit.csv"
     regen_missing = [
         nm for nm in ("calibration.json", "calibration_fit.csv", "sensitivity.json", "answer.json", "pivotal_target_checks.json")
         if (app_dir / "output" / nm).is_file() and (app_dir / "output" / nm).stat().st_size > 0
@@ -533,55 +549,97 @@ def _verify_cleanroom_outputs_parity(
             hard.append(f"offline reproduce.py regenerated invalid pivotal_target_checks.json: {exc}")
 
     shipped_cal_csv, regen_cal_csv = app_dir / "output" / "calibration_fit.csv", tmp_out / "calibration_fit.csv"
+    ship_cal_rows = _load_csv_rows(shipped_cal_csv) if shipped_cal_csv.is_file() and not shipped_cal_csv.is_symlink() else []
+    regen_cal_rows = _load_csv_rows(regen_cal_csv) if regen_cal_csv.is_file() and not regen_cal_csv.is_symlink() else []
+
+    def _fit_rows_map(
+        rows: list[dict[str, str]], *, predicate: Any, default_split: str = "",
+    ) -> dict[str, tuple[float, float | None, float | None]]:
+        out_m: dict[str, tuple[float, float | None, float | None]] = {}
+        for r in rows:
+            sp = str(r.get("split") or default_split).strip().lower()
+            if not predicate(sp):
+                continue
+            mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
+            if mv is None:
+                continue
+            lo_v = hi_v = None
+            for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
+                lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
+                if lv is not None and hv is not None:
+                    lo_v, hi_v = lv, hv
+                    break
+            k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
+            out_m[k] = (mv, lo_v, hi_v)
+        return out_m
+
+    def _compare_fit_maps(
+        ship_m: dict[str, tuple[float, float | None, float | None]],
+        regen_m: dict[str, tuple[float, float | None, float | None]],
+        label: str,
+    ) -> list[str]:
+        mism_list: list[str] = []
+        for ck, (smv, slo, shi) in ship_m.items():
+            rrec = regen_m.get(ck)
+            if rrec is None:
+                mism_list.append(f"{ck}: missing in regenerated {label}")
+                continue
+            rmv, rlo, rhi = rrec
+            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
+                mism_list.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
+            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
+                mism_list.append(f"{ck}.ci: shipped/regen CI presence mismatch")
+            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
+                if (
+                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
+                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
+                ):
+                    mism_list.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        return mism_list
+
     if shipped_cal_csv.is_file() and regen_cal_csv.is_file():
-        ship_cal_rows, regen_cal_rows = _load_csv_rows(shipped_cal_csv), _load_csv_rows(regen_cal_csv)
         n_ship, n_regen = len(ship_cal_rows), len(regen_cal_rows)
         metrics["repro_cal_fit_rows"] = f"{n_regen}/{n_ship}"
         if n_ship >= 5 and n_regen < int(0.90 * n_ship):
             hard.append(f"offline reproduce.py regenerated only {n_regen}/{n_ship} rows of calibration_fit.csv in an empty DMB_OUT_DIR")
 
         # Verify clean-room regenerated train rows match shipped modeled values & CI bounds (prevents widening/rewriting in reproduce.py)
-        def _cal_train_map(rows: list[dict[str, str]]) -> dict[str, tuple[float, float | None, float | None]]:
-            out_m: dict[str, tuple[float, float | None, float | None]] = {}
-            for r in rows:
-                if str(r.get("split") or "").strip().lower() not in ("train", "fit", "calibration", "in_sample"):
-                    continue
-                mv = _finite_float(r.get("modeled") if "modeled" in r else r.get("predicted"))
-                if mv is None:
-                    continue
-                lo_v = hi_v = None
-                for lc, hc in (("ci_low", "ci_high"), ("modeled_low", "modeled_high"), ("ci_lo", "ci_hi"), ("lower", "upper"), ("q025", "q975")):
-                    lv, hv = _finite_float(r.get(lc)), _finite_float(r.get(hc))
-                    if lv is not None and hv is not None:
-                        lo_v, hi_v = lv, hv
-                        break
-                k = f"{r.get('metric', '')}|{r.get('stratum', '')}|{r.get('period', '')}"
-                out_m[k] = (mv, lo_v, hi_v)
-            return out_m
-
-        ship_tr_map, regen_tr_map = _cal_train_map(ship_cal_rows), _cal_train_map(regen_cal_rows)
-        cal_val_mism: list[str] = []
-        for ck, (smv, slo, shi) in ship_tr_map.items():
-            rrec = regen_tr_map.get(ck)
-            if rrec is None:
-                cal_val_mism.append(f"{ck}: missing in regenerated calibration_fit.csv")
-                continue
-            rmv, rlo, rhi = rrec
-            if abs(rmv - smv) > max(1e-4, 0.05 * max(abs(smv), abs(rmv), 1.0)):
-                cal_val_mism.append(f"{ck}.modeled: shipped={smv:.4g} vs regen={rmv:.4g}")
-            elif (slo is None) != (rlo is None) or (shi is None) != (rhi is None):
-                cal_val_mism.append(f"{ck}.ci: shipped/regen CI presence mismatch")
-            elif slo is not None and rlo is not None and shi is not None and rhi is not None:
-                if (
-                    abs(rlo - slo) > max(1e-4, 0.05 * max(abs(slo), abs(rlo), abs(smv), 1.0))
-                    or abs(rhi - shi) > max(1e-4, 0.05 * max(abs(shi), abs(rhi), abs(smv), 1.0))
-                ):
-                    cal_val_mism.append(f"{ck}.ci: shipped=[{slo:.4g},{shi:.4g}] vs regen=[{rlo:.4g},{rhi:.4g}]")
+        _is_train_sp = lambda sp: sp in ("train", "fit", "calibration", "in_sample")
+        ship_tr_map = _fit_rows_map(ship_cal_rows, predicate=_is_train_sp)
+        regen_tr_map = _fit_rows_map(regen_cal_rows, predicate=_is_train_sp)
+        cal_val_mism = _compare_fit_maps(ship_tr_map, regen_tr_map, "calibration_fit.csv")
         if cal_val_mism:
             hard.append(
                 f"offline reproduce.py regenerated calibration_fit.csv train rows mismatching shipped values/intervals "
                 f"({len(cal_val_mism)}/{len(ship_tr_map)}): {'; '.join(cal_val_mism[:3])}"
             )
+
+    # Verify clean-room holdout fit parity (supports both separate output/holdout_fit.csv and combined calibration_fit.csv)
+    shipped_ho_csv, regen_ho_csv = app_dir / "output" / "holdout_fit.csv", tmp_out / "holdout_fit.csv"
+    ship_ho_file_rows = _load_csv_rows(shipped_ho_csv) if shipped_ho_csv.is_file() and not shipped_ho_csv.is_symlink() else []
+    regen_ho_file_rows = _load_csv_rows(regen_ho_csv) if regen_ho_csv.is_file() and not regen_ho_csv.is_symlink() else []
+    ship_ho_map = {
+        **_fit_rows_map(ship_cal_rows, predicate=_is_holdout_fit_split),
+        **_fit_rows_map(ship_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+    }
+    if ship_ho_map:
+        regen_ho_map = {
+            **_fit_rows_map(regen_cal_rows, predicate=_is_holdout_fit_split),
+            **_fit_rows_map(regen_ho_file_rows, predicate=_is_holdout_fit_split, default_split="holdout"),
+        }
+        metrics["repro_holdout_fit_rows"] = f"{len(regen_ho_map)}/{len(ship_ho_map)}"
+        if len(ship_ho_map) >= 2 and len(regen_ho_map) < int(0.90 * len(ship_ho_map)):
+            hard.append(
+                f"offline reproduce.py regenerated only {len(regen_ho_map)}/{len(ship_ho_map)} holdout fit rows "
+                "in an empty DMB_OUT_DIR (expected matching rows in holdout_fit.csv or calibration_fit.csv)"
+            )
+        else:
+            ho_val_mism = _compare_fit_maps(ship_ho_map, regen_ho_map, "holdout_fit.csv")
+            if ho_val_mism:
+                hard.append(
+                    f"offline reproduce.py regenerated holdout fit rows mismatching shipped values/intervals "
+                    f"({len(ho_val_mism)}/{len(ship_ho_map)}): {'; '.join(ho_val_mism[:3])}"
+                )
 
     orig_rows, repro_rows = _load_csv_rows(orig_scen), _load_csv_rows(repro_scen)
     if not orig_rows or not repro_rows:
@@ -1537,10 +1595,37 @@ def _cleanroom_input_cache_key(
     *,
     app_dir: Path,
     extra_pythonpath: str | None = None,
-) -> str:
-    """Compute exact SHA-256 over all staged clean-room inputs (`model/`, `data_collected/`, contracts, packages, seal audit)."""
+    forbidden_roots: Sequence[str | Path] | None = None,
+) -> str | None:
+    """Compute exact SHA-256 over all staged clean-room inputs, seal audit, isolation policy, and extra_pythonpath."""
     h = hashlib.sha256()
-    h.update(f"py:{sys.executable}\nextra_pp:{extra_pythonpath or ''}\n".encode("utf-8"))
+    h.update(f"py:{sys.executable}\n".encode("utf-8"))
+    norm_forb = sorted({str(Path(fr).resolve()) for fr in (forbidden_roots or ())})
+    h.update(f"forb:{json.dumps(norm_forb)}\n".encode("utf-8"))
+    if extra_pythonpath:
+        h.update(f"extra_pp:{extra_pythonpath}\n".encode("utf-8"))
+        n_ep_files = 0
+        for raw_entry in str(extra_pythonpath).split(os.pathsep):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            ep = Path(entry)
+            if ep.is_file():
+                h.update(f"epf:{ep.resolve()}:{_sha256(ep)}\n".encode("utf-8"))
+                n_ep_files += 1
+            elif ep.is_dir():
+                for pyf in sorted(ep.rglob("*.py")):
+                    if "__pycache__" in pyf.parts or ".venv" in pyf.parts or ".git" in pyf.parts or pyf.is_symlink():
+                        continue
+                    n_ep_files += 1
+                    if n_ep_files > 2000:
+                        return None
+                    try:
+                        h.update(f"ep:{ep.resolve()}:{pyf.relative_to(ep).as_posix()}:{_sha256(pyf)}\n".encode("utf-8"))
+                    except OSError:
+                        return None
+            else:
+                return None
     for p in sorted(staged_root.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
@@ -1573,7 +1658,14 @@ def _load_cleanroom_cache_entry(
     entry_dir = cache_dir / key
     meta_p = entry_dir / "cache_meta.json"
     out_dir = entry_dir / "output"
-    if not meta_p.is_file() or not out_dir.is_dir() or not (out_dir / "scenarios.csv").is_file():
+    if (
+        entry_dir.is_symlink()
+        or meta_p.is_symlink()
+        or not meta_p.is_file()
+        or not out_dir.is_dir()
+        or _tree_has_symlink(out_dir)
+        or not (out_dir / "scenarios.csv").is_file()
+    ):
         return None
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
@@ -1596,6 +1688,8 @@ def _save_cleanroom_cache_entry(
     elapsed: float,
     probe_raw: tuple[int, str, str, bool] | None,
 ) -> None:
+    if _tree_has_symlink(tmp_out):
+        return
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         entry_dir = cache_dir / key
@@ -1603,7 +1697,10 @@ def _save_cleanroom_cache_entry(
             return
         stage_dir = Path(tempfile.mkdtemp(prefix=f".repro_cache_{key[:8]}_", dir=str(cache_dir)))
         try:
-            shutil.copytree(tmp_out, stage_dir / "output", symlinks=False, ignore_dangling_symlinks=True)
+            shutil.copytree(tmp_out, stage_dir / "output", symlinks=True)
+            if _tree_has_symlink(stage_dir / "output"):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return
             meta = {
                 "schema": 1,
                 "key": key,
@@ -1645,8 +1742,14 @@ def check_offline_reproduction(
         cache_key: str | None = None
         cached_entry: tuple[Path, float, tuple[int, str, str, bool] | None] | None = None
         if cache_root is not None:
-            cache_key = _cleanroom_input_cache_key(tmp_root, app_dir=app_dir, extra_pythonpath=extra_pythonpath)
-            cached_entry = _load_cleanroom_cache_entry(cache_root, cache_key)
+            cache_key = _cleanroom_input_cache_key(
+                tmp_root,
+                app_dir=app_dir,
+                extra_pythonpath=extra_pythonpath,
+                forbidden_roots=forbidden_roots,
+            )
+            if cache_key is not None:
+                cached_entry = _load_cleanroom_cache_entry(cache_root, cache_key)
 
         if cached_entry is not None:
             cached_out, cached_elapsed, cached_probe = cached_entry
@@ -1761,17 +1864,22 @@ def check_offline_reproduction(
             hard.extend(probe_hard_pre)
             warn.extend(probe_warn_pre)
             raw_probe_out: tuple[int, str, str, bool] | None = None
-            if probe_file_iso is not None and probe_file_iso.is_file():
+            if probe_file_iso is not None:
                 raw_probe_out = _run_cleanroom_coupling_probe(
                     app_dir, probe_root, probe_model, probe_data, probe_env, repro_rows, regen_cal_csv, timeout_s,
                     hard, warn, metrics, locked_contract_path=locked_contract_path,
                     probe_file=probe_file_iso, precomputed_probe=pre_probe_res,
                 )
             _check_cleanroom_sensitivity_parity(app_dir, tmp_out, hard, metrics)
+            probe_ok_to_cache = (
+                probe_file_iso is None
+                or (raw_probe_out is not None and raw_probe_out[0] == 0 and not raw_probe_out[3])
+            )
             if (
                 cache_root is not None
                 and cache_key is not None
-                and (raw_probe_out is None or (raw_probe_out[0] == 0 and not raw_probe_out[3]))
+                and probe_ok_to_cache
+                and not _tree_has_symlink(tmp_out)
             ):
                 _save_cleanroom_cache_entry(cache_root, cache_key, tmp_out, elapsed, raw_probe_out)
 

@@ -2401,11 +2401,22 @@ def check_calibration_and_holdout(
     rows = [_normalize_csv_row(raw_r) for raw_r in _load_csv_rows(fit_p)]
     if stage != "cal" and not sealed_preholdout and ho_fit_p.is_file() and not ho_fit_p.is_symlink():
         ho_file_rows = []
+        bad_ho_splits: list[str] = []
         for raw_r in _load_csv_rows(ho_fit_p):
             nr = _normalize_csv_row(raw_r)
-            if not str(nr.get("split") or "").strip():
+            raw_sp = str(nr.get("split") or "").strip().lower()
+            if not raw_sp:
                 nr["split"] = "holdout"
-            ho_file_rows.append(nr)
+                ho_file_rows.append(nr)
+            elif raw_sp in HOLDOUT_SPLIT_ALIASES:
+                ho_file_rows.append(nr)
+            else:
+                bad_ho_splits.append(raw_sp)
+        if bad_ho_splits:
+            hard.append(
+                f"holdout_fit.csv contains {len(bad_ho_splits)} non-holdout split row(s) "
+                f"({sorted(set(bad_ho_splits))[:4]}); holdout_fit.csv may only contain holdout-split rows"
+            )
         if ho_file_rows:
             rows.extend(ho_file_rows)
             metrics["n_holdout_fit_csv_rows"] = len(ho_file_rows)

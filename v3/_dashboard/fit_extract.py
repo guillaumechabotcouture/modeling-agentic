@@ -286,8 +286,11 @@ def _load_fit_series(
 
                 for row in reader:
                     split = str(_row_ci_get(row, ("split",)) or "").strip()
-                    if not split and fp.name.lower() == "holdout_fit.csv":
-                        split = "holdout"
+                    if fp.name.lower() == "holdout_fit.csv":
+                        if not split:
+                            split = "holdout"
+                        elif not _is_holdout_fit_split(split):
+                            continue
                     if not allow_holdout:
                         if not _is_allowed_preholdout_split(split):
                             continue
