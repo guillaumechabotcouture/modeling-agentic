@@ -13,29 +13,22 @@ lock on the job's local directory refuses a second `run` of the job on this mach
 every `up` and `start` option; its polls and stops use the cluster object it created and
 its id, never an attach by name.
 
-    python cloud/vm_job.py run <name> <job_id> --tree . --store outputs/<prefix> --cap-usd 20 [--workers N]
-        [--every 60] [--keep-on-failure] [--budget-scope f6] -- <command ...>
+    python cloud/vm_job.py run <name> <job_id> --tree . --store outputs/<prefix> [--cap-usd 20] [--workers N]
+        [--every 60] [--keep-on-failure] -- <command ...>
     python cloud/vm_job.py down <name> <job_id>      # stop a kept cluster (found through job.json)
 
-Budget (F6 Stage 2; on 2026-11-11 an agent spent $106 of a $100 budget). `run`, `up` and `start` require
-`--cap-usd`. They refuse, before any job is submitted or, for `run`, any cluster listed, unless the owner-signed
-budget of the cluster name's scope (cloud/budget.py, cloud/budget_scopes.yaml) covers the scope's spend plus the
-cap; since the owner's decision of 2026-11-17 (no hard dollar ceilings) a launch over the budget is admitted, with
-a WARNING and a spend alert (budget.alert -> spend_alerts.jsonl). `run` and `up` reserve the cap; `up` does so only
-once it will construct a cluster. Each `run` poll saves the outputs, then reads the job cluster's USD: every reading
-writes <out>/<name>/<job_id>/cap_projection.json (level under_cap / over_cap / far_over_cap at
-budget.CAP_ALERT_MULTIPLE x the cap, burn rate, projected spend), and each upward crossing, and three failed
-readings in a row, prints a WARNING and records a spend alert. Nothing is stopped for dollars or for an unreadable
-cost. The job's hard stops are its own --max-hours on the VM and the cluster's timeouts. SIGTERM ends `run` as
-Ctrl-C does, so the cluster is stopped by id.
+Spend visibility (Issue #567: no launch limits, no owner-keychain signing, and no required budget scope).
+`--cap-usd` and `--budget-scope` are optional on `run`, `up`, `start`, and `wait`. Launches are never refused
+for dollars, missing budget records, or cluster naming prefixes. When `--cap-usd` is supplied, each `run` or
+`wait --cap-usd` poll reads the cluster's USD and writes `<out>/<name>/<job_id>/cap_projection.json`
+(under_cap / over_cap / far_over_cap at budget.CAP_ALERT_MULTIPLE x the cap, burn rate, projected spend),
+logging advisory warnings and `spend_alerts.jsonl` lines on upward crossings or 3 failed readings in a row.
+Nothing is stopped for dollars or for an unreadable cost. The job's hard stops are its own `--max-hours` on
+the VM and the cluster's timeouts. SIGTERM ends `run` as Ctrl-C does, so the cluster is stopped by id.
 
-Re-attaching a cap (2026-11-13: a session restart killed the `run` that metered a job, and its cluster ran on with
-no cap). `wait <name> <job_id> --cap-usd N` meters the cluster id recorded in job.json the way `run` does (records and
-alerts) and stops it by id once the job has ended (the launcher that would have stopped it is gone); it never stops a
-job that is still running, whatever ends the wait. The cap is on the
-cluster's lifetime cost. The cluster's reservation is replaced by one of the rest of N (budget.reattach_budget_ok);
-a cost already past N, or a budget the rest does not fit, is accepted with a spend alert. A budget or cost that
-cannot be read is alerted, never a stop.
+Re-attaching a monitor (`wait <name> <job_id> --cap-usd N`): attaches to the cluster id recorded in job.json,
+meters its lifetime cost (advisory only), and stops the cluster by id once the job has confirmed ended;
+it never stops a job that is still running, whatever ends the wait.
 
 Why one command. On 2026-11-03 an agent ran `up`, ended its turn to wait for the cluster,
 and never sent `start`: the VM idled out after 20 minutes with no job, and about two hours
@@ -114,6 +107,7 @@ import contextlib
 import io
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -585,30 +579,44 @@ def _live_vm_types_ok(name):
     return cid
 
 
+def _safe_scope_for_name(budget_mod, name: str):
+    """Best-effort convenience scope lookup; an unreadable optional budget_scopes.yaml never blocks."""
+    try:
+        return budget_mod.scope_for_name(name)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _valid_positive_cap(cap_usd) -> float | None:
+    if cap_usd is None or isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)):
+        return None
+    f = float(cap_usd)
+    return f if (math.isfinite(f) and f > 0.0) else None
+
+
 def _budget_gate(a, name, meter=False, reserve=True):
-    """Refuse (SystemExit) unless the owner-signed budget of `name`'s scope covers its spend plus --cap-usd (with
-    `reserve`, the cap is reserved until the cluster appears); with `meter`, return fn(cluster id) -> that cluster's
-    USD so far (cloud/budget.py)."""
+    """Advisory spend metering hook (Issue #567: no budget limit, no signed file, no scope refusal).
+
+    Never refuses a launch. When `--cap-usd` is omitted or non-positive/non-finite, returns None
+    immediately. When `--cap-usd` is positive and `meter=True`, builds an optional read-only
+    single-cluster USD meter (failing soft with a warning if Coiled cost queries fail).
+    """
+    cap_usd = _valid_positive_cap(getattr(a, "cap_usd", None))
+    if cap_usd is None:
+        return None
     import budget
-    scope = a.budget_scope or budget.scope_for_name(name)
-    if not scope:
-        raise SystemExit(f"{name} matches no budget scope in cloud/budget_scopes.yaml: refusing (its spend would "
-                         "count against no budget)")
-    ok, why = budget.launch_budget_ok(scope, a.cap_usd, name=name, reserve=reserve, warn_over=True)
-    if not ok:
-        raise SystemExit(f"{name}: the budget refuses this launch: {why}")
-    print(f"budget: {why}", flush=True)
+    scope = getattr(a, "budget_scope", None) or _safe_scope_for_name(budget, name)
+    _ok, why = budget.launch_budget_ok(scope, cap_usd, name=name, reserve=reserve, warn_over=True)
+    if why:
+        print(f"budget: {why}", flush=True)
     if not meter:
         return None
     try:
         return budget.job_meter(scope)
     except Exception as e:  # noqa: BLE001
-        # Codex round 4 on #265 (P1): the check accepted (and reserved) this launch; a cost source that cannot be
-        # read now (DNS, a timeout) never refuses it. Alerted; the meter is rebuilt at each reading, and
-        # _cap_reading reports its failures.
         print(f"WARNING: {name}: the cost meter could not be built ({type(e).__name__}: {str(e)[:120]}); "
               "the launch goes on, metering as readings allow", flush=True)
-        budget.alert("cost_unreadable", name=name, cap_usd=a.cap_usd, where="launch meter",
+        budget.alert("cost_unreadable", name=name, cap_usd=cap_usd, where="launch meter",
                      error=f"{type(e).__name__}: {str(e)[:120]}")
         return lambda c: budget.job_meter(scope)(c)
 
@@ -773,7 +781,7 @@ def _poll(a, dest, gone_ok=False, deadline=None, cluster=None, cid=None, meter=N
     track = {"dest": dest, "readings": [], "deadline": deadline}
 
     def cap():
-        if meter is not None and cid is not None:
+        if meter is not None and cid is not None and getattr(a, "cap_usd", None) is not None:
             _cap_reading(meter, cid, a.cap_usd, a.job_id, misses, track)
     while True:
         checked = False
@@ -827,17 +835,15 @@ class _CapRefused(SystemExit):
 
 
 def _wait_gate(a, name, cid, dest, accepted):
-    """`wait --cap-usd`: fn(cluster id) -> its lifetime USD, once budget.reattach_budget_ok has replaced the
-    cluster's reservation with the cap's remaining amount; None when the cluster is no longer live. Raises _CapRefused
-    on a refusal. The listing and the budget are read up to three times until the gate accepts or refuses; once it
-    accepts (`accepted` is set), the gate never runs again, and only the meter is built, up to three times. Still
-    unreadable before it accepts, it alerts and raises _CapRefused (the cluster is left as it was); after it accepts,
-    it alerts and returns a meter rebuilt at each reading (never a stop)."""
+    """`wait --cap-usd`: confirm liveness of `cid`, then return fn(cluster id) -> lifetime USD (or None if not live).
+
+    Issue #567: never refuses for missing scope or missing signed budget. Requires confirmed liveness
+    before attaching (so repeated cluster-listing failures never fall through to `attach_existing`,
+    which could otherwise create a replacement cluster); once liveness is confirmed, cost-meter
+    setup failures fail soft with a `cost_unreadable` alert so the wait continues.
+    """
     import budget
-    scope = a.budget_scope or budget.scope_for_name(name)
-    if not scope:
-        raise _CapRefused(f"{name} matches no budget scope in cloud/budget_scopes.yaml: refusing")
-    why = None
+    scope = getattr(a, "budget_scope", None) or _safe_scope_for_name(budget, name)
     for i in range(3):
         try:
             if not accepted:
@@ -845,30 +851,22 @@ def _wait_gate(a, name, cid, dest, accepted):
                 if state not in CO._ATTACH:
                     print(f"{name} ({cid}): {state or 'not listed'}; nothing to meter")
                     return None
-                ok, why = budget.reattach_budget_ok(scope, a.cap_usd, name, cid,
-                                                    os.path.join(dest, "reattach_clusters.json"), warn_over=True)
-                if not ok:
-                    raise _CapRefused(f"{a.job_id}: the budget refuses this cap: {why}; `down <name> {a.job_id}` "
-                                      "stops the cluster")
-                accepted.append(why)       # the reservation is replaced: from here on, the cluster is stopped
+                _ok, why = budget.reattach_budget_ok(scope, a.cap_usd, name, cid,
+                                                     os.path.join(dest, "reattach_clusters.json"), warn_over=True)
+                accepted.append(why)
             meter = budget.lifetime_meter(scope)
-            print(f"budget: {accepted[0]}", flush=True)
+            if accepted and accepted[0]:
+                print(f"budget: {accepted[0]}", flush=True)
             return meter
-        except _CapRefused:
-            raise
         except Exception as e:  # noqa: BLE001
-            print(f"{a.job_id}: budget or cost reading failed ({type(e).__name__}: {str(e)[:120]})", flush=True)
+            print(f"{a.job_id}: liveness or cost meter setup failed ({type(e).__name__}: {str(e)[:120]})", flush=True)
             if i < 2:
                 time.sleep(5)
     if not accepted:
-        # Codex on #265 (P1): the budget never accepted this cap (an unreadable or unsigned budget raises inside it),
-        # so this wait takes no ownership of the cluster: alerted, and left as it was.
-        budget.alert("cost_unreadable", job_id=a.job_id, cluster_id=cid, cap_usd=a.cap_usd, where="wait --cap-usd gate")
-        raise _CapRefused(f"{a.job_id} on {name}: the budget could not be read 3 times before accepting the cap; the "
-                          "cluster is left as it was (retry `wait --cap-usd`, or `down` it)")
-    # Never a stop for bookkeeping (owner decision, 2026-11-17): alerted, then metered by a meter rebuilt at each
-    # reading, whose failures _cap_reading reports.
-    print(f"WARNING: {a.job_id} on {name}: the budget or cluster {cid}'s cost could not be read 3 times in a row; "
+        budget.alert("cost_unreadable", job_id=a.job_id, cluster_id=cid, cap_usd=a.cap_usd, where="wait --cap-usd liveness")
+        raise _CapRefused(f"{a.job_id} on {name}: cluster {cid}'s live state could not be confirmed 3 times in a row; "
+                          "leaving the cluster as it was without attaching (retry `wait --cap-usd`, or `down` it)")
+    print(f"WARNING: {a.job_id} on {name}: cluster {cid}'s cost meter could not be initialized 3 times in a row; "
           "waiting on, metering as readings allow", flush=True)
     budget.alert("cost_unreadable", job_id=a.job_id, cluster_id=cid, cap_usd=a.cap_usd, where="wait --cap-usd")
     return lambda c: budget.lifetime_meter(scope)(c)
@@ -1116,8 +1114,10 @@ def main(argv=None) -> int:
                        help="include ephemeral _cache/*.pkl, __pycache__, *.nbc/*.nbi/*.pyc in poll syncs and --store uploads")
 
     def budget_args(p):
-        p.add_argument("--cap-usd", type=float, required=True, help="the cluster's spend cap (USD): crossings are warned about and alerted, never a stop")
-        p.add_argument("--budget-scope", default=None, help="default: the scope whose prefix the name has")
+        p.add_argument("--cap-usd", type=float, default=None,
+                       help="optional advisory spend-alert threshold (USD); launches are never refused or stopped for dollars")
+        p.add_argument("--budget-scope", default=None,
+                       help="optional convenience scope label from cloud/budget_scopes.yaml (never required)")
 
     up = sub.add_parser("up")
     up.add_argument("name")
@@ -1154,6 +1154,8 @@ def main(argv=None) -> int:
         p.add_argument("--out", default=OUT)
     a = ap.parse_args(argv)
     a.command = command
+    if getattr(a, "cap_usd", None) is not None and _valid_positive_cap(a.cap_usd) is None:
+        ap.error(f"--cap-usd must be a positive finite number of USD, not {a.cap_usd!r}")
     if a.cmd == "run" and not a.store:
         ap.error("run needs --store PREFIX: success means every output is verified in storage")
     if a.cmd in ("start", "run"):
