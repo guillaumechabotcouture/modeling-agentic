@@ -685,6 +685,7 @@ class HoldoutSealManager:
             "ever_unlocked": False, "pre_unlock_seal_status": None, "sealed_before_agent_access": False,
             "holdout_looks": 0, "post_unlock_driver_edits": 0, "seen_post_unlock_frozen_digests": [],
             "pre_holdout_freeze_digest": None, "pre_holdout_freeze_files": {}, "pre_unlock_predictions_sha256": {},
+            "vault_holdout_file_sha256": {},
             "pre_access_seal_cfg": None, "pre_access_sealed_files": [], "post_stage1_sealed_files": [],
             "n_rows_stripped": 0, "n_cols_stripped": 0,
             "stripped_files": [], "quarantined_files": [], "exempt_files": [], "unsealed_files": [], "residual_leak_warnings": [], "events": [],
@@ -722,6 +723,7 @@ class HoldoutSealManager:
             "changed_details": list(integ.get("changed_details") or []) if isinstance(integ, dict) else [],
             "metadata_schema_violations": list(integ.get("metadata_schema_violations") or []) if isinstance(integ, dict) else [],
             "pre_unlock_predictions_sha256": dict(led.get("pre_unlock_predictions_sha256") or {}),
+            "vault_holdout_file_sha256": dict(led.get("vault_holdout_file_sha256") or {}),
             "predictions_unchanged": integ.get("predictions_unchanged") if isinstance(integ, dict) else None,
             "frozen_prediction_path_verified": integ.get("frozen_prediction_path_verified") if isinstance(integ, dict) else None,
             "n_rows_stripped": int(led.get("n_rows_stripped", 0)), "n_cols_stripped": int(led.get("n_cols_stripped", 0)),
@@ -1448,6 +1450,11 @@ class HoldoutSealManager:
                 "n_rows_stripped": n_rows, "n_cols_stripped": n_cols, "stripped_files": sorted(stripped),
                 "quarantined_files": sorted(quarantined), "exempt_files": sorted(valid_exempts),
                 "unsealed_files": all_unsealed, "residual_leak_warnings": leaks,
+                "vault_holdout_file_sha256": {
+                    rel: raw_hashes[rel]
+                    for rel in sorted(set(stripped) | set(quarantined))
+                    if rel in raw_hashes
+                },
             })
             led["events"].append({
                 "ts": ts, "action": "sealed_pre_agent_access" if before_agent_access else "sealed_preholdout",

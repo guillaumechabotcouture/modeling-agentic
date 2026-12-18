@@ -1469,7 +1469,7 @@ class V3Orchestrator:
         blocking_issues = [
             it for it in (crit_obj.get("critical_issues") or [])
             if isinstance(it, dict) and str(it.get("severity") or "HIGH").strip().upper() in ("BLOCKING", "HIGH")
-        ][:3]
+        ]
         needs_topup = bool(intake_hard or not seal_dry.get("ok", True) or (str(crit_obj.get("verdict") or "").upper() == "REVISE" and blocking_issues))
         topup_ran = False
         if needs_topup and ((rem_t := self._remaining_run_s()) is None or rem_t > 360):
@@ -3032,8 +3032,7 @@ class V3Orchestrator:
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
-                sync_cap = math_cap if multi_lever else 3
-                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high[:sync_cap]}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
                 vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s4a_session, 46.0, budget_scale, 3.0)
                 ran_stage4b_sync = True
 

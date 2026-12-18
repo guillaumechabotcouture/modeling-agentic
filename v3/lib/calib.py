@@ -1109,14 +1109,29 @@ def _independent_replicate_rhat(rep_chains: Sequence[np.ndarray]) -> np.ndarray:
     trimmed = [c[:n_min] for c in half_chains]
     rhats = np.full(d, float("nan"), dtype=float)
     for j in range(d):
-        means = [float(np.mean(c[:, j])) for c in trimmed]
-        vars_ = [float(np.var(c[:, j], ddof=1)) for c in trimmed]
+        col_halves = [c[:, j] for c in trimmed]
+        if not all(bool(np.all(np.isfinite(ch))) for ch in col_halves):
+            continue
+        pooled = np.concatenate(col_halves)
+        v_min = float(np.min(pooled))
+        v_max = float(np.max(pooled))
+        mu_all = float(np.mean(pooled))
+        span = v_max - v_min
+        if span <= 0.0 or span <= 1e-15 * abs(mu_all):
+            rhats[j] = 1.0
+            continue
+        scale = float(np.std(pooled))
+        if not math.isfinite(scale) or scale <= 0.0:
+            scale = span
+        z_halves = [(ch - mu_all) / scale for ch in col_halves]
+        means = [float(np.mean(zh)) for zh in z_halves]
+        vars_ = [float(np.var(zh, ddof=1)) for zh in z_halves]
         if not (all(math.isfinite(x) for x in means) and all(math.isfinite(x) for x in vars_)):
             continue
         W = float(np.mean(vars_))
         B_over_n = float(np.var(means, ddof=1))
-        if W <= 1e-24:
-            rhats[j] = float("inf") if B_over_n > 1e-24 else 1.0
+        if W <= 1e-12:
+            rhats[j] = float("inf") if B_over_n > 1e-12 else 1.0
         else:
             var_hat = ((n_min - 1.0) / float(n_min)) * W + B_over_n
             rhats[j] = math.sqrt(max(var_hat / W, 1.0))
@@ -1177,18 +1192,20 @@ def tempered_smc_amis(
         prior_draws = reps[0]["prior_draws"]
         n_total_evals = sum(int(r.get("n_total_evals", 0)) for r in reps)
         n_lik_evals = sum(int(r.get("n_lik_evals", 0)) for r in reps)
-        if all_deg:
+        if any_deg:
+            # Fail closed on ANY replicate collapse under n_replicates >= 2 so downstream callers
+            # never receive a partial surviving subset with degenerate=False / ess_target.
             post_draws = {nm: np.array([], dtype=float) for nm in names}
             all_draws = {nm: np.concatenate([r["all_draws"][nm] for r in reps]) for nm in names}
             w_pool = np.zeros(len(all_draws[names[0]]) if names else 0, dtype=float)
             chain_ids = np.array([], dtype=int)
-            rhats = np.full(d, float("nan"), dtype=float)
+            rhats = np.full(d, float("nan") if all_deg else float("inf"), dtype=float)
             ess_pool, n_unique_post = 0.0, 0
             ess_by_param = {nm: 0.0 for nm in names}
             mcse_by_param = {nm: float("nan") for nm in names}
             pareto_k = float("nan")
         else:
-            # Equal-mass pooling across non-degenerate independent replicates
+            # Equal-mass pooling across all non-degenerate independent replicates
             w_parts = [np.asarray(rep["weights"], dtype=float) / float(len(non_deg)) for _, rep in non_deg]
             w_pool = np.concatenate(w_parts)
             w_sum = float(w_pool.sum())
@@ -1209,11 +1226,7 @@ def tempered_smc_amis(
             chain_ids = np.concatenate(chain_id_parts)
             post_draws = {names[j]: post_mat[:, j].copy() for j in range(d)}
             n_unique_post = sum(int(rep.get("n_unique_post", 0)) for _, rep in non_deg)
-            if any_deg or len(rep_post_mats) < 2:
-                # Fail-closed when an independent replicate collapsed while another succeeded
-                rhats = np.full(d, float("inf"), dtype=float)
-            else:
-                rhats = _independent_replicate_rhat(rep_post_mats)
+            rhats = _independent_replicate_rhat(rep_post_mats)
             pk_vals = [float(rep.get("pareto_k", float("nan"))) for _, rep in non_deg if math.isfinite(float(rep.get("pareto_k", float("nan"))))]
             pareto_k = round(max(pk_vals), 3) if pk_vals else float("nan")
 
@@ -1225,7 +1238,7 @@ def tempered_smc_amis(
             "n_replicates": n_rep,
             "replicate_seeds": rep_seeds,
             "chain_id": chain_ids,
-            "degenerate": all_deg,
+            "degenerate": any_deg,
             "posterior_draws": post_draws,
             "prior_draws": prior_draws,
             "all_draws": all_draws,
@@ -1240,7 +1253,7 @@ def tempered_smc_amis(
             "pareto_k": pareto_k,
             "rhat_max": round(rhat_max_val, 4) if math.isfinite(rhat_max_val) else rhat_max_val,
             "rhat_by_param": {names[j]: (round(float(rhats[j]), 4) if math.isfinite(float(rhats[j])) else float(rhats[j])) for j in range(d)},
-            "stopped_reason": "zero_mass" if all_deg else ("ess_target" if ess_pool >= float(ess_target) else reps[-1].get("stopped_reason", "max_steps")),
+            "stopped_reason": "zero_mass" if all_deg else ("partial_replicate_collapse" if any_deg else ("ess_target" if ess_pool >= float(ess_target) else reps[-1].get("stopped_reason", "max_steps"))),
             "ess_history": [round(ess_pool, 2)],
             "wall_seconds": round(elapsed_tot, 3),
             "sec_per_1k_evals": round(1000.0 * elapsed_tot / max(n_lik_evals, 1), 3),
