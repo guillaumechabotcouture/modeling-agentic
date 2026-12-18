@@ -116,6 +116,30 @@ def parse_jats_figures(xml_text: str) -> list[dict[str, Any]]:
     except ET.ParseError:
         return []
 
+    art_title = ""
+    art_doi = ""
+    art_pmcid = ""
+    art_ids: list[str] = []
+    art_authors: list[str] = []
+    front = next((el for el in root.iter() if _local(el.tag) == "article-meta"), root)
+    for meta_el in front.iter():
+        mlt = _local(meta_el.tag)
+        if mlt == "article-title" and not art_title:
+            art_title = acq._elem_text(meta_el)
+        elif mlt == "article-id":
+            val = acq._elem_text(meta_el)
+            if val:
+                art_ids.append(val)
+                pid_type = str(meta_el.attrib.get("pub-id-type") or "").strip().lower()
+                if pid_type == "doi" and not art_doi:
+                    art_doi = acq._normalize_doi(val)
+                elif pid_type in ("pmc", "pmcid") and not art_pmcid:
+                    art_pmcid = _normalize_pmcid(val)
+        elif mlt == "surname":
+            val = acq._elem_text(meta_el)
+            if val:
+                art_authors.append(val)
+
     figures: list[dict[str, Any]] = []
     for idx, fig in enumerate(el for el in root.iter() if _local(el.tag) == "fig"):
         fig_id = str(fig.attrib.get("id") or f"fig_{idx + 1}").strip()
@@ -203,6 +227,11 @@ def parse_jats_figures(xml_text: str) -> list[dict[str, Any]]:
             "original_width": primary.get("orig_w"),
             "original_height": primary.get("orig_h"),
             "is_timeseries_candidate": bool(_TIMESERIES_HINT_RE.search(hint_blob)),
+            "article_title": art_title,
+            "article_doi": art_doi,
+            "article_pmcid": art_pmcid,
+            "article_ids": list(dict.fromkeys(art_ids)),
+            "article_authors": list(dict.fromkeys(art_authors)),
         })
     return figures
 
@@ -320,17 +349,21 @@ def fetch_jats_figure_image(
 ) -> dict[str, Any]:
     """Download a JATS `<fig>` image via PMC CDN (`cloudpmc-path` -> PMC article HTML -> `base_url`) with blinding & magic-byte checks."""
     acq = _acq()
-    norm_pmc = _normalize_pmcid(pmcid)
     if isinstance(figure, Mapping):
         fig_rec: dict[str, Any] = dict(figure)
     else:
         fig_rec = {"fig_id": Path(str(figure or "")).stem or "fig", "label": "", "caption": "", "alt_text": "", "graphic_href": str(figure or "").strip()}
+    norm_pmc = _normalize_pmcid(pmcid or fig_rec.get("article_pmcid"))
 
     fig_id = str(fig_rec.get("fig_id") or "fig").strip()
     label = str(fig_rec.get("label") or fig_id).strip()
     caption = str(fig_rec.get("caption") or "").strip()
     alt_text = str(fig_rec.get("alt_text") or "").strip()
     graphic_href = str(fig_rec.get("graphic_href") or "").strip()
+    art_title = str(fig_rec.get("article_title") or "").strip()
+    art_doi = str(fig_rec.get("article_doi") or "").strip()
+    art_ids = " ".join(str(x) for x in (fig_rec.get("article_ids") or ()) if x)
+    art_authors = " ".join(str(x) for x in (fig_rec.get("article_authors") or ()) if x)
     cloud_path = _validate_cloudpmc_path(str(fig_rec.get("cloudpmc_path") or ""))
     cdn_url_raw = str(fig_rec.get("cdn_url") or "").strip()
     cdn_url = ""
@@ -344,7 +377,10 @@ def fetch_jats_figure_image(
     def _blocked_res() -> dict[str, Any]:
         return {"pmcid": norm_pmc, "fig_id": fig_id, "label": label, "blocked": True, "saved": False}
 
-    if store._is_blocked(norm_pmc, fig_id, label, caption, alt_text, graphic_href, cdn_url, base_url, save_filename, prefix):
+    if store._is_blocked(
+        norm_pmc, fig_id, label, caption, alt_text, graphic_href, cdn_url, base_url,
+        save_filename, prefix, art_title, art_doi, art_ids, art_authors,
+    ):
         return _blocked_res()
 
     candidates: list[str] = []
@@ -607,12 +643,24 @@ def digitize_bar_chart_image(
     bar_width_frac: float = 0.45,
     min_row_fill_frac: float = 0.40,
     bridge_grid_px: int = 2,
+    x_pad_px: tuple[float, float] = (0.0, 0.0),
     trim_x_to_bars: bool = False,
+    edge_bins_nonzero: bool = False,
+    zero_height_policy: str = "error",
     round_to_int: bool = False,
     save_overlay_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Extract numeric single-series or stacked multi-series bar heights from a calibrated raster figure."""
     import numpy as np
+
+    if zero_height_policy not in ("error", "baseline", "nan"):
+        raise ValueError(f"zero_height_policy must be 'error', 'baseline', or 'nan', got {zero_height_policy!r}")
+    if trim_x_to_bars and not edge_bins_nonzero:
+        raise ValueError(
+            "trim_x_to_bars=True collapses empty edge bins and causes temporal misalignment unless "
+            "edge_bins_nonzero=True explicitly attests both first and last bins are visibly non-zero; "
+            "pass explicit x_pad_px or plot_bbox otherwise"
+        )
 
     img_p = Path(image_path)
     arr = _load_rgb_array(img_p)
@@ -641,6 +689,15 @@ def digitize_bar_chart_image(
     if not (0 <= x_left < x_right < w and 0 <= y_top < y_bottom < h):
         raise ValueError(f"plot_bbox {(x_left, y_top, x_right, y_bottom)} out of bounds for image {(w, h)}")
 
+    pad_l, pad_r = float(x_pad_px[0]), float(x_pad_px[1])
+    if pad_l < 0.0 or pad_r < 0.0:
+        raise ValueError(f"x_pad_px must be non-negative, got {x_pad_px!r}")
+    crop_x_left, crop_x_right = x_left, x_right
+    eff_x_left = float(x_left) + pad_l
+    eff_x_right = float(x_right) - pad_r
+    if eff_x_right <= eff_x_left:
+        raise ValueError(f"x_pad_px={x_pad_px!r} leaves empty horizontal span inside plot_bbox={(x_left, y_top, x_right, y_bottom)}")
+
     series_names: list[str] = []
     color_vecs: list[list[float]] = []
     for sname, rgb in series_colors.items():
@@ -655,34 +712,47 @@ def digitize_bar_chart_image(
     plot_rgb = arr[y_top:y_bottom, :, :].astype(np.float32)
 
     if trim_x_to_bars:
-        orig_x_left, orig_x_right = x_left, x_right
-        roi = plot_rgb[:, orig_x_left:orig_x_right, :]
+        roi_l = int(math.floor(eff_x_left))
+        roi_r = int(math.ceil(eff_x_right))
+        roi = plot_rgb[:, roi_l:roi_r, :]
         roi_diff = roi[:, :, None, :] - palette[None, None, :, :]
         roi_min_d2 = np.min(np.sum(roi_diff * roi_diff, axis=3), axis=2)
         col_hits = np.flatnonzero((roi_min_d2 <= tol_sq).sum(axis=0) >= 2)
         if col_hits.size >= 2 and int(col_hits[-1]) > int(col_hits[0]):
-            new_l = orig_x_left + int(col_hits[0])
-            new_r = min(orig_x_right, orig_x_left + int(col_hits[-1]) + 1)
-            if new_r > new_l:
-                x_left, x_right = new_l, new_r
+            # Measure first and last contiguous bar runs so narrow bars do not drift toward the edges
+            first_end = 0
+            while first_end + 1 < col_hits.size and int(col_hits[first_end + 1]) <= int(col_hits[first_end]) + 1:
+                first_end += 1
+            last_start = col_hits.size - 1
+            while last_start - 1 >= 0 and int(col_hits[last_start - 1]) >= int(col_hits[last_start]) - 1:
+                last_start -= 1
+            first_cx = float(roi_l) + 0.5 * float(int(col_hits[0]) + int(col_hits[first_end]) + 1)
+            last_cx = float(roi_l) + 0.5 * float(int(col_hits[last_start]) + int(col_hits[-1]) + 1)
+            if n_bins_i >= 2 and last_cx > first_cx:
+                step_est = (last_cx - first_cx) / float(n_bins_i - 1)
+                eff_x_left = max(float(crop_x_left), first_cx - 0.5 * step_est)
+                eff_x_right = min(float(crop_x_right), last_cx + 0.5 * step_est)
+            else:
+                eff_x_left = float(roi_l + int(col_hits[0]))
+                eff_x_right = float(min(crop_x_right, roi_l + int(col_hits[-1]) + 1))
 
     plot_h = float(y_bottom - y_top)
-    plot_w = float(x_right - x_left)
+    plot_w = float(eff_x_right - eff_x_left)
     dy_per_px = (y_max - y_min) / plot_h
     bin_step = plot_w / float(n_bins_i)
     half_slice = max(0.5, 0.5 * max(0.1, min(0.95, float(bar_width_frac))) * bin_step)
 
-    series_out: dict[str, list[float]] = {s: [] for s in series_names}
-    totals_out: list[float] = []
+    series_out: dict[str, list[float | None]] = {s: [] for s in series_names}
+    totals_out: list[float | None] = []
     rows_out: list[dict[str, Any]] = []
     bin_centers_x: list[float] = []
     total_px_per_bin: list[int] = []
 
     for bi in range(n_bins_i):
-        cx = x_left + (bi + 0.5) * bin_step
+        cx = eff_x_left + (bi + 0.5) * bin_step
         bin_centers_x.append(cx)
-        x0 = max(x_left, int(math.floor(cx - half_slice)))
-        x1 = min(x_right, max(x0 + 1, int(math.ceil(cx + half_slice))))
+        x0 = max(crop_x_left, int(math.floor(cx - half_slice)))
+        x1 = min(crop_x_right, max(x0 + 1, int(math.ceil(cx + half_slice))))
         patch = plot_rgb[:, x0:x1, :]  # (H_plot, W_slice, 3)
 
         # Nearest-series assignment per pixel within color_tol (prevents double-counting across series)
@@ -693,6 +763,7 @@ def digitize_bar_chart_image(
         matched_any = nearest_d2 <= tol_sq
 
         bin_total = 0.0
+        bin_has_nan = False
         bin_total_px = 0
         for si, sname in enumerate(series_names):
             pix_match = matched_any & (nearest_idx == si)
@@ -703,29 +774,44 @@ def digitize_bar_chart_image(
             height_px = int(bridged_mask.sum())
             bin_total_px += height_px
 
+            val: float | None
+            raw_val: float | None
             if height_px == 0:
-                raw_val = 0.0
-            elif len(series_names) == 1:
-                raw_val = y_min + height_px * dy_per_px
+                if abs(y_min) <= 1e-9:
+                    raw_val = 0.0
+                    val = 0.0
+                elif zero_height_policy == "baseline":
+                    raw_val = y_min
+                    val = float(round(raw_val)) if round_to_int else round(raw_val, 4)
+                elif zero_height_policy == "nan":
+                    raw_val = None
+                    val = None
+                    bin_has_nan = True
+                else:
+                    raise ValueError(
+                        f"Zero-height bar in bin {labels[bi]!r} (series {sname!r}) on truncated y_range=({y_min}, {y_max}); "
+                        "pass zero_height_policy='baseline' or 'nan' explicitly"
+                    )
             else:
-                raw_val = height_px * dy_per_px
+                raw_val = (y_min + height_px * dy_per_px) if len(series_names) == 1 else (height_px * dy_per_px)
+                val = float(round(raw_val)) if round_to_int else round(raw_val, 4)
 
-            val = float(round(raw_val)) if round_to_int else round(raw_val, 4)
             unc = round((0.5 + 0.5 * n_bridged) * dy_per_px, 4)
             series_out[sname].append(val)
-            bin_total += val
+            if val is not None:
+                bin_total += val
             rows_out.append({
                 "bin_index": bi,
                 "bin_label": labels[bi],
                 "series": sname,
                 "value": val,
-                "raw_value": round(raw_val, 4),
+                "raw_value": round(raw_val, 4) if raw_val is not None else None,
                 "height_px": height_px,
                 "bridged_rows": n_bridged,
                 "uncertainty": unc,
             })
 
-        totals_out.append(round(bin_total, 4))
+        totals_out.append(None if bin_has_nan else round(bin_total, 4))
         total_px_per_bin.append(bin_total_px)
 
     overlay_str: str | None = None
@@ -734,22 +820,26 @@ def digitize_bar_chart_image(
 
         ov_p = Path(save_overlay_path)
         ov_p.parent.mkdir(parents=True, exist_ok=True)
+        # Crop overlay strictly to the calibrated plot_bbox so uncalibrated / holdout regions cannot leak visually
+        crop_box = (crop_x_left, y_top, min(w, crop_x_right + 1), min(h, y_bottom + 1))
         with Image.open(img_p) as im:
-            ov = im.convert("RGB")
+            ov = im.convert("RGB").crop(crop_box)
+        ov_w, ov_h = ov.size
         draw = ImageDraw.Draw(ov)
-        draw.rectangle([x_left, y_top, x_right, y_bottom], outline=(220, 38, 38), width=2)
+        draw.rectangle([0, 0, max(0, ov_w - 1), max(0, ov_h - 1)], outline=(220, 38, 38), width=2)
         for cx, tot_px in zip(bin_centers_x, total_px_per_bin):
-            ix = int(round(cx))
-            draw.line([(ix, y_bottom), (ix, min(h - 1, y_bottom + 6))], fill=(37, 99, 235), width=1)
+            ix = max(0, min(ov_w - 1, int(round(cx)) - crop_x_left))
+            draw.line([(ix, max(0, ov_h - 6)), (ix, max(0, ov_h - 1))], fill=(37, 99, 235), width=1)
             if tot_px > 0:
-                yt = max(y_top, y_bottom - tot_px)
-                draw.line([(max(x_left, ix - 3), yt), (min(x_right, ix + 3), yt)], fill=(22, 163, 74), width=2)
+                yt = max(0, min(ov_h - 1, (y_bottom - y_top) - tot_px))
+                draw.line([(max(0, ix - 3), yt), (min(ov_w - 1, ix + 3), yt)], fill=(22, 163, 74), width=2)
         ov.save(ov_p)
         overlay_str = str(ov_p)
 
     return {
         "image_path": str(img_p),
-        "plot_bbox": [x_left, y_top, x_right, y_bottom],
+        "plot_bbox": [int(round(eff_x_left)), y_top, int(round(eff_x_right)), y_bottom],
+        "crop_bbox": [crop_x_left, y_top, crop_x_right, y_bottom],
         "y_range": [y_min, y_max],
         "dy_per_pixel": round(dy_per_px, 6),
         "n_bins": n_bins_i,
@@ -771,6 +861,7 @@ def reconcile_digitized_series_to_totals(
     period_key: str = "bin_label",
     value_key: str = "value",
     series_filter: str | None = None,
+    allow_unmapped: bool = False,
 ) -> dict[str, Any]:
     """Verify digitized fine-cadence bins sum to authoritative published coarse totals (never rescaling silently)."""
     if not group_totals:
@@ -778,10 +869,11 @@ def reconcile_digitized_series_to_totals(
 
     grouped_sums: dict[str, float] = {str(g): 0.0 for g in group_totals}
     grouped_bins: dict[str, int] = {str(g): 0 for g in group_totals}
+    mapped_periods_by_group: dict[str, list[str]] = {str(g): [] for g in group_totals}
     unmapped_periods: list[str] = []
 
     if isinstance(values, Mapping):
-        items = [(str(k), float(v)) for k, v in values.items()]
+        items = [(str(k), v) for k, v in values.items()]
     else:
         items = []
         for row in values:
@@ -792,11 +884,12 @@ def reconcile_digitized_series_to_totals(
             pk = str(row.get(period_key) or "").strip()
             if not pk:
                 continue
-            items.append((pk, float(row[value_key])))
+            items.append((pk, row.get(value_key)))
 
-    for period, val in items:
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite digitized value for period {period!r}: {val!r}")
+    for period, raw_val in items:
+        if raw_val is None or not math.isfinite(float(raw_val)):
+            raise ValueError(f"Non-finite or missing digitized value for period {period!r}: {raw_val!r}")
+        val = float(raw_val)
         grp = period_to_group(period)
         if grp is None or str(grp) not in grouped_sums:
             unmapped_periods.append(period)
@@ -804,11 +897,13 @@ def reconcile_digitized_series_to_totals(
         gs = str(grp)
         grouped_sums[gs] += val
         grouped_bins[gs] += 1
+        mapped_periods_by_group[gs].append(period)
 
     groups_report: dict[str, dict[str, Any]] = {}
     max_abs_obs = 0.0
     max_rel_obs = 0.0
     n_failed = 0
+    validated_periods: list[str] = []
 
     for g_raw, pub_raw in group_totals.items():
         g = str(g_raw)
@@ -823,6 +918,8 @@ def reconcile_digitized_series_to_totals(
         passed = (nb > 0) and (abs_err <= tol + 1e-9)
         if not passed:
             n_failed += 1
+        else:
+            validated_periods.extend(mapped_periods_by_group[g])
         max_abs_obs = max(max_abs_obs, abs_err)
         if math.isfinite(rel_err):
             max_rel_obs = max(max_rel_obs, rel_err)
@@ -836,13 +933,17 @@ def reconcile_digitized_series_to_totals(
             "passed": passed,
         }
 
+    unmapped_ok = bool(allow_unmapped) or (len(unmapped_periods) == 0)
     return {
-        "reconciled": (len(groups_report) > 0 and n_failed == 0),
+        "reconciled": (len(groups_report) > 0 and n_failed == 0 and unmapped_ok),
         "n_groups_checked": len(groups_report),
         "n_groups_failed": n_failed,
         "max_abs_err_observed": round(max_abs_obs, 4),
         "max_rel_err_observed": round(max_rel_obs, 4),
+        "series_filter": series_filter,
+        "allow_unmapped": bool(allow_unmapped),
         "unmapped_periods": unmapped_periods,
+        "validated_periods": list(dict.fromkeys(validated_periods)),
         "groups": groups_report,
     }
 
@@ -858,22 +959,60 @@ def build_digitized_figure_provenance_source(
     digitized: Mapping[str, Any],
     reconciliation: Mapping[str, Any] | None = None,
     series_name: str | None = None,
+    allowed_bins: Sequence[str] | None = None,
     units: str = "",
     split: str = "train",
 ) -> dict[str, Any]:
     """Emit a `#544` `observation_provenance.json` source record for a digitized bar-chart figure."""
-    bins = list(digitized.get("bin_labels") or [])
+    bins = [str(b) for b in (digitized.get("bin_labels") or ())]
     ser_map = digitized.get("series") if isinstance(digitized.get("series"), Mapping) else {}
-    if series_name and series_name in ser_map:
+    if series_name is not None:
+        if series_name not in ser_map:
+            raise ValueError(f"Unknown series_name {series_name!r}; available series: {sorted(ser_map)}")
         counts = list(ser_map[series_name])
+        effective_series: str | None = series_name
     elif len(ser_map) == 1:
-        counts = list(next(iter(ser_map.values())))
+        effective_series = next(iter(ser_map))
+        counts = list(ser_map[effective_series])
     else:
+        effective_series = None
         counts = list(digitized.get("totals") or [])
 
+    if reconciliation is not None:
+        rec_series = reconciliation.get("series_filter")
+        if len(ser_map) > 1 and rec_series != effective_series:
+            raise ValueError(
+                f"Reconciliation series_filter={rec_series!r} does not match selected provenance series {effective_series!r}"
+            )
+        if len(ser_map) == 1 and rec_series is not None and rec_series != effective_series:
+            raise ValueError(
+                f"Reconciliation series_filter={rec_series!r} does not match single digitized series {effective_series!r}"
+            )
+
+    # Restrict provenance histogram to validated / explicitly allowed bins so unmapped holdout bins cannot leak
+    if allowed_bins is not None:
+        allowed_set = {str(b) for b in allowed_bins}
+        if reconciliation is not None:
+            unmapped_overlap = allowed_set.intersection(str(p) for p in (reconciliation.get("unmapped_periods") or ()))
+            if unmapped_overlap:
+                raise ValueError(f"allowed_bins includes unmapped/unverified periods: {sorted(unmapped_overlap)[:8]}")
+        keep_idx = [i for i, b in enumerate(bins) if b in allowed_set]
+    elif reconciliation is not None and (reconciliation.get("unmapped_periods") or "validated_periods" in reconciliation):
+        valid_set = {str(p) for p in (reconciliation.get("validated_periods") or ())}
+        keep_idx = [i for i, b in enumerate(bins) if b in valid_set]
+    else:
+        keep_idx = list(range(min(len(bins), len(counts))))
+
+    out_bins = [bins[i] for i in keep_idx if i < len(counts)]
+    out_counts = [counts[i] for i in keep_idx if i < len(counts)]
+    # Emit numeric `bin_edges` (length len(counts) + 1) required by makeDigitizedHistSVG (#544 dashboard contract)
+    bin_edges = list(range(len(out_counts) + 1))
+
     hist: dict[str, Any] = {
-        "bins": bins,
-        "counts": counts,
+        "bin_edges": bin_edges,
+        "bins": out_bins,
+        "counts": out_counts,
+        "series": effective_series,
         "units": str(units or ""),
         "plot_bbox": list(digitized.get("plot_bbox") or []),
         "y_range": list(digitized.get("y_range") or []),

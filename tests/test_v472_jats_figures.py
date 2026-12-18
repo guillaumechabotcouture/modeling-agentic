@@ -284,6 +284,7 @@ def test_digitize_single_and_stacked_bar_charts_with_gridlines_and_reconciliatio
         series_colors={"primary": dom_colors[0]},
         bin_labels=labels,
         trim_x_to_bars=True,
+        edge_bins_nonzero=True,
         round_to_int=True,
         save_overlay_path=ov1,
     )
@@ -308,6 +309,7 @@ def test_digitize_single_and_stacked_bar_charts_with_gridlines_and_reconciliatio
         series_colors={"primary": dom_colors[0]},
         bin_labels=labels,
         trim_x_to_bars=True,
+        edge_bins_nonzero=True,
         round_to_int=True,
     )
     rec_bad = acquire_figures.reconcile_digitized_series_to_totals(
@@ -421,7 +423,208 @@ def test_digitized_figure_provenance_integrates_with_544_loader(tmp_path: Path) 
     assert s_obj["is_reconstructed"] is True
     assert s_obj["histogram"]["reconciled"] is True
     assert s_obj["histogram"]["counts"] == [3.0, 5.0, 8.0, 4.0]
+    assert s_obj["histogram"]["bin_edges"] == [0, 1, 2, 3, 4]
     assert len(s_obj["derived_observations"]) == 4
+
+
+def test_pr564_review_p0_p1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression coverage for all 7 Codex + Claude Code PR #564 P0/P1 review findings."""
+    # 1. P0 Overlay cropping: training-only plot_bbox must NEVER leave holdout bars visible in overlay
+    full_img = tmp_path / "train_plus_holdout.png"
+    full_bbox = (50, 20, 410, 220)
+    # 6 bins: 4 train (blue), 2 holdout (bright magenta so we can detect any pixel leak!)
+    _make_synthetic_bar_chart(
+        full_img,
+        counts_by_series={"cases": [4, 6, 5, 3, 18, 19]},
+        colors={"cases": (40, 120, 220)},
+        y_max=20,
+        plot_bbox=full_bbox,
+        add_gridlines=False,
+    )
+    # Paint bright red/magenta holdout marker in the holdout x-region [290..410]
+    with Image.open(full_img) as im:
+        im_rgb = im.convert("RGB")
+        ImageDraw.Draw(im_rgb).rectangle([310, 40, 395, 215], fill=(255, 0, 255))
+        im_rgb.save(full_img)
+
+    train_bbox = (50, 20, 290, 220)  # strictly covers only first 4 train bins
+    ov_p = tmp_path / "train_overlay.png"
+    dig_train = acquire_figures.digitize_bar_chart_image(
+        full_img,
+        plot_bbox=train_bbox,
+        y_range=(0.0, 20.0),
+        n_bins=4,
+        series_colors={"cases": (40, 120, 220)},
+        bin_labels=["2020-01", "2020-02", "2020-03", "2020-04"],
+        round_to_int=True,
+        save_overlay_path=ov_p,
+    )
+    with Image.open(ov_p) as ov_im:
+        assert ov_im.size == (290 - 50 + 1, 220 - 20 + 1)
+        import numpy as np
+        arr_ov = np.asarray(ov_im.convert("RGB"))
+        has_magenta = bool(((arr_ov[:, :, 0] == 255) & (arr_ov[:, :, 1] == 0) & (arr_ov[:, :, 2] == 255)).any())
+        assert not has_magenta, "Holdout pixel leaked into cropped overlay!"
+
+    # 2. P1 Unmapped holdout bins: reconciliation rejects unmapped periods by default & provenance strips them
+    rows_with_holdout = dig_train["rows"] + [
+        {"bin_index": 4, "bin_label": "2023-01", "series": "cases", "value": 18.0}
+    ]
+    rec_strict = acquire_figures.reconcile_digitized_series_to_totals(
+        rows_with_holdout,
+        group_totals={"2020": 18.0},
+        period_to_group=lambda p: p[:4] if p.startswith("2020") else None,
+    )
+    assert rec_strict["reconciled"] is False
+    assert rec_strict["unmapped_periods"] == ["2023-01"]
+    assert rec_strict["validated_periods"] == ["2020-01", "2020-02", "2020-03", "2020-04"]
+
+    dig_with_ho = {
+        **dig_train,
+        "bin_labels": dig_train["bin_labels"] + ["2023-01"],
+        "series": {"cases": dig_train["series"]["cases"] + [18.0]},
+    }
+    src_filtered = acquire_figures.build_digitized_figure_provenance_source(
+        source_id="src_f",
+        filename="f.png",
+        title="t",
+        source_url="https://example.org/f.png",
+        source_sha256="a" * 64,
+        fig_locator={"fig_id": "F1"},
+        digitized=dig_with_ho,
+        reconciliation=rec_strict,
+        series_name="cases",
+    )
+    assert "2023-01" not in src_filtered["histogram"]["bins"]
+    assert len(src_filtered["histogram"]["counts"]) == 4
+    assert src_filtered["histogram"]["bin_edges"] == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError, match="unmapped"):
+        acquire_figures.build_digitized_figure_provenance_source(
+            source_id="src_f",
+            filename="f.png",
+            title="t",
+            source_url="https://example.org/f.png",
+            source_sha256="a" * 64,
+            fig_locator={"fig_id": "F1"},
+            digitized=dig_with_ho,
+            reconciliation=rec_strict,
+            series_name="cases",
+            allowed_bins=["2020-01", "2023-01"],
+        )
+
+    # 3. P1 trim_x_to_bars requires explicit edge_bins_nonzero=True; x_pad_px preserves empty edge bins
+    sparse_img = tmp_path / "sparse_edges.png"
+    sparse_counts = [0, 0, 4, 0, 0, 0, 0, 0, 0, 6, 0, 0]  # March=4, Oct=6; Jan/Dec=0
+    _make_synthetic_bar_chart(
+        sparse_img,
+        counts_by_series={"cases": sparse_counts},
+        colors={"cases": (40, 120, 220)},
+        y_max=10,
+        plot_bbox=(50, 20, 410, 220),
+        pad_x=12,
+        add_gridlines=False,
+    )
+    with pytest.raises(ValueError, match="edge_bins_nonzero=True"):
+        acquire_figures.digitize_bar_chart_image(
+            sparse_img,
+            plot_bbox=(50, 20, 410, 220),
+            y_range=(0.0, 10.0),
+            n_bins=12,
+            series_colors={"cases": (40, 120, 220)},
+            trim_x_to_bars=True,
+        )
+    res_padded = acquire_figures.digitize_bar_chart_image(
+        sparse_img,
+        plot_bbox=(50, 20, 410, 220),
+        x_pad_px=(12.0, 12.0),
+        y_range=(0.0, 10.0),
+        n_bins=12,
+        series_colors={"cases": (40, 120, 220)},
+        round_to_int=True,
+    )
+    assert res_padded["series"]["cases"] == [float(c) for c in sparse_counts]
+
+    # 4. P1 Article-level blinding metadata propagated from parse_jats_figures -> fetch_jats_figure_image
+    figs = acquire_figures.parse_jats_figures(SAMPLE_JATS_XML)
+    assert figs[0]["article_doi"] == "10.1234/example.2021.01"
+    assert figs[0]["article_title"] == "Monthly Surveillance Report, Region Alpha"
+    assert figs[0]["article_pmcid"] == "PMC7770001"
+    blind_doi_store = EvidenceStore(tmp_path / "blind_doi", exclude_ids=["10.1234/example.2021.01"])
+    called = []
+    monkeypatch.setattr(blind_doi_store, "http_request", lambda *a, **k: called.append(a))
+    blocked_fig = blind_doi_store.fetch_jats_figure_image(None, figs[0])
+    assert blocked_fig["blocked"] is True and blocked_fig["saved"] is False
+    assert called == []
+
+    # 5. P1 Stacked-series provenance rejects unknown series_name and mismatched reconciliation series_filter
+    stacked_dig = {
+        "bin_labels": ["2020-01", "2020-02"],
+        "series": {"type_a": [1.0, 2.0], "type_b": [10.0, 10.0]},
+        "totals": [11.0, 12.0],
+        "plot_bbox": [0, 0, 10, 10],
+        "y_range": [0.0, 20.0],
+        "dy_per_pixel": 0.1,
+    }
+    rec_a_only = acquire_figures.reconcile_digitized_series_to_totals(
+        [
+            {"bin_label": "2020-01", "series": "type_a", "value": 1.0},
+            {"bin_label": "2020-02", "series": "type_a", "value": 2.0},
+        ],
+        group_totals={"2020": 3.0},
+        period_to_group=lambda p: p[:4],
+        series_filter="type_a",
+    )
+    with pytest.raises(ValueError, match="Unknown series_name"):
+        acquire_figures.build_digitized_figure_provenance_source(
+            source_id="s", filename="f.png", title="t", source_url="https://example.org/f.png",
+            source_sha256="a" * 64, fig_locator={"fig_id": "F1"}, digitized=stacked_dig,
+            reconciliation=rec_a_only, series_name="nonexistent",
+        )
+    with pytest.raises(ValueError, match="series_filter"):
+        acquire_figures.build_digitized_figure_provenance_source(
+            source_id="s", filename="f.png", title="t", source_url="https://example.org/f.png",
+            source_sha256="a" * 64, fig_locator={"fig_id": "F1"}, digitized=stacked_dig,
+            reconciliation=rec_a_only, series_name=None,
+        )
+
+    # 6. P1 Truncated y_range=(50, 70): zero-height bin must NOT fabricate 0.0
+    trunc_img = tmp_path / "truncated.png"
+    _make_synthetic_bar_chart(
+        trunc_img,
+        counts_by_series={"metric": [0, 10, 10, 10]},
+        colors={"metric": (40, 120, 220)},
+        y_max=20,
+        plot_bbox=(50, 20, 410, 220),
+        add_gridlines=False,
+    )
+    with pytest.raises(ValueError, match="Zero-height bar"):
+        acquire_figures.digitize_bar_chart_image(
+            trunc_img,
+            plot_bbox=(50, 20, 410, 220),
+            y_range=(50.0, 70.0),
+            n_bins=4,
+            series_colors={"metric": (40, 120, 220)},
+        )
+    res_base = acquire_figures.digitize_bar_chart_image(
+        trunc_img,
+        plot_bbox=(50, 20, 410, 220),
+        y_range=(50.0, 70.0),
+        n_bins=4,
+        series_colors={"metric": (40, 120, 220)},
+        zero_height_policy="baseline",
+        round_to_int=True,
+    )
+    assert res_base["series"]["metric"] == [50.0, 60.0, 60.0, 60.0]
+    res_nan = acquire_figures.digitize_bar_chart_image(
+        trunc_img,
+        plot_bbox=(50, 20, 410, 220),
+        y_range=(50.0, 70.0),
+        n_bins=4,
+        series_colors={"metric": (40, 120, 220)},
+        zero_height_policy="nan",
+        round_to_int=True,
+    )
+    assert res_nan["series"]["metric"][0] is None and res_nan["totals"][0] is None
 
 
 def test_v472_version_sync_ast310_and_zero_domain_literals() -> None:
