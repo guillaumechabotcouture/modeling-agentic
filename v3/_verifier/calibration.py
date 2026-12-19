@@ -1461,6 +1461,15 @@ def _compute_split_rhat_1d(chains: list[list[float]]) -> float | None:
     return math.sqrt(max(var_hat / w_var, 1.0))
 
 
+_FOLD_DRAW_FILE_RE = re.compile(r"(?:^|[_\-.])(?:fold\d*|rolling|ro\d+|cv\d+)(?:$|[_\-.])", re.I)
+
+
+def _draw_file_matches_token(stem_l: str, hyp_l: str) -> bool:
+    if not hyp_l:
+        return False
+    return bool(re.search(rf"(?:^|[_\-.]){re.escape(hyp_l)}(?:$|[_\-.])", stem_l))
+
+
 def _audit_frozen_draws_split_rhat(
     app_dir: Path,
     hard: list[str],
@@ -1469,20 +1478,66 @@ def _audit_frozen_draws_split_rhat(
     *,
     rhat_hard_cap: float,
     stage: str,
+    w_map: dict[str, float] | None = None,
+    w_primary: dict[str, float] | None = None,
+    is_mm_reg: bool = False,
+    cal_discarded_hyps: set[str] | None = None,
 ) -> None:
-    """Independently compute split-R-hat from frozen output/posterior_draws*.npz/.csv when chain IDs are present (#557 #3)."""
+    """Independently compute split-R-hat from frozen active full-train output/posterior_draws*.npz/.csv (#557 #3 / v4.8.2).
+
+    Rolling-origin fold draw files (e.g. `posterior_draws_H1_fold_1.npz`) are audited separately as
+    advisory fold diagnostics (`frozen_fold_draws_split_rhat_max`) rather than hard-blocking full-train
+    Stage 2a, and draw files belonging solely to zero-weight/rejected hypotheses are skipped.
+    """
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
         return
     out_res = out_dir.resolve()
     worst_sr: float | None = None
     worst_lbl = ""
+    worst_fold_sr: float | None = None
+    worst_fold_lbl = ""
     max_chains_seen = 0
     n_draw_files_seen = 0
     bad_hits: list[str] = []
+    fold_warn_hits: list[str] = []
 
-    def _eval_chain_table(src_name: str, chain_ids: list[Any], cols: dict[str, list[float]]) -> None:
-        nonlocal worst_sr, worst_lbl, max_chains_seen
+    w_eff_all = w_map or {}
+    w_prim = w_primary or {}
+    active_hyps = {hk for hk, wv in w_eff_all.items() if wv > 1e-6}
+    if w_prim and not is_mm_reg:
+        # Exclude hypotheses explicitly zero-weighted in primary weights AND marked discarded/rejected
+        disc_set = set(cal_discarded_hyps or set())
+        active_hyps = {
+            hk for hk in active_hyps
+            if not (hk in disc_set and hk in w_prim and w_prim[hk] <= 1e-6)
+        }
+    else:
+        disc_set = set(cal_discarded_hyps or set())
+    has_active_gt05 = any(w_eff_all.get(hk, 0.0) > 0.05 for hk in active_hyps)
+    zero_w_hyps = {
+        hk for hk, wv in w_eff_all.items()
+        if wv <= 1e-6 and hk not in active_hyps and has_active_gt05
+    } | ({hk for hk in disc_set if hk not in active_hyps and has_active_gt05})
+
+    def _is_fold_draw_file(stem_l: str) -> bool:
+        if not _FOLD_DRAW_FILE_RE.search(stem_l):
+            return False
+        # Preserve fail-closed checking if an active hypothesis itself contains 'fold'/'rolling' (e.g. 'fold_h1')
+        return not any(
+            ("fold" in hk or "rolling" in hk) and _draw_file_matches_token(stem_l, hk)
+            for hk in active_hyps
+        )
+
+    def _is_rejected_only_draw_file(stem_l: str) -> bool:
+        if not zero_w_hyps:
+            return False
+        if any(_draw_file_matches_token(stem_l, hk) for hk in active_hyps):
+            return False
+        return any(_draw_file_matches_token(stem_l, zk) for zk in zero_w_hyps)
+
+    def _eval_chain_table(src_name: str, chain_ids: list[Any], cols: dict[str, list[float]], *, is_fold_file: bool = False) -> None:
+        nonlocal worst_sr, worst_lbl, worst_fold_sr, worst_fold_lbl, max_chains_seen
         by_cid: dict[str, list[int]] = {}
         for idx, cid in enumerate(chain_ids):
             if cid is None or (isinstance(cid, float) and not math.isfinite(cid)):
@@ -1491,7 +1546,8 @@ def _audit_frozen_draws_split_rhat(
         valid_cids = [k for k, idxs in by_cid.items() if len(idxs) >= 10]
         if len(valid_cids) < 2:
             return
-        max_chains_seen = max(max_chains_seen, len(valid_cids))
+        if not is_fold_file:
+            max_chains_seen = max(max_chains_seen, len(valid_cids))
         for col_name, vals in sorted(cols.items()):
             if col_name.strip().lower() in _DRAW_META_SKIP_KEYS:
                 continue
@@ -1502,10 +1558,16 @@ def _audit_frozen_draws_split_rhat(
             if sr is None:
                 continue
             lbl = f"{src_name}:{col_name}"
-            if worst_sr is None or sr > worst_sr:
-                worst_sr, worst_lbl = sr, lbl
-            if not math.isfinite(sr) or sr > rhat_hard_cap:
-                bad_hits.append(f"{lbl}={sr:.4f}" if math.isfinite(sr) else f"{lbl}=inf")
+            if is_fold_file:
+                if worst_fold_sr is None or sr > worst_fold_sr:
+                    worst_fold_sr, worst_fold_lbl = sr, lbl
+                if not math.isfinite(sr) or sr > rhat_hard_cap:
+                    fold_warn_hits.append(f"{lbl}={sr:.4f}" if math.isfinite(sr) else f"{lbl}=inf")
+            else:
+                if worst_sr is None or sr > worst_sr:
+                    worst_sr, worst_lbl = sr, lbl
+                if not math.isfinite(sr) or sr > rhat_hard_cap:
+                    bad_hits.append(f"{lbl}={sr:.4f}" if math.isfinite(sr) else f"{lbl}=inf")
 
     for pat in ("posterior_draws*.npz", "posterior_draws*.csv"):
         for fp in sorted(out_res.glob(pat)):
@@ -1516,7 +1578,12 @@ def _audit_frozen_draws_split_rhat(
                     continue
             except OSError:
                 continue
-            n_draw_files_seen += 1
+            stem_l = fp.stem.strip().lower()
+            if _is_rejected_only_draw_file(stem_l):
+                continue
+            is_fold_f = _is_fold_draw_file(stem_l)
+            if not is_fold_f:
+                n_draw_files_seen += 1
             if fp.suffix.lower() == ".npz":
                 try:
                     import numpy as _np
@@ -1539,7 +1606,7 @@ def _audit_frozen_draws_split_rhat(
                                         if nm.strip().lower() not in _DRAW_META_SKIP_KEYS
                                     }
                                     if cols_3d:
-                                        _eval_chain_table(fp.name, c_list_3d, cols_3d)
+                                        _eval_chain_table(fp.name, c_list_3d, cols_3d, is_fold_file=is_fold_f)
                             except Exception:
                                 pass
                         if ck is None:
@@ -1568,7 +1635,7 @@ def _audit_frozen_draws_split_rhat(
                             if arr.ndim == 1 and arr.size == n_rows and _np.issubdtype(arr.dtype, _np.number):
                                 num_cols.setdefault(str(k), [float(x) for x in arr.tolist()])
                         if num_cols:
-                            _eval_chain_table(fp.name, c_list, num_cols)
+                            _eval_chain_table(fp.name, c_list, num_cols, is_fold_file=is_fold_f)
                 except Exception:
                     continue
             else:
@@ -1589,7 +1656,7 @@ def _audit_frozen_draws_split_rhat(
                         if all(v is not None and math.isfinite(v) for v in parsed):
                             num_cols[str(hk)] = [float(v) for v in parsed if v is not None]
                     if num_cols:
-                        _eval_chain_table(fp.name, c_list, num_cols)
+                        _eval_chain_table(fp.name, c_list, num_cols, is_fold_file=is_fold_f)
                 except Exception:
                     continue
 
@@ -1602,6 +1669,14 @@ def _audit_frozen_draws_split_rhat(
         warn.append(
             "SINGLE_SEED_RHAT_ONLY: frozen output/posterior_draws* file(s) contain <2 independent chain/replicate IDs; "
             "independent multi-seed split-R-hat could not be verified (prefer tempered_smc_amis(..., n_replicates=2) with chain_id saved)"
+        )
+    if worst_fold_sr is not None:
+        metrics["frozen_fold_draws_split_rhat_max"] = round(worst_fold_sr, 4) if math.isfinite(worst_fold_sr) else 999.0
+        metrics["frozen_fold_draws_split_rhat_max_path"] = worst_fold_lbl
+    if fold_warn_hits:
+        warn.append(
+            f"elevated split-R-hat on rolling-origin fold posterior draw file(s) (advisory, ceiling {rhat_hard_cap:.2f}): "
+            f"{', '.join(fold_warn_hits[:4])}"
         )
     if bad_hits:
         hard.append(
@@ -2374,7 +2449,10 @@ def _audit_convergence_and_prelock(
         if synth_rhat:
             _eval_rhat(synth_rhat, "synthetic-recovery", False)
         if app_dir is not None:
-            _audit_frozen_draws_split_rhat(app_dir, hard, warn, metrics, rhat_hard_cap=rhat_hard_cap, stage=stage)
+            _audit_frozen_draws_split_rhat(
+                app_dir, hard, warn, metrics, rhat_hard_cap=rhat_hard_cap, stage=stage,
+                w_map=w_map, w_primary=w_primary, is_mm_reg=is_mm_reg, cal_discarded_hyps=cal_discarded_hyps,
+            )
 
     if (fin_pk := [(p, float(v)) for p, v in pk_ent if v is not None and math.isfinite(v)]):
         pk_p, pk_v = max(fin_pk, key=lambda x: x[1])

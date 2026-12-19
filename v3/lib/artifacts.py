@@ -364,6 +364,43 @@ def write_calibration_bundle(
     elif isinstance(cal_doc.get("convergence"), Mapping):
         cal_doc["convergence"] = _validate_convergence_block(cal_doc["convergence"])
 
+    # Auto-derive canonical host-aligned stage2a_status when caller omits it so advisory memo ideals
+    # do not accidentally self-sabotage Stage-2a admission (v4.8.2).
+    if "stage2a_status" not in cal_doc and isinstance(cal_doc.get("convergence"), Mapping):
+        ft = cal_doc["convergence"].get("full_train")
+        if isinstance(ft, Mapping):
+            ess_vals: list[float] = []
+            rh_vals: list[float] = []
+            if isinstance(ft.get("ess"), (int, float)) and not isinstance(ft.get("ess"), bool):
+                ess_vals.append(float(ft["ess"]))
+            if isinstance(ft.get("rhat_max"), (int, float)) and not isinstance(ft.get("rhat_max"), bool):
+                rh_vals.append(float(ft["rhat_max"]))
+            for fv in ft.values():
+                if isinstance(fv, Mapping):
+                    if isinstance(fv.get("ess"), (int, float)) and not isinstance(fv.get("ess"), bool):
+                        ess_vals.append(float(fv["ess"]))
+                    if isinstance(fv.get("rhat_max"), (int, float)) and not isinstance(fv.get("rhat_max"), bool):
+                        rh_vals.append(float(fv["rhat_max"]))
+            blockers: list[str] = []
+            caveats: list[str] = []
+            if cal_doc.get("degenerate") is True:
+                blockers.append("degenerate posterior (zero mass)")
+            if ess_vals and min(ess_vals) < 50.0:
+                blockers.append(f"full-train min ESS={min(ess_vals):.1f} (<50 hard floor)")
+            elif ess_vals and min(ess_vals) < 300.0:
+                caveats.append(f"moderate full-train ESS={min(ess_vals):.1f} (<300 target)")
+            if rh_vals and max(rh_vals) > 1.20:
+                blockers.append(f"full-train max R-hat={max(rh_vals):.4f} (>1.20 hard ceiling)")
+            elif rh_vals and max(rh_vals) > 1.05:
+                caveats.append(f"borderline full-train R-hat={max(rh_vals):.4f} (>1.05, <=1.20)")
+            cal_doc["stage2a_status"] = {
+                "ready_for_policy_runs": not blockers,
+                "acceptance_gates_cleared": not blockers,
+                "status": "ready" if not blockers else "not_ready",
+                "blockers": blockers,
+                "caveats": caveats,
+            }
+
     draws_hashes: dict[str, str] = {}
     if include_draws_sha256:
         from v3.lib.calib import compute_posterior_draws_sha256

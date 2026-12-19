@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -172,6 +173,229 @@ def pivotal_target_findings(verification: dict[str, Any]) -> list[dict[str, Any]
     return out
 
 
+_IMPACT_RANK = {
+    "non_pivotal": 0,
+    "pivotal_magnitude": 1,
+    "unspecified": 2,
+    "pivotal": 3,
+    "pivotal_direction": 4,
+}
+_DEDUP_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "not", "but", "into", "over", "only",
+    "has", "have", "does", "did", "was", "were", "can", "may", "still", "model", "data", "claim",
+    "claims", "stage", "check", "checks", "output", "report", "value", "values", "using", "used",
+    "when", "where", "which", "while", "both", "each", "their", "its", "all", "any", "per", "than",
+    "different", "uses", "also", "even", "without", "before", "after", "same", "other", "more",
+    "less", "under", "between", "within", "across", "through",
+})
+_DEDUP_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_ARTIFACT_FILE_RE = re.compile(r"\b([a-z0-9_.\-]+\.(?:py|json|csv|yaml|yml|md|png|npz))\b", re.I)
+
+
+def _finding_tf(issue: dict[str, Any]) -> dict[str, int]:
+    """Build term-frequency map weighting crisp claim text 2x and evidence text 1x."""
+    tf: dict[str, int] = {}
+    for field, weight in (("claim", 2), ("evidence", 1)):
+        txt = str(issue.get(field) or "").lower()
+        for tok in _DEDUP_TOKEN_RE.findall(txt):
+            if tok in _DEDUP_STOPWORDS or tok.isdigit():
+                continue
+            tf[tok] = tf.get(tok, 0) + weight
+    return tf
+
+
+def _finding_artifacts(issue: dict[str, Any]) -> set[str]:
+    arts: set[str] = set()
+    if isinstance(ra := issue.get("recheck_artifact"), dict) and isinstance(ra.get("path"), str) and ra["path"].strip():
+        arts.add(Path(ra["path"].strip()).name.lower())
+    if isinstance(art := issue.get("artifact"), str) and art.strip():
+        arts.add(Path(art.strip()).name.lower())
+    for field in ("claim", "evidence"):
+        val = str(issue.get(field) or "")
+        for m in _ARTIFACT_FILE_RE.findall(val):
+            arts.add(m.lower())
+    return arts
+
+
+def _tfidf_cosine(v1: dict[str, int], n1: float, v2: dict[str, int], n2: float, idf: dict[str, float]) -> float:
+    if n1 <= 0.0 or n2 <= 0.0:
+        return 0.0
+    if len(v1) > len(v2):
+        v1, v2 = v2, v1
+    dot = 0.0
+    for t, c1 in v1.items():
+        c2 = v2.get(t)
+        if c2 is not None:
+            w = idf.get(t, 1.0)
+            dot += (1.0 + math.log(c1)) * (1.0 + math.log(c2)) * (w * w)
+    return dot / (n1 * n2)
+
+
+def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cluster duplicate HIGH findings across parallel/sequential critics into one canonical finding.
+
+    Uses zero-dependency TF-IDF cosine similarity (claim weighted 2x, evidence 1x) combined with
+    affected-claim / artifact overlap and greedy best-match clustering. Preserves every unique
+    defect, never merges distinct `pivotal_target:*` or `review_unavailable` entries, keeps distinct
+    findings from the same critic separate unless near-identical (`cos >= 0.65`), upgrades merged
+    `decision_impact` to the stricter rank, unions scoped `affected_claims`, and records
+    `merged_from_ids` so recheck assessments against any alias bind cleanly.
+    """
+    if len(findings) <= 1:
+        return [dict(f) for f in findings if isinstance(f, dict)]
+
+    # Deterministic priority: preserve pivotal_target / pre_policy / stricter-impact findings as cluster heads
+    def _head_priority(item: dict[str, Any], idx: int) -> tuple[int, int, int]:
+        rid = str(item.get("review_id") or "")
+        src_rank = 0 if rid.startswith("pivotal_target:") else (1 if rid.startswith("pre_policy") else 2)
+        imp = str(item.get("decision_impact") or "unspecified").strip().lower()
+        return (src_rank, -_IMPACT_RANK.get(imp, 2), idx)
+
+    indexed = sorted(
+        [(idx, dict(f)) for idx, f in enumerate(findings) if isinstance(f, dict)],
+        key=lambda pair: _head_priority(pair[1], pair[0]),
+    )
+    items = [pair[1] for pair in indexed]
+    n_docs = len(items)
+    tfs = [_finding_tf(it) for it in items]
+    df: dict[str, int] = {}
+    for tf in tfs:
+        for t in tf:
+            df[t] = df.get(t, 0) + 1
+    idf = {t: math.log((n_docs + 1.0) / (c + 1.0)) + 1.0 for t, c in df.items()}
+    norms = [
+        math.sqrt(sum(((1.0 + math.log(c)) * idf.get(t, 1.0)) ** 2 for t, c in tf.items()))
+        for tf in tfs
+    ]
+    claims_list = [set(_clean_str_list(it.get("affected_claims"))) for it in items]
+    arts_list = [_finding_artifacts(it) for it in items]
+
+    def _is_non_mergeable(it: dict[str, Any]) -> bool:
+        rid = str(it.get("review_id") or "").strip()
+        src = str(it.get("review_source") or "").strip().lower()
+        rc = str(it.get("root_cause") or "").strip().lower()
+        return rid.startswith("pivotal_target:") or rc == "review_unavailable" or src.endswith(":error")
+
+    non_mergeable = [_is_non_mergeable(it) for it in items]
+
+    # Build all eligible candidate cross-finding merge edges sorted by descending similarity
+    edges: list[tuple[float, int, int]] = []
+    for i in range(n_docs):
+        if non_mergeable[i] or len(tfs[i]) < 3:
+            continue
+        src_i = str(items[i].get("review_source") or "").strip().lower()
+        scp_i = str(items[i].get("defect_scope") or "unspecified").strip().lower()
+        for j in range(i + 1, n_docs):
+            if non_mergeable[j] or len(tfs[j]) < 3:
+                continue
+            src_j = str(items[j].get("review_source") or "").strip().lower()
+            same_src = bool(src_i and src_i == src_j)
+            cos = _tfidf_cosine(tfs[i], norms[i], tfs[j], norms[j], idf)
+            if same_src:
+                if cos < 0.65:
+                    continue
+            else:
+                if cos < 0.22:
+                    continue
+            # Claim / artifact compatibility check
+            ci, cj = claims_list[i], claims_list[j]
+            arts_ov = bool(arts_list[i] & arts_list[j])
+            if ci and cj:
+                c_ov = len(ci & cj) / max(min(len(ci), len(cj)), 1)
+                claims_ok = (c_ov >= 0.5) or (cos >= 0.45)
+            else:
+                claims_ok = arts_ov or (not ci and not cj and cos >= 0.30) or (cos >= 0.45)
+            if not claims_ok:
+                continue
+            # If defect_scope disagrees across critics, require strong lexical/claim overlap
+            scp_j = str(items[j].get("defect_scope") or "unspecified").strip().lower()
+            if scp_i != "unspecified" and scp_j != "unspecified" and scp_i != scp_j:
+                if not (cos >= 0.25 and (arts_ov or (ci and cj and len(ci & cj) >= 1))):
+                    continue
+            edges.append((cos, i, j))
+
+    edges.sort(key=lambda e: (-e[0], e[1], e[2]))
+
+    # Greedy best-match clustering: keep higher-priority head (smaller index in `items`),
+    # and prevent merging two distinct items from the exact same critic unless cos >= 0.65.
+    parent = list(range(n_docs))
+    cluster_sources: dict[int, set[str]] = {
+        i: ({str(items[i].get("review_source") or "").strip().lower()} - {""}) for i in range(n_docs)
+    }
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for cos, i, j in edges:
+        ri, rj = _find(i), _find(j)
+        if ri == rj:
+            continue
+        if ri > rj:
+            ri, rj = rj, ri
+        if cos < 0.65 and (cluster_sources[ri] & cluster_sources[rj]):
+            continue
+        parent[rj] = ri
+        cluster_sources[ri].update(cluster_sources[rj])
+
+    groups: dict[int, list[int]] = {}
+    for idx in range(n_docs):
+        groups.setdefault(_find(idx), []).append(idx)
+
+    out: list[dict[str, Any]] = []
+    for root_idx in sorted(groups):
+        members = groups[root_idx]
+        head = items[root_idx]
+        h_claims = set(claims_list[root_idx])
+        for m_idx in members[1:]:
+            item = items[m_idx]
+            rid = str(item.get("review_id") or "").strip()
+            src = str(item.get("review_source") or "").strip()
+            item_claims = claims_list[m_idx]
+            h_imp = str(head.get("decision_impact") or "unspecified").strip().lower()
+            i_imp = str(item.get("decision_impact") or "unspecified").strip().lower()
+            if _IMPACT_RANK.get(i_imp, 2) > _IMPACT_RANK.get(h_imp, 2):
+                head["decision_impact"] = item.get("decision_impact")
+            if head.get("scope_known", "affected_claims" in head) and item.get("scope_known", "affected_claims" in item):
+                merged_c = sorted(h_claims | item_claims)
+                if merged_c:
+                    head["affected_claims"] = merged_c
+                    h_claims.update(item_claims)
+            elif not head.get("scope_known", "affected_claims" in head) and item_claims:
+                head["affected_claims"] = sorted(item_claims)
+                head["scope_known"] = True
+                h_claims.update(item_claims)
+            if isinstance(il := item.get("claim_links"), dict):
+                hl = dict(head.get("claim_links")) if isinstance(head.get("claim_links"), dict) else {}
+                for lk, lv in il.items():
+                    if lk not in hl and isinstance(lv, str) and lv.strip():
+                        hl[lk] = lv.strip()
+                if hl:
+                    head["claim_links"] = hl
+            m_ids = list(head.get("merged_from_ids") or [])
+            for cand_id in [rid, *(item.get("merged_from_ids") or [])]:
+                cs = str(cand_id or "").strip()
+                if cs and cs != str(head.get("review_id") or "").strip() and cs not in m_ids:
+                    m_ids.append(cs)
+            if m_ids:
+                head["merged_from_ids"] = m_ids
+            m_srcs = list(head.get("merged_sources") or ([head.get("review_source")] if head.get("review_source") else []))
+            for cand_src in [item.get("review_source"), *(item.get("merged_sources") or [])]:
+                ss = str(cand_src or "").strip()
+                if ss and ss not in m_srcs:
+                    m_srcs.append(ss)
+            if len(m_srcs) > 1:
+                head["merged_sources"] = m_srcs
+            h_ev = str(head.get("evidence") or "").strip()
+            i_ev = str(item.get("evidence") or "").strip()
+            if i_ev and i_ev not in h_ev and len(h_ev) < 420:
+                head["evidence"] = (f"{h_ev} | Also ({src or rid}): {i_ev}")[:600]
+        out.append(head)
+    return out
+
+
 def recheck_prompt(
     claims: dict[str, str], findings: list[dict[str, Any]], phase: str, *,
     verification: dict[str, Any] | None = None, claim_meta: dict[str, dict[str, Any]] | None = None,
@@ -181,22 +405,23 @@ def recheck_prompt(
     if verification is not None:
         packet["calibration_verification"] = verification
     post_repair = (
-        "IMPORTANT (POST-REPAIR RECHECK): Enforce a 3-state separation: `resolved` if verified in the revised artifact; "
-        "`open` (`root_cause=fixable_formulation_or_data`) ONLY with a concrete, untested fix in `repair`; "
-        "`evidence_limited` (`root_cause=data_non_identifiable`) when pre-holdout observations cannot pin down the quantity. "
+        "IMPORTANT (POST-REPAIR RECHECK): Enforce a strict 3-state separation: "
+        "`resolved` if verified fixed in the revised artifact (including any carried-over `pre_policy:*` finding fixed in later stages); "
+        "`open` (`root_cause=fixable_formulation_or_data`) ONLY for genuine, executable code/model/accounting bugs with a concrete, untested fix in `repair`; "
+        "`evidence_limited` (`root_cause=data_non_identifiable`) for irreducible data-vintage, external-trial population mismatch, missing historical surveillance/covariate, or non-identifiable caveats that cannot be fixed by code edits (do NOT classify vintage/external-data limitations as open fixable bugs). "
         if post_repair_round else ""
     )
     return (
-        f"Review the {phase} artifacts read-only. For each supplied review_id, return assessments with "
+        f"Review the {phase} artifacts read-only. For EVERY supplied review_id (including any carried-over `pre_policy:*` IDs; assessing a canonical ID resolves its `merged_from_ids`), return assessments with "
         "review_id, status (resolved, open, or evidence_limited), decision_impact (pivotal_direction, pivotal_magnitude, or non_pivotal), "
         "defect_scope (data_or_denominator or model_or_policy), root_cause (fixable_formulation_or_data or data_non_identifiable), "
         "and concrete evidence from the revised artifacts. " + post_repair
         + "To resolve a finding, include artifact as an exact workspace-relative path and report the finding-specific result in evidence. "
-        "Inspect the actual execution path from model to likelihood or policy rows; a disclosure or generic verifier pass does not resolve a defect. "
+        "Inspect the actual execution path from model to likelihood or policy rows; a disclosure or generic verifier pass does not resolve a code bug. "
         "Use pivotal_direction if ranking/threshold/sign could flip; pivotal_magnitude if only exact estimates/ICERs/CIs shift while direction holds; "
-        "non_pivotal for localized nuances. Use evidence_limited (data_non_identifiable) when pre-holdout data cannot settle the quantity. "
+        "non_pivotal for localized nuances. Distinguish true code/model bugs (`open`, `fixable_formulation_or_data`) from irreducible data-vintage or external-anchor caveats (`evidence_limited`, `data_non_identifiable`). "
         "For issues without affected_claims or with scope_known=false, name ONLY directly impacted primary claim IDs (plus claim_links when tagging >= 2 claims), or []. "
-        "For open issues, include repair only if concrete. Return JSON with verdict (PASS or REVISE), assessments, and critical_issues for any new HIGH findings "
+        "For open issues, include repair only if concrete. Return JSON with verdict (PASS or REVISE), assessments, and critical_issues ONLY for genuinely new HIGH code/model/data bugs not already covered by supplied findings "
         "(each with claim, severity, affected_claims, claim_links, decision_impact, defect_scope, root_cause, evidence, and repair). "
         "Keep shell inspection focused (<= 10 targeted read-only commands). Use the supplied IDs exactly.\n\n"
         + json.dumps(packet, indent=2)
@@ -268,6 +493,7 @@ def assess_claims(
     verification: dict[str, Any] | None = None, claim_meta: dict[str, dict[str, Any]] | None = None,
     fork_invariance: dict[str, Any] | None = None, deterministic_calibration_ok: bool | None = None,
     soft_caveats: list[str] | tuple[str, ...] | None = None, preserve_existing_statuses: bool = False,
+    pre_verified_evidence_limited: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assess findings and assign 3-tier confidence (`high_confidence`, `directional_conditional`, `exploratory_withheld`)."""
     verdict = str(recheck.get("verdict") or "SKIPPED").upper()
@@ -279,16 +505,28 @@ def assess_claims(
     }
     all_findings = list(findings)
     known_ids = {issue["review_id"] for issue in all_findings}
+    alias_to_canon: dict[str, str] = {}
+    for issue in all_findings:
+        cid = str(issue.get("review_id") or "").strip()
+        if cid:
+            alias_to_canon[cid] = cid
+            for aid in (issue.get("merged_from_ids") or []):
+                astr = str(aid or "").strip()
+                if astr and astr not in alias_to_canon:
+                    alias_to_canon[astr] = cid
     for pf in (pivotal_target_findings(verification) if isinstance(verification, dict) else ()):
         if pf["review_id"] not in known_ids:
             all_findings.append(pf)
             known_ids.add(pf["review_id"])
+            alias_to_canon[pf["review_id"]] = pf["review_id"]
 
     assessments: dict[str, list[dict[str, Any]]] = {}
     if verdict in ("PASS", "REVISE") and isinstance(recheck.get("assessments"), list):
         for row in recheck["assessments"]:
-            if isinstance(row, dict) and isinstance(row.get("review_id"), str) and row["review_id"] in known_ids:
-                assessments.setdefault(row["review_id"], []).append(row)
+            if isinstance(row, dict) and isinstance(row.get("review_id"), str):
+                canon_id = alias_to_canon.get(row["review_id"].strip())
+                if canon_id is not None:
+                    assessments.setdefault(canon_id, []).append(row)
 
     new_findings = high_findings(source, {"critical_issues": recheck.get("critical_issues")})
     items = [
@@ -298,6 +536,20 @@ def assess_claims(
         )
         for issue in all_findings + new_findings
     ]
+    # Re-attach already-verified pre-policy evidence_limited findings without re-queuing them as open_pivotal_fixable
+    if pre_verified_evidence_limited:
+        existing_ids = {str(it.get("review_id") or "") for it in items}
+        for ev_item in pre_verified_evidence_limited:
+            if not isinstance(ev_item, dict):
+                continue
+            eid = str(ev_item.get("review_id") or "").strip()
+            if not eid or eid in existing_ids:
+                continue
+            if eid in still_failing_pivotal:
+                items.append(_assess_single_finding(ev_item, {}, claims, artifact_hashes, still_failing_pivotal, False))
+            else:
+                items.append(_assess_single_finding(ev_item, {}, claims, artifact_hashes, still_failing_pivotal, True))
+            existing_ids.add(eid)
     open_pivotal_fixable = [it["review_id"] for it in items if it["status"] == "open" and is_pivotal_impact(it["decision_impact"]) and it["root_cause"] == "fixable_formulation_or_data"]
     pivotal_evidence_limited = [
         it["review_id"] for it in items
