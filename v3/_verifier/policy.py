@@ -111,8 +111,11 @@ def _tail_is_disqualified_child(
     w_primary: dict[str, float] | None = None,
     multi_model_reg_active: bool = False,
     in_rejected_container: bool = False,
+    in_active_hyp: bool = False,
 ) -> bool:
-    if not key_l or key_l in _TAIL_CORE_BLOCKS or sub.get("disqualified_after_unlock") is True:
+    # Disable hypothesis-disqualification exemptions when no weight map is provided (e.g. answer.json)
+    # or when traversing children inside an active hypothesis (prevents H1.deaths self-exemption).
+    if w_map is None or in_active_hyp or not key_l or key_l in _TAIL_CORE_BLOCKS or sub.get("disqualified_after_unlock") is True:
         return False
     st_l = str(sub.get("status") or "").strip().lower()
     explicit_rej = (
@@ -121,20 +124,26 @@ def _tail_is_disqualified_child(
         or sub.get("discarded") is True
         or st_l in ("discarded", "excluded", "warmup", "rejected", "disqualified")
     )
+    has_other_primary_active = bool(
+        w_primary and any(wk != key_l and wv > 0.05 for wk, wv in w_primary.items())
+    )
     w_eff = (
         w_primary
-        if (w_primary and explicit_rej and not multi_model_reg_active and key_l in w_primary)
+        if (w_primary and explicit_rej and not multi_model_reg_active and key_l in w_primary and has_other_primary_active)
         else w_map
     )
     if w_eff and key_l in w_eff and w_eff[key_l] > 1e-6:
         return False
     has_other_active = bool(w_eff and any(wk != key_l and wv > 0.05 for wk, wv in w_eff.items()))
-    if sub.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
-        return True
-    if sub.get("disqualified") is True:
-        return not (w_eff and not has_other_active)
-    if in_rejected_container or st_l in ("rejected", "disqualified"):
+    is_hyp_or_rej = in_rejected_container or bool(w_eff and key_l in w_eff)
+    if in_rejected_container:
         return has_other_active
+    if sub.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
+        if key_l in ("pilot", "warmup", "burnin", "burn_in"):
+            return not (w_eff and not has_other_active)
+        return has_other_active and is_hyp_or_rej
+    if sub.get("disqualified") is True or st_l in ("rejected", "disqualified"):
+        return has_other_active and is_hyp_or_rej
     return bool(w_eff and key_l in w_eff and w_eff[key_l] <= 1e-6 and has_other_active)
 
 
@@ -161,8 +170,17 @@ def _scan_dict_tail_explosion(
         eff_leaf_k = item_k or leaf_k
         st_l = str(obj.get("status") or "").strip().lower()
         is_weighted_leaf = bool(w_map and eff_leaf_k in w_map and w_map[eff_leaf_k] > 1e-6)
-        if eff_leaf_k not in _TAIL_CORE_BLOCKS and not is_weighted_leaf and obj.get("disqualified_after_unlock") is not True:
-            if obj.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
+        if eff_leaf_k not in _TAIL_CORE_BLOCKS and not is_weighted_leaf and not in_active_hyp and obj.get("disqualified_after_unlock") is not True:
+            _has_other_active_w = bool(w_map and any(wk != eff_leaf_k and wv > 0.05 for wk, wv in w_map.items()))
+            _allow_discard_early = (
+                not in_rejected_container
+                and leaf_k not in _REJECTED_HYP_CONTAINER_KEYS
+                and (
+                    (eff_leaf_k in ("pilot", "warmup", "burnin", "burn_in") and not (w_map and not _has_other_active_w))
+                    or (_has_other_active_w and bool(w_map and eff_leaf_k in w_map))
+                )
+            )
+            if _allow_discard_early and (obj.get("discarded") is True or st_l in ("discarded", "excluded", "warmup")):
                 return
             if in_list_item and leaf_k not in _REJECTED_HYP_CONTAINER_KEYS and st_l in _TAIL_HIST_STATUSES:
                 return
@@ -187,6 +205,7 @@ def _scan_dict_tail_explosion(
                 w_primary=w_primary,
                 multi_model_reg_active=multi_model_reg_active,
                 in_rejected_container=in_rejected_container,
+                in_active_hyp=in_active_hyp,
             ):
                 continue
             c_rej = (kl in _REJECTED_HYP_CONTAINER_KEYS) and not c_active
@@ -212,6 +231,7 @@ def _scan_dict_tail_explosion(
                     w_primary=w_primary,
                     multi_model_reg_active=multi_model_reg_active,
                     in_rejected_container=in_rejected_container,
+                    in_active_hyp=in_active_hyp,
                 ):
                     continue
                 item_lbl = it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("metric") or it.get("scenario") or it.get("strategy") or it.get("name") or it.get("id") or idx
