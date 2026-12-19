@@ -2532,12 +2532,9 @@ def de_mcmc_ensemble(
                                 u_vec = Z_cur[r, idx_w] - zs
                                 norm_u = float(np.linalg.norm(u_vec))
                                 if norm_u <= 1e-12 or not math.isfinite(norm_u):
-                                    is_sn_all[r, idx_w] = False
-                                    g_val = 1.0 if rg.random() < mjp else gammas[r]
-                                    Z_prop_all[r, idx_w] = Z_cur[r, idx_w] + g_val * (zr1 - zr2) + (
-                                        jit * rg.standard_normal(d) if jit > 0.0 else 0.0
-                                    )
-                                    log_q_all[r, idx_w] = 0.0
+                                    # Reject degenerate zero-norm Snooker proposals to preserve exact detailed balance
+                                    Z_prop_all[r, idx_w] = Z_cur[r, idx_w]
+                                    log_q_all[r, idx_w] = -np.inf
                                     continue
                                 e_dir = u_vec / norm_u
                                 zp1 = float(np.dot(zr1, e_dir))
@@ -2630,12 +2627,9 @@ def de_mcmc_ensemble(
                                 u_vec = Za[idx_a] - zs
                                 norm_u = float(np.linalg.norm(u_vec))
                                 if norm_u <= 1e-12 or not math.isfinite(norm_u):
-                                    is_sn_mask[r, idx_a] = False
-                                    g_val = 1.0 if rg.random() < mjp else gammas[r]
-                                    Z_prop[r, idx_a] = Za[idx_a] + g_val * (zr1 - zr2) + (
-                                        jit * rg.standard_normal(d) if jit > 0.0 else 0.0
-                                    )
-                                    log_q[r, idx_a] = 0.0
+                                    # Reject degenerate zero-norm Snooker proposals to preserve exact detailed balance
+                                    Z_prop[r, idx_a] = Za[idx_a]
+                                    log_q[r, idx_a] = -np.inf
                                     continue
                                 e_dir = u_vec / norm_u
                                 zp1 = float(np.dot(zr1, e_dir))
@@ -2765,54 +2759,54 @@ def de_mcmc_ensemble(
             out_deg_p, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
         )
 
-    # Honest walker-level + independent-replicate diagnostics (never flatten walkers!)
+    # Honest walker-level + independent-replicate diagnostics strictly over complete stationary walkers
     S_kept = post_Z.shape[0]
-    all_reps_valid = all(bool(np.any(fin_post[:, r, :])) for r in range(n_rep))
     chains_all = np.transpose(post_Z, (1, 2, 0, 3)).reshape(M_tot, S_kept, d)
     ll_chains = np.transpose(post_ll, (1, 2, 0)).reshape(M_tot, S_kept)
     valid_chain_mask = np.all(np.isfinite(ll_chains), axis=1)
+    valid_rep_mask = valid_chain_mask.reshape(n_rep, n_ch)
+    valid_walkers_per_rep = [int(np.sum(valid_rep_mask[r])) for r in range(n_rep)]
+    all_reps_valid = all(cnt > 0 for cnt in valid_walkers_per_rep)
 
-    if np.any(valid_chain_mask):
-        chains_diag = chains_all[valid_chain_mask]
-        ess_walker_vec, _, _ = _vehtari_bulk_ess_chains(chains_diag)
-        tail_ess_vec, tail_ess_min, tail_ess_med = _vehtari_tail_ess_chains(chains_diag)
-        theta_chains_diag = xf.to_theta(chains_diag.reshape(-1, d)).reshape(chains_diag.shape)
-        raw_ess_vec = _vehtari_raw_ess_chains(theta_chains_diag)
-        rhat_walker_vec = _vehtari_split_rhat_per_param(chains_diag)
-    else:
-        ess_walker_vec = np.zeros(d, dtype=float)
-        tail_ess_vec = np.zeros(d, dtype=float)
-        raw_ess_vec = np.zeros(d, dtype=float)
-        tail_ess_min, tail_ess_med = 0.0, 0.0
-        rhat_walker_vec = np.full(d, float("inf"), dtype=float)
+    if not all_reps_valid:
+        out_deg_rep = _degenerate_result(
+            names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
+            elapsed_tot=elapsed_tot, stopped_reason="replicate_collapsed", compute_batches=compute_batches,
+            extra={
+                "sampler": "de_mcmc_ensemble",
+                "rhat_method": "independent_replicates" if n_rep >= 2 else "split_chains",
+                "valid_walkers_per_rep": valid_walkers_per_rep,
+            },
+        )
+        return _emit_posterior_sidecar(
+            out_deg_rep, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
+
+    chains_diag = chains_all[valid_chain_mask]
+    ess_walker_vec, _, _ = _vehtari_bulk_ess_chains(chains_diag)
+    tail_ess_vec, tail_ess_min, tail_ess_med = _vehtari_tail_ess_chains(chains_diag)
+    theta_chains_diag = xf.to_theta(chains_diag.reshape(-1, d)).reshape(chains_diag.shape)
+    raw_ess_vec = _vehtari_raw_ess_chains(theta_chains_diag)
+    rhat_walker_vec = _vehtari_split_rhat_per_param(chains_diag)
 
     chain_ll_agreement = _compute_chain_loglik_agreement(
         ll_chains, chains_all, group_size=n_ch, density_kind="exact_loglik",
     )
 
-    if n_rep >= 2 and all_reps_valid:
+    if n_rep >= 2:
         rep_means_seq = np.empty((n_rep, S_kept, d), dtype=float)
         for r in range(n_rep):
-            for t_i in range(S_kept):
-                fm = fin_post[t_i, r]
-                rep_means_seq[r, t_i] = np.mean(post_Z[t_i, r, fm], axis=0) if np.any(fm) else np.nan
+            vw_r = np.flatnonzero(valid_rep_mask[r])
+            rep_means_seq[r] = np.mean(post_Z[:, r, vw_r, :], axis=1)
         rhat_rep_vec = _vehtari_split_rhat_per_param(rep_means_seq)
-        # Walker-level split-R-hat across ALL (R * W) chains from independent replicates captures BOTH
-        # stuck walkers AND replicate mode trapping without the df=(2R-1) small-sample variance spike of
-        # 2-chain mean series (consistent with waste_free_smc_mcmc). Also compute pooled replicate-level
-        # split-R-hat on balanced replicate draws as an explicit cross-replicate disagreement check.
-        rhats_vec = rhat_walker_vec.copy()
-        ess_vec = ess_walker_vec.copy()
-        rep_means = np.nanmean(rep_means_seq, axis=1)
-        pooled_sd = np.maximum(np.std(post_Z[fin_post], axis=0), 1e-12)
+        ess_rep_mean_vec, _, _ = _vehtari_bulk_ess_chains(rep_means_seq)
+        min_valid_w = min(valid_walkers_per_rep)
+        rhats_vec = _conservative_rhat_max(rhat_walker_vec, rhat_rep_vec)
+        ess_vec = np.minimum(ess_walker_vec, float(min_valid_w) * ess_rep_mean_vec)
+        rep_means = np.mean(rep_means_seq, axis=1)
+        pooled_sd = np.maximum(np.std(chains_diag.reshape(-1, d), axis=0), 1e-12)
         max_rep_zdiff = float(np.max(np.ptp(rep_means, axis=0) / pooled_sd))
         rhat_method = "independent_replicates"
-    elif not all_reps_valid:
-        rhat_rep_vec = np.full(d, float("inf"), dtype=float)
-        ess_vec = np.zeros(d, dtype=float)
-        rhats_vec = np.full(d, float("inf"), dtype=float)
-        max_rep_zdiff = float("inf")
-        rhat_method = "independent_replicates" if n_rep >= 2 else "split_chains"
     else:
         rhat_rep_vec = rhat_walker_vec.copy()
         ess_vec = ess_walker_vec.copy()
@@ -2826,51 +2820,60 @@ def de_mcmc_ensemble(
     rhat_walker_max = _reduce_rhat_max(rhat_walker_vec)
     rhat_rep_max = _reduce_rhat_max(rhat_rep_vec)
 
-    # Chronologically ordered, replicate-balanced export (preserves sweep order per replicate for frozen split-R-hat!)
-    # Shape of post_Z is (S_kept, R, W, d); gather finite draws per replicate in chronological (sweep, walker) order.
-    rep_X_blocks: list[np.ndarray] = []
-    rep_w_blocks: list[np.ndarray] = []
-    rep_ll_blocks: list[np.ndarray] = []
-    for r in range(n_rep):
-        fin_r = fin_post[:, r, :]  # (S_kept, W)
-        sw_idx, wk_idx = np.nonzero(fin_r)
-        if sw_idx.size > 0:
-            Z_r = post_Z[sw_idx, r, wk_idx, :]
-            rep_X_blocks.append(xf.to_theta(Z_r))
-            rep_w_blocks.append(r * n_ch + wk_idx.astype(int))
-            rep_ll_blocks.append(post_ll[sw_idx, r, wk_idx])
-        else:
-            rep_X_blocks.append(np.empty((0, d), dtype=float))
-            rep_w_blocks.append(np.empty(0, dtype=int))
-            rep_ll_blocks.append(np.empty(0, dtype=float))
-
-    non_empty_reps = [r for r in range(n_rep) if len(rep_X_blocks[r]) > 0]
-    base_q, rem_q = divmod(n_p_out, len(non_empty_reps))
+    # Walker-stratified, chronologically ordered, replicate-balanced export strictly from complete valid walkers.
+    # Stratifying across valid walkers prevents deterministic linspace aliasing onto a single walker while
+    # sorting selected (sweep, walker) pairs chronologically preserves first-half vs second-half stationarity.
+    base_q, rem_q = divmod(n_p_out, n_rep)
     sel_X_parts: list[np.ndarray] = []
     sel_rep_parts: list[np.ndarray] = []
     sel_wk_parts: list[np.ndarray] = []
+    flat_X_parts: list[np.ndarray] = []
+    flat_ll_parts: list[np.ndarray] = []
     replicate_counts: dict[str, int] = {str(r): 0 for r in range(n_rep)}
-    for pos, r in enumerate(non_empty_reps):
-        k_take = base_q + (1 if pos < rem_q else 0)
+    for r in range(n_rep):
+        vw_r = np.flatnonzero(valid_rep_mask[r])
+        Z_valid_r = post_Z[:, r, vw_r, :].reshape(-1, d)
+        ll_valid_r = post_ll[:, r, vw_r].reshape(-1)
+        flat_X_parts.append(xf.to_theta(Z_valid_r))
+        flat_ll_parts.append(ll_valid_r)
+
+        k_take = base_q + (1 if r < rem_q else 0)
         if k_take <= 0:
             continue
-        n_avail = len(rep_X_blocks[r])
-        # Deterministic evenly spaced chronological indices (preserves stationarity order, zero prefix-drop!)
-        if k_take <= n_avail:
-            idx_r = np.linspace(0, n_avail - 1, num=k_take, dtype=int)
-        else:
-            idx_r = np.sort(rep_rngs[r].integers(0, n_avail, size=k_take))
-        sel_X_parts.append(rep_X_blocks[r][idx_r])
+        rg_r = rep_rngs[r]
+        n_vw = int(vw_r.size)
+        q_w, rem_w = divmod(k_take, n_vw)
+        w_perm = rg_r.permutation(n_vw)
+        sw_picks_list: list[np.ndarray] = []
+        wk_picks_list: list[np.ndarray] = []
+        for rank_i, pos_w in enumerate(w_perm):
+            k_w = q_w + (1 if rank_i < rem_w else 0)
+            if k_w <= 0:
+                continue
+            w_orig = int(vw_r[pos_w])
+            if k_w <= S_kept:
+                sw_w = rg_r.choice(S_kept, size=k_w, replace=False)
+            else:
+                extra_w = rg_r.integers(0, S_kept, size=k_w - S_kept)
+                sw_w = np.concatenate([np.arange(S_kept, dtype=int), extra_w])
+            sw_picks_list.append(sw_w)
+            wk_picks_list.append(np.full(k_w, w_orig, dtype=int))
+        sw_all = np.concatenate(sw_picks_list)
+        wk_all = np.concatenate(wk_picks_list)
+        chron_ord = np.lexsort((wk_all, sw_all))
+        sw_all = sw_all[chron_ord]
+        wk_all = wk_all[chron_ord]
+        sel_X_parts.append(xf.to_theta(post_Z[sw_all, r, wk_all, :]))
         sel_rep_parts.append(np.full(k_take, r, dtype=int))
-        sel_wk_parts.append(rep_w_blocks[r][idx_r])
+        sel_wk_parts.append(r * n_ch + wk_all)
         replicate_counts[str(r)] = int(k_take)
 
     X_post_out = np.vstack(sel_X_parts)
     post_rep_ids = np.concatenate(sel_rep_parts)
     post_walker_ids = np.concatenate(sel_wk_parts)
 
-    flat_X = np.vstack([blk for blk in rep_X_blocks if len(blk) > 0])
-    flat_ll = np.concatenate([blk for blk in rep_ll_blocks if len(blk) > 0])
+    flat_X = np.vstack(flat_X_parts)
+    flat_ll = np.concatenate(flat_ll_parts)
     n_flat = len(flat_X)
     w_unif = np.full(n_flat, 1.0 / float(n_flat), dtype=float)
 
