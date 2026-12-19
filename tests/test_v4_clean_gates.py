@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Focused v4-clean regression tests for Bug #1 (Stage 2a.5 acceptance), Bug #2 (CONV_ESS & 3-tier claims),
-FIT_AMPLITUDE_COLLAPSE G1 SMC wiring, and strict single-look post-unlock calibration.json immutability."""
+and strict single-look post-unlock calibration.json immutability."""
 from __future__ import annotations
 
 import json
@@ -92,7 +92,7 @@ def test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck
             return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
 
         meta = V3Orchestrator(
-            V3Config(app_dir=app, log_dir=root / "logs_clean", state_dir=root / "state_clean", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
+            V3Config(app_dir=app, log_dir=root / "logs_clean", state_dir=root / "state_clean", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_clean, critic_runner=c_clean, verify_runner=v_clean,
         ).run("Bug 1 clean calibration keep test")
         assert "stage2a5_finding_repair" not in seen_tags
@@ -155,7 +155,7 @@ def test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck
             return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {}}
 
         meta_syn = V3Orchestrator(
-            V3Config(app_dir=app_syn, log_dir=root / "logs_syn", state_dir=root / "state_syn", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            V3Config(app_dir=app_syn, log_dir=root / "logs_syn", state_dir=root / "state_syn", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False),
             builder_runner=b_syn, critic_runner=c_syn, verify_runner=v_syn,
         ).run("Bug 1 synthetic recheck ID exclusion test")
         bt_logs = [e for e in meta_syn["repair_progress_log"] if e["loop"] == "stage2a5_pivotal_backtrack"]
@@ -183,7 +183,7 @@ def test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck
             return {"ok": False, "hard_failures": ["poor in-sample training fit"], "hard_codes": ["FIT_TRAIN_WAPE"], "metrics": {"train_wape": 0.80}}
 
         meta_reg = V3Orchestrator(
-            V3Config(app_dir=app_reg, log_dir=root / "logs_reg", state_dir=root / "state_reg", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False),
+            V3Config(app_dir=app_reg, log_dir=root / "logs_reg", state_dir=root / "state_reg", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False),
             builder_runner=b_reg,
             critic_runner=lambda **kw: {
                 "rc": 0, "cost_usd": 0.1,
@@ -288,9 +288,9 @@ def test_bug2_conv_ess_soft_downgrade_and_three_tier_claim_promotion() -> None:
         assert pg["claim_tiers"] == rev_fork["claim_tiers"]
 
 
-def test_single_look_post_unlock_calibration_json_immutability_and_g1_amplitude_wiring() -> None:
-    """Goal 3 & 4: Post-unlock calibration.json immutability catches parameter/payload/CI tampering while
-    allowing metadata updates; FIT_AMPLITUDE_COLLAPSE triggers G1 with explicit SMC/process-noise directive."""
+def test_single_look_post_unlock_calibration_json_immutability() -> None:
+    """Goal 3: Post-unlock calibration.json immutability catches parameter/payload/CI tampering while
+    allowing metadata updates."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         app, state = root / "app", root / "state"
@@ -365,34 +365,6 @@ def test_single_look_post_unlock_calibration_json_immutability_and_g1_amplitude_
             encoding="utf-8",
         )
         assert mgr.record_post_unlock_evaluation(label="tamper_ci")["holdout_looks"] == 3
-
-        # Goal 4: FIT_AMPLITUDE_COLLAPSE triggers Stage 2a G1 with explicit SMC / process-noise likelihood prompt!
-        app_amp = root / "amp_g1"
-        g1_prompts: dict[str, str] = {}
-
-        def b_amp(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
-            g1_prompts[tag] = prompt
-            return {"rc": 0, "cost_usd": 0.2, "final_text": "ok"}
-
-        def c_amp(*, tag: str, prompt: str, **_: Any) -> dict[str, Any]:
-            g1_prompts[tag] = prompt
-            return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
-
-        def v_amp(*, stage: str, **_: Any) -> dict[str, Any]:
-            if stage == "cal" and "stage2a_g1_structural_repair" not in g1_prompts:
-                return {"ok": False, "hard_failures": ["flat-line / amplitude-collapse on primary series"], "hard_codes": ["FIT_AMPLITUDE_COLLAPSE"], "metrics": {"train_wape": 0.40}}
-            return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
-
-        meta_amp = V3Orchestrator(
-            V3Config(app_dir=app_amp, log_dir=root / "logs_amp", state_dir=root / "state_amp", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=True, enable_holdout_seal=False, enable_stage125_gate=False),
-            builder_runner=b_amp, critic_runner=c_amp, verify_runner=v_amp,
-        ).run("FIT_AMPLITUDE_COLLAPSE G1 test")
-        assert "stage2a_g1_structural_autopsy" in g1_prompts
-        assert "stage2a_g1_structural_repair" in g1_prompts
-        assert "FIT_AMPLITUDE_COLLAPSE" in g1_prompts["stage2a_g1_structural_repair"]
-        assert "v3.lib.calib.run_smc_likelihood" in g1_prompts["stage2a_g1_structural_repair"]
-        assert "process-noise" in g1_prompts["stage2a_g1_structural_repair"].lower()
-        assert meta_amp["g1_repair_status"] == "resolved"
 
 
 def test_holdout_seal_bypass_fixes_and_false_second_look_elimination() -> None:
@@ -521,16 +493,12 @@ def test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock() -> 
         assert rev_full["claim_tiers"] == {"c1": "directional_conditional", "c2": "directional_conditional"}, rev_full
         assert "conv_ess_soft_caveat" in rev_full["claims"]["c1"]["tier_reasons"]
 
-        # 2. snapshots._CRITICAL_TECHNICAL_HARD_CODES blocks structural WAPE tradeoff when TAIL_EXPLOSION/SOLVER_NON_CONSERVATION/NEGATIVE_TRAIN_R2 introduced
-        for code in ("TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2"):
-            assert code in snapshots._CRITICAL_TECHNICAL_HARD_CODES
-            act, _ = snapshots.evaluate_repair_progress(
-                {"ok": False, "n_hard": 1, "n_high": 0, "primary_wape": 0.80},
-                {"ok": False, "n_hard": 2, "n_high": 0, "primary_wape": 0.20},
-                prev_hard_codes=["FIT_ROLLING_WAPE"], curr_hard_codes=["FIT_TRAIN_WAPE", code],
-                allow_structural_wape_tradeoff=True,
-            )
-            assert act == "rollback_stop", (code, act)
+        # 2. Hard-failure count regression rolls back even when primary_wape improves
+        act, _ = snapshots.evaluate_repair_progress(
+            {"ok": False, "n_hard": 1, "n_high": 0, "primary_wape": 0.80},
+            {"ok": False, "n_hard": 2, "n_high": 0, "primary_wape": 0.20},
+        )
+        assert act == "rollback_stop", act
 
         # 3. clean_cal guard: clean->clean (prev_ok=True -> after_ok=True) MUST roll back if blocked claims / real open pivotal regress!
         app_cc = root / "clean_clean_reg"
@@ -569,7 +537,7 @@ def test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock() -> 
             return {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'}
 
         meta_cc = V3Orchestrator(
-            V3Config(app_dir=app_cc, log_dir=root / "logs_cc", state_dir=root / "state_cc", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
+            V3Config(app_dir=app_cc, log_dir=root / "logs_cc", state_dir=root / "state_cc", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_cc, critic_runner=c_cc,
             verify_runner=lambda **_: {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.10}},
         ).run("Clean-to-clean regression guard test")
@@ -636,7 +604,7 @@ def test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock() -> 
 
         orch_ref: dict[str, Any] = {}
         orch1 = V3Orchestrator(
-            V3Config(app_dir=app_res, log_dir=log_res, state_dir=st_res, prepared_intake=True, enable_holdout_seal=True, enable_g1_structural_autopsy=False, max_cal_repairs=0, max_verify_repairs=0, compute_mode="local", builder="codex"),
+            V3Config(app_dir=app_res, log_dir=log_res, state_dir=st_res, prepared_intake=True, enable_holdout_seal=True, max_cal_repairs=0, max_verify_repairs=0, compute_mode="local", builder="codex"),
             builder_runner=b_res, critic_runner=c_res, verify_runner=v_res,
         )
         orch_ref["o"] = orch1
@@ -652,7 +620,7 @@ def test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock() -> 
 
         fail_s2b["flag"] = False
         orch2 = V3Orchestrator(
-            V3Config(app_dir=app_res, log_dir=log_res, state_dir=st_res, prepared_intake=True, resume_from="policy", enable_holdout_seal=True, enable_g1_structural_autopsy=False, max_cal_repairs=0, max_verify_repairs=0, compute_mode="local", builder="codex"),
+            V3Config(app_dir=app_res, log_dir=log_res, state_dir=st_res, prepared_intake=True, resume_from="policy", enable_holdout_seal=True, max_cal_repairs=0, max_verify_repairs=0, compute_mode="local", builder="codex"),
             builder_runner=b_res, critic_runner=c_res, verify_runner=v_res,
         )
         orch_ref["o"] = orch2
@@ -780,7 +748,7 @@ def test_stage2a5_hard_monotonicity_and_bibliography_cutoff_guards() -> None:
             return {"ok": True, "hard_failures": [], "hard_codes": [], "metrics": {"train_wape": 0.12}}
 
         meta = V3Orchestrator(
-            V3Config(app_dir=app, log_dir=root / "logs_mono", state_dir=root / "state_mono", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
+            V3Config(app_dir=app, log_dir=root / "logs_mono", state_dir=root / "state_mono", mode="standard", consortium_boxloop=False, max_cal_repairs=0, enable_holdout_seal=False, enable_stage125_gate=False, consolidate_stage2a5_repairs=False),
             builder_runner=b_mono, critic_runner=c_mono, verify_runner=v_mono,
         ).run("Stage 2a.5 monotonicity guard test")
         pre_logs = [e for e in meta["repair_progress_log"] if e["loop"] == "stage2a5_pre_policy_repair"]
@@ -956,7 +924,7 @@ def test_v43_polish_holdout_benign_keys_stage2a_verdict_and_blocked_repro() -> N
         meta_b = V3Orchestrator(
             V3Config(
                 app_dir=app_b, log_dir=root / "logs_b", state_dir=root / "state_b", mode="standard",
-                consortium_boxloop=False, max_cal_repairs=0, enable_g1_structural_autopsy=False,
+                consortium_boxloop=False, max_cal_repairs=0,
                 enable_holdout_seal=True, enable_stage125_gate=False,
             ),
             builder_runner=b_blk,
@@ -979,7 +947,7 @@ def test_v43_polish_holdout_benign_keys_stage2a_verdict_and_blocked_repro() -> N
 if __name__ == "__main__":
     test_bug1_stage2a5_never_rolls_back_clean_cal_and_excludes_synthetic_recheck_ids()
     test_bug2_conv_ess_soft_downgrade_and_three_tier_claim_promotion()
-    test_single_look_post_unlock_calibration_json_immutability_and_g1_amplitude_wiring()
+    test_single_look_post_unlock_calibration_json_immutability()
     test_holdout_seal_bypass_fixes_and_false_second_look_elimination()
     test_conv_ess_parity_clean_cal_guard_snapshots_and_resume_after_unlock()
     test_claim_review_reopen_bug_notice_ordering_and_fork_invariance_wiring()

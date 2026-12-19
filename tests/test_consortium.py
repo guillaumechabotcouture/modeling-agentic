@@ -734,7 +734,7 @@ def test_stop_after_consortium_cli_repair_trim_and_backtrack_floor() -> None:
             V3Config(
                 app_dir=app2, log_dir=logs2, state_dir=state2, mode="deep",
                 enable_stage125_gate=False, enable_holdout_seal=False,
-                enable_g1_structural_autopsy=False, max_cal_repairs=4,
+                max_cal_repairs=4,
                 enable_upfront_lab=True, max_upfront_lab_rounds=2, stop_after="calibration_review",
             ),
             builder_runner=b2,

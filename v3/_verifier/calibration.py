@@ -581,7 +581,7 @@ def _audit_training_streams_and_panels(
                 warn.append(f"strong systematic residual autocorrelation on '{sk}' (lag-1 r={ac1:.2f}, train WAPE={wape_tr:.3f})")
         train_summary[sk] = rec
 
-        pt = panel_tallies.setdefault(base_met, {"total": 0, "high_wape": 0, "amp_collapse": 0, "noise_sponge": 0, "neg_r2": 0}) if is_panel else None
+        pt = panel_tallies.setdefault(base_met, {"total": 0, "high_wape": 0, "neg_r2": 0}) if is_panel else None
         if pt is not None:
             pt["total"] += 1
 
@@ -609,7 +609,6 @@ def _audit_training_streams_and_panels(
             warn.append(f"elevated in-sample training WAPE on '{sk}': train WAPE={wape_tr:.3f} (>0.45, obs_cv={obs_cv:.2f})")
 
         if obs_cv > 0.40 and (mod_cv / max(obs_cv, 1e-9) < 0.25 or peak_ratio < 0.35):
-            cv_ratio = mod_cv / max(obs_cv, 1e-9)
             warn.append(
                 f"low-amplitude / phase-attenuated fit on volatile training series '{sk}': "
                 f"obs_cv={obs_cv:.2f} vs mod_cv={mod_cv:.2f}, peak_ratio={peak_ratio:.2f} (audit in Stage 2a.5 visual critic)"

@@ -153,8 +153,15 @@ def test_v470_load_intervention_contract(tmp_path: Path) -> None:
     (app / "intervention_contract.yaml").write_text(
         "study_phase: phase1_prospective\n"
         "interventions:\n"
+        "  - lever_id: lever_canonical\n"
+        "    description: Household kit delivery\n"
+        "    unit_cost: 120.0\n"
+        "    persons_per_billed_unit: 4.0\n"
+        "    unit_cost_usd: 999.0\n"
+        "    max_people_per_unit: 99.0\n"
+        "    specificity: 0.95\n"
         "  - id: lever_alpha\n"
-        "    description: Expanded delivery\n"
+        "    description: Expanded delivery (legacy fallback keys)\n"
         "    unit_cost_usd: 12.5\n"
         "    max_people_per_unit: 1.0\n"
         "    specificity: 0.92\n",
@@ -163,8 +170,17 @@ def test_v470_load_intervention_contract(tmp_path: Path) -> None:
     ic = load_intervention_contract(app)
     assert ic is not None
     assert ic.study_phase == "phase1_prospective"
-    assert ic.lever_ids() == ["lever_alpha"]
+    assert ic.lever_ids() == ["lever_alpha", "lever_canonical"]
+    # Canonical keys (`unit_cost`, `persons_per_billed_unit`) take precedence over legacy fallbacks
+    assert ic.unit_cost("lever_canonical") == pytest.approx(120.0)
+    assert ic.persons_per_billed_unit("lever_canonical") == pytest.approx(4.0)
+    assert ic.capacity_limit("lever_canonical") == pytest.approx(4.0)
+    assert ic.specificity("lever_canonical") == pytest.approx(0.95)
+    assert ic.to_dict()["levers"]["lever_canonical"]["unit_cost"] == pytest.approx(120.0)
+    assert ic.to_dict()["levers"]["lever_canonical"]["persons_per_billed_unit"] == pytest.approx(4.0)
+    # Legacy fallback keys (`unit_cost_usd`, `max_people_per_unit`) still load cleanly
     assert ic.unit_cost("lever_alpha") == pytest.approx(12.5)
+    assert ic.persons_per_billed_unit("lever_alpha") == pytest.approx(1.0)
     assert ic.capacity_limit("lever_alpha") == pytest.approx(1.0)
     assert ic.specificity("lever_alpha") == pytest.approx(0.92)
 

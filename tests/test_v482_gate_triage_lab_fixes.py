@@ -289,7 +289,7 @@ def test_v482_stage2a_advisory_status_early_exit_and_utility_disallowed_tools(tm
         V3Config(
             app_dir=app, log_dir=logs, state_dir=state, mode="standard",
             enable_stage125_gate=False, enable_holdout_seal=False,
-            enable_g1_structural_autopsy=True, max_cal_repairs=3,
+            max_cal_repairs=3,
             consortium_boxloop=False, stop_after="calibration_review",
         ),
         builder_runner=_builder,
@@ -334,7 +334,7 @@ def test_v482_blocked_diag_resume_false_and_consortium_routing_timeouts(tmp_path
         V3Config(
             app_dir=app, log_dir=logs, state_dir=state, mode="standard",
             enable_stage125_gate=False, enable_holdout_seal=False,
-            enable_g1_structural_autopsy=False, max_cal_repairs=0,
+            max_cal_repairs=0,
             consortium_boxloop=False,
         ),
         builder_runner=_builder,
@@ -485,7 +485,7 @@ def test_v482_review_p1_3_4_5_verdict_containers_policy_types_and_rejected_bundl
         V3Config(
             app_dir=app, log_dir=logs, state_dir=state, mode="standard",
             enable_stage125_gate=False, enable_holdout_seal=False,
-            enable_g1_structural_autopsy=False, max_cal_repairs=1,
+            max_cal_repairs=1,
             consortium_boxloop=False, stop_after="calibration_review",
         ),
         builder_runner=_builder,

@@ -330,7 +330,8 @@ def test_blinding_deferral_local_ingest_cleanroom_snapshots_handoff_and_resume(t
     assert (snap_dir / "intervention_contract.yaml").is_file()
     ledger_p = snapshots.write_study_ledger(ws, tmp_path / "ledger.json")
     assert "intervention_contract_yaml" in json.loads(ledger_p.read_text(encoding="utf-8"))
-    assert "INTERVENTION_CONTRACT_INVALID" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
+    from v3 import orchestrator
+    assert "INTERVENTION_CONTRACT_INVALID" in orchestrator._CATASTROPHIC_CAL_CODES
     (ws / "intervention_contract.yaml").unlink()
     snapshots.restore_workspace_snapshot(ws, snap_dir, exact=True)
     assert (ws / "intervention_contract.yaml").is_file()

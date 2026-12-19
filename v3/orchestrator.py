@@ -23,7 +23,7 @@ from v3.prompts import (
     SPEC_MATH_PROMPT, SPEC_POLICY_PROSE_PROMPT, SPEC_VISUAL_CAL_PROMPT,
     STAGE125_DATA_CRITIC_PROMPT, STAGE125_TOPUP_PROMPT, STAGE15_PHYSICS_CRITIQUE_PROMPT, STAGE15_PHYSICS_MEMO_PROMPT,
     STAGE1_PROMPT, STAGE2A5_PIVOTAL_BACKTRACK_PROMPT, STAGE2A_AUTOPSY_PROMPT, STAGE2A_BOXLOOP_V2_PROMPT,
-    STAGE2A_CONSORTIUM_CHARTER_PROMPT, STAGE2A_G1_AUTOPSY_PROMPT, STAGE2A_G1_REPAIR_PROMPT,
+    STAGE2A_CONSORTIUM_CHARTER_PROMPT,
     STAGE2A_MECH_CRITIC_PROMPT, STAGE2A_PROMPT, STAGE2A_REPAIR_PROMPT, STAGE2B_PROMPT,
     STAGE3_REPAIR_PROMPT, STAGE4B_SYNC_PROMPT, STAGE4_REPAIR_PROMPT,
     STAGE5_BLOCKED_DIAGNOSTIC_PROMPT, STAGE5_COLD_READER_PROMPT, STAGE5_PUBLISH_PROMPT,
@@ -38,8 +38,8 @@ from v3.snapshots import (
 CHECKPOINTS = ("calibration_review", "policy")
 STOP_AFTER_POINTS = ("intake", "consortium", "calibration_review")
 _CATASTROPHIC_CAL_CODES = frozenset({
-    "FIT_AMPLITUDE_COLLAPSE", "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
-    "CONV_RHAT", "CONV_WALL_STOP", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING",
+    "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
+    "CONV_RHAT", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "CALIBRATION_STATUS_FAILED", "NUM_STEP_HALVING",
     "BURNIN_NON_EQUILIBRIUM", "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
     "COUPLING_FAIL", "REPRO_FAIL", "STACKING_COLLAPSE",
     "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH", "INTERVENTION_CONTRACT_INVALID",
@@ -64,13 +64,6 @@ _CRASHED_NAN_RE = re.compile(r"non-?finite|\bnan\b|malformed|crashed|degenerate\
 _ESS_NUM_RE = re.compile(r"ess\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
 _BLINDING_CLAUSE_RE = re.compile(r"\b(?:blind\w*|exclud\w*|do\s+not\s+(?:consult|cite|use|fetch)|withhold\w*)\b", re.I)
 _BG_WAIT_PHRASES = ("still running in the background", "running in the background", "background process", "when they finish i'll", "when it finishes i'll")
-_FIT_AMPLITUDE_DIRECTIVE = (
-    "\n\n## FIT_AMPLITUDE_COLLAPSE Structural Directive (Mandatory)\n"
-    "`FIT_AMPLITUDE_COLLAPSE` fired because a phase-sensitive deterministic fit flattened cyclic/stochastic trajectories "
-    "toward the time mean. Replace the phase-sensitive deterministic likelihood with a stochastic / SMC process-noise "
-    "likelihood (e.g., `v3.lib.calib.run_smc_likelihood` or an equivalent particle-filter / state-space process-noise "
-    "likelihood) so endogenous amplitude and timing variability are preserved rather than smoothed out.\n"
-)
 
 
 @dataclass
@@ -98,7 +91,6 @@ class V3Config:
     max_budget_usd: float | None = None
     enforce_budget_caps: bool = False
     enable_holdout_seal: bool = True
-    enable_g1_structural_autopsy: bool = False
     diminishing_returns_rel_tol: float = 0.05
     allow_unreviewed_publish: bool = False
     enable_stage125_gate: bool = True
@@ -184,7 +176,7 @@ class V3Orchestrator:
         self._critic_mutations: list[dict[str, Any]] = []
         self._repair_progress_log: list[dict[str, Any]] = []
         self._seal_mgr = HoldoutSealManager(self.app_dir, self.state_dir)
-        self._g1_repair_status, self._publication_status = "not_needed", "pending"
+        self._publication_status = "pending"
         self._last_checkpoint: str | None = None
         self._stage125_summary: dict[str, Any] = {}
         self._acquire_cache_summary: dict[str, Any] = {}
@@ -516,7 +508,7 @@ class V3Orchestrator:
             "version": __version__, "status": status, "resumed_from": self.cfg.resume_from,
             "last_checkpoint": self._last_checkpoint, "mode": self.cfg.mode, "launcher": self.cfg.launcher,
             "seal_status": seal_led.get("seal_status", "not_configured"), "holdout_looks": int(seal_led.get("holdout_looks", 0)),
-            "g1_repair_status": self._g1_repair_status, "stage125_data_gate": dict(self._stage125_summary),
+            "stage125_data_gate": dict(self._stage125_summary),
             "acquire_cache": dict(self._acquire_cache_summary),
             "publication_status": self._publication_status,
             "builder": f"{self.cfg.builder}:{self.cfg.builder_model}",
@@ -1260,7 +1252,7 @@ class V3Orchestrator:
         self._save_snapshot(self.state_dir / "checkpoints" / name, checkpoint={
             **self._checkpoint_identity(name, context.instruction), "calibration": asdict(calibration),
             "stages": self.stages, "critic_mutations": self._critic_mutations,
-            "repair_progress": self._repair_progress_log, "g1_repair_status": self._g1_repair_status,
+            "repair_progress": self._repair_progress_log,
             "stage125_data_gate": self._stage125_summary,
         })
         self._last_checkpoint = name
@@ -1316,7 +1308,7 @@ class V3Orchestrator:
         self._restore_snapshot(snap, exact=True)
         self._seal_active = bool(ledger.get("currently_sealed"))
         self.stages, self._critic_mutations = record["stages"], record["critic_mutations"]
-        self._repair_progress_log, self._g1_repair_status = record["repair_progress"], record["g1_repair_status"]
+        self._repair_progress_log = record["repair_progress"]
         self._stage125_summary = dict(record.get("stage125_data_gate") or {})
         self._last_checkpoint = name
         self._flush_partial_meta()
@@ -1328,6 +1320,7 @@ class V3Orchestrator:
             )
             if ic_hard:
                 raise ValueError("Checkpoint intervention_contract verification failed: " + "; ".join(ic_hard))
+            calibration.verification = self._run_verify(stage="cal")
             return self._review_calibration(context, calibration, fresh_session=True)
         pre_unlock_sealed = bool(
             ledger.get("currently_sealed")
@@ -1734,7 +1727,7 @@ class V3Orchestrator:
 
         self._lock_intake_contract()
         primary_claims = claim_review.read_primary_claims(self.app_dir / "decision_contract.yaml")
-        self._seal_active, self._g1_repair_status, self._publication_status = False, "not_needed", "pending"
+        self._seal_active, self._publication_status = False, "pending"
         if self.cfg.enable_holdout_seal:
             seal_led = self._seal_mgr.seal_from_contract(before_agent_access=self.cfg.prepared_intake)
             last_seal_ev = (seal_led.get("events") or [{}])[-1] if isinstance(seal_led.get("events"), list) else {}
@@ -1950,64 +1943,6 @@ class V3Orchestrator:
             self._write_calibration_dashboard(mid_run=True)
             if should_stop:
                 break
-
-        # Stage 2a G0 -> G1 Cross-Family Pre-Holdout Structural Autopsy & Repair (wired for FIT_AMPLITUDE_COLLAPSE!)
-        cal_hfs = list(cal_rep.get("hard_failures") or [])
-        cal_codes = set(
-            cal_rep["hard_codes"] if (isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep["hard_codes"]) == len(cal_hfs))
-            else [verifier.classify_hard_failure_code(h) for h in cal_hfs]
-        )
-        g1_trigger_codes = verifier.STRUCTURAL_REPAIR_CODES | {"FIT_AMPLITUDE_COLLAPSE"}
-        rem_g1 = self._remaining_run_s()
-        if self.cfg.enable_g1_structural_autopsy and cal_stop_reason not in ("honest_structural_abstention", "stage2a_advisory_status_only") and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
-            if not cal_best_snap.is_dir():
-                self._save_snapshot(target_dir=cal_best_snap)
-            amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
-            xray_blk = self._calibration_xray_prompt_block()
-            g1_packet = dict(cal_rep)
-            if resid_brief := self._calibration_residual_brief():
-                g1_packet["calibration_residual_brief"] = resid_brief
-            g1_aut_res, _, _ = self._run_guarded_critic(
-                "stage2a_g1_structural_autopsy",
-                STAGE2A_G1_AUTOPSY_PROMPT.format(instruction=instruction, verify_json=json.dumps(g1_packet, indent=2)) + amp_dir + xray_blk,
-                stage_label="stage2a_g1_autopsy", images=self._find_output_pngs(cal_only=True), budget=2.5, home_suffix="_g1_autopsy",
-            )
-            g1_md = ((g1_aut_res.get("final_text") or "").strip() or "Resolve every structural, convergence, discretization, or coupling hard failure in model/.") + amp_dir
-            (self.log_dir / "stage2a_g1_structural_autopsy.md").write_text(g1_md + "\n", encoding="utf-8")
-            s2_session = f"{s2_session}_g1"
-            self._reset_builder_cost_window()
-            pre_g1_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in cal_hfs])
-            pre_g1_m, pre_g1_c = self._snapshot_cal_inputs()
-            g1_budget = self._builder_cap(16.0, budget_scale, min_headroom=6.0)
-            g1_res = self._call_builder(
-                "stage2a_g1_structural_repair",
-                STAGE2A_G1_REPAIR_PROMPT.format(app_dir=str(self.app_dir), verify_json=json.dumps(g1_packet, indent=2), autopsy_md=g1_md),
-                resume=False, budget=g1_budget, timeout_s=self._cal_stage_timeout(max_share_of_run=0.18, downstream_reserve_share=0.35),
-                session_id=s2_session,
-            )
-            g1_res = self._resume_if_background_interrupted("stage2a_g1_structural_repair", g1_res, pre_g1_m, pre_g1_c, session_id=s2_session, budget=g1_budget)
-            prev_cal_timed_out = bool(g1_res.get("timed_out"))
-            cal_rep = self._run_verify(stage="cal")
-            curr_g1_score = self._score_workspace_state(cal_rep)
-            curr_g1_codes = list(cal_rep.get("hard_codes") or [verifier.classify_hard_failure_code(m) for m in (cal_rep.get("hard_failures") or [])])
-            if cal_rep.get("ok"):
-                cal_best_score, cal_stop_reason, self._g1_repair_status = curr_g1_score, "g1_structural_resolved", "resolved"
-                self._save_snapshot(target_dir=cal_best_snap)
-            else:
-                g1_act, g1_rsn = evaluate_repair_progress(
-                    cal_best_score, curr_g1_score, rel_tol=self.cfg.diminishing_returns_rel_tol,
-                    prev_hard_codes=pre_g1_codes, curr_hard_codes=curr_g1_codes, allow_structural_wape_tradeoff=True,
-                )
-                self._repair_progress_log.append({"loop": "stage2a_g1_structural", "iter": 1, "action": g1_act, "reason": g1_rsn, "score": curr_g1_score})
-                self._record_decision("stage2a_g1_structural", g1_act, reason=g1_rsn, inputs={"prev_score": cal_best_score, "prev_hard_codes": pre_g1_codes}, candidate={"curr_score": curr_g1_score, "curr_hard_codes": curr_g1_codes})
-                if g1_act == "rollback_stop":
-                    self._restore_snapshot(source_dir=cal_best_snap)
-                    cal_rep, self._g1_repair_status = self._run_verify(stage="cal"), f"regressed_rolled_back:{g1_rsn}"
-                else:
-                    if g1_act == "continue_improved":
-                        cal_best_score = curr_g1_score
-                        self._save_snapshot(target_dir=cal_best_snap)
-                    self._g1_repair_status = "residual_failures"
 
         calibration = _CalibrationState(
             verification=cal_rep, stop_reason=cal_stop_reason, timed_out=prev_cal_timed_out, session=s2_session, claims=primary_claims,
@@ -2571,7 +2506,7 @@ class V3Orchestrator:
         return vrep
 
     def _calibration_xray_prompt_block(self) -> str:
-        """Best-effort compact (~2-3 KB) host orientation index for Stage-2a critics & G1 autopsy."""
+        """Best-effort compact (~2-3 KB) host orientation index for Stage-2a critics."""
         try:
             from v3.calibration_dashboard import build_critic_diagnostic_digest
             led = self._seal_mgr.load_ledger() if self.cfg.enable_holdout_seal else {"configured": False, "currently_sealed": False, "seal_status": "not_configured"}

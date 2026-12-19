@@ -415,7 +415,8 @@ def test_v449_review_p1_replicate_families_floats_holdout_eval_and_probe(tmp_pat
     from v3 import snapshots
 
     # 1. Cowork bundles snapshots.py (REPLICATE_IMBALANCE pruned in v4.7.0)
-    assert "TREATED_BILLED_MISMATCH" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
+    from v3 import orchestrator
+    assert "TREATED_BILLED_MISMATCH" in orchestrator._CATASTROPHIC_CAL_CODES
     dist_info = build_cowork_plugin.build_plugin(tmp_path / "dist")
     assert (Path(dist_info["unpacked_dir"]) / "skills" / "policy-modeling" / "scripts" / "v3" / "snapshots.py").is_file()
 

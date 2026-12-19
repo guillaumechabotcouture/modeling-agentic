@@ -175,7 +175,7 @@ def test_557_stage2a5_rejects_open_pivotal_regression_3_to_4() -> None:
             V3Config(
                 app_dir=app, log_dir=root / "logs", state_dir=root / "state",
                 mode="standard", consortium_boxloop=False, max_cal_repairs=0,
-                enable_g1_structural_autopsy=False, enable_holdout_seal=False, enable_stage125_gate=False,
+                enable_holdout_seal=False, enable_stage125_gate=False,
             ),
             builder_runner=b_fn,
             critic_runner=c_fn,

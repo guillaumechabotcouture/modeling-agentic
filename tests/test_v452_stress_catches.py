@@ -341,7 +341,7 @@ def test_v452_lab_wape_gain_and_honest_abstention_repair_cap(tmp_path: Path) -> 
             V3Config(
                 app_dir=app, log_dir=logs, state_dir=state, mode="deep",
                 enable_stage125_gate=False, enable_holdout_seal=False,
-                enable_g1_structural_autopsy=False, max_cal_repairs=4,
+                max_cal_repairs=4,
                 enable_upfront_lab=True, max_upfront_lab_rounds=2, stop_after="calibration_review",
             ),
             builder_runner=_builder,

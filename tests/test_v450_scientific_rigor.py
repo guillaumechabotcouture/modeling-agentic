@@ -46,9 +46,8 @@ from v3.lib.calib import (
     check_step_halving_convergence,
     identifiability_report,
 )
-from v3.orchestrator import V3Orchestrator
+from v3.orchestrator import V3Orchestrator, _CATASTROPHIC_CAL_CODES
 from v3.prompts import templates
-from v3.snapshots import _CRITICAL_TECHNICAL_HARD_CODES
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +572,7 @@ def test_v450_version_sync_hard_codes_ast_and_domain_agnostic():
     assert plugin["version"] == v3.__version__
     for code in ("BURNIN_NON_EQUILIBRIUM", "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE"):
         assert code in STRUCTURAL_REPAIR_CODES
-        assert code in _CRITICAL_TECHNICAL_HARD_CODES
+        assert code in _CATASTROPHIC_CAL_CODES
 
     # Python 3.10 AST compatibility across all v3/ python files
     for py_path in sorted((ROOT / "v3").rglob("*.py")):

@@ -298,8 +298,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-deadline", type=int, default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None)
     ap.add_argument("--max-budget-usd", type=float, default=None)
     ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
-    ap.add_argument("--enable-g1-autopsy", action="store_true", default=False, help="Enable legacy opt-in G0->G1 cross-model structural autopsy pass (retired by default)")
-    ap.add_argument("--disable-g1-autopsy", action="store_true", help="Compatibility flag (G1 autopsy is disabled by default; overrides --enable-g1-autopsy)")
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
     ap.add_argument("--acquire-cache-dir", type=Path, default=None, help="Directory for Stage-1 HTTP acquisition cache (MA_ACQUIRE_CACHE_DIR)")
     ap.add_argument("--no-acquire-cache", action="store_true", help="Disable Stage-1 HTTP acquisition cache (MA_ACQUIRE_CACHE=off)")
@@ -432,7 +430,6 @@ def main(argv: list[str] | None = None) -> int:
         idle_timeout_s=args.idle_timeout, run_deadline_s=args.run_deadline,
         max_budget_usd=args.max_budget_usd,
         enable_holdout_seal=not args.disable_holdout_seal,
-        enable_g1_structural_autopsy=bool(args.enable_g1_autopsy and not args.disable_g1_autopsy),
         enable_stage2a5_mech_gate=not args.disable_stage2a5_mech_gate,
         export_docx=args.export_docx, repro_timeout_s=args.repro_timeout,
         extra_pythonpath=str(Path(__file__).resolve().parents[1]),

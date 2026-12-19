@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from v3 import claim_review, verifier
 from v3._verifier import calibration as cal_v
@@ -190,9 +191,9 @@ def test_v483_extreme_crash_rolling_wape_and_dt_fit_prod_parity() -> None:
 
 
 def test_v483_g1_default_off_batched_recheck_and_scoped_override(tmp_path: Path) -> None:
-    # 1. G1 retired by default
+    # 1. Retired G1 autopsy removed from V3Config & CLI
     cfg = V3Config(app_dir=tmp_path / "a", log_dir=tmp_path / "l", state_dir=tmp_path / "s")
-    assert cfg.enable_g1_structural_autopsy is False
+    assert not hasattr(cfg, "enable_g1_structural_autopsy")
 
     # 2. Batched _recheck_findings splits >35 unique findings into <=30-item chunks and merges cleanly (#574)
     app, logs, state = tmp_path / "app_b", tmp_path / "logs_b", tmp_path / "state_b"
@@ -515,28 +516,16 @@ def test_v483_codex_p1_review_batch_isolation_dedup_fixes_and_cli_g1(tmp_path: P
     assert "math:39" in ass_bi["open_pivotal_fixable"], ass_bi["open_pivotal_fixable"]
     assert ass_bi["claim_tiers"]["c1"] != "high_confidence", ass_bi["claim_tiers"]
 
-    # P1 #13: CLI defaults G1 autopsy to False, supports opt-in --enable-g1-autopsy, and honors --disable-g1-autopsy
+    # Retired G1 CLI flags (--enable-g1-autopsy / --disable-g1-autopsy) are removed
     from v3 import cli as v3_cli
 
     instr_p = tmp_path / "instr.md"
     instr_p.write_text("Test instruction\n", encoding="utf-8")
-    seen_cfgs: list[V3Config] = []
-
-    class _DummyOrch:
-        def __init__(self, cfg: V3Config) -> None:
-            seen_cfgs.append(cfg)
-
-        def run(self, _instr: str) -> dict[str, Any]:
-            return {"status": "ok", "total_cost_usd": 0.0, "builder_cost_usd": 0.0, "critic_cost_usd": 0.0, "total_seconds": 1.0, "verify_ok": True}
-
-    monkeypatch.setattr(v3_cli, "V3Orchestrator", _DummyOrch)
     base_argv = ["--instruction-file", str(instr_p), "--app-dir", str(tmp_path / "cli_app"), "--log-dir", str(tmp_path / "cli_log")]
-    assert v3_cli.main(base_argv) == 0
-    assert seen_cfgs[-1].enable_g1_structural_autopsy is False
-    assert v3_cli.main([*base_argv, "--enable-g1-autopsy"]) == 0
-    assert seen_cfgs[-1].enable_g1_structural_autopsy is True
-    assert v3_cli.main([*base_argv, "--enable-g1-autopsy", "--disable-g1-autopsy"]) == 0
-    assert seen_cfgs[-1].enable_g1_structural_autopsy is False
+    with pytest.raises(SystemExit):
+        v3_cli.main([*base_argv, "--enable-g1-autopsy"])
+    with pytest.raises(SystemExit):
+        v3_cli.main([*base_argv, "--disable-g1-autopsy"])
 
 
 def test_v483_prompts_contain_demcmc_preflight_endogenous_feedback_and_zero_domain_literals() -> None:

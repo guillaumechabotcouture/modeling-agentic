@@ -289,7 +289,7 @@ def test_v4_clean_prompts_contracts_and_zero_domain_literals() -> None:
     # Verify key v4-clean high-signal contracts exist in templates
     for tok in ("do_no_harm_frontier", "budget_cap_affordability_grid", "risk_gradient_policy_curve", "strategy_phase_map_2d", "draw_compartment_schematic", "auxiliary_outputs", "holdout_looks = 1"):
         assert tok in templates.STAGE2B_PROMPT, tok
-    for tok in ("run_smc_likelihood", "FIT_AMPLITUDE_COLLAPSE", "mean / median <= 5x", "finite-population susceptible depletion"):
+    for tok in ("run_smc_likelihood", "amplitude collapse", "mean / median <= 5x", "finite-population susceptible depletion"):
         assert tok in templates.STAGE2A_PROMPT, tok
     for tok in ("governance_appendix.md", "Evidence in Context", "Directional / Conditional", "draw_compartment_schematic"):
         assert tok in templates.STAGE5_PUBLISH_PROMPT, tok
@@ -408,7 +408,7 @@ def test_py311_fstring_compat_publish_v3_verify_fallback_and_stage5_wiring() -> 
             return {"rc": 0, "cost_usd": 0.2, "final_text": "ok"}
 
         meta_blk = V3Orchestrator(
-            V3Config(app_dir=app_blk, log_dir=root / "logs_blk", state_dir=root / "state_blk", enable_holdout_seal=False, enable_stage125_gate=False, enable_g1_structural_autopsy=False, max_cal_repairs=0),
+            V3Config(app_dir=app_blk, log_dir=root / "logs_blk", state_dir=root / "state_blk", enable_holdout_seal=False, enable_stage125_gate=False, max_cal_repairs=0),
             builder_runner=b_blk,
             critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'},
             verify_runner=lambda **kw: {"stage": kw["stage"], "ok": False, "hard_failures": ["coupling failed"], "hard_codes": ["COUPLING_FAIL"], "metrics": {}},
@@ -658,7 +658,7 @@ def test_orchestrator_flag_guards_force_budget_consortium_failure_and_blocked_ap
             V3Config(
                 app_dir=app6, log_dir=root / "l6", state_dir=root / "s6",
                 enable_holdout_seal=False, enable_stage125_gate=False,
-                enable_g1_structural_autopsy=False, max_cal_repairs=0,
+                max_cal_repairs=0,
             ),
             builder_runner=b6,
             critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","critical_issues":[]}'},
