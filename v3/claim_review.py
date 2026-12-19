@@ -241,15 +241,27 @@ def _finding_entity_keys(issue: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _content_tokens(text: str) -> set[str]:
+    """Extract normalized non-stopword content tokens (>=3 chars, excluding filenames) for defect distinctness checks."""
+    cleaned = _ARTIFACT_FILE_RE.sub(" ", str(text or "").lower())
+    return {
+        tok for tok in _DEDUP_TOKEN_RE.findall(cleaned)
+        if len(tok) >= 3 and tok not in _DEDUP_STOPWORDS and not tok.isdigit()
+    }
+
+
 def _coalesce_alias_assessments(
     rows: list[dict[str, Any]],
     canon_id: str,
     artifact_hashes: dict[str, str] | None,
+    required_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Coalesce assessment rows mapped to one canonical cluster (canonical ID + merged_from_ids aliases).
 
     Fail-closed rules:
     - Duplicate assessments for the exact same raw `review_id` fail closed to `{}`.
+    - When `required_ids` is supplied (merged cluster with materially distinct member defects),
+      ALL required IDs must be explicitly assessed before the cluster can coalesce to a non-open status.
     - When distinct IDs in a merged cluster are each assessed (e.g. Stage 4b sign-off resolving both
       `math:1` and `policy_prose:1`), coalesce ONLY when every row independently validates to the
       same non-open status (`resolved` with verified artifact digest, or `evidence_limited`).
@@ -263,6 +275,8 @@ def _coalesce_alias_assessments(
         if raw_id in seen_raw:
             return {}
         seen_raw.add(raw_id)
+    if required_ids and not (required_ids <= seen_raw):
+        return {}
     if len(rows) == 1:
         return rows[0]
 
@@ -497,6 +511,47 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
                     m_srcs.append(ss)
             if len(m_srcs) > 1:
                 head["merged_sources"] = m_srcs
+            # Preserve distinct non-canonical claims and fixes losslessly so repairs & sign-off never drop merged defects
+            h_claim = str(head.get("claim") or "").strip()
+            i_claim = str(item.get("claim") or "").strip()
+            m_claims = list(head.get("merged_claims") or [])
+            seen_mc = {h_claim.lower()} | {str(mc.get("claim") or "").strip().lower() for mc in m_claims if isinstance(mc, dict)}
+            for cand_mc in (
+                ([{"review_id": rid, "claim": i_claim}] if i_claim else [])
+                + [mc for mc in (item.get("merged_claims") or []) if isinstance(mc, dict)]
+            ):
+                c_txt = str(cand_mc.get("claim") or "").strip()
+                if c_txt and c_txt.lower() not in seen_mc:
+                    seen_mc.add(c_txt.lower())
+                    m_claims.append({"review_id": str(cand_mc.get("review_id") or rid).strip(), "claim": c_txt})
+            if m_claims:
+                head["merged_claims"] = m_claims
+
+            h_fix = str(head.get("fix") or head.get("repair") or "").strip()
+            i_fix = str(item.get("fix") or item.get("repair") or "").strip()
+            m_fixes = list(head.get("merged_fixes") or [])
+            seen_mf = ({h_fix.lower()} if h_fix else set()) | {str(mf).strip().lower() for mf in m_fixes if isinstance(mf, str)}
+            for cand_mf in ([i_fix] if i_fix else []) + [mf for mf in (item.get("merged_fixes") or []) if isinstance(mf, str)]:
+                f_txt = str(cand_mf or "").strip()
+                if f_txt and f_txt.lower() not in seen_mf:
+                    seen_mf.add(f_txt.lower())
+                    m_fixes.append(f_txt)
+            if m_fixes:
+                head["merged_fixes"] = m_fixes
+
+            # Flag clusters whose merged members describe materially distinct claims or fixes so canonical-only
+            # sign-off cannot silently resolve an unverified member defect.
+            pair_cos = _tfidf_cosine(tfs[root_idx], norms[root_idx], tfs[m_idx], norms[m_idx], idf)
+            ct_h, ct_i = _content_tokens(h_claim), _content_tokens(i_claim)
+            claim_ov = (len(ct_h & ct_i) / max(min(len(ct_h), len(ct_i)), 1)) if (ct_h and ct_i) else 1.0
+            ft_h, ft_i = _content_tokens(h_fix), _content_tokens(i_fix)
+            fix_distinct = bool(
+                (i_fix and not h_fix)
+                or (ft_h and ft_i and (len(ft_h & ft_i) / max(min(len(ft_h), len(ft_i)), 1)) < 0.60)
+            )
+            if item.get("has_distinct_merged_defects") or pair_cos < 0.35 or claim_ov < 0.60 or fix_distinct:
+                head["has_distinct_merged_defects"] = True
+
             h_ev = str(head.get("evidence") or "").strip()
             i_ev = str(item.get("evidence") or "").strip()
             if i_ev and i_ev not in h_ev and len(h_ev) < 420:
@@ -521,7 +576,7 @@ def recheck_prompt(
         if post_repair_round else ""
     )
     return (
-        f"Review the {phase} artifacts read-only. For EVERY supplied review_id (including any carried-over `pre_policy:*` IDs; assessing a canonical ID resolves its `merged_from_ids`), return assessments with "
+        f"Review the {phase} artifacts read-only. For EVERY supplied review_id (including any carried-over `pre_policy:*` IDs; assessing a canonical ID resolves its `merged_from_ids` EXCEPT when `has_distinct_merged_defects=true`, in which case assess EVERY ID in `merged_from_ids` as well as the canonical `review_id` individually), return assessments with "
         "review_id, status (resolved, open, or evidence_limited), decision_impact (pivotal_direction, pivotal_magnitude, or non_pivotal), "
         "defect_scope (data_or_denominator or model_or_policy), root_cause (fixable_formulation_or_data or data_non_identifiable), "
         "and concrete evidence from the revised artifacts. " + post_repair
@@ -641,7 +696,15 @@ def assess_claims(
     items = [
         _assess_single_finding(
             issue,
-            _coalesce_alias_assessments(assessments.get(issue["review_id"], []), issue["review_id"], artifact_hashes),
+            _coalesce_alias_assessments(
+                assessments.get(issue["review_id"], []),
+                issue["review_id"],
+                artifact_hashes,
+                required_ids=(
+                    {str(issue["review_id"]).strip()}
+                    | {str(aid).strip() for aid in (issue.get("merged_from_ids") or []) if str(aid or "").strip()}
+                ) if (issue.get("has_distinct_merged_defects") and issue.get("merged_from_ids")) else None,
+            ),
             claims, artifact_hashes, still_failing_pivotal, preserve_existing_statuses,
         )
         for issue in all_findings + new_findings

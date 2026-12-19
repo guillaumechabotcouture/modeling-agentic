@@ -46,6 +46,7 @@ from v3._verifier.policy import _scan_dict_tail_explosion
 from v3.lib.fit_contract import (
     _row_is_explicit_missing,
     compute_group_aware_wape,
+    detect_derived_summary_rows,
     is_primary_model_row,
     load_observation_provenance,
     load_stream_metadata,
@@ -246,14 +247,14 @@ def _parse_period_num(val: Any) -> float | None:
     return None
 
 
-def _host_rolling_persistence_wape(
+def _host_rolling_persistence_and_wis(
     ro_usable: list[dict[str, str]],
     tr_primary: list[dict[str, str]],
     *,
     stream_meta: dict[str, dict[str, Any]] | None = None,
     scoring_contract: dict[str, Any] | None = None,
-) -> tuple[float | None, float | None]:
-    """Host-computed carry-forward persistence WAPE and matched-row model WAPE using the shared grouping contract."""
+) -> tuple[float | None, float | None, float | None, int, int, float | None]:
+    """Host-computed persistence WAPE, model WAPE, 95% CI coverage, coverage/scored counts, and unit-invariant WIS ratio."""
     tr_series: dict[tuple[str, str], list[tuple[float, float]]] = {}
     for r, _gk, sc_tr in normalize_rows_for_unit_scale(tr_primary, stream_meta=stream_meta):
         obs, _ = _obs_mod(r)
@@ -282,6 +283,7 @@ def _host_rolling_persistence_wape(
 
     matched_pers_rows: list[dict[str, Any]] = []
     matched_model_rows: list[dict[str, Any]] = []
+    matched_pers_anchors: list[float] = []
     for r, _gk, sc_ro in ro_scaled:
         obs, mod = _obs_mod(r)
         per = _parse_period_num(_row_ci_get(r, ("period", "year", "date")))
@@ -301,11 +303,92 @@ def _host_rolling_persistence_wape(
         pers_native = prev_vals[-1] / sc_ro if sc_ro > 0.0 else prev_vals[-1]
         matched_model_rows.append(dict(r))
         matched_pers_rows.append({**r, "modeled": pers_native, "predicted": pers_native})
+        matched_pers_anchors.append(prev_vals[-1])
     if len(matched_model_rows) < max(4, int(0.6 * len(ro_usable))):
-        return None, None
+        return None, None, None, 0, 0, None
     pers_info = compute_group_aware_wape(matched_pers_rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
     mod_info = compute_group_aware_wape(matched_model_rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
-    return pers_info["gate_wape_exact"], mod_info["gate_wape_exact"]
+
+    # Evaluate coverage and dimensionless within-group WIS-to-persistence ratio strictly on the scored matched rows
+    # (same row population and unit groups as compute_group_aware_wape). Require valid ordered intervals on EVERY
+    # scored matched row before granting a WIS ratio so selective omission of missed intervals can never pass.
+    tagged_rows = [{**r, "__host_match_idx__": i} for i, r in enumerate(matched_model_rows)]
+    scored_tagged, _ = detect_derived_summary_rows(tagged_rows, stream_meta=stream_meta)
+    scored_scaled = normalize_rows_for_unit_scale(scored_tagged, stream_meta=stream_meta)
+    n_scored_matched = len(scored_scaled)
+    cov_hits = 0
+    cov_n = 0
+    group_wis_sum: dict[str, float] = {}
+    group_pers_sum: dict[str, float] = {}
+    for r, gkey, sc_ro in scored_scaled:
+        m_idx = int(r["__host_match_idx__"])
+        obs, mod = _obs_mod(r)
+        if obs is None or mod is None or not (math.isfinite(obs) and math.isfinite(mod)):
+            continue
+        lo = _to_float(_row_ci_get(r, ("ci_low", "modeled_low", "lower")))
+        hi = _to_float(_row_ci_get(r, ("ci_high", "modeled_high", "upper")))
+        if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi) and hi >= lo:
+            cov_n += 1
+            if lo <= obs <= hi:
+                cov_hits += 1
+            # Bracher et al. (2021) single-95%-interval WIS (alpha=0.05) inside each compatible unit group
+            o_s, m_s, lo_s, hi_s = obs * sc_ro, mod * sc_ro, lo * sc_ro, hi * sc_ro
+            wis_i = (0.5 * abs(m_s - o_s) + 0.025 * (hi_s - lo_s) + max(lo_s - o_s, 0.0) + max(o_s - hi_s, 0.0)) / 1.5
+            pers_abs_i = abs(matched_pers_anchors[m_idx] - o_s)
+            group_wis_sum[gkey] = group_wis_sum.get(gkey, 0.0) + wis_i
+            group_pers_sum[gkey] = group_pers_sum.get(gkey, 0.0) + pers_abs_i
+
+    cov_frac = (cov_hits / cov_n) if cov_n > 0 else None
+    wis_ratio: float | None = None
+    if n_scored_matched > 0 and cov_n == n_scored_matched and group_wis_sum:
+        group_ratios: dict[str, float] = {}
+        for gkey in sorted(group_wis_sum):
+            w_s = group_wis_sum[gkey]
+            p_s = group_pers_sum.get(gkey, 0.0)
+            if p_s > 1e-12:
+                group_ratios[gkey] = w_s / p_s
+            elif w_s <= 1e-12:
+                group_ratios[gkey] = 0.0
+            else:
+                group_ratios[gkey] = float("inf")
+        if any(not math.isfinite(v) for v in group_ratios.values()):
+            wis_ratio = float("inf")
+        elif len(group_ratios) == 1:
+            wis_ratio = next(iter(group_ratios.values()))
+        else:
+            # Combine dimensionless per-group WIS ratios with the exact scoring_contract weights (unit-scale invariant!)
+            sc_map = scoring_contract if isinstance(scoring_contract, dict) else {}
+            agg_rule = str(sc_map.get("aggregation_rule") or "").strip().lower()
+            raw_w_in = sc_map.get("group_weights") if isinstance(sc_map.get("group_weights"), dict) else {}
+            raw_w: dict[str, float] = {}
+            for wk, wv in raw_w_in.items():
+                wf = _to_float(wv)
+                if wf is None or not math.isfinite(wf) or wf <= 0.0:
+                    continue
+                wkl = str(wk).strip().lower()
+                if wkl in ("proportion:fraction", "proportion:percent", "proportion_fraction", "proportion_percent"):
+                    wkl = "proportion"
+                raw_w.setdefault(wkl, wf)
+            if agg_rule == "weighted_group_mean" and raw_w and all(gk.lower() in raw_w for gk in group_ratios):
+                w_tot = sum(raw_w[gk.lower()] for gk in group_ratios)
+                wis_ratio = sum(group_ratios[gk] * raw_w[gk.lower()] for gk in group_ratios) / w_tot
+            else:
+                wis_ratio = statistics.fmean(group_ratios.values())
+    return pers_info["gate_wape_exact"], mod_info["gate_wape_exact"], cov_frac, cov_n, n_scored_matched, wis_ratio
+
+
+def _host_rolling_persistence_wape(
+    ro_usable: list[dict[str, str]],
+    tr_primary: list[dict[str, str]],
+    *,
+    stream_meta: dict[str, dict[str, Any]] | None = None,
+    scoring_contract: dict[str, Any] | None = None,
+) -> tuple[float | None, float | None]:
+    """Host-computed carry-forward persistence WAPE and matched-row model WAPE using the shared grouping contract."""
+    p_wape, m_wape, _, _, _, _ = _host_rolling_persistence_and_wis(
+        ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract,
+    )
+    return p_wape, m_wape
 
 
 def _audit_rolling_origin(
@@ -359,13 +442,17 @@ def _audit_rolling_origin(
             stream_dyn_ranges.append(max(pos_s) / max(min(pos_s), 1e-12))
     ro_cv = max(stream_cvs) if stream_cvs else 0.0
     dyn_range = max(stream_dyn_ranges) if stream_dyn_ranges else 1.0
-    host_naive_wape, matched_ro_wape = (
-        _host_rolling_persistence_wape(ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    host_naive_wape, matched_ro_wape, ro_cov_95, ro_cov_n, ro_scored_matched_n, ro_wis_ratio = (
+        _host_rolling_persistence_and_wis(ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
         if tr_primary
-        else (None, None)
+        else (None, None, None, 0, 0, None)
     )
     if host_naive_wape is not None:
         metrics["rolling_origin_host_persistence_wape"] = round(host_naive_wape, 4)
+    if ro_cov_95 is not None:
+        metrics["rolling_origin_cov95"] = round(ro_cov_95, 4)
+    if ro_wis_ratio is not None and math.isfinite(ro_wis_ratio):
+        metrics["rolling_origin_wis_persistence_ratio"] = round(ro_wis_ratio, 4)
     is_vol_panel = (len(ro_strata) >= 4) or (ro_cv >= 1.5)
     # Compare model vs persistence strictly on the SAME matched rows (preventing unmatched rows from masking a persistence loss)
     is_vol_regime_skilled = (
@@ -378,8 +465,37 @@ def _audit_rolling_origin(
         and ro_wape <= 0.80 * host_naive_wape
         and col_frac < 0.40
     )
+    # v4.8.3: Small-denominator extreme regime crashes (where carry-forward persistence WAPE >= 2.0):
+    # if the model cuts persistence error by >=50% on WAPE AND beats persistence on unit-invariant
+    # within-group WIS (<=0.80) with valid ordered intervals on EVERY scored matched row and calibrated
+    # 95% coverage (>=0.70 across >=4 rows), downgrade WAPE > 1.25 to a caveat warning instead of hard-blocking.
+    # True blowouts or selective interval omissions remain 100% hard-blocked.
+    is_extreme_crash_skilled = (
+        host_naive_wape is not None
+        and host_naive_wape >= 2.0
+        and matched_ro_wape is not None
+        and ro_wape is not None
+        and matched_ro_wape <= 0.50 * host_naive_wape
+        and ro_wape <= 0.50 * host_naive_wape
+        and col_frac < 0.40
+        and ro_scored_matched_n >= 4
+        and ro_cov_n == ro_scored_matched_n
+        and ro_cov_95 is not None
+        and ro_cov_95 >= 0.70
+        and ro_wis_ratio is not None
+        and math.isfinite(ro_wis_ratio)
+        and ro_wis_ratio <= 0.80
+    )
     if ro_wape is not None:
-        if not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
+        if is_extreme_crash_skilled and ro_wape > 0.75:
+            metrics["rolling_origin_extreme_crash_skilled"] = True
+            warn.append(
+                f"elevated rolling-origin WAPE={ro_wape:.3f} on extreme small-denominator regime crash "
+                f"(host persistence WAPE={host_naive_wape:.3f}), beating persistence by "
+                f"{100.0 * (1.0 - matched_ro_wape / max(host_naive_wape, 1e-9)):.0f}% on WAPE and WIS "
+                f"(95% coverage={100.0 * (ro_cov_95 or 0.0):.0f}% across {ro_cov_n} rows); disclose directional regime-crash caveat"
+            )
+        elif not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
             hard.append(f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows)")
         elif (is_vol_panel or is_vol_regime_skilled) and ro_wape > 1.25:
             ctx_lbl = f"volatile panel ({len(ro_strata)} strata)" if is_vol_panel else f"high-volatility regime (dynamic range={dyn_range:.1f}x)"
@@ -2438,8 +2554,16 @@ def _audit_convergence_and_prelock(
                 warn.append(f"low synthetic-recovery ESS={sv_min:.1f} (<80 target) at {sp_min}; disclose synthetic-recovery Monte Carlo caveat")
 
     if stage == "cal":
-        if (cst := str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower()) in ("failed", "invalid", "blocked", "unconverged", "degenerate"):
-            hard.append(f"calibration.json calibration_status explicitly reports '{cst}'")
+        adv_only_flag = is_stage2a_verdict_advisory_only(cal_doc)
+        has_verdict_container = any(
+            isinstance(cal_doc.get(sk), dict) and bool(cal_doc.get(sk))
+            for sk in ("stage2a_status", "stage2a_verdict", "calibration_verdict")
+        )
+        top_st_norm = str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if has_verdict_container or top_st_norm:
+            metrics["stage2a_status_advisory_only"] = adv_only_flag
+        if top_st_norm.startswith(("blocked", "abstain")) or top_st_norm in ("failed", "invalid", "unconverged", "degenerate", "incomplete", "structural_failure", "structural_abstention", "honest_abstention"):
+            hard.append(f"calibration.json calibration_status explicitly reports '{top_st_norm}'")
         for sk in ("stage2a_status", "stage2a_verdict", "calibration_verdict"):
             s2a = cal_doc.get(sk) if isinstance(cal_doc.get(sk), dict) else {}
             if not s2a:
@@ -2449,10 +2573,21 @@ def _audit_convergence_and_prelock(
             uv, ub = _parse_strict_bool(s2a.get("ready_for_holdout_unlock"))
             hv, hb = _parse_strict_bool(s2a.get("holdout_unlock_ready"))
             st_norm = str(s2a.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
-            st_bad = st_norm in ("not_ready", "failed", "invalid", "blocked", "unconverged", "degenerate", "incomplete", "not_admitted")
+            dec_norm = str(s2a.get("decision") or "").strip().upper()
+            abst_txt = str(s2a.get("abstention") or "").strip()
+            abst_type = str(s2a.get("abstention_type") or "").strip().lower().replace("-", "_")
+            explicit_abst = bool(
+                abst_txt
+                or s2a.get("structural_abstention")
+                or dec_norm == "HONEST_ABSTENTION"
+                or st_norm.startswith(("blocked", "abstain"))
+                or st_norm in ("structural_failure", "structural_abstention", "honest_abstention", "timed_out", "timeout", "error", "running", "in_progress")
+                or abst_type in ("structural_model_failure", "structural_abstention", "honest_abstention", "data_insufficient")
+            )
+            st_bad = explicit_abst or st_norm in ("not_ready", "failed", "invalid", "blocked", "unconverged", "degenerate", "incomplete", "not_admitted")
             if rb or ab or ub or hb:
                 hard.append(f"calibration.json {sk} has malformed non-boolean ready_for_policy_runs/acceptance_gates_cleared")
-            elif sk == "stage2a_status" and (rv is False or av is False):
+            elif sk == "stage2a_status" and (rv is False or av is False) and not explicit_abst:
                 hard.append("calibration.json stage2a_status explicitly reports ready_for_policy_runs=False / acceptance_gates_cleared=False")
             elif rv is False or av is False or uv is False or hv is False or st_bad:
                 reasons = [
@@ -2461,7 +2596,10 @@ def _audit_convergence_and_prelock(
                         (av is False, "acceptance_gates_cleared=False"),
                         (uv is False, "ready_for_holdout_unlock=False"),
                         (hv is False, "holdout_unlock_ready=False"),
-                        (st_bad, f"status='{st_norm}'"),
+                        (bool(st_norm) and st_bad, f"status='{st_norm}'"),
+                        (bool(s2a.get("structural_abstention")), "structural_abstention=True"),
+                        (dec_norm == "HONEST_ABSTENTION", "decision='HONEST_ABSTENTION'"),
+                        (bool(abst_txt) and not st_norm, "abstention"),
                     ) if flag
                 ]
                 hard.append(f"calibration.json {sk} explicitly reports {', '.join(reasons)}")
@@ -2675,6 +2813,107 @@ def _iter_active_hypothesis_blocks(
     return out
 
 
+def is_stage2a_verdict_advisory_only(cal_doc: Any) -> bool:
+    """Return True iff calibration.json verdict containers reflect strictly advisory notes (not abstention/incomplete/error)."""
+    if not isinstance(cal_doc, dict):
+        return False
+    top_st = str(cal_doc.get("calibration_status") or cal_doc.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if top_st.startswith(("blocked", "abstain")) or top_st in (
+        "failed", "invalid", "unconverged", "degenerate", "incomplete",
+        "structural_failure", "structural_abstention", "honest_abstention",
+    ):
+        return False
+    verdict_containers = [
+        cal_doc.get(vk)
+        for vk in ("stage2a_status", "stage2a_verdict", "calibration_verdict")
+        if isinstance(cal_doc.get(vk), dict) and cal_doc.get(vk)
+    ]
+    if not verdict_containers:
+        return False
+    for s2s in verdict_containers:
+        st0 = str(s2s.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        dec0 = str(s2s.get("decision") or "").strip().upper()
+        abst0 = str(s2s.get("abstention") or "").strip()
+        abst_type0 = str(s2s.get("abstention_type") or "").strip().lower().replace("-", "_")
+        malformed_bool = any(
+            k in s2s and s2s[k] is not None and not isinstance(s2s[k], bool)
+            for k in ("ready_for_policy_runs", "acceptance_gates_cleared", "ready_for_holdout_unlock", "holdout_unlock_ready")
+        )
+        if (
+            malformed_bool
+            or abst0
+            or s2s.get("structural_abstention")
+            or dec0 == "HONEST_ABSTENTION"
+            or st0.startswith(("blocked", "abstain"))
+            or st0 in (
+                "structural_failure", "structural_abstention", "honest_abstention", "failed",
+                "invalid", "degenerate", "incomplete", "timed_out", "timeout", "error",
+                "unconverged", "running", "in_progress",
+            )
+            or abst_type0 in ("structural_model_failure", "structural_abstention", "honest_abstention", "data_insufficient")
+        ):
+            return False
+    return True
+
+
+_DT_FIT_KEYS = ("dt_fit", "calibration_dt", "fit_dt")
+_DT_PROD_KEYS = ("dt_prod", "production_dt", "policy_dt")
+
+
+def _audit_dt_fit_prod_parity(
+    nb: dict[str, Any],
+    lbl: str,
+    hard: list[str],
+    warn: list[str],
+    *,
+    dtb: float | None = None,
+    parity_rmax: float | None = None,
+    has_informative_sh: bool = False,
+    has_sh_failures: bool = False,
+) -> None:
+    """Pre-unlock dt_fit == dt_prod parity check (rejects malformed/one-sided declarations and vacuous proofs)."""
+    has_fit = any(k in nb for k in _DT_FIT_KEYS)
+    has_prod = any(k in nb for k in _DT_PROD_KEYS)
+    if not has_fit and not has_prod:
+        return
+    raw_fit = next((nb[k] for k in _DT_FIT_KEYS if k in nb), None)
+    raw_prod = next((nb[k] for k in _DT_PROD_KEYS if k in nb), None)
+    dt_fit = None if isinstance(raw_fit, bool) else _to_float(raw_fit)
+    dt_prod = None if isinstance(raw_prod, bool) else _to_float(raw_prod)
+    if (
+        not has_fit or not has_prod
+        or dt_fit is None or dt_prod is None
+        or not (math.isfinite(dt_fit) and math.isfinite(dt_prod) and dt_fit > 0.0 and dt_prod > 0.0)
+    ):
+        hard.append(
+            f"step-halving numerical discretization mismatch ({lbl}): incomplete or invalid timestep declaration "
+            f"(dt_fit={raw_fit!r}, dt_prod={raw_prod!r})"
+        )
+        return
+    dt_rel = abs(dt_fit - dt_prod) / max(dt_fit, dt_prod)
+    if dt_rel <= 0.01:
+        return
+    covers_coarse = bool(dtb is not None and math.isfinite(dtb) and dtb >= 0.99 * max(dt_fit, dt_prod))
+    if (
+        not has_sh_failures
+        and has_informative_sh
+        and covers_coarse
+        and parity_rmax is not None
+        and math.isfinite(parity_rmax)
+        and parity_rmax <= 0.05
+        and nb.get("passed") is not False
+    ):
+        warn.append(
+            f"calibration dt_fit={dt_fit:g} differs from production dt_prod={dt_prod:g} at {lbl} "
+            f"(verified within step-halving diff={parity_rmax:.2%}; prefer dt_fit == dt_prod)"
+        )
+    else:
+        hard.append(
+            f"step-halving numerical discretization mismatch ({lbl}): calibration dt_fit={dt_fit:g} != "
+            f"production dt_prod={dt_prod:g} ({100.0 * dt_rel:.1f}% diff) without verified informative step-halving proof covering max(dt_fit, dt_prod)"
+        )
+
+
 def _audit_single_step_halving(
     nb: dict[str, Any],
     lbl: str,
@@ -2687,6 +2926,7 @@ def _audit_single_step_halving(
     td = str(nb.get("time_discretization") or "fixed_dt").strip().lower()
     if td in ("structural", "exact_discrete") or (td == "adaptive" and nb.get("applicable") is False):
         return
+    hard_before = len(hard)
     if nb.get("passed") is False:
         hard.append(f"calibration.json {lbl} step-halving gate reported passed=False")
     # Also audit any nested lever/policy step-halving maps BEFORE early-return on missing baseline maps (Codex P1 #13)
@@ -2699,6 +2939,7 @@ def _audit_single_step_halving(
             _audit_single_step_halving(sub_nb, f"{lbl}.{lb_k}", hard, warn, metrics, is_primary=False)
     vb, vh = nb.get("values_base"), nb.get("values_half")
     if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
+        _audit_dt_fit_prod_parity(nb, lbl, hard, warn, has_sh_failures=(len(hard) > hard_before))
         return
     if not (ck := sorted(set(vb) & set(vh))):
         hard.append(f"invalid step-halving {lbl}: values_base and values_half share 0 overlapping metric keys")
@@ -2714,7 +2955,7 @@ def _audit_single_step_halving(
     rtol = min(rr, 0.10) if (rr is not None and math.isfinite(rr) and rr >= 0) else 0.10
     atol = min(ra, 1.0) if (ra is not None and math.isfinite(ra) and ra >= 0) else 1e-6
     dm, mcse_m = _to_float(nb.get("decision_margin")), (nb.get("mcse_by_metric") if isinstance(nb.get("mcse_by_metric"), dict) else {})
-    bad, rmax, has_nonfinite, n_nonzero = [], 0.0, False, 0
+    bad, rmax, parity_rmax, has_nonfinite, n_nonzero, n_parity_informative = [], 0.0, 0.0, False, 0, 0
     for mk in ck:
         v0, v1 = _to_float(vb[mk]), _to_float(vh[mk])
         if v0 is None or v1 is None or not (math.isfinite(v0) and math.isfinite(v1)):
@@ -2722,6 +2963,9 @@ def _audit_single_step_halving(
             has_nonfinite = True
             continue
         adiff, sc = abs(v1 - v0), max(abs(v0), abs(v1))
+        if sc > 1e-12:
+            n_parity_informative += 1
+            parity_rmax = max(parity_rmax, adiff / sc)
         if sc > atol:
             n_nonzero += 1
         rmax = max(rmax, rd := (adiff / sc) if sc > atol else 0.0)
@@ -2739,6 +2983,13 @@ def _audit_single_step_halving(
         hard.append(f"step-halving numerical discretization non-convergence ({lbl}, host-recomputed): {'; '.join(bad[:4])}")
     elif rmax > 0.01:
         warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
+    _audit_dt_fit_prod_parity(
+        nb, lbl, hard, warn,
+        dtb=dtb,
+        parity_rmax=(parity_rmax if (not has_nonfinite and ck and n_parity_informative > 0) else None),
+        has_informative_sh=(not has_nonfinite and n_parity_informative > 0),
+        has_sh_failures=(len(hard) > hard_before),
+    )
 
 
 _STEP_HALVING_POLICY_TOKENS = (

@@ -1726,21 +1726,111 @@ def prior_predictive_check(
 def synthetic_recovery_check(
     sim_single_fn: Callable[[dict[str, float], np.random.Generator], Any],
     make_loglik_fn: Callable[[Any], Callable[[dict[str, np.ndarray]], np.ndarray]],
-    priors: list[PriorSpec], *, n_reps: int = 2, n_init: int = 1500, n_steps: int = 2, n_batch: int = 500, seed: int = 101,
+    priors: list[PriorSpec],
+    *,
+    n_reps: int = 2,
+    n_init: int = 1500,
+    n_steps: int = 2,
+    n_batch: int = 500,
+    seed: int = 101,
+    sampler: str = "auto",
+    de_steps: int = 2400,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Synthetic-data parameter recovery (shrinkage & z-score) to catch likelihood bugs before fitting real data."""
+    """Synthetic-data parameter recovery (shrinkage & z-score) to catch likelihood bugs before fitting real data.
+
+    For high-dimensional models (`len(priors) >= 16`) or whenever importance sampling collapses
+    (`ess < 50` or `pareto_k > 0.7`), `sampler="auto"` automatically uses `de_mcmc_ensemble` (#573).
+    """
     rng, names = np.random.default_rng(seed), [p.name for p in priors]
     prior_ref = {p.name: p.sample(4000, rng) for p in priors}
     prior_var = {nm: max(float(np.var(prior_ref[nm])), 1e-12) for nm in names}
     q_lo, q_hi = {nm: float(np.quantile(prior_ref[nm], 0.15)) for nm in names}, {nm: float(np.quantile(prior_ref[nm], 0.85)) for nm in names}
     per_param_reps: dict[str, list[dict[str, float]]] = {nm: [] for nm in names}
     rep_ess: list[float] = []
+    rep_rhats: list[float] = []
+    unconverged_reps: list[dict[str, Any]] = []
+    samplers_used: list[str] = []
+    mode = str(sampler or "auto").strip().lower()
     for rep in range(max(1, int(n_reps))):
         theta_true = {nm: float(rng.uniform(q_lo[nm], q_hi[nm])) for nm in names}
-        res = amis_imis(make_loglik_fn(sim_single_fn(theta_true, rng)), priors, n_init=n_init, n_steps=n_steps, n_batch=n_batch, n_post=300, ess_target=300.0, seed=seed + 17 * (rep + 1))
-        rep_ess.append(float(res["ess"]))
+        ll_fn = make_loglik_fn(sim_single_fn(theta_true, rng))
+        rep_seed = seed + 17 * (rep + 1)
+        use_de = (mode == "de_mcmc_ensemble") or (mode == "auto" and len(priors) >= 16)
+        used_de_rep = False
+        if use_de:
+            res = de_mcmc_ensemble(
+                ll_fn, priors, n_replicates=2, n_steps=max(60, int(de_steps)),
+                burnin_frac=0.40, n_post=400, seed=rep_seed, workers=workers,
+            )
+            samplers_used.append("de_mcmc_ensemble")
+            used_de_rep = True
+        else:
+            res = amis_imis(
+                ll_fn, priors, n_init=n_init, n_steps=n_steps, n_batch=n_batch,
+                n_post=300, ess_target=300.0, seed=rep_seed,
+            )
+            pk = res.get("pareto_k")
+            is_collapse = (
+                mode == "auto"
+                and (
+                    res.get("degenerate")
+                    or float(res.get("ess", 0.0)) < 50.0
+                    or (isinstance(pk, (int, float)) and math.isfinite(float(pk)) and float(pk) > 0.7)
+                )
+            )
+            if is_collapse:
+                res_de = de_mcmc_ensemble(
+                    ll_fn, priors, n_replicates=2, n_steps=max(60, int(de_steps)),
+                    burnin_frac=0.40, n_post=400, seed=rep_seed + 1000, workers=workers,
+                )
+                rh_de = res_de.get("rhat_max")
+                de_ok = (
+                    not res_de.get("degenerate")
+                    and isinstance(rh_de, (int, float))
+                    and math.isfinite(float(rh_de))
+                    and float(rh_de) <= 1.20
+                    and float(res_de.get("ess", 0.0)) > float(res.get("ess", 0.0))
+                )
+                if de_ok:
+                    res = res_de
+                    samplers_used.append("de_mcmc_ensemble_fallback")
+                    used_de_rep = True
+                else:
+                    # Keep fallback diagnostics visible and fail recovery rather than certifying a collapsed AMIS fit
+                    res = res_de
+                    samplers_used.append("de_mcmc_ensemble_fallback_failed")
+                    used_de_rep = True
+            else:
+                samplers_used.append("amis_imis")
+        r_ess = float(res.get("ess", 0.0))
+        rep_ess.append(r_ess)
+        rh_val = res.get("rhat_max")
+        rh_num = float(rh_val) if isinstance(rh_val, (int, float)) else None
+        if rh_num is not None:
+            rep_rhats.append(rh_num)
+        pdraws = res.get("posterior_draws") if isinstance(res.get("posterior_draws"), dict) else {}
+        draws_ok = bool(pdraws) and all(
+            (arr := np.asarray(pdraws.get(nm, ()), dtype=float)).size > 0 and bool(np.all(np.isfinite(arr)))
+            for nm in names
+        )
+        is_deg = bool(res.get("degenerate")) or (not draws_ok) or (not math.isfinite(r_ess)) or r_ess <= 0.0
+        bad_rhat = used_de_rep and (rh_num is None or not math.isfinite(rh_num) or rh_num > 1.20)
+        if is_deg or bad_rhat:
+            unconverged_reps.append({
+                "rep": rep,
+                "sampler": samplers_used[-1],
+                "degenerate": bool(res.get("degenerate")) or (not draws_ok),
+                "ess": round(r_ess, 2) if math.isfinite(r_ess) else None,
+                "rhat_max": round(rh_num, 4) if (rh_num is not None and math.isfinite(rh_num)) else None,
+                "reason": "degenerate_or_nonfinite" if is_deg else "rhat_above_ceiling",
+            })
+            continue
         for nm in names:
-            mu, var = _wmean_var(res["all_draws"][nm], res["weights"])
+            if res.get("all_draws") and res.get("weights") is not None and len(res["all_draws"].get(nm, ())) == len(res["weights"]) and len(res["weights"]) > 0:
+                mu, var = _wmean_var(res["all_draws"][nm], res["weights"])
+            else:
+                mu, var = _wmean_var(res["posterior_draws"][nm])
             var = max(var, 1e-12)
             per_param_reps[nm].append({
                 "truth": round(theta_true[nm], 6), "post_mean": round(mu, 6),
@@ -1749,6 +1839,9 @@ def synthetic_recovery_check(
             })
     summary, flagged_bias, poorly_id = {}, [], []
     for nm, rs in per_param_reps.items():
+        if not rs:
+            summary[nm] = {"mean_shrinkage": None, "max_abs_z": None, "status": "unconverged", "replicates": []}
+            continue
         mean_s, max_z = float(np.mean([r["shrinkage"] for r in rs])), float(np.max([abs(r["z_score"]) for r in rs]))
         cls = "overfit_or_biased" if (mean_s >= 0.35 and max_z > 3.0) else ("prior_likelihood_conflict" if (mean_s < 0.25 and max_z > 3.0) else ("poorly_identified" if mean_s < 0.25 else "well_recovered"))
         if cls in ("overfit_or_biased", "prior_likelihood_conflict"):
@@ -1756,9 +1849,15 @@ def synthetic_recovery_check(
         elif cls == "poorly_identified":
             poorly_id.append(nm)
         summary[nm] = {"mean_shrinkage": round(mean_s, 3), "max_abs_z": round(max_z, 3), "status": cls, "replicates": rs}
+    fin_rh = [x for x in rep_rhats if math.isfinite(x)]
+    max_rh = (float("inf") if any(math.isinf(x) for x in rep_rhats) else (round(max(fin_rh), 4) if fin_rh else None))
     return {
-        "recovery_ok": not flagged_bias, "n_reps": int(max(1, n_reps)),
+        "recovery_ok": bool((not flagged_bias) and (not unconverged_reps)),
+        "n_reps": int(max(1, n_reps)),
         "min_rep_ess": round(min(rep_ess), 1) if rep_ess else 0.0,
+        "max_rep_rhat": max_rh,
+        "unconverged_reps": unconverged_reps,
+        "sampler_used": samplers_used[0] if len(set(samplers_used)) == 1 else samplers_used,
         "flagged_biased_params": flagged_bias, "poorly_identified_params": poorly_id, "parameters": summary,
     }
 
@@ -3301,5 +3400,5 @@ def run_calibration_suite(
     }
 
 
-from v3.lib.calib_samplers import surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
+from v3.lib.calib_samplers import de_mcmc_ensemble, surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
 

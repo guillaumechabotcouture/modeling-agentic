@@ -2297,7 +2297,7 @@ def check_post_freeze_boltons(
     _REFIT_SAMPLER_MODS = frozenset({"v3.lib.calib_samplers", "emcee", "pymc", "pymc3", "numpyro", "stan", "cmdstanpy"})
     _REFIT_SAMPLER_SYMS = frozenset({
         "tempered_smc_amis", "waste_free_smc_mcmc", "surrogate_smc_calib",
-        "run_calibration_suite", "amis_imis", "adaptive_importance_sampling",
+        "de_mcmc_ensemble", "run_calibration_suite", "amis_imis", "adaptive_importance_sampling",
     })
     hits: list[str] = []
     warn_hits: list[str] = []
