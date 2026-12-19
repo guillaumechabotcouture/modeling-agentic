@@ -289,7 +289,7 @@ def test_p12_and_p21_blocked_diagnostic_allows_missing_model_spec_and_consolidat
 
         cfg = V3Config(
             app_dir=app, log_dir=logs, state_dir=state, builder="claude", critic="codex",
-            mode="deep", consortium_boxloop=False, enable_g1_structural_autopsy=False,
+            mode="deep", consortium_boxloop=False,
             enable_stage125_gate=False, max_cal_repairs=0, consolidate_stage2a5_repairs=True,
         )
         meta = V3Orchestrator(cfg, builder_runner=builder, critic_runner=critic, verify_runner=verify).run("Test")
@@ -566,27 +566,12 @@ def test_adversarial_preprint_csv_strip_quarters_metadata_and_env() -> None:
             os.environ["V3_HOLDOUT_CUTOFF_YEAR"] = prev_env
 
 
-def test_g1_wape_breakthrough_and_bg_interrupted_auto_resume() -> None:
-    """G1 structural breakthrough retains -38% WAPE drop; rc=143 stale-calibration triggers foreground resume."""
-    # Bug A: G1 structural breakthrough (-38% WAPE, clears FIT_ROLLING_WAPE, no new technical/convergence failures) -> KEEP!
-    act_keep, rsn_keep = evaluate_repair_progress(
+def test_bg_interrupted_auto_resume() -> None:
+    """rc=143 stale-calibration triggers 1 foreground resumption turn; hard-failure regression rolls back."""
+    assert evaluate_repair_progress(
         {"ok": False, "n_hard": 4, "primary_wape": 0.9498},
         {"ok": False, "n_hard": 5, "primary_wape": 0.5888},
-        prev_hard_codes=["FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS"],
-        curr_hard_codes=["FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS"],
-        allow_structural_wape_tradeoff=True,
-    )
-    assert act_keep == "continue_improved" and "structural_wape_breakthrough" in rsn_keep, (act_keep, rsn_keep)
-
-    # Adding a convergence regression MUST STILL roll back even with -38% WAPE!
-    act_rb, _ = evaluate_repair_progress(
-        {"ok": False, "n_hard": 4, "primary_wape": 0.9498},
-        {"ok": False, "n_hard": 5, "primary_wape": 0.5888},
-        prev_hard_codes=["FIT_ROLLING_WAPE", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS"],
-        curr_hard_codes=["CONV_RHAT", "FIT_AMPLITUDE_COLLAPSE", "FIT_POOLED_TRAIN_WAPE", "PIVOTAL_TARGET_MISS", "PIVOTAL_TARGET_MISS"],
-        allow_structural_wape_tradeoff=True,
-    )
-    assert act_rb == "rollback_stop", act_rb
+    )[0] == "rollback_stop"
 
     # Bug B: rc=143 after model/ edit with unchanged output/calibration.json triggers 1 foreground resumption turn!
     with tempfile.TemporaryDirectory() as td:
@@ -1207,7 +1192,7 @@ if __name__ == "__main__":
         test_adversarial_stage2a_deep_ess_stacking_and_scoped_status,
         test_adversarial_holdout_seal_smuggling_and_driver_add_delete,
         test_adversarial_preprint_csv_strip_quarters_metadata_and_env,
-        test_g1_wape_breakthrough_and_bg_interrupted_auto_resume,
+        test_bg_interrupted_auto_resume,
         test_shared_grid_consortium_cal_wallclock_reserve_and_backtrack_progress,
         test_v37_physical_telemetry_and_three_state_epistemic_contract,
         test_v37_process_name_shield_cal_repair_timeout_and_seal_hygiene,

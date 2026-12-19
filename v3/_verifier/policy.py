@@ -1510,6 +1510,8 @@ def _load_intervention_contract_constraints(
     locked_intervention_contract_path: str | Path | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
     """Extract `(ppu_limits, unit_costs, specificities)` from locked or workspace `intervention_contract.yaml`."""
+    from v3.lib.contracts import load_intervention_contract
+
     ppu_limits: dict[str, float] = {}
     unit_costs: dict[str, float] = {}
     specificities: dict[str, float] = {}
@@ -1518,33 +1520,20 @@ def _load_intervention_contract_constraints(
         if locked_intervention_contract_path is not None and Path(locked_intervention_contract_path).is_file()
         else (app_dir / "intervention_contract.yaml")
     )
-    if not ic_p.is_file() or ic_p.is_symlink():
+    try:
+        ic = load_intervention_contract(ic_p, strict_canonical=True)
+    except Exception:
         return ppu_limits, unit_costs, specificities
-    ic_doc = _safe_read_yaml(ic_p)
-    if not isinstance(ic_doc, dict):
+    if ic is None:
         return ppu_limits, unit_costs, specificities
-    raw_ints = ic_doc.get("interventions")
-    ic_pairs: list[tuple[str, dict[str, Any]]] = []
-    if isinstance(raw_ints, list):
-        for it in raw_ints:
-            if isinstance(it, dict) and isinstance(it.get("lever_id") or it.get("id"), str):
-                ic_pairs.append((str(it.get("lever_id") or it.get("id")).strip(), it))
-    elif isinstance(raw_ints, dict):
-        for k_i, v_i in raw_ints.items():
-            if isinstance(k_i, str) and isinstance(v_i, dict):
-                ic_pairs.append((k_i.strip(), v_i))
-    for lid_i, ent_i in ic_pairs:
+    for lid_i, spec in ic.levers.items():
         nk_i = _norm_audit_lever_key(lid_i)
-        ppu_c = _to_float(ent_i.get("persons_per_billed_unit"))
-        if ppu_c is not None and math.isfinite(ppu_c) and ppu_c > 0.0:
-            ppu_limits[nk_i] = float(ppu_c)
-        uc_c = _to_float(ent_i.get("unit_cost"))
-        if uc_c is not None and math.isfinite(uc_c) and uc_c > 0.0:
-            unit_costs[nk_i] = float(uc_c)
-        sp_raw = ent_i.get("specificity") if ent_i.get("specificity") is not None else ent_i.get("test_specificity")
-        sp_c = _to_float(sp_raw)
-        if sp_c is not None and math.isfinite(sp_c) and 0.0 <= sp_c <= 1.0:
-            specificities[nk_i] = float(sp_c)
+        if spec.persons_per_billed_unit is not None and spec.persons_per_billed_unit > 0.0:
+            ppu_limits[nk_i] = float(spec.persons_per_billed_unit)
+        if spec.unit_cost is not None and spec.unit_cost >= 0.0:
+            unit_costs[nk_i] = float(spec.unit_cost)
+        if spec.specificity is not None:
+            specificities[nk_i] = float(spec.specificity)
     return ppu_limits, unit_costs, specificities
 
 
@@ -1937,9 +1926,9 @@ def audit_lever_flow_map(
                 fp_extra_cost = float(fp_flow_pre) * unit_cost * (df_val if df_applied else 1.0)
 
         is_shared_portfolio = scen_group_counts.get(scen_lookup_key, 0) >= 2
-        if unit_cost is not None and unit_cost > 0.0 and bf > 0.0:
+        if unit_cost is not None and unit_cost >= 0.0 and bf > 0.0:
             expected_cost = bf * unit_cost * df_val
-            if math.isfinite(expected_cost) and expected_cost > 0.0:
+            if math.isfinite(expected_cost) and expected_cost >= 0.0:
                 reconcil_rec: dict[str, Any] = {"expected_billed_cost": round(expected_cost, 2), "unit_cost": unit_cost}
                 exp_targets = [expected_cost] + ([expected_cost + fp_extra_cost] if fp_extra_cost > 0.0 else [])
 
@@ -2063,7 +2052,7 @@ def audit_lever_flow_map(
         want_disc = any(bool(g["want_discounted"]) for g in grp)
         any_reconcil = all(bool(g["has_cost_reconcil"]) for g in grp)
         pool = _select_scenario_cost_pool(grp[0]["scen_cands"], want_discounted=want_disc)
-        if not pool or tot_exp <= 0.0:
+        if not pool or tot_exp < 0.0:
             continue
         targs = [tot_exp] + ([tot_exp + tot_fp] if tot_fp > 0.0 else [])
         best_c = min(pool, key=lambda c: min(abs(et - float(c["value"])) / max(et, float(c["value"]), 1e-9) for et in targs))

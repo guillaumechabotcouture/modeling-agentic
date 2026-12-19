@@ -1,0 +1,561 @@
+{
+  "schema_version": 2,
+  "ratchet_increase_approved": [],
+  "zone_a_aggregate_ast": 248075,
+  "zone_a_new_file_ceilings": {
+    "mod_ast": 6500,
+    "mod_branches": 350,
+    "max_fn_cc": 25,
+    "max_fn_ast": 450,
+    "max_fn_args": 7,
+    "long_code_lines": 0
+  },
+  "zone_a_legacy_ratchet": {
+    "v3/_contract_utils.py": {
+      "mod_ast": 1578,
+      "mod_branches": 67,
+      "max_fn_cc": 15,
+      "max_fn_ast": 226,
+      "max_fn_args": 2,
+      "long_code_lines": 1
+    },
+    "v3/_verifier/calibration.py": {
+      "mod_ast": 46854,
+      "mod_branches": 2606,
+      "max_fn_cc": 601,
+      "max_fn_ast": 9769,
+      "max_fn_args": 13,
+      "long_code_lines": 109
+    },
+    "v3/_verifier/common.py": {
+      "mod_ast": 9627,
+      "mod_branches": 490,
+      "max_fn_cc": 78,
+      "max_fn_ast": 1536,
+      "max_fn_args": 9,
+      "long_code_lines": 23
+    },
+    "v3/_verifier/contract.py": {
+      "mod_ast": 10255,
+      "mod_branches": 535,
+      "max_fn_cc": 75,
+      "max_fn_ast": 1402,
+      "max_fn_args": 6,
+      "long_code_lines": 31
+    },
+    "v3/_verifier/policy.py": {
+      "mod_ast": 22923,
+      "mod_branches": 1226,
+      "max_fn_cc": 185,
+      "max_fn_ast": 4022,
+      "max_fn_args": 13,
+      "long_code_lines": 83
+    },
+    "v3/_verifier/repro.py": {
+      "mod_ast": 22221,
+      "mod_branches": 1057,
+      "max_fn_cc": 216,
+      "max_fn_ast": 4523,
+      "max_fn_args": 14,
+      "long_code_lines": 46
+    },
+    "v3/adapters/_proc.py": {
+      "mod_ast": 8371,
+      "mod_branches": 373,
+      "max_fn_cc": 65,
+      "max_fn_ast": 1387,
+      "max_fn_args": 7,
+      "long_code_lines": 0
+    },
+    "v3/adapters/claude_cli.py": {
+      "mod_ast": 2254,
+      "mod_branches": 81,
+      "max_fn_cc": 41,
+      "max_fn_ast": 1227,
+      "max_fn_args": 17,
+      "long_code_lines": 0
+    },
+    "v3/adapters/codex_cli.py": {
+      "mod_ast": 3265,
+      "mod_branches": 129,
+      "max_fn_cc": 62,
+      "max_fn_ast": 1305,
+      "max_fn_args": 13,
+      "long_code_lines": 0
+    },
+    "v3/brief_assessment.py": {
+      "mod_ast": 3509,
+      "mod_branches": 173,
+      "max_fn_cc": 69,
+      "max_fn_ast": 1239,
+      "max_fn_args": 2,
+      "long_code_lines": 14
+    },
+    "v3/brief_format.py": {
+      "mod_ast": 6598,
+      "mod_branches": 352,
+      "max_fn_cc": 70,
+      "max_fn_ast": 1115,
+      "max_fn_args": 8,
+      "long_code_lines": 33
+    },
+    "v3/claim_review.py": {
+      "mod_ast": 11006,
+      "mod_branches": 630,
+      "max_fn_cc": 180,
+      "max_fn_ast": 3134,
+      "max_fn_args": 12,
+      "long_code_lines": 35
+    },
+    "v3/cli.py": {
+      "mod_ast": 3731,
+      "mod_branches": 143,
+      "max_fn_cc": 59,
+      "max_fn_ast": 1927,
+      "max_fn_args": 10,
+      "long_code_lines": 9
+    },
+    "v3/consortium.py": {
+      "mod_ast": 24218,
+      "mod_branches": 1152,
+      "max_fn_cc": 160,
+      "max_fn_ast": 3880,
+      "max_fn_args": 10,
+      "long_code_lines": 34
+    },
+    "v3/harbor_agent.py": {
+      "mod_ast": 2470,
+      "mod_branches": 85,
+      "max_fn_cc": 30,
+      "max_fn_ast": 848,
+      "max_fn_args": 5,
+      "long_code_lines": 2
+    },
+    "v3/holdout_seal.py": {
+      "mod_ast": 18687,
+      "mod_branches": 914,
+      "max_fn_cc": 223,
+      "max_fn_ast": 4398,
+      "max_fn_args": 8,
+      "long_code_lines": 36
+    },
+    "v3/orchestrator.py": {
+      "mod_ast": 37313,
+      "mod_branches": 1717,
+      "max_fn_cc": 229,
+      "max_fn_ast": 5136,
+      "max_fn_args": 12,
+      "long_code_lines": 170
+    },
+    "v3/publish.py": {
+      "mod_ast": 2719,
+      "mod_branches": 98,
+      "max_fn_cc": 52,
+      "max_fn_ast": 1799,
+      "max_fn_args": 5,
+      "long_code_lines": 2
+    },
+    "v3/snapshots.py": {
+      "mod_ast": 7917,
+      "mod_branches": 444,
+      "max_fn_cc": 84,
+      "max_fn_ast": 1288,
+      "max_fn_args": 4,
+      "long_code_lines": 10
+    },
+    "v3/verifier.py": {
+      "mod_ast": 981,
+      "mod_branches": 13,
+      "max_fn_cc": 12,
+      "max_fn_ast": 680,
+      "max_fn_args": 15,
+      "long_code_lines": 2
+    }
+  },
+  "dag_baseline_sccs": [
+    [
+      "v3._verifier.calibration",
+      "v3._verifier.policy",
+      "v3._verifier.repro",
+      "v3.snapshots",
+      "v3.verifier"
+    ],
+    [
+      "v3.brief_format",
+      "v3.claim_review"
+    ],
+    [
+      "v3.handoff",
+      "v3.publish"
+    ],
+    [
+      "v3.lib.acquire",
+      "v3.lib.acquire_figures",
+      "v3.lib.acquire_scholarly",
+      "v3.lib.acquire_sources"
+    ],
+    [
+      "v3.lib.calib",
+      "v3.lib.calib_samplers"
+    ]
+  ],
+  "dag_baseline_cyclic_edges": [
+    [
+      "v3._verifier.calibration",
+      "v3._verifier.policy"
+    ],
+    [
+      "v3._verifier.calibration",
+      "v3.snapshots"
+    ],
+    [
+      "v3._verifier.policy",
+      "v3._verifier.repro"
+    ],
+    [
+      "v3._verifier.policy",
+      "v3.snapshots"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3._verifier.calibration"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3._verifier.policy"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3.snapshots"
+    ],
+    [
+      "v3.brief_format",
+      "v3.claim_review"
+    ],
+    [
+      "v3.claim_review",
+      "v3.brief_format"
+    ],
+    [
+      "v3.handoff",
+      "v3.publish"
+    ],
+    [
+      "v3.lib.acquire",
+      "v3.lib.acquire_figures"
+    ],
+    [
+      "v3.lib.acquire",
+      "v3.lib.acquire_scholarly"
+    ],
+    [
+      "v3.lib.acquire",
+      "v3.lib.acquire_sources"
+    ],
+    [
+      "v3.lib.acquire_figures",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.acquire_scholarly",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.acquire_scholarly",
+      "v3.lib.acquire_figures"
+    ],
+    [
+      "v3.lib.acquire_sources",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.calib",
+      "v3.lib.calib_samplers"
+    ],
+    [
+      "v3.lib.calib_samplers",
+      "v3.lib.calib"
+    ],
+    [
+      "v3.publish",
+      "v3.handoff"
+    ],
+    [
+      "v3.snapshots",
+      "v3.verifier"
+    ],
+    [
+      "v3.verifier",
+      "v3._verifier.calibration"
+    ],
+    [
+      "v3.verifier",
+      "v3._verifier.policy"
+    ],
+    [
+      "v3.verifier",
+      "v3._verifier.repro"
+    ]
+  ],
+  "dag_debt_edges": [
+    [
+      "v3._verifier.calibration",
+      "v3.snapshots"
+    ],
+    [
+      "v3._verifier.policy",
+      "v3.snapshots"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3.snapshots"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3._verifier.calibration"
+    ],
+    [
+      "v3._verifier.repro",
+      "v3._verifier.policy"
+    ],
+    [
+      "v3.claim_review",
+      "v3.brief_format"
+    ],
+    [
+      "v3.handoff",
+      "v3.publish"
+    ],
+    [
+      "v3.lib.acquire",
+      "v3.holdout_seal"
+    ],
+    [
+      "v3.lib.acquire_figures",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.acquire_scholarly",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.acquire_sources",
+      "v3.lib.acquire"
+    ],
+    [
+      "v3.lib.artifacts",
+      "v3._verifier.calibration"
+    ],
+    [
+      "v3.lib.calib_samplers",
+      "v3.lib.calib"
+    ],
+    [
+      "v3.orchestrator",
+      "v3.calibration_dashboard"
+    ]
+  ],
+  "prompt_budgets": {
+    "total_bytes": 83067,
+    "new_prompt_ceilings": {
+      "bytes": 3000,
+      "max_line_bytes": 400,
+      "max_paragraph_bytes": 1500
+    },
+    "prompts": {
+      "CAL_VISUAL_CRITIC_PROMPT": {
+        "bytes": 1740,
+        "max_line_bytes": 488,
+        "max_paragraph_bytes": 837
+      },
+      "CLOUD_BURST_ADDENDUM": {
+        "bytes": 397,
+        "max_line_bytes": 346,
+        "max_paragraph_bytes": 395
+      },
+      "CRITIC_SIGNOFF_PROMPT": {
+        "bytes": 1656,
+        "max_line_bytes": 443,
+        "max_paragraph_bytes": 754
+      },
+      "DEEP_STAGE1_ADDENDUM": {
+        "bytes": 577,
+        "max_line_bytes": 526,
+        "max_paragraph_bytes": 575
+      },
+      "DEEP_STAGE2A5_ADDENDUM": {
+        "bytes": 208,
+        "max_line_bytes": 187,
+        "max_paragraph_bytes": 206
+      },
+      "DEEP_STAGE2A_ADDENDUM": {
+        "bytes": 2447,
+        "max_line_bytes": 779,
+        "max_paragraph_bytes": 2445
+      },
+      "DEEP_STAGE2B_ADDENDUM": {
+        "bytes": 1346,
+        "max_line_bytes": 599,
+        "max_paragraph_bytes": 1344
+      },
+      "DEEP_STAGE5_ADDENDUM": {
+        "bytes": 469,
+        "max_line_bytes": 437,
+        "max_paragraph_bytes": 467
+      },
+      "SPEC_MATH_PROMPT": {
+        "bytes": 2986,
+        "max_line_bytes": 787,
+        "max_paragraph_bytes": 2196
+      },
+      "SPEC_POLICY_PROSE_PROMPT": {
+        "bytes": 2286,
+        "max_line_bytes": 948,
+        "max_paragraph_bytes": 1599
+      },
+      "SPEC_VISUAL_CAL_PROMPT": {
+        "bytes": 1197,
+        "max_line_bytes": 264,
+        "max_paragraph_bytes": 522
+      },
+      "STAGE125_DATA_CRITIC_PROMPT": {
+        "bytes": 2823,
+        "max_line_bytes": 673,
+        "max_paragraph_bytes": 2215
+      },
+      "STAGE125_TOPUP_PROMPT": {
+        "bytes": 1631,
+        "max_line_bytes": 909,
+        "max_paragraph_bytes": 1630
+      },
+      "STAGE15_PHYSICS_CRITIQUE_PROMPT": {
+        "bytes": 1066,
+        "max_line_bytes": 532,
+        "max_paragraph_bytes": 924
+      },
+      "STAGE15_PHYSICS_MEMO_PROMPT": {
+        "bytes": 2244,
+        "max_line_bytes": 731,
+        "max_paragraph_bytes": 2243
+      },
+      "STAGE1_PROMPT": {
+        "bytes": 6475,
+        "max_line_bytes": 1234,
+        "max_paragraph_bytes": 6316
+      },
+      "STAGE2A5_PIVOTAL_BACKTRACK_PROMPT": {
+        "bytes": 1754,
+        "max_line_bytes": 808,
+        "max_paragraph_bytes": 1431
+      },
+      "STAGE2A_AUTOPSY_LAB_PLAN_INSTRUCTION": {
+        "bytes": 1015,
+        "max_line_bytes": 349,
+        "max_paragraph_bytes": 1012
+      },
+      "STAGE2A_AUTOPSY_PROMPT": {
+        "bytes": 1066,
+        "max_line_bytes": 622,
+        "max_paragraph_bytes": 862
+      },
+      "STAGE2A_BOXLOOP_V2_PROMPT": {
+        "bytes": 852,
+        "max_line_bytes": 351,
+        "max_paragraph_bytes": 696
+      },
+      "STAGE2A_CONSORTIUM_CHARTER_PROMPT": {
+        "bytes": 2133,
+        "max_line_bytes": 762,
+        "max_paragraph_bytes": 1975
+      },
+      "STAGE2A_LAB_SYNTHESIS_AUTOPSY_PROMPT": {
+        "bytes": 707,
+        "max_line_bytes": 508,
+        "max_paragraph_bytes": 508
+      },
+      "STAGE2A_LAB_WAVE1_AUTOPSY_PROMPT": {
+        "bytes": 1895,
+        "max_line_bytes": 301,
+        "max_paragraph_bytes": 1076
+      },
+      "STAGE2A_MECH_CRITIC_PROMPT": {
+        "bytes": 3491,
+        "max_line_bytes": 610,
+        "max_paragraph_bytes": 2632
+      },
+      "STAGE2A_PROMPT": {
+        "bytes": 15179,
+        "max_line_bytes": 2399,
+        "max_paragraph_bytes": 14861
+      },
+      "STAGE2A_REPAIR_PROMPT": {
+        "bytes": 1940,
+        "max_line_bytes": 1578,
+        "max_paragraph_bytes": 1939
+      },
+      "STAGE2A_UPFRONT_LAB_PROMPT": {
+        "bytes": 2606,
+        "max_line_bytes": 523,
+        "max_paragraph_bytes": 2098
+      },
+      "STAGE2B_PROMPT": {
+        "bytes": 10435,
+        "max_line_bytes": 2033,
+        "max_paragraph_bytes": 9620
+      },
+      "STAGE3_REPAIR_PROMPT": {
+        "bytes": 547,
+        "max_line_bytes": 459,
+        "max_paragraph_bytes": 546
+      },
+      "STAGE4B_SYNC_PROMPT": {
+        "bytes": 417,
+        "max_line_bytes": 329,
+        "max_paragraph_bytes": 416
+      },
+      "STAGE4_REPAIR_PROMPT": {
+        "bytes": 888,
+        "max_line_bytes": 358,
+        "max_paragraph_bytes": 887
+      },
+      "STAGE5_BLOCKED_DIAGNOSTIC_PROMPT": {
+        "bytes": 2152,
+        "max_line_bytes": 495,
+        "max_paragraph_bytes": 1139
+      },
+      "STAGE5_COLD_READER_PROMPT": {
+        "bytes": 741,
+        "max_line_bytes": 309,
+        "max_paragraph_bytes": 309
+      },
+      "STAGE5_PUBLISH_PROMPT": {
+        "bytes": 5701,
+        "max_line_bytes": 1030,
+        "max_paragraph_bytes": 4280
+      }
+    }
+  },
+  "experimental_flag_expiry": {
+    "consolidate_stage2a5_repairs": [
+      4,
+      9
+    ],
+    "enable_consortium_b_fallback": [
+      4,
+      9
+    ],
+    "enable_stage125_gate": [
+      4,
+      9
+    ],
+    "enable_stage5_cold_reader": [
+      4,
+      9
+    ]
+  },
+  "workspace_version_sniffers": [
+    "v3/_verifier/common.py:_detect_workspace_v352",
+    "v3/_verifier/common.py:_detect_workspace_v45",
+    "v3/_verifier/policy.py:_detect_workspace_v44"
+  ]
+}

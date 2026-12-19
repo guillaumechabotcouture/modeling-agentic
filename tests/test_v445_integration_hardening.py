@@ -168,8 +168,9 @@ def test_p0_strict_single_look_locked_and_retroactive_phase2_and_non_numeric_ben
 
 def test_p1_posterior_ref_regex_surrogate_fidelity_ppu_lever_extractor_and_dedup(tmp_path: Path) -> None:
     """P1-2..P2: surrogate fidelity strictness, PPU cap, arm_id extractor, classifier, dashboard, dedup."""
-    # 2. SURROGATE_FIDELITY in _CRITICAL_TECHNICAL_HARD_CODES & sparse/infinite surrogate_audit rejected!
-    assert "SURROGATE_FIDELITY" in snapshots._CRITICAL_TECHNICAL_HARD_CODES
+    # 2. SURROGATE_FIDELITY in _CATASTROPHIC_CAL_CODES & sparse/infinite surrogate_audit rejected!
+    from v3 import orchestrator
+    assert "SURROGATE_FIDELITY" in orchestrator._CATASTROPHIC_CAL_CODES
     ws_s = tmp_path / "ws_surr"
     _write_valid_workspace(ws_s)
     cal_p = ws_s / "output" / "calibration.json"

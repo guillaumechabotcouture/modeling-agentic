@@ -800,8 +800,7 @@ def _sample_surrogate_mcmc(
     if post.shape[0] < 8:
         return {
             "Z_flat": np.empty((0, d), dtype=float),
-            "group_ids_flat": np.empty(0, dtype=int),
-            "walker_ids_flat": np.empty(0, dtype=int),
+            "post_Z": np.empty((0, ng, nc, d), dtype=float),
             "chains_t": np.empty((0, 0, d), dtype=float),
             "ess_vec": np.zeros(d, dtype=float),
             "ess_min": 0.0,
@@ -835,16 +834,9 @@ def _sample_surrogate_mcmc(
         ll_surr_chains_t, chains_t, group_size=nc, density_kind="surrogate_loglik",
     )
     flat = post.reshape(-1, d)
-    group_ids_flat = np.broadcast_to(
-        np.arange(ng, dtype=int)[None, :, None], (post.shape[0], ng, nc)
-    ).reshape(-1).copy()
-    walker_ids_flat = np.broadcast_to(
-        np.arange(n_tot_chains, dtype=int).reshape(1, ng, nc), (post.shape[0], ng, nc)
-    ).reshape(-1).copy()
     return {
         "Z_flat": flat,
-        "group_ids_flat": group_ids_flat,
-        "walker_ids_flat": walker_ids_flat,
+        "post_Z": post,
         "chains_t": chains_t,
         "ess_vec": ess_vec,
         "ess_min": round(ess_min, 2),
@@ -861,6 +853,82 @@ def _sample_surrogate_mcmc(
         "sweeps_completed": sw_done,
         "burn_applied": n_burn,
     }
+
+
+def _distribute_quotas(capacities: list[int], total: int) -> list[int]:
+    """Allocate `total` draws across buckets, capping at finite capacity and redistributing before any replacement."""
+    n = len(capacities)
+    sum_cap = sum(capacities)
+    if n == 0 or total <= 0 or sum_cap <= 0:
+        return [0] * n
+    if total > sum_cap:
+        quotas = list(capacities)
+        pos = [i for i, c in enumerate(capacities) if c > 0]
+        base_s, rem_s = divmod(int(total) - sum_cap, len(pos))
+        for rank, i in enumerate(pos):
+            quotas[i] += base_s + int(rank < rem_s)
+        return quotas
+    quotas, rem = [0] * n, int(total)
+    avail = [i for i, c in enumerate(capacities) if c > 0]
+    while rem > 0 and avail:
+        base, extra = divmod(rem, len(avail))
+        if base == 0:
+            for i in avail[:extra]:
+                quotas[i] += 1
+            break
+        for i in avail:
+            take = min(base, capacities[i] - quotas[i])
+            quotas[i] += take
+            rem -= take
+        avail = [i for i in avail if quotas[i] < capacities[i]]
+    return quotas
+
+
+def _select_ordered_chain_draws(
+    post_Z: np.ndarray,
+    n_out: int,
+    rng: np.random.Generator,
+    *,
+    fin_mask: np.ndarray | None = None,
+    return_mask: bool = False,
+) -> tuple[Any, ...]:
+    """Select `n_out` balanced draws (random within walker, then chronologically sorted by `(sweep, walker)`)."""
+    S_kept, n_groups, n_ch, d = post_Z.shape
+    mask = np.ones((S_kept, n_groups, n_ch), dtype=bool) if fin_mask is None else np.asarray(fin_mask, dtype=bool)
+    n_target = max(0, int(n_out))
+    valid_groups = [g for g in range(n_groups) if bool(np.any(mask[:, g, :]))]
+    sel_mask = np.zeros((S_kept, n_groups, n_ch), dtype=bool) if return_mask else None
+    if n_target == 0 or not valid_groups:
+        empty = (np.empty((0, d), dtype=float), np.empty(0, dtype=int), np.empty(0, dtype=int))
+        return (*empty, sel_mask) if return_mask else empty
+
+    group_quotas = _distribute_quotas([int(np.sum(mask[:, g, :])) for g in valid_groups], n_target)
+    sel_z, sel_g, sel_w = [], [], []
+    for g, k_g in zip(valid_groups, group_quotas):
+        if k_g <= 0:
+            continue
+        valid_w = [w for w in range(n_ch) if bool(np.any(mask[:, g, w]))]
+        w_quotas = _distribute_quotas([int(np.sum(mask[:, g, w])) for w in valid_w], k_g)
+        sw_parts, wk_parts = [], []
+        for w, k_w in zip(valid_w, w_quotas):
+            if k_w <= 0:
+                continue
+            sw_valid = np.flatnonzero(mask[:, g, w])
+            m = int(sw_valid.size)
+            sw_w = rng.choice(sw_valid, size=k_w, replace=False) if k_w <= m else np.concatenate([sw_valid, rng.choice(sw_valid, size=k_w - m, replace=True)])
+            sw_parts.append(sw_w)
+            wk_parts.append(np.full(k_w, w, dtype=int))
+        sw_all, wk_all = np.concatenate(sw_parts), np.concatenate(wk_parts)
+        chron = np.lexsort((wk_all, sw_all))
+        sw_all, wk_all = sw_all[chron], wk_all[chron]
+        if sel_mask is not None:
+            sel_mask[sw_all, g, wk_all] = True
+        sel_z.append(post_Z[sw_all, g, wk_all, :])
+        sel_g.append(np.full(len(sw_all), g, dtype=int))
+        sel_w.append(g * n_ch + wk_all)
+
+    out = (np.vstack(sel_z).copy(), np.concatenate(sel_g).copy(), np.concatenate(sel_w).copy())
+    return (*out, sel_mask) if return_mask else out
 
 
 def _aggregate_compute_telemetry(batches: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1418,16 +1486,12 @@ def waste_free_smc_mcmc(
     flat_Z = post_Z[fin_post]
     flat_ll = post_ll[fin_post]
     flat_X = xf.to_theta(flat_Z)
-    cloud_grid = np.broadcast_to(np.arange(nc_clouds, dtype=int)[None, :, None], post_ll.shape)
-    walker_grid = np.broadcast_to(np.arange(M_p2, dtype=int).reshape(1, nc_clouds, n_ch), post_ll.shape)
-    flat_clouds = cloud_grid[fin_post]
-    flat_walkers = walker_grid[fin_post]
     n_flat = len(flat_X)
     n_p_out = int(n_post)
-    pick = rng.choice(n_flat, size=n_p_out, replace=(n_p_out > n_flat))
-    X_post_out = flat_X[pick].copy()
-    post_group_ids = flat_clouds[pick].copy()
-    post_walker_ids = flat_walkers[pick].copy()
+    Z_post_out, post_group_ids, post_walker_ids = _select_ordered_chain_draws(
+        post_Z, n_p_out, rng, fin_mask=fin_post,
+    )
+    X_post_out = xf.to_theta(Z_post_out)
     w_unif = np.full(n_flat, 1.0 / float(n_flat), dtype=float)
     ess_by_param = {names[j]: round(float(ess_vec[j]), 2) for j in range(d)}
     tail_ess_by_param = {names[j]: round(float(tail_ess_vec[j]), 2) for j in range(d)}
@@ -1921,17 +1985,18 @@ def surrogate_smc_calib(
             ))
 
         n_flat = len(Z_flat)
+        post_Z_fin = fin_mc["post_Z"]
         pool_n = min(n_flat, max(int(n_post), 2000))
-        pool_idx = rng.choice(n_flat, size=pool_n, replace=False) if pool_n < n_flat else np.arange(n_flat)
-        Z_pool_out = Z_flat[pool_idx]
-        group_pool_out = fin_mc["group_ids_flat"][pool_idx]
-        walker_pool_out = fin_mc["walker_ids_flat"][pool_idx]
+        if pool_n < n_flat:
+            Z_pool_out, _, _, pool_mask = _select_ordered_chain_draws(post_Z_fin, pool_n, rng, return_mask=True)
+        else:
+            Z_pool_out, pool_mask = Z_flat, None
         X_pool_out = xf.to_theta(Z_pool_out)
         n_p_out = int(n_post)
-        post_pick = rng.choice(len(Z_pool_out), size=n_p_out, replace=(n_p_out > len(Z_pool_out)))
-        X_post_out = X_pool_out[post_pick].copy()
-        post_group_ids = group_pool_out[post_pick].copy()
-        post_walker_ids = walker_pool_out[post_pick].copy()
+        Z_post_out, post_group_ids, post_walker_ids = _select_ordered_chain_draws(
+            post_Z_fin, n_p_out, rng, fin_mask=pool_mask,
+        )
+        X_post_out = xf.to_theta(Z_post_out)
 
         # --- Phase 4: Simulator Fidelity Verification Audit ---
         gp_noise_sd = float(gp.sn * gp.y_scale)

@@ -396,7 +396,7 @@ def build_critic_diagnostic_digest(
     seal_ledger: dict[str, Any] | None = None,
     max_chars: int = 3800,
 ) -> str:
-    """Build a compact (~2-3 KB), holdout-seal-safe orientation index for Stage-2a critics & G1 autopsy.
+    """Build a compact (~2-3 KB), holdout-seal-safe orientation index for Stage-2a critics.
 
     Intentionally framed as a lightweight starting pointer — never a closed checklist — reporting total counts
     and explicit raw-file paths so the critic inspects workspace files directly for unexpected signals.

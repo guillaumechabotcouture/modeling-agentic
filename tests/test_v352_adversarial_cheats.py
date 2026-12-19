@@ -435,9 +435,9 @@ def test_12_unquoted_yaml_date_and_nan_in_model_spec() -> None:
         assert "SPEC_NOT_JSON_SAFE" in r2["hard_codes"], r2
 
 
-def test_13_uncapped_claude_cli_g1_autopsy_session_and_typed_caveat_gate() -> None:
+def test_13_uncapped_claude_cli_and_typed_caveat_gate() -> None:
     """Harness checks: run_claude(max_budget_usd=None) omits --max-budget-usd without crash; disallowed_tools wired;
-    G1 structural autopsy advances s2_session into Stage 2b; _can_publish_with_caveats blocks CONV_RHAT."""
+    _can_publish_with_caveats blocks CONV_RHAT & NUM_STEP_HALVING."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         seen_cmds: list[list[str]] = []
@@ -460,53 +460,12 @@ def test_13_uncapped_claude_cli_g1_autopsy_session_and_typed_caveat_gate() -> No
         assert not any("--max-budget-usd" in a for a in seen_cmds[0]), seen_cmds[0]
         assert any("--disallowedTools=WebFetch,WebSearch" in a for a in seen_cmds[0]), seen_cmds[0]
 
-        # Test G1 structural repair advances session & typed caveat gate rejects CONV_RHAT
+        # Test typed caveat gate allows FIT_TRAIN_WAPE but BLOCKS CONV_RHAT & NUM_STEP_HALVING!
         app = root / "app"
         logs = root / "logs"
-        seen_tags: list[str] = []
-        seen_resumes: dict[str, bool] = {}
-        cal_calls = {"n": 0}
-
-        def b_run(**kw):
-            seen_tags.append(kw["tag"])
-            seen_resumes[kw["tag"]] = kw["resume"]
-            (app / "model").mkdir(parents=True, exist_ok=True)
-            (app / "output").mkdir(parents=True, exist_ok=True)
-            (app / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
-            if kw["tag"] == "stage5_publish_imrad":
-                (app / "output" / "publication_brief.md").write_text("# Brief\n" + ("word " * 900), encoding="utf-8")
-            return {"rc": 0, "timed_out": False, "seconds": 0.1, "turns": 1, "cost_usd": 0.2, "final_text": "ok"}
-
-        def c_run(**kw):
-            seen_tags.append(kw["tag"])
-            if kw["tag"] == "stage2a_g1_structural_autopsy":
-                return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": "Reparameterize H2."}
-            return {"rc": 0, "timed_out": False, "seconds": 0.1, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'}
-
-        def v_run(*, app_dir: Path, stage: str):
-            if stage == "cal":
-                cal_calls["n"] += 1
-                if cal_calls["n"] == 1:
-                    return {
-                        "stage": "cal",
-                        "ok": False,
-                        "hard_failures": ["non-converged posterior chains: max R-hat=1.28 (>1.05)"],
-                        "hard_codes": ["CONV_RHAT"],
-                        "warnings": [],
-                        "metrics": {},
-                    }
-            return {"stage": stage, "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}}
-
-        cfg = V3Config(app_dir=app, log_dir=logs, max_cal_repairs=0, max_verify_repairs=0, enable_g1_structural_autopsy=True)
-        orch = V3Orchestrator(cfg, builder_runner=b_run, critic_runner=c_run, verify_runner=v_run)
-        meta = orch.run("Commission")
-        assert "stage2a_g1_structural_autopsy" in seen_tags
-        assert "stage2a_g1_structural_repair" in seen_tags
-        assert seen_resumes["stage2a_g1_structural_repair"] is False
-        assert meta["g1_repair_status"] == "resolved"
-
-        # Typed caveat gate must allow FIT_TRAIN_WAPE but BLOCK CONV_RHAT & NUM_STEP_HALVING!
         _write_valid_workspace(app)
+        cfg = V3Config(app_dir=app, log_dir=logs, max_cal_repairs=0, max_verify_repairs=0)
+        orch = V3Orchestrator(cfg)
         assert orch._can_publish_with_caveats({"ok": False, "hard_failures": ["x"], "hard_codes": ["FIT_TRAIN_WAPE"]}) is True
         assert orch._can_publish_with_caveats({"ok": False, "hard_failures": ["x"], "hard_codes": ["CONV_RHAT"]}) is False
         assert orch._can_publish_with_caveats({"ok": False, "hard_failures": ["x"], "hard_codes": ["NUM_STEP_HALVING"]}) is False

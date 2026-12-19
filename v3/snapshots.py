@@ -8,15 +8,6 @@ from typing import Any
 from v3 import handoff, verifier
 from v3._contract_utils import is_holdout_fit_split
 
-_CRITICAL_TECHNICAL_HARD_CODES = frozenset({
-    "CONV_RHAT", "CONV_ESS", "CONV_PARETO_K", "STALE_CALIBRATION_MISMATCH", "SURROGATE_FIDELITY", "NUM_STEP_HALVING", "BURNIN_NON_EQUILIBRIUM",
-    "PHYSICAL_ORDERING_VIOLATION", "CONTRACTED_SWEEP_ZERO_VARIANCE",
-    "COUPLING_FAIL", "REPRO_FAIL", "DELIVERABLE_MISSING", "HOLDOUT_LOOKS_MISMATCH",
-    "POST_FREEZE_BOLTON", "TREATED_BILLED_MISMATCH",
-    "CALIBRATION_STATUS_FAILED", "INVALID_STACKING_METADATA", "STACKING_COLLAPSE",
-    "TAIL_EXPLOSION", "SOLVER_NON_CONSERVATION", "NEGATIVE_TRAIN_R2",
-    "INTERVENTION_CONTRACT_INVALID",
-})
 _BASELINE_LEVER_RE = re.compile(
     r"^(?:s0|arm_?0|l0|status_?quo(?:_only)?|baseline|bau|business_?as_?usual|"
     r"no_?intervention|reference|comparator_?0|control|soc|standard_?of_?care|"
@@ -572,9 +563,6 @@ def evaluate_repair_progress(
     curr: dict[str, Any],
     *,
     rel_tol: float = 0.05,
-    prev_hard_codes: list[str] | tuple[str, ...] | None = None,
-    curr_hard_codes: list[str] | tuple[str, ...] | None = None,
-    allow_structural_wape_tradeoff: bool = False,
 ) -> tuple[str, str]:
     """Progress-based stopping & diminishing-returns decision rule (`stop_done`, `continue_improved`, `rollback_stop`, `stop_diminishing`)."""
     if curr.get("ok") and int(curr.get("n_high") or 0) == 0:
@@ -594,15 +582,6 @@ def evaluate_repair_progress(
     p_hard, c_hard = int(prev_best.get("n_hard") or 0), int(curr.get("n_hard") or 0)
     p_w, c_w = _to_float_safe(prev_best.get("primary_wape")), _to_float_safe(curr.get("primary_wape"))
     if c_hard > p_hard:
-        if (
-            allow_structural_wape_tradeoff and c_hard == p_hard + 1
-            and p_w is not None and c_w is not None and p_w > 1e-6 and ((p_w - c_w) / p_w) >= 0.30
-            and prev_hard_codes is not None and curr_hard_codes is not None
-        ):
-            prev_set, curr_set = set(prev_hard_codes), set(curr_hard_codes)
-            cleared_rolling = bool({"FIT_ROLLING_WAPE", "FIT_ROLLING_COLLAPSE"} & (prev_set - curr_set))
-            if cleared_rolling and not ((curr_set - prev_set) & _CRITICAL_TECHNICAL_HARD_CODES):
-                return "continue_improved", f"structural_wape_breakthrough:{(p_w - c_w) / p_w:.1%}"
         return "rollback_stop", f"regressed_hard_failures:{p_hard}->{c_hard}"
     if c_hard < p_hard:
         return "continue_improved", f"cleared_hard_failures:{p_hard}->{c_hard}"
