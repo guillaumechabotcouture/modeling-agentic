@@ -63,11 +63,11 @@ _SEVERE_FAILURE_PREFIXES = (
     "damping_masked",
     "probe_scoring_error",
 )
-_LAB_WALL_CAP_S = 1500.0
+_LAB_WALL_CAP_S = 1800.0
 _LAB_SPEND_CAP_USD = 22.0
-_LAB_PROBE_TIMEOUT_S = 360
+_LAB_PROBE_TIMEOUT_S = 720
 _LAB_PROBE_BUDGET_USD = 5.50
-_CONSORTIUM_TEAM_A_TIMEOUT_S = 420
+_CONSORTIUM_TEAM_A_TIMEOUT_S = 720
 
 
 def _safe_round(val: float | None, ndigits: int = 4) -> float | None:
@@ -1914,6 +1914,8 @@ def _format_negative_result_ledger(scoreboard: dict[str, Any]) -> str:
 def _call_builder_lab(orch: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
     if _accepts_kwarg(orch._call_builder, "force_budget"):
         kwargs["force_budget"] = True
+    if _accepts_kwarg(orch._call_builder, "disallowed_tools") and "disallowed_tools" not in kwargs:
+        kwargs["disallowed_tools"] = ("Agent",)
     return orch._call_builder(*args, **kwargs)
 
 
@@ -2085,7 +2087,9 @@ def run_upfront_lab(
         ) -> None:
             tag = f"stage2a_upfront_lab_{host_key}"
             sid = f"lab_{host_key}"
-            use_peer = (idx == 2)
+            # Route 1 builder + 2 peer probes per 3-probe wave (v4.8.2): peer/Codex finishes short
+            # prototypes reliably in ~5m while Claude builder uses 720s timeout + disallowed Agent tool.
+            use_peer = (idx in (2, 3))
             cur_tmo = _probe_timeout_s()
             if use_peer:
                 try:
@@ -2438,11 +2442,12 @@ def run_consortium_and_autopsy(
     proto_budget = round(6.5 * budget_scale, 2)
 
     charter_runs_failed: list[bool] = []
+    team_a_disallowed = {"disallowed_tools": ("Agent",)} if _accepts_kwarg(orch._call_builder, "disallowed_tools") else {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         f_a = ex.submit(
             orch._call_builder, "stage2a_consortium_A", prompt_a, resume=False, budget=proto_budget,
             timeout_s=team_a_tmo, cwd=work_a, cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_A",
-            session_id="consortium_A", track_main_cap=False, effort="low",
+            session_id="consortium_A", track_main_cap=False, effort="low", **team_a_disallowed,
         )
         f_b = ex.submit(
             orch._call_peer_builder, "stage2a_consortium_B", prompt_b, cwd=work_b,
@@ -2472,7 +2477,7 @@ def run_consortium_and_autopsy(
                 prompt_b + "\n\nIMPORTANT: Build Charter B cleanly from scratch as a genuinely distinct mechanistic alternative to Charter A (isolated workspace; zero shared state with Charter A).",
                 resume=False, budget=proto_budget, timeout_s=team_a_tmo, cwd=work_b,
                 cfg_dir_override=orch.state_dir / f"{orch.cfg.builder}_consortium_B_fallback",
-                session_id="consortium_B_fallback", track_main_cap=False, effort="low",
+                session_id="consortium_B_fallback", track_main_cap=False, effort="low", **team_a_disallowed,
             )
             charter_runs_failed.append(_runner_failed(res_fb))
         except Exception as exc:

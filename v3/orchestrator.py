@@ -835,11 +835,19 @@ class V3Orchestrator:
         self, tag: str, prompt: str, *, resume: bool, budget: float | None = 12.0, timeout_s: int | None = None,
         cwd: Path | None = None, cfg_dir_override: Path | None = None, session_id: str = "builder_main",
         track_main_cap: bool = True, effort: str | None = None, force_budget: bool = False,
+        disallowed_tools: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         lp, run_cwd = self.log_dir / f"{tag}.log", (cwd or self.app_dir).resolve()
         eff_tmo = self._clamp_stage_timeout(timeout_s)
         prompt = self._inject_compute_telemetry(tag, prompt, eff_tmo)
         stage_env = {**self._stage_extra_env, **self._acquire_cache_stage_env(tag), "V3_STAGE_TAG": tag, "_V3_RUN_PROC_TOKEN": self._run_proc_token}
+        eff_disallowed: list[str] = []
+        if self._seal_active:
+            eff_disallowed.extend(["WebFetch", "WebSearch"])
+        for t in (disallowed_tools or ()):
+            ts = str(t).strip()
+            if ts and ts not in eff_disallowed:
+                eff_disallowed.append(ts)
         if self._builder_runner is not None:
             kw: dict[str, Any] = {"tag": tag, "prompt": prompt, "resume": resume, "budget": budget, "timeout_s": eff_tmo}
             if cwd is not None and accepts_kwarg(self._builder_runner, "cwd"):
@@ -850,6 +858,8 @@ class V3Orchestrator:
                 kw["effort"] = effort
             if accepts_kwarg(self._builder_runner, "force_budget"):
                 kw["force_budget"] = force_budget
+            if eff_disallowed and accepts_kwarg(self._builder_runner, "disallowed_tools"):
+                kw["disallowed_tools"] = tuple(eff_disallowed)
             if "extra_env" in kw:
                 res = self._builder_runner(**kw)
             else:
@@ -860,7 +870,7 @@ class V3Orchestrator:
                 prompt, model=self.cfg.builder_model, cwd=run_cwd, cfg_dir=cfg_dir_override or (self.state_dir / "claude_builder"),
                 log_path=lp, resume=resume, read_only=False, max_budget_usd=self._resolve_cli_budget(budget, force_budget=force_budget),
                 timeout_s=eff_tmo, idle_timeout_s=self.cfg.idle_timeout_s, effort=effort,
-                disallowed_tools=("WebFetch", "WebSearch") if self._seal_active else None, extra_env=stage_env,
+                disallowed_tools=tuple(eff_disallowed) if eff_disallowed else None, extra_env=stage_env,
             )
         else:
             res = run_codex(
@@ -1132,13 +1142,14 @@ class V3Orchestrator:
         verification: dict[str, Any], *, stage: str, post_repair_round: bool = False,
         post_sync_fix: bool = False,
         prior_soft_caveats: list[str] | tuple[str, ...] | None = None,
+        pre_verified_evidence_limited: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         recheck: dict[str, Any] = {"verdict": "SKIPPED"}
         checked_files: dict[str, str] = {}
         remaining = self._remaining_run_s()
         ready = stage == "cal" or self._can_publish_with_caveats(verification) or post_sync_fix
         min_rem = 60 if post_sync_fix else 120
-        merged = list(findings)
+        merged = claim_review.deduplicate_findings(list(findings))
         seen = {f.get("review_id") for f in merged if isinstance(f, dict)}
         for pf in claim_review.pivotal_target_findings(verification):
             if pf["review_id"] not in seen:
@@ -1170,6 +1181,7 @@ class V3Orchestrator:
             claim_meta=claim_meta, fork_invariance=fork_inv or None,
             deterministic_calibration_ok=det_eff_ok,
             soft_caveats=soft_cavs or None,
+            pre_verified_evidence_limited=pre_verified_evidence_limited,
         )
         recheck_v = str(recheck.get("verdict") or "").upper()
         if post_sync_fix and recheck_v in ("PASS", "REVISE"):
@@ -1482,7 +1494,7 @@ class V3Orchestrator:
                     "critic_summary": crit_obj.get("summary") or "", "critical_issues": blocking_issues,
                 }, indent=2)),
                 resume=False, budget=self._builder_cap(9.0, budget_scale, min_headroom=3.5),
-                session_id=f"{s1_session}_topup", effort="medium",
+                session_id=f"{s1_session}_topup", effort="medium", disallowed_tools=("Agent",),
             )
             intake_hard, intake_warn, intake_met, seal_dry = _det_intake()
         summary = {"critic_verdict": crit_obj.get("verdict"), "n_high_issues": len(blocking_issues), "topup_ran": topup_ran, "post_gate_hard_failures": intake_hard, "post_gate_seal_dry_run": seal_dry}
@@ -1804,6 +1816,68 @@ class V3Orchestrator:
                 if (isinstance(cal_rep.get("hard_codes"), list) and len(cal_rep["hard_codes"]) == len(cal_rep.get("hard_failures") or []))
                 else [verifier.classify_hard_failure_code(h) for h in (cal_rep.get("hard_failures") or [])]
             )
+            # v4.8.2: When EVERY deterministic host calibration gate passed and the ONLY remaining hard code
+            # is standalone non-abstention STAGE2A_STATUS_NOT_READY (advisory memo ideal, e.g. fold ESS<1000
+            # or secondary H1/H2 separation proxy), stop burning 2-4h in repair loops and proceed directly
+            # to Stage 2a.5 visual/mechanistic review. Inspect ALL verdict containers (`stage2a_status`,
+            # `stage2a_verdict`, `calibration_verdict`) and reject incomplete, failed, or explicit abstention states.
+            if not prev_cal_timed_out and cur_cal_codes == {"STAGE2A_STATUS_NOT_READY"}:
+                det_only_ok, _, _ = self._deterministic_cal_ok(cal_rep, primary_claims)
+                if det_only_ok:
+                    advisory_only_ok = False
+                    cal_p_chk0 = self.app_dir / "output" / "calibration.json"
+                    if cal_p_chk0.is_file() and not cal_p_chk0.is_symlink():
+                        try:
+                            _cdoc0 = json.loads(cal_p_chk0.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(_cdoc0, dict):
+                                _top_st0 = str(_cdoc0.get("calibration_status") or _cdoc0.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                                _bad_top = _top_st0 in ("failed", "invalid", "blocked", "unconverged", "degenerate", "incomplete")
+                                _verdict_containers = [
+                                    _cdoc0.get(vk)
+                                    for vk in ("stage2a_status", "stage2a_verdict", "calibration_verdict")
+                                    if isinstance(_cdoc0.get(vk), dict) and _cdoc0.get(vk)
+                                ]
+                                _non_advisory = _bad_top or not _verdict_containers
+                                for _s2s0 in _verdict_containers:
+                                    _st0 = str(_s2s0.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                                    _dec0 = str(_s2s0.get("decision") or "").strip().upper()
+                                    _abst0 = str(_s2s0.get("abstention") or "").strip()
+                                    _abst_type0 = str(_s2s0.get("abstention_type") or "").strip().lower().replace("-", "_")
+                                    _malformed_bool = any(
+                                        k in _s2s0 and _s2s0[k] is not None and not isinstance(_s2s0[k], bool)
+                                        for k in ("ready_for_policy_runs", "acceptance_gates_cleared", "ready_for_holdout_unlock", "holdout_unlock_ready")
+                                    )
+                                    if (
+                                        _malformed_bool
+                                        or _abst0
+                                        or _s2s0.get("structural_abstention")
+                                        or _dec0 == "HONEST_ABSTENTION"
+                                        or _st0.startswith(("blocked", "abstain"))
+                                        or _st0 in (
+                                            "structural_failure", "structural_abstention", "honest_abstention", "failed",
+                                            "invalid", "degenerate", "incomplete", "timed_out", "timeout", "error",
+                                            "unconverged", "running", "in_progress",
+                                        )
+                                        or _abst_type0 in ("structural_model_failure", "structural_abstention", "honest_abstention", "data_insufficient")
+                                    ):
+                                        _non_advisory = True
+                                        break
+                                advisory_only_ok = not _non_advisory
+                        except Exception:
+                            advisory_only_ok = False
+                    if advisory_only_ok:
+                        cal_stop_reason = "stage2a_advisory_status_only"
+                        self._repair_progress_log.append({
+                            "loop": "stage2a_cal", "iter": cal_i,
+                            "action": "stop_advisory_status_only", "reason": cal_stop_reason,
+                            "score": cal_best_score,
+                        })
+                        self._record_decision(
+                            "stage2a_cal", "stop_advisory_status_only", reason=cal_stop_reason,
+                            inputs={"iter": cal_i, "hard_codes": sorted(cur_cal_codes)},
+                            candidate={"score": cal_best_score},
+                        )
+                        break
             # When Upfront Lab already reported unresolved mechanisms and a completed (non-timed-out)
             # pass explicitly declared honest structural abstention (ready_for_policy_runs=false,
             # non-incomplete status, with only structural-fit/pivotal codes), stop after 1 bounded repair pass.
@@ -1873,7 +1947,7 @@ class V3Orchestrator:
         )
         g1_trigger_codes = verifier.STRUCTURAL_REPAIR_CODES | {"FIT_AMPLITUDE_COLLAPSE"}
         rem_g1 = self._remaining_run_s()
-        if self.cfg.enable_g1_structural_autopsy and cal_stop_reason != "honest_structural_abstention" and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
+        if self.cfg.enable_g1_structural_autopsy and cal_stop_reason not in ("honest_structural_abstention", "stage2a_advisory_status_only") and not cal_rep.get("ok") and bool(cal_codes & g1_trigger_codes) and (rem_g1 is None or rem_g1 >= 2400):
             if not cal_best_snap.is_dir():
                 self._save_snapshot(target_dir=cal_best_snap)
             amp_dir = _FIT_AMPLITUDE_DIRECTIVE if "FIT_AMPLITUDE_COLLAPSE" in cal_codes else ""
@@ -2077,14 +2151,15 @@ class V3Orchestrator:
         pre_policy_high = [
             {**it, "pre_policy_gate": src_tag}
             for src_tag, obj in (("visual", cal_vis_obj), ("mech", cal_mech_obj))
-            for it in [x for x in (obj.get("critical_issues") or []) if isinstance(x, dict) and str(x.get("severity") or "HIGH").upper() == "HIGH"][:2]
+            for it in [x for x in (obj.get("critical_issues") or []) if isinstance(x, dict) and str(x.get("severity") or "HIGH").upper() == "HIGH"]
         ]
         (self.app_dir / "cal_pre_policy_critique.json").write_text(json.dumps({"visual": cal_vis_obj, "mechanistic": cal_mech_obj, "merged_high": pre_policy_high}, indent=2), encoding="utf-8")
 
-        pre_findings = [issue for src, crit in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)) for issue in claim_review.high_findings(src, crit)]
+        raw_pre_findings = [issue for src, crit in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)) for issue in claim_review.high_findings(src, crit)]
         for src, crit in (("pre_policy_visual", cal_vis_obj), ("pre_policy_mechanistic", cal_mech_obj)):
             if str(crit.get("verdict") or "").upper() == "ERROR":
-                pre_findings.append({"review_id": f"{src}:error", "review_source": src, "severity": "HIGH", "claim": f"Pre-policy specialist critic '{src}' unavailable (ERROR); calibration review incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
+                raw_pre_findings.append({"review_id": f"{src}:error", "review_source": src, "severity": "HIGH", "claim": f"Pre-policy specialist critic '{src}' unavailable (ERROR); calibration review incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
+        pre_findings = claim_review.deduplicate_findings(raw_pre_findings)
         seen_rids = {f["review_id"] for f in pre_findings}
         for pf in claim_review.pivotal_target_findings(cal_rep):
             if pf["review_id"] not in seen_rids:
@@ -2107,21 +2182,19 @@ class V3Orchestrator:
             if it.get("status") == "open" and claim_review.is_pivotal_impact(it.get("decision_impact")) and it.get("root_cause") == "fixable_formulation_or_data"
         ]
 
-        # Consolidated single-pass Stage 2a.5 (v4.6.0): when baseline already has open pivotal fixable
-        # findings (from visual/mech critics or deterministic pivotal_targets), skip the redundant
-        # anchored pre_policy_repair pass and go straight to ONE unified fresh-frame pivotal_backtrack
-        # carrying ALL visual, mechanistic, pivotal-target, and residual-brief diagnostics.
+        # Consolidated single-pass Stage 2a.5 (v4.6.0 / v4.8.2): deduplicate visual & mech critics and
+        # pass ALL deduplicated open pivotal findings (not a blind [:4] slice!) to ONE unified backtrack.
         if consolidate_s2a5 and need_pre_repair and baseline_open_pivotal:
             if self._has_stage2a5_budget(min_reserve_share=0.25):
                 bt_packet: dict[str, Any] = {
-                    "open_pivotal_findings": baseline_open_pivotal[:4],
+                    "open_pivotal_findings": baseline_open_pivotal[:16],
                     "pivotal_target_results": (cal_rep.get("metrics") or {}).get("pivotal_target_results") or [],
                     "calibration_hard_failures": cal_rep.get("hard_failures") or [],
                 }
                 if pre_policy_high:
                     bt_packet["visual_summary"] = cal_vis_obj.get("summary")
                     bt_packet["mechanistic_summary"] = cal_mech_obj.get("summary")
-                    bt_packet["critical_issues"] = pre_policy_high[:4]
+                    bt_packet["critical_issues"] = pre_findings[:16]
                 if resid_brief := self._calibration_residual_brief():
                     bt_packet["calibration_residual_brief"] = resid_brief
                 pre_review, cal_rep, fresh_session = self._run_stage2a5_repair_pass(
@@ -2138,7 +2211,7 @@ class V3Orchestrator:
                 pre_packet: dict[str, Any] = {
                     "visual_summary": cal_vis_obj.get("summary"),
                     "mechanistic_summary": cal_mech_obj.get("summary"),
-                    "critical_issues": pre_policy_high[:4],
+                    "critical_issues": pre_findings[:16],
                 }
                 if resid_brief := self._calibration_residual_brief():
                     pre_packet["calibration_residual_brief"] = resid_brief
@@ -2317,17 +2390,51 @@ class V3Orchestrator:
                         or str(it.get("review_source") or "").strip().lower() in ("pre_policy_mechanistic", "pre_policy_visual", "calibration_verifier")
                     )
                 ]
-                policy_claims_set = {
+                typed_policy_claims = {
+                    c for c in primary_claims
+                    if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() in claim_review.POLICY_CLAIM_TYPES
+                }
+                policy_claims_set = typed_policy_claims or {
                     c for c in primary_claims
                     if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"
                 } or set(primary_claims)
                 tier_map = pre_review.get("claim_tiers") if isinstance(pre_review.get("claim_tiers"), dict) else {}
-                unblocked_hi_policy = [c for c in policy_claims_set if tier_map.get(c) == "high_confidence"]
+                engine_open_affected = {
+                    c for it in engine_open
+                    for c in (it.get("affected_claims") or [])
+                    if isinstance(c, str)
+                }
+                engine_open_direction_affected = {
+                    c for it in engine_open
+                    if str(it.get("decision_impact") or "").strip().lower() != "pivotal_magnitude"
+                    for c in (it.get("affected_claims") or [])
+                    if isinstance(c, str)
+                }
+                # v4.8.2: Admit clean unaffected policy claims even when a benign soft caveat (e.g. fold ESS)
+                # capped them at `directional_conditional`, or declared `directional_policy` claims graded
+                # `directional_conditional` with zero `pivotal_direction` engine blockers, while still
+                # blocking if EVERY policy claim is hit by a disqualifying engine bug (#559 test_557 /
+                # quantitative_policy withheld) or an unmapped pivotal_direction engine bug remains.
+                unblocked_clean_policy = [
+                    c for c in policy_claims_set
+                    if tier_map.get(c) == "high_confidence"
+                    or (
+                        tier_map.get(c) == "directional_conditional"
+                        and (
+                            c not in engine_open_affected
+                            or (
+                                str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() == "directional_policy"
+                                and c not in engine_open_direction_affected
+                            )
+                        )
+                    )
+                ]
                 has_global_engine_blocker = any(
-                    not it.get("scope_known", True) or not (it.get("affected_claims") or [])
+                    (not it.get("scope_known", True) or not (it.get("affected_claims") or []))
+                    and str(it.get("decision_impact") or "").strip().lower() != "pivotal_magnitude"
                     for it in engine_open
                 )
-                if engine_open and (has_global_engine_blocker or not unblocked_hi_policy):
+                if engine_open and (has_global_engine_blocker or not unblocked_clean_policy):
                     return False, "stage2a5_engine_blockers_unresolved"
             piv_results = (cal_rep.get("metrics") or {}).get("pivotal_target_results") or []
             failed_claims = {
@@ -3032,17 +3139,27 @@ class V3Orchestrator:
             (self.app_dir / "cross_model_signoff.json").write_text(json.dumps(signoff_obj, indent=2), encoding="utf-8")
             so_high = [it for it in (signoff_obj.get("critical_issues") or []) if isinstance(it, dict) and str(it.get("severity") or "HIGH").upper() == "HIGH"]
             if str(signoff_obj.get("verdict") or "").upper() == "REVISE" and so_high:
-                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium")
+                self._call_builder("stage4b_sync_fix", STAGE4B_SYNC_PROMPT.format(signoff_json=json.dumps({"summary": signoff_obj.get("summary"), "critical_issues": so_high}, indent=2)), resume=True, budget=self._builder_cap(44.0, budget_scale, min_headroom=4.0), session_id=s4a_session, effort="medium", disallowed_tools=("Agent",))
                 vrep = self._run_verify_fix_and_commit("stage4b_post_sync_verify_fix", self._run_verify(stage="full"), s4a_session, 46.0, budget_scale, 3.0)
                 ran_stage4b_sync = True
 
         current_hashes = self._hash_locked_files(include_publication=True)
-        resolved_pre, unresolved_pre = [], []
+        resolved_pre, ev_limited_pre, unresolved_pre = [], [], []
         for item in (pre_review.get("findings") or []):
+            if not isinstance(item, dict):
+                continue
             art = item.get("recheck_artifact") if isinstance(item.get("recheck_artifact"), dict) else None
             art_ok = bool(art and isinstance(art.get("path"), str) and isinstance(art.get("sha256"), str) and current_hashes.get(art["path"]) == art["sha256"])
-            (resolved_pre if (item.get("status") == "resolved" and art_ok) else unresolved_pre).append(item)
-        findings = unresolved_pre + [f for src, rev in (*spec_objs.items(), ("signoff", signoff_obj)) for f in claim_review.high_findings(src, rev)]
+            st_pre = str(item.get("status") or "open").strip().lower()
+            if st_pre == "resolved" and art_ok:
+                resolved_pre.append(item)
+            elif st_pre == "evidence_limited" and (not art or art_ok):
+                # Preserve verified pre-policy evidence_limited caveats directly without re-queuing as open_pivotal_fixable
+                ev_limited_pre.append(item)
+            else:
+                unresolved_pre.append(item)
+        raw_final_findings = unresolved_pre + [f for src, rev in (*spec_objs.items(), ("signoff", signoff_obj)) for f in claim_review.high_findings(src, rev)]
+        findings = claim_review.deduplicate_findings(raw_final_findings)
         for skey, sobj in spec_objs.items():
             if str(sobj.get("verdict") or "").upper() == "ERROR":
                 findings.append({"review_id": f"stage4a_critic_{skey}:error", "review_source": f"stage4a_critic_{skey}", "severity": "HIGH", "claim": f"Mandatory Stage 4a specialist critic '{skey}' unavailable (ERROR); final audit incomplete.", "scope_known": False, "decision_impact": "non_pivotal", "root_cause": "review_unavailable"})
@@ -3071,7 +3188,15 @@ class V3Orchestrator:
         }
         all_findings_covered = bool(
             merged_final_findings
-            and all(str(f.get("review_id") or "").strip() in so_by_id for f in merged_final_findings)
+            and all(
+                str(f.get("review_id") or "").strip() in so_by_id
+                and all(
+                    str(aid).strip() in so_by_id
+                    for aid in (f.get("merged_from_ids") or [])
+                    if str(aid or "").strip()
+                )
+                for f in merged_final_findings
+            )
             and all(
                 (a.get("status") != "resolved")
                 or (isinstance(a.get("artifact"), str) and bool(signoff_hashes.get(a["artifact"])))
@@ -3099,6 +3224,7 @@ class V3Orchestrator:
                 verification=vrep, claim_meta=claim_meta,
                 fork_invariance=self._extract_fork_invariance(vrep, primary_claims) or None,
                 deterministic_calibration_ok=det_eff_ok, soft_caveats=merged_cavs or None,
+                pre_verified_evidence_limited=ev_limited_pre or None,
             )
             self._record_decision(
                 "stage4b_finding_recheck", "skip_merged_with_signoff",
@@ -3110,6 +3236,7 @@ class V3Orchestrator:
                 "stage4b_finding_recheck", "final model and policy", primary_claims, findings, vrep, stage="full",
                 post_sync_fix=ran_stage4b_sync,
                 prior_soft_caveats=cal_soft_cavs,
+                pre_verified_evidence_limited=ev_limited_pre or None,
             )
         if resolved_pre:
             review["findings"] = resolved_pre + list(review.get("findings") or [])
@@ -3188,8 +3315,10 @@ class V3Orchestrator:
         }
         self._call_builder(
             "stage5_blocked_diagnostic_report",
-            STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(gate_reason=gate_reason, seal_status=seal_status, holdout_looks=holdout_looks, verify_json=json.dumps(v_summary, indent=2), review_notice=review_notice or "(No additional specialist notice.)"),
-            resume=True, budget=self._builder_cap(32.0, context.budget_scale, min_headroom=3.0), session_id=calibration.session, effort="medium",
+            "Read the existing sealed workspace files (`decision_contract.yaml`, `data_collected/data_forensics.md`, `output/calibration.json`, `output/calibration_fit.csv`, `output/pivotal_target_checks.json`, `output/policy_gate.json`) from disk and write the blocked diagnostic deliverables cleanly.\n\n"
+            + STAGE5_BLOCKED_DIAGNOSTIC_PROMPT.format(gate_reason=gate_reason, seal_status=seal_status, holdout_looks=holdout_looks, verify_json=json.dumps(v_summary, indent=2), review_notice=review_notice or "(No additional specialist notice.)"),
+            resume=False, budget=self._builder_cap(32.0, context.budget_scale, min_headroom=3.0),
+            session_id=f"{calibration.session}_blocked_diag", effort="medium", disallowed_tools=("Agent",),
         )
         post_hashes = {k: v for k, v in self._hash_locked_files().items() if k not in allowed}
         mutated = sorted(k for k in set(pre_hashes) | set(post_hashes) if pre_hashes.get(k) != post_hashes.get(k))
@@ -3521,7 +3650,7 @@ class V3Orchestrator:
                             "Edit ONLY `output/publication_brief.md` to make each flagged item self-explanatory in plain English. "
                             "Keep EVERY number, confidence interval, table value, and caveat identical — do NOT touch any locked file in `model/`, `data_collected/`, or `output/`.",
                             resume=True, budget=self._builder_cap(50.0, context.budget_scale, min_headroom=2.0),
-                            session_id=s5_session, effort="low",
+                            session_id=s5_session, effort="low", disallowed_tools=("Agent",),
                         )
                         post_cr_hashes = self._hash_locked_files()
                         cr_mut = sorted(k for k in set(pre_hashes) | set(post_cr_hashes) if pre_hashes.get(k) != post_cr_hashes.get(k))

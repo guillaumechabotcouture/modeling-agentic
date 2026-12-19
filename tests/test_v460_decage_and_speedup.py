@@ -591,8 +591,8 @@ def test_v460_consortium_and_config_defaults_and_version_sync() -> None:
     cfg = V3Config(app_dir=Path("/tmp/a"), log_dir=Path("/tmp/l"), state_dir=Path("/tmp/s"))
     assert cfg.max_upfront_lab_rounds == 1
     assert cfg.consolidate_stage2a5_repairs is True
-    assert _CONSORTIUM_TEAM_A_TIMEOUT_S == 420
-    assert _LAB_PROBE_TIMEOUT_S == 360
+    assert _CONSORTIUM_TEAM_A_TIMEOUT_S == 720
+    assert _LAB_PROBE_TIMEOUT_S == 720
 
     # Version sync across README & cowork-plugin
     assert f"v{V3_VERSION}" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
