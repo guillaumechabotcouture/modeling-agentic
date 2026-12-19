@@ -16,6 +16,7 @@ from v3._verifier.common import (
     _IDENT_BLOCK_SIGNAL_KEYS,
     _IDENT_META_KEYS,
     _POST_UNLOCK_REPLAY_SKIP_KEYS,
+    _REJECTED_HYP_CONTAINER_KEYS,
     _RHAT_KEYS,
     _SYNTH_ESS_KEYS,
     _audit_contracted_sweep_variance,
@@ -1249,19 +1250,83 @@ def _audit_holdout_streams(
         metrics["host_holdout_failed"] = True
 
 
-def _is_legit_disqualified(key_l: str, sub: dict[str, Any], w_map: dict[str, float]) -> bool:
-    if key_l in _CORE_PROD_BLOCKS:
+def _unweighted_active_hyps(cal_doc: dict[str, Any]) -> frozenset[str]:
+    """Return lowercased names of non-rejected/non-discarded hypotheses in `hypotheses`/`models` (used only when `w_map` is empty)."""
+    out: set[str] = set()
+    for map_k in ("hypotheses", "models"):
+        if not isinstance(hm := cal_doc.get(map_k), dict):
+            continue
+        for hk, hv in hm.items():
+            if not isinstance(hv, dict):
+                continue
+            st_l = str(hv.get("status") or "").strip().lower()
+            if (
+                hv.get("discarded") is True
+                or hv.get("disqualified") is True
+                or st_l in ("discarded", "warmup", "excluded", "rejected", "disqualified")
+            ):
+                continue
+            out.add(str(hk).strip().lower())
+    return frozenset(out)
+
+
+def _is_legit_disqualified(
+    key_l: str,
+    sub: dict[str, Any],
+    w_map: dict[str, float],
+    *,
+    w_primary: dict[str, float] | None = None,
+    in_rejected_container: bool = False,
+    in_hyp_container: bool = False,
+    in_active_hyp: bool = False,
+    multi_model_reg_active: bool = False,
+    unweighted_active_hyps: frozenset[str] = frozenset(),
+) -> bool:
+    if not key_l or key_l in _CORE_PROD_BLOCKS or sub.get("disqualified_after_unlock") is True:
         return False
-    if w_map and key_l in w_map and w_map[key_l] > 1e-6:
+    # Never let a diagnostic sub-block inside an active hypothesis (e.g. H1.fit_diagnostics.full_train
+    # or H1.gp_fit) self-disqualify by counting its own parent hypothesis as "another active hypothesis".
+    if in_active_hyp:
         return False
-    if sub.get("discarded") is True or str(sub.get("status") or "").strip().lower() in ("discarded", "warmup", "excluded"):
-        return True
-    if sub.get("disqualified") is True:
-        return False if sub.get("disqualified_after_unlock") is True else not (w_map and not any(wk != key_l and wv > 0.05 for wk, wv in w_map.items()))
-    return bool(w_map and key_l in w_map and w_map[key_l] <= 1e-6 and any(wk != key_l and wv > 0.05 for wk, wv in w_map.items()))
+    st_l = str(sub.get("status") or "").strip().lower()
+    explicit_rej = (
+        in_rejected_container
+        or sub.get("disqualified") is True
+        or sub.get("discarded") is True
+        or st_l in ("discarded", "warmup", "excluded", "rejected", "disqualified")
+    )
+    # When a hypothesis is explicitly rejected/disqualified and NOT in an active
+    # multi-model regularized ensemble, check primary declared weights only when
+    # another primary hypothesis actually carries weight > 0.05 (so all-zero primary
+    # weights + diagnostic regularized_weights still fail closed).
+    has_other_primary_active = bool(
+        w_primary and any(wk != key_l and wv > 0.05 for wk, wv in w_primary.items())
+    )
+    w_eff = (
+        w_primary
+        if (w_primary and explicit_rej and not multi_model_reg_active and key_l in w_primary and has_other_primary_active)
+        else w_map
+    )
+    if w_eff and key_l in w_eff and w_eff[key_l] > 1e-6:
+        return False
+    has_other_active = bool(w_eff and any(wk != key_l and wv > 0.05 for wk, wv in w_eff.items()))
+    has_other_unweighted = bool(not w_eff and in_hyp_container and any(hk != key_l for hk in unweighted_active_hyps))
+    is_hyp_or_rej = in_rejected_container or bool(w_eff and key_l in w_eff)
+    if in_rejected_container:
+        return has_other_active
+    if sub.get("discarded") is True or st_l in ("discarded", "warmup", "excluded"):
+        if key_l in ("pilot", "warmup", "burnin", "burn_in"):
+            return not (w_eff and not has_other_active)
+        if has_other_unweighted:
+            return True
+        return has_other_active and is_hyp_or_rej
+    if sub.get("disqualified") is True or st_l in ("rejected", "disqualified"):
+        return has_other_active and is_hyp_or_rej
+    return bool(w_eff and key_l in w_eff and w_eff[key_l] <= 1e-6 and has_other_active)
 
 
 _STACKING_SUBBLOCK_KEYS = ("all_arms", "primary", "stacked", "all_models", "ensemble", "full")
+_PRIMARY_WEIGHT_MAP_KEYS = ("weights", "scenario_weights", "policy_weights", "effective_weights", "stage2b_weights", "ensemble_weights")
 _WEIGHT_MAP_KEYS = ("weights", "regularized_weights", "scenario_weights", "policy_weights", "effective_weights", "stage2b_weights", "ensemble_weights")
 _CHAIN_ID_COL_KEYS = (
     "chain_id", "chain", "cloud_id", "group_id", "replicate_id", "replicate",
@@ -1300,6 +1365,35 @@ def _extract_active_weight_map(cal_doc: dict[str, Any]) -> dict[str, float]:
         for wk in _WEIGHT_MAP_KEYS:
             _ingest_wdict(blk.get(wk))
     return w_map
+
+
+def _extract_primary_weight_map(cal_doc: dict[str, Any]) -> tuple[dict[str, float], bool]:
+    """Return `(w_primary, is_multi_model_mode)` from declared production weights (excluding diagnostic `regularized_weights`)."""
+    w_primary: dict[str, float] = {}
+
+    def _ingest_wdict(d: Any) -> None:
+        if not isinstance(d, dict):
+            return
+        for k, v in d.items():
+            fv = _to_float(v)
+            if fv is not None and math.isfinite(fv):
+                kl = str(k).strip().lower()
+                if kl:
+                    w_primary[kl] = max(w_primary.get(kl, 0.0), float(fv))
+
+    est = cal_doc.get("ensemble_stacking") if isinstance(cal_doc.get("ensemble_stacking"), dict) else {}
+    containers: list[dict[str, Any]] = [cal_doc, est]
+    for subk in _STACKING_SUBBLOCK_KEYS:
+        if isinstance(est.get(subk), dict):
+            containers.append(est[subk])
+    for blk in containers:
+        for wk in _PRIMARY_WEIGHT_MAP_KEYS:
+            _ingest_wdict(blk.get(wk))
+    is_mm = any(
+        str(blk.get("ensemble_mode") or "").strip().lower() == "multi_model_ensemble"
+        for blk in containers
+    )
+    return w_primary, is_mm
 
 
 def _extract_contract_rhat_max(app_dir: Path | None, locked_contract_path: str | Path | None = None) -> float | None:
@@ -1524,6 +1618,8 @@ def _audit_convergence_and_prelock(
     if cal_doc.get("degenerate") is True:
         hard.append("calibration.json reports degenerate=True (zero posterior mass)")
     w_map = _extract_active_weight_map(cal_doc)
+    w_primary, is_mm_reg = _extract_primary_weight_map(cal_doc)
+    unweighted_hyps = _unweighted_active_hyps(cal_doc)
     contract_rhat_max = _extract_contract_rhat_max(app_dir, locked_contract_path)
     rhat_hard_cap = float(contract_rhat_max) if contract_rhat_max is not None else 1.20
     if contract_rhat_max is not None:
@@ -1553,6 +1649,7 @@ def _audit_convergence_and_prelock(
     def _scan(
         obj: Any, path: str = "", in_fold: bool = False, in_synth: bool = False, minor_w: bool = False,
         in_ho: bool = False, in_active_hyp: bool = False, in_hist_attempt: bool = False, in_conv_diag: bool = False,
+        in_rejected: bool = False, in_hyp_map: bool = False,
     ) -> None:
         nonlocal cons_seen, max_cons_err
         if not isinstance(obj, dict):
@@ -1560,19 +1657,37 @@ def _audit_convergence_and_prelock(
         raw_leaf = path.split(".")[-1].lower() if path else ""
         leaf = raw_leaf.split("[", 1)[0]
         is_list_item = "[" in raw_leaf
-        is_active_hyp_root = bool(w_map and leaf in w_map and w_map[leaf] > 1e-6)
-        is_core_block = bool(leaf in _CORE_PROD_BLOCKS)
+        item_hyp_k = (
+            str(obj.get("hypothesis") or obj.get("hypothesis_id") or obj.get("model") or obj.get("id") or obj.get("name") or "").strip().lower()
+            if is_list_item
+            else ""
+        )
+        eff_leaf = item_hyp_k or leaf
+        is_active_hyp_root = bool(w_map and eff_leaf in w_map and w_map[eff_leaf] > 1e-6)
+        is_core_block = bool(eff_leaf in _CORE_PROD_BLOCKS)
         cur_active_hyp = in_active_hyp or is_active_hyp_root
         st_l = str(obj.get("status") or "").strip().lower()
-        if not is_active_hyp_root and not is_core_block:
+        if not is_active_hyp_root and not is_core_block and obj.get("disqualified_after_unlock") is not True:
+            _has_other_active_w = bool(w_map and any(wk != eff_leaf and wv > 0.05 for wk, wv in w_map.items()))
+            _allow_discard_early = (
+                not cur_active_hyp
+                and not in_rejected
+                and leaf not in _REJECTED_HYP_CONTAINER_KEYS
+                and (
+                    (eff_leaf in ("pilot", "warmup", "burnin", "burn_in") and not (w_map and not _has_other_active_w))
+                    or (_has_other_active_w and bool(w_map and eff_leaf in w_map))
+                )
+            )
             if (
                 (in_fold and (obj.get("excluded") is True or st_l == "excluded"))
-                or (not cur_active_hyp and (obj.get("discarded") is True or st_l in ("discarded", "warmup")))
+                or (_allow_discard_early and (obj.get("discarded") is True or st_l in ("discarded", "warmup")))
             ):
                 return
         cur_hist_attempt = in_hist_attempt or (
             not is_core_block
             and not is_active_hyp_root
+            and not (is_list_item and leaf in _REJECTED_HYP_CONTAINER_KEYS)
+            and obj.get("disqualified_after_unlock") is not True
             and (is_list_item or in_conv_diag)
             and st_l in _HIST_ATTEMPT_STATUSES
         )
@@ -1683,14 +1798,26 @@ def _audit_convergence_and_prelock(
                 continue
             if kl == "pilot" and isinstance(v, dict) and not any(re.fullmatch(r"h\d+|hyp_?\d+", str(pk), re.I) or str(pk).lower() in w_map for pk in v):
                 continue
-            if isinstance(v, dict) and _is_legit_disqualified(kl, v, w_map):
+            if isinstance(v, dict) and _is_legit_disqualified(
+                kl, v, w_map,
+                w_primary=w_primary,
+                in_rejected_container=in_rejected,
+                in_hyp_container=in_hyp_map,
+                in_active_hyp=cur_active_hyp,
+                multi_model_reg_active=is_mm_reg,
+                unweighted_active_hyps=unweighted_hyps,
+            ):
                 continue
-            c_active_hyp = cur_active_hyp or (kl in w_map and w_map[kl] > 1e-6)
+            kl_is_active_hyp = bool(kl in w_map and w_map[kl] > 1e-6)
+            c_active_hyp = cur_active_hyp or kl_is_active_hyp
             c_hist = cur_hist_attempt or _is_superseded_hist_key(kl, w_map, in_active_hyp=cur_active_hyp, sibling_keys=sib_keys)
+            # Only direct children of rejected-hypothesis / hypotheses containers get container flags; never inherit.
+            c_rejected = (kl in _REJECTED_HYP_CONTAINER_KEYS) and not c_active_hyp
+            c_hyp_map = (kl in ("hypotheses", "models")) and not c_active_hyp
             c_conv_diag = in_conv_diag or (kl == "convergence_diagnosis")
             cm = minor_w or (kl in w_map and 0.0 < w_map[kl] <= 0.05)
-            cf = in_fold or (("fold" in kl or "rolling" in kl) and not c_active_hyp)
-            cs = in_synth or any(t in kl for t in _SYNTH_REC_TOKENS)
+            cf = in_fold or (("fold" in kl or "rolling" in kl) and not kl_is_active_hyp)
+            cs = in_synth or (any(t in kl for t in _SYNTH_REC_TOKENS) and not kl_is_active_hyp)
             cho = in_ho or any(t in kl for t in ("holdout", "oos", "test", "validation"))
             if not cf and not c_hist and not use_canonical_conv:
                 if kl in _SYNTH_ESS_KEYS:
@@ -1710,11 +1837,25 @@ def _audit_convergence_and_prelock(
                     pk_ent.append((cp, _num(v)))
                     continue
             if isinstance(v, dict) and not (kl == "parameters" and not any(rk in v for rk in _RHAT_KEYS)):
-                _scan(v, cp, cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag)
+                _scan(v, cp, cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag, c_rejected, c_hyp_map)
             elif isinstance(v, list) and not cf:
                 for i, it in enumerate(v[:30]):
                     if isinstance(it, dict):
-                        _scan(it, f"{cp}[{i}]", cf, cs, cm, cho, c_active_hyp, c_hist, c_conv_diag)
+                        it_k = str(
+                            it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                        ).strip().lower()
+                        if it_k and _is_legit_disqualified(
+                            it_k, it, w_map,
+                            w_primary=w_primary,
+                            in_rejected_container=c_rejected,
+                            in_hyp_container=c_hyp_map,
+                            in_active_hyp=c_active_hyp,
+                            multi_model_reg_active=is_mm_reg,
+                            unweighted_active_hyps=unweighted_hyps,
+                        ):
+                            continue
+                        it_active = c_active_hyp or bool(it_k and it_k in w_map and w_map[it_k] > 1e-6)
+                        _scan(it, f"{cp}[{i}]", cf, cs, cm, cho, it_active, c_hist, c_conv_diag, False, False)
 
     _scan(cal_doc)
     if canonical_conv is not None:
@@ -1733,7 +1874,7 @@ def _audit_convergence_and_prelock(
                 continue
             hkl = str(hk).strip().lower()
             canonical_covered_hyps.add(hkl)
-            if _is_legit_disqualified(hkl, hv, w_map):
+            if _is_legit_disqualified(hkl, hv, w_map, w_primary=w_primary, multi_model_reg_active=is_mm_reg):
                 continue
             mw = bool(hkl in w_map and 0.0 < w_map[hkl] <= 0.05)
             if "ess" in hv:
@@ -1750,7 +1891,7 @@ def _audit_convergence_and_prelock(
                 if not isinstance(hv, dict):
                     continue
                 hkl = str(hk).strip().lower()
-                if hkl in canonical_covered_hyps or _is_legit_disqualified(hkl, hv, w_map):
+                if hkl in canonical_covered_hyps or _is_legit_disqualified(hkl, hv, w_map, w_primary=w_primary, multi_model_reg_active=is_mm_reg):
                     continue
                 if w_map and hkl not in w_map:
                     continue
@@ -1790,14 +1931,40 @@ def _audit_convergence_and_prelock(
     cal_min_ess = min(cal_only_ess) if cal_only_ess else None
     cal_max_rhat = max(cal_only_rhat) if cal_only_rhat else None
 
-    # Resolve discarded/disqualified hypotheses recorded in calibration.json so legacy pilot entries in merged sidecars do not block healthy fits
+    # Resolve discarded/disqualified hypotheses recorded in calibration.json (dict OR list containers) so legacy entries in merged sidecars do not block healthy fits
     cal_discarded_hyps: set[str] = set()
-    for map_k in ("hypotheses", "models"):
-        if isinstance(hm := cal_doc.get(map_k), dict):
+    for map_k in ("hypotheses", "models", *_REJECTED_HYP_CONTAINER_KEYS):
+        in_rej_map = map_k in _REJECTED_HYP_CONTAINER_KEYS
+        in_hyp_m = map_k in ("hypotheses", "models")
+        hm = cal_doc.get(map_k)
+        if isinstance(hm, dict):
             for hk, hv in hm.items():
                 hkl = str(hk).strip().lower()
-                if isinstance(hv, dict) and _is_legit_disqualified(hkl, hv, w_map):
+                if isinstance(hv, dict) and _is_legit_disqualified(
+                    hkl, hv, w_map,
+                    w_primary=w_primary,
+                    in_rejected_container=in_rej_map,
+                    in_hyp_container=in_hyp_m,
+                    multi_model_reg_active=is_mm_reg,
+                    unweighted_active_hyps=unweighted_hyps,
+                ):
                     cal_discarded_hyps.add(hkl)
+        elif isinstance(hm, list):
+            for it in hm[:30]:
+                if not isinstance(it, dict):
+                    continue
+                it_k = str(
+                    it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                ).strip().lower()
+                if it_k and _is_legit_disqualified(
+                    it_k, it, w_map,
+                    w_primary=w_primary,
+                    in_rejected_container=in_rej_map,
+                    in_hyp_container=in_hyp_m,
+                    multi_model_reg_active=is_mm_reg,
+                    unweighted_active_hyps=unweighted_hyps,
+                ):
+                    cal_discarded_hyps.add(it_k)
 
     # Fill missing sibling ESS/R-hat on top-level/sampler wall-stop blocks from calibration.json baseline
     wall_stop_ent = [
@@ -1883,10 +2050,11 @@ def _audit_convergence_and_prelock(
         for hlbl, hobj in sc_items:
             hl = hlbl.strip().lower()
             is_active_w = bool(hl in w_map and w_map[hl] > 1e-6)
+            is_active_primary = bool(hl in w_primary and w_primary[hl] > 1e-6) if (w_primary and not is_mm_reg and hl in w_primary) else is_active_w
             if (
                 _is_superseded_hist_key(hl, w_map, sibling_keys=sc_sib_keys)
-                or _is_legit_disqualified(hl, hobj, w_map)
-                or (hl in cal_discarded_hyps and not is_active_w)
+                or _is_legit_disqualified(hl, hobj, w_map, w_primary=w_primary, multi_model_reg_active=is_mm_reg)
+                or (hl in cal_discarded_hyps and not is_active_primary and hobj.get("disqualified_after_unlock") is not True)
             ):
                 continue
             is_fold_entry = ("fold" in hl or "rolling" in hl) and not is_active_w
@@ -1999,7 +2167,7 @@ def _audit_convergence_and_prelock(
                 return None
             return p_chk.as_posix()
 
-        def _collect_draw_hashes(doc_obj: Any, dst: dict[str, set[str]], src_lbl: str, *, _depth: int = 0, _in_active: bool = False) -> None:
+        def _collect_draw_hashes(doc_obj: Any, dst: dict[str, set[str]], src_lbl: str, *, _depth: int = 0, _in_active: bool = False, _in_rejected: bool = False) -> None:
             if not isinstance(doc_obj, dict) or _depth > 3:
                 return
             for hk in ("posterior_draws_sha256", "draws_sha256"):
@@ -2023,10 +2191,17 @@ def _audit_convergence_and_prelock(
             for k, v in doc_obj.items():
                 kl = str(k).lower()
                 c_act = _in_active or bool(kl in w_map and w_map[kl] > 1e-6)
+                c_rej = (kl in _REJECTED_HYP_CONTAINER_KEYS) and not c_act
                 if _is_superseded_hist_key(kl, w_map, in_active_hyp=_in_active, sibling_keys=sib_k) or kl in _NON_CONVERGENCE_SKIP_KEYS:
                     continue
-                if isinstance(v, dict) and not _is_legit_disqualified(kl, v, w_map):
-                    _collect_draw_hashes(v, dst, f"{src_lbl}.{k}", _depth=_depth + 1, _in_active=c_act)
+                if isinstance(v, dict) and not _is_legit_disqualified(
+                    kl, v, w_map,
+                    w_primary=w_primary,
+                    in_rejected_container=_in_rejected,
+                    in_active_hyp=_in_active,
+                    multi_model_reg_active=is_mm_reg,
+                ):
+                    _collect_draw_hashes(v, dst, f"{src_lbl}.{k}", _depth=_depth + 1, _in_active=c_act, _in_rejected=c_rej)
 
         _collect_draw_hashes(cal_doc, cal_draw_hashes, "calibration.json")
         if isinstance(sidecar_doc, dict):
@@ -2082,7 +2257,10 @@ def _audit_convergence_and_prelock(
 
     # Bug #3 TAIL_EXPLOSION, SOLVER_NON_CONSERVATION, NEGATIVE_TRAIN_R2 emission
     tail_hits: list[str] = list(dict.fromkeys(tail_flag_hits))
-    _scan_dict_tail_explosion(cal_doc, "calibration.json", tail_hits, w_map=w_map)
+    _scan_dict_tail_explosion(
+        cal_doc, "calibration.json", tail_hits,
+        w_map=w_map, w_primary=w_primary, multi_model_reg_active=is_mm_reg,
+    )
     cons_viols = list(dict.fromkeys(cons_viols))
     neg_r2_hits = list(dict.fromkeys(neg_r2_hits))
     if tail_hits:
@@ -2206,8 +2384,8 @@ def _audit_convergence_and_prelock(
         elif pk_v > 0.7:
             warn.append(f"elevated importance-sampling pareto_k={pk_v:.3f} (>0.7) at {pk_p}")
 
-    # Surrogate calibration fidelity audit (blocks unverified or failed GP surrogates from passing silently)
-    active_surr = [(sp, sobj) for sp, sobj, mw in surr_ent if not mw]
+    # Surrogate calibration fidelity audit (blocks unverified or failed GP surrogates on ALL active hypotheses w > 1e-6)
+    active_surr = [(sp, sobj) for sp, sobj, _mw in surr_ent]
     if active_surr:
         _audit_surrogate_entries(cal_doc, hard, warn, metrics, active_surr=active_surr, w_map=w_map)
     return w_map
@@ -2231,8 +2409,15 @@ def _audit_surrogate_entries(
     entries = active_surr
     if entries is None:
         entries = []
+        w_eff_map = (
+            _extract_active_weight_map(cal_doc)
+            if w_map is None
+            else {str(k).strip().lower(): float(v) for k, v in w_map.items()}
+        )
+        w_primary, is_mm_reg = _extract_primary_weight_map(cal_doc)
+        unweighted_hyps = _unweighted_active_hyps(cal_doc)
 
-        def _collect(obj: Any, path: str, *, _in_active: bool = False) -> None:
+        def _collect(obj: Any, path: str, *, _in_active: bool = False, _in_rejected: bool = False, _in_hyp_map: bool = False) -> None:
             if not isinstance(obj, dict):
                 return
             is_s = (
@@ -2245,11 +2430,47 @@ def _audit_surrogate_entries(
             sib_k = {str(x).strip().lower() for x in obj}
             for k, v in obj.items():
                 kl = str(k).lower()
-                c_act = _in_active or bool(w_map and kl in w_map and w_map[kl] > 1e-6)
-                if kl in _NON_CONVERGENCE_SKIP_KEYS or _is_superseded_hist_key(kl, w_map, in_active_hyp=_in_active, sibling_keys=sib_k) or (("fold" in kl or "rolling" in kl) and not c_act):
+                kl_is_act = bool(w_eff_map and kl in w_eff_map and w_eff_map[kl] > 1e-6)
+                c_act = _in_active or kl_is_act
+                c_rej = (kl in _REJECTED_HYP_CONTAINER_KEYS) and not c_act
+                c_hyp = (kl in ("hypotheses", "models")) and not c_act
+                if (
+                    kl in _NON_CONVERGENCE_SKIP_KEYS
+                    or _is_superseded_hist_key(kl, w_eff_map, in_active_hyp=_in_active, sibling_keys=sib_k)
+                    or (("fold" in kl or "rolling" in kl) and not kl_is_act)
+                    or (any(t in kl for t in _SYNTH_REC_TOKENS) and not kl_is_act)
+                ):
+                    continue
+                if isinstance(v, dict) and _is_legit_disqualified(
+                    kl, v, w_eff_map,
+                    w_primary=w_primary,
+                    in_rejected_container=_in_rejected,
+                    in_hyp_container=_in_hyp_map,
+                    in_active_hyp=_in_active,
+                    multi_model_reg_active=is_mm_reg,
+                    unweighted_active_hyps=unweighted_hyps,
+                ):
                     continue
                 if isinstance(v, dict):
-                    _collect(v, f"{path}.{k}".lstrip("."), _in_active=c_act)
+                    _collect(v, f"{path}.{k}".lstrip("."), _in_active=c_act, _in_rejected=c_rej, _in_hyp_map=c_hyp)
+                elif isinstance(v, list):
+                    for i, it in enumerate(v[:30]):
+                        if isinstance(it, dict):
+                            it_k = str(
+                                it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                            ).strip().lower()
+                            if it_k and _is_legit_disqualified(
+                                it_k, it, w_eff_map,
+                                w_primary=w_primary,
+                                in_rejected_container=c_rej,
+                                in_hyp_container=c_hyp,
+                                in_active_hyp=c_act,
+                                multi_model_reg_active=is_mm_reg,
+                                unweighted_active_hyps=unweighted_hyps,
+                            ):
+                                continue
+                            it_act = c_act or bool(it_k and w_eff_map and it_k in w_eff_map and w_eff_map[it_k] > 1e-6)
+                            _collect(it, f"{path}.{k}[{i}]".lstrip("."), _in_active=it_act, _in_rejected=False, _in_hyp_map=False)
 
         _collect(cal_doc, "")
     if not entries:
@@ -2309,6 +2530,8 @@ def _iter_active_hypothesis_blocks(
     """Yield active (label, sub_dict) pairs for Deep Mode `hypotheses` / `models` containers."""
     out: list[tuple[str, dict[str, Any]]] = []
     seen: set[str] = set()
+    w_primary, is_mm_reg = _extract_primary_weight_map(cal_doc)
+    unweighted_hyps = _unweighted_active_hyps(cal_doc)
     for map_k in ("hypotheses", "models"):
         if not isinstance(hyps := cal_doc.get(map_k), dict):
             continue
@@ -2318,7 +2541,13 @@ def _iter_active_hypothesis_blocks(
             hkl = str(hk).strip().lower()
             if sealed_preholdout and _is_holdout_key_name(hk):
                 continue
-            if hkl in seen or _is_legit_disqualified(hkl, hv, w_map):
+            if hkl in seen or _is_legit_disqualified(
+                hkl, hv, w_map,
+                w_primary=w_primary,
+                in_hyp_container=True,
+                multi_model_reg_active=is_mm_reg,
+                unweighted_active_hyps=unweighted_hyps,
+            ):
                 continue
             seen.add(hkl)
             out.append((f"{map_k}.{hk}", hv))
@@ -2669,6 +2898,7 @@ def _collect_identifiability_blocks(
     nested: list[tuple[str, dict[str, Any]]] = []
     by_norm: dict[str, int] = {}
     wm = w_map or {}
+    w_primary, is_mm_reg = _extract_primary_weight_map(cal_doc)
 
     def _add_block(lbl: str, blk: dict[str, Any], norm_k: str) -> None:
         if norm_k in by_norm:
@@ -2697,7 +2927,7 @@ def _collect_identifiability_blocks(
             if sealed_preholdout and _is_holdout_key_name(hk):
                 continue
             hkl = str(hk).strip().lower()
-            if _is_legit_disqualified(hkl, hv, wm) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_by):
+            if _is_legit_disqualified(hkl, hv, wm, w_primary=w_primary, multi_model_reg_active=is_mm_reg) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_by):
                 continue
             _add_block(str(hk), hv, hkl)
 
@@ -2710,7 +2940,7 @@ def _collect_identifiability_blocks(
             continue
         if sealed_preholdout and _is_holdout_key_name(hk):
             continue
-        if _is_legit_disqualified(hkl, hv, wm) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_top):
+        if _is_legit_disqualified(hkl, hv, wm, w_primary=w_primary, multi_model_reg_active=is_mm_reg) or _is_superseded_hist_key(hkl, wm, sibling_keys=sib_top):
             continue
         _add_block(str(hk), hv, hkl)
 
@@ -3128,12 +3358,32 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
 
     fold_ess_direct: list[tuple[str, float | None]] = []
     _scan_ro_block(ro, "", fold_ess_direct)
-    # Also inspect active hypotheses' rolling_origin / folds blocks (#557 #3)
+    # Also inspect active hypotheses' rolling_origin, folds, and nested fit_diagnostics.fold* blocks (#557 #3 / #570)
     for h_lbl, h_sub in _iter_active_hypothesis_blocks(cal_doc, w_map or {}):
         if isinstance(h_ro := h_sub.get("rolling_origin"), dict):
             _scan_ro_block(h_ro, f"{h_lbl}.rolling_origin.", fold_ess_direct)
-        elif isinstance(h_sub.get("folds"), (list, dict)):
+        if isinstance(h_sub.get("folds"), (list, dict)):
             _scan_ro_block({"folds": h_sub.get("folds")}, f"{h_lbl}.", fold_ess_direct)
+        for fd_k in ("fit_diagnostics", "fold_diagnostics", "per_fold"):
+            if isinstance(fd_blk := h_sub.get(fd_k), dict):
+                nested_folds = {
+                    fk: fv
+                    for fk, fv in fd_blk.items()
+                    if isinstance(fv, dict) and ("fold" in str(fk).lower() or "rolling" in str(fk).lower())
+                }
+                if nested_folds:
+                    _scan_ro_block({"folds": nested_folds}, f"{h_lbl}.{fd_k}.", fold_ess_direct)
+            elif fd_k != "fit_diagnostics" and isinstance(h_sub.get(fd_k), list):
+                _scan_ro_block({"folds": h_sub[fd_k]}, f"{h_lbl}.{fd_k}.", fold_ess_direct)
+        direct_folds = {
+            fk: fv
+            for fk, fv in h_sub.items()
+            if isinstance(fv, dict)
+            and str(fk).lower() not in ("rolling_origin", "folds", "fit_diagnostics", "fold_diagnostics", "per_fold")
+            and ("fold" in str(fk).lower() or "rolling" in str(fk).lower())
+        }
+        if direct_folds:
+            _scan_ro_block({"folds": direct_folds}, f"{h_lbl}.", fold_ess_direct)
 
     # v4.7.0: Also ingest canonical `convergence.folds` mapping from typed `write_calibration_bundle(...)`
     conv_blk = cal_doc.get("convergence") if isinstance(cal_doc.get("convergence"), dict) else {}
@@ -3237,6 +3487,13 @@ def _audit_ensemble_stacking(cal_doc: dict[str, Any], hard: list[str], warn: lis
             warn.append(str(est["stacking_collapse_warning"]))
         elif eff_n is not None and eff_n <= 1.05:
             warn.append(f"ensemble_stacking collapsed to single model (effective_n_models={eff_n:.2f}, weights={w_map_est})")
+    elif fin_fe:
+        fnm, fmin = min(fin_fe, key=lambda x: x[1])
+        metrics["min_rolling_fold_ess"] = round(fmin, 2)
+        if fmin < 20.0:
+            hard.append(f"critically low rolling-origin fold ESS={fmin:.1f} (<20) on '{fnm}'")
+        elif fmin < 200.0:
+            warn.append(f"low rolling-origin fold ESS={fmin:.1f} (>=20, <200) on '{fnm}'; disclose rolling-fold Monte Carlo caveat")
 
 
 def check_calibration_and_holdout(

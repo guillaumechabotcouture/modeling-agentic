@@ -57,6 +57,12 @@ _HIST_ATTEMPT_KEYS = frozenset({
     "prior_fits", "archived_fits", "ess_history", "adaptation_history",
     "attempt_history", "run_history",
 })
+_REJECTED_HYP_CONTAINER_KEYS = frozenset({
+    "rejected_hypotheses",
+    "discarded_hypotheses",
+    "disqualified_hypotheses",
+    "excluded_hypotheses",
+})
 _CORE_PROD_BLOCKS = frozenset({
     "sampler", "conservation", "pre_lock_sanity", "synthetic_recovery",
     "numerical_integrity", "tail_explosion", "hypotheses", "models", "posterior", "fit",
