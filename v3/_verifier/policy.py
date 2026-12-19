@@ -16,6 +16,7 @@ from v3._verifier.common import (
     PMID_RE,
     _FIXED_INPUT_METRIC_TOKENS,
     _LABEL_REF_RE,
+    _REJECTED_HYP_CONTAINER_KEYS,
     _SCEN_VALUE_COLS,
     _audit_contracted_sweep_variance,
     _collect_fork_invariance,
@@ -102,6 +103,41 @@ def _check_tail_explosion(
     return None
 
 
+def _tail_is_disqualified_child(
+    key_l: str,
+    sub: dict[str, Any],
+    w_map: dict[str, float] | None,
+    *,
+    w_primary: dict[str, float] | None = None,
+    multi_model_reg_active: bool = False,
+    in_rejected_container: bool = False,
+) -> bool:
+    if not key_l or key_l in _TAIL_CORE_BLOCKS or sub.get("disqualified_after_unlock") is True:
+        return False
+    st_l = str(sub.get("status") or "").strip().lower()
+    explicit_rej = (
+        in_rejected_container
+        or sub.get("disqualified") is True
+        or sub.get("discarded") is True
+        or st_l in ("discarded", "excluded", "warmup", "rejected", "disqualified")
+    )
+    w_eff = (
+        w_primary
+        if (w_primary and explicit_rej and not multi_model_reg_active and key_l in w_primary)
+        else w_map
+    )
+    if w_eff and key_l in w_eff and w_eff[key_l] > 1e-6:
+        return False
+    has_other_active = bool(w_eff and any(wk != key_l and wv > 0.05 for wk, wv in w_eff.items()))
+    if sub.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
+        return True
+    if sub.get("disqualified") is True:
+        return not (w_eff and not has_other_active)
+    if in_rejected_container or st_l in ("rejected", "disqualified"):
+        return has_other_active
+    return bool(w_eff and key_l in w_eff and w_eff[key_l] <= 1e-6 and has_other_active)
+
+
 def _scan_dict_tail_explosion(
     obj: Any,
     prefix: str,
@@ -111,15 +147,24 @@ def _scan_dict_tail_explosion(
     in_list_item: bool = False,
     w_map: dict[str, float] | None = None,
     in_active_hyp: bool = False,
+    w_primary: dict[str, float] | None = None,
+    multi_model_reg_active: bool = False,
+    in_rejected_container: bool = False,
 ) -> None:
     if isinstance(obj, dict):
         leaf_k = prefix.split(".")[-1].split("[", 1)[0].lower() if prefix else ""
+        item_k = (
+            str(obj.get("hypothesis") or obj.get("hypothesis_id") or obj.get("model") or obj.get("id") or obj.get("name") or "").strip().lower()
+            if in_list_item
+            else ""
+        )
+        eff_leaf_k = item_k or leaf_k
         st_l = str(obj.get("status") or "").strip().lower()
-        is_weighted_leaf = bool(w_map and leaf_k in w_map and w_map[leaf_k] > 1e-6)
-        if leaf_k not in _TAIL_CORE_BLOCKS and not is_weighted_leaf:
+        is_weighted_leaf = bool(w_map and eff_leaf_k in w_map and w_map[eff_leaf_k] > 1e-6)
+        if eff_leaf_k not in _TAIL_CORE_BLOCKS and not is_weighted_leaf and obj.get("disqualified_after_unlock") is not True:
             if obj.get("discarded") is True or st_l in ("discarded", "excluded", "warmup"):
                 return
-            if in_list_item and st_l in _TAIL_HIST_STATUSES:
+            if in_list_item and leaf_k not in _REJECTED_HYP_CONTAINER_KEYS and st_l in _TAIL_HIST_STATUSES:
                 return
         mean_v = _to_float(obj.get("mean"))
         med_v = next((_to_float(obj[k]) for k in ("median", "p50", "q50") if k in obj and _to_float(obj[k]) is not None), None)
@@ -137,6 +182,14 @@ def _scan_dict_tail_explosion(
             c_active = in_active_hyp or bool(w_map and kl in w_map and w_map[kl] > 1e-6)
             if (kl in _TAIL_SKIP and not c_active) or _is_superseded_hist_key(kl, w_map, in_active_hyp=in_active_hyp, sibling_keys=sib_keys):
                 continue
+            if isinstance(v, dict) and _tail_is_disqualified_child(
+                kl, v, w_map,
+                w_primary=w_primary,
+                multi_model_reg_active=multi_model_reg_active,
+                in_rejected_container=in_rejected_container,
+            ):
+                continue
+            c_rej = (kl in _REJECTED_HYP_CONTAINER_KEYS) and not c_active
             if isinstance(v, (dict, list)):
                 _scan_dict_tail_explosion(
                     v, f"{prefix}.{k}", out,
@@ -144,18 +197,36 @@ def _scan_dict_tail_explosion(
                     in_list_item=False,
                     w_map=w_map,
                     in_active_hyp=c_active,
+                    w_primary=w_primary,
+                    multi_model_reg_active=multi_model_reg_active,
+                    in_rejected_container=c_rej,
                 )
     elif isinstance(obj, list):
         for idx, it in enumerate(obj[:30]):
             if isinstance(it, dict):
+                it_k = str(
+                    it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                ).strip().lower()
+                if it_k and _tail_is_disqualified_child(
+                    it_k, it, w_map,
+                    w_primary=w_primary,
+                    multi_model_reg_active=multi_model_reg_active,
+                    in_rejected_container=in_rejected_container,
+                ):
+                    continue
+                item_lbl = it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("metric") or it.get("scenario") or it.get("strategy") or it.get("name") or it.get("id") or idx
+                it_active = in_active_hyp or bool(it_k and w_map and it_k in w_map and w_map[it_k] > 1e-6)
                 _scan_dict_tail_explosion(
                     it,
-                    f"{prefix}[{it.get('metric') or it.get('scenario') or it.get('strategy') or it.get('name') or idx}]",
+                    f"{prefix}[{item_lbl}]",
                     out,
                     in_ppc_ctx=in_ppc_ctx,
                     in_list_item=True,
                     w_map=w_map,
-                    in_active_hyp=in_active_hyp,
+                    in_active_hyp=it_active,
+                    w_primary=w_primary,
+                    multi_model_reg_active=multi_model_reg_active,
+                    in_rejected_container=False,
                 )
 
 
