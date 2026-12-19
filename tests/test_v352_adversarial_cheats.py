@@ -497,7 +497,7 @@ def test_13_uncapped_claude_cli_g1_autopsy_session_and_typed_caveat_gate() -> No
                     }
             return {"stage": stage, "ok": True, "hard_failures": [], "hard_codes": [], "warnings": [], "metrics": {}}
 
-        cfg = V3Config(app_dir=app, log_dir=logs, max_cal_repairs=0, max_verify_repairs=0)
+        cfg = V3Config(app_dir=app, log_dir=logs, max_cal_repairs=0, max_verify_repairs=0, enable_g1_structural_autopsy=True)
         orch = V3Orchestrator(cfg, builder_runner=b_run, critic_runner=c_run, verify_runner=v_run)
         meta = orch.run("Commission")
         assert "stage2a_g1_structural_autopsy" in seen_tags

@@ -2109,3 +2109,846 @@ def surrogate_smc_calib(
     if all_batches:
         out["compute_telemetry"] = _aggregate_compute_telemetry(all_batches)
     return _finish_surr(out)
+
+
+def _mh_accept_with_offset(
+    lp_old: np.ndarray,
+    lp_new: np.ndarray,
+    log_q_ratio: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Metropolis-Hastings acceptance with optional non-symmetric Jacobian log_q_ratio (e.g. Snooker DE-MCz)."""
+    n = len(lp_new)
+    ok = np.zeros(n, dtype=bool)
+    fin_new = np.isfinite(lp_new) & np.isfinite(log_q_ratio)
+    if not np.any(fin_new):
+        return ok
+    fin_old = np.isfinite(lp_old)
+    from_bad = fin_new & (~fin_old)
+    if np.any(from_bad):
+        ok[from_bad] = True
+    both_fin = fin_new & fin_old
+    if np.any(both_fin):
+        diff = (lp_new[both_fin] - lp_old[both_fin]) + log_q_ratio[both_fin]
+        u = rng.random(int(np.sum(both_fin)))
+        ok[both_fin] = (diff >= 0.0) | (np.log(np.maximum(u, 1e-300)) < diff)
+    return ok
+
+
+def _parse_init_centers_to_z(
+    init_centers: Any,
+    xf: Any,
+    names: list[str],
+    d: int,
+) -> np.ndarray | None:
+    """Convert optional natural-scale `init_centers` (dict, list[dict], 1D/2D array) into (K, d) z-space."""
+    if init_centers is None:
+        return None
+    rows: list[np.ndarray] = []
+    if isinstance(init_centers, dict):
+        rows.append(np.array([float(init_centers[nm]) for nm in names], dtype=float))
+    elif isinstance(init_centers, (list, tuple)) and init_centers and isinstance(init_centers[0], dict):
+        for item in init_centers:
+            if isinstance(item, dict):
+                rows.append(np.array([float(item[nm]) for nm in names], dtype=float))
+    else:
+        arr = np.asarray(init_centers, dtype=float)
+        if arr.ndim == 1:
+            if arr.size != d:
+                raise ValueError(f"init_centers 1D length {arr.size} != prior dimension {d}")
+            rows.append(arr)
+        elif arr.ndim == 2:
+            if arr.shape[1] != d:
+                raise ValueError(f"init_centers shape {arr.shape} incompatible with prior dimension {d}")
+            for i in range(arr.shape[0]):
+                rows.append(arr[i])
+        else:
+            raise ValueError(f"Unsupported init_centers shape {arr.shape}")
+    if not rows:
+        return None
+    X_c = np.vstack(rows)
+    Z_c = xf.to_z(X_c)
+    return np.clip(np.where(np.isfinite(Z_c), Z_c, 0.0), -5.5, 5.5)
+
+
+def de_mcmc_ensemble(
+    loglik_fn: Callable[[dict[str, np.ndarray]], np.ndarray] | None,
+    priors: list[PriorSpec],
+    *,
+    n_replicates: int = 2,
+    n_chains_per_rep: int | None = None,
+    n_steps: int = 3600,
+    burnin_frac: float = 0.30,
+    thin: int = 1,
+    n_post: int = 1000,
+    snooker_prob: float = 0.10,
+    subspace_prob: float = 0.50,
+    mode_jump_prob: float = 0.10,
+    jitter_scale: float = 1e-4,
+    gamma: float | None = None,
+    init_centers: Any = None,
+    init_scale: float = 0.25,
+    init_pilot_draws: int = 256,
+    warmup_adapt_frac: float = 0.25,
+    max_wall_s: float | None = None,
+    eval_budget: int | None = None,
+    seed: int = 42,
+    workers: int = 1,
+    verbose: bool = False,
+    loglik_fn_spec: str | None = None,
+    run_dir: str | Path | None = None,
+    compute_mode: str = "env",
+    chunk_size: int | None = None,
+    cpu_seconds_threshold: float = 120.0,
+    max_core_hours: float | None = None,
+    diagnostics_out_path: str | Path | None = None,
+    diagnostics_label: str = "H1",
+    _compute_module: Any | None = None,
+) -> dict[str, Any]:
+    """High-dimensional Independent-Replicate Differential Evolution MCMC with Snooker DE-MCz moves.
+
+    Designed for sharp, correlated 12-40D mechanistic ODE/SDE posteriors where global importance
+    sampling (`amis_imis` / `tempered_smc_amis`) collapses (`ESS -> 1`, `pareto_k > 1`).
+
+    Key properties (Issue #573):
+      - Runs `n_replicates` strictly independent ensembles (distinct `SeedSequence` child streams,
+        zero cross-replicate communication during initialization, burn-in, or stationary sampling).
+      - Complementary-half vectorized DE-MC (ter Braak 2006) + exact-Jacobian Snooker DE-MCz
+        (ter Braak & Vrugt 2008 Eq. 4) in exact probit-prior unconstrained space (`z ~ N(0, I)`).
+      - Computes honest, non-flattened diagnostics: conservative max of per-walker split-R-hat and
+        independent-replicate split-R-hat (`rhat_method="independent_replicates"` when `n_replicates>=2`),
+        and dependence-aware bulk ESS (`min(walker_ess, W * replicate_mean_ess)`), plus tail ESS and MCSE.
+      - Exports chronologically ordered, replicate-balanced posterior draws (`posterior_replicate_ids`,
+        `posterior_chain_ids`, `posterior_walker_ids`, `replicate_counts`) ready for frozen `.npz` audits
+        and emits `posterior_diagnostics.json` when `diagnostics_out_path` is provided.
+    """
+    if not priors:
+        raise ValueError("de_mcmc_ensemble requires at least one PriorSpec")
+    n_rep = int(n_replicates)
+    if n_rep < 1:
+        raise ValueError("de_mcmc_ensemble requires n_replicates >= 1")
+    d = len(priors)
+    if n_chains_per_rep is None:
+        # DE-MCz archive + frozen preconditioning achieves high ESS and low R-hat with 16 chains/rep
+        # (32 independent chains at n_replicates=2), balancing covariance estimation and sweep length.
+        n_ch = 16
+    else:
+        n_ch = max(6, int(n_chains_per_rep))
+    if n_ch % 2 == 1:
+        n_ch += 1
+    half = n_ch // 2  # >= 3 guarantees 3 distinct complementary walkers for Snooker DE-MCz
+    n_sw = int(n_steps)
+    if n_sw < 4:
+        raise ValueError("de_mcmc_ensemble requires n_steps >= 4")
+    bf = float(burnin_frac)
+    if not (0.0 <= bf < 0.95):
+        raise ValueError("de_mcmc_ensemble requires burnin_frac in [0.0, 0.95)")
+    thin_step = max(1, int(thin))
+    n_p_out = int(n_post)
+    if n_p_out < 1:
+        raise ValueError("de_mcmc_ensemble requires n_post >= 1")
+    sp = float(snooker_prob)
+    if not (0.0 <= sp <= 1.0):
+        raise ValueError("de_mcmc_ensemble requires snooker_prob in [0.0, 1.0]")
+    sub_p = float(subspace_prob)
+    if not (0.0 <= sub_p <= 1.0):
+        raise ValueError("de_mcmc_ensemble requires subspace_prob in [0.0, 1.0]")
+    mjp = float(mode_jump_prob)
+    if not (0.0 <= mjp <= 1.0):
+        raise ValueError("de_mcmc_ensemble requires mode_jump_prob in [0.0, 1.0]")
+    jit = max(0.0, float(jitter_scale))
+    i_scale = max(1e-4, float(init_scale))
+    pilot_n = max(0, int(init_pilot_draws))
+    waf = float(np.clip(float(warmup_adapt_frac), 0.0, 0.5))
+    if max_wall_s is not None and (not math.isfinite(float(max_wall_s)) or float(max_wall_s) <= 0.0):
+        raise ValueError("de_mcmc_ensemble requires finite max_wall_s > 0 when set")
+    if eval_budget is not None and int(eval_budget) < n_rep * n_ch:
+        raise ValueError(f"de_mcmc_ensemble eval_budget={eval_budget} < initial walkers {n_rep * n_ch}")
+
+    from v3.lib.calib import (
+        _ProbitPriorTransform,
+        _emit_posterior_sidecar,
+        _make_loglik_evaluator,
+        _round_sig,
+        _tempered_ess,
+        parallel_pool,
+    )
+
+    M_tot = n_rep * n_ch
+    eff_chunk = int(chunk_size) if chunk_size is not None else max(1, min(256, max(M_tot // 4, 1)))
+    _eval_loglik, compute_batches = _make_loglik_evaluator(
+        loglik_fn,
+        loglik_fn_spec=loglik_fn_spec,
+        run_dir=run_dir,
+        compute_mode=compute_mode,
+        chunk_size=eff_chunk,
+        cpu_seconds_threshold=cpu_seconds_threshold,
+        max_core_hours=max_core_hours,
+        purpose_prefix="de_mcmc_ensemble",
+        _compute_module=_compute_module,
+    )
+
+    t_start = time.monotonic()
+    deadline = (t_start + float(max_wall_s)) if max_wall_s is not None else None
+    ss = np.random.SeedSequence(int(seed))
+    child_seeds = ss.spawn(n_rep + 1)
+    master_rng = np.random.default_rng(child_seeds[0])
+    rep_rngs = [np.random.default_rng(cs) for cs in child_seeds[1:]]
+
+    xf = _ProbitPriorTransform(priors)
+    names = xf.names
+    prior_draws = {p.name: p.sample(max(2000, n_p_out), master_rng) for p in priors}
+    parsed_centers = _parse_init_centers_to_z(init_centers, xf, names, d)
+
+    evals = 0
+
+    def _eval_z(Z_in: np.ndarray, purpose: str) -> np.ndarray:
+        nonlocal evals
+        Z_2d = np.atleast_2d(np.asarray(Z_in, dtype=float))
+        X_2d = xf.to_theta(Z_2d)
+        th_dict = {names[j]: X_2d[:, j] for j in range(d)}
+        vals = np.asarray(_eval_loglik(th_dict, purpose), dtype=float).ravel()
+        if vals.size != len(Z_2d):
+            raise ValueError(f"loglik_fn returned {vals.size} values for {len(Z_2d)} draws")
+        evals += len(Z_2d)
+        return np.where(np.isfinite(vals), vals, -np.inf)
+
+    # Independent per-replicate initialization
+    Z_cur = np.empty((n_rep, n_ch, d), dtype=float)
+    ll_cur = np.full((n_rep, n_ch), -np.inf, dtype=float)
+    init_evals = 0
+
+    with parallel_pool(max_workers=(int(workers) if workers and int(workers) > 1 else None)):
+        if parsed_centers is not None:
+            n_c = len(parsed_centers)
+            for r in range(n_rep):
+                rg = rep_rngs[r]
+                c_idx = np.arange(n_ch) % n_c if n_c >= n_rep else np.full(n_ch, r % n_c, dtype=int)
+                if n_c >= n_rep:
+                    # Distinct center offset per replicate when multiple centers provided
+                    base_c = parsed_centers[(c_idx + r) % n_c]
+                else:
+                    base_c = parsed_centers[c_idx]
+                scales = np.where(np.arange(n_ch) < (n_ch * 3) // 4, i_scale, 2.5 * i_scale)[:, None]
+                Z_cur[r] = np.clip(base_c + scales * rg.standard_normal((n_ch, d)), -5.5, 5.5)
+            ll_cur = _eval_z(Z_cur.reshape(-1, d), "demcmc_init_centers").reshape(n_rep, n_ch)
+            init_evals = evals
+        elif pilot_n > 0 and (eval_budget is None or eval_budget >= n_rep * (pilot_n + n_ch * 6)):
+            Z_pil = np.stack([rep_rngs[r].standard_normal((pilot_n, d)) for r in range(n_rep)], axis=0)
+            ll_pil = _eval_z(Z_pil.reshape(-1, d), "demcmc_init_pilot").reshape(n_rep, pilot_n)
+            for r in range(n_rep):
+                rg = rep_rngs[r]
+                fin_r = np.isfinite(ll_pil[r])
+                if int(np.sum(fin_r)) >= 2:
+                    b_init = _solve_next_beta(ll_pil[r], 0.0, float(max(n_ch // 2, 4)))
+                    _, w_init = _tempered_ess(ll_pil[r], b_init)
+                    anc = _systematic_resample(w_init, n_ch, rg, permute=True)
+                    scales = np.where(np.arange(n_ch) < (n_ch * 3) // 4, i_scale, 2.0 * i_scale)[:, None]
+                    Z_cur[r] = np.clip(Z_pil[r, anc] + scales * rg.standard_normal((n_ch, d)), -5.5, 5.5)
+                elif int(np.sum(fin_r)) == 1:
+                    only_z = Z_pil[r, fin_r][0]
+                    Z_cur[r] = np.clip(only_z[None, :] + i_scale * rg.standard_normal((n_ch, d)), -5.5, 5.5)
+                else:
+                    Z_cur[r] = rg.standard_normal((n_ch, d))
+            ll_cur = _eval_z(Z_cur.reshape(-1, d), "demcmc_init_walkers").reshape(n_rep, n_ch)
+            init_evals = evals
+        else:
+            for r in range(n_rep):
+                Z_cur[r] = rep_rngs[r].standard_normal((n_ch, d))
+            ll_cur = _eval_z(Z_cur.reshape(-1, d), "demcmc_init_prior").reshape(n_rep, n_ch)
+            init_evals = evals
+
+        # Repair any non-finite initial walkers strictly within their own replicate (<= 3 vectorized retries)
+        for retry in range(3):
+            bad_mask = ~np.isfinite(ll_cur)
+            if not np.any(bad_mask):
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if eval_budget is not None and evals + int(np.sum(bad_mask)) > int(eval_budget):
+                break
+            Z_fix_list: list[np.ndarray] = []
+            fix_coords: list[tuple[int, int]] = []
+            for r in range(n_rep):
+                rg = rep_rngs[r]
+                fin_idx = np.flatnonzero(np.isfinite(ll_cur[r]))
+                bad_idx = np.flatnonzero(bad_mask[r])
+                if bad_idx.size == 0:
+                    continue
+                if fin_idx.size > 0:
+                    picks = rg.choice(fin_idx, size=bad_idx.size, replace=True)
+                    cand = np.clip(
+                        Z_cur[r, picks] + (0.15 * (0.5**retry)) * rg.standard_normal((bad_idx.size, d)),
+                        -5.5, 5.5,
+                    )
+                else:
+                    cand = rg.standard_normal((bad_idx.size, d))
+                for k_i, w_i in enumerate(bad_idx):
+                    Z_fix_list.append(cand[k_i])
+                    fix_coords.append((r, int(w_i)))
+            if not Z_fix_list:
+                break
+            ll_fix = _eval_z(np.vstack(Z_fix_list), f"demcmc_init_repair_{retry + 1}")
+            for k_i, (r, w_i) in enumerate(fix_coords):
+                if np.isfinite(ll_fix[k_i]):
+                    Z_cur[r, w_i] = Z_fix_list[k_i]
+                    ll_cur[r, w_i] = ll_fix[k_i]
+
+        if not np.any(np.isfinite(ll_cur)):
+            elapsed_tot = time.monotonic() - t_start
+            out_deg = _degenerate_result(
+                names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
+                elapsed_tot=elapsed_tot, stopped_reason="zero_mass", compute_batches=compute_batches,
+                extra={"sampler": "de_mcmc_ensemble", "rhat_method": "independent_replicates" if n_rep >= 2 else "split_chains"},
+            )
+            return _emit_posterior_sidecar(
+                out_deg, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+            )
+
+        gamma0 = float(gamma) if (gamma is not None and math.isfinite(float(gamma)) and float(gamma) > 0.0) else (2.38 / math.sqrt(max(2 * d, 1)))
+        # Keep scale factor close to ter Braak's theoretical optimum (prevent cold-start descent from crushing gamma)
+        gam_lo, gam_hi = 0.65 * gamma0, 1.60 * gamma0
+        gammas = [gamma0 for _ in range(n_rep)]
+
+        burn_target = int(round(bf * n_sw))
+        # Burn-in phases strictly precede stationary draws:
+        #   - outlier walker repair only in first 35% of burn-in (Vrugt et al. 2009 DREAM outlier handler)
+        #   - mid-burnin eigenbasis refreshes at 40% & 70% of burn-in (speeds cold 20-35D contraction!)
+        #   - gentle gamma + rw_scale adaptation during [35%, 90%] of burn-in (AFTER initial descent!)
+        #   - at sw == burn_target, freeze each replicate's independent DE-MCz state archive `Z_arch[r]`,
+        #     orthogonal eigenbasis `precond_chols[r]`, `gammas[r]`, and `rw_scales[r]` — NEVER updated
+        #     again during stationary sampling -> 100% exact time-homogeneous detailed balance!
+        outlier_end_sw = int(round(0.35 * burn_target)) if burn_target >= 10 else 0
+        adapt_start_sw = int(round(0.35 * burn_target)) if burn_target >= 12 else (burn_target + 1)
+        adapt_end_sw = int(round(0.92 * burn_target)) if burn_target >= 12 else 0
+        mid_chol_sws = (
+            {int(round(0.40 * burn_target)), int(round(0.70 * burn_target))}
+            if (d >= 4 and burn_target >= 20)
+            else set()
+        )
+        freeze_sw = burn_target if burn_target >= 8 else 0
+        adapt_steps = max(outlier_end_sw, adapt_end_sw, freeze_sw)
+        precond_chols: list[np.ndarray] | None = None
+        frozen_archives: list[np.ndarray] | None = None
+        full_rw_scale0 = 2.38 / math.sqrt(max(d, 1))
+        rw_scales = [full_rw_scale0 for _ in range(n_rep)]
+        rw_lo, rw_hi = 0.25 * full_rw_scale0, 2.50 * full_rw_scale0
+
+        def _fit_rep_basis(win_sweeps: int) -> list[np.ndarray]:
+            """Fit orthogonal principal-axis square root E_r = V_r * sqrt(lam_r) strictly per replicate.
+
+            Accounts for burn-in autocorrelation via conservative shrinkage (`n_eff_est`) so high-D
+            sample covariances never suffer Marchenko-Pastur eigenvalue distortion.
+            """
+            from v3.lib.calib import _regularize_cov, _shrink_cov
+
+            basis_list: list[np.ndarray] = []
+            for r_i in range(n_rep):
+                wz = np.concatenate([x[r_i] for x in trace_Z_list[-win_sweeps:]], axis=0)
+                wl = np.concatenate([y[r_i] for y in trace_ll_list[-win_sweeps:]], axis=0)
+                fw = np.isfinite(wl)
+                pts = wz[fw]
+                if len(pts) >= max(d + 2, 12):
+                    raw_cov = np.atleast_2d(np.cov(pts, rowvar=False))
+                    # Burn-in states are correlated across sweeps (~10-40x), so shrink using realistic n_eff
+                    n_eff_est = max(float(n_ch), float(len(pts)) / float(max(d, 10)))
+                    cov_r = _regularize_cov(_shrink_cov(raw_cov, n_eff_est), min_eig_floor=1e-6, rel_eig_floor=0.005)
+                    eigvals, eigvecs = np.linalg.eigh(0.5 * (cov_r + cov_r.T))
+                    eigvals = np.maximum(eigvals, 1e-8)
+                    Er = eigvecs * np.sqrt(eigvals)[None, :]
+                else:
+                    Er = np.eye(d, dtype=float)
+                basis_list.append(Er)
+            return basis_list
+
+        trace_Z_list: list[np.ndarray] = []
+        trace_ll_list: list[np.ndarray] = []
+        de_accs: list[float] = []
+        snooker_accs: list[float] = []
+        stopped_reason = "n_steps"
+        steps_done = 0
+
+        for sw in range(1, n_sw + 1):
+            if deadline is not None and time.monotonic() >= deadline:
+                stopped_reason = "max_wall_s"
+                break
+            if eval_budget is not None and evals + M_tot > int(eval_budget):
+                stopped_reason = "eval_budget"
+                break
+
+            rep_de_acc = [0.0 for _ in range(n_rep)]
+            rep_de_cnt = [0 for _ in range(n_rep)]
+            rep_rw_acc = [0.0 for _ in range(n_rep)]
+            rep_rw_cnt = [0 for _ in range(n_rep)]
+            sw_de_ok = 0
+            sw_de_n = 0
+            sw_sn_ok = 0
+            sw_sn_n = 0
+
+            # Stationary phase (sw > freeze_sw, frozen_archives & precond_chols strictly fixed):
+            # 100% vectorized single-batch updates alternating 60% full-D preconditioned RW + 40% frozen-archive DE-MCz / Snooker!
+            if frozen_archives is not None and sw > freeze_sw:
+                if precond_chols is not None and (sw % 5 in (1, 2, 4)):
+                    # Optimal Roberts-Rosenthal full-D whitened RW along frozen per-replicate eigenbasis
+                    Z_prop_all = np.empty((n_rep, n_ch, d), dtype=float)
+                    for r in range(n_rep):
+                        rg = rep_rngs[r]
+                        Lr = precond_chols[r]
+                        eps = rg.standard_normal((n_ch, d))
+                        Z_prop_all[r] = Z_cur[r] + rw_scales[r] * (eps @ Lr.T)
+                    ll_prop_all = _eval_z(Z_prop_all.reshape(-1, d), f"demcmc_sw{sw}_rw").reshape(n_rep, n_ch)
+                    for r in range(n_rep):
+                        lp_old = _eval_logpost_tempered(Z_cur[r], ll_cur[r], 1.0)
+                        lp_new = _eval_logpost_tempered(Z_prop_all[r], ll_prop_all[r], 1.0)
+                        ok = _mh_accept(lp_old, lp_new, rep_rngs[r])
+                        if np.any(ok):
+                            Z_cur[r, ok], ll_cur[r, ok] = Z_prop_all[r, ok], ll_prop_all[r, ok]
+                        sw_de_ok += int(np.sum(ok))
+                        sw_de_n += n_ch
+                else:
+                    # Frozen-archive DE-MCz + exact-Jacobian Snooker DE-MCz (single vectorized batch!)
+                    Z_prop_all = np.empty((n_rep, n_ch, d), dtype=float)
+                    log_q_all = np.zeros((n_rep, n_ch), dtype=float)
+                    is_sn_all = np.zeros((n_rep, n_ch), dtype=bool)
+                    for r in range(n_rep):
+                        rg = rep_rngs[r]
+                        Z_ar = frozen_archives[r]
+                        n_ar = len(Z_ar)
+                        use_sn = (sp > 0.0) and (n_ar >= 3)
+                        sn_flags = (rg.random(n_ch) < sp) if use_sn else np.zeros(n_ch, dtype=bool)
+                        is_sn_all[r] = sn_flags
+                        de_idx = np.flatnonzero(~sn_flags)
+                        if de_idx.size > 0:
+                            i1 = rg.integers(0, n_ar, size=de_idx.size)
+                            i2 = (i1 + rg.integers(1, max(n_ar, 2), size=de_idx.size)) % n_ar
+                            g_vec = np.where(rg.random(de_idx.size) < mjp, 1.0, gammas[r])[:, None]
+                            noise = (jit * rg.standard_normal((de_idx.size, d))) if jit > 0.0 else 0.0
+                            Z_prop_all[r, de_idx] = Z_cur[r, de_idx] + g_vec * (Z_ar[i1] - Z_ar[i2]) + noise
+                        sn_idx = np.flatnonzero(sn_flags)
+                        if sn_idx.size > 0:
+                            for idx_w in sn_idx:
+                                picks = rg.choice(n_ar, size=3, replace=False)
+                                zs, zr1, zr2 = Z_ar[picks[0]], Z_ar[picks[1]], Z_ar[picks[2]]
+                                u_vec = Z_cur[r, idx_w] - zs
+                                norm_u = float(np.linalg.norm(u_vec))
+                                if norm_u <= 1e-12 or not math.isfinite(norm_u):
+                                    is_sn_all[r, idx_w] = False
+                                    g_val = 1.0 if rg.random() < mjp else gammas[r]
+                                    Z_prop_all[r, idx_w] = Z_cur[r, idx_w] + g_val * (zr1 - zr2) + (
+                                        jit * rg.standard_normal(d) if jit > 0.0 else 0.0
+                                    )
+                                    log_q_all[r, idx_w] = 0.0
+                                    continue
+                                e_dir = u_vec / norm_u
+                                zp1 = float(np.dot(zr1, e_dir))
+                                zp2 = float(np.dot(zr2, e_dir))
+                                gam_s = float(rg.uniform(1.2, 2.2))
+                                zp = Z_cur[r, idx_w] + gam_s * (zp1 - zp2) * e_dir
+                                norm_p = float(np.linalg.norm(zp - zs))
+                                Z_prop_all[r, idx_w] = zp
+                                if norm_p <= 1e-12 or not math.isfinite(norm_p):
+                                    log_q_all[r, idx_w] = -np.inf
+                                else:
+                                    log_q_all[r, idx_w] = float(d - 1) * (math.log(norm_p) - math.log(norm_u))
+                    ll_prop_all = _eval_z(Z_prop_all.reshape(-1, d), f"demcmc_sw{sw}_demcz").reshape(n_rep, n_ch)
+                    for r in range(n_rep):
+                        lp_old = _eval_logpost_tempered(Z_cur[r], ll_cur[r], 1.0)
+                        lp_new = _eval_logpost_tempered(Z_prop_all[r], ll_prop_all[r], 1.0)
+                        ok = _mh_accept_with_offset(lp_old, lp_new, log_q_all[r], rep_rngs[r])
+                        if np.any(ok):
+                            Z_cur[r, ok], ll_cur[r, ok] = Z_prop_all[r, ok], ll_prop_all[r, ok]
+                        sn_m = is_sn_all[r]
+                        de_m = ~sn_m
+                        sw_de_ok += int(np.sum(ok[de_m]))
+                        sw_de_n += int(np.sum(de_m))
+                        sw_sn_ok += int(np.sum(ok[sn_m]))
+                        sw_sn_n += int(np.sum(sn_m))
+            elif precond_chols is not None and (sw % 2 == 0):
+                # Mid-burnin eigenbasis-preconditioned sweep to accelerate high-D basin contraction
+                Z_prop_all = np.empty((n_rep, n_ch, d), dtype=float)
+                for r in range(n_rep):
+                    rg = rep_rngs[r]
+                    Lr = precond_chols[r]
+                    eps = rg.standard_normal((n_ch, d))
+                    Z_prop_all[r] = Z_cur[r] + rw_scales[r] * (eps @ Lr.T)
+                ll_prop_all = _eval_z(Z_prop_all.reshape(-1, d), f"demcmc_sw{sw}_burn_rw").reshape(n_rep, n_ch)
+                for r in range(n_rep):
+                    lp_old = _eval_logpost_tempered(Z_cur[r], ll_cur[r], 1.0)
+                    lp_new = _eval_logpost_tempered(Z_prop_all[r], ll_prop_all[r], 1.0)
+                    ok = _mh_accept(lp_old, lp_new, rep_rngs[r])
+                    if np.any(ok):
+                        Z_cur[r, ok], ll_cur[r, ok] = Z_prop_all[r, ok], ll_prop_all[r, ok]
+                    ok_r = int(np.sum(ok))
+                    rep_rw_acc[r] += ok_r
+                    rep_rw_cnt[r] += n_ch
+                    sw_de_ok += ok_r
+                    sw_de_n += n_ch
+            else:
+                for h_idx, (a0, a1, b0, b1) in enumerate(((0, half, half, n_ch), (half, n_ch, 0, half))):
+                    na, nb = a1 - a0, b1 - b0
+                    Z_prop = np.empty((n_rep, na, d), dtype=float)
+                    log_q = np.zeros((n_rep, na), dtype=float)
+                    is_sn_mask = np.zeros((n_rep, na), dtype=bool)
+
+                    for r in range(n_rep):
+                        rg = rep_rngs[r]
+                        Za = Z_cur[r, a0:a1]
+                        Zb = Z_cur[r, b0:b1]
+                        use_sn = (sp > 0.0) and (nb >= 3)
+                        sn_flags = (rg.random(na) < sp) if use_sn else np.zeros(na, dtype=bool)
+                        is_sn_mask[r] = sn_flags
+
+                        de_idx = np.flatnonzero(~sn_flags)
+                        if de_idx.size > 0:
+                            i1 = rg.integers(0, nb, size=de_idx.size)
+                            i2 = (i1 + rg.integers(1, nb, size=de_idx.size)) % nb
+                            diff_mat = Zb[i1] - Zb[i2]
+                            use_sub = (d >= 4) and (sub_p > 0.0) and (rg.random() < sub_p)
+                            if use_sub:
+                                max_k = max(2, min(d - 1, max(3, d // 3)))
+                                k_sub = int(rg.integers(1, max_k + 1))
+                                sub_dims = rg.choice(d, size=k_sub, replace=False)
+                                g_sub = 2.38 / math.sqrt(max(2 * k_sub, 1))
+                                scale_rel = gammas[r] / max(gamma0, 1e-12)
+                                g_vec = np.where(rg.random(de_idx.size) < mjp, 1.0, g_sub * scale_rel)[:, None]
+                                prop_sub = Za[de_idx].copy()
+                                step_sub = g_vec * diff_mat[:, sub_dims]
+                                if jit > 0.0:
+                                    step_sub = step_sub + jit * rg.standard_normal((de_idx.size, k_sub))
+                                prop_sub[:, sub_dims] += step_sub
+                                Z_prop[r, de_idx] = prop_sub
+                            else:
+                                g_vec = np.where(rg.random(de_idx.size) < mjp, 1.0, gammas[r])[:, None]
+                                noise = (jit * rg.standard_normal((de_idx.size, d))) if jit > 0.0 else 0.0
+                                Z_prop[r, de_idx] = Za[de_idx] + g_vec * diff_mat + noise
+
+                        sn_idx = np.flatnonzero(sn_flags)
+                        if sn_idx.size > 0:
+                            for idx_a in sn_idx:
+                                picks = rg.choice(nb, size=3, replace=False)
+                                zs, zr1, zr2 = Zb[picks[0]], Zb[picks[1]], Zb[picks[2]]
+                                u_vec = Za[idx_a] - zs
+                                norm_u = float(np.linalg.norm(u_vec))
+                                if norm_u <= 1e-12 or not math.isfinite(norm_u):
+                                    is_sn_mask[r, idx_a] = False
+                                    g_val = 1.0 if rg.random() < mjp else gammas[r]
+                                    Z_prop[r, idx_a] = Za[idx_a] + g_val * (zr1 - zr2) + (
+                                        jit * rg.standard_normal(d) if jit > 0.0 else 0.0
+                                    )
+                                    log_q[r, idx_a] = 0.0
+                                    continue
+                                e_dir = u_vec / norm_u
+                                zp1 = float(np.dot(zr1, e_dir))
+                                zp2 = float(np.dot(zr2, e_dir))
+                                gam_s = float(rg.uniform(1.2, 2.2))
+                                zp = Za[idx_a] + gam_s * (zp1 - zp2) * e_dir
+                                norm_p = float(np.linalg.norm(zp - zs))
+                                Z_prop[r, idx_a] = zp
+                                if norm_p <= 1e-12 or not math.isfinite(norm_p):
+                                    log_q[r, idx_a] = -np.inf
+                                else:
+                                    log_q[r, idx_a] = float(d - 1) * (math.log(norm_p) - math.log(norm_u))
+
+                    ll_prop = _eval_z(Z_prop.reshape(-1, d), f"demcmc_sw{sw}_h{h_idx + 1}").reshape(n_rep, na)
+
+                    for r in range(n_rep):
+                        lp_old = _eval_logpost_tempered(Z_cur[r, a0:a1], ll_cur[r, a0:a1], 1.0)
+                        lp_new = _eval_logpost_tempered(Z_prop[r], ll_prop[r], 1.0)
+                        ok = _mh_accept_with_offset(lp_old, lp_new, log_q[r], rep_rngs[r])
+                        if np.any(ok):
+                            Z_sub, ll_sub = Z_cur[r, a0:a1], ll_cur[r, a0:a1]
+                            Z_sub[ok], ll_sub[ok] = Z_prop[r, ok], ll_prop[r, ok]
+                            Z_cur[r, a0:a1], ll_cur[r, a0:a1] = Z_sub, ll_sub
+                        sn_m = is_sn_mask[r]
+                        de_m = ~sn_m
+                        n_de_r = int(np.sum(de_m))
+                        n_sn_r = int(np.sum(sn_m))
+                        if n_de_r > 0:
+                            ok_de_r = int(np.sum(ok[de_m]))
+                            rep_de_acc[r] += ok_de_r
+                            rep_de_cnt[r] += n_de_r
+                            sw_de_ok += ok_de_r
+                            sw_de_n += n_de_r
+                        if n_sn_r > 0:
+                            sw_sn_ok += int(np.sum(ok[sn_m]))
+                            sw_sn_n += n_sn_r
+
+            # Strictly burn-in-only outlier walker replacement (within each independent replicate!)
+            if outlier_end_sw > 0 and sw <= outlier_end_sw and sw % 10 == 0:
+                for r in range(n_rep):
+                    lp_r = _eval_logpost_tempered(Z_cur[r], ll_cur[r], 1.0)
+                    fin_r = np.isfinite(lp_r)
+                    if int(np.sum(fin_r)) < max(4, n_ch // 2):
+                        continue
+                    q25, q50, q75 = np.quantile(lp_r[fin_r], [0.25, 0.50, 0.75])
+                    iqr = max(float(q75 - q25), 1.0)
+                    out_idx = np.flatnonzero((~fin_r) | (lp_r < q25 - 2.0 * iqr))
+                    good_idx = np.flatnonzero(fin_r & (lp_r >= q50))
+                    if out_idx.size > 0 and good_idx.size > 0:
+                        donors = rep_rngs[r].choice(good_idx, size=out_idx.size, replace=True)
+                        Z_cur[r, out_idx] = Z_cur[r, donors].copy()
+                        ll_cur[r, out_idx] = ll_cur[r, donors].copy()
+
+            # Strictly bounded mid-burnin scale adaptation (frozen BEFORE stationary draws begin)
+            if adapt_start_sw <= sw <= adapt_end_sw:
+                for r in range(n_rep):
+                    if gamma is None and rep_de_cnt[r] > 0:
+                        acc_r = rep_de_acc[r] / float(rep_de_cnt[r])
+                        gammas[r] = float(np.clip(gammas[r] * math.exp(0.15 * (acc_r - 0.25)), gam_lo, gam_hi))
+                    if rep_rw_cnt[r] > 0:
+                        acc_rw_r = rep_rw_acc[r] / float(rep_rw_cnt[r])
+                        rw_scales[r] = float(np.clip(rw_scales[r] * math.exp(0.15 * (acc_rw_r - 0.24)), rw_lo, rw_hi))
+
+            steps_done = sw
+            if sw_de_n > 0:
+                de_accs.append(sw_de_ok / float(sw_de_n))
+            if sw_sn_n > 0:
+                snooker_accs.append(sw_sn_ok / float(sw_sn_n))
+            trace_Z_list.append(Z_cur.copy())
+            trace_ll_list.append(ll_cur.copy())
+
+            if sw in mid_chol_sws and len(trace_Z_list) >= 8:
+                precond_chols = _fit_rep_basis(max(8, len(trace_Z_list) // 3))
+
+            # At end of burn-in (sw == freeze_sw), freeze each replicate's independent archive & eigenbasis
+            # using strictly the converged tail third of burn-in (never polluted by cold initial tail draws!)
+            if freeze_sw > 0 and sw == freeze_sw and len(trace_Z_list) >= 6:
+                win_f = max(6, len(trace_Z_list) // 3)
+                if d >= 2:
+                    precond_chols = _fit_rep_basis(win_f)
+                arch_list: list[np.ndarray] = []
+                for r_i in range(n_rep):
+                    wz = np.concatenate([x[r_i] for x in trace_Z_list[-win_f:]], axis=0)
+                    wl = np.concatenate([y[r_i] for y in trace_ll_list[-win_f:]], axis=0)
+                    fw = np.isfinite(wl)
+                    pts = wz[fw] if int(np.sum(fw)) >= 4 else Z_cur[r_i].copy()
+                    if len(pts) > 1024:
+                        pick_a = np.linspace(0, len(pts) - 1, num=1024, dtype=int)
+                        pts = pts[pick_a]
+                    arch_list.append(pts.copy())
+                frozen_archives = arch_list
+
+            if verbose and (sw % max(1, n_sw // 8) == 0 or sw == n_sw):
+                el = time.monotonic() - t_start
+                a_de = de_accs[-1] if de_accs else 0.0
+                print(
+                    f"[calib:de-mcmc] sw={sw}/{n_sw} acc_de={a_de:.2f} "
+                    f"med_ll={float(np.nanmedian(ll_cur)):.2f} evals={evals} elapsed={el:.1f}s",
+                    flush=True,
+                )
+
+    elapsed_tot = time.monotonic() - t_start
+    # Strictly discard ALL adapted sweeps AND burn-in sweeps
+    burn_applied = max(adapt_steps, int(round(bf * steps_done)))
+    if steps_done <= burn_applied:
+        out_deg_b = _degenerate_result(
+            names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
+            elapsed_tot=elapsed_tot, stopped_reason=stopped_reason, compute_batches=compute_batches,
+            extra={"sampler": "de_mcmc_ensemble", "rhat_method": "independent_replicates" if n_rep >= 2 else "split_chains"},
+        )
+        return _emit_posterior_sidecar(
+            out_deg_b, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
+
+    trace_Z = np.stack(trace_Z_list, axis=0)   # (S_done, R, W, d)
+    trace_ll = np.stack(trace_ll_list, axis=0)  # (S_done, R, W)
+    post_Z = trace_Z[burn_applied::thin_step]
+    post_ll = trace_ll[burn_applied::thin_step]
+    fin_post = np.isfinite(post_ll)
+    if not np.any(fin_post):
+        out_deg_p = _degenerate_result(
+            names, prior_draws, n_total_evals=evals, n_lik_evals=evals,
+            elapsed_tot=elapsed_tot, stopped_reason="zero_mass", compute_batches=compute_batches,
+            extra={"sampler": "de_mcmc_ensemble", "rhat_method": "independent_replicates" if n_rep >= 2 else "split_chains"},
+        )
+        return _emit_posterior_sidecar(
+            out_deg_p, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+        )
+
+    # Honest walker-level + independent-replicate diagnostics (never flatten walkers!)
+    S_kept = post_Z.shape[0]
+    all_reps_valid = all(bool(np.any(fin_post[:, r, :])) for r in range(n_rep))
+    chains_all = np.transpose(post_Z, (1, 2, 0, 3)).reshape(M_tot, S_kept, d)
+    ll_chains = np.transpose(post_ll, (1, 2, 0)).reshape(M_tot, S_kept)
+    valid_chain_mask = np.all(np.isfinite(ll_chains), axis=1)
+
+    if np.any(valid_chain_mask):
+        chains_diag = chains_all[valid_chain_mask]
+        ess_walker_vec, _, _ = _vehtari_bulk_ess_chains(chains_diag)
+        tail_ess_vec, tail_ess_min, tail_ess_med = _vehtari_tail_ess_chains(chains_diag)
+        theta_chains_diag = xf.to_theta(chains_diag.reshape(-1, d)).reshape(chains_diag.shape)
+        raw_ess_vec = _vehtari_raw_ess_chains(theta_chains_diag)
+        rhat_walker_vec = _vehtari_split_rhat_per_param(chains_diag)
+    else:
+        ess_walker_vec = np.zeros(d, dtype=float)
+        tail_ess_vec = np.zeros(d, dtype=float)
+        raw_ess_vec = np.zeros(d, dtype=float)
+        tail_ess_min, tail_ess_med = 0.0, 0.0
+        rhat_walker_vec = np.full(d, float("inf"), dtype=float)
+
+    chain_ll_agreement = _compute_chain_loglik_agreement(
+        ll_chains, chains_all, group_size=n_ch, density_kind="exact_loglik",
+    )
+
+    if n_rep >= 2 and all_reps_valid:
+        rep_means_seq = np.empty((n_rep, S_kept, d), dtype=float)
+        for r in range(n_rep):
+            for t_i in range(S_kept):
+                fm = fin_post[t_i, r]
+                rep_means_seq[r, t_i] = np.mean(post_Z[t_i, r, fm], axis=0) if np.any(fm) else np.nan
+        rhat_rep_vec = _vehtari_split_rhat_per_param(rep_means_seq)
+        # Walker-level split-R-hat across ALL (R * W) chains from independent replicates captures BOTH
+        # stuck walkers AND replicate mode trapping without the df=(2R-1) small-sample variance spike of
+        # 2-chain mean series (consistent with waste_free_smc_mcmc). Also compute pooled replicate-level
+        # split-R-hat on balanced replicate draws as an explicit cross-replicate disagreement check.
+        rhats_vec = rhat_walker_vec.copy()
+        ess_vec = ess_walker_vec.copy()
+        rep_means = np.nanmean(rep_means_seq, axis=1)
+        pooled_sd = np.maximum(np.std(post_Z[fin_post], axis=0), 1e-12)
+        max_rep_zdiff = float(np.max(np.ptp(rep_means, axis=0) / pooled_sd))
+        rhat_method = "independent_replicates"
+    elif not all_reps_valid:
+        rhat_rep_vec = np.full(d, float("inf"), dtype=float)
+        ess_vec = np.zeros(d, dtype=float)
+        rhats_vec = np.full(d, float("inf"), dtype=float)
+        max_rep_zdiff = float("inf")
+        rhat_method = "independent_replicates" if n_rep >= 2 else "split_chains"
+    else:
+        rhat_rep_vec = rhat_walker_vec.copy()
+        ess_vec = ess_walker_vec.copy()
+        rhats_vec = rhat_walker_vec.copy()
+        max_rep_zdiff = 0.0
+        rhat_method = "split_chains"
+
+    ess_min = float(np.min(ess_vec)) if d else 0.0
+    ess_med = float(np.median(ess_vec)) if d else 0.0
+    rhat_max_val = _reduce_rhat_max(rhats_vec)
+    rhat_walker_max = _reduce_rhat_max(rhat_walker_vec)
+    rhat_rep_max = _reduce_rhat_max(rhat_rep_vec)
+
+    # Chronologically ordered, replicate-balanced export (preserves sweep order per replicate for frozen split-R-hat!)
+    # Shape of post_Z is (S_kept, R, W, d); gather finite draws per replicate in chronological (sweep, walker) order.
+    rep_X_blocks: list[np.ndarray] = []
+    rep_w_blocks: list[np.ndarray] = []
+    rep_ll_blocks: list[np.ndarray] = []
+    for r in range(n_rep):
+        fin_r = fin_post[:, r, :]  # (S_kept, W)
+        sw_idx, wk_idx = np.nonzero(fin_r)
+        if sw_idx.size > 0:
+            Z_r = post_Z[sw_idx, r, wk_idx, :]
+            rep_X_blocks.append(xf.to_theta(Z_r))
+            rep_w_blocks.append(r * n_ch + wk_idx.astype(int))
+            rep_ll_blocks.append(post_ll[sw_idx, r, wk_idx])
+        else:
+            rep_X_blocks.append(np.empty((0, d), dtype=float))
+            rep_w_blocks.append(np.empty(0, dtype=int))
+            rep_ll_blocks.append(np.empty(0, dtype=float))
+
+    non_empty_reps = [r for r in range(n_rep) if len(rep_X_blocks[r]) > 0]
+    base_q, rem_q = divmod(n_p_out, len(non_empty_reps))
+    sel_X_parts: list[np.ndarray] = []
+    sel_rep_parts: list[np.ndarray] = []
+    sel_wk_parts: list[np.ndarray] = []
+    replicate_counts: dict[str, int] = {str(r): 0 for r in range(n_rep)}
+    for pos, r in enumerate(non_empty_reps):
+        k_take = base_q + (1 if pos < rem_q else 0)
+        if k_take <= 0:
+            continue
+        n_avail = len(rep_X_blocks[r])
+        # Deterministic evenly spaced chronological indices (preserves stationarity order, zero prefix-drop!)
+        if k_take <= n_avail:
+            idx_r = np.linspace(0, n_avail - 1, num=k_take, dtype=int)
+        else:
+            idx_r = np.sort(rep_rngs[r].integers(0, n_avail, size=k_take))
+        sel_X_parts.append(rep_X_blocks[r][idx_r])
+        sel_rep_parts.append(np.full(k_take, r, dtype=int))
+        sel_wk_parts.append(rep_w_blocks[r][idx_r])
+        replicate_counts[str(r)] = int(k_take)
+
+    X_post_out = np.vstack(sel_X_parts)
+    post_rep_ids = np.concatenate(sel_rep_parts)
+    post_walker_ids = np.concatenate(sel_wk_parts)
+
+    flat_X = np.vstack([blk for blk in rep_X_blocks if len(blk) > 0])
+    flat_ll = np.concatenate([blk for blk in rep_ll_blocks if len(blk) > 0])
+    n_flat = len(flat_X)
+    w_unif = np.full(n_flat, 1.0 / float(n_flat), dtype=float)
+
+    ess_by_param = {names[j]: round(float(ess_vec[j]), 2) for j in range(d)}
+    tail_ess_by_param = {names[j]: round(float(tail_ess_vec[j]), 2) for j in range(d)}
+    eff_raw_ess = np.minimum(raw_ess_vec, ess_vec) if (n_rep >= 2 and all_reps_valid) else raw_ess_vec
+    mcse_by_param = {
+        names[j]: (
+            float(_round_sig(float(np.std(flat_X[:, j])) / math.sqrt(float(eff_raw_ess[j])), 6) or 0.0)
+            if float(eff_raw_ess[j]) > 0.0
+            else float("nan")
+        )
+        for j in range(d)
+    }
+
+    de_kept = de_accs[burn_applied:] if len(de_accs) > burn_applied else de_accs
+    sn_kept = snooker_accs[burn_applied:] if len(snooker_accs) > burn_applied else snooker_accs
+    out: dict[str, Any] = {
+        "sampler": "de_mcmc_ensemble",
+        "rhat_method": rhat_method,
+        "degenerate": False,
+        "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
+        "posterior_replicate_ids": post_rep_ids,
+        "posterior_chain_ids": post_rep_ids if n_rep >= 2 else post_walker_ids,
+        "posterior_group_ids": post_rep_ids,
+        "posterior_walker_ids": post_walker_ids,
+        "replicate_counts": replicate_counts,
+        "prior_draws": prior_draws,
+        "all_draws": {names[j]: flat_X[:, j] for j in range(d)},
+        "weights": w_unif,
+        "ess": round(ess_min, 2),
+        "ess_min": round(ess_min, 2),
+        "ess_median": round(ess_med, 2),
+        "ess_by_param": ess_by_param,
+        "tail_ess_min": round(tail_ess_min, 2),
+        "tail_ess_median": round(tail_ess_med, 2),
+        "tail_ess_by_param": tail_ess_by_param,
+        "mcse_by_param": mcse_by_param,
+        "chain_loglik_agreement": chain_ll_agreement,
+        "n_total_evals": int(evals),
+        "n_lik_evals": int(evals),
+        "n_post": int(len(X_post_out)),
+        "n_unique_post": int(np.unique(X_post_out, axis=0).shape[0]),
+        "pareto_k": None,
+        "rhat_max": rhat_max_val,
+        "rhat_by_param": {
+            names[j]: (round(float(rhats_vec[j]), 4) if math.isfinite(float(rhats_vec[j])) else float(rhats_vec[j]))
+            for j in range(d)
+        },
+        "stopped_reason": stopped_reason,
+        "wall_seconds": round(elapsed_tot, 3),
+        "sec_per_1k_evals": round(1000.0 * elapsed_tot / max(evals, 1), 3),
+        "mcmc_telemetry": {
+            "n_replicates": n_rep,
+            "n_chains_per_rep": n_ch,
+            "n_chains_total": M_tot,
+            "n_valid_chains": int(np.sum(valid_chain_mask)),
+            "init_evals": int(init_evals),
+            "steps_completed": int(steps_done),
+            "burnin_steps": int(burn_applied),
+            "adapt_steps": int(adapt_steps),
+            "thin": int(thin_step),
+            "kept_sweeps": int(S_kept),
+            "gamma_final": [round(float(g), 4) for g in gammas],
+            "ess_min": round(ess_min, 2),
+            "ess_med": round(ess_med, 2),
+            "tail_ess_min": round(tail_ess_min, 2),
+            "tail_ess_med": round(tail_ess_med, 2),
+            "walker_split_rhat_max": rhat_walker_max,
+            "replicate_split_rhat_max": rhat_rep_max,
+            "max_replicate_zdiff": round(max_rep_zdiff, 4) if math.isfinite(max_rep_zdiff) else None,
+            "acc_de": round(float(np.mean(de_kept)) if de_kept else 0.0, 3),
+            "acc_snooker": round(float(np.mean(sn_kept)) if sn_kept else 0.0, 3),
+            "med_loglik": round(float(np.nanmedian(flat_ll)), 3),
+        },
+    }
+    if compute_batches:
+        out["compute_telemetry"] = _aggregate_compute_telemetry(compute_batches)
+    return _emit_posterior_sidecar(
+        out, priors, diagnostics_out_path=diagnostics_out_path, diagnostics_label=diagnostics_label, seed=seed
+    )

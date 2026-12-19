@@ -1726,21 +1726,73 @@ def prior_predictive_check(
 def synthetic_recovery_check(
     sim_single_fn: Callable[[dict[str, float], np.random.Generator], Any],
     make_loglik_fn: Callable[[Any], Callable[[dict[str, np.ndarray]], np.ndarray]],
-    priors: list[PriorSpec], *, n_reps: int = 2, n_init: int = 1500, n_steps: int = 2, n_batch: int = 500, seed: int = 101,
+    priors: list[PriorSpec],
+    *,
+    n_reps: int = 2,
+    n_init: int = 1500,
+    n_steps: int = 2,
+    n_batch: int = 500,
+    seed: int = 101,
+    sampler: str = "auto",
+    de_steps: int = 1200,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Synthetic-data parameter recovery (shrinkage & z-score) to catch likelihood bugs before fitting real data."""
+    """Synthetic-data parameter recovery (shrinkage & z-score) to catch likelihood bugs before fitting real data.
+
+    For high-dimensional models (`len(priors) >= 16`) or whenever importance sampling collapses
+    (`ess < 50` or `pareto_k > 0.7`), `sampler="auto"` automatically uses `de_mcmc_ensemble` (#573).
+    """
     rng, names = np.random.default_rng(seed), [p.name for p in priors]
     prior_ref = {p.name: p.sample(4000, rng) for p in priors}
     prior_var = {nm: max(float(np.var(prior_ref[nm])), 1e-12) for nm in names}
     q_lo, q_hi = {nm: float(np.quantile(prior_ref[nm], 0.15)) for nm in names}, {nm: float(np.quantile(prior_ref[nm], 0.85)) for nm in names}
     per_param_reps: dict[str, list[dict[str, float]]] = {nm: [] for nm in names}
     rep_ess: list[float] = []
+    samplers_used: list[str] = []
+    mode = str(sampler or "auto").strip().lower()
     for rep in range(max(1, int(n_reps))):
         theta_true = {nm: float(rng.uniform(q_lo[nm], q_hi[nm])) for nm in names}
-        res = amis_imis(make_loglik_fn(sim_single_fn(theta_true, rng)), priors, n_init=n_init, n_steps=n_steps, n_batch=n_batch, n_post=300, ess_target=300.0, seed=seed + 17 * (rep + 1))
-        rep_ess.append(float(res["ess"]))
+        ll_fn = make_loglik_fn(sim_single_fn(theta_true, rng))
+        rep_seed = seed + 17 * (rep + 1)
+        use_de = (mode == "de_mcmc_ensemble") or (mode == "auto" and len(priors) >= 16)
+        if use_de:
+            res = de_mcmc_ensemble(
+                ll_fn, priors, n_replicates=2, n_steps=max(60, int(de_steps)),
+                burnin_frac=0.5, n_post=400, seed=rep_seed, workers=workers,
+            )
+            samplers_used.append("de_mcmc_ensemble")
+        else:
+            res = amis_imis(
+                ll_fn, priors, n_init=n_init, n_steps=n_steps, n_batch=n_batch,
+                n_post=300, ess_target=300.0, seed=rep_seed,
+            )
+            pk = res.get("pareto_k")
+            is_collapse = (
+                mode == "auto"
+                and (
+                    res.get("degenerate")
+                    or float(res.get("ess", 0.0)) < 50.0
+                    or (isinstance(pk, (int, float)) and math.isfinite(float(pk)) and float(pk) > 0.7)
+                )
+            )
+            if is_collapse:
+                res_de = de_mcmc_ensemble(
+                    ll_fn, priors, n_replicates=2, n_steps=max(60, int(de_steps)),
+                    burnin_frac=0.5, n_post=400, seed=rep_seed + 1000, workers=workers,
+                )
+                if not res_de.get("degenerate") and float(res_de.get("ess", 0.0)) > float(res.get("ess", 0.0)):
+                    res = res_de
+                    samplers_used.append("de_mcmc_ensemble_fallback")
+                else:
+                    samplers_used.append("amis_imis")
+            else:
+                samplers_used.append("amis_imis")
+        rep_ess.append(float(res.get("ess", 0.0)))
         for nm in names:
-            mu, var = _wmean_var(res["all_draws"][nm], res["weights"])
+            if res.get("all_draws") and res.get("weights") is not None and len(res["all_draws"].get(nm, ())) == len(res["weights"]):
+                mu, var = _wmean_var(res["all_draws"][nm], res["weights"])
+            else:
+                mu, var = _wmean_var(res["posterior_draws"][nm])
             var = max(var, 1e-12)
             per_param_reps[nm].append({
                 "truth": round(theta_true[nm], 6), "post_mean": round(mu, 6),
@@ -1759,6 +1811,7 @@ def synthetic_recovery_check(
     return {
         "recovery_ok": not flagged_bias, "n_reps": int(max(1, n_reps)),
         "min_rep_ess": round(min(rep_ess), 1) if rep_ess else 0.0,
+        "sampler_used": samplers_used[0] if len(set(samplers_used)) == 1 else samplers_used,
         "flagged_biased_params": flagged_bias, "poorly_identified_params": poorly_id, "parameters": summary,
     }
 
@@ -3301,5 +3354,5 @@ def run_calibration_suite(
     }
 
 
-from v3.lib.calib_samplers import surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
+from v3.lib.calib_samplers import de_mcmc_ensemble, surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
 

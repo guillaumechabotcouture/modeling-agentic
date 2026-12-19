@@ -246,14 +246,14 @@ def _parse_period_num(val: Any) -> float | None:
     return None
 
 
-def _host_rolling_persistence_wape(
+def _host_rolling_persistence_and_wis(
     ro_usable: list[dict[str, str]],
     tr_primary: list[dict[str, str]],
     *,
     stream_meta: dict[str, dict[str, Any]] | None = None,
     scoring_contract: dict[str, Any] | None = None,
-) -> tuple[float | None, float | None]:
-    """Host-computed carry-forward persistence WAPE and matched-row model WAPE using the shared grouping contract."""
+) -> tuple[float | None, float | None, float | None, int, float | None, float | None]:
+    """Host-computed carry-forward persistence WAPE, matched-row model WAPE, 95% coverage, and WIS vs persistence MAE."""
     tr_series: dict[tuple[str, str], list[tuple[float, float]]] = {}
     for r, _gk, sc_tr in normalize_rows_for_unit_scale(tr_primary, stream_meta=stream_meta):
         obs, _ = _obs_mod(r)
@@ -282,6 +282,10 @@ def _host_rolling_persistence_wape(
 
     matched_pers_rows: list[dict[str, Any]] = []
     matched_model_rows: list[dict[str, Any]] = []
+    wis_vals: list[float] = []
+    pers_abs_vals: list[float] = []
+    cov_hits = 0
+    cov_n = 0
     for r, _gk, sc_ro in ro_scaled:
         obs, mod = _obs_mod(r)
         per = _parse_period_num(_row_ci_get(r, ("period", "year", "date")))
@@ -301,11 +305,39 @@ def _host_rolling_persistence_wape(
         pers_native = prev_vals[-1] / sc_ro if sc_ro > 0.0 else prev_vals[-1]
         matched_model_rows.append(dict(r))
         matched_pers_rows.append({**r, "modeled": pers_native, "predicted": pers_native})
+        lo = _to_float(_row_ci_get(r, ("ci_low", "modeled_low", "lower")))
+        hi = _to_float(_row_ci_get(r, ("ci_high", "modeled_high", "upper")))
+        if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi) and hi >= lo:
+            cov_n += 1
+            if lo <= obs <= hi:
+                cov_hits += 1
+            # Bracher et al. (2021) single-95%-interval WIS (alpha=0.05) on normalized scale
+            o_s, m_s, lo_s, hi_s = obs * sc_ro, mod * sc_ro, lo * sc_ro, hi * sc_ro
+            wis_i = (0.5 * abs(m_s - o_s) + 0.025 * (hi_s - lo_s) + max(lo_s - o_s, 0.0) + max(o_s - hi_s, 0.0)) / 1.5
+            wis_vals.append(wis_i)
+            pers_abs_vals.append(abs(prev_vals[-1] - o_s))
     if len(matched_model_rows) < max(4, int(0.6 * len(ro_usable))):
-        return None, None
+        return None, None, None, 0, None, None
     pers_info = compute_group_aware_wape(matched_pers_rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
     mod_info = compute_group_aware_wape(matched_model_rows, stream_meta=stream_meta, scoring_contract=scoring_contract)
-    return pers_info["gate_wape_exact"], mod_info["gate_wape_exact"]
+    cov_frac = (cov_hits / cov_n) if cov_n > 0 else None
+    mod_wis = statistics.fmean(wis_vals) if wis_vals else None
+    pers_mae = statistics.fmean(pers_abs_vals) if pers_abs_vals else None
+    return pers_info["gate_wape_exact"], mod_info["gate_wape_exact"], cov_frac, cov_n, mod_wis, pers_mae
+
+
+def _host_rolling_persistence_wape(
+    ro_usable: list[dict[str, str]],
+    tr_primary: list[dict[str, str]],
+    *,
+    stream_meta: dict[str, dict[str, Any]] | None = None,
+    scoring_contract: dict[str, Any] | None = None,
+) -> tuple[float | None, float | None]:
+    """Host-computed carry-forward persistence WAPE and matched-row model WAPE using the shared grouping contract."""
+    p_wape, m_wape, _, _, _, _ = _host_rolling_persistence_and_wis(
+        ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract,
+    )
+    return p_wape, m_wape
 
 
 def _audit_rolling_origin(
@@ -359,13 +391,15 @@ def _audit_rolling_origin(
             stream_dyn_ranges.append(max(pos_s) / max(min(pos_s), 1e-12))
     ro_cv = max(stream_cvs) if stream_cvs else 0.0
     dyn_range = max(stream_dyn_ranges) if stream_dyn_ranges else 1.0
-    host_naive_wape, matched_ro_wape = (
-        _host_rolling_persistence_wape(ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
+    host_naive_wape, matched_ro_wape, ro_cov_95, ro_cov_n, ro_mod_wis, ro_pers_mae = (
+        _host_rolling_persistence_and_wis(ro_usable, tr_primary, stream_meta=stream_meta, scoring_contract=scoring_contract)
         if tr_primary
-        else (None, None)
+        else (None, None, None, 0, None, None)
     )
     if host_naive_wape is not None:
         metrics["rolling_origin_host_persistence_wape"] = round(host_naive_wape, 4)
+    if ro_cov_95 is not None:
+        metrics["rolling_origin_cov95"] = round(ro_cov_95, 4)
     is_vol_panel = (len(ro_strata) >= 4) or (ro_cv >= 1.5)
     # Compare model vs persistence strictly on the SAME matched rows (preventing unmatched rows from masking a persistence loss)
     is_vol_regime_skilled = (
@@ -378,8 +412,36 @@ def _audit_rolling_origin(
         and ro_wape <= 0.80 * host_naive_wape
         and col_frac < 0.40
     )
+    # v4.8.3: Small-denominator extreme regime crashes (where carry-forward persistence WAPE >= 2.0):
+    # if the model cuts persistence error by >=50% on WAPE AND beats persistence on WIS with calibrated
+    # 95% coverage (>=0.70 across >=4 rows), downgrade WAPE > 1.25 to a caveat warning instead of hard-blocking.
+    # True blowouts (e.g., losing to persistence on MAE/WIS) remain 100% hard-blocked.
+    is_extreme_crash_skilled = (
+        host_naive_wape is not None
+        and host_naive_wape >= 2.0
+        and matched_ro_wape is not None
+        and ro_wape is not None
+        and matched_ro_wape <= 0.50 * host_naive_wape
+        and ro_wape <= 0.50 * host_naive_wape
+        and col_frac < 0.40
+        and ro_cov_n >= 4
+        and ro_cov_95 is not None
+        and ro_cov_95 >= 0.70
+        and ro_mod_wis is not None
+        and ro_pers_mae is not None
+        and ro_pers_mae > 1e-12
+        and ro_mod_wis <= 0.80 * ro_pers_mae
+    )
     if ro_wape is not None:
-        if not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
+        if is_extreme_crash_skilled and ro_wape > 0.75:
+            metrics["rolling_origin_extreme_crash_skilled"] = True
+            warn.append(
+                f"elevated rolling-origin WAPE={ro_wape:.3f} on extreme small-denominator regime crash "
+                f"(host persistence WAPE={host_naive_wape:.3f}), beating persistence by "
+                f"{100.0 * (1.0 - matched_ro_wape / max(host_naive_wape, 1e-9)):.0f}% on WAPE and WIS "
+                f"(95% coverage={100.0 * (ro_cov_95 or 0.0):.0f}% across {ro_cov_n} rows); disclose directional regime-crash caveat"
+            )
+        elif not is_vol_panel and not is_vol_regime_skilled and ro_wape > 0.75:
             hard.append(f"poor rolling-origin out-of-sample calibration: rolling WAPE={ro_wape:.3f} (>0.75 across {len(ro_usable)} rows)")
         elif (is_vol_panel or is_vol_regime_skilled) and ro_wape > 1.25:
             ctx_lbl = f"volatile panel ({len(ro_strata)} strata)" if is_vol_panel else f"high-volatility regime (dynamic range={dyn_range:.1f}x)"
@@ -2675,6 +2737,40 @@ def _iter_active_hypothesis_blocks(
     return out
 
 
+def _audit_dt_fit_prod_parity(
+    nb: dict[str, Any],
+    lbl: str,
+    hard: list[str],
+    warn: list[str],
+    *,
+    dtb: float | None = None,
+    rmax: float | None = None,
+    has_sh_failures: bool = False,
+) -> None:
+    """Pre-unlock dt_fit == dt_prod parity check (catches coarser calibration timestep vs production/policy dt)."""
+    dt_fit = next((v for k in ("dt_fit", "calibration_dt", "fit_dt") if (v := _to_float(nb.get(k))) is not None), None)
+    dt_prod = next((v for k in ("dt_prod", "production_dt", "policy_dt") if (v := _to_float(nb.get(k))) is not None), None)
+    if (
+        dt_fit is None or dt_prod is None
+        or not (math.isfinite(dt_fit) and math.isfinite(dt_prod) and dt_fit > 0.0 and dt_prod > 0.0)
+    ):
+        return
+    dt_rel = abs(dt_fit - dt_prod) / max(dt_fit, dt_prod)
+    if dt_rel <= 0.01:
+        return
+    covers_coarse = bool(dtb is not None and math.isfinite(dtb) and dtb >= 0.99 * max(dt_fit, dt_prod))
+    if not has_sh_failures and covers_coarse and rmax is not None and rmax <= 0.05 and nb.get("passed") is not False:
+        warn.append(
+            f"calibration dt_fit={dt_fit:g} differs from production dt_prod={dt_prod:g} at {lbl} "
+            f"(verified within step-halving diff={rmax:.2%}; prefer dt_fit == dt_prod)"
+        )
+    else:
+        hard.append(
+            f"step-halving numerical discretization mismatch ({lbl}): calibration dt_fit={dt_fit:g} != "
+            f"production dt_prod={dt_prod:g} ({100.0 * dt_rel:.1f}% diff) without verified step-halving proof covering max(dt_fit, dt_prod)"
+        )
+
+
 def _audit_single_step_halving(
     nb: dict[str, Any],
     lbl: str,
@@ -2699,6 +2795,7 @@ def _audit_single_step_halving(
             _audit_single_step_halving(sub_nb, f"{lbl}.{lb_k}", hard, warn, metrics, is_primary=False)
     vb, vh = nb.get("values_base"), nb.get("values_half")
     if not (isinstance(vb, dict) and isinstance(vh, dict) and (vb or vh)):
+        _audit_dt_fit_prod_parity(nb, lbl, hard, warn)
         return
     if not (ck := sorted(set(vb) & set(vh))):
         hard.append(f"invalid step-halving {lbl}: values_base and values_half share 0 overlapping metric keys")
@@ -2739,6 +2836,7 @@ def _audit_single_step_halving(
         hard.append(f"step-halving numerical discretization non-convergence ({lbl}, host-recomputed): {'; '.join(bad[:4])}")
     elif rmax > 0.01:
         warn.append(f"dt_halving_max_rel_diff={rmax:.4f} ({lbl}, >1%): verify timestep invariance on calibration and policy outputs")
+    _audit_dt_fit_prod_parity(nb, lbl, hard, warn, dtb=dtb, rmax=(rmax if not has_nonfinite and ck else None), has_sh_failures=bool(bad))
 
 
 _STEP_HALVING_POLICY_TOKENS = (

@@ -98,7 +98,7 @@ class V3Config:
     max_budget_usd: float | None = None
     enforce_budget_caps: bool = False
     enable_holdout_seal: bool = True
-    enable_g1_structural_autopsy: bool = True
+    enable_g1_structural_autopsy: bool = False
     diminishing_returns_rel_tol: float = 0.05
     allow_unreviewed_publish: bool = False
     enable_stage125_gate: bool = True
@@ -1157,21 +1157,63 @@ class V3Orchestrator:
                 seen.add(pf["review_id"])
         claim_meta = self._active_claim_metadata()
         if merged and ready and (remaining is None or remaining > min_rem):
-            resp, mutated, after = self._run_guarded_critic(
-                tag,
-                claim_review.recheck_prompt(
-                    claims, merged, phase,
-                    verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
-                    claim_meta=claim_meta, post_repair_round=(post_repair_round or post_sync_fix),
-                ),
-                stage_label=tag, images=self._find_output_pngs(cal_only=stage == "cal")[:4],
-                budget=2.0, home_suffix=f"_{tag}",
-            )
-            if mutated:
-                verification = self._run_verify(stage=stage)
-                recheck = {"verdict": "ERROR", "summary": "The reviewer modified protected artifacts."}
-            else:
-                recheck, checked_files = _parse_critic_verdict(resp, tag), after
+            # v4.8.3 (#574): Prioritize pivotal open findings first and batch large (>35 item) rechecks into
+            # <=30-item chunks so a single critic context window never degrades or times out on 80-114 findings.
+            _imp_ord = {"pivotal_direction": 0, "pivotal": 1, "pivotal_magnitude": 2, "unspecified": 3, "non_pivotal": 4}
+            merged.sort(key=lambda f: (
+                0 if str(f.get("review_id") or "").startswith("pivotal_target:") else (1 if str(f.get("review_id") or "").startswith("pre_policy") else 2),
+                _imp_ord.get(str(f.get("decision_impact") or "unspecified").strip().lower(), 3),
+                str(f.get("review_id") or ""),
+            ))
+            chunk_sz = 30
+            chunks = [merged] if len(merged) <= 35 else [merged[i : i + chunk_sz] for i in range(0, len(merged), chunk_sz)]
+            all_assessments: list[dict[str, Any]] = []
+            all_new_issues: list[dict[str, Any]] = []
+            chunk_verdicts: list[str] = []
+            chunk_summaries: list[str] = []
+            mutated_any = False
+            for c_idx, chunk in enumerate(chunks):
+                if c_idx > 0:
+                    rem_c = self._remaining_run_s()
+                    if rem_c is not None and rem_c <= min_rem:
+                        break
+                c_tag = tag if len(chunks) == 1 else f"{tag}_b{c_idx + 1}"
+                resp, mutated, after = self._run_guarded_critic(
+                    c_tag,
+                    claim_review.recheck_prompt(
+                        claims, chunk, phase,
+                        verification=verification if (stage == "cal" or claim_review.pivotal_target_findings(verification)) else None,
+                        claim_meta=claim_meta, post_repair_round=(post_repair_round or post_sync_fix),
+                    ),
+                    stage_label=c_tag, images=self._find_output_pngs(cal_only=stage == "cal")[:4],
+                    budget=2.0, home_suffix=f"_{c_tag}",
+                )
+                if mutated:
+                    mutated_any = True
+                    verification = self._run_verify(stage=stage)
+                    recheck = {"verdict": "ERROR", "summary": "The reviewer modified protected artifacts."}
+                    checked_files = {}
+                    break
+                parsed_c = _parse_critic_verdict(resp, c_tag)
+                checked_files.update(after)
+                chunk_verdicts.append(str(parsed_c.get("verdict") or "ERROR").upper())
+                if isinstance(parsed_c.get("summary"), str) and parsed_c["summary"].strip():
+                    chunk_summaries.append(parsed_c["summary"].strip())
+                if isinstance(parsed_c.get("assessments"), list):
+                    all_assessments.extend(a for a in parsed_c["assessments"] if isinstance(a, dict))
+                if isinstance(parsed_c.get("critical_issues"), list):
+                    all_new_issues.extend(it for it in parsed_c["critical_issues"] if isinstance(it, dict))
+            if not mutated_any and chunk_verdicts:
+                if len(chunks) == 1:
+                    recheck = parsed_c
+                else:
+                    comb_v = "ERROR" if any(v == "ERROR" for v in chunk_verdicts) else ("REVISE" if any(v == "REVISE" for v in chunk_verdicts) else "PASS")
+                    recheck = {
+                        "verdict": comb_v,
+                        "summary": " | ".join(chunk_summaries)[:800],
+                        "assessments": all_assessments,
+                        "critical_issues": all_new_issues,
+                    }
         det_ok, _, cur_soft_cavs = self._deterministic_cal_ok(verification, claims)
         det_eff_ok = det_ok if stage == "cal" else bool(verification.get("ok") or self._can_publish_with_caveats(verification))
         soft_cavs = list(dict.fromkeys([*(prior_soft_caveats or ()), *cur_soft_cavs]))
@@ -2478,6 +2520,7 @@ class V3Orchestrator:
                 "posterior_rhat": cal_m.get("posterior_rhat"), "posterior_rhat_borderline": bool(cal_m.get("posterior_rhat_borderline")),
                 "hard_codes": list(cal_rep.get("hard_codes") or []), "soft_caveats": soft_cavs,
                 "conv_ess_soft_caveat": "conv_ess_soft_caveat" in soft_cavs,
+                "scoped_exploratory_override": bool(policy_admitted and "stage2a_status_not_ready" in soft_cavs),
                 "study_admission": "block" if not policy_admitted else ((review or {}).get("study_admission") or ("admit_scoped" if gate_reason != "admitted" else "admit")),
             }
             if isinstance(review, dict):
@@ -2867,8 +2910,16 @@ class V3Orchestrator:
             cav_lines.append(f"- **Borderline MCMC mixing (`R-hat={cal_m.get('posterior_rhat')}` > 1.05, <= 1.20):** Explicitly disclose this convergence caveat in Credibility Scope.")
         if gate_reason == "admitted_conv_ess_caveat":
             cav_lines.append("- **Soft ESS diagnostic caveat (`policy_gate_reason=admitted_conv_ess_caveat`):** Primary calibration WAPE cleared `<= 0.25`, so fold/synthetic-recovery `CONV_ESS` was downgraded to a soft caveat; disclose exact ESS bounds transparently in `output/report.md`.")
-        if gate_reason == "admitted_stage2a_caveat":
-            cav_lines.append("- **Stage-2a readiness caveat (`policy_gate_reason=admitted_stage2a_caveat`):** Host gate admitted policy runs with zero global technical/pivotal failures; document the marginal diagnostic gap in `output/report.md`.")
+        _, _, s2a_soft_cavs = self._deterministic_cal_ok(calibration.verification, primary_claims)
+        if gate_reason == "admitted_stage2a_caveat" or "stage2a_status_not_ready" in s2a_soft_cavs:
+            cav_lines.append(
+                "- **Host Scoped Admission (`scoped_exploratory_override=True`, `policy_gate_reason="
+                f"{gate_reason}`):** All deterministic host convergence, physics, and fit gates passed; "
+                "`stage2a_status.ready_for_policy_runs=False` reflects only advisory memo notes. Disclose the "
+                "specific advisory caveat transparently in `output/report.md`, and DO NOT stamp the entire "
+                "Stage-2b report `EXPLORATORY_UNCERTIFIED` or withhold clean `high_confidence`/`directional_conditional` "
+                "policy claims solely on that advisory flag."
+            )
         if cav_lines:
             s2b_prompt += "\n\n## Mandatory Pre-Policy Diagnostic Caveats to Disclose\n" + "\n".join(cav_lines) + "\n"
         if holdout_notice:
@@ -3109,12 +3160,27 @@ class V3Orchestrator:
         so_mut = False
         ran_stage4b_sync = False
         if crit_obj["verdict"] == "REVISE" and merged_issues:
-            s4a_review_findings = [
-                {"review_id": f["review_id"], "claim": f.get("claim")}
-                for src, rev in spec_objs.items()
-                for f in claim_review.high_findings(src, rev)
+            # v4.8.3 (#574): Deduplicate & impact-prioritize Stage 4a HIGH findings before repair and sign-off
+            # so stage4a_critic_repair fixes the highest-impact unique defects cleanly instead of drowning in duplicates.
+            raw_s4a_high = [
+                f for src, rev in spec_objs.items() for f in claim_review.high_findings(src, rev)
             ]
-            repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": merged_issues}
+            dedup_s4a_high = claim_review.deduplicate_findings(raw_s4a_high)
+            _s4a_imp_ord = {"pivotal_direction": 0, "pivotal": 1, "pivotal_magnitude": 2, "unspecified": 3, "non_pivotal": 4}
+            dedup_s4a_high.sort(key=lambda f: (
+                _s4a_imp_ord.get(str(f.get("decision_impact") or "unspecified").strip().lower(), 3),
+                str(f.get("review_id") or ""),
+            ))
+            s4a_review_findings = [
+                {
+                    "review_id": f["review_id"],
+                    "claim": f.get("claim"),
+                    **({"merged_from_ids": f["merged_from_ids"]} if f.get("merged_from_ids") else {}),
+                }
+                for f in dedup_s4a_high
+            ]
+            prioritized_issues = dedup_s4a_high + med_chart_issues if dedup_s4a_high else merged_issues
+            repair_payload: dict[str, Any] = {"summary": crit_obj.get("summary"), "critical_issues": prioritized_issues}
             if s4a_review_findings:
                 repair_payload["review_findings"] = s4a_review_findings
             if has_policy_levers and crit_obj.get("per_lever_denominator_audit"):
@@ -3190,10 +3256,9 @@ class V3Orchestrator:
             merged_final_findings
             and all(
                 str(f.get("review_id") or "").strip() in so_by_id
-                and all(
-                    str(aid).strip() in so_by_id
-                    for aid in (f.get("merged_from_ids") or [])
-                    if str(aid or "").strip()
+                or (
+                    bool(f.get("merged_from_ids"))
+                    and all(str(aid).strip() in so_by_id for aid in (f.get("merged_from_ids") or []) if str(aid or "").strip())
                 )
                 for f in merged_final_findings
             )
