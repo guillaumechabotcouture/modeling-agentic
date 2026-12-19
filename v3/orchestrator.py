@@ -1819,35 +1819,53 @@ class V3Orchestrator:
             # v4.8.2: When EVERY deterministic host calibration gate passed and the ONLY remaining hard code
             # is standalone non-abstention STAGE2A_STATUS_NOT_READY (advisory memo ideal, e.g. fold ESS<1000
             # or secondary H1/H2 separation proxy), stop burning 2-4h in repair loops and proceed directly
-            # to Stage 2a.5 visual/mechanistic review. Genuine explicit structural abstention stays handled below.
+            # to Stage 2a.5 visual/mechanistic review. Inspect ALL verdict containers (`stage2a_status`,
+            # `stage2a_verdict`, `calibration_verdict`) and reject incomplete, failed, or explicit abstention states.
             if not prev_cal_timed_out and cur_cal_codes == {"STAGE2A_STATUS_NOT_READY"}:
                 det_only_ok, _, _ = self._deterministic_cal_ok(cal_rep, primary_claims)
                 if det_only_ok:
-                    is_explicit_abst = False
+                    advisory_only_ok = False
                     cal_p_chk0 = self.app_dir / "output" / "calibration.json"
                     if cal_p_chk0.is_file() and not cal_p_chk0.is_symlink():
                         try:
                             _cdoc0 = json.loads(cal_p_chk0.read_text(encoding="utf-8", errors="replace"))
-                            _s2s0 = _cdoc0.get("stage2a_status") if isinstance(_cdoc0, dict) else None
-                            if isinstance(_s2s0, dict):
-                                _st0 = str(_s2s0.get("status") or "").strip().lower().replace("-", "_")
-                                _dec0 = str(_s2s0.get("decision") or "").strip().upper()
-                                _abst0 = str(_s2s0.get("abstention") or "").strip()
-                                _abst_type0 = str(_s2s0.get("abstention_type") or "").strip().lower().replace("-", "_")
-                                is_explicit_abst = bool(
-                                    _abst0
-                                    or _s2s0.get("structural_abstention")
-                                    or _dec0 == "HONEST_ABSTENTION"
-                                    or _st0.startswith(("blocked", "abstain"))
-                                    or _st0 in (
-                                        "structural_failure", "structural_abstention", "honest_abstention", "failed",
-                                        "incomplete", "timed_out", "timeout", "error", "unconverged", "running", "in_progress",
+                            if isinstance(_cdoc0, dict):
+                                _top_st0 = str(_cdoc0.get("calibration_status") or _cdoc0.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                                _bad_top = _top_st0 in ("failed", "invalid", "blocked", "unconverged", "degenerate", "incomplete")
+                                _verdict_containers = [
+                                    _cdoc0.get(vk)
+                                    for vk in ("stage2a_status", "stage2a_verdict", "calibration_verdict")
+                                    if isinstance(_cdoc0.get(vk), dict) and _cdoc0.get(vk)
+                                ]
+                                _non_advisory = _bad_top or not _verdict_containers
+                                for _s2s0 in _verdict_containers:
+                                    _st0 = str(_s2s0.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                                    _dec0 = str(_s2s0.get("decision") or "").strip().upper()
+                                    _abst0 = str(_s2s0.get("abstention") or "").strip()
+                                    _abst_type0 = str(_s2s0.get("abstention_type") or "").strip().lower().replace("-", "_")
+                                    _malformed_bool = any(
+                                        k in _s2s0 and _s2s0[k] is not None and not isinstance(_s2s0[k], bool)
+                                        for k in ("ready_for_policy_runs", "acceptance_gates_cleared", "ready_for_holdout_unlock", "holdout_unlock_ready")
                                     )
-                                    or _abst_type0 in ("structural_model_failure", "structural_abstention", "honest_abstention", "data_insufficient")
-                                )
+                                    if (
+                                        _malformed_bool
+                                        or _abst0
+                                        or _s2s0.get("structural_abstention")
+                                        or _dec0 == "HONEST_ABSTENTION"
+                                        or _st0.startswith(("blocked", "abstain"))
+                                        or _st0 in (
+                                            "structural_failure", "structural_abstention", "honest_abstention", "failed",
+                                            "invalid", "degenerate", "incomplete", "timed_out", "timeout", "error",
+                                            "unconverged", "running", "in_progress",
+                                        )
+                                        or _abst_type0 in ("structural_model_failure", "structural_abstention", "honest_abstention", "data_insufficient")
+                                    ):
+                                        _non_advisory = True
+                                        break
+                                advisory_only_ok = not _non_advisory
                         except Exception:
-                            is_explicit_abst = False
-                    if not is_explicit_abst:
+                            advisory_only_ok = False
+                    if advisory_only_ok:
                         cal_stop_reason = "stage2a_advisory_status_only"
                         self._repair_progress_log.append({
                             "loop": "stage2a_cal", "iter": cal_i,
@@ -2372,7 +2390,11 @@ class V3Orchestrator:
                         or str(it.get("review_source") or "").strip().lower() in ("pre_policy_mechanistic", "pre_policy_visual", "calibration_verifier")
                     )
                 ]
-                policy_claims_set = {
+                typed_policy_claims = {
+                    c for c in primary_claims
+                    if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() in claim_review.POLICY_CLAIM_TYPES
+                }
+                policy_claims_set = typed_policy_claims or {
                     c for c in primary_claims
                     if str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() != "empirical_forensic"
                 } or set(primary_claims)
@@ -2382,13 +2404,30 @@ class V3Orchestrator:
                     for c in (it.get("affected_claims") or [])
                     if isinstance(c, str)
                 }
+                engine_open_direction_affected = {
+                    c for it in engine_open
+                    if str(it.get("decision_impact") or "").strip().lower() != "pivotal_magnitude"
+                    for c in (it.get("affected_claims") or [])
+                    if isinstance(c, str)
+                }
                 # v4.8.2: Admit clean unaffected policy claims even when a benign soft caveat (e.g. fold ESS)
-                # capped them at `directional_conditional`, while still blocking if EVERY policy claim is hit
-                # by an open engine bug (#559 test_557) or an unmapped pivotal_direction engine bug remains.
+                # capped them at `directional_conditional`, or declared `directional_policy` claims graded
+                # `directional_conditional` with zero `pivotal_direction` engine blockers, while still
+                # blocking if EVERY policy claim is hit by a disqualifying engine bug (#559 test_557 /
+                # quantitative_policy withheld) or an unmapped pivotal_direction engine bug remains.
                 unblocked_clean_policy = [
                     c for c in policy_claims_set
                     if tier_map.get(c) == "high_confidence"
-                    or (tier_map.get(c) == "directional_conditional" and c not in engine_open_affected)
+                    or (
+                        tier_map.get(c) == "directional_conditional"
+                        and (
+                            c not in engine_open_affected
+                            or (
+                                str(((claim_meta or {}).get(c) or {}).get("claim_type") or "").strip().lower() == "directional_policy"
+                                and c not in engine_open_direction_affected
+                            )
+                        )
+                    )
                 ]
                 has_global_engine_blocker = any(
                     (not it.get("scope_known", True) or not (it.get("affected_claims") or []))
@@ -3149,7 +3188,15 @@ class V3Orchestrator:
         }
         all_findings_covered = bool(
             merged_final_findings
-            and all(str(f.get("review_id") or "").strip() in so_by_id for f in merged_final_findings)
+            and all(
+                str(f.get("review_id") or "").strip() in so_by_id
+                and all(
+                    str(aid).strip() in so_by_id
+                    for aid in (f.get("merged_from_ids") or [])
+                    if str(aid or "").strip()
+                )
+                for f in merged_final_findings
+            )
             and all(
                 (a.get("status") != "resolved")
                 or (isinstance(a.get("artifact"), str) and bool(signoff_hashes.get(a["artifact"])))

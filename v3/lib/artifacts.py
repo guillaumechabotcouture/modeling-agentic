@@ -365,22 +365,71 @@ def write_calibration_bundle(
         cal_doc["convergence"] = _validate_convergence_block(cal_doc["convergence"])
 
     # Auto-derive canonical host-aligned stage2a_status when caller omits it so advisory memo ideals
-    # do not accidentally self-sabotage Stage-2a admission (v4.8.2).
+    # do not accidentally self-sabotage Stage-2a admission (v4.8.2). Uses the verifier's active-arm &
+    # disqualification rules so pre-unlock zero-weight rejected arms never block healthy active arms.
     if "stage2a_status" not in cal_doc and isinstance(cal_doc.get("convergence"), Mapping):
         ft = cal_doc["convergence"].get("full_train")
         if isinstance(ft, Mapping):
+            from v3._verifier.calibration import (
+                _extract_active_weight_map,
+                _extract_primary_weight_map,
+                _is_legit_disqualified,
+                _unweighted_active_hyps,
+            )
+
+            w_map = _extract_active_weight_map(cal_doc)
+            w_primary, is_mm_reg = _extract_primary_weight_map(cal_doc)
+            unweighted_hyps = _unweighted_active_hyps(cal_doc)
+            # Also collect pre-unlock rejected/discarded arm metadata from top-level hypothesis containers
+            meta_by_hyp: dict[str, dict[str, Any]] = {}
+            in_rej_hyps: set[str] = set()
+            for map_k, is_rej in (
+                ("hypotheses", False), ("models", False),
+                ("rejected_hypotheses", True), ("discarded_hypotheses", True),
+            ):
+                cont = cal_doc.get(map_k)
+                if isinstance(cont, Mapping):
+                    for hk, hv in cont.items():
+                        hkl = str(hk).strip().lower()
+                        if hkl and isinstance(hv, Mapping):
+                            if is_rej:
+                                in_rej_hyps.add(hkl)
+                            meta_by_hyp.setdefault(hkl, dict(hv))
+                elif isinstance(cont, list):
+                    for it in cont:
+                        if isinstance(it, Mapping):
+                            hkl = str(
+                                it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                            ).strip().lower()
+                            if hkl:
+                                if is_rej:
+                                    in_rej_hyps.add(hkl)
+                                meta_by_hyp.setdefault(hkl, dict(it))
+
             ess_vals: list[float] = []
             rh_vals: list[float] = []
             if isinstance(ft.get("ess"), (int, float)) and not isinstance(ft.get("ess"), bool):
                 ess_vals.append(float(ft["ess"]))
             if isinstance(ft.get("rhat_max"), (int, float)) and not isinstance(ft.get("rhat_max"), bool):
                 rh_vals.append(float(ft["rhat_max"]))
-            for fv in ft.values():
-                if isinstance(fv, Mapping):
-                    if isinstance(fv.get("ess"), (int, float)) and not isinstance(fv.get("ess"), bool):
-                        ess_vals.append(float(fv["ess"]))
-                    if isinstance(fv.get("rhat_max"), (int, float)) and not isinstance(fv.get("rhat_max"), bool):
-                        rh_vals.append(float(fv["rhat_max"]))
+            for fk, fv in ft.items():
+                if not isinstance(fv, Mapping):
+                    continue
+                fkl = str(fk).strip().lower()
+                merged_sub = {**meta_by_hyp.get(fkl, {}), **dict(fv)}
+                if _is_legit_disqualified(
+                    fkl, merged_sub, w_map,
+                    w_primary=w_primary,
+                    in_rejected_container=(fkl in in_rej_hyps),
+                    in_hyp_container=True,
+                    multi_model_reg_active=is_mm_reg,
+                    unweighted_active_hyps=unweighted_hyps,
+                ):
+                    continue
+                if isinstance(fv.get("ess"), (int, float)) and not isinstance(fv.get("ess"), bool):
+                    ess_vals.append(float(fv["ess"]))
+                if isinstance(fv.get("rhat_max"), (int, float)) and not isinstance(fv.get("rhat_max"), bool):
+                    rh_vals.append(float(fv["rhat_max"]))
             blockers: list[str] = []
             caveats: list[str] = []
             if cal_doc.get("degenerate") is True:

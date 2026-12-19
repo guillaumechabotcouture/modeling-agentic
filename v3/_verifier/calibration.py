@@ -1482,12 +1482,13 @@ def _audit_frozen_draws_split_rhat(
     w_primary: dict[str, float] | None = None,
     is_mm_reg: bool = False,
     cal_discarded_hyps: set[str] | None = None,
+    cal_doc: dict[str, Any] | None = None,
 ) -> None:
     """Independently compute split-R-hat from frozen active full-train output/posterior_draws*.npz/.csv (#557 #3 / v4.8.2).
 
     Rolling-origin fold draw files (e.g. `posterior_draws_H1_fold_1.npz`) are audited separately as
     advisory fold diagnostics (`frozen_fold_draws_split_rhat_max`) rather than hard-blocking full-train
-    Stage 2a, and draw files belonging solely to zero-weight/rejected hypotheses are skipped.
+    Stage 2a, and draw files belonging solely to pre-unlock zero-weight/rejected hypotheses are skipped.
     """
     out_dir = app_dir / "output"
     if not out_dir.is_dir() or out_dir.is_symlink():
@@ -1502,37 +1503,78 @@ def _audit_frozen_draws_split_rhat(
     bad_hits: list[str] = []
     fold_warn_hits: list[str] = []
 
+    # Collect any hypothesis marked disqualified_after_unlock=True — NEVER exempt from R-hat checks
+    post_unlock_disq_hyps: set[str] = set()
+    if isinstance(cal_doc, dict):
+        for cont_k in ("hypotheses", "models", "rejected_hypotheses", "discarded_hypotheses"):
+            cont = cal_doc.get(cont_k)
+            if isinstance(cont, dict):
+                for hk, hv in cont.items():
+                    if isinstance(hv, dict) and hv.get("disqualified_after_unlock") is True:
+                        post_unlock_disq_hyps.add(str(hk).strip().lower())
+            elif isinstance(cont, list):
+                for it in cont:
+                    if isinstance(it, dict) and it.get("disqualified_after_unlock") is True:
+                        it_k = str(
+                            it.get("hypothesis") or it.get("hypothesis_id") or it.get("model") or it.get("id") or it.get("name") or ""
+                        ).strip().lower()
+                        if it_k:
+                            post_unlock_disq_hyps.add(it_k)
+        conv_blk = cal_doc.get("convergence")
+        if isinstance(conv_blk, dict) and isinstance(ft_blk := conv_blk.get("full_train"), dict):
+            for hk, hv in ft_blk.items():
+                if isinstance(hv, dict) and hv.get("disqualified_after_unlock") is True:
+                    post_unlock_disq_hyps.add(str(hk).strip().lower())
+
     w_eff_all = w_map or {}
     w_prim = w_primary or {}
+    disc_set = {hk for hk in (cal_discarded_hyps or set()) if hk not in post_unlock_disq_hyps}
     active_hyps = {hk for hk, wv in w_eff_all.items() if wv > 1e-6}
     if w_prim and not is_mm_reg:
-        # Exclude hypotheses explicitly zero-weighted in primary weights AND marked discarded/rejected
-        disc_set = set(cal_discarded_hyps or set())
+        # Exclude hypotheses explicitly zero-weighted in primary weights AND marked pre-unlock discarded/rejected
         active_hyps = {
             hk for hk in active_hyps
             if not (hk in disc_set and hk in w_prim and w_prim[hk] <= 1e-6)
         }
-    else:
-        disc_set = set(cal_discarded_hyps or set())
-    has_active_gt05 = any(w_eff_all.get(hk, 0.0) > 0.05 for hk in active_hyps)
-    zero_w_hyps = {
-        hk for hk, wv in w_eff_all.items()
-        if wv <= 1e-6 and hk not in active_hyps and has_active_gt05
-    } | ({hk for hk in disc_set if hk not in active_hyps and has_active_gt05})
+    active_hyps |= post_unlock_disq_hyps
+    has_active_gt05 = any(w_eff_all.get(hk, 0.0) > 0.05 for hk in active_hyps if hk not in post_unlock_disq_hyps)
+    zero_w_hyps = (
+        {
+            hk for hk, wv in w_eff_all.items()
+            if wv <= 1e-6 and hk not in active_hyps and has_active_gt05
+        }
+        | {hk for hk in disc_set if hk not in active_hyps and has_active_gt05}
+    ) - post_unlock_disq_hyps
+
+    # Include unweighted active hypotheses & canonical convergence.full_train arms so fold-token names
+    # (e.g. active `H1_cv1`, `H1_ro1`, or unweighted `fold_h1`) NEVER bypass full-train R-hat checks.
+    protected_active_hyps = set(active_hyps)
+    if isinstance(cal_doc, dict):
+        if not w_eff_all:
+            protected_active_hyps |= set(_unweighted_active_hyps(cal_doc))
+        conv_blk = cal_doc.get("convergence")
+        if isinstance(conv_blk, dict) and isinstance(ft_blk := conv_blk.get("full_train"), dict):
+            for hk, hv in ft_blk.items():
+                hkl = str(hk).strip().lower()
+                if isinstance(hv, dict) and hkl and hkl not in zero_w_hyps and hkl not in _CORE_PROD_BLOCKS:
+                    protected_active_hyps.add(hkl)
 
     def _is_fold_draw_file(stem_l: str) -> bool:
         if not _FOLD_DRAW_FILE_RE.search(stem_l):
             return False
-        # Preserve fail-closed checking if an active hypothesis itself contains 'fold'/'rolling' (e.g. 'fold_h1')
+        suffix_l = re.sub(r"^posterior_draws[_\-.]?", "", stem_l)
+        if suffix_l and suffix_l in protected_active_hyps:
+            return False
+        # Preserve fail-closed checking if an active hypothesis itself contains any fold/cv/ro/rolling token
         return not any(
-            ("fold" in hk or "rolling" in hk) and _draw_file_matches_token(stem_l, hk)
-            for hk in active_hyps
+            _FOLD_DRAW_FILE_RE.search(hk) and _draw_file_matches_token(stem_l, hk)
+            for hk in protected_active_hyps
         )
 
     def _is_rejected_only_draw_file(stem_l: str) -> bool:
         if not zero_w_hyps:
             return False
-        if any(_draw_file_matches_token(stem_l, hk) for hk in active_hyps):
+        if any(_draw_file_matches_token(stem_l, hk) for hk in protected_active_hyps):
             return False
         return any(_draw_file_matches_token(stem_l, zk) for zk in zero_w_hyps)
 
@@ -2452,6 +2494,7 @@ def _audit_convergence_and_prelock(
             _audit_frozen_draws_split_rhat(
                 app_dir, hard, warn, metrics, rhat_hard_cap=rhat_hard_cap, stage=stage,
                 w_map=w_map, w_primary=w_primary, is_mm_reg=is_mm_reg, cal_discarded_hyps=cal_discarded_hyps,
+                cal_doc=cal_doc,
             )
 
     if (fin_pk := [(p, float(v)) for p, v in pk_ent if v is not None and math.isfinite(v)]):

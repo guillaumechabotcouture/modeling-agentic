@@ -408,3 +408,291 @@ def test_v482_stage4b_pre_policy_carryover_preserves_evidence_limited_and_rechec
     by_id = {f["review_id"]: f for f in assessed["findings"]}
     assert by_id["pre_policy_visual:1"]["status"] == "evidence_limited"
     assert by_id["pre_policy_mechanistic:2"]["status"] == "resolved"
+
+
+def test_v482_review_p1_1_and_2_active_cv_unweighted_fold_and_post_unlock_disq() -> None:
+    rng = np.random.default_rng(123)
+    with tempfile.TemporaryDirectory() as td:
+        app = Path(td)
+        out = app / "output"
+        out.mkdir(parents=True)
+        (out / "calibration_fit.csv").write_text(
+            "split,metric,stratum,period,observed,modeled,ci_low,ci_high\n"
+            "train,cases,all,2018,100,101,90,110\n"
+            "train,cases,all,2019,110,109,98,120\n"
+            "rolling_origin,cases,all,2020,120,118,105,130\n",
+            encoding="utf-8",
+        )
+        # P1 #1a: Active hypothesis H1_cv1 MUST fail closed on posterior_draws_H1_cv1.npz
+        _make_draws_npz(out / "posterior_draws_H1_cv1.npz", rng.normal(1.0, 0.05, 40), rng.normal(4.0, 0.05, 40))
+        (out / "calibration.json").write_text(json.dumps({
+            "ensemble_weights": {"H1_cv1": 1.0},
+            "convergence": {"full_train": {"H1_cv1": {"rhat_max": 1.02, "ess": 420}}},
+            "stage2a_status": {"ready_for_policy_runs": True},
+        }), encoding="utf-8")
+        hard, warn, metrics = [], [], {}
+        verifier.check_calibration_and_holdout(app, hard, warn, metrics, sealed_preholdout=True, stage="cal")
+        assert any(verifier.classify_hard_failure_code(h) == "CONV_RHAT" for h in hard), (hard, metrics)
+
+        # P1 #1b: Unweighted active hypothesis fold_h1 MUST fail closed
+        (out / "posterior_draws_H1_cv1.npz").unlink()
+        _make_draws_npz(out / "posterior_draws_fold_h1.npz", rng.normal(1.0, 0.05, 40), rng.normal(4.0, 0.05, 40))
+        (out / "calibration.json").write_text(json.dumps({
+            "hypotheses": {"fold_h1": {"status": "active", "rhat_max": 1.02, "ess": 420}},
+            "stage2a_status": {"ready_for_policy_runs": True},
+        }), encoding="utf-8")
+        hard2, warn2, metrics2 = [], [], {}
+        verifier.check_calibration_and_holdout(app, hard2, warn2, metrics2, sealed_preholdout=True, stage="cal")
+        assert any(verifier.classify_hard_failure_code(h) == "CONV_RHAT" for h in hard2), (hard2, metrics2)
+
+        # P1 #2: Post-unlock disqualification MUST NOT exempt frozen draws from R-hat enforcement
+        (out / "posterior_draws_fold_h1.npz").unlink()
+        _make_draws_npz(out / "posterior_draws_H1.npz", rng.normal(1.0, 0.05, 40), rng.normal(1.01, 0.05, 40))
+        _make_draws_npz(out / "posterior_draws_H2.npz", rng.normal(1.0, 0.05, 40), rng.normal(4.0, 0.05, 40))
+        (out / "calibration.json").write_text(json.dumps({
+            "ensemble_weights": {"H1": 1.0, "H2": 0.0},
+            "rejected_hypotheses": {"H2": {"status": "rejected", "disqualified_after_unlock": True}},
+            "convergence": {"full_train": {"H1": {"rhat_max": 1.02, "ess": 420}}},
+            "stage2a_status": {"ready_for_policy_runs": True},
+        }), encoding="utf-8")
+        hard3, warn3, metrics3 = [], [], {}
+        verifier.check_calibration_and_holdout(app, hard3, warn3, metrics3, sealed_preholdout=True, stage="cal")
+        assert any(verifier.classify_hard_failure_code(h) == "CONV_RHAT" for h in hard3), (hard3, metrics3)
+
+
+def test_v482_review_p1_3_4_5_verdict_containers_policy_types_and_rejected_bundle(tmp_path: Path) -> None:
+    # P1 #3: stage2a_verdict.status="incomplete" + ready_for_holdout_unlock=False MUST NOT skip repairs!
+    app, logs, state = tmp_path / "app_inc", tmp_path / "logs_inc", tmp_path / "state_inc"
+    seen: list[str] = []
+
+    def _builder(*, tag: str, **kw: Any) -> dict[str, Any]:
+        seen.append(tag)
+        w = kw.get("cwd") or app
+        (w / "data_collected").mkdir(parents=True, exist_ok=True)
+        (w / "model").mkdir(parents=True, exist_ok=True)
+        (w / "output").mkdir(parents=True, exist_ok=True)
+        if tag == "stage1_acquire_eda":
+            (w / "decision_contract.yaml").write_text("question: Test\n", encoding="utf-8")
+        elif tag == "stage15_physics_memo":
+            (w / "model" / "physics_memo.md").write_text("# Memo\n", encoding="utf-8")
+        elif tag.startswith("stage2a_"):
+            (w / "output" / "calibration.json").write_text(json.dumps({
+                "stage2a_verdict": {"status": "incomplete", "ready_for_holdout_unlock": False},
+            }), encoding="utf-8")
+        return {"rc": 0, "timed_out": False, "cost_usd": 0.1, "final_text": "ok"}
+
+    V3Orchestrator(
+        V3Config(
+            app_dir=app, log_dir=logs, state_dir=state, mode="standard",
+            enable_stage125_gate=False, enable_holdout_seal=False,
+            enable_g1_structural_autopsy=False, max_cal_repairs=1,
+            consortium_boxloop=False, stop_after="calibration_review",
+        ),
+        builder_runner=_builder,
+        critic_runner=lambda **_: {"rc": 0, "cost_usd": 0.1, "final_text": '{"verdict":"PASS","summary":"ok","critical_issues":[]}'},
+        verify_runner=lambda **kw: {
+            "stage": kw["stage"], "ok": False,
+            "hard_failures": ["calibration.json stage2a_verdict explicitly reports incomplete"],
+            "hard_codes": ["STAGE2A_STATUS_NOT_READY"],
+            "metrics": {"train_wape": 0.10, "posterior_rhat": 1.02, "posterior_ess": 500.0},
+        },
+    ).run("Incomplete stage2a_verdict test")
+    assert "stage2a_cal_repair_1" in seen, seen
+
+    # P1 #4: Rollback MUST block when calibration_fit is clean but sole quantitative_policy claim is withheld!
+    claims = {"c_fit": "Model fits train series", "c_pol": "Program A dominates Program B"}
+    c_meta = {
+        "c_fit": {"claim_type": "calibration_fit"},
+        "c_pol": {"claim_type": "quantitative_policy"},
+    }
+    pre_rev = {
+        "source": "stage2a5_pivotal_backtrack_rolled_back",
+        "study_admission": "admit_scoped",
+        "all_claims_pivotal_blocked": False,
+        "all_policy_claims_pivotal_blocked": False,
+        "claim_tiers": {"c_fit": "directional_conditional", "c_pol": "exploratory_withheld"},
+        "open_pivotal_fixable": ["pre_policy_mechanistic:1"],
+        "findings": [{
+            "review_id": "pre_policy_mechanistic:1",
+            "review_source": "pre_policy_mechanistic",
+            "severity": "HIGH",
+            "decision_impact": "pivotal_direction",
+            "defect_scope": "model_or_policy",
+            "affected_claims": ["c_pol"],
+            "scope_known": True,
+        }],
+    }
+    adm, rsn = V3Orchestrator._policy_gate_decision({"ok": True, "hard_failures": []}, pre_rev, claims, claim_meta=c_meta)
+    assert adm is False and rsn == "stage2a5_engine_blockers_unresolved", (adm, rsn)
+
+    # P1 #5: write_calibration_bundle auto-status ignores pre-unlock zero-weight rejected arm H2!
+    fit_rows = [
+        {"split": "train", "metric": "cases", "stratum": "all", "period": "2018", "observed": 100.0, "modeled": 101.0, "ci_low": 90.0, "ci_high": 110.0},
+        {"split": "train", "metric": "cases", "stratum": "all", "period": "2019", "observed": 110.0, "modeled": 109.0, "ci_low": 98.0, "ci_high": 120.0},
+    ]
+    artifacts.write_calibration_bundle(
+        tmp_path / "rej_bundle",
+        calibration={
+            "ensemble_weights": {"H1": 1.0, "H2": 0.0},
+            "rejected_hypotheses": {"H2": {"status": "rejected", "reason": "stalled"}},
+            "convergence": {
+                "full_train": {
+                    "H1": {"rhat_max": 1.02, "ess": 520},
+                    "H2": {"rhat_max": 1.35, "ess": 30},
+                },
+            },
+        },
+        fit_rows=fit_rows,
+        include_draws_sha256=False,
+    )
+    bundle_doc = json.loads((tmp_path / "rej_bundle" / "calibration.json").read_text(encoding="utf-8"))
+    assert bundle_doc["stage2a_status"]["ready_for_policy_runs"] is True, bundle_doc["stage2a_status"]
+    assert bundle_doc["stage2a_status"]["blockers"] == []
+
+
+def test_v482_review_p1_6_7_8_9_10_dedup_invariants_and_signoff_coalescing() -> None:
+    # P1 #6: Distinct lever_id + disjoint known claim scopes MUST NOT merge even with near-identical text
+    f_lev = [
+        {
+            "review_id": "math:1", "review_source": "math", "severity": "HIGH",
+            "lever_id": "lever_screening", "decision_impact": "pivotal_direction",
+            "defect_scope": "model_or_policy", "root_cause": "fixable_formulation_or_data",
+            "affected_claims": ["c_screen"], "scope_known": True,
+            "claim": "Unit billing formula omits recurring consumable delivery cost.",
+            "evidence": "model/policy.py billing ledger drops consumable delivery cost in scenarios.csv.",
+        },
+        {
+            "review_id": "policy_prose:1", "review_source": "policy_prose", "severity": "HIGH",
+            "lever_id": "lever_treatment", "decision_impact": "pivotal_direction",
+            "defect_scope": "model_or_policy", "root_cause": "fixable_formulation_or_data",
+            "affected_claims": ["c_treat"], "scope_known": True,
+            "claim": "Unit billing formula omits recurring consumable delivery cost.",
+            "evidence": "model/policy.py billing ledger drops consumable delivery cost in scenarios.csv.",
+        },
+    ]
+    assert len(claim_review.deduplicate_findings(f_lev)) == 2
+
+    # P1 #7: Sign-off assessing BOTH canonical and alias IDs resolves when both agree, fails closed on conflict!
+    f_dup = [
+        {
+            "review_id": "math:1", "review_source": "math", "severity": "HIGH",
+            "decision_impact": "pivotal_magnitude", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Unit billing formula omits recurring consumable delivery cost.",
+            "evidence": "model/policy.py billing ledger drops consumable delivery cost in scenarios.csv.",
+        },
+        {
+            "review_id": "policy_prose:1", "review_source": "policy_prose", "severity": "HIGH",
+            "decision_impact": "pivotal_magnitude", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Unit billing formula omits recurring consumable delivery cost.",
+            "evidence": "model/policy.py billing ledger drops consumable delivery cost in scenarios.csv.",
+        },
+    ]
+    dedup_dup = claim_review.deduplicate_findings(f_dup)
+    assert len(dedup_dup) == 1 and "policy_prose:1" in (dedup_dup[0].get("merged_from_ids") or [])
+    both_resolved = {
+        "verdict": "PASS",
+        "assessments": [
+            {"review_id": "math:1", "status": "resolved", "evidence": "consumable cost verified fixed", "artifact": "model/policy.py"},
+            {"review_id": "policy_prose:1", "status": "resolved", "evidence": "consumable cost verified fixed", "artifact": "model/policy.py"},
+        ],
+    }
+    res_ok = claim_review.assess_claims(
+        {"c1": "Claim 1"}, dedup_dup, both_resolved, source="stage4b_signoff",
+        artifact_hashes={"model/policy.py": "sha_pol"}, deterministic_calibration_ok=True,
+    )
+    assert res_ok["open_pivotal_fixable"] == [] and res_ok["claim_tiers"]["c1"] == "high_confidence", res_ok
+
+    # Conflict: canonical resolved, alias still open -> MUST fail closed!
+    one_open = {
+        "verdict": "REVISE",
+        "assessments": [
+            {"review_id": "math:1", "status": "resolved", "evidence": "consumable cost verified fixed", "artifact": "model/policy.py"},
+            {"review_id": "policy_prose:1", "status": "open", "evidence": "still missing delivery fee"},
+        ],
+    }
+    res_conf = claim_review.assess_claims(
+        {"c1": "Claim 1"}, dedup_dup, one_open, source="stage4b_signoff",
+        artifact_hashes={"model/policy.py": "sha_pol"}, deterministic_calibration_ok=True,
+    )
+    assert res_conf["open_pivotal_fixable"] == ["math:1"], res_conf
+
+    # P1 #8: Unscoped member preserves scope_known=False (never narrows unknown scope!)
+    f_unscoped = [
+        {
+            "review_id": "math:2", "review_source": "math", "severity": "HIGH",
+            "decision_impact": "pivotal_direction", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "scope_known": False,
+            "claim": "Solver step size drifts across policy horizons.",
+            "evidence": "model/engine.py integrator step drift affects all trajectories.",
+        },
+        {
+            "review_id": "policy_prose:2", "review_source": "policy_prose", "severity": "HIGH",
+            "decision_impact": "pivotal_direction", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Solver step size drifts across policy horizons.",
+            "evidence": "model/engine.py integrator step drift affects trajectories.",
+        },
+    ]
+    d_unsc = claim_review.deduplicate_findings(f_unscoped)
+    assert len(d_unsc) == 1 and d_unsc[0]["scope_known"] is False and "affected_claims" not in d_unsc[0], d_unsc
+
+    # P1 #9a: Conflicting root_cause (data_non_identifiable vs fixable_formulation_or_data) stay separate!
+    f_rc = [
+        {
+            "review_id": "pre_policy_visual:3", "review_source": "pre_policy_visual", "severity": "HIGH",
+            "decision_impact": "pivotal_direction", "defect_scope": "data_or_denominator",
+            "root_cause": "data_non_identifiable", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Subgroup denominator split is missing from primary archive.",
+            "evidence": "model/engine.py uses national denominator proxy for missing archive series.",
+        },
+        {
+            "review_id": "pre_policy_mechanistic:3", "review_source": "pre_policy_mechanistic", "severity": "HIGH",
+            "decision_impact": "pivotal_direction", "defect_scope": "data_or_denominator",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Subgroup denominator split is missing from primary archive.",
+            "evidence": "model/engine.py uses national denominator proxy for missing archive series.",
+        },
+    ]
+    assert len(claim_review.deduplicate_findings(f_rc)) == 2
+
+    # P1 #9b: Mixed defect_scope conservatively upgrades to data_or_denominator (never insulates empirical claims!)
+    f_scp = [
+        {
+            "review_id": "pre_policy_mechanistic:4", "review_source": "pre_policy_mechanistic", "severity": "HIGH",
+            "decision_impact": "pivotal_direction", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Rolling fold denominator vintaging leaks future surveillance totals.",
+            "evidence": "model/engine.py reconstructs 2015 denominator from 2017 totals.",
+        },
+        {
+            "review_id": "pre_policy_visual:4", "review_source": "pre_policy_visual", "severity": "HIGH",
+            "decision_impact": "pivotal_magnitude", "defect_scope": "data_or_denominator",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Rolling fold denominator vintaging leaks future surveillance totals.",
+            "evidence": "model/engine.py reconstructs 2015 denominator from 2017 totals.",
+        },
+    ]
+    d_scp = claim_review.deduplicate_findings(f_scp)
+    assert len(d_scp) == 1 and d_scp[0]["defect_scope"] == "data_or_denominator", d_scp
+
+    # P1 #10: Missing/unspecified impact MUST NOT overwrite explicit pivotal_magnitude!
+    f_imp = [
+        {
+            "review_id": "math:5", "review_source": "math", "severity": "HIGH",
+            "decision_impact": "pivotal_magnitude", "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Discounting horizon mismatch shifts cumulative ICER estimates.",
+            "evidence": "model/policy.py applies 5% discount rate instead of contracted 3% rate.",
+        },
+        {
+            "review_id": "signoff:5", "review_source": "signoff", "severity": "HIGH",
+            "defect_scope": "model_or_policy",
+            "root_cause": "fixable_formulation_or_data", "affected_claims": ["c1"], "scope_known": True,
+            "claim": "Discounting horizon mismatch shifts cumulative ICER estimates.",
+            "evidence": "model/policy.py applies 5% discount rate instead of contracted 3% rate.",
+        },
+    ]
+    d_imp = claim_review.deduplicate_findings(f_imp)
+    assert len(d_imp) == 1 and d_imp[0]["decision_impact"] == "pivotal_magnitude", d_imp

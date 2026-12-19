@@ -175,8 +175,8 @@ def pivotal_target_findings(verification: dict[str, Any]) -> list[dict[str, Any]
 
 _IMPACT_RANK = {
     "non_pivotal": 0,
-    "pivotal_magnitude": 1,
-    "unspecified": 2,
+    "unspecified": 1,
+    "pivotal_magnitude": 2,
     "pivotal": 3,
     "pivotal_direction": 4,
 }
@@ -231,15 +231,77 @@ def _tfidf_cosine(v1: dict[str, int], n1: float, v2: dict[str, int], n2: float, 
     return dot / (n1 * n2)
 
 
+def _finding_entity_keys(issue: dict[str, Any]) -> dict[str, str]:
+    """Extract explicit scoped entity identifiers (lever_id / target_id / scenario_id) that must never merge across conflicts."""
+    out: dict[str, str] = {}
+    for k in ("lever_id", "target_id", "scenario_id"):
+        val = str(issue.get(k) or "").strip().lower()
+        if val:
+            out[k] = val
+    return out
+
+
+def _coalesce_alias_assessments(
+    rows: list[dict[str, Any]],
+    canon_id: str,
+    artifact_hashes: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Coalesce assessment rows mapped to one canonical cluster (canonical ID + merged_from_ids aliases).
+
+    Fail-closed rules:
+    - Duplicate assessments for the exact same raw `review_id` fail closed to `{}`.
+    - When distinct IDs in a merged cluster are each assessed (e.g. Stage 4b sign-off resolving both
+      `math:1` and `policy_prose:1`), coalesce ONLY when every row independently validates to the
+      same non-open status (`resolved` with verified artifact digest, or `evidence_limited`).
+      Any `open`/invalid row or status conflict keeps the cluster unresolved (`{}`).
+    """
+    if not rows:
+        return {}
+    seen_raw: set[str] = set()
+    for row in rows:
+        raw_id = str(row.get("review_id") or "").strip()
+        if raw_id in seen_raw:
+            return {}
+        seen_raw.add(raw_id)
+    if len(rows) == 1:
+        return rows[0]
+
+    def _effective_status(row: dict[str, Any]) -> str:
+        ev = row.get("evidence")
+        ev_clean = ev.strip() if isinstance(ev, str) else ""
+        st = row.get("status")
+        art = row.get("artifact")
+        digest = (artifact_hashes or {}).get(art) if isinstance(art, str) else None
+        has_rep = isinstance(row.get("repair"), str) and bool(row["repair"].strip())
+        if st not in ("resolved", "evidence_limited") or not ev_clean or (st == "resolved" and not digest):
+            return "open"
+        if st == "evidence_limited" and (
+            len(ev_clean) < 12 or has_rep or (isinstance(art, str) and art.strip() and artifact_hashes and not digest)
+        ):
+            return "open"
+        return str(st)
+
+    eff_statuses = [_effective_status(r) for r in rows]
+    if any(s == "open" for s in eff_statuses) or len(set(eff_statuses)) != 1:
+        return {}
+    for row in rows:
+        if str(row.get("review_id") or "").strip() == canon_id:
+            return row
+    return rows[0]
+
+
 def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Cluster duplicate HIGH findings across parallel/sequential critics into one canonical finding.
 
     Uses zero-dependency TF-IDF cosine similarity (claim weighted 2x, evidence 1x) combined with
     affected-claim / artifact overlap and greedy best-match clustering. Preserves every unique
-    defect, never merges distinct `pivotal_target:*` or `review_unavailable` entries, keeps distinct
-    findings from the same critic separate unless near-identical (`cos >= 0.65`), upgrades merged
-    `decision_impact` to the stricter rank, unions scoped `affected_claims`, and records
-    `merged_from_ids` so recheck assessments against any alias bind cleanly.
+    defect, never merges distinct `pivotal_target:*` or `review_unavailable` entries, never merges
+    conflicting explicit `lever_id`/`target_id`/`scenario_id`, disjoint known claim scopes, or
+    conflicting explicit `root_cause`, keeps distinct findings from the same critic separate unless
+    near-identical (`cos >= 0.65`), preserves unknown scope conservatively, upgrades merged
+    `decision_impact` to the stricter rank (never letting `unspecified` overwrite explicit pivotal
+    impact), upgrades mixed `defect_scope` conservatively to `data_or_denominator`, unions scoped
+    `affected_claims`, and records `merged_from_ids` so recheck assessments bind cleanly.
     """
     if len(findings) <= 1:
         return [dict(f) for f in findings if isinstance(f, dict)]
@@ -249,7 +311,7 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
         rid = str(item.get("review_id") or "")
         src_rank = 0 if rid.startswith("pivotal_target:") else (1 if rid.startswith("pre_policy") else 2)
         imp = str(item.get("decision_impact") or "unspecified").strip().lower()
-        return (src_rank, -_IMPACT_RANK.get(imp, 2), idx)
+        return (src_rank, -_IMPACT_RANK.get(imp, 1), idx)
 
     indexed = sorted(
         [(idx, dict(f)) for idx, f in enumerate(findings) if isinstance(f, dict)],
@@ -267,8 +329,16 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
         math.sqrt(sum(((1.0 + math.log(c)) * idf.get(t, 1.0)) ** 2 for t, c in tf.items()))
         for tf in tfs
     ]
-    claims_list = [set(_clean_str_list(it.get("affected_claims"))) for it in items]
+    scope_known_list = [bool(it.get("scope_known", "affected_claims" in it)) for it in items]
+    claims_list = [set(_clean_str_list(it.get("affected_claims"))) if scope_known_list[k] else set() for k, it in enumerate(items)]
     arts_list = [_finding_artifacts(it) for it in items]
+    entities_list = [_finding_entity_keys(it) for it in items]
+    rc_list = [
+        str(it.get("root_cause") or "").strip().lower()
+        if str(it.get("root_cause") or "").strip().lower() in _VALID_ROOT_CAUSES
+        else ""
+        for it in items
+    ]
 
     def _is_non_mergeable(it: dict[str, Any]) -> bool:
         rid = str(it.get("review_id") or "").strip()
@@ -278,6 +348,9 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
 
     non_mergeable = [_is_non_mergeable(it) for it in items]
 
+    def _entities_conflict(e1: dict[str, str], e2: dict[str, str]) -> bool:
+        return any(k in e2 and e1[k] != e2[k] for k in e1)
+
     # Build all eligible candidate cross-finding merge edges sorted by descending similarity
     edges: list[tuple[float, int, int]] = []
     for i in range(n_docs):
@@ -285,8 +358,14 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
             continue
         src_i = str(items[i].get("review_source") or "").strip().lower()
         scp_i = str(items[i].get("defect_scope") or "unspecified").strip().lower()
+        rc_i = rc_list[i]
         for j in range(i + 1, n_docs):
             if non_mergeable[j] or len(tfs[j]) < 3:
+                continue
+            if _entities_conflict(entities_list[i], entities_list[j]):
+                continue
+            rc_j = rc_list[j]
+            if rc_i and rc_j and rc_i != rc_j:
                 continue
             src_j = str(items[j].get("review_source") or "").strip().lower()
             same_src = bool(src_i and src_i == src_j)
@@ -297,14 +376,19 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
             else:
                 if cos < 0.22:
                     continue
-            # Claim / artifact compatibility check
+            # Claim / artifact compatibility check — NEVER merge disjoint non-empty known claim scopes
             ci, cj = claims_list[i], claims_list[j]
             arts_ov = bool(arts_list[i] & arts_list[j])
             if ci and cj:
+                if not (ci & cj):
+                    continue
                 c_ov = len(ci & cj) / max(min(len(ci), len(cj)), 1)
-                claims_ok = (c_ov >= 0.5) or (cos >= 0.45)
+                claims_ok = c_ov >= 0.5
+            elif (scope_known_list[i] and ci) or (scope_known_list[j] and cj):
+                # One scoped + one unscoped/empty: require artifact overlap or strong cosine
+                claims_ok = arts_ov or cos >= 0.40
             else:
-                claims_ok = arts_ov or (not ci and not cj and cos >= 0.30) or (cos >= 0.45)
+                claims_ok = arts_ov or (cos >= 0.30)
             if not claims_ok:
                 continue
             # If defect_scope disagrees across critics, require strong lexical/claim overlap
@@ -317,11 +401,15 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
     edges.sort(key=lambda e: (-e[0], e[1], e[2]))
 
     # Greedy best-match clustering: keep higher-priority head (smaller index in `items`),
-    # and prevent merging two distinct items from the exact same critic unless cos >= 0.65.
+    # prevent merging two distinct items from the exact same critic unless cos >= 0.65,
+    # and enforce transitive compatibility across explicit entities, known claim scopes, and root causes.
     parent = list(range(n_docs))
     cluster_sources: dict[int, set[str]] = {
         i: ({str(items[i].get("review_source") or "").strip().lower()} - {""}) for i in range(n_docs)
     }
+    cluster_entities: dict[int, dict[str, str]] = {i: dict(entities_list[i]) for i in range(n_docs)}
+    cluster_known_claims: dict[int, set[str]] = {i: set(claims_list[i]) for i in range(n_docs)}
+    cluster_rcs: dict[int, set[str]] = {i: ({rc_list[i]} if rc_list[i] else set()) for i in range(n_docs)}
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -337,8 +425,17 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
             ri, rj = rj, ri
         if cos < 0.65 and (cluster_sources[ri] & cluster_sources[rj]):
             continue
+        if _entities_conflict(cluster_entities[ri], cluster_entities[rj]):
+            continue
+        if cluster_rcs[ri] and cluster_rcs[rj] and cluster_rcs[ri] != cluster_rcs[rj]:
+            continue
+        if cluster_known_claims[ri] and cluster_known_claims[rj] and not (cluster_known_claims[ri] & cluster_known_claims[rj]):
+            continue
         parent[rj] = ri
         cluster_sources[ri].update(cluster_sources[rj])
+        cluster_entities[ri].update(cluster_entities[rj])
+        cluster_known_claims[ri].update(cluster_known_claims[rj])
+        cluster_rcs[ri].update(cluster_rcs[rj])
 
     groups: dict[int, list[int]] = {}
     for idx in range(n_docs):
@@ -349,24 +446,36 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
         members = groups[root_idx]
         head = items[root_idx]
         h_claims = set(claims_list[root_idx])
+        h_scope_known = scope_known_list[root_idx]
         for m_idx in members[1:]:
             item = items[m_idx]
             rid = str(item.get("review_id") or "").strip()
             src = str(item.get("review_source") or "").strip()
             item_claims = claims_list[m_idx]
+            item_scope_known = scope_known_list[m_idx]
             h_imp = str(head.get("decision_impact") or "unspecified").strip().lower()
             i_imp = str(item.get("decision_impact") or "unspecified").strip().lower()
-            if _IMPACT_RANK.get(i_imp, 2) > _IMPACT_RANK.get(h_imp, 2):
+            if _IMPACT_RANK.get(i_imp, 1) > _IMPACT_RANK.get(h_imp, 1):
                 head["decision_impact"] = item.get("decision_impact")
-            if head.get("scope_known", "affected_claims" in head) and item.get("scope_known", "affected_claims" in item):
+            # Conservatively preserve data_or_denominator scope so empirical claims are never insulated by a model_or_policy head
+            h_scp = str(head.get("defect_scope") or "unspecified").strip().lower()
+            i_scp = str(item.get("defect_scope") or "unspecified").strip().lower()
+            if i_scp == "data_or_denominator" or (h_scp == "unspecified" and i_scp in _VALID_DEFECT_SCOPES):
+                head["defect_scope"] = item.get("defect_scope")
+            # Conservatively preserve explicit root_cause if head lacked one
+            if not rc_list[root_idx] and rc_list[m_idx]:
+                head["root_cause"] = item.get("root_cause")
+                rc_list[root_idx] = rc_list[m_idx]
+            # Never narrow unknown scope: if any merged member has scope_known=False, keep cluster unscoped
+            if not h_scope_known or not item_scope_known:
+                h_scope_known = False
+                head["scope_known"] = False
+                head.pop("affected_claims", None)
+            else:
                 merged_c = sorted(h_claims | item_claims)
                 if merged_c:
                     head["affected_claims"] = merged_c
                     h_claims.update(item_claims)
-            elif not head.get("scope_known", "affected_claims" in head) and item_claims:
-                head["affected_claims"] = sorted(item_claims)
-                head["scope_known"] = True
-                h_claims.update(item_claims)
             if isinstance(il := item.get("claim_links"), dict):
                 hl = dict(head.get("claim_links")) if isinstance(head.get("claim_links"), dict) else {}
                 for lk, lv in il.items():
@@ -531,7 +640,8 @@ def assess_claims(
     new_findings = high_findings(source, {"critical_issues": recheck.get("critical_issues")})
     items = [
         _assess_single_finding(
-            issue, (assessments[issue["review_id"]][0] if len(assessments.get(issue["review_id"], ())) == 1 else {}),
+            issue,
+            _coalesce_alias_assessments(assessments.get(issue["review_id"], []), issue["review_id"], artifact_hashes),
             claims, artifact_hashes, still_failing_pivotal, preserve_existing_statuses,
         )
         for issue in all_findings + new_findings
