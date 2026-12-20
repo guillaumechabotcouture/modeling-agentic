@@ -1651,3 +1651,336 @@ def test_p2_templates_byte_size_and_polish_invariants() -> None:
     assert parse_policy_thresholds({"min_abc_accepted": 1_000_000}).min_abc_accepted == 1_000_000
     with pytest.raises(SchemaError, match="upper bound"):
         parse_policy_thresholds({"min_abc_accepted": 1_000_001})
+
+
+# ---------------------------------------------------------------------------
+# 10. v5.0.3 Live-Sweep Fixes: Auto-Rolling Fold, Deadline Prompt, Timeout Salvage, Closure Rule
+# ---------------------------------------------------------------------------
+
+
+def test_v503_auto_detect_rolling_fold_and_duplicate_guard(tmp_path: Path) -> None:
+    """When fold_key=None, audited distinct fold_posteriors['rolling'] is auto-used; duplicate fold gets zero OOS credit."""
+    # 1. Distinct audited 'rolling' fold with fold_key=None -> auto-used as genuine OOS rolling!
+    app_ok = tmp_path / "auto_roll_ok"
+    obs_train, obs_rolling, _ = _build_valid_bundle(app_ok)
+    full_npz = dict(np.load(app_ok / "output" / "posterior_H1.npz"))
+    rng = np.random.default_rng(77)
+    roll_npz = {
+        k: (np.clip(v + rng.normal(0.0, 0.02, v.shape), 0.55, 1.45) if k == "rate" else v)
+        for k, v in full_npz.items()
+    }
+    np.savez(app_ok / "output" / "posterior_H1_rolling.npz", **roll_npz)
+    man_p = app_ok / "output" / "manifest.yaml"
+    man_doc = yaml.safe_load(man_p.read_text(encoding="utf-8"))
+    man_doc["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1_rolling.npz"}
+    man_p.write_text(yaml.safe_dump(man_doc, sort_keys=False), encoding="utf-8")
+
+    s2a_auto = evaluate_stage2a_bundle(
+        app_ok,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train, obs_rolling_df=obs_rolling, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_auto.decision.stage2a_unlock_allowed is True
+    assert s2a_auto.rolling_report["fold_key"] == "rolling"
+    assert s2a_auto.rolling_report["rolling_mode"] == "out_of_sample"
+    assert s2a_auto.rolling_report["independent_out_of_sample"] is True
+
+    # 2. Copied duplicate 'rolling' fold with fold_key=None -> detected as unverified_duplicate_fold, never OOS!
+    app_dup = tmp_path / "auto_roll_dup"
+    obs_train_d, obs_rolling_d, _ = _build_valid_bundle(app_dup)
+    man_pd = app_dup / "output" / "manifest.yaml"
+    man_dd = yaml.safe_load(man_pd.read_text(encoding="utf-8"))
+    man_dd["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1.npz"}
+    man_pd.write_text(yaml.safe_dump(man_dd, sort_keys=False), encoding="utf-8")
+
+    s2a_dup = evaluate_stage2a_bundle(
+        app_dup,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train_d, obs_rolling_df=obs_rolling_d, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_dup.rolling_report["rolling_mode"] == "unverified_duplicate_fold"
+    assert s2a_dup.rolling_report["independent_out_of_sample"] is False
+    assert s2a_dup.rolling_report["fold_identical_to_full"] is True
+
+    # 3. No 'rolling' fold declared and fold_key=None -> retrospective_replay
+    app_none = tmp_path / "auto_roll_none"
+    obs_train_n, obs_rolling_n, _ = _build_valid_bundle(app_none)
+    s2a_none = evaluate_stage2a_bundle(
+        app_none,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train_n, obs_rolling_df=obs_rolling_n, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_none.rolling_report["rolling_mode"] == "retrospective_replay"
+    assert s2a_none.rolling_report["independent_out_of_sample"] is False
+
+    # 4. Codex P1-1: Reordered/chain-swapped/shuffled duplicate 'rolling' fold caught before subsampling!
+    app_shuf = tmp_path / "auto_roll_shuf"
+    obs_train_s, obs_rolling_s, _ = _build_valid_bundle(app_shuf)
+    full_s = dict(np.load(app_shuf / "output" / "posterior_H1.npz"))
+    shuf_s = {k: (v[::-1, ::-1].copy() if k == "rate" else v) for k, v in full_s.items()}
+    np.savez(app_shuf / "output" / "posterior_H1_shuf.npz", **shuf_s)
+    man_ps = app_shuf / "output" / "manifest.yaml"
+    man_ds = yaml.safe_load(man_ps.read_text(encoding="utf-8"))
+    man_ds["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1_shuf.npz"}
+    man_ps.write_text(yaml.safe_dump(man_ds, sort_keys=False), encoding="utf-8")
+
+    s2a_shuf_auto = evaluate_stage2a_bundle(
+        app_shuf,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train_s, obs_rolling_df=obs_rolling_s, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_shuf_auto.rolling_report["rolling_mode"] == "unverified_duplicate_fold"
+    assert s2a_shuf_auto.rolling_report["independent_out_of_sample"] is False
+    assert s2a_shuf_auto.rolling_report["fold_identical_to_full"] is True
+
+    s2a_shuf_req = evaluate_stage2a_bundle(
+        app_shuf,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train_s, obs_rolling_df=obs_rolling_s, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key="rolling", require_fold_posterior=True, timeout_s=60,
+        ),
+    )
+    assert s2a_shuf_req.decision.stage2a_unlock_allowed is False
+
+    # 5. Reordered duplicate rows in a mixed multi-hypothesis ensemble caught by draws_identical!
+    from v3.host_ledger import draws_identical
+
+    ens_a = pd.DataFrame({"hypothesis_id": ["H1", "H1", "H2", "H2"], "a": [1.0, 2.0, 3.0, 4.0]})
+    ens_b_shuf = pd.DataFrame({"hypothesis_id": ["H1", "H1", "H2", "H2"], "a": [2.0, 1.0, 9.0, 10.0]})
+    assert draws_identical(ens_a, ens_b_shuf) is True
+
+
+def test_v503_deadline_prompt_and_timeout_salvage(tmp_path: Path) -> None:
+    """Build prompt injects wall-clock deadline; timed-out branch with valid on-disk bundle is salvaged fail-closed."""
+    from v3.host_brief import compose_build_prompt
+
+    p_dl = compose_build_prompt(tmp_path, "branch_0", 5400.0)
+    assert "90 min" in p_dl and "5400s" in p_dl
+    p_no = compose_build_prompt(tmp_path, "branch_0", None)
+    assert "Wall-clock deadline" not in p_no
+
+    # 1. All branches time out, branch_1 already wrote model/interface.py + output/manifest.yaml -> salvaged & PUBLISHED!
+    stall_ev = threading.Event()
+    prompts_seen: list[str] = []
+
+    def builder_salvage(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        prompts_seen.append(prompt)
+        if tag == "branch_1":
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "salvaged"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        else:
+            stall_ev.wait(timeout=5.0)
+        return {"tag": tag}
+
+    def s2a_eval_ok(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        dg = f"sha256:{work_dir.name}"
+        return StubStage2aReceipt(True, dg, _make_decision(dg), rolling_report={"pooled_wape": 0.11})
+
+    def ho_eval_ok(work_dir: Path, v_dir: Path, lp: Path, cfg: Any, *, policy: Any = None) -> StubHostEvalReceipt:
+        dg = getattr(cfg, "expected_digest", None) or "sha256:branch_1"
+        dec = _make_decision(dg, review_ledger=cfg.review_ledger, has_cross_family_review=cfg.has_cross_family_review)
+        return StubHostEvalReceipt(dg, False, 1, {"pooled_wape": 0.12}, None, None, dec)
+
+    app_s, st_s, v_s = tmp_path / "salv_app", tmp_path / "salv_st", tmp_path / "salv_v"
+    app_s.mkdir()
+    v_s.mkdir()
+    try:
+        res_s = V5Workflow(
+            V5WorkflowConfig(
+                app_s, st_s, v_s, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.18,
+            ),
+            builder_fn=builder_salvage, critic_fn=lambda p, d, dg: [],
+            stage2a_evaluator=s2a_eval_ok, holdout_evaluator=ho_eval_ok,
+        ).run()
+    finally:
+        stall_ev.set()
+
+    assert res_s.final_state == WorkflowState.PUBLISHED
+    assert res_s.winning_branch == "branch_1"
+    assert any("Wall-clock deadline:" in p for p in prompts_seen)
+    wf_r = json.loads((st_s / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    by_b = {row["branch_id"]: row for row in wf_r["branch_candidates"]}
+    assert by_b["branch_1"]["status"] == "salvaged_after_timeout"
+    assert by_b["branch_1"]["unlock_allowed"] is True
+    assert by_b["branch_0"]["status"] == "timed_out"
+
+    # 2. branch_0 finishes with unlock_allowed=False while branch_1 times out with valid bundle -> branch_1 salvaged!
+    def builder_mixed(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        (work_dir / "model").mkdir(exist_ok=True)
+        (work_dir / "output").mkdir(exist_ok=True)
+        (work_dir / "model" / "interface.py").write_text(f'TAG = "{tag}"\n', encoding="utf-8")
+        (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        if tag == "branch_1" and cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        return {"tag": tag}
+
+    def s2a_eval_mixed(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        dg = f"sha256:{work_dir.name}"
+        if work_dir.name == "branch_0":
+            v_fail = Violation(FailureCode.POSTERIOR_RHAT_FAIL, CheckState.FAIL, "H1")
+            return StubStage2aReceipt(False, dg, _make_decision(dg, violations=(v_fail,)))
+        return StubStage2aReceipt(True, dg, _make_decision(dg), rolling_report={"pooled_wape": 0.13})
+
+    app_m, st_m, v_m = tmp_path / "mix_app", tmp_path / "mix_st", tmp_path / "mix_v"
+    app_m.mkdir()
+    v_m.mkdir()
+    res_m = V5Workflow(
+        V5WorkflowConfig(
+            app_m, st_m, v_m, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.18,
+        ),
+        builder_fn=builder_mixed, critic_fn=lambda p, d, dg: [],
+        stage2a_evaluator=s2a_eval_mixed, holdout_evaluator=ho_eval_ok,
+    ).run()
+    assert res_m.final_state == WorkflowState.PUBLISHED
+    assert res_m.winning_branch == "branch_1"
+
+    # 3. Timed-out branch with files on disk that FAIL Stage-2a -> stays BLOCKED with zero holdout looks!
+    ho_called = False
+
+    def fail_ho(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ho_called
+        ho_called = True
+        raise AssertionError("Holdout must not run on failing salvaged bundle")
+
+    def s2a_eval_fail(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        dg = f"sha256:{work_dir.name}"
+        v_fail = Violation(FailureCode.POSTERIOR_RHAT_FAIL, CheckState.FAIL, "H1")
+        return StubStage2aReceipt(False, dg, _make_decision(dg, violations=(v_fail,)))
+
+    app_f, st_f, v_f = tmp_path / "fail_app", tmp_path / "fail_st", tmp_path / "fail_v"
+    app_f.mkdir()
+    v_f.mkdir()
+    res_f = V5Workflow(
+        V5WorkflowConfig(
+            app_f, st_f, v_f, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.15,
+        ),
+        builder_fn=builder_salvage, critic_fn=lambda p, d, dg: [],
+        stage2a_evaluator=s2a_eval_fail, holdout_evaluator=fail_ho,
+    ).run()
+    assert res_f.final_state == WorkflowState.BLOCKED
+    assert ho_called is False
+
+    # 4. Codex P1-2a: Builder that remains active beyond cancellation grace period -> NEVER salvaged!
+    hang_ev = threading.Event()
+
+    def builder_unresponsive(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag == "branch_1":
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "still_running"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        hang_ev.wait(timeout=5.0)
+        return {"tag": tag}
+
+    app_u, st_u, v_u = tmp_path / "unresp_app", tmp_path / "unresp_st", tmp_path / "unresp_v"
+    app_u.mkdir()
+    v_u.mkdir()
+    try:
+        res_u = V5Workflow(
+            V5WorkflowConfig(
+                app_u, st_u, v_u, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.15,
+            ),
+            builder_fn=builder_unresponsive, critic_fn=lambda p, d, dg: [],
+            stage2a_evaluator=s2a_eval_ok, holdout_evaluator=fail_ho,
+        ).run()
+    finally:
+        hang_ev.set()
+    assert res_u.final_state == WorkflowState.BLOCKED
+    assert ho_called is False
+
+    # 5. Codex P1-2b: Confirmed-terminated branch with symlink inside model/ -> refused by salvage snapshot!
+    def builder_symlink(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        if tag == "branch_1":
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "sym"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            ext_f = tmp_path / "ext_secret.txt"
+            ext_f.write_text("secret", encoding="utf-8")
+            (work_dir / "model" / "leak.txt").symlink_to(ext_f)
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        return {"tag": tag}
+
+    app_sy, st_sy, v_sy = tmp_path / "sym_app", tmp_path / "sym_st", tmp_path / "sym_v"
+    app_sy.mkdir()
+    v_sy.mkdir()
+    res_sy = V5Workflow(
+        V5WorkflowConfig(
+            app_sy, st_sy, v_sy, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.15,
+        ),
+        builder_fn=builder_symlink, critic_fn=lambda p, d, dg: [],
+        stage2a_evaluator=s2a_eval_ok, holdout_evaluator=fail_ho,
+    ).run()
+    assert res_sy.final_state == WorkflowState.BLOCKED
+    assert ho_called is False
+
+    # 6. Codex R2 P1: External symlink outside model/ and output/ is NEVER copied into salvage snapshot!
+    def builder_outside_symlink(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        if tag == "branch_1":
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "clean_sub"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            ext_f = tmp_path / "ext_outside_secret.txt"
+            ext_f.write_text("top_secret", encoding="utf-8")
+            (work_dir / "outside_leak.txt").symlink_to(ext_f)
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        return {"tag": tag}
+
+    app_os, st_os, v_os = tmp_path / "osym_app", tmp_path / "osym_st", tmp_path / "osym_v"
+    app_os.mkdir()
+    v_os.mkdir()
+    res_os = V5Workflow(
+        V5WorkflowConfig(
+            app_os, st_os, v_os, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.15,
+        ),
+        builder_fn=builder_outside_symlink, critic_fn=lambda p, d, dg: [],
+        stage2a_evaluator=s2a_eval_ok, holdout_evaluator=ho_eval_ok,
+    ).run()
+    assert res_os.final_state == WorkflowState.PUBLISHED
+    assert not (st_os / "salvage" / "branch_1" / "outside_leak.txt").exists()
+    assert not (app_os / "outside_leak.txt").exists()
+
+
+def test_v503_templates_closure_identifiability_rule_and_size() -> None:
+    """v5.0.3 templates stay <= 5000 B, v3.lib.*-free, defer reports, name rolling fold & $TMPDIR, and guard S4-01 closure."""
+    from v3.prompts import v5_templates
+
+    tpl_bytes = (REPO_ROOT / "v3" / "prompts" / "v5_templates.py").read_bytes()
+    assert len(tpl_bytes) <= 5000, f"v5_templates.py is {len(tpl_bytes)} bytes > 5000"
+    assert "Defer reports" in v5_templates.V5_STAGE2A_BUILD_PROMPT
+    assert "keyed as `rolling`" in v5_templates.V5_STAGE2A_BUILD_PROMPT
+    assert "$TMPDIR" in v5_templates.V5_STAGE2A_BUILD_PROMPT
+    assert "sensitivity runs never resolve" in v5_templates.V5_CRITIC_CLOSURE_PROMPT
+    assert "evidence_limited" in v5_templates.V5_CRITIC_CLOSURE_PROMPT
+    assert "methodology_caveat" in v5_templates.V5_CRITIC_CLOSURE_PROMPT

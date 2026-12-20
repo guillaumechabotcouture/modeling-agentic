@@ -6,23 +6,24 @@ from __future__ import annotations
 
 V5_STAGE2A_BUILD_PROMPT = """Build and calibrate the mechanistic model on visible pre-holdout data only.
 
-Use suitable tooling (Numba, SciPy, JAX, ABC-SMC, Starsim, CamDL, or `v3.lib`). Emit ONLY:
+Use suitable tooling (Numba, SciPy, JAX, ABC-SMC, Starsim, CamDL, or `v3.lib`). Defer reports
+and briefs to Stage-5; emit ONLY:
 
 1. `model/interface.py`: implement
    `forecast_batch(draws, data, *, origin, horizon, scenarios, seeds, overrides=None) -> pd.DataFrame`.
    Support `ProbeOverrides` (`lever_scale`, `effect_scale`, `unit_price_mult`, `dt_scale`),
    separate baseline from incremental lever efficacy, gate post-origin shocks by `origin`,
    match billed denominators/estimands to named targets, and emit declared typed targets
-   plus conservation diagnostics (`min_state`, `ledger_residual`).
+   plus conservation (`min_state`, `ledger_residual`).
 2. `output/posterior_{hyp_id}.nc`: save ordered `(chain, draw)` arrays via
-   `v3.posterior_io.save_posterior_netcdf(...)` (with `sample_stats`, `surrogate_audit`,
-   and `fold_posteriors` for independent rolling validation). Never slice one particle
+   `v3.posterior_io.save_posterior_netcdf(...)` (include `sample_stats`, `surrogate_audit`,
+   and `fold_posteriors` keyed as `rolling` for OOS rolling scoring). Never slice one
    population into fake chains.
-3. `output/manifest.yaml`: strict `ManifestV2` (`schema_version: 2`) declaring active and
-   rejected hypotheses, engine, typed targets, parameter roles, contract levers, invariants.
+3. `output/manifest.yaml`: strict `ManifestV2` (`schema_version: 2`) declaring active/rejected
+   hypotheses, engine, typed targets, parameter roles, contract levers, and invariants.
 
-Run `python -m v3.host_runner preflight <app_dir> --smoke` on visible data before finishing.
-Write notes to `output/notes.md`. Never use `pkill -f` or inspect sealed holdout.
+Run `python -m v3.host_runner preflight <app_dir> --smoke` before finishing. Write notes to
+`output/notes.md`. Use `$TMPDIR` for scratch; never `pkill -f` or touch sealed holdout.
 """
 
 V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below (`code`, `subject`, `observed`,
@@ -68,17 +69,18 @@ Return ONLY a JSON object (no prose): `{"closures": [...], "new_findings": [...]
   `evidence_note` citing concrete repaired evidence.
 - `new_findings`: newly introduced `ReviewFinding` objects (same schema).
 
-Missing findings NEVER imply resolution. Prose hedging alone never resolves code or
-identification bugs. `evidence_limited` stays non-resolving.
+Missing findings NEVER imply resolution. Prose or sensitivity runs never resolve an open
+identification/external-evidence limit: if it still blocks certification, mark
+`evidence_limited` (non-resolving), or emit an open `methodology_caveat` for directional use.
 """
 
-V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific interpretation using locked host-rendered outputs.
+V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific brief from locked host-rendered outputs.
 
-Cite every figure and decision field via host-rendered tokens (`{{R:...}}`) from
-`output/host_numbers.json`, respecting claim tiers and verdict in `output/host_decision.json`.
+Cite figures and decisions via `{{R:...}}` tokens from `output/host_numbers.json`, respecting
+tiers and verdict in `output/host_decision.json`.
 
-Write narrative outputs only (e.g. `output/publication_brief.md`). Never alter or invent
-numbers, upgrade verdicts/tiers, or edit host artifacts or committed `model/` files.
+Write narrative outputs only (`output/publication_brief.md`). Never invent/alter numbers,
+upgrade verdicts/tiers, or edit host artifacts or committed `model/` files.
 """
 
 __all__ = [

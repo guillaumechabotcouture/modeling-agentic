@@ -3,7 +3,7 @@
   "ratchet_increase_approved": [
     "zone_a_aggregate_ast"
   ],
-  "zone_a_aggregate_ast": 315251,
+  "zone_a_aggregate_ast": 316928,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -561,6 +561,6 @@
     "v3/_verifier/policy.py:_detect_workspace_v44"
   ],
   "ratchet_increase_notes": {
-    "zone_a_aggregate_ast": "PR A v5.0.2 hardening: evidence contract (remediation, methodology_caveat downgrade, claim_tier_caps guard), Issue #579 + Addendum P0-A/B/C (OMP_NUM_THREADS default-before-env + per-branch scaling, straggler subprocess cancel/reap, lexicographic 6-tuple rank_key + max_rhat exposure, verified fold provenance, direct publication_brief.md rendering + malformed-token scan + template archival in v3/host_brief.py), pre-holdout holdout_ledger guard, transactional critic-repair rollback, fail-closed ABC-SMC replication provenance across clean Zone-A modules passing ALL strict ceilings."
+    "zone_a_aggregate_ast": "v5.0.3 live-sweep fixes: auto-detect audited distinct rolling fold_posteriors when fold_key is None, inject branch_deadline_s into build prompt (moved prompt composers to L2 v3/host_brief.py), fail-closed salvage_timed_out_branches when no branch unlocks before branch_deadline_s, and tighten V5_CRITIC_CLOSURE_PROMPT identification-limit rule across clean Zone-A modules passing ALL strict ceilings."
   }
 }

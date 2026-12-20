@@ -21,7 +21,15 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 from v3.adapters._proc import accepts_kwarg
 from v3.decide import ExperimentEvidence, StudyDecision, decide
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, StudyVerdict, Violation
-from v3.host_cleanroom import compute_bundle_digest, decision_to_dict, viol_to_dict, write_json_atomic
+from v3.host_brief import (
+    compose_build_prompt as _compose_build_prompt,
+    compose_critic_closure_prompt as _compose_critic_closure_prompt,
+    compose_critic_prompt as _compose_critic_prompt,
+    compose_critic_repair_prompt as _compose_critic_repair_prompt,
+    compose_publish_prompt as _compose_publish_prompt,
+    compose_repair_prompt as _compose_repair_prompt,
+)
+from v3.host_cleanroom import compute_bundle_digest, decision_to_dict, write_json_atomic
 from v3.host_ledger import (
     check_pre_holdout_repair_allowed,
     clone_for_branch,
@@ -35,17 +43,10 @@ from v3.host_ledger import (
     repairable_pivotal_findings,
     restore_if_tampered,
     restore_repair_tx,
+    salvage_timed_out_branches,
     snapshot_files,
     snapshot_repair_tx,
     verify_dir_isolation,
-)
-from v3.prompts.v5_templates import (
-    V5_CRITIC_CLOSURE_PROMPT,
-    V5_CRITIC_REPAIR_PROMPT,
-    V5_CROSS_FAMILY_CRITIC_PROMPT,
-    V5_STAGE2A_BUILD_PROMPT,
-    V5_STAGE2A_REPAIR_PROMPT,
-    V5_STAGE5_PUBLISH_PROMPT,
 )
 from v3.schema import ReviewFinding, ReviewLedger, SchemaError
 
@@ -267,49 +268,6 @@ def _write_host_decision(app_dir: Path, decision: StudyDecision, committed_diges
     return _write_json(Path(app_dir) / "output" / "host_decision.json", payload)
 
 
-def _compose_build_prompt(work_dir: Path, branch_id: str) -> str:
-    return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n"
-
-
-def _compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
-    viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
-    dedup = list({(v.code, v.subject, v.detail): v for v in viols}.values())
-    payload = json.dumps([viol_to_dict(v) for v in dedup], indent=2, sort_keys=True)
-    return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n```json\n{payload}\n```\n"
-
-
-def _compose_critic_prompt(app_dir: Path, committed_digest: str, claim_ids: Sequence[str], s2a_path: Path) -> str:
-    return (
-        f"{V5_CROSS_FAMILY_CRITIC_PROMPT}\nWorkspace: `{app_dir}`\nCommitted artifact_digest: `{committed_digest}`\n"
-        f"Declared claim_ids: {json.dumps(list(claim_ids))}\nPre-holdout host diagnostics: `{s2a_path}`\n"
-    )
-
-
-def _compose_critic_repair_prompt(work_dir: Path, round_num: int, findings: Sequence[ReviewFinding]) -> str:
-    payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
-    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n```json\n{payload}\n```\n"
-
-
-def _compose_critic_closure_prompt(
-    work_dir: Path,
-    digests: tuple[str, str],
-    s2a_path: Path,
-    open_findings: Sequence[ReviewFinding],
-    claim_ids: Sequence[str],
-) -> str:
-    prev_d, new_d = digests
-    payload = json.dumps([f.to_dict() for f in open_findings], indent=2, sort_keys=True)
-    return (
-        f"{V5_CRITIC_CLOSURE_PROMPT}\nWorkspace: `{work_dir}`\nPrevious artifact_digest: `{prev_d}`\n"
-        f"New artifact_digest: `{new_d}`\nDeclared claim_ids: {json.dumps(list(claim_ids))}\n"
-        f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n```json\n{payload}\n```\n"
-    )
-
-
-def _compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Path) -> str:
-    return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
-
-
 def _with_stage2a_opts(cfg: Any, vault_dir: Path, state_dir: Path, self_abstain: bool) -> Any:
     if not dataclasses.is_dataclass(cfg):
         return cfg
@@ -440,7 +398,9 @@ class V5Workflow:
             return None
         if record_transitions:
             self._record(WorkflowState.STAGE2A_BUILD)
-        meta = self._call_builder(_compose_build_prompt(work_dir, branch_id), work_dir, branch_id, cancel_event)
+        meta = self._call_builder(
+            _compose_build_prompt(work_dir, branch_id, self._cfg.branch_deadline_s), work_dir, branch_id, cancel_event
+        )
         if _is_cancelled(cancel_event):
             return None
         if record_transitions:
@@ -473,16 +433,22 @@ class V5Workflow:
         _write_json(branch_rcpt_path, _receipt_to_dict(receipt) or {})
         return BranchCandidateResult(branch_id, work_dir, receipt, _compute_rank_key(receipt))
 
+    @staticmethod
+    def _cancel_pending(
+        pending: set[Any], cancel_event: threading.Event, fut_map: Mapping[Any, str], has_cancel: bool
+    ) -> list[str]:
+        if not pending:
+            return []
+        cancel_event.set()
+        done_c, _ = wait(pending, timeout=8.0 if has_cancel else 0.05)
+        return sorted(fut_map[f] for f in done_c)
+
     def _collect_parallel_branches(
         self,
         branch_specs: Sequence[tuple[str, Path]],
-    ) -> tuple[list[BranchCandidateResult], list[str], dict[str, str]]:
+    ) -> tuple[list[BranchCandidateResult], list[str], list[str], dict[str, str]]:
         if self._cfg.branch_deadline_s is not None and self._cfg.post_unlock_grace_s is None and len(branch_specs) > 1:
-            print(
-                "[v5] note: branch_deadline_s set without post_unlock_grace_s; "
-                "all branches wait up to branch_deadline_s",
-                flush=True,
-            )
+            print("[v5] note: branch_deadline_s set without post_unlock_grace_s", flush=True)
         cancel_event = threading.Event()
         pool = ThreadPoolExecutor(max_workers=len(branch_specs))
         fut_map = {
@@ -494,6 +460,7 @@ class V5Workflow:
         errors: dict[str, str] = {}
         hard_dl = (time.monotonic() + self._cfg.branch_deadline_s) if self._cfg.branch_deadline_s is not None else None
         grace_dl: float | None = None
+        term_tmo: list[str] = []
         try:
             while pending:
                 dls = [d for d in (hard_dl, grace_dl) if d is not None]
@@ -516,12 +483,9 @@ class V5Workflow:
                         if self._cfg.post_unlock_grace_s is not None:
                             grace_dl = time.monotonic() + self._cfg.post_unlock_grace_s
         finally:
-            if pending:
-                cancel_event.set()
-                join_s = 3.0 if accepts_kwarg(self._builder_fn, "cancel_event") else 0.05
-                wait(pending, timeout=join_s)
+            term_tmo = self._cancel_pending(pending, cancel_event, fut_map, accepts_kwarg(self._builder_fn, "cancel_event"))
             pool.shutdown(wait=False, cancel_futures=True)
-        return candidates, sorted(fut_map[f] for f in pending), errors
+        return candidates, sorted(fut_map[f] for f in pending), term_tmo, errors
 
     def _promote_and_verify(self, src_dir: Path, expected_digest: str) -> None:
         promote_branch(src_dir, self._cfg.app_dir)
@@ -529,6 +493,38 @@ class V5Workflow:
             promoted_digest = compute_bundle_digest(self._cfg.app_dir)
             if promoted_digest != expected_digest:
                 raise SchemaError(f"Promoted bundle digest {promoted_digest} != expected digest {expected_digest}")
+
+    def _try_salvage_timed_out(
+        self, branch_specs: Sequence[tuple[str, Path]], timed_out: list[str], terminated_ids: list[str]
+    ) -> tuple[list[BranchCandidateResult], list[str], set[str]]:
+        rescued, remaining = salvage_timed_out_branches(
+            branch_specs, timed_out, terminated_ids, self._eval_stage2a, self._cfg.state_dir
+        )
+        cands: list[BranchCandidateResult] = []
+        s_ids: set[str] = set()
+        for bid, snap_dir, rcpt in rescued:
+            _write_json(self._cfg.state_dir / "branches" / bid / "stage2a_receipt.json", _receipt_to_dict(rcpt) or {})
+            cands.append(BranchCandidateResult(bid, snap_dir, rcpt, _compute_rank_key(rcpt)))
+            s_ids.add(bid)
+        return cands, remaining, s_ids
+
+    def _build_branch_summary(
+        self,
+        candidates: Sequence[BranchCandidateResult],
+        salvaged_ids: set[str],
+        timed_out: Sequence[str],
+        errors: Mapping[str, str],
+    ) -> list[dict[str, Any]]:
+        summary = [
+            {**self._branch_summary_row(c), **({"status": "salvaged_after_timeout"} if c.branch_id in salvaged_ids else {})}
+            for c in sorted(candidates, key=lambda c: (c.rank_key, c.branch_id))
+        ]
+        summary.extend({"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": "timed_out"} for bid in timed_out)
+        summary.extend(
+            {"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": f"error: {msg}"}
+            for bid, msg in sorted(errors.items())
+        )
+        return summary
 
     def _run_stage2a_stage(self) -> tuple[BranchCandidateResult, list[dict[str, Any]]]:
         k_branches = self._cfg.parallel_branches
@@ -543,14 +539,13 @@ class V5Workflow:
         for _, bdir in branch_specs:
             clone_for_branch(self._cfg.app_dir, bdir, self._cfg.state_dir)
 
-        candidates, timed_out, errors = self._collect_parallel_branches(branch_specs)
+        candidates, timed_out, term_tmo, errors = self._collect_parallel_branches(branch_specs)
+        salvaged_ids: set[str] = set()
+        if timed_out and not any(c.receipt.decision.stage2a_unlock_allowed for c in candidates):
+            s_cands, timed_out, salvaged_ids = self._try_salvage_timed_out(branch_specs, timed_out, term_tmo)
+            candidates.extend(s_cands)
         self._record(WorkflowState.HOST_STAGE2A_EVAL)
-        summary = [self._branch_summary_row(c) for c in sorted(candidates, key=lambda c: (c.rank_key, c.branch_id))]
-        summary.extend({"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": "timed_out"} for bid in timed_out)
-        summary.extend(
-            {"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": f"error: {msg}"}
-            for bid, msg in sorted(errors.items())
-        )
+        summary = self._build_branch_summary(candidates, salvaged_ids, timed_out, errors)
         if not candidates:
             if errors and not timed_out:
                 raise RuntimeError(f"All Stage-2a branches failed: {errors}")

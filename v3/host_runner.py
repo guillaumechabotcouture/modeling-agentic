@@ -40,6 +40,7 @@ from v3.host_ledger import (
     deserialize_violations,
     draws_identical,
     fold_audit_passed,
+    fold_duplicates_full,
     hash_bytes,
     is_vault_isolated,
     ledger_lock,
@@ -262,10 +263,11 @@ def _pick_draws(draws, max_n):
 # ---------------------------------------------------------------------------
 
 
-def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_info=(False, False)):
+def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, False, False)):
     if cfg.obs_rolling_df is None:
         return None, {}, [], False
-    if cfg.fold_key is None and cfg.require_fold_posterior:
+    eff_key, fold_audited, draws_distinct = fold_meta
+    if eff_key is None and cfg.require_fold_posterior:
         viol = Violation(
             FailureCode.UNVERIFIED_REQUIRED_INVARIANT, CheckState.UNVERIFIED, "rolling:fold_key",
             detail="obs_rolling_df requires fold_key / fold_posteriors for out-of-sample rolling validation",
@@ -283,7 +285,7 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_info=(False,
     t_cols = _obs_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
     rep = score_predictions(pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol)
     r_dict = rep.to_dict()
-    prov_v = apply_rolling_provenance(r_dict, cfg.fold_key, cfg.require_fold_posterior, fold_info)
+    prov_v = apply_rolling_provenance(r_dict, eff_key, cfg.require_fold_posterior, (fold_audited, draws_distinct))
     return pred, r_dict, list(rep.violations) + prov_v, True
 
 
@@ -349,12 +351,17 @@ def _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg):
 
 
 def _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum):
-    if cfg.fold_key is None:
-        return draws, (False, False)
-    if not isinstance(cfg.fold_key, str) or not cfg.fold_key.strip():
-        raise SchemaError(f"fold_key must be a non-empty string, got {cfg.fold_key!r}")
-    r_draws = load_ensemble_draws(app_root, manifest, max(cfg.max_ppc_draws, 8), fold_key=cfg.fold_key)
-    return r_draws, (fold_audit_passed(manifest, post_sum, cfg.fold_key), not draws_identical(draws, r_draws))
+    eff_key = cfg.fold_key
+    if eff_key is None:
+        if cfg.obs_rolling_df is not None and fold_audit_passed(manifest, post_sum, "rolling"):
+            eff_key = "rolling"
+        else:
+            return draws, (None, False, False)
+    elif not isinstance(eff_key, str) or not eff_key.strip():
+        raise SchemaError(f"fold_key must be a non-empty string, got {eff_key!r}")
+    r_draws = load_ensemble_draws(app_root, manifest, max(cfg.max_ppc_draws, 8), fold_key=eff_key)
+    is_dup = draws_identical(draws, r_draws) or fold_duplicates_full(app_root, manifest, eff_key)
+    return r_draws, (eff_key, fold_audit_passed(manifest, post_sum, eff_key), not is_dup)
 
 
 def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
@@ -363,10 +370,10 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
     empty_p = {"ran": False, "levers": {}}
     try:
         sliced = _slice_host_data(hd, cfg.origin)
-        roll_draws, fold_info = _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum)
+        roll_draws, fold_meta = _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum)
     except Exception as exc:
         return None, {}, empty_p, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:prep", str(exc))], (False, False, False)
-    r_pred, r_dict, vr, ran_r = _run_rolling(proxy, manifest, _pick_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_info)
+    r_pred, r_dict, vr, ran_r = _run_rolling(proxy, manifest, _pick_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_meta)
     t_rep, vt, ran_t = _run_train_ppc(proxy, manifest, draws, hd, r_pred, cfg, pol)
     p_sum, vp, ran_p = _run_probes(proxy, manifest, draws, sliced, cfg, pol)
     viols, ran_cr = vr + vt + vp, ran_r or ran_t or ran_p

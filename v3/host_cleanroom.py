@@ -40,6 +40,7 @@ __all__ = [
     "decision_from_dict",
     "decision_to_dict",
     "load_ensemble_draws",
+    "load_hyp_posterior_cols",
     "read_text_nofollow",
     "viol_from_dict",
     "viol_to_dict",
@@ -611,6 +612,22 @@ def _allocate_counts(weights: Sequence[float], budget: int) -> list[int]:
     return [int(c) for c in counts]
 
 
+def load_hyp_posterior_cols(
+    app_root: Path,
+    hyp: HypothesisRef,
+    manifest: ManifestV2,
+    *,
+    artifact_override: str | None = None,
+) -> tuple[dict[str, np.ndarray], int, Mapping[str, Any]]:
+    """Load complete flattened posterior parameter arrays and sample_stats for one hypothesis."""
+    rel_path = artifact_override if artifact_override is not None else hyp.posterior_path
+    artifact = _safe_inside(app_root, rel_path, f"posterior_path({hyp.id})")
+    declared_all = frozenset(p.name for p in manifest.parameters)
+    bundle = load_npz_bundle(artifact, declared_all) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
+    cols, n_rows = _flatten_param_cols(bundle.posterior)
+    return cols, n_rows, bundle.sample_stats
+
+
 def _extract_hyp_draws(
     app_root: Path,
     hyp: HypothesisRef,
@@ -621,10 +638,8 @@ def _extract_hyp_draws(
 ) -> pd.DataFrame:
     rel_path = artifact_override if artifact_override is not None else hyp.posterior_path
     artifact = _safe_inside(app_root, rel_path, f"posterior_path({hyp.id})")
-    declared_all = frozenset(p.name for p in manifest.parameters)
     declared_ops = frozenset(p.name for p in manifest.parameters if p.role == "operational_psa")
-    bundle = load_npz_bundle(artifact, declared_all) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
-    cols, n_rows = _flatten_param_cols(bundle.posterior)
+    cols, n_rows, sample_stats = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=artifact_override)
     if n_rows == 0:
         raise SchemaError(f"No posterior draws found in {rel_path}")
     op_raw = (
@@ -648,7 +663,7 @@ def _extract_hyp_draws(
     missing = [nm for nm in req_params if nm not in cols and not any(c.startswith(f"{nm}[") for c in cols)]
     if missing:
         raise SchemaError(f"Missing required parameter draws for {hyp.id}: {missing}")
-    idx = _sample_indices(n_rows, k_draws, bundle.sample_stats)
+    idx = _sample_indices(n_rows, k_draws, sample_stats)
     return pd.DataFrame({k: v[idx] for k, v in sorted(cols.items())})
 
 
