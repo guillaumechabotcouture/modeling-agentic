@@ -24,6 +24,7 @@ FlowRole = Literal["treated", "billed", "wasted", "screened_negative"]
 ConservationRole = Literal["min_state", "total_mass", "ledger_residual"]
 ParameterRole = Literal["calibrated", "marginalized", "prior_propagated", "operational_psa"]
 FindingImpact = Literal["pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"]
+RemediationKind = Literal["model", "analysis", "external_evidence", "host_contract"]
 ClosureResolution = Literal["resolved", "evidence_limited", "wont_fix"]
 
 _INFERENCE_KINDS = frozenset({"mcmc", "smc", "abc_smc", "surrogate_smc"})
@@ -34,6 +35,7 @@ _FLOW_ROLES = frozenset({"treated", "billed", "wasted", "screened_negative"})
 _CONSERVATION_ROLES = frozenset({"min_state", "total_mass", "ledger_residual"})
 _PARAM_ROLES = frozenset({"calibrated", "marginalized", "prior_propagated", "operational_psa"})
 _IMPACTS = frozenset({"pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"})
+_REMEDIATIONS = frozenset({"model", "analysis", "external_evidence", "host_contract"})
 _RESOLUTIONS = frozenset({"resolved", "evidence_limited", "wont_fix"})
 _VALID_FAILURE_NAMES = frozenset(c.value for c in FailureCode)
 _CALLABLE_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
@@ -475,17 +477,20 @@ class ReviewFinding:
     affected_claims: tuple[str, ...]
     explanation: str
     requested_evidence: str
+    remediation: RemediationKind = "model"
     _KEYS = frozenset({
         "finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity",
-        "check", "impact", "affected_claims", "explanation", "requested_evidence",
+        "check", "impact", "affected_claims", "explanation", "requested_evidence", "remediation",
     })
 
     def __post_init__(self) -> None:
         for attr in ("finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity", "check", "explanation"):
             _req_str(getattr(self, attr), f"ReviewFinding.{attr}")
+        object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
         _req_choice(self.impact, _IMPACTS, "ReviewFinding.impact")
         _req_str_tuple(self.affected_claims, "ReviewFinding.affected_claims")
         _req_str(self.requested_evidence, "ReviewFinding.requested_evidence", allow_empty=True)
+        _req_choice(self.remediation, _REMEDIATIONS, "ReviewFinding.remediation")
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "ReviewFinding") -> ReviewFinding:
@@ -502,6 +507,7 @@ class ReviewFinding:
             affected_claims=_req_str_tuple(data.get("affected_claims", ()), f"{ctx}.affected_claims"),
             explanation=_req_str(data.get("explanation"), f"{ctx}.explanation"),
             requested_evidence=_req_str(data.get("requested_evidence", ""), f"{ctx}.requested_evidence", allow_empty=True),
+            remediation=_req_choice(data.get("remediation", "model"), _REMEDIATIONS, f"{ctx}.remediation"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -525,7 +531,8 @@ class ClosureEvent:
     def __post_init__(self) -> None:
         for attr in ("finding_id", "reviewer", "reviewer_family", "reviewed_artifact_digest", "evidence_note"):
             _req_str(getattr(self, attr), f"ClosureEvent.{attr}")
-        if self.reviewer.strip().lower() == "builder" or self.reviewer_family.strip().lower() == "builder":
+        object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
+        if self.reviewer.strip().lower() == "builder" or self.reviewer_family.lower() == "builder":
             raise SchemaError("ClosureEvent: builder cannot self-close review findings")
         _req_choice(self.resolution, _RESOLUTIONS, "ClosureEvent.resolution")
 
@@ -561,7 +568,7 @@ class ReviewLedger:
             finding = by_id.get(event.finding_id)
             if finding is None:
                 raise SchemaError(f"ReviewLedger: closure references unknown finding_id {event.finding_id!r}")
-            if event.reviewer_family != finding.reviewer_family:
+            if event.reviewer_family.strip().lower() != finding.reviewer_family.strip().lower():
                 raise SchemaError(
                     f"ReviewLedger: closure reviewer_family {event.reviewer_family!r} "
                     f"!= finding reviewer_family {finding.reviewer_family!r} for {event.finding_id!r}"

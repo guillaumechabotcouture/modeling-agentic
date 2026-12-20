@@ -1,6 +1,6 @@
-"""Layer-1 resilient posterior artifact loaders (.nc / .npz) and canonical NetCDF writer.
+"""Layer-1 resilient posterior artifact loaders (.nc / .npz), NetCDF writer, and convergence stats.
 
-Stdlib + numpy + optional xarray/arviz only; zero domain literals.
+Stdlib + numpy/scipy + optional xarray/arviz only; zero v3.* imports; zero domain literals.
 """
 from __future__ import annotations
 
@@ -10,13 +10,41 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
+from scipy import stats
 
-_STAT_KEYS = frozenset({"log_weight", "pareto_k", "n_unique_accepted", "n_accepted", "draws_ordered"})
+_STAT_KEYS = frozenset({
+    "log_weight", "pareto_k", "n_unique_accepted", "n_accepted",
+    "draws_ordered", "n_unique_ancestors", "independent_runs",
+})
 
 
 def decode_str(val: Any) -> str:
     """Decode bytes/np.bytes_ to UTF-8 str cleanly."""
     return val.decode("utf-8", errors="replace") if isinstance(val, (bytes, np.bytes_)) else str(val)
+
+
+def is_strict_bool_array(raw: Any) -> bool:
+    """Return True iff unwrapped scalar/array contains only strict Python/NumPy bools."""
+    arr = unwrap_padded_scalar(raw)
+    if arr.size == 0:
+        return False
+    return arr.dtype == np.bool_ or (arr.dtype == object and all(isinstance(x, (bool, np.bool_)) for x in arr))
+
+
+def parse_pos_int_stat(raw: Any) -> int | None:
+    """Parse a positive integer scalar stat (rejecting bools, NaN/Inf, floats with fractional part, or < 1)."""
+    arr = unwrap_padded_scalar(raw)
+    if arr.size == 0 or arr.dtype == np.bool_:
+        return None
+    if arr.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in arr):
+        return None
+    try:
+        vals = np.asarray(arr, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return None
+    if vals.size == 0 or not np.isfinite(vals).all() or float(vals.min()) < 1.0 or not bool(np.all(vals == np.floor(vals))):
+        return None
+    return int(vals.min())
 
 
 def unwrap_padded_scalar(raw: Any) -> np.ndarray:
@@ -148,9 +176,9 @@ def load_netcdf_bundle(path: Path) -> PosteriorBundle:
 
         with xr.open_datatree(path, engine="h5netcdf") as dt:
             ch = dt.children
-            p_ds = dt["posterior"].ds if "posterior" in ch else None
-            s_ds = dt["sample_stats"].ds if "sample_stats" in ch else None
-            a_ds = dt["surrogate_audit"].ds if "surrogate_audit" in ch else None
+            p_ds = dt["posterior"].dataset if "posterior" in ch else None
+            s_ds = dt["sample_stats"].dataset if "sample_stats" in ch else None
+            a_ds = dt["surrogate_audit"].dataset if "surrogate_audit" in ch else None
             post, hc, bad, rep, dc = _extract_post_ds(p_ds)
             return PosteriorBundle(post, hc, bad, frozenset(), rep, dc, _ds_dict(s_ds), _ds_dict(a_ds))
     except ImportError:
@@ -209,3 +237,130 @@ def load_npz_bundle(path: Path, declared_params: frozenset[str]) -> PosteriorBun
                     continue
                 post[name], has_chain[name] = (arr.reshape(1, -1), False) if arr.ndim == 1 else (arr, True)
     return PosteriorBundle(post, has_chain, (), frozenset(bad_p), rep, dc, s_stats, s_audit)
+
+
+# ---------------------------------------------------------------------------
+# Pure NumPy/SciPy Vehtari (2021) split-R-hat, bulk ESS, and Pareto-k
+# ---------------------------------------------------------------------------
+
+
+def is_constant_array(arr: np.ndarray) -> bool:
+    """Return True if array is empty or numerically constant within 1e-12 relative range."""
+    if arr.size == 0:
+        return True
+    return float(np.ptp(arr)) <= 1e-12 * max(1.0, float(np.max(np.abs(arr))))
+
+
+def _split_chains(arr: np.ndarray) -> np.ndarray:
+    half = arr.shape[1] // 2
+    return np.concatenate([arr[:, :half], arr[:, arr.shape[1] - half :]], axis=0)
+
+
+def _rank_norm(split: np.ndarray) -> np.ndarray:
+    ranks = stats.rankdata(split.ravel(), method="average").reshape(split.shape)
+    return stats.norm.ppf((ranks - 0.375) / (split.size + 0.25))
+
+
+def _var_stats(z: np.ndarray) -> tuple[float, float, float]:
+    s_len = z.shape[1]
+    within = float(np.mean(np.var(z, axis=1, ddof=1)))
+    between = float(s_len * np.var(z.mean(axis=1), ddof=1))
+    return within, between, ((s_len - 1.0) / s_len) * within + (between / s_len)
+
+
+def _rhat_core(z: np.ndarray) -> float:
+    within, between, var_plus = _var_stats(z)
+    if within <= 0.0:
+        return 1.0 if between <= 0.0 else float("inf")
+    return math.sqrt(var_plus / within)
+
+
+def split_rhat_rank_normalized(chains_draws: np.ndarray) -> float:
+    """Compute Vehtari (2021) rank-normalized split-R-hat (max of bulk and folded)."""
+    arr = np.asarray(chains_draws, dtype=float)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 4 or not np.isfinite(arr).all() or is_constant_array(arr):
+        return float("nan")
+    split = _split_chains(arr)
+    folded = _split_chains(np.abs(arr - float(np.median(arr))))
+    return max(_rhat_core(_rank_norm(split)), _rhat_core(_rank_norm(folded)))
+
+
+def _geyer_tau(rho: np.ndarray, total: float) -> float:
+    pair_sum, prev, k_stop = 0.0, float("inf"), 0
+    for k in range(len(rho) // 2):
+        pair = float(rho[2 * k] + rho[2 * k + 1])
+        if pair < 0.0:
+            break
+        prev = min(prev, pair)
+        pair_sum += prev
+        k_stop = k + 1
+    tau = -1.0 + 2.0 * pair_sum
+    if 2 * k_stop < len(rho) and float(rho[2 * k_stop]) > 0.0:
+        tau += float(rho[2 * k_stop])
+    return max(1.0 / max(1.0, math.log10(max(total, 10.0))), tau)
+
+
+def bulk_ess(chains_draws: np.ndarray) -> float:
+    """Compute Vehtari (2021) rank-normalized bulk ESS via FFT autocovariance."""
+    arr = np.asarray(chains_draws, dtype=float)
+    arr = arr.reshape(1, -1) if arr.ndim == 1 else arr
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 4 or not np.isfinite(arr).all() or is_constant_array(arr):
+        return 0.0
+    split = _split_chains(arr)
+    n_chains, s_len = split.shape
+    z = _rank_norm(split)
+    within, _, var_plus = _var_stats(z)
+    if within <= 0.0 or var_plus <= 0.0:
+        return 0.0
+    c = z - z.mean(axis=1, keepdims=True)
+    n_fft = 1 << (2 * s_len - 1).bit_length()
+    fft_v = np.fft.rfft(c, n=n_fft, axis=1)
+    acov = np.fft.irfft(fft_v * np.conj(fft_v), n=n_fft, axis=1)[:, :s_len] / float(s_len)
+    rho = 1.0 - (within - np.mean(acov, axis=0)) / var_plus
+    rho[0] = 1.0
+    total = float(n_chains * s_len)
+    return float(total / _geyer_tau(rho, total))
+
+
+def estimate_pareto_k(log_weights: np.ndarray) -> float:
+    """Estimate Pareto-k tail index from importance log-weights."""
+    fin = log_weights[np.isfinite(log_weights)]
+    if fin.size < 10 or float(np.ptp(fin)) <= 1e-12:
+        return 0.0
+    w_sorted = np.sort(np.exp(fin - float(fin.max())))
+    m = min(w_sorted.size // 5, max(10, int(3.0 * math.sqrt(w_sorted.size))))
+    if m < 10 or m >= w_sorted.size:
+        return 0.0
+    excess = w_sorted[-m:] - float(w_sorted[-m - 1])
+    if float(excess.max()) <= 1e-15:
+        return 0.0
+    try:
+        return float(stats.genpareto.fit(excess, floc=0.0)[0])
+    except Exception:
+        return float("nan")
+
+
+def worst_rhat(arr: np.ndarray, rep_id: np.ndarray | None) -> float:
+    """Compute worst split-R-hat across all chains, within replicates, and across replicate means."""
+    vals = [split_rhat_rank_normalized(arr)]
+    if rep_id is not None and len(rep_id) == arr.shape[0]:
+        means = []
+        for rv in np.unique(rep_id):
+            sub = arr[rep_id == rv]
+            if sub.shape[0] >= 2:
+                vals.append(split_rhat_rank_normalized(sub))
+            means.append(sub.mean(axis=0))
+        if len(means) >= 2:
+            vals.append(split_rhat_rank_normalized(np.vstack(means)))
+    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
+
+
+def cross_rep_rhat(arr: np.ndarray, rep: np.ndarray) -> float:
+    """Compute cross-replicate split-R-hat for either (n_rep, n_draw) or (1, n_total) weighted arrays."""
+    if arr.shape[0] == rep.size and arr.shape[0] >= 2:
+        return worst_rhat(arr, rep)
+    if arr.shape[0] == 1 and arr.shape[1] == rep.size:
+        groups = [arr[0, rep == rv] for rv in np.unique(rep)]
+        mlen = min(g.size for g in groups)
+        return split_rhat_rank_normalized(np.vstack([g[:mlen] for g in groups])) if mlen >= 4 else float("nan")
+    return float("nan")

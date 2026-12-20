@@ -27,7 +27,7 @@ from v3.decide import StudyDecision
 from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, StudyVerdict, Violation
 from v3.eval_protocol import ProbeOverrides
 from v3.host_data import HostData
-from v3.posterior_audit import audit_posterior_artifact
+from v3.posterior_audit import artifact_max_rhat, audit_posterior_artifact
 from v3.posterior_io import load_netcdf_bundle, load_npz_bundle
 from v3.schema import HypothesisRef, ManifestV2, ReviewFinding, SchemaError
 
@@ -466,13 +466,20 @@ def audit_all_posteriors(
     """Audit every active posterior_path and fold_posteriors entry in manifest."""
     viols: list[Violation] = []
     hyp_summary: dict[str, Any] = {}
+    finite_rhats: list[float] = []
+    any_nonfin = False
     for hyp in manifest.active_hypotheses:
         h_viols: list[Violation] = []
+        h_rhat, h_nonfin = None, False
         try:
             p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
             h_viols.extend(audit_posterior_artifact(p_main, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep))
+            h_rhat, h_nonfin = artifact_max_rhat(p_main, spec=hyp, manifest=manifest)
         except SchemaError as exc:
             h_viols.append(Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, hyp.id, detail=str(exc)))
+        any_nonfin = any_nonfin or h_nonfin
+        if h_rhat is not None:
+            finite_rhats.append(h_rhat)
         fold_res: dict[str, int] = {}
         for f_name, f_path in sorted(hyp.fold_posteriors.items()):
             try:
@@ -482,9 +489,16 @@ def audit_all_posteriors(
                 f_v = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, f"{hyp.id}:{f_name}", detail=str(exc))]
             fold_res[f_name] = len(f_v)
             h_viols.extend(f_v)
-        hyp_summary[hyp.id] = {"passed": len(h_viols) == 0, "n_violations": len(h_viols), "folds": fold_res}
+        hyp_summary[hyp.id] = {
+            "passed": len(h_viols) == 0, "n_violations": len(h_viols),
+            "folds": fold_res, "max_rhat": h_rhat, "rhat_nonfinite": h_nonfin,
+        }
         viols.extend(h_viols)
-    return viols, {"all_passed": len(viols) == 0, "hypotheses": hyp_summary}
+    top_rhat = None if (any_nonfin or not finite_rhats) else max(finite_rhats)
+    return viols, {
+        "all_passed": len(viols) == 0, "max_rhat": top_rhat,
+        "rhat_nonfinite": any_nonfin, "hypotheses": hyp_summary,
+    }
 
 
 def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
@@ -493,9 +507,11 @@ def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
     import xarray as xr
 
     with xr.open_datatree(path, engine="h5netcdf") as tree:
-        if "operational_prior" not in tree.children or tree["operational_prior"].ds is None:
+        if "operational_prior" not in tree.children:
             return {}
-        ds = tree["operational_prior"].ds
+        ds = tree["operational_prior"].dataset
+        if ds is None or len(ds.data_vars) == 0:
+            return {}
         out: dict[str, np.ndarray] = {}
         for k in ds.data_vars:
             da = ds[k]

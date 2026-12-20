@@ -964,8 +964,11 @@ def test_phase2_zone_a_complexity_py310_imports_and_zero_domain_literals() -> No
             "v3.error_codes", "v3.schema", "v3.decide", "v3.host_data",
             "v3.eval_protocol", "v3.posterior_io", "v3.posterior_audit",
         },
+        "v3/host_brief.py": {
+            "v3.schema", "v3.host_cleanroom",
+        },
         "v3/host_ledger.py": {
-            "v3.error_codes", "v3.host_cleanroom",
+            "v3.error_codes", "v3.schema", "v3.host_brief", "v3.host_cleanroom",
         },
         "v3/host_runner.py": {
             "v3.error_codes", "v3.schema", "v3.decide", "v3.host_data",

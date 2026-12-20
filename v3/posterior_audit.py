@@ -9,26 +9,35 @@ import math
 from pathlib import Path
 
 import numpy as np
-from scipy import stats
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
 from v3.posterior_io import (
+    bulk_ess,
+    cross_rep_rhat,
     decode_str,
+    estimate_pareto_k,
+    is_constant_array,
+    is_strict_bool_array,
     load_netcdf_bundle,
     load_npz_bundle,
+    parse_pos_int_stat,
     save_posterior_netcdf,
+    split_rhat_rank_normalized,
     unwrap_padded_scalar,
+    worst_rhat,
 )
 from v3.schema import HypothesisRef, ManifestV2
 
 __all__ = [
+    "artifact_max_rhat",
     "audit_posterior_artifact",
     "bulk_ess",
+    "compute_bundle_max_rhat",
     "save_posterior_netcdf",
     "split_rhat_rank_normalized",
 ]
 
-_ALLOWED_FIDELITY_STATUS = frozenset({"verified_ok", "verified_warn"})
+_ALLOWED_FIDELITY_STATUS = frozenset({"verified_ok", "verified_warn", "ok"})
 
 
 def _fail(code, subj, detail, obs=None, lim=None):
@@ -48,112 +57,7 @@ def _safe_flat(x):
 
 def _strict_bool_all_true(raw):
     arr = unwrap_padded_scalar(raw)
-    if arr.size == 0:
-        return False
-    if arr.dtype == np.bool_:
-        return bool(arr.all())
-    if arr.dtype == object:
-        return all(isinstance(x, (bool, np.bool_)) and bool(x) for x in arr)
-    return False
-
-
-def _is_constant(arr):
-    if arr.size == 0:
-        return True
-    return float(np.ptp(arr)) <= 1e-12 * max(1.0, float(np.max(np.abs(arr))))
-
-
-# ---------------------------------------------------------------------------
-# Pure NumPy/SciPy Vehtari (2021) split-R-hat, bulk ESS, and Pareto-k
-# ---------------------------------------------------------------------------
-
-
-def _split_chains(arr):
-    half = arr.shape[1] // 2
-    return np.concatenate([arr[:, :half], arr[:, arr.shape[1] - half :]], axis=0)
-
-
-def _rank_norm(split):
-    ranks = stats.rankdata(split.ravel(), method="average").reshape(split.shape)
-    return stats.norm.ppf((ranks - 0.375) / (split.size + 0.25))
-
-
-def _var_stats(z):
-    s_len = z.shape[1]
-    within = float(np.mean(np.var(z, axis=1, ddof=1)))
-    between = float(s_len * np.var(z.mean(axis=1), ddof=1))
-    return within, between, ((s_len - 1.0) / s_len) * within + (between / s_len)
-
-
-def _rhat_core(z):
-    within, between, var_plus = _var_stats(z)
-    if within <= 0.0:
-        return 1.0 if between <= 0.0 else float("inf")
-    return math.sqrt(var_plus / within)
-
-
-def split_rhat_rank_normalized(chains_draws: np.ndarray) -> float:
-    """Compute Vehtari (2021) rank-normalized split-R-hat (max of bulk and folded)."""
-    arr = np.asarray(chains_draws, dtype=float)
-    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 4 or not np.isfinite(arr).all() or _is_constant(arr):
-        return float("nan")
-    split = _split_chains(arr)
-    folded = _split_chains(np.abs(arr - float(np.median(arr))))
-    return max(_rhat_core(_rank_norm(split)), _rhat_core(_rank_norm(folded)))
-
-
-def _geyer_tau(rho, total):
-    pair_sum, prev, k_stop = 0.0, float("inf"), 0
-    for k in range(len(rho) // 2):
-        pair = float(rho[2 * k] + rho[2 * k + 1])
-        if pair < 0.0:
-            break
-        prev = min(prev, pair)
-        pair_sum += prev
-        k_stop = k + 1
-    tau = -1.0 + 2.0 * pair_sum
-    if 2 * k_stop < len(rho) and float(rho[2 * k_stop]) > 0.0:
-        tau += float(rho[2 * k_stop])
-    return max(1.0 / max(1.0, math.log10(max(total, 10.0))), tau)
-
-
-def bulk_ess(chains_draws: np.ndarray) -> float:
-    """Compute Vehtari (2021) rank-normalized bulk ESS via FFT autocovariance."""
-    arr = np.asarray(chains_draws, dtype=float)
-    arr = arr.reshape(1, -1) if arr.ndim == 1 else arr
-    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 4 or not np.isfinite(arr).all() or _is_constant(arr):
-        return 0.0
-    split = _split_chains(arr)
-    n_chains, s_len = split.shape
-    z = _rank_norm(split)
-    within, _, var_plus = _var_stats(z)
-    if within <= 0.0 or var_plus <= 0.0:
-        return 0.0
-    c = z - z.mean(axis=1, keepdims=True)
-    n_fft = 1 << (2 * s_len - 1).bit_length()
-    fft_v = np.fft.rfft(c, n=n_fft, axis=1)
-    acov = np.fft.irfft(fft_v * np.conj(fft_v), n=n_fft, axis=1)[:, :s_len] / float(s_len)
-    rho = 1.0 - (within - np.mean(acov, axis=0)) / var_plus
-    rho[0] = 1.0
-    total = float(n_chains * s_len)
-    return float(total / _geyer_tau(rho, total))
-
-
-def _estimate_pareto_k(log_weights):
-    fin = log_weights[np.isfinite(log_weights)]
-    if fin.size < 10 or float(np.ptp(fin)) <= 1e-12:
-        return 0.0
-    w_sorted = np.sort(np.exp(fin - float(fin.max())))
-    m = min(w_sorted.size // 5, max(10, int(3.0 * math.sqrt(w_sorted.size))))
-    if m < 10 or m >= w_sorted.size:
-        return 0.0
-    excess = w_sorted[-m:] - float(w_sorted[-m - 1])
-    if float(excess.max()) <= 1e-15:
-        return 0.0
-    try:
-        return float(stats.genpareto.fit(excess, floc=0.0)[0])
-    except Exception:
-        return float("nan")
+    return is_strict_bool_array(raw) and bool(all(bool(x) for x in arr))
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +102,7 @@ def _audit_param_components(p, raw, spec, valid):
         if not np.isfinite(arr).all():
             viols.append(_fail(FailureCode.NONFINITE_OUTPUT, c_subj, "non-finite draws"))
             continue
-        if _is_constant(arr):
+        if is_constant_array(arr):
             viols.append(_fail(FailureCode.PARAMETER_ORDER_OR_BOUND_FAIL, c_subj, "constant/frozen param", 0.0))
             continue
         lo, hi = float(arr.min()), float(arr.max())
@@ -248,20 +152,6 @@ def _check_rep_and_draw_lens(valid, bundle, spec):
     return viols
 
 
-def _worst_rhat(arr, rep_id):
-    vals = [split_rhat_rank_normalized(arr)]
-    if rep_id is not None and len(rep_id) == arr.shape[0]:
-        means = []
-        for rv in np.unique(rep_id):
-            sub = arr[rep_id == rv]
-            if sub.shape[0] >= 2:
-                vals.append(split_rhat_rank_normalized(sub))
-            means.append(sub.mean(axis=0))
-        if len(means) >= 2:
-            vals.append(split_rhat_rank_normalized(np.vstack(means)))
-    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
-
-
 def _audit_mcmc(valid, bundle, spec, policy, is_deep):
     if not valid:
         return []
@@ -273,7 +163,7 @@ def _audit_mcmc(valid, bundle, spec, policy, is_deep):
         if arr.shape[0] < 2:
             viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, subj, "MCMC requires >= 2 chains", float(arr.shape[0]), 2.0))
             continue
-        rhat = _worst_rhat(arr, valid_rep)
+        rhat = worst_rhat(arr, valid_rep)
         if not math.isfinite(rhat) or rhat > policy.rhat_max:
             viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, subj, "split-R-hat > limit", _fin(rhat), policy.rhat_max))
         ess_v = bulk_ess(arr)
@@ -306,10 +196,75 @@ def _check_pareto(bundle, lw, spec, policy):
             return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "invalid pareto_k")]
         pk = float(pk_arr.max()) if np.isfinite(pk_arr).all() else float("nan")
     else:
-        pk = _estimate_pareto_k(lw)
+        pk = estimate_pareto_k(lw)
     if not math.isfinite(pk) or pk > policy.pareto_k_max:
         return [_fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "Pareto-k > limit", _fin(pk), policy.pareto_k_max)]
     return []
+
+
+def _check_weighted_ancestors(bundle, spec, min_u):
+    if "n_unique_ancestors" not in bundle.sample_stats:
+        return []
+    anc = _safe_flat(unwrap_padded_scalar(bundle.sample_stats["n_unique_ancestors"]))
+    if anc is None or anc.size == 0 or not np.isfinite(anc).all():
+        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "invalid n_unique_ancestors")]
+    floor, obs = float(max(20, min_u // 4)), float(anc.min())
+    return [_fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "unique ancestors < floor", obs, floor)] if obs < floor else []
+
+
+def _check_rep_rhats(valid, rep, spec, policy):
+    viols = []
+    for name, arr in valid.items():
+        if arr.shape[0] != rep.size and not (arr.shape[0] == 1 and arr.shape[1] == rep.size):
+            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{spec.id}:{name}", "replicate_id length mismatch"))
+            continue
+        rhat = cross_rep_rhat(arr, rep)
+        if not math.isfinite(rhat) or rhat > policy.rhat_max:
+            viols.append(
+                _fail(FailureCode.POSTERIOR_RHAT_FAIL, f"{spec.id}:{name}", "cross-rep R-hat > limit", _fin(rhat), policy.rhat_max)
+            )
+    return viols
+
+
+def _parse_ind_runs(bundle, spec, need_rep, s_msg):
+    if "independent_runs" not in bundle.sample_stats:
+        return False, None, []
+    n_runs = parse_pos_int_stat(bundle.sample_stats["independent_runs"])
+    if n_runs is None:
+        return True, None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "invalid independent_runs")]
+    if n_runs < 2 and need_rep:
+        return True, n_runs, [_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, s_msg, float(n_runs), 2.0)]
+    return True, n_runs, []
+
+
+def _check_weighted_replication(bundle, valid, spec, policy, is_deep):
+    multi_row = any(a.shape[0] >= 2 for a in valid.values())
+    need_rep = is_deep and spec.inference_kind in ("abc_smc", "smc") and multi_row
+    s_msg = "sliced single population cannot satisfy multi-run replication"
+    has_ind, n_runs, viols = _parse_ind_runs(bundle, spec, need_rep, s_msg)
+    if bundle.replicate_id is None:
+        if need_rep and not has_ind:
+            m = "missing replication provenance for deep multi-row weighted posterior"
+            viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, m))
+            return viols
+        if multi_row and n_runs is not None and n_runs >= 2:
+            if any(a.shape[0] != n_runs for a in valid.values()):
+                viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, f"independent_runs ({n_runs}) != row count"))
+                return viols
+            viols.extend(_check_rep_rhats(valid, np.arange(n_runs), spec, policy))
+        return viols
+    rep = np.asarray(bundle.replicate_id)
+    if rep.ndim != 1:
+        return viols + [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "replicate_id must be 1-D")]
+    n_uniq = int(np.unique(rep).size)
+    if n_runs is not None and n_runs != n_uniq:
+        c_msg = f"contradictory independent_runs ({n_runs}) vs replicate_id ({n_uniq} unique)"
+        viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, c_msg, float(n_runs), float(n_uniq)))
+    if n_uniq < 2:
+        use_rhat = multi_row or (n_runs is not None and n_runs >= 2)
+        code = FailureCode.POSTERIOR_RHAT_FAIL if use_rhat else FailureCode.SCHEMA_VALIDATION_ERROR
+        return viols + [_fail(code, spec.id, s_msg if multi_row else "replicate_id requires >= 2", float(n_uniq), 2.0)]
+    return viols + _check_rep_rhats(valid, rep, spec, policy)
 
 
 def _audit_weighted(bundle, valid, spec, policy, is_deep):
@@ -335,6 +290,8 @@ def _audit_weighted(bundle, valid, spec, policy, is_deep):
     viols.extend(_check_pareto(bundle, lw, spec, policy))
     min_u = policy.min_abc_accepted if spec.inference_kind == "abc_smc" else int(math.ceil(ess_floor))
     viols.extend(_check_weighted_unique(bundle, valid, w, spec, min_u))
+    viols.extend(_check_weighted_ancestors(bundle, spec, min_u))
+    viols.extend(_check_weighted_replication(bundle, valid, spec, policy, is_deep))
     return viols
 
 
@@ -380,7 +337,16 @@ def _audit_surrogate(bundle, spec, policy):
     if not audit:
         return [_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "missing surrogate_audit", 0.0, lim)]
     viols = []
-    if "independent_fresh_seed" not in audit or not _strict_bool_all_true(audit["independent_fresh_seed"]):
+    exact_mh_ok = False
+    if "exact_mh" in audit:
+        if not is_strict_bool_array(audit["exact_mh"]):
+            viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "exact_mh must be strict bool"))
+        else:
+            exact_mh_ok = spec.inference_kind == "mcmc" and _strict_bool_all_true(audit["exact_mh"])
+    if "independent_fresh_seed" in audit:
+        if not _strict_bool_all_true(audit["independent_fresh_seed"]):
+            viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "independent_fresh_seed must be strict True"))
+    elif not exact_mh_ok:
         viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "independent_fresh_seed must be strict True"))
     if "fidelity_status" not in audit:
         viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "missing fidelity_status"))
@@ -414,6 +380,72 @@ def _audit_sampling(bundle, valid, spec, policy, is_deep, has_chains):
     if has_chains:
         return _audit_mcmc(valid, bundle, spec, policy, is_deep)
     return _audit_weighted(bundle, valid, spec, policy, is_deep)
+
+
+def _chain_mode_rhat(valid, bundle) -> float:
+    rep = np.asarray(bundle.replicate_id) if bundle.replicate_id is not None else None
+    ok_rep = (
+        rep is not None
+        and rep.ndim == 1
+        and np.unique(rep).size >= 2
+        and all(a.shape[0] == rep.size for a in valid.values())
+    )
+    use_rep = rep if ok_rep else None
+    vals = [worst_rhat(a, use_rep) if a.shape[0] >= 2 else float("inf") for a in valid.values()]
+    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
+
+
+def _rep_mode_rhat(valid, rep_raw) -> float | None:
+    rep = np.asarray(rep_raw)
+    if rep.ndim != 1 or np.unique(rep).size < 2:
+        return None
+    vals = [
+        cross_rep_rhat(a, rep) for a in valid.values()
+        if a.shape[0] == rep.size or (a.shape[0] == 1 and a.shape[1] == rep.size)
+    ]
+    if not vals:
+        return None
+    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
+
+
+def compute_bundle_max_rhat(bundle, manifest: ManifestV2, spec: HypothesisRef) -> float | None:
+    """Compute max split-R-hat across calibrated parameters (inf if non-finite, None if R-hat N/A)."""
+    _, valid = _audit_params(bundle, spec, manifest)
+    if not valid:
+        return None
+    has_chains = all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
+    chain_mode = spec.inference_kind == "mcmc" or (
+        spec.inference_kind == "surrogate_smc"
+        and has_chains
+        and ("log_weight" not in bundle.sample_stats or _has_uniform_weights(bundle.sample_stats["log_weight"]))
+    )
+    if chain_mode:
+        return _chain_mode_rhat(valid, bundle)
+    if bundle.replicate_id is not None:
+        return _rep_mode_rhat(valid, bundle.replicate_id)
+    if "independent_runs" in bundle.sample_stats:
+        n_runs = parse_pos_int_stat(bundle.sample_stats["independent_runs"])
+        if n_runs is not None and n_runs >= 2 and all(a.shape[0] == n_runs for a in valid.values()):
+            return _rep_mode_rhat(valid, np.arange(n_runs))
+    return None
+
+
+def artifact_max_rhat(path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2) -> tuple[float | None, bool]:
+    """Return JSON-safe (finite max_rhat or None, rhat_nonfinite) for an .nc or .npz posterior artifact."""
+    artifact = Path(path)
+    if not artifact.is_file():
+        return None, True
+    declared = frozenset(p.name for p in manifest.parameters)
+    try:
+        bundle = load_npz_bundle(artifact, declared) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
+        mr = compute_bundle_max_rhat(bundle, manifest, spec)
+    except Exception:
+        return None, True
+    if mr is None:
+        return None, False
+    if not math.isfinite(mr):
+        return None, True
+    return float(mr), False
 
 
 def audit_posterior_artifact(

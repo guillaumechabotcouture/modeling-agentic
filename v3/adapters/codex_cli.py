@@ -223,9 +223,14 @@ def _run_codex_once(
 ) -> tuple[dict[str, Any], list[str]]:
     """Execute a single Codex CLI invocation and return `(result_dict, raw_lines)`."""
     os.makedirs(str(codex_home), mode=0o700, exist_ok=True)
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
+    env = {
+        "OMP_NUM_THREADS": "2",
+        "OPENBLAS_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+        "NUMEXPR_NUM_THREADS": "2",
+        **os.environ,
+        **(extra_env or {}),
+    }
     api_key = env.get("OPENAI_API_KEY", "").strip()
     auth_p = Path(codex_home) / "auth.json"
     dst_cfg = Path(codex_home) / "config.toml"
@@ -257,10 +262,6 @@ def _run_codex_once(
 
     env.update({
         "CODEX_HOME": str(codex_home),
-        "OMP_NUM_THREADS": "2",
-        "OPENBLAS_NUM_THREADS": "2",
-        "MKL_NUM_THREADS": "2",
-        "NUMEXPR_NUM_THREADS": "2",
         "PATH": build_cli_path(env.get("PATH"), include_local_bin=True),
     })
     if api_key and not use_host_login:
