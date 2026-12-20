@@ -128,29 +128,42 @@ class PriorSpec:
         return np.asarray(rv.ppf(np.clip(c_lo + u * (c_hi - c_lo), 1e-15, 1.0 - 1e-15)), dtype=float)
 
     def logpdf(self, x: np.ndarray) -> np.ndarray:
-        """Exact normalized truncated log-density matching `sample()`."""
+        """Exact normalized truncated log-density matching `sample()` without artificial interior clipping."""
         x = np.asarray(x, dtype=float)
         lo, hi = self._bounds()
         inb = np.isfinite(x) & (x >= lo) & (x <= hi)
+        if self.dist == "beta":
+            inb = inb & (x > 0.0) & (x < 1.0)
+        elif self.dist in ("lognormal", "gamma"):
+            inb = inb & (x > 0.0)
         lp = np.full(x.shape, -np.inf, dtype=float)
         if not np.any(inb):
             return lp
         if self.dist == "uniform":
-            lp[inb] = -math.log(max(hi - lo, 1e-300))
+            lp[inb] = -math.log(hi - lo)
             return lp
         if not math.isfinite(log_z := self._log_trunc_mass()):
             raise ValueError(f"Prior {self.name} truncation [{lo}, {hi}] has zero normalizing mass")
         xv = x[inb]
-        if self.dist == "normal":
-            raw_lp = stats.norm.logpdf(xv, loc=self.a, scale=self.b)
-        elif self.dist == "lognormal":
-            raw_lp = stats.lognorm.logpdf(np.maximum(xv, 1e-300), s=self.b, scale=self.a)
-        elif self.dist == "beta":
-            raw_lp = stats.beta.logpdf(np.clip(xv, 1e-15, 1.0 - 1e-15), self.a, self.b)
-        else:
-            k = 1.0 / (self.b ** 2)
-            raw_lp = stats.gamma.logpdf(np.maximum(xv, 1e-300), a=k, scale=self.a / k)
-        lp[inb] = raw_lp - log_z
+        with np.errstate(all="ignore"):
+            if self.dist == "normal":
+                raw_lp = stats.norm.logpdf(xv, loc=self.a, scale=self.b)
+            elif self.dist == "lognormal":
+                log_x = np.log(xv)
+                z = (log_x - math.log(self.a)) / self.b
+                raw_lp = -log_x - math.log(self.b) - 0.5 * math.log(2.0 * math.pi) - 0.5 * (z * z)
+            elif self.dist == "beta":
+                raw_lp = (
+                    (self.a - 1.0) * np.log(xv)
+                    + (self.b - 1.0) * np.log1p(-xv)
+                    - float(special.betaln(self.a, self.b))
+                )
+            else:
+                k = 1.0 / (self.b ** 2)
+                scale = self.a / k
+                raw_lp = (k - 1.0) * np.log(xv) - (xv / scale) - k * math.log(scale) - float(special.gammaln(k))
+            vals = raw_lp - log_z
+            lp[inb] = np.where(np.isfinite(vals), vals, -np.inf)
         return lp
 
 
@@ -1023,15 +1036,28 @@ class _ProbitPriorTransform:
 
 def _regularize_cov(cov: np.ndarray, *, min_eig_floor: float = 1e-7, rel_eig_floor: float = 0.005) -> np.ndarray:
     """Symmetrize and eigenvalue-floor a covariance matrix for stable Cholesky / MVN density."""
-    c = 0.5 * (np.asarray(cov, dtype=float) + np.asarray(cov, dtype=float).T)
+    c_arr = np.atleast_2d(np.asarray(cov, dtype=float))
+    c = 0.5 * (c_arr + c_arr.T)
     if not np.all(np.isfinite(c)):
         return np.eye(c.shape[0], dtype=float)
-    evals, evecs = np.linalg.eigh(c)
+    try:
+        evals, evecs = np.linalg.eigh(c)
+    except np.linalg.LinAlgError:
+        diag = np.diag(c)
+        diag_safe = np.where(np.isfinite(diag) & (diag > float(min_eig_floor)), diag, max(float(min_eig_floor), 1.0))
+        return np.diag(diag_safe)
+    if not (np.all(np.isfinite(evals)) and np.all(np.isfinite(evecs))):
+        diag = np.diag(c)
+        diag_safe = np.where(np.isfinite(diag) & (diag > float(min_eig_floor)), diag, max(float(min_eig_floor), 1.0))
+        return np.diag(diag_safe)
     pos = evals[evals > 0.0]
     floor = max(float(min_eig_floor), float(rel_eig_floor) * (float(np.median(pos)) if pos.size else 1.0))
     evals = np.maximum(evals, floor)
     c_reg = (evecs * evals) @ evecs.T
-    return 0.5 * (c_reg + c_reg.T)
+    c_reg = 0.5 * (c_reg + c_reg.T)
+    if not np.all(np.isfinite(c_reg)):
+        return np.eye(c.shape[0], dtype=float)
+    return c_reg
 
 
 def _shrink_cov(cov: np.ndarray, n_eff: float) -> np.ndarray:
@@ -3400,5 +3426,10 @@ def run_calibration_suite(
     }
 
 
-from v3.lib.calib_samplers import de_mcmc_ensemble, surrogate_smc_calib, waste_free_smc_mcmc  # noqa: E402, F401
+from v3.lib.calib_samplers import (  # noqa: E402, F401
+    de_mcmc_ensemble,
+    emulator_proposal_imh,
+    surrogate_smc_calib,
+    waste_free_smc_mcmc,
+)
 
