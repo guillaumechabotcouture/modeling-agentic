@@ -293,6 +293,7 @@ def test_ratchet_monotonicity_self_checks() -> None:
     curr = _load_ratchet()
     # 1. Aggregate AST inflation rejected unless explicitly approved
     inflated = copy.deepcopy(curr)
+    inflated["ratchet_increase_approved"] = []
     inflated["zone_a_aggregate_ast"] = int(curr["zone_a_aggregate_ast"]) + 100
     assert check_ratchet_monotonicity(curr, inflated), "Expected monotonicity failure on inflated aggregate AST"
     inflated["ratchet_increase_approved"] = ["zone_a_aggregate_ast"]

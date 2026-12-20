@@ -1,7 +1,9 @@
 {
   "schema_version": 2,
-  "ratchet_increase_approved": [],
-  "zone_a_aggregate_ast": 248075,
+  "ratchet_increase_approved": [
+    "zone_a_aggregate_ast"
+  ],
+  "zone_a_aggregate_ast": 270496,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -557,5 +559,8 @@
     "v3/_verifier/common.py:_detect_workspace_v352",
     "v3/_verifier/common.py:_detect_workspace_v45",
     "v3/_verifier/policy.py:_detect_workspace_v44"
-  ]
+  ],
+  "ratchet_increase_notes": {
+    "zone_a_aggregate_ast": "Phase 1 additive Option II+ foundation (7 clean Zone-A modules meeting all new-file ceilings, max_fn_cc<=16); net-negative deletion follows in Phase 2-3 (-7,347 verifier LOC)."
+  }
 }
