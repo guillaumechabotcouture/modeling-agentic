@@ -3,12 +3,12 @@
 Walks ALL `v3/**/*.py` modules via cached AST (zero raw-text prefilter, catching top-level imports,
 lazy function-body imports, weird-whitespace relative imports, and literal `importlib.import_module("v3...")`):
   L0: primitives       (`v3`, `v3._contract_utils`, `v3.error_codes`, `v3.schema`, `v3.decide`)
-  L1: lib & eval core  (`v3.lib`, `v3.lib.*`, `v3.host_data`, `v3.posterior_io`, `v3.posterior_audit`, `v3.eval_protocol`)
-  L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`)
+  L1: lib & eval core  (`v3.lib`, `v3.lib.*`, `v3.host_data`, `v3.posterior_io`, `v3.posterior_audit`, `v3.eval_protocol`, `v3.host_cea`, `v3.host_scoring`)
+  L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`, `v3.host_cleanroom`, `v3.host_ledger`, `v3.host_runner`)
   L3: verification     (`v3._verifier.*`, `v3.verifier`)
   L4: review_and_state (`v3.snapshots`, `v3.claim_review`, `v3.brief_format`, `v3.brief_assessment`, `v3.publish`, `v3.handoff`)
-  L5: orchestration    (`v3.consortium`, `v3.orchestrator`)
-  L6: entrypoints_obs  (`v3.cli`, `v3.harbor_agent`, `v3._dashboard.*`, `v3.calibration_dashboard`)
+  L5: orchestration    (`v3.consortium`, `v3.orchestrator`, `v3.v5_workflow`)
+  L6: entrypoints_obs  (`v3.cli`, `v3.v5_cli`, `v3.harbor_agent`, `v3._dashboard.*`, `v3.calibration_dashboard`)
 
 Rules:
 1. Full-graph Tarjan SCC check against `dag_baseline_sccs` & `dag_baseline_cyclic_edges`:
@@ -34,11 +34,11 @@ def module_layer(mod: str) -> int:
     if (
         mod == "v3.lib"
         or mod.startswith("v3.lib.")
-        or mod in ("v3.host_data", "v3.posterior_io", "v3.posterior_audit", "v3.eval_protocol")
+        or mod in ("v3.host_data", "v3.posterior_io", "v3.posterior_audit", "v3.eval_protocol", "v3.host_cea", "v3.host_scoring")
     ):
         return 1
     if (
-        mod in ("v3.adapters", "v3.prompts", "v3.holdout_seal")
+        mod in ("v3.adapters", "v3.prompts", "v3.holdout_seal", "v3.host_cleanroom", "v3.host_ledger", "v3.host_runner")
         or mod.startswith(("v3.adapters.", "v3.prompts."))
     ):
         return 2
@@ -53,10 +53,10 @@ def module_layer(mod: str) -> int:
         "v3.handoff",
     ):
         return 4
-    if mod in ("v3.consortium", "v3.orchestrator"):
+    if mod in ("v3.consortium", "v3.orchestrator", "v3.v5_workflow"):
         return 5
     if (
-        mod in ("v3.cli", "v3.harbor_agent", "v3.calibration_dashboard", "v3._dashboard")
+        mod in ("v3.cli", "v3.v5_cli", "v3.harbor_agent", "v3.calibration_dashboard", "v3._dashboard")
         or mod.startswith("v3._dashboard.")
     ):
         return 6

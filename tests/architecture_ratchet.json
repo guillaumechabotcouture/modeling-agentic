@@ -3,7 +3,7 @@
   "ratchet_increase_approved": [
     "zone_a_aggregate_ast"
   ],
-  "zone_a_aggregate_ast": 270496,
+  "zone_a_aggregate_ast": 303341,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -110,12 +110,12 @@
       "long_code_lines": 35
     },
     "v3/cli.py": {
-      "mod_ast": 3731,
-      "mod_branches": 143,
-      "max_fn_cc": 59,
-      "max_fn_ast": 1927,
+      "mod_ast": 3716,
+      "mod_branches": 137,
+      "max_fn_cc": 55,
+      "max_fn_ast": 1914,
       "max_fn_args": 10,
-      "long_code_lines": 9
+      "long_code_lines": 7
     },
     "v3/consortium.py": {
       "mod_ast": 24218,
@@ -561,6 +561,6 @@
     "v3/_verifier/policy.py:_detect_workspace_v44"
   ],
   "ratchet_increase_notes": {
-    "zone_a_aggregate_ast": "Phase 1 additive Option II+ foundation (7 clean Zone-A modules meeting all new-file ceilings, max_fn_cc<=16); net-negative deletion follows in Phase 2-3 (-7,347 verifier LOC)."
+    "zone_a_aggregate_ast": "Phase 2 additive Option II+ host scoring/CEA, cleanroom runner, transactional single-look ledger, slim prompts, v5 workflow & opt-in --pipeline v5 CLI (8 clean Zone-A modules passing ALL new-file ceilings); net-negative deletion of legacy _verifier/ (~7,347 LOC) follows in Phase 3 after live Coiled v5 sweeps."
   }
 }
