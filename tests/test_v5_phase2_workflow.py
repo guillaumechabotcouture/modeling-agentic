@@ -160,11 +160,13 @@ def _write_scenarios_csv(path: Path) -> Path:
 
 
 def test_v5_prompts_anti_cage_discipline() -> None:
-    """All 4 v5 prompts stay <= 5,000 UTF-8 bytes total, <= 400 chars/line, threshold-free, and v3.lib.*-free."""
+    """All 6 v5 prompts stay <= 5,000 UTF-8 bytes total, <= 400 chars/line, threshold-free, and v3.lib.*-free."""
     expected_names = {
         "V5_STAGE2A_BUILD_PROMPT",
         "V5_STAGE2A_REPAIR_PROMPT",
         "V5_CROSS_FAMILY_CRITIC_PROMPT",
+        "V5_CRITIC_REPAIR_PROMPT",
+        "V5_CRITIC_CLOSURE_PROMPT",
         "V5_STAGE5_PUBLISH_PROMPT",
     }
     exported = set(v5_templates.__all__)

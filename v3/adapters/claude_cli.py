@@ -153,18 +153,19 @@ def run_claude(
             raise ValueError(f"max_budget_usd must be None or a finite positive number, got {max_budget_usd!r}")
         max_budget_usd = float(max_budget_usd)
     os.makedirs(str(cfg_dir), mode=0o700, exist_ok=True)
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
+    env = {
+        "OMP_NUM_THREADS": "2",
+        "OPENBLAS_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+        "NUMEXPR_NUM_THREADS": "2",
+        **os.environ,
+        **(extra_env or {}),
+    }
     env.update({
         "IS_SANDBOX": "1",
         "ANTHROPIC_MODEL": model,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CONFIG_DIR": str(cfg_dir),
-        "OMP_NUM_THREADS": "2",
-        "OPENBLAS_NUM_THREADS": "2",
-        "MKL_NUM_THREADS": "2",
-        "NUMEXPR_NUM_THREADS": "2",
         "BASH_DEFAULT_TIMEOUT_MS": "600000",
         "BASH_MAX_TIMEOUT_MS": "1800000",
         "PATH": build_cli_path(env.get("PATH"), include_local_bin=True),

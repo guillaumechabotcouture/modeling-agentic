@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 import numpy as np
@@ -80,6 +80,7 @@ class SplitScoreReport:
     persistence_wape: float | None
     per_target: dict[str, dict[str, float | int | None]]
     violations: tuple[Violation, ...]
+    per_stratum: dict[str, dict[str, float | int | None]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
@@ -87,12 +88,16 @@ class SplitScoreReport:
             k: {mk: (int(mv) if mk == "n_rows" and mv is not None else _fin(mv)) for mk, mv in m.items()}
             for k, m in self.per_target.items()
         }
+        ps = {
+            k: {mk: (int(mv) if mk == "n_rows" and mv is not None else _fin(mv)) for mk, mv in m.items()}
+            for k, m in self.per_stratum.items()
+        }
         return {
             "split": self.split, "n_rows": int(self.n_rows),
             "pooled_wape": _fin(self.pooled_wape), "equal_group_wape": _fin(self.equal_group_wape),
             "coverage_95": _fin(self.coverage_95), "mean_crps": _fin(self.mean_crps),
             "persistence_wape": _fin(self.persistence_wape),
-            "per_target": pt, "violations": [_viol_dict(v) for v in self.violations],
+            "per_target": pt, "per_stratum": ps, "violations": [_viol_dict(v) for v in self.violations],
         }
 
 
@@ -221,11 +226,15 @@ def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows):
     }
 
 
+def _empty_target_res(viols):
+    return _target_summary(0, 0.0, 0.0, [], [], []), (set(), 0.0, 0.0, [], [], []), viols
+
+
 def _score_one_target(pred_groups, obs_df, keys, col, split):
     obs_map, viols = _obs_lookup(obs_df, keys, col, split)
     if viols and not obs_map:
-        return _target_summary(0, 0.0, 0.0, [], [], []), (set(), 0.0, 0.0, [], []), viols
-    matched, covs, crps_v, pers_rows = set(), [], [], []
+        return _empty_target_res(viols)
+    matched, covs, crps_v, pers_rows, s_rows = set(), [], [], [], []
     abs_err, obs_abs, has_s = 0.0, 0.0, len(keys) > 1
     for k, y in obs_map.items():
         if k not in pred_groups:
@@ -233,19 +242,22 @@ def _score_one_target(pred_groups, obs_df, keys, col, split):
         cell = _score_cell(pred_groups[k][col].to_numpy(dtype=float), y)
         if cell is None:
             viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite predictions or score overflow"))
-            return _target_summary(0, 0.0, 0.0, [], [], []), (set(), 0.0, 0.0, [], []), viols
+            return _empty_target_res(viols)
         matched.add(k)
         abs_err += cell[0]
         obs_abs += abs(y)
         covs.append(cell[1])
         crps_v.append(cell[2])
         pers_rows.append((k[0], k[1] if has_s else None, y))
+        if has_s:
+            s_rows.append((str(k[1]), cell[0], abs(y), cell[1], cell[2]))
     if obs_map and len(matched) < len(obs_map):
         msg = f"incomplete predictions: matched {len(matched)}/{len(obs_map)} observed cells"
         viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(len(matched)), float(len(obs_map))))
     if not (math.isfinite(abs_err) and math.isfinite(obs_abs)):
         viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
-    return _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows), (matched, abs_err, obs_abs, covs, crps_v), viols
+    summary = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows)
+    return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows), viols
 
 
 def _check_finite(pred_df, cols, split):
@@ -274,8 +286,29 @@ def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing):
     return viols
 
 
+def _build_per_stratum(s_rows):
+    by_s: dict[str, list[Any]] = {}
+    for sid, err, ay, cov, crps in s_rows:
+        ent = by_s.setdefault(sid, [0.0, 0.0, [], []])
+        ent[0] += err
+        ent[1] += ay
+        ent[2].append(cov)
+        ent[3].append(crps)
+    out: dict[str, dict[str, float | int | None]] = {}
+    for sid in sorted(by_s):
+        ae, oa, covs, crps_v = by_s[sid]
+        n_rows = len(covs)
+        out[sid] = {
+            "n_rows": n_rows,
+            "wape": _safe_wape(ae, oa, n_rows),
+            "coverage_95": float(np.mean(covs)) if covs else None,
+            "mean_crps": float(np.mean(crps_v)) if crps_v else None,
+        }
+    return out
+
+
 def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
-    per_t, all_k, all_cov, all_crps, wapes, pers, viols = {}, set(), [], [], [], [], []
+    per_t, all_k, all_cov, all_crps, all_sr, wapes, pers, viols = {}, set(), [], [], [], [], [], []
     tot_e, tot_o = 0.0, 0.0
     for col in target_cols:
         t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split)
@@ -286,6 +319,7 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
         tot_o += acc[2]
         all_cov.extend(acc[3])
         all_crps.extend(acc[4])
+        all_sr.extend(acc[5])
         if t_sum["wape"] is not None:
             wapes.append(float(t_sum["wape"]))
         if t_sum["persistence_wape"] is not None:
@@ -296,8 +330,10 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
     crps_m = float(np.mean(all_crps)) if all_crps else None
     if crps_m is not None and not math.isfinite(crps_m):
         viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:crps", "non-finite mean CRPS"))
-    stats = (n_r, pooled_w, eq_w, float(np.mean(all_cov)) if all_cov else None, crps_m, float(np.mean(pers)) if pers else None, per_t)
-    return stats, viols
+    per_s = _build_per_stratum(all_sr) if all_sr else {}
+    cov_m = float(np.mean(all_cov)) if all_cov else None
+    pers_m = float(np.mean(pers)) if pers else None
+    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s), viols
 
 
 def _check_pred_grid(pred_df, split, period_col):
@@ -335,7 +371,7 @@ def score_predictions(
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
     stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split)
     viols.extend(_gate_viols(split, stats[1], stats[2], stats[0], policy, viols))
-    return SplitScoreReport(split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], tuple(viols))
+    return SplitScoreReport(split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], tuple(viols), stats[7])
 
 
 def _evenly_spaced(draws, max_draws):
@@ -436,5 +472,5 @@ def check_training_ppc_replay(
         return rep
     return SplitScoreReport(
         rep.split, rep.n_rows, rep.pooled_wape, rep.equal_group_wape,
-        rep.coverage_95, rep.mean_crps, rep.persistence_wape, rep.per_target, rep.violations + tuple(extra),
+        rep.coverage_95, rep.mean_crps, rep.persistence_wape, rep.per_target, rep.violations + tuple(extra), rep.per_stratum,
     )

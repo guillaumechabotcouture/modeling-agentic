@@ -4,7 +4,7 @@ Walks ALL `v3/**/*.py` modules via cached AST (zero raw-text prefilter, catching
 lazy function-body imports, weird-whitespace relative imports, and literal `importlib.import_module("v3...")`):
   L0: primitives       (`v3`, `v3._contract_utils`, `v3.error_codes`, `v3.schema`, `v3.decide`)
   L1: lib & eval core  (`v3.lib`, `v3.lib.*`, `v3.host_data`, `v3.posterior_io`, `v3.posterior_audit`, `v3.eval_protocol`, `v3.host_cea`, `v3.host_scoring`)
-  L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`, `v3.host_cleanroom`, `v3.host_ledger`, `v3.host_runner`)
+  L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`, `v3.host_brief`, `v3.host_cleanroom`, `v3.host_ledger`, `v3.host_runner`)
   L3: verification     (`v3._verifier.*`, `v3.verifier`)
   L4: review_and_state (`v3.snapshots`, `v3.claim_review`, `v3.brief_format`, `v3.brief_assessment`, `v3.publish`, `v3.handoff`)
   L5: orchestration    (`v3.consortium`, `v3.orchestrator`, `v3.v5_workflow`)
@@ -38,7 +38,7 @@ def module_layer(mod: str) -> int:
     ):
         return 1
     if (
-        mod in ("v3.adapters", "v3.prompts", "v3.holdout_seal", "v3.host_cleanroom", "v3.host_ledger", "v3.host_runner")
+        mod in ("v3.adapters", "v3.prompts", "v3.holdout_seal", "v3.host_brief", "v3.host_cleanroom", "v3.host_ledger", "v3.host_runner")
         or mod.startswith(("v3.adapters.", "v3.prompts."))
     ):
         return 2

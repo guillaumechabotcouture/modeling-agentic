@@ -20,7 +20,7 @@ from v3.error_codes import (
     StudyVerdict,
     Violation,
 )
-from v3.schema import ReviewFinding, ReviewLedger
+from v3.schema import ReviewFinding, ReviewLedger, SchemaError
 
 # Monotonic severity order: downgrades ONLY move toward higher severity (WITHHELD).
 _TIER_SEVERITY: dict[ClaimTier, int] = {
@@ -182,6 +182,9 @@ def _apply_claim_downgrades(
         elif finding.impact == "pivotal_magnitude":
             _downgrade_claims(claim_tiers, targets, ClaimTier.DIRECTIONAL, fallback, reasons)
             reasons.append(f"open pivotal_magnitude finding {finding.finding_id} ({finding.check})")
+        elif finding.impact == "methodology_caveat":
+            _downgrade_claims(claim_tiers, targets, ClaimTier.DIRECTIONAL, fallback, reasons)
+            reasons.append(f"open methodology_caveat finding {finding.finding_id} ({finding.check})")
     for violation in restrict_violations:
         targets = violation.affected_claims or fallback
         bucket = HARD_INVARIANTS[violation.code].bucket
@@ -195,6 +198,8 @@ def _apply_claim_downgrades(
         _downgrade_claims(claim_tiers, tuple(claim_tiers), ClaimTier.DIRECTIONAL, fallback, reasons)
         reasons.append("missing_cross_family_review")
     for cid, cap in evidence.claim_tier_caps.items():
+        if cid not in claim_tiers:
+            raise SchemaError(f"Unknown claim_tier_caps target: {cid}")
         _downgrade_claims(claim_tiers, (cid,), cap, fallback, reasons)
         if cap != ClaimTier.CERTIFIED:
             reasons.append(f"claim_tier_cap: {cid}<={cap.value}")
@@ -234,11 +239,15 @@ def decide(
     """Deterministically adjudicate study verdict, unlock gate, and claim tiers."""
     if not isinstance(policy, PolicyThresholds):
         raise TypeError("policy must be a PolicyThresholds instance")
+    all_claims = tuple(dict.fromkeys((*evidence.claim_ids, *evidence.policy_claim_ids)))
+    registered = set(all_claims)
+    unknown_caps = sorted(cid for cid in evidence.claim_tier_caps if cid not in registered)
+    if unknown_caps:
+        raise ValueError(f"claim_tier_caps references unknown claim_ids: {unknown_caps}")
     invalid_v, block_v, restrict_v = _partition_violations(_collect_active_violations(evidence, violations))
     blocking = invalid_v + block_v
     open_all = review_ledger.open_findings(evidence.current_artifact_digest) if review_ledger is not None else ()
     open_pivotal = tuple(f for f in open_all if f.impact in ("pivotal_direction", "pivotal_magnitude"))
-    all_claims = tuple(dict.fromkeys((*evidence.claim_ids, *evidence.policy_claim_ids)))
     claim_tiers: dict[str, ClaimTier] = {cid: ClaimTier.CERTIFIED for cid in all_claims}
     reasons = _apply_claim_downgrades(claim_tiers, evidence, open_all, restrict_v)
 
