@@ -2,8 +2,8 @@
 
 Walks ALL `v3/**/*.py` modules via cached AST (zero raw-text prefilter, catching top-level imports,
 lazy function-body imports, weird-whitespace relative imports, and literal `importlib.import_module("v3...")`):
-  L0: primitives       (`v3`, `v3._contract_utils`)
-  L1: lib              (`v3.lib`, `v3.lib.*`)
+  L0: primitives       (`v3`, `v3._contract_utils`, `v3.error_codes`, `v3.schema`, `v3.decide`)
+  L1: lib & eval core  (`v3.lib`, `v3.lib.*`, `v3.host_data`, `v3.posterior_io`, `v3.posterior_audit`, `v3.eval_protocol`)
   L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`)
   L3: verification     (`v3._verifier.*`, `v3.verifier`)
   L4: review_and_state (`v3.snapshots`, `v3.claim_review`, `v3.brief_format`, `v3.brief_assessment`, `v3.publish`, `v3.handoff`)
@@ -29,9 +29,13 @@ from tests._arch_helpers import RATCHET_PATH, V3_ROOT, load_source_and_ast
 
 
 def module_layer(mod: str) -> int:
-    if mod in ("v3", "v3._contract_utils"):
+    if mod in ("v3", "v3._contract_utils", "v3.error_codes", "v3.schema", "v3.decide"):
         return 0
-    if mod == "v3.lib" or mod.startswith("v3.lib."):
+    if (
+        mod == "v3.lib"
+        or mod.startswith("v3.lib.")
+        or mod in ("v3.host_data", "v3.posterior_io", "v3.posterior_audit", "v3.eval_protocol")
+    ):
         return 1
     if (
         mod in ("v3.adapters", "v3.prompts", "v3.holdout_seal")
