@@ -19,7 +19,14 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
-from v3.host_brief import extract_wape, render_brief_checked, render_host_numbers, render_publication_brief
+from v3.host_brief import (
+    canonical_cols_equal,
+    extract_wape,
+    fold_duplicates_full,
+    render_brief_checked,
+    render_host_numbers,
+    render_publication_brief,
+)
 from v3.host_cleanroom import (
     decision_to_dict,
     read_text_nofollow,
@@ -49,6 +56,7 @@ __all__ = [
     "draws_identical",
     "extract_wape",
     "fold_audit_passed",
+    "fold_duplicates_full",
     "hash_bytes",
     "is_vault_isolated",
     "ledger_lock",
@@ -67,6 +75,7 @@ __all__ = [
     "reserve_holdout_look",
     "restore_if_tampered",
     "restore_repair_tx",
+    "salvage_timed_out_branches",
     "serialize_invariant_states",
     "serialize_violations",
     "snapshot_files",
@@ -635,12 +644,10 @@ def _frame_numeric_equal(full_df: pd.DataFrame, fold_df: pd.DataFrame) -> bool:
     ]
     if not shared:
         return False
-    for col in shared:
-        a = full_df[col].to_numpy(dtype=float)
-        b = fold_df[col].to_numpy(dtype=float)
-        if not np.allclose(a, b, rtol=0.0, atol=0.0, equal_nan=True):
-            return False
-    return True
+    return canonical_cols_equal(
+        {c: full_df[c].to_numpy(dtype=float) for c in shared},
+        {c: fold_df[c].to_numpy(dtype=float) for c in shared},
+    )
 
 
 def draws_identical(full_draws: pd.DataFrame, fold_draws: pd.DataFrame) -> bool:
@@ -800,3 +807,53 @@ def restore_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
             os.replace(tmp, dst)
         elif dst.exists() or dst.is_symlink():
             dst.unlink()
+
+
+def _snapshot_salvage_dir(bdir: Path, snap_dir: Path) -> Path | None:
+    if bdir.is_symlink() or not bdir.is_dir():
+        return None
+    iface_p, man_p = bdir / "model" / "interface.py", bdir / "output" / "manifest.yaml"
+    if iface_p.is_symlink() or not iface_p.is_file() or man_p.is_symlink() or not man_p.is_file():
+        return None
+    for sub in ("model", "output"):
+        root = bdir / sub
+        if root.is_symlink() or not root.is_dir() or any(p.is_symlink() for p in root.rglob("*")):
+            return None
+    if snap_dir.is_symlink():
+        snap_dir.unlink()
+    elif snap_dir.exists():
+        shutil.rmtree(snap_dir)
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("model", "output"):
+        shutil.copytree(
+            bdir / sub, snap_dir / sub, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git")
+        )
+    return snap_dir
+
+
+def salvage_timed_out_branches(
+    branch_specs: Sequence[tuple[str, Path]],
+    timed_out: Sequence[str],
+    terminated_ids: Sequence[str],
+    eval_fn: Any,
+    state_dir: Path,
+) -> tuple[list[tuple[str, Path, Any]], list[str]]:
+    """Evaluate confirmed-terminated timed-out branches via symlink-free immutable snapshots."""
+    salvaged: list[tuple[str, Path, Any]] = []
+    still_out: list[str] = []
+    t_set, term_set = set(timed_out), set(terminated_ids)
+    for bid, bdir in branch_specs:
+        if bid not in t_set:
+            continue
+        if bid in term_set:
+            try:
+                snap = _snapshot_salvage_dir(bdir, state_dir / "salvage" / bid)
+                if snap is not None:
+                    rcpt = eval_fn(snap, None)
+                    if rcpt.decision.stage2a_unlock_allowed:
+                        salvaged.append((bid, snap, rcpt))
+                        continue
+            except Exception:
+                pass
+        still_out.append(bid)
+    return salvaged, sorted(still_out)

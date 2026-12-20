@@ -14,11 +14,35 @@ import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
-from v3.schema import SchemaError
+import numpy as np
+
+from v3.host_cleanroom import (
+    load_hyp_posterior_cols,
+    read_text_nofollow,
+    viol_to_dict,
+    write_json_atomic,
+    write_text_atomic,
+)
+from v3.prompts.v5_templates import (
+    V5_CRITIC_CLOSURE_PROMPT,
+    V5_CRITIC_REPAIR_PROMPT,
+    V5_CROSS_FAMILY_CRITIC_PROMPT,
+    V5_STAGE2A_BUILD_PROMPT,
+    V5_STAGE2A_REPAIR_PROMPT,
+    V5_STAGE5_PUBLISH_PROMPT,
+)
+from v3.schema import ReviewFinding, SchemaError
 
 __all__ = [
+    "canonical_cols_equal",
+    "compose_build_prompt",
+    "compose_critic_closure_prompt",
+    "compose_critic_prompt",
+    "compose_critic_repair_prompt",
+    "compose_publish_prompt",
+    "compose_repair_prompt",
     "extract_wape",
+    "fold_duplicates_full",
     "render_brief_checked",
     "render_host_numbers",
     "render_publication_brief",
@@ -320,3 +344,105 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     if unm or malf:
         return br, f"brief_render: unmatched={unm}, malformed={malf}"
     return br, None
+
+
+def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: float | None = None) -> str:
+    """Compose the Stage-2a builder prompt with optional wall-clock branch deadline guidance."""
+    dl_note = ""
+    if branch_deadline_s is not None:
+        dl_min = max(1, int(round(branch_deadline_s / 60.0)))
+        dl_note = f"Wall-clock deadline: ~{dl_min} min ({int(branch_deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+    return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n{dl_note}"
+
+
+def compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
+    """Compose a typed Stage-2a repair prompt from deduplicated host violations."""
+    viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
+    dedup = list({(v.code, v.subject, v.detail): v for v in viols}.values())
+    payload = json.dumps([viol_to_dict(v) for v in dedup], indent=2, sort_keys=True)
+    return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n```json\n{payload}\n```\n"
+
+
+def compose_critic_prompt(app_dir: Path, committed_digest: str, claim_ids: Sequence[str], s2a_path: Path) -> str:
+    """Compose the cross-family read-only critic audit prompt."""
+    return (
+        f"{V5_CROSS_FAMILY_CRITIC_PROMPT}\nWorkspace: `{app_dir}`\nCommitted artifact_digest: `{committed_digest}`\n"
+        f"Declared claim_ids: {json.dumps(list(claim_ids))}\nPre-holdout host diagnostics: `{s2a_path}`\n"
+    )
+
+
+def compose_critic_repair_prompt(work_dir: Path, round_num: int, findings: Sequence[ReviewFinding]) -> str:
+    """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
+    payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
+    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n```json\n{payload}\n```\n"
+
+
+def compose_critic_closure_prompt(
+    work_dir: Path,
+    digests: tuple[str, str],
+    s2a_path: Path,
+    open_findings: Sequence[ReviewFinding],
+    claim_ids: Sequence[str],
+) -> str:
+    """Compose the cross-family read-only critic closure prompt for a repaired digest."""
+    prev_d, new_d = digests
+    payload = json.dumps([f.to_dict() for f in open_findings], indent=2, sort_keys=True)
+    return (
+        f"{V5_CRITIC_CLOSURE_PROMPT}\nWorkspace: `{work_dir}`\nPrevious artifact_digest: `{prev_d}`\n"
+        f"New artifact_digest: `{new_d}`\nDeclared claim_ids: {json.dumps(list(claim_ids))}\n"
+        f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n```json\n{payload}\n```\n"
+    )
+
+
+def compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Path) -> str:
+    """Compose the Stage-5 narrative publisher prompt referencing locked host outputs."""
+    return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
+
+
+def _canon_sort_order(cols: Mapping[str, np.ndarray], keys: Sequence[str]) -> np.ndarray:
+    sort_keys: list[np.ndarray] = []
+    for k in reversed(keys):
+        arr = np.asarray(cols[k], dtype=float).reshape(-1)
+        is_nan = np.isnan(arr).astype(np.int8)
+        clean = np.where(np.isnan(arr), 0.0, arr)
+        sort_keys.extend((clean, is_nan))
+    return np.lexsort(tuple(sort_keys))
+
+
+def canonical_cols_equal(cols_a: Mapping[str, np.ndarray], cols_b: Mapping[str, np.ndarray]) -> bool:
+    """Order-invariant multiset row equality across shared numeric 1D columns."""
+    shared = sorted(k for k in cols_a if k in cols_b)
+    if not shared:
+        return False
+    n_a = int(np.asarray(cols_a[shared[0]]).size)
+    n_b = int(np.asarray(cols_b[shared[0]]).size)
+    if n_a == 0 or n_a != n_b:
+        return False
+    ord_a = _canon_sort_order(cols_a, shared)
+    ord_b = _canon_sort_order(cols_b, shared)
+    for k in shared:
+        va = np.asarray(cols_a[k], dtype=float).reshape(-1)[ord_a]
+        vb = np.asarray(cols_b[k], dtype=float).reshape(-1)[ord_b]
+        if not np.allclose(va, vb, rtol=0.0, atol=0.0, equal_nan=True):
+            return False
+    return True
+
+
+def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
+    """Return True if any active hypothesis's complete calibrated fold posterior duplicates its full posterior."""
+    for hyp in manifest.active_hypotheses:
+        fold_rel = hyp.fold_posteriors.get(fold_key)
+        if not fold_rel:
+            continue
+        full_cols, n_full, _ = load_hyp_posterior_cols(app_root, hyp, manifest)
+        fold_cols, n_fold, _ = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=fold_rel)
+        cal = {
+            p.name for p in manifest.parameters
+            if p.role == "calibrated" and (not p.hypothesis_ids or hyp.id in p.hypothesis_ids)
+        }
+        if cal:
+            full_cols = {k: v for k, v in full_cols.items() if k in cal or k.split("[", 1)[0] in cal}
+            fold_cols = {k: v for k, v in fold_cols.items() if k in cal or k.split("[", 1)[0] in cal}
+        if n_full > 0 and n_full == n_fold and canonical_cols_equal(full_cols, fold_cols):
+            return True
+    return False
