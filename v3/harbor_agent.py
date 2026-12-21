@@ -1,4 +1,4 @@
-"""Harbor benchmark agent adapter for production modeling-agentic v3.
+"""Harbor benchmark agent adapter for production modeling-agentic v3/v5.
 
 Uploads the entire `v3/` package cleanly into `/opt/modeling-agentic-v3/v3/`, registers it on
 Python's site-packages path so models can `import v3.lib.{acquire,calib,cea,plots,compute}`,
@@ -18,7 +18,7 @@ import shlex
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Mapping
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 
@@ -27,17 +27,63 @@ CONTAINER_V3_ROOT = "/opt/modeling-agentic-v3"
 CLAUDE_RELEASES_BASE_URL = "https://downloads.claude.ai/claude-code-releases"
 _SAFE_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
 _SAFE_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?$")
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+_ARCH_PROBE_CMD = (
+    'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
+    'a=$(uname -m); case "$a" in x86_64|amd64) a=x64;; aarch64|arm64) a=arm64;; esac; '
+    'musl=""; if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ]; then musl="-musl"; fi; '
+    'if command -v claude >/dev/null 2>&1; then echo "PRESENT"; else echo "linux-${a}${musl}"; fi'
+)
 
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
+        while chunk := fh.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _newest_cached_binary(root: Path, plat: str) -> Path | None:
+    cands = [
+        p for p in root.glob(f"claude-*-{plat}")
+        if p.is_file() and not p.is_symlink() and p.stat().st_size > 0
+    ]
+    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+
+
+def _fetch_claude_manifest_info(base_url: str, plat: str, timeout_s: float) -> tuple[str, str, str] | None:
+    with urllib.request.urlopen(f"{base_url}/latest", timeout=timeout_s) as r_ver:
+        version = r_ver.read().decode("utf-8", errors="ignore").strip()
+    if not _SAFE_VERSION_RE.match(version):
+        return None
+    with urllib.request.urlopen(f"{base_url}/{version}/manifest.json", timeout=timeout_s) as r_man:
+        manifest = json.loads(r_man.read().decode("utf-8", errors="replace"))
+    plat_info = (manifest.get("platforms") or {}).get(plat) if isinstance(manifest, dict) else None
+    if not isinstance(plat_info, dict):
+        return None
+    expected_sha = str(plat_info.get("checksum") or "").strip().lower()
+    if not _SHA256_HEX_RE.match(expected_sha):
+        return None
+    bin_name = Path(str(plat_info.get("binary") or "claude").strip()).name or "claude"
+    return version, expected_sha, bin_name
+
+
+def _download_verified_binary(url: str, target: Path, expected_sha: str, timeout_s: float) -> Path | None:
+    tmp_p = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as r_bin, tmp_p.open("wb") as out_f:
+            while blk := r_bin.read(1024 * 1024):
+                out_f.write(blk)
+        if _sha256_file(tmp_p) != expected_sha:
+            tmp_p.unlink(missing_ok=True)
+            return None
+        os.chmod(tmp_p, 0o755)
+        os.replace(tmp_p, target)
+        return target
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        return None
 
 
 def ensure_cached_claude_binary(
@@ -60,63 +106,24 @@ def ensure_cached_claude_binary(
     )
     try:
         root.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-
-    def _newest_cached() -> Path | None:
-        cands = [
-            p for p in root.glob(f"claude-*-{plat}")
-            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0
-        ]
-        if not cands:
-            return None
-        return max(cands, key=lambda p: p.stat().st_mtime)
-
-    lock_p = root / f".claude_{plat}.lock"
-    try:
+        lock_p = root / f".claude_{plat}.lock"
         with lock_p.open("a+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
-                with urllib.request.urlopen(f"{base_url}/latest", timeout=timeout_s) as r_ver:
-                    version = r_ver.read().decode("utf-8", errors="ignore").strip()
-                if not _SAFE_VERSION_RE.match(version):
-                    return _newest_cached()
-                with urllib.request.urlopen(f"{base_url}/{version}/manifest.json", timeout=timeout_s) as r_man:
-                    manifest = json.loads(r_man.read().decode("utf-8", errors="replace"))
-                plat_info = (manifest.get("platforms") or {}).get(plat) if isinstance(manifest, dict) else None
-                if not isinstance(plat_info, dict):
-                    return _newest_cached()
-                expected_sha = str(plat_info.get("checksum") or "").strip().lower()
-                if not re.match(r"^[a-f0-9]{64}$", expected_sha):
-                    return _newest_cached()
+                info = _fetch_claude_manifest_info(base_url, plat, timeout_s)
+                if info is None:
+                    return _newest_cached_binary(root, plat)
+                version, expected_sha, bin_name = info
                 target = root / f"claude-{version}-{plat}"
-                if target.is_file() and not target.is_symlink():
-                    if _sha256_file(target) == expected_sha:
-                        return target
-                tmp_p = root / f".claude-{version}-{plat}.tmp.{os.getpid()}"
-                try:
-                    bin_name = Path(str(plat_info.get("binary") or "claude").strip()).name or "claude"
-                    with urllib.request.urlopen(
-                        f"{base_url}/{version}/{plat}/{bin_name}", timeout=download_timeout_s
-                    ) as r_bin, tmp_p.open("wb") as out_f:
-                        while True:
-                            blk = r_bin.read(1024 * 1024)
-                            if not blk:
-                                break
-                            out_f.write(blk)
-                    if _sha256_file(tmp_p) != expected_sha:
-                        tmp_p.unlink(missing_ok=True)
-                        return _newest_cached()
-                    os.chmod(tmp_p, 0o755)
-                    os.replace(tmp_p, target)
+                if target.is_file() and not target.is_symlink() and _sha256_file(target) == expected_sha:
                     return target
-                except Exception:
-                    tmp_p.unlink(missing_ok=True)
-                    return _newest_cached()
+                url = f"{base_url}/{version}/{plat}/{bin_name}"
+                downloaded = _download_verified_binary(url, target, expected_sha, download_timeout_s)
+                return downloaded if downloaded is not None else _newest_cached_binary(root, plat)
             except Exception:
-                return _newest_cached()
+                return _newest_cached_binary(root, plat)
     except OSError:
-        return _newest_cached()
+        return _newest_cached_binary(root, plat)
 
 
 def collect_v3_package_files(pkg_dir: Path = V3_PKG_DIR) -> list[tuple[Path, str]]:
@@ -150,6 +157,173 @@ def load_dotenv_keys(paths: tuple[str, ...]) -> dict[str, str]:
     return out
 
 
+def build_setup_install_command(builder: str, critic: str) -> str:
+    """Build container setup command installing only required provider CLIs and registering v3."""
+    needed = {str(builder or "").strip(), str(critic or "").strip()}
+    parts = [
+        "set -euo pipefail;",
+        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH";',
+    ]
+    if "claude" in needed:
+        parts.append(
+            "if ! command -v claude >/dev/null 2>&1; then "
+            "curl -fsSL https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s -- latest; fi;"
+        )
+    if "codex" in needed:
+        parts.append(
+            "if ! command -v codex >/dev/null 2>&1; then "
+            "npm install -g @openai/codex@latest --no-audit --no-fund; fi;"
+        )
+    pth_py = (
+        "import site, pathlib; "
+        f"[pathlib.Path(d, 'modeling_agentic_v3.pth').write_text('{CONTAINER_V3_ROOT}\\n') "
+        "for d in site.getsitepackages() if pathlib.Path(d).is_dir()]"
+    )
+    smoke_py = "import v3.lib.acquire, v3.lib.calib, v3.lib.cea, v3.lib.ensemble, v3.lib.plots, v3.verifier; print('v3 OK')"
+    checks = [f'python3 -c "{pth_py}"', f'python3 -c "{smoke_py}"']
+    if "claude" in needed:
+        checks.append("claude --version")
+    if "codex" in needed:
+        checks.append("codex --version")
+    parts.append(" && ".join(checks))
+    return " ".join(parts)
+
+
+def resolve_run_env(
+    opts: Any,
+    extra_env: Mapping[str, str],
+    env_keys: Mapping[str, str],
+) -> dict[str, str]:
+    """Assemble container runtime env and verify API keys required by builder/critic providers."""
+    run_env: dict[str, str] = {
+        "IS_SANDBOX": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONPATH": CONTAINER_V3_ROOT,
+        "OMP_NUM_THREADS": "2",
+        "OPENBLAS_NUM_THREADS": "2",
+        "MKL_NUM_THREADS": "2",
+        "NUMEXPR_NUM_THREADS": "2",
+    }
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+        v = extra_env.get(k) or os.environ.get(k) or env_keys.get(k)
+        if v:
+            run_env[k] = v
+    needed_providers = {opts.builder, opts.critic}
+    missing_keys: list[str] = []
+    if "claude" in needed_providers and not run_env.get("ANTHROPIC_API_KEY"):
+        missing_keys.append("ANTHROPIC_API_KEY")
+    if ("codex" in needed_providers or "openai_api" in needed_providers) and not run_env.get("OPENAI_API_KEY"):
+        missing_keys.append("OPENAI_API_KEY")
+    if missing_keys:
+        raise RuntimeError(
+            f"V3Agent missing required API key(s) for {sorted(needed_providers)}: {', '.join(missing_keys)}"
+        )
+    return run_env
+
+
+def _append_pipeline_flags(flags: list[str], opts: Any) -> None:
+    pipeline = str(getattr(opts, "pipeline", "v4") or "v4").strip()
+    if pipeline == "v5":
+        flags.append("--pipeline v5")
+        flags.append(f"--v5-parallel-branches {int(getattr(opts, 'v5_parallel_branches', 2))}")
+        v5_spec = getattr(opts, "v5_spec", None)
+        if v5_spec:
+            flags.append(f"--v5-spec {shlex.quote(str(v5_spec))}")
+        if bool(getattr(opts, "v5_dmb_export", True)):
+            flags.append("--v5-dmb-export")
+        return
+    if opts.consortium_boxloop is True:
+        flags.append("--consortium-boxloop")
+    elif opts.consortium_boxloop is False:
+        flags.append("--no-consortium-boxloop")
+    if not opts.enable_stage2a5_mech_gate:
+        flags.append("--disable-stage2a5-mech-gate")
+    if opts.export_docx:
+        flags.append("--export-docx")
+    if opts.resume_from:
+        flags.append(f"--resume-from {shlex.quote(opts.resume_from)}")
+
+
+def build_cli_command(opts: Any, log_dir: str, log_path: str) -> str:
+    """Build the container shell command invoking `python3 -m v3.cli` for v4 or v5 pipelines."""
+    flags: list[str] = [
+        f"--critic-fallback-model {shlex.quote(opts.critic_fallback_model or '')}",
+        f"--idle-timeout {int(opts.idle_timeout_s)}",
+        f"--max-cal-repairs {int(opts.max_cal_repairs)}",
+        f"--run-deadline {max(300, int(opts.exec_timeout_sec) - 600)}",
+    ]
+    _append_pipeline_flags(flags, opts)
+    if opts.state_dir:
+        flags.append(f"--state-dir {shlex.quote(opts.state_dir)}")
+    if opts.prepared_intake:
+        flags.append("--prepared-intake")
+    extra_flags = (" " + " ".join(flags)) if flags else ""
+    return (
+        f"mkdir -p {shlex.quote(log_dir)} /app/data_collected /app/model /app/output && "
+        f"python3 -m v3.cli "
+        f"--instruction-file /tmp/v3_instruction.txt "
+        f"--app-dir /app "
+        f"--builder {shlex.quote(opts.builder)} "
+        f"--builder-model {shlex.quote(opts.builder_model)} "
+        f"--critic {shlex.quote(opts.critic)} "
+        f"--critic-model {shlex.quote(opts.critic_model)} "
+        f"--mode {shlex.quote(opts.mode)} "
+        f"--max-verify-repairs {int(opts.max_verify_repairs)} "
+        f"--log-dir {shlex.quote(log_dir)}"
+        f"{extra_flags} "
+        f"> {shlex.quote(log_path)} 2>&1"
+    )
+
+
+def _populate_agent_context(context: Any, exit_code: int, meta: Mapping[str, Any]) -> None:
+    if isinstance(meta.get("total_cost_usd"), (int, float)):
+        context.cost_usd = float(meta["total_cost_usd"])
+    if isinstance(meta.get("total_input_tokens"), int):
+        context.n_input_tokens = meta["total_input_tokens"]
+    if isinstance(meta.get("total_cached_tokens"), int):
+        context.n_cache_tokens = meta["total_cached_tokens"]
+    if isinstance(meta.get("total_output_tokens"), int):
+        context.n_output_tokens = meta["total_output_tokens"]
+    context.metadata = {
+        "v3_exit_code": exit_code,
+        **{k: v for k, v in meta.items() if k != "stages"},
+        "n_stages": len(meta.get("stages") or []),
+    }
+
+
+async def _upload_cached_claude(environment: Any) -> None:
+    try:
+        arch_res = await environment.exec(command=_ARCH_PROBE_CMD, timeout_sec=15)
+        lines = (arch_res.stdout or "").strip().splitlines() if (arch_res.return_code == 0 and arch_res.stdout) else []
+        plat_str = lines[-1].strip() if lines else ""
+        if not plat_str or plat_str == "PRESENT":
+            return
+        cached_claude = await asyncio.to_thread(ensure_cached_claude_binary, plat_str)
+        if cached_claude is not None and cached_claude.is_file():
+            await environment.exec(command="mkdir -p /root/.local/bin", timeout_sec=15)
+            await environment.upload_file(source_path=str(cached_claude), target_path="/root/.local/bin/claude")
+            await environment.exec(command="chmod 755 /root/.local/bin/claude", timeout_sec=15)
+    except Exception:
+        pass
+
+
+async def _load_run_metadata(logs_dir: Path, environment: Any) -> dict[str, Any]:
+    host_meta = logs_dir / "v3_logs" / "v3_run_meta.json"
+    if host_meta.is_file():
+        try:
+            data = json.loads(host_meta.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+    meta_res = await environment.exec(command="cat /app/v3_run_meta.json 2>/dev/null || echo '{}'", timeout_sec=120)
+    try:
+        data = json.loads((meta_res.stdout or "{}").strip())
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
 try:
     from harbor.agents.agent_auth_resolution import (
         ModelApiFormat,
@@ -176,6 +350,10 @@ if _HARBOR_AVAILABLE:
         critic_model: str = DEFAULT_CODEX_MODEL
         critic_fallback_model: str = DEFAULT_CODEX_FALLBACK_MODEL
         mode: str = "standard"
+        pipeline: str = "v4"
+        v5_spec: str | None = None
+        v5_parallel_branches: int = 2
+        v5_dmb_export: bool = True
         consortium_boxloop: bool | None = None
         consortium_timeout_s: int | None = None
         idle_timeout_s: int = 480
@@ -191,7 +369,7 @@ if _HARBOR_AVAILABLE:
 
 
     class V3Agent(BaseAgent):
-        """Production Harbor BaseAgent adapter for modeling-agentic v3."""
+        """Production Harbor BaseAgent adapter for modeling-agentic v3/v5."""
 
         capabilities: ClassVar[AgentCapabilities] = AgentCapabilities(
             base_url=True,
@@ -217,62 +395,25 @@ if _HARBOR_AVAILABLE:
 
         def version(self) -> str:
             from v3 import __version__
+
             return __version__
 
         def _opts(self) -> V3AgentOptions:
-            assert isinstance(self.options, V3AgentOptions)
+            if not isinstance(self.options, V3AgentOptions):
+                raise TypeError(f"Expected V3AgentOptions, got {type(self.options).__name__}")
             return self.options
 
         async def setup(self, environment: BaseEnvironment) -> None:
+            opts = self.options if isinstance(self.options, V3AgentOptions) else V3AgentOptions()
             pkg_files = collect_v3_package_files()
             dirs = sorted({f"{CONTAINER_V3_ROOT}/{Path(rel).parent.as_posix()}" for _, rel in pkg_files})
             mk_cmd = "mkdir -p " + " ".join(shlex.quote(d) for d in dirs)
             await environment.exec(command=mk_cmd, timeout_sec=30)
-
             for host_p, rel in pkg_files:
-                await environment.upload_file(
-                    source_path=str(host_p),
-                    target_path=f"{CONTAINER_V3_ROOT}/{rel}",
-                )
-
-            # Fast path: upload host-cached SHA-256-verified Linux claude binary (~2s) so parallel containers
-            # never contend on redundant 300+ MB downloads; falls back cleanly to bootstrap.sh if unavailable.
-            try:
-                arch_res = await environment.exec(
-                    command=(
-                        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
-                        'a=$(uname -m); case "$a" in x86_64|amd64) a=x64;; aarch64|arm64) a=arm64;; esac; '
-                        'musl=""; if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ]; then musl="-musl"; fi; '
-                        'if command -v claude >/dev/null 2>&1; then echo "PRESENT"; else echo "linux-${a}${musl}"; fi'
-                    ),
-                    timeout_sec=15,
-                )
-                plat_str = (arch_res.stdout or "").strip().splitlines()[-1].strip() if arch_res.return_code == 0 and arch_res.stdout else ""
-                if plat_str and plat_str != "PRESENT":
-                    cached_claude = await asyncio.to_thread(ensure_cached_claude_binary, plat_str)
-                    if cached_claude is not None and cached_claude.is_file():
-                        await environment.exec(command="mkdir -p /root/.local/bin", timeout_sec=15)
-                        await environment.upload_file(
-                            source_path=str(cached_claude),
-                            target_path="/root/.local/bin/claude",
-                        )
-                        await environment.exec(command="chmod 755 /root/.local/bin/claude", timeout_sec=15)
-            except Exception:
-                pass
-
-            install_cmd = (
-                "set -euo pipefail; "
-                'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"; '
-                "if ! command -v claude >/dev/null 2>&1; then "
-                "  curl -fsSL https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s -- latest; "
-                "fi; "
-                "if ! command -v codex >/dev/null 2>&1; then "
-                "  npm install -g @openai/codex@latest --no-audit --no-fund; "
-                "fi; "
-                f"python3 -c \"import site, pathlib; [pathlib.Path(d, 'modeling_agentic_v3.pth').write_text('{CONTAINER_V3_ROOT}\\n') for d in site.getsitepackages() if pathlib.Path(d).is_dir()]\" && "
-                "python3 -c \"import v3.lib.acquire, v3.lib.calib, v3.lib.cea, v3.lib.ensemble, v3.lib.plots, v3.verifier; print('v3 OK')\" && "
-                "claude --version && codex --version"
-            )
+                await environment.upload_file(source_path=str(host_p), target_path=f"{CONTAINER_V3_ROOT}/{rel}")
+            if "claude" in {opts.builder, opts.critic}:
+                await _upload_cached_claude(environment)
+            install_cmd = build_setup_install_command(opts.builder, opts.critic)
             res = await environment.exec(command=install_cmd, timeout_sec=1800)
             if res.return_code != 0:
                 raise RuntimeError(f"v3 setup failed ({res.return_code}): {(res.stderr or res.stdout)[-800:]}")
@@ -293,99 +434,10 @@ if _HARBOR_AVAILABLE:
                 os.unlink(tmp_q)
 
             default_envs = tuple(opts.env_files) + (str(V3_PKG_DIR.parent / ".env"),)
-            env_keys = load_dotenv_keys(default_envs)
-            run_env: dict[str, str] = {
-                "IS_SANDBOX": "1",
-                "PYTHONUNBUFFERED": "1",
-                "PYTHONPATH": CONTAINER_V3_ROOT,
-                "OMP_NUM_THREADS": "2",
-                "OPENBLAS_NUM_THREADS": "2",
-                "MKL_NUM_THREADS": "2",
-                "NUMEXPR_NUM_THREADS": "2",
-            }
-            for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
-                v = self._extra_env.get(k) or os.environ.get(k) or env_keys.get(k)
-                if v:
-                    run_env[k] = v
-            needed_providers = {opts.builder, opts.critic}
-            missing_keys: list[str] = []
-            if "claude" in needed_providers and not run_env.get("ANTHROPIC_API_KEY"):
-                missing_keys.append("ANTHROPIC_API_KEY")
-            if "codex" in needed_providers and not run_env.get("OPENAI_API_KEY"):
-                missing_keys.append("OPENAI_API_KEY")
-            if missing_keys:
-                raise RuntimeError(f"V3Agent missing required API key(s) for {sorted(needed_providers)}: {', '.join(missing_keys)}")
-
+            run_env = resolve_run_env(opts, self._extra_env, load_dotenv_keys(default_envs))
             log_dir = f"{self.environment_logs_dir}/v3_logs"
             log_path = f"{self.environment_logs_dir}/v3_run.log"
-            extra_flags = ""
-            if opts.consortium_boxloop is True:
-                extra_flags += " --consortium-boxloop"
-            elif opts.consortium_boxloop is False:
-                extra_flags += " --no-consortium-boxloop"
-            # Note: consortium_timeout_s is retained as a deprecated no-op option so legacy configs parse cleanly
-            # without imposing artificial per-stage wall-clock kills (only idle_timeout_s + outer run_deadline apply).
-            # P2-2 Fix: Always pass --critic-fallback-model (even when empty "") so fallback can be explicitly disabled
-            extra_flags += f" --critic-fallback-model {shlex.quote(opts.critic_fallback_model or '')}"
-            extra_flags += f" --idle-timeout {int(opts.idle_timeout_s)}"
-            extra_flags += f" --max-cal-repairs {int(opts.max_cal_repairs)}"
-            run_deadline_s = max(300, int(opts.exec_timeout_sec) - 600)
-            extra_flags += f" --run-deadline {run_deadline_s}"
-            if not opts.enable_stage2a5_mech_gate:
-                extra_flags += " --disable-stage2a5-mech-gate"
-            if opts.export_docx:
-                extra_flags += " --export-docx"
-            if opts.state_dir:
-                extra_flags += f" --state-dir {shlex.quote(opts.state_dir)}"
-            if opts.resume_from:
-                extra_flags += f" --resume-from {shlex.quote(opts.resume_from)}"
-            if opts.prepared_intake:
-                extra_flags += " --prepared-intake"
-
-            cmd = (
-                f"mkdir -p {shlex.quote(log_dir)} /app/data_collected /app/model /app/output && "
-                f"python3 -m v3.cli "
-                f"--instruction-file /tmp/v3_instruction.txt "
-                f"--app-dir /app "
-                f"--builder {shlex.quote(opts.builder)} "
-                f"--builder-model {shlex.quote(opts.builder_model)} "
-                f"--critic {shlex.quote(opts.critic)} "
-                f"--critic-model {shlex.quote(opts.critic_model)} "
-                f"--mode {shlex.quote(opts.mode)} "
-                f"--max-verify-repairs {int(opts.max_verify_repairs)} "
-                f"--log-dir {shlex.quote(log_dir)}"
-                f"{extra_flags} "
-                f"> {shlex.quote(log_path)} 2>&1"
-            )
+            cmd = build_cli_command(opts, log_dir, log_path)
             exec_res = await environment.exec(command=cmd, env=run_env, timeout_sec=max(300, int(opts.exec_timeout_sec)))
-
-            meta: dict[str, Any] = {}
-            host_meta = self.logs_dir / "v3_logs" / "v3_run_meta.json"
-            if host_meta.is_file():
-                try:
-                    meta = json.loads(host_meta.read_text(encoding="utf-8"))
-                except ValueError:
-                    meta = {}
-            if not meta:
-                meta_res = await environment.exec(
-                    command="cat /app/v3_run_meta.json 2>/dev/null || echo '{}'",
-                    timeout_sec=120,
-                )
-                try:
-                    meta = json.loads((meta_res.stdout or "{}").strip())
-                except ValueError:
-                    meta = {}
-
-            if isinstance(meta.get("total_cost_usd"), (int, float)):
-                context.cost_usd = float(meta["total_cost_usd"])
-            if isinstance(meta.get("total_input_tokens"), int):
-                context.n_input_tokens = meta["total_input_tokens"]
-            if isinstance(meta.get("total_cached_tokens"), int):
-                context.n_cache_tokens = meta["total_cached_tokens"]
-            if isinstance(meta.get("total_output_tokens"), int):
-                context.n_output_tokens = meta["total_output_tokens"]
-            context.metadata = {
-                "v3_exit_code": exec_res.return_code,
-                **{k: v for k, v in meta.items() if k != "stages"},
-                "n_stages": len(meta.get("stages") or []),
-            }
+            meta = await _load_run_metadata(self.logs_dir, environment)
+            _populate_agent_context(context, exec_res.return_code, meta)
