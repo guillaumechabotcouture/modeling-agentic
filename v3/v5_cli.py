@@ -41,14 +41,14 @@ __all__ = [
     "run_v5_from_cli_args",
 ]
 
-_PROVIDER_FAMILIES: dict[str, str] = {
+_PROVIDER_FAMILIES = {
     "claude": "anthropic", "anthropic": "anthropic",
     "codex": "openai", "openai": "openai", "openai_api": "openai",
     "gemini": "google", "google": "google",
 }
 _FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
 _FULL_OBJ_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\{.*\})\s*```\s*$", re.S | re.I)
-_LOWER_TIGHTER_FLOORS: dict[str, float] = {
+_LOWER_TIGHTER_FLOORS = {
     "rhat_max": 1.0,
     "pareto_k_max": 1e-9,
     "dt_halving_rel_tol": 0.0,
@@ -56,6 +56,8 @@ _LOWER_TIGHTER_FLOORS: dict[str, float] = {
     "rolling_wape_max": 1e-9,
     "surrogate_blowup_max_pct": 0.0,
     "conservation_rel_tol": 0.0,
+    "persistence_skill_min_wape": 0.0,
+    "persistence_skill_tol": 0.0,
 }
 _HIGHER_TIGHTER_FLOATS = frozenset({"ess_min_deep", "ess_min_standard"})
 _HIGHER_TIGHTER_INTS = frozenset({"min_abc_accepted", "min_surrogate_verified"})

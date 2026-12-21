@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Sequence
 
 import numpy as np
@@ -81,6 +81,9 @@ class SplitScoreReport:
     per_target: dict[str, dict[str, float | int | None]]
     violations: tuple[Violation, ...]
     per_stratum: dict[str, dict[str, float | int | None]] = field(default_factory=dict)
+    beats_persistence: bool | None = None
+    pooled_persistence_wape: float | None = None
+    equal_group_persistence_wape: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
@@ -97,6 +100,9 @@ class SplitScoreReport:
             "pooled_wape": _fin(self.pooled_wape), "equal_group_wape": _fin(self.equal_group_wape),
             "coverage_95": _fin(self.coverage_95), "mean_crps": _fin(self.mean_crps),
             "persistence_wape": _fin(self.persistence_wape),
+            "pooled_persistence_wape": _fin(self.pooled_persistence_wape),
+            "equal_group_persistence_wape": _fin(self.equal_group_persistence_wape),
+            "beats_persistence": self.beats_persistence,
             "per_target": pt, "per_stratum": ps, "violations": [_viol_dict(v) for v in self.violations],
         }
 
@@ -158,11 +164,13 @@ def _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col):
     return pred_df.groupby(grp_cols, sort=False, as_index=False)[list(target_cols)].sum()
 
 
-def _persistence_wape(rows):
-    by_s: dict[Any, list[tuple[Any, float]]] = {}
-    for p_val, s_val, y_val in rows:
-        by_s.setdefault(s_val, []).append((p_val, y_val))
-    err_s, den_s = 0.0, 0.0
+def _persistence_totals(rows):
+    by_s: dict[Any, list[tuple[Any, float, float]]] = {}
+    for row in rows:
+        p_val, s_val, y_val = row[0], row[1], row[2]
+        m_err = float(row[3]) if len(row) > 3 else 0.0
+        by_s.setdefault(s_val, []).append((p_val, y_val, m_err))
+    err_s, den_s, mod_s = 0.0, 0.0, 0.0
     for entries in by_s.values():
         if len(entries) < 2:
             continue
@@ -170,7 +178,25 @@ def _persistence_wape(rows):
         for idx in range(1, len(ordered)):
             err_s += abs(ordered[idx - 1][1] - ordered[idx][1])
             den_s += abs(ordered[idx][1])
-    return float(err_s / den_s) if den_s > 0.0 else None
+            mod_s += ordered[idx][2]
+    return err_s, den_s, mod_s
+
+
+def _persistence_ratio(err_s, den_s):
+    if not (math.isfinite(err_s) and math.isfinite(den_s)) or den_s <= 0.0:
+        return None
+    return float(err_s / den_s)
+
+
+def _paired_ratio(num_s, den_s):
+    if not math.isfinite(den_s) or den_s <= 0.0:
+        return None
+    return float(num_s / den_s) if math.isfinite(num_s) else float("inf")
+
+
+def _persistence_wape(rows):
+    pe, po, _ = _persistence_totals(rows)
+    return _persistence_ratio(pe, po)
 
 
 def _obs_lookup(obs_df, keys, col, split):
@@ -217,17 +243,19 @@ def _safe_wape(abs_err, obs_abs, n_r):
 
 
 def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows):
+    pe, po, me = _persistence_totals(pers_rows) if n_r >= 2 else (0.0, 0.0, 0.0)
     return {
         "n_rows": n_r,
         "wape": _safe_wape(abs_err, obs_abs, n_r),
         "coverage_95": float(np.mean(covs)) if n_r > 0 else None,
         "mean_crps": float(np.mean(crps_v)) if n_r > 0 else None,
-        "persistence_wape": _persistence_wape(pers_rows) if n_r >= 2 else None,
-    }
+        "persistence_wape": _persistence_ratio(pe, po),
+    }, (pe, po, me)
 
 
 def _empty_target_res(viols):
-    return _target_summary(0, 0.0, 0.0, [], [], []), (set(), 0.0, 0.0, [], [], []), viols
+    summary, pers_tot = _target_summary(0, 0.0, 0.0, [], [], [])
+    return summary, (set(), 0.0, 0.0, [], [], [], pers_tot), viols
 
 
 def _score_one_target(pred_groups, obs_df, keys, col, split):
@@ -248,7 +276,7 @@ def _score_one_target(pred_groups, obs_df, keys, col, split):
         obs_abs += abs(y)
         covs.append(cell[1])
         crps_v.append(cell[2])
-        pers_rows.append((k[0], k[1] if has_s else None, y))
+        pers_rows.append((k[0], k[1] if has_s else None, y, cell[0]))
         if has_s:
             s_rows.append((str(k[1]), cell[0], abs(y), cell[1], cell[2]))
     if obs_map and len(matched) < len(obs_map):
@@ -256,8 +284,8 @@ def _score_one_target(pred_groups, obs_df, keys, col, split):
         viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(len(matched)), float(len(obs_map))))
     if not (math.isfinite(abs_err) and math.isfinite(obs_abs)):
         viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
-    summary = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows)
-    return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows), viols
+    summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows)
+    return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot), viols
 
 
 def _check_finite(pred_df, cols, split):
@@ -271,7 +299,49 @@ def _check_finite(pred_df, cols, split):
     return viols
 
 
-def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, *, independent_oos=False):
+def _worst_skill_failure(pairs, policy):
+    worst = None
+    for label, mod_w, pers_w in pairs:
+        if mod_w is None or isinstance(mod_w, bool) or not math.isfinite(mod_w):
+            continue
+        if pers_w is None or isinstance(pers_w, bool) or not math.isfinite(pers_w):
+            continue
+        mv, pv = float(mod_w), float(pers_w)
+        if pv < policy.persistence_skill_min_wape:
+            continue
+        lim = pv * (1.0 + policy.persistence_skill_tol)
+        if not math.isfinite(lim) or mv <= lim:
+            continue
+        score = (float("inf") if lim <= 0.0 else (mv / lim), mv - lim)
+        if worst is None or score > worst[0]:
+            worst = (score, label, mv, pv, lim)
+    return worst
+
+
+def _persistence_skill_viol(split, pairs, policy, *, independent_oos=False):
+    if split not in ("train", "rolling"):
+        return []
+    worst = _worst_skill_failure(pairs, policy)
+    if worst is None:
+        return []
+    _, label, mv, pv, lim = worst
+    tag = f" {label}" if label else ""
+    if split == "train":
+        msg = f"train{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
+        return [_fail(FailureCode.TRAIN_FIT_FAIL, "train:persistence_skill", msg, _fin(mv), _fin(lim))]
+    if independent_oos:
+        msg = f"independent OOS rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
+        return [_fail(FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:persistence_skill", msg, _fin(mv), _fin(lim))]
+    msg = f"rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
+    return [_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:persistence_skill", msg, _fin(mv), _fin(lim))]
+
+
+def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
+    independent_oos = bool(opts.pop("independent_oos", False))
+    persistence_wape = opts.pop("persistence_wape", None)
+    skill_pairs = opts.pop("skill_pairs", None)
+    if opts:
+        raise TypeError(f"_gate_viols() got unexpected keyword argument(s): {sorted(opts)}")
     viols = []
     if n_rows == 0 and not existing:
         viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:alignment", "zero matched obs rows"))
@@ -288,6 +358,9 @@ def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, *, indepe
         else:
             msg = f"rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
             viols.append(_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
+    if not has_nonfin:
+        pairs = skill_pairs if skill_pairs is not None else (("", eff_wape, persistence_wape),)
+        viols.extend(_persistence_skill_viol(split, pairs, policy, independent_oos=independent_oos))
     return viols
 
 
@@ -312,9 +385,40 @@ def _build_per_stratum(s_rows):
     return out
 
 
-def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
-    per_t, all_k, all_cov, all_crps, all_sr, wapes, pers, viols = {}, set(), [], [], [], [], [], []
-    tot_e, tot_o = 0.0, 0.0
+def _accum_persistence(p_acc, t_sum, pers_tot):
+    if t_sum["persistence_wape"] is None:
+        return
+    pe, po, me = pers_tot
+    p_acc[0] += pe
+    p_acc[1] += po
+    p_acc[2] += me
+    p_acc[3].append(float(t_sum["persistence_wape"]))
+    pm = _paired_ratio(me, po)
+    if pm is not None:
+        p_acc[4].append(pm)
+
+
+def _summarize_persistence(p_acc, policy):
+    tot_pe, tot_po, tot_me, pers, paired_w = p_acc
+    pooled_p = _persistence_ratio(tot_pe, tot_po)
+    pooled_m = _paired_ratio(tot_me, tot_po) if pooled_p is not None else None
+    eq_p = float(np.mean(pers)) if pers else None
+    eq_m = float(np.mean(paired_w)) if (eq_p is not None and paired_w) else None
+    p_cands = [p for p in (pooled_p, eq_p) if p is not None and math.isfinite(p)]
+    pers_m = max(p_cands) if p_cands else None
+    pairs = (("pooled", pooled_m, pooled_p), ("equal_group", eq_m, eq_p))
+    applicable = [
+        (m, p) for _, m, p in pairs
+        if p is not None and math.isfinite(p) and p >= policy.persistence_skill_min_wape
+        and m is not None and not math.isnan(m)
+    ]
+    beats = None if not applicable else all(math.isfinite(m) and m <= p for m, p in applicable)
+    return pers_m, pooled_p, eq_p, beats, pairs
+
+
+def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy):
+    per_t, all_k, all_cov, all_crps, all_sr, wapes, viols = {}, set(), [], [], [], [], []
+    tot_e, tot_o, p_acc = 0.0, 0.0, [0.0, 0.0, 0.0, [], []]
     for col in target_cols:
         t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split)
         per_t[col] = t_sum
@@ -327,8 +431,7 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
         all_sr.extend(acc[5])
         if t_sum["wape"] is not None:
             wapes.append(float(t_sum["wape"]))
-        if t_sum["persistence_wape"] is not None:
-            pers.append(float(t_sum["persistence_wape"]))
+        _accum_persistence(p_acc, t_sum, acc[6])
     n_r = len(all_k)
     pooled_w = _safe_wape(tot_e, tot_o, n_r)
     eq_w = float(np.mean(wapes)) if wapes else None
@@ -337,8 +440,8 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split):
         viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:crps", "non-finite mean CRPS"))
     per_s = _build_per_stratum(all_sr) if all_sr else {}
     cov_m = float(np.mean(all_cov)) if all_cov else None
-    pers_m = float(np.mean(pers)) if pers else None
-    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s), viols
+    pers_m, pooled_p, eq_p, beats, pairs = _summarize_persistence(p_acc, policy)
+    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s, beats, pooled_p, eq_p, pairs), viols
 
 
 def _check_pred_grid(pred_df, split, period_col):
@@ -375,9 +478,17 @@ def score_predictions(
         return _empty_report(split, f_viols)
     norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
-    stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split)
-    viols.extend(_gate_viols(split, stats[1], stats[2], stats[0], policy, viols, independent_oos=independent_oos))
-    return SplitScoreReport(split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], tuple(viols), stats[7])
+    stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split, policy)
+    viols.extend(
+        _gate_viols(
+            split, stats[1], stats[2], stats[0], policy, viols,
+            independent_oos=independent_oos, skill_pairs=stats[11],
+        )
+    )
+    return SplitScoreReport(
+        split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
+        stats[6], tuple(viols), stats[7], stats[8], stats[9], stats[10],
+    )
 
 
 def _evenly_spaced(draws, max_draws):
@@ -476,7 +587,4 @@ def check_training_ppc_replay(
     rep = score_predictions(pred, cfg.obs_df, split="train", target_cols=t_cols, policy=policy)
     if not extra:
         return rep
-    return SplitScoreReport(
-        rep.split, rep.n_rows, rep.pooled_wape, rep.equal_group_wape,
-        rep.coverage_95, rep.mean_crps, rep.persistence_wape, rep.per_target, rep.violations + tuple(extra), rep.per_stratum,
-    )
+    return replace(rep, violations=rep.violations + tuple(extra))

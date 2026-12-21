@@ -3,7 +3,7 @@
   "ratchet_increase_approved": [
     "zone_a_aggregate_ast"
   ],
-  "zone_a_aggregate_ast": 328380,
+  "zone_a_aggregate_ast": 329908,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -561,6 +561,6 @@
     "v3/_verifier/policy.py:_detect_workspace_v44"
   ],
   "ratchet_increase_notes": {
-    "zone_a_aggregate_ast": "v5.1a OpenAI HTTP API adapter: add stdlib-only v3/adapters/openai_api.py (Chat Completions + Responses API, single run_bash tool with process-group reaping, read-only snapshot guard, transient retry + fallback_model, budget cap, redacted JSONL logging), wire openai_api into v3/v5_cli.py and v3/cli.py, and bump DEFAULT_CLAUDE_MODEL to claude-opus-5-5; all Zone-A ceilings and legacy ratchets strictly satisfied."
+    "zone_a_aggregate_ast": "v5.1b persistence-skill gating: PolicyThresholds persistence_skill_min_wape & persistence_skill_tol with strict validation/round-trip and monotonic CLI tightening; comparable-period (t>=1) pairwise pooled & equal-group persistence_wape vs paired model WAPE & beats_persistence; split-aware persistence-skill gating (blocking TRAIN_FIT_FAIL on non-flat train, restricting OOS_ROLLING_FIT_RESTRICT on audited independent OOS rolling, blocking ROLLING_FIT_FAIL on replay/duplicate rolling, record-only on holdout) across clean Zone-A modules passing ALL strict ceilings."
   }
 }
