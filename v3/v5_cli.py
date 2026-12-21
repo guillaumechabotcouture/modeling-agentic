@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import secrets
@@ -19,6 +20,7 @@ from typing import Any, Mapping
 import yaml
 
 from v3.error_codes import StudyVerdict
+from v3.lib.research_builder import ReadOnlyMutationError, advisory_log_root, safe_log_slug
 from v3.schema import SchemaError
 from v3.v5_dmb_export import export_v5_to_dmb
 from v3.v5_spec import V5StudySpec, load_v5_study_bundle, load_v5_study_spec, parse_policy_thresholds
@@ -63,51 +65,63 @@ def provider_family(cli_name: str) -> str:
     return _PROVIDER_FAMILIES.get(key, key)
 
 
-def extract_critic_findings_json(text: str) -> list[dict[str, Any]]:
-    """Strictly parse a bare or full-response fenced JSON array of ReviewFinding dicts (fail-closed)."""
+def _reject_json_const(tok: str) -> Any:
+    raise SchemaError(f"Non-standard JSON constant forbidden: {tok!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise SchemaError(f"Non-finite JSON float forbidden: {raw!r}")
+    return val
+
+
+def _parse_strict_json(text: str, fence_re: re.Pattern[str], brackets: tuple[str, str], exp_t: type, label: str) -> Any:
     raw = str(text or "").strip()
     if not raw:
-        raise SchemaError("Critic returned empty output; explicit JSON array (e.g. '[]') is required")
-    m = _FULL_FENCE_RE.match(raw)
-    candidate = m.group(1).strip() if m else raw
-    if not (candidate.startswith("[") and candidate.endswith("]")):
-        raise SchemaError("Critic output must be ONLY a valid JSON array (no surrounding prose)")
+        raise SchemaError(f"{label} returned empty output; explicit JSON required")
+    m = fence_re.match(raw)
+    cand = m.group(1).strip() if m else raw
+    if not (cand.startswith(brackets[0]) and cand.endswith(brackets[1])):
+        raise SchemaError(f"{label} output must be ONLY valid JSON (no surrounding prose)")
     try:
-        parsed = json.loads(candidate, object_pairs_hook=_no_dup_pairs)
-    except json.JSONDecodeError as exc:
-        raise SchemaError(f"Critic JSON array parse error: {exc}") from exc
-    if not isinstance(parsed, list):
-        raise SchemaError(f"Critic output must be a JSON array, got {type(parsed).__name__}")
-    out: list[dict[str, Any]] = []
-    for idx, item in enumerate(parsed):
-        if not isinstance(item, dict):
-            raise SchemaError(f"critic_findings[{idx}] must be a JSON object, got {type(item).__name__}")
-        out.append(item)
-    return out
+        parsed = json.loads(
+            cand, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_json_const, parse_float=_parse_finite_float
+        )
+    except SchemaError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise SchemaError(f"{label} JSON parse error: {exc}") from exc
+    if not isinstance(parsed, exp_t):
+        raise SchemaError(f"{label} output must be a {exp_t.__name__}, got {type(parsed).__name__}")
+    return parsed
+
+
+def extract_critic_findings_json(text: str) -> list[dict[str, Any]]:
+    """Strictly parse a bare or full-response fenced JSON array of ReviewFinding dicts (fail-closed)."""
+    parsed = _parse_strict_json(text, _FULL_FENCE_RE, ("[", "]"), list, "Critic")
+    if any(not isinstance(item, dict) for item in parsed):
+        raise SchemaError("Every critic_findings item must be a JSON object")
+    return parsed
 
 
 def extract_critic_closure_json(text: str) -> dict[str, Any]:
     """Strictly parse a bare or fenced JSON object `{"closures": [...], "new_findings": [...]}`."""
-    raw = str(text or "").strip()
-    if not raw:
-        raise SchemaError("Critic closure returned empty output; explicit JSON object required")
-    m = _FULL_OBJ_FENCE_RE.match(raw)
-    candidate = m.group(1).strip() if m else raw
-    if not (candidate.startswith("{") and candidate.endswith("}")):
-        raise SchemaError("Critic closure output must be ONLY a valid JSON object (no surrounding prose)")
-    try:
-        parsed = json.loads(candidate, object_pairs_hook=_no_dup_pairs)
-    except json.JSONDecodeError as exc:
-        raise SchemaError(f"Critic closure JSON parse error: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise SchemaError(f"Critic closure output must be a JSON object, got {type(parsed).__name__}")
-    if set(parsed.keys()) != {"closures", "new_findings"}:
+    parsed = _parse_strict_json(text, _FULL_OBJ_FENCE_RE, ("{", "}"), dict, "Critic closure")
+    if set(parsed) != {"closures", "new_findings"}:
         raise SchemaError(f"Critic closure keys must be exact {{'closures', 'new_findings'}}, got {sorted(parsed)}")
     for key in ("closures", "new_findings"):
         seq = parsed[key]
         if not isinstance(seq, list) or any(not isinstance(item, dict) for item in seq):
             raise SchemaError(f"Critic closure '{key}' must be a JSON array of objects")
     return parsed
+
+
+_CLI_PROVIDERS = {
+    "claude": ("v3.adapters.claude_cli", "run_claude", "cfg_dir", ("max_budget_usd",)),
+    "codex": ("v3.adapters.codex_cli", "run_codex", "codex_home", ("fallback_model",)),
+    "openai_api": ("v3.adapters.openai_api", "run_openai_api", "cfg_dir", ("fallback_model", "max_budget_usd", "cancel_event")),
+}
 
 
 def _run_provider_cli(
@@ -120,62 +134,26 @@ def _run_provider_cli(
     log_path: Path,
     opts: Mapping[str, Any],
 ) -> dict[str, Any]:
-    common = {
-        "model": model, "cwd": cwd, "log_path": log_path,
-        "read_only": bool(opts.get("read_only", False)),
-        "idle_timeout_s": opts.get("idle_timeout_s"), "extra_env": opts.get("extra_env"),
-    }
-    if provider == "claude":
-        from v3.adapters.claude_cli import run_claude
-
-        return run_claude(prompt, cfg_dir=cfg_dir, max_budget_usd=opts.get("max_budget_usd"), **common)
-    if provider == "codex":
-        from v3.adapters.codex_cli import run_codex
-
-        return run_codex(prompt, codex_home=cfg_dir, fallback_model=opts.get("fallback_model"), **common)
-    if provider == "openai_api":
-        from v3.adapters.openai_api import run_openai_api
-
-        return run_openai_api(
-            prompt, cfg_dir=cfg_dir, fallback_model=opts.get("fallback_model"),
-            max_budget_usd=opts.get("max_budget_usd"), cancel_event=opts.get("cancel_event"), **common,
-        )
-    raise ValueError(f"Unsupported CLI provider: {provider!r}")
-
-
-def _sanitize_tag(tag: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", tag).strip("_") or "run"
-
-
-def _check_cli_ok(res: Mapping[str, Any], role: str, *, err_cls: type[Exception] = RuntimeError) -> None:
-    if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
-        raise err_cls(f"{role} CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
+    if provider not in _CLI_PROVIDERS:
+        raise ValueError(f"Unsupported CLI provider: {provider!r}")
+    mod_name, fn_name, cfg_k, extra_ks = _CLI_PROVIDERS[provider]
+    fn = getattr(__import__(mod_name, fromlist=[fn_name]), fn_name)
+    kw = {cfg_k: cfg_dir, **{k: opts.get(k) for k in ("idle_timeout_s", "extra_env", *extra_ks)}}
+    return fn(prompt, model=model, cwd=cwd, log_path=log_path, read_only=bool(opts.get("read_only", False)), **kw)
 
 
 def _branch_omp_threads(parallel_branches: int) -> str:
     raw = os.environ.get("V5_BRANCH_OMP_THREADS", "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return str(val)
-        except ValueError:
-            pass
-    return str(max(2, (os.cpu_count() or 2) // max(1, int(parallel_branches))))
+    return raw if (raw.isdigit() and int(raw) > 0) else str(max(2, (os.cpu_count() or 2) // max(1, int(parallel_branches))))
 
 
 def _branch_env(tmp_root: Path, name: str, parallel_branches: int = 1) -> dict[str, str]:
     sub = tmp_root / name
     sub.mkdir(parents=True, exist_ok=True)
-    td = str(sub)
     return {
-        "TMPDIR": td,
-        "TEMP": td,
-        "TMP": td,
+        **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(sub)),
         "OMP_NUM_THREADS": _branch_omp_threads(parallel_branches),
-        "OPENBLAS_NUM_THREADS": "2",
-        "MKL_NUM_THREADS": "2",
-        "NUMEXPR_NUM_THREADS": "2",
+        **dict.fromkeys(("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"), "2"),
     }
 
 
@@ -191,7 +169,15 @@ def _watch_cancel_token(cancel_event, done_ev, token: str) -> None:
             return
 
 
-def _run_cancellable_builder(args, full_prompt: str, work_dir: Path, paths, opts, cancel_event) -> dict[str, Any]:
+def _run_cancellable_provider(
+    prov: tuple[str, str],
+    full_prompt: str,
+    work_dir: Path,
+    paths: tuple[Path, Path],
+    opts: Mapping[str, Any],
+    cancel_event: threading.Event | None,
+    role_err: tuple[str, type[Exception]] = ("Builder", RuntimeError),
+) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         return {"rc": 143, "timed_out": False, "cancelled": True, "reap_quiesced": True}
     br_tok = f"v5br_{os.getpid()}_{secrets.token_hex(6)}"
@@ -207,66 +193,59 @@ def _run_cancellable_builder(args, full_prompt: str, work_dir: Path, paths, opts
         watcher.start()
     try:
         res = _run_provider_cli(
-            args.builder, full_prompt, model=args.builder_model, cwd=work_dir,
-            cfg_dir=cfg_dir, log_path=log_path, opts=run_opts,
+            prov[0], full_prompt, model=prov[1], cwd=work_dir, cfg_dir=cfg_dir, log_path=log_path, opts=run_opts
         )
     finally:
         done_ev.set()
         if watcher is not None:
             watcher.join(timeout=0.5)
+    if res.get("read_only_mutations"):
+        raise ReadOnlyMutationError(f"Read-only {role_err[0]} mutated workspace files: {res['read_only_mutations'][:5]}")
     if cancel_event is not None and cancel_event.is_set():
         from v3.adapters._proc import reap_tagged_processes_detailed
 
         rr = reap_tagged_processes_detailed([br_tok], grace_s=2.0)
         ok_q = bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
         return {**res, "cancelled": True, "reap_quiesced": ok_q}
-    _check_cli_ok(res, "Builder")
+    if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
+        raise role_err[1](f"{role_err[0]} CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
     return {**res, "reap_quiesced": True}
 
 
-def _run_ro_critic(
-    args: Any,
-    instruction: str,
-    prompt: str,
-    work_dir: Path,
-    paths: tuple[Path, Path, Path],
-    role: str,
-) -> str:
-    cfg_dir, log_path, tmp_dir = paths
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    td = str(tmp_dir)
-    c_opts = {
-        "read_only": True,
-        "idle_timeout_s": args.idle_timeout,
-        "max_budget_usd": getattr(args, "max_budget_usd", None),
-        "fallback_model": getattr(args, "critic_fallback_model", None) or None,
-        "extra_env": {"TMPDIR": td, "TEMP": td, "TMP": td},
-    }
-    res = _run_provider_cli(
-        args.critic, f"{instruction}\n\n{prompt}", model=args.critic_model, cwd=work_dir,
-        cfg_dir=cfg_dir, log_path=log_path, opts=c_opts,
-    )
-    _check_cli_ok(res, role, err_cls=SchemaError)
-    if res.get("read_only_mutations"):
-        raise SchemaError(f"Read-only critic mutated workspace files: {res['read_only_mutations'][:5]}")
-    return str(res.get("final_text", ""))
+def _make_ro_runner(args: Any, instruction: str, state_dir: Path, log_dir: Path) -> Any:
+    sessions_root, tmp_root = state_dir / "cli_sessions", state_dir / "tmp"
+
+    def _ro(key: str, raw_tag: str, prompt: str, work_dir: Path, role: str, cancel_event: Any = None) -> dict[str, Any]:
+        slug = safe_log_slug(raw_tag)
+        sub = f"{key}_{slug}" if key == "advisory" else key
+        tmp_dir = tmp_root / sub
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        lpath = (advisory_log_root(log_dir, state_dir, work_dir) if key == "advisory" else log_dir) / f"v5_{key}_{slug}.jsonl"
+        lpath.parent.mkdir(parents=True, exist_ok=True)
+        c_opts = {
+            "read_only": True, "idle_timeout_s": args.idle_timeout,
+            "max_budget_usd": getattr(args, "max_budget_usd", None),
+            "fallback_model": getattr(args, "critic_fallback_model", None) or None,
+            "extra_env": dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_dir)),
+        }
+        return _run_cancellable_provider(
+            (args.critic, args.critic_model), f"{instruction}\n\n{prompt}", work_dir,
+            (sessions_root / sub, lpath), c_opts, cancel_event, (role, SchemaError),
+        )
+
+    return _ro
 
 
-def _run_publisher_cli(
-    args: Any,
-    full_prompt: str,
-    work_dir: Path,
-    paths: tuple[Path, Path, Path],
-    b_base: Mapping[str, Any],
-) -> dict[str, Any]:
-    cfg_dir, log_path, tmp_root = paths
-    res = _run_provider_cli(
-        args.builder, full_prompt, model=args.builder_model, cwd=work_dir,
-        cfg_dir=cfg_dir, log_path=log_path,
-        opts={**b_base, "extra_env": _branch_env(tmp_root, "publisher", parallel_branches=1)},
+def _wrap_harness_builder(args: Any, raw_builder: Any, ro_fn: Any, par_n: int) -> Any:
+    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain")
+    if harness == "plain":
+        return raw_builder
+    from v3.lib.research_builder import wrap_builder_fn
+
+    return wrap_builder_fn(
+        raw_builder, harness=harness, parallel_branches=par_n,
+        advisory_fn=lambda p, wd, t, *, cancel_event=None: ro_fn("advisory", t, p, wd, "Advisory", cancel_event),
     )
-    _check_cli_ok(res, "Publisher")
-    return res
 
 
 def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path) -> tuple[Any, Any, Any, Any]:
@@ -275,76 +254,77 @@ def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path)
     sessions_root, tmp_root = state_dir / "cli_sessions", state_dir / "tmp"
     par_n = max(1, int(getattr(args, "v5_parallel_branches", 1) or 1))
     b_base = {"read_only": False, "idle_timeout_s": args.idle_timeout, "max_budget_usd": args.max_budget_usd}
+    ro_fn = _make_ro_runner(args, instruction, state_dir, log_dir)
 
-    def builder_fn(
-        prompt: str,
-        work_dir: Path,
-        tag: str,
-        *,
-        cancel_event: threading.Event | None = None,
-    ) -> dict[str, Any]:
-        safe_tag, base = _sanitize_tag(tag), _sanitize_tag(tag.split(":", 1)[0])
+    def _raw_builder(prompt: str, work_dir: Path, tag: str, *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+        safe_tag, base = safe_log_slug(tag), safe_log_slug(tag.split(":", 1)[0])
         paths = (sessions_root / f"builder_{base}", log_dir / f"v5_builder_{safe_tag}.jsonl")
         opts = {**b_base, "extra_env": _branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
-        return _run_cancellable_builder(args, f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event)
+        return _run_cancellable_provider(
+            (args.builder, args.builder_model), f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event
+        )
+
+    builder_fn = _wrap_harness_builder(args, _raw_builder, ro_fn, par_n)
 
     def critic_fn(prompt: str, work_dir: Path, committed_digest: str) -> list[dict[str, Any]]:
-        tag = committed_digest[:14].replace(":", "_")
-        paths = (sessions_root / "critic", log_dir / f"v5_critic_{tag}.jsonl", tmp_root / "critic")
-        return extract_critic_findings_json(_run_ro_critic(args, instruction, prompt, work_dir, paths, "Critic"))
+        return extract_critic_findings_json(str(ro_fn("critic", committed_digest, prompt, work_dir, "Critic").get("final_text", "")))
 
     def critic_closure_fn(prompt: str, work_dir: Path, committed_digest: str) -> dict[str, Any]:
-        tag = committed_digest[:14].replace(":", "_")
-        paths = (sessions_root / "critic_closure", log_dir / f"v5_critic_closure_{tag}.jsonl", tmp_root / "critic_closure")
-        return extract_critic_closure_json(_run_ro_critic(args, instruction, prompt, work_dir, paths, "CriticClosure"))
+        raw = ro_fn("critic_closure", committed_digest, prompt, work_dir, "CriticClosure").get("final_text", "")
+        return extract_critic_closure_json(str(raw))
 
     def publisher_fn(prompt: str, work_dir: Path) -> dict[str, Any]:
-        paths = (sessions_root / "publisher", log_dir / "v5_publisher.jsonl", tmp_root)
-        return _run_publisher_cli(args, f"{instruction}\n\n{prompt}", work_dir, paths, b_base)
+        opts = {**b_base, "extra_env": _branch_env(tmp_root, "publisher", parallel_branches=1)}
+        return _run_cancellable_provider(
+            (args.builder, args.builder_model), f"{instruction}\n\n{prompt}", work_dir,
+            (sessions_root / "publisher", log_dir / "v5_publisher.jsonl"), opts, None, ("Publisher", RuntimeError),
+        )
 
     return builder_fn, critic_fn, publisher_fn, critic_closure_fn
 
 
+_V5_CLI_FLAGS: tuple[tuple[str, Any, Any, str], ...] = (
+    ("--pipeline", ["v4", "v5"], "v4", "Execution pipeline: v4 (default) or Option II+ v5"),
+    ("--v5-parallel-branches", int, 1, "Concurrent Stage-2a branches in --pipeline v5 (1..3)"),
+    ("--v5-spec", Path, None, "YAML/JSON evaluation spec for --pipeline v5 (omit for Stage-1)"),
+    ("--v5-vault-dir", Path, None, "Isolated holdout vault directory for --pipeline v5"),
+    ("--v5-branch-deadline", float, None, "Hard Stage-2a branch deadline in seconds"),
+    ("--v5-post-unlock-grace", float, None, "Grace window (s) for siblings after first unlock"),
+    ("--v5-max-critic-repairs", int, None, "Bounded pre-holdout critic repair rounds"),
+    ("--v5-critic-repair-deadline", float, None, "Hard critic-repair deadline in seconds"),
+    ("--v5-dmb-export", "store_true", False, "Export DMB verifier outputs after V5Workflow"),
+    ("--v5-builder-harness", ["plain", "quickstart", "research_loop", "research_loop_check"], "plain", "Zone-B builder harness"),
+)
+
+
 def add_v5_cli_args(ap: argparse.ArgumentParser) -> None:
     """Register opt-in Option II+ v5 flags on the main CLI ArgumentParser."""
-    ap.add_argument("--pipeline", choices=["v4", "v5"], default="v4", help="Execution pipeline: v4 (default) or Option II+ v5")
-    ap.add_argument("--v5-parallel-branches", type=int, default=1, help="Concurrent Stage-2a branches in --pipeline v5 (1..3)")
-    ap.add_argument("--v5-spec", type=Path, default=None, help="YAML/JSON evaluation spec for --pipeline v5 (omit for Stage-1)")
-    ap.add_argument("--v5-vault-dir", type=Path, default=None, help="Isolated holdout vault directory for --pipeline v5")
-    ap.add_argument("--v5-branch-deadline", type=float, default=None, help="Hard Stage-2a branch deadline in seconds")
-    ap.add_argument("--v5-post-unlock-grace", type=float, default=None, help="Grace window (s) for siblings after first unlock")
-    ap.add_argument("--v5-max-critic-repairs", type=int, default=None, help="Bounded pre-holdout critic repair rounds")
-    ap.add_argument("--v5-critic-repair-deadline", type=float, default=None, help="Hard critic-repair deadline in seconds")
-    ap.add_argument("--v5-dmb-export", action="store_true", default=False, help="Export DMB verifier outputs after V5Workflow")
+    for flag, spec, default, help_s in _V5_CLI_FLAGS:
+        k = "action" if spec == "store_true" else ("choices" if isinstance(spec, list) else "type")
+        ap.add_argument(flag, **{k: spec, "default": default, "help": help_s})
 
 
 def _check_v5_unsupported_flags(args: Any, ap: argparse.ArgumentParser) -> None:
-    unsupported = (
-        ("--stop-after", getattr(args, "stop_after", None)),
-        ("--resume-from", getattr(args, "resume_from", None)),
-        ("--pre-access-holdout-seal", getattr(args, "pre_access_holdout_seal", None)),
-        ("--intervention-contract", getattr(args, "intervention_contract", None)),
-        ("--disable-holdout-seal", getattr(args, "disable_holdout_seal", False)),
-    )
-    bad = [flag for flag, val in unsupported if val]
+    bad = [
+        f"--{name.replace('_', '-')}"
+        for name in ("stop_after", "resume_from", "pre_access_holdout_seal", "intervention_contract", "disable_holdout_seal")
+        if getattr(args, name, None)
+    ]
     if bad:
         ap.error(f"--pipeline v5 does not support legacy v4 flag(s): {', '.join(bad)}")
 
 
 def _resolve_v5_dirs(args: Any) -> tuple[Path, Path, Path, Path]:
+    def _res(raw: Any, fallback: Path) -> Path:
+        return Path(raw).expanduser().resolve() if raw else fallback
+
     app_dir = Path(args.app_dir).expanduser().resolve()
-    log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
-    state_dir = (
-        Path(args.state_dir).expanduser().resolve()
-        if args.state_dir is not None
-        else app_dir.with_name(f"{app_dir.name}_v5_state")
+    return (
+        app_dir,
+        _res(args.log_dir, app_dir / "v3_logs"),
+        _res(args.state_dir, app_dir.with_name(f"{app_dir.name}_v5_state")),
+        _res(args.v5_vault_dir, app_dir.with_name(f"{app_dir.name}_v5_vault")),
     )
-    vault_dir = (
-        Path(args.v5_vault_dir).expanduser().resolve()
-        if args.v5_vault_dir is not None
-        else app_dir.with_name(f"{app_dir.name}_v5_vault")
-    )
-    return app_dir, log_dir, state_dir, vault_dir
 
 
 def _make_workflow_config(
@@ -356,20 +336,20 @@ def _make_workflow_config(
     from v3.v5_workflow import V5WorkflowConfig
 
     app_dir, state_dir, vault_dir = dirs
-    cli_dl = getattr(args, "v5_branch_deadline", None)
-    cli_gr = getattr(args, "v5_post_unlock_grace", None)
-    cli_cr = getattr(args, "v5_max_critic_repairs", None)
-    cli_cdl = getattr(args, "v5_critic_repair_deadline", None)
-    spec_cr = spec.max_critic_repair_rounds if spec.max_critic_repair_rounds is not None else 1
+
+    def _opt(attr: str, fallback: Any) -> Any:
+        return fallback if (val := getattr(args, attr, None)) is None else val
+
+    spec_cr = 1 if spec.max_critic_repair_rounds is None else spec.max_critic_repair_rounds
     return V5WorkflowConfig(
         app_dir=app_dir, state_dir=state_dir, vault_dir=vault_dir,
         stage2a_config=spec.stage2a_config, holdout_config=spec.holdout_config,
         max_repair_rounds=int(getattr(args, "max_cal_repairs", 2)), parallel_branches=int(args.v5_parallel_branches),
         builder_family=provider_family(args.builder), critic_family=provider_family(args.critic), is_deep=is_deep,
-        max_critic_repair_rounds=int(cli_cr if cli_cr is not None else spec_cr),
-        branch_deadline_s=cli_dl if cli_dl is not None else spec.branch_deadline_s,
-        post_unlock_grace_s=cli_gr if cli_gr is not None else spec.post_unlock_grace_s,
-        critic_repair_deadline_s=cli_cdl if cli_cdl is not None else spec.critic_repair_deadline_s,
+        max_critic_repair_rounds=int(_opt("v5_max_critic_repairs", spec_cr)),
+        branch_deadline_s=_opt("v5_branch_deadline", spec.branch_deadline_s),
+        post_unlock_grace_s=_opt("v5_post_unlock_grace", spec.post_unlock_grace_s),
+        critic_repair_deadline_s=_opt("v5_critic_repair_deadline", spec.critic_repair_deadline_s),
     )
 
 
@@ -393,9 +373,7 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
         d.mkdir(parents=True, exist_ok=True)
     from v3.v5_workflow import V5Workflow, WorkflowState
 
-    agents = make_cli_agents(args, instr, log_dir, state_dir)
-    builder_fn, critic_fn, publisher_fn = agents[0], agents[1], agents[2]
-    critic_closure_fn = agents[3] if len(agents) >= 4 else None
+    builder_fn, critic_fn, publisher_fn, critic_closure_fn = (*make_cli_agents(args, instr, log_dir, state_dir), None)[:4]
     wf_cfg = _make_workflow_config(args, spec, (app_dir, state_dir, vault_dir), is_deep)
     res = V5Workflow(
         wf_cfg, builder_fn=builder_fn, critic_fn=critic_fn, publisher_fn=publisher_fn,

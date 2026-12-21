@@ -1124,6 +1124,88 @@ def run_tier_providers(
         # 3. Direct OpenAI API
         results.append(_probe_openai_api(openai_api_model))
 
+        # 4. Real-CLI Stage-1 live sealing + runtime symlink cleanup smoke (catches real TMPDIR/debug symlinks)
+        if not c_bin or not c_auth:
+            results.append({"provider": "stage1_claude_real_cli", "status": "SKIPPED", "reason": c_desc, "elapsed_s": 0.0})
+        else:
+            from v3.v5_stage1 import make_stage1_acquire_fn, run_stage1_and_seal
+
+            t_s1 = time.monotonic()
+            s1_root = Path(td) / "real_stage1"
+            s1_app, s1_state, s1_vault = s1_root / "app", s1_root / "state", s1_root / "vault"
+            s1_brief = (
+                "Stage-1 local smoke: do NOT browse the web. Run one quick shell command via bash "
+                "(`echo stage1_bg_ok`) and write the three required files under `data_collected/`: "
+                "`observations.csv` with columns `period,cases` for periods 2015..2024 (10 rows: "
+                "100,110,120,130,140,150,160,170,180,190), `sources.json` (`{\"sources\":[{\"url\":\"https://example.org/smoke\",\"retrieval_note\":\"inline\"}]}`), "
+                "and `study_proposal.yaml` (`targets: [cases]`, `scenarios: [baseline]`, "
+                "`baseline_scenario: baseline`, `claim_ids: [c1]`, `policy_claim_ids: []`, `probe_levers: []`, "
+                "`periods_per_year: 1.0`, `discount_rate: 0.03`)."
+            )
+            try:
+                s1_deadline = time.monotonic() + 90.0
+                ns_s1 = argparse.Namespace(
+                    builder="claude", builder_model=claude_model,
+                    idle_timeout=45, stage1_timeout_s=90, max_budget_usd=0.25,
+                )
+                base_acq = make_stage1_acquire_fn(ns_s1, s1_vault, s1_state)
+
+                def _bounded_acq(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+                    rem = s1_deadline - time.monotonic()
+                    if rem <= 1.0:
+                        raise RuntimeError("stage1_claude_real_cli exceeded 90s wall-clock deadline")
+                    ns_s1.stage1_timeout_s = max(1, int(rem))
+                    ns_s1.idle_timeout = min(45, max(1, int(rem)))
+                    return base_acq(prompt, staging_dir)
+
+                spec_p = run_stage1_and_seal(s1_brief, s1_app, s1_state, s1_vault, acquire_fn=_bounded_acq)
+                spec_doc = yaml.safe_load(spec_p.read_text(encoding="utf-8"))
+                tr_df = pd.read_csv(spec_doc["obs_train_csv"])
+                rl_df = pd.read_csv(spec_doc["obs_rolling_csv"])
+                ho_df = pd.read_csv(s1_vault / "holdout.csv")
+                vis_df = pd.read_csv(s1_app / "data_collected" / "observations.csv")
+                exp_map = {2015 + i: 100.0 + 10.0 * i for i in range(10)}
+                def _match_split(df_s: pd.DataFrame, periods: list[int]) -> bool:
+                    return (
+                        list(df_s.columns) == ["period", "cases"]
+                        and [int(p) for p in df_s["period"].tolist()] == periods
+                        and all(abs(float(v) - exp_map[p]) < 1e-6 for p, v in zip(periods, df_s["cases"].tolist()))
+                    )
+                split_ok = (
+                    _match_split(tr_df, list(range(2015, 2021)))
+                    and _match_split(rl_df, [2021, 2022])
+                    and _match_split(ho_df, [2023, 2024])
+                    and _match_split(vis_df, list(range(2015, 2023)))
+                )
+                log_p = s1_vault / "_stage1_logs" / "v5_stage1_acquire.jsonl"
+                log_txt = log_p.read_text(encoding="utf-8", errors="replace") if log_p.is_file() else ""
+                shell_ok = bool(log_txt.strip()) and ("stage1_bg_ok" in log_txt or '"Bash"' in log_txt)
+                clean_ok = (
+                    not (s1_vault / "_stage1_logs" / "tmp").exists()
+                    and not (s1_vault / "_stage1_logs" / "cli_session").exists()
+                )
+                s1_ok = bool(spec_p.is_file() and split_ok and shell_ok and clean_ok)
+                results.append({
+                    "provider": "stage1_claude_real_cli",
+                    "model": claude_model,
+                    "status": "PASS" if s1_ok else "FAIL",
+                    "split_ok": split_ok,
+                    "shell_tool_observed": shell_ok,
+                    "runtime_cleanup_ok": clean_ok,
+                    "split_counts": {"train": len(tr_df), "rolling": len(rl_df), "holdout": len(ho_df), "visible": len(vis_df)},
+                    "origin": spec_doc.get("origin"),
+                    "horizon": spec_doc.get("horizon"),
+                    "elapsed_s": round(time.monotonic() - t_s1, 2),
+                })
+            except Exception as exc:
+                results.append({
+                    "provider": "stage1_claude_real_cli",
+                    "model": claude_model,
+                    "status": "FAIL",
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                    "elapsed_s": round(time.monotonic() - t_s1, 2),
+                })
+
     ran = [r for r in results if r["status"] != "SKIPPED"]
     ok = bool(ran) and all(r["status"] == "PASS" for r in ran)
     return {
