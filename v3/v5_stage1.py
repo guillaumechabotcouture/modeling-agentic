@@ -524,10 +524,12 @@ def _run_stage1_provider_cli(provider: str, prompt: str, *, model: str, cwd: Pat
         raise ValueError(f"Unsupported Stage-1 acquisition provider: {provider!r}")
     mod_name, fn_name, cfg_k, opt_k = _S1_PROVIDERS[provider]
     fn = getattr(__import__(mod_name, fromlist=[fn_name]), fn_name)
+    kw = {cfg_k: cfg_dir, opt_k: opts.get(opt_k)}
+    if opts.get("timeout_s") is not None:
+        kw["timeout_s"] = opts["timeout_s"]
     return fn(
         prompt, model=model, cwd=cwd, log_path=log_path, read_only=False,
-        idle_timeout_s=opts.get("idle_timeout_s"), extra_env=opts.get("extra_env"),
-        **{cfg_k: cfg_dir, opt_k: opts.get(opt_k)},
+        idle_timeout_s=opts.get("idle_timeout_s"), extra_env=opts.get("extra_env"), **kw,
     )
 
 
@@ -552,6 +554,7 @@ def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = 
         opts = {
             "idle_timeout_s": getattr(args, "idle_timeout", 480),
             "max_budget_usd": getattr(args, "max_budget_usd", None),
+            "timeout_s": getattr(args, "stage1_timeout_s", None),
             "extra_env": env,
         }
         try:
