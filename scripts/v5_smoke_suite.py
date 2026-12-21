@@ -1160,8 +1160,10 @@ def run_tier_providers(
 
                 spec_p = run_stage1_and_seal(s1_brief, s1_app, s1_state, s1_vault, acquire_fn=_bounded_acq)
                 spec_doc = yaml.safe_load(spec_p.read_text(encoding="utf-8"))
-                tr_df = pd.read_csv(spec_doc["obs_train_csv"])
-                rl_df = pd.read_csv(spec_doc["obs_rolling_csv"])
+                tr_p = Path(spec_doc["obs_train_csv"])
+                rl_p = Path(spec_doc["obs_rolling_csv"])
+                tr_df = pd.read_csv(tr_p if tr_p.is_absolute() else (spec_p.parent / tr_p))
+                rl_df = pd.read_csv(rl_p if rl_p.is_absolute() else (spec_p.parent / rl_p))
                 ho_df = pd.read_csv(s1_vault / "holdout.csv")
                 vis_df = pd.read_csv(s1_app / "data_collected" / "observations.csv")
                 exp_map = {2015 + i: 100.0 + 10.0 * i for i in range(10)}
