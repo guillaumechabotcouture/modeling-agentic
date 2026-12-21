@@ -20,8 +20,9 @@ from v3.lib.acquire_cache import validate_cache_dir
 from v3.orchestrator import CHECKPOINTS, STOP_AFTER_POINTS, V3Config, V3Orchestrator
 from v3.v5_cli import add_v5_cli_args, run_v5_from_cli_args
 
-DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
-_PREVIEW_MODEL_IDS = frozenset({"claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
+DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+_PREVIEW_MODEL_IDS = frozenset({"claude-opus-5-5", "claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
+_PROVIDER_CHOICES = ("claude", "codex", "openai_api")
 
 
 def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str]:
@@ -51,7 +52,8 @@ def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str
                 s = s[7:].strip()
             if "=" not in s:
                 continue
-            key, val = (part.strip() for part in s.split("=", 1))
+            k_raw, v_raw = s.split("=", 1)
+            key, val = k_raw.strip(), v_raw.strip()
             if not key or not key.replace("_", "").isalnum():
                 continue
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -63,10 +65,8 @@ def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str
 
 def _probe_cli(binary: str) -> tuple[str | None, str]:
     """Locate a CLI binary on PATH (plus common local bin dirs) and read its --version string."""
-    search_path = os.environ.get("PATH", "")
-    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-    existing = search_path.split(os.pathsep) if search_path else []
-    combined = os.pathsep.join([p for p in extra if p and p not in existing] + ([search_path] if search_path else []))
+    extra = (str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin")
+    combined = os.pathsep.join(dict.fromkeys(filter(None, (*extra, *os.environ.get("PATH", "").split(os.pathsep)))))
     found = shutil.which(binary, path=combined)
     if not found:
         return None, ""
@@ -83,10 +83,7 @@ def _probe_claude_isolated_auth(claude_bin: str | None, env: dict[str, str]) -> 
     if not claude_bin or not Path(claude_bin).is_file():
         return False, "claude binary unavailable for isolated auth check"
     with tempfile.TemporaryDirectory(prefix="ma_claude_auth_check_") as td:
-        probe_env = dict(env)
-        probe_env["IS_SANDBOX"] = "1"
-        probe_env["CLAUDE_CONFIG_DIR"] = td
-        probe_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        probe_env = {**env, "IS_SANDBOX": "1", "CLAUDE_CONFIG_DIR": td, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         try:
             cp = subprocess.run(
                 [claude_bin, "auth", "status", "--json"],
@@ -144,13 +141,14 @@ def _has_provider_auth(
             "missing (set ANTHROPIC_API_KEY in .env, or ANTHROPIC_AUTH_TOKEN when using a gateway/proxy with "
             "ANTHROPIC_BASE_URL; note: `claude login` is not inherited by isolated per-run CLAUDE_CONFIG_DIR)",
         )
-    if cli_name == "codex":
+    if cli_name in ("codex", "openai_api"):
         if env.get("OPENAI_API_KEY", "").strip():
             return True, "OPENAI_API_KEY"
         codex_auth = home / ".codex" / "auth.json"
-        if codex_auth.is_file() and codex_auth.stat().st_size > 0:
+        if cli_name == "codex" and codex_auth.is_file() and codex_auth.stat().st_size > 0:
             return True, "~/.codex/auth.json login"
-        return False, "missing (set OPENAI_API_KEY or run `codex login`)"
+        hint = "missing (set OPENAI_API_KEY or run `codex login`)" if cli_name == "codex" else "missing (set OPENAI_API_KEY)"
+        return False, hint
     return False, "unknown provider"
 
 
@@ -173,33 +171,36 @@ def run_preflight_check(
     probe = cli_prober or _probe_cli
 
     lines = ["modeling-agentic v4.1 — Pre-Flight Environment Check", "=" * 54]
-    py_ok = sys.version_info >= (3, 10)
-    ok = py_ok
-    lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
+    ok = sys.version_info >= (3, 10)
+    lines.append(f"[{'PASS' if ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
     if loaded_env_files:
         lines.append(f"[INFO] Loaded .env file(s): {', '.join(loaded_env_files)}")
 
-    required_mods = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("yaml", "PyYAML"), ("requests", "requests"))
-    missing = [pkg for mod, pkg in required_mods if importlib.util.find_spec(mod) is None]
+    missing = [{"yaml": "PyYAML"}.get(m, m) for m in ("numpy", "scipy", "pandas", "matplotlib", "yaml", "requests") if importlib.util.find_spec(m) is None]
     if missing:
         ok = False
         lines.append(f"[FAIL] Missing Python packages: {', '.join(missing)} -> run: pip install -r requirements.txt")
     else:
         lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests)")
 
-    if importlib.util.find_spec("docx") is not None:
-        lines.append("[PASS] Optional Word export package installed (python-docx)")
-    else:
-        lines.append("[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)")
+    lines.append(
+        "[PASS] Optional Word export package installed (python-docx)"
+        if importlib.util.find_spec("docx") is not None
+        else "[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)"
+    )
 
     for cli_name in dict.fromkeys((builder, critic)):
-        path_found, ver = probe(cli_name)
-        if path_found:
-            lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
+        if cli_name == "openai_api":
+            path_found = None
+            lines.append("[PASS] API `openai_api`: direct HTTPS (no CLI binary required)")
         else:
-            ok = False
-            hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
-            lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
+            path_found, ver = probe(cli_name)
+            if path_found:
+                lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
+            else:
+                ok = False
+                hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
+                lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
         auth_ok, auth_desc = _has_provider_auth(
             cli_name,
             env_map,
@@ -231,7 +232,7 @@ def run_preflight_check(
         f"[INFO] Configured models: builder={builder}:{builder_model} | critic={critic}:{critic_model}"
         + (f" (fallback={critic_fallback_model})" if critic_fallback_model else "")
     )
-    preview_used = sorted(m for m in {builder_model, critic_model, critic_fallback_model or ""} if m in _PREVIEW_MODEL_IDS)
+    preview_used = sorted({builder_model, critic_model, critic_fallback_model or ""} & _PREVIEW_MODEL_IDS)
     if preview_used:
         lines.append(
             f"[NOTE] Preview/org model ID(s) configured ({', '.join(preview_used)}). "
@@ -256,6 +257,16 @@ def _set_orchestrator_process_name(name: str = "v3-orch") -> bool:
         return False
 
 
+def _validate_v4_only_args(args: Any, ap: argparse.ArgumentParser) -> None:
+    if "openai_api" in (args.builder, args.critic):
+        ap.error("--builder/--critic 'openai_api' is only supported with --pipeline v5")
+    if args.local_data_exclude_regex:
+        try:
+            re.compile(args.local_data_exclude_regex, re.I)
+        except re.error as exc:
+            ap.error(f"--local-data-exclude-regex invalid regex: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", action="append", default=[])
@@ -271,9 +282,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", type=Path, help="Private directory outside workspace and logs for resume checkpoints")
     ap.add_argument("--resume-from", choices=CHECKPOINTS)
     ap.add_argument("--prepared-intake", action="store_true", help="Use staged inputs and seal them before any agent access")
-    ap.add_argument("--builder", choices=["claude", "codex"], default=os.environ.get("V3_BUILDER", "claude"))
+    ap.add_argument("--builder", choices=_PROVIDER_CHOICES, default=os.environ.get("V3_BUILDER", "claude"))
     ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
-    ap.add_argument("--critic", choices=["codex", "claude"], default=os.environ.get("V3_CRITIC", "codex"))
+    ap.add_argument("--critic", choices=_PROVIDER_CHOICES, default=os.environ.get("V3_CRITIC", "codex"))
     ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
     ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
@@ -334,11 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-upfront-lab-rounds must be >= 0")
     if args.pipeline == "v5":
         return run_v5_from_cli_args(args, ap)
-    if args.local_data_exclude_regex:
-        try:
-            re.compile(args.local_data_exclude_regex, re.I)
-        except re.error as exc:
-            ap.error(f"--local-data-exclude-regex invalid regex: {exc}")
+    _validate_v4_only_args(args, ap)
 
     app_dir = Path(args.app_dir).expanduser().resolve()
     log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
@@ -346,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
 
     validated_cache_dir: Path | None = None
     if args.acquire_cache_dir is not None:
-        forbidden = tuple(d for d in (app_dir, log_dir, state_dir) if d is not None)
+        forbidden = tuple(filter(None, (app_dir, log_dir, state_dir)))
         try:
             validated_cache_dir = validate_cache_dir(args.acquire_cache_dir, forbidden_dirs=forbidden)
         except ValueError as exc:
@@ -382,8 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.intervention_contract is not None:
         raw_ic = Path(args.intervention_contract).expanduser()
         cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
-        _mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
-        if any(p.is_symlink() and str(p) not in _mac_sys_links for p in (cur_p, *cur_p.parents)):
+        if any(p.is_symlink() and str(p) not in {"/var", "/tmp", "/etc"} for p in (cur_p, *cur_p.parents)):
             raise SystemExit(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
         if not raw_ic.is_file():
             raise SystemExit(f"--intervention-contract does not exist: {raw_ic}")
