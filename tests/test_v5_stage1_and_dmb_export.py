@@ -204,7 +204,7 @@ def test_stage1_prompt_compact_and_domain_free(tmp_path: Path) -> None:
     prompt = build_stage1_acquisition_prompt("Evaluate intervention impact on annual cases.", tmp_path / "stage")
     assert len(prompt.encode("utf-8")) <= 2500
     assert "v3.lib" not in prompt
-    for req in ("observations.csv", "drivers/", "sources.json", "study_proposal.yaml"):
+    for req in ("observations.csv", "drivers/", "sources.json", "study_proposal.yaml", "frozen_at_origin", "realized_exogenous"):
         assert req in prompt
 
 
@@ -317,6 +317,44 @@ def test_run_stage1_and_seal_purges_staging_and_supports_prepared_intake(tmp_pat
     audit = json.loads((staging_dir / "stage1_seal_receipt.json").read_text(encoding="utf-8"))
     assert audit["receipt_sha256"].startswith("sha256:")
     assert not any("200.0" in p.read_text(encoding="utf-8") for p in app1.rglob("*") if p.is_file())
+
+    # 1b. Bounded 1-shot SchemaError repair recovers from enum typo, but NEVER retries symlink attacks
+    app_r, state_r, vault_r = tmp_path / "rep_app", tmp_path / "rep_state", tmp_path / "rep_vault"
+    rep_prompts: list[str] = []
+
+    def typo_then_fix(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        rep_prompts.append(prompt)
+        mode = "observed_exogenous" if len(rep_prompts) == 1 else "realized_exogenous"
+        _write_stage1_staging(
+            staging_dir,
+            obs_df=obs_df,
+            proposal={
+                "targets": ["cases"], "scenarios": ["baseline"], "baseline_scenario": "baseline",
+                "claim_ids": ["c1"], "policy_claim_ids": [], "probe_levers": [],
+                "periods_per_year": 1.0, "discount_rate": 0.03, "driver_mode": mode,
+            },
+        )
+        return {"rc": 0}
+
+    spec_r = run_stage1_and_seal("Retry brief", app_r, state_r, vault_r, acquire_fn=typo_then_fix)
+    assert spec_r.is_file() and len(rep_prompts) == 2
+    assert "observed_exogenous" in rep_prompts[1] and "realized_exogenous" in rep_prompts[1]
+
+    # Symlink error MUST fail closed immediately on attempt 0 (zero retry)
+    sym_calls = 0
+
+    def plant_sym(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        nonlocal sym_calls
+        sym_calls += 1
+        _write_stage1_staging(staging_dir, obs_df=obs_df)
+        decoy = tmp_path / "s1_decoy.txt"
+        decoy.write_text("x", encoding="utf-8")
+        (staging_dir / "data_collected" / "bad_link").symlink_to(decoy)
+        return {"rc": 0}
+
+    with pytest.raises(SchemaError, match="Symlink"):
+        run_stage1_and_seal("Sym brief", tmp_path / "sy_a", tmp_path / "sy_s", tmp_path / "sy_v", acquire_fn=plant_sym)
+    assert sym_calls == 1
 
     # B. Prepared intake seals pre-existing local data WITHOUT invoking acquire_fn
     app2, state2, vault2 = tmp_path / "prep_app", tmp_path / "prep_state", tmp_path / "prep_vault"
@@ -560,9 +598,24 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     acq_calls: list[tuple[Path, Path, Path, str]] = []
 
     def fake_stage1_cli(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts: Any) -> dict[str, Any]:
-        acq_calls.append((cwd, cfg_dir, log_path, str((opts.get("extra_env") or {}).get("TMPDIR", ""))))
+        tmp_env = Path(str((opts.get("extra_env") or {}).get("TMPDIR", "")))
+        acq_calls.append((cwd, cfg_dir, log_path, str(tmp_env)))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text('{"raw_holdout_marker": 991.863}\n', encoding="utf-8")
+        # Live regression (v5.1d): Claude Code creates symlinks in $TMPDIR/claude-*/tasks/*.output
+        # and cfg_dir/debug/latest during background/subagent tasks; sealing must purge runtime dirs
+        # safely without following symlinks and without failing _assert_no_symlinks_tree(vault_dir).
+        task_dir = tmp_env / "claude-1000" / "tasks"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        real_out = task_dir / "real_subagent.log"
+        real_out.write_text("subagent raw log 991.863\n", encoding="utf-8")
+        (task_dir / "aa39d85939e97ff49.output").symlink_to(real_out)
+        (task_dir / "dangling.output").symlink_to(tmp_path / "does_not_exist.txt")
+        dbg_dir = cfg_dir / "debug"
+        dbg_dir.mkdir(parents=True, exist_ok=True)
+        dbg_file = dbg_dir / "session.txt"
+        dbg_file.write_text("debug session\n", encoding="utf-8")
+        (dbg_dir / "latest").symlink_to(dbg_file)
         _write_stage1_staging(cwd, obs_df=obs_df)
         return {"rc": 0, "timed_out": False}
 
@@ -593,11 +646,15 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     ])
     assert rc == 0
     assert len(acq_calls) == 1
-    # P0 Regression 1: Stage-1 acquisition CLI log, cfg_dir, and TMPDIR MUST stay confined inside vault_dir!
+    # P0 Regression 1: Stage-1 acquisition CLI log, cfg_dir, and TMPDIR MUST stay confined inside vault_dir,
+    # and ephemeral runtime dirs (tmp/, cli_session/) MUST be purged immediately after CLI exit!
     _s1_cwd, s1_cfg, s1_log, s1_tmp = acq_calls[0]
     assert s1_log.resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
     assert s1_cfg.resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
     assert Path(s1_tmp).resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
+    assert s1_log.is_file() and not s1_log.is_symlink()
+    assert not s1_cfg.exists() and not s1_cfg.is_symlink()
+    assert not Path(s1_tmp).exists() and not Path(s1_tmp).is_symlink()
     assert not any(p.name == "v5_stage1_acquire.jsonl" for p in app_dir.rglob("*"))
     assert not any(p.name == "v5_stage1_acquire.jsonl" for p in state_dir.rglob("*"))
     assert not any("991.863" in p.read_text(encoding="utf-8", errors="ignore") for p in app_dir.rglob("*") if p.is_file())
@@ -608,6 +665,18 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     assert (app_dir / "model" / "reproduce.py").is_file()
     wf_rcpt = json.loads((state_dir / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
     assert wf_rcpt["dmb_export"]["answer_json"] == str(app_dir / "output" / "answer.json")
+
+    # Also verify pre-planted symlinks at _stage1_logs / tmp / cli_session are rejected before CLI execution
+    bad_vault = tmp_path / "bad_s1_vault"
+    (bad_vault / "_stage1_logs").mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (bad_vault / "_stage1_logs" / "tmp").symlink_to(outside)
+    ns = SimpleNamespace(builder="claude", builder_model="claude-opus-5-5", idle_timeout=60, max_budget_usd=None)
+    acq_bad = v5_stage1.make_stage1_acquire_fn(ns, bad_vault)
+    with pytest.raises(SchemaError, match="Symlink forbidden"):
+        acq_bad("brief", tmp_path / "bad_stg")
+    assert outside.is_dir()
 
     # Also test --prepared-intake with --pipeline v5 and omitted --v5-spec
     app_p, state_p, vault_p = tmp_path / "prep_cli_app", tmp_path / "prep_cli_state", tmp_path / "prep_cli_vault"
