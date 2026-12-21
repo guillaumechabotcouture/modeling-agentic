@@ -843,6 +843,7 @@ def _sample_surrogate_mcmc(
         "Z_flat": flat,
         "post_Z": post,
         "chains_t": chains_t,
+        "ll_surr_chains_t": ll_surr_chains_t,
         "ess_vec": ess_vec,
         "ess_min": round(ess_min, 2),
         "ess_med": round(ess_med, 2),
@@ -1513,9 +1514,21 @@ def waste_free_smc_mcmc(
 
     de_kept = accs_de[(burn + 1) // 2 :]
     rw_kept = accs_rw[burn // 2 :]
+    wf_rep_ids = np.repeat(np.arange(nc_clouds, dtype=int), n_ch)[valid_chain_mask]
+    wf_post_2d = (
+        {names[j]: theta_chains_diag[:, :, j].copy() for j in range(d)}
+        if np.any(valid_chain_mask)
+        else {}
+    )
     out: dict[str, Any] = {
         "sampler": "waste_free_smc_mcmc",
         "degenerate": False,
+        "posterior": wf_post_2d,
+        "replicate_id": wf_rep_ids.copy(),
+        "sample_stats": {
+            "draws_ordered": True,
+            "log_lik": ll_chains[valid_chain_mask].copy(),
+        },
         "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
         "posterior_chain_ids": post_group_ids,
         "posterior_group_ids": post_group_ids,
@@ -2081,6 +2094,10 @@ def surrogate_smc_calib(
             all_warns = hard_warns + soft_warns
             f_status = "verified_failed" if hard_warns else ("verified_warn" if soft_warns else "verified_ok")
             surr_audit.update({
+                "n_attempted": int(n_ver),
+                "n_verified": int(np.sum(ok_v)),
+                "true_ll": [float(v) for v in ll_ver[ok_v]] if np.any(ok_v) else [],
+                "surrogate_ll": [float(v) for v in pred_ver[ok_v]] if np.any(ok_v) else [],
                 "surr_vs_true_rmse": s_rmse,
                 "surr_vs_true_sd": s_sd,
                 "surr_vs_true_bias": s_bias,
@@ -2124,10 +2141,26 @@ def surrogate_smc_calib(
         for j in range(d)
     }
 
+    surr_post_2d = (
+        {names[j]: theta_ch_t[:, :, j].copy() for j in range(d)}
+        if theta_ch_t.size
+        else {}
+    )
+    post_z_s = fin_mc.get("post_Z")
+    if isinstance(post_z_s, np.ndarray) and post_z_s.ndim == 4:
+        surr_rep_ids = np.repeat(np.arange(post_z_s.shape[1], dtype=int), post_z_s.shape[2])
+    else:
+        surr_rep_ids = np.arange(theta_ch_t.shape[0], dtype=int)
+    surr_ss: dict[str, Any] = {"draws_ordered": True}
+    if isinstance(fin_mc.get("ll_surr_chains_t"), np.ndarray):
+        surr_ss["log_lik"] = fin_mc["ll_surr_chains_t"].copy()
     out: dict[str, Any] = {
         "sampler": "surrogate_smc_calib",
         "degenerate": False,
         "surrogate_approximation": True,
+        "posterior": surr_post_2d,
+        "replicate_id": surr_rep_ids.copy(),
+        "sample_stats": surr_ss,
         "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
         "posterior_chain_ids": post_group_ids,
         "posterior_group_ids": post_group_ids,
