@@ -2799,3 +2799,76 @@ def test_v504_preflight_probes_cli(tmp_path: Path, capsys: Any, monkeypatch: pyt
         rc_bad = hr_main(bad_argv)
         out_bad = json.loads(capsys.readouterr().out)
         assert rc_bad == 1 and out_bad["ok"] is False and out_bad["probes_ok"] is False
+
+
+def test_v504b_bartlett_lag_cap_preserves_autocorrelated_mcmc_and_catches_copies() -> None:
+    """Bartlett spectral null preserves legitimate autocorrelated MCMC & 6D DE-MCMC ESS while catching copies."""
+    from v3.lib.calib import PriorSpec, de_mcmc_ensemble
+    from v3.posterior_io import bulk_ess, effective_bulk_ess
+
+    def _ar1(n_ch: int, s_len: int, phi: float, seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        x = np.zeros((n_ch, s_len), dtype=float)
+        sd = float(np.sqrt(1.0 - phi * phi))
+        x[:, 0] = rng.normal(size=n_ch)
+        for t in range(1, s_len):
+            x[:, t] = phi * x[:, t - 1] + sd * rng.normal(size=n_ch)
+        return x
+
+    # 1. Independent autocorrelated chains (phi=0.85..0.95) must NOT be falsely crushed
+    for n_ch, s_len, phi, seed in ((4, 2000, 0.90, 11), (8, 1000, 0.85, 12), (24, 840, 0.85, 13), (24, 840, 0.95, 14)):
+        arr = _ar1(n_ch, s_len, phi, seed)
+        raw = bulk_ess(arr)
+        eff = effective_bulk_ess(arr, None)
+        assert eff >= 0.85 * raw, f"Over-penalized honest AR1({phi}) {n_ch}x{s_len}: raw={raw:.1f} eff={eff:.1f}"
+
+    # 2. Exact 6D correlated DE-MCMC quickstart (2x12 walkers x 1200 steps) must clear ess_min_deep=300
+    rng = np.random.default_rng(7)
+    d = 6
+    a = rng.normal(0.0, 0.35, size=(d, d))
+    inv_c = np.linalg.inv((a @ a.T) / d + 0.15 * np.eye(d))
+    mu = rng.uniform(-0.5, 0.5, size=d)
+    names = [f"p{i}" for i in range(d)]
+    priors = [PriorSpec(n, "normal", 0.0, 2.0) for n in names]
+
+    def _ll(th: dict[str, np.ndarray]) -> np.ndarray:
+        x = np.column_stack([th[n] for n in names]) - mu[None, :]
+        return -0.5 * np.einsum("bi,ij,bj->b", x, inv_c, x)
+
+    res = de_mcmc_ensemble(_ll, priors, n_replicates=2, n_chains_per_rep=12, n_steps=1200, burnin_frac=0.3, seed=42)
+    min_eff = min(effective_bulk_ess(res["posterior"][n], res["replicate_id"]) for n in names)
+    assert min_eff >= 300.0, f"Honest 6D DE-MCMC quickstart failed deep ESS floor: {min_eff:.1f}"
+
+    # 3. Attacks on autocorrelated & short chains MUST STILL BE CAUGHT (absolute < 300 + relative caps)!
+    base = _ar1(1, 1000, 0.85, 21)[0]
+    rng_n = np.random.default_rng(22)
+    shifted = np.vstack([np.roll(base, k * 137) for k in range(4)])
+    noisy_shifted = np.vstack([np.roll(base, k * 137) + 0.3 * rng_n.normal(size=1000) for k in range(4)])
+    shared50 = 0.707 * _ar1(1, 840, 0.85, 23) + 0.707 * _ar1(12, 840, 0.85, 24)
+    assert effective_bulk_ess(shifted, None) <= 0.35 * bulk_ess(shifted)
+    assert effective_bulk_ess(noisy_shifted, None) <= 0.45 * bulk_ess(noisy_shifted)
+    assert effective_bulk_ess(shared50, None) <= 0.30 * bulk_ess(shared50)
+
+    # 4. Codex red-team adversarial regressions: 25% shared phi=0.95 (unclustered & shifted-replicates) + 32x25 short copies
+    z_uncl = _ar1(25, 840, 0.95, 14)
+    x_uncl = 0.5 * z_uncl[0] + float(np.sqrt(0.75)) * z_uncl[1:]
+    assert effective_bulk_ess(x_uncl, None) < 300.0
+
+    z_ra, z_rb = _ar1(13, 840, 0.95, 46), _ar1(13, 840, 0.95, 146)
+    x_rep = np.vstack([
+        *[0.5 * np.roll(z_ra[0], k * 37) + float(np.sqrt(0.75)) * z_ra[k + 1] for k in range(12)],
+        *[0.5 * np.roll(z_rb[0], k * 37) + float(np.sqrt(0.75)) * z_rb[k + 1] for k in range(12)],
+    ])
+    assert effective_bulk_ess(x_rep, np.array([0] * 12 + [1] * 12)) < 300.0
+
+    x_mix = 0.5 * _ar1(1, 840, 0.95, 14)[0] + float(np.sqrt(0.75)) * _ar1(24, 840, 0.90, 15)
+    assert effective_bulk_ess(x_mix, None) < 300.0
+
+    src25 = np.random.default_rng(77).normal(size=25)
+    x_short = np.vstack([np.roll(src25, k * 3) + 0.05 * np.random.default_rng(78 + k).normal(size=25) for k in range(32)])
+    assert effective_bulk_ess(x_short, None) < 100.0
+
+    # Constant walker inside otherwise noisy walkers must be penalized via pre-centering row ptp guard
+    mix_const = np.random.default_rng(91).normal(size=(4, 500))
+    mix_const[0, :] = 0.0
+    assert effective_bulk_ess(mix_const, None) <= 0.35 * bulk_ess(mix_const)
