@@ -110,10 +110,8 @@ def extract_critic_closure_json(text: str) -> dict[str, Any]:
     parsed = _parse_strict_json(text, _FULL_OBJ_FENCE_RE, ("{", "}"), dict, "Critic closure")
     if set(parsed) != {"closures", "new_findings"}:
         raise SchemaError(f"Critic closure keys must be exact {{'closures', 'new_findings'}}, got {sorted(parsed)}")
-    for key in ("closures", "new_findings"):
-        seq = parsed[key]
-        if not isinstance(seq, list) or any(not isinstance(item, dict) for item in seq):
-            raise SchemaError(f"Critic closure '{key}' must be a JSON array of objects")
+    if any(not isinstance(parsed[k], list) or any(not isinstance(i, dict) for i in parsed[k]) for k in parsed):
+        raise SchemaError("Critic closure values must be JSON arrays of objects")
     return parsed
 
 
@@ -169,8 +167,8 @@ def _watch_cancel_token(cancel_event, done_ev, token: str) -> None:
             return
 
 
-def _run_cancellable_provider(
-    prov: tuple[str, str],
+def _run_cancellable_builder(
+    args_or_prov: Any,
     full_prompt: str,
     work_dir: Path,
     paths: tuple[Path, Path],
@@ -180,6 +178,7 @@ def _run_cancellable_provider(
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
         return {"rc": 143, "timed_out": False, "cancelled": True, "reap_quiesced": True}
+    prov, model = args_or_prov if isinstance(args_or_prov, tuple) else (args_or_prov.builder, args_or_prov.builder_model)
     br_tok = f"v5br_{os.getpid()}_{secrets.token_hex(6)}"
     env_map = {**dict(opts.get("extra_env") or {}), "_V5_BRANCH_TOKEN": br_tok, "_V3_RUN_PROC_TOKEN": br_tok}
     run_opts = {**opts, "extra_env": env_map, "cancel_event": cancel_event}
@@ -192,9 +191,7 @@ def _run_cancellable_provider(
         )
         watcher.start()
     try:
-        res = _run_provider_cli(
-            prov[0], full_prompt, model=prov[1], cwd=work_dir, cfg_dir=cfg_dir, log_path=log_path, opts=run_opts
-        )
+        res = _run_provider_cli(prov, full_prompt, model=model, cwd=work_dir, cfg_dir=cfg_dir, log_path=log_path, opts=run_opts)
     finally:
         done_ev.set()
         if watcher is not None:
@@ -228,7 +225,7 @@ def _make_ro_runner(args: Any, instruction: str, state_dir: Path, log_dir: Path)
             "fallback_model": getattr(args, "critic_fallback_model", None) or None,
             "extra_env": dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_dir)),
         }
-        return _run_cancellable_provider(
+        return _run_cancellable_builder(
             (args.critic, args.critic_model), f"{instruction}\n\n{prompt}", work_dir,
             (sessions_root / sub, lpath), c_opts, cancel_event, (role, SchemaError),
         )
@@ -260,9 +257,7 @@ def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path)
         safe_tag, base = safe_log_slug(tag), safe_log_slug(tag.split(":", 1)[0])
         paths = (sessions_root / f"builder_{base}", log_dir / f"v5_builder_{safe_tag}.jsonl")
         opts = {**b_base, "extra_env": _branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
-        return _run_cancellable_provider(
-            (args.builder, args.builder_model), f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event
-        )
+        return _run_cancellable_builder(args, f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event)
 
     builder_fn = _wrap_harness_builder(args, _raw_builder, ro_fn, par_n)
 
@@ -275,8 +270,8 @@ def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path)
 
     def publisher_fn(prompt: str, work_dir: Path) -> dict[str, Any]:
         opts = {**b_base, "extra_env": _branch_env(tmp_root, "publisher", parallel_branches=1)}
-        return _run_cancellable_provider(
-            (args.builder, args.builder_model), f"{instruction}\n\n{prompt}", work_dir,
+        return _run_cancellable_builder(
+            args, f"{instruction}\n\n{prompt}", work_dir,
             (sessions_root / "publisher", log_dir / "v5_publisher.jsonl"), opts, None, ("Publisher", RuntimeError),
         )
 
