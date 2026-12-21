@@ -560,9 +560,24 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     acq_calls: list[tuple[Path, Path, Path, str]] = []
 
     def fake_stage1_cli(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts: Any) -> dict[str, Any]:
-        acq_calls.append((cwd, cfg_dir, log_path, str((opts.get("extra_env") or {}).get("TMPDIR", ""))))
+        tmp_env = Path(str((opts.get("extra_env") or {}).get("TMPDIR", "")))
+        acq_calls.append((cwd, cfg_dir, log_path, str(tmp_env)))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text('{"raw_holdout_marker": 991.863}\n', encoding="utf-8")
+        # Live regression (v5.1d): Claude Code creates symlinks in $TMPDIR/claude-*/tasks/*.output
+        # and cfg_dir/debug/latest during background/subagent tasks; sealing must purge runtime dirs
+        # safely without following symlinks and without failing _assert_no_symlinks_tree(vault_dir).
+        task_dir = tmp_env / "claude-1000" / "tasks"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        real_out = task_dir / "real_subagent.log"
+        real_out.write_text("subagent raw log 991.863\n", encoding="utf-8")
+        (task_dir / "aa39d85939e97ff49.output").symlink_to(real_out)
+        (task_dir / "dangling.output").symlink_to(tmp_path / "does_not_exist.txt")
+        dbg_dir = cfg_dir / "debug"
+        dbg_dir.mkdir(parents=True, exist_ok=True)
+        dbg_file = dbg_dir / "session.txt"
+        dbg_file.write_text("debug session\n", encoding="utf-8")
+        (dbg_dir / "latest").symlink_to(dbg_file)
         _write_stage1_staging(cwd, obs_df=obs_df)
         return {"rc": 0, "timed_out": False}
 
@@ -593,11 +608,15 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     ])
     assert rc == 0
     assert len(acq_calls) == 1
-    # P0 Regression 1: Stage-1 acquisition CLI log, cfg_dir, and TMPDIR MUST stay confined inside vault_dir!
+    # P0 Regression 1: Stage-1 acquisition CLI log, cfg_dir, and TMPDIR MUST stay confined inside vault_dir,
+    # and ephemeral runtime dirs (tmp/, cli_session/) MUST be purged immediately after CLI exit!
     _s1_cwd, s1_cfg, s1_log, s1_tmp = acq_calls[0]
     assert s1_log.resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
     assert s1_cfg.resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
     assert Path(s1_tmp).resolve().is_relative_to((vault_dir / "_stage1_logs").resolve())
+    assert s1_log.is_file() and not s1_log.is_symlink()
+    assert not s1_cfg.exists() and not s1_cfg.is_symlink()
+    assert not Path(s1_tmp).exists() and not Path(s1_tmp).is_symlink()
     assert not any(p.name == "v5_stage1_acquire.jsonl" for p in app_dir.rglob("*"))
     assert not any(p.name == "v5_stage1_acquire.jsonl" for p in state_dir.rglob("*"))
     assert not any("991.863" in p.read_text(encoding="utf-8", errors="ignore") for p in app_dir.rglob("*") if p.is_file())
@@ -608,6 +627,18 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
     assert (app_dir / "model" / "reproduce.py").is_file()
     wf_rcpt = json.loads((state_dir / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
     assert wf_rcpt["dmb_export"]["answer_json"] == str(app_dir / "output" / "answer.json")
+
+    # Also verify pre-planted symlinks at _stage1_logs / tmp / cli_session are rejected before CLI execution
+    bad_vault = tmp_path / "bad_s1_vault"
+    (bad_vault / "_stage1_logs").mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (bad_vault / "_stage1_logs" / "tmp").symlink_to(outside)
+    ns = SimpleNamespace(builder="claude", builder_model="claude-opus-5-5", idle_timeout=60, max_budget_usd=None)
+    acq_bad = v5_stage1.make_stage1_acquire_fn(ns, bad_vault)
+    with pytest.raises(SchemaError, match="Symlink forbidden"):
+        acq_bad("brief", tmp_path / "bad_stg")
+    assert outside.is_dir()
 
     # Also test --prepared-intake with --pipeline v5 and omitted --v5-spec
     app_p, state_p, vault_p = tmp_path / "prep_cli_app", tmp_path / "prep_cli_state", tmp_path / "prep_cli_vault"

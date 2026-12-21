@@ -835,6 +835,56 @@ def run_tier_replay(corpus_dir: Path | None = None) -> dict[str, Any]:
         rec["bundle"] = "<builtin:golden_ode>"
         records.append(rec)
 
+    # 1b. Built-in Stage-1 live sealer + CLI runtime-symlink + DMB export smoke
+    with tempfile.TemporaryDirectory(prefix="v5_smoke_stage1_") as td:
+        from v3 import v5_stage1 as _v5s1
+
+        t_s1 = time.monotonic()
+        root_s1 = Path(td)
+        app_s1, state_s1, vault_s1 = root_s1 / "app", root_s1 / "state", root_s1 / "vault"
+        orig_cli = _v5s1._run_stage1_provider_cli
+
+        def _sim_stage1_cli(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts: Any) -> dict[str, Any]:
+            tmp_env = Path(str((opts.get("extra_env") or {}).get("TMPDIR", "")))
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text('{"type":"result","total_cost_usd":0.01}\n', encoding="utf-8")
+            # Simulate real Claude Code subagent/debug symlinks under $TMPDIR and cfg_dir
+            tdir = tmp_env / "claude-1000" / "tasks"
+            tdir.mkdir(parents=True, exist_ok=True)
+            real_f = tdir / "subagent.log"
+            real_f.write_text("ok\n", encoding="utf-8")
+            (tdir / "subagent.output").symlink_to(real_f)
+            ddir = cfg_dir / "debug"
+            ddir.mkdir(parents=True, exist_ok=True)
+            (ddir / "latest").symlink_to(real_f)
+            dc = cwd / "data_collected"
+            dc.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame({"period": list(range(2015, 2025)), "cases": [100.0 + 5.0 * i for i in range(10)]}).to_csv(dc / "observations.csv", index=False)
+            (dc / "sources.json").write_text(json.dumps({"sources": [{"url": "https://example.org/data", "retrieval_note": "smoke"}]}), encoding="utf-8")
+            (dc / "study_proposal.yaml").write_text(
+                yaml.safe_dump({"targets": ["cases"], "scenarios": ["baseline"], "baseline_scenario": "baseline", "claim_ids": ["c1"], "policy_claim_ids": [], "probe_levers": [], "periods_per_year": 1.0, "discount_rate": 0.03}),
+                encoding="utf-8",
+            )
+            return {"rc": 0, "timed_out": False}
+
+        try:
+            _v5s1._run_stage1_provider_cli = _sim_stage1_cli  # type: ignore[assignment]
+            ns = argparse.Namespace(builder="claude", builder_model="claude-opus-5-5", idle_timeout=60, max_budget_usd=None)
+            acq = _v5s1.make_stage1_acquire_fn(ns, vault_s1, state_s1)
+            spec_p = _v5s1.run_stage1_and_seal("smoke brief", app_s1, state_s1, vault_s1, acquire_fn=acq)
+            s1_ok = (
+                spec_p.is_file()
+                and (vault_s1 / "holdout.csv").is_file()
+                and (vault_s1 / "_stage1_logs" / "v5_stage1_acquire.jsonl").is_file()
+                and not (vault_s1 / "_stage1_logs" / "tmp").exists()
+                and not (vault_s1 / "_stage1_logs" / "cli_session").exists()
+            )
+            records.append({"bundle": "<builtin:stage1_runtime_symlink>", "elapsed_s": round(time.monotonic() - t_s1, 2), "status": "PASS" if s1_ok else "FAIL"})
+        except Exception as exc:
+            records.append({"bundle": "<builtin:stage1_runtime_symlink>", "elapsed_s": round(time.monotonic() - t_s1, 2), "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            _v5s1._run_stage1_provider_cli = orig_cli  # type: ignore[assignment]
+
     # 2. Archived real corpus (gracefully skipped when absent on clean CI machines)
     c_dir = corpus_dir.expanduser() if corpus_dir is not None else (Path.home() / "modeling-agentic-keep" / "coiled_dmb")
     if not c_dir.is_dir():

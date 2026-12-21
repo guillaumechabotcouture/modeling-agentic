@@ -361,19 +361,14 @@ def _build_docs(prop, targets, split, vault_csv, driver_names, sources_doc) -> d
 
 
 def _partition_obs_frames(obs_df: pd.DataFrame, row_cmps, ordered_cmps, n_train: int, n_roll: int) -> dict[str, pd.DataFrame]:
-    train_s = set(ordered_cmps[:n_train])
-    roll_s = set(ordered_cmps[n_train : n_train + n_roll])
-    hold_s = set(ordered_cmps[n_train + n_roll :])
+    t_s = set(ordered_cmps[:n_train])
+    r_s = set(ordered_cmps[n_train : n_train + n_roll])
+    sets = {"train": t_s, "rolling": r_s, "holdout": set(ordered_cmps[n_train + n_roll :]), "visible": t_s | r_s}
     has_s = "stratum" in obs_df.columns
     idx = sorted(range(len(obs_df)), key=lambda i: (row_cmps[i], str(obs_df["stratum"].iloc[i]) if has_s else ""))
     odf = obs_df.iloc[idx].reset_index(drop=True)
     oc = [row_cmps[i] for i in idx]
-    return {
-        "train": odf.loc[[c in train_s for c in oc]].copy(),
-        "rolling": odf.loc[[c in roll_s for c in oc]].copy(),
-        "holdout": odf.loc[[c in hold_s for c in oc]].copy(),
-        "visible": odf.loc[[c in (train_s | roll_s) for c in oc]].copy(),
-    }
+    return {k: odf.loc[[c in s for c in oc]].copy() for k, s in sets.items()}
 
 
 def _write_csv_hashed(path: Path, df: pd.DataFrame) -> str:
@@ -558,14 +553,13 @@ def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = 
     def _acquire(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
         from v3.adapters._proc import reap_tagged_processes_detailed
 
-        if v_root.is_symlink():
-            raise SchemaError(f"vault_dir must not be a symlink: {v_root}")
         s1_logs = v_root / "_stage1_logs"
-        cfg_dir, tmp_dir = s1_logs / "cli_session", s1_logs / "tmp"
-        log_path = s1_logs / "v5_stage1_acquire.jsonl"
+        cfg_dir, tmp_dir, log_path = s1_logs / "cli_session", s1_logs / "tmp", s1_logs / "v5_stage1_acquire.jsonl"
+        for p in (v_root, s1_logs, cfg_dir, tmp_dir, log_path):
+            if p.is_symlink():
+                raise SchemaError(f"Symlink forbidden in Stage-1 vault/log path: {p}")
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        tok = f"v5s1_{os.getpid()}_{secrets.token_hex(6)}"
-        td = str(tmp_dir)
+        tok, td = f"v5s1_{os.getpid()}_{secrets.token_hex(6)}", str(tmp_dir)
         opts = {
             "idle_timeout_s": getattr(args, "idle_timeout", 480),
             "max_budget_usd": getattr(args, "max_budget_usd", None),
@@ -578,6 +572,8 @@ def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = 
             )
         finally:
             reap_tagged_processes_detailed([tok], grace_s=2.0)
+            for rt_dir in (tmp_dir, cfg_dir):
+                _safe_rmtree_nofollow(rt_dir)
         if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
             raise RuntimeError(f"Stage-1 acquisition CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
         return res
