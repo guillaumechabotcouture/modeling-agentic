@@ -244,11 +244,10 @@ def test_oos_rolling_worse_than_persistence_restricts_without_blocking(tmp_path:
     obs_holdout.to_csv(vault_dir / "holdout.csv", index=False)
     _add_distinct_rolling_fold(app_dir)
 
-    # Rolling truth: [100, 65, 100] -> persistence_wape = (35 + 35) / (65 + 100) = 70/165 = 0.4242;
-    # Model baseline predicts ~[110, 120, 130], so rolling WAPE ~ (10 + 55 + 30) / 265 = 0.358... wait:
-    # Construct [100, 60, 75] -> pers = (40 + 15) / (60 + 75) = 55/135 = 0.4074;
-    # Model predicts ~[110, 120, 130] -> err = 10 + 60 + 55 = 125, obs = 235 -> WAPE ~ 0.532 <= 0.75 and > 0.4074 * 1.05 = 0.4278!
-    obs_rolling_miss = pd.DataFrame({"period": [5, 6, 7], "cases": [100.0, 60.0, 75.0]})
+    # Origin obs y[4] = 140.0 carried forward over rolling [145, 180, 195]:
+    # origin carry-forward pers = (5 + 40 + 55) / 520 = 0.1923;
+    # model predicts ~[110, 120, 130] -> err = (35 + 60 + 65) = 160, WAPE ~ 0.308 <= 0.75 and > 0.1923 * 1.05 = 0.2019!
+    obs_rolling_miss = pd.DataFrame({"period": [5, 6, 7], "cases": [145.0, 180.0, 195.0]})
 
     s2a_oos = evaluate_stage2a_bundle(
         app_dir,
@@ -261,7 +260,7 @@ def test_oos_rolling_worse_than_persistence_restricts_without_blocking(tmp_path:
     )
     assert s2a_oos.rolling_report["independent_out_of_sample"] is True
     assert s2a_oos.rolling_report["beats_persistence"] is False
-    assert 0.45 < s2a_oos.rolling_report["pooled_wape"] < 0.75
+    assert 0.25 < s2a_oos.rolling_report["pooled_wape"] < 0.75
     assert s2a_oos.decision.stage2a_unlock_allowed is True
     assert s2a_oos.decision.blocking_violations == ()
     assert any(
@@ -317,7 +316,7 @@ def test_retrospective_and_duplicate_rolling_worse_than_persistence_blocks(tmp_p
     assert rep.violations[0].observed == pytest.approx(0.55, rel=1e-9)
     assert rep.violations[0].limit == pytest.approx(0.35 * 1.05, rel=1e-9)
 
-    obs_rolling_miss = pd.DataFrame({"period": [5, 6, 7], "cases": [100.0, 60.0, 75.0]})
+    obs_rolling_miss = pd.DataFrame({"period": [5, 6, 7], "cases": [145.0, 180.0, 195.0]})
 
     # 5a. Retrospective replay (no rolling fold) -> blocked!
     app_retro = tmp_path / "retro_app"
@@ -394,10 +393,11 @@ def test_beating_persistence_tolerance_multitarget_and_holdout_record() -> None:
     assert rep_ho_bad.violations == ()
     assert rep_ho_bad.to_dict()["beats_persistence"] is False
 
-    # Multi-target with differing scales/volatilities where model beats persistence on BOTH targets -> no false positive!
+    # Multi-target with differing scales/volatilities where model beats carry-forward persistence on BOTH targets!
+    # big: carry-forward from 1000 over [1500, 1000] -> pers = 500/2500 = 0.20; small: 10 over [11, 10] -> pers = 1/21 = 0.0476
     obs_mt = pd.DataFrame({"period": [1, 2, 3], "big": [1000.0, 1500.0, 1000.0], "small": [10.0, 11.0, 10.0]})
     pred_mt = pd.DataFrame([
-        {"period": p, "draw_id": 0, "seed": 0, "big": b * 1.30, "small": s * 1.07}
+        {"period": p, "draw_id": 0, "seed": 0, "big": b * 1.15, "small": s * 1.03}
         for p, b, s in zip(obs_mt["period"], obs_mt["big"], obs_mt["small"])
     ])
     rep_mt = score_predictions(pred_mt, obs_mt, split="train", target_cols=["big", "small"], policy=pol)

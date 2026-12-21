@@ -13,6 +13,7 @@ Strict architectural invariants:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import inspect
 import json
@@ -48,14 +49,155 @@ __all__ = [
     "HARNESS_MODES",
     "PRE_MCMC_ADVISORY_PROMPT",
     "ReadOnlyMutationError",
+    "add_v5_cli_args",
     "advisory_log_root",
+    "branch_env",
     "branch_lens_guidance",
     "build_harness_addendum",
+    "check_v5_unsupported_flags",
+    "extract_critic_closure_json",
+    "extract_critic_findings_json",
     "generate_data_dossier",
+    "provider_family",
+    "resolve_v5_dirs",
     "safe_log_slug",
     "wrap_builder_fn",
     "write_quickstart_card",
 ]
+
+_PROVIDER_FAMILIES = {
+    "claude": "anthropic", "anthropic": "anthropic",
+    "codex": "openai", "openai": "openai", "openai_api": "openai",
+    "gemini": "google", "google": "google",
+}
+
+_V5_CLI_FLAGS: tuple[tuple[str, Any, Any, str], ...] = (
+    ("--pipeline", ["v4", "v5"], "v4", "Execution pipeline: v4 (default) or Option II+ v5"),
+    ("--v5-parallel-branches", int, 1, "Concurrent Stage-2a branches in --pipeline v5 (1..3)"),
+    ("--v5-spec", Path, None, "YAML/JSON evaluation spec for --pipeline v5 (omit for Stage-1)"),
+    ("--v5-vault-dir", Path, None, "Isolated holdout vault directory for --pipeline v5"),
+    ("--v5-branch-deadline", float, None, "Hard Stage-2a branch deadline in seconds"),
+    ("--v5-post-unlock-grace", float, None, "Grace window (s) for siblings after first unlock"),
+    ("--v5-max-critic-repairs", int, None, "Bounded pre-holdout critic repair rounds"),
+    ("--v5-critic-repair-deadline", float, None, "Hard critic-repair deadline in seconds"),
+    ("--v5-dmb-export", "store_true", False, "Export DMB verifier outputs after V5Workflow"),
+    ("--v5-builder-harness", ["plain", "quickstart", "research_loop", "research_loop_check"], "plain", "Zone-B builder harness"),
+)
+
+
+def provider_family(cli_name: str) -> str:
+    """Map CLI adapter name to canonical model family for cross-family review enforcement."""
+    key = str(cli_name or "").strip().lower()
+    if not key:
+        raise ValueError("Provider CLI name must be non-empty")
+    return _PROVIDER_FAMILIES.get(key, key)
+
+
+def branch_env(tmp_root: Path, name: str, parallel_branches: int = 1) -> dict[str, str]:
+    """Build isolated temp/threading environment variables for one v5 builder/publisher subprocess."""
+    sub = tmp_root / name
+    sub.mkdir(parents=True, exist_ok=True)
+    raw = os.environ.get("V5_BRANCH_OMP_THREADS", "").strip()
+    omp = raw if (raw.isdigit() and int(raw) > 0) else str(max(2, (os.cpu_count() or 2) // max(1, int(parallel_branches))))
+    return {
+        **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(sub)),
+        "OMP_NUM_THREADS": omp,
+        **dict.fromkeys(("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"), "2"),
+    }
+
+
+def add_v5_cli_args(ap: argparse.ArgumentParser) -> None:
+    """Register opt-in Option II+ v5 flags on the main CLI ArgumentParser."""
+    for flag, spec, default, help_s in _V5_CLI_FLAGS:
+        k = "action" if spec == "store_true" else ("choices" if isinstance(spec, list) else "type")
+        ap.add_argument(flag, **{k: spec, "default": default, "help": help_s})
+
+
+def check_v5_unsupported_flags(args: Any, ap: argparse.ArgumentParser) -> None:
+    """Reject legacy v4-only CLI flags when running under --pipeline v5."""
+    bad = [
+        f"--{name.replace('_', '-')}"
+        for name in ("stop_after", "resume_from", "pre_access_holdout_seal", "intervention_contract", "disable_holdout_seal")
+        if getattr(args, name, None)
+    ]
+    if bad:
+        ap.error(f"--pipeline v5 does not support legacy v4 flag(s): {', '.join(bad)}")
+
+
+def resolve_v5_dirs(args: Any) -> tuple[Path, Path, Path, Path]:
+    """Resolve (app_dir, log_dir, state_dir, vault_dir) from parsed v5 CLI args."""
+    def _res(raw: Any, fallback: Path) -> Path:
+        return Path(raw).expanduser().resolve() if raw else fallback
+
+    app_dir = Path(args.app_dir).expanduser().resolve()
+    return (
+        app_dir,
+        _res(args.log_dir, app_dir / "v3_logs"),
+        _res(args.state_dir, app_dir.with_name(f"{app_dir.name}_v5_state")),
+        _res(args.v5_vault_dir, app_dir.with_name(f"{app_dir.name}_v5_vault")),
+    )
+
+_FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
+_FULL_OBJ_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\{.*\})\s*```\s*$", re.S | re.I)
+
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise SchemaError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_const(tok: str) -> Any:
+    raise SchemaError(f"Non-standard JSON constant forbidden: {tok!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise SchemaError(f"Non-finite JSON float forbidden: {raw!r}")
+    return val
+
+
+def _parse_strict_json(text: str, fence_re: re.Pattern[str], brackets: tuple[str, str], exp_t: type, label: str) -> Any:
+    raw = str(text or "").strip()
+    if not raw:
+        raise SchemaError(f"{label} returned empty output; explicit JSON required")
+    m = fence_re.match(raw)
+    cand = m.group(1).strip() if m else raw
+    if not (cand.startswith(brackets[0]) and cand.endswith(brackets[1])):
+        raise SchemaError(f"{label} output must be ONLY valid JSON (no surrounding prose)")
+    try:
+        parsed = json.loads(
+            cand, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_json_const, parse_float=_parse_finite_float
+        )
+    except SchemaError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise SchemaError(f"{label} JSON parse error: {exc}") from exc
+    if not isinstance(parsed, exp_t):
+        raise SchemaError(f"{label} output must be a {exp_t.__name__}, got {type(parsed).__name__}")
+    return parsed
+
+
+def extract_critic_findings_json(text: str) -> list[dict[str, Any]]:
+    """Strictly parse a bare or full-response fenced JSON array of ReviewFinding dicts (fail-closed)."""
+    parsed = _parse_strict_json(text, _FULL_FENCE_RE, ("[", "]"), list, "Critic")
+    if any(not isinstance(item, dict) for item in parsed):
+        raise SchemaError("Every critic_findings item must be a JSON object")
+    return parsed
+
+
+def extract_critic_closure_json(text: str) -> dict[str, Any]:
+    """Strictly parse a bare or fenced JSON object `{"closures": [...], "new_findings": [...]}`."""
+    parsed = _parse_strict_json(text, _FULL_OBJ_FENCE_RE, ("{", "}"), dict, "Critic closure")
+    if set(parsed) != {"closures", "new_findings"}:
+        raise SchemaError(f"Critic closure keys must be exact {{'closures', 'new_findings'}}, got {sorted(parsed)}")
+    if any(not isinstance(parsed[k], list) or any(not isinstance(i, dict) for i in parsed[k]) for k in parsed):
+        raise SchemaError("Critic closure values must be JSON arrays of objects")
+    return parsed
 
 _TIME_COL_RE = re.compile(
     r"^(?:t|time|date|period|year|yr|week|wk|month|mo|day|quarter|qtr|iso_week|epi_week)$|"
@@ -547,11 +689,12 @@ def build_harness_addendum(
             "## Zone-B Contract Quickstart & Fast Tooling",
             f"- Read `{quickstart_rel}` FIRST — it contains the exact `interface.py`, `ManifestV2`, "
             "`save_sampler_result_netcdf`, and `ProbeOverrides` contracts (no need to grep `v3/` internals).",
-            "- Prefer vectorized Zone-B samplers (`v3.lib.calib_samplers`: `de_mcmc_ensemble`, "
-            "`waste_free_smc_mcmc`, `surrogate_smc_calib`, `emulator_proposal_imh`; plus `v3.lib.calib_ssm` "
-            "for stochastic state-space models) and export posteriors via `v3.lib.quickstart.save_sampler_result_netcdf(...)`.",
-            "- Before finishing, run `v3.lib.quickstart.self_audit_model(...)` and "
-            "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
+            "- Benchmark `ms/eval` before MCMC: NEVER run raw `de_mcmc_ensemble` directly on a slow (`> 5 ms/eval`) "
+            "or noisy small-K (`< 256`) fixed-seed particle filter; use a fast smooth likelihood (Numba skeleton / "
+            "LNA / EKF) validated against high-K `calib_ssm`, OR `surrogate_smc_calib` / `emulator_proposal_imh`.",
+            "- Export posteriors via `v3.lib.quickstart.save_sampler_result_netcdf(...)` and verify "
+            "`self_audit_model(...)`, `check_train_fit_local(...)`, and "
+            "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...` before finishing.",
         ])
 
     lens = branch_lens_guidance(tag, parallel_branches)
@@ -564,20 +707,21 @@ def build_harness_addendum(
             "## Zone-B Open-Science Research Protocol — Phase 1 (Hypothesis Design & Fast Rolling Bake-Off)",
             f"- {lens}",
             dossier_line,
-            "- **Goal of Phase 1 (fast prototype ONLY — stop BEFORE running final long MCMC):**",
+            "- **Goal of Phase 1 (FAST prototype ONLY — target ~10–15 min; stop BEFORE running final long MCMC):**",
             "  1. Inventory all relevant staged data streams, strata, denominators, cost/trial evidence, and "
             "dated pre-origin operational/policy shifts from the dossier.",
             "  2. Implement and compare **at least 2 structurally distinct mechanistic hypotheses** (`H1`, `H2`, ...) "
             "using fast MAP / short-chain prototypes on strictly pre-origin rolling OOS data via "
-            "`v3.lib.bakeoff.rolling_bakeoff(...)`, `residual_diagnostics(...)`, and "
+            "`v3.lib.bakeoff.rolling_bakeoff(..., origin_obs_df=train_obs_df)`, `residual_diagnostics(...)`, and "
             "`autonomous_ppc_diagnostics(...)`.",
             "  3. Diagnose the worst per-stratum/period residuals and structural PPC misses; iterate once "
             "(`H_revised`) or test `v3.lib.bakeoff.stacking_weights(...)` if two mechanisms are complementary.",
             "  4. Write the bake-off comparison table, residual diagnosis, selected architecture, and lever/cost "
             "accounting plan to `scratch/bakeoff_summary.md`, and stage a working prototype `model/interface.py` "
             "(verified with fast smoke + `self_audit_model` on prototype draws).",
-            "  5. STOP after `scratch/bakeoff_summary.md` and prototype `model/interface.py` are ready; an "
-            "advisory pre-MCMC design check will review them before Phase 2 runs full calibration.",
+            "  5. STOP promptly once `scratch/bakeoff_summary.md` and prototype `model/interface.py` are ready "
+            "(leave >=60 min of wall-clock budget for Phase 2 calibration); an advisory pre-MCMC design check "
+            "will review them before Phase 2 runs full calibration.",
         ])
 
     if harness == "research_loop_check" and phase == "calibrate":
@@ -593,13 +737,17 @@ def build_harness_addendum(
             "- Address every valid high-leverage structural, data-stream, lever/billing-invariance, or "
             "decision-horizon flaw flagged in the pre-MCMC advisory before launching final sampling "
             "(re-run `rolling_bakeoff` quickly if you revise structure).",
-            "- Run full converged calibration with fast vectorized `v3.lib` samplers (`de_mcmc_ensemble`, "
-            "`waste_free_smc_mcmc`, `surrogate_smc_calib`, `emulator_proposal_imh`; or `v3.lib.calib_ssm` "
-            "for stochastic filtering) and check `prior_posterior_contraction(...)`.",
+            "- **Calibration speed & smoothness guard (benchmark 10 evals first!):** NEVER plug a slow (`> 5 ms/eval`) "
+            "or noisy small-K (`< 256`) fixed-seed particle filter directly into raw `de_mcmc_ensemble` (causes "
+            "rough pockets, `R-hat > 2`, and branch timeouts). Use a fast smooth likelihood (Numba deterministic "
+            "skeleton / LNA / EKF at `< 1 ms/eval`, cross-checked against high-K `calib_ssm` at posterior draws) OR "
+            "`surrogate_smc_calib` / `emulator_proposal_imh` (`500–1,500` exact PF evals); check "
+            "`prior_posterior_contraction(...)`.",
             "- Export ordered posteriors (main + distinct `rolling` fold) via "
             "`v3.lib.quickstart.save_sampler_result_netcdf(...)`, record the hypothesis bake-off table and "
-            "advisory disposition in `output/notes.md`, and verify BOTH `v3.lib.quickstart.self_audit_model(...)` "
-            "and `python -m v3.host_runner preflight <app_dir> --smoke --probes ...` before finishing.",
+            "advisory disposition in `output/notes.md`, and verify ALL THREE before finishing: "
+            "`v3.lib.quickstart.self_audit_model(...)`, `v3.lib.quickstart.check_train_fit_local(...)`, and "
+            "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
         ])
 
     return "\n".join([
@@ -611,17 +759,19 @@ def build_harness_addendum(
         "(primary & secondary surveillance streams, finer strata, denominators, cost/trial files, dated pre-origin shifts).",
         "  2. **Competing-hypothesis rolling bake-off:** Prototype **at least 2 structurally distinct mechanistic "
         "hypotheses** (`H1`, `H2`, ...) with fast MAP / short-chain fits and compare them head-to-head on strictly "
-        "pre-origin rolling OOS data using `v3.lib.bakeoff.rolling_bakeoff(...)`, `residual_diagnostics(...)`, and "
-        "`autonomous_ppc_diagnostics(...)`. Write the summary table to `scratch/bakeoff_summary.md`.",
+        "pre-origin rolling OOS data using `v3.lib.bakeoff.rolling_bakeoff(..., origin_obs_df=train_obs_df)`, "
+        "`residual_diagnostics(...)`, and `autonomous_ppc_diagnostics(...)`. Write the summary table to `scratch/bakeoff_summary.md`.",
         "  3. **Residual diagnosis & structural revision:** Inspect worst per-stratum/period residuals, PPC misses "
         "(autocorrelation, zero-fraction, fade-out runs, peak-to-mean), and `prior_posterior_contraction(...)`. "
         "If the top candidate still loses to persistence or fails structural PPC, run a structural revision "
         "(`H_revised`) or combine complementary hypotheses via `v3.lib.bakeoff.stacking_weights(...)`.",
-        "  4. **Fast converged calibration & self-audit:** Calibrate the winning hypothesis/ensemble with vectorized "
-        "`v3.lib` samplers (`de_mcmc_ensemble`, `waste_free_smc_mcmc`, `surrogate_smc_calib`, "
-        "`emulator_proposal_imh`; use `v3.lib.calib_ssm` when stochastic demographic/state-space dynamics matter), "
-        "export via `save_sampler_result_netcdf(...)`, summarize the bake-off in `output/notes.md`, and verify BOTH "
-        "`v3.lib.quickstart.self_audit_model(...)` and `python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
+        "  4. **Fast smooth calibration & pre-submit verification:** Benchmark `ms/eval` before MCMC: NEVER run raw "
+        "`de_mcmc_ensemble` directly on a slow (`> 5 ms/eval`) or noisy small-K (`< 256`) fixed-seed particle filter; "
+        "use a fast smooth likelihood (Numba deterministic skeleton / LNA / EKF cross-checked against high-K "
+        "`calib_ssm`) OR `surrogate_smc_calib` / `emulator_proposal_imh`. Export via `save_sampler_result_netcdf(...)`, "
+        "summarize the bake-off in `output/notes.md`, and verify ALL THREE before finishing: "
+        "`v3.lib.quickstart.self_audit_model(...)`, `v3.lib.quickstart.check_train_fit_local(...)`, and "
+        "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
     ])
 
 

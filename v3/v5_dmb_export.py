@@ -12,11 +12,20 @@ import csv
 import hashlib
 import io
 import json
-import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from v3.host_cleanroom import compute_bundle_digest, read_text_nofollow, write_json_atomic, write_text_atomic
+from v3.lib.dmb_format import (
+    cal_fit_row as _cal_row,
+    extract_holdout_metrics as _extract_holdout_metrics,
+    fin_or_none as _fin,
+    generate_fallback_report as _generate_fallback_report,
+    int_or_none as _safe_int,
+    parse_long_scenarios as _parse_long_scenarios,
+    parse_wide_scenarios as _parse_wide_scenarios,
+    rows_for_split as _rows_for_split,
+)
 from v3.schema import SchemaError
 
 __all__ = ["export_v5_to_dmb"]
@@ -25,10 +34,6 @@ _SCENARIO_HEADER = ("scenario", "target_id", "point", "ci_low", "ci_high", "unit
 _CAL_FIT_HEADER = (
     "split", "target", "n_rows", "wape", "coverage_95", "mean_crps", "persistence_wape", "beats_persistence"
 )
-_POINT_COLS = ("point", "median", "mean", "value", "p50")
-_LO_COLS = ("ci_low", "lo", "p05", "ci_lo", "q05", "low")
-_HI_COLS = ("ci_high", "hi", "p95", "ci_hi", "q95", "high")
-_WIDE_SKIP = frozenset({"scenario", "period", "seed", "draw_id", "stratum"})
 
 _REPRODUCE_TEMPLATE = '''#!/usr/bin/env python3
 """Deterministic v5 DMB reproduction verifier (never accesses holdout vaults)."""
@@ -71,25 +76,6 @@ if __name__ == "__main__":
 '''
 
 
-def _fin(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        fv = float(val)
-    except (TypeError, ValueError):
-        return None
-    return fv if math.isfinite(fv) else None
-
-
-def _safe_int(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
-
-
 def _refuse_symlink(path: Path, label: str) -> None:
     if path.is_symlink():
         raise SchemaError(f"Refusing symlink {label}: {path}")
@@ -108,43 +94,6 @@ def _read_json_optional(path: Path, label: str) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         raise SchemaError(f"{label} must contain a JSON object, got {type(raw).__name__}")
     return raw
-
-
-def _first_fin(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
-    for k in keys:
-        if (fv := _fin(row.get(k))) is not None:
-            return fv
-    return None
-
-
-def _parse_long_scenarios(rows: Sequence[Mapping[str, Any]], tgt_col: str) -> dict[str, dict[str, dict[str, Any]]]:
-    out: dict[str, dict[str, dict[str, Any]]] = {}
-    for row in rows:
-        scen, tgt = str(row.get("scenario") or "").strip(), str(row.get(tgt_col) or "").strip()
-        if not scen or not tgt:
-            continue
-        rec: dict[str, Any] = {
-            "point": _first_fin(row, _POINT_COLS),
-            "ci_low": _first_fin(row, _LO_COLS),
-            "ci_high": _first_fin(row, _HI_COLS),
-        }
-        if row.get("units_or_kind"):
-            rec["units_or_kind"] = str(row["units_or_kind"]).strip()
-        out.setdefault(scen, {})[tgt] = rec
-    return out
-
-
-def _parse_wide_scenarios(rows: Sequence[Mapping[str, Any]], fnames: Sequence[str]) -> dict[str, dict[str, dict[str, Any]]]:
-    out: dict[str, dict[str, dict[str, Any]]] = {}
-    t_cols = [c for c in fnames if c and c not in _WIDE_SKIP]
-    for row in rows:
-        scen = str(row.get("scenario") or "").strip()
-        if not scen:
-            continue
-        for col in t_cols:
-            if (val := _fin(row.get(col))) is not None:
-                out.setdefault(scen, {})[col] = {"point": val, "ci_low": None, "ci_high": None}
-    return out
 
 
 def _parse_scenarios_csv(csv_path: Path) -> tuple[dict[str, dict[str, dict[str, Any]]], bool]:
@@ -183,54 +132,6 @@ def _ensure_scenarios_csv(
     return scen_path, scenarios, existed
 
 
-def _extract_holdout_metrics(holdout_rcpt: Mapping[str, Any] | None, host_nums: Mapping[str, Any]) -> dict[str, Any]:
-    rep = holdout_rcpt.get("holdout_report") if isinstance(holdout_rcpt, Mapping) else None
-    rep_m = rep if isinstance(rep, Mapping) else {}
-    looks = _safe_int(holdout_rcpt.get("holdout_looks")) if isinstance(holdout_rcpt, Mapping) else None
-    if looks is None:
-        looks = _safe_int(host_nums.get("R:meta:holdout_looks"))
-    wape, cov, crps = _fin(rep_m.get("pooled_wape")), _fin(rep_m.get("coverage_95")), _fin(rep_m.get("mean_crps"))
-    return {
-        "wape": wape if wape is not None else _fin(host_nums.get("R:holdout_wape")),
-        "equal_group_wape": _fin(rep_m.get("equal_group_wape")),
-        "coverage_95": cov if cov is not None else _fin(host_nums.get("R:holdout_coverage")),
-        "mean_crps": crps if crps is not None else _fin(host_nums.get("R:holdout_crps")),
-        "persistence_wape": _fin(rep_m.get("persistence_wape")),
-        "holdout_looks": int(looks) if looks is not None else 0,
-    }
-
-
-def _cal_row(split: str, target: str, metrics: Mapping[str, Any]) -> dict[str, Any]:
-    wape = _first_fin(metrics, ("wape", "pooled_wape", "equal_group_wape"))
-    pers = _fin(metrics.get("persistence_wape"))
-    beats = "" if (wape is None or pers is None) else ("true" if wape < pers else "false")
-    cov, crps, n_rows = _fin(metrics.get("coverage_95")), _fin(metrics.get("mean_crps")), _safe_int(metrics.get("n_rows"))
-    return {
-        "split": split, "target": target,
-        "n_rows": "" if n_rows is None else str(n_rows),
-        "wape": "" if wape is None else f"{wape:.6g}",
-        "coverage_95": "" if cov is None else f"{cov:.6g}",
-        "mean_crps": "" if crps is None else f"{crps:.6g}",
-        "persistence_wape": "" if pers is None else f"{pers:.6g}",
-        "beats_persistence": beats,
-    }
-
-
-def _rows_for_split(split: str, report: Mapping[str, Any] | None) -> list[dict[str, Any]]:
-    if not isinstance(report, Mapping) or not report:
-        return []
-    rows: list[dict[str, Any]] = []
-    per_t = report.get("per_target")
-    if isinstance(per_t, Mapping):
-        for tid, sub in sorted(per_t.items()):
-            if isinstance(sub, Mapping):
-                rows.append(_cal_row(split, str(tid), sub))
-    has_ov = any(report.get(k) is not None for k in ("n_rows", "pooled_wape", "equal_group_wape", "coverage_95", "mean_crps"))
-    if has_ov or rows:
-        rows.append(_cal_row(split, "overall", report))
-    return rows
-
-
 def _write_calibration_fit_csv(
     out_dir: Path,
     s2a_rcpt: Mapping[str, Any] | None,
@@ -258,33 +159,6 @@ def _write_calibration_fit_csv(
     writer.writerows(rows)
     write_text_atomic(cal_path, buf.getvalue())
     return cal_path
-
-
-def _generate_fallback_report(answer: Mapping[str, Any]) -> str:
-    lines = [
-        "# Study Verification Summary", "",
-        f"- **Final State:** `{answer['final_state']}`",
-        f"- **Verdict:** `{answer['verdict']}`",
-        f"- **Study Decision Verdict:** `{answer.get('study_verdict', answer['verdict'])}`",
-        f"- **Committed Digest:** `{answer['committed_digest'] or 'none'}`",
-        f"- **Open Pivotal Findings:** `{answer['open_pivotal_count']}`",
-        "", "## Claim Tiers", "",
-    ]
-    tiers = answer.get("claim_tiers") or {}
-    lines.extend([f"- `{cid}`: `{tier}`" for cid, tier in sorted(tiers.items())] if tiers else ["- None declared."])
-    lines.extend(["", "## Blocking Violations", ""])
-    bvs = answer.get("blocking_violations") or []
-    if bvs:
-        for v in bvs:
-            rec = v if isinstance(v, Mapping) else {"code": str(v)}
-            lines.append(f"- `{rec.get('code', 'UNKNOWN')}` ({rec.get('subject', '')}): {rec.get('detail', '')}")
-    else:
-        lines.append("- None.")
-    nums = answer.get("host_numbers") or {}
-    if isinstance(nums, Mapping) and nums:
-        lines.extend(["", "## Key Host Numbers", ""])
-        lines.extend(f"- `{k}`: `{v}`" for k, v in sorted(nums.items()))
-    return "\n".join(lines) + "\n"
 
 
 def _write_report_md(out_dir: Path, answer: Mapping[str, Any], *, published: bool) -> Path:

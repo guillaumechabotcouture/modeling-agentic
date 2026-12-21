@@ -8,10 +8,7 @@ export (`v3.v5_dmb_export`). Zero domain literals; zero `v3._verifier.*` imports
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import os
-import re
 import secrets
 import threading
 from pathlib import Path
@@ -20,7 +17,18 @@ from typing import Any, Mapping
 import yaml
 
 from v3.error_codes import StudyVerdict
-from v3.lib.research_builder import ReadOnlyMutationError, advisory_log_root, safe_log_slug
+from v3.lib.research_builder import (
+    ReadOnlyMutationError,
+    add_v5_cli_args,
+    advisory_log_root,
+    branch_env,
+    check_v5_unsupported_flags,
+    extract_critic_closure_json,
+    extract_critic_findings_json,
+    provider_family,
+    resolve_v5_dirs,
+    safe_log_slug,
+)
 from v3.schema import SchemaError
 from v3.v5_dmb_export import export_v5_to_dmb
 from v3.v5_spec import V5StudySpec, load_v5_study_bundle, load_v5_study_spec, parse_policy_thresholds
@@ -38,82 +46,6 @@ __all__ = [
     "provider_family",
     "run_v5_from_cli_args",
 ]
-
-_PROVIDER_FAMILIES = {
-    "claude": "anthropic", "anthropic": "anthropic",
-    "codex": "openai", "openai": "openai", "openai_api": "openai",
-    "gemini": "google", "google": "google",
-}
-_FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
-_FULL_OBJ_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\{.*\})\s*```\s*$", re.S | re.I)
-
-
-def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise SchemaError(f"Duplicate JSON key: {k!r}")
-        out[k] = v
-    return out
-
-
-def provider_family(cli_name: str) -> str:
-    """Map CLI adapter name to canonical model family for cross-family review enforcement."""
-    key = str(cli_name or "").strip().lower()
-    if not key:
-        raise ValueError("Provider CLI name must be non-empty")
-    return _PROVIDER_FAMILIES.get(key, key)
-
-
-def _reject_json_const(tok: str) -> Any:
-    raise SchemaError(f"Non-standard JSON constant forbidden: {tok!r}")
-
-
-def _parse_finite_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise SchemaError(f"Non-finite JSON float forbidden: {raw!r}")
-    return val
-
-
-def _parse_strict_json(text: str, fence_re: re.Pattern[str], brackets: tuple[str, str], exp_t: type, label: str) -> Any:
-    raw = str(text or "").strip()
-    if not raw:
-        raise SchemaError(f"{label} returned empty output; explicit JSON required")
-    m = fence_re.match(raw)
-    cand = m.group(1).strip() if m else raw
-    if not (cand.startswith(brackets[0]) and cand.endswith(brackets[1])):
-        raise SchemaError(f"{label} output must be ONLY valid JSON (no surrounding prose)")
-    try:
-        parsed = json.loads(
-            cand, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_json_const, parse_float=_parse_finite_float
-        )
-    except SchemaError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise SchemaError(f"{label} JSON parse error: {exc}") from exc
-    if not isinstance(parsed, exp_t):
-        raise SchemaError(f"{label} output must be a {exp_t.__name__}, got {type(parsed).__name__}")
-    return parsed
-
-
-def extract_critic_findings_json(text: str) -> list[dict[str, Any]]:
-    """Strictly parse a bare or full-response fenced JSON array of ReviewFinding dicts (fail-closed)."""
-    parsed = _parse_strict_json(text, _FULL_FENCE_RE, ("[", "]"), list, "Critic")
-    if any(not isinstance(item, dict) for item in parsed):
-        raise SchemaError("Every critic_findings item must be a JSON object")
-    return parsed
-
-
-def extract_critic_closure_json(text: str) -> dict[str, Any]:
-    """Strictly parse a bare or fenced JSON object `{"closures": [...], "new_findings": [...]}`."""
-    parsed = _parse_strict_json(text, _FULL_OBJ_FENCE_RE, ("{", "}"), dict, "Critic closure")
-    if set(parsed) != {"closures", "new_findings"}:
-        raise SchemaError(f"Critic closure keys must be exact {{'closures', 'new_findings'}}, got {sorted(parsed)}")
-    if any(not isinstance(parsed[k], list) or any(not isinstance(i, dict) for i in parsed[k]) for k in parsed):
-        raise SchemaError("Critic closure values must be JSON arrays of objects")
-    return parsed
-
 
 _CLI_PROVIDERS = {
     "claude": ("v3.adapters.claude_cli", "run_claude", "cfg_dir", ("max_budget_usd",)),
@@ -138,21 +70,6 @@ def _run_provider_cli(
     fn = getattr(__import__(mod_name, fromlist=[fn_name]), fn_name)
     kw = {cfg_k: cfg_dir, **{k: opts.get(k) for k in ("idle_timeout_s", "extra_env", *extra_ks)}}
     return fn(prompt, model=model, cwd=cwd, log_path=log_path, read_only=bool(opts.get("read_only", False)), **kw)
-
-
-def _branch_omp_threads(parallel_branches: int) -> str:
-    raw = os.environ.get("V5_BRANCH_OMP_THREADS", "").strip()
-    return raw if (raw.isdigit() and int(raw) > 0) else str(max(2, (os.cpu_count() or 2) // max(1, int(parallel_branches))))
-
-
-def _branch_env(tmp_root: Path, name: str, parallel_branches: int = 1) -> dict[str, str]:
-    sub = tmp_root / name
-    sub.mkdir(parents=True, exist_ok=True)
-    return {
-        **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(sub)),
-        "OMP_NUM_THREADS": _branch_omp_threads(parallel_branches),
-        **dict.fromkeys(("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"), "2"),
-    }
 
 
 def _watch_cancel_token(cancel_event, done_ev, token: str) -> None:
@@ -256,7 +173,7 @@ def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path)
     def _raw_builder(prompt: str, work_dir: Path, tag: str, *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
         safe_tag, base = safe_log_slug(tag), safe_log_slug(tag.split(":", 1)[0])
         paths = (sessions_root / f"builder_{base}", log_dir / f"v5_builder_{safe_tag}.jsonl")
-        opts = {**b_base, "extra_env": _branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
+        opts = {**b_base, "extra_env": branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
         return _run_cancellable_builder(args, f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event)
 
     builder_fn = _wrap_harness_builder(args, _raw_builder, ro_fn, par_n)
@@ -269,57 +186,13 @@ def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path)
         return extract_critic_closure_json(str(raw))
 
     def publisher_fn(prompt: str, work_dir: Path) -> dict[str, Any]:
-        opts = {**b_base, "extra_env": _branch_env(tmp_root, "publisher", parallel_branches=1)}
+        opts = {**b_base, "extra_env": branch_env(tmp_root, "publisher", parallel_branches=1)}
         return _run_cancellable_builder(
             args, f"{instruction}\n\n{prompt}", work_dir,
             (sessions_root / "publisher", log_dir / "v5_publisher.jsonl"), opts, None, ("Publisher", RuntimeError),
         )
 
     return builder_fn, critic_fn, publisher_fn, critic_closure_fn
-
-
-_V5_CLI_FLAGS: tuple[tuple[str, Any, Any, str], ...] = (
-    ("--pipeline", ["v4", "v5"], "v4", "Execution pipeline: v4 (default) or Option II+ v5"),
-    ("--v5-parallel-branches", int, 1, "Concurrent Stage-2a branches in --pipeline v5 (1..3)"),
-    ("--v5-spec", Path, None, "YAML/JSON evaluation spec for --pipeline v5 (omit for Stage-1)"),
-    ("--v5-vault-dir", Path, None, "Isolated holdout vault directory for --pipeline v5"),
-    ("--v5-branch-deadline", float, None, "Hard Stage-2a branch deadline in seconds"),
-    ("--v5-post-unlock-grace", float, None, "Grace window (s) for siblings after first unlock"),
-    ("--v5-max-critic-repairs", int, None, "Bounded pre-holdout critic repair rounds"),
-    ("--v5-critic-repair-deadline", float, None, "Hard critic-repair deadline in seconds"),
-    ("--v5-dmb-export", "store_true", False, "Export DMB verifier outputs after V5Workflow"),
-    ("--v5-builder-harness", ["plain", "quickstart", "research_loop", "research_loop_check"], "plain", "Zone-B builder harness"),
-)
-
-
-def add_v5_cli_args(ap: argparse.ArgumentParser) -> None:
-    """Register opt-in Option II+ v5 flags on the main CLI ArgumentParser."""
-    for flag, spec, default, help_s in _V5_CLI_FLAGS:
-        k = "action" if spec == "store_true" else ("choices" if isinstance(spec, list) else "type")
-        ap.add_argument(flag, **{k: spec, "default": default, "help": help_s})
-
-
-def _check_v5_unsupported_flags(args: Any, ap: argparse.ArgumentParser) -> None:
-    bad = [
-        f"--{name.replace('_', '-')}"
-        for name in ("stop_after", "resume_from", "pre_access_holdout_seal", "intervention_contract", "disable_holdout_seal")
-        if getattr(args, name, None)
-    ]
-    if bad:
-        ap.error(f"--pipeline v5 does not support legacy v4 flag(s): {', '.join(bad)}")
-
-
-def _resolve_v5_dirs(args: Any) -> tuple[Path, Path, Path, Path]:
-    def _res(raw: Any, fallback: Path) -> Path:
-        return Path(raw).expanduser().resolve() if raw else fallback
-
-    app_dir = Path(args.app_dir).expanduser().resolve()
-    return (
-        app_dir,
-        _res(args.log_dir, app_dir / "v3_logs"),
-        _res(args.state_dir, app_dir.with_name(f"{app_dir.name}_v5_state")),
-        _res(args.v5_vault_dir, app_dir.with_name(f"{app_dir.name}_v5_vault")),
-    )
 
 
 def _make_workflow_config(
@@ -350,11 +223,11 @@ def _make_workflow_config(
 
 def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: str | None = None) -> int:
     """Validate CLI args, run optional Stage-1 sealing, execute V5Workflow, export DMB if set, return rc."""
-    _check_v5_unsupported_flags(args, ap)
+    check_v5_unsupported_flags(args, ap)
     if not (1 <= int(args.v5_parallel_branches) <= 3):
         ap.error("--v5-parallel-branches must be in 1..3")
     instr = instruction if instruction is not None else Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
-    app_dir, log_dir, state_dir, vault_dir = _resolve_v5_dirs(args)
+    app_dir, log_dir, state_dir, vault_dir = resolve_v5_dirs(args)
     is_deep = str(getattr(args, "mode", "standard")).lower() == "deep"
     try:
         spec_path = resolve_or_acquire_v5_spec(args, instr, (app_dir, log_dir, state_dir, vault_dir))

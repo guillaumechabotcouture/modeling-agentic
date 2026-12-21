@@ -18,7 +18,15 @@ from scipy.optimize import minimize
 
 from v3.error_codes import FailureCode, PolicyThresholds
 from v3.host_data import parse_period_key
-from v3.host_scoring import score_predictions
+from v3.host_scoring import (
+    _collapse_unstratified_pred,
+    _obs_lookup,
+    _origin_anchors,
+    _paired_ratio,
+    _persistence_ratio,
+    _persistence_totals,
+    score_predictions,
+)
 
 __all__ = [
     "autonomous_ppc_diagnostics",
@@ -228,17 +236,18 @@ def residual_diagnostics(
     pred_groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
 
     rows: list[dict[str, Any]] = []
+    p_vals = obs_df[period_col].tolist()
+    s_vals = obs_df["stratum"].tolist() if has_stratum else [None] * len(obs_df)
     for col in target_cols:
         if col not in obs_df.columns or col not in norm_pred.columns:
             continue
-        for _, obs_row in obs_df.iterrows():
-            raw_y = obs_row[col]
-            if pd.isna(raw_y):
+        for pv, sv, raw_y in zip(p_vals, s_vals, obs_df[col].tolist()):
+            if pd.isna(raw_y) or isinstance(raw_y, (bool, np.bool_)):
                 continue
             y = float(raw_y)
             if not math.isfinite(y):
                 continue
-            key = tuple(obs_row[kc] for kc in keys)
+            key = (pv, sv) if has_stratum else (pv,)
             grp = pred_groups.get(key)
             if grp is None or grp.empty:
                 continue
@@ -253,8 +262,8 @@ def residual_diagnostics(
             z_res = (y - q50) / max(sd, width / 3.92, 1e-9)
             rows.append({
                 "target": str(col),
-                "stratum": str(obs_row["stratum"]) if has_stratum else "__all__",
-                "period": obs_row[period_col],
+                "stratum": str(sv) if has_stratum else "__all__",
+                "period": pv,
                 "obs": y,
                 "pred_q025": q025,
                 "pred_q50": q50,
@@ -322,23 +331,60 @@ def residual_diagnostics(
     }
 
 
-def _paired_persistence_ratio(res_df: pd.DataFrame) -> float | None:
-    """Compute model WAPE / lag-1 persistence WAPE strictly on the same paired t>=1 cells."""
-    if res_df.empty:
+def _paired_persistence_ratio_host(
+    pred_df: pd.DataFrame,
+    obs_df: pd.DataFrame,
+    target_cols: Sequence[str],
+    *,
+    period_col: str = "period",
+    origin_obs_df: pd.DataFrame | None = None,
+    origin: Any = None,
+) -> float | None:
+    """Compute host-exact pooled model WAPE / carry-forward persistence WAPE over comparable cells."""
+    if not isinstance(pred_df, pd.DataFrame) or pred_df.empty or not isinstance(obs_df, pd.DataFrame) or obs_df.empty:
         return None
-    mod_err = 0.0
-    pers_err = 0.0
-    for (_, _), g in res_df.groupby(["target", "stratum"], sort=False):
-        if len(g) < 2:
+    if period_col not in pred_df.columns or period_col not in obs_df.columns:
+        return None
+    if "stratum" in obs_df.columns and "stratum" not in pred_df.columns:
+        return None
+    norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
+    has_s = ("stratum" in norm_pred.columns) and ("stratum" in obs_df.columns)
+    keys = [period_col, "stratum"] if has_s else [period_col]
+    pred_groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
+    tot_pe, tot_po, tot_me = 0.0, 0.0, 0.0
+    req_anc = (origin_obs_df is not None) or (origin is not None)
+    for col in target_cols:
+        if col not in obs_df.columns or col not in norm_pred.columns:
             continue
-        g_ord = g.assign(_pk=g["period"].map(_pkey_sort)).sort_values("_pk")
-        obs = g_ord["obs"].to_numpy(dtype=float)
-        ae = g_ord["abs_err"].to_numpy(dtype=float)
-        mod_err += float(np.sum(ae[1:]))
-        pers_err += float(np.sum(np.abs(obs[:-1] - obs[1:])))
-    if not (math.isfinite(mod_err) and math.isfinite(pers_err)) or pers_err <= 1e-12:
+        obs_map, obs_v = _obs_lookup(obs_df, keys, col, "rolling")
+        if obs_v and not obs_map:
+            continue
+        pers_rows: list[tuple[Any, Any, float, float]] = []
+        for k, y in obs_map.items():
+            grp = pred_groups.get(k)
+            if grp is None or grp.empty:
+                continue
+            s = grp[col].to_numpy(dtype=float)
+            if not np.isfinite(s).all():
+                return None
+            pers_rows.append((k[0], k[1] if has_s else None, y, abs(float(np.median(s)) - y)))
+        if not pers_rows:
+            continue
+        anc, anc_v = _origin_anchors(origin_obs_df, obs_df, keys, col, origin) if origin_obs_df is not None else (None, [])
+        if anc_v:
+            continue
+        pe, po, me = _persistence_totals(pers_rows, anc, require_anchor=req_anc)
+        if _persistence_ratio(pe, po) is None:
+            continue
+        tot_pe += pe
+        tot_po += po
+        tot_me += me
+    pooled_p = _persistence_ratio(tot_pe, tot_po)
+    pooled_m = _paired_ratio(tot_me, tot_po) if pooled_p is not None else None
+    if pooled_p is None or pooled_p <= 0.0 or pooled_m is None or not math.isfinite(pooled_m):
         return None
-    return float(mod_err / pers_err)
+    ratio = float(pooled_m / pooled_p)
+    return ratio if math.isfinite(ratio) else None
 
 
 def prior_posterior_contraction(
@@ -393,12 +439,16 @@ def rolling_bakeoff(
     policy: PolicyThresholds | None = None,
     acf_lags: Sequence[int] = (1,),
     top_k_residuals: int = 6,
+    origin_obs_df: pd.DataFrame | None = None,
+    origin: Any = None,
 ) -> dict[str, Any]:
     """Run a head-to-head rolling OOS bake-off across competing hypotheses.
 
     Invalid/incomplete forecasts (host SCHEMA_VALIDATION_ERROR or NONFINITE_OUTPUT) are
     flagged and ranked strictly below valid candidates; if no candidate is valid, winner is None.
     Ranking uses full-precision (mean_crps, equal_group_wape).
+    Pass `origin_obs_df` (observations strictly <= rolling origin) to evaluate carry-forward
+    persistence from the true origin value matching host scoring.
     """
     if not candidates:
         raise ValueError("rolling_bakeoff requires at least one candidate")
@@ -416,6 +466,8 @@ def rolling_bakeoff(
             policy=pol,
             period_col=period_col,
             independent_oos=True,
+            origin_obs_df=origin_obs_df,
+            origin=origin,
         )
         hard_viols = [v for v in rep.violations if v.code in _INVALID_SCORE_CODES]
         is_valid = (
@@ -424,8 +476,12 @@ def rolling_bakeoff(
             and rep.mean_crps is not None
             and math.isfinite(float(rep.mean_crps))
         )
-        res = residual_diagnostics(pred_df, obs_df, target_cols, period_col=period_col, top_k=top_k_residuals)
-        ppc = autonomous_ppc_diagnostics(pred_df, obs_df, target_cols, period_col=period_col, lags=acf_lags)
+        if is_valid:
+            res = residual_diagnostics(pred_df, obs_df, target_cols, period_col=period_col, top_k=top_k_residuals)
+            ppc = autonomous_ppc_diagnostics(pred_df, obs_df, target_cols, period_col=period_col, lags=acf_lags)
+        else:
+            res = {"table": pd.DataFrame(), "worst_residuals": [], "by_group": {}, "sharpness_ratio": None, "bias_ratio": None}
+            ppc = {"n_metrics_checked": 0, "n_outside_90pi": 0, "series": {}}
 
         flags: list[str] = []
         if not is_valid:
@@ -440,7 +496,13 @@ def rolling_bakeoff(
         if ppc["n_metrics_checked"] > 0 and ppc["n_outside_90pi"] > 0:
             flags.append(f"PPC_STRUCT_MISS({ppc['n_outside_90pi']}/{ppc['n_metrics_checked']})")
 
-        paired_pr = _paired_persistence_ratio(res["table"])
+        paired_pr = (
+            _paired_persistence_ratio_host(
+                pred_df, obs_df, target_cols, period_col=period_col, origin_obs_df=origin_obs_df, origin=origin
+            )
+            if is_valid
+            else None
+        )
         pers_ratio = round(paired_pr, 4) if paired_pr is not None else None
 
         crps_raw = float(rep.mean_crps) if (rep.mean_crps is not None and math.isfinite(float(rep.mean_crps))) else float("inf")
@@ -603,18 +665,20 @@ def stacking_weights(
 
     # First collect strictly matched scored cells per target so normalization uses ONLY scored cells
     per_target_cells: list[tuple[str, list[tuple[float, list[np.ndarray]]]]] = []
+    obs_p_vals = obs_df[period_col].tolist()
+    obs_s_vals = obs_df["stratum"].tolist() if ("stratum" in obs_df.columns) else [None] * len(obs_df)
+    has_s_obs = "stratum" in obs_df.columns
     for col in target_cols:
         if col not in obs_df.columns:
             continue
         cells: list[tuple[float, list[np.ndarray]]] = []
-        for _, row in obs_df.iterrows():
-            raw_y = row[col]
-            if pd.isna(raw_y):
+        for pv, sv, raw_y in zip(obs_p_vals, obs_s_vals, obs_df[col].tolist()):
+            if pd.isna(raw_y) or isinstance(raw_y, (bool, np.bool_)):
                 continue
             y = float(raw_y)
             if not math.isfinite(y):
                 continue
-            cell_key = tuple(row[kc] for kc in keys)
+            cell_key = (pv, sv) if has_s_obs else (pv,)
             s_list: list[np.ndarray] = []
             ok_cell = True
             for cid in cids:

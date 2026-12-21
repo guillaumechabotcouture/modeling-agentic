@@ -9,15 +9,16 @@ import datetime as dt
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, FailureCode, Violation
-from v3.schema import SchemaError
+from v3.schema import ManifestV2, SchemaError
 
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
+_OBS_KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
 _ISO_YEAR_RE = re.compile(r"^(\d{4})$")
 _ISO_YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 _ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
@@ -249,3 +250,89 @@ def merge_strict(left: pd.DataFrame, right: pd.DataFrame, cols, *, seed_key: str
     if len(merged) != len(left) or len(merged) != len(right) or not (merged["_merge"] == "both").all():
         return None, [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, "grid_merge", detail="mismatched row keys")]
     return merged, []
+
+
+def infer_pre_period(periods: Sequence[Any]) -> Any:
+    """Infer the period immediately preceding the earliest period in `periods`."""
+    ordered = sorted(set(periods), key=parse_period_key)
+    first = ordered[0]
+    kind, key = parse_period_key(first)
+    if kind == "int":
+        return int(first) - 1
+    if kind == "float":
+        step = float(ordered[1]) - float(first) if len(ordered) >= 2 else 1.0
+        return float(first) - (step if step > 0.0 else 1.0)
+    if kind == "iso:Y":
+        return f"{int(str(first)) - 1:04d}"
+    if kind == "iso:M":
+        y, mo = key[0].year, key[0].month
+        return f"{y - 1:04d}-12" if mo == 1 else f"{y:04d}-{mo - 1:02d}"
+    if kind == "iso:D":
+        return (key[0] - dt.timedelta(days=1)).isoformat()
+    if kind == "iso:W":
+        iso = (key[0] - dt.timedelta(days=7)).isocalendar()
+        return f"{iso.year:04d}-W{iso.week:02d}"
+    if kind.startswith("period:"):
+        return first - 1
+    return first - ((ordered[1] - first) if len(ordered) >= 2 else pd.Timedelta(days=1))
+
+
+def period_span(periods: Sequence[Any]) -> int:
+    """Compute inclusive period span across ordered periods (handling gapped integer/ISO-year/month series)."""
+    ordered = sorted(set(periods), key=parse_period_key)
+    if len(ordered) <= 1:
+        return len(ordered)
+    kind, k0 = parse_period_key(ordered[0])
+    _, k1 = parse_period_key(ordered[-1])
+    if kind == "int":
+        return max(len(ordered), int(k1) - int(k0) + 1)
+    if kind == "iso:Y":
+        return max(len(ordered), (k1[0].year - k0[0].year) + 1)
+    if kind == "iso:M":
+        return max(len(ordered), (k1[0].year - k0[0].year) * 12 + (k1[0].month - k0[0].month) + 1)
+    return len(ordered)
+
+
+def before_period(origin: Any, min_p: Any) -> bool:
+    """Return True iff typed `origin` strictly precedes `min_p` under the same period granularity."""
+    ok, ov = parse_period_key(origin)
+    pk, pv = parse_period_key(min_p)
+    if ok != pk:
+        return False
+    return bool((ov[1] if ok.startswith("iso:") else ov) < (pv[1] if pk.startswith("iso:") else pv))
+
+
+def resolve_obs_target_cols(manifest: ManifestV2, obs_df: pd.DataFrame, scored_targets: Sequence[str] = ()) -> list[str]:
+    """Resolve scored observation columns matching host runner semantics."""
+    if scored_targets:
+        return list(scored_targets)
+    obs_data = [c for c in obs_df.columns if c not in _OBS_KEY_COLS]
+    return obs_data or [t.target_id for t in manifest.targets if t.target_id in obs_df.columns]
+
+
+def resolve_train_ppc_window(obs_df: pd.DataFrame, origin: Any = None, horizon: int | float | None = None) -> tuple[Any, int | float]:
+    """Resolve (origin, horizon) for training PPC replay matching host runner semantics."""
+    obs_p = list(dict.fromkeys(obs_df["period"].tolist()))
+    if origin is not None and horizon is not None and before_period(origin, min(obs_p, key=parse_period_key)):
+        return origin, horizon
+    return infer_pre_period(obs_p), period_span(obs_p)
+
+
+def safe_period_cmp(val: Any) -> tuple[str, Any] | None:
+    """Return comparable `(kind, cmp_key)` tuple or None for invalid/overflowing periods."""
+    try:
+        kind, key = parse_period_key(val)
+        return (kind, key[1] if kind.startswith("iso:") else key)
+    except (SchemaError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def check_period_column(df: pd.DataFrame, pcol: str, subj: str) -> list[Violation]:
+    """Validate that every period in `df[pcol]` parses cleanly under a single granularity."""
+    p_kind = None
+    for pv in df[pcol].tolist():
+        pk = safe_period_cmp(pv)
+        if pk is None or (p_kind is not None and pk[0] != p_kind):
+            return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, subj, detail=f"invalid/mixed period {pv!r}")]
+        p_kind = pk[0]
+    return []
