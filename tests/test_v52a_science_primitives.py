@@ -263,7 +263,7 @@ def test_quickstart_cli_and_manifest_snippet_valid() -> None:
     assert len(ns["priors"]) == 1 and ns["priors"][0].name == "beta"
 
 
-def test_save_sampler_result_netcdf_passes_host_audit_for_all_zone_b_samplers(tmp_path: Path) -> None:
+def _run_all_four_zone_b_samplers() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     priors = [
         PriorSpec("a", "normal", 0.0, 1.5, lo=-5.0, hi=5.0),
         PriorSpec("b", "normal", 0.0, 1.5, lo=-5.0, hi=5.0),
@@ -274,69 +274,117 @@ def test_save_sampler_result_netcdf_passes_host_audit_for_all_zone_b_samplers(tm
         b = np.asarray(th["b"], dtype=float)
         return -0.5 * (((a - 0.5) / 0.4) ** 2 + ((b + 0.3) / 0.5) ** 2)
 
-    policy = PolicyThresholds()
-    param_specs = (
-        ParameterSpec("a", "calibrated", -5.0, 5.0),
-        ParameterSpec("b", "calibrated", -5.0, 5.0),
-    )
-
-    def _make_man(h_ref: HypothesisRef) -> ManifestV2:
-        return ManifestV2(
-            schema_version=2,
-            active_hypotheses=(h_ref,),
-            rejected_hypotheses=(),
-            engine=EngineSpec(kind="deterministic_ode", discretization="adaptive_ode", probe_replicates=2),
-            targets=(
-                TargetSpec("cases", "observable"),
-                TargetSpec("min_state", "conservation", conservation_role="min_state"),
-                TargetSpec("ledger_residual", "conservation", conservation_role="ledger_residual"),
-            ),
-            parameters=param_specs,
-            contract_levers=(),
-            invariants=(),
-        )
+    def _ll_1d(theta_vec: np.ndarray) -> float:
+        a, b = float(theta_vec[0]), float(theta_vec[1])
+        return -0.5 * (((a - 0.5) / 0.4) ** 2 + ((b + 0.3) / 0.5) ** 2)
 
     res_de = de_mcmc_ensemble(_ll, priors, n_replicates=2, n_chains_per_rep=6, n_steps=480, burnin_frac=0.30, seed=11)
-    p_de = save_sampler_result_netcdf(tmp_path / "de.nc", res_de)
-    h_de = HypothesisRef("h1", 1.0, str(p_de), inference_kind="mcmc")
-    v_de = audit_posterior_artifact(p_de, spec=h_de, manifest=_make_man(h_de), policy=policy)
-    assert not v_de, v_de
-
     res_wf = waste_free_smc_mcmc(
         _ll, priors, n_clouds=2, n_smc_anc=12, p_smc_steps=4, n_chains_per_cloud=6,
         total_eval_budget=6000, seed=13,
     )
-    p_wf = save_sampler_result_netcdf(tmp_path / "wf.nc", res_wf)
-    h_wf = HypothesisRef("h1", 1.0, str(p_wf), inference_kind="mcmc")
-    v_wf = audit_posterior_artifact(p_wf, spec=h_wf, manifest=_make_man(h_wf), policy=policy)
-    assert not v_wf, v_wf
-
     res_surr = surrogate_smc_calib(
         _ll, priors, fresh_loglik_fn=lambda th: _ll(th), n_smc_anc=24, p_smc_steps=4, smc_max_evals=400,
         n_active_waves=1, active_batch=48, n_groups=2, chains_per_group=6, ram_sweeps=560, ram_burn=120,
         n_verify=64, seed=17,
     )
-    p_surr = save_sampler_result_netcdf(tmp_path / "surr.nc", res_surr)
-    assert p_surr.is_file()
-    h_surr = HypothesisRef("h1", 1.0, str(p_surr), inference_kind="surrogate_smc", uses_surrogate=True)
-    v_surr = audit_posterior_artifact(p_surr, spec=h_surr, manifest=_make_man(h_surr), policy=policy)
-    assert not v_surr, v_surr
-
-    def _ll_1d(theta_vec: np.ndarray) -> float:
-        a, b = float(theta_vec[0]), float(theta_vec[1])
-        return -0.5 * (((a - 0.5) / 0.4) ** 2 + ((b + 0.3) / 0.5) ** 2)
-
     res_imh = emulator_proposal_imh(
         _ll_1d, priors, n_pilot=96, n_replicates=2, n_draws_per_chain=420, n_burn=60,
         n_refine_rounds=1, n_verify_audit=64, seed=23,
     )
-    p_imh = save_sampler_result_netcdf(tmp_path / "imh.nc", res_imh)
-    h_imh = HypothesisRef("h1", 1.0, str(p_imh), inference_kind="mcmc", uses_surrogate=False)
-    v_imh = audit_posterior_artifact(p_imh, spec=h_imh, manifest=_make_man(h_imh), policy=policy)
-    assert not v_imh, v_imh
+    return res_de, res_wf, res_surr, res_imh
+
+
+def _make_two_param_manifest(h_ref: HypothesisRef) -> ManifestV2:
+    return ManifestV2(
+        schema_version=2,
+        active_hypotheses=(h_ref,),
+        rejected_hypotheses=(),
+        engine=EngineSpec(kind="deterministic_ode", discretization="adaptive_ode", probe_replicates=2),
+        targets=(
+            TargetSpec("cases", "observable"),
+            TargetSpec("min_state", "conservation", conservation_role="min_state"),
+            TargetSpec("ledger_residual", "conservation", conservation_role="ledger_residual"),
+        ),
+        parameters=(
+            ParameterSpec("a", "calibrated", -5.0, 5.0),
+            ParameterSpec("b", "calibrated", -5.0, 5.0),
+        ),
+        contract_levers=(),
+        invariants=(),
+    )
+
+
+def _extract_rep_id(res: dict[str, Any]) -> np.ndarray | None:
+    raw = res.get("replicate_id")
+    if raw is None and isinstance(res.get("sample_stats"), dict):
+        raw = res["sample_stats"].get("replicate_id")
+    if raw is None and isinstance(res.get("coords"), dict):
+        raw = res["coords"].get("replicate_id")
+    return None if raw is None else np.asarray(raw, dtype=int)
+
+
+def _save_result_npz(path: Path, res: dict[str, Any]) -> Path:
+    post = {k: np.asarray(v, dtype=float) for k, v in res["posterior"].items()}
+    first = next(iter(post.values()))
+    arrays: dict[str, Any] = {f"posterior/{k}": v for k, v in post.items()}
+    arrays["draw"] = np.arange(first.shape[1], dtype=int)
+    for k, v in (res.get("sample_stats") or {}).items():
+        if v is not None:
+            arrays[f"sample_stats/{k}"] = np.asarray(v)
+    rep_id = _extract_rep_id(res)
+    if rep_id is not None:
+        arrays["replicate_id"] = rep_id
+    if isinstance(res.get("surrogate_audit"), dict):
+        for k, v in res["surrogate_audit"].items():
+            if v is not None and not isinstance(v, dict):
+                arrays[f"surrogate_audit/{k}"] = np.asarray(v)
+    np.savez(path, **arrays)
+    return path
+
+
+def test_all_zone_b_samplers_pass_host_audit_npz_and_validate_bridge(tmp_path: Path) -> None:
+    policy = PolicyThresholds()
+    res_de, res_wf, res_surr, res_imh = _run_all_four_zone_b_samplers()
+    specs = (
+        ("de.npz", res_de, "mcmc", False),
+        ("wf.npz", res_wf, "mcmc", False),
+        ("surr.npz", res_surr, "surrogate_smc", True),
+        ("imh.npz", res_imh, "mcmc", False),
+    )
+    for fname, res, kind, uses_surr in specs:
+        assert "posterior" in res and "a" in res["posterior"] and "b" in res["posterior"]
+        arr_a = np.asarray(res["posterior"]["a"])
+        assert arr_a.ndim == 2 and arr_a.shape[0] >= 2
+        rep_id = _extract_rep_id(res)
+        if fname != "imh.npz":
+            assert rep_id is not None and len(np.unique(rep_id)) >= 2
+        p_npz = _save_result_npz(tmp_path / fname, res)
+        h_ref = HypothesisRef("h1", 1.0, str(p_npz), inference_kind=kind, uses_surrogate=uses_surr)
+        viols = audit_posterior_artifact(p_npz, spec=h_ref, manifest=_make_two_param_manifest(h_ref), policy=policy)
+        assert not viols, (fname, viols)
 
     with pytest.raises(ValueError, match="degenerate"):
         save_sampler_result_netcdf(tmp_path / "bad.nc", {"degenerate": True, "sampler": "test"})
+
+
+def test_save_sampler_result_netcdf_passes_host_audit_for_all_zone_b_samplers(tmp_path: Path) -> None:
+    pytest.importorskip("xarray")
+    pytest.importorskip("h5netcdf")
+    policy = PolicyThresholds()
+    res_de, res_wf, res_surr, res_imh = _run_all_four_zone_b_samplers()
+    specs = (
+        ("de.nc", res_de, "mcmc", False),
+        ("wf.nc", res_wf, "mcmc", False),
+        ("surr.nc", res_surr, "surrogate_smc", True),
+        ("imh.nc", res_imh, "mcmc", False),
+    )
+    for fname, res, kind, uses_surr in specs:
+        p_nc = save_sampler_result_netcdf(tmp_path / fname, res)
+        assert p_nc.is_file()
+        h_ref = HypothesisRef("h1", 1.0, str(p_nc), inference_kind=kind, uses_surrogate=uses_surr)
+        viols = audit_posterior_artifact(p_nc, spec=h_ref, manifest=_make_two_param_manifest(h_ref), policy=policy)
+        assert not viols, (fname, viols)
 
 
 class _ToyAuditModel:

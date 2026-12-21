@@ -207,6 +207,8 @@ def save_sampler_result_netcdf(
         sample_stats.update({str(k): v for k, v in extra_sample_stats.items() if v is not None})
 
     rep_id = res.get("replicate_id")
+    if rep_id is None and isinstance(sample_stats.get("replicate_id"), (np.ndarray, list, tuple)):
+        rep_id = sample_stats["replicate_id"]
     if rep_id is not None:
         rep_arr = np.asarray(rep_id, dtype=int).ravel()
         if rep_arr.size != cd_shape[0]:
