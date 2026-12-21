@@ -3393,10 +3393,18 @@ def de_mcmc_ensemble(
 
     de_kept = de_accs[burn_applied:] if len(de_accs) > burn_applied else de_accs
     sn_kept = snooker_accs[burn_applied:] if len(snooker_accs) > burn_applied else snooker_accs
+    valid_walker_rep_ids = np.repeat(np.arange(n_rep, dtype=int), n_ch)[valid_chain_mask]
+    posterior_2d = {names[j]: theta_chains_diag[:, :, j].copy() for j in range(d)}
     out: dict[str, Any] = {
         "sampler": "de_mcmc_ensemble",
         "rhat_method": rhat_method,
         "degenerate": False,
+        "posterior": posterior_2d,
+        "replicate_id": valid_walker_rep_ids.copy(),
+        "sample_stats": {
+            "draws_ordered": True,
+            "log_lik": ll_chains[valid_chain_mask].copy(),
+        },
         "posterior_draws": {names[j]: X_post_out[:, j] for j in range(d)},
         "posterior_replicate_ids": post_rep_ids,
         "posterior_chain_ids": post_rep_ids if n_rep >= 2 else post_walker_ids,

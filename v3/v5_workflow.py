@@ -7,7 +7,6 @@ repair/closure, host-only sealed holdout evaluation, and host-rendered outputs. 
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 import shutil
 import threading
@@ -28,8 +27,17 @@ from v3.host_brief import (
     compose_critic_repair_prompt as _compose_critic_repair_prompt,
     compose_publish_prompt as _compose_publish_prompt,
     compose_repair_prompt as _compose_repair_prompt,
+    get_field as _get_field,
+    overlay_repair_support,
+    rank_key_json as _rank_key_json,
+    receipt_to_dict as _receipt_to_dict,
+    run_builder_with_deadline,
+    short_err as _short_err,
+    snapshot_repair_support,
+    validate_opt_timeout as _validate_opt_timeout,
+    write_json_nofollow as _write_json,
 )
-from v3.host_cleanroom import compute_bundle_digest, decision_to_dict, write_json_atomic
+from v3.host_cleanroom import compute_bundle_digest, decision_to_dict
 from v3.host_ledger import (
     check_pre_holdout_repair_allowed,
     clone_for_branch,
@@ -82,18 +90,6 @@ class WorkflowState(str, Enum):
     BLOCKED = "BLOCKED"
 
 
-def _validate_opt_timeout(val: float | None, name: str, *, allow_zero: bool = False) -> float | None:
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{name} must be None or a finite number, got {val!r}")
-    fv = float(val)
-    if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
-        cmp_s = ">= 0" if allow_zero else "> 0"
-        raise ValueError(f"{name} must be finite {cmp_s}, got {val!r}")
-    return fv
-
-
 @dataclass(frozen=True)
 class V5WorkflowConfig:
     """Immutable configuration for V5Workflow execution.
@@ -116,25 +112,23 @@ class V5WorkflowConfig:
     max_critic_repair_rounds: int = 1
     branch_deadline_s: float | None = None
     post_unlock_grace_s: float | None = None
+    critic_repair_deadline_s: float | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "app_dir", Path(self.app_dir))
-        object.__setattr__(self, "state_dir", Path(self.state_dir))
-        object.__setattr__(self, "vault_dir", Path(self.vault_dir))
+        for k in ("app_dir", "state_dir", "vault_dir"):
+            object.__setattr__(self, k, Path(getattr(self, k)))
         if isinstance(self.parallel_branches, bool) or not (1 <= self.parallel_branches <= 3):
             raise ValueError(f"parallel_branches must be in 1..3, got {self.parallel_branches!r}")
-        if isinstance(self.max_repair_rounds, bool) or self.max_repair_rounds < 0:
-            raise ValueError(f"max_repair_rounds must be >= 0, got {self.max_repair_rounds!r}")
-        if isinstance(self.max_critic_repair_rounds, bool) or self.max_critic_repair_rounds < 0:
-            raise ValueError(f"max_critic_repair_rounds must be >= 0, got {self.max_critic_repair_rounds!r}")
-        object.__setattr__(self, "branch_deadline_s", _validate_opt_timeout(self.branch_deadline_s, "branch_deadline_s"))
-        object.__setattr__(
-            self, "post_unlock_grace_s", _validate_opt_timeout(self.post_unlock_grace_s, "post_unlock_grace_s", allow_zero=True)
-        )
-        if not isinstance(self.builder_family, str) or not self.builder_family.strip():
-            raise ValueError("builder_family must be a non-empty string")
-        if not isinstance(self.critic_family, str) or not self.critic_family.strip():
-            raise ValueError("critic_family must be a non-empty string")
+        for k in ("max_repair_rounds", "max_critic_repair_rounds"):
+            v = getattr(self, k)
+            if isinstance(v, bool) or v < 0:
+                raise ValueError(f"{k} must be >= 0, got {v!r}")
+        for k, az in (("branch_deadline_s", False), ("post_unlock_grace_s", True), ("critic_repair_deadline_s", False)):
+            object.__setattr__(self, k, _validate_opt_timeout(getattr(self, k), k, allow_zero=az))
+        for k in ("builder_family", "critic_family"):
+            v = getattr(self, k)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{k} must be a non-empty string")
         if not isinstance(self.is_deep, bool):
             raise TypeError("is_deep must be a strict bool")
 
@@ -188,22 +182,11 @@ def _default_stage2a_evaluator(app_dir: Path, config: Stage2aEvalConfig, *, poli
 
 
 def _default_holdout_evaluator(
-    app_dir: Path,
-    vault_dir: Path,
-    ledger_path: Path,
-    config: HoldoutEvalConfig,
-    *,
-    policy: PolicyThresholds | None = None,
+    app_dir: Path, vault_dir: Path, ledger_path: Path, config: HoldoutEvalConfig, *, policy: PolicyThresholds | None = None
 ) -> Any:
     from v3.host_runner import evaluate_sealed_holdout_and_scenarios
 
     return evaluate_sealed_holdout_and_scenarios(app_dir, vault_dir, ledger_path, config, policy=policy)
-
-
-def _get_field(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
 
 
 def _tight_rhat_rank(receipt: Any) -> int:
@@ -234,30 +217,8 @@ def _compute_rank_key(receipt: Any) -> tuple[int, int, int, int, int, float]:
     return (unlock_rank, n_blocking, n_restrict, oos_rank, rhat_rank, wape if wape is not None else float("inf"))
 
 
-def _short_err(exc: Exception) -> str:
-    msg = " ".join(str(exc).split())[:200]
-    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
-
-
 def _is_cancelled(ev: threading.Event | None) -> bool:
     return ev is not None and ev.is_set()
-
-
-def _receipt_to_dict(receipt: Any) -> dict[str, Any] | None:
-    if receipt is None:
-        return None
-    if hasattr(receipt, "to_dict") and callable(receipt.to_dict):
-        return receipt.to_dict()
-    if dataclasses.is_dataclass(receipt):
-        return dataclasses.asdict(receipt)
-    return {"repr": repr(receipt)}
-
-
-def _write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    if path.is_symlink():
-        path.unlink()
-    write_json_atomic(path, payload)
-    return path
 
 
 def _write_host_decision(app_dir: Path, decision: StudyDecision, committed_digest: str, final_state: WorkflowState) -> Path:
@@ -306,13 +267,6 @@ def _has_self_abstain(receipt: Any, build_meta: Mapping[str, Any] | None) -> boo
         return True
     viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
     return any(v.code == FailureCode.SELF_DECLARED_NOT_READY for v in viols)
-
-
-def _rank_key_json(rank_key: tuple[int, int, int, int, int, float]) -> list[Any]:
-    return [
-        rank_key[0], rank_key[1], rank_key[2], rank_key[3], rank_key[4],
-        rank_key[5] if math.isfinite(rank_key[5]) else None,
-    ]
 
 
 def _progress_signature(receipt: Any) -> tuple[Any, ...]:
@@ -386,20 +340,23 @@ class V5Workflow:
             return self._builder_fn(prompt, work_dir, tag, cancel_event=cancel_event)
         return self._builder_fn(prompt, work_dir, tag)
 
-    def _run_single_branch(
-        self,
-        branch_id: str,
-        work_dir: Path,
-        *,
-        record_transitions: bool,
-        cancel_event: threading.Event | None = None,
-    ) -> BranchCandidateResult | None:
+    def _call_tracked(self, branch_id: str, prompt: str, work_dir: Path, tag: str, cancel_event, q_map):
+        prev = True if q_map is None else q_map.get(branch_id, True)
+        if q_map is not None:
+            q_map[branch_id] = False
+        meta = self._call_builder(prompt, work_dir, tag, cancel_event)
+        if q_map is not None:
+            q_map[branch_id] = prev and isinstance(meta, Mapping) and meta.get("reap_quiesced") is True
+        return meta
+
+    def _run_single_branch(self, branch_id: str, work_dir: Path, *, record_transitions: bool, cancel_event=None, q_map=None):
         if _is_cancelled(cancel_event):
             return None
         if record_transitions:
             self._record(WorkflowState.STAGE2A_BUILD)
-        meta = self._call_builder(
-            _compose_build_prompt(work_dir, branch_id, self._cfg.branch_deadline_s), work_dir, branch_id, cancel_event
+        meta = self._call_tracked(
+            branch_id, _compose_build_prompt(work_dir, branch_id, self._cfg.branch_deadline_s),
+            work_dir, branch_id, cancel_event, q_map,
         )
         if _is_cancelled(cancel_event):
             return None
@@ -415,8 +372,9 @@ class V5Workflow:
             prev_sig = _progress_signature(receipt)
             if record_transitions:
                 self._record(WorkflowState.STAGE2A_BUILD)
-            meta = self._call_builder(
-                _compose_repair_prompt(work_dir, r_idx, receipt), work_dir, f"{branch_id}:repair_{r_idx}", cancel_event
+            meta = self._call_tracked(
+                branch_id, _compose_repair_prompt(work_dir, r_idx, receipt),
+                work_dir, f"{branch_id}:repair_{r_idx}", cancel_event, q_map,
             )
             if _is_cancelled(cancel_event):
                 return None
@@ -429,38 +387,50 @@ class V5Workflow:
                 break
         if _is_cancelled(cancel_event):
             return None
-        branch_rcpt_path = self._cfg.state_dir / "branches" / branch_id / "stage2a_receipt.json"
-        _write_json(branch_rcpt_path, _receipt_to_dict(receipt) or {})
+        _write_json(self._cfg.state_dir / "branches" / branch_id / "stage2a_receipt.json", _receipt_to_dict(receipt) or {})
         return BranchCandidateResult(branch_id, work_dir, receipt, _compute_rank_key(receipt))
 
     @staticmethod
-    def _cancel_pending(
-        pending: set[Any], cancel_event: threading.Event, fut_map: Mapping[Any, str], has_cancel: bool
-    ) -> list[str]:
+    def _drain_done(done, fut_map, candidates, errors) -> bool:
+        unlocked = False
+        for fut in done:
+            try:
+                cand = fut.result()
+            except Exception as exc:
+                errors[fut_map[fut]] = _short_err(exc)
+                continue
+            if cand is None:
+                continue
+            candidates.append(cand)
+            if cand.receipt.decision.stage2a_unlock_allowed:
+                unlocked = True
+        return unlocked
+
+    @staticmethod
+    def _cancel_pending(pending, cancel_event, fut_map, has_cancel: bool, q_map: Mapping[str, bool]) -> list[str]:
         if not pending:
             return []
         cancel_event.set()
         done_c, _ = wait(pending, timeout=8.0 if has_cancel else 0.05)
-        return sorted(fut_map[f] for f in done_c)
+        return sorted(
+            fut_map[f] for f in done_c if not f.cancelled() and f.exception() is None and q_map.get(fut_map[f]) is True
+        )
 
-    def _collect_parallel_branches(
-        self,
-        branch_specs: Sequence[tuple[str, Path]],
-    ) -> tuple[list[BranchCandidateResult], list[str], list[str], dict[str, str]]:
+    def _collect_parallel_branches(self, branch_specs):
         if self._cfg.branch_deadline_s is not None and self._cfg.post_unlock_grace_s is None and len(branch_specs) > 1:
             print("[v5] note: branch_deadline_s set without post_unlock_grace_s", flush=True)
         cancel_event = threading.Event()
+        q_map = {bid: True for bid, _ in branch_specs}
         pool = ThreadPoolExecutor(max_workers=len(branch_specs))
         fut_map = {
-            pool.submit(self._run_single_branch, bid, bdir, record_transitions=False, cancel_event=cancel_event): bid
+            pool.submit(
+                self._run_single_branch, bid, bdir, record_transitions=False, cancel_event=cancel_event, q_map=q_map
+            ): bid
             for bid, bdir in branch_specs
         }
-        pending = set(fut_map)
-        candidates: list[BranchCandidateResult] = []
-        errors: dict[str, str] = {}
+        pending, candidates, errors, term_tmo = set(fut_map), [], {}, []
         hard_dl = (time.monotonic() + self._cfg.branch_deadline_s) if self._cfg.branch_deadline_s is not None else None
-        grace_dl: float | None = None
-        term_tmo: list[str] = []
+        grace_dl = None
         try:
             while pending:
                 dls = [d for d in (hard_dl, grace_dl) if d is not None]
@@ -470,20 +440,17 @@ class V5Workflow:
                 done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
                 if not done:
                     break
-                for fut in done:
-                    try:
-                        cand = fut.result()
-                    except Exception as exc:
-                        errors[fut_map[fut]] = _short_err(exc)
-                        continue
-                    if cand is None:
-                        continue
-                    candidates.append(cand)
-                    if cand.receipt.decision.stage2a_unlock_allowed and grace_dl is None:
-                        if self._cfg.post_unlock_grace_s is not None:
-                            grace_dl = time.monotonic() + self._cfg.post_unlock_grace_s
+                if self._drain_done(done, fut_map, candidates, errors) and grace_dl is None:
+                    if self._cfg.post_unlock_grace_s is not None:
+                        grace_dl = time.monotonic() + self._cfg.post_unlock_grace_s
         finally:
-            term_tmo = self._cancel_pending(pending, cancel_event, fut_map, accepts_kwarg(self._builder_fn, "cancel_event"))
+            ready_now = {f for f in pending if f.done()}
+            if ready_now:
+                pending -= ready_now
+                self._drain_done(ready_now, fut_map, candidates, errors)
+            term_tmo = self._cancel_pending(
+                pending, cancel_event, fut_map, accepts_kwarg(self._builder_fn, "cancel_event"), q_map
+            )
             pool.shutdown(wait=False, cancel_futures=True)
         return candidates, sorted(fut_map[f] for f in pending), term_tmo, errors
 
@@ -494,36 +461,24 @@ class V5Workflow:
             if promoted_digest != expected_digest:
                 raise SchemaError(f"Promoted bundle digest {promoted_digest} != expected digest {expected_digest}")
 
-    def _try_salvage_timed_out(
-        self, branch_specs: Sequence[tuple[str, Path]], timed_out: list[str], terminated_ids: list[str]
-    ) -> tuple[list[BranchCandidateResult], list[str], set[str]]:
+    def _try_salvage_timed_out(self, branch_specs, timed_out, terminated_ids):
         rescued, remaining = salvage_timed_out_branches(
             branch_specs, timed_out, terminated_ids, self._eval_stage2a, self._cfg.state_dir
         )
-        cands: list[BranchCandidateResult] = []
-        s_ids: set[str] = set()
+        cands, s_ids = [], set()
         for bid, snap_dir, rcpt in rescued:
             _write_json(self._cfg.state_dir / "branches" / bid / "stage2a_receipt.json", _receipt_to_dict(rcpt) or {})
             cands.append(BranchCandidateResult(bid, snap_dir, rcpt, _compute_rank_key(rcpt)))
             s_ids.add(bid)
         return cands, remaining, s_ids
 
-    def _build_branch_summary(
-        self,
-        candidates: Sequence[BranchCandidateResult],
-        salvaged_ids: set[str],
-        timed_out: Sequence[str],
-        errors: Mapping[str, str],
-    ) -> list[dict[str, Any]]:
+    def _build_branch_summary(self, candidates, salvaged_ids, timed_out, errors):
         summary = [
             {**self._branch_summary_row(c), **({"status": "salvaged_after_timeout"} if c.branch_id in salvaged_ids else {})}
             for c in sorted(candidates, key=lambda c: (c.rank_key, c.branch_id))
         ]
-        summary.extend({"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": "timed_out"} for bid in timed_out)
-        summary.extend(
-            {"branch_id": bid, "rank_key": None, "unlock_allowed": False, "status": f"error: {msg}"}
-            for bid, msg in sorted(errors.items())
-        )
+        failed = [(b, "timed_out") for b in timed_out] + [(b, f"error: {m}") for b, m in sorted(errors.items())]
+        summary.extend({"branch_id": b, "rank_key": None, "unlock_allowed": False, "status": st} for b, st in failed)
         return summary
 
     def _run_stage2a_stage(self) -> tuple[BranchCandidateResult, list[dict[str, Any]]]:
@@ -532,6 +487,8 @@ class V5Workflow:
             cand = self._run_single_branch("branch_0", self._cfg.app_dir, record_transitions=True)
             if cand is None:
                 raise RuntimeError("Single Stage-2a branch cancelled unexpectedly")
+            if cand.receipt.decision.stage2a_unlock_allowed:
+                snapshot_repair_support(self._cfg.app_dir, self._cfg.state_dir, cand.receipt.committed_digest)
             return cand, [self._branch_summary_row(cand)]
 
         self._record(WorkflowState.STAGE2A_BUILD)
@@ -554,6 +511,8 @@ class V5Workflow:
         winner = candidates[0]
         if winner.receipt.decision.stage2a_unlock_allowed:
             self._promote_and_verify(winner.work_dir, winner.receipt.committed_digest)
+            src_sup = self._cfg.state_dir / "branches" / winner.branch_id
+            snapshot_repair_support(src_sup if src_sup.is_dir() else winner.work_dir, self._cfg.state_dir, winner.receipt.committed_digest)
         return winner, summary
 
     @staticmethod
@@ -602,6 +561,7 @@ class V5Workflow:
             self._promote_and_verify(repair_dir, digest_b)
             _write_json(self._cfg.state_dir / "stage2a_receipt.json", _receipt_to_dict(receipt_b) or {})
             _write_json(self._cfg.state_dir / "review_ledger.json", merged.to_dict())
+            snapshot_repair_support(repair_dir, self._cfg.state_dir, digest_b)
             return receipt_b, digest_b, merged, {"round": r_idx, "promoted": True, "new_digest": digest_b}
         except Exception as exc:
             try:
@@ -614,6 +574,26 @@ class V5Workflow:
             if not keep_bak:
                 shutil.rmtree(tx_bak, ignore_errors=True)
 
+    def _run_repair_closure(
+        self, r_idx: int, repair_dir: Path, digests: tuple[str, str], cur_ledger: ReviewLedger, receipt_b: Any
+    ) -> tuple[ReviewLedger | None, str | None]:
+        cur_digest, digest_b = digests
+        s2a_b_path = _write_json(self._cfg.state_dir / f"stage2a_receipt_repair_{r_idx}.json", _receipt_to_dict(receipt_b) or {})
+        claim_ids = tuple(_get_field(self._cfg.holdout_config, "claim_ids", ()) or ())
+        cl_prompt = _compose_critic_closure_prompt(
+            repair_dir, (cur_digest, digest_b), s2a_b_path, cur_ledger.open_findings(cur_digest), claim_ids
+        )
+        if self._critic_closure_fn is None:
+            return None, "missing_critic_closure_fn"
+        try:
+            raw_cl = self._critic_closure_fn(cl_prompt, repair_dir, digest_b)
+            merged = merge_critic_closure(
+                raw_cl, ledger_a=cur_ledger, committed_digest=digest_b, critic_family=self._cfg.critic_family
+            )
+            return merged, None
+        except Exception as exc:
+            return None, f"closure_error: {_short_err(exc)}"
+
     def _run_one_critic_repair(
         self,
         r_idx: int,
@@ -622,9 +602,21 @@ class V5Workflow:
         repairable: Sequence[ReviewFinding],
     ) -> tuple[Any | None, str | None, ReviewLedger | None, dict[str, Any]]:
         repair_dir = self._cfg.state_dir / f"critic_repair_{r_idx}"
-        clone_for_branch(self._cfg.app_dir, repair_dir, self._cfg.state_dir)
+        clone_for_branch(
+            self._cfg.app_dir, repair_dir, self._cfg.state_dir, exclude_roots=("scripts", "calib", "analysis")
+        )
+        sup_dir = self._cfg.state_dir / "repair_support" / cur_digest.replace(":", "_")
+        staged_sup = overlay_repair_support(sup_dir, repair_dir, anchor_dir=self._cfg.state_dir)
+        dl_s = self._cfg.critic_repair_deadline_s
+        prompt = _compose_critic_repair_prompt(repair_dir, r_idx, repairable, dl_s, has_support=bool(staged_sup))
         try:
-            meta = self._builder_fn(_compose_critic_repair_prompt(repair_dir, r_idx, repairable), repair_dir, f"critic_repair_{r_idx}")
+            meta, timed_out, terminated = run_builder_with_deadline(
+                self._call_builder, prompt, repair_dir, f"critic_repair_{r_idx}", dl_s,
+                has_cancel=accepts_kwarg(self._builder_fn, "cancel_event"),
+            )
+            if timed_out:
+                why = "critic_repair_deadline" if terminated else "critic_repair_unterminated"
+                return None, None, None, {"round": r_idx, "promoted": False, "reason": why, "terminated": terminated}
             receipt_b = self._eval_stage2a(repair_dir, meta)
         except Exception as exc:
             return None, None, None, {"round": r_idx, "promoted": False, "reason": f"builder_or_eval_error: {_short_err(exc)}"}
@@ -632,21 +624,9 @@ class V5Workflow:
         if not receipt_b.decision.stage2a_unlock_allowed or not digest_b or digest_b == cur_digest:
             why = "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged"
             return None, None, None, {"round": r_idx, "promoted": False, "reason": why}
-        s2a_b_path = _write_json(self._cfg.state_dir / f"stage2a_receipt_repair_{r_idx}.json", _receipt_to_dict(receipt_b) or {})
-        claim_ids = tuple(_get_field(self._cfg.holdout_config, "claim_ids", ()) or ())
-        cl_prompt = _compose_critic_closure_prompt(
-            repair_dir, (cur_digest, digest_b), s2a_b_path, cur_ledger.open_findings(cur_digest), claim_ids
-        )
-        closure_fn = self._critic_closure_fn
-        if closure_fn is None:
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": "missing_critic_closure_fn"}
-        try:
-            raw_cl = closure_fn(cl_prompt, repair_dir, digest_b)
-            merged = merge_critic_closure(
-                raw_cl, ledger_a=cur_ledger, committed_digest=digest_b, critic_family=self._cfg.critic_family
-            )
-        except Exception as exc:
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": f"closure_error: {_short_err(exc)}"}
+        merged, err_reason = self._run_repair_closure(r_idx, repair_dir, (cur_digest, digest_b), cur_ledger, receipt_b)
+        if merged is None:
+            return None, None, None, {"round": r_idx, "promoted": False, "reason": err_reason or "closure_error"}
         return self._commit_repair_tx(r_idx, repair_dir, receipt_b, digest_b, merged)
 
     def _maybe_run_critic_repair(
@@ -671,6 +651,8 @@ class V5Workflow:
             info["attempted"] = True
             next_r, next_d, next_l, r_rec = self._run_one_critic_repair(r_idx, cur_d, cur_l, repairable)
             info["rounds"].append(r_rec)
+            if r_rec.get("terminated") is False:
+                info["unterminated"] = True
             if next_r is None or next_d is None or next_l is None:
                 break
             cur_r, cur_d, cur_l = next_r, next_d, next_l
@@ -684,7 +666,7 @@ class V5Workflow:
         restored: list[str],
         extras: Mapping[str, Any] | None = None,
     ) -> None:
-        ex = dict(extras or {})
+        ex = extras or {}
         payload = {
             **result.to_dict(), "is_deep": self._cfg.is_deep,
             "builder_family": self._cfg.builder_family, "critic_family": self._cfg.critic_family,
@@ -738,7 +720,33 @@ class V5Workflow:
         combined_err = pub_err or render_err
         final_st = WorkflowState.BLOCKED if (restored or combined_err) else WorkflowState.PUBLISHED
         _write_host_decision(self._cfg.app_dir, holdout_receipt.decision, committed_digest, final_st)
-        return numbers_path, restored, combined_err, brief_render
+        return numbers_path, restored, combined_err, brief_render, final_st
+
+    def _run_holdout_and_publish(self, winner, branch_summary, committed_digest, ledger, meta) -> V5RunResult:
+        has_cf, critic_err, repair_info = meta
+        self._record(WorkflowState.HOST_HOLDOUT_EVAL)
+        updated_cfg = _update_holdout_config(
+            self._cfg.holdout_config, ledger, has_cf, s2a_receipt=winner.receipt, committed_digest=committed_digest
+        )
+        ho = self._holdout_eval(
+            self._cfg.app_dir, self._cfg.vault_dir, self._cfg.state_dir / "holdout_ledger.json",
+            updated_cfg, policy=self._policy,
+        )
+        if ho.decision.verdict == StudyVerdict.INVALID:
+            return self._finalize_blocked(
+                winner, branch_summary, committed_digest, holdout_receipt=ho, ledger=ledger,
+                extras={"critic_error": critic_err, "critic_repair": repair_info},
+            )
+        nums, restored, pub_err, brief_render, final_st = self._publish_outputs(ho)
+        self._record(final_st)
+        res = V5RunResult(
+            final_st, winner.branch_id, winner.receipt, ho, ho.decision, ledger, str(nums), tuple(self._transitions)
+        )
+        self._write_workflow_receipt(
+            res, branch_summary, restored,
+            {"critic_error": critic_err or pub_err, "critic_repair": repair_info, "brief_render": brief_render},
+        )
+        return res
 
     def run(self) -> V5RunResult:
         """Execute the clean v5 state machine end-to-end."""
@@ -757,40 +765,17 @@ class V5Workflow:
 
         self._record(WorkflowState.COMMITTED)
         s2a_path = _write_json(self._cfg.state_dir / "stage2a_receipt.json", _receipt_to_dict(s2a_receipt) or {})
-        ledger, has_cross_family, critic_err = self._run_critic_stage(committed_digest, s2a_path)
+        ledger, has_cf, critic_err = self._run_critic_stage(committed_digest, s2a_path)
         s2a_receipt, committed_digest, ledger, repair_info = self._maybe_run_critic_repair(
-            s2a_receipt, committed_digest, ledger, has_cross_family
+            s2a_receipt, committed_digest, ledger, has_cf
         )
         winner = dataclasses.replace(winner, receipt=s2a_receipt)
-
-        self._record(WorkflowState.HOST_HOLDOUT_EVAL)
-        updated_cfg = _update_holdout_config(
-            self._cfg.holdout_config, ledger, has_cross_family, s2a_receipt=s2a_receipt, committed_digest=committed_digest
-        )
-        holdout_receipt = self._holdout_eval(
-            self._cfg.app_dir, self._cfg.vault_dir, self._cfg.state_dir / "holdout_ledger.json",
-            updated_cfg, policy=self._policy,
-        )
-        if holdout_receipt.decision.verdict == StudyVerdict.INVALID:
+        if repair_info.get("unterminated"):
             return self._finalize_blocked(
-                winner, branch_summary, committed_digest,
-                holdout_receipt=holdout_receipt, ledger=ledger,
-                extras={"critic_error": critic_err, "critic_repair": repair_info},
+                winner, branch_summary, committed_digest, ledger=ledger,
+                extras={"critic_error": critic_err or "critic_repair_unterminated", "critic_repair": repair_info},
             )
-
-        numbers_path, restored, pub_err, brief_render = self._publish_outputs(holdout_receipt)
-        final_st = WorkflowState.BLOCKED if (restored or pub_err) else WorkflowState.PUBLISHED
-        self._record(final_st)
-        result = V5RunResult(
-            final_state=final_st, winning_branch=winner.branch_id, stage2a_receipt=s2a_receipt,
-            holdout_receipt=holdout_receipt, decision=holdout_receipt.decision, review_ledger=ledger,
-            host_numbers_path=str(numbers_path), transitions=tuple(self._transitions),
-        )
-        self._write_workflow_receipt(
-            result, branch_summary, restored,
-            {"critic_error": critic_err or pub_err, "critic_repair": repair_info, "brief_render": brief_render},
-        )
-        return result
+        return self._run_holdout_and_publish(winner, branch_summary, committed_digest, ledger, (has_cf, critic_err, repair_info))
 
 
 __all__ = [

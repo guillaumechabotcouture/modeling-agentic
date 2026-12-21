@@ -7,16 +7,27 @@ symlink refusal, and template archival. Zero domain literals.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import hashlib
 import json
 import math
+import os
 import re
+import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
 from v3.host_cleanroom import (
+    CleanroomError,
+    CleanroomForecastProxy,
+    audit_all_posteriors,
+    compute_bundle_digest,
+    load_ensemble_draws,
     load_hyp_posterior_cols,
     read_text_nofollow,
     viol_to_dict,
@@ -31,7 +42,7 @@ from v3.prompts.v5_templates import (
     V5_STAGE2A_REPAIR_PROMPT,
     V5_STAGE5_PUBLISH_PROMPT,
 )
-from v3.schema import ReviewFinding, SchemaError
+from v3.schema import ManifestV2, ReviewFinding, SchemaError
 
 __all__ = [
     "canonical_cols_equal",
@@ -43,10 +54,24 @@ __all__ = [
     "compose_repair_prompt",
     "extract_wape",
     "fold_duplicates_full",
+    "get_field",
+    "overlay_repair_support",
+    "rank_key_json",
+    "receipt_to_dict",
     "render_brief_checked",
     "render_host_numbers",
     "render_publication_brief",
+    "run_builder_with_deadline",
+    "run_preflight",
+    "short_err",
+    "snapshot_repair_support",
+    "validate_opt_timeout",
+    "write_json_nofollow",
 ]
+
+_SUPPORT_DIRS = ("scripts", "calib", "analysis")
+_SUPPORT_EXTS = frozenset({".py", ".yaml", ".yml", ".json", ".toml", ".txt", ".md", ".sh", ".cfg", ".ini", ".r", ".R"})
+_SUPPORT_MAX_BYTES = 2 * 1024 * 1024
 
 _WAPE_KEYS = ("pooled_wape", "equal_group_wape", "wape", "overall_wape", "mean_wape")
 _POINT_COLS = ("point", "median", "mean", "value", "p50")
@@ -69,10 +94,22 @@ def _to_finite(val: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+def get_field(obj: Any, name: str, default: Any = None) -> Any:
+    """Safely read a key or attribute from a mapping or dataclass."""
     if obj is None:
         return default
     return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+
+
+_get_field = get_field
+
+
+def write_json_nofollow(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Unlink symlink target if present and atomically write JSON payload."""
+    if path.is_symlink():
+        path.unlink()
+    write_json_atomic(path, payload)
+    return path
 
 
 def extract_wape(report: Any, *, conservative: bool = False) -> float | None:
@@ -371,10 +408,23 @@ def compose_critic_prompt(app_dir: Path, committed_digest: str, claim_ids: Seque
     )
 
 
-def compose_critic_repair_prompt(work_dir: Path, round_num: int, findings: Sequence[ReviewFinding]) -> str:
+def compose_critic_repair_prompt(
+    work_dir: Path,
+    round_num: int,
+    findings: Sequence[ReviewFinding],
+    deadline_s: float | None = None,
+    *,
+    has_support: bool = False,
+) -> str:
     """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
     payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
-    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n```json\n{payload}\n```\n"
+    extras = ""
+    if has_support:
+        extras += "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n"
+    if deadline_s is not None:
+        dl_min = max(1, int(round(deadline_s / 60.0)))
+        extras += f"Wall-clock deadline: ~{dl_min} min ({int(deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{extras}```json\n{payload}\n```\n"
 
 
 def compose_critic_closure_prompt(
@@ -446,3 +496,301 @@ def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
         if n_full > 0 and n_full == n_fold and canonical_cols_equal(full_cols, fold_cols):
             return True
     return False
+
+
+def validate_opt_timeout(val: float | None, name: str, *, allow_zero: bool = False) -> float | None:
+    """Validate an optional finite timeout scalar."""
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be None or a finite number, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
+        cmp_s = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{name} must be finite {cmp_s}, got {val!r}")
+    return fv
+
+
+def short_err(exc: Exception) -> str:
+    """Format a compact single-line exception description."""
+    msg = " ".join(str(exc).split())[:200]
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def receipt_to_dict(receipt: Any) -> dict[str, Any] | None:
+    """Convert receipt dataclass/object to a JSON-safe mapping."""
+    if receipt is None:
+        return None
+    if hasattr(receipt, "to_dict") and callable(receipt.to_dict):
+        return receipt.to_dict()
+    if dataclasses.is_dataclass(receipt):
+        return dataclasses.asdict(receipt)
+    return {"repr": repr(receipt)}
+
+
+def rank_key_json(rank_key: tuple[int, int, int, int, int, float]) -> list[Any]:
+    """Serialize 6-tuple workflow rank key to JSON-safe list."""
+    return [
+        rank_key[0], rank_key[1], rank_key[2], rank_key[3], rank_key[4],
+        rank_key[5] if math.isfinite(rank_key[5]) else None,
+    ]
+
+
+def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == stop_at or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def _is_allowed_support_file(path: Path, sub_root: Path) -> bool:
+    if _has_symlink_ancestor(path, sub_root) or not path.is_file():
+        return False
+    rel_parts = path.relative_to(sub_root).parts
+    if any(p.startswith(".") or p == "__pycache__" for p in rel_parts):
+        return False
+    if path.suffix not in _SUPPORT_EXTS:
+        return False
+    try:
+        return path.stat().st_size <= _SUPPORT_MAX_BYTES
+    except OSError:
+        return False
+
+
+_O_NF = getattr(os, "O_NOFOLLOW", 0)
+_O_DIR = getattr(os, "O_DIRECTORY", 0)
+_O_NB = getattr(os, "O_NONBLOCK", 0)
+
+
+def _iter_support_rels(root: Path):
+    for sub in _SUPPORT_DIRS:
+        sub_root = root / sub
+        if sub_root.is_symlink() or not sub_root.is_dir():
+            continue
+        for item in sorted(sub_root.rglob("*")):
+            if _is_allowed_support_file(item, sub_root):
+                yield Path(sub) / item.relative_to(sub_root)
+
+
+def _open_dir_confined(root: Path, parts: Sequence[str], *, create: bool) -> int:
+    """Open root/parts via chained dir_fd + O_DIRECTORY | O_NOFOLLOW; raises OSError on any symlink."""
+    cur_fd = os.open(root, os.O_RDONLY | _O_DIR | _O_NF)
+    try:
+        for part in parts:
+            if part in ("", ".", ".."):
+                raise OSError("invalid relative path part")
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            nxt_fd = os.open(part, os.O_RDONLY | _O_DIR | _O_NF, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        raise
+
+
+def _safe_copy_confined(src_root: Path, src_rel: Path, dst_root: Path, dst_rel: Path) -> bool:
+    """Copy src_root/src_rel -> dst_root/dst_rel using dir_fd + O_NOFOLLOW on BOTH ends with byte cap."""
+    sdir = ddir = sfd = dfd = -1
+    created = False
+    try:
+        sdir = _open_dir_confined(src_root, src_rel.parts[:-1], create=False)
+        sfd = os.open(src_rel.name, os.O_RDONLY | _O_NF | _O_NB, dir_fd=sdir)
+        st = os.fstat(sfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > _SUPPORT_MAX_BYTES:
+            return False
+        ddir = _open_dir_confined(dst_root, dst_rel.parts[:-1], create=True)
+        dfd = os.open(dst_rel.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NF, 0o644, dir_fd=ddir)
+        created, total = True, 0
+        with os.fdopen(sfd, "rb") as fin, os.fdopen(dfd, "wb") as fout:
+            sfd = dfd = -1
+            while chunk := fin.read(65536):
+                total += len(chunk)
+                if total > _SUPPORT_MAX_BYTES:
+                    raise ValueError("support_size_exceeded")
+                fout.write(chunk)
+        return True
+    except (OSError, ValueError):
+        if created and ddir >= 0:
+            try:
+                os.unlink(dst_rel.name, dir_fd=ddir)
+            except OSError:
+                pass
+        return False
+    finally:
+        for fd in (sfd, dfd, sdir, ddir):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _rmtree_at(parent_fd: int, name: str) -> None:
+    """Recursively delete name under parent_fd using dir_fd + O_NOFOLLOW (never follows symlinks)."""
+    fd = os.open(name, os.O_RDONLY | _O_DIR | _O_NF, dir_fd=parent_fd)
+    try:
+        for ent in list(os.scandir(fd)):
+            if ent.is_dir(follow_symlinks=False):
+                _rmtree_at(fd, ent.name)
+            else:
+                os.unlink(ent.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _clear_snapshot_dest(state_dir: Path, safe_dig: str) -> bool:
+    sup_fd = -1
+    try:
+        sup_fd = _open_dir_confined(state_dir, ("repair_support",), create=False)
+        try:
+            _rmtree_at(sup_fd, safe_dig)
+        except FileNotFoundError:
+            pass
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if sup_fd >= 0:
+            os.close(sup_fd)
+
+
+def snapshot_repair_support(src_dir: Path, state_dir: Path, digest: str) -> Path | None:
+    """Snapshot symlink-free regular calibration/analysis source files privately under state_dir."""
+    safe_dig = re.sub(r"[^A-Za-z0-9_.-]+", "_", digest or "")
+    if (
+        src_dir.is_symlink() or not src_dir.is_dir() or state_dir.is_symlink() or not state_dir.is_dir()
+        or safe_dig in ("", ".", "..") or not _clear_snapshot_dest(state_dir, safe_dig)
+    ):
+        return None
+    copied = sum(
+        1 for rel in _iter_support_rels(src_dir)
+        if _safe_copy_confined(src_dir, rel, state_dir, Path("repair_support") / safe_dig / rel)
+    )
+    return (state_dir / "repair_support" / safe_dig) if copied > 0 else None
+
+
+def overlay_repair_support(support_dir: Path | None, repair_dir: Path, *, anchor_dir: Path | None = None) -> list[str]:
+    """Overlay private regular support files into repair_dir without following symlinks or overwriting."""
+    if (
+        support_dir is None or support_dir.is_symlink() or not support_dir.is_dir()
+        or repair_dir.is_symlink() or not repair_dir.is_dir()
+    ):
+        return []
+    src_anchor, base_rel = support_dir, Path()
+    if anchor_dir is not None:
+        if anchor_dir.is_symlink() or not anchor_dir.is_dir() or _has_symlink_ancestor(support_dir, anchor_dir):
+            return []
+        try:
+            base_rel, src_anchor = support_dir.relative_to(anchor_dir), anchor_dir
+        except ValueError:
+            return []
+    return [
+        rel.as_posix() for rel in _iter_support_rels(support_dir)
+        if _safe_copy_confined(src_anchor, base_rel / rel, repair_dir, rel)
+    ]
+
+
+def run_builder_with_deadline(
+    call_fn: Any,
+    prompt: str,
+    work_dir: Path,
+    tag: str,
+    deadline_s: float | None,
+    *,
+    has_cancel: bool = False,
+    cancel_grace_s: float | None = None,
+) -> tuple[Mapping[str, Any] | None, bool, bool]:
+    """Invoke a builder with a wall-clock deadline; requires affirmative reap_quiesced=True on cancel."""
+    if deadline_s is None:
+        return call_fn(prompt, work_dir, tag, None), False, True
+    grace_s = float(cancel_grace_s) if cancel_grace_s is not None else (12.0 if has_cancel else 0.25)
+    cancel_ev = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(call_fn, prompt, work_dir, tag, cancel_ev)
+    done_ok = False
+    try:
+        done, _ = wait({fut}, timeout=deadline_s)
+        if done:
+            done_ok = True
+            return fut.result(), False, True
+        cancel_ev.set()
+        done2, _ = wait({fut}, timeout=grace_s)
+        if not done2:
+            return None, True, False
+        done_ok = True
+        try:
+            res_c = fut.result()
+        except Exception:
+            return None, True, False
+        quiesced = isinstance(res_c, Mapping) and res_c.get("reap_quiesced") is True
+        return None, True, quiesced
+    finally:
+        pool.shutdown(wait=done_ok, cancel_futures=True)
+
+
+def _pf_fail(code: FailureCode, subject: str, detail: str) -> Violation:
+    return Violation(code, CheckState.FAIL, subject, detail=detail)
+
+
+def _run_preflight_probes(app_root: Path, manifest: ManifestV2, pol: PolicyThresholds, opts: Mapping[str, Any], probes_fn: Any):
+    orig, hor, act = opts.get("origin"), opts.get("horizon"), opts.get("active")
+    if orig is None or hor is None or int(hor) < 1 or not act or not manifest.contract_levers:
+        msg = "--probes requires --origin, --horizon (>=1), --active, and declared contract_levers"
+        return {"ran": False, "levers": {}}, [_pf_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight:probes", msg)]
+    try:
+        draws = load_ensemble_draws(app_root, manifest, 8)
+        return probes_fn(app_root, manifest, draws, pol, opts)
+    except (CleanroomError, SchemaError) as exc:
+        code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
+        return {"ran": False, "levers": {}}, [_pf_fail(code, "preflight:probes", str(exc))]
+
+
+def run_preflight(
+    app_dir: Path,
+    *,
+    smoke: bool,
+    is_deep: bool,
+    timeout_s: int,
+    probe_opts: Mapping[str, Any] | None = None,
+    probes_fn: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Run local manifest, digest, posterior, optional cleanroom smoke, and optional probe checks."""
+    pol, app_root = PolicyThresholds(), app_dir.resolve()
+    payload: dict[str, Any] = {
+        "ok": False, "app_dir": str(app_root), "committed_digest": None,
+        "manifest_ok": False, "posterior_ok": False, "smoke_ok": None, "probes_ok": None, "violations": [],
+    }
+    try:
+        manifest = ManifestV2.from_yaml_file(app_root / "output" / "manifest.yaml")
+        payload["manifest_ok"], payload["committed_digest"] = True, compute_bundle_digest(app_root)
+    except SchemaError as exc:
+        payload["violations"] = [viol_to_dict(_pf_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight", str(exc)))]
+        return payload, 1
+    p_viols, post_sum = audit_all_posteriors(app_root, manifest, pol, is_deep)
+    payload["posterior_summary"], payload["posterior_ok"] = post_sum, len(p_viols) == 0
+    all_v = list(p_viols)
+    if smoke:
+        try:
+            payload["smoke_ok"] = bool(CleanroomForecastProxy(app_root, timeout_s=timeout_s).smoke_check().get("ok"))
+        except (CleanroomError, SchemaError) as exc:
+            code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
+            all_v.append(_pf_fail(code, "preflight:smoke", str(exc)))
+            payload["smoke_ok"] = False
+    if probe_opts and probe_opts.get("enabled") and probes_fn is not None:
+        p_sum, pv = _run_preflight_probes(app_root, manifest, pol, {**probe_opts, "timeout_s": timeout_s}, probes_fn)
+        payload["probe_summary"], payload["probes_ok"] = p_sum, len(pv) == 0
+        all_v.extend(pv)
+    payload["violations"] = [viol_to_dict(v) for v in all_v]
+    payload["ok"] = len(all_v) == 0
+    return payload, (0 if payload["ok"] else 1)

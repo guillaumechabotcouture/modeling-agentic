@@ -71,6 +71,7 @@ class V5StudySpec:
     branch_deadline_s: float | None = None
     post_unlock_grace_s: float | None = None
     max_critic_repair_rounds: int | None = None
+    critic_repair_deadline_s: float | None = None
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -429,6 +430,7 @@ def _build_eval_bundle(
         branch_deadline_s=_opt_timeout(doc.get("branch_deadline_s"), "branch_deadline_s"),
         post_unlock_grace_s=_opt_timeout(doc.get("post_unlock_grace_s"), "post_unlock_grace_s", allow_zero=True),
         max_critic_repair_rounds=_opt_nonneg_int(doc.get("max_critic_repair_rounds"), "max_critic_repair_rounds"),
+        critic_repair_deadline_s=_opt_timeout(doc.get("critic_repair_deadline_s"), "critic_repair_deadline_s"),
     )
 
 
@@ -540,34 +542,27 @@ def _branch_env(tmp_root: Path, name: str, parallel_branches: int = 1) -> dict[s
     }
 
 
-def _watch_cancel_token(cancel_event: threading.Event, done_ev: threading.Event, token: str) -> None:
-    from v3.adapters._proc import reap_tagged_processes
+def _watch_cancel_token(cancel_event, done_ev, token: str) -> None:
+    from v3.adapters._proc import reap_tagged_processes_detailed
 
     while not done_ev.is_set():
         if cancel_event.wait(timeout=0.05):
             while not done_ev.is_set():
-                reap_tagged_processes([token], grace_s=2.0)
+                reap_tagged_processes_detailed([token], grace_s=2.0)
                 if done_ev.wait(timeout=0.2):
                     return
             return
 
 
-def _run_cancellable_builder(
-    args: Any,
-    full_prompt: str,
-    work_dir: Path,
-    paths: tuple[Path, Path],
-    opts: dict[str, Any],
-    cancel_event: threading.Event | None,
-) -> dict[str, Any]:
+def _run_cancellable_builder(args, full_prompt: str, work_dir: Path, paths, opts, cancel_event) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
-        raise RuntimeError("Builder cancelled before invocation")
+        return {"rc": 143, "timed_out": False, "cancelled": True, "reap_quiesced": True}
     br_tok = f"v5br_{os.getpid()}_{secrets.token_hex(6)}"
     env_map = {**dict(opts.get("extra_env") or {}), "_V5_BRANCH_TOKEN": br_tok, "_V3_RUN_PROC_TOKEN": br_tok}
     run_opts = {**opts, "extra_env": env_map}
     cfg_dir, log_path = paths
     done_ev = threading.Event()
-    watcher: threading.Thread | None = None
+    watcher = None
     if cancel_event is not None:
         watcher = threading.Thread(
             target=_watch_cancel_token, args=(cancel_event, done_ev, br_tok), daemon=True, name="v5_cancel_reaper"
@@ -582,8 +577,14 @@ def _run_cancellable_builder(
         done_ev.set()
         if watcher is not None:
             watcher.join(timeout=0.5)
+    if cancel_event is not None and cancel_event.is_set():
+        from v3.adapters._proc import reap_tagged_processes_detailed
+
+        rr = reap_tagged_processes_detailed([br_tok], grace_s=2.0)
+        ok_q = bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
+        return {**res, "cancelled": True, "reap_quiesced": ok_q}
     _check_cli_ok(res, "Builder")
-    return res
+    return {**res, "reap_quiesced": True}
 
 
 def _run_ro_critic(
@@ -674,6 +675,7 @@ def add_v5_cli_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--v5-branch-deadline", type=float, default=None, help="Hard Stage-2a branch deadline in seconds")
     ap.add_argument("--v5-post-unlock-grace", type=float, default=None, help="Grace window (s) for siblings after first unlock")
     ap.add_argument("--v5-max-critic-repairs", type=int, default=None, help="Bounded pre-holdout critic repair rounds")
+    ap.add_argument("--v5-critic-repair-deadline", type=float, default=None, help="Hard critic-repair deadline in seconds")
 
 
 def _check_v5_unsupported_flags(args: Any, ap: argparse.ArgumentParser) -> None:
@@ -718,6 +720,7 @@ def _make_workflow_config(
     cli_dl = getattr(args, "v5_branch_deadline", None)
     cli_gr = getattr(args, "v5_post_unlock_grace", None)
     cli_cr = getattr(args, "v5_max_critic_repairs", None)
+    cli_cdl = getattr(args, "v5_critic_repair_deadline", None)
     spec_cr = spec.max_critic_repair_rounds if spec.max_critic_repair_rounds is not None else 1
     return V5WorkflowConfig(
         app_dir=app_dir, state_dir=state_dir, vault_dir=vault_dir,
@@ -727,6 +730,7 @@ def _make_workflow_config(
         max_critic_repair_rounds=int(cli_cr if cli_cr is not None else spec_cr),
         branch_deadline_s=cli_dl if cli_dl is not None else spec.branch_deadline_s,
         post_unlock_grace_s=cli_gr if cli_gr is not None else spec.post_unlock_grace_s,
+        critic_repair_deadline_s=cli_cdl if cli_cdl is not None else spec.critic_repair_deadline_s,
     )
 
 

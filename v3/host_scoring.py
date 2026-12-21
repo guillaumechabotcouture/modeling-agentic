@@ -271,18 +271,23 @@ def _check_finite(pred_df, cols, split):
     return viols
 
 
-def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing):
+def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, *, independent_oos=False):
     viols = []
     if n_rows == 0 and not existing:
         viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:alignment", "zero matched obs rows"))
     cands = [w for w in (pooled_wape, eq_wape) if w is not None]
-    eff_wape = max(cands) if cands else None
-    if split == "train" and eff_wape is not None and (not math.isfinite(eff_wape) or eff_wape > policy.train_wape_max):
+    has_nonfin = any(not math.isfinite(w) for w in cands)
+    eff_wape = float("inf") if has_nonfin else (max(cands) if cands else None)
+    if split == "train" and eff_wape is not None and (has_nonfin or eff_wape > policy.train_wape_max):
         msg = f"train WAPE {eff_wape:.4f} > {policy.train_wape_max}"
         viols.append(_fail(FailureCode.TRAIN_FIT_FAIL, "train:wape", msg, _fin(eff_wape), policy.train_wape_max))
-    if split == "rolling" and eff_wape is not None and (not math.isfinite(eff_wape) or eff_wape > policy.rolling_wape_max):
-        msg = f"rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
-        viols.append(_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
+    if split == "rolling" and eff_wape is not None and (has_nonfin or eff_wape > policy.rolling_wape_max):
+        if independent_oos and not has_nonfin:
+            msg = f"independent OOS rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
+            viols.append(_fail(FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
+        else:
+            msg = f"rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
+            viols.append(_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
     return viols
 
 
@@ -356,6 +361,7 @@ def score_predictions(
     target_cols: Sequence[str],
     policy: PolicyThresholds,
     period_col: str = "period",
+    independent_oos: bool = False,
 ) -> SplitScoreReport:
     """Score predictive trajectories against observations on WAPE, 95% PI coverage, and CRPS."""
     keys, s_viols = _validate_inputs(pred_df, obs_df, split, target_cols, period_col)
@@ -370,7 +376,7 @@ def score_predictions(
     norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
     stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split)
-    viols.extend(_gate_viols(split, stats[1], stats[2], stats[0], policy, viols))
+    viols.extend(_gate_viols(split, stats[1], stats[2], stats[0], policy, viols, independent_oos=independent_oos))
     return SplitScoreReport(split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], tuple(viols), stats[7])
 
 

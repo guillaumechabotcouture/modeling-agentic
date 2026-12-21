@@ -701,16 +701,21 @@ def apply_rolling_provenance(
     return []
 
 
-def clone_for_branch(app_dir: Path, branch_dir: Path, state_dir: Path) -> None:
-    """Clone workspace into an isolated branch directory excluding __pycache__, .git, and state_dir."""
+def clone_for_branch(app_dir: Path, branch_dir: Path, state_dir: Path, *, exclude_roots: Sequence[str] = ()) -> None:
+    """Clone workspace into an isolated branch directory excluding symlinks, hardlinks, state_dir, and exclude_roots."""
     if branch_dir.exists():
         shutil.rmtree(branch_dir)
     branch_dir.parent.mkdir(parents=True, exist_ok=True)
-    state_res = state_dir.resolve()
+    app_res, state_res, ex_set = app_dir.resolve(), state_dir.resolve(), frozenset(r.lower() for r in exclude_roots)
 
-    def _ignore(src: str, names: list[str]) -> set[str]:
+    def _skip(p, is_root):
+        if p.name in ("__pycache__", ".git") or (is_root and p.name.lower() in ex_set) or p.is_symlink():
+            return True
+        return (not p.is_dir() and p.lstat().st_nlink != 1) or p.resolve() == state_res
+
+    def _ignore(src, names):
         src_p = Path(src).resolve()
-        return {n for n in names if n in ("__pycache__", ".git") or (src_p / n).resolve() == state_res}
+        return {n for n in names if _skip(src_p / n, src_p == app_res)}
 
     shutil.copytree(app_dir, branch_dir, symlinks=False, ignore=_ignore)
 

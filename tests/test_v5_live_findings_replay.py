@@ -1073,10 +1073,11 @@ def test_p0b_straggler_cancel_event_stops_state_writes_and_reaps_real_subprocess
     b_fn, _, _, _ = make_cli_agents(args, "instr", tmp_path / "reap_logs", tmp_path / "reap_state")
     cancel_ev = threading.Event()
     err_box: list[Exception] = []
+    res_box: list[Mapping[str, Any]] = []
 
     def _run_b() -> None:
         try:
-            b_fn("sleep", tmp_path, "branch_1", cancel_event=cancel_ev)
+            res_box.append(b_fn("sleep", tmp_path, "branch_1", cancel_event=cancel_ev))
         except Exception as exc:
             err_box.append(exc)
 
@@ -1092,7 +1093,7 @@ def test_p0b_straggler_cancel_event_stops_state_writes_and_reaps_real_subprocess
     assert not t.is_alive()
     assert child_holder["proc"].poll() is not None
     assert elapsed < 4.5
-    assert len(err_box) == 1
+    assert len(err_box) == 0 and len(res_box) == 1 and res_box[0].get("cancelled") is True
 
     # Part 3: Delayed-launch cancellation (cancel fires BEFORE subprocess spawns -> watcher keeps reaping until done)
     delayed_holder: dict[str, subprocess.Popen[bytes]] = {}
@@ -1116,10 +1117,11 @@ def test_p0b_straggler_cancel_event_stops_state_writes_and_reaps_real_subprocess
     monkeypatch.setattr(v5_cli, "_run_provider_cli", delayed_sleeping_cli)
     cancel_ev2 = threading.Event()
     err_box2: list[Exception] = []
+    res_box2: list[Mapping[str, Any]] = []
 
     def _run_b2() -> None:
         try:
-            b_fn("sleep2", tmp_path, "branch_2", cancel_event=cancel_ev2)
+            res_box2.append(b_fn("sleep2", tmp_path, "branch_2", cancel_event=cancel_ev2))
         except Exception as exc:
             err_box2.append(exc)
 
@@ -1132,7 +1134,7 @@ def test_p0b_straggler_cancel_event_stops_state_writes_and_reaps_real_subprocess
     t2.join(timeout=8.0)
     assert not t2.is_alive()
     assert delayed_holder["proc"].poll() is not None
-    assert len(err_box2) == 1
+    assert len(err_box2) == 0 and len(res_box2) == 1 and res_box2[0].get("cancelled") is True
 
 
 def test_p01_holdout_ledger_guard_blocks_critic_repair_when_looks_nonzero_or_corrupt(tmp_path: Path) -> None:
@@ -1790,6 +1792,7 @@ def test_v503_deadline_prompt_and_timeout_salvage(tmp_path: Path) -> None:
             (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
         if cancel_event is not None:
             cancel_event.wait(timeout=5.0)
+            return {"tag": tag, "reap_quiesced": True}
         else:
             stall_ev.wait(timeout=5.0)
         return {"tag": tag}
@@ -1835,6 +1838,7 @@ def test_v503_deadline_prompt_and_timeout_salvage(tmp_path: Path) -> None:
         (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
         if tag == "branch_1" and cancel_event is not None:
             cancel_event.wait(timeout=5.0)
+            return {"tag": tag, "reap_quiesced": True}
         return {"tag": tag}
 
     def s2a_eval_mixed(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
@@ -1926,6 +1930,7 @@ def test_v503_deadline_prompt_and_timeout_salvage(tmp_path: Path) -> None:
             (work_dir / "model" / "leak.txt").symlink_to(ext_f)
         if cancel_event is not None:
             cancel_event.wait(timeout=5.0)
+            return {"tag": tag, "reap_quiesced": True}
         return {"tag": tag}
 
     app_sy, st_sy, v_sy = tmp_path / "sym_app", tmp_path / "sym_st", tmp_path / "sym_v"
@@ -1954,6 +1959,7 @@ def test_v503_deadline_prompt_and_timeout_salvage(tmp_path: Path) -> None:
             (work_dir / "outside_leak.txt").symlink_to(ext_f)
         if cancel_event is not None:
             cancel_event.wait(timeout=5.0)
+            return {"tag": tag, "reap_quiesced": True}
         return {"tag": tag}
 
     app_os, st_os, v_os = tmp_path / "osym_app", tmp_path / "osym_st", tmp_path / "osym_v"
@@ -1984,3 +1990,812 @@ def test_v503_templates_closure_identifiability_rule_and_size() -> None:
     assert "sensitivity runs never resolve" in v5_templates.V5_CRITIC_CLOSURE_PROMPT
     assert "evidence_limited" in v5_templates.V5_CRITIC_CLOSURE_PROMPT
     assert "methodology_caveat" in v5_templates.V5_CRITIC_CLOSURE_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# 11. v5.0.4 Deep-Study Fixes: OOS Rolling Restrict, DE-MC 2D Export & Replicate ESS,
+#     Bounded Critic Repair + Private Support, Cancel Attribution, Preflight --probes
+# ---------------------------------------------------------------------------
+
+
+def test_v504_oos_rolling_restrict_vs_replay_block_and_nan_guard(tmp_path: Path) -> None:
+    """Honest OOS rolling WAPE miss restricts claims without blocking unlock; replay/duplicate/NaN still block."""
+    from v3.host_scoring import _gate_viols
+
+    pol = PolicyThresholds()
+    # 1. NaN/Inf masking bug regression: both operand orders and +/-inf must NEVER hide non-finite WAPE, even on OOS!
+    for rw, mw in ((0.2, float("nan")), (float("nan"), 0.2), (0.2, float("inf")), (float("-inf"), 0.2)):
+        v_nf = _gate_viols("rolling", rw, mw, 4, pol, [], independent_oos=True)
+        assert len(v_nf) == 1 and v_nf[0].code == FailureCode.ROLLING_FIT_FAIL
+
+    # 2. Genuine audited distinct 'rolling' fold with volatile-collapse rolling obs (WAPE >> 0.75) -> UNLOCKS with RESTRICT!
+    app_oos = tmp_path / "oos_miss"
+    obs_train, obs_rolling, _ = _build_valid_bundle(app_oos)
+    full_npz = dict(np.load(app_oos / "output" / "posterior_H1.npz"))
+    rng = np.random.default_rng(123)
+    roll_npz = {
+        k: (np.clip(v + rng.normal(0.0, 0.02, v.shape), 0.55, 1.45) if k == "rate" else v)
+        for k, v in full_npz.items()
+    }
+    np.savez(app_oos / "output" / "posterior_H1_rolling.npz", **roll_npz)
+    man_p = app_oos / "output" / "manifest.yaml"
+    man_doc = yaml.safe_load(man_p.read_text(encoding="utf-8"))
+    man_doc["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1_rolling.npz"}
+    man_p.write_text(yaml.safe_dump(man_doc, sort_keys=False), encoding="utf-8")
+
+    # Collapse rolling observed cases by 5x so honest OOS rolling WAPE ~ 4.0 > 0.75
+    obs_collapse = obs_rolling.copy()
+    obs_collapse["cases"] = obs_collapse["cases"] * 0.2
+
+    s2a_oos = evaluate_stage2a_bundle(
+        app_oos,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_train, obs_rolling_df=obs_collapse, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_oos.rolling_report["independent_out_of_sample"] is True
+    assert s2a_oos.decision.stage2a_unlock_allowed is True
+    assert any(v.code == FailureCode.OOS_ROLLING_FIT_RESTRICT for v in s2a_oos.decision.restricting_violations)
+    assert not any(v.code == FailureCode.ROLLING_FIT_FAIL for v in s2a_oos.decision.blocking_violations)
+    assert s2a_oos.decision.claim_tiers["c_cea"] == ClaimTier.EXPLORATORY
+
+    # 3. Same collapsed rolling obs with NO rolling fold (retrospective replay) -> BLOCKED by ROLLING_FIT_FAIL!
+    app_rep = tmp_path / "replay_miss"
+    obs_tr2, obs_rl2, _ = _build_valid_bundle(app_rep)
+    obs_c2 = obs_rl2.copy()
+    obs_c2["cases"] = obs_c2["cases"] * 0.2
+    s2a_rep = evaluate_stage2a_bundle(
+        app_rep,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_tr2, obs_rolling_df=obs_c2, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_rep.rolling_report["independent_out_of_sample"] is False
+    assert s2a_rep.decision.stage2a_unlock_allowed is False
+    assert any(v.code == FailureCode.ROLLING_FIT_FAIL for v in s2a_rep.decision.blocking_violations)
+
+    # 4. Duplicate copied 'rolling' fold with same collapsed obs -> NO OOS concession, BLOCKED!
+    app_dup = tmp_path / "dup_miss"
+    obs_tr3, obs_rl3, _ = _build_valid_bundle(app_dup)
+    obs_c3 = obs_rl3.copy()
+    obs_c3["cases"] = obs_c3["cases"] * 0.2
+    mp3 = app_dup / "output" / "manifest.yaml"
+    md3 = yaml.safe_load(mp3.read_text(encoding="utf-8"))
+    md3["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1.npz"}
+    mp3.write_text(yaml.safe_dump(md3, sort_keys=False), encoding="utf-8")
+    s2a_dup = evaluate_stage2a_bundle(
+        app_dup,
+        Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            obs_train_df=obs_tr3, obs_rolling_df=obs_c3, probe_levers=(("L1", "unit_cost"),),
+            claim_ids=("c_epi", "c_cea"), policy_claim_ids=("c_cea",),
+            fold_key=None, require_fold_posterior=False, timeout_s=60,
+        ),
+    )
+    assert s2a_dup.decision.stage2a_unlock_allowed is False
+    assert any(v.code == FailureCode.ROLLING_FIT_FAIL for v in s2a_dup.decision.blocking_violations)
+
+
+def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """de_mcmc_ensemble exports v5 2D (chain, draw) + replicate_id -> NetCDF/NPZ round-trip; host ESS caps dependent walkers & NaN."""
+    import importlib.util
+    from v3.lib.calib import PriorSpec, de_mcmc_ensemble
+    from v3.posterior_io import bulk_ess, effective_bulk_ess, load_netcdf_bundle
+
+    has_nc = importlib.util.find_spec("xarray") is not None and importlib.util.find_spec("h5netcdf") is not None
+
+    def _save_post(stem: str, post: Mapping[str, np.ndarray], rep: Any = None, ss: Mapping[str, Any] | None = None) -> Path:
+        if has_nc:
+            out_p = tmp_path / f"{stem}.nc"
+            save_posterior_netcdf(out_p, posterior=post, sample_stats=ss or {"draws_ordered": True}, replicate_id=rep)
+            return out_p
+        out_p = tmp_path / f"{stem}.npz"
+        first = np.asarray(next(iter(post.values())))
+        kw: dict[str, Any] = {**post, "draw": np.arange(first.shape[1]), "sample_stats/draws_ordered": np.array(True)}
+        if rep is not None:
+            kw["replicate_id"] = np.asarray(rep, dtype=int)
+        np.savez(out_p, **kw)
+        return out_p
+
+    priors = [PriorSpec("a", "normal", 0.0, 2.0), PriorSpec("b", "normal", 0.0, 2.0)]
+
+    def loglik(d: Mapping[str, np.ndarray]) -> np.ndarray:
+        return -0.5 * ((d["a"] - 0.5) ** 2 + (d["b"] + 0.3) ** 2) / 0.25
+
+    res = de_mcmc_ensemble(loglik, priors, n_replicates=2, n_chains_per_rep=6, n_steps=80, burnin_frac=0.3, seed=42)
+    assert res["degenerate"] is False
+    assert set(res["posterior"].keys()) == {"a", "b"}
+    assert res["posterior"]["a"].ndim == 2 and res["posterior"]["a"].shape[0] == 12
+    assert res["replicate_id"].shape == (12,) and set(res["replicate_id"].tolist()) == {0, 1}
+    assert res["sample_stats"]["draws_ordered"] is True
+
+    if has_nc:
+        nc_p = tmp_path / "demc_post.nc"
+        save_posterior_netcdf(
+            nc_p, posterior=res["posterior"], sample_stats=res["sample_stats"], replicate_id=res["replicate_id"]
+        )
+        bundle = load_netcdf_bundle(nc_p)
+        assert bundle.replicate_id is not None and bundle.replicate_id.shape == (12,)
+        assert set(bundle.replicate_id.tolist()) == {0, 1}
+
+        # Also verify replicate_id passed via sample_stats survives NetCDF round-trip
+        nc_ss = tmp_path / "demc_ss.nc"
+        save_posterior_netcdf(
+            nc_ss, posterior=res["posterior"], sample_stats={**res["sample_stats"], "replicate_id": res["replicate_id"]}
+        )
+        b_ss = load_netcdf_bundle(nc_ss)
+        assert b_ss.replicate_id is not None and b_ss.replicate_id.shape == (12,)
+
+        # Contradictory replicate_id metadata MUST be rejected on both serialization and ingestion!
+        with pytest.raises(ValueError, match="conflicting replicate_id"):
+            save_posterior_netcdf(
+                tmp_path / "conflict.nc",
+                posterior=res["posterior"],
+                coords={"replicate_id": ("chain", np.arange(12, dtype=int))},
+                replicate_id=res["replicate_id"],
+            )
+        import xarray as xr
+
+        nc_bad_rep = tmp_path / "conflict_read.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset({"replicate_id": ("chain", np.arange(12, dtype=int)), "draws_ordered": True}),
+        }).to_netcdf(nc_bad_rep, engine="h5netcdf")
+        b_bad = load_netcdf_bundle(nc_bad_rep)
+        assert "conflicting replicate_id" in b_bad.bad_dims
+
+        # Contradictory sample_stats COORD replicate_id MUST ALSO be caught through full host audit!
+        nc_bad_coord = tmp_path / "conflict_ss_coord.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset(
+                {"draws_ordered": True},
+                coords={"chain": np.arange(12), "replicate_id": ("chain", np.arange(12, dtype=int))},
+            ),
+        }).to_netcdf(nc_bad_coord, engine="h5netcdf")
+        man_c = ManifestV2(
+            SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "conflict_ss_coord.nc", inference_kind="mcmc"),), (),
+            EngineSpec("deterministic_ode", "fixed_dt"),
+            parameters=(ParameterSpec("a", "calibrated", -10.0, 10.0),),
+        )
+        v_bad_coord = audit_posterior_artifact(nc_bad_coord, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
+        assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_coord)
+
+        # Contradictory sample_stats ATTR replicate_id MUST ALSO be caught through full host audit!
+        nc_bad_attr = tmp_path / "conflict_ss_attr.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset({"draws_ordered": True}, attrs={"replicate_id": np.arange(12, dtype=int)}),
+        }).to_netcdf(nc_bad_attr, engine="h5netcdf")
+        v_bad_attr = audit_posterior_artifact(nc_bad_attr, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
+        assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_attr)
+
+    # Independently permuted copies of 128 continuous draws across 32 walkers MUST fail deep ESS floor (<300) via audit!
+    perm_rng = np.random.default_rng(31)
+    src_128 = perm_rng.normal(size=128)
+    perm_32 = np.vstack([perm_rng.permutation(src_128) for _ in range(32)])
+    assert effective_bulk_ess(perm_32, np.arange(32, dtype=int)) <= 128.0
+    p_perm = _save_post("perm_dup", {"a": perm_32}, np.arange(32, dtype=int))
+    man_pm = ManifestV2(
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_perm.name, inference_kind="mcmc"),), (),
+        EngineSpec("deterministic_ode", "fixed_dt"),
+        parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
+    )
+    v_pm = audit_posterior_artifact(p_perm, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_pm)
+
+    # Exact pairwise (2x) permuted copies boundary + discrete controls + balanced binary + plain 2-tuple replicate_id=(0, 1)
+    pair_src = perm_rng.normal(size=(2, 120))
+    pair_4 = np.vstack([pair_src[0], perm_rng.permutation(pair_src[0]), pair_src[1], perm_rng.permutation(pair_src[1])])
+    assert effective_bulk_ess(pair_4, np.arange(4, dtype=int)) <= 240.0
+    p_pair = _save_post("pair_perm", {"a": pair_4}, np.arange(4, dtype=int))
+    v_pair = audit_posterior_artifact(p_pair, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_pair)
+    for k_vals in (2, 5, 16, 20, 50, 100):
+        disc_ctrl = perm_rng.integers(0, k_vals, size=(4, 400)).astype(float)
+        assert effective_bulk_ess(disc_ctrl, None) > 800.0
+    bal_bin = np.vstack([perm_rng.permutation(np.array([0.0] * 200 + [1.0] * 200)) for _ in range(4)])
+    assert effective_bulk_ess(bal_bin, None) > 800.0
+    if has_nc:
+        nc_2t = tmp_path / "plain_2tuple.nc"
+        save_posterior_netcdf(nc_2t, posterior={"a": pair_src}, sample_stats={"draws_ordered": True}, replicate_id=(0, 1))
+        assert load_netcdf_bundle(nc_2t).replicate_id.tolist() == [0, 1]
+
+    # Disguised duplicated walkers (unique IDs, missing IDs, AND cross-replicate repeated blocks [A,B] x 16) MUST ALL fail <300!
+    rng = np.random.default_rng(7)
+    dup_base = rng.normal(size=(2, 100))
+    dup_32 = np.vstack([np.repeat(dup_base[r][None, :], 16, axis=0) for r in range(2)])
+    assert effective_bulk_ess(dup_32, np.arange(32, dtype=int)) < 250.0
+    assert effective_bulk_ess(dup_32, None) < 250.0
+    cross_rep_dup = np.vstack([dup_base for _ in range(16)])
+    cross_rep_ids = np.repeat(np.arange(16, dtype=int), 2)
+    assert effective_bulk_ess(cross_rep_dup, cross_rep_ids) < 250.0
+    p_cr = _save_post("cross_rep_dup", {"a": cross_rep_dup}, cross_rep_ids)
+    man_cr = ManifestV2(
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_cr.name, inference_kind="mcmc"),), (),
+        EngineSpec("deterministic_ode", "fixed_dt"),
+        parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
+    )
+    v_cr = audit_posterior_artifact(p_cr, spec=man_cr.active_hypotheses[0], manifest=man_cr, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_cr)
+
+    # Single-replicate DE-MC MUST preserve replicate_id (all zeros) so host MCMC audit rejects insufficient replication
+    res_1r = de_mcmc_ensemble(loglik, priors, n_replicates=1, n_chains_per_rep=6, n_steps=60, burnin_frac=0.3, seed=42)
+    assert res_1r["degenerate"] is False
+    assert res_1r["replicate_id"] is not None and res_1r["replicate_id"].shape == (6,)
+    assert set(res_1r["replicate_id"].tolist()) == {0}
+    p_1r = _save_post("demc_1rep", res_1r["posterior"], res_1r["replicate_id"], res_1r["sample_stats"])
+    man_ab = ManifestV2(
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_1r.name, inference_kind="mcmc"),), (),
+        EngineSpec("deterministic_ode", "fixed_dt"),
+        parameters=(ParameterSpec("a", "calibrated", -10.0, 10.0), ParameterSpec("b", "calibrated", -10.0, 10.0)),
+    )
+    v_1r = audit_posterior_artifact(p_1r, spec=man_ab.active_hypotheses[0], manifest=man_ab, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "replicate_id" in v.detail for v in v_1r)
+
+    # Replicate-aware ESS traps: (a) synchronized walkers, (b) near-synchronized, (c) antithetic, (d) shared slow drift
+    n_rep, w_per, s_len = 2, 16, 200
+    rep_vec = np.repeat(np.arange(n_rep), w_per)
+    iid_base = rng.normal(size=(n_rep, s_len))
+    sync_arr = np.vstack([np.repeat(iid_base[r][None, :], w_per, axis=0) for r in range(n_rep)])
+    sync_ess = effective_bulk_ess(sync_arr, rep_vec)
+    assert sync_ess < 550.0  # True independent count is ~400, NOT 16 * 400 = 6400!
+    near_sync = sync_arr + 0.05 * rng.normal(size=sync_arr.shape)
+    assert effective_bulk_ess(near_sync, rep_vec) < 600.0
+    anti_signs = np.where(np.arange(w_per) % 2 == 0, 1.0, -1.0)[:, None]
+    anti_arr = np.vstack([anti_signs * iid_base[r][None, :] for r in range(n_rep)])
+    assert effective_bulk_ess(anti_arr, rep_vec) < 550.0
+
+    drift = np.zeros((n_rep, s_len))
+    for r in range(n_rep):
+        for t in range(1, s_len):
+            drift[r, t] = 0.98 * drift[r, t - 1] + 0.15 * rng.normal()
+    arr_dep = np.vstack([drift[r][None, :] + 0.25 * rng.normal(size=(w_per, s_len)) for r in range(n_rep)])
+    naive_ess = bulk_ess(arr_dep)
+    rep_aware_ess = effective_bulk_ess(arr_dep, rep_vec)
+    assert rep_aware_ess < naive_ess and rep_aware_ess < 200.0
+
+    # Lagged / circularly delayed copies & mixed-sign slow dependence MUST NOT evade replicate-aware ESS
+    circ_iid = np.vstack([np.vstack([np.roll(iid_base[r], w * 12) for w in range(w_per)]) for r in range(n_rep)])
+    assert effective_bulk_ess(circ_iid, rep_vec) < 600.0
+    circ_slow = np.vstack([np.vstack([np.roll(drift[r], w * 12) for w in range(w_per)]) for r in range(n_rep)])
+    assert effective_bulk_ess(circ_slow, rep_vec) < 100.0
+    mixed_slow = np.vstack([anti_signs * drift[r][None, :] + 0.1 * rng.normal(size=(w_per, s_len)) for r in range(n_rep)])
+    assert effective_bulk_ess(mixed_slow, rep_vec) < 100.0
+
+    # Honest well-mixed independent walkers retain high ESS (no false penalty on converged DE-MC)
+    honest_arr = rng.normal(size=(n_rep * w_per, s_len))
+    assert effective_bulk_ess(honest_arr, rep_vec) > 2000.0
+
+    # Weak widespread delayed dependence (below pairwise lag noise floor): batch-means catches it AND rejects via audit!
+    w_rng = np.random.default_rng(19)
+    shared_slow = np.zeros((n_rep, s_len + w_per))
+    for r in range(n_rep):
+        for t in range(1, s_len + w_per):
+            shared_slow[r, t] = 0.94 * shared_slow[r, t - 1] + 0.34 * w_rng.normal()
+    weak_del = np.vstack([
+        np.vstack([
+            0.60 * shared_slow[r, w:w + s_len] + 0.80 * w_rng.normal(size=s_len)
+            for w in range(w_per)
+        ])
+        for r in range(n_rep)
+    ])
+    assert bulk_ess(weak_del) > 800.0  # Naive walker-level ESS clears deep threshold easily
+    assert effective_bulk_ess(weak_del, rep_vec) < 300.0  # True ESS < deep floor (300)
+    p_weak = _save_post("weak_delayed", {"a": weak_del}, rep_vec)
+    man_w = ManifestV2(
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_weak.name, inference_kind="mcmc"),), (),
+        EngineSpec("deterministic_ode", "fixed_dt"),
+        parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
+    )
+    v_weak = audit_posterior_artifact(p_weak, spec=man_w.active_hypotheses[0], manifest=man_w, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_weak)
+
+    # Large ensemble (>32 walkers/rep): heterogeneous delayed dependence concentrated in walkers 33..47 MUST be caught
+    w_big = 48
+    rep_big = np.repeat(np.arange(n_rep), w_big)
+    base_big = rng.normal(size=(n_rep, s_len))
+    big_blocks = []
+    for r in range(n_rep):
+        ind_part = rng.normal(size=(16, s_len))
+        dep_part = np.vstack([np.roll(base_big[r], w * 7) for w in range(w_big - 16)])
+        big_blocks.append(np.vstack([ind_part, dep_part]))
+    big_arr = np.vstack(big_blocks)
+    assert effective_bulk_ess(big_arr, rep_big) < 0.7 * bulk_ess(big_arr)
+
+    # NaN ESS guard: effective_bulk_ess returns 0.0 on NaN AND audit_posterior_artifact fails closed if ESS is NaN
+    assert effective_bulk_ess(np.array([[1.0, float("nan")], [1.0, 2.0]])) == 0.0
+    man = ManifestV2(
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "post.npz", inference_kind="mcmc"),), (),
+        EngineSpec("deterministic_ode", "fixed_dt"),
+        parameters=(ParameterSpec("a", "calibrated", -5.0, 5.0),),
+    )
+    npz_nan_ess = tmp_path / "nan_ess.npz"
+    np.savez(
+        npz_nan_ess,
+        a=rng.normal(0.0, 0.5, size=(2, 80)),
+        draw=np.arange(80),
+        **{"sample_stats/draws_ordered": np.array(True)},
+    )
+    monkeypatch.setattr("v3.posterior_audit.effective_bulk_ess", lambda *a, **kw: float("nan"))
+    v_nan = audit_posterior_artifact(npz_nan_ess, spec=man.active_hypotheses[0], manifest=man, policy=PolicyThresholds(), is_deep=True)
+    assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_nan)
+
+
+def test_v504_critic_repair_deadline_private_support_and_cancel_attribution(tmp_path: Path, monkeypatch: Any) -> None:
+    """Critic repair deadline falls back cleanly; private support stages regular scripts only; cancel rc=143 attributed."""
+    import os
+    from types import SimpleNamespace
+    from v3.error_codes import CheckState, Violation
+    from v3.v5_cli import _run_cancellable_builder
+
+    # 1. Hanging critic_repair exceeds critic_repair_deadline_s -> falls back cleanly to holdout & PUBLISHED!
+    hang_ev = threading.Event()
+    repair_prompts: list[str] = []
+    staged_checks: dict[str, bool] = {}
+    ext_secret = tmp_path / "secret.py"
+    ext_secret.write_text("SECRET = 1\n", encoding="utf-8")
+
+    def builder_with_support(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        if tag.startswith("branch_"):
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "scripts").mkdir(exist_ok=True)
+            (work_dir / "calib").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "orig"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            (work_dir / "scripts" / "calibrate.py").write_text("# cal script\n", encoding="utf-8")
+            (work_dir / "scripts" / "leak.py").symlink_to(ext_secret)
+            (work_dir / "calib" / "big.nc").write_bytes(b"binary_nc")
+            return {"tag": tag}
+        repair_prompts.append(prompt)
+        staged_checks["has_calibrate"] = (work_dir / "scripts" / "calibrate.py").is_file()
+        staged_checks["cal_fresh"] = (
+            (work_dir / "scripts" / "calibrate.py").read_text(encoding="utf-8") == "# cal script\n"
+            if (work_dir / "scripts" / "calibrate.py").is_file()
+            else False
+        )
+        staged_checks["has_symlink"] = (work_dir / "scripts" / "leak.py").exists() or (work_dir / "scripts" / "leak.py").is_symlink()
+        staged_checks["has_app_evil"] = (work_dir / "scripts" / "evil_link.py").exists() or (work_dir / "scripts" / "evil_link.py").is_symlink()
+        staged_checks["has_app_hard"] = (work_dir / "scripts" / "hard_app.py").exists()
+        staged_checks["has_nc"] = (work_dir / "calib" / "big.nc").exists()
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+            return {"tag": tag, "cancelled": True, "reap_quiesced": True}
+        hang_ev.wait(timeout=5.0)
+        return {"tag": tag}
+
+    def s2a_ok(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        dg = "sha256:orig_v1"
+        return StubStage2aReceipt(True, dg, _make_decision(dg), rolling_report={"pooled_wape": 0.10})
+
+    def ho_ok(work_dir: Path, v_dir: Path, lp: Path, cfg: Any, *, policy: Any = None) -> StubHostEvalReceipt:
+        dec = _make_decision("sha256:orig_v1", review_ledger=cfg.review_ledger, has_cross_family_review=cfg.has_cross_family_review)
+        return StubHostEvalReceipt("sha256:orig_v1", False, 1, {"pooled_wape": 0.11}, None, None, dec)
+
+    f_fix = {
+        "finding_id": "F-01", "entity": "model", "check": "bug", "impact": "pivotal_magnitude",
+        "remediation": "model", "affected_claims": ["c_cea"], "explanation": "needs repair", "requested_evidence": "fix",
+    }
+    app_d, st_d, v_d = tmp_path / "cr_app", tmp_path / "cr_st", tmp_path / "cr_v"
+    app_d.mkdir()
+    (app_d / "scripts").mkdir()
+    (app_d / "scripts" / "calibrate.py").write_text("STALE = 1\n", encoding="utf-8")
+    (app_d / "scripts" / "evil_link.py").symlink_to(ext_secret)
+    os.link(ext_secret, app_d / "scripts" / "hard_app.py")
+    v_d.mkdir()
+    try:
+        res = V5Workflow(
+            V5WorkflowConfig(
+                app_d, st_d, v_d, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=2, max_critic_repair_rounds=1,
+                critic_repair_deadline_s=0.15,
+            ),
+            builder_fn=builder_with_support,
+            critic_fn=lambda p, d, dg: [f_fix],
+            critic_closure_fn=lambda p, d, dg: {"closures": [], "new_findings": []},
+            stage2a_evaluator=s2a_ok,
+            holdout_evaluator=ho_ok,
+        ).run()
+    finally:
+        hang_ev.set()
+
+    assert res.final_state == WorkflowState.PUBLISHED
+    assert res.decision.verdict == StudyVerdict.SCOPED
+    assert (app_d / "scripts" / "calibrate.py").read_text(encoding="utf-8") == "STALE = 1\n" and not (app_d / "calib").exists()
+    assert staged_checks == {
+        "has_calibrate": True, "cal_fresh": True, "has_symlink": False,
+        "has_app_evil": False, "has_app_hard": False, "has_nc": False,
+    }
+    # Case-insensitive exclude_roots check in clone_for_branch
+    from v3.host_ledger import clone_for_branch
+
+    ci_src, ci_dst, ci_st = tmp_path / "ci_src", tmp_path / "ci_dst", tmp_path / "ci_st"
+    (ci_src / "Scripts").mkdir(parents=True)
+    (ci_src / "Scripts" / "old.py").write_text("OLD = 1\n", encoding="utf-8")
+    (ci_src / "model").mkdir()
+    (ci_src / "model" / "ok.py").write_text("OK = 1\n", encoding="utf-8")
+    ci_st.mkdir()
+    clone_for_branch(ci_src, ci_dst, ci_st, exclude_roots=("scripts",))
+    assert not (ci_dst / "Scripts").exists() and (ci_dst / "model" / "ok.py").is_file()
+    assert repair_prompts and "Wall-clock deadline:" in repair_prompts[0] and "staged locally" in repair_prompts[0]
+    wf_r = json.loads((st_d / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    assert wf_r["critic_repair"]["attempted"] is True and wf_r["critic_repair"]["promoted"] is False
+    assert wf_r["critic_repair"]["rounds"][0]["reason"] == "critic_repair_deadline"
+
+    # 2. Cancellation attribution in _run_cancellable_builder: host-cancelled rc=143 returns cleanly; unsolicited rc=143 raises!
+    def fake_cli_cancel(*a: Any, **kw: Any) -> dict[str, Any]:
+        return {"rc": 143, "timed_out": False, "final_text": ""}
+
+    monkeypatch.setattr("v3.v5_cli._run_provider_cli", fake_cli_cancel)
+    fake_args = SimpleNamespace(builder="claude", builder_model="test")
+    ev_set = threading.Event()
+    ev_set.set()
+    out_c = _run_cancellable_builder(fake_args, "p", tmp_path, (tmp_path / "cfg", tmp_path / "a.jsonl"), {}, ev_set)
+    assert out_c["cancelled"] is True and out_c["rc"] == 143
+
+    ev_unset = threading.Event()
+    with pytest.raises(RuntimeError, match="rc=143"):
+        _run_cancellable_builder(fake_args, "p", tmp_path, (tmp_path / "cfg", tmp_path / "b.jsonl"), {}, ev_unset)
+
+    # 3. Symlink confinement on BOTH source & destination parents (dir_fd + O_NOFOLLOW) + dotfiles/oversized/.npz
+    from v3.host_brief import _safe_copy_confined, overlay_repair_support, snapshot_repair_support
+
+    src_s = tmp_path / "sup_src"
+    (src_s / "scripts" / "sub").mkdir(parents=True)
+    (src_s / "scripts" / "ok.py").write_text("X = 1\n", encoding="utf-8")
+    (src_s / "scripts" / "sub" / "nested.py").write_text("N = 1\n", encoding="utf-8")
+    (src_s / "scripts" / ".hidden.py").write_text("H = 1\n", encoding="utf-8")
+    (src_s / "scripts" / "arr.npz").write_bytes(b"npz")
+    (src_s / "scripts" / "huge.py").write_bytes(b"a" * (2 * 1024 * 1024 + 10))
+    outside_tgt = tmp_path / "outside_victim"
+    outside_tgt.mkdir()
+    (outside_tgt / "keep.txt").write_text("KEEP", encoding="utf-8")
+    (outside_tgt / "ext_hard.py").write_text("EXT = 1\n", encoding="utf-8")
+    os.link(outside_tgt / "ext_hard.py", src_s / "scripts" / "hardlink.py")
+    # Direct source intermediate symlink AND FIFO non-blocking guard (defeats TOCTOU dir/FIFO replacement)
+    (src_s / "scripts" / "swap_dir").symlink_to(outside_tgt)
+    dst_probe = tmp_path / "dst_probe"
+    dst_probe.mkdir()
+    assert _safe_copy_confined(src_s, Path("scripts/swap_dir/keep.txt"), dst_probe, Path("scripts/swap_dir/keep.txt")) is False
+    assert not (dst_probe / "scripts" / "swap_dir" / "keep.txt").exists()
+    if hasattr(os, "mkfifo"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        fifo_p = src_s / "scripts" / "hang.py"
+        os.mkfifo(fifo_p)
+        pool_f = ThreadPoolExecutor(max_workers=1)
+        try:
+            fut_f = pool_f.submit(_safe_copy_confined, src_s, Path("scripts/hang.py"), dst_probe, Path("scripts/hang.py"))
+            assert fut_f.result(timeout=2.0) is False
+        finally:
+            pool_f.shutdown(wait=False, cancel_futures=True)
+        assert not (dst_probe / "scripts" / "hang.py").exists()
+    bad_state = tmp_path / "bad_state"
+    bad_state.mkdir()
+    (bad_state / "repair_support").symlink_to(outside_tgt)
+    assert snapshot_repair_support(src_s, bad_state, "sha256:abc") is None
+    assert (outside_tgt / "keep.txt").read_text(encoding="utf-8") == "KEEP"
+    assert not (outside_tgt / "sha256_abc").exists()
+
+    good_state = tmp_path / "good_state"
+    good_state.mkdir()
+    snap = snapshot_repair_support(src_s, good_state, "sha256:abc")
+    assert snap is not None and (snap / "scripts" / "ok.py").is_file()
+    assert not (snap / "scripts" / ".hidden.py").exists()
+    assert not (snap / "scripts" / "arr.npz").exists()
+    assert not (snap / "scripts" / "huge.py").exists()
+    assert not (snap / "scripts" / "hardlink.py").exists()
+
+    # Snapshot replacement cleans up prior digest via dir_fd + O_NOFOLLOW and refuses symlinked repair_support on overlay
+    snap2 = snapshot_repair_support(src_s, good_state, "sha256:abc")
+    assert snap2 is not None and (snap2 / "scripts" / "ok.py").is_file()
+    sym_anchor_state = tmp_path / "sym_anchor_state"
+    sym_anchor_state.mkdir()
+    (sym_anchor_state / "repair_support").symlink_to(good_state / "repair_support")
+    ok_rep_dir = tmp_path / "ok_rep_dir"
+    ok_rep_dir.mkdir()
+    assert overlay_repair_support(sym_anchor_state / "repair_support" / "sha256_abc", ok_rep_dir, anchor_dir=sym_anchor_state) == []
+    assert not (ok_rep_dir / "scripts").exists()
+
+    bad_rep = tmp_path / "bad_repair"
+    bad_rep.mkdir()
+    (bad_rep / "scripts").symlink_to(outside_tgt)
+    assert overlay_repair_support(snap, bad_rep) == []
+    assert not (outside_tgt / "ok.py").exists()
+
+    nested_rep = tmp_path / "nested_repair"
+    (nested_rep / "scripts").mkdir(parents=True)
+    (nested_rep / "scripts" / "sub").symlink_to(outside_tgt)
+    staged_n = overlay_repair_support(snap, nested_rep)
+    assert staged_n == ["scripts/ok.py"]
+    assert not (outside_tgt / "nested.py").exists()
+
+    # 4. Non-cooperative critic_repair builder ignoring cancel_event MUST fail closed (BLOCKED) without running holdout
+    release_hung = threading.Event()
+    ho_calls: list[int] = []
+
+    def hung_builder(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag.startswith("branch_"):
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "orig"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            return {"tag": tag}
+        release_hung.wait(timeout=3.0)
+        return {"tag": tag}
+
+    def ho_tripwire(work_dir: Path, v_dir: Path, lp: Path, cfg: Any, *, policy: Any = None) -> StubHostEvalReceipt:
+        ho_calls.append(1)
+        return ho_ok(work_dir, v_dir, lp, cfg, policy=policy)
+
+    app_h, st_h, v_h = tmp_path / "hung_app", tmp_path / "hung_st", tmp_path / "hung_v"
+    app_h.mkdir()
+    v_h.mkdir()
+    try:
+        res_h = V5Workflow(
+            V5WorkflowConfig(
+                app_h, st_h, v_h, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=1, max_critic_repair_rounds=1,
+                critic_repair_deadline_s=0.1,
+            ),
+            builder_fn=hung_builder,
+            critic_fn=lambda p, d, dg: [f_fix],
+            critic_closure_fn=lambda p, d, dg: {"closures": [], "new_findings": []},
+            stage2a_evaluator=s2a_ok,
+            holdout_evaluator=ho_tripwire,
+        ).run()
+    finally:
+        release_hung.set()
+    assert res_h.final_state == WorkflowState.BLOCKED
+    assert ho_calls == []
+    wf_h = json.loads((st_h / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    assert wf_h["critic_repair"]["unterminated"] is True
+    assert wf_h["critic_repair"]["rounds"][0]["reason"] == "critic_repair_unterminated"
+
+    # 5. Completed cancellation future MUST affirmatively confirm reap_quiesced=True; missing/None/malformed/False all BLOCK
+    from v3.host_brief import run_builder_with_deadline
+
+    for bad_ret in (None, {}, {"reap_quiesced": None}, {"reap_quiesced": "yes"}, {"reap_quiesced": False}):
+        def _bad_cancel_cb(p: str, wd: Path, t: str, ev: threading.Event | None) -> Any:
+            assert ev is not None
+            ev.wait(timeout=2.0)
+            return bad_ret
+
+        _, tmo_b, term_b = run_builder_with_deadline(_bad_cancel_cb, "p", tmp_path, "cr", 0.05, has_cancel=True, cancel_grace_s=1.0)
+        assert tmo_b is True and term_b is False
+
+    ho_calls_q: list[int] = []
+
+    def unquiesced_builder(
+        prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None
+    ) -> Mapping[str, Any]:
+        if tag.startswith("branch_"):
+            (work_dir / "model").mkdir(exist_ok=True)
+            (work_dir / "output").mkdir(exist_ok=True)
+            (work_dir / "model" / "interface.py").write_text('TAG = "orig"\n', encoding="utf-8")
+            (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            return {"tag": tag}
+        assert cancel_event is not None
+        cancel_event.wait(timeout=3.0)
+        return {"cancelled": True, "reap_quiesced": False}
+
+    app_q, st_q, v_q = tmp_path / "unq_app", tmp_path / "unq_st", tmp_path / "unq_v"
+    app_q.mkdir()
+    v_q.mkdir()
+    res_q = V5Workflow(
+        V5WorkflowConfig(
+            app_q, st_q, v_q, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=1, max_critic_repair_rounds=1,
+            critic_repair_deadline_s=0.1,
+        ),
+        builder_fn=unquiesced_builder,
+        critic_fn=lambda p, d, dg: [f_fix],
+        critic_closure_fn=lambda p, d, dg: {"closures": [], "new_findings": []},
+        stage2a_evaluator=s2a_ok,
+        holdout_evaluator=lambda *a, **kw: (ho_calls_q.append(1), ho_ok(*a, **kw))[1],
+    ).run()
+    assert res_q.final_state == WorkflowState.BLOCKED
+    assert ho_calls_q == []
+    wf_q = json.loads((st_q / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    assert wf_q["critic_repair"]["unterminated"] is True
+    assert wf_q["critic_repair"]["rounds"][0]["reason"] == "critic_repair_unterminated"
+
+    # Also verify _run_cancellable_builder propagates reap_quiesced=False when reaper reports surviving processes
+    monkeypatch.setattr(
+        "v3.adapters._proc.reap_tagged_processes_detailed",
+        lambda *a, **kw: {"quiesced": False, "inspection_ok": True, "surviving_pids": [99999]},
+    )
+    ev_mid = threading.Event()
+
+    def _cli_sets_cancel(*a: Any, **kw: Any) -> dict[str, Any]:
+        ev_mid.set()
+        return {"rc": 143, "timed_out": False, "final_text": ""}
+
+    monkeypatch.setattr("v3.v5_cli._run_provider_cli", _cli_sets_cancel)
+    out_unq = _run_cancellable_builder(fake_args, "p", tmp_path, (tmp_path / "cfg", tmp_path / "u.jsonl"), {}, ev_mid)
+    assert out_unq["cancelled"] is True and out_unq["reap_quiesced"] is False
+
+    # 6. Parallel branch timeout where cancelled builder returns reap_quiesced=False MUST NOT be salvaged or promoted!
+    def unquiesced_parallel_builder(
+        prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None
+    ) -> Mapping[str, Any]:
+        (work_dir / "model").mkdir(exist_ok=True)
+        (work_dir / "output").mkdir(exist_ok=True)
+        (work_dir / "model" / "interface.py").write_text(f'TAG = "{tag}"\n', encoding="utf-8")
+        (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        assert cancel_event is not None
+        cancel_event.wait(timeout=3.0)
+        return {"tag": tag, "cancelled": True, "reap_quiesced": False}
+
+    app_ps, st_ps, v_ps = tmp_path / "ps_app", tmp_path / "ps_st", tmp_path / "ps_v"
+    app_ps.mkdir()
+    v_ps.mkdir()
+    res_ps = V5Workflow(
+        V5WorkflowConfig(
+            app_ps, st_ps, v_ps, StubStage2aConfig(), StubHoldoutConfig(),
+            max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.12,
+        ),
+        builder_fn=unquiesced_parallel_builder,
+        critic_fn=lambda p, d, dg: [],
+        stage2a_evaluator=s2a_ok,
+        holdout_evaluator=ho_ok,
+    ).run()
+    assert res_ps.final_state == WorkflowState.BLOCKED
+    assert not (app_ps / "model" / "interface.py").exists()
+
+    # 7. Cancellation arriving DURING Stage-2a eval after builder returned without reap_quiesced=True MUST NOT salvage!
+    eval_gate = threading.Event()
+
+    def fast_builder_no_q(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        (work_dir / "model").mkdir(exist_ok=True)
+        (work_dir / "output").mkdir(exist_ok=True)
+        (work_dir / "model" / "interface.py").write_text(f'TAG = "{tag}"\n', encoding="utf-8")
+        (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        return {"tag": tag}
+
+    def slow_s2a_eval(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        eval_gate.wait(timeout=0.35)
+        return s2a_ok(work_dir, cfg, policy=policy)
+
+    app_pe, st_pe, v_pe = tmp_path / "pe_app", tmp_path / "pe_st", tmp_path / "pe_v"
+    app_pe.mkdir()
+    v_pe.mkdir()
+    try:
+        res_pe = V5Workflow(
+            V5WorkflowConfig(
+                app_pe, st_pe, v_pe, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.10,
+            ),
+            builder_fn=fast_builder_no_q,
+            critic_fn=lambda p, d, dg: [],
+            stage2a_evaluator=slow_s2a_eval,
+            holdout_evaluator=ho_ok,
+        ).run()
+    finally:
+        eval_gate.set()
+    assert res_pe.final_state == WorkflowState.BLOCKED
+    assert not (app_pe / "model" / "interface.py").exists()
+
+    # 8. Deterministic cancellation DURING final receipt serialization (after last check) without reap_quiesced=True MUST NOT salvage!
+    from v3 import v5_workflow as wf_mod
+
+    orig_wjson = wf_mod._write_json
+    in_ser = threading.Event()
+    rel_ser = threading.Event()
+
+    def _pausing_wjson(path: Path, payload: Mapping[str, Any]) -> Path:
+        if path.name == "stage2a_receipt.json" and "branches" in path.parts:
+            in_ser.set()
+            rel_ser.wait(timeout=0.35)
+        return orig_wjson(path, payload)
+
+    monkeypatch.setattr(wf_mod, "_write_json", _pausing_wjson)
+    app_ps2, st_ps2, v_ps2 = tmp_path / "ps2_app", tmp_path / "ps2_st", tmp_path / "ps2_v"
+    app_ps2.mkdir()
+    v_ps2.mkdir()
+    try:
+        res_ps2 = V5Workflow(
+            V5WorkflowConfig(
+                app_ps2, st_ps2, v_ps2, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=0, parallel_branches=2, branch_deadline_s=0.10,
+            ),
+            builder_fn=fast_builder_no_q,
+            critic_fn=lambda p, d, dg: [],
+            stage2a_evaluator=s2a_ok,
+            holdout_evaluator=ho_ok,
+        ).run()
+    finally:
+        rel_ser.set()
+    assert in_ser.is_set()
+    assert res_ps2.final_state == WorkflowState.BLOCKED
+    assert not (app_ps2 / "model" / "interface.py").exists()
+
+    # 9. Cumulative quiescence across builder invocations: initial lacks reap_quiesced=True, repair returns True -> STILL BLOCKED!
+    in_ser.clear()
+    rel_ser.clear()
+    call_seq: list[str] = []
+
+    def mixed_q_builder(prompt: str, work_dir: Path, tag: str, cancel_event: threading.Event | None = None) -> Mapping[str, Any]:
+        call_seq.append(tag)
+        (work_dir / "model").mkdir(exist_ok=True)
+        (work_dir / "output").mkdir(exist_ok=True)
+        (work_dir / "model" / "interface.py").write_text(f'TAG = "{tag}"\n', encoding="utf-8")
+        (work_dir / "output" / "manifest.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        if ":repair_" in tag:
+            return {"tag": tag, "reap_quiesced": True}
+        return {"tag": tag}
+
+    eval_n = {"cnt": 0}
+
+    def repair_then_ok_s2a(work_dir: Path, cfg: Any, *, policy: Any = None) -> StubStage2aReceipt:
+        eval_n["cnt"] += 1
+        if eval_n["cnt"] <= 2:
+            v_f = Violation(FailureCode.POSTERIOR_RHAT_FAIL, CheckState.FAIL, "H1")
+            return StubStage2aReceipt(False, "sha256:bad", _make_decision("sha256:bad", violations=(v_f,)))
+        return s2a_ok(work_dir, cfg, policy=policy)
+
+    app_mq, st_mq, v_mq = tmp_path / "mq_app", tmp_path / "mq_st", tmp_path / "mq_v"
+    app_mq.mkdir()
+    v_mq.mkdir()
+    try:
+        res_mq = V5Workflow(
+            V5WorkflowConfig(
+                app_mq, st_mq, v_mq, StubStage2aConfig(), StubHoldoutConfig(),
+                max_repair_rounds=1, parallel_branches=2, branch_deadline_s=0.12,
+            ),
+            builder_fn=mixed_q_builder,
+            critic_fn=lambda p, d, dg: [],
+            stage2a_evaluator=repair_then_ok_s2a,
+            holdout_evaluator=ho_ok,
+        ).run()
+    finally:
+        rel_ser.set()
+    assert res_mq.final_state == WorkflowState.BLOCKED
+    assert not (app_mq / "model" / "interface.py").exists()
+
+
+def test_v504_preflight_probes_cli(tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`python -m v3.host_runner preflight <app_dir> --smoke --probes ...` verifies probes locally without holdout."""
+    from v3.host_runner import main as hr_main
+
+    def _forbid_holdout(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("preflight must NEVER invoke sealed holdout evaluator")
+
+    monkeypatch.setattr("v3.host_runner.evaluate_sealed_holdout_and_scenarios", _forbid_holdout)
+    app_d = tmp_path / "pf_probes_app"
+    _build_valid_bundle(app_d)
+    rc_ok = hr_main([
+        "preflight", str(app_d), "--smoke", "--probes",
+        "--origin", "4", "--horizon", "3", "--baseline", "baseline", "--active", "arm_a",
+    ])
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0 and out_ok["ok"] is True and out_ok["probes_ok"] is True
+    assert out_ok["probe_summary"]["ran"] is True and out_ok["probe_summary"]["levers"]["L1"]["passed"] is True
+
+    for bad_argv in (
+        ["preflight", str(app_d), "--probes", "--origin", "4", "--horizon", "3"],
+        ["preflight", str(app_d), "--probes", "--horizon", "3", "--active", "arm_a"],
+        ["preflight", str(app_d), "--probes", "--origin", "4", "--active", "arm_a"],
+        ["preflight", str(app_d), "--probes", "--origin", "4", "--horizon", "0", "--active", "arm_a"],
+    ):
+        rc_bad = hr_main(bad_argv)
+        out_bad = json.loads(capsys.readouterr().out)
+        assert rc_bad == 1 and out_bad["ok"] is False and out_bad["probes_ok"] is False
