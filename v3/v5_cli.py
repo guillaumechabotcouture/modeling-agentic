@@ -43,7 +43,7 @@ __all__ = [
 
 _PROVIDER_FAMILIES: dict[str, str] = {
     "claude": "anthropic", "anthropic": "anthropic",
-    "codex": "openai", "openai": "openai",
+    "codex": "openai", "openai": "openai", "openai_api": "openai",
     "gemini": "google", "google": "google",
 }
 _FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
@@ -322,9 +322,7 @@ def _parse_probe_levers(raw: Any) -> tuple[tuple[str, float | str | None], ...]:
 
 
 def _normalize_origin(raw: Any, obs_df: pd.DataFrame | None) -> Any:
-    if isinstance(raw, dt.datetime):
-        return raw.isoformat()
-    if isinstance(raw, dt.date):
+    if isinstance(raw, (dt.datetime, dt.date)):
         return raw.isoformat()
     if obs_df is not None and "period" in obs_df.columns and not obs_df.empty:
         sample = obs_df["period"].iloc[0]
@@ -487,22 +485,25 @@ def _run_provider_cli(
     log_path: Path,
     opts: Mapping[str, Any],
 ) -> dict[str, Any]:
-    read_only = bool(opts.get("read_only", False))
-    idle_s = opts.get("idle_timeout_s")
-    extra_env = opts.get("extra_env")
+    common = {
+        "model": model, "cwd": cwd, "log_path": log_path,
+        "read_only": bool(opts.get("read_only", False)),
+        "idle_timeout_s": opts.get("idle_timeout_s"), "extra_env": opts.get("extra_env"),
+    }
     if provider == "claude":
         from v3.adapters.claude_cli import run_claude
 
-        return run_claude(
-            prompt, model=model, cwd=cwd, cfg_dir=cfg_dir, log_path=log_path, read_only=read_only,
-            idle_timeout_s=idle_s, max_budget_usd=opts.get("max_budget_usd"), extra_env=extra_env,
-        )
+        return run_claude(prompt, cfg_dir=cfg_dir, max_budget_usd=opts.get("max_budget_usd"), **common)
     if provider == "codex":
         from v3.adapters.codex_cli import run_codex
 
-        return run_codex(
-            prompt, model=model, fallback_model=opts.get("fallback_model"), cwd=cwd, codex_home=cfg_dir,
-            log_path=log_path, read_only=read_only, idle_timeout_s=idle_s, extra_env=extra_env,
+        return run_codex(prompt, codex_home=cfg_dir, fallback_model=opts.get("fallback_model"), **common)
+    if provider == "openai_api":
+        from v3.adapters.openai_api import run_openai_api
+
+        return run_openai_api(
+            prompt, cfg_dir=cfg_dir, fallback_model=opts.get("fallback_model"),
+            max_budget_usd=opts.get("max_budget_usd"), cancel_event=opts.get("cancel_event"), **common,
         )
     raise ValueError(f"Unsupported CLI provider: {provider!r}")
 
@@ -531,10 +532,11 @@ def _branch_omp_threads(parallel_branches: int) -> str:
 def _branch_env(tmp_root: Path, name: str, parallel_branches: int = 1) -> dict[str, str]:
     sub = tmp_root / name
     sub.mkdir(parents=True, exist_ok=True)
+    td = str(sub)
     return {
-        "TMPDIR": str(sub),
-        "TEMP": str(sub),
-        "TMP": str(sub),
+        "TMPDIR": td,
+        "TEMP": td,
+        "TMP": td,
         "OMP_NUM_THREADS": _branch_omp_threads(parallel_branches),
         "OPENBLAS_NUM_THREADS": "2",
         "MKL_NUM_THREADS": "2",
@@ -559,7 +561,7 @@ def _run_cancellable_builder(args, full_prompt: str, work_dir: Path, paths, opts
         return {"rc": 143, "timed_out": False, "cancelled": True, "reap_quiesced": True}
     br_tok = f"v5br_{os.getpid()}_{secrets.token_hex(6)}"
     env_map = {**dict(opts.get("extra_env") or {}), "_V5_BRANCH_TOKEN": br_tok, "_V3_RUN_PROC_TOKEN": br_tok}
-    run_opts = {**opts, "extra_env": env_map}
+    run_opts = {**opts, "extra_env": env_map, "cancel_event": cancel_event}
     cfg_dir, log_path = paths
     done_ev = threading.Event()
     watcher = None
@@ -597,11 +599,13 @@ def _run_ro_critic(
 ) -> str:
     cfg_dir, log_path, tmp_dir = paths
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    td = str(tmp_dir)
     c_opts = {
         "read_only": True,
         "idle_timeout_s": args.idle_timeout,
+        "max_budget_usd": getattr(args, "max_budget_usd", None),
         "fallback_model": getattr(args, "critic_fallback_model", None) or None,
-        "extra_env": {"TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)},
+        "extra_env": {"TMPDIR": td, "TEMP": td, "TMP": td},
     }
     res = _run_provider_cli(
         args.critic, f"{instruction}\n\n{prompt}", model=args.critic_model, cwd=work_dir,
