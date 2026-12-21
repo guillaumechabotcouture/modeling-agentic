@@ -6,8 +6,8 @@ lazy function-body imports, weird-whitespace relative imports, and literal `impo
   L1: lib & eval core  (`v3.lib`, `v3.lib.*`, `v3.host_data`, `v3.posterior_io`, `v3.posterior_audit`, `v3.eval_protocol`, `v3.host_cea`, `v3.host_scoring`)
   L2: runtime_services (`v3.adapters.*`, `v3.prompts.*`, `v3.holdout_seal`, `v3.host_brief`, `v3.host_cleanroom`, `v3.host_ledger`, `v3.host_runner`)
   L3: verification     (`v3._verifier.*`, `v3.verifier`)
-  L4: review_and_state (`v3.snapshots`, `v3.claim_review`, `v3.brief_format`, `v3.brief_assessment`, `v3.publish`, `v3.handoff`)
-  L5: orchestration    (`v3.consortium`, `v3.orchestrator`, `v3.v5_workflow`)
+  L4: review_and_state (`v3.snapshots`, `v3.claim_review`, `v3.brief_format`, `v3.brief_assessment`, `v3.publish`, `v3.handoff`, `v3.v5_spec`)
+  L5: orchestration    (`v3.consortium`, `v3.orchestrator`, `v3.v5_workflow`, `v3.v5_stage1`, `v3.v5_dmb_export`)
   L6: entrypoints_obs  (`v3.cli`, `v3.v5_cli`, `v3.harbor_agent`, `v3._dashboard.*`, `v3.calibration_dashboard`)
 
 Rules:
@@ -51,9 +51,10 @@ def module_layer(mod: str) -> int:
         "v3.brief_assessment",
         "v3.publish",
         "v3.handoff",
+        "v3.v5_spec",
     ):
         return 4
-    if mod in ("v3.consortium", "v3.orchestrator", "v3.v5_workflow"):
+    if mod in ("v3.consortium", "v3.orchestrator", "v3.v5_workflow", "v3.v5_stage1", "v3.v5_dmb_export"):
         return 5
     if (
         mod in ("v3.cli", "v3.v5_cli", "v3.harbor_agent", "v3.calibration_dashboard", "v3._dashboard")
