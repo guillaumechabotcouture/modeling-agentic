@@ -29,7 +29,7 @@ from v3.host_cleanroom import (
     load_ensemble_draws,
     viol_to_dict,
 )
-from v3.host_data import HostData, parse_period_key
+from v3.host_data import HostData
 from v3.host_ledger import (
     LedgerCorruptError,
     apply_rolling_provenance,
@@ -57,10 +57,9 @@ from v3.host_ledger import (
 )
 from v3.host_scoring import (
     PPCReplayConfig,
-    before_period,
     check_training_ppc_replay,
-    infer_pre_period,
-    period_span,
+    resolve_obs_target_cols,
+    resolve_train_ppc_window,
     score_predictions,
     summarize_scenarios,
 )
@@ -79,9 +78,6 @@ __all__ = [
     "evaluate_stage2a_bundle",
     "main",
 ]
-
-_KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
-
 
 def _fail(code, subject, detail, observed=None, limit=None):
     return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
@@ -246,13 +242,6 @@ def _req_codes(manifest):
     return tuple(dict.fromkeys((*DEFAULT_REQUIRED_INVARIANTS, *known, *extra))), has_custom
 
 
-def _obs_cols(manifest, obs_df, scored_targets=()):
-    if scored_targets:
-        return list(scored_targets)
-    obs_data_cols = [c for c in obs_df.columns if c not in _KEY_COLS]
-    return obs_data_cols or [t.target_id for t in manifest.targets if t.target_id in obs_df.columns]
-
-
 def _pick_draws(draws, max_n):
     if len(draws) <= max_n:
         return draws.reset_index(drop=True)
@@ -283,9 +272,13 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, 
         return None, {}, [_fail(exc.failure_code, "rolling:cleanroom", str(exc))], False
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
-    t_cols = _obs_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
+    t_cols = resolve_obs_target_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
     is_oos = bool(eff_key is not None and fold_audited and draws_distinct)
-    rep = score_predictions(pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol, independent_oos=is_oos)
+    orig_obs = sliced.observations if cfg.obs_train_df is not None else None
+    rep = score_predictions(
+        pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol,
+        independent_oos=is_oos, origin_obs_df=orig_obs, origin=cfg.origin,
+    )
     r_dict = rep.to_dict()
     prov_v = apply_rolling_provenance(r_dict, eff_key, cfg.require_fold_posterior, (fold_audited, draws_distinct))
     return pred, r_dict, list(rep.violations) + prov_v, True
@@ -295,14 +288,11 @@ def _run_train_ppc(proxy, manifest, draws, hd, roll_pred, cfg, pol):
     if cfg.obs_train_df is None:
         return None, [], False
     obs_p = set(cfg.obs_train_df["period"].tolist())
-    t_cols = _obs_cols(manifest, cfg.obs_train_df, cfg.scored_targets)
+    t_cols = resolve_obs_target_cols(manifest, cfg.obs_train_df, cfg.scored_targets)
     if roll_pred is not None and not roll_pred.empty and obs_p.issubset(set(roll_pred["period"].tolist())):
         rep = score_predictions(roll_pred, cfg.obs_train_df, split="train", target_cols=t_cols, policy=pol)
         return rep, list(rep.violations), True
-    min_p = min(obs_p, key=parse_period_key)
-    use_cfg = before_period(cfg.origin, min_p)
-    ppc_origin = cfg.origin if use_cfg else infer_pre_period(list(obs_p))
-    ppc_horizon = cfg.horizon if use_cfg else period_span(obs_p)
+    ppc_origin, ppc_horizon = resolve_train_ppc_window(cfg.obs_train_df, cfg.origin, cfg.horizon)
     try:
         ppc_data = _slice_host_data(hd, ppc_origin)
     except SchemaError as exc:
@@ -501,9 +491,12 @@ def _run_holdout_cr(ctx: _HoldoutCtx):
         return None, None, {}, viols + [_fail(exc.failure_code, "holdout:cleanroom", str(exc))], False, v_dig
     h_rep = None
     if obs_h is not None:
-        base_df = scen_df.loc[scen_df["scenario"] == ctx.cfg.baseline_scenario].copy() if "scenario" in scen_df.columns else scen_df
-        t_cols = _obs_cols(ctx.manifest, obs_h, ctx.cfg.scored_targets)
-        h_rep = score_predictions(base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol)
+        base_df = scen_df[scen_df["scenario"] == ctx.cfg.baseline_scenario] if "scenario" in scen_df.columns else scen_df
+        t_cols = resolve_obs_target_cols(ctx.manifest, obs_h, ctx.cfg.scored_targets)
+        h_rep = score_predictions(
+            base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol,
+            origin_obs_df=sliced.observations if ctx.cfg.obs_train_df is not None else None, origin=ctx.cfg.origin,
+        )
         viols.extend(h_rep.violations)
     s_df, cea, sv = summarize_scenarios(
         scen_df, ctx.manifest, baseline_scenario=ctx.cfg.baseline_scenario,

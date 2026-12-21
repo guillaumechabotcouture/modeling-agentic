@@ -219,8 +219,8 @@ def test_score_predictions_metrics_and_policy_gates() -> None:
     x = np.array([94.0, 97.0, 100.0, 103.0, 106.0])
     direct_crps = float(np.mean(np.abs(x - 100.0)) - 0.5 * np.mean(np.abs(x[:, None] - x[None, :])))
     assert rep.mean_crps == pytest.approx(direct_crps, rel=1e-12)
-    # Persistence baseline: |100-120| + |120-140| = 40; denom = 120 + 140 = 260
-    assert rep.persistence_wape == pytest.approx(40.0 / 260.0, rel=1e-12)
+    # Carry-forward persistence baseline from y[0]=100: |100-120| + |100-140| = 60; denom = 120 + 140 = 260
+    assert rep.persistence_wape == pytest.approx(60.0 / 260.0, rel=1e-12)
     assert rep.violations == ()
     assert rep.to_dict()["split"] == "train"
 

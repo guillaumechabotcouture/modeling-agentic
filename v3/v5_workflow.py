@@ -15,7 +15,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from v3.adapters._proc import accepts_kwarg
 from v3.decide import ExperimentEvidence, StudyDecision, decide
@@ -58,21 +58,7 @@ from v3.host_ledger import (
 )
 from v3.schema import ReviewFinding, ReviewLedger, SchemaError
 
-if TYPE_CHECKING:
-    from v3.host_runner import (
-        HoldoutEvalConfig,
-        HostEvalReceipt,
-        Stage2aEvalConfig,
-        Stage2aEvalReceipt,
-    )
-
-BuilderFn = Callable[[str, Path, str], Mapping[str, Any]]
-CriticFn = Callable[[str, Path, str], Sequence[Mapping[str, Any]]]
 CriticClosureFn = Callable[[str, Path, str], Mapping[str, Any]]
-PublisherFn = Callable[[str, Path], Mapping[str, Any]]
-Stage2aEvaluatorFn = Callable[..., Any]
-HoldoutEvaluatorFn = Callable[..., Any]
-
 _INIT_OPT_KEYS = frozenset({"policy", "critic_closure_fn"})
 
 
@@ -102,8 +88,8 @@ class V5WorkflowConfig:
     app_dir: Path
     state_dir: Path
     vault_dir: Path
-    stage2a_config: Stage2aEvalConfig
-    holdout_config: HoldoutEvalConfig
+    stage2a_config: Any
+    holdout_config: Any
     max_repair_rounds: int = 2
     parallel_branches: int = 1
     builder_family: str = "anthropic"
@@ -144,7 +130,7 @@ class BranchCandidateResult:
 
     branch_id: str
     work_dir: Path
-    receipt: Stage2aEvalReceipt
+    receipt: Any
     rank_key: tuple[int, int, int, int, int, float]
 
 
@@ -154,8 +140,8 @@ class V5RunResult:
 
     final_state: WorkflowState
     winning_branch: str | None
-    stage2a_receipt: Stage2aEvalReceipt | None
-    holdout_receipt: HostEvalReceipt | None
+    stage2a_receipt: Any
+    holdout_receipt: Any
     decision: StudyDecision
     review_ledger: ReviewLedger
     host_numbers_path: str | None
@@ -175,14 +161,14 @@ class V5RunResult:
         }
 
 
-def _default_stage2a_evaluator(app_dir: Path, config: Stage2aEvalConfig, *, policy: PolicyThresholds | None = None) -> Any:
+def _default_stage2a_evaluator(app_dir: Path, config: Any, *, policy: PolicyThresholds | None = None) -> Any:
     from v3.host_runner import evaluate_stage2a_bundle
 
     return evaluate_stage2a_bundle(app_dir, config, policy=policy)
 
 
 def _default_holdout_evaluator(
-    app_dir: Path, vault_dir: Path, ledger_path: Path, config: HoldoutEvalConfig, *, policy: PolicyThresholds | None = None
+    app_dir: Path, vault_dir: Path, ledger_path: Path, config: Any, *, policy: PolicyThresholds | None = None
 ) -> Any:
     from v3.host_runner import evaluate_sealed_holdout_and_scenarios
 
@@ -221,19 +207,18 @@ def _is_cancelled(ev: threading.Event | None) -> bool:
     return ev is not None and ev.is_set()
 
 
-def _write_host_decision(app_dir: Path, decision: StudyDecision, committed_digest: str, final_state: WorkflowState) -> Path:
-    payload: dict[str, Any] = {
+def _write_host_decision(app_dir, decision, committed_digest, final_state):
+    payload = {
         "schema_version": 2, "committed_digest": committed_digest,
         "final_state": final_state.value, **decision_to_dict(decision),
     }
     return _write_json(Path(app_dir) / "output" / "host_decision.json", payload)
 
 
-def _with_stage2a_opts(cfg: Any, vault_dir: Path, state_dir: Path, self_abstain: bool) -> Any:
+def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain):
     if not dataclasses.is_dataclass(cfg):
         return cfg
-    fnames = {f.name for f in dataclasses.fields(cfg)}
-    updates: dict[str, Any] = {}
+    fnames, updates = {f.name for f in dataclasses.fields(cfg)}, {}
     if "forbidden_roots" in fnames:
         existing = tuple(getattr(cfg, "forbidden_roots", ()) or ())
         extra = (str(vault_dir.resolve()), str((state_dir / "holdout_ledger.json").resolve()))
@@ -243,18 +228,11 @@ def _with_stage2a_opts(cfg: Any, vault_dir: Path, state_dir: Path, self_abstain:
     return dataclasses.replace(cfg, **updates) if updates else cfg
 
 
-def _update_holdout_config(
-    cfg: Any,
-    ledger: ReviewLedger,
-    has_cross_family: bool,
-    *,
-    s2a_receipt: Any,
-    committed_digest: str,
-) -> Any:
+def _update_holdout_config(cfg, ledger, has_cross_family, *, s2a_receipt, committed_digest):
     if not dataclasses.is_dataclass(cfg):
         raise TypeError(f"holdout_config must be a dataclass, got {type(cfg).__name__}")
     fnames = {f.name for f in dataclasses.fields(cfg)}
-    updates: dict[str, Any] = {"review_ledger": ledger, "has_cross_family_review": has_cross_family}
+    updates = {"review_ledger": ledger, "has_cross_family_review": has_cross_family}
     if "stage2a_receipt" in fnames:
         updates["stage2a_receipt"] = s2a_receipt
     if "expected_digest" in fnames and committed_digest:
@@ -262,19 +240,18 @@ def _update_holdout_config(
     return dataclasses.replace(cfg, **updates)
 
 
-def _has_self_abstain(receipt: Any, build_meta: Mapping[str, Any] | None) -> bool:
+def _has_self_abstain(receipt, build_meta):
     if isinstance(build_meta, Mapping) and bool(build_meta.get("self_abstain", False)):
         return True
     viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
     return any(v.code == FailureCode.SELF_DECLARED_NOT_READY for v in viols)
 
 
-def _progress_signature(receipt: Any) -> tuple[Any, ...]:
+def _progress_signature(receipt):
     block_sig = tuple(sorted((v.code.value, v.subject, v.state.value) for v in receipt.decision.blocking_violations))
     rest_sig = tuple(sorted((v.code.value, v.subject, v.state.value) for v in receipt.decision.restricting_violations))
     rank = _compute_rank_key(receipt)
-    wape_r = round(rank[-1], 6) if math.isfinite(rank[-1]) else "inf"
-    return (block_sig, rest_sig, rank[3], rank[4], wape_r)
+    return (block_sig, rest_sig, rank[3], rank[4], round(rank[-1], 6) if math.isfinite(rank[-1]) else "inf")
 
 
 def _timeout_blocked_candidate(cfg: V5WorkflowConfig, policy: PolicyThresholds | None) -> BranchCandidateResult:
@@ -301,11 +278,11 @@ class V5Workflow:
     def __init__(
         self,
         config: V5WorkflowConfig,
-        builder_fn: BuilderFn,
-        critic_fn: CriticFn | None = None,
-        publisher_fn: PublisherFn | None = None,
-        stage2a_evaluator: Stage2aEvaluatorFn | None = None,
-        holdout_evaluator: HoldoutEvaluatorFn | None = None,
+        builder_fn: Callable[..., Mapping[str, Any]],
+        critic_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+        publisher_fn: Callable[..., Mapping[str, Any]] | None = None,
+        stage2a_evaluator: Callable[..., Any] | None = None,
+        holdout_evaluator: Callable[..., Any] | None = None,
         **opts: Any,
     ) -> None:
         unknown = sorted(k for k in opts if k not in _INIT_OPT_KEYS)
@@ -314,7 +291,7 @@ class V5Workflow:
         self._cfg = config
         self._builder_fn = builder_fn
         self._critic_fn = critic_fn
-        self._critic_closure_fn: CriticClosureFn | None = opts.get("critic_closure_fn")
+        self._critic_closure_fn: Callable[..., Mapping[str, Any]] | None = opts.get("critic_closure_fn")
         self._publisher_fn = publisher_fn
         self._stage2a_eval = stage2a_evaluator or _default_stage2a_evaluator
         self._holdout_eval = holdout_evaluator or _default_holdout_evaluator
@@ -698,25 +675,38 @@ class V5Workflow:
         self._write_workflow_receipt(blocked, branch_summary, [], extras)
         return blocked
 
-    def _publish_outputs(self, holdout_receipt: Any) -> tuple[Path, list[str], str | None, dict[str, Any] | None]:
-        out_dir = self._cfg.app_dir / "output"
-        committed_digest = str(holdout_receipt.committed_digest)
+    @staticmethod
+    def _empty_brief_err(out_dir, brief_render, attempt):
+        bp = out_dir / "publication_brief.md"
+        has_txt = bp.is_file() and not bp.is_symlink() and bool(bp.read_text(encoding="utf-8").strip())
+        if attempt == 1 and not (brief_render and brief_render.get("render_ok") and has_txt):
+            return "brief_render: missing or empty brief after retry"
+        return "brief_render: empty brief" if (brief_render is not None and not has_txt) else None
+
+    def _publish_outputs(self, holdout_receipt: Any):
+        out_dir, committed_digest = self._cfg.app_dir / "output", str(holdout_receipt.committed_digest)
         decision_path = _write_host_decision(
             self._cfg.app_dir, holdout_receipt.decision, committed_digest, WorkflowState.HOST_HOLDOUT_EVAL
         )
         numbers_path = render_host_numbers(self._cfg.app_dir, holdout_receipt)
-        protected = [decision_path, numbers_path, out_dir / "host_holdout_receipt.json", out_dir / "scenarios.csv"]
-        snapshots = snapshot_files(protected)
-        restored: list[str] = []
-        pub_err: str | None = None
-        try:
+        snapshots = snapshot_files([decision_path, numbers_path, out_dir / "host_holdout_receipt.json", out_dir / "scenarios.csv"])
+        pub_p = _compose_publish_prompt(self._cfg.app_dir, numbers_path, decision_path)
+        restored, pub_err, brief_render, render_err = [], None, None, None
+        for attempt in range(2):
             if self._publisher_fn is not None:
-                self._publisher_fn(_compose_publish_prompt(self._cfg.app_dir, numbers_path, decision_path), self._cfg.app_dir)
-        except Exception as exc:
-            pub_err = str(exc)
-        finally:
-            restored = restore_if_tampered(snapshots)
-        brief_render, render_err = render_brief_checked(out_dir, numbers_path)
+                p = pub_p if attempt == 0 else f"{pub_p}\nFix ONLY these brief token errors in output/publication_brief.md: {render_err}\n"
+                try:
+                    self._publisher_fn(p, self._cfg.app_dir)
+                except Exception as exc:
+                    pub_err = str(exc) or type(exc).__name__
+                finally:
+                    restored = restore_if_tampered(snapshots)
+            brief_render, render_err = render_brief_checked(out_dir, numbers_path)
+            if not render_err and not pub_err and not restored:
+                render_err = self._empty_brief_err(out_dir, brief_render, attempt)
+            tok_err = bool(brief_render and (brief_render.get("unmatched_tokens") or brief_render.get("malformed_tokens")))
+            if not tok_err or pub_err or restored or self._publisher_fn is None:
+                break
         combined_err = pub_err or render_err
         final_st = WorkflowState.BLOCKED if (restored or combined_err) else WorkflowState.PUBLISHED
         _write_host_decision(self._cfg.app_dir, holdout_receipt.decision, committed_digest, final_st)

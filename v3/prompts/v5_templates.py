@@ -76,11 +76,11 @@ identification/external-evidence limit: if it still blocks certification, mark
 
 V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific brief from locked host-rendered outputs.
 
-Cite figures and decisions via `{{R:...}}` tokens from `output/host_numbers.json`, respecting
-tiers and verdict in `output/host_decision.json`.
+Cite figures/decisions via exact `{{R:...}}` keys from `output/host_numbers.json` (never write
+literal `{{R:...}}` in prose/footnotes), respecting tiers/verdict in `output/host_decision.json`.
 
-Write narrative outputs only (`output/publication_brief.md`). Never invent/alter numbers,
-upgrade verdicts/tiers, or edit host artifacts or committed `model/` files.
+Write `output/publication_brief.md` only. Never invent/alter numbers, upgrade verdicts/tiers,
+or edit host artifacts or committed `model/` files.
 """
 
 __all__ = [

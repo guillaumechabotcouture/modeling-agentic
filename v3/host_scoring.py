@@ -5,7 +5,6 @@ Imports only Layer-0/1 modules plus stdlib/numpy/pandas. Zero domain literals.
 """
 from __future__ import annotations
 
-import datetime as dt
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Sequence
@@ -16,8 +15,18 @@ import pandas as pd
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
 from v3.eval_protocol import AgentModel
 from v3.host_cea import summarize_scenarios
-from v3.host_data import HostData, parse_period_key
-from v3.schema import ManifestV2
+from v3.host_data import (
+    HostData,
+    before_period,
+    check_period_column,
+    infer_pre_period,
+    parse_period_key,
+    period_span,
+    resolve_obs_target_cols,
+    resolve_train_ppc_window,
+    safe_period_cmp as _safe_pkey,
+)
+from v3.schema import ManifestV2, SchemaError
 
 __all__ = [
     "PPCReplayConfig",
@@ -26,6 +35,8 @@ __all__ = [
     "check_training_ppc_replay",
     "infer_pre_period",
     "period_span",
+    "resolve_obs_target_cols",
+    "resolve_train_ppc_window",
     "score_predictions",
     "summarize_scenarios",
 ]
@@ -51,8 +62,9 @@ def _viol_dict(v):
 
 
 def _pkey(val):
-    kind, key = parse_period_key(val)
-    return (kind, key[1] if kind.startswith("iso:") else key)
+    if (pk := _safe_pkey(val)) is None:
+        raise SchemaError(f"Invalid period: {val!r}")
+    return pk
 
 
 def _empirical_crps(samples, obs):
@@ -62,9 +74,7 @@ def _empirical_crps(samples, obs):
     if m <= 1:
         return term1
     xs = np.sort(samples)
-    xs_c = xs - xs[0]
-    coeff = 2.0 * np.arange(m, dtype=float) - float(m - 1)
-    return max(0.0, term1 - float(np.dot(coeff, xs_c)) / float(m * m))
+    return max(0.0, term1 - float(np.dot(2.0 * np.arange(m, dtype=float) - float(m - 1), xs - xs[0])) / float(m * m))
 
 
 @dataclass(frozen=True)
@@ -147,6 +157,9 @@ def _validate_inputs(pred_df, obs_df, split, target_cols, period_col):
     if period_col not in pred_df.columns or period_col not in obs_df.columns:
         return [], [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:period", f"missing {period_col!r}")]
     viols = _check_cols(pred_df, obs_df, split, target_cols)
+    if not viols:
+        viols.extend(check_period_column(obs_df, period_col, f"{split}:obs_period"))
+        viols.extend(check_period_column(pred_df, period_col, f"{split}:pred_period"))
     if "scenario" in pred_df.columns and "scenario" not in obs_df.columns:
         if int(pred_df["scenario"].nunique(dropna=False)) > 1:
             viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:scenario", "multiple scenarios"))
@@ -164,19 +177,87 @@ def _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col):
     return pred_df.groupby(grp_cols, sort=False, as_index=False)[list(target_cols)].sum()
 
 
-def _persistence_totals(rows):
+def _origin_cutoff(obs_src, pcol, origin):
+    if origin is not None:
+        return (_safe_pkey(origin), True)
+    raw_p = obs_src[pcol].tolist() if isinstance(obs_src, pd.DataFrame) else [k[0] for k in obs_src]
+    pks = [pk for pv in raw_p if (pk := _safe_pkey(pv)) is not None]
+    return (min(pks), False) if pks and len({p[0] for p in pks}) == 1 else (None, False)
+
+
+def _bad_num_col(df, col, subj):
+    if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
+        return _fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "non-numeric/bool observations")
+    return None
+
+
+def _parse_num_val(raw_y, subj):
+    if pd.isna(raw_y):
+        return None, None
+    if isinstance(raw_y, (bool, np.bool_)):
+        return None, _fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "bool value in observations")
+    yv = float(raw_y)
+    if not math.isfinite(yv):
+        return None, _fail(FailureCode.NONFINITE_OUTPUT, subj, "non-finite observations")
+    return yv, None
+
+
+def _scan_origin_rows(df, pcol, col, cut_pk, inc, has_s):
+    subj, o_has_s = f"origin:{col}", "stratum" in df.columns
+    s_iter = df["stratum"].tolist() if o_has_s else [None] * len(df)
+    seen, by_sv = set(), {}
+    for pv, sv, raw_y in zip(df[pcol].tolist(), s_iter, df[col].tolist()):
+        pk = _safe_pkey(pv)
+        if pk is None or pk[0] != cut_pk[0]:
+            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mismatched period {pv!r}")]
+        if pk > cut_pk if inc else pk >= cut_pk:
+            continue
+        if o_has_s and pd.isna(sv):
+            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "null stratum")]
+        okey = (pk, sv) if o_has_s else (pk,)
+        if okey in seen:
+            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate origin key {okey}")]
+        seen.add(okey)
+        yv, err = _parse_num_val(raw_y, subj)
+        if err is not None:
+            return None, [err]
+        if yv is not None:
+            by_sv.setdefault(sv if has_s else None, {}).setdefault(pk, []).append(yv)
+    return ({sv: float(sum(pmap[max(pmap)])) for sv, pmap in by_sv.items() if pmap} or None), []
+
+
+def _origin_anchors(origin_obs_df, obs_src, keys, col, origin=None):
+    if origin_obs_df is None:
+        return None, []
+    subj = f"origin:{col}"
+    if not isinstance(origin_obs_df, pd.DataFrame):
+        return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "origin_obs_df must be a DataFrame")]
+    pcol, has_s = keys[0], len(keys) > 1
+    if origin_obs_df.empty or not {pcol, col, *(["stratum"] if has_s else [])}.issubset(origin_obs_df.columns):
+        return None, []
+    if (err := _bad_num_col(origin_obs_df, col, subj)) is not None:
+        return None, [err]
+    cut_pk, inc = _origin_cutoff(obs_src, pcol, origin)
+    if cut_pk is None:
+        return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "invalid origin or split period")]
+    return _scan_origin_rows(origin_obs_df, pcol, col, cut_pk, inc, has_s)
+
+
+def _persistence_totals(rows, anchors=None, *, require_anchor=False):
     by_s: dict[Any, list[tuple[Any, float, float]]] = {}
     for row in rows:
-        p_val, s_val, y_val = row[0], row[1], row[2]
-        m_err = float(row[3]) if len(row) > 3 else 0.0
-        by_s.setdefault(s_val, []).append((p_val, y_val, m_err))
+        by_s.setdefault(row[1], []).append((row[0], row[2], float(row[3]) if len(row) > 3 else 0.0))
     err_s, den_s, mod_s = 0.0, 0.0, 0.0
-    for entries in by_s.values():
-        if len(entries) < 2:
-            continue
+    for s_val, entries in by_s.items():
         ordered = sorted(entries, key=lambda item: _pkey(item[0]))
-        for idx in range(1, len(ordered)):
-            err_s += abs(ordered[idx - 1][1] - ordered[idx][1])
+        if anchors is not None and s_val in anchors:
+            anc, start = anchors[s_val], 0
+        elif not require_anchor and len(ordered) >= 2:
+            anc, start = ordered[0][1], 1
+        else:
+            continue
+        for idx in range(start, len(ordered)):
+            err_s += abs(anc - ordered[idx][1])
             den_s += abs(ordered[idx][1])
             mod_s += ordered[idx][2]
     return err_s, den_s, mod_s
@@ -194,29 +275,29 @@ def _paired_ratio(num_s, den_s):
     return float(num_s / den_s) if math.isfinite(num_s) else float("inf")
 
 
-def _persistence_wape(rows):
-    pe, po, _ = _persistence_totals(rows)
-    return _persistence_ratio(pe, po)
-
-
 def _obs_lookup(obs_df, keys, col, split):
-    if pd.api.types.is_bool_dtype(obs_df[col]) or not pd.api.types.is_numeric_dtype(obs_df[col]):
-        return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "non-numeric/bool observations")]
-    obs_map: dict[tuple[Any, ...], float] = {}
-    viols: list[Violation] = []
-    for _, row in obs_df.iterrows():
-        raw_y = row[col]
+    subj = f"{split}:{col}"
+    if (err := _bad_num_col(obs_df, col, subj)) is not None:
+        return {}, [err]
+    obs_map, viols, p_kind = {}, [], None
+    pcol, has_s = keys[0], len(keys) > 1
+    s_iter = obs_df["stratum"].tolist() if has_s else [None] * len(obs_df)
+    for pv, sv, raw_y in zip(obs_df[pcol].tolist(), s_iter, obs_df[col].tolist()):
         if pd.isna(raw_y):
             continue
-        if isinstance(raw_y, (bool, np.bool_)):
-            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "bool value in observations")]
-        yv = float(raw_y)
-        if not math.isfinite(yv):
-            viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite observations"))
-            continue
-        key = tuple(row[kc] for kc in keys)
+        pk = _safe_pkey(pv)
+        if pk is None or (p_kind is not None and pk[0] != p_kind):
+            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mixed period {pv!r}")]
+        p_kind = pk[0]
+        yv, verr = _parse_num_val(raw_y, subj)
+        if verr is not None:
+            if verr.code == FailureCode.NONFINITE_OUTPUT:
+                viols.append(verr)
+                continue
+            return {}, [verr]
+        key = (pv, sv) if has_s else (pv,)
         if key in obs_map:
-            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", f"duplicate observation key {key}")]
+            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate observation key {key}")]
         obs_map[key] = yv
     return obs_map, viols
 
@@ -242,8 +323,9 @@ def _safe_wape(abs_err, obs_abs, n_r):
     return float(abs_err / obs_abs)
 
 
-def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows):
-    pe, po, me = _persistence_totals(pers_rows) if n_r >= 2 else (0.0, 0.0, 0.0)
+def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows, anc_spec=(None, False)):
+    anchors, req_anc = anc_spec
+    pe, po, me = _persistence_totals(pers_rows, anchors, require_anchor=req_anc) if n_r >= 1 else (0.0, 0.0, 0.0)
     return {
         "n_rows": n_r,
         "wape": _safe_wape(abs_err, obs_abs, n_r),
@@ -254,11 +336,20 @@ def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows):
 
 
 def _empty_target_res(viols):
-    summary, pers_tot = _target_summary(0, 0.0, 0.0, [], [], [])
-    return summary, (set(), 0.0, 0.0, [], [], [], pers_tot), viols
+    return _target_summary(0, 0.0, 0.0, [], [], [])[0], (set(), 0.0, 0.0, [], [], [], (0.0, 0.0, 0.0)), viols
 
 
-def _score_one_target(pred_groups, obs_df, keys, col, split):
+def _target_tail_viols(n_m, n_o, abs_err, obs_abs, split, col):
+    viols = []
+    if n_m < n_o:
+        msg = f"incomplete predictions: matched {n_m}/{n_o} observed cells"
+        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(n_m), float(n_o)))
+    if not math.isfinite(abs_err + obs_abs):
+        viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
+    return viols
+
+
+def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, None)):
     obs_map, viols = _obs_lookup(obs_df, keys, col, split)
     if viols and not obs_map:
         return _empty_target_res(viols)
@@ -269,8 +360,7 @@ def _score_one_target(pred_groups, obs_df, keys, col, split):
             continue
         cell = _score_cell(pred_groups[k][col].to_numpy(dtype=float), y)
         if cell is None:
-            viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite predictions or score overflow"))
-            return _empty_target_res(viols)
+            return _empty_target_res(viols + [_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite output")])
         matched.add(k)
         abs_err += cell[0]
         obs_abs += abs(y)
@@ -279,12 +369,12 @@ def _score_one_target(pred_groups, obs_df, keys, col, split):
         pers_rows.append((k[0], k[1] if has_s else None, y, cell[0]))
         if has_s:
             s_rows.append((str(k[1]), cell[0], abs(y), cell[1], cell[2]))
-    if obs_map and len(matched) < len(obs_map):
-        msg = f"incomplete predictions: matched {len(matched)}/{len(obs_map)} observed cells"
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(len(matched)), float(len(obs_map))))
-    if not (math.isfinite(abs_err) and math.isfinite(obs_abs)):
-        viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
-    summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows)
+    viols.extend(_target_tail_viols(len(matched), len(obs_map), abs_err, obs_abs, split, col))
+    origin_obs_df, origin = orig_spec
+    anc, anc_v = _origin_anchors(origin_obs_df, obs_df, keys, col, origin) if (origin_obs_df is not None and obs_map) else (None, [])
+    viols.extend(anc_v)
+    req_anc = (origin_obs_df is not None) or (origin is not None)
+    summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows, (anc, req_anc))
     return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot), viols
 
 
@@ -416,11 +506,12 @@ def _summarize_persistence(p_acc, policy):
     return pers_m, pooled_p, eq_p, beats, pairs
 
 
-def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy):
+def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None)):
     per_t, all_k, all_cov, all_crps, all_sr, wapes, viols = {}, set(), [], [], [], [], []
     tot_e, tot_o, p_acc = 0.0, 0.0, [0.0, 0.0, 0.0, [], []]
+    eff_orig = (None, None) if split == "train" else orig_spec
     for col in target_cols:
-        t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split)
+        t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split, eff_orig)
         per_t[col] = t_sum
         viols.extend(tv)
         all_k.update(acc[0])
@@ -464,9 +555,14 @@ def score_predictions(
     target_cols: Sequence[str],
     policy: PolicyThresholds,
     period_col: str = "period",
-    independent_oos: bool = False,
+    **opts: Any,
 ) -> SplitScoreReport:
     """Score predictive trajectories against observations on WAPE, 95% PI coverage, and CRPS."""
+    independent_oos = bool(opts.pop("independent_oos", False))
+    origin_obs_df = opts.pop("origin_obs_df", None)
+    origin = opts.pop("origin", None)
+    if opts:
+        raise TypeError(f"score_predictions() got unexpected keyword argument(s): {sorted(opts)}")
     keys, s_viols = _validate_inputs(pred_df, obs_df, split, target_cols, period_col)
     if s_viols:
         return _empty_report(split, s_viols)
@@ -478,7 +574,7 @@ def score_predictions(
         return _empty_report(split, f_viols)
     norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
-    stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split, policy)
+    stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split, policy, (origin_obs_df, origin))
     viols.extend(
         _gate_viols(
             split, stats[1], stats[2], stats[0], policy, viols,
@@ -503,56 +599,6 @@ def _obs_targets(manifest, obs_df, explicit=()):
         return list(explicit)
     cols = [t.target_id for t in manifest.targets if t.kind == "observable" and t.target_id in obs_df.columns]
     return cols or [t.target_id for t in manifest.targets if t.target_id in obs_df.columns]
-
-
-def infer_pre_period(periods: Sequence[Any]) -> Any:
-    """Infer the period immediately preceding the earliest period in `periods`."""
-    ordered = sorted(set(periods), key=parse_period_key)
-    first = ordered[0]
-    kind, key = parse_period_key(first)
-    if kind == "int":
-        return int(first) - 1
-    if kind == "float":
-        step = float(ordered[1]) - float(first) if len(ordered) >= 2 else 1.0
-        return float(first) - (step if step > 0.0 else 1.0)
-    if kind == "iso:Y":
-        return f"{int(str(first)) - 1:04d}"
-    if kind == "iso:M":
-        y, mo = key[0].year, key[0].month
-        return f"{y - 1:04d}-12" if mo == 1 else f"{y:04d}-{mo - 1:02d}"
-    if kind == "iso:D":
-        return (key[0] - dt.timedelta(days=1)).isoformat()
-    if kind == "iso:W":
-        iso = (key[0] - dt.timedelta(days=7)).isocalendar()
-        return f"{iso.year:04d}-W{iso.week:02d}"
-    if kind.startswith("period:"):
-        return first - 1
-    return first - ((ordered[1] - first) if len(ordered) >= 2 else pd.Timedelta(days=1))
-
-
-def period_span(periods: Sequence[Any]) -> int:
-    """Compute inclusive period span across ordered periods (handling gapped integer/ISO-year/month series)."""
-    ordered = sorted(set(periods), key=parse_period_key)
-    if len(ordered) <= 1:
-        return len(ordered)
-    kind, k0 = parse_period_key(ordered[0])
-    _, k1 = parse_period_key(ordered[-1])
-    if kind == "int":
-        return max(len(ordered), int(k1) - int(k0) + 1)
-    if kind == "iso:Y":
-        return max(len(ordered), (k1[0].year - k0[0].year) + 1)
-    if kind == "iso:M":
-        return max(len(ordered), (k1[0].year - k0[0].year) * 12 + (k1[0].month - k0[0].month) + 1)
-    return len(ordered)
-
-
-def before_period(origin: Any, min_p: Any) -> bool:
-    """Return True iff typed `origin` strictly precedes `min_p` under the same period granularity."""
-    ok, ov = parse_period_key(origin)
-    pk, pv = parse_period_key(min_p)
-    if ok != pk:
-        return False
-    return bool((ov[1] if ok.startswith("iso:") else ov) < (pv[1] if pk.startswith("iso:") else pv))
 
 
 def check_training_ppc_replay(

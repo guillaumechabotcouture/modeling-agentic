@@ -336,43 +336,120 @@ def _parse_common_spec(doc: Mapping[str, Any], ref_obs: Any) -> dict[str, Any]:
     }
 
 
+def _vals_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    try:
+        fa, fb = float(a), float(b)
+        return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-12) if (math.isfinite(fa) and math.isfinite(fb)) else fa == fb
+    except (TypeError, ValueError):
+        return bool(a == b)
+
+
+def _merge_row(rows_by_k: dict[tuple[Any, ...], dict[str, Any]], rec: dict[str, Any], data_cols: list[str], p_kind: str | None) -> str:
+    import pandas as pd
+    from v3.host_data import parse_period_key
+
+    pk = parse_period_key(rec["period"])
+    if p_kind is not None and pk[0] != p_kind:
+        raise SchemaError(f"obs_train_csv and obs_rolling_csv mix period kinds {p_kind!r} vs {pk[0]!r}")
+    sv = rec.get("stratum")
+    if "stratum" in rec and pd.isna(sv):
+        raise SchemaError("obs_train_csv/obs_rolling_csv contains null stratum")
+    norm_k = (pk[0], pk[1][1] if pk[0].startswith("iso:") else pk[1], sv)
+    cur = rows_by_k.setdefault(norm_k, rec)
+    if cur is not rec:
+        for dc in data_cols:
+            a, b = cur[dc], rec[dc]
+            if pd.isna(b):
+                continue
+            if pd.isna(a):
+                cur[dc] = b
+            elif not _vals_equal(a, b):
+                raise SchemaError(f"Conflicting obs_train vs obs_rolling value at {norm_k} for {dc!r}: {a} != {b}")
+    return pk[0]
+
+
+def _canonicalize_pre_holdout(df: Any, cols: list[str]) -> Any:
+    import pandas as pd
+
+    out = df.reset_index(drop=True)
+    for dc in cols:
+        if dc in ("period", "stratum") or pd.api.types.is_bool_dtype(out[dc]):
+            continue
+        non_na = [v for v in out[dc].tolist() if not pd.isna(v)]
+        if non_na and any(isinstance(v, bool) for v in non_na):
+            continue
+        try:
+            out[dc] = pd.to_numeric(out[dc], errors="raise").astype(float)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _merge_pre_holdout(obs_train, obs_rolling, h_origin=None):
+    if obs_train is None and obs_rolling is None:
+        return None
+    import pandas as pd
+    from v3.host_data import HostData
+
+    frames = [df for df in (obs_train, obs_rolling) if df is not None]
+    if any("period" not in df.columns for df in frames):
+        raise SchemaError("obs_train_csv and obs_rolling_csv must declare a 'period' column")
+    if len(frames) == 2 and set(frames[0].columns) != set(frames[1].columns):
+        raise SchemaError(f"obs_train_csv and obs_rolling_csv columns differ: {list(frames[0].columns)} vs {list(frames[1].columns)}")
+    cols = list(frames[0].columns)
+    data_cols = [c for c in cols if c not in ("period", "stratum")]
+    sliced = [
+        HostData(df[cols]).slice_for_origin(h_origin).observations if (h_origin is not None and not df.empty) else df[cols]
+        for df in frames
+    ]
+    rows_by_k: dict[tuple[Any, ...], dict[str, Any]] = {}
+    p_kind: str | None = None
+    for df in sliced:
+        cl = {c: df[c].tolist() for c in cols}
+        for i in range(len(df)):
+            p_kind = _merge_row(rows_by_k, {c: cl[c][i] for c in cols}, data_cols, p_kind)
+    ordered = [rows_by_k[k] for k in sorted(rows_by_k, key=lambda x: (x[0], x[1], "" if x[2] is None else str(x[2])))]
+    return _canonicalize_pre_holdout(pd.DataFrame(ordered, columns=cols), cols)
+
+
 def _build_eval_bundle(
     doc: Mapping[str, Any],
-    frames: tuple[Any, Any, Path | None, dict[str, Any]],
+    frames: tuple[Any, Any, Path | None, dict[str, Any], Any],
     is_deep: bool,
     timeout_s: int,
 ) -> V5StudySpec:
     from v3.host_runner import HoldoutEvalConfig, Stage2aEvalConfig
 
-    obs_train, obs_rolling, holdout_path, drivers = frames
+    obs_train, obs_rolling, holdout_path, drivers, pre_ho = frames
     cmn = _parse_common_spec(doc, obs_train if obs_train is not None else obs_rolling)
-    policy = parse_policy_thresholds(doc.get("policy_thresholds"))
-    prev_scens = tuple(s for s in cmn["scenarios"] if s != cmn["baseline"])
+    shared = {
+        "baseline_scenario": cmn["baseline"], "is_deep": is_deep, "driver_dfs": drivers,
+        "driver_mode": cmn["d_mode"], "allowed_realized_drivers": cmn["allowed_drv"],
+        "claim_ids": cmn["claim_ids"], "policy_claim_ids": cmn["policy_ids"],
+        "scored_targets": cmn["scored_targets"], "discount_rate": cmn["disc_r"], "periods_per_year": cmn["ppy"],
+    }
     s2a_cfg = Stage2aEvalConfig(
-        origin=cmn["origin"], horizon=cmn["horizon"], baseline_scenario=cmn["baseline"],
+        origin=cmn["origin"], horizon=cmn["horizon"],
         active_scenario=str(doc["active_scenario"]) if doc.get("active_scenario") else None,
-        is_deep=is_deep, obs_train_df=obs_train, obs_rolling_df=obs_rolling, driver_dfs=drivers,
-        driver_mode=cmn["d_mode"], allowed_realized_drivers=cmn["allowed_drv"],
-        probe_levers=parse_probe_levers(doc.get("probe_levers")),
-        claim_ids=cmn["claim_ids"], policy_claim_ids=cmn["policy_ids"], scored_targets=cmn["scored_targets"],
+        obs_train_df=obs_train, obs_rolling_df=obs_rolling, probe_levers=parse_probe_levers(doc.get("probe_levers")),
         fold_key=_opt_nonempty_str(doc.get("fold_key"), "fold_key"),
         timeout_s=_req_pos_int(doc.get("stage2a_timeout_s", timeout_s), "stage2a_timeout_s"),
         max_ppc_draws=_req_pos_int(doc.get("max_ppc_draws", 32), "max_ppc_draws"),
-        require_fold_posterior=cmn["req_fold"], preview_scenarios=prev_scens,
-        discount_rate=cmn["disc_r"], periods_per_year=cmn["ppy"],
+        require_fold_posterior=cmn["req_fold"],
+        preview_scenarios=tuple(s for s in cmn["scenarios"] if s != cmn["baseline"]), **shared,
     )
     h_cfg = HoldoutEvalConfig(
-        origin=cmn["h_origin"], horizon=cmn["h_horizon"], scenarios=cmn["scenarios"], baseline_scenario=cmn["baseline"],
-        is_deep=is_deep, obs_train_df=obs_train, obs_holdout_df=None, holdout_csv_path=holdout_path,
-        driver_dfs=drivers, driver_mode=cmn["d_mode"], allowed_realized_drivers=cmn["allowed_drv"],
-        claim_ids=cmn["claim_ids"], policy_claim_ids=cmn["policy_ids"], scored_targets=cmn["scored_targets"],
+        origin=cmn["h_origin"], horizon=cmn["h_horizon"], scenarios=cmn["scenarios"],
+        obs_train_df=pre_ho, obs_holdout_df=None, holdout_csv_path=holdout_path,
         claim_tier_caps=cmn["claim_tier_caps"],
         timeout_s=_req_pos_int(doc.get("holdout_timeout_s", timeout_s), "holdout_timeout_s"),
         max_eval_draws=_req_pos_int(doc.get("max_eval_draws", 64), "max_eval_draws"),
-        discount_rate=cmn["disc_r"], periods_per_year=cmn["ppy"], policy_information_cutoff=cmn["cutoff"],
+        policy_information_cutoff=cmn["cutoff"], **shared,
     )
     return V5StudySpec(
-        s2a_cfg, h_cfg, policy,
+        s2a_cfg, h_cfg, parse_policy_thresholds(doc.get("policy_thresholds")),
         branch_deadline_s=_opt_timeout(doc.get("branch_deadline_s"), "branch_deadline_s"),
         post_unlock_grace_s=_opt_timeout(doc.get("post_unlock_grace_s"), "post_unlock_grace_s", allow_zero=True),
         max_critic_repair_rounds=_opt_nonneg_int(doc.get("max_critic_repair_rounds"), "max_critic_repair_rounds"),
@@ -401,12 +478,11 @@ def load_v5_study_bundle(
         for vr in vis_raw:
             if vr and str(vr).strip() and _resolve_spec_path(vr, base_dir, "visible_csv") == holdout_path:
                 raise SchemaError(f"obs_holdout_csv ({holdout_path}) cannot also be used as visible pre-holdout data")
-    frames = (
-        _load_optional_csv(doc.get("obs_train_csv"), base_dir, "obs_train_csv"),
-        _load_optional_csv(doc.get("obs_rolling_csv"), base_dir, "obs_rolling_csv"),
-        holdout_path,
-        _load_driver_csvs(doc.get("driver_csvs"), base_dir),
-    )
+    obs_tr = _load_optional_csv(doc.get("obs_train_csv"), base_dir, "obs_train_csv")
+    obs_ro = _load_optional_csv(doc.get("obs_rolling_csv"), base_dir, "obs_rolling_csv")
+    ref_obs = obs_tr if obs_tr is not None else obs_ro
+    h_orig = _normalize_origin(doc.get("holdout_origin", doc["origin"]), ref_obs)
+    frames = (obs_tr, obs_ro, holdout_path, _load_driver_csvs(doc.get("driver_csvs"), base_dir), _merge_pre_holdout(obs_tr, obs_ro, h_orig))
     return _build_eval_bundle(doc, frames, is_deep, timeout_s)
 
 
