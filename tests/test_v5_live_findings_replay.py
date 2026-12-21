@@ -2085,9 +2085,25 @@ def test_v504_oos_rolling_restrict_vs_replay_block_and_nan_guard(tmp_path: Path)
 def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """de_mcmc_ensemble exports v5 2D (chain, draw) + replicate_id -> NetCDF round-trip; host ESS caps dependent walkers & NaN."""
+    """de_mcmc_ensemble exports v5 2D (chain, draw) + replicate_id -> NetCDF/NPZ round-trip; host ESS caps dependent walkers & NaN."""
+    import importlib.util
     from v3.lib.calib import PriorSpec, de_mcmc_ensemble
     from v3.posterior_io import bulk_ess, effective_bulk_ess, load_netcdf_bundle
+
+    has_nc = importlib.util.find_spec("xarray") is not None and importlib.util.find_spec("h5netcdf") is not None
+
+    def _save_post(stem: str, post: Mapping[str, np.ndarray], rep: Any = None, ss: Mapping[str, Any] | None = None) -> Path:
+        if has_nc:
+            out_p = tmp_path / f"{stem}.nc"
+            save_posterior_netcdf(out_p, posterior=post, sample_stats=ss or {"draws_ordered": True}, replicate_id=rep)
+            return out_p
+        out_p = tmp_path / f"{stem}.npz"
+        first = np.asarray(next(iter(post.values())))
+        kw: dict[str, Any] = {**post, "draw": np.arange(first.shape[1]), "sample_stats/draws_ordered": np.array(True)}
+        if rep is not None:
+            kw["replicate_id"] = np.asarray(rep, dtype=int)
+        np.savez(out_p, **kw)
+        return out_p
 
     priors = [PriorSpec("a", "normal", 0.0, 2.0), PriorSpec("b", "normal", 0.0, 2.0)]
 
@@ -2101,107 +2117,106 @@ def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
     assert res["replicate_id"].shape == (12,) and set(res["replicate_id"].tolist()) == {0, 1}
     assert res["sample_stats"]["draws_ordered"] is True
 
-    nc_p = tmp_path / "demc_post.nc"
-    save_posterior_netcdf(
-        nc_p, posterior=res["posterior"], sample_stats=res["sample_stats"], replicate_id=res["replicate_id"]
-    )
-    bundle = load_netcdf_bundle(nc_p)
-    assert bundle.replicate_id is not None and bundle.replicate_id.shape == (12,)
-    assert set(bundle.replicate_id.tolist()) == {0, 1}
-
-    # Also verify replicate_id passed via sample_stats survives NetCDF round-trip
-    nc_ss = tmp_path / "demc_ss.nc"
-    save_posterior_netcdf(
-        nc_ss, posterior=res["posterior"], sample_stats={**res["sample_stats"], "replicate_id": res["replicate_id"]}
-    )
-    b_ss = load_netcdf_bundle(nc_ss)
-    assert b_ss.replicate_id is not None and b_ss.replicate_id.shape == (12,)
-
-    # Contradictory replicate_id metadata MUST be rejected on both serialization and ingestion!
-    with pytest.raises(ValueError, match="conflicting replicate_id"):
+    if has_nc:
+        nc_p = tmp_path / "demc_post.nc"
         save_posterior_netcdf(
-            tmp_path / "conflict.nc",
-            posterior=res["posterior"],
-            coords={"replicate_id": ("chain", np.arange(12, dtype=int))},
-            replicate_id=res["replicate_id"],
+            nc_p, posterior=res["posterior"], sample_stats=res["sample_stats"], replicate_id=res["replicate_id"]
         )
-    import xarray as xr
+        bundle = load_netcdf_bundle(nc_p)
+        assert bundle.replicate_id is not None and bundle.replicate_id.shape == (12,)
+        assert set(bundle.replicate_id.tolist()) == {0, 1}
 
-    nc_bad_rep = tmp_path / "conflict_read.nc"
-    xr.DataTree.from_dict({
-        "posterior": xr.Dataset(
-            {"a": (("chain", "draw"), res["posterior"]["a"])},
-            coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
-        ),
-        "sample_stats": xr.Dataset({"replicate_id": ("chain", np.arange(12, dtype=int)), "draws_ordered": True}),
-    }).to_netcdf(nc_bad_rep, engine="h5netcdf")
-    b_bad = load_netcdf_bundle(nc_bad_rep)
-    assert "conflicting replicate_id" in b_bad.bad_dims
+        # Also verify replicate_id passed via sample_stats survives NetCDF round-trip
+        nc_ss = tmp_path / "demc_ss.nc"
+        save_posterior_netcdf(
+            nc_ss, posterior=res["posterior"], sample_stats={**res["sample_stats"], "replicate_id": res["replicate_id"]}
+        )
+        b_ss = load_netcdf_bundle(nc_ss)
+        assert b_ss.replicate_id is not None and b_ss.replicate_id.shape == (12,)
 
-    # Contradictory sample_stats COORD replicate_id MUST ALSO be caught through full host audit!
-    nc_bad_coord = tmp_path / "conflict_ss_coord.nc"
-    xr.DataTree.from_dict({
-        "posterior": xr.Dataset(
-            {"a": (("chain", "draw"), res["posterior"]["a"])},
-            coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
-        ),
-        "sample_stats": xr.Dataset(
-            {"draws_ordered": True},
-            coords={"chain": np.arange(12), "replicate_id": ("chain", np.arange(12, dtype=int))},
-        ),
-    }).to_netcdf(nc_bad_coord, engine="h5netcdf")
-    man_c = ManifestV2(
-        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "conflict_ss_coord.nc", inference_kind="mcmc"),), (),
-        EngineSpec("deterministic_ode", "fixed_dt"),
-        parameters=(ParameterSpec("a", "calibrated", -10.0, 10.0),),
-    )
-    v_bad_coord = audit_posterior_artifact(nc_bad_coord, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
-    assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_coord)
+        # Contradictory replicate_id metadata MUST be rejected on both serialization and ingestion!
+        with pytest.raises(ValueError, match="conflicting replicate_id"):
+            save_posterior_netcdf(
+                tmp_path / "conflict.nc",
+                posterior=res["posterior"],
+                coords={"replicate_id": ("chain", np.arange(12, dtype=int))},
+                replicate_id=res["replicate_id"],
+            )
+        import xarray as xr
 
-    # Contradictory sample_stats ATTR replicate_id MUST ALSO be caught through full host audit!
-    nc_bad_attr = tmp_path / "conflict_ss_attr.nc"
-    xr.DataTree.from_dict({
-        "posterior": xr.Dataset(
-            {"a": (("chain", "draw"), res["posterior"]["a"])},
-            coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
-        ),
-        "sample_stats": xr.Dataset({"draws_ordered": True}, attrs={"replicate_id": np.arange(12, dtype=int)}),
-    }).to_netcdf(nc_bad_attr, engine="h5netcdf")
-    v_bad_attr = audit_posterior_artifact(nc_bad_attr, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
-    assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_attr)
+        nc_bad_rep = tmp_path / "conflict_read.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset({"replicate_id": ("chain", np.arange(12, dtype=int)), "draws_ordered": True}),
+        }).to_netcdf(nc_bad_rep, engine="h5netcdf")
+        b_bad = load_netcdf_bundle(nc_bad_rep)
+        assert "conflicting replicate_id" in b_bad.bad_dims
+
+        # Contradictory sample_stats COORD replicate_id MUST ALSO be caught through full host audit!
+        nc_bad_coord = tmp_path / "conflict_ss_coord.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset(
+                {"draws_ordered": True},
+                coords={"chain": np.arange(12), "replicate_id": ("chain", np.arange(12, dtype=int))},
+            ),
+        }).to_netcdf(nc_bad_coord, engine="h5netcdf")
+        man_c = ManifestV2(
+            SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "conflict_ss_coord.nc", inference_kind="mcmc"),), (),
+            EngineSpec("deterministic_ode", "fixed_dt"),
+            parameters=(ParameterSpec("a", "calibrated", -10.0, 10.0),),
+        )
+        v_bad_coord = audit_posterior_artifact(nc_bad_coord, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
+        assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_coord)
+
+        # Contradictory sample_stats ATTR replicate_id MUST ALSO be caught through full host audit!
+        nc_bad_attr = tmp_path / "conflict_ss_attr.nc"
+        xr.DataTree.from_dict({
+            "posterior": xr.Dataset(
+                {"a": (("chain", "draw"), res["posterior"]["a"])},
+                coords={"chain": np.arange(12), "draw": np.arange(res["posterior"]["a"].shape[1]), "replicate_id": ("chain", res["replicate_id"])},
+            ),
+            "sample_stats": xr.Dataset({"draws_ordered": True}, attrs={"replicate_id": np.arange(12, dtype=int)}),
+        }).to_netcdf(nc_bad_attr, engine="h5netcdf")
+        v_bad_attr = audit_posterior_artifact(nc_bad_attr, spec=man_c.active_hypotheses[0], manifest=man_c, policy=PolicyThresholds(), is_deep=True)
+        assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "conflicting replicate_id" in v.detail for v in v_bad_attr)
 
     # Independently permuted copies of 128 continuous draws across 32 walkers MUST fail deep ESS floor (<300) via audit!
     perm_rng = np.random.default_rng(31)
     src_128 = perm_rng.normal(size=128)
     perm_32 = np.vstack([perm_rng.permutation(src_128) for _ in range(32)])
     assert effective_bulk_ess(perm_32, np.arange(32, dtype=int)) <= 128.0
-    nc_perm = tmp_path / "perm_dup.nc"
-    save_posterior_netcdf(nc_perm, posterior={"a": perm_32}, sample_stats={"draws_ordered": True}, replicate_id=np.arange(32, dtype=int))
+    p_perm = _save_post("perm_dup", {"a": perm_32}, np.arange(32, dtype=int))
     man_pm = ManifestV2(
-        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "perm_dup.nc", inference_kind="mcmc"),), (),
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_perm.name, inference_kind="mcmc"),), (),
         EngineSpec("deterministic_ode", "fixed_dt"),
         parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
     )
-    v_pm = audit_posterior_artifact(nc_perm, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
+    v_pm = audit_posterior_artifact(p_perm, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
     assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_pm)
 
-    # Exact pairwise (2x) permuted copies boundary (u_tot == 0.5 * sum(per_u)) + discrete control + plain 2-tuple replicate_id=(0, 1)
+    # Exact pairwise (2x) permuted copies boundary + discrete controls + balanced binary + plain 2-tuple replicate_id=(0, 1)
     pair_src = perm_rng.normal(size=(2, 120))
     pair_4 = np.vstack([pair_src[0], perm_rng.permutation(pair_src[0]), pair_src[1], perm_rng.permutation(pair_src[1])])
     assert effective_bulk_ess(pair_4, np.arange(4, dtype=int)) <= 240.0
-    nc_pair = tmp_path / "pair_perm.nc"
-    save_posterior_netcdf(nc_pair, posterior={"a": pair_4}, sample_stats={"draws_ordered": True}, replicate_id=np.arange(4, dtype=int))
-    v_pair = audit_posterior_artifact(nc_pair, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
+    p_pair = _save_post("pair_perm", {"a": pair_4}, np.arange(4, dtype=int))
+    v_pair = audit_posterior_artifact(p_pair, spec=man_pm.active_hypotheses[0], manifest=man_pm, policy=PolicyThresholds(), is_deep=True)
     assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_pair)
     for k_vals in (2, 5, 16, 20, 50, 100):
         disc_ctrl = perm_rng.integers(0, k_vals, size=(4, 400)).astype(float)
         assert effective_bulk_ess(disc_ctrl, None) > 800.0
-    # Balanced binary {0, 1} (where |x - median| == 0.5 is constant!) AND exact frequency-collision binary chains MUST pass!
     bal_bin = np.vstack([perm_rng.permutation(np.array([0.0] * 200 + [1.0] * 200)) for _ in range(4)])
     assert effective_bulk_ess(bal_bin, None) > 800.0
-    nc_2t = tmp_path / "plain_2tuple.nc"
-    save_posterior_netcdf(nc_2t, posterior={"a": pair_src}, sample_stats={"draws_ordered": True}, replicate_id=(0, 1))
-    assert load_netcdf_bundle(nc_2t).replicate_id.tolist() == [0, 1]
+    if has_nc:
+        nc_2t = tmp_path / "plain_2tuple.nc"
+        save_posterior_netcdf(nc_2t, posterior={"a": pair_src}, sample_stats={"draws_ordered": True}, replicate_id=(0, 1))
+        assert load_netcdf_bundle(nc_2t).replicate_id.tolist() == [0, 1]
 
     # Disguised duplicated walkers (unique IDs, missing IDs, AND cross-replicate repeated blocks [A,B] x 16) MUST ALL fail <300!
     rng = np.random.default_rng(7)
@@ -2212,14 +2227,13 @@ def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
     cross_rep_dup = np.vstack([dup_base for _ in range(16)])
     cross_rep_ids = np.repeat(np.arange(16, dtype=int), 2)
     assert effective_bulk_ess(cross_rep_dup, cross_rep_ids) < 250.0
-    nc_cr = tmp_path / "cross_rep_dup.nc"
-    save_posterior_netcdf(nc_cr, posterior={"a": cross_rep_dup}, sample_stats={"draws_ordered": True}, replicate_id=cross_rep_ids)
+    p_cr = _save_post("cross_rep_dup", {"a": cross_rep_dup}, cross_rep_ids)
     man_cr = ManifestV2(
-        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "cross_rep_dup.nc", inference_kind="mcmc"),), (),
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_cr.name, inference_kind="mcmc"),), (),
         EngineSpec("deterministic_ode", "fixed_dt"),
         parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
     )
-    v_cr = audit_posterior_artifact(nc_cr, spec=man_cr.active_hypotheses[0], manifest=man_cr, policy=PolicyThresholds(), is_deep=True)
+    v_cr = audit_posterior_artifact(p_cr, spec=man_cr.active_hypotheses[0], manifest=man_cr, policy=PolicyThresholds(), is_deep=True)
     assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_cr)
 
     # Single-replicate DE-MC MUST preserve replicate_id (all zeros) so host MCMC audit rejects insufficient replication
@@ -2227,16 +2241,13 @@ def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
     assert res_1r["degenerate"] is False
     assert res_1r["replicate_id"] is not None and res_1r["replicate_id"].shape == (6,)
     assert set(res_1r["replicate_id"].tolist()) == {0}
-    nc_1r = tmp_path / "demc_1rep.nc"
-    save_posterior_netcdf(
-        nc_1r, posterior=res_1r["posterior"], sample_stats=res_1r["sample_stats"], replicate_id=res_1r["replicate_id"]
-    )
+    p_1r = _save_post("demc_1rep", res_1r["posterior"], res_1r["replicate_id"], res_1r["sample_stats"])
     man_ab = ManifestV2(
-        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "demc_1rep.nc", inference_kind="mcmc"),), (),
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_1r.name, inference_kind="mcmc"),), (),
         EngineSpec("deterministic_ode", "fixed_dt"),
         parameters=(ParameterSpec("a", "calibrated", -10.0, 10.0), ParameterSpec("b", "calibrated", -10.0, 10.0)),
     )
-    v_1r = audit_posterior_artifact(nc_1r, spec=man_ab.active_hypotheses[0], manifest=man_ab, policy=PolicyThresholds(), is_deep=True)
+    v_1r = audit_posterior_artifact(p_1r, spec=man_ab.active_hypotheses[0], manifest=man_ab, policy=PolicyThresholds(), is_deep=True)
     assert any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR and "replicate_id" in v.detail for v in v_1r)
 
     # Replicate-aware ESS traps: (a) synchronized walkers, (b) near-synchronized, (c) antithetic, (d) shared slow drift
@@ -2288,14 +2299,13 @@ def test_v504_demc_2d_netcdf_export_and_replicate_aware_ess(
     ])
     assert bulk_ess(weak_del) > 800.0  # Naive walker-level ESS clears deep threshold easily
     assert effective_bulk_ess(weak_del, rep_vec) < 300.0  # True ESS < deep floor (300)
-    nc_weak = tmp_path / "weak_delayed.nc"
-    save_posterior_netcdf(nc_weak, posterior={"a": weak_del}, sample_stats={"draws_ordered": True}, replicate_id=rep_vec)
+    p_weak = _save_post("weak_delayed", {"a": weak_del}, rep_vec)
     man_w = ManifestV2(
-        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "weak_delayed.nc", inference_kind="mcmc"),), (),
+        SCHEMA_VERSION, (HypothesisRef("H1", 1.0, p_weak.name, inference_kind="mcmc"),), (),
         EngineSpec("deterministic_ode", "fixed_dt"),
         parameters=(ParameterSpec("a", "calibrated", -20.0, 20.0),),
     )
-    v_weak = audit_posterior_artifact(nc_weak, spec=man_w.active_hypotheses[0], manifest=man_w, policy=PolicyThresholds(), is_deep=True)
+    v_weak = audit_posterior_artifact(p_weak, spec=man_w.active_hypotheses[0], manifest=man_w, policy=PolicyThresholds(), is_deep=True)
     assert any(v.code == FailureCode.POSTERIOR_ESS_FAIL for v in v_weak)
 
     # Large ensemble (>32 walkers/rep): heterogeneous delayed dependence concentrated in walkers 33..47 MUST be caught
