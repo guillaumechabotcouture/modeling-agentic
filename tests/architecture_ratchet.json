@@ -3,7 +3,7 @@
   "ratchet_increase_approved": [
     "zone_a_aggregate_ast"
   ],
-  "zone_a_aggregate_ast": 316928,
+  "zone_a_aggregate_ast": 321935,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -561,6 +561,6 @@
     "v3/_verifier/policy.py:_detect_workspace_v44"
   ],
   "ratchet_increase_notes": {
-    "zone_a_aggregate_ast": "v5.0.3 live-sweep fixes: auto-detect audited distinct rolling fold_posteriors when fold_key is None, inject branch_deadline_s into build prompt (moved prompt composers to L2 v3/host_brief.py), fail-closed salvage_timed_out_branches when no branch unlocks before branch_deadline_s, and tighten V5_CRITIC_CLOSURE_PROMPT identification-limit rule across clean Zone-A modules passing ALL strict ceilings."
+    "zone_a_aggregate_ast": "v5.0.4 deep-study & workbench DX fixes: provenance-aware OOS_ROLLING_FIT_RESTRICT (separating honest OOS rolling misses from replay/NaN blocking ROLLING_FIT_FAIL), replicate-aware effective_bulk_ess + NaN ESS fail-closed guard + save_posterior_netcdf replicate_id support, bounded critic_repair_deadline_s with safe fallback, symlink-refusing private repair_support overlay, host-attributed cancellation provenance & deadline-boundary drain, and local preflight --probes verification across clean Zone-A modules passing ALL strict ceilings."
   }
 }

@@ -18,7 +18,7 @@ class FailureBucket(str, Enum):
 
 
 class FailureCode(str, Enum):
-    """Closed 25-code set of orthogonal invariant failures (no catch-all)."""
+    """Closed 26-code set of orthogonal invariant failures (no catch-all)."""
 
     # Execution integrity (7)
     HOLDOUT_EXPOSURE_BREACH = "HOLDOUT_EXPOSURE_BREACH"
@@ -46,9 +46,10 @@ class FailureCode(str, Enum):
     TREATED_BILLED_MISMATCH = "TREATED_BILLED_MISMATCH"
     DALY_MORTALITY_SIGN_INVERSION = "DALY_MORTALITY_SIGN_INVERSION"
 
-    # Scientific adequacy (5)
+    # Scientific adequacy (6)
     TRAIN_FIT_FAIL = "TRAIN_FIT_FAIL"
     ROLLING_FIT_FAIL = "ROLLING_FIT_FAIL"
+    OOS_ROLLING_FIT_RESTRICT = "OOS_ROLLING_FIT_RESTRICT"
     PIVOTAL_TARGET_MISS = "PIVOTAL_TARGET_MISS"
     UNFORCED_SKELETON_COLLAPSE = "UNFORCED_SKELETON_COLLAPSE"
     SELF_DECLARED_NOT_READY = "SELF_DECLARED_NOT_READY"
@@ -188,6 +189,9 @@ _INVARIANT_ROWS: tuple[tuple[FailureCode, FailureBucket, Consequence, str, str],
      "Evaluate in-sample pooled WAPE against PolicyThresholds.train_wape_max.", "audit:train_wape_gate"),
     (FailureCode.ROLLING_FIT_FAIL, _SA, _BLK,
      "Evaluate origin-only rolling WAPE against PolicyThresholds.rolling_wape_max.", "audit:origin_rolling_wape"),
+    (FailureCode.OOS_ROLLING_FIT_RESTRICT, _SA, _RST,
+     "Restrict claims when audited independent OOS rolling WAPE exceeds PolicyThresholds.rolling_wape_max.",
+     "audit:oos_rolling_restrict"),
     (FailureCode.PIVOTAL_TARGET_MISS, _SA, _BLK,
      "Gate contracted pivotal calibration targets before Stage-2a unlock.", "audit:pivotal_target_gate"),
     (FailureCode.UNFORCED_SKELETON_COLLAPSE, _SA, _BLK,

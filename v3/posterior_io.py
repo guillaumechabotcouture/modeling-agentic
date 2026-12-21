@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy import stats
@@ -84,6 +84,20 @@ def _build_group_ds(mapping, cd_shape=None, extra_coords=None):
     return xr.Dataset(data_vars, coords=coords)
 
 
+def _reconcile_rep_ids(candidates: Sequence[Any]) -> tuple[np.ndarray | None, bool]:
+    """Return (canonical_rep_id, conflict) across multiple replicate_id metadata sources."""
+    arrs = [
+        np.asarray(c[1] if isinstance(c, tuple) and len(c) == 2 and isinstance(c[0], str) else c)
+        for c in candidates if c is not None
+    ]
+    if not arrs:
+        return None, False
+    ref = arrs[0]
+    if any(ref.shape != o.shape or not np.array_equal(ref, o) for o in arrs[1:]):
+        return None, True
+    return ref, False
+
+
 def save_posterior_netcdf(
     path: str | Path,
     *,
@@ -92,13 +106,25 @@ def save_posterior_netcdf(
     surrogate_audit: Mapping[str, Any] | None = None,
     operational_prior: Mapping[str, np.ndarray] | None = None,
     coords: Mapping[str, Any] | None = None,
+    replicate_id: np.ndarray | Sequence[int] | None = None,
 ) -> Path:
     """Write a canonical h5netcdf DataTree without az.from_dict scalar NaN-padding."""
     import xarray as xr
 
     first = np.asarray(next(iter(posterior.values())))
     cd_shape = first.shape[:2] if first.ndim >= 2 else None
-    groups: dict[str, Any] = {"posterior": _build_group_ds(posterior, cd_shape, coords)}
+    p_coords = dict(coords or {})
+    ss_rep = sample_stats.get("replicate_id") if isinstance(sample_stats, Mapping) else None
+    rep_merged, conflict = _reconcile_rep_ids((p_coords.get("replicate_id"), replicate_id, ss_rep))
+    if conflict:
+        raise ValueError("conflicting replicate_id metadata across coords/replicate_id/sample_stats")
+    if rep_merged is not None and "replicate_id" not in p_coords:
+        rep_arr = np.asarray(rep_merged, dtype=int)
+        if cd_shape is not None and rep_arr.ndim == 1 and rep_arr.size == cd_shape[0]:
+            p_coords["replicate_id"] = ("chain", rep_arr)
+        else:
+            p_coords["replicate_id"] = rep_arr
+    groups: dict[str, Any] = {"posterior": _build_group_ds(posterior, cd_shape, p_coords)}
     if sample_stats:
         groups["sample_stats"] = _build_group_ds(sample_stats, cd_shape)
     if surrogate_audit:
@@ -149,10 +175,11 @@ def _extract_post_ds(post_ds):
     rep, draw_c = None, None
     if post_ds is None:
         return post, has_chain, (), rep, draw_c
-    if "replicate_id" in post_ds.coords:
-        rep = np.asarray(post_ds.coords["replicate_id"].values)
-    elif "replicate_id" in post_ds.data_vars:
-        rep = np.asarray(post_ds["replicate_id"].values)
+    rep_c = np.asarray(post_ds.coords["replicate_id"].values) if "replicate_id" in post_ds.coords else None
+    rep_v = np.asarray(post_ds["replicate_id"].values) if "replicate_id" in post_ds.data_vars else None
+    rep, rep_bad = _reconcile_rep_ids((rep_c, rep_v))
+    if rep_bad:
+        bad_dims.append("conflicting replicate_id")
     if "draw" in post_ds.coords:
         draw_c = np.asarray(post_ds.coords["draw"].values)
     for name in post_ds.data_vars:
@@ -169,6 +196,17 @@ def _extract_post_ds(post_ds):
     return post, has_chain, tuple(bad_dims), rep, draw_c
 
 
+def _merge_bundle_rep(bad, rep, s_dict, s_ds=None):
+    cands = [rep, s_dict.get("replicate_id")]
+    for attr in ("coords", "attrs"):
+        src = getattr(s_ds, attr, ()) if s_ds is not None else ()
+        if "replicate_id" in src:
+            v = src["replicate_id"]
+            cands.append(np.asarray(getattr(v, "values", v)))
+    merged, conflict = _reconcile_rep_ids(cands)
+    return (bad + ("conflicting replicate_id",), None) if conflict else (bad, merged)
+
+
 def load_netcdf_bundle(path: Path) -> PosteriorBundle:
     """Load a NetCDF InferenceData/DataTree artifact via xarray (h5netcdf) or ArviZ."""
     try:
@@ -180,16 +218,19 @@ def load_netcdf_bundle(path: Path) -> PosteriorBundle:
             s_ds = dt["sample_stats"].dataset if "sample_stats" in ch else None
             a_ds = dt["surrogate_audit"].dataset if "surrogate_audit" in ch else None
             post, hc, bad, rep, dc = _extract_post_ds(p_ds)
-            return PosteriorBundle(post, hc, bad, frozenset(), rep, dc, _ds_dict(s_ds), _ds_dict(a_ds))
+            s_dict = _ds_dict(s_ds)
+            bad, rep = _merge_bundle_rep(bad, rep, s_dict, s_ds)
+            return PosteriorBundle(post, hc, bad, frozenset(), rep, dc, s_dict, _ds_dict(a_ds))
     except ImportError:
         import arviz as az
 
         idata = az.from_netcdf(path)
+        s_ds = getattr(idata, "sample_stats", None)
         post, hc, bad, rep, dc = _extract_post_ds(getattr(idata, "posterior", None))
+        s_dict = _ds_dict(s_ds)
+        bad, rep = _merge_bundle_rep(bad, rep, s_dict, s_ds)
         return PosteriorBundle(
-            post, hc, bad, frozenset(), rep, dc,
-            _ds_dict(getattr(idata, "sample_stats", None)),
-            _ds_dict(getattr(idata, "surrogate_audit", None)),
+            post, hc, bad, frozenset(), rep, dc, s_dict, _ds_dict(getattr(idata, "surrogate_audit", None))
         )
 
 
@@ -322,45 +363,132 @@ def bulk_ess(chains_draws: np.ndarray) -> float:
     return float(total / _geyer_tau(rho, total))
 
 
-def estimate_pareto_k(log_weights: np.ndarray) -> float:
-    """Estimate Pareto-k tail index from importance log-weights."""
-    fin = log_weights[np.isfinite(log_weights)]
-    if fin.size < 10 or float(np.ptp(fin)) <= 1e-12:
+def _rep_var_ratio(mat: np.ndarray, rep_id: np.ndarray, uniq: np.ndarray) -> float | None:
+    means = np.vstack([mat[rep_id == rv].mean(axis=0) for rv in uniq])
+    vm = float(np.var(means))
+    return float(np.var(mat)) / vm if vm > 1e-30 else None
+
+
+def _rep_block_lag_rho(fft_v: np.ndarray, s_len: int, null_sq: float) -> float:
+    """Compute mean excess all-lag circular cross-correlation over ALL walker pairs in bounded-memory blocks."""
+    w_n, blk, tot_exc, tot_pairs = fft_v.shape[0], 16, 0.0, 0
+    denom = max(1e-9, 1.0 - null_sq)
+    for i0 in range(0, w_n, blk):
+        a = fft_v[i0:i0 + blk]
+        for j0 in range(i0, w_n, blk):
+            b = fft_v[j0:j0 + blk]
+            xc = np.fft.irfft(a[:, None, :] * np.conj(b[None, :, :]), n=s_len, axis=-1)
+            rm = np.max(np.abs(xc), axis=-1)
+            vals = rm[np.triu_indices(rm.shape[0], k=1)] if i0 == j0 else rm.ravel()
+            exc = np.maximum(0.0, (vals * vals) - null_sq) / denom
+            tot_exc += float(np.sum(np.sqrt(np.clip(exc, 0.0, 1.0))))
+            tot_pairs += int(vals.size)
+    return tot_exc / float(max(tot_pairs, 1))
+
+
+def _lag_eff_walkers(mat: np.ndarray, rep_id: np.ndarray, uniq: np.ndarray) -> float:
+    """Estimate Kish effective independent walkers per replicate via blockwise all-lag circular cross-correlation."""
+    s_len = mat.shape[1]
+    null_sq = min(0.95, (2.0 * math.log(max(s_len, 4)) + 4.0) / float(s_len))
+    effs: list[float] = []
+    for rv in uniq:
+        sub = mat[rep_id == rv]
+        w_n = sub.shape[0]
+        if w_n < 2:
+            effs.append(float(w_n))
+            continue
+        c = sub - sub.mean(axis=1, keepdims=True)
+        norms = np.sqrt(np.sum(c * c, axis=1))
+        if np.any(norms <= 1e-30):
+            return 1.0
+        fft_v = np.fft.rfft(c / norms[:, None], n=s_len, axis=1)
+        rho_eff = _rep_block_lag_rho(fft_v, s_len, null_sq)
+        effs.append(float(w_n) / (1.0 + float(w_n - 1) * rho_eff))
+    return min(effs)
+
+
+def _rep_batch_ess(mat: np.ndarray, rep_id: np.ndarray, uniq: np.ndarray) -> float:
+    """Flegal-Jones replicate batch-means ESS (threshold-free; catches weak widespread delayed dependence)."""
+    s_len = mat.shape[1]
+    if s_len < 16:
+        return float("inf")
+    var_x = float(np.var(mat))
+    if var_x <= 1e-30:
         return 0.0
-    w_sorted = np.sort(np.exp(fin - float(fin.max())))
-    m = min(w_sorted.size // 5, max(10, int(3.0 * math.sqrt(w_sorted.size))))
-    if m < 10 or m >= w_sorted.size:
+    means = np.vstack([mat[rep_id == rv].mean(axis=0) for rv in uniq])
+    best = float("inf")
+    for b_cnt in (4, 8):
+        b_len = s_len // b_cnt
+        if b_len < 4:
+            continue
+        trim = means[:, :b_cnt * b_len].reshape(means.shape[0], b_cnt, b_len).mean(axis=2).ravel()
+        vb = float(np.var(trim, ddof=1))
+        if vb > 1e-30:
+            best = min(best, (float(means.shape[0] * s_len) / float(b_len)) * (var_x / vb))
+    return best
+
+
+def _rep_eff_walkers(mats: tuple[np.ndarray, ...], rep_id: np.ndarray, uniq: np.ndarray, min_c: int) -> float | None:
+    ratios = [_rep_var_ratio(m, rep_id, uniq) for m in mats]
+    if any(r is None or not math.isfinite(r) for r in ratios):
+        return None
+    w_lag = min(_lag_eff_walkers(m, rep_id, uniq) for m in mats[1:])
+    w_eff = min(float(min_c), w_lag, *(float(r) for r in ratios if r is not None))
+    return w_eff if math.isfinite(w_eff) else 0.0
+
+
+def _unique_perm_cap(arr: np.ndarray, w_ess: float) -> float:
+    """Cap ESS when high-distinctness continuous chains are exact permutations of identical trajectories."""
+    n_ch, s_len = arr.shape
+    if s_len < 16 or float(np.median([np.unique(r).size for r in arr])) < 0.5 * float(s_len):
+        return float("inf")
+    n_dist = int(np.unique(np.sort(arr, axis=1), axis=0).shape[0])
+    return float("inf") if n_dist >= n_ch else min((w_ess / float(n_ch)) * float(n_dist), float(n_dist * s_len))
+
+
+def _unclustered_lag_cap(arr: np.ndarray, mats: tuple[np.ndarray, ...], w_ess: float) -> float:
+    """Guard against duplicated, shifted, or independently permuted chains regardless of replicate_id."""
+    n_ch = arr.shape[0]
+    if n_ch < 2:
+        return w_ess
+    z0, u0 = np.zeros(n_ch, dtype=int), np.array([0], dtype=int)
+    w_lag = min(_lag_eff_walkers(m, z0, u0) for m in mats[1:])
+    if not math.isfinite(w_lag) or w_lag <= 0.0:
         return 0.0
-    excess = w_sorted[-m:] - float(w_sorted[-m - 1])
-    if float(excess.max()) <= 1e-15:
+    capped = min(w_ess, (w_ess / float(n_ch)) * w_lag)
+    lag_cap = min(capped, w_lag * float(arr.shape[1])) if w_lag < 0.9 * float(n_ch) else capped
+    return min(lag_cap, _unique_perm_cap(arr, w_ess))
+
+
+def effective_bulk_ess(chains_draws: np.ndarray, rep_id: np.ndarray | None = None) -> float:
+    """Compute dependence-aware bulk ESS using global & grouped lag caps, batch means, and variance ratios."""
+    arr = np.asarray(chains_draws, dtype=float)
+    w_ess = bulk_ess(arr)
+    if not math.isfinite(w_ess) or w_ess <= 0.0:
         return 0.0
-    try:
-        return float(stats.genpareto.fit(excess, floc=0.0)[0])
-    except Exception:
-        return float("nan")
-
-
-def worst_rhat(arr: np.ndarray, rep_id: np.ndarray | None) -> float:
-    """Compute worst split-R-hat across all chains, within replicates, and across replicate means."""
-    vals = [split_rhat_rank_normalized(arr)]
-    if rep_id is not None and len(rep_id) == arr.shape[0]:
-        means = []
-        for rv in np.unique(rep_id):
-            sub = arr[rep_id == rv]
-            if sub.shape[0] >= 2:
-                vals.append(split_rhat_rank_normalized(sub))
-            means.append(sub.mean(axis=0))
-        if len(means) >= 2:
-            vals.append(split_rhat_rank_normalized(np.vstack(means)))
-    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
-
-
-def cross_rep_rhat(arr: np.ndarray, rep: np.ndarray) -> float:
-    """Compute cross-replicate split-R-hat for either (n_rep, n_draw) or (1, n_total) weighted arrays."""
-    if arr.shape[0] == rep.size and arr.shape[0] >= 2:
-        return worst_rhat(arr, rep)
-    if arr.shape[0] == 1 and arr.shape[1] == rep.size:
-        groups = [arr[0, rep == rv] for rv in np.unique(rep)]
-        mlen = min(g.size for g in groups)
-        return split_rhat_rank_normalized(np.vstack([g[:mlen] for g in groups])) if mlen >= 4 else float("nan")
-    return float("nan")
+    if arr.ndim != 2:
+        return w_ess
+    folded_raw = np.abs(arr - float(np.median(arr)))
+    mats: tuple[np.ndarray, ...] = (arr, _rank_norm(arr))
+    if not is_constant_array(folded_raw):
+        mats = (*mats, _rank_norm(folded_raw))
+    g_cap = _unclustered_lag_cap(arr, mats, w_ess)
+    if rep_id is None or len(rep_id) != arr.shape[0]:
+        return g_cap
+    uniq = np.unique(rep_id)
+    counts = [int(np.sum(rep_id == rv)) for rv in uniq]
+    if max(counts) < 2:
+        return g_cap if uniq.size >= 2 else 0.0
+    r_ess = min(bulk_ess(np.vstack([m[rep_id == rv].mean(axis=0) for rv in uniq])) for m in mats)
+    if not math.isfinite(r_ess) or r_ess <= 0.0:
+        return 0.0
+    if uniq.size < 2:
+        return float(min(g_cap, r_ess))
+    b_ess = min(_rep_batch_ess(m, rep_id, uniq) for m in mats)
+    w_eff = _rep_eff_walkers(mats, rep_id, uniq, min(counts))
+    if w_eff is None:
+        return float(min(g_cap, r_ess, b_ess))
+    if w_eff <= 0.0:
+        return 0.0
+    w_avg = float(arr.shape[0]) / float(uniq.size)
+    return float(min(g_cap, b_ess, w_eff * r_ess, (w_ess / w_avg) * w_eff))

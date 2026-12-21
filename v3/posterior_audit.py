@@ -9,13 +9,13 @@ import math
 from pathlib import Path
 
 import numpy as np
+from scipy import stats
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
 from v3.posterior_io import (
     bulk_ess,
-    cross_rep_rhat,
     decode_str,
-    estimate_pareto_k,
+    effective_bulk_ess,
     is_constant_array,
     is_strict_bool_array,
     load_netcdf_bundle,
@@ -24,7 +24,6 @@ from v3.posterior_io import (
     save_posterior_netcdf,
     split_rhat_rank_normalized,
     unwrap_padded_scalar,
-    worst_rhat,
 )
 from v3.schema import HypothesisRef, ManifestV2
 
@@ -58,6 +57,50 @@ def _safe_flat(x):
 def _strict_bool_all_true(raw):
     arr = unwrap_padded_scalar(raw)
     return is_strict_bool_array(raw) and bool(all(bool(x) for x in arr))
+
+
+def estimate_pareto_k(log_weights: np.ndarray) -> float:
+    """Estimate Pareto-k tail index from importance log-weights."""
+    fin = log_weights[np.isfinite(log_weights)]
+    if fin.size < 10 or float(np.ptp(fin)) <= 1e-12:
+        return 0.0
+    w_sorted = np.sort(np.exp(fin - float(fin.max())))
+    m = min(w_sorted.size // 5, max(10, int(3.0 * math.sqrt(w_sorted.size))))
+    if m < 10 or m >= w_sorted.size:
+        return 0.0
+    excess = w_sorted[-m:] - float(w_sorted[-m - 1])
+    if float(excess.max()) <= 1e-15:
+        return 0.0
+    try:
+        return float(stats.genpareto.fit(excess, floc=0.0)[0])
+    except Exception:
+        return float("nan")
+
+
+def worst_rhat(arr: np.ndarray, rep_id: np.ndarray | None) -> float:
+    """Compute worst split-R-hat across all chains, within replicates, and across replicate means."""
+    vals = [split_rhat_rank_normalized(arr)]
+    if rep_id is not None and len(rep_id) == arr.shape[0]:
+        means = []
+        for rv in np.unique(rep_id):
+            sub = arr[rep_id == rv]
+            if sub.shape[0] >= 2:
+                vals.append(split_rhat_rank_normalized(sub))
+            means.append(sub.mean(axis=0))
+        if len(means) >= 2:
+            vals.append(split_rhat_rank_normalized(np.vstack(means)))
+    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
+
+
+def cross_rep_rhat(arr: np.ndarray, rep: np.ndarray) -> float:
+    """Compute cross-replicate split-R-hat for either (n_rep, n_draw) or (1, n_total) weighted arrays."""
+    if arr.shape[0] == rep.size and arr.shape[0] >= 2:
+        return worst_rhat(arr, rep)
+    if arr.shape[0] == 1 and arr.shape[1] == rep.size:
+        groups = [arr[0, rep == rv] for rv in np.unique(rep)]
+        mlen = min(g.size for g in groups)
+        return split_rhat_rank_normalized(np.vstack([g[:mlen] for g in groups])) if mlen >= 4 else float("nan")
+    return float("nan")
 
 
 # ---------------------------------------------------------------------------
@@ -166,9 +209,9 @@ def _audit_mcmc(valid, bundle, spec, policy, is_deep):
         rhat = worst_rhat(arr, valid_rep)
         if not math.isfinite(rhat) or rhat > policy.rhat_max:
             viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, subj, "split-R-hat > limit", _fin(rhat), policy.rhat_max))
-        ess_v = bulk_ess(arr)
-        if ess_v + 1e-9 < ess_floor:
-            viols.append(_fail(FailureCode.POSTERIOR_ESS_FAIL, subj, "bulk ESS < floor", ess_v, ess_floor))
+        ess_v = effective_bulk_ess(arr, valid_rep)
+        if not math.isfinite(ess_v) or ess_v + 1e-9 < ess_floor:
+            viols.append(_fail(FailureCode.POSTERIOR_ESS_FAIL, subj, "bulk ESS < floor", _fin(ess_v), ess_floor))
     return viols
 
 

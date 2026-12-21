@@ -18,6 +18,7 @@ import pandas as pd
 from v3.decide import DEFAULT_REQUIRED_INVARIANTS, ExperimentEvidence, StudyDecision, decide
 from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, Violation
 from v3.eval_protocol import ProbeConfig, run_perturbation_probes
+from v3.host_brief import run_preflight
 from v3.host_cleanroom import (
     CleanroomError,
     CleanroomForecastProxy,
@@ -283,7 +284,8 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, 
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
     t_cols = _obs_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
-    rep = score_predictions(pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol)
+    is_oos = bool(eff_key is not None and fold_audited and draws_distinct)
+    rep = score_predictions(pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol, independent_oos=is_oos)
     r_dict = rep.to_dict()
     prov_v = apply_rolling_provenance(r_dict, eff_key, cfg.require_fold_posterior, (fold_audited, draws_distinct))
     return pred, r_dict, list(rep.violations) + prov_v, True
@@ -657,45 +659,52 @@ def evaluate_sealed_holdout_and_scenarios(
 # ---------------------------------------------------------------------------
 
 
-def _run_preflight(app_dir, *, smoke, is_deep, timeout_s):
-    pol, app_root = PolicyThresholds(), app_dir.resolve()
-    payload: dict[str, Any] = {
-        "ok": False, "app_dir": str(app_root), "committed_digest": None,
-        "manifest_ok": False, "posterior_ok": False, "smoke_ok": None, "violations": [],
-    }
+def _preflight_probes_adapter(app_root, manifest, draws, pol, opts):
+    cfg = Stage2aEvalConfig(
+        origin=opts["origin"], horizon=int(opts["horizon"]), baseline_scenario=opts.get("baseline") or "baseline",
+        active_scenario=opts["active"], probe_levers=tuple((lid, None) for lid in manifest.contract_levers),
+        timeout_s=int(opts["timeout_s"]),
+    )
+    proxy = CleanroomForecastProxy(app_root, timeout_s=cfg.timeout_s)
+    p_sum, pv, _ = _run_probes(proxy, manifest, draws, _host_data(None, {}, "frozen_at_origin", None), cfg, pol)
+    return p_sum, pv
+
+
+def _parse_origin_arg(raw: str | None) -> Any:
+    if raw is None:
+        return None
     try:
-        manifest = ManifestV2.from_yaml_file(app_root / "output" / "manifest.yaml")
-        payload["manifest_ok"], payload["committed_digest"] = True, compute_bundle_digest(app_root)
-    except SchemaError as exc:
-        payload["violations"] = [viol_to_dict(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight", str(exc)))]
-        return payload, 1
-    p_viols, post_sum = audit_all_posteriors(app_root, manifest, pol, is_deep)
-    payload["posterior_summary"], payload["posterior_ok"] = post_sum, len(p_viols) == 0
-    all_v = list(p_viols)
-    if smoke:
-        try:
-            payload["smoke_ok"] = bool(CleanroomForecastProxy(app_root, timeout_s=timeout_s).smoke_check().get("ok"))
-        except (CleanroomError, SchemaError) as exc:
-            all_v.append(_fail(getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH), "preflight:smoke", str(exc)))
-            payload["smoke_ok"] = False
-    payload["violations"] = [viol_to_dict(v) for v in all_v]
-    payload["ok"] = len(all_v) == 0
-    return payload, (0 if payload["ok"] else 1)
+        return int(raw)
+    except ValueError:
+        return raw
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint supporting `python -m v3.host_runner preflight <app_dir>`."""
     parser = argparse.ArgumentParser(prog="v3.host_runner", description="Host evaluation & preflight runner")
     sub = parser.add_subparsers(dest="command", required=True)
-    pf = sub.add_parser("preflight", help="Validate manifest, digest, posteriors, and optional cleanroom smoke")
+    pf = sub.add_parser("preflight", help="Validate manifest, digest, posteriors, and optional cleanroom smoke/probes")
     pf.add_argument("app_dir", help="Visible study workspace directory")
     pf.add_argument("--smoke", action="store_true", help="Run cleanroom import/interface smoke check")
+    pf.add_argument("--probes", action="store_true", help="Run cleanroom perturbation & conservation probes (no holdout)")
+    pf.add_argument("--origin", default=None, help="Forecast origin for --probes")
+    pf.add_argument("--horizon", type=int, default=None, help="Forecast horizon for --probes")
+    pf.add_argument("--baseline", default="baseline", help="Baseline scenario name for --probes")
+    pf.add_argument("--active", default=None, help="Active scenario name for --probes")
     pf.add_argument("--standard", action="store_true", help="Use standard (non-deep) ESS floor")
-    pf.add_argument("--timeout", type=int, default=60, help="Cleanroom smoke timeout in seconds")
+    pf.add_argument("--timeout", type=int, default=60, help="Cleanroom smoke/probe timeout in seconds")
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "preflight":
-        result, rc = _run_preflight(
-            Path(args.app_dir), smoke=bool(args.smoke), is_deep=not bool(args.standard), timeout_s=int(args.timeout)
+        p_opts = {
+            "enabled": bool(args.probes),
+            "origin": _parse_origin_arg(args.origin),
+            "horizon": args.horizon,
+            "baseline": args.baseline,
+            "active": args.active,
+        }
+        result, rc = run_preflight(
+            Path(args.app_dir), smoke=bool(args.smoke), is_deep=not bool(args.standard),
+            timeout_s=int(args.timeout), probe_opts=p_opts, probes_fn=_preflight_probes_adapter,
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return rc
