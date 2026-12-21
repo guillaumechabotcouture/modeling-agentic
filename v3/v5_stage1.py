@@ -64,8 +64,9 @@ Write these files with verified empirical observations (do not build models or s
    non-empty entries, each containing non-empty `url` or `citation` and `retrieval_note`.
 4. `data_collected/study_proposal.yaml`: YAML mapping declaring `targets`, `scenarios`,
    `baseline_scenario`, optional `active_scenario`, `claim_ids`, `policy_claim_ids`,
-   `probe_levers`, `periods_per_year`, `discount_rate`, optional `holdout_periods`,
-   `rolling_periods`, `driver_mode`, and `policy_information_cutoff`.
+   `probe_levers` (list of `lever_id` or `[lever_id, unit_cost]`), `periods_per_year`,
+   `discount_rate`, optional `holdout_periods`, `rolling_periods`,
+   `driver_mode` (`frozen_at_origin` or `realized_exogenous`), and `policy_information_cutoff`.
 
 Host code deterministically seals temporal splits and scrubs post-origin rows afterward.
 """
@@ -82,28 +83,19 @@ def build_stage1_acquisition_prompt(instruction: str, app_dir: Path) -> str:
 def _assert_no_symlinks_tree(root: Path, label: str) -> None:
     if root.is_symlink():
         raise SchemaError(f"{label} must not be a symlink: {root}")
-    if not root.exists() or not root.is_dir():
+    if not root.is_dir():
         return
-    stack = [root]
-    while stack:
-        with os.scandir(stack.pop()) as it:
-            for ent in it:
-                ent_p = Path(ent.path)
-                if ent.is_symlink():
-                    raise SchemaError(f"Symlink forbidden under {label}: {ent_p}")
-                if ent.is_dir(follow_symlinks=False):
-                    stack.append(ent_p)
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        for name in (*dns, *fns):
+            if (p := Path(dp) / name).is_symlink():
+                raise SchemaError(f"Symlink forbidden under {label}: {p}")
 
 
 def _safe_rmtree_nofollow(path: Path) -> None:
-    if path.is_symlink() or not path.is_dir():
-        if path.is_symlink() or path.exists():
-            path.unlink()
-        return
-    with os.scandir(path) as it:
-        for ent in list(it):
-            _safe_rmtree_nofollow(Path(ent.path))
-    path.rmdir()
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
 
 
 def _clear_dir_contents_nofollow(root: Path) -> None:
@@ -122,12 +114,11 @@ def _check_not_already_sealed(state: Path, vault: Path) -> None:
 
 
 def _assert_vault_isolated(vault_dir: Path, forbidden: Sequence[tuple[str, Path]]) -> None:
-    if vault_dir.is_symlink():
-        raise SchemaError(f"vault_dir must not be a symlink: {vault_dir}")
+    for label, p in (("vault_dir", vault_dir), *forbidden):
+        if p.is_symlink():
+            raise SchemaError(f"{label} must not be a symlink: {p}")
     v_res = vault_dir.resolve()
     for label, other in forbidden:
-        if other.is_symlink():
-            raise SchemaError(f"{label} must not be a symlink: {other}")
         o_res = other.resolve()
         if v_res == o_res or v_res in o_res.parents or o_res in v_res.parents:
             raise SchemaError(f"vault_dir ({v_res}) must be physically outside {label} ({o_res})")
@@ -192,19 +183,17 @@ def _validate_sources(sources_path: Path) -> tuple[dict[str, list[dict[str, str]
 
 
 def _parse_proposal_scenarios(doc: Mapping[str, Any]) -> tuple[str, tuple[str, ...], str | None]:
-    raw_base = doc.get("baseline_scenario", "baseline")
-    if not isinstance(raw_base, str) or not raw_base.strip():
-        raise SchemaError(f"baseline_scenario must be a non-empty string, got {raw_base!r}")
-    baseline = raw_base.strip()
-    scens = _req_str_seq(doc.get("scenarios"), "scenarios", allow_empty=False) if "scenarios" in doc else (baseline,)
-    if baseline not in scens:
-        raise SchemaError(f"baseline_scenario {baseline!r} must appear in scenarios {list(scens)}")
-    act_raw = doc.get("active_scenario")
-    if act_raw is None:
-        return baseline, scens, None
-    if not isinstance(act_raw, str) or not act_raw.strip() or act_raw.strip() not in scens:
-        raise SchemaError(f"active_scenario must be a non-empty scenario in {list(scens)}, got {act_raw!r}")
-    return baseline, scens, act_raw.strip()
+    base = doc.get("baseline_scenario", "baseline")
+    if not isinstance(base, str) or not base.strip():
+        raise SchemaError(f"baseline_scenario must be a non-empty string, got {base!r}")
+    base = base.strip()
+    scens = _req_str_seq(doc["scenarios"], "scenarios", allow_empty=False) if "scenarios" in doc else (base,)
+    if base not in scens:
+        raise SchemaError(f"baseline_scenario {base!r} must appear in scenarios {list(scens)}")
+    act = doc.get("active_scenario")
+    if act is not None and (not isinstance(act, str) or act.strip() not in scens):
+        raise SchemaError(f"active_scenario must be a non-empty scenario in {list(scens)}, got {act!r}")
+    return base, scens, (act.strip() if act is not None else None)
 
 
 def _validate_proposal(prop_path: Path) -> dict[str, Any]:
@@ -215,24 +204,22 @@ def _validate_proposal(prop_path: Path) -> dict[str, Any]:
     d_mode = doc.get("driver_mode", "frozen_at_origin")
     if not isinstance(d_mode, str) or d_mode not in _DRIVER_MODES:
         raise SchemaError(f"driver_mode must be in {sorted(_DRIVER_MODES)}, got {d_mode!r}")
-    raw_allowed, raw_cut = doc.get("allowed_realized_drivers"), doc.get("policy_information_cutoff")
-    cutoff = _native_period(raw_cut) if raw_cut is not None else None
+    raw_a = doc.get("allowed_realized_drivers")
+    cutoff = _native_period(raw_cut) if (raw_cut := doc.get("policy_information_cutoff")) is not None else None
     if cutoff is not None:
         parse_period_key(cutoff)
     return {
-        "targets": _req_str_seq(doc.get("targets"), "targets", allow_empty=False) if "targets" in doc else None,
+        "targets": _req_str_seq(doc["targets"], "targets", allow_empty=False) if "targets" in doc else None,
         "scenarios": scens, "baseline_scenario": baseline, "active_scenario": active,
         "claim_ids": _req_str_seq(doc.get("claim_ids"), "claim_ids"),
         "policy_claim_ids": _req_str_seq(doc.get("policy_claim_ids"), "policy_claim_ids"),
+        "holdout_periods": _opt_pos_int(doc.get("holdout_periods"), "holdout_periods"),
+        "rolling_periods": _opt_pos_int(doc.get("rolling_periods"), "rolling_periods"),
         "probe_levers": parse_probe_levers(doc.get("probe_levers")),
         "periods_per_year": _req_float_bound(doc.get("periods_per_year", 1.0), "periods_per_year", 0.0),
         "discount_rate": _req_float_bound(doc.get("discount_rate", 0.03), "discount_rate", 0.0, 1.0),
-        "holdout_periods": _opt_pos_int(doc.get("holdout_periods"), "holdout_periods"),
-        "rolling_periods": _opt_pos_int(doc.get("rolling_periods"), "rolling_periods"),
         "driver_mode": d_mode, "policy_information_cutoff": cutoff,
-        "allowed_realized_drivers": (
-            _req_str_seq(raw_allowed, "allowed_realized_drivers", allow_empty=False) if raw_allowed is not None else None
-        ),
+        "allowed_realized_drivers": _req_str_seq(raw_a, "allowed_realized_drivers", allow_empty=False) if raw_a is not None else None,
     }
 
 
@@ -346,10 +333,10 @@ def _build_docs(prop, targets, split, vault_csv, driver_names, sources_doc) -> d
         opt["probe_levers"] = [([lid, uc] if uc is not None else lid) for lid, uc in prop["probe_levers"]]
     common: dict[str, Any] = {
         "origin": split["origin"], "horizon": int(split["horizon"]), "holdout_origin": split["holdout_origin"],
-        "scenarios": list(prop["scenarios"]), "baseline_scenario": prop["baseline_scenario"],
-        "claim_ids": list(prop["claim_ids"]), "policy_claim_ids": list(prop["policy_claim_ids"]),
-        "discount_rate": float(prop["discount_rate"]), "periods_per_year": float(prop["periods_per_year"]),
-        "driver_mode": prop["driver_mode"], **opt,
+        "baseline_scenario": prop["baseline_scenario"], "driver_mode": prop["driver_mode"],
+        **{k: list(prop[k]) for k in ("scenarios", "claim_ids", "policy_claim_ids")},
+        **{k: float(prop[k]) for k in ("discount_rate", "periods_per_year")},
+        **opt,
     }
     spec: dict[str, Any] = {
         "obs_train_csv": "obs_train.csv", "obs_rolling_csv": "obs_rolling.csv", "obs_holdout_csv": str(vault_csv),
@@ -379,22 +366,18 @@ def _write_csv_hashed(path: Path, df: pd.DataFrame) -> str:
 
 def _write_vault_and_host_spec(state_dir: Path, vault_dir: Path, frames, drivers, spec_doc) -> tuple[Path, dict[str, str]]:
     vault_dir.mkdir(parents=True, exist_ok=True)
-    host_spec_dir = state_dir / "host_spec"
-    _clear_dir_contents_nofollow(host_spec_dir)
-    host_spec_dir.mkdir(parents=True, exist_ok=True)
-    targets = (
+    hs = state_dir / "host_spec"
+    _clear_dir_contents_nofollow(hs)
+    hs.mkdir(parents=True, exist_ok=True)
+    digs = {k: _write_csv_hashed(p, df) for k, p, df in (
         ("vault_holdout_csv", vault_dir / "holdout.csv", frames["holdout"]),
-        ("host_obs_train_csv", host_spec_dir / "obs_train.csv", frames["train"]),
-        ("host_obs_rolling_csv", host_spec_dir / "obs_rolling.csv", frames["rolling"]),
-    )
-    digests = {key: _write_csv_hashed(path, df) for key, path, df in targets}
-    for name, ddf in sorted(drivers.items()):
-        digests[f"driver_{name}_csv"] = _write_csv_hashed(host_spec_dir / "drivers" / f"{name}.csv", ddf)
-    spec_path = host_spec_dir / "v5_spec.yaml"
-    spec_txt = yaml.safe_dump(dict(spec_doc), sort_keys=False)
-    write_text_atomic(spec_path, spec_txt)
-    digests["v5_spec_yaml"] = hash_bytes(spec_txt.encode("utf-8"))
-    return spec_path, digests
+        ("host_obs_train_csv", hs / "obs_train.csv", frames["train"]),
+        ("host_obs_rolling_csv", hs / "obs_rolling.csv", frames["rolling"]),
+        *((f"driver_{n}_csv", hs / "drivers" / f"{n}.csv", ddf) for n, ddf in sorted(drivers.items())),
+    )}
+    sp, txt = hs / "v5_spec.yaml", yaml.safe_dump(dict(spec_doc), sort_keys=False)
+    write_text_atomic(sp, txt)
+    return sp, {**digs, "v5_spec_yaml": hash_bytes(txt.encode("utf-8"))}
 
 
 def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs) -> dict[str, str]:
@@ -403,16 +386,15 @@ def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs)
     stage, bak = app_dir / f".data_collected_stage_{tok}", app_dir / f".data_collected_bak_{tok}"
     stage.mkdir(parents=True, exist_ok=True)
     try:
-        digests = {"app_observations_csv": _write_csv_hashed(stage / "observations.csv", vis_df)}
+        digs = {"app_observations_csv": _write_csv_hashed(stage / "observations.csv", vis_df)}
         for name, ddf in sorted(drivers.items()):
             _write_csv_hashed(stage / "drivers" / f"{name}.csv", ddf)
-        texts = (
+        for key, fn, txt in (
             ("sources_json", "sources.json", json.dumps(docs["sources"], indent=2, sort_keys=True) + "\n"),
             ("study_proposal_yaml", "study_proposal.yaml", yaml.safe_dump(docs["sanitized_proposal"], sort_keys=False)),
-        )
-        for key, fname, txt in texts:
-            write_text_atomic(stage / fname, txt)
-            digests[key] = hash_bytes(txt.encode("utf-8"))
+        ):
+            write_text_atomic(stage / fn, txt)
+            digs[key] = hash_bytes(txt.encode("utf-8"))
         if dst.exists():
             dst.rename(bak)
         try:
@@ -423,9 +405,8 @@ def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs)
             raise
     finally:
         for tmp in (stage, bak):
-            if tmp.exists():
-                _safe_rmtree_nofollow(tmp)
-    return digests
+            _safe_rmtree_nofollow(tmp)
+    return digs
 
 
 def _check_seal_dirs(stg: Path, app: Path, state: Path, vault: Path) -> None:
@@ -480,11 +461,6 @@ def seal_stage1_acquisition(
     return spec_path
 
 
-def _write_staging_audit(staging_dir: Path, state_dir: Path) -> None:
-    raw = (state_dir / "stage1_seal_receipt.json").read_bytes()
-    write_json_atomic(staging_dir / "stage1_seal_receipt.json", {**json.loads(raw.decode("utf-8")), "receipt_sha256": hash_bytes(raw)})
-
-
 def run_stage1_and_seal(
     instruction: str,
     app_dir: Path,
@@ -516,54 +492,67 @@ def run_stage1_and_seal(
     (staging_dir / "data_collected").mkdir(parents=True, exist_ok=True)
     sealed_ok = False
     try:
-        acquire_fn(build_stage1_acquisition_prompt(instruction, staging_dir), staging_dir)
-        spec_path = seal_stage1_acquisition(staging_dir, app, state, vault)
-        sealed_ok = True
+        prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
+        for attempt in range(2):
+            acquire_fn(prompt, staging_dir)
+            try:
+                spec_path = seal_stage1_acquisition(staging_dir, app, state, vault)
+                sealed_ok = True
+                break
+            except SchemaError as exc:
+                msg = str(exc)
+                if attempt or (vault / "holdout.csv").exists() or any(k in msg.lower() for k in ("symlink", "sealed", "outside")):
+                    raise
+                prompt = f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\nFix the schema defect in place."
     finally:
         _clear_dir_contents_nofollow(staging_dir)
     if sealed_ok:
-        _write_staging_audit(staging_dir, state)
+        raw = (state / "stage1_seal_receipt.json").read_bytes()
+        write_json_atomic(staging_dir / "stage1_seal_receipt.json", {**json.loads(raw), "receipt_sha256": hash_bytes(raw)})
     return spec_path
 
 
+_S1_PROVIDERS = {
+    "claude": ("v3.adapters.claude_cli", "run_claude", "cfg_dir", "max_budget_usd"),
+    "codex": ("v3.adapters.codex_cli", "run_codex", "codex_home", "fallback_model"),
+    "openai_api": ("v3.adapters.openai_api", "run_openai_api", "cfg_dir", "max_budget_usd"),
+}
+
+
 def _run_stage1_provider_cli(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts) -> dict[str, Any]:
-    common = {
-        "model": model, "cwd": cwd, "log_path": log_path, "read_only": False,
-        "idle_timeout_s": opts.get("idle_timeout_s"), "extra_env": opts.get("extra_env"),
-    }
-    if provider == "claude":
-        from v3.adapters.claude_cli import run_claude
-
-        return run_claude(prompt, cfg_dir=cfg_dir, max_budget_usd=opts.get("max_budget_usd"), **common)
-    if provider == "codex":
-        from v3.adapters.codex_cli import run_codex
-
-        return run_codex(prompt, codex_home=cfg_dir, fallback_model=opts.get("fallback_model"), **common)
-    if provider == "openai_api":
-        from v3.adapters.openai_api import run_openai_api
-
-        return run_openai_api(prompt, cfg_dir=cfg_dir, max_budget_usd=opts.get("max_budget_usd"), **common)
-    raise ValueError(f"Unsupported Stage-1 acquisition provider: {provider!r}")
+    if provider not in _S1_PROVIDERS:
+        raise ValueError(f"Unsupported Stage-1 acquisition provider: {provider!r}")
+    mod_name, fn_name, cfg_k, opt_k = _S1_PROVIDERS[provider]
+    fn = getattr(__import__(mod_name, fromlist=[fn_name]), fn_name)
+    return fn(
+        prompt, model=model, cwd=cwd, log_path=log_path, read_only=False,
+        idle_timeout_s=opts.get("idle_timeout_s"), extra_env=opts.get("extra_env"),
+        **{cfg_k: cfg_dir, opt_k: opts.get(opt_k)},
+    )
 
 
 def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = None) -> Callable[[str, Path], Mapping[str, Any]]:
     """Build a tagged, process-reaped CLI acquisition callback storing logs strictly under vault_dir."""
-    v_root = Path(vault_dir)
+    v_root, call_n = Path(vault_dir), 0
 
     def _acquire(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        nonlocal call_n
         from v3.adapters._proc import reap_tagged_processes_detailed
 
-        s1_logs = v_root / "_stage1_logs"
-        cfg_dir, tmp_dir, log_path = s1_logs / "cli_session", s1_logs / "tmp", s1_logs / "v5_stage1_acquire.jsonl"
+        s1_logs, n = v_root / "_stage1_logs", call_n
+        call_n += 1
+        cfg_dir, tmp_dir = s1_logs / "cli_session", s1_logs / "tmp"
+        log_path = s1_logs / (f"v5_stage1_acquire_r{n}.jsonl" if n else "v5_stage1_acquire.jsonl")
         for p in (v_root, s1_logs, cfg_dir, tmp_dir, log_path):
             if p.is_symlink():
                 raise SchemaError(f"Symlink forbidden in Stage-1 vault/log path: {p}")
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tok, td = f"v5s1_{os.getpid()}_{secrets.token_hex(6)}", str(tmp_dir)
+        env = {"TMPDIR": td, "TEMP": td, "TMP": td, "_V3_RUN_PROC_TOKEN": tok, "_V5_STAGE1_TOKEN": tok}
         opts = {
             "idle_timeout_s": getattr(args, "idle_timeout", 480),
             "max_budget_usd": getattr(args, "max_budget_usd", None),
-            "extra_env": {"TMPDIR": td, "TEMP": td, "TMP": td, "_V3_RUN_PROC_TOKEN": tok, "_V5_STAGE1_TOKEN": tok},
+            "extra_env": env,
         }
         try:
             res = _run_stage1_provider_cli(
@@ -583,14 +572,11 @@ def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = 
 
 def resolve_or_acquire_v5_spec(args: Any, instruction: str, dirs: tuple[Path, Path, Path, Path]) -> Path:
     """Return explicit --v5-spec or execute Stage-1 acquisition / prepared-intake sealing."""
-    has_spec = getattr(args, "v5_spec", None) is not None
-    prepared = bool(getattr(args, "prepared_intake", False))
-    if has_spec and prepared:
+    spec, prep = getattr(args, "v5_spec", None), bool(getattr(args, "prepared_intake", False))
+    if spec is not None and prep:
         raise SchemaError("--prepared-intake cannot be combined with --v5-spec")
-    if has_spec:
-        return Path(args.v5_spec)
+    if spec is not None:
+        return Path(spec)
     app_dir, _log_dir, state_dir, vault_dir = dirs
-    acq_fn = None if prepared else make_stage1_acquire_fn(args, vault_dir, state_dir)
-    return run_stage1_and_seal(
-        instruction, app_dir, state_dir, vault_dir, acquire_fn=acq_fn, prepared_intake=prepared
-    )
+    acq_fn = None if prep else make_stage1_acquire_fn(args, vault_dir, state_dir)
+    return run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, acquire_fn=acq_fn, prepared_intake=prep)

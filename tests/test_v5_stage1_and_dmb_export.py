@@ -204,7 +204,7 @@ def test_stage1_prompt_compact_and_domain_free(tmp_path: Path) -> None:
     prompt = build_stage1_acquisition_prompt("Evaluate intervention impact on annual cases.", tmp_path / "stage")
     assert len(prompt.encode("utf-8")) <= 2500
     assert "v3.lib" not in prompt
-    for req in ("observations.csv", "drivers/", "sources.json", "study_proposal.yaml"):
+    for req in ("observations.csv", "drivers/", "sources.json", "study_proposal.yaml", "frozen_at_origin", "realized_exogenous"):
         assert req in prompt
 
 
@@ -317,6 +317,44 @@ def test_run_stage1_and_seal_purges_staging_and_supports_prepared_intake(tmp_pat
     audit = json.loads((staging_dir / "stage1_seal_receipt.json").read_text(encoding="utf-8"))
     assert audit["receipt_sha256"].startswith("sha256:")
     assert not any("200.0" in p.read_text(encoding="utf-8") for p in app1.rglob("*") if p.is_file())
+
+    # 1b. Bounded 1-shot SchemaError repair recovers from enum typo, but NEVER retries symlink attacks
+    app_r, state_r, vault_r = tmp_path / "rep_app", tmp_path / "rep_state", tmp_path / "rep_vault"
+    rep_prompts: list[str] = []
+
+    def typo_then_fix(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        rep_prompts.append(prompt)
+        mode = "observed_exogenous" if len(rep_prompts) == 1 else "realized_exogenous"
+        _write_stage1_staging(
+            staging_dir,
+            obs_df=obs_df,
+            proposal={
+                "targets": ["cases"], "scenarios": ["baseline"], "baseline_scenario": "baseline",
+                "claim_ids": ["c1"], "policy_claim_ids": [], "probe_levers": [],
+                "periods_per_year": 1.0, "discount_rate": 0.03, "driver_mode": mode,
+            },
+        )
+        return {"rc": 0}
+
+    spec_r = run_stage1_and_seal("Retry brief", app_r, state_r, vault_r, acquire_fn=typo_then_fix)
+    assert spec_r.is_file() and len(rep_prompts) == 2
+    assert "observed_exogenous" in rep_prompts[1] and "realized_exogenous" in rep_prompts[1]
+
+    # Symlink error MUST fail closed immediately on attempt 0 (zero retry)
+    sym_calls = 0
+
+    def plant_sym(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        nonlocal sym_calls
+        sym_calls += 1
+        _write_stage1_staging(staging_dir, obs_df=obs_df)
+        decoy = tmp_path / "s1_decoy.txt"
+        decoy.write_text("x", encoding="utf-8")
+        (staging_dir / "data_collected" / "bad_link").symlink_to(decoy)
+        return {"rc": 0}
+
+    with pytest.raises(SchemaError, match="Symlink"):
+        run_stage1_and_seal("Sym brief", tmp_path / "sy_a", tmp_path / "sy_s", tmp_path / "sy_v", acquire_fn=plant_sym)
+    assert sym_calls == 1
 
     # B. Prepared intake seals pre-existing local data WITHOUT invoking acquire_fn
     app2, state2, vault2 = tmp_path / "prep_app", tmp_path / "prep_state", tmp_path / "prep_vault"
