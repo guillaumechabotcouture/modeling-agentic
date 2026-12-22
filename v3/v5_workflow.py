@@ -41,7 +41,6 @@ from v3.host_cleanroom import compute_bundle_digest, decision_to_dict
 from v3.host_ledger import (
     check_pre_holdout_repair_allowed,
     clone_for_branch,
-    extract_wape,
     merge_critic_closure,
     parse_critic_findings,
     promote_branch,
@@ -55,6 +54,11 @@ from v3.host_ledger import (
     snapshot_files,
     snapshot_repair_tx,
     verify_dir_isolation,
+)
+from v3.lib.sprint_coordinator import (
+    compute_v5_rank_key as _compute_rank_key,
+    critic_repair_regressed as _critic_repair_regressed,
+    progress_signature as _progress_signature,
 )
 from v3.schema import ReviewFinding, ReviewLedger, SchemaError
 
@@ -175,34 +179,6 @@ def _default_holdout_evaluator(
     return evaluate_sealed_holdout_and_scenarios(app_dir, vault_dir, ledger_path, config, policy=policy)
 
 
-def _tight_rhat_rank(receipt: Any) -> int:
-    ps = _get_field(receipt, "posterior_summary")
-    if not isinstance(ps, Mapping):
-        return 1
-    if ps.get("rhat_nonfinite"):
-        return 2
-    mr = ps.get("max_rhat")
-    if mr is None:
-        return 1
-    if isinstance(mr, bool) or not isinstance(mr, (int, float)):
-        return 2
-    fv = float(mr)
-    return 0 if (math.isfinite(fv) and fv <= 1.05) else 2
-
-
-def _compute_rank_key(receipt: Any) -> tuple[int, int, int, int, int, float]:
-    unlock_rank = 0 if receipt.decision.stage2a_unlock_allowed else 1
-    n_blocking = len(receipt.decision.blocking_violations)
-    n_restrict = len(receipt.decision.restricting_violations)
-    rolling_rep = _get_field(receipt, "rolling_report")
-    oos_rank = 0 if (isinstance(rolling_rep, Mapping) and rolling_rep.get("independent_out_of_sample") is True) else 1
-    rhat_rank = _tight_rhat_rank(receipt)
-    wape = extract_wape(rolling_rep, conservative=True)
-    if wape is None:
-        wape = extract_wape(_get_field(receipt, "train_report"), conservative=True)
-    return (unlock_rank, n_blocking, n_restrict, oos_rank, rhat_rank, wape if wape is not None else float("inf"))
-
-
 def _is_cancelled(ev: threading.Event | None) -> bool:
     return ev is not None and ev.is_set()
 
@@ -215,13 +191,15 @@ def _write_host_decision(app_dir, decision, committed_digest, final_state):
     return _write_json(Path(app_dir) / "output" / "host_decision.json", payload)
 
 
-def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain):
+def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain, holdout_csv=None):
     if not dataclasses.is_dataclass(cfg):
         return cfg
     fnames, updates = {f.name for f in dataclasses.fields(cfg)}, {}
     if "forbidden_roots" in fnames:
         existing = tuple(getattr(cfg, "forbidden_roots", ()) or ())
-        extra = (str(vault_dir.resolve()), str((state_dir / "holdout_ledger.json").resolve()))
+        extra = [str(vault_dir.resolve()), str((state_dir / "holdout_ledger.json").resolve())]
+        if holdout_csv is not None:
+            extra.append(str(Path(holdout_csv).resolve()))
         updates["forbidden_roots"] = tuple(dict.fromkeys((*existing, *extra)))
     if "self_abstain" in fnames and self_abstain:
         updates["self_abstain"] = True
@@ -245,13 +223,6 @@ def _has_self_abstain(receipt, build_meta):
         return True
     viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
     return any(v.code == FailureCode.SELF_DECLARED_NOT_READY for v in viols)
-
-
-def _progress_signature(receipt):
-    block_sig = tuple(sorted((v.code.value, v.subject, v.state.value) for v in receipt.decision.blocking_violations))
-    rest_sig = tuple(sorted((v.code.value, v.subject, v.state.value) for v in receipt.decision.restricting_violations))
-    rank = _compute_rank_key(receipt)
-    return (block_sig, rest_sig, rank[3], rank[4], round(rank[-1], 6) if math.isfinite(rank[-1]) else "inf")
 
 
 def _timeout_blocked_candidate(cfg: V5WorkflowConfig, policy: PolicyThresholds | None) -> BranchCandidateResult:
@@ -303,7 +274,8 @@ class V5Workflow:
 
     def _eval_stage2a(self, work_dir: Path, meta: Mapping[str, Any] | None) -> Any:
         abstained = isinstance(meta, Mapping) and bool(meta.get("self_abstain", False))
-        s2a_cfg = _with_stage2a_opts(self._cfg.stage2a_config, self._cfg.vault_dir, self._cfg.state_dir, abstained)
+        h_csv = _get_field(self._cfg.holdout_config, "holdout_csv_path")
+        s2a_cfg = _with_stage2a_opts(self._cfg.stage2a_config, self._cfg.vault_dir, self._cfg.state_dir, abstained, h_csv)
         return self._stage2a_eval(work_dir, s2a_cfg, policy=self._policy)
 
     def _call_builder(
@@ -337,6 +309,8 @@ class V5Workflow:
         )
         if _is_cancelled(cancel_event):
             return None
+        if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
+            raise RuntimeError(f"Branch {branch_id} failed process quiescence verification")
         if record_transitions:
             self._record(WorkflowState.HOST_STAGE2A_EVAL)
         receipt = self._eval_stage2a(work_dir, meta)
@@ -355,6 +329,8 @@ class V5Workflow:
             )
             if _is_cancelled(cancel_event):
                 return None
+            if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
+                raise RuntimeError(f"Branch {branch_id} repair {r_idx} failed process quiescence verification")
             if record_transitions:
                 self._record(WorkflowState.HOST_STAGE2A_EVAL)
             receipt = self._eval_stage2a(work_dir, meta)
@@ -460,7 +436,7 @@ class V5Workflow:
 
     def _run_stage2a_stage(self) -> tuple[BranchCandidateResult, list[dict[str, Any]]]:
         k_branches = self._cfg.parallel_branches
-        if k_branches == 1:
+        if k_branches == 1 and self._cfg.branch_deadline_s is None:
             cand = self._run_single_branch("branch_0", self._cfg.app_dir, record_transitions=True)
             if cand is None:
                 raise RuntimeError("Single Stage-2a branch cancelled unexpectedly")
@@ -574,6 +550,7 @@ class V5Workflow:
     def _run_one_critic_repair(
         self,
         r_idx: int,
+        cur_receipt: Any,
         cur_digest: str,
         cur_ledger: ReviewLedger,
         repairable: Sequence[ReviewFinding],
@@ -601,6 +578,9 @@ class V5Workflow:
         if not receipt_b.decision.stage2a_unlock_allowed or not digest_b or digest_b == cur_digest:
             why = "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged"
             return None, None, None, {"round": r_idx, "promoted": False, "reason": why}
+        reg_why = _critic_repair_regressed(cur_receipt, receipt_b)
+        if reg_why is not None:
+            return None, None, None, {"round": r_idx, "promoted": False, "reason": reg_why}
         merged, err_reason = self._run_repair_closure(r_idx, repair_dir, (cur_digest, digest_b), cur_ledger, receipt_b)
         if merged is None:
             return None, None, None, {"round": r_idx, "promoted": False, "reason": err_reason or "closure_error"}
@@ -626,7 +606,7 @@ class V5Workflow:
             if not repairable:
                 break
             info["attempted"] = True
-            next_r, next_d, next_l, r_rec = self._run_one_critic_repair(r_idx, cur_d, cur_l, repairable)
+            next_r, next_d, next_l, r_rec = self._run_one_critic_repair(r_idx, cur_r, cur_d, cur_l, repairable)
             info["rounds"].append(r_rec)
             if r_rec.get("terminated") is False:
                 info["unterminated"] = True

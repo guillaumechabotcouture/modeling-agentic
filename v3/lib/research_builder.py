@@ -1,10 +1,9 @@
 """Zone-B pluggable Open-Science inner research harness for Option II+ v5 builders.
 
-Wraps the v5 builder callback (`--v5-builder-harness plain|quickstart|research_loop|research_loop_check`)
-to eliminate contract-compliance plumbing tax, generate a fast deterministic data dossier over visible
-pre-origin files, assign complementary modeling lenses across parallel branches, guide competing-hypothesis
-rolling out-of-sample bake-offs (`v3.lib.bakeoff`), and optionally run a lightweight read-only pre-MCMC
-advisory design review before full calibration.
+Wraps the v5 builder callback (`--v5-builder-harness plain|research_loop|sprint`) to eliminate
+contract-compliance plumbing tax, generate a fast deterministic data dossier over visible
+pre-origin files, assign complementary modeling lenses across parallel branches, and guide
+competing-hypothesis OOS bake-offs (`v3.lib.bakeoff`).
 
 Strict architectural invariants:
 - Layer 1 / Zone B: imports ONLY stdlib, numpy, pandas, yaml, and Layer-0/1 `v3` modules.
@@ -35,19 +34,17 @@ from v3.schema import SchemaError
 
 HARNESS_MODES: tuple[str, ...] = (
     "plain",
-    "quickstart",
     "research_loop",
-    "research_loop_check",
+    "sprint",
 )
 
 
 class ReadOnlyMutationError(SchemaError):
-    """Raised when a read-only critic or advisory agent mutates workspace files."""
+    """Raised when a read-only critic or auxiliary agent mutates workspace files."""
 
 
 __all__ = [
     "HARNESS_MODES",
-    "PRE_MCMC_ADVISORY_PROMPT",
     "ReadOnlyMutationError",
     "add_v5_cli_args",
     "advisory_log_root",
@@ -60,6 +57,7 @@ __all__ = [
     "generate_data_dossier",
     "provider_family",
     "resolve_v5_dirs",
+    "resolve_v5_workflow_tuning",
     "safe_log_slug",
     "wrap_builder_fn",
     "write_quickstart_card",
@@ -81,7 +79,10 @@ _V5_CLI_FLAGS: tuple[tuple[str, Any, Any, str], ...] = (
     ("--v5-max-critic-repairs", int, None, "Bounded pre-holdout critic repair rounds"),
     ("--v5-critic-repair-deadline", float, None, "Hard critic-repair deadline in seconds"),
     ("--v5-dmb-export", "store_true", False, "Export DMB verifier outputs after V5Workflow"),
-    ("--v5-builder-harness", ["plain", "quickstart", "research_loop", "research_loop_check"], "plain", "Zone-B builder harness"),
+    ("--v5-builder-harness", ["plain", "research_loop", "sprint"], "plain", "Zone-B builder harness"),
+    ("--v5-max-sprints", int, 4, "Maximum exploration sprints per branch under --v5-builder-harness sprint"),
+    ("--v5-sprint-budget-usd", float, None, "Cumulative USD cap across sprints per branch"),
+    ("--v5-sprint-evaluator", ["none", "llm"], "none", "Sprint evaluator mode: none (deterministic) or llm"),
 )
 
 
@@ -136,6 +137,32 @@ def resolve_v5_dirs(args: Any) -> tuple[Path, Path, Path, Path]:
         _res(args.state_dir, app_dir.with_name(f"{app_dir.name}_v5_state")),
         _res(args.v5_vault_dir, app_dir.with_name(f"{app_dir.name}_v5_vault")),
     )
+
+
+def resolve_v5_workflow_tuning(args: Any, spec: Any) -> dict[str, Any]:
+    """Resolve V5WorkflowConfig repair/deadline knobs cleanly, preventing v4 default leaks."""
+    def _opt(attr: str, fallback: Any) -> Any:
+        val = getattr(args, attr, None)
+        return fallback if val is None else val
+
+    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain").strip().lower()
+    raw_cal = getattr(args, "max_cal_repairs", None)
+    if harness == "sprint":
+        # Sprint Coordinator owns Stage-2a explore/pivot loops; keep outer repair rounds at 0
+        # and default critic repair rounds to 2 so fixable model/analysis findings get closed.
+        max_rep = 0
+        default_cr = 2 if getattr(spec, "max_critic_repair_rounds", None) is None else spec.max_critic_repair_rounds
+    else:
+        # Guard against v3/cli.py's v4 default (--max-cal-repairs=4) leaking silently into v5
+        max_rep = 2 if raw_cal is None else int(raw_cal)
+        default_cr = 1 if getattr(spec, "max_critic_repair_rounds", None) is None else spec.max_critic_repair_rounds
+    return {
+        "max_repair_rounds": max_rep,
+        "max_critic_repair_rounds": int(_opt("v5_max_critic_repairs", default_cr)),
+        "branch_deadline_s": _opt("v5_branch_deadline", getattr(spec, "branch_deadline_s", None)),
+        "post_unlock_grace_s": _opt("v5_post_unlock_grace", getattr(spec, "post_unlock_grace_s", None)),
+        "critic_repair_deadline_s": _opt("v5_critic_repair_deadline", getattr(spec, "critic_repair_deadline_s", None)),
+    }
 
 _FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
 _FULL_OBJ_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\{.*\})\s*```\s*$", re.S | re.I)
@@ -207,27 +234,6 @@ _TIME_COL_RE = re.compile(
 _CSV_EXTS = frozenset({".csv", ".tsv"})
 _STRUCT_EXTS = frozenset({".json", ".yaml", ".yml"})
 _SKIP_DIRS = frozenset({"__pycache__", ".git", ".ipynb_checkpoints"})
-
-PRE_MCMC_ADVISORY_PROMPT = """Pre-MCMC Advisory Scientific & Accounting Design Check (READ-ONLY).
-
-Inspect the prototype `model/` code, `scratch/data_dossier.md`, and `scratch/bakeoff_summary.md`
-in this workspace BEFORE the builder commits compute to full posterior sampling.
-
-This check is strictly advisory to help the scientist avoid expensive rework. Do NOT demand
-sealed post-origin holdout data or write prose essays. Return at most 8 concise Markdown bullet
-points covering ONLY high-leverage pre-calibration flaws, if any exist:
-1. Missing critical staged data streams, strata, denominators, or dated pre-origin operational/policy
-   shifts listed in `scratch/data_dossier.md` that would resolve structural residuals.
-2. Artificial intervention/lever bugs: failure to separate baseline from incremental lever efficacy,
-   billed quantities shifting under `effect_scale=0`, non-monotonic `lever_scale=0.5`, or
-   delivered-unit vs cost-tapering inconsistencies.
-3. Missing decision estimands, counterfactual arms, or long-horizon dynamics required by the brief.
-4. Structural/likelihood mismatches visible in `scratch/bakeoff_summary.md` (e.g., deterministic
-   skeleton absorbing demographic stochasticity into extreme overdispersion, unidentifiable/flat
-   parameters, or structural PPC misses).
-
-If no high-leverage design flaws are found, reply: `NO_HIGH_LEVERAGE_FLAWS`.
-"""
 
 
 def safe_log_slug(raw: str, max_len: int = 36) -> str:
@@ -684,71 +690,10 @@ def build_harness_addendum(
         ])
         return "\n".join(lines)
 
-    if harness == "quickstart":
-        return "\n".join([
-            "## Zone-B Contract Quickstart & Fast Tooling",
-            f"- Read `{quickstart_rel}` FIRST — it contains the exact `interface.py`, `ManifestV2`, "
-            "`save_sampler_result_netcdf`, and `ProbeOverrides` contracts (no need to grep `v3/` internals).",
-            "- Benchmark `ms/eval` before MCMC: NEVER run raw `de_mcmc_ensemble` directly on a slow (`> 5 ms/eval`) "
-            "or noisy small-K (`< 256`) fixed-seed particle filter; use a fast smooth likelihood (Numba skeleton / "
-            "LNA / EKF) validated against high-K `calib_ssm`, OR `surrogate_smc_calib` / `emulator_proposal_imh`.",
-            "- Export posteriors via `v3.lib.quickstart.save_sampler_result_netcdf(...)` and verify "
-            "`self_audit_model(...)`, `check_train_fit_local(...)`, and "
-            "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...` before finishing.",
-        ])
-
     lens = branch_lens_guidance(tag, parallel_branches)
     dossier_line = f"- Read `{dossier_rel}` and `{quickstart_rel}` FIRST (avoid grepping `v3/` internals)."
     if not dossier_rel:
         dossier_line = f"- Read `{quickstart_rel}` FIRST (avoid grepping `v3/` internals)."
-
-    if harness == "research_loop_check" and phase == "design":
-        return "\n".join([
-            "## Zone-B Open-Science Research Protocol — Phase 1 (Hypothesis Design & Fast Rolling Bake-Off)",
-            f"- {lens}",
-            dossier_line,
-            "- **Goal of Phase 1 (FAST prototype ONLY — target ~10–15 min; stop BEFORE running final long MCMC):**",
-            "  1. Inventory all relevant staged data streams, strata, denominators, cost/trial evidence, and "
-            "dated pre-origin operational/policy shifts from the dossier.",
-            "  2. Implement and compare **at least 2 structurally distinct mechanistic hypotheses** (`H1`, `H2`, ...) "
-            "using fast MAP / short-chain prototypes on strictly pre-origin rolling OOS data via "
-            "`v3.lib.bakeoff.rolling_bakeoff(..., origin_obs_df=train_obs_df)`, `residual_diagnostics(...)`, and "
-            "`autonomous_ppc_diagnostics(...)`.",
-            "  3. Diagnose the worst per-stratum/period residuals and structural PPC misses; iterate once "
-            "(`H_revised`) or test `v3.lib.bakeoff.stacking_weights(...)` if two mechanisms are complementary.",
-            "  4. Write the bake-off comparison table, residual diagnosis, selected architecture, and lever/cost "
-            "accounting plan to `scratch/bakeoff_summary.md`, and stage a working prototype `model/interface.py` "
-            "(verified with fast smoke + `self_audit_model` on prototype draws).",
-            "  5. STOP promptly once `scratch/bakeoff_summary.md` and prototype `model/interface.py` are ready "
-            "(leave >=60 min of wall-clock budget for Phase 2 calibration); an advisory pre-MCMC design check "
-            "will review them before Phase 2 runs full calibration.",
-        ])
-
-    if harness == "research_loop_check" and phase == "calibrate":
-        adv_line = (
-            f"- Read `{advisory_rel}` alongside `scratch/bakeoff_summary.md` and `{quickstart_rel}` FIRST."
-            if advisory_rel
-            else f"- Read `scratch/bakeoff_summary.md` and `{quickstart_rel}` FIRST."
-        )
-        return "\n".join([
-            "## Zone-B Open-Science Research Protocol — Phase 2 (Advisory Resolution & Full Calibration)",
-            f"- {lens}",
-            adv_line,
-            "- Address every valid high-leverage structural, data-stream, lever/billing-invariance, or "
-            "decision-horizon flaw flagged in the pre-MCMC advisory before launching final sampling "
-            "(re-run `rolling_bakeoff` quickly if you revise structure).",
-            "- **Calibration speed & smoothness guard (benchmark 10 evals first!):** NEVER plug a slow (`> 5 ms/eval`) "
-            "or noisy small-K (`< 256`) fixed-seed particle filter directly into raw `de_mcmc_ensemble` (causes "
-            "rough pockets, `R-hat > 2`, and branch timeouts). Use a fast smooth likelihood (Numba deterministic "
-            "skeleton / LNA / EKF at `< 1 ms/eval`, cross-checked against high-K `calib_ssm` at posterior draws) OR "
-            "`surrogate_smc_calib` / `emulator_proposal_imh` (`500–1,500` exact PF evals); check "
-            "`prior_posterior_contraction(...)`.",
-            "- Export ordered posteriors (main + distinct `rolling` fold) via "
-            "`v3.lib.quickstart.save_sampler_result_netcdf(...)`, record the hypothesis bake-off table and "
-            "advisory disposition in `output/notes.md`, and verify ALL THREE before finishing: "
-            "`v3.lib.quickstart.self_audit_model(...)`, `v3.lib.quickstart.check_train_fit_local(...)`, and "
-            "`python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
-        ])
 
     return "\n".join([
         "## Zone-B Open-Science Research Protocol",
@@ -757,14 +702,14 @@ def build_harness_addendum(
         "- **Follow this disciplined scientific loop before committing to full MCMC:**",
         "  1. **Evidence inventory:** Review `scratch/data_dossier.md` and inspect key staged tables/documents "
         "(primary & secondary surveillance streams, finer strata, denominators, cost/trial files, dated pre-origin shifts).",
-        "  2. **Competing-hypothesis rolling bake-off:** Prototype **at least 2 structurally distinct mechanistic "
-        "hypotheses** (`H1`, `H2`, ...) with fast MAP / short-chain fits and compare them head-to-head on strictly "
-        "pre-origin rolling OOS data using `v3.lib.bakeoff.rolling_bakeoff(..., origin_obs_df=train_obs_df)`, "
-        "`residual_diagnostics(...)`, and `autonomous_ppc_diagnostics(...)`. Write the summary table to `scratch/bakeoff_summary.md`.",
-        "  3. **Residual diagnosis & structural revision:** Inspect worst per-stratum/period residuals, PPC misses "
-        "(autocorrelation, zero-fraction, fade-out runs, peak-to-mean), and `prior_posterior_contraction(...)`. "
-        "If the top candidate still loses to persistence or fails structural PPC, run a structural revision "
-        "(`H_revised`) or combine complementary hypotheses via `v3.lib.bakeoff.stacking_weights(...)`.",
+        "  2. **Competing-hypothesis bake-off (probabilistic calibration):** Prototype **at least 2 structurally "
+        "distinct mechanistic hypotheses** (`H1`, `H2`, ...) with fast MAP / short-chain fits and compare them "
+        "head-to-head on pre-origin CV scoring **CRPS, 95% interval coverage, and WAPE** using "
+        "`v3.lib.bakeoff.rolling_bakeoff(..., origin_obs_df=train_obs_df)`, `residual_diagnostics(...)`, and "
+        "`autonomous_ppc_diagnostics(...)`. Write the summary table to `scratch/bakeoff_summary.md`.",
+        "  3. **Residual diagnosis & pre-MCMC accounting check:** Inspect worst per-stratum/period residuals, "
+        "undercoverage (add explicit process/observation overdispersion if 95% intervals are under-covered), "
+        "and verify cohort/dose/cost accounting (`self_audit_model`) BEFORE launching slow MCMC.",
         "  4. **Fast smooth calibration & pre-submit verification:** Benchmark `ms/eval` before MCMC: NEVER run raw "
         "`de_mcmc_ensemble` directly on a slow (`> 5 ms/eval`) or noisy small-K (`< 256`) fixed-seed particle filter; "
         "use a fast smooth likelihood (Numba deterministic skeleton / LNA / EKF cross-checked against high-K "
@@ -806,81 +751,11 @@ def _call_base_builder(
     return dict(res) if isinstance(res, Mapping) else {"raw_result": res}
 
 
-def _call_advisory(
-    advisory_fn: Callable[..., Any],
-    prompt: str,
-    work_dir: Path,
-    tag: str,
-    cancel_event: threading.Event | None,
-) -> dict[str, Any]:
-    if _accepts_cancel_event(advisory_fn):
-        raw = advisory_fn(prompt, work_dir, tag, cancel_event=cancel_event)
-    else:
-        raw = advisory_fn(prompt, work_dir, tag)
-    if isinstance(raw, Mapping):
-        out = dict(raw)
-        out["final_text"] = str(out.get("final_text", "") or "")
-        return out
-    # Plain string return from custom/test advisory callback (no subprocess launched)
-    return {"final_text": str(raw or ""), "reap_quiesced": True}
-
-
-def _sum_opt_float(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
-    vals = [
-        float(m[key]) for m in items
-        if isinstance(m.get(key), (int, float)) and not isinstance(m.get(key), bool) and math.isfinite(float(m[key]))
-    ]
-    return round(sum(vals), 6) if vals else None
-
-
-def _sum_opt_int(items: Sequence[Mapping[str, Any]], key: str) -> int | None:
-    vals = [
-        int(m[key]) for m in items
-        if isinstance(m.get(key), int) and not isinstance(m.get(key), bool)
-    ]
-    return sum(vals) if vals else None
-
-
-def _merge_phase_results(
-    res_a: Mapping[str, Any],
-    res_b: Mapping[str, Any],
-    advisory_meta: Mapping[str, Any],
-) -> dict[str, Any]:
-    merged: dict[str, Any] = dict(res_b)
-    parts: list[Mapping[str, Any]] = [res_a, advisory_meta, res_b] if advisory_meta.get("ran") else [res_a, res_b]
-    for key in ("cost_usd", "est_cost_usd", "seconds"):
-        tot = _sum_opt_float(parts, key)
-        if tot is not None:
-            merged[key] = tot
-    tot_turns = _sum_opt_int(parts, "turns")
-    if tot_turns is not None:
-        merged["turns"] = tot_turns
-    # Strict affirmative confirmation: EVERY executed phase must explicitly confirm reap_quiesced is True
-    a_ok = res_a.get("reap_quiesced") is True
-    b_ok = res_b.get("reap_quiesced") is True
-    adv_ok = (advisory_meta.get("reap_quiesced") is True) if advisory_meta.get("ran") else True
-    merged["reap_quiesced"] = a_ok and adv_ok and b_ok
-    merged["harness_phases"] = {
-        "design": {
-            k: res_a.get(k)
-            for k in ("rc", "timed_out", "cancelled", "reap_quiesced", "seconds", "turns", "cost_usd", "est_cost_usd")
-            if k in res_a
-        },
-        "advisory": dict(advisory_meta),
-        "calibrate": {
-            k: res_b.get(k)
-            for k in ("rc", "timed_out", "cancelled", "reap_quiesced", "seconds", "turns", "cost_usd", "est_cost_usd")
-            if k in res_b
-        },
-    }
-    return merged
-
-
 def _prepare_scratch_assets(work_dir: Path, harness: str, *, is_repair: bool) -> tuple[str, str | None]:
     qs_rel = "scratch/v5_quickstart.md"
     write_quickstart_card(work_dir, rel_path=qs_rel)
     dossier_rel: str | None = None
-    if harness in ("research_loop", "research_loop_check"):
+    if harness in ("research_loop", "sprint"):
         dossier_rel = "scratch/data_dossier.md"
         dossier_p = Path(work_dir).resolve() / dossier_rel
         if not is_repair or not dossier_p.exists():
@@ -897,12 +772,11 @@ def wrap_builder_fn(
     *,
     harness: str = "plain",
     parallel_branches: int = 1,
-    advisory_fn: Callable[..., Any] | None = None,
 ) -> Callable[..., Mapping[str, Any]]:
     """Wrap a v5 builder callback with the selected Zone-B scientific research harness.
 
     When `harness == "plain"`, returns `base_builder_fn` unchanged for exact v5.1 equivalence.
-    The returned callable explicitly declares `cancel_event` so `V5Workflow` propagates cancellation.
+    For `harness == "sprint"`, use `v3.lib.sprint_coordinator.wrap_sprint_builder`.
     """
     mode = str(harness or "plain").strip().lower()
     if mode not in HARNESS_MODES:
@@ -925,111 +799,18 @@ def wrap_builder_fn(
         wd = Path(work_dir).resolve()
         is_repair = _is_repair_tag(tag)
         qs_rel, dossier_rel = _prepare_scratch_assets(wd, mode, is_repair=is_repair)
-
-        if mode != "research_loop_check" or is_repair:
-            addendum = build_harness_addendum(
-                mode,
-                tag=tag,
-                parallel_branches=par_n,
-                dossier_rel=dossier_rel,
-                quickstart_rel=qs_rel,
-                phase="full",
-            )
-            full_prompt = f"{prompt}\n\n{addendum}" if addendum else prompt
-            res = _call_base_builder(base_builder_fn, full_prompt, wd, tag, cancel_event)
-            if cancel_event is not None and cancel_event.is_set():
-                return _normalize_cancelled(res, reap_ok=(res.get("reap_quiesced") is True))
-            return res
-
-        # Two-phase `research_loop_check`: Phase 1 (design + fast bake-off) -> Advisory -> Phase 2 (calibrate)
-        add_a = build_harness_addendum(
+        addendum = build_harness_addendum(
             mode,
             tag=tag,
             parallel_branches=par_n,
             dossier_rel=dossier_rel,
             quickstart_rel=qs_rel,
-            phase="design",
+            phase="full",
         )
-        res_a = _call_base_builder(base_builder_fn, f"{prompt}\n\n{add_a}", wd, f"{tag}__design", cancel_event)
-        a_quiesced = res_a.get("reap_quiesced") is True
+        full_prompt = f"{prompt}\n\n{addendum}" if addendum else prompt
+        res = _call_base_builder(base_builder_fn, full_prompt, wd, tag, cancel_event)
         if cancel_event is not None and cancel_event.is_set():
-            return _normalize_cancelled(res_a, reap_ok=a_quiesced)
-        if (
-            bool(res_a.get("self_abstain", False))
-            or bool(res_a.get("cancelled", False))
-            or bool(res_a.get("timed_out", False))
-            or int(res_a.get("rc", 0)) != 0
-            or res_a.get("reap_quiesced") is False
-        ):
-            return res_a
-
-        adv_rel: str | None = "scratch/pre_mcmc_advisory.md"
-        adv_meta: dict[str, Any] = {"ran": False, "status": "skipped_no_advisory_fn", "reap_quiesced": True}
-        if advisory_fn is not None:
-            if cancel_event is not None and cancel_event.is_set():
-                return _normalize_cancelled(res_a, reap_ok=a_quiesced)
-            try:
-                adv_res = _call_advisory(advisory_fn, PRE_MCMC_ADVISORY_PROMPT, wd, f"{tag}__advisory", cancel_event)
-                adv_quiesced = adv_res.get("reap_quiesced") is True
-                if (cancel_event is not None and cancel_event.is_set()) or bool(adv_res.get("cancelled", False)):
-                    return _normalize_cancelled(res_a, reap_ok=(a_quiesced and adv_quiesced))
-                if adv_res.get("reap_quiesced") is False:
-                    return {**res_a, "reap_quiesced": False, "advisory_unquiesced": True}
-                adv_text = str(adv_res.get("final_text", "") or "").strip()
-                adv_usage = {
-                    k: adv_res[k]
-                    for k in ("cost_usd", "est_cost_usd", "seconds", "turns")
-                    if k in adv_res and adv_res[k] is not None
-                }
-                if adv_text:
-                    adv_body = f"# Pre-MCMC Cross-Family Advisory Design Check\n\n{adv_text}\n"
-                    adv_meta = {"ran": True, "status": "ok", "chars": len(adv_text), "reap_quiesced": adv_quiesced, **adv_usage}
-                else:
-                    adv_body = (
-                        "# Pre-MCMC Cross-Family Advisory Design Check\n\n"
-                        "_Advisory check returned empty output; proceed with Phase 2._\n"
-                    )
-                    adv_meta = {"ran": True, "status": "empty_fail_open", "chars": 0, "reap_quiesced": adv_quiesced, **adv_usage}
-            except Exception as exc:
-                if isinstance(exc, ReadOnlyMutationError) or getattr(exc, "read_only_mutation", False):
-                    raise
-                if cancel_event is not None and cancel_event.is_set():
-                    return _normalize_cancelled(res_a, reap_ok=False)
-                # Recoverable advisory error: fail-open ONLY when cleanup wasn't explicitly unquiesced
-                if getattr(exc, "reap_quiesced", None) is False:
-                    return {**res_a, "reap_quiesced": False, "advisory_error": f"{type(exc).__name__}: {str(exc)[:160]}"}
-                adv_body = (
-                    "# Pre-MCMC Cross-Family Advisory Design Check\n\n"
-                    f"_Advisory check unavailable ({type(exc).__name__}: {str(exc)[:200]}); proceed with Phase 2._\n"
-                )
-                adv_meta = {
-                    "ran": True,
-                    "status": "error_fail_open",
-                    "error": f"{type(exc).__name__}: {str(exc)[:160]}",
-                    "reap_quiesced": getattr(exc, "reap_quiesced", True) is True,
-                }
-            if cancel_event is not None and cancel_event.is_set():
-                return _normalize_cancelled(res_a, reap_ok=(a_quiesced and adv_meta.get("reap_quiesced") is True))
-            _write_text_atomic_safe(wd, adv_rel, adv_body, label="pre_mcmc_advisory")
-        else:
-            adv_rel = None
-
-        if cancel_event is not None and cancel_event.is_set():
-            return _normalize_cancelled(res_a, reap_ok=(a_quiesced and adv_meta.get("reap_quiesced") is True))
-
-        add_b = build_harness_addendum(
-            mode,
-            tag=tag,
-            parallel_branches=par_n,
-            dossier_rel=dossier_rel,
-            quickstart_rel=qs_rel,
-            advisory_rel=adv_rel,
-            phase="calibrate",
-        )
-        res_b = _call_base_builder(base_builder_fn, f"{prompt}\n\n{add_b}", wd, tag, cancel_event)
-        merged = _merge_phase_results(res_a, res_b, adv_meta)
-        if cancel_event is not None and cancel_event.is_set():
-            return _normalize_cancelled(merged, reap_ok=(merged.get("reap_quiesced") is True))
-        return merged
+            return _normalize_cancelled(res, reap_ok=(res.get("reap_quiesced") is True))
+        return res
 
     return wrapped_builder
