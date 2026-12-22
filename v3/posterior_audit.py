@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from typing import Any, Mapping, Sequence
+
 import numpy as np
 from scipy import stats
 
@@ -28,8 +30,10 @@ from v3.posterior_io import (
 from v3.schema import HypothesisRef, ManifestV2
 
 __all__ = [
+    "artifact_convergence_stats",
     "artifact_max_rhat",
     "audit_posterior_artifact",
+    "audit_posterior_with_stats",
     "bulk_ess",
     "compute_bundle_max_rhat",
     "save_posterior_netcdf",
@@ -197,22 +201,27 @@ def _check_rep_and_draw_lens(valid, bundle, spec):
 
 def _audit_mcmc(valid, bundle, spec, policy, is_deep):
     if not valid:
-        return []
+        return [], [], []
     viols = _check_rep_and_draw_lens(valid, bundle, spec)
     ess_floor = policy.ess_min(is_deep=is_deep)
     valid_rep = None if viols else bundle.replicate_id
+    rhats, esses = [], []
     for name, arr in valid.items():
         subj = f"{spec.id}:{name}"
         if arr.shape[0] < 2:
+            rhats.append(float("inf"))
+            esses.append(float("nan"))
             viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, subj, "MCMC requires >= 2 chains", float(arr.shape[0]), 2.0))
             continue
         rhat = worst_rhat(arr, valid_rep)
+        rhats.append(rhat)
         if not math.isfinite(rhat) or rhat > policy.rhat_max:
             viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, subj, "split-R-hat > limit", _fin(rhat), policy.rhat_max))
         ess_v = effective_bulk_ess(arr, valid_rep)
+        esses.append(ess_v)
         if not math.isfinite(ess_v) or ess_v + 1e-9 < ess_floor:
             viols.append(_fail(FailureCode.POSTERIOR_ESS_FAIL, subj, "bulk ESS < floor", _fin(ess_v), ess_floor))
-    return viols
+    return viols, rhats, esses
 
 
 def _check_weighted_unique(bundle, valid, w, spec, min_u):
@@ -256,17 +265,18 @@ def _check_weighted_ancestors(bundle, spec, min_u):
 
 
 def _check_rep_rhats(valid, rep, spec, policy):
-    viols = []
+    viols, rhats = [], []
     for name, arr in valid.items():
         if arr.shape[0] != rep.size and not (arr.shape[0] == 1 and arr.shape[1] == rep.size):
             viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{spec.id}:{name}", "replicate_id length mismatch"))
             continue
         rhat = cross_rep_rhat(arr, rep)
+        rhats.append(rhat)
         if not math.isfinite(rhat) or rhat > policy.rhat_max:
             viols.append(
                 _fail(FailureCode.POSTERIOR_RHAT_FAIL, f"{spec.id}:{name}", "cross-rep R-hat > limit", _fin(rhat), policy.rhat_max)
             )
-    return viols
+    return viols, rhats
 
 
 def _parse_ind_runs(bundle, spec, need_rep, s_msg):
@@ -288,17 +298,16 @@ def _check_weighted_replication(bundle, valid, spec, policy, is_deep):
     if bundle.replicate_id is None:
         if need_rep and not has_ind:
             m = "missing replication provenance for deep multi-row weighted posterior"
-            viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, m))
-            return viols
+            return viols + [_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, m)], []
         if multi_row and n_runs is not None and n_runs >= 2:
             if any(a.shape[0] != n_runs for a in valid.values()):
-                viols.append(_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, f"independent_runs ({n_runs}) != row count"))
-                return viols
-            viols.extend(_check_rep_rhats(valid, np.arange(n_runs), spec, policy))
-        return viols
+                return viols + [_fail(FailureCode.POSTERIOR_RHAT_FAIL, spec.id, f"independent_runs ({n_runs}) != row count")], []
+            rv, rhats = _check_rep_rhats(valid, np.arange(n_runs), spec, policy)
+            return viols + rv, rhats
+        return viols, []
     rep = np.asarray(bundle.replicate_id)
     if rep.ndim != 1:
-        return viols + [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "replicate_id must be 1-D")]
+        return viols + [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "replicate_id must be 1-D")], []
     n_uniq = int(np.unique(rep).size)
     if n_runs is not None and n_runs != n_uniq:
         c_msg = f"contradictory independent_runs ({n_runs}) vs replicate_id ({n_uniq} unique)"
@@ -306,36 +315,34 @@ def _check_weighted_replication(bundle, valid, spec, policy, is_deep):
     if n_uniq < 2:
         use_rhat = multi_row or (n_runs is not None and n_runs >= 2)
         code = FailureCode.POSTERIOR_RHAT_FAIL if use_rhat else FailureCode.SCHEMA_VALIDATION_ERROR
-        return viols + [_fail(code, spec.id, s_msg if multi_row else "replicate_id requires >= 2", float(n_uniq), 2.0)]
-    return viols + _check_rep_rhats(valid, rep, spec, policy)
+        return viols + [_fail(code, spec.id, s_msg if multi_row else "replicate_id requires >= 2", float(n_uniq), 2.0)], []
+    rv, rhats = _check_rep_rhats(valid, rep, spec, policy)
+    return viols + rv, rhats
 
 
 def _audit_weighted(bundle, valid, spec, policy, is_deep):
-    lw_raw = bundle.sample_stats.get("log_weight")
-    if lw_raw is None:
-        return [_fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "missing log_weight")]
-    lw = _safe_flat(lw_raw)
-    if lw is None or lw.size == 0:
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "non-numeric or empty log_weight")]
-    if valid:
-        sizes = {a.size for a in valid.values()}
-        if len(sizes) > 1 or lw.size != next(iter(sizes)):
-            return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"unequal particle lengths {sorted(sizes)} vs lw {lw.size}")]
-    if np.any(np.isnan(lw) | np.isposinf(lw)) or not np.isfinite(lw).any():
-        return [_fail(FailureCode.NONFINITE_OUTPUT, spec.id, "invalid log_weight")]
+    lw = _safe_flat(bundle.sample_stats.get("log_weight")) if "log_weight" in bundle.sample_stats else None
+    err = None
+    if "log_weight" not in bundle.sample_stats:
+        err = _fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "missing log_weight")
+    elif lw is None or lw.size == 0:
+        err = _fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, "non-numeric or empty log_weight")
+    elif valid and (len(sizes := {a.size for a in valid.values()}) > 1 or lw.size != next(iter(sizes))):
+        err = _fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"unequal particle lengths {sorted(sizes)} vs lw {lw.size}")
+    elif np.any(np.isnan(lw) | np.isposinf(lw)) or not np.isfinite(lw).any():
+        err = _fail(FailureCode.NONFINITE_OUTPUT, spec.id, "invalid log_weight")
+    if err is not None:
+        return [err], [], [float("nan")]
     w = np.exp(lw - float(lw.max()))
     w /= float(w.sum())
     ess_floor = policy.ess_min(is_deep=is_deep)
     kish = float(1.0 / np.sum(w * w))
-    viols = []
-    if kish + 1e-9 < ess_floor:
-        viols.append(_fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "Kish ESS < floor", kish, ess_floor))
-    viols.extend(_check_pareto(bundle, lw, spec, policy))
+    viols = [_fail(FailureCode.POSTERIOR_ESS_FAIL, spec.id, "Kish ESS < floor", kish, ess_floor)] if kish + 1e-9 < ess_floor else []
     min_u = policy.min_abc_accepted if spec.inference_kind == "abc_smc" else int(math.ceil(ess_floor))
-    viols.extend(_check_weighted_unique(bundle, valid, w, spec, min_u))
+    viols.extend(_check_pareto(bundle, lw, spec, policy) + _check_weighted_unique(bundle, valid, w, spec, min_u))
     viols.extend(_check_weighted_ancestors(bundle, spec, min_u))
-    viols.extend(_check_weighted_replication(bundle, valid, spec, policy, is_deep))
-    return viols
+    rv, rhats = _check_weighted_replication(bundle, valid, spec, policy, is_deep)
+    return viols + rv, rhats, [kish]
 
 
 def _surrogate_ll_count(audit):
@@ -379,17 +386,14 @@ def _audit_surrogate(bundle, spec, policy):
     audit, lim = bundle.surrogate_audit, float(policy.min_surrogate_verified)
     if not audit:
         return [_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "missing surrogate_audit", 0.0, lim)]
-    viols = []
-    exact_mh_ok = False
+    viols, exact_mh_ok = [], False
     if "exact_mh" in audit:
         if not is_strict_bool_array(audit["exact_mh"]):
             viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "exact_mh must be strict bool"))
         else:
             exact_mh_ok = spec.inference_kind == "mcmc" and _strict_bool_all_true(audit["exact_mh"])
-    if "independent_fresh_seed" in audit:
-        if not _strict_bool_all_true(audit["independent_fresh_seed"]):
-            viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "independent_fresh_seed must be strict True"))
-    elif not exact_mh_ok:
+    has_seed = "independent_fresh_seed" in audit
+    if (has_seed and not _strict_bool_all_true(audit["independent_fresh_seed"])) or (not has_seed and not exact_mh_ok):
         viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "independent_fresh_seed must be strict True"))
     if "fidelity_status" not in audit:
         viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "missing fidelity_status"))
@@ -401,8 +405,7 @@ def _audit_surrogate(bundle, spec, policy):
         viols.append(_fail(FailureCode.SURROGATE_FIDELITY_FAIL, spec.id, "missing true_blowup_pct"))
     else:
         viols.extend(_check_surr_bound(audit, "true_blowup_pct", spec, policy.surrogate_blowup_max_pct, "blowup_pct > limit"))
-    viols.extend(_audit_surrogate_ll(audit, spec, policy))
-    return viols
+    return viols + _audit_surrogate_ll(audit, spec, policy)
 
 
 def _has_uniform_weights(lw_raw):
@@ -416,39 +419,20 @@ def _audit_sampling(bundle, valid, spec, policy, is_deep, has_chains):
     if spec.inference_kind in ("smc", "abc_smc"):
         return _audit_weighted(bundle, valid, spec, policy, is_deep)
     if "log_weight" in bundle.sample_stats:
-        out = _audit_weighted(bundle, valid, spec, policy, is_deep)
+        v1, r1, e1 = _audit_weighted(bundle, valid, spec, policy, is_deep)
         if has_chains and _has_uniform_weights(bundle.sample_stats["log_weight"]):
-            out.extend(_audit_mcmc(valid, bundle, spec, policy, is_deep))
-        return out
-    if has_chains:
-        return _audit_mcmc(valid, bundle, spec, policy, is_deep)
-    return _audit_weighted(bundle, valid, spec, policy, is_deep)
+            v2, r2, e2 = _audit_mcmc(valid, bundle, spec, policy, is_deep)
+            return v1 + v2, r1 + r2, e1 + e2
+        return v1, r1, e1
+    return _audit_mcmc(valid, bundle, spec, policy, is_deep) if has_chains else _audit_weighted(bundle, valid, spec, policy, is_deep)
 
 
-def _chain_mode_rhat(valid, bundle) -> float:
-    rep = np.asarray(bundle.replicate_id) if bundle.replicate_id is not None else None
-    ok_rep = (
-        rep is not None
-        and rep.ndim == 1
-        and np.unique(rep).size >= 2
-        and all(a.shape[0] == rep.size for a in valid.values())
-    )
-    use_rep = rep if ok_rep else None
-    vals = [worst_rhat(a, use_rep) if a.shape[0] >= 2 else float("inf") for a in valid.values()]
-    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
-
-
-def _rep_mode_rhat(valid, rep_raw) -> float | None:
-    rep = np.asarray(rep_raw)
-    if rep.ndim != 1 or np.unique(rep).size < 2:
-        return None
-    vals = [
-        cross_rep_rhat(a, rep) for a in valid.values()
-        if a.shape[0] == rep.size or (a.shape[0] == 1 and a.shape[1] == rep.size)
-    ]
-    if not vals:
-        return None
-    return float("inf") if any(not math.isfinite(v) for v in vals) else max(vals)
+def _pack_stats(rhats: Sequence[float], esses: Sequence[float], has_valid: bool) -> tuple[float | None, bool, float | None, bool]:
+    if not has_valid:
+        return None, False, None, True
+    rnf = any(not math.isfinite(v) for v in rhats)
+    enf = not esses or any(not math.isfinite(v) for v in esses)
+    return (None if rnf or not rhats else float(max(rhats))), rnf, (None if enf else float(min(esses))), enf
 
 
 def compute_bundle_max_rhat(bundle, manifest: ManifestV2, spec: HypothesisRef) -> float | None:
@@ -456,67 +440,51 @@ def compute_bundle_max_rhat(bundle, manifest: ManifestV2, spec: HypothesisRef) -
     _, valid = _audit_params(bundle, spec, manifest)
     if not valid:
         return None
-    has_chains = all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
-    chain_mode = spec.inference_kind == "mcmc" or (
-        spec.inference_kind == "surrogate_smc"
-        and has_chains
-        and ("log_weight" not in bundle.sample_stats or _has_uniform_weights(bundle.sample_stats["log_weight"]))
-    )
-    if chain_mode:
-        return _chain_mode_rhat(valid, bundle)
-    if bundle.replicate_id is not None:
-        return _rep_mode_rhat(valid, bundle.replicate_id)
-    if "independent_runs" in bundle.sample_stats:
-        n_runs = parse_pos_int_stat(bundle.sample_stats["independent_runs"])
-        if n_runs is not None and n_runs >= 2 and all(a.shape[0] == n_runs for a in valid.values()):
-            return _rep_mode_rhat(valid, np.arange(n_runs))
-    return None
+    has_ch = all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
+    rv, rnf, _, _ = _pack_stats(*_audit_sampling(bundle, valid, spec, PolicyThresholds(), True, has_ch)[1:], True)
+    return float("inf") if rnf else rv
+
+
+def artifact_convergence_stats(
+    path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2
+) -> tuple[float | None, bool, float | None, bool]:
+    """Return JSON-safe (max_rhat, rhat_nonfinite, min_ess, ess_nonfinite) for an .nc or .npz artifact."""
+    return audit_posterior_with_stats(path, spec=spec, manifest=manifest, policy=PolicyThresholds())[1]
 
 
 def artifact_max_rhat(path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2) -> tuple[float | None, bool]:
     """Return JSON-safe (finite max_rhat or None, rhat_nonfinite) for an .nc or .npz posterior artifact."""
-    artifact = Path(path)
-    if not artifact.is_file():
-        return None, True
-    declared = frozenset(p.name for p in manifest.parameters)
+    return artifact_convergence_stats(path, spec=spec, manifest=manifest)[:2]
+
+
+def audit_posterior_with_stats(
+    path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool = True,
+) -> tuple[list[Violation], tuple[float | None, bool, float | None, bool]]:
+    """Audit an ArviZ .nc or structured .npz posterior artifact and return (violations, convergence_stats)."""
+    art = Path(path)
+    if not art.is_file():
+        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"artifact not found: {art}")], (None, True, None, True)
     try:
-        bundle = load_npz_bundle(artifact, declared) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
-        mr = compute_bundle_max_rhat(bundle, manifest, spec)
-    except Exception:
-        return None, True
-    if mr is None:
-        return None, False
-    if not math.isfinite(mr):
-        return None, True
-    return float(mr), False
+        dec = frozenset(p.name for p in manifest.parameters)
+        bundle = load_npz_bundle(art, dec) if art.suffix == ".npz" else load_netcdf_bundle(art)
+    except Exception as exc:
+        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"unreadable posterior artifact: {exc}")], (None, True, None, True)
+    p_viols, valid = _audit_params(bundle, spec, manifest)
+    has_ch = bool(valid) and all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
+    check_order = spec.inference_kind == "mcmc" or (
+        spec.inference_kind == "surrogate_smc"
+        and has_ch
+        and ("log_weight" not in bundle.sample_stats or _has_uniform_weights(bundle.sample_stats["log_weight"]))
+    )
+    s_viols, rhats, esses = _audit_sampling(bundle, valid, spec, policy, is_deep, has_ch)
+    viols = _audit_provenance(bundle, spec, check_chain_order=check_order) + p_viols + s_viols
+    if spec.effective_uses_surrogate or bool(bundle.surrogate_audit):
+        viols.extend(_audit_surrogate(bundle, spec, policy))
+    return viols, _pack_stats(rhats, esses, bool(valid))
 
 
 def audit_posterior_artifact(
-    path: str | Path,
-    *,
-    spec: HypothesisRef,
-    manifest: ManifestV2,
-    policy: PolicyThresholds,
-    is_deep: bool = True,
+    path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool = True,
 ) -> list[Violation]:
     """Audit an ArviZ .nc or structured .npz posterior artifact directly."""
-    artifact = Path(path)
-    if not artifact.is_file():
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"artifact not found: {artifact}")]
-    declared = frozenset(p.name for p in manifest.parameters)
-    try:
-        bundle = load_npz_bundle(artifact, declared) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
-    except Exception as exc:
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, spec.id, f"unreadable posterior artifact: {exc}")]
-    p_viols, valid = _audit_params(bundle, spec, manifest)
-    has_chains = bool(valid) and all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
-    check_order = spec.inference_kind == "mcmc" or (
-        spec.inference_kind == "surrogate_smc"
-        and has_chains
-        and ("log_weight" not in bundle.sample_stats or _has_uniform_weights(bundle.sample_stats["log_weight"]))
-    )
-    viols = _audit_provenance(bundle, spec, check_chain_order=check_order) + p_viols
-    viols.extend(_audit_sampling(bundle, valid, spec, policy, is_deep, has_chains))
-    if spec.effective_uses_surrogate or bool(bundle.surrogate_audit):
-        viols.extend(_audit_surrogate(bundle, spec, policy))
-    return viols
+    return audit_posterior_with_stats(path, spec=spec, manifest=manifest, policy=policy, is_deep=is_deep)[0]

@@ -95,7 +95,7 @@ class SplitScoreReport:
     coverage_95: float | None
     mean_crps: float | None
     persistence_wape: float | None
-    per_target: dict[str, dict[str, float | int | None]]
+    per_target: dict[str, dict[str, Any]]
     violations: tuple[Violation, ...]
     per_stratum: dict[str, dict[str, float | int | None]] = field(default_factory=dict)
     beats_persistence: bool | None = None
@@ -107,7 +107,16 @@ class SplitScoreReport:
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
         pt = {
-            k: {mk: (int(mv) if mk == "n_rows" and mv is not None else _fin(mv)) for mk, mv in m.items()}
+            k: {
+                mk: (
+                    [str(x) for x in mv]
+                    if isinstance(mv, (list, tuple))
+                    else int(mv)
+                    if mk == "n_rows" and mv is not None
+                    else _fin(mv)
+                )
+                for mk, mv in m.items()
+            }
             for k, m in self.per_target.items()
         }
         ps = {
@@ -364,12 +373,33 @@ def _target_tail_viols(n_m, n_o, abs_err, obs_abs, split, col):
     return viols
 
 
+def _filter_unseen_strata(obs_map, orig_spec, obs_df, keys, split):
+    orig_df, origin = orig_spec
+    pcol = keys[0]
+    if (
+        split not in ("holdout", "rolling") or len(keys) < 2 or not obs_map
+        or not isinstance(orig_df, pd.DataFrame) or not {pcol, "stratum"}.issubset(orig_df.columns)
+    ):
+        return obs_map, []
+    cut_pk, inc = _origin_cutoff(obs_df, pcol, origin)
+    if cut_pk is None:
+        return obs_map, []
+    vis = {
+        str(sv) for pv, sv in zip(orig_df[pcol], orig_df["stratum"])
+        if not pd.isna(sv) and (pk := _safe_pkey(pv)) and pk[0] == cut_pk[0] and (pk <= cut_pk if inc else pk < cut_pk)
+    }
+    kept = {k: y for k, y in obs_map.items() if k[1] is None or pd.isna(k[1]) or str(k[1]) in vis} if vis else {}
+    return (kept, sorted({str(k[1]) for k in obs_map if k not in kept})) if kept else (obs_map, [])
+
+
 def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, None)):
     obs_map, viols = _obs_lookup(obs_df, keys, col, split)
     if viols and not obs_map:
         return _empty_target_res(viols)
+    has_s = len(keys) > 1
+    obs_map, unseen_s = _filter_unseen_strata(obs_map, orig_spec, obs_df, keys, split)
     matched, covs, crps_v, pers_rows, s_rows, fit_rows = set(), [], [], [], [], []
-    abs_err, obs_abs, has_s = 0.0, 0.0, len(keys) > 1
+    abs_err, obs_abs = 0.0, 0.0
     buckets = (covs, crps_v, pers_rows, s_rows, fit_rows)
     for k, y in obs_map.items():
         if k not in pred_groups:
@@ -387,6 +417,8 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
     viols.extend(anc_v)
     req_anc = (origin_obs_df is not None) or (origin is not None)
     summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows, (anc, req_anc))
+    if unseen_s:
+        summary["unseen_strata_skipped"] = unseen_s
     return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot, fit_rows), viols
 
 

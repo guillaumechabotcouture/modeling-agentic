@@ -746,19 +746,26 @@ def forecast_batch(draws, data, *, origin, horizon, scenarios, seeds, overrides=
     rcpt_b = SimpleNamespace(manifest_ok=True, decision=SimpleNamespace(blocking_violations=(), restricting_violations=()), posterior_summary={"max_rhat": 1.01}, train_report=rb.to_dict(), rolling_report={})
     assert sprint_proper_score(rcpt_b) < sprint_proper_score(rcpt_a)
 
-    # 3. Untokenized typed numbers in publication_brief.md are flagged and fail render_ok!
+    # 3. Untokenized numbers in publication_brief.md are surfaced as advisory warnings (non-blocking),
+    #    while unmatched/malformed {{R:...}} tokens MUST still fail render_ok and return an error!
     out_b = tmp_path / "brief_out"
     out_b.mkdir()
     nums_p = out_b / "host_numbers.json"
     nums_p.write_text(json.dumps({"R:decision:verdict": "CERTIFIED", "R:holdout_wape": 0.12}), encoding="utf-8")
-    bad_brief = out_b / "publication_brief.md"
-    bad_brief.write_text("# Brief\nIn 2025, holdout WAPE was 0.14 with cost $45,000 (95% CI).\n", encoding="utf-8")
-    br_bad = render_publication_brief(bad_brief, nums_p)
-    assert br_bad["render_ok"] is False
-    assert "0.14" in br_bad["untokenized_numbers"] and "$45,000" in br_bad["untokenized_numbers"]
-    assert "2025" not in br_bad["untokenized_numbers"] and "95%" not in br_bad["untokenized_numbers"]
-    _, err_msg = render_brief_checked(out_b, nums_p)
-    assert err_msg is not None and "untokenized" in err_msg
+    adv_brief = out_b / "publication_brief.md"
+    adv_brief.write_text("# Brief\nIn 2025, holdout WAPE was 0.14 with cost $45,000 (95% CI).\n", encoding="utf-8")
+    br_adv = render_publication_brief(adv_brief, nums_p)
+    assert br_adv["render_ok"] is True
+    assert "0.14" in br_adv["untokenized_numbers"] and "$45,000" in br_adv["untokenized_numbers"]
+    assert "2025" not in br_adv["untokenized_numbers"] and "95%" not in br_adv["untokenized_numbers"]
+    _, adv_err = render_brief_checked(out_b, nums_p)
+    assert adv_err is None
+    out_b_bad = tmp_path / "brief_out_bad"
+    out_b_bad.mkdir()
+    (out_b_bad / "publication_brief.md").write_text("# Brief\nBroken {{R:nonexistent_key}}.\n", encoding="utf-8")
+    br_bad, bad_err = render_brief_checked(out_b_bad, nums_p)
+    assert br_bad is not None and br_bad["render_ok"] is False
+    assert bad_err is not None and "unmatched" in bad_err
 
     # 4. Codex run that times out BEFORE turn.completed reports non-zero estimated cost (not $0!)
     cx_home = tmp_path / "codex_home"

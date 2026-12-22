@@ -166,6 +166,83 @@
       "long_code_lines": 2
     }
   },
+  "control_helper_aggregate_ast": 52893,
+  "control_helper_ratchet": {
+    "v3/lib/dmb_format.py": {
+      "mod_ast": 15110,
+      "mod_branches": 650,
+      "max_fn_cc": 52,
+      "max_fn_ast": 1057,
+      "max_fn_args": 7,
+      "long_code_lines": 0
+    },
+    "v3/lib/research_builder.py": {
+      "mod_ast": 5840,
+      "mod_branches": 202,
+      "max_fn_cc": 36,
+      "max_fn_ast": 974,
+      "max_fn_args": 7,
+      "long_code_lines": 0
+    },
+    "v3/lib/sprint_coordinator.py": {
+      "mod_ast": 11171,
+      "mod_branches": 483,
+      "max_fn_cc": 114,
+      "max_fn_ast": 2730,
+      "max_fn_args": 9,
+      "long_code_lines": 4
+    },
+    "v3/lib/sprint_evaluator.py": {
+      "mod_ast": 3290,
+      "mod_branches": 131,
+      "max_fn_cc": 38,
+      "max_fn_ast": 703,
+      "max_fn_args": 9,
+      "long_code_lines": 0
+    },
+    "v3/lib/stage1_helpers.py": {
+      "mod_ast": 1845,
+      "mod_branches": 49,
+      "max_fn_cc": 12,
+      "max_fn_ast": 338,
+      "max_fn_args": 7,
+      "long_code_lines": 0
+    },
+    "v3/lib/v5_audit_helpers.py": {
+      "mod_ast": 15637,
+      "mod_branches": 652,
+      "max_fn_cc": 53,
+      "max_fn_ast": 983,
+      "max_fn_args": 8,
+      "long_code_lines": 8
+    }
+  },
+  "zone_b_scientific_allowlist": [
+    "v3/lib/__init__.py",
+    "v3/lib/_fit/__init__.py",
+    "v3/lib/_fit/calendar.py",
+    "v3/lib/_fit/diagnostics.py",
+    "v3/lib/_fit/provenance.py",
+    "v3/lib/_fit/wape.py",
+    "v3/lib/acquire.py",
+    "v3/lib/acquire_cache.py",
+    "v3/lib/acquire_figures.py",
+    "v3/lib/acquire_scholarly.py",
+    "v3/lib/acquire_sources.py",
+    "v3/lib/artifacts.py",
+    "v3/lib/bakeoff.py",
+    "v3/lib/calib.py",
+    "v3/lib/calib_samplers.py",
+    "v3/lib/calib_ssm.py",
+    "v3/lib/cea.py",
+    "v3/lib/compute.py",
+    "v3/lib/contracts.py",
+    "v3/lib/ensemble.py",
+    "v3/lib/fit_contract.py",
+    "v3/lib/plots.py",
+    "v3/lib/quickstart.py",
+    "v3/lib/sbc.py"
+  ],
   "dag_baseline_sccs": [
     [
       "v3._verifier.calibration",

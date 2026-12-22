@@ -699,11 +699,7 @@ class V5Workflow:
                 render_err = self._empty_brief_err(out_dir, brief_render, attempt)
             tok_err = bool(
                 brief_render
-                and (
-                    brief_render.get("unmatched_tokens")
-                    or brief_render.get("malformed_tokens")
-                    or brief_render.get("untokenized_numbers")
-                )
+                and (brief_render.get("unmatched_tokens") or brief_render.get("malformed_tokens"))
             )
             if not tok_err or pub_err or restored or self._publisher_fn is None:
                 break

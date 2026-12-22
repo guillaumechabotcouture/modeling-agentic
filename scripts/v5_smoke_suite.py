@@ -2,9 +2,16 @@
 """Permanent 4-layer failure-driven smoke & state-machine fuzz CLI for Option II+ v5.
 
 Usage:
-    python3 scripts/v5_smoke_suite.py --tier <replay|sampler|fuzz|providers|micro-llm|all> [--json-out path]
+    python3 scripts/v5_smoke_suite.py --tier <preflight|replay|sampler|fuzz|providers|micro-llm|all> [--json-out path]
 
 Tiers:
+  - preflight (~5-15s, $0 offline / ~$0.004 with --live-eval-smoke): pre-Coiled real-artifact gate:
+              (1) replays `tests/fixtures/real_brief_v531_excerpt.md` through `render_brief_checked`
+                  (verifies non-blocking advisory untokenized numbers + fail-closed broken `{{R:...}}`);
+              (2) runs real `evaluate_stage2a_bundle -> _extract_receipt_summary -> build_evaluator_packet`
+                  with ZERO mocked `posterior_summary` (plus optional 1-call `--live-eval-smoke`);
+              (3) dry-runs a built-in unseen-stratum payload plus any staged `.v5_payload` passed via
+                  `--payload-dir` through Stage-2a -> sealed holdout -> `export_v5_to_dmb`.
   - fuzz      (~20-35s, $0): runs `pytest tests/test_v5_state_machine_fuzz.py` under normal Python
               and `python -O`, checks xarray-blocked minimal-venv safety, and validates Python 3.10
               AST compatibility across all `v3/**/*.py`.
@@ -1477,6 +1484,594 @@ def run_tier_micro_llm(
 
 
 # ---------------------------------------------------------------------------
+# Tier 0: Pre-Coiled Real-Artifact & Payload Preflight (~5-15s, $0 / $0.004)
+# ---------------------------------------------------------------------------
+
+_PREFLIGHT_BRIEF_NUMBERS: dict[str, Any] = {
+    "R:decision:verdict": "SCOPED",
+    "R:holdout_wape": 0.084,
+    "R:holdout_coverage": 0.94,
+    "R:cea:frontier:arm_a:icer": 1450.0,
+    "R:holdout:stratum:g40_49:wape": 0.071,
+    "R:holdout:stratum:g50_64:wape": 0.082,
+    "R:holdout:stratum:g65p:wape": 0.095,
+    "R:holdout:stratum:g0_4:wape": 0.068,
+}
+
+_PAYLOAD_DUMMY_MODEL_TEMPLATE = '''from __future__ import annotations
+import datetime as _dt
+import json
+import re as _re
+import pandas as pd
+
+_CFG = json.loads(__PREFLIGHT_CFG_JSON__)
+_ISO_WEEK_RE = _re.compile(r"^(\\d{4})-W(\\d{2})$")
+
+def _step_period(origin, step: int):
+    if isinstance(origin, int) and not isinstance(origin, bool):
+        return origin + step
+    s = str(origin).strip()
+    if s.isdigit():
+        return int(s) + step
+    if (mw := _ISO_WEEK_RE.match(s)):
+        d = _dt.date.fromisocalendar(int(mw.group(1)), int(mw.group(2)), 1) + _dt.timedelta(weeks=step)
+        iy, iw, _ = d.isocalendar()
+        return f"{iy:04d}-W{iw:02d}"
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        cad = int(_CFG.get("date_step_days") or 7)
+        return (pd.Timestamp(s) + pd.Timedelta(days=cad * step)).strftime("%Y-%m-%d")
+    if len(s) == 7 and s[4] == "-":
+        return (pd.Period(s, freq="M") + step).strftime("%Y-%m")
+    return f"{s}+{step}"
+
+def forecast_batch(draws: pd.DataFrame, data, *, origin, horizon: int, scenarios, seeds, overrides=None) -> pd.DataFrame:
+    ls = (overrides.lever_scale or {}) if overrides else {}
+    es = (overrides.effect_scale or {}) if overrides else {}
+    pm = (overrides.unit_price_mult or {}) if overrides else {}
+    dt_scale = float(overrides.dt_scale) if (overrides and overrides.dt_scale is not None) else 1.0
+    sub = max(1, int(round(2.0 / max(dt_scale, 0.25))))
+    dt = 1.0 / sub
+    targets = list(_CFG["targets"])
+    strata = list(_CFG["strata"])
+    baselines = _CFG["baselines"]
+    levers = list(_CFG["levers"])
+    base_scen = _CFG["baseline_scenario"]
+    rows = []
+    for draw_id, row in draws.reset_index(drop=True).iterrows():
+        rate = float(row["rate"])
+        uc = float(row.get("unit_cost", 12.0))
+        for scenario in scenarios:
+            is_active = scenario != base_scen
+            eff_mult = 1.0
+            for lid in levers:
+                cov = (0.0 if not is_active else 0.4) * float(ls.get(lid, 1.0))
+                eff = 0.35 * float(es.get(lid, 1.0))
+                eff_mult *= max(0.05, 1.0 - 0.5 * cov * eff)
+            for seed in seeds:
+                st_iter = strata if strata else [None]
+                for st_val in st_iter:
+                    for step in range(1, int(horizon) + 1):
+                        per = _step_period(origin, step)
+                        rec = {"scenario": scenario, "draw_id": int(draw_id), "seed": int(seed), "period": per}
+                        if st_val is not None:
+                            rec["stratum"] = st_val
+                        st_acc = 1.0
+                        for _ in range(sub):
+                            st_acc = st_acc + dt * (0.02 * (rate - 1.0))
+                        scale = max(0.05, rate * st_acc * eff_mult)
+                        for tcol in targets:
+                            bval = float(baselines.get(f"{st_val or '__all__'}::{tcol}", 10.0))
+                            rec[tcol] = max(0.0, bval * scale)
+                        if "deaths" not in rec:
+                            rec["deaths"] = max(0.0, 5.0 * scale)
+                        if "dalys" not in rec:
+                            rec["dalys"] = max(0.0, 50.0 * scale)
+                        for lid in levers:
+                            cov = (0.0 if not is_active else 0.4) * float(ls.get(lid, 1.0))
+                            price = uc * float(pm.get(lid, 1.0))
+                            tr_v = 100.0 * cov
+                            wa_v = 10.0 * cov
+                            bi_v = tr_v + wa_v
+                            rec[f"{lid}_treated"] = tr_v
+                            rec[f"{lid}_wasted"] = wa_v
+                            rec[f"{lid}_billed"] = bi_v
+                            rec[f"{lid}_gross_cost"] = bi_v * price
+                        rec["min_state"] = max(0.0, st_acc)
+                        rows.append(rec)
+    return pd.DataFrame(rows)
+'''
+
+
+def _reject_symlinks_tree(root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"Refusing symlinked directory: {root}")
+    for cur_r, dirs, files in os.walk(root, followlinks=False):
+        cp = Path(cur_r)
+        for name in (*dirs, *files):
+            ent = cp / name
+            if ent.is_symlink():
+                raise ValueError(f"Refusing symlink inside staged payload: {ent}")
+
+
+def _validate_spec_paths_contained(spec_yaml: Path, payload_root: Path) -> None:
+    doc = yaml.safe_load(spec_yaml.read_text(encoding="utf-8")) or {}
+    if not isinstance(doc, Mapping):
+        raise ValueError("v5_spec.yaml must be a mapping")
+    pr = payload_root.resolve()
+    sp_dir = spec_yaml.parent.resolve()
+    for key in ("obs_train_csv", "obs_rolling_csv", "obs_holdout_csv"):
+        val = doc.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_p = Path(val)
+            cand = raw_p if raw_p.is_absolute() else (sp_dir / raw_p)
+            if cand.is_symlink() or not cand.resolve().is_relative_to(pr):
+                raise ValueError(f"Spec path {key}={val!r} escapes payload root {pr}")
+    drv = doc.get("driver_csvs")
+    if isinstance(drv, Mapping):
+        for dk, dv in drv.items():
+            if isinstance(dv, str) and dv.strip():
+                cand = Path(dv) if Path(dv).is_absolute() else (sp_dir / dv)
+                if cand.is_symlink() or not cand.resolve().is_relative_to(pr):
+                    raise ValueError(f"Driver path {dk}={dv!r} escapes payload root {pr}")
+
+
+def _infer_date_step_days(obs_df: pd.DataFrame | None, pcol: str) -> int:
+    if obs_df is None or obs_df.empty or pcol not in obs_df.columns:
+        return 7
+    raw_s = sorted({str(x).strip() for x in obs_df[pcol].dropna().tolist() if len(str(x).strip()) == 10 and str(x).strip()[4] == "-"})
+    if len(raw_s) < 2:
+        return 7
+    try:
+        ts = sorted(pd.Timestamp(s) for s in raw_s)
+        diffs = [int((b - a).days) for a, b in zip(ts, ts[1:]) if (b - a).days > 0]
+        return min(diffs) if diffs else 7
+    except Exception:
+        return 7
+
+
+def _discover_v5_payload_specs(payload_dirs: Sequence[Path]) -> tuple[list[tuple[str, Path]], list[str]]:
+    found: list[tuple[str, Path]] = []
+    errors: list[str] = []
+    seen: set[Path] = set()
+    for raw_p in payload_dirs:
+        p_raw = Path(raw_p).expanduser()
+        if p_raw.is_symlink():
+            errors.append(f"Refusing symlinked --payload-dir: {raw_p}")
+            continue
+        if not p_raw.exists() or not p_raw.is_dir():
+            errors.append(f"--payload-dir does not exist or is not a directory: {raw_p}")
+            continue
+        p = p_raw.resolve()
+        before = len(found)
+        direct = [
+            p / "host_spec" / "v5_spec.yaml",
+            p / ".v5_payload" / "host_spec" / "v5_spec.yaml",
+        ]
+        matched = False
+        for cand in direct:
+            if cand.is_symlink():
+                errors.append(f"Refusing symlinked spec: {cand}")
+                matched = True
+            elif cand.is_file():
+                rc = cand.resolve()
+                if rc not in seen:
+                    seen.add(rc)
+                    lbl = p.name if p.name != ".v5_payload" else p.parent.name
+                    found.append((lbl, rc))
+                matched = True
+        if matched:
+            continue
+        for child in sorted(p.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            cand = child / ".v5_payload" / "host_spec" / "v5_spec.yaml"
+            if cand.is_file() and not cand.is_symlink():
+                rc = cand.resolve()
+                if rc not in seen:
+                    seen.add(rc)
+                    found.append((child.name, rc))
+        if len(found) == before:
+            errors.append(f"No .v5_payload/host_spec/v5_spec.yaml discovered under --payload-dir: {raw_p}")
+    return found, errors
+
+
+def _dry_run_v5_payload(spec_yaml: Path, *, label: str) -> dict[str, Any]:
+    """Stage a .v5_payload into a temp workspace and exercise Stage-2a -> holdout -> DMB export."""
+    import dataclasses
+
+    from v3.error_codes import FailureCode
+    from v3.host_brief import render_brief_checked, render_host_numbers
+    from v3.host_cleanroom import decision_to_dict, write_text_atomic
+    from v3.host_runner import evaluate_sealed_holdout_and_scenarios, evaluate_stage2a_bundle
+    from v3.schema import SCHEMA_VERSION, EngineSpec, HypothesisRef, ManifestV2, ParameterSpec, TargetSpec
+    from v3.v5_dmb_export import export_v5_to_dmb
+    from v3.v5_spec import load_v5_study_bundle
+
+    t0 = time.monotonic()
+    payload_root = spec_yaml.parent.parent
+    _reject_symlinks_tree(payload_root)
+    _validate_spec_paths_contained(spec_yaml, payload_root)
+    with tempfile.TemporaryDirectory(prefix="v5_preflight_payload_") as td:
+        root = Path(td)
+        app_d, state_d = root / "app", root / "state"
+        host_d, vault_d = root / "host_spec", root / "vault"
+        shutil.copytree(payload_root / "host_spec", host_d, symlinks=True)
+        if (payload_root / "vault").is_dir():
+            shutil.copytree(payload_root / "vault", vault_d, symlinks=True)
+        else:
+            vault_d.mkdir(parents=True)
+        (app_d / "model").mkdir(parents=True)
+        (app_d / "output").mkdir(parents=True)
+        state_d.mkdir(parents=True)
+        if (payload_root / "visible_data").is_dir():
+            shutil.copytree(payload_root / "visible_data", app_d / "data_collected", symlinks=True)
+
+        spec_doc_raw = yaml.safe_load((host_d / "v5_spec.yaml").read_text(encoding="utf-8")) or {}
+        bundle = load_v5_study_bundle(host_d / "v5_spec.yaml", is_deep=True, timeout_s=60, app_dir=app_d)
+        s2a_cfg = dataclasses.replace(bundle.stage2a_config, max_ppc_draws=8, timeout_s=60)
+        h_cfg = dataclasses.replace(
+            bundle.holdout_config, max_eval_draws=8, timeout_s=60, has_cross_family_review=True,
+        )
+        obs_df = s2a_cfg.obs_train_df
+        has_stratum = obs_df is not None and "stratum" in obs_df.columns
+        strata = sorted({str(s) for s in obs_df["stratum"].dropna().tolist()}) if has_stratum else []
+        targets = list(s2a_cfg.scored_targets) if s2a_cfg.scored_targets else [
+            c for c in (obs_df.columns if obs_df is not None else ()) if c not in ("period", "stratum")
+        ]
+        baselines: dict[str, float] = {}
+        if obs_df is not None and not obs_df.empty:
+            for tcol in targets:
+                if tcol not in obs_df.columns:
+                    continue
+                if has_stratum:
+                    for st_val, grp in obs_df.groupby("stratum", dropna=True):
+                        vals = pd.to_numeric(grp[tcol], errors="coerce").dropna()
+                        baselines[f"{st_val}::{tcol}"] = float(vals.iloc[-1]) if len(vals) else 10.0
+                else:
+                    vals = pd.to_numeric(obs_df[tcol], errors="coerce").dropna()
+                    baselines[f"__all__::{tcol}"] = float(vals.iloc[-1]) if len(vals) else 10.0
+
+        levers = list(dict.fromkeys(str(lid) for lid, _ in (s2a_cfg.probe_levers or ())))
+        (app_d / "model" / "__init__.py").write_text("", encoding="utf-8")
+        cfg_json = json.dumps({
+            "targets": targets, "strata": strata, "baselines": baselines,
+            "levers": levers, "baseline_scenario": s2a_cfg.baseline_scenario,
+            "date_step_days": _infer_date_step_days(obs_df, "period"),
+        }, sort_keys=True)
+        model_src = _PAYLOAD_DUMMY_MODEL_TEMPLATE.replace("__PREFLIGHT_CFG_JSON__", repr(cfg_json))
+        (app_d / "model" / "interface.py").write_text(model_src, encoding="utf-8")
+
+        rate = np.clip(1.0 + 0.03 * _ar1_chains(701, 4, 200, phi=0.15), 0.5, 1.5)
+        uc = np.clip(12.0 + 0.4 * np.random.default_rng(702).normal(size=rate.shape), 5.0, 30.0)
+        post_p = app_d / "output" / "posterior_H1.npz"
+        np.savez(
+            post_p, rate=rate, draw=np.arange(rate.shape[1], dtype=np.int64),
+            **{"sample_stats/draws_ordered": np.array(True), "operational_prior/unit_cost": uc},
+        )
+        fold_map: dict[str, str] = {}
+        fk = s2a_cfg.fold_key or ("fold_origin" if s2a_cfg.require_fold_posterior else None)
+        if fk:
+            rate_f = np.clip(0.99 + 0.03 * _ar1_chains(709, 4, 200, phi=0.15), 0.5, 1.5)
+            fold_p = app_d / "output" / "posterior_H1_fold.npz"
+            np.savez(
+                fold_p, rate=rate_f, draw=np.arange(rate_f.shape[1], dtype=np.int64),
+                **{"sample_stats/draws_ordered": np.array(True), "operational_prior/unit_cost": uc},
+            )
+            fold_map[str(fk)] = "output/posterior_H1_fold.npz"
+        tspecs: list[TargetSpec] = [TargetSpec(t, "observable") for t in targets]
+        if "deaths" not in targets:
+            tspecs.append(TargetSpec("deaths", "health_flow"))
+        if "dalys" not in targets:
+            tspecs.append(TargetSpec("dalys", "health_flow"))
+        for lid in levers:
+            tspecs.extend([
+                TargetSpec(f"{lid}_treated", "resource_flow", lever_id=lid, flow_role="treated"),
+                TargetSpec(f"{lid}_wasted", "resource_flow", lever_id=lid, flow_role="wasted"),
+                TargetSpec(f"{lid}_billed", "resource_flow", lever_id=lid, flow_role="billed"),
+                TargetSpec(f"{lid}_gross_cost", "cost_flow", lever_id=lid, perspective="payer", cost_basis="gross_undiscounted"),
+            ])
+        tspecs.append(TargetSpec("min_state", "conservation", conservation_role="min_state"))
+        man = ManifestV2(
+            SCHEMA_VERSION,
+            (HypothesisRef("H1", 1.0, "output/posterior_H1.npz", inference_kind="mcmc", fold_posteriors=fold_map),),
+            (),
+            EngineSpec("deterministic_ode", "fixed_dt", probe_replicates=1),
+            tuple(tspecs),
+            (ParameterSpec("rate", "calibrated", 0.1, 3.0), ParameterSpec("unit_cost", "operational_psa", 1.0, 50.0)),
+            contract_levers=tuple(levers),
+        )
+        (app_d / "output" / "manifest.yaml").write_text(yaml.safe_dump(man.to_dict(), sort_keys=False), encoding="utf-8")
+
+        structural_fail_codes = frozenset({
+            FailureCode.SCHEMA_VALIDATION_ERROR,
+            FailureCode.CLEANROOM_REPLAY_MISMATCH,
+            FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL,
+            FailureCode.HOLDOUT_EXPOSURE_BREACH,
+            FailureCode.FROZEN_INTEGRITY_VIOLATION,
+            FailureCode.NONFINITE_OUTPUT,
+            FailureCode.CONSERVATION_VIOLATION,
+            FailureCode.ZERO_COVERAGE_INVARIANCE_FAIL,
+            FailureCode.ZERO_EFFICACY_INVARIANCE_FAIL,
+            FailureCode.PRICE_SCALING_INVARIANCE_FAIL,
+            FailureCode.TREATED_BILLED_MISMATCH,
+            FailureCode.DALY_MORTALITY_SIGN_INVERSION,
+        })
+        s2a_rcpt = evaluate_stage2a_bundle(app_d, s2a_cfg, policy=bundle.policy)
+        s2a_struct_errs = [f"{v.code.value}:{v.detail}" for v in s2a_rcpt.violations if v.code in structural_fail_codes]
+        h_cfg_bound = dataclasses.replace(
+            h_cfg, expected_digest=s2a_rcpt.committed_digest, stage2a_receipt=None,
+        )
+        ho_rcpt = evaluate_sealed_holdout_and_scenarios(
+            app_d, vault_d, state_d / "holdout_ledger.json", h_cfg_bound, policy=bundle.policy,
+        )
+        ho_struct_errs = [f"{v.code.value}:{v.detail}" for v in ho_rcpt.violations if v.code in structural_fail_codes]
+        ho_n_rows = int((ho_rcpt.holdout_report or {}).get("n_rows") or 0)
+        scen_file_ok = bool(ho_rcpt.scenarios_csv_path and Path(ho_rcpt.scenarios_csv_path).is_file())
+
+        nums_p = render_host_numbers(app_d, ho_rcpt)
+        nums_doc = json.loads(nums_p.read_text(encoding="utf-8"))
+        tok_key = "R:decision:verdict" if "R:decision:verdict" in nums_doc else next(iter(nums_doc))
+        write_text_atomic(
+            app_d / "output" / "publication_brief.md",
+            f"# Preflight Brief\nVerdict {{{{{tok_key}}}}} across 2010-2025 with 95% intervals and 10-year rollout.\n",
+        )
+        br_res, br_err = render_brief_checked(app_d / "output", nums_p)
+
+        dec_dict = decision_to_dict(ho_rcpt.decision)
+        dec_payload = {
+            **dec_dict,
+            "committed_digest": ho_rcpt.committed_digest,
+            "workflow_state": "PUBLISHED",
+        }
+        write_text_atomic(app_d / "output" / "host_decision.json", json.dumps(dec_payload, indent=2, sort_keys=True) + "\n")
+        write_text_atomic(state_d / "stage2a_receipt.json", json.dumps(s2a_rcpt.to_dict(), indent=2, sort_keys=True) + "\n")
+        wf_rec = {
+            "final_state": "PUBLISHED",
+            "is_deep": True,
+            "committed_digest": ho_rcpt.committed_digest,
+            "decision": dec_dict,
+        }
+        write_text_atomic(state_d / "v5_workflow_receipt.json", json.dumps(wf_rec, indent=2, sort_keys=True) + "\n")
+        dmb_err: str | None = None
+        dmb_sum: dict[str, Any] = {}
+        try:
+            dmb_sum = export_v5_to_dmb(app_d, state_d, spec_config=spec_doc_raw)
+        except Exception as exc:
+            dmb_err = f"{type(exc).__name__}: {exc}"
+        dmb_ok = dmb_err is None and all(
+            (app_d / rel).is_file() for rel in ("output/answer.json", "output/scenarios.csv", "output/report.md", "model/reproduce.py")
+        )
+        unseen_skipped = sorted({
+            s
+            for tmeta in ((ho_rcpt.holdout_report or {}).get("per_target") or {}).values()
+            if isinstance(tmeta, Mapping)
+            for s in (tmeta.get("unseen_strata_skipped") or ())
+        })
+        passed = (
+            bool(s2a_rcpt.manifest_ok)
+            and s2a_rcpt.posterior_summary.get("min_ess") is not None
+            and s2a_rcpt.posterior_summary.get("ess_passed") is True
+            and not s2a_struct_errs
+            and not ho_struct_errs
+            and ho_n_rows > 0
+            and scen_file_ok
+            and br_err is None
+            and bool(br_res and br_res.get("render_ok"))
+            and dmb_ok
+            and bool(dmb_sum.get("post_export_bundle_digest"))
+        )
+        rec_out: dict[str, Any] = {
+            "check": f"payload:{label}",
+            "status": "PASS" if passed else "FAIL",
+            "s2a_schema_errors": s2a_struct_errs[:3],
+            "holdout_schema_errors": ho_struct_errs[:3],
+            "holdout_n_rows": ho_n_rows,
+            "unseen_strata_skipped": unseen_skipped,
+            "min_ess": s2a_rcpt.posterior_summary.get("min_ess"),
+            "brief_ok": br_err is None,
+            "dmb_export_ok": dmb_ok,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+        if dmb_err:
+            rec_out["error"] = dmb_err
+            rec_out["holdout_violations"] = [f"{v.code.value}:{v.detail[:80]}" for v in ho_rcpt.violations[:4]]
+        return rec_out
+
+
+def run_tier_preflight(
+    payload_dirs: Sequence[Path] = (),
+    *,
+    live_eval_smoke: bool = False,
+    evaluator_model: str = "gpt-6.2-sol-healthcare",
+) -> dict[str, Any]:
+    """Fast (~5-15s) pre-Coiled gate exercising real brief fixtures, Stage-2a->evaluator seam, and payloads."""
+    from v3.host_brief import render_brief_checked
+    from v3.host_runner import Stage2aEvalConfig, evaluate_stage2a_bundle
+    from v3.lib.sprint_coordinator import _extract_receipt_summary
+    from v3.lib.sprint_evaluator import (
+        build_evaluator_packet,
+        deterministic_sprint_decision,
+        evaluate_sprint_progress,
+    )
+
+    t0 = time.monotonic()
+    checks: list[dict[str, Any]] = []
+
+    # 1. Real anonymized brief fixture (advisory untokenized numbers never block; broken {{R:...}} fails closed!)
+    t1 = time.monotonic()
+    fixture_p = REPO_ROOT / "tests" / "fixtures" / "real_brief_v531_excerpt.md"
+    with tempfile.TemporaryDirectory(prefix="v5_preflight_brief_") as td:
+        out_ok, out_bad = Path(td) / "ok", Path(td) / "bad"
+        out_ok.mkdir()
+        out_bad.mkdir()
+        nums_p = Path(td) / "host_numbers.json"
+        nums_p.write_text(json.dumps(_PREFLIGHT_BRIEF_NUMBERS, indent=2), encoding="utf-8")
+        shutil.copy2(fixture_p, out_ok / "publication_brief.md")
+        br_ok, err_ok = render_brief_checked(out_ok, nums_p)
+        (out_bad / "publication_brief.md").write_text("# Brief\nUnresolved {{R:missing_key}}.\n", encoding="utf-8")
+        br_bad, err_bad = render_brief_checked(out_bad, nums_p)
+        c1_ok = (
+            err_ok is None
+            and bool(br_ok and br_ok.get("render_ok"))
+            and int((br_ok or {}).get("n_replaced") or 0) >= 6
+            and err_bad is not None
+            and "unmatched" in err_bad
+            and bool(br_bad is not None and br_bad.get("render_ok") is False)
+        )
+        checks.append({
+            "check": "real_brief_fixture",
+            "status": "PASS" if c1_ok else "FAIL",
+            "n_replaced": int((br_ok or {}).get("n_replaced") or 0),
+            "advisory_untokenized": len((br_ok or {}).get("untokenized_numbers") or ()),
+            "broken_token_blocked": bool(err_bad is not None and "unmatched" in err_bad),
+            "elapsed_s": round(time.monotonic() - t1, 2),
+        })
+
+    # 2. Unmocked Stage-2a -> sprint_coordinator -> evaluator packet -> decision (+ opt-in $0.004 live LLM check)
+    t2 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="v5_preflight_seam_") as td:
+        app_d, state_d = Path(td) / "golden_app", Path(td) / "state"
+        obs_tr, obs_rl = _stage_golden_replay_bundle(app_d)
+        s2a_cfg = Stage2aEvalConfig(
+            origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+            is_deep=True, obs_train_df=obs_tr, obs_rolling_df=obs_rl,
+            probe_levers=(("L1", "unit_cost"),), claim_ids=("c_epi", "c_cea"),
+            policy_claim_ids=("c_cea",), timeout_s=60, max_ppc_draws=8,
+        )
+        s2a_rcpt = evaluate_stage2a_bundle(app_d, s2a_cfg)
+        ev = _extract_receipt_summary(2, s2a_rcpt)
+        pkt = build_evaluator_packet(
+            [{"sprint_id": 1, "proper_score": float(ev.get("proper_score") or 0.05) + 0.001}, ev],
+            budget={"sprints_used": 2, "max_sprints": 3, "stagnation_streak": 0, "pivots_used": 0},
+            current_eval=ev,
+            best_sprint_id=2,
+        )
+        det_dec = deterministic_sprint_decision(pkt, has_best_valid=True)
+        seam_ok = (
+            s2a_rcpt.posterior_summary.get("min_ess") is not None
+            and float(s2a_rcpt.posterior_summary["min_ess"]) >= 300.0
+            and s2a_rcpt.posterior_summary.get("ess_passed") is True
+            and pkt["current"].get("min_ess") is not None
+            and pkt["current"].get("ess_passed") is True
+            and det_dec.action == "STOP"
+        )
+        checks.append({
+            "check": "stage2a_to_evaluator_seam",
+            "status": "PASS" if seam_ok else "FAIL",
+            "min_ess": pkt["current"].get("min_ess"),
+            "ess_passed": pkt["current"].get("ess_passed"),
+            "det_action": det_dec.action,
+            "elapsed_s": round(time.monotonic() - t2, 2),
+        })
+
+        if live_eval_smoke:
+            t_live = time.monotonic()
+            from v3.v5_cli import _make_sprint_llm
+
+            llm_fn = _make_sprint_llm(
+                argparse.Namespace(
+                    v5_sprint_evaluator="llm",
+                    critic_model=evaluator_model,
+                    critic_fallback_model=None,
+                    idle_timeout=60,
+                ),
+                state_d,
+            )
+            live_dec = evaluate_sprint_progress(
+                pkt,
+                has_best_valid=True,
+                llm_fn=llm_fn,
+                log_path=state_d / "sprints" / "preflight_eval.jsonl",
+                max_budget_usd=0.05,
+            )
+            live_ok = live_dec.source == "llm" and live_dec.action == "STOP"
+            checks.append({
+                "check": "live_evaluator_smoke",
+                "status": "PASS" if live_ok else "FAIL",
+                "model": evaluator_model,
+                "source": live_dec.source,
+                "action": live_dec.action,
+                "cost_usd": round(float(live_dec.cost_usd or 0.0), 5),
+                "rationale": str(live_dec.rationale or "")[:140],
+                "elapsed_s": round(time.monotonic() - t_live, 2),
+            })
+
+    # 3a. Built-in synthetic stratified payload with unseen future holdout stratum
+    with tempfile.TemporaryDirectory(prefix="v5_preflight_synth_payload_") as td:
+        p_root = Path(td) / ".v5_payload"
+        (p_root / "host_spec").mkdir(parents=True)
+        (p_root / "vault").mkdir(parents=True)
+        (p_root / "visible_data").mkdir(parents=True)
+        tr_df = pd.DataFrame([
+            {"period": y, "stratum": s, "cases": 100.0 + 5.0 * (y - 2018)}
+            for y in (2018, 2019, 2020, 2021) for s in ("S_A", "S_B")
+        ])
+        rl_df = pd.DataFrame([
+            {"period": y, "stratum": s, "cases": 120.0 + 5.0 * (y - 2022)}
+            for y in (2022, 2023) for s in ("S_A", "S_B")
+        ])
+        ho_df = pd.DataFrame([
+            {"period": 2024, "stratum": "S_A", "cases": 130.0},
+            {"period": 2024, "stratum": "S_B", "cases": 132.0},
+            {"period": 2024, "stratum": "S_UNSEEN", "cases": 42.0},
+        ])
+        tr_df.to_csv(p_root / "host_spec" / "obs_train.csv", index=False)
+        rl_df.to_csv(p_root / "host_spec" / "obs_rolling.csv", index=False)
+        ho_df.to_csv(p_root / "vault" / "holdout.csv", index=False)
+        pd.concat([tr_df, rl_df], ignore_index=True).to_csv(p_root / "visible_data" / "observations.csv", index=False)
+        (p_root / "visible_data" / "sources.json").write_text(
+            json.dumps({"sources": [{"url": "https://example.org/synth", "retrieval_note": "preflight"}]}), encoding="utf-8"
+        )
+        spec_doc = {
+            "obs_train_csv": "obs_train.csv",
+            "obs_rolling_csv": "obs_rolling.csv",
+            "obs_holdout_csv": "../vault/holdout.csv",
+            "scored_targets": ["cases"],
+            "origin": 2021,
+            "horizon": 2,
+            "holdout_origin": 2023,
+            "holdout_horizon": 1,
+            "baseline_scenario": "baseline",
+            "active_scenario": "arm_a",
+            "scenarios": ["baseline", "arm_a"],
+            "claim_ids": ["c_epi"],
+            "policy_claim_ids": ["c_pol"],
+            "probe_levers": [["L1", None]],
+            "discount_rate": 0.03,
+            "periods_per_year": 1.0,
+        }
+        spec_p = p_root / "host_spec" / "v5_spec.yaml"
+        spec_p.write_text(yaml.safe_dump(spec_doc, sort_keys=False), encoding="utf-8")
+        syn_rec = _dry_run_v5_payload(spec_p, label="builtin_unseen_stratum")
+        if "S_UNSEEN" not in (syn_rec.get("unseen_strata_skipped") or ()):
+            syn_rec["status"] = "FAIL"
+        checks.append(syn_rec)
+
+    # 3b. Real staged payloads passed via --payload-dir (fail closed on missing/empty/symlinked dir!)
+    found_specs, disc_errs = _discover_v5_payload_specs(payload_dirs)
+    for err in disc_errs:
+        checks.append({"check": "payload_dir_discovery", "status": "FAIL", "error": err, "elapsed_s": 0.0})
+    for lbl, sp in found_specs:
+        try:
+            checks.append(_dry_run_v5_payload(sp, label=lbl))
+        except Exception as exc:
+            checks.append({
+                "check": f"payload:{lbl}",
+                "status": "FAIL",
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_s": 0.0,
+            })
+
+    ok = bool(checks) and all(c["status"] == "PASS" for c in checks)
+    return {
+        "tier": "preflight",
+        "status": "PASS" if ok else "FAIL",
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "checks": checks,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Human Table Renderer & CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1486,7 +2081,28 @@ def _print_summary(report: Mapping[str, Any]) -> None:
     for tr in report.get("tiers", []):
         tname = tr.get("tier")
         print(f"\n[{tr.get('status')}] tier={tname} ({tr.get('elapsed_s')}s)", flush=True)
-        if tname == "fuzz":
+        if tname == "preflight":
+            print(f"  {'Check':<34} {'Status':<8} {'Sec':>6}  Detail", flush=True)
+            for c in tr.get("checks", []):
+                parts = []
+                if c.get("min_ess") is not None:
+                    parts.append(f"min_ess={c['min_ess']:.1f}")
+                if c.get("action"):
+                    parts.append(f"action={c['action']}")
+                if c.get("unseen_strata_skipped"):
+                    parts.append(f"unseen_skipped={c['unseen_strata_skipped']}")
+                if c.get("s2a_schema_errors"):
+                    parts.append(f"s2a_err={c['s2a_schema_errors'][0][:50]}")
+                if c.get("holdout_schema_errors"):
+                    parts.append(f"ho_err={c['holdout_schema_errors'][0][:50]}")
+                if c.get("error"):
+                    parts.append(str(c["error"])[:70])
+                print(
+                    f"  {str(c['check'])[:34]:<34} {c['status']:<8} {float(c.get('elapsed_s') or 0.0):>6.2f}  "
+                    + " ".join(parts),
+                    flush=True,
+                )
+        elif tname == "fuzz":
             print(f"  {'Check':<28} {'Status':<8} {'Sec':>6}  Detail", flush=True)
             for c in tr.get("checks", []):
                 last_ln = (c.get("summary") or "").splitlines()[-1] if c.get("summary") else ""
@@ -1540,11 +2156,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--tier",
         required=True,
-        choices=["replay", "sampler", "fuzz", "providers", "micro-llm", "all"],
+        choices=["preflight", "replay", "sampler", "fuzz", "providers", "micro-llm", "all"],
         help="Smoke tier to execute",
     )
     ap.add_argument("--json-out", type=Path, default=None, help="Optional path to write full JSON report")
     ap.add_argument("--corpus-dir", type=Path, default=None, help="Archived bundle directory for --tier replay")
+    ap.add_argument(
+        "--payload-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="Staged .v5_payload directory (or parent dir of staged studies) to dry-run in --tier preflight",
+    )
+    ap.add_argument(
+        "--live-eval-smoke",
+        action="store_true",
+        help="Opt-in 1-call (~$0.004) live Fresh-Context Evaluator check inside --tier preflight",
+    )
+    ap.add_argument(
+        "--evaluator-model",
+        default=os.environ.get("V5_EVALUATOR_MODEL", "gpt-6.2-sol-healthcare"),
+        help="Evaluator model for --tier preflight --live-eval-smoke",
+    )
     ap.add_argument("--env-file", action="append", default=[], help="Optional .env file(s) to load")
     ap.add_argument("--keep-workdir", action="store_true", help="Keep temporary workdirs for --tier micro-llm")
     ap.add_argument("--builder", default=os.environ.get("V3_BUILDER", "claude"))
@@ -1557,11 +2190,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _load_dotenv(args.env_file)
     t_all = time.monotonic()
-    selected = ["fuzz", "sampler", "replay", "providers", "micro-llm"] if args.tier == "all" else [args.tier]
+    selected = ["preflight", "fuzz", "sampler", "replay", "providers", "micro-llm"] if args.tier == "all" else [args.tier]
     tier_results: list[dict[str, Any]] = []
 
     for tier in selected:
-        if tier == "fuzz":
+        if tier == "preflight":
+            tier_results.append(
+                run_tier_preflight(
+                    payload_dirs=args.payload_dir,
+                    live_eval_smoke=bool(args.live_eval_smoke),
+                    evaluator_model=args.evaluator_model,
+                )
+            )
+        elif tier == "fuzz":
             tier_results.append(run_tier_fuzz())
         elif tier == "sampler":
             tier_results.append(run_tier_sampler())

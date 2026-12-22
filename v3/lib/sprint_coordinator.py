@@ -40,6 +40,7 @@ import yaml
 from v3.host_data import parse_period_key
 from v3.lib.sprint_evaluator import (
     EvaluatorDecision,
+    _round_opt,
     build_evaluator_packet,
     evaluate_sprint_progress,
 )
@@ -773,15 +774,22 @@ def _extract_receipt_summary(sprint_id: int, receipt: Any, *, prefer_rolling: bo
     tr = _gfield(receipt, "train_report") or {}
     rl = _gfield(receipt, "rolling_report") or {}
     rank = sprint_proper_score(receipt, prefer_rolling=prefer_rolling)
+    ps_m = ps if isinstance(ps, Mapping) else {}
+    raw_ess = ps_m.get("min_ess_bulk") if ps_m.get("min_ess_bulk") is not None else ps_m.get("min_ess")
+    b_codes = sorted({v.code.value for v in b_viols})
+    ess_f = _round_opt(raw_ess, 4)
+    ess_ok_leg = rank[0] == 0 and ess_f is not None and ess_f >= 100.0 and "POSTERIOR_ESS_FAIL" not in b_codes
+    ess_passed = bool(ps_m["ess_passed"]) if "ess_passed" in ps_m else ess_ok_leg
     return {
         "sprint_id": sprint_id,
         "manifest_ok": bool(_gfield(receipt, "manifest_ok", False)),
         "invariants_ok": bool(rank[0] == 0),
         "n_blocking": len(b_viols),
-        "blocking_codes": sorted({v.code.value for v in b_viols})[:6],
+        "blocking_codes": b_codes[:6],
         "n_restricting": len(r_viols),
-        "max_rhat": ps.get("max_rhat") if isinstance(ps, Mapping) else None,
-        "min_ess": ps.get("min_ess_bulk") or ps.get("min_ess") if isinstance(ps, Mapping) else None,
+        "max_rhat": ps_m.get("max_rhat"),
+        "min_ess": raw_ess,
+        "ess_passed": ess_passed,
         "train_report": tr if isinstance(tr, Mapping) else {},
         "rolling_report": rl if isinstance(rl, Mapping) else {},
         "proper_score": rank[3] if math.isfinite(rank[3]) else None,
@@ -790,11 +798,29 @@ def _extract_receipt_summary(sprint_id: int, receipt: Any, *, prefer_rolling: bo
     }
 
 
+def _sprint_hist_row(
+    s_idx: int,
+    ev: Mapping[str, Any],
+    improved: bool,
+    meta: tuple[str, str, str, str],
+    **extra: Any,
+) -> dict[str, Any]:
+    tr = ev.get("train_report") or {}
+    act, raw_act, src, rat = meta
+    return {
+        "sprint_id": s_idx, "invariants_ok": ev["invariants_ok"], "max_rhat": ev["max_rhat"],
+        "min_ess": ev["min_ess"], "ess_passed": ev["ess_passed"], "train_wape": tr.get("pooled_wape"),
+        "train_crps": tr.get("mean_crps"), "train_cov95": tr.get("coverage_95"),
+        "proper_score": ev["proper_score"], "improved": improved,
+        "action": act, "raw_action": raw_act, "eval_source": src, "rationale": rat, **extra,
+    }
+
+
 def _extract_step_cost(res: Any) -> float:
     for k in ("cost_usd", "est_cost_usd"):
-        v = res.get(k) if isinstance(res, Mapping) else getattr(res, k, None)
-        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0:
-            return float(v)
+        v = _round_opt(res.get(k) if isinstance(res, Mapping) else getattr(res, k, None), 6)
+        if v is not None and v > 0:
+            return v
     return 0.0
 
 
@@ -1120,6 +1146,8 @@ def wrap_sprint_builder(
         best_snap = sprint_state / f"best_snapshot_{run_tok}"
         t0 = time.monotonic()
         abs_dl = (t0 + float(config.branch_deadline_s)) if config.branch_deadline_s is not None else None
+        rem_s_fn = lambda: (abs_dl - time.monotonic()) if abs_dl is not None else None
+        rem_usd_fn = lambda: (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
         reserve_s = (
             min(float(config.min_reserve_s), 0.35 * float(config.branch_deadline_s))
             if config.branch_deadline_s is not None
@@ -1154,11 +1182,11 @@ def wrap_sprint_builder(
                 if cancel_event is not None and cancel_event.is_set():
                     last_res = {**last_res, "rc": 143, "cancelled": True, "reap_quiesced": all_quiesced}
                     break
-                rem_usd_pre = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+                rem_usd_pre = rem_usd_fn()
                 if rem_usd_pre is not None and rem_usd_pre <= 0.0:
                     break
                 _write_sprint_memory(wd, tombstones, history)
-                rem_now = (abs_dl - time.monotonic()) if abs_dl is not None else None
+                rem_now = rem_s_fn()
                 step_cap = _compute_sprint_cap(s_idx, max_sprints, rem_now, reserve_s)
                 add = _compose_sprint_addendum(
                     s_idx, phase="explore", quickstart_rel=qs_rel, dossier_rel=dossier_rel,
@@ -1220,30 +1248,18 @@ def wrap_sprint_builder(
                             stagnation_streak = 0
                         else:
                             stagnation_streak += 1
-                        rem_after = (abs_dl - time.monotonic()) if abs_dl is not None else None
-                        rem_usd_a = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+                        rem_after, rem_usd_a = rem_s_fn(), rem_usd_fn()
                         budget_done = (
                             s_idx >= max_sprints
                             or (rem_after is not None and rem_after <= reserve_s)
                             or (rem_usd_a is not None and rem_usd_a <= 0.0)
                         )
                         act_s = "STOP" if budget_done else "CONTINUE"
-                        history.append({
-                            "sprint_id": s_idx,
-                            "invariants_ok": ev["invariants_ok"],
-                            "max_rhat": ev["max_rhat"],
-                            "train_wape": (ev["train_report"] or {}).get("pooled_wape"),
-                            "train_crps": (ev["train_report"] or {}).get("mean_crps"),
-                            "train_scaled_crps": (ev["train_report"] or {}).get("equal_group_scaled_crps"),
-                            "train_cov95": (ev["train_report"] or {}).get("coverage_95"),
-                            "proper_score": ev["proper_score"],
-                            "improved": improved,
-                            "salvaged_on_timeout": True,
-                            "action": act_s,
-                            "raw_action": reason_s,
-                            "eval_source": "fuse",
-                            "rationale": f"{reason_s}_salvaged",
-                        })
+                        history.append(_sprint_hist_row(
+                            s_idx, ev, improved, (act_s, reason_s, "fuse", f"{reason_s}_salvaged"),
+                            train_scaled_crps=(ev["train_report"] or {}).get("equal_group_scaled_crps"),
+                            salvaged_on_timeout=True,
+                        ))
                         if budget_done:
                             break
                         if not improved and has_current_snap:
@@ -1260,8 +1276,7 @@ def wrap_sprint_builder(
                         "action": "PIVOT_FRESH" if pivots_used < 2 else "STOP",
                         "raw_action": reason_s, "eval_source": "fuse", "rationale": reason_s,
                     })
-                    rem_after = (abs_dl - time.monotonic()) if abs_dl is not None else None
-                    rem_usd_a = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+                    rem_after, rem_usd_a = rem_s_fn(), rem_usd_fn()
                     if (
                         s_idx >= max_sprints
                         or (rem_after is not None and rem_after <= reserve_s)
@@ -1296,8 +1311,7 @@ def wrap_sprint_builder(
                     and best_rank[1] == 0
                     and math.isfinite(best_rank[3])
                 )
-                rem_s = (abs_dl - time.monotonic()) if abs_dl is not None else None
-                rem_usd = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+                rem_s, rem_usd = rem_s_fn(), rem_usd_fn()
                 notes_p = wd / "output" / "notes.md"
                 notes_txt = (
                     notes_p.read_text(encoding="utf-8", errors="replace")[:240]
@@ -1339,26 +1353,15 @@ def wrap_sprint_builder(
                     has_best_valid=has_best_valid,
                     sprint_id=s_idx,
                     max_sprints=max_sprints,
-                    remaining_s=(abs_dl - time.monotonic()) if abs_dl is not None else None,
+                    remaining_s=rem_s_fn(),
                     reserve_s=reserve_s,
-                    remaining_usd=(float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None,
+                    remaining_usd=rem_usd_fn(),
                     stagnation_streak=stagnation_streak,
                     pivots_used=pivots_used,
                 )
-                history.append({
-                    "sprint_id": s_idx,
-                    "invariants_ok": ev["invariants_ok"],
-                    "max_rhat": ev["max_rhat"],
-                    "train_wape": (ev["train_report"] or {}).get("pooled_wape"),
-                    "train_crps": (ev["train_report"] or {}).get("mean_crps"),
-                    "train_cov95": (ev["train_report"] or {}).get("coverage_95"),
-                    "proper_score": ev["proper_score"],
-                    "improved": improved,
-                    "action": final_dec.action,
-                    "raw_action": raw_dec.action,
-                    "eval_source": final_dec.source,
-                    "rationale": final_dec.rationale,
-                })
+                history.append(_sprint_hist_row(
+                    s_idx, ev, improved, (final_dec.action, raw_dec.action, final_dec.source, final_dec.rationale),
+                ))
 
                 if final_dec.action == "STOP":
                     break
@@ -1407,8 +1410,7 @@ def wrap_sprint_builder(
             r_pre = rolling_eval_fn(wd)
             r_pre_rep = _gfield(r_pre, "rolling_report") or {}
             need_roll_fold = not (isinstance(r_pre_rep, Mapping) and r_pre_rep.get("independent_out_of_sample") is True)
-            rem_s = (abs_dl - time.monotonic()) if abs_dl is not None else None
-            rem_usd = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+            rem_s, rem_usd = rem_s_fn(), rem_usd_fn()
             fin_margin_s = (
                 min(120.0, 0.25 * float(config.branch_deadline_s))
                 if config.branch_deadline_s is not None
