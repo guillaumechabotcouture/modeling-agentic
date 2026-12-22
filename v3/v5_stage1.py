@@ -27,6 +27,7 @@ import yaml
 from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
 from v3.host_data import parse_period_key
 from v3.host_ledger import hash_bytes, verify_dir_isolation
+from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
 from v3.schema import SchemaError
 from v3.v5_spec import (
     _no_dup_pairs,
@@ -63,10 +64,17 @@ Write these files with verified empirical observations (do not build models or s
 3. `data_collected/sources.json`: JSON object `{"sources": [...]}` (or array) with
    non-empty entries, each containing non-empty `url` or `citation` and `retrieval_note`.
 4. `data_collected/study_proposal.yaml`: YAML mapping declaring `targets`, `scenarios`,
-   `baseline_scenario`, optional `active_scenario`, `claim_ids`, `policy_claim_ids`,
-   `probe_levers` (list of `lever_id` or `[lever_id, unit_cost]`), `periods_per_year`,
-   `discount_rate`, optional `holdout_periods`, `rolling_periods`,
-   `driver_mode` (`frozen_at_origin` or `realized_exogenous`), and `policy_information_cutoff`.
+   `baseline_scenario` (factual/historical scenario matched to observed series, not an
+   unimplemented counterfactual), optional `active_scenario` (incremental intervention
+   above `baseline_scenario`), `claim_ids`, `policy_claim_ids`, `probe_levers` (ONLY the
+   1-2 billable contract lever ID(s) deployed in `active_scenario`, as `lever_id` or
+   `[lever_id, unit_cost]`; never sensitivity parameters or levers from other scenarios),
+   `periods_per_year`, `discount_rate`, optional `holdout_periods`, `rolling_periods`,
+   optional `policy_horizon` (>= `holdout_periods`, total periods from `holdout_origin`
+   covering holdout + prospective policy window), optional `probe_horizon`
+   (>= `rolling_periods`, periods from rolling `origin` covering active-lever launch),
+   `driver_mode` (`frozen_at_origin` or `realized_exogenous`), and
+   `policy_information_cutoff`.
 
 Host code deterministically seals temporal splits and scrubs post-origin rows afterward.
 """
@@ -215,6 +223,8 @@ def _validate_proposal(prop_path: Path) -> dict[str, Any]:
         "policy_claim_ids": _req_str_seq(doc.get("policy_claim_ids"), "policy_claim_ids"),
         "holdout_periods": _opt_pos_int(doc.get("holdout_periods"), "holdout_periods"),
         "rolling_periods": _opt_pos_int(doc.get("rolling_periods"), "rolling_periods"),
+        "policy_horizon": _opt_pos_int(doc.get("policy_horizon"), "policy_horizon"),
+        "probe_horizon": _opt_pos_int(doc.get("probe_horizon"), "probe_horizon"),
         "probe_levers": parse_probe_levers(doc.get("probe_levers")),
         "periods_per_year": _req_float_bound(doc.get("periods_per_year", 1.0), "periods_per_year", 0.0),
         "discount_rate": _req_float_bound(doc.get("discount_rate", 0.03), "discount_rate", 0.0, 1.0),
@@ -264,36 +274,28 @@ def _index_obs_periods(df: pd.DataFrame, has_stratum: bool):
 def _validate_observations(obs_path: Path, declared_targets: tuple[str, ...] | None):
     _req_regular(obs_path, "observations.csv")
     try:
-        df = pd.read_csv(obs_path)
+        df = pd.read_csv(obs_path, dtype={"stratum": str})
     except Exception as exc:
         raise SchemaError(f"Failed reading observations.csv: {exc}") from exc
     if df.empty or "period" not in df.columns:
         raise SchemaError("observations.csv must be non-empty and contain a 'period' column")
     has_s = "stratum" in df.columns
-    if has_s and (df["stratum"].isna().any() or any(not str(x).strip() for x in df["stratum"].tolist())):
-        raise SchemaError("observations.csv contains missing or blank stratum values")
+    if has_s:
+        if df["stratum"].isna().any() or any(not str(x).strip() for x in df["stratum"].tolist()):
+            raise SchemaError("observations.csv contains missing or blank stratum values")
+        df["stratum"] = df["stratum"].astype(str).str.strip()
     return df, _validate_obs_targets(df, declared_targets), *_index_obs_periods(df, has_s)
-
-
-def _compute_split_counts(n_total: int, hold_opt: int | None, roll_opt: int | None) -> tuple[int, int]:
-    h_opt, r_opt = _opt_pos_int(hold_opt, "holdout_periods"), _opt_pos_int(roll_opt, "rolling_periods")
-    n_hold = h_opt if h_opt is not None else max(1, min(math.ceil(0.2 * n_total), n_total - 4))
-    if not (1 <= n_hold <= n_total - 4):
-        raise SchemaError(f"holdout_periods={n_hold} out of valid range [1, {n_total - 4}] for N={n_total}")
-    rem = n_total - n_hold
-    n_roll = r_opt if r_opt is not None else max(1, min(math.ceil(0.2 * rem), rem - 3))
-    if not (1 <= n_roll <= rem - 3):
-        raise SchemaError(f"rolling_periods={n_roll} out of valid range [1, {rem - 3}] for N-n_hold={rem}")
-    return n_hold, n_roll
 
 
 def _scrub_driver_frame(csv_p: Path, h_kind: str, h_cmp: Any, allow_future: bool) -> pd.DataFrame:
     try:
-        ddf = pd.read_csv(csv_p)
+        ddf = pd.read_csv(csv_p, dtype={"stratum": str})
     except Exception as exc:
         raise SchemaError(f"Failed reading driver CSV {csv_p.name}: {exc}") from exc
     if "period" not in ddf.columns:
         raise SchemaError(f"Driver CSV {csv_p.name} missing required 'period' column")
+    if "stratum" in ddf.columns and not ddf["stratum"].isna().any():
+        ddf["stratum"] = ddf["stratum"].astype(str).str.strip()
     d_kind: str | None = None
     keep: list[bool] = []
     for raw_p in ddf["period"].tolist():
@@ -321,41 +323,6 @@ def _load_and_scrub_drivers(drivers_dir: Path, h_kind: str, h_cmp: Any, driver_m
         allow_future = driver_mode == "realized_exogenous" and (allowed_set is None or csv_p.stem in allowed_set)
         out[csv_p.stem] = _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future)
     return out
-
-
-def _build_docs(prop, targets, split, vault_csv, driver_names, sources_doc) -> dict[str, Any]:
-    opt = {
-        k: (list(v) if k == "allowed_realized_drivers" else v)
-        for k in ("active_scenario", "allowed_realized_drivers", "policy_information_cutoff")
-        if (v := prop[k]) is not None
-    }
-    if prop["probe_levers"]:
-        opt["probe_levers"] = [([lid, uc] if uc is not None else lid) for lid, uc in prop["probe_levers"]]
-    common: dict[str, Any] = {
-        "origin": split["origin"], "horizon": int(split["horizon"]), "holdout_origin": split["holdout_origin"],
-        "baseline_scenario": prop["baseline_scenario"], "driver_mode": prop["driver_mode"],
-        **{k: list(prop[k]) for k in ("scenarios", "claim_ids", "policy_claim_ids")},
-        **{k: float(prop[k]) for k in ("discount_rate", "periods_per_year")},
-        **opt,
-    }
-    spec: dict[str, Any] = {
-        "obs_train_csv": "obs_train.csv", "obs_rolling_csv": "obs_rolling.csv", "obs_holdout_csv": str(vault_csv),
-        "holdout_horizon": int(split["holdout_horizon"]), "scored_targets": list(targets), **common,
-    }
-    if driver_names:
-        spec["driver_csvs"] = {name: f"drivers/{name}.csv" for name in sorted(driver_names)}
-    return {"sources": sources_doc, "sanitized_proposal": {"targets": list(targets), **common}, "spec": spec}
-
-
-def _partition_obs_frames(obs_df: pd.DataFrame, row_cmps, ordered_cmps, n_train: int, n_roll: int) -> dict[str, pd.DataFrame]:
-    t_s = set(ordered_cmps[:n_train])
-    r_s = set(ordered_cmps[n_train : n_train + n_roll])
-    sets = {"train": t_s, "rolling": r_s, "holdout": set(ordered_cmps[n_train + n_roll :]), "visible": t_s | r_s}
-    has_s = "stratum" in obs_df.columns
-    idx = sorted(range(len(obs_df)), key=lambda i: (row_cmps[i], str(obs_df["stratum"].iloc[i]) if has_s else ""))
-    odf = obs_df.iloc[idx].reset_index(drop=True)
-    oc = [row_cmps[i] for i in idx]
-    return {k: odf.loc[[c in s for c in oc]].copy() for k, s in sets.items()}
 
 
 def _write_csv_hashed(path: Path, df: pd.DataFrame) -> str:
@@ -418,6 +385,14 @@ def _check_seal_dirs(stg: Path, app: Path, state: Path, vault: Path) -> None:
     _check_not_already_sealed(state, vault)
 
 
+def _write_seal_receipt(state: Path, spec_path: Path, vault_csv: Path, split, meta: Mapping[str, Any], digests) -> None:
+    payload = {
+        "schema_version": 1, "spec_path": str(spec_path.resolve()),
+        "holdout_vault_path": str(vault_csv), **split, **meta, "sha256": digests,
+    }
+    write_json_atomic(state / "stage1_seal_receipt.json", payload)
+
+
 def seal_stage1_acquisition(
     staging_dir: Path,
     app_dir: Path,
@@ -434,30 +409,16 @@ def seal_stage1_acquisition(
     sources_doc, n_sources = _validate_sources(data_root / "sources.json")
     prop = _validate_proposal(data_root / "study_proposal.yaml")
     obs_df, targets, p_kind, row_cmps, ord_cmps, p_map = _validate_observations(data_root / "observations.csv", prop["targets"])
-    n_hold, n_roll = _compute_split_counts(
-        len(ord_cmps),
-        holdout_periods if holdout_periods is not None else prop["holdout_periods"],
-        rolling_periods if rolling_periods is not None else prop["rolling_periods"],
+    frames, split, h_cmp, meta = prepare_stage1_splits(
+        obs_df, row_cmps, ord_cmps, p_map, prop, holdout_periods=holdout_periods, rolling_periods=rolling_periods,
     )
-    n_train = len(ord_cmps) - n_hold - n_roll
-    frames = _partition_obs_frames(obs_df, row_cmps, ord_cmps, n_train, n_roll)
-    h_cmp = ord_cmps[n_train + n_roll - 1]
-    split = {"origin": p_map[ord_cmps[n_train - 1]], "horizon": n_roll, "holdout_origin": p_map[h_cmp], "holdout_horizon": n_hold}
     drivers = _load_and_scrub_drivers(data_root / "drivers", p_kind, h_cmp, prop["driver_mode"], prop["allowed_realized_drivers"])
     vault_csv = (vault / "holdout.csv").resolve()
-    docs = _build_docs(prop, targets, split, vault_csv, list(drivers), sources_doc)
+    docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), sources_doc)
     spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"])
     load_v5_study_bundle(spec_path, app_dir=app, state_dir=state)
     digests.update(_replace_app_data_atomic(app, frames["visible"], drivers, docs))
-    write_json_atomic(
-        state / "stage1_seal_receipt.json",
-        {
-            "schema_version": 1, "spec_path": str(spec_path.resolve()), "holdout_vault_path": str(vault_csv),
-            **split, "n_total_periods": len(ord_cmps), "n_train_periods": n_train, "n_rolling_periods": n_roll,
-            "n_holdout_periods": n_hold, "targets": list(targets), "driver_mode": prop["driver_mode"],
-            "n_sources": n_sources, "sha256": digests,
-        },
-    )
+    _write_seal_receipt(state, spec_path, vault_csv, split, {**meta, "targets": list(targets), "n_sources": n_sources}, digests)
     return spec_path
 
 
