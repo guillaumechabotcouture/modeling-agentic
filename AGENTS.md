@@ -1,5 +1,9 @@
 # AGENTS.md — `modeling-agentic v5.3` Agent Rules
 
+> **Dev Workflow & Milestone Anchor:** Read `docs/V5_MILESTONES.md` (living scorecard, invariants, deletion ledger) and follow `docs/DEV_WORKFLOW.md`
+> (Intersection-First fan-out across Antigravity + Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`, plus Sol-HC `gpt-6.2-sol-healthcare` for scientific autopsies;
+> single upfront Go/No-Go gate, Two-Patch Clean-Slate Rule, dual Codex+Claude diff audit before PRs, and pause before paid Coiled sweeps).
+
 ## Non-Negotiable Engineering Rules
 1. **Branch Target & Boundaries:** All `v5` PRs target `feat/v501-phase2-host-eval-runner` (**never** `main`). Do not modify root `v2` files, read-only benchmark repos, or unrelated Coiled clusters.
 2. **Anti-Bloat & Zero Zone-B Smuggling:** `ZONE_B_SCIENTIFIC_ALLOWLIST` in `tests/test_arch_complexity_budgets.py` is reserved exclusively for builder-facing scientific kernels (`calib_samplers`, `cea`, `sbc`, `acquire`, etc.). Do **not** place control-plane/audit/orchestration helpers in `v3/lib/` or loosen `zone_a_aggregate_ast` / `control_helper_aggregate_ast` in `tests/architecture_ratchet.json`. Any unallowlisted new file under `v3/lib/` is automatically enforced as Zone A.

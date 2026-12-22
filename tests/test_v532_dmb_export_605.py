@@ -779,7 +779,7 @@ def test_codex_11_13_18_19_20_21_22_23_unit_regressions() -> None:
     )
     assert len(sc_out) == 2 and {v["point"] for v in sc_out.values()} == {100.0, 200.0}
 
-    # #21: Fixed-point decimal prose (no scientific notation) for large and tiny numbers
+    # #21: Fixed-point comma-grouped decimal prose (no scientific notation) for large and tiny numbers
     rep = augment_report_with_traceability(
         "# Report\n",
         {"scalar_outputs": {
@@ -789,7 +789,7 @@ def test_codex_11_13_18_19_20_21_22_23_unit_regressions() -> None:
         }},
         {"papers": []},
     )
-    assert "1234567" in rep and "0.00001234" in rep and "-98765432" in rep
+    assert "1,234,567" in rep and "0.00001234" in rep and "-98,765,432" in rep
     assert "e+" not in rep.lower() and "e-" not in rep.lower()
 
     # #23: Harbor rejects invalid sprint limits and nonfinite budgets

@@ -5,8 +5,9 @@ plus stdlib/numpy/pandas. Zero domain literals.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 import math
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -19,13 +20,14 @@ from v3.lib.v5_audit_helpers import (
     resolve_health_direction,
     select_cea_cost_cols,
 )
-from v3.schema import ManifestV2
+from v3.schema import EstimandSpec, ManifestV2, SchemaError, TargetSpec
 
-__all__ = ["summarize_scenarios"]
+__all__ = ["stratum_agg", "summarize_scenarios", "target_reducer"]
 
 _MORT_TOK = ("death", "mortal")
 _DALY_TOK = ("daly",)
 _NS_PER_YEAR = 365.25 * 86400.0 * 1e9
+_DENOM_TOL = 1e-12
 
 
 def _fail(code, subject, detail, observed=None, limit=None):
@@ -81,32 +83,66 @@ def _elapsed_years(periods, periods_per_year=1.0):
     return np.array(offsets, dtype=float), None
 
 
+def _est_pkey(val):
+    kind, key = _pkey(val)
+    return ("num", float(key)) if kind in ("int", "float") else (kind, key)
+
+
+def target_reducer(target: TargetSpec) -> str:
+    """Resolve canonical temporal reducer ('min' | 'sum' | 'mean' | 'last') from TargetSpec kind/aggregation."""
+    if target.conservation_role == "min_state":
+        return "min"
+    if target.aggregation is not None:
+        return target.aggregation
+    if target.kind == "event_metric":
+        return "mean"
+    if target.kind == "observable":
+        return "last"
+    return "sum"
+
+
+def stratum_agg(target: TargetSpec | None) -> str:
+    """Resolve cross-stratum aggregation ('min' | 'sum' | 'mean') from TargetSpec additivity, independent of temporal reducer."""
+    if target is None:
+        return "mean"
+    if target.conservation_role == "min_state":
+        return "min"
+    if target.kind in ("health_flow", "resource_flow", "cost_flow") or target.aggregation == "sum":
+        return "sum"
+    return "mean"
+
+
+def _reduce_series(vals: np.ndarray, reducer: str) -> float:
+    if reducer == "min":
+        return float(np.min(vals))
+    if reducer in ("last", "snapshot"):
+        return float(vals[-1])
+    if reducer == "mean":
+        return float(np.mean(vals))
+    return float(np.sum(vals))
+
+
+def _order_by_period(df: pd.DataFrame) -> pd.DataFrame:
+    return df.iloc[sorted(range(len(df)), key=lambda i: _pkey(df["period"].iloc[i]))]
+
+
 def _collapse_draw(base, grp, present, has_stratum, discount_rate, periods_per_year):
-    if has_stratum:
-        agg = {t.target_id: ("min" if t.conservation_role == "min_state" else "sum") for t in present}
-        by_p = grp.groupby("period", sort=False).agg(agg).reset_index()
-    else:
-        by_p = grp
-    order = sorted(range(len(by_p)), key=lambda i: _pkey(by_p["period"].iloc[i]))
-    ordered = by_p.iloc[order]
+    reducers = {t.target_id: target_reducer(t) for t in present}
+    by_p = grp.groupby("period", sort=False).agg(
+        {t.target_id: stratum_agg(t) for t in present}
+    ).reset_index() if has_stratum else grp
+    ordered = _order_by_period(by_p)
     years, err = _elapsed_years(ordered["period"].tolist(), periods_per_year)
     if err is not None:
         return None, None, err
     disc_vec = np.power(1.0 + float(discount_rate), -years)
     u_rec, d_rec = dict(base), dict(base)
     for t in present:
-        vals = ordered[t.target_id].to_numpy(dtype=float)
-        if t.conservation_role == "min_state":
-            u_val = d_val = float(np.min(vals))
-        elif t.kind == "event_metric":
-            u_val = d_val = float(np.mean(vals))
-        else:
-            u_val = float(np.sum(vals))
-            basis_toks = set(t.cost_basis.strip().lower().split("_")) if t.cost_basis else set()
-            already = "discounted" in basis_toks
-            use_d = (t.kind in ("cost_flow", "health_flow")) and not already and discount_rate != 0.0
-            d_val = float(np.dot(vals, disc_vec)) if use_d else u_val
-        u_rec[t.target_id], d_rec[t.target_id] = u_val, d_val
+        vals, red = ordered[t.target_id].to_numpy(dtype=float), reducers[t.target_id]
+        u_val = _reduce_series(vals, red)
+        basis = set(t.cost_basis.strip().lower().split("_")) if t.cost_basis else set()
+        use_d = red == "sum" and t.kind in ("cost_flow", "health_flow") and ("discounted" not in basis) and discount_rate != 0.0
+        u_rec[t.target_id], d_rec[t.target_id] = u_val, (float(np.dot(vals, disc_vec)) if use_d else u_val)
     return u_rec, d_rec, None
 
 
@@ -148,14 +184,6 @@ def _collapse_horizon(scen_df, targets, discount_rate, periods_per_year):
     return pd.DataFrame(u_rows), pd.DataFrame(d_rows), []
 
 
-def _is_benefit(target):
-    if isinstance(target, str):
-        from v3.schema import TargetSpec
-
-        return bool(resolve_health_direction(TargetSpec(target, "health_flow")))
-    return resolve_health_direction(target)
-
-
 def _find_tagged(targets, tokens):
     for kind in ("health_flow", "observable"):
         for t in targets:
@@ -170,6 +198,12 @@ def _mean_se(arr):
     return mean_v, se_v
 
 
+def _aligned_pair(df, keys, sc, comp, cols):
+    sub = df.loc[df["scenario"] == sc, [*keys, *cols]].set_index(keys)
+    base = df.loc[df["scenario"] == comp, [*keys, *cols]].set_index(keys)
+    return sub.join(base, lsuffix="_s", rsuffix="_b", how="inner")
+
+
 def _check_daly_mort(disc_df, scens, baseline, mort_t, daly_t):
     """Verify mortality/DALY directional parity on the paired discounted draw-level CEA estimand."""
     if mort_t is None or daly_t is None or baseline not in scens:
@@ -179,27 +213,20 @@ def _check_daly_mort(disc_df, scens, baseline, mort_t, daly_t):
     if m_ben is None or d_ben is None:
         return []
     keys = ["draw_id"] + (["seed"] if "seed" in disc_df.columns else [])
-    base = disc_df.loc[disc_df["scenario"] == baseline, [*keys, mort_id, daly_id]].set_index(keys)
     m_sgn, d_sgn = (-1.0 if m_ben else 1.0), (-1.0 if d_ben else 1.0)
     viols = []
     for sc in scens:
         if sc == baseline:
             continue
-        sub = disc_df.loc[disc_df["scenario"] == sc, [*keys, mort_id, daly_id]].set_index(keys)
-        aligned = sub.join(base, lsuffix="_s", rsuffix="_b", how="inner")
-        if aligned.empty:
+        al = _aligned_pair(disc_df, keys, sc, baseline, (mort_id, daly_id))
+        if al.empty:
             continue
-        dm, se_m = _mean_se(m_sgn * (aligned[f"{mort_id}_s"].to_numpy(dtype=float) - aligned[f"{mort_id}_b"].to_numpy(dtype=float)))
-        dd, se_d = _mean_se(d_sgn * (aligned[f"{daly_id}_s"].to_numpy(dtype=float) - aligned[f"{daly_id}_b"].to_numpy(dtype=float)))
+        dm, se_m = _mean_se(m_sgn * (al[f"{mort_id}_s"].to_numpy(float) - al[f"{mort_id}_b"].to_numpy(float)))
+        dd, se_d = _mean_se(d_sgn * (al[f"{daly_id}_s"].to_numpy(float) - al[f"{daly_id}_b"].to_numpy(float)))
         if abs(dm) > max(1e-9, 2.0 * se_m) and abs(dd) > max(1e-9, 2.0 * se_d) and (dm * dd < 0.0):
             msg = f"mortality delta ({dm:.4g}) and DALY delta ({dd:.4g}) inverted vs {baseline}"
             viols.append(_fail(FailureCode.DALY_MORTALITY_SIGN_INVERSION, f"scenario:{sc}", msg, dd, 0.0))
     return viols
-
-
-def _pick_cost_cols(targets, avail):
-    cols, label, _ = select_cea_cost_cols(targets, avail)
-    return cols, label
 
 
 def _pick_health_t(targets, avail):
@@ -212,31 +239,28 @@ def _pick_health_t(targets, avail):
     return health_ts[0]
 
 
-def _cea_unavailable(reason, baseline, discount_rate, mort_id, daly_id):
-    return {
-        "available": False, "reason": reason,
-        "baseline_scenario": baseline, "discount_rate": float(discount_rate),
-        "frontier": [], "mortality_target": mort_id, "daly_target": daly_id,
-    }
-
-
 def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
+    def _unavail(reason):
+        return {
+            "available": False, "reason": reason, "baseline_scenario": baseline, "discount_rate": float(discount_rate),
+            "frontier": [], "mortality_target": mort_id, "daly_target": daly_id,
+        }
+
     avail = set(disc_df.columns)
     cost_cols, cost_label, cost_v = select_cea_cost_cols(targets, avail)
     if cost_v:
-        return _cea_unavailable("ambiguous_cost_targets", baseline, discount_rate, mort_id, daly_id), cost_v
+        return _unavail("ambiguous_cost_targets"), cost_v
     health_t = _pick_health_t(targets, avail)
     if not cost_cols or health_t is None:
-        return _cea_unavailable("missing cost_flow or health_flow target columns", baseline, discount_rate, mort_id, daly_id), []
-    higher = resolve_health_direction(health_t)
-    if higher is None:
+        return _unavail("missing cost_flow or health_flow target columns"), []
+    if (higher := resolve_health_direction(health_t)) is None:
         msg = f"ambiguous health_flow direction for {health_t.target_id!r}; declare health_direction='benefit'|'burden'"
-        return _cea_unavailable("ambiguous_health_direction", baseline, discount_rate, mort_id, daly_id), [
+        return _unavail("ambiguous_health_direction"), [
             _fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:health_direction:{health_t.target_id}", msg)
         ]
     scens = sorted(str(s) for s in disc_df["scenario"].unique())
     if baseline not in scens:
-        return _cea_unavailable(f"baseline scenario {baseline!r} missing", baseline, discount_rate, mort_id, daly_id), [
+        return _unavail(f"baseline scenario {baseline!r} missing"), [
             _fail(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")
         ]
     means = disc_df.groupby("scenario", sort=True)[list(dict.fromkeys([*cost_cols, health_t.target_id]))].mean()
@@ -245,8 +269,7 @@ def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
     effects = [float(means.loc[s, health_t.target_id]) if higher else float(base_h - means.loc[s, health_t.target_id]) for s in scens]
     frontier = efficiency_frontier(scens, costs, effects)
     return {
-        "available": True, "baseline_scenario": baseline, "cost_target": cost_label,
-        "health_target": health_t.target_id,
+        "available": True, "baseline_scenario": baseline, "cost_target": cost_label, "health_target": health_t.target_id,
         "health_direction": "higher_is_better" if higher else "burden_averted_vs_baseline",
         "discount_rate": float(discount_rate), "frontier": frontier,
         "frontier_strategies": [r["strategy"] for r in frontier if r["status"] == "frontier"],
@@ -254,19 +277,164 @@ def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
     }, []
 
 
-def _target_quantiles(undisc_df, present, cols_out):
+def _q_row(scen: str, tid: str, vals: np.ndarray, kind: str) -> dict[str, Any]:
+    return {
+        "scenario": scen, "target_id": tid,
+        "point": float(np.median(vals)), "ci_low": float(np.quantile(vals, 0.025)),
+        "ci_high": float(np.quantile(vals, 0.975)), "units_or_kind": kind,
+    }
+
+
+def _pair_contrast(sv: np.ndarray, cv: np.ndarray, contrast: str, higher: bool | None) -> tuple[np.ndarray | None, str | None]:
+    if contrast == "relative_reduction":
+        if np.any(np.abs(cv) <= _DENOM_TOL):
+            return None, "zero_comparator_denominator"
+        return 100.0 * ((sv - cv) if (higher is True) else (cv - sv)) / np.abs(cv), None
+    return ((sv - cv) if (higher is not False) else (cv - sv)), None
+
+
+def _default_contrast_rows(undisc_df, present, scens, baseline_scenario):
+    if baseline_scenario not in scens:
+        return []
+    keys = ["draw_id"] + (["seed"] if "seed" in undisc_df.columns else [])
+    seen = {t.target_id for t in present}
+    rows: list[dict[str, Any]] = []
+    for t in present:
+        if t.kind != "health_flow" and not (t.kind == "observable" and t.health_direction is not None):
+            continue
+        if (hi := resolve_health_direction(t)) is None:
+            continue
+        tid = t.target_id
+        dm = (f"incremental_{tid}", "contrast_incremental") if hi else (f"{tid}_averted", "contrast_averted")
+        pm = (f"{tid}_pct_change", "contrast_pct_change") if hi else (f"{tid}_pct_reduction", "contrast_pct_reduction")
+        for sc in scens:
+            al = _aligned_pair(undisc_df, keys, sc, baseline_scenario, (tid,))
+            if al.empty:
+                continue
+            sv, bv = al[f"{tid}_s"].to_numpy(float), al[f"{tid}_b"].to_numpy(float)
+            diff, _ = _pair_contrast(sv, bv, "difference", hi)
+            if dm[0] not in seen and diff is not None:
+                rows.append(_q_row(sc, dm[0], diff, dm[1]))
+            pct, err = _pair_contrast(sv, bv, "relative_reduction", hi)
+            if pm[0] not in seen and err is None and pct is not None:
+                rows.append(_q_row(sc, pm[0], pct, pm[1]))
+    return rows
+
+
+def _slice_estimand_df(scen_df: pd.DataFrame, est: EstimandSpec) -> tuple[pd.DataFrame | None, str | None]:
+    if est.target_id not in scen_df.columns:
+        return None, "missing_target_column"
+    sub = scen_df
+    if est.stratum is not None:
+        if "stratum" not in sub.columns:
+            return None, "missing_stratum_column"
+        sub = sub.loc[sub["stratum"].astype(str) == est.stratum]
+        if sub.empty:
+            return None, "missing_stratum_rows"
+    if est.period_start is None and est.period_end is None:
+        return sub, None
+    try:
+        pks = [_est_pkey(v) for v in sub["period"].tolist()]
+        lo_k = _est_pkey(est.period_start) if est.period_start is not None else None
+        hi_k = _est_pkey(est.period_end) if est.period_end is not None else None
+    except SchemaError:
+        return None, "invalid_period_bound"
+    kinds = {k for k, _ in pks}
+    if len(kinds) > 1:
+        return None, "mixed_period_kinds"
+    k0 = next(iter(kinds), "")
+    if (lo_k and lo_k[0] != k0) or (hi_k and hi_k[0] != k0):
+        return None, "period_kind_mismatch"
+    sub = sub.loc[[(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]]
+    return (sub, None) if not sub.empty else (None, "empty_period_window")
+
+
+def _reduce_estimand_draws(
+    df: pd.DataFrame, tid: str, reducer: str, keys: Sequence[str], target: TargetSpec | None = None,
+) -> pd.Series:
+    has_s, agg = "stratum" in df.columns, stratum_agg(target)
+    return pd.Series(
+        {
+            kv: _reduce_series(
+                _order_by_period(grp.groupby("period", sort=False)[tid].agg(agg).reset_index() if has_s else grp)[tid].to_numpy(float),
+                reducer,
+            )
+            for kv, grp in df.groupby(list(keys), sort=True)
+        },
+        dtype=float,
+    )
+
+
+def _est_record(
+    est: EstimandSpec, comp: str | None, status: str, reason: str | None = None,
+    q: Mapping[str, Any] | None = None, source_kind: str = "",
+) -> dict[str, Any]:
+    return {
+        **asdict(est), "comparator": comp, "unit": est.unit or f"estimand_{est.contrast}",
+        "source_kind": source_kind, "status": status, "reason": reason,
+        "point": q["point"] if q else None, "ci_low": q["ci_low"] if q else None, "ci_high": q["ci_high"] if q else None,
+    }
+
+
+def _eval_estimand_vals(
+    sub: pd.DataFrame, est: EstimandSpec, comp: str | None, t_map: Mapping[str, TargetSpec],
+) -> tuple[np.ndarray | None, str | None]:
+    keys = ["draw_id"] + (["seed"] if "seed" in sub.columns else [])
+    tgt = t_map.get(est.target_id)
+    s_df = sub.loc[sub["scenario"] == est.scenario]
+    if s_df.empty:
+        return None, "missing_scenario_rows"
+    s_vals = _reduce_estimand_draws(s_df, est.target_id, est.reducer, keys, tgt)
+    if est.contrast == "level":
+        return s_vals.to_numpy(dtype=float), None
+    c_df = sub.loc[sub["scenario"] == comp]
+    if c_df.empty:
+        return None, "missing_comparator_rows"
+    jn = pd.concat(
+        [s_vals.rename("s"), _reduce_estimand_draws(c_df, est.target_id, est.reducer, keys, tgt).rename("c")],
+        axis=1, join="inner",
+    ).dropna()
+    if jn.empty:
+        return None, "unmatched_draws"
+    hi = (est.direction == "benefit") if est.direction is not None else (resolve_health_direction(tgt) if tgt else None)
+    return _pair_contrast(jn["s"].to_numpy(dtype=float), jn["c"].to_numpy(dtype=float), est.contrast, hi)
+
+
+def _append_estimands(
+    scen_df: pd.DataFrame, manifest: ManifestV2, baseline_scenario: str, rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not manifest.estimands:
+        return []
+    t_map = {t.target_id: t for t in manifest.targets}
+    seen = {(r["scenario"], r["target_id"]) for r in rows}
+    recs: list[dict[str, Any]] = []
+    for est in manifest.estimands:
+        comp = (est.comparator or baseline_scenario) if est.contrast != "level" else None
+        src_k = t_map[est.target_id].kind if est.target_id in t_map else ""
+        sub, err = _slice_estimand_df(scen_df, est)
+        arr = None
+        if err is None and sub is not None:
+            arr, err = _eval_estimand_vals(sub, est, comp, t_map)
+        if err or arr is None:
+            recs.append(_est_record(est, comp, "not_produced", err or "empty_period_window", source_kind=src_k))
+            continue
+        q = _q_row(est.scenario, est.estimand_id, arr, est.unit or f"estimand_{est.contrast}")
+        recs.append(_est_record(est, comp, "produced", None, q, source_kind=src_k))
+        if (q["scenario"], q["target_id"]) not in seen:
+            rows.append(q)
+            seen.add((q["scenario"], q["target_id"]))
+    return recs
+
+
+def _target_quantiles(undisc_df, present, cols_out, baseline_scenario):
     rows = []
     scens = sorted(str(s) for s in undisc_df["scenario"].unique())
     for scen in scens:
         sub = undisc_df.loc[undisc_df["scenario"] == scen]
         for t in present:
-            vals = sub[t.target_id].to_numpy(dtype=float)
-            rows.append({
-                "scenario": scen, "target_id": t.target_id, "point": float(np.median(vals)),
-                "ci_low": float(np.quantile(vals, 0.025)), "ci_high": float(np.quantile(vals, 0.975)),
-                "units_or_kind": t.kind,
-            })
-    return pd.DataFrame(rows, columns=cols_out), scens
+            rows.append(_q_row(scen, t.target_id, sub[t.target_id].to_numpy(dtype=float), t.kind))
+    rows.extend(_default_contrast_rows(undisc_df, present, scens, baseline_scenario))
+    return rows, scens
 
 
 def _preflight_scenarios(scen_df, manifest, expected_scenarios):
@@ -299,19 +467,25 @@ def summarize_scenarios(
 ) -> tuple[pd.DataFrame, dict[str, Any], list[Violation]]:
     """Summarize scenario projections into canonical scenarios.csv, CEA frontier, and parity violations."""
     cols_out = ["scenario", "target_id", "point", "ci_low", "ci_high", "units_or_kind"]
+    _empty = lambda r, v: (pd.DataFrame(columns=cols_out), {"available": False, "reason": r, "frontier": []}, v)
     if isinstance(scen_df, pd.DataFrame) and not scen_df.empty and origin is not None:
         scen_df, orig_v = filter_scenarios_after_origin(scen_df, origin)
         if orig_v or scen_df is None:
-            return pd.DataFrame(columns=cols_out), {"available": False, "reason": "origin_filter", "frontier": []}, orig_v
+            return _empty("origin_filter", orig_v)
     present, reason, viols = _preflight_scenarios(scen_df, manifest, expected_scenarios)
     if viols:
-        return pd.DataFrame(columns=cols_out), {"available": False, "reason": reason, "frontier": []}, viols
+        return _empty(reason, viols)
     undisc_df, disc_df, col_v = _collapse_horizon(scen_df, present, discount_rate, periods_per_year)
     if col_v or undisc_df is None or disc_df is None:
-        return pd.DataFrame(columns=cols_out), {"available": False, "reason": "period_error", "frontier": []}, col_v
-    summary_df, scens = _target_quantiles(undisc_df, present, cols_out)
+        return _empty("period_error", col_v)
+    rows, scens = _target_quantiles(undisc_df, present, cols_out, baseline_scenario)
+    est_records = _append_estimands(scen_df, manifest, baseline_scenario, rows)
     mort_t, daly_t = _find_tagged(present, _MORT_TOK), _find_tagged(present, _DALY_TOK)
-    mort_id, daly_id = (mort_t.target_id if mort_t else None), (daly_t.target_id if daly_t else None)
     viols.extend(_check_daly_mort(disc_df, scens, baseline_scenario, mort_t, daly_t))
-    cea, cea_v = _cea_summary(disc_df, present, baseline_scenario, discount_rate, mort_id, daly_id)
-    return summary_df, cea, viols + cea_v
+    cea, cea_v = _cea_summary(
+        disc_df, present, baseline_scenario, discount_rate,
+        mort_t.target_id if mort_t else None, daly_t.target_id if daly_t else None,
+    )
+    if est_records:
+        cea["estimands"] = est_records
+    return pd.DataFrame(rows, columns=cols_out), cea, viols + cea_v

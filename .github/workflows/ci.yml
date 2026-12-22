@@ -15,6 +15,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  v5-and-arch-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache .venv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-v4-${{ runner.os }}-3.12-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -r requirements.txt pytest
+          elif [ ! -x .venv/bin/pytest ]; then
+            .venv/bin/pip install pytest
+          fi
+
+      - name: Run architecture gates and v5 pytest suite
+        env:
+          MPLCONFIGDIR: /tmp/mpl-ci
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "2"
+        run: |
+          .venv/bin/pytest -q tests/test_arch_*.py tests/test_v5*.py
+          .venv/bin/python -O -m pytest -q tests/test_v534_policy_estimands.py tests/test_v533_live_ab_hotfixes.py tests/test_v532_dmb_export_605.py
+
   v4-and-cloud-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -44,13 +82,13 @@ jobs:
             .venv/bin/pip install pytest
           fi
 
-      - name: Run full pytest suite (v3/v4 core, verifier, acquisition, brief assessment, Cowork, cloud)
+      - name: Run v3/v4 core, verifier, acquisition, and cloud pytest suite
         env:
           MPLCONFIGDIR: /tmp/mpl-ci
           OPENBLAS_NUM_THREADS: "2"
           OMP_NUM_THREADS: "2"
         run: |
-          .venv/bin/pytest -q tests/
+          .venv/bin/pytest -q tests/ --ignore-glob='tests/test_arch_*.py' --ignore-glob='tests/test_v5*.py'
 
       - name: Run CLI and retained cloud burst standalone self-tests
         env:
