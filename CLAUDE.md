@@ -1,7 +1,8 @@
 # CLAUDE.md — `modeling-agentic v5.3` Engineering Rules
 
-> **Dev Workflow:** Follow `docs/DEV_WORKFLOW.md` (Intersection-First fan-out across Antigravity + Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`, plus Sol-HC `gpt-6.2-sol-healthcare` for scientific autopsies;
-> single upfront Go/No-Go gate after spec synthesis, dual Codex+Claude diff audit before PRs, and pause before paid Coiled sweeps).
+> **Dev Workflow & Milestone Anchor:** Read `docs/V5_MILESTONES.md` (living scorecard, invariants, deletion ledger) and follow `docs/DEV_WORKFLOW.md`
+> (Intersection-First fan-out across Antigravity + Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`, plus Sol-HC `gpt-6.2-sol-healthcare` for scientific autopsies;
+> single upfront Go/No-Go gate, Two-Patch Clean-Slate Rule, dual Codex+Claude diff audit before PRs, and pause before paid Coiled sweeps).
 
 ## Non-Negotiable Architecture & Anti-Bloat Rules
 1. **Branch Target & Workspace Safety:** All `v5` PRs target `feat/v501-phase2-host-eval-runner` — **NEVER** merge to `main`. Never touch the root `v2` checkout, read-only benchmark repos, or unrelated Coiled clusters.

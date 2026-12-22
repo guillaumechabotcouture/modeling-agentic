@@ -22,13 +22,20 @@ Prevent LLM additive bloat and single-model blind spots by running independent f
    Verify every model exits `rc=0` in `<scratch>/swarm_out/manifest.json` before synthesizing.
 2. **Gate 2 — Intersection Synthesis & Single Upfront Go/No-Go Gate:**
    Compare all proposals, explicitly **reject union-of-features committee bloat**, and present a 1-page synthesized spec + deletion budget + expected scientific delta to the user for **Go/No-Go approval** before writing milestone code. Once approved, execute Gates 3–4 and PR merge autonomously.
-3. **Gate 3 — Constrained Implementation Under CI Ratchets:**
-   Implement strictly to the approved minimal spec under mechanical Zone-A and `control_helper` AST ratchets (`tests/test_arch_complexity_budgets.py`, `tests/architecture_ratchet.json`). Only race parallel worktrees across models on high-uncertainty architectural forks.
+3. **Gate 3 — Constrained Implementation Under CI Ratchets (Single Agent or `/teamwork`):**
+   Implement strictly to the approved minimal spec under mechanical Zone-A and `control_helper` AST ratchets (`tests/test_arch_complexity_budgets.py`, `tests/architecture_ratchet.json`). Hand approved specs + `docs/V5_MILESTONES.md` + repo rules to `/teamwork` to parallelize disjoint code, unit/parity tests, and `$0` offline falsification. Only race parallel worktrees across models on high-uncertainty architectural forks.
 4. **Gate 4 — Dual Codex+Claude Diff Audit & Real-Artifact Preflight:**
-   Run independent P0/P1/P2 diff audits via `fanout.py --models codex,claude` (Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`), resolve valid findings without loosening AST ratchets, and pass both `pytest` (`python3` and `python3 -O`) and the real-seam preflight gate before merging:
+   Run independent P0/P1/P2 diff audits via `fanout.py --models codex,claude` (Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`), resolve valid findings without loosening AST ratchets, update `docs/V5_MILESTONES.md`, and pass both `pytest` (`python3` and `python3 -O`) and the real-seam preflight gate before merging:
    ```bash
    python3 scripts/v5_smoke_suite.py --tier preflight --payload-dir <staged_dir> --live-eval-smoke
    ```
+
+## Anti-Drift & Continuous Hygiene Rules (Preventing Patch Accumulation)
+
+- **Spec-Anchored Repo Truth (`docs/V5_MILESTONES.md`):** Read `docs/V5_MILESTONES.md` at the start of every session or `/teamwork` handoff, and update its measured scorecard + deletion ledger at the close of every milestone PR. Never rely on ephemeral chat history as the sole specification.
+- **Two-Patch Clean-Slate Rule:** If the same seam fails twice across successive patches, stop stacking conditional hotfixes — reset context, restate the clean structural invariant from the spec, and consolidate or rewrite the seam cleanly once.
+- **Separate Feature vs. Garbage-Collection / DRY PRs:** Keep feature PR diffs tightly scoped to the milestone spec; run dedicated small GC/DRY PRs before or between milestones when paying down AST budgets, and record an explicit retirement condition in `docs/V5_MILESTONES.md` for every temporary workaround.
+- **Fresh Context Per Milestone:** Reset or compact conversation context between milestones so stale debugging assumptions never leak into the next milestone.
 
 ## Non-Negotiable Principles & Guardrails
 
