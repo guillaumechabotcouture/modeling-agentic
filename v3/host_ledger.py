@@ -8,6 +8,7 @@ evidence and claim caps. Imports only Layer-0/2 modules + stdlib/pandas. Zero do
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -101,6 +102,7 @@ _PROBE_CODES = (
     FailureCode.PRICE_SCALING_INVARIANCE_FAIL,
     FailureCode.TREATED_BILLED_MISMATCH,
 )
+_S2A_ONLY_CODES = frozenset((*_PROBE_CODES, FailureCode.TRAIN_FIT_FAIL, FailureCode.ROLLING_FIT_FAIL))
 
 
 class LedgerCorruptError(RuntimeError):
@@ -169,7 +171,7 @@ def load_sealed_snapshot(
     raw = csv_p.read_bytes()
     import io
 
-    return pd.read_csv(io.BytesIO(raw)), hash_bytes(raw)
+    return pd.read_csv(io.BytesIO(raw), dtype={"stratum": str}), hash_bytes(raw)
 
 
 def load_sealed_df(
@@ -182,7 +184,7 @@ def load_sealed_df(
     if obs_holdout_df is not None:
         return obs_holdout_df.copy()
     csv_p = resolve_vault_csv(vault_root, holdout_csv_path)
-    return pd.read_csv(csv_p) if csv_p is not None else None
+    return pd.read_csv(csv_p, dtype={"stratum": str}) if csv_p is not None else None
 
 
 def compute_eval_fingerprint(spec_map: Mapping[str, Any], holdout_data_digest: str) -> str:
@@ -458,12 +460,17 @@ def merge_stage2a_into(
         if (v.code, v.subject, v.detail) not in seen:
             merged_v.append(v)
             seen.add((v.code, v.subject, v.detail))
+    ho_unver = {v.code for v in viols if v.state == CheckState.UNVERIFIED}
     for code, state in s2a.invariant_states.items():
+        cur = out_ist.get(code)
         if state == CheckState.FAIL:
             out_ist[code] = CheckState.FAIL
-        elif state == CheckState.UNVERIFIED and out_ist.get(code) != CheckState.FAIL:
+        elif state == CheckState.UNVERIFIED and cur != CheckState.FAIL:
             out_ist[code] = CheckState.UNVERIFIED
-        elif state == CheckState.PASS and out_ist.get(code) == CheckState.NOT_APPLICABLE:
+        elif state == CheckState.PASS and (
+            cur == CheckState.NOT_APPLICABLE
+            or (cur == CheckState.UNVERIFIED and code in _S2A_ONLY_CODES and code not in ho_unver)
+        ):
             out_ist[code] = CheckState.PASS
     for v in merged_v:
         if v.state == CheckState.FAIL:
@@ -482,8 +489,7 @@ def compute_holdout_cfg_fingerprint(cfg: Any, pol: PolicyThresholds) -> str:
         "driver_mode": cfg.driver_mode, "allowed_drv": sorted(cfg.allowed_realized_drivers) if cfg.allowed_realized_drivers else None,
         "train_dig": train_dig, "drv_dig": drv_dig, "max_eval_draws": int(cfg.max_eval_draws),
         "discount_rate": float(cfg.discount_rate), "periods_per_year": float(cfg.periods_per_year),
-        "scored_targets": list(cfg.scored_targets), "rhat_max": pol.rhat_max,
-        "ess_min": pol.ess_min_deep if cfg.is_deep else pol.ess_min_standard,
+        "scored_targets": list(cfg.scored_targets), "policy": dataclasses.asdict(pol),
     }
     if getattr(cfg, "policy_information_cutoff", None) is not None:
         spec_map["policy_information_cutoff"] = repr(cfg.policy_information_cutoff)
@@ -736,8 +742,7 @@ def promote_branch(branch_dir: Path, app_dir: Path) -> None:
             continue
         stage, backup = app_dir / f".promote_{sub}_new", app_dir / f".promote_{sub}_bak"
         for tmp in (stage, backup):
-            if tmp.exists():
-                shutil.rmtree(tmp)
+            _rm_path(tmp)
         shutil.copytree(src, stage, symlinks=False)
         if dst.exists():
             dst.rename(backup)
@@ -748,10 +753,8 @@ def promote_branch(branch_dir: Path, app_dir: Path) -> None:
                 backup.rename(dst)
             raise
         finally:
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            if stage.exists():
-                shutil.rmtree(stage, ignore_errors=True)
+            for tmp in (backup, stage):
+                _rm_path(tmp, ignore_errors=True)
 
 
 def snapshot_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
@@ -769,20 +772,21 @@ def snapshot_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
             shutil.copy2(src, tx_bak / fname)
 
 
+def _rm_path(p: Path, *, ignore_errors: bool = False) -> None:
+    if p.is_symlink():
+        p.unlink()
+    elif p.exists():
+        shutil.rmtree(p, ignore_errors=ignore_errors)
+
+
 def _restore_dir_staged(app_dir: Path, sub: str, bak: Path) -> None:
     dst = app_dir / sub
     if not bak.exists():
-        if dst.is_symlink():
-            dst.unlink()
-        elif dst.exists():
-            shutil.rmtree(dst)
+        _rm_path(dst)
         return
     stage, old = app_dir / f".restore_{sub}_new", app_dir / f".restore_{sub}_old"
     for tmp in (stage, old):
-        if tmp.is_symlink():
-            tmp.unlink()
-        elif tmp.exists():
-            shutil.rmtree(tmp)
+        _rm_path(tmp)
     shutil.copytree(bak, stage, symlinks=True)
     if dst.is_symlink() or dst.exists():
         dst.rename(old)
@@ -791,13 +795,9 @@ def _restore_dir_staged(app_dir: Path, sub: str, bak: Path) -> None:
     except Exception:
         if (old.is_symlink() or old.exists()) and not (dst.is_symlink() or dst.exists()):
             old.rename(dst)
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
+        _rm_path(stage, ignore_errors=True)
         raise
-    if old.is_symlink():
-        old.unlink()
-    elif old.exists():
-        shutil.rmtree(old, ignore_errors=True)
+    _rm_path(old, ignore_errors=True)
 
 
 def restore_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
@@ -824,10 +824,7 @@ def _snapshot_salvage_dir(bdir: Path, snap_dir: Path) -> Path | None:
         root = bdir / sub
         if root.is_symlink() or not root.is_dir() or any(p.is_symlink() for p in root.rglob("*")):
             return None
-    if snap_dir.is_symlink():
-        snap_dir.unlink()
-    elif snap_dir.exists():
-        shutil.rmtree(snap_dir)
+    _rm_path(snap_dir)
     snap_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("model", "output"):
         shutil.copytree(

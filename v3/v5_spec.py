@@ -174,7 +174,7 @@ def _load_optional_csv(raw: Any, base_dir: Path, label: str) -> Any:
         return None
     import pandas as pd
 
-    return pd.read_csv(_resolve_spec_path(raw, base_dir, label))
+    return pd.read_csv(_resolve_spec_path(raw, base_dir, label), dtype={"stratum": str})
 
 
 def _load_driver_csvs(raw_map: Any, base_dir: Path) -> dict[str, Any]:
@@ -185,7 +185,7 @@ def _load_driver_csvs(raw_map: Any, base_dir: Path) -> dict[str, Any]:
     import pandas as pd
 
     return {
-        str(name): pd.read_csv(_resolve_spec_path(path, base_dir, f"driver_csvs[{name}]"))
+        str(name): pd.read_csv(_resolve_spec_path(path, base_dir, f"driver_csvs[{name}]"), dtype={"stratum": str})
         for name, path in raw_map.items()
     }
 

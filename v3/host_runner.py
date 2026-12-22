@@ -521,15 +521,19 @@ def _recompute_cached(ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: Mappin
     )
     dec = decide(ctx.pol, ev, stored_v, review_ledger=ctx.cfg.review_ledger)
     rows = tuple(dict(r) for r in facts.get("scenarios_rows", ()))
-    scen_df = pd.DataFrame(rows) if rows else None
+    cols = list(facts.get("scenarios_cols", ()))
+    scen_df = pd.DataFrame(rows, columns=cols or None) if rows else None
     cutoff = facts.get("policy_information_cutoff", ctx.cfg.policy_information_cutoff)
-    receipt = HostEvalReceipt(
+    draft = HostEvalReceipt(
         ctx.digest, True, int(ledger.get("holdout_looks", 1)), dict(facts.get("holdout_report", {})),
         str(facts.get("scenarios_csv_path", "")), dict(facts.get("cea_summary", {})),
         dec, tuple(stored_v), rows, str(facts.get("scenarios_sha256", "")), cutoff,
     )
-    write_holdout_outputs(ctx.app_root, receipt, scen_df)
-    return receipt
+    scen_path, final_sha = write_holdout_outputs(ctx.app_root, draft, scen_df)
+    return HostEvalReceipt(
+        ctx.digest, True, int(ledger.get("holdout_looks", 1)), dict(facts.get("holdout_report", {})),
+        scen_path, dict(facts.get("cea_summary", {})), dec, tuple(stored_v), rows, final_sha, cutoff,
+    )
 
 
 def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> HostEvalReceipt:
@@ -552,10 +556,11 @@ def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> 
 
 
 def _build_holdout_facts(h_rep, cea, scen_info, merged_v, ist, cutoff) -> dict[str, Any]:
-    out_csv, scen_rows, scen_sha = scen_info
+    out_csv, scen_rows, scen_sha, scen_cols = scen_info
     facts: dict[str, Any] = {
         "holdout_report": h_rep.to_dict() if h_rep is not None else {}, "cea_summary": cea,
-        "scenarios_csv_path": out_csv, "scenarios_rows": list(scen_rows), "scenarios_sha256": scen_sha,
+        "scenarios_csv_path": out_csv, "scenarios_rows": list(scen_rows), "scenarios_cols": list(scen_cols),
+        "scenarios_sha256": scen_sha,
         "violations": serialize_violations(merged_v), "invariant_states": serialize_invariant_states(ist),
     }
     if cutoff is not None:
@@ -578,10 +583,11 @@ def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalRec
     dec = decide(ctx.pol, ev, merged_v, review_ledger=ctx.cfg.review_ledger)
     has_scen = scen_df is not None and not scen_df.empty
     scen_rows = tuple(scen_df.to_dict(orient="records")) if has_scen else ()
+    scen_cols = tuple(str(c) for c in scen_df.columns) if has_scen else ()
     scen_sha = hash_bytes(scen_df.to_csv(index=False).encode("utf-8")) if has_scen else ""
     out_csv = str(ctx.app_root / "output" / "scenarios.csv") if has_scen else ""
     cutoff = ctx.cfg.policy_information_cutoff
-    facts = _build_holdout_facts(h_rep, cea, (out_csv, scen_rows, scen_sha), merged_v, ist, cutoff)
+    facts = _build_holdout_facts(h_rep, cea, (out_csv, scen_rows, scen_sha, scen_cols), merged_v, ist, cutoff)
     commit_holdout_facts(ctx.ledger_file, ledger, digest=ctx.digest, eval_fingerprint=final_fp, facts=facts)
     draft = HostEvalReceipt(
         ctx.digest, False, 1, facts["holdout_report"], out_csv, cea, dec, tuple(merged_v), scen_rows, scen_sha, cutoff
