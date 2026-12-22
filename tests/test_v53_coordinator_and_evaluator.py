@@ -924,3 +924,45 @@ def test_v53_codex_adversarial_hardening_regressions(tmp_path: Path, monkeypatch
         remaining_usd=5.0, stagnation_streak=2, pivots_used=2,
     )
     assert dec_stag.action == "STOP" and dec_stag.source == "fuse"
+
+    # ManifestV2 (output/manifest.yaml) legitimate FINALIZE_ROLLING: frozen model/ + refitted main posterior + rolling fold ACCEPTED
+    ws_okfin = tmp_path / "okfin_app"
+    _seed_sprint_data(ws_okfin)
+
+    def okfin_builder(p: str, d: Path, t: str, *, cancel_event: Any = None) -> dict[str, Any]:
+        (d / "model").mkdir(exist_ok=True)
+        (d / "output").mkdir(exist_ok=True)
+        if not t.endswith("__finalize"):
+            (d / "model" / "interface.py").write_text("# frozen model code\n", encoding="utf-8")
+            (d / "output" / "posterior_h1.nc").write_bytes(b"train_only_draws")
+            (d / "output" / "manifest.yaml").write_text(
+                "schema_version: 2\nactive_hypotheses:\n  - id: h1\n    posterior_path: output/posterior_h1.nc\n",
+                encoding="utf-8",
+            )
+        else:
+            assert "output/manifest.yaml" in p and "fold_posteriors" in p
+            # Preserve explore posterior as rolling fold & refit main posterior on unveiled train+rolling
+            (d / "output" / "posterior_h1_rolling.nc").write_bytes(b"train_only_draws")
+            (d / "output" / "posterior_h1.nc").write_bytes(b"train_plus_rolling_draws")
+            (d / "output" / "manifest.yaml").write_text(
+                "schema_version: 2\nactive_hypotheses:\n  - id: h1\n"
+                "    posterior_path: output/posterior_h1.nc\n"
+                "    fold_posteriors:\n      rolling: output/posterior_h1_rolling.nc\n",
+                encoding="utf-8",
+            )
+        return {"rc": 0, "reap_quiesced": True, "cost_usd": 0.10}
+
+    ok_seq = [
+        _make_receipt(train_crps=10.0, rolling_report={"independent_out_of_sample": False}),
+        _make_receipt(train_crps=11.5, rolling_report={"independent_out_of_sample": True, "mean_crps": 14.0, "pooled_wape": 0.18, "coverage_95": 0.90}),
+    ]
+    w_okfin = wrap_sprint_builder(
+        okfin_builder,
+        config=SprintConfig(state_dir=tmp_path / "okfin_st", max_sprints=1, train_origin=6),
+        train_eval_fn=lambda wd: _make_receipt(train_crps=10.0),
+        rolling_eval_fn=lambda wd: ok_seq.pop(0),
+    )
+    res_okfin = w_okfin("P", ws_okfin, "branch_0")
+    assert res_okfin["sprint_summary"]["rolling_finalize"]["rolled_back"] is False
+    assert (ws_okfin / "output" / "posterior_h1.nc").read_bytes() == b"train_plus_rolling_draws"
+    assert (ws_okfin / "output" / "posterior_h1_rolling.nc").read_bytes() == b"train_only_draws"

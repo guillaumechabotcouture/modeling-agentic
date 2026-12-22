@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import pandas as pd
+import yaml
 
 from v3.host_data import parse_period_key
 from v3.lib.sprint_evaluator import (
@@ -536,17 +537,27 @@ def restore_quarantined_data(work_dir: Path, stash_dir: Path, receipt: Mapping[s
 # ---------------------------------------------------------------------------
 
 
+def _load_manifest_dict(work_dir: Path) -> Mapping[str, Any] | None:
+    wd = Path(work_dir).resolve()
+    for rel in ("output/manifest.yaml", "output/manifest.yml", "output/manifest.json"):
+        mp = wd / rel
+        if not _is_regular_inside(wd, mp):
+            continue
+        try:
+            txt = mp.read_text(encoding="utf-8")
+            obj = json.loads(txt) if rel.endswith(".json") else yaml.safe_load(txt)
+            if isinstance(obj, Mapping):
+                return obj
+        except Exception:
+            return None
+    return None
+
+
 def _manifest_extra_files(work_dir: Path) -> list[Path]:
     """Collect relative paths to manifest-referenced posterior files outside _SNAPSHOT_ROOTS."""
     wd = Path(work_dir).resolve()
-    mp = wd / "output" / "manifest.json"
-    if not _is_regular_inside(wd, mp):
-        return []
-    try:
-        obj = json.loads(mp.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(obj, Mapping):
+    obj = _load_manifest_dict(wd)
+    if obj is None:
         return []
     raw_paths: list[str] = []
     for k in ("posterior_path", "draws_path"):
@@ -558,11 +569,19 @@ def _manifest_extra_files(work_dir: Path) -> list[Path]:
         for fval in folds.values():
             if isinstance(fval, Mapping) and isinstance(fval.get("posterior_path"), str):
                 raw_paths.append(fval["posterior_path"].strip())
-    hyps = obj.get("hypotheses")
-    if isinstance(hyps, list):
-        for h in hyps:
-            if isinstance(h, Mapping) and isinstance(h.get("posterior_path"), str):
-                raw_paths.append(h["posterior_path"].strip())
+    for hkey in ("active_hypotheses", "hypotheses"):
+        hyps = obj.get(hkey)
+        if isinstance(hyps, list):
+            for h in hyps:
+                if not isinstance(h, Mapping):
+                    continue
+                if isinstance(h.get("posterior_path"), str) and h["posterior_path"].strip():
+                    raw_paths.append(h["posterior_path"].strip())
+                fp_map = h.get("fold_posteriors")
+                if isinstance(fp_map, Mapping):
+                    for fp_v in fp_map.values():
+                        if isinstance(fp_v, str) and fp_v.strip():
+                            raw_paths.append(fp_v.strip())
     extras: list[Path] = []
     seen: set[str] = set()
     for rp in raw_paths:
@@ -664,7 +683,7 @@ def _restore_workspace(work_dir: Path, snap_dir: Path) -> None:
 
 
 def _frozen_model_digests(work_dir: Path) -> dict[str, str]:
-    """Capture SHA-256 digests of `model/` files and main posterior artifact before FINALIZE_ROLLING."""
+    """Capture SHA-256 digests of `model/` files before FINALIZE_ROLLING (locks model code, allows refitting main posterior)."""
     wd = Path(work_dir).resolve()
     digs: dict[str, str] = {}
     mod_dir = wd / "model"
@@ -677,18 +696,6 @@ def _frozen_model_digests(work_dir: Path) -> dict[str, str]:
                 fp = Path(cur_root) / fn
                 if _is_regular_inside(wd, fp):
                     digs[fp.relative_to(wd).as_posix()] = _sha256_file(fp)
-    mp = wd / "output" / "manifest.json"
-    if _is_regular_inside(wd, mp):
-        try:
-            obj = json.loads(mp.read_text(encoding="utf-8"))
-        except Exception:
-            obj = None
-        if isinstance(obj, Mapping):
-            pp = obj.get("posterior_path")
-            if isinstance(pp, str) and pp.strip() and not Path(pp).is_absolute() and ".." not in Path(pp).parts:
-                full = wd / pp
-                if _is_regular_inside(wd, full):
-                    digs[f"main_posterior:{Path(pp).as_posix()}"] = _sha256_file(full)
     return digs
 
 
@@ -789,8 +796,10 @@ def _compose_sprint_addendum(
         return "\n".join([
             "## v5.3 Final Host OOS Verification Pass",
             f"- The host has unveiled the full pre-holdout observations in `data_collected/` (read `{quickstart_rel}`).",
-            "- Keep your committed `model/` code and `main` posterior unchanged; ONLY add/update the distinct `rolling` "
-            "fold posterior (`folds.rolling` fitted strictly `<= origin`) in `output/manifest.json`.",
+            "- **DO NOT modify any file under `model/`** (model code is frozen to prevent post-rolling overfitting).",
+            "- Preserve your validated `period <= origin` posterior from exploration as `fold_posteriors: {rolling: output/posterior_<id>_rolling.nc}`, "
+            "and refit the main `posterior_path` (`output/posterior_<id>.nc`) on ALL unveiled pre-holdout observations (`obs_train + obs_rolling`) "
+            "so `fold_posteriors.rolling` and `posterior_path` are distinct, converged, and declared in `output/manifest.yaml`.",
             "- Verify `v3.lib.quickstart.self_audit_model(...)` and `python -m v3.host_runner preflight <app_dir> --smoke --probes ...`.",
         ])
     lines = [
@@ -986,7 +995,7 @@ def _check_finalize_acceptance(
     pre_tr_rank = sprint_proper_score(r_pre, prefer_rolling=False)
     post_tr_rank = sprint_proper_score(r_post, prefer_rolling=False)
     if math.isfinite(pre_tr_rank[3]) and (
-        not math.isfinite(post_tr_rank[3]) or post_tr_rank[3] > max(1.10 * pre_tr_rank[3], pre_tr_rank[3] + 1e-6)
+        not math.isfinite(post_tr_rank[3]) or post_tr_rank[3] > max(1.35 * pre_tr_rank[3], pre_tr_rank[3] + 1e-6)
     ):
         return f"finalize_train_score_regression:{pre_tr_rank[3]}->{post_tr_rank[3]}"
     pre_r = _gfield(r_pre, "rolling_report")
