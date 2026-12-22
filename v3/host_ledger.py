@@ -36,6 +36,13 @@ from v3.host_cleanroom import (
     write_json_atomic,
     write_text_atomic,
 )
+from v3.lib.v5_audit_helpers import (
+    apply_rolling_provenance_impl as apply_rolling_provenance,
+    build_holdout_cfg_spec_map,
+    check_ledger_fields_unopened as _check_ledger_fields_unopened,
+    has_valid_holdout_receipt_on_disk,
+    release_unscored_look as _release_unscored_look,
+)
 from v3.schema import ClosureEvent, ReviewFinding, ReviewLedger, SchemaError
 
 try:
@@ -69,6 +76,7 @@ __all__ = [
     "parse_critic_findings",
     "promote_branch",
     "record_tamper_breach",
+    "release_unscored_holdout_look",
     "render_brief_checked",
     "render_host_numbers",
     "render_publication_brief",
@@ -270,27 +278,6 @@ def load_ledger_strict(ledger_path: Path) -> dict[str, Any]:
     return dict(raw)
 
 
-def _check_ledger_fields_unopened(raw: Mapping[str, Any]) -> tuple[bool, str | None]:
-    if raw.get("breach"):
-        return False, "holdout_ledger_breach"
-    if raw.get("status") != "unopened":
-        return False, f"holdout_ledger_status_{raw.get('status')}"
-    if raw.get("holdout_looks") != 0:
-        return False, "holdout_ledger_holdout_looks_nonzero"
-    for key in _LOOK_KEYS:
-        if key in raw:
-            val = raw[key]
-            if isinstance(val, bool) or not isinstance(val, int) or val != 0:
-                return False, f"holdout_ledger_{key}_nonzero"
-    for key in _NONEMPTY_LEDGER_KEYS:
-        if key in raw and (not isinstance(raw[key], (list, dict)) or len(raw[key]) != 0):
-            return False, f"holdout_ledger_{key}_nonempty"
-    for key in _ACTIVE_RES_KEYS:
-        if raw.get(key) is not None:
-            return False, f"holdout_ledger_{key}_active"
-    return True, None
-
-
 def check_pre_holdout_repair_allowed(ledger_path: Path) -> tuple[bool, str | None]:
     """Fail-closed check ensuring persistent holdout ledger has valid schema and zero looks before repair."""
     lp = Path(ledger_path)
@@ -344,6 +331,17 @@ def commit_holdout_facts(
     return ledger
 
 
+def release_unscored_holdout_look(
+    ledger_path: Path,
+    ledger: dict[str, Any],
+    *,
+    digest: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Release reserved look when holdout cleanroom failed before scoring any holdout rows."""
+    return _release_unscored_look(ledger_path, ledger, digest=digest, reason=reason, write_fn=write_json_atomic)
+
+
 def record_tamper_breach(
     ledger_path: Path,
     ledger: dict[str, Any],
@@ -384,20 +382,24 @@ def deserialize_violations(raw: Sequence[Mapping[str, Any]]) -> tuple[Violation,
     return tuple(viol_from_dict(v) for v in raw)
 
 
-def write_holdout_outputs(app_root: Path, receipt: Any, scen_df: pd.DataFrame | None) -> tuple[str, str]:
+def write_holdout_outputs(
+    app_root: Path, receipt: Any, scen_df: pd.DataFrame | None, *, preserve_receipt: bool = False
+) -> tuple[str, str]:
     """Atomically write scenarios.csv, host_holdout_receipt.json, and host_decision.json."""
     out_dir = app_root / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    keep_existing = preserve_receipt and has_valid_holdout_receipt_on_disk(app_root)
     scen_path, scen_sha = "", str(getattr(receipt, "scenarios_sha256", "") or "")
-    if scen_df is not None and not scen_df.empty:
+    if not keep_existing and scen_df is not None and not scen_df.empty:
         sp = out_dir / "scenarios.csv"
         csv_text = scen_df.to_csv(index=False)
         write_text_atomic(sp, csv_text)
         scen_path, scen_sha = str(sp), hash_bytes(csv_text.encode("utf-8"))
-    r_dict = receipt.to_dict()
-    if scen_path:
-        r_dict["scenarios_csv_path"], r_dict["scenarios_sha256"] = scen_path, scen_sha
-    write_json_atomic(out_dir / "host_holdout_receipt.json", r_dict)
+    if not keep_existing:
+        r_dict = receipt.to_dict()
+        if scen_path:
+            r_dict["scenarios_csv_path"], r_dict["scenarios_sha256"] = scen_path, scen_sha
+        write_json_atomic(out_dir / "host_holdout_receipt.json", r_dict)
     write_json_atomic(out_dir / "host_decision.json", decision_to_dict(receipt.decision))
     return scen_path, scen_sha
 
@@ -478,22 +480,10 @@ def merge_stage2a_into(
     return merged_v, out_ist
 
 
-def compute_holdout_cfg_fingerprint(cfg: Any, pol: PolicyThresholds) -> str:
+def compute_holdout_cfg_fingerprint(cfg: Any, pol: PolicyThresholds, *, legacy_defaults: bool = False) -> str | None:
     """Compute canonical fingerprint over HoldoutEvalConfig and effective PolicyThresholds."""
-    scens = tuple(dict.fromkeys((cfg.baseline_scenario, *cfg.scenarios)))
-    train_dig = hash_bytes(cfg.obs_train_df.to_csv(index=False).encode("utf-8")) if cfg.obs_train_df is not None else "none"
-    drv_dig = {k: hash_bytes(v.to_csv(index=False).encode("utf-8")) for k, v in sorted(cfg.driver_dfs.items())}
-    spec_map: dict[str, Any] = {
-        "origin": repr(cfg.origin), "horizon": repr(cfg.horizon), "scenarios": list(scens),
-        "baseline_scenario": cfg.baseline_scenario, "is_deep": bool(cfg.is_deep),
-        "driver_mode": cfg.driver_mode, "allowed_drv": sorted(cfg.allowed_realized_drivers) if cfg.allowed_realized_drivers else None,
-        "train_dig": train_dig, "drv_dig": drv_dig, "max_eval_draws": int(cfg.max_eval_draws),
-        "discount_rate": float(cfg.discount_rate), "periods_per_year": float(cfg.periods_per_year),
-        "scored_targets": list(cfg.scored_targets), "policy": dataclasses.asdict(pol),
-    }
-    if getattr(cfg, "policy_information_cutoff", None) is not None:
-        spec_map["policy_information_cutoff"] = repr(cfg.policy_information_cutoff)
-    return compute_eval_fingerprint(spec_map, "cfg_only")
+    spec_map = build_holdout_cfg_spec_map(cfg, dataclasses.asdict(pol), hash_fn=hash_bytes, legacy_defaults=legacy_defaults)
+    return None if spec_map is None else compute_eval_fingerprint(spec_map, "cfg_only")
 
 
 # ---------------------------------------------------------------------------
@@ -679,32 +669,6 @@ def fold_audit_passed(manifest: Any, post_sum: Mapping[str, Any], fold_key: str)
         if not isinstance(folds, Mapping) or fold_key not in folds or folds[fold_key] != 0:
             return False
     return True
-
-
-def apply_rolling_provenance(
-    r_dict: dict[str, Any],
-    fold_key: str | None,
-    require_fold: bool,
-    fold_info: tuple[bool, bool],
-) -> list[Violation]:
-    """Stamp honest rolling_mode/independent_out_of_sample provenance and return any fold-duplicate violation."""
-    fold_audited, draws_distinct = fold_info
-    if fold_key is None:
-        r_dict["rolling_mode"] = "retrospective_replay"
-        r_dict["independent_out_of_sample"] = False
-        return []
-    r_dict["fold_key"] = fold_key
-    if not draws_distinct:
-        r_dict["rolling_mode"] = "unverified_duplicate_fold"
-        r_dict["independent_out_of_sample"] = False
-        r_dict["fold_identical_to_full"] = True
-        if require_fold:
-            msg = "fold posterior draws are identical to full posterior"
-            return [Violation(FailureCode.UNVERIFIED_REQUIRED_INVARIANT, CheckState.FAIL, "rolling:fold_provenance", detail=msg)]
-        return []
-    r_dict["rolling_mode"] = "out_of_sample" if fold_audited else "unverified_fold_audit"
-    r_dict["independent_out_of_sample"] = bool(fold_audited)
-    return []
 
 
 def clone_for_branch(app_dir: Path, branch_dir: Path, state_dir: Path, *, exclude_roots: Sequence[str] = ()) -> None:

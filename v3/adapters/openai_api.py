@@ -1,6 +1,7 @@
 """Stdlib-only OpenAI HTTP API adapter (Chat Completions & Responses) with single `run_bash` tool."""
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from typing import Any, Mapping
 from v3.adapters._proc import _terminate_pg, build_cli_path, redact_secrets
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, _snapshot_dir_hashes, estimate_openai_cost
 from v3.lib.sprint_evaluator import build_openai_request_body
+from v3.lib.v5_audit_helpers import openai_parse_usage, openai_retry_delay, validate_openai_model_name
 
 __all__ = ["DEFAULT_OPENAI_API_MODEL", "DEFAULT_OPENAI_BASE_URL", "run_openai_api"]
 
@@ -133,10 +135,14 @@ def _parse_run_cfg(
     if max_turns is None:
         raise ValueError("max_turns must be a positive integer")
     cfg_raw = kwargs.get("cfg_dir")
+    req_model = str(model)
+    fb_model = str(kwargs.get("fallback_model") or "").strip() or None
+    validate_openai_model_name(req_model, "model")
+    validate_openai_model_name(fb_model, "fallback_model")
     base_url = str(env.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL).strip().rstrip("/") or DEFAULT_OPENAI_BASE_URL
     return SimpleNamespace(
-        req_model=str(model),
-        fallback_model=str(kwargs.get("fallback_model") or "").strip() or None,
+        req_model=req_model,
+        fallback_model=fb_model,
         cwd=Path(cwd),
         cfg_dir=Path(cfg_raw) if cfg_raw is not None else None,
         log_path=Path(log_path),
@@ -271,16 +277,7 @@ def _is_model_access_http_error(status: int, body: str) -> bool:
     return any(m in low for m in _MODEL_ACCESS_MARKERS) or bool(_MODEL_PROXIMITY_RE.search(low)) or (status == 404 and "model" in low)
 
 
-def _retry_delay(attempt: int, schedule: tuple[float, ...], headers: Any = None) -> float:
-    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
-    if raw is not None:
-        try:
-            val = float(str(raw).strip())
-            if math.isfinite(val) and val >= 0.0:
-                return min(val, 30.0)
-        except ValueError:
-            pass
-    return schedule[min(attempt, len(schedule) - 1)]
+_retry_delay = openai_retry_delay
 
 
 def _build_request_body(
@@ -312,11 +309,15 @@ def _post_once(
             err_body = str(exc)
         delay = _retry_delay(attempt, cfg.backoff_schedule_s, getattr(exc, "headers", None)) if exc.code in _TRANSIENT_HTTP_CODES else None
         return None, exc.code, err_body, delay
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         is_tmo = isinstance(exc, TimeoutError) or (isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError))
         if is_tmo:
-            st.timed_out = True
-            st.timeout_reason = "hard_timeout" if (st.deadline is not None and time.monotonic() >= st.deadline) else "idle_stall"
+            if st.deadline is not None and time.monotonic() >= st.deadline:
+                st.timed_out, st.timeout_reason = True, "hard_timeout"
+                return None, None, str(exc), None
+            if attempt < cfg.max_transient_retries:
+                return None, None, str(exc), _retry_delay(attempt, cfg.backoff_schedule_s)
+            st.timed_out, st.timeout_reason = True, "idle_stall"
             return None, None, str(exc), None
         return None, None, str(exc), _retry_delay(attempt, cfg.backoff_schedule_s)
     except ValueError as exc:
@@ -359,6 +360,8 @@ def _post_json_with_retry(
             if _sleep_cancellable(delay, cfg):
                 return None, None, "cancelled"
             continue
+        if delay is not None and st.deadline is not None and (st.deadline - (time.monotonic() + delay)) <= 1.0:
+            st.timed_out, st.timeout_reason = True, "hard_timeout"
         return None, status, err_body
     return None, None, "exhausted retries"
 
@@ -372,14 +375,7 @@ def _extract_content_text(content: Any) -> str:
     return ""
 
 
-def _parse_usage(usage: Any) -> tuple[int, int, int]:
-    if not isinstance(usage, dict):
-        return 0, 0, 0
-    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-    cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
-    return in_tok, cached or int(usage.get("cached_input_tokens") or 0), out_tok
+_parse_usage = openai_parse_usage
 
 
 def _turn(text: str, calls: list[dict[str, str]], usage: tuple[int, int, int], *, msg=None, items=None, fail=None) -> SimpleNamespace:
@@ -677,7 +673,8 @@ def _finalize_run(lf: Any, cfg: SimpleNamespace, st: _RunState) -> dict[str, Any
         "rc": st.rc, "timed_out": st.timed_out, "timeout_reason": st.timeout_reason,
         "cancelled": st.stop_reason == "cancelled", "seconds": elapsed, "cost_estimated": True,
         "commands_failed": st.commands_failed, "read_only_mutations": sorted(st.mutations),
-        "final_text": st.final_text, "n_retries": st.n_retries, "stop_reason": st.stop_reason, **shared,
+        "final_text": st.final_text, "log_path": str(cfg.log_path), "result_received": st.rc == 0,
+        "n_retries": st.n_retries, "stop_reason": st.stop_reason, **shared,
     }
 
 

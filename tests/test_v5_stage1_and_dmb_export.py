@@ -489,7 +489,8 @@ def test_stage1_to_real_v5_workflow_and_dmb_export_published(tmp_path: Path) -> 
     assert answer["verdict"] == "CERTIFIED"
     assert answer["committed_digest"].startswith("sha256:")
     assert answer["post_export_bundle_digest"].startswith("sha256:")
-    assert answer["post_export_bundle_digest"] != answer["committed_digest"]
+    # Issue #599: canonical host-authored model/reproduce.py leaves committed bundle digest unchanged!
+    assert answer["post_export_bundle_digest"] == answer["committed_digest"]
     assert answer["claim_tiers"] == {"c_epi": "CERTIFIED", "c_cea": "CERTIFIED"}
     assert answer["holdout_metrics"]["holdout_looks"] == 1
     assert answer["holdout_metrics"]["wape"] is not None and answer["holdout_metrics"]["wape"] < 0.05
@@ -529,8 +530,8 @@ def test_stage1_to_real_v5_workflow_and_dmb_export_published(tmp_path: Path) -> 
         assert "190.1234" not in txt
 
     # Run model/reproduce.py in a subprocess after removing vault_dir to prove zero vault access!
-    (vault_dir / "holdout.csv").unlink()
-    vault_dir.rmdir()
+    import shutil
+    shutil.rmtree(vault_dir)
     env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
     proc = subprocess.run(
         [sys.executable, str(app_dir / "model" / "reproduce.py")],
@@ -817,7 +818,10 @@ def test_p0_sources_json_sanitization_drops_extra_and_nested_keys(tmp_path: Path
     assert "extra_scalar" not in sanitized_txt
     parsed = json.loads(sanitized_txt)
     assert list(parsed.keys()) == ["sources"]
-    assert parsed["sources"] == [
+    # Issue #597: builder-visible sources.json keeps ONLY url/citation/sha256; full notes stay sealed in vault!
+    assert parsed["sources"] == [{"url": "https://example.org/data"}]
+    host_src = json.loads((vault / "sources_host.json").read_text(encoding="utf-8"))
+    assert host_src["sources"] == [
         {"retrieval_note": "Fetched table", "title": "Public Series", "url": "https://example.org/data"}
     ]
 
@@ -988,7 +992,8 @@ def test_p1_reproduce_py_standard_mode_flag_and_post_export_digest(tmp_path: Pat
     assert ans["committed_digest"] == pre_digest
     assert ans["post_export_bundle_digest"] == post_digest
     assert exported["post_export_bundle_digest"] == post_digest
-    assert post_digest != pre_digest
+    # Issue #599: canonical host-authored model/reproduce.py does not alter committed bundle digest!
+    assert post_digest == pre_digest
 
     env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
     proc = subprocess.run(

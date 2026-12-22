@@ -34,6 +34,11 @@ from v3.host_cleanroom import (
     write_json_atomic,
     write_text_atomic,
 )
+from v3.lib.v5_audit_helpers import (
+    audit_untokenized_brief_numbers,
+    canonical_cols_equal,
+    posteriors_distributionally_duplicate,
+)
 from v3.prompts.v5_templates import (
     V5_CRITIC_CLOSURE_PROMPT,
     V5_CRITIC_REPAIR_PROMPT,
@@ -339,8 +344,9 @@ def render_publication_brief(
     rendered = _BRIEF_TOKEN_RE.sub(_sub, raw_brief)
     unmatched_dedup = list(dict.fromkeys(unmatched))
     malformed = _find_malformed_tokens(rendered, unmatched_dedup)
+    untok = audit_untokenized_brief_numbers(raw_brief)
     write_text_atomic(dest, rendered)
-    render_ok = not unmatched_dedup and not malformed
+    render_ok = not unmatched_dedup and not malformed and not untok
     primary_replaced = False
     if replace_primary:
         if not reuse_archived:
@@ -355,6 +361,7 @@ def render_publication_brief(
         "n_replaced": replaced,
         "unmatched_tokens": unmatched_dedup,
         "malformed_tokens": malformed,
+        "untokenized_numbers": untok,
         "render_ok": render_ok,
     }
 
@@ -364,7 +371,7 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     brief_path = out_dir / "publication_brief.md"
     err_rec = {
         "rendered_path": None, "primary_replaced": False, "template_path": None,
-        "n_replaced": 0, "unmatched_tokens": [], "malformed_tokens": [], "render_ok": False,
+        "n_replaced": 0, "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False,
     }
     if brief_path.is_symlink():
         return {**err_rec, "error": "refused symlink"}, "brief_render: refused symlink"
@@ -378,8 +385,9 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     if br.get("error"):
         return br, f"brief_render: {br['error']}"
     unm, malf = br.get("unmatched_tokens") or [], br.get("malformed_tokens") or []
-    if unm or malf:
-        return br, f"brief_render: unmatched={unm}, malformed={malf}"
+    untok = br.get("untokenized_numbers") or []
+    if unm or malf or untok:
+        return br, f"brief_render: unmatched={unm}, malformed={malf}, untokenized={untok[:8]}"
     return br, None
 
 
@@ -449,37 +457,8 @@ def compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Pat
     return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
 
 
-def _canon_sort_order(cols: Mapping[str, np.ndarray], keys: Sequence[str]) -> np.ndarray:
-    sort_keys: list[np.ndarray] = []
-    for k in reversed(keys):
-        arr = np.asarray(cols[k], dtype=float).reshape(-1)
-        is_nan = np.isnan(arr).astype(np.int8)
-        clean = np.where(np.isnan(arr), 0.0, arr)
-        sort_keys.extend((clean, is_nan))
-    return np.lexsort(tuple(sort_keys))
-
-
-def canonical_cols_equal(cols_a: Mapping[str, np.ndarray], cols_b: Mapping[str, np.ndarray]) -> bool:
-    """Order-invariant multiset row equality across shared numeric 1D columns."""
-    shared = sorted(k for k in cols_a if k in cols_b)
-    if not shared:
-        return False
-    n_a = int(np.asarray(cols_a[shared[0]]).size)
-    n_b = int(np.asarray(cols_b[shared[0]]).size)
-    if n_a == 0 or n_a != n_b:
-        return False
-    ord_a = _canon_sort_order(cols_a, shared)
-    ord_b = _canon_sort_order(cols_b, shared)
-    for k in shared:
-        va = np.asarray(cols_a[k], dtype=float).reshape(-1)[ord_a]
-        vb = np.asarray(cols_b[k], dtype=float).reshape(-1)[ord_b]
-        if not np.allclose(va, vb, rtol=0.0, atol=0.0, equal_nan=True):
-            return False
-    return True
-
-
 def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
-    """Return True if any active hypothesis's complete calibrated fold posterior duplicates its full posterior."""
+    """Return True if any active hypothesis's calibrated fold posterior duplicates or closely mirrors full posterior."""
     for hyp in manifest.active_hypotheses:
         fold_rel = hyp.fold_posteriors.get(fold_key)
         if not fold_rel:
@@ -493,8 +472,11 @@ def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
         if cal:
             full_cols = {k: v for k, v in full_cols.items() if k in cal or k.split("[", 1)[0] in cal}
             fold_cols = {k: v for k, v in fold_cols.items() if k in cal or k.split("[", 1)[0] in cal}
-        if n_full > 0 and n_full == n_fold and canonical_cols_equal(full_cols, fold_cols):
-            return True
+        if n_full > 0 and n_fold > 0:
+            if (n_full == n_fold and canonical_cols_equal(full_cols, fold_cols)) or posteriors_distributionally_duplicate(
+                full_cols, fold_cols
+            ):
+                return True
     return False
 
 

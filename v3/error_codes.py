@@ -132,10 +132,13 @@ _NONNEG_FLOAT_POLICY_FIELDS: tuple[str, ...] = (
     "rolling_wape_max",
     "persistence_skill_min_wape",
     "persistence_skill_tol",
+    "holdout_coverage_min",
+    "holdout_persistence_tol",
 )
 _NONNEG_INT_POLICY_FIELDS: tuple[str, ...] = (
     "min_surrogate_verified",
     "min_abc_accepted",
+    "holdout_min_rows",
 )
 
 
@@ -176,10 +179,15 @@ class PolicyThresholds:
     min_abc_accepted: int = 300
     persistence_skill_min_wape: float = 0.05
     persistence_skill_tol: float = 0.05
+    holdout_min_rows: int = 6
+    holdout_coverage_min: float = 0.50
+    holdout_persistence_tol: float = 0.10
 
     def __post_init__(self) -> None:
         for name in _NONNEG_FLOAT_POLICY_FIELDS:
             object.__setattr__(self, name, _check_policy_float(name, getattr(self, name), nonneg=True))
+        if self.holdout_coverage_min > 1.0:
+            raise ValueError(f"PolicyThresholds.holdout_coverage_min must be <= 1.0, got {self.holdout_coverage_min!r}")
         object.__setattr__(self, "min_state_tol", _check_policy_float("min_state_tol", self.min_state_tol, nonneg=False))
         for name in _NONNEG_INT_POLICY_FIELDS:
             object.__setattr__(self, name, _check_policy_int(name, getattr(self, name)))

@@ -386,11 +386,14 @@ def test_beating_persistence_tolerance_multitarget_and_holdout_record() -> None:
     assert rep_over.beats_persistence is False
     assert any(v.code == FailureCode.TRAIN_FIT_FAIL and v.subject == "train:persistence_skill" for v in rep_over.violations)
 
-    # Holdout worse than persistence records metrics without emitting any fit violation
+    # Issue #602 (Option B): holdout worse than 1.10 * persistence_wape emits RESTRICT_CLAIMS capping at SCOPED
     rep_ho_bad = score_predictions(_make_scaled_pred(obs_tol, scale=1.40), obs_tol, split="holdout", target_cols=["y"], policy=pol)
     assert rep_ho_bad.persistence_wape == pytest.approx(0.20, rel=1e-9)
     assert rep_ho_bad.beats_persistence is False
-    assert rep_ho_bad.violations == ()
+    assert any(
+        v.code == FailureCode.OOS_ROLLING_FIT_RESTRICT and v.subject == "holdout:persistence_skill"
+        for v in rep_ho_bad.violations
+    )
     assert rep_ho_bad.to_dict()["beats_persistence"] is False
 
     # Multi-target with differing scales/volatilities where model beats carry-forward persistence on BOTH targets!

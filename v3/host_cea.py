@@ -14,12 +14,15 @@ import pandas as pd
 from v3.error_codes import CheckState, FailureCode, Violation
 from v3.host_data import parse_period_key
 from v3.lib.cea import efficiency_frontier
+from v3.lib.v5_audit_helpers import (
+    filter_scenarios_after_origin,
+    resolve_health_direction,
+    select_cea_cost_cols,
+)
 from v3.schema import ManifestV2
 
 __all__ = ["summarize_scenarios"]
 
-_BURDEN_TOKS = ("loss", "lost", "daly", "death", "mortal", "burden")
-_BENEFIT_TOKS = ("averted", "gained", "saved")
 _MORT_TOK = ("death", "mortal")
 _DALY_TOK = ("daly",)
 _NS_PER_YEAR = 365.25 * 86400.0 * 1e9
@@ -145,20 +148,19 @@ def _collapse_horizon(scen_df, targets, discount_rate, periods_per_year):
     return pd.DataFrame(u_rows), pd.DataFrame(d_rows), []
 
 
-def _is_benefit(name):
-    low = name.lower()
-    if any(tok in low for tok in _BENEFIT_TOKS):
-        return True
-    if any(tok in low for tok in _BURDEN_TOKS):
-        return False
-    return "qaly" in low
+def _is_benefit(target):
+    if isinstance(target, str):
+        from v3.schema import TargetSpec
+
+        return bool(resolve_health_direction(TargetSpec(target, "health_flow")))
+    return resolve_health_direction(target)
 
 
 def _find_tagged(targets, tokens):
     for kind in ("health_flow", "observable"):
         for t in targets:
             if t.kind == kind and any(tok in t.target_id.lower() for tok in tokens):
-                return t.target_id
+                return t
     return None
 
 
@@ -168,13 +170,17 @@ def _mean_se(arr):
     return mean_v, se_v
 
 
-def _check_daly_mort(disc_df, scens, baseline, mort_id, daly_id):
+def _check_daly_mort(disc_df, scens, baseline, mort_t, daly_t):
     """Verify mortality/DALY directional parity on the paired discounted draw-level CEA estimand."""
-    if mort_id is None or daly_id is None or baseline not in scens:
+    if mort_t is None or daly_t is None or baseline not in scens:
+        return []
+    mort_id, daly_id = mort_t.target_id, daly_t.target_id
+    m_ben, d_ben = resolve_health_direction(mort_t), resolve_health_direction(daly_t)
+    if m_ben is None or d_ben is None:
         return []
     keys = ["draw_id"] + (["seed"] if "seed" in disc_df.columns else [])
     base = disc_df.loc[disc_df["scenario"] == baseline, [*keys, mort_id, daly_id]].set_index(keys)
-    m_sgn, d_sgn = (-1.0 if _is_benefit(mort_id) else 1.0), (-1.0 if _is_benefit(daly_id) else 1.0)
+    m_sgn, d_sgn = (-1.0 if m_ben else 1.0), (-1.0 if d_ben else 1.0)
     viols = []
     for sc in scens:
         if sc == baseline:
@@ -192,27 +198,8 @@ def _check_daly_mort(disc_df, scens, baseline, mort_id, daly_id):
 
 
 def _pick_cost_cols(targets, avail):
-    cost_ts = [t for t in targets if t.kind == "cost_flow" and t.target_id in avail]
-    if not cost_ts:
-        return [], ""
-    agg = [t for t in cost_ts if t.lever_id is None and t.lever_priced_id is None]
-    if agg:
-        net_agg = [t for t in agg if t.cost_basis and "net" in t.cost_basis.lower()]
-        chosen = net_agg[0] if net_agg else agg[0]
-        return [chosen.target_id], chosen.target_id
-    perspectives = sorted({t.perspective for t in cost_ts})
-    persp = "payer" if "payer" in perspectives else perspectives[0]
-    scoped = [t for t in cost_ts if t.perspective == persp]
-    by_lever: dict[str, list[Any]] = {}
-    for t in scoped:
-        lkey = str(t.lever_id or t.lever_priced_id or t.target_id)
-        by_lever.setdefault(lkey, []).append(t)
-    chosen_ids: list[str] = []
-    for lkey in sorted(by_lever):
-        cands = by_lever[lkey]
-        net_c = [t for t in cands if t.cost_basis and "net" in t.cost_basis.lower()]
-        chosen_ids.append((net_c[0] if net_c else cands[0]).target_id)
-    return chosen_ids, "+".join(chosen_ids)
+    cols, label, _ = select_cea_cost_cols(targets, avail)
+    return cols, label
 
 
 def _pick_health_t(targets, avail):
@@ -225,25 +212,34 @@ def _pick_health_t(targets, avail):
     return health_ts[0]
 
 
+def _cea_unavailable(reason, baseline, discount_rate, mort_id, daly_id):
+    return {
+        "available": False, "reason": reason,
+        "baseline_scenario": baseline, "discount_rate": float(discount_rate),
+        "frontier": [], "mortality_target": mort_id, "daly_target": daly_id,
+    }
+
+
 def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
     avail = set(disc_df.columns)
-    cost_cols, cost_label = _pick_cost_cols(targets, avail)
+    cost_cols, cost_label, cost_v = select_cea_cost_cols(targets, avail)
+    if cost_v:
+        return _cea_unavailable("ambiguous_cost_targets", baseline, discount_rate, mort_id, daly_id), cost_v
     health_t = _pick_health_t(targets, avail)
     if not cost_cols or health_t is None:
-        return {
-            "available": False, "reason": "missing cost_flow or health_flow target columns",
-            "baseline_scenario": baseline, "discount_rate": float(discount_rate),
-            "frontier": [], "mortality_target": mort_id, "daly_target": daly_id,
-        }, []
+        return _cea_unavailable("missing cost_flow or health_flow target columns", baseline, discount_rate, mort_id, daly_id), []
+    higher = resolve_health_direction(health_t)
+    if higher is None:
+        msg = f"ambiguous health_flow direction for {health_t.target_id!r}; declare health_direction='benefit'|'burden'"
+        return _cea_unavailable("ambiguous_health_direction", baseline, discount_rate, mort_id, daly_id), [
+            _fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:health_direction:{health_t.target_id}", msg)
+        ]
     scens = sorted(str(s) for s in disc_df["scenario"].unique())
     if baseline not in scens:
-        return {
-            "available": False, "reason": f"baseline scenario {baseline!r} missing",
-            "baseline_scenario": baseline, "discount_rate": float(discount_rate),
-            "frontier": [], "mortality_target": mort_id, "daly_target": daly_id,
-        }, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")]
+        return _cea_unavailable(f"baseline scenario {baseline!r} missing", baseline, discount_rate, mort_id, daly_id), [
+            _fail(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")
+        ]
     means = disc_df.groupby("scenario", sort=True)[list(dict.fromkeys([*cost_cols, health_t.target_id]))].mean()
-    higher = _is_benefit(health_t.target_id)
     base_h = float(means.loc[baseline, health_t.target_id])
     costs = [float(sum(means.loc[s, c] for c in cost_cols)) for s in scens]
     effects = [float(means.loc[s, health_t.target_id]) if higher else float(base_h - means.loc[s, health_t.target_id]) for s in scens]
@@ -299,9 +295,14 @@ def summarize_scenarios(
     discount_rate: float = 0.03,
     periods_per_year: float = 1.0,
     expected_scenarios: Sequence[str] = (),
+    origin: Any = None,
 ) -> tuple[pd.DataFrame, dict[str, Any], list[Violation]]:
     """Summarize scenario projections into canonical scenarios.csv, CEA frontier, and parity violations."""
     cols_out = ["scenario", "target_id", "point", "ci_low", "ci_high", "units_or_kind"]
+    if isinstance(scen_df, pd.DataFrame) and not scen_df.empty and origin is not None:
+        scen_df, orig_v = filter_scenarios_after_origin(scen_df, origin)
+        if orig_v or scen_df is None:
+            return pd.DataFrame(columns=cols_out), {"available": False, "reason": "origin_filter", "frontier": []}, orig_v
     present, reason, viols = _preflight_scenarios(scen_df, manifest, expected_scenarios)
     if viols:
         return pd.DataFrame(columns=cols_out), {"available": False, "reason": reason, "frontier": []}, viols
@@ -309,7 +310,8 @@ def summarize_scenarios(
     if col_v or undisc_df is None or disc_df is None:
         return pd.DataFrame(columns=cols_out), {"available": False, "reason": "period_error", "frontier": []}, col_v
     summary_df, scens = _target_quantiles(undisc_df, present, cols_out)
-    mort_id, daly_id = _find_tagged(present, _MORT_TOK), _find_tagged(present, _DALY_TOK)
-    viols.extend(_check_daly_mort(disc_df, scens, baseline_scenario, mort_id, daly_id))
+    mort_t, daly_t = _find_tagged(present, _MORT_TOK), _find_tagged(present, _DALY_TOK)
+    mort_id, daly_id = (mort_t.target_id if mort_t else None), (daly_t.target_id if daly_t else None)
+    viols.extend(_check_daly_mort(disc_df, scens, baseline_scenario, mort_t, daly_t))
     cea, cea_v = _cea_summary(disc_df, present, baseline_scenario, discount_rate, mort_id, daly_id)
     return summary_df, cea, viols + cea_v

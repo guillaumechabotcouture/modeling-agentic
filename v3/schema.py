@@ -22,6 +22,8 @@ DiscretizationKind = Literal["fixed_dt", "exact_ssa", "adaptive_ode"]
 TargetKind = Literal["observable", "health_flow", "resource_flow", "cost_flow", "event_metric", "conservation"]
 FlowRole = Literal["treated", "billed", "wasted", "screened_negative"]
 ConservationRole = Literal["min_state", "total_mass", "ledger_residual"]
+CostRole = Literal["total", "component"]
+HealthDirection = Literal["benefit", "burden"]
 ParameterRole = Literal["calibrated", "marginalized", "prior_propagated", "operational_psa"]
 FindingImpact = Literal["pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"]
 RemediationKind = Literal["model", "analysis", "external_evidence", "host_contract"]
@@ -33,6 +35,8 @@ _DISCRETIZATION_KINDS = frozenset({"fixed_dt", "exact_ssa", "adaptive_ode"})
 _TARGET_KINDS = frozenset({"observable", "health_flow", "resource_flow", "cost_flow", "event_metric", "conservation"})
 _FLOW_ROLES = frozenset({"treated", "billed", "wasted", "screened_negative"})
 _CONSERVATION_ROLES = frozenset({"min_state", "total_mass", "ledger_residual"})
+_COST_ROLES = frozenset({"total", "component"})
+_HEALTH_DIRECTIONS = frozenset({"benefit", "burden"})
 _PARAM_ROLES = frozenset({"calibrated", "marginalized", "prior_propagated", "operational_psa"})
 _IMPACTS = frozenset({"pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"})
 _REMEDIATIONS = frozenset({"model", "analysis", "external_evidence", "host_contract"})
@@ -295,9 +299,11 @@ class TargetSpec:
     perspective: str | None = None
     cost_basis: str | None = None
     lever_priced_id: str | None = None
+    cost_role: CostRole | None = None
+    health_direction: HealthDirection | None = None
     _KEYS = frozenset({
         "target_id", "kind", "lever_id", "flow_role", "conservation_role",
-        "perspective", "cost_basis", "lever_priced_id",
+        "perspective", "cost_basis", "lever_priced_id", "cost_role", "health_direction",
     })
 
     def __post_init__(self) -> None:
@@ -309,6 +315,14 @@ class TargetSpec:
             _req_choice(self.conservation_role, _CONSERVATION_ROLES, f"TargetSpec({self.target_id}).conservation_role")
             if self.kind != "conservation":
                 raise SchemaError(f"TargetSpec({self.target_id}): conservation_role only allowed on conservation targets")
+        if self.cost_role is not None:
+            _req_choice(self.cost_role, _COST_ROLES, f"TargetSpec({self.target_id}).cost_role")
+            if self.kind != "cost_flow":
+                raise SchemaError(f"TargetSpec({self.target_id}): cost_role only allowed on cost_flow targets")
+        if self.health_direction is not None:
+            _req_choice(self.health_direction, _HEALTH_DIRECTIONS, f"TargetSpec({self.target_id}).health_direction")
+            if self.kind not in ("health_flow", "observable"):
+                raise SchemaError(f"TargetSpec({self.target_id}): health_direction only allowed on health_flow/observable")
         for attr in ("lever_id", "perspective", "cost_basis", "lever_priced_id"):
             _opt_str(getattr(self, attr), f"TargetSpec({self.target_id}).{attr}")
         if self.lever_id is not None and self.lever_priced_id is not None and self.lever_id != self.lever_priced_id:
@@ -324,6 +338,8 @@ class TargetSpec:
         _deny_unknown(data, cls._KEYS, ctx)
         flow_raw = data.get("flow_role")
         cons_raw = data.get("conservation_role")
+        crole_raw = data.get("cost_role")
+        hdir_raw = data.get("health_direction")
         return cls(
             target_id=_req_str(data.get("target_id"), f"{ctx}.target_id"),
             kind=_req_choice(data.get("kind"), _TARGET_KINDS, f"{ctx}.kind"),
@@ -333,6 +349,8 @@ class TargetSpec:
             perspective=_opt_str(data.get("perspective"), f"{ctx}.perspective"),
             cost_basis=_opt_str(data.get("cost_basis"), f"{ctx}.cost_basis"),
             lever_priced_id=_opt_str(data.get("lever_priced_id"), f"{ctx}.lever_priced_id"),
+            cost_role=None if crole_raw is None else _req_choice(crole_raw, _COST_ROLES, f"{ctx}.cost_role"),
+            health_direction=None if hdir_raw is None else _req_choice(hdir_raw, _HEALTH_DIRECTIONS, f"{ctx}.health_direction"),
         )
 
     def to_dict(self) -> dict[str, Any]:

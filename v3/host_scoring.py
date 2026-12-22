@@ -26,6 +26,11 @@ from v3.host_data import (
     resolve_train_ppc_window,
     safe_period_cmp as _safe_pkey,
 )
+from v3.lib.v5_audit_helpers import (
+    compute_scaled_crps,
+    holdout_coverage_viol,
+    persistence_skill_viol as _persistence_skill_viol,
+)
 from v3.schema import ManifestV2, SchemaError
 
 __all__ = [
@@ -94,6 +99,7 @@ class SplitScoreReport:
     beats_persistence: bool | None = None
     pooled_persistence_wape: float | None = None
     equal_group_persistence_wape: float | None = None
+    equal_group_scaled_crps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
@@ -105,10 +111,13 @@ class SplitScoreReport:
             k: {mk: (int(mv) if mk == "n_rows" and mv is not None else _fin(mv)) for mk, mv in m.items()}
             for k, m in self.per_stratum.items()
         }
+        sc_nonfin = self.equal_group_scaled_crps is not None and not math.isfinite(float(self.equal_group_scaled_crps))
         return {
             "split": self.split, "n_rows": int(self.n_rows),
             "pooled_wape": _fin(self.pooled_wape), "equal_group_wape": _fin(self.equal_group_wape),
             "coverage_95": _fin(self.coverage_95), "mean_crps": _fin(self.mean_crps),
+            "equal_group_scaled_crps": _fin(self.equal_group_scaled_crps),
+            "scaled_crps_nonfinite": sc_nonfin,
             "persistence_wape": _fin(self.persistence_wape),
             "pooled_persistence_wape": _fin(self.pooled_persistence_wape),
             "equal_group_persistence_wape": _fin(self.equal_group_persistence_wape),
@@ -326,11 +335,13 @@ def _safe_wape(abs_err, obs_abs, n_r):
 def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows, anc_spec=(None, False)):
     anchors, req_anc = anc_spec
     pe, po, me = _persistence_totals(pers_rows, anchors, require_anchor=req_anc) if n_r >= 1 else (0.0, 0.0, 0.0)
+    m_crps = float(np.mean(crps_v)) if n_r > 0 else None
     return {
         "n_rows": n_r,
         "wape": _safe_wape(abs_err, obs_abs, n_r),
         "coverage_95": float(np.mean(covs)) if n_r > 0 else None,
-        "mean_crps": float(np.mean(crps_v)) if n_r > 0 else None,
+        "mean_crps": m_crps,
+        "scaled_crps": compute_scaled_crps(m_crps, obs_abs, n_r),
         "persistence_wape": _persistence_ratio(pe, po),
     }, (pe, po, me)
 
@@ -389,47 +400,11 @@ def _check_finite(pred_df, cols, split):
     return viols
 
 
-def _worst_skill_failure(pairs, policy):
-    worst = None
-    for label, mod_w, pers_w in pairs:
-        if mod_w is None or isinstance(mod_w, bool) or not math.isfinite(mod_w):
-            continue
-        if pers_w is None or isinstance(pers_w, bool) or not math.isfinite(pers_w):
-            continue
-        mv, pv = float(mod_w), float(pers_w)
-        if pv < policy.persistence_skill_min_wape:
-            continue
-        lim = pv * (1.0 + policy.persistence_skill_tol)
-        if not math.isfinite(lim) or mv <= lim:
-            continue
-        score = (float("inf") if lim <= 0.0 else (mv / lim), mv - lim)
-        if worst is None or score > worst[0]:
-            worst = (score, label, mv, pv, lim)
-    return worst
-
-
-def _persistence_skill_viol(split, pairs, policy, *, independent_oos=False):
-    if split not in ("train", "rolling"):
-        return []
-    worst = _worst_skill_failure(pairs, policy)
-    if worst is None:
-        return []
-    _, label, mv, pv, lim = worst
-    tag = f" {label}" if label else ""
-    if split == "train":
-        msg = f"train{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-        return [_fail(FailureCode.TRAIN_FIT_FAIL, "train:persistence_skill", msg, _fin(mv), _fin(lim))]
-    if independent_oos:
-        msg = f"independent OOS rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-        return [_fail(FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:persistence_skill", msg, _fin(mv), _fin(lim))]
-    msg = f"rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-    return [_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:persistence_skill", msg, _fin(mv), _fin(lim))]
-
-
 def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
     independent_oos = bool(opts.pop("independent_oos", False))
     persistence_wape = opts.pop("persistence_wape", None)
     skill_pairs = opts.pop("skill_pairs", None)
+    coverage_95 = opts.pop("coverage_95", None)
     if opts:
         raise TypeError(f"_gate_viols() got unexpected keyword argument(s): {sorted(opts)}")
     viols = []
@@ -448,9 +423,9 @@ def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
         else:
             msg = f"rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
             viols.append(_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
-    if not has_nonfin:
-        pairs = skill_pairs if skill_pairs is not None else (("", eff_wape, persistence_wape),)
-        viols.extend(_persistence_skill_viol(split, pairs, policy, independent_oos=independent_oos))
+    pairs = skill_pairs if skill_pairs is not None else (("", eff_wape, persistence_wape),)
+    viols.extend(_persistence_skill_viol(split, pairs, policy, independent_oos=independent_oos))
+    viols.extend(holdout_coverage_viol(split, coverage_95, n_rows, policy))
     return viols
 
 
@@ -507,7 +482,7 @@ def _summarize_persistence(p_acc, policy):
 
 
 def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None)):
-    per_t, all_k, all_cov, all_crps, all_sr, wapes, viols = {}, set(), [], [], [], [], []
+    per_t, all_k, all_cov, all_crps, all_sr, wapes, sc_crps, viols = {}, set(), [], [], [], [], [], []
     tot_e, tot_o, p_acc = 0.0, 0.0, [0.0, 0.0, 0.0, [], []]
     eff_orig = (None, None) if split == "train" else orig_spec
     for col in target_cols:
@@ -522,17 +497,20 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
         all_sr.extend(acc[5])
         if t_sum["wape"] is not None:
             wapes.append(float(t_sum["wape"]))
+        if t_sum["scaled_crps"] is not None:
+            sc_crps.append(float(t_sum["scaled_crps"]))
         _accum_persistence(p_acc, t_sum, acc[6])
     n_r = len(all_k)
     pooled_w = _safe_wape(tot_e, tot_o, n_r)
     eq_w = float(np.mean(wapes)) if wapes else None
     crps_m = float(np.mean(all_crps)) if all_crps else None
+    eq_sc_crps = float(np.mean(sc_crps)) if sc_crps else None
     if crps_m is not None and not math.isfinite(crps_m):
         viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:crps", "non-finite mean CRPS"))
     per_s = _build_per_stratum(all_sr) if all_sr else {}
     cov_m = float(np.mean(all_cov)) if all_cov else None
     pers_m, pooled_p, eq_p, beats, pairs = _summarize_persistence(p_acc, policy)
-    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s, beats, pooled_p, eq_p, pairs), viols
+    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s, beats, pooled_p, eq_p, pairs, eq_sc_crps), viols
 
 
 def _check_pred_grid(pred_df, split, period_col):
@@ -578,12 +556,12 @@ def score_predictions(
     viols.extend(
         _gate_viols(
             split, stats[1], stats[2], stats[0], policy, viols,
-            independent_oos=independent_oos, skill_pairs=stats[11],
+            independent_oos=independent_oos, skill_pairs=stats[11], coverage_95=stats[3],
         )
     )
     return SplitScoreReport(
         split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
-        stats[6], tuple(viols), stats[7], stats[8], stats[9], stats[10],
+        stats[6], tuple(viols), stats[7], stats[8], stats[9], stats[10], stats[12],
     )
 
 
