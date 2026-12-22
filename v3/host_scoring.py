@@ -29,7 +29,9 @@ from v3.host_data import (
 from v3.lib.v5_audit_helpers import (
     compute_scaled_crps,
     holdout_coverage_viol,
+    merge_target_acc,
     persistence_skill_viol as _persistence_skill_viol,
+    record_scored_cell,
 )
 from v3.schema import ManifestV2, SchemaError
 
@@ -100,6 +102,7 @@ class SplitScoreReport:
     pooled_persistence_wape: float | None = None
     equal_group_persistence_wape: float | None = None
     equal_group_scaled_crps: float | None = None
+    fit_rows: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
@@ -123,6 +126,7 @@ class SplitScoreReport:
             "equal_group_persistence_wape": _fin(self.equal_group_persistence_wape),
             "beats_persistence": self.beats_persistence,
             "per_target": pt, "per_stratum": ps, "violations": [_viol_dict(v) for v in self.violations],
+            "fit_rows": [dict(r) for r in self.fit_rows],
         }
 
 
@@ -319,7 +323,7 @@ def _score_cell(samples, y):
     err, crps = abs(pt - y), _empirical_crps(samples, y)
     if not (math.isfinite(err) and math.isfinite(crps)):
         return None
-    return err, (1.0 if lo <= y <= hi else 0.0), crps
+    return err, (1.0 if lo <= y <= hi else 0.0), crps, pt, lo, hi
 
 
 def _safe_wape(abs_err, obs_abs, n_r):
@@ -347,7 +351,7 @@ def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows, anc_spec=(No
 
 
 def _empty_target_res(viols):
-    return _target_summary(0, 0.0, 0.0, [], [], [])[0], (set(), 0.0, 0.0, [], [], [], (0.0, 0.0, 0.0)), viols
+    return _target_summary(0, 0.0, 0.0, [], [], [])[0], (set(), 0.0, 0.0, [], [], [], (0.0, 0.0, 0.0), []), viols
 
 
 def _target_tail_viols(n_m, n_o, abs_err, obs_abs, split, col):
@@ -364,8 +368,9 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
     obs_map, viols = _obs_lookup(obs_df, keys, col, split)
     if viols and not obs_map:
         return _empty_target_res(viols)
-    matched, covs, crps_v, pers_rows, s_rows = set(), [], [], [], []
+    matched, covs, crps_v, pers_rows, s_rows, fit_rows = set(), [], [], [], [], []
     abs_err, obs_abs, has_s = 0.0, 0.0, len(keys) > 1
+    buckets = (covs, crps_v, pers_rows, s_rows, fit_rows)
     for k, y in obs_map.items():
         if k not in pred_groups:
             continue
@@ -375,18 +380,14 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
         matched.add(k)
         abs_err += cell[0]
         obs_abs += abs(y)
-        covs.append(cell[1])
-        crps_v.append(cell[2])
-        pers_rows.append((k[0], k[1] if has_s else None, y, cell[0]))
-        if has_s:
-            s_rows.append((str(k[1]), cell[0], abs(y), cell[1], cell[2]))
+        record_scored_cell(split, k, has_s, col, y, cell, buckets)
     viols.extend(_target_tail_viols(len(matched), len(obs_map), abs_err, obs_abs, split, col))
     origin_obs_df, origin = orig_spec
     anc, anc_v = _origin_anchors(origin_obs_df, obs_df, keys, col, origin) if (origin_obs_df is not None and obs_map) else (None, [])
     viols.extend(anc_v)
     req_anc = (origin_obs_df is not None) or (origin is not None)
     summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows, (anc, req_anc))
-    return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot), viols
+    return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot, fit_rows), viols
 
 
 def _check_finite(pred_df, cols, split):
@@ -482,23 +483,17 @@ def _summarize_persistence(p_acc, policy):
 
 
 def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None)):
-    per_t, all_k, all_cov, all_crps, all_sr, wapes, sc_crps, viols = {}, set(), [], [], [], [], [], []
+    per_t, all_k, all_cov, all_crps, all_sr, all_fit, wapes, sc_crps, viols = {}, set(), [], [], [], [], [], [], []
     tot_e, tot_o, p_acc = 0.0, 0.0, [0.0, 0.0, 0.0, [], []]
     eff_orig = (None, None) if split == "train" else orig_spec
+    dest = (all_k, all_cov, all_crps, all_sr, all_fit, wapes, sc_crps)
     for col in target_cols:
         t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split, eff_orig)
         per_t[col] = t_sum
         viols.extend(tv)
-        all_k.update(acc[0])
-        tot_e += acc[1]
-        tot_o += acc[2]
-        all_cov.extend(acc[3])
-        all_crps.extend(acc[4])
-        all_sr.extend(acc[5])
-        if t_sum["wape"] is not None:
-            wapes.append(float(t_sum["wape"]))
-        if t_sum["scaled_crps"] is not None:
-            sc_crps.append(float(t_sum["scaled_crps"]))
+        de, do = merge_target_acc(acc, t_sum, dest)
+        tot_e += de
+        tot_o += do
         _accum_persistence(p_acc, t_sum, acc[6])
     n_r = len(all_k)
     pooled_w = _safe_wape(tot_e, tot_o, n_r)
@@ -510,7 +505,7 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
     per_s = _build_per_stratum(all_sr) if all_sr else {}
     cov_m = float(np.mean(all_cov)) if all_cov else None
     pers_m, pooled_p, eq_p, beats, pairs = _summarize_persistence(p_acc, policy)
-    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s, beats, pooled_p, eq_p, pairs, eq_sc_crps), viols
+    return (n_r, pooled_w, eq_w, cov_m, crps_m, pers_m, per_t, per_s, beats, pooled_p, eq_p, pairs, eq_sc_crps, tuple(all_fit)), viols
 
 
 def _check_pred_grid(pred_df, split, period_col):
@@ -561,7 +556,7 @@ def score_predictions(
     )
     return SplitScoreReport(
         split, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
-        stats[6], tuple(viols), stats[7], stats[8], stats[9], stats[10], stats[12],
+        stats[6], tuple(viols), stats[7], stats[8], stats[9], stats[10], stats[12], stats[13],
     )
 
 
