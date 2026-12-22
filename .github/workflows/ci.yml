@@ -16,8 +16,43 @@ concurrency:
 
 jobs:
   v5-and-arch-tests:
+    name: v5-and-arch (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: live-replay
+            cmd: >-
+              .venv/bin/pytest -q tests/test_v5_live_findings_replay.py
+          - shard: hardening-and-skill
+            cmd: >-
+              .venv/bin/pytest -q tests/test_v52c_ablation_hardening.py
+              tests/test_v5_persistence_skill_gate.py
+          - shard: export-and-stage1
+            cmd: >-
+              .venv/bin/pytest -q tests/test_v532_dmb_export_605.py
+              tests/test_v5_stage1_and_dmb_export.py
+              tests/test_v533_live_ab_hotfixes.py
+          - shard: arch-and-core
+            cmd: >-
+              .venv/bin/python -c 'import glob, subprocess, sys;
+              heavy = {
+                "tests/test_v5_live_findings_replay.py",
+                "tests/test_v52c_ablation_hardening.py",
+                "tests/test_v5_persistence_skill_gate.py",
+                "tests/test_v532_dmb_export_605.py",
+                "tests/test_v5_stage1_and_dmb_export.py",
+                "tests/test_v533_live_ab_hotfixes.py",
+              };
+              files = sorted((set(glob.glob("tests/test_arch_*.py")) | set(glob.glob("tests/test_v5*.py"))) - heavy);
+              assert files;
+              raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", "-q", *files]))'
+          - shard: python-opt-o
+            cmd: >-
+              .venv/bin/python -O -m pytest -q tests/test_v534_policy_estimands.py
+              tests/test_v533_live_ab_hotfixes.py tests/test_v532_dmb_export_605.py
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,14 +79,12 @@ jobs:
             .venv/bin/pip install pytest
           fi
 
-      - name: Run architecture gates and v5 pytest suite
+      - name: Run ${{ matrix.shard }}
         env:
           MPLCONFIGDIR: /tmp/mpl-ci
           OPENBLAS_NUM_THREADS: "2"
           OMP_NUM_THREADS: "2"
-        run: |
-          .venv/bin/pytest -q tests/test_arch_*.py tests/test_v5*.py
-          .venv/bin/python -O -m pytest -q tests/test_v534_policy_estimands.py tests/test_v533_live_ab_hotfixes.py tests/test_v532_dmb_export_605.py
+        run: ${{ matrix.cmd }}
 
   v4-and-cloud-tests:
     runs-on: ubuntu-latest
